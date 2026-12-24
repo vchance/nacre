@@ -13,6 +13,8 @@
 //! the function and a fresh range, and resets the device before it attaches a
 //! DMA space. A files instance does not survive a driver's restart.
 
+use core::cell::Cell;
+
 use abi::boot::CONTROL_SLOT;
 use nacre_blk::{answer, driver, info_flag, op};
 use nacre_supervise::netkill::Rewire;
@@ -21,11 +23,11 @@ use user::boot::Boot;
 use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT};
 use user::spawn::{DEEP_STACK_PAGES, Give};
 use user::{
-    BUDGET, Message, call, clock, create_notification, delete, derive, destroy, domain_end, domain_info, println,
+    BUDGET, Message, NEVER, call, clock, create_notification, delete, derive, destroy, domain_end, domain_info, println,
     revoke, wait_until,
 };
 
-use super::{FILES_GRANT, FILES_PAGES, PAGES, VIRTIO_PATIENCE, give, sleep_until, start, start_on_kept};
+use super::{FILES_GRANT, FILES_PAGES, PAGES, VIRTIO_PATIENCE, give, sleep_until, start, start_on_kept, start_shell};
 
 /// What wakes the supervisor: bits of one notification.
 mod ev {
@@ -418,6 +420,8 @@ pub struct Outcome {
 /// 3, and so on, by `nacre_supervise`'s policy; a driver's death restarts the
 /// file service with it. Whatever happens, the file service and the client are
 /// ended and reaped before this returns; the driver is handed back running.
+/// With a console's endpoint in `terminal` the client is the shell, which does
+/// not end.
 pub fn run(
     boot: &Boot,
     nvme: bool,
@@ -427,6 +431,7 @@ pub fn run(
     function: Option<u64>,
     first: Driver,
     range: u64,
+    terminal: &Cell<Option<u64>>,
 ) -> (Result<(), &'static str>, Outcome) {
     let events = match create_notification(BUDGET) {
         Ok(events) => events,
@@ -452,7 +457,7 @@ pub fn run(
         rewire: Rewire::On,
         rewire_cap: derive(files_ep, SEND | GRANT, nacre_files::proto::REWIRE_BADGE).ok(),
     };
-    let result = supervise(&mut st, grants);
+    let result = supervise(&mut st, grants, terminal);
     for client in [st.client.take(), st.reader.take()].into_iter().flatten() {
         let _ = domain_end(client);
         let _ = delete(client);
@@ -490,7 +495,7 @@ fn wait_serving(st: &State<'_>) -> bool {
     }
 }
 
-fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
+fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<u64>>) -> Result<(), &'static str> {
     use user::files::wiring;
     let (boot, events, files_ep, driver_ep) = (st.boot, st.events, st.files_ep, st.driver_ep);
     // The first start's range client (`bound`) and the storage manager held the
@@ -551,14 +556,20 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
             )
         }
     };
-    let client = start(boot, "files", argument, caps, PAGES).ok_or("the second reader did not start")?;
+    // The shell, where there is a terminal for it (`docs/design-shell-files.md`),
+    // is the client that never ends.
+    let shell = terminal.take();
+    let client = match shell {
+        Some(service) => start_shell(boot, service, Some(grants))?,
+        None => start(boot, "files", argument, caps, PAGES).ok_or("the second reader did not start")?,
+    };
     st.client = Some(client);
     user::domain_notify(client, events, ev::CLIENT_ENDED).map_err(|_| "could not ask to be told of the client's end")?;
     if argument & wiring::KEEP_SESSION != 0 {
         // Another client, on a session of its own, that reads while the driver is ended.
         st.reader = start(boot, "files", wiring::ROLE_READER as u64, &[grant], PAGES);
     }
-    let give_up = clock().saturating_add(10 * VIRTIO_PATIENCE);
+    let give_up = if shell.is_some() { NEVER } else { clock().saturating_add(10 * VIRTIO_PATIENCE) };
     let (mut restarts, mut driver_restarts, mut given_up, mut kill_number) = (0u32, 0u32, false, 0u32);
     let seed = options.map_or(0, |o| o.seed);
     let kill_driver = options.is_some_and(|o| o.driver);
@@ -686,7 +697,7 @@ fn restart_files(
                 println!("root: files given up after {restarts} restarts ({why:?})");
                 *given_up = true;
                 // The endpoint closes with its last `RECEIVE`: every client's call is `GONE`.
-                let _ = delete(st.files_ep);
+                close_files(st);
                 return;
             }
             // A rewire is issued by `driver_died`, not here.
@@ -850,7 +861,7 @@ fn driver_died(
                         // given up, and its clients get `GONE`.
                         drop_probe(&mut probe);
                         *given_up = true;
-                        let _ = delete(st.files_ep);
+                        close_files(st);
                         return;
                     }
                 }
@@ -940,13 +951,22 @@ fn stale_check(probe: u64) {
     let _ = delete(probe);
 }
 
+/// Closes the file service's endpoint, once: by the next time its slot may hold
+/// something else.
+fn close_files(st: &mut State<'_>) {
+    let endpoint = core::mem::replace(&mut st.files_ep, u64::from(user::NO_SLOT));
+    if endpoint != u64::from(user::NO_SLOT) {
+        let _ = delete(endpoint);
+    }
+}
+
 /// The pair is given up. The file service's endpoint closes, so every client's
 /// call is `GONE`. An NVMe driver is started once more, with no clients, only
 /// to flush and shut the drive down (`docs/design-restart.md` decision 6), if
 /// its function is intact.
 fn give_up_driver(st: &mut State<'_>, given_up: &mut bool, shutdown_start: bool) {
     *given_up = true;
-    let _ = delete(st.files_ep);
+    close_files(st);
     st.closed = true;
     if !(st.nvme && shutdown_start) {
         if st.nvme {

@@ -24,6 +24,13 @@ Ctrl-C      to the running program
 Ctrl-]      take the terminal back
 ";
 
+/// The rest of it, where there is a file system.
+const FILE_HELP: &str = "files [folder]       the files of a folder
+show <file>          what is in a file
+write <file> <text>  make a file of one line, or replace it
+remove <file>        remove a file, or an empty folder
+";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command<'a> {
     /// A blank line.
@@ -33,6 +40,18 @@ pub enum Command<'a> {
     Run(&'a str),
     End(u32),
     Stats,
+    File(FileCommand<'a>),
+}
+
+/// The commands on files (`docs/design-shell-files.md`). A path has no `/` at
+/// its start or end; the empty one is the top folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileCommand<'a> {
+    List(&'a str),
+    Show(&'a str),
+    /// The path, and the line that becomes all the file holds.
+    Write(&'a str, &'a str),
+    Remove(&'a str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,11 +97,24 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
     let Some(command) = words.next() else {
         return Ok(Command::Nothing);
     };
+    if command == "write" {
+        // The text is the rest of the line as it was typed, after one blank.
+        let blank = [' ', '\t'];
+        let rest = line.trim_start_matches(blank)[command.len()..].trim_start_matches(blank);
+        let (path, text) = rest.split_once(blank).ok_or(ParseError::Missing)?;
+        if text.is_empty() {
+            return Err(ParseError::Missing);
+        }
+        return Ok(Command::File(FileCommand::Write(file(path)?, text)));
+    }
     let mut argument = || words.next().ok_or(ParseError::Missing);
     let parsed = match command {
         "help" => Command::Help,
         "list" => Command::List,
         "stats" => Command::Stats,
+        "files" => Command::File(FileCommand::List(words.next().unwrap_or("").trim_matches('/'))),
+        "show" => Command::File(FileCommand::Show(file(argument()?)?)),
+        "remove" => Command::File(FileCommand::Remove(file(argument()?)?)),
         "run" => {
             let name = argument()?;
             if name.len() > NAME {
@@ -102,6 +134,48 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
     match words.next() {
         Some(_) => Err(ParseError::Extra),
         None => Ok(parsed),
+    }
+}
+
+/// A path that must name something in the top folder or below it.
+fn file(path: &str) -> Result<&str, ParseError> {
+    match path.trim_matches('/') {
+        "" => Err(ParseError::Missing),
+        path => Ok(path),
+    }
+}
+
+/// Prints bytes that anyone may have written: what is not printable ASCII is
+/// shown as `\xNN`, so that a file or a name cannot move the cursor, change
+/// colours or answer for the terminal. With `lines`, a line's end and a tab are
+/// left as they are.
+pub fn print_bytes(out: &mut (impl Write + ?Sized), mut bytes: &[u8], lines: bool) -> core::fmt::Result {
+    let plain = |b: u8| matches!(b, b' '..=b'~') || lines && matches!(b, b'\n' | b'\t');
+    while let Some(&first) = bytes.first() {
+        let run = bytes.iter().take_while(|&&b| plain(b)).count();
+        if run == 0 {
+            write!(out, "\\x{first:02x}")?;
+            bytes = &bytes[1..];
+        } else {
+            // All ASCII, so this is always text.
+            out.write_str(core::str::from_utf8(&bytes[..run]).unwrap_or("?"))?;
+            bytes = &bytes[run..];
+        }
+    }
+    Ok(())
+}
+
+/// Why a command on files did not do what it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileError {
+    /// The terminal is gone.
+    Print,
+    Said(&'static str),
+}
+
+impl From<core::fmt::Error> for FileError {
+    fn from(_: core::fmt::Error) -> Self {
+        FileError::Print
     }
 }
 
@@ -142,6 +216,14 @@ pub trait System: Write {
     fn end(&mut self, number: u32) -> Result<(), EndError>;
     /// Prints the counters.
     fn stats(&mut self) -> core::fmt::Result;
+    /// Whether there is a file system to ask.
+    fn has_files(&self) -> bool {
+        false
+    }
+    /// Carries out a command on files, and prints what it has to say.
+    fn file(&mut self, _command: FileCommand<'_>) -> Result<(), FileError> {
+        Err(FileError::Said("there is no file system"))
+    }
 }
 
 /// The most running programs `list` shows.
@@ -155,7 +237,18 @@ pub fn execute(
     match line {
         Err(error) => complain(system, format_args!("{}", error.message())),
         Ok(Command::Nothing) => Ok(()),
-        Ok(Command::Help) => system.write_str(HELP),
+        Ok(Command::Help) => {
+            system.write_str(HELP)?;
+            if system.has_files() {
+                system.write_str(FILE_HELP)?;
+            }
+            Ok(())
+        }
+        Ok(Command::File(command)) => match system.file(command) {
+            Ok(()) => Ok(()),
+            Err(FileError::Print) => Err(core::fmt::Error),
+            Err(FileError::Said(what)) => complain(system, format_args!("{what}")),
+        },
         Ok(Command::List) => list(system),
         Ok(Command::Run(name)) => match system.run(name) {
             Ok(number) => {

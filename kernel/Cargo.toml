@@ -8,6 +8,11 @@ license = "Apache-2.0"
 # Start the interactive shell on the serial port instead of the test programs
 # (docs/terminal.md): `cargo arm-shell` or `cargo x86-shell`.
 shell = []
+# The shell with a disk under it (docs/design-shell-files.md): the `shell`
+# kernel with the virtio-blk driver, the storage manager and the file service,
+# and the shell as the file service's client. x86-64 only. It carries no NVMe
+# driver, so it cannot touch the drive of a PC.
+shell-files = ["shell"]
 # Trigger faults at boot to exercise the handler.
 fault-test = []
 # Overflow the stack at boot to exercise the guard page.

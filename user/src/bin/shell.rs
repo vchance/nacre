@@ -8,9 +8,9 @@
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use console::shell::{EndError, RunError, Shell, System};
+use console::shell::{EndError, FileCommand, FileError, RunError, Shell, System};
 use user::boot::Boot;
-use user::link::shell::{CONSOLE, LENT_CONSOLE};
+use user::link::shell::{CONSOLE, FILES, LENT_CONSOLE, WITH_FILES};
 use user::rights::{GRANT, SEND, SPEND};
 use user::spawn::{Failure, Give, Program, spawn_then};
 use user::terminal::{Client, Input, LENT};
@@ -19,6 +19,9 @@ use user::{
     create_reply, delete, derive, destroy, domain_info, end_faulted_program, fault_handler, map,
     println, receive, reply, revoke, split, thread_create, thread_start, wait_until,
 };
+
+#[path = "shell/storage.rs"]
+mod storage;
 
 /// What each program the shell runs may have the kernel use for it: 2 MiB.
 const PAGES: usize = 512;
@@ -114,9 +117,6 @@ fn hear_crashes(boot: &Boot) -> Result<u64, Error> {
     Ok(faults)
 }
 
-/// The images that are not for `run`.
-const HIDDEN: [&str; 3] = ["console", "shell", "devicetree"];
-
 #[derive(Clone, Copy)]
 struct Job {
     number: u32,
@@ -143,6 +143,8 @@ struct Jobs {
     ended: u64,
     failed: u64,
     taken_back: u64,
+    /// Whether `FILES` holds a grant.
+    files: bool,
 }
 
 impl Write for Jobs {
@@ -193,6 +195,32 @@ impl Jobs {
             .flatten()
             .find(|j| j.number == number)
             .copied()
+    }
+
+    /// Whether `name` is for `run`: the root task gave this program its image.
+    fn runs(&self, name: &str) -> bool {
+        !self.boot.image(name).is_empty()
+    }
+
+    /// Does `work`, a command of the shell's own, with Ctrl-C signalling
+    /// `interrupt` as the attention key always does: the shell watches the
+    /// terminal as a program it runs would. What was pressed before is not for
+    /// it.
+    fn attended<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let watching = derive(CONSOLE, SEND | GRANT, LENT);
+        let _ = self.console.reset();
+        let _ = wait_until(self.interrupt, 0, 0);
+        if let Ok(endpoint) = watching {
+            if (Client { endpoint }).watch(self.interrupt, 1).is_err() {
+                println!("shell: Ctrl-C will not stop this; Ctrl-] will");
+            }
+            let _ = delete(endpoint);
+        }
+        let done = work(self);
+        // The watch goes, and so does a key pressed as the command ended.
+        let _ = self.console.reset();
+        let _ = wait_until(self.interrupt, 0, 0);
+        done
     }
 
     /// Takes back what was lent, if anything is, and returns the console to
@@ -289,7 +317,7 @@ impl System for Jobs {
         self.boot
             .entries()
             .map(|(name, _)| name)
-            .filter(|name| !HIDDEN.contains(name))
+            .filter(|name| self.runs(name))
             .nth(index)
     }
 
@@ -306,7 +334,7 @@ impl System for Jobs {
             .boot
             .entries()
             .map(|(n, _)| n)
-            .find(|&n| n == name && !HIDDEN.contains(&n))
+            .find(|&n| n == name && self.runs(n))
         else {
             return Err(RunError::NoSuchProgram);
         };
@@ -378,6 +406,18 @@ impl System for Jobs {
         Ok(())
     }
 
+    fn has_files(&self) -> bool {
+        self.files
+    }
+
+    fn file(&mut self, command: FileCommand<'_>) -> Result<(), FileError> {
+        if !self.files {
+            return Err(FileError::Said("there is no file system"));
+        }
+        let interrupt = self.interrupt;
+        self.attended(|shell| storage::run(command, FILES, interrupt, shell))
+    }
+
     fn stats(&mut self) -> fmt::Result {
         self.reap();
         let (started, ended, failed, taken_back) =
@@ -406,8 +446,21 @@ impl System for Jobs {
     }
 }
 
-fn setup() -> Result<Jobs, Error> {
+fn setup(files: bool) -> Result<Jobs, Error> {
     let boot = Boot::read()?;
+    // What this program was given is where an answer's capabilities must not
+    // be told to go (`user::slots`).
+    for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
+        user::slots::reserve(slot);
+    }
+    if files {
+        user::slots::reserve(FILES);
+    }
+    for (name, slot) in boot.entries() {
+        if !boot.image(name).is_empty() {
+            user::slots::reserve(slot);
+        }
+    }
     let interrupt = create_notification(BUDGET)?;
     let console = Client { endpoint: CONSOLE };
     console.watch(interrupt, 1).map_err(|_| Error::Refused)?;
@@ -424,13 +477,14 @@ fn setup() -> Result<Jobs, Error> {
         ended: 0,
         failed: 0,
         taken_back: 0,
+        files,
     })
 }
 
 user::program!(main);
 
-fn main(_: usize) {
-    let mut jobs = match setup() {
+fn main(argument: usize) {
+    let mut jobs = match setup(argument as u64 == WITH_FILES) {
         Ok(jobs) => jobs,
         Err(error) => {
             println!("shell: WRONG, could not start: {error:?}");

@@ -3,6 +3,8 @@
 Status: agreed with the owner, 2026-12-14. Steps 1 to 3 of section 6 built,
 and a screen and PS/2 keyboard on x86-64 ("As built").
 
+The shell's commands on files are in `docs/design-shell-files.md`.
+
 ## 1. Model
 
 - A **console** is one terminal session with one user at the other end: input

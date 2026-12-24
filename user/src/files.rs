@@ -555,6 +555,16 @@ impl Session {
         Ok((words[0] as usize, bytes))
     }
 
+    /// Lists `dir` from the first name after `after` (empty: from the start).
+    /// Answers the bytes left in `into`, whose last entry is cut off if it did
+    /// not fit, and whether there is more than is in it.
+    pub fn list_after(&mut self, dir: u64, txn: u64, after: &[u8], into: &mut [u8]) -> Result<(usize, bool), Error> {
+        let words = self.request(op::LIST, [dir, txn, after.len() as u64, 0], after)?;
+        let bytes = (words[1] as usize).min(into.len());
+        self.fetch(&mut into[..bytes])?;
+        Ok((bytes, words[2] != 0 || words[1] as usize > bytes))
+    }
+
     pub fn stat(&mut self, handle: u64, txn: u64) -> Result<Stat, Error> {
         let [size, what, changed, _] = self.request(op::STAT, [handle, txn, 0, 0], &[])?;
         Ok(Stat { size, kind: what & 0xff, marks: (what >> 8) & 0xff, links: what >> 32, changed })

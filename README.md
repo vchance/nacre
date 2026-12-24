@@ -78,6 +78,11 @@ At the `> ` prompt: `help`, `list`, `run demo` (reads a line and echoes it),
 from it, whatever it does. Quit QEMU with Ctrl-A
 then X.
 
+With `DISK=target/shell-disk.img cargo x86-shell-files` there is a disk under
+the shell (`docs/design-shell-files.md`): `files`, `show <file>`, `write <file> <text>`
+and `remove <file>`. The disk file is made on the first
+run and kept.
+
 To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page; every core's kernel and exception stacks have one, and `--features ap-stack-test` overflows core 1's.
 `--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4). The kernel has no limit of its own; the Arm scripts use GICv2, which reaches at most 8 cores.
