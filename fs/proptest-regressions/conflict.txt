@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1d133ab5080e5cc355f9df8b577d5f3bf24a594504611bc3b68948c7016db627 # shrinks to steps = [Open(0, [0]), End(1), End(1), Open(2, [0]), End(1), End(1), Open(2, [0]), End(1), End(1), Commit(2, [112, 0, 1, 2], true), Open(2, [0]), Commit(2, [3, 4, 5, 6], true), Open(0, [0]), Open(0, [0]), Commit(2, [104, 1, 2, 3, 4], true)], kept_for = 5

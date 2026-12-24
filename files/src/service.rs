@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, OpenOptions, Rights, Stamp, Txn, WallClock};
+use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, OpenOptions, OpenSince, Rights, Stamp, Txn, WallClock};
 
 use crate::attach::{self, Resolution};
 use crate::proto::{
@@ -31,6 +31,9 @@ pub struct Config {
     pub checkpoint_every: u64,
     /// A transaction left open this long is aborted.
     pub txn_age: u64,
+    /// For this long after it began, a transaction is not made to conflict by
+    /// how much others change.
+    pub txn_kept: u64,
     /// When every place is taken, a session unused this long gives its
     /// place to a new one.
     pub idle: u64,
@@ -47,6 +50,7 @@ impl Config {
         checkpoint_gap: group::CHECKPOINT_GAP_NS,
         checkpoint_every: group::CHECKPOINT_EVERY_NS,
         txn_age: 30_000_000_000,
+        txn_kept: 10_000_000_000,
         idle: 60_000_000_000,
         retention_every: 60_000_000_000,
         retention_share: 10,
@@ -95,12 +99,15 @@ struct Open {
 
 mod demand;
 pub mod group;
+mod ledger;
 
 use group::{Flushed, Owed, Parked, Submitted};
 
 struct Session {
     maps: demand::Maps,
     badge: u64,
+    /// The badge of the grant it was opened through.
+    grant: u64,
     used: u64,
     handles: Vec<Option<Handle>>,
     txns: Vec<Open>,
@@ -222,6 +229,7 @@ pub struct Service<D: BlockDevice + Clone> {
     fs: Option<Fs<D>>,
     config: Config,
     sessions: [Option<Session>; SESSIONS],
+    ledger: ledger::Ledger,
     /// How many times the pool has been opened by this service. Every
     /// sequence number an answer carries goes with it (F3 review, F-18).
     generation: u64,
@@ -316,6 +324,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             fs: Some(fs),
             config,
             sessions: [const { None }; SESSIONS],
+            ledger: ledger::Ledger::default(),
             generation: 1,
             nonce: 0,
             instance: 0,
@@ -431,6 +440,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.sessions[slot] = Some(Session {
             maps: demand::Maps::default(),
             badge,
+            grant,
             used: now,
             handles,
             txns: Vec::new(),
@@ -995,12 +1005,35 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
     }
 
+    /// Where the open transactions began, as the session in `slot` sees them.
+    fn open_since(&self, slot: usize, now: u64) -> OpenSince {
+        let mut open = OpenSince::default();
+        let earlier = |known: Option<u64>, began: u64| Some(known.map_or(began, |k| k.min(began)));
+        for (place, session) in self.sessions.iter().enumerate() {
+            for t in session.iter().flat_map(|s| &s.txns) {
+                let began = t.txn.began();
+                if place == slot {
+                    open.own = earlier(open.own, began);
+                    continue;
+                }
+                open.others = earlier(open.others, began);
+                if now.saturating_sub(t.born) < self.config.txn_kept {
+                    open.kept = earlier(open.kept, began);
+                }
+            }
+        }
+        open
+    }
+
     fn run(&mut self, slot: usize, label: u32, words: [u64; 4], input: usize, buffer: &mut [u8], clock: &Clock, grouping: bool) -> Result<([u64; 4], usize), Stop> {
         let generation = self.generation;
         let flags = self.flags();
+        let open = self.open_since(slot, clock.monotonic);
+        let ledger = &mut self.ledger;
         let (Some(fs), Some(session)) = (self.fs.as_mut(), self.sessions[slot].as_mut()) else {
             return refuse(status::NO_SESSION);
         };
+        ledger.begin(slot, session.grant, open);
         session.used = clock.monotonic;
         let [a, b, c, d] = words;
         // Grouped, a durable change is applied as an atomic one and owes
@@ -1018,7 +1051,8 @@ impl<D: BlockDevice + Clone> Service<D> {
                         let ($fs, $txn) = (&mut *fs, &mut own);
                         let out: Result<_, Stop> = $body;
                         let out = out?;
-                        let sequence = fs.commit(own, durability)?;
+                        ledger.admit(fs, &own)?;
+                        let sequence = ledger.commit(fs, own, durability)?;
                         if wants && grouping {
                             self.owed = Some(Owed::Change);
                         }
@@ -1047,7 +1081,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let done = |first: u64, sequence: u64| Ok(([first, 0, sequence, generation], 0));
         match label & OP_MASK {
             op::MAP..=op::UNMAP => {
-                let (result, output) = session.demand(fs, label, words, buffer)?;
+                let (result, output) = session.demand(fs, ledger, label, words, buffer)?;
                 Ok(([result[0], result[1], result[2], generation], output))
             }
             op::INFO => Ok(([generation, fs.head(), fs.info().free_blocks, flags], 0)),
@@ -1209,8 +1243,19 @@ impl<D: BlockDevice + Clone> Service<D> {
                 if a == 0 {
                     return refuse(status::INVALID);
                 }
+                let refused = match session.txn(a)? {
+                    Some(txn) => ledger.admit(fs, txn),
+                    None => return refuse(status::INVALID),
+                };
+                if let Err(stop) = refused {
+                    // Past its grant's cap it can never be committed.
+                    if matches!(stop, Stop::Status(status::NO_SPACE)) {
+                        session.take(a)?;
+                    }
+                    return Err(stop);
+                }
                 let txn = session.take(a)?;
-                let sequence = fs.commit(txn, durability)?;
+                let sequence = ledger.commit(fs, txn, durability)?;
                 if wants && grouping {
                     // Answered with the head and its id once the checkpoint is made.
                     self.owed = Some(Owed::Commit);

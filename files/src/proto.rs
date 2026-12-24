@@ -30,6 +30,17 @@ pub const ROOT_HANDLE: u64 = 1;
 pub const DURABLE: u32 = 1 << 8;
 /// The part of a label that is the operation.
 pub const OP_MASK: u32 = 0xff;
+/// Where a grant's cap starts in its badge: how many MiB may be stored through
+/// it, in the 31 bits from here, 0 for any amount
+/// (`docs/design-storage-fairness.md`). Below it are the rights, and what tells
+/// grants apart.
+pub const CAP_SHIFT: u32 = 32;
+/// The badge of a grant with the rights and number of `grant` through which at
+/// most `mebibytes` are stored.
+pub const fn capped(grant: u64, mebibytes: u32) -> u64 {
+    assert!(mebibytes != 0 && mebibytes < 1 << 31 && grant >> CAP_SHIFT == 0);
+    grant | (mebibytes as u64) << CAP_SHIFT
+}
 /// Set in the badge of a session's endpoint capability, and never in a
 /// grant's.
 pub const SESSION_BADGE: u64 = 1 << 63;
@@ -178,12 +189,15 @@ pub mod status {
     pub const BAD_NAME: u32 = 9;
     /// Too large for a file or for the buffer.
     pub const TOO_LARGE: u32 = 10;
-    /// The pool is full and nothing more may be dropped.
+    /// The pool is full and nothing more may be dropped, or the session's grant
+    /// has stored all it may.
     pub const NO_SPACE: u32 = 11;
     /// Another transaction changed what this one read or wrote.
     pub const CONFLICT: u32 = 12;
     /// A limit of the session: sessions, handles, transactions, or what a
-    /// transaction may hold (which is then aborted). From MAP_PAGE and
+    /// transaction may hold (which is then aborted). From a commit: this
+    /// client changed more in a short time than the others' open transactions
+    /// allow; the transaction stays open, and it may be tried again. From MAP_PAGE and
     /// MAP_STORE, only the demand cache, which private maps hold until UNMAP.
     pub const FULL: u32 = 13;
     /// The object the handle names was removed. History keeps what it was.
