@@ -10,7 +10,7 @@
 use core::sync::atomic::{AtomicU32, Ordering::{Relaxed, SeqCst}, fence};
 
 use nacre_net::grant::Spec;
-use nacre_net::client::{Answers, Wait};
+use nacre_net::client::{made, Answers, Wait};
 use nacre_net::proto::{self, op, Raw, Status, MAX_PAYLOAD};
 use nacre_net::Ipv4Addr;
 use ring::{Client, Descriptor, Pool, Pools, Region, Word};
@@ -209,6 +209,9 @@ pub struct Datagram {
     pub truncated: bool,
 }
 
+/// The piece of the pool one `RECV` gets.
+const RECV_PIECE: usize = proto::MAX_RECV as usize;
+
 pub struct Session {
     ring: Client<Bell>,
     region: Region,
@@ -339,7 +342,9 @@ impl Session {
             match self.ring.try_complete() {
                 Ok(Some(d)) if d.tag == tag => return Ok(d),
                 Ok(Some(d)) => {
-                    self.answers.keep(d.tag, d);
+                    if let Some(d) = self.answers.keep(d.tag, d) {
+                        self.unclaimed(&d)?;
+                    }
                     continue;
                 }
                 Ok(None) => {}
@@ -354,7 +359,9 @@ impl Session {
                     if d.tag == tag {
                         return Ok(d);
                     }
-                    self.answers.keep(d.tag, d);
+                    if let Some(d) = self.answers.keep(d.tag, d) {
+                        self.unclaimed(&d)?;
+                    }
                     continue;
                 }
                 Ok(None) => {}
@@ -366,6 +373,21 @@ impl Session {
                 Err(e) => return Err(Error::Call(e)),
             }
         }
+    }
+
+    /// An answer nobody can ask for any more: a socket it made is closed, since
+    /// nothing else names it. The answer to that `CLOSE` comes here too.
+    fn unclaimed(&mut self, d: &Descriptor) -> Result<(), Error> {
+        let raw = Raw { opcode: d.opcode, inline: d.inline, ..Raw::default() };
+        let Some(handle) = made(&raw) else { return Ok(()) };
+        let tag = self.tag();
+        self.submit(Raw { opcode: op::CLOSE, tag, inline: [u64::from(handle), 0, 0, 0], ..Raw::default() })
+    }
+
+    /// Where in the pool a `RECV`'s piece starts: the second half is for
+    /// receiving, a piece for each `RECV` outstanding.
+    fn piece_at(&self, piece: usize) -> u64 {
+        (self.pool_bytes / 2 + piece * RECV_PIECE) as u64
     }
 
     fn done(&mut self, raw: Raw, patience_ms: u64) -> Result<Descriptor, Error> {
@@ -409,23 +431,25 @@ impl Session {
 
     /// Offers the service a buffer for the next datagram on `handle`, if none
     /// is offered yet. A datagram that arrives with no buffer posted is
-    /// dropped (design 6.5), so a caller that expects one posts first.
+    /// dropped (design 6.5), so a caller that expects one posts first. The pool
+    /// has room for one buffer for every 4 KiB of it: with that many offered
+    /// on other sockets, `Refused(Full)`.
     pub fn post_recv(&mut self, handle: u16) -> Result<u64, Error> {
         if let Some(tag) = self.answers.outstanding(Wait::Recv, handle) {
             return Ok(tag);
         }
+        let piece = self.answers.free_piece(self.pool_bytes / 2 / RECV_PIECE).ok_or(Error::Refused(Status::Full))?;
         let tag = self.tag();
-        let capacity = (self.pool_bytes / 2).min(proto::MAX_RECV as usize);
         let raw = Raw {
             opcode: op::RECV,
             tag,
-            length: capacity as u32,
-            offset: (self.pool_bytes / 2) as u64,
+            length: RECV_PIECE as u32,
+            offset: self.piece_at(piece),
             inline: [u64::from(handle), 0, 0, 0],
             ..Raw::default()
         };
         self.submit(raw)?;
-        self.answers.asked(Wait::Recv, handle, tag);
+        self.answers.posted(handle, tag, piece);
         Ok(tag)
     }
 
@@ -438,10 +462,11 @@ impl Session {
             Err(Error::TimedOut) => return Ok(None),
             Err(e) => return Err(e),
         };
+        let piece = self.answers.piece(handle).ok_or(Error::Ring)?;
         self.answers.done(Wait::Recv, handle);
         status(d.inline[0] as u32)?;
         let length = (d.length as usize).min(out.len());
-        let source = Descriptor { pool: 0, offset: (self.pool_bytes / 2) as u64, length: length as u32, ..d };
+        let source = Descriptor { pool: 0, offset: self.piece_at(piece), length: length as u32, ..d };
         self.pools.copy_out(&source, out).map_err(|_| Error::Ring)?;
         let ip = Ipv4Addr((d.inline[2] as u32).to_be_bytes());
         Ok(Some(Datagram { from: (ip, (d.inline[2] >> 32) as u16), length, truncated: d.inline[3] != 0 }))
@@ -450,8 +475,15 @@ impl Session {
     pub fn close_socket(&mut self, handle: u16) -> Result<(), Error> {
         let tag = self.tag();
         let raw = Raw { opcode: op::CLOSE, tag, inline: [u64::from(handle), 0, 0, 0], ..Raw::default() };
-        self.answers.closed(handle);
-        self.done(raw, 5_000).map(drop)
+        let done = self.done(raw, 5_000).map(drop);
+        // Without an answer the service may still have the socket, and write
+        // to the buffer posted on it: both stay as they are.
+        if matches!(done, Ok(()) | Err(Error::Refused(_))) {
+            if let Some(d) = self.answers.closed(handle) {
+                self.unclaimed(&d)?;
+            }
+        }
+        done
     }
 
     /// A TCP connection under `grant` to `peer`. Waits for the handshake (the
@@ -487,7 +519,7 @@ impl Session {
                 let tag = self.tag();
                 let raw = Raw { opcode: op::ACCEPT, tag, inline: [u64::from(handle), 0, 0, 0], ..Raw::default() };
                 self.submit(raw)?;
-                self.answers.asked(Wait::Accept, handle, tag);
+                self.answers.accepting(handle, tag);
                 tag
             }
         };
@@ -550,10 +582,11 @@ impl Session {
             Err(Error::TimedOut) => return Ok(None),
             Err(e) => return Err(e),
         };
+        let piece = self.answers.piece(handle).ok_or(Error::Ring)?;
         self.answers.done(Wait::Recv, handle);
         status(d.inline[0] as u32)?;
         let length = (d.length as usize).min(out.len());
-        let source = Descriptor { pool: 0, offset: (self.pool_bytes / 2) as u64, length: length as u32, ..d };
+        let source = Descriptor { pool: 0, offset: self.piece_at(piece), length: length as u32, ..d };
         self.pools.copy_out(&source, out).map_err(|_| Error::Ring)?;
         Ok(Some(length))
     }

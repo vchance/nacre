@@ -1189,13 +1189,18 @@ target and the matrix line `x86-net-tcp-q35` (about 4 s).
 - **Without a link.** Nothing that would end a send held for ARP, a name or a
   `CONNECT` under way can happen without a link, so after 3 s of it
   (`LINK_GRACE_MS`) they end as `Down`, as new requests do at once. Connections
-  that are up stay. `next_deadline` no longer reports ARP's timer then (`net`
+  that are up stay (with DHCP until the link returns, which starts it over,
+  11.2). `next_deadline` no longer reports ARP's timer then (`net`
   went round without sleeping).
 - **The client library** (`user::net`) kept answers to other requests in 8
   places and dropped one more without a word; the answers of closed sockets
   filled them for good. It now keeps only what can still be asked for, the one
   `RECV` and one `ACCEPT` a handle may have outstanding, in a place each
-  (`nacre_net::client::Answers`).
+  (`nacre_net::client::Answers`). Each `RECV` outstanding has its own 2 KiB of
+  the pool (all used to share one buffer, so one socket could be handed
+  another's bytes); a pool with no room for another refuses it as `Full`. A
+  socket made by an answer nobody can take (an `ACCEPT` on a listener since
+  closed, a request given up) is closed.
 - **Deferred.** (1) A "writable" notification and a `SEND` that waits for
   space or for the ACK instead of a client's retry. (2) Buffers sized per
   request from the client's budget, and a window scale (bulk throughput).

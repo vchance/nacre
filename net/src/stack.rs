@@ -66,8 +66,9 @@ const _: () = assert!(
 /// (no checksum offload, no GSO), and the driver does not look at it.
 pub const HEADER: usize = 12;
 pub const TX_HEADER: [u8; HEADER] = [0; HEADER];
-/// How long requests under way outlive the link, so that a short flap does not
-/// end them. After it they end as `Down`, as a request made without a link
+/// How long requests under way outlive the link, so that a short flap need not
+/// end them (it does with DHCP, which starts over when the link returns, and
+/// where ARP had asked its last time). After it they end as `Down`, as a request made without a link
 /// does, since nothing that would end them can happen without one.
 pub const LINK_GRACE_MS: u64 = 3_000;
 /// How long a ping waits.

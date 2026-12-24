@@ -1262,7 +1262,7 @@ fn requests_under_way_end_when_the_link_stays_down() {
     let end = 1_010 + nacre_net::stack::LINK_GRACE_MS;
     assert_eq!(s.next_deadline(), Some(end));
     s.poll(end - 1);
-    assert_eq!(s.event(), None, "a short flap ends nothing");
+    assert_eq!(s.event(), None, "not before the grace is over");
     s.poll(end);
     let mut got: Vec<Event> = std::iter::from_fn(|| s.event()).collect();
     got.sort_by_key(|e| e.tag);

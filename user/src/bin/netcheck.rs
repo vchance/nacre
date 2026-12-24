@@ -335,6 +335,20 @@ fn run() -> Result<(), &'static str> {
         return Err("a heard the wrong thing");
     }
     println!("netcheck: two sessions exchanged datagrams over 10.0.2.15");
+    // Two receives of one session wait at once: each socket gets its own.
+    b.close_socket(hb).map_err(|_| "close b's socket")?;
+    let second = a.udp(local.badge, 7001, None).map_err(|_| "UDP a, a second socket")?;
+    a.post_recv(ha).map_err(|_| "post RECV on the first socket")?;
+    a.post_recv(second).map_err(|_| "post RECV on the second socket")?;
+    a.send_to(ha, Some((US, 7001)), b"for the second").map_err(|_| "SENDTO the second socket")?;
+    a.send_to(second, Some((US, 7000)), b"for the first!").map_err(|_| "SENDTO the first socket")?;
+    for (socket, want) in [(ha, b"for the first!"), (second, b"for the second")] {
+        let got = a.recv(socket, &mut buf, 1_000).map_err(|_| "RECV of two waiting")?.ok_or("one of two sockets heard nothing")?;
+        if buf.get(..got.length) != Some(&want[..]) {
+            return Err("a socket was handed another's datagram");
+        }
+    }
+    println!("netcheck: two sockets of one session each got their own datagram");
     // A session cannot use the other's grant; each names its own.
     refused("a grant the other session holds", a.udp(badge, 7001, None), Status::Denied)?;
     a.close(&root).map_err(|_| "CLOSE a")?;
