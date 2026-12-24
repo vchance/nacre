@@ -348,6 +348,14 @@ impl Stack {
         self.tcp.meta.iter().filter(|m| m.used && usize::from(m.session) == session).count()
     }
 
+    /// The answers `session`'s sockets are waiting for: posted receives,
+    /// connects under way, posted accepts.
+    pub(super) fn tcp_owed(&self, session: usize) -> usize {
+        let conns = self.tcp.meta.iter().filter(|m| m.used && m.handle.is_some() && usize::from(m.session) == session);
+        let listeners = self.tcp.listeners.iter().flatten().filter(|l| usize::from(l.session) == session);
+        conns.map(|m| m.count + usize::from(m.connect_tag.is_some())).sum::<usize>() + listeners.map(|l| l.count).sum::<usize>()
+    }
+
     fn tcp_listener_count(&self, session: usize) -> usize {
         self.tcp.listeners.iter().flatten().filter(|l| usize::from(l.session) == session).count()
     }
@@ -565,6 +573,7 @@ impl Stack {
             return Err(Status::Invalid);
         }
         let handle = self.free_handle(session)?;
+        self.may_owe(session)?;
         let remote = Endpoint { addr: peer.0, port: peer.1 };
         // The way must exist: a host that ARP cannot find fails now, not
         // after the SYN's retries.
@@ -658,6 +667,7 @@ impl Stack {
             return Err(Status::Gone);
         }
         let Ref::Listen(l) = self.tcp_ref(session, handle)? else { return Err(Status::Invalid) };
+        self.may_owe(session)?;
         let rec = self.tcp.listeners.get_mut(usize::from(l)).and_then(Option::as_mut).ok_or(Status::NoHandle)?;
         let slot = rec.accepts.get_mut(rec.count).ok_or(Status::Full)?;
         *slot = tag;
@@ -703,6 +713,7 @@ impl Stack {
     /// `RECV` on a TCP handle: offers a buffer; [`Stack::tcp_delivery`] fills it.
     pub(super) fn tcp_post_recv(&mut self, session: usize, handle: u16, tag: u64, offset: u64, capacity: u32) -> Result<(), Status> {
         let i = self.tcp_conn(session, handle)?;
+        self.may_owe(session)?;
         let m = self.tcp.meta.get_mut(i).ok_or(Status::NoHandle)?;
         let slot = m.posted.get_mut(m.count).ok_or(Status::Full)?;
         *slot = Posted { tag, offset, capacity: capacity.min(crate::proto::MAX_STREAM) };
@@ -989,6 +1000,10 @@ impl Stack {
                 State::SynSent | State::SynReceived => {}
                 State::Closed => {
                     let status = m.fail.or(error_status(error)).unwrap_or(Status::Closed);
+                    // Receives posted while it was coming up end with it.
+                    for p in m.posted.iter().take(m.count) {
+                        self.push_event(session, p.tag, Kind::Recv(status));
+                    }
                     self.push_event(session, tag, Kind::Connect { status, handle: 0, local_port: 0 });
                     self.set_ref(session, usize::from(h), None);
                     self.tcp_release(i);

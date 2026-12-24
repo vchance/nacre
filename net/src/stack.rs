@@ -49,10 +49,19 @@ pub const PINGS: usize = 4;
 pub const HELD_PER_SESSION: usize = 2;
 pub const PINGS_PER_SESSION: usize = 1;
 pub const OUT_PER_SESSION: usize = 4;
-/// Completions that can wait. Every one answers a request that is
-/// outstanding, and outstanding requests are bounded by `SESSIONS * HANDLES *
-/// POSTED + HELD + PINGS`, which is under this.
+/// Completions that can wait.
 pub const EVENTS: usize = 512;
+/// What one session may be owed: requests not answered yet and answers nobody
+/// has taken yet, together. A request that would go past it is refused as
+/// `Full`, so an accepted request always has a place for its answer, however
+/// late the caller takes them, and no session uses another's places.
+pub const OWED_PER_SESSION: usize = EVENTS / SESSIONS;
+// What a session can have outstanding (four buffers or accepts a handle, a
+// connect a connection, and its shares of the tables) fits, so a client whose
+// answers are taken is never refused for this.
+const _: () = assert!(
+    HANDLES * POSTED + stream::TCP_PER_SESSION + HELD_PER_SESSION + PINGS_PER_SESSION + RESOLVES_PER_SESSION <= OWED_PER_SESSION
+);
 /// The virtio-net header the service puts in front of every frame: all zero
 /// (no checksum offload, no GSO), and the driver does not look at it.
 pub const HEADER: usize = 12;
@@ -402,6 +411,8 @@ pub struct Stack {
     events: [Event; EVENTS],
     ev_head: usize,
     ev_len: usize,
+    /// Of the events waiting, how many are each session's.
+    ev_of: [u16; SESSIONS],
     echo_window: Window,
     unreachable_window: Window,
     tcp: stream::Tcp,
@@ -510,6 +521,7 @@ impl Stack {
             events: [Event { session: 0, tag: 0, kind: Kind::Recv(Status::Ok) }; EVENTS],
             ev_head: 0,
             ev_len: 0,
+            ev_of: [0; SESSIONS],
             echo_window: Window { start: 0, count: 0 },
             unreachable_window: Window { start: 0, count: 0 },
             tcp: stream::Tcp::new(),
@@ -650,6 +662,21 @@ impl Stack {
 
     // ---- completions ----
 
+    /// Whether `session` may be owed one more answer ([`OWED_PER_SESSION`]).
+    /// Asked before a request that an [`Event`] may answer is taken.
+    fn may_owe(&self, session: usize) -> Result<(), Status> {
+        let s = self.sessions.get(session).ok_or(Status::Denied)?;
+        let owed = usize::from(self.ev_of.get(session).copied().unwrap_or(0))
+            + s.sockets.iter().flatten().map(|u| u.count).sum::<usize>()
+            + s.resolves.iter().flatten().count()
+            + self.held.iter().filter(|h| h.used && h.session == session && h.kind == HeldKind::Send).count()
+            + self.pings.iter().filter(|p| p.used && p.session == session).count()
+            + self.tcp_owed(session);
+        if owed < OWED_PER_SESSION { Ok(()) } else { Err(Status::Full) }
+    }
+
+    /// Queues an answer. There is room: `may_owe` kept a place for it when
+    /// the request was taken.
     fn push_event(&mut self, session: usize, tag: u64, kind: Kind) {
         if self.ev_len == EVENTS {
             self.stats.events_lost += 1;
@@ -659,6 +686,9 @@ impl Stack {
         if let Some(slot) = self.events.get_mut(at) {
             *slot = Event { session, tag, kind };
             self.ev_len += 1;
+            if let Some(n) = self.ev_of.get_mut(session) {
+                *n += 1;
+            }
         }
     }
 
@@ -669,6 +699,9 @@ impl Stack {
         let e = self.events.get(self.ev_head).copied();
         self.ev_head = (self.ev_head + 1) % EVENTS;
         self.ev_len -= 1;
+        if let Some(n) = e.and_then(|e| self.ev_of.get_mut(e.session)) {
+            *n = n.saturating_sub(1);
+        }
         e
     }
 
@@ -688,6 +721,9 @@ impl Stack {
             }
         }
         self.ev_len = kept;
+        if let Some(n) = self.ev_of.get_mut(session) {
+            *n = 0;
+        }
     }
 
     // ---- sessions and grants ----
@@ -937,6 +973,8 @@ impl Stack {
         if self.tcp_ref(session, handle).is_ok() {
             return self.tcp_post_recv(session, handle, tag, offset, capacity);
         }
+        self.socket(session, handle)?;
+        self.may_owe(session)?;
         let sock = self.socket(session, handle)?;
         let slot = sock.posted.get_mut(sock.count).ok_or(Status::Full)?;
         *slot = Posted { tag, offset, capacity };
@@ -1077,6 +1115,7 @@ impl Stack {
         if self.held.iter().filter(|h| h.used && h.session == session).count() >= HELD_PER_SESSION {
             return Err(Status::Full);
         }
+        self.may_owe(session)?;
         match self.arp.lookup(now, hop, Some(slot as u32)) {
             Lookup::Hit(mac) => Ok(Route::Mac(mac)),
             Lookup::Pending { .. } => Ok(Route::Pending),
@@ -1210,6 +1249,7 @@ impl Stack {
         if self.pings.iter().filter(|p| p.used && p.session == session).count() >= PINGS_PER_SESSION {
             return Err(Status::Full);
         }
+        self.may_owe(session)?;
         let ident = self.hash(b"ping") as u16;
         let mut message = [0u8; icmp::HEADER_LEN + MAX_PING];
         let n = icmp::emit(&mut message, &icmp::Echo { kind: icmp::Kind::Request, ident, seq, data: payload }).map_err(|_| Status::Invalid)?;
@@ -1265,6 +1305,7 @@ impl Stack {
             .get(session)
             .and_then(|s| s.resolves.iter().position(Option::is_none))
             .ok_or(Status::Full)?;
+        self.may_owe(session)?;
         for _ in 0..4 {
             let id = self.hash(b"dns id") as u16;
             let port = self.ephemeral().ok_or(Status::Full)?;

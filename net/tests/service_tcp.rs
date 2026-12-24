@@ -1165,3 +1165,208 @@ fn stream_data_leaves_the_socket_only_when_the_copy_succeeded() {
     }));
     assert!(!w.b.s.tcp_deliver_with(&mut out, |_, _| true), "nothing left");
 }
+
+// ---- every accepted request is answered ----
+
+/// Receives posted while the connection was still coming up are given back
+/// when it fails: the client is not left waiting for them.
+#[test]
+fn a_connect_that_fails_gives_back_the_receives_posted_meanwhile() {
+    let mut w = World::new();
+    let cs = w.a.session();
+    let root = w.a.root();
+    // Nobody listens on 7001: B answers with a reset.
+    let h = w.a.s.tcp_connect(w.now, cs, root, (IP_B, 7001), 1).unwrap();
+    recv(&mut w.a, cs, h, 2);
+    recv(&mut w.a, cs, h, 3);
+    w.until("the connect fails", |w| w.a.event_for(1).is_some());
+    assert!(matches!(w.a.event_for(1), Some(Kind::Connect { status: Status::Refused, .. })), "{:?}", w.a.event_for(1));
+    w.run(5);
+    for tag in [2, 3] {
+        assert_eq!(w.a.event_for(tag), Some(Kind::Recv(Status::Refused)), "receive {tag}");
+    }
+}
+
+/// Clients that make completions without end while nobody takes them out of
+/// the stack: past its share a session's requests are refused (`Full`), and
+/// no session's share is spent by another. An `ACCEPT` posted beside them is
+/// still answered.
+#[test]
+fn completions_nobody_takes_are_never_lost() {
+    let mut s = stack_with(MAC_A, IP_A, 1);
+    let root = s.root_badge();
+    let sessions: Vec<usize> = (0..nacre_net::stack::SESSIONS).map(|_| s.open_session(root).unwrap().0).collect();
+    let (server, greedy) = sessions.split_first().unwrap();
+    let mut accepted = std::collections::BTreeSet::new();
+    let mut refused = 0;
+    let mut tag = 1_000;
+    for _ in 0..40 {
+        for &n in greedy {
+            let h = s.udp_open(n, root, 0, None).unwrap();
+            for _ in 0..nacre_net::stack::POSTED {
+                tag += 1;
+                match s.recv(n, h, tag, 0, 64) {
+                    Ok(()) => assert!(accepted.insert(tag)),
+                    Err(e) => {
+                        assert_eq!(e, Status::Full);
+                        refused += 1;
+                    }
+                }
+            }
+            s.close(n, h).unwrap();
+        }
+    }
+    // The one that behaves: a connection to its own listener.
+    let l = s.tcp_listen(*server, root, 7000, 0).unwrap();
+    s.tcp_accept(1, *server, l, 1).unwrap();
+    s.tcp_connect(1, *server, root, (IP_A, 7000), 2).unwrap();
+    accepted.extend([1, 2]);
+    let mut buf = [0u8; 2048];
+    for now in 1..50 {
+        s.poll(now);
+        while let Some(n) = s.transmit(now, &mut buf) {
+            let frame = buf[HEADER..n].to_vec();
+            s.receive_local(now, &frame);
+        }
+    }
+    let mut answered = std::collections::BTreeSet::new();
+    while let Some(e) = s.event() {
+        assert!(answered.insert(e.tag), "answered twice: {e:?}");
+    }
+    assert_eq!(s.stats().events_lost, 0);
+    assert_eq!(answered, accepted);
+    assert!(refused > 0);
+    // Taken: the shares are free again.
+    for &n in greedy {
+        let h = s.udp_open(n, root, 0, None).unwrap();
+        s.recv(n, h, 9, 0, 64).unwrap();
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Act {
+    Udp(u8),
+    Listen(u8, u8),
+    Connect(u8, u8),
+    Accept(u8, u8),
+    Recv(u8, u8),
+    SendTo(u8, u8),
+    Send(u8, u8),
+    Shutdown(u8, u8),
+    Ping(u8, bool),
+    Close(u8, u8),
+    Run(u8),
+    Wait(u16),
+    /// Takes the stack's answers, as the service does once a pass.
+    Take,
+    Deliver,
+    Derive,
+    Revoke(u8),
+}
+
+fn act() -> impl proptest::strategy::Strategy<Value = Act> {
+    use proptest::prelude::*;
+    let sh = || (0u8..3, 0u8..8);
+    prop_oneof![
+        2 => (0u8..3).prop_map(Act::Udp),
+        3 => (0u8..3, 0u8..3).prop_map(|(s, p)| Act::Listen(s, p)),
+        // Port 3 is never listened on: a connect that is refused.
+        5 => (0u8..3, 0u8..4).prop_map(|(s, p)| Act::Connect(s, p)),
+        5 => sh().prop_map(|(s, h)| Act::Accept(s, h)),
+        8 => sh().prop_map(|(s, h)| Act::Recv(s, h)),
+        2 => sh().prop_map(|(s, h)| Act::SendTo(s, h)),
+        3 => sh().prop_map(|(s, h)| Act::Send(s, h)),
+        1 => sh().prop_map(|(s, h)| Act::Shutdown(s, h)),
+        1 => (0u8..3, any::<bool>()).prop_map(|(s, d)| Act::Ping(s, d)),
+        2 => sh().prop_map(|(s, h)| Act::Close(s, h)),
+        6 => (1u8..20).prop_map(Act::Run),
+        1 => (0u16..30_000).prop_map(Act::Wait),
+        1 => Just(Act::Take),
+        2 => Just(Act::Deliver),
+        1 => Just(Act::Derive),
+        1 => (1u8..4).prop_map(Act::Revoke),
+    ]
+}
+
+proptest::proptest! {
+    /// Whatever clients ask, in whatever order and however late the answers
+    /// are taken: a request that was accepted is answered exactly once, and a
+    /// refused one never.
+    #[test]
+    fn every_accepted_request_is_answered_exactly_once(acts in proptest::collection::vec(act(), 1..400)) {
+        use std::collections::BTreeSet;
+        let mut s = stack_with(MAC_A, IP_A, 1);
+        let root = s.root_badge();
+        let opened: Vec<(usize, u64)> = (0..3).map(|_| s.open_session(root).unwrap()).collect();
+        let ids: Vec<usize> = opened.iter().map(|o| o.0).collect();
+        let (mut asked, mut answered) = (BTreeSet::new(), BTreeSet::new());
+        let mut badge = root;
+        let mut now = 1_000u64;
+        let mut buf = [0u8; 2048];
+        for (k, a) in acts.into_iter().enumerate() {
+            let tag = k as u64;
+            let n = |s: u8| ids[usize::from(s)];
+            let pending = match a {
+                Act::Udp(sn) => { let _ = s.udp_open(n(sn), badge, 0, None); false }
+                Act::Listen(sn, p) => { let _ = s.tcp_listen(n(sn), badge, 7000 + u16::from(p), 0); false }
+                Act::Connect(sn, p) => s.tcp_connect(now, n(sn), badge, (IP_A, 7000 + u16::from(p)), tag).is_ok(),
+                Act::Accept(sn, h) => s.tcp_accept(now, n(sn), u16::from(h), tag).is_ok(),
+                Act::Recv(sn, h) => s.recv(n(sn), u16::from(h), tag, 0, 64).is_ok(),
+                Act::SendTo(sn, h) => {
+                    let to = Some((if tag % 2 == 0 { IP_A } else { IP_C }, 9));
+                    matches!(s.send_to(now, n(sn), u16::from(h), to, b"x", tag), Ok(nacre_net::stack::Sent::Pending))
+                }
+                Act::Send(sn, h) => { let _ = s.tcp_send(n(sn), u16::from(h), b"stream"); false }
+                Act::Shutdown(sn, h) => { let _ = s.tcp_shutdown(n(sn), u16::from(h)); false }
+                Act::Ping(sn, own) => s.ping(now, n(sn), badge, if own { IP_A } else { IP_C }, 1, b"p", tag).is_ok(),
+                Act::Close(sn, h) => { let _ = s.close(n(sn), u16::from(h)); false }
+                Act::Run(steps) => {
+                    for _ in 0..steps {
+                        now += 1;
+                        s.poll(now);
+                        while let Some(len) = s.transmit(now, &mut buf) {
+                            let frame = buf[HEADER..len].to_vec();
+                            if frame[..6] == MAC_A.0 {
+                                if let Some(d) = s.receive_local(now, &frame) {
+                                    proptest::prop_assert!(answered.insert(d.tag), "twice: {}", d.tag);
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                Act::Wait(ms) => { now += u64::from(ms); s.poll(now); false }
+                Act::Take => {
+                    while let Some(e) = s.event() {
+                        proptest::prop_assert!(answered.insert(e.tag), "twice: {:?}", e);
+                    }
+                    false
+                }
+                Act::Deliver => {
+                    while let Some(d) = s.tcp_delivery(&mut buf) {
+                        proptest::prop_assert!(answered.insert(d.tag), "twice: {:?}", d);
+                    }
+                    false
+                }
+                Act::Derive => {
+                    if let Ok(b) = s.derive(root, Spec { sockets: 8, ..Spec::everything(8) }.pack()) {
+                        badge = b;
+                        for &(id, token) in &opened { let _ = s.add_grant(id, token, b); }
+                    }
+                    false
+                }
+                Act::Revoke(i) => { let _ = s.revoke(root, u32::from(i)); badge = root; false }
+            };
+            if pending {
+                asked.insert(tag);
+            }
+        }
+        // The end of the device answers whatever is still waiting.
+        s.gone();
+        while let Some(e) = s.event() {
+            proptest::prop_assert!(answered.insert(e.tag), "twice: {:?}", e);
+        }
+        proptest::prop_assert_eq!(s.stats().events_lost, 0);
+        proptest::prop_assert_eq!(asked, answered);
+    }
+}

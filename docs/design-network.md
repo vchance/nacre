@@ -1174,10 +1174,17 @@ target and the matrix line `x86-net-tcp-q35` (about 4 s).
   copy completes the receive `Invalid` and the data stays for the next
   `RECV`. (7) Delivery rotates its starting socket. (8) A new lease with the
   same address (new gateway or prefix) keeps the connections.
-- **Deferred.** (0) When the event queue overflows an `Accept` or `Connect`
-  completion can be lost, and a client waits for it forever (the same as the
-  datagram completions before it; a per-session reserve or an overflow
-  flag is the fix). (1) A "writable" notification and a `SEND` that waits for
+- **Every accepted request is answered** (2026-12-24; was deferred item 0). A
+  session may be owed at most `OWED_PER_SESSION` (51, `EVENTS / SESSIONS`)
+  answers: requests outstanding and answers not yet taken out of the stack,
+  together. A request past that is refused as `Full`, so the queue cannot
+  overflow and one session cannot use another's places. What a session's limits
+  let it have outstanding (41) is below it, checked at compile time, so a
+  session whose answers are taken every pass, as `net` does, is not refused.
+  Receives posted while a `CONNECT` was under way were dropped without an
+  answer when it failed; they now come back with the connect's status. The
+  property test `every_accepted_request_is_answered_exactly_once` holds both.
+- **Deferred.** (1) A "writable" notification and a `SEND` that waits for
   space or for the ACK instead of a client's retry. (2) Buffers sized per
   request from the client's budget, and a window scale (bulk throughput).
   (3) Half-open connections counted against the grant's quota, and a
