@@ -16,7 +16,7 @@ use crate::format::{
     ATTR_MAX, CHUNK_SHIFT_DEFAULT, CHUNK_SHIFT_MAX, CHUNK_SHIFT_MIN, FILE_MAX, INLINE_MAX, Kind, OBJECT_INLINE,
     OBJECT_NEVER_PURGE, OBJECT_NO_HISTORY, ObjectRecord, chunk_key, entry_decode, entry_encode, item, name_ok, object_key, object_key_parts,
 };
-use crate::fs::{Fs, ROOT, Src, Txn};
+use crate::fs::{Fs, ROOT, Reading, Src, Txn};
 
 /// What a handle allows (`docs/filesystem.md` 11.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -584,7 +584,7 @@ impl<D: BlockDevice> Fs<D> {
                 let bytes = if within == 0 && take == chunk as usize {
                     rest[..take].to_vec()
                 } else {
-                    let mut bytes = self.chunk(src, object, base)?.unwrap_or_default();
+                    let mut bytes = self.chunk(src, object, base, chunk)?.unwrap_or_default();
                     if bytes.len() > chunk as usize {
                         return Err(Error::Corrupt("a chunk is larger than its file allows"));
                     }
@@ -669,7 +669,7 @@ impl<D: BlockDevice> Fs<D> {
             let chunk = record.chunk_size();
             let base = size / chunk * chunk;
             if base != size {
-                if let Some(mut bytes) = self.chunk(&mut src, object, base)? {
+                if let Some(mut bytes) = self.chunk(&mut src, object, base, chunk)? {
                     if bytes.len() as u64 > size - base {
                         bytes.truncate((size - base) as usize);
                         src.txn()?.data(chunk_key(object, base), bytes);
@@ -752,9 +752,10 @@ impl<D: BlockDevice> Fs<D> {
         }
         let mut out = alloc::vec![0; length as usize];
         let chunk = record.chunk_size();
+        let reading = Reading { chunk, end, size: record.size };
         let mut base = offset / chunk * chunk;
         while base < end {
-            if let Some(bytes) = self.chunk_bytes(&mut src, file.object, base)? {
+            if let Some(bytes) = self.chunk_bytes(&mut src, file.object, base, reading)? {
                 // The part of the stored bytes that falls in [offset, end).
                 let from = offset.max(base);
                 let to = end.min(base + bytes.len() as u64);

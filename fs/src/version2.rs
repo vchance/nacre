@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{Fs, Over, Src, Txn, VOLUME, blocks_of};
+use super::{ChunkPlace, Fs, Over, Reading, Src, Txn, VOLUME, blocks_of};
 use crate::Error;
 use crate::device::BlockDevice;
 use crate::store::Bytes;
@@ -127,7 +127,7 @@ impl<D: BlockDevice> Fs<D> {
         self.merge_over(src, low, high, stored)
     }
 
-    pub(crate) fn chunk_v2(&mut self, src: &mut Src<'_>, object: u64, offset: u64) -> Result<Option<Bytes>, Error> {
+    pub(crate) fn chunk_v2(&mut self, src: &mut Src<'_>, object: u64, offset: u64, reading: Reading) -> Result<Option<Bytes>, Error> {
         let logical = format::chunk_key(object, offset);
         if let Src::Txn(txn) = src {
             txn.reads.insert(logical.clone());
@@ -146,15 +146,15 @@ impl<D: BlockDevice> Fs<D> {
         let Some(place) = self.content_place(src, object)? else {
             return Ok(None);
         };
-        let phys = chunk_phys(object, &place, offset);
-        let Some(value) = self.obj_get(&phys)? else {
+        let Some(value) = self.stored_at(&place, object, offset)? else {
             return Ok(None);
         };
-        let pointer = Pointer::decode(&value)?;
-        if pointer.kind != KIND_CHUNK {
-            return Err(Error::Corrupt("chunk pointer"));
-        }
-        self.st.read_chunk(&pointer).map(Some)
+        self.stored_chunk(src, &ChunkPlace::Objects(place), object, offset, Pointer::decode(&value)?, reading).map(Some)
+    }
+
+    /// The object tree's item for the chunk of `object` at `offset`.
+    pub(crate) fn stored_at(&mut self, place: &Place, object: u64, offset: u64) -> Result<Option<Vec<u8>>, Error> {
+        self.obj_get(&chunk_phys(object, place, offset))
     }
 
     pub(crate) fn chunk_offsets_v2(&mut self, src: &mut Src<'_>, object: u64, from: u64) -> Result<Vec<u64>, Error> {
@@ -1316,7 +1316,7 @@ impl<D: BlockDevice> Fs<D> {
     }
 }
 
-struct Place {
+pub(crate) struct Place {
     owner: u64,
     current: bool,
 }

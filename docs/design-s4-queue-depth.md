@@ -1,7 +1,7 @@
 # Storage stage S4: queue depth above 1, and its write-safety review
 
 Status: **S4a is built** (section 15 says what differs from this design);
-S4b to S4d are not. Stage S4 of
+S4d is built (`docs/design-storage-perf.md` section 10); S4b and S4c are not. Stage S4 of
 `docs/design-storage-perf.md` (section 4.4, table in section 5). Written
 against `da676ba` (master after rewire W2/W3); file and line references are
 to that commit. S3 (`READV`/`WRITEV`) was **not built** at `da676ba`; S5 (group

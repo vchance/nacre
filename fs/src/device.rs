@@ -92,8 +92,9 @@ pub trait BlockDevice {
         }
         Ok(())
     }
-    /// How many bytes of writes the store holds back before it hands them to
-    /// [`BlockDevice::write_many`]: what one request of the device holds.
+    /// What one request of the device holds: how many bytes of writes the store
+    /// holds back before it hands them to [`BlockDevice::write_many`], and the
+    /// most it asks [`BlockDevice::read_many`] for at once.
     fn batch_bytes(&self) -> usize {
         BATCH_BYTES
     }
