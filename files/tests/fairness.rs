@@ -360,12 +360,11 @@ fn new_files_far_apart_count_as_leaves() {
 /// go, and there they may split leaves or need nodes above that no other shares.
 #[test]
 fn names_in_many_folders_count() {
-    // Each folder's own record changes too: a leaf of each tree. With one for its
-    // name as well these would fit.
-    for (version, folders) in [(1, 100), (2, 75)] {
+    // With one leaf for each name 50 would fit, in either format.
+    for version in [1, 2] {
         let mut rig = Rig::of_format(version);
         let (greedy, normal) = (rig.open(capped(GREEDY, 1)), rig.open(NORMAL));
-        for n in 0..folders {
+        for n in 0..50 {
             let folder = rig.ok(normal, op::CREATE, [ROOT_HANDLE, 0, 11, kind::DIR], format!("folder {n:04}").as_bytes());
             let file = rig.ok(normal, op::CREATE, [folder, 0, 3, kind::FILE], b"old");
             for handle in [file, folder] {
@@ -373,7 +372,7 @@ fn names_in_many_folders_count() {
             }
         }
         let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
-        for n in 0..folders {
+        for n in 0..50 {
             let folder = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, txn, 11, 0], format!("folder {n:04}").as_bytes());
             let file = rig.ok(greedy, op::CREATE, [folder, txn, 3, kind::FILE], b"new");
             for handle in [file, folder] {
