@@ -52,9 +52,10 @@ pub mod op {
     /// (count of extents). The first page of the buffer lists the extents
     /// ([`crate::EXTENT_BYTES`] each), the device reads each into its place in
     /// the buffer. The list is admitted whole before any extent is posted (a
-    /// refusal posts nothing); then, at depth 1, one extent after the other, and
-    /// a device or gate refusal of extent `i` leaves `0..i` done. Never mixed with writes. A failure answers the first failing
-    /// extent's index in word 1 (`docs/design-storage-perf.md` section 9).
+    /// refusal posts nothing); then the driver posts them, one after the other or
+    /// several at once, and answers when none is in flight. Never mixed with
+    /// writes. A failure answers the first failing extent's index `i` in word 1:
+    /// `0..i` are done, and those after `i` may be (`docs/design-storage-perf.md` section 9).
     pub const READV: u32 = 12;
     /// (count of extents, 0, 0 for no `FUA`). As [`READV`], the device
     /// writes each extent from its place in the buffer. The extents' blocks

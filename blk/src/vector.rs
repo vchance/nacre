@@ -11,9 +11,9 @@
 //!
 //! Extents are independent of one another by construction: pairwise disjoint
 //! in the buffer (reads and writes) and on the device (writes), so a driver
-//! may post them one after the other, as it does at depth 1, or all at once
-//! (`docs/design-storage-perf.md` 4.4) without the answer changing. Nothing
-//! here makes a system call.
+//! may post them one after the other, as virtio-blk does, or several at once, as
+//! NVMe does (`docs/design-storage-perf.md` 4.4). Nothing here makes a system
+//! call.
 
 use crate::call::{transfer, Limits};
 use crate::service::Status;

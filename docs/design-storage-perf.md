@@ -243,8 +243,8 @@ have landed at the next drain, so an error surfaces later (4.9).
 
 ### 4.4 Queue depth above 1
 
-(Reads at depth on NVMe are built, `docs/design-s4-queue-depth.md` section 15;
-what follows describes the code before that.)
+(Built for NVMe, `docs/design-s4-queue-depth.md` sections 15 and 16; what follows
+describes the code before that.)
 
 NVMe: `submit` today posts one entry and waits for its completion, and
 refuses any completion whose command id is not the one just posted
@@ -751,8 +751,9 @@ path (driver sessions, up to four, one per client badge).
   refused list must not make `files` detach and wait for a rewire. The fuzz target `blk_vector` and the property test
   `a_hostile_list_never_writes_outside_what_it_may` hold the invariants;
   `bound` runs honest and hostile lists in the kernel on both drivers.
-- **Execution.** Depth stays 1: the extents are posted one after the other, in
-  the order given, none after a failure, each through the driver's own
+- **Execution.** (Virtio-blk, and NVMe before S4b: NVMe now has up to 16 commands
+  in flight, `docs/design-s4-queue-depth.md` section 16.) The extents are posted
+  one after the other, in the order given, none after a failure, each through the driver's own
   `Device::write`/`read`, so the NVMe gate (serial, NSID, block size, window),
   the `Controller::write` cover check, the GPT guard, zero mode, the sticky
   read-only latch and `SHUTDOWN` apply per extent unchanged, and a trace line
@@ -877,9 +878,9 @@ current one (`fs/src/store.rs`, `Stream`, `Store::kept_chunk` and `read_chunk`;
   only when the bad chunk itself was read.
 - **Transactions.** A chunk read ahead is not in the transaction's list of what
   it read, so it cannot make a commit conflict.
-- **What it does not do yet.** The NVMe driver still runs the extents of a
-  `READV` one after another (S4b), and virtio-blk has one request in flight
-  (S4c): today readahead saves calls, not device time in parallel.
+- **What it does not do yet.** Virtio-blk has one request in flight (S4c): there
+  readahead saves calls, not device time in parallel. NVMe reads the extents of
+  a `READV` at once since S4b.
 
 Measured with `x86-nvme-bench` (QEMU, TCG: emulation, so only the counts carry
 over), four runs of each build in turn, on a machine that ran other tests too:

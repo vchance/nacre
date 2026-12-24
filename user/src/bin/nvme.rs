@@ -21,7 +21,7 @@ use nacre_nvme::gate::Gate;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nacre_nvme::report::{self, Budget, Capabilities, Sha256, Version};
 use nacre_nvme::{disable, gate, Controller, Error, Extent, Hw, Namespace, PAGE, QUEUE_PAGES};
-use user::blockserve::{serve, Buffers, Device, Outcome, Root, Roots};
+use user::blockserve::{serve, Batch, Buffers, Device, Outcome, Part, Root, Roots};
 use user::{
     allocate, clock, create_notification, device_memory, dma_attach, dma_create, dma_info, dma_map,
     dma_unmap, interrupt_ack, interrupt_bind, map, message, pci_claim, pci_info, println,
@@ -388,7 +388,7 @@ fn run(asked: nacre_blk::driver::Parsed) -> Result<(), &'static str> {
         physical: drive.block_bytes,
         blocks: drive.blocks,
         max_transfer: namespace.max_transfer,
-        depth: 1,
+        depth: controller.depth() as u16,
         volatile_cache: namespace.controller.volatile_cache,
         flush: true,
         fua: false,
@@ -639,6 +639,39 @@ impl Device for Disk {
     #[cfg(not(feature = "nvme-write"))]
     fn write(&mut self, _iova: u64, _block: u64, _bytes: u32) -> Outcome {
         Outcome::ReadOnly
+    }
+
+    /// As many at once as the drive's queue takes, up to 16. The answer
+    /// is given with no command in flight, so a Flush, which is a call of its own
+    /// and covers only writes completed before it, never runs beside one.
+    fn many(&mut self, write: bool, parts: &[Part]) -> Batch {
+        let depth = self.controller.depth();
+        let mut extents = [Extent { lba: 0, bytes: 0, buffer: 0 }; nacre_blk::MAX_EXTENTS];
+        let Some(extents) = extents.get_mut(..parts.len()) else {
+            return Batch::Failed(0, Outcome::Invalid);
+        };
+        for (extent, part) in extents.iter_mut().zip(parts) {
+            *extent = Extent { lba: part.block, bytes: u64::from(part.bytes), buffer: part.iova };
+        }
+        let done = if write {
+            #[cfg(not(feature = "nvme-write"))]
+            return Batch::Failed(0, Outcome::ReadOnly);
+            #[cfg(feature = "nvme-write")]
+            {
+                // One count for each extent, as when they went one by one.
+                if parts.iter().any(|_| user::blockserve::stuck_now()) {
+                    end_stuck();
+                }
+                user::blockserve::traced("write", || self.controller.write_many(extents, depth))
+            }
+        } else {
+            self.controller.read_many(extents, depth)
+        };
+        match done {
+            Ok(done) if done < parts.len() => Batch::Stopped(done),
+            Ok(_) => Batch::Done,
+            Err(failed) => Batch::Failed(failed.extent, outcome(Err(failed.why))),
+        }
     }
 
     fn flush(&mut self) -> Outcome {
@@ -1008,10 +1041,13 @@ fn depth_probe(
                     return Err("the read cap was reached before the blocks were");
                 }
                 let from = clock();
-                controller.read_many(&extents[..count], depth).map_err(|failed| match failed.why {
+                let done = controller.read_many(&extents[..count], depth).map_err(|failed| match failed.why {
                     Error::Status(_) => "the drive failed a read of the depth probe",
                     other => describe(other),
                 })?;
+                if done != count {
+                    return Err("the drive took too long over the depth probe");
+                }
                 spent += clock().saturating_sub(from);
                 core::sync::atomic::fence(Ordering::Acquire);
                 for (i, extent) in extents[..count].iter().enumerate() {

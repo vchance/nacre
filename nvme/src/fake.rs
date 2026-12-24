@@ -66,6 +66,8 @@ pub struct Fake {
     pub silent: bool,
     /// Time each I/O command takes, on the fake's clock.
     pub command_ns: u64,
+    /// How far the clock goes on each time it is read.
+    pub tick: u64,
     /// The drive answers no I/O command once this many have been sent.
     pub silent_after: Option<usize>,
     /// The drive never reports a shutdown done.
@@ -134,6 +136,7 @@ impl Fake {
             fatal_on_enable: false,
             silent: false,
             command_ns: 0,
+            tick: 0,
             silent_after: None,
             shutdown_stuck: false,
             slow_disable: 0,
@@ -368,6 +371,7 @@ impl Hw for Fake {
     }
 
     fn now(&mut self) -> u64 {
+        self.clock += self.tick;
         self.clock
     }
 
