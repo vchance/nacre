@@ -1,9 +1,10 @@
 # Storage stage S4: queue depth above 1, and its write-safety review
 
-Status: **design only, nothing built.** Stage S4 of
+Status: **S4a is built** (section 15 says what differs from this design);
+S4b to S4d are not. Stage S4 of
 `docs/design-storage-perf.md` (section 4.4, table in section 5). Written
 against `da676ba` (master after rewire W2/W3); file and line references are
-to that commit. S3 (`READV`/`WRITEV`) is **not built** at `da676ba`; S5 (group
+to that commit. S3 (`READV`/`WRITEV`) was **not built** at `da676ba`; S5 (group
 commit) is being built on `storage-s5` in parallel and does not touch the
 drivers. Figures marked **(estimate)** are reasoning, not measurement;
 **(unverified)** means nobody has checked it on hardware or in the spec text.
@@ -540,3 +541,34 @@ independent of each other.
   its documentation as remembered, **to be checked before use**.
 - FUA cost on the KXG6 (decision 4 of the perf note): unknown; E1 cannot
   measure it (it writes nothing).
+
+## 15. S4a as built
+
+`nvme/src/inflight.rs` (the table), `nvme/src/controller.rs`
+(`Controller::read_many`, `transfer`, `stage`, `ring`, `reap`), the probe in
+`user/src/bin/nvme.rs` (`depth_probe`) and `nvme/src/report.rs`
+(`PROBE_SHAPES`). Built on the recommendations of section 13. What differs:
+
+- **Every I/O command goes through the table**, `read`, `write` and `flush`
+  too, at depth 1, so one queue never holds ids of two kinds. Nothing that
+  serves calls `read_many` yet: only the probe does. The driver's
+  `Device::readv` stays at depth 1 until S4b.
+- **Queue memory is 21 pages**, not 22: the per-slot lists replace the old one.
+- **The reported submission queue head is only checked to be a valid index**,
+  not to move forward: nothing depends on it, and a false alarm would retire a
+  good drive.
+- **An extent past the end of the drive refuses the whole call** before
+  anything is sent; before, the parts that fit were read first.
+- **A command overdue while others complete** retires the controller too: the
+  deadline is looked at after each pass, not only when nothing came.
+- **Properties are seeded loops**, not `proptest`: no new dependency
+  (decision 7 is not needed).
+- **The probe** reads the first 128 MiB of the window in 64 KiB reads and the
+  first 16 MiB in 4 KiB reads (not 256 MiB), each in order and scattered, at
+  depth 1, 2, 4, 8 and 16, 64 reads to a call. It spins for completions: a
+  sleep would be measured as the drive's time, and would flatter depth. The
+  queue drains at the end of each call, so depth 16 is a little understated.
+  It says how many reads were all zero: a drive may answer for blocks never
+  written without reading its flash, and such figures say little about depth.
+
+The laptop has not run it yet; the stop rule of section 11 waits for that.
