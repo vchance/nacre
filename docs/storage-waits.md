@@ -17,7 +17,7 @@ ends a call with `TIMEOUT` is always heard and a failed call ends as an error.
 | NVMe shutdown (`SHST`) | 10 s | `nvme` controller; `shutdown` is a Flush then this: 40 s |
 | NVMe transfer budget | 30 s for all commands one read/write splits into | `nvme` controller |
 | NVMe retire (`NVME_RETIRE_PATIENCE_NS`) | 3 s (or `CAP.TO` if less) | after `CC.EN` = 0, until `CSTS.RDY` = 0; added to every call that ends in a retire |
-| vectored call budget (`VECTOR_BUDGET_NS`) | 5 s for the extents of one `READV`/`WRITEV` | the session loop (`blockserve`): no extent is started after it; answers `AGAIN` with the index of the first extent not posted; nothing in flight, the device healthy; the client sends the rest (at most 16 resumes, then `Timeout`) |
+| vectored call budget (`VECTOR_BUDGET_NS`) | 5 s for the extents of one `READV`/`WRITEV` | the session loop (`blockserve`), for NVMe `Controller::transfer`: no extent is started after it; answers `AGAIN` with the index of the first extent not posted; nothing in flight, the device healthy; the client sends the rest (at most 16 resumes, then `Timeout`) |
 | virtio-blk request | 2 s | `block` |
 | virtio-blk retire (`VIRTIO_RETIRE_PATIENCE_NS`) | 1 s | the reset after a request that did not finish, until status 0 |
 | `DRIVER_CALL_WAIT_NS` | 45 s | `store`, `bound` calling a driver |
@@ -40,7 +40,9 @@ first failed call ends discovery, so one call at its longest plus the time to
 give up bounds it.
 
 A vectored call (`docs/design-storage-perf.md` section 9) runs its extents one
-after the other, each with the waits above; the budget keeps the whole of it
+after the other on virtio-blk, each with the waits above, and up to 16 commands at
+once on NVMe, where one 30 s transfer budget covers the whole call (33 s with the
+retire; the sum below is the looser one); the budget keeps the whole of it
 bounded: the last extent started may take its own worst (a retire at the end:
 NVMe 30 + 5 + 3 s in the conservative sum, virtio 2 + 1 s), so a batch is at most
 5 + 38 = 43 s (5 + 30 + 5 + 3), under `DRIVER_CALL_WAIT_NS` (45 s) with a **2 s

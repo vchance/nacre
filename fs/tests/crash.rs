@@ -701,3 +701,74 @@ fn the_long_run() {
     println!("{stats:?} in {:?}", start.elapsed());
     let _ = stamp(0);
 }
+
+/// Every fate of one block of a root record: kept, lost, each prefix and suffix
+/// of its sectors, and mixed ones.
+fn block_fates() -> Vec<Fate> {
+    let mut fates = vec![Fate::Kept, Fate::Lost];
+    fates.extend((1..8).flat_map(|n| [Fate::Prefix(n), Fate::Suffix(n)]));
+    fates.extend((0..6).map(|seed| Fate::Mixed(mix(seed))));
+    fates
+}
+
+/// The two root records of a checkpoint are one batch, which a drive with a queue
+/// may have in flight together: every pair of fates of the two.
+#[test]
+fn both_root_records_in_flight_with_every_pair_of_fates() {
+    let is_root = |e: &Event| {
+        matches!(e, Event::Write { block, data, .. }
+            if data.len() == BLOCK && ((1..65).contains(block) || (512 - 65..511).contains(block)))
+    };
+    let mut pairs = 0;
+    for (name, steps) in [("everyday", everyday()), ("history", history())] {
+        let run = continued_in(name.into(), formatted(512), false, BatchOrder::InOrder, &Model::new(), &steps).unwrap();
+        for at in 1..run.log.len().saturating_sub(2) {
+            if !(is_root(&run.log[at]) && is_root(&run.log[at + 1]) && run.log[at + 2] == Event::Flush) {
+                continue;
+            }
+            pairs += 1;
+            assert_eq!(run.log[at - 1], Event::Flush, "the roots went out before what they name was durable");
+            let last = run.snapshots.iter().rposition(|(m, _)| *m <= at).unwrap();
+            let allowed: Vec<&Model> = run.snapshots[last..].iter().take(2).map(|(_, m)| m).collect();
+            for a in block_fates() {
+                for b in block_fates() {
+                    let image = crash_image(&run.base, &run.log, at + 2, &mut |i| if i == at { a } else { b });
+                    let (_, which) =
+                        recovered(image, &allowed).unwrap_or_else(|e| panic!("{name}, event {at}, {a:?} {b:?}: {e}"));
+                    if a == Fate::Kept || b == Fate::Kept {
+                        assert_eq!(which, allowed.len() - 1, "a whole new root was not taken");
+                    }
+                }
+            }
+        }
+    }
+    assert!(pairs > 10, "{pairs}");
+}
+
+/// Any part of the node writes of a checkpoint, torn ones too, before their
+/// flush: the state before it.
+#[test]
+fn a_batch_of_nodes_torn_anywhere_leaves_the_old_state() {
+    let mut images = 0;
+    for steps in [everyday(), history(), marked()] {
+        let order = BatchOrder::Shuffled(5);
+        let run = continued_in("nodes".into(), formatted(512), false, order, &Model::new(), &steps).unwrap();
+        for at in 0..run.log.len() {
+            if run.log[at] != Event::Flush || unflushed(&run.log, at).len() < 3 {
+                continue;
+            }
+            let last = run.snapshots.iter().rposition(|(m, _)| *m <= at).unwrap();
+            for seed in 0..40u64 {
+                let image = crash_image(&run.base, &run.log, at, &mut |i| match mix(seed << 32 ^ i as u64) % 5 {
+                    0 => Fate::Lost,
+                    1 | 2 => Fate::Kept,
+                    3 => Fate::Prefix(1 + seed as usize % 7),
+                    _ => Fate::Mixed(mix(seed ^ i as u64)),
+                });
+                recovered(image, &[&run.snapshots[last].1]).unwrap_or_else(|e| panic!("event {at}, seed {seed}: {e}"));
+                images += 1;
+            }
+        }
+    }
+    assert!(images > 500, "{images}");
+}

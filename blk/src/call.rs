@@ -52,9 +52,10 @@ pub mod op {
     /// (count of extents). The first page of the buffer lists the extents
     /// ([`crate::EXTENT_BYTES`] each), the device reads each into its place in
     /// the buffer. The list is admitted whole before any extent is posted (a
-    /// refusal posts nothing); then, at depth 1, one extent after the other, and
-    /// a device or gate refusal of extent `i` leaves `0..i` done. Never mixed with writes. A failure answers the first failing
-    /// extent's index in word 1 (`docs/design-storage-perf.md` section 9).
+    /// refusal posts nothing); then the driver posts them, one after the other or
+    /// several at once, and answers when none is in flight. Never mixed with
+    /// writes. A failure answers the first failing extent's index `i` in word 1:
+    /// `0..i` are done, and those after `i` may be (`docs/design-storage-perf.md` section 9).
     pub const READV: u32 = 12;
     /// (count of extents, 0, 0 for no `FUA`). As [`READV`], the device
     /// writes each extent from its place in the buffer. The extents' blocks
@@ -321,7 +322,7 @@ pub const NVME_TRANSFER_BUDGET_NS: u64 = 30_000_000_000;
 /// so the client never reuses its buffer while the controller may master it.
 pub const NVME_RETIRE_PATIENCE_NS: u64 = 3_000_000_000;
 /// The longest the driver spends on the extents of one vectored call before it
-/// starts the next: past it the call is answered [`answer::TIMEOUT`] with the
+/// starts the next: past it the call is answered [`answer::AGAIN`] with the
 /// index of the extent not started, and nothing is in flight (the device is
 /// not retired for it). A batch is then at most this plus one extent's own
 /// worst, which ends in a retire at the latest, so the sums of

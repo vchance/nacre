@@ -1,7 +1,7 @@
 //! Bring-up and requests (`docs/design-nvme.md` sections 4.2 and 4.3), one
 //! request at a time, one I/O queue pair. A request is one extent or several;
-//! `read_many` has up to [`DEPTH_MAX`] of its commands in flight at once
-//! (`docs/design-s4-queue-depth.md`), everything else one.
+//! `read_many` and `write_many` have up to [`DEPTH_MAX`] of their commands in
+//! flight at once (`docs/design-s4-queue-depth.md`), everything else one.
 
 use core::sync::atomic::{fence, Ordering};
 
@@ -613,12 +613,16 @@ impl<H: Hw> Controller<H> {
     /// nothing is sent after a failure, and the answer is given only when no
     /// command is in flight or the controller is retired: until then the device
     /// may use the buffers.
+    ///
+    /// The answer is how many extents were done, from the first: all, unless the
+    /// call had taken `VECTOR_BUDGET_NS` already. Then no further extent is begun,
+    /// and nothing of the rest was sent.
     fn transfer(
         &mut self,
         extents: &[Extent],
         depth: usize,
         entry: fn(u32, u64, u32, u64, u64) -> IoEntry,
-    ) -> Result<(), BatchError> {
+    ) -> Result<usize, BatchError> {
         let at = |extent: usize| move |why: Error| BatchError { extent, why };
         if self.gone {
             return Err(at(0)(Error::Gone));
@@ -628,10 +632,13 @@ impl<H: Hw> Controller<H> {
         for (i, extent) in extents.iter().enumerate() {
             Self::admit(&drive, extent).map_err(at(i))?;
         }
-        let depth = depth.clamp(1, DEPTH_MAX.min(usize::from(self.io.entries) - 1));
+        let depth = depth.clamp(1, self.depth());
         // All the commands of one call share a budget, so a drive with a small
         // MDTS cannot hold the call past what its client waits.
-        let budget_ends = self.hw.now().saturating_add(nacre_blk::NVME_TRANSFER_BUDGET_NS);
+        let began = self.hw.now();
+        let budget_ends = began.saturating_add(nacre_blk::NVME_TRANSFER_BUDGET_NS);
+        let begins_until = began.saturating_add(nacre_blk::VECTOR_BUDGET_NS);
+        let mut wanted = extents.len();
         // The next command is of extent `next`, `done` bytes in.
         let (mut next, mut done) = (0, 0);
         let mut failed: Option<BatchError> = None;
@@ -639,8 +646,12 @@ impl<H: Hw> Controller<H> {
             // A wave: as many as there is room for, then one doorbell.
             let (tail, start, mut staged) = (self.io.tail, next, [None; SLOTS]);
             let mut count = 0;
-            while failed.is_none() && next < extents.len() && self.flight.len() < depth {
+            while failed.is_none() && next < wanted && self.flight.len() < depth {
                 let now = self.hw.now();
+                if next > 0 && done == 0 && now > begins_until {
+                    wanted = next;
+                    break;
+                }
                 if now >= budget_ends {
                     let first = self.flight.first_extent().unwrap_or(next);
                     return Err(at(first)(self.retire(Error::Timeout)));
@@ -672,7 +683,7 @@ impl<H: Hw> Controller<H> {
                 self.ring(false);
             }
             let Some(first) = self.flight.first_extent() else {
-                return failed.map_or(Ok(()), Err);
+                return failed.map_or(Ok(wanted), Err);
             };
             self.reap(&mut failed).map_err(at(first))?;
         }
@@ -703,13 +714,14 @@ impl<H: Hw> Controller<H> {
 
     /// Reads `bytes` bytes from block `lba` into the buffer.
     pub fn read(&mut self, lba: u64, bytes: u64, buffer: u64) -> Result<(), Error> {
-        self.transfer(&[Extent { lba, bytes, buffer }], 1, IoEntry::read).map_err(|e| e.why)
+        self.transfer(&[Extent { lba, bytes, buffer }], 1, IoEntry::read).map(drop).map_err(|e| e.why)
     }
 
     /// Reads every extent, with at most `depth` commands in flight (1 to
     /// [`DEPTH_MAX`]; the drive's queue may allow fewer). Extents that share a
     /// byte of the buffer are `Invalid`: the drive writes them in any order.
-    pub fn read_many(&mut self, extents: &[Extent], depth: usize) -> Result<(), BatchError> {
+    /// The answer is how many were done, from the first (see `transfer`).
+    pub fn read_many(&mut self, extents: &[Extent], depth: usize) -> Result<usize, BatchError> {
         for (i, a) in extents.iter().enumerate() {
             let shares = |b: &Extent| a.buffer < b.buffer.saturating_add(b.bytes) && b.buffer < a.buffer.saturating_add(a.bytes);
             if extents[..i].iter().any(shares) {
@@ -732,7 +744,38 @@ impl<H: Hw> Controller<H> {
         if !self.gate.is_some_and(|gate| gate.matches(&drive) && gate.covers(lba, bytes / block)) {
             return Err(Error::Refused);
         }
-        self.transfer(&[Extent { lba, bytes, buffer }], 1, IoEntry::write).map_err(|e| e.why)
+        self.transfer(&[Extent { lba, bytes, buffer }], 1, IoEntry::write).map(drop).map_err(|e| e.why)
+    }
+
+    /// Writes every extent, with at most `depth` commands in flight, in no
+    /// order. The gate judges every extent whole before a command is sent.
+    /// Extents that share a block are `Invalid`: nobody could say which of them
+    /// the drive would keep. The answer is how many were done, from the first
+    /// (see `transfer`), and none is durable before a [`Self::flush`]. After a
+    /// failure those above the extent it names may have been written too. Only
+    /// the write build has this.
+    #[cfg(feature = "write")]
+    pub fn write_many(&mut self, extents: &[Extent], depth: usize) -> Result<usize, BatchError> {
+        let at = |extent: usize, why: Error| BatchError { extent, why };
+        let drive = self.drive.ok_or(at(0, Error::Invalid))?;
+        let block = u64::from(drive.block_bytes);
+        for (i, a) in extents.iter().enumerate() {
+            // Whole blocks or not is `admit`'s to say, before anything is sent.
+            if !self.gate.is_some_and(|gate| gate.matches(&drive) && gate.covers(a.lba, a.bytes / block)) {
+                return Err(at(i, Error::Refused));
+            }
+            // The gate covers both, so neither end overflows.
+            let shares = |b: &Extent| a.lba < b.lba + b.bytes / block && b.lba < a.lba + a.bytes / block;
+            if extents[..i].iter().any(shares) {
+                return Err(at(i, Error::Invalid));
+            }
+        }
+        self.transfer(extents, depth, IoEntry::write)
+    }
+
+    /// The most commands `read_many` and `write_many` have in flight here.
+    pub fn depth(&self) -> usize {
+        DEPTH_MAX.min(usize::from(self.io.entries) - 1)
     }
 
     /// Makes completed writes durable.
@@ -743,8 +786,11 @@ impl<H: Hw> Controller<H> {
 
     /// Gives up the write gate: no Write is admitted from here on, whatever
     /// the build names. The driver does this when the drive's partition table
-    /// does not agree with the window ([`crate::guard`]).
+    /// does not agree with the window ([`crate::guard`]). A command that was sent
+    /// cannot be called back, so none may be in flight; none ever is between
+    /// calls, and a driver that finds one ends itself.
     pub fn withdraw_gate(&mut self) {
+        assert!(self.flight.is_empty(), "the gate was withdrawn with a command in flight");
         self.gate = None;
     }
 
@@ -917,7 +963,7 @@ mod tests {
         }
         // No extents, no command.
         let mut c = deep(7);
-        assert_eq!(c.read_many(&[], 4), Ok(()));
+        assert_eq!(c.read_many(&[], 4), Ok(0));
         assert!(c.hw().tails.is_empty());
     }
 
@@ -966,6 +1012,41 @@ mod tests {
         assert_eq!(failed, BatchError { extent: 3, why: Error::Timeout });
         // Five seconds of commands, not the thirty of the call's budget.
         assert!(c.hw().io.len() < 70, "{} sent", c.hw().io.len());
+    }
+
+    /// Past the time of a vectored call no further extent is begun: what was begun
+    /// is finished, the controller goes on, and the rest can be asked for.
+    #[test]
+    fn a_long_call_stops_between_extents_and_the_rest_follows() {
+        for depth in [1, 3, DEPTH_MAX] {
+            // In order: at random one of them could be passed over for five seconds.
+            let (mut c, _) = start(Fake::new(), None).unwrap();
+            c.hw().command_ns = 300_000_000;
+            // Two commands to an extent.
+            let extents = spread(40, 9);
+            let (mut from, mut calls) = (0, 0);
+            while from < extents.len() {
+                let began = c.hw().now();
+                let done = c.read_many(&extents[from..], depth).unwrap();
+                assert!(done > 0);
+                assert_eq!(c.hw().completed.len(), c.hw().io.len());
+                (from, calls) = (from + done, calls + 1);
+                assert_eq!(c.hw().io.len(), 2 * from, "half an extent was sent, or more than was said");
+                let took = c.hw().now() - began;
+                assert!(from == extents.len() || took > nacre_blk::VECTOR_BUDGET_NS, "{took}");
+                assert!(took < nacre_blk::VECTOR_BUDGET_NS + PATIENCE_NS, "{took}");
+            }
+            assert!(calls >= 3, "{calls}");
+            let sent: std::vec::Vec<_> = c.hw().io.iter().map(|io| io.1).collect();
+            let all: std::vec::Vec<_> = extents.iter().flat_map(|e| [e.lba, e.lba + 64]).collect();
+            assert_eq!(sent, all);
+        }
+        // The first is begun even if the time went before it could be, or the
+        // client would ask for the same again.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().tick = 6_000_000_000;
+        assert_eq!(c.read_many(&spread(3, 1), 1), Ok(1));
+        assert_eq!(c.hw().io.len(), 1);
     }
 
     #[test]
@@ -1223,6 +1304,137 @@ mod tests {
         c.hw().io.clear();
         assert_eq!(c.write(100, 512, BUFFER), Err(Error::Refused));
         assert!(c.hw().io.is_empty());
+    }
+
+    /// A window of 3,000 blocks, for calls of many extents.
+    #[cfg(feature = "write")]
+    fn deep_writer(seed: u64) -> Controller<Fake> {
+        let (mut c, _) = start(Fake::new(), Some(Gate { count: 3000, ..gate() })).unwrap();
+        c.hw().reorder = Some(Random::new(seed));
+        c
+    }
+
+    /// `spread`, inside that window.
+    #[cfg(feature = "write")]
+    fn spread_inside(count: usize, pages: u64) -> std::vec::Vec<Extent> {
+        spread(count, pages).into_iter().map(|e| Extent { lba: 100 + e.lba, ..e }).collect()
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn many_writes_go_out_whole_in_any_order_and_a_flush_follows_them_all() {
+        for seed in 1..60 {
+            let mut c = deep_writer(seed);
+            let mut expected = std::vec::Vec::new();
+            for (count, pages) in [(40, 1), (16, 9), (1, 20), (30, 3)] {
+                let extents = spread_inside(count, pages);
+                assert_eq!(c.write_many(&extents, DEPTH_MAX), Ok(count));
+                // Nothing is left when the answer is given: the fake fails on a
+                // Flush beside another command.
+                assert_eq!(c.hw().completed.len(), c.hw().io.len());
+                c.flush().unwrap();
+                for e in &extents {
+                    // Eight pages to a command.
+                    for done in (0..pages).step_by(8) {
+                        let part = (pages - done).min(8);
+                        let list: std::vec::Vec<u64> = (0..part).map(|i| e.buffer + (done + i) * 4096).collect();
+                        expected.push(((1, e.lba + done * 8, part as u32 * 8), Some(list)));
+                    }
+                }
+                expected.push(((0, 0, 1), None));
+            }
+            let (io, pages) = (c.hw().io.clone(), c.hw().pages.clone());
+            assert_eq!(io.len(), expected.len());
+            for ((got, list), (want, pages)) in io.iter().zip(&pages).zip(&expected) {
+                assert_eq!(got, want);
+                assert!(pages.as_ref().is_none_or(|pages| pages == list));
+            }
+            assert_eq!(c.hw().deepest, DEPTH_MAX);
+        }
+        for depth in 1..DEPTH_MAX {
+            let mut c = deep_writer(depth as u64);
+            c.write_many(&spread_inside(40, 1), depth).unwrap();
+            assert!(c.hw().deepest <= depth);
+        }
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn one_write_the_gate_does_not_cover_sends_none_of_the_call() {
+        let good = spread_inside(20, 2);
+        for at in [0, 7, 19] {
+            let bad = [
+                // Before the window, over its start and its end, after it, off the drive.
+                (Extent { lba: 0, ..good[at] }, Error::Refused),
+                (Extent { lba: 99, ..good[at] }, Error::Refused),
+                (Extent { lba: 3085, ..good[at] }, Error::Refused),
+                (Extent { lba: 3100, ..good[at] }, Error::Refused),
+                (Extent { lba: u64::MAX - 3, ..good[at] }, Error::Refused),
+                (Extent { bytes: u64::MAX - 511, ..good[at] }, Error::Refused),
+                (Extent { bytes: 0, ..good[at] }, Error::Refused),
+                (Extent { bytes: 700, ..good[at] }, Error::Invalid),
+                (Extent { buffer: BUFFER + 0x100_0200, ..good[at] }, Error::Invalid),
+            ];
+            for (extent, why) in bad {
+                let mut c = deep_writer(3);
+                let mut extents = good.clone();
+                extents[at] = extent;
+                assert_eq!(c.write_many(&extents, 16), Err(BatchError { extent: at, why }), "{extent:?}");
+                assert!(c.hw().tails.is_empty() && c.hw().io.is_empty());
+            }
+        }
+        // Two that share a block: neither goes.
+        let mut c = deep_writer(3);
+        let mut twice = good.clone();
+        twice[9].lba = good[4].lba + 15;
+        assert_eq!(c.write_many(&twice, 16), Err(BatchError { extent: 9, why: Error::Invalid }));
+        c.withdraw_gate();
+        assert_eq!(c.write_many(&good, 16), Err(BatchError { extent: 0, why: Error::Refused }));
+        assert!(c.hw().tails.is_empty() && c.hw().io.is_empty());
+        // Nor without a gate, or with another drive's.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        assert_eq!(c.write_many(&good, 16).unwrap_err().why, Error::Refused);
+        assert!(c.hw().io.is_empty());
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn a_write_that_fails_or_is_lost_ends_the_call_with_nothing_in_flight() {
+        for seed in 1..40 {
+            let mut c = deep_writer(seed);
+            c.hw().fault = Some((5, Fault::Status(0x280)));
+            let failed = c.write_many(&spread_inside(64, 1), 8).unwrap_err();
+            assert_eq!(failed, BatchError { extent: 5, why: Error::Status(0x280) });
+            let (sent, done) = (c.hw().io.len(), c.hw().completed.len());
+            assert!(sent == done && sent < 64, "{sent} {done}");
+            c.hw().fault = None;
+            c.flush().unwrap();
+            for fault in [Fault::Drop, Fault::Twice, Fault::Id(0x7773)] {
+                let mut c = deep_writer(seed);
+                c.hw().slow_disable = 3;
+                c.hw().fault = Some((9, fault));
+                let why = c.write_many(&spread_inside(40, 3), DEPTH_MAX).unwrap_err().why;
+                assert!(matches!((fault, why), (Fault::Drop, Error::Timeout) | (_, Error::Unusable(_))), "{fault:?} {why:?}");
+                // Stopped before the answer, and nothing goes out again.
+                assert_eq!((c.hw().cc & CC_EN, c.hw().csts & RDY), (0, 0));
+                let sent = c.hw().io.len();
+                assert_eq!(c.write_many(&spread_inside(2, 1), 2).unwrap_err().why, Error::Gone);
+                assert_eq!(c.flush(), Err(Error::Gone));
+                assert_eq!(c.hw().io.len(), sent);
+            }
+        }
+        let mut c = deep_writer(1);
+        c.hw().fault = Some((3, Fault::Drop));
+        c.hw().never_disables = true;
+        assert_eq!(c.write_many(&spread_inside(20, 1), 8).unwrap_err().why, Error::Stuck);
+    }
+
+    #[test]
+    #[should_panic(expected = "with a command in flight")]
+    fn the_gate_is_not_withdrawn_under_a_command() {
+        let (mut c, _) = start(Fake::new(), Some(gate())).unwrap();
+        c.flight.take(0, u64::MAX).unwrap();
+        c.withdraw_gate();
     }
 
     #[test]

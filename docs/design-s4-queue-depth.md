@@ -573,4 +573,47 @@ independent of each other.
   It says how many reads were all zero: a drive may answer for blocks never
   written without reading its flash, and such figures say little about depth.
 
-The laptop has not run it yet; the stop rule of section 11 waits for that.
+The laptop ran it on 2026-12-24 (revision `62a001b`, KXG6AZNV1T02): 64 KiB reads at
+depth 8 were 3.8 times as fast as at depth 1 in order (2,612 against 687 MiB/s) and
+4.3 times scattered (1,980 against 465), so S4b was built. Two thirds of the 64 KiB
+reads were all zero, which a drive may answer without reading its flash.
+
+## 16. S4b as built
+
+`Controller::write_many` (write build only) and `Device::many` in
+`user/src/blockserve.rs`, which NVMe answers with `write_many` and `read_many` at
+the depth `INFO` now says (16, or one less than the queue's entries). A device that
+takes one request at a time, virtio-blk, keeps the loop it had as the default.
+
+- **The barrier is the answer** (3.4): `transfer` returns only with the table empty
+  or the controller retired, `FLUSH` is a call of its own, and `flush` retires a
+  controller that still holds a command. The fake fails a test in which a Flush is
+  sent beside another command.
+- **The gate judges every extent whole before a command is sent**, and every entry
+  again as it is staged. Extents of a write that share a block are refused by the
+  controller too, not only by the list's admission.
+- **After a failure any part of the batch may be on the drive**, not only a prefix.
+  `BlockDevice::write_many` always said so and the crash sweeps assume it: the pool
+  fails, and what a failed checkpoint wrote is named by nothing. That holds for the
+  two root records too, which are one batch: each checks itself, and the slots of
+  the checkpoint before are elsewhere. `fs/tests/crash.rs` tries every pair of
+  fates of the two (`both_root_records_in_flight_with_every_pair_of_fates`).
+- **The 5 seconds of a vectored call** (`VECTOR_BUDGET_NS`) are kept inside
+  `transfer`: past them no further extent is begun, what was begun is finished, and
+  the answer is `AGAIN` with the first extent not begun. Extents are begun in the
+  order of the list, so all before it are done.
+- **`withdraw_gate` asserts that nothing is in flight**; the program ends if
+  something is, and the kernel then turns bus mastering off.
+- **In the trace of the restart tests a batch is one write**, so a checkpoint is
+  four requests, and every 7th is held for a kill (it was every 8th: always the
+  same one of the four). Every third held batch goes out in two halves with the
+  hold between, so an end can leave part of a batch on the drive. The stuck
+  counter still counts extents, and those before the one named are written.
+- **What Flush covers.** Microsoft's reference for the command says it applies to
+  all commands completed before the Flush was submitted; the driver counts on no
+  more than that. The text of the NVMe specification itself was not at hand.
+- **A command's 5 seconds include its wait in the drive's queue.** A drive that needs
+  more than 300 ms for each command would be retired at depth 16 and not at 1.
+
+What it gains on the drive is not measured: that takes the `--nvme-bench` stick, which
+writes, and so the owner's go.

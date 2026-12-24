@@ -73,7 +73,9 @@ pub fn set_stuck_arm(slot: u64) {
 /// `HOLD_NS`, so that a supervisor that ends the driver on the signal lands in
 /// the middle of a request every time, not by luck (`docs/restart-r5.md`).
 static INFLIGHT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-const ARM_EVERY: u64 = 8;
+/// A checkpoint is four requests (nodes, flush, roots, flush), so this shares no
+/// factor with four: every one of them gets its turn.
+const ARM_EVERY: u64 = 7;
 const HOLD_NS: u64 = 40_000_000;
 
 /// Gives the in-flight signal's slot (see `INFLIGHT`).
@@ -103,6 +105,27 @@ pub enum Outcome {
     Dead,
 }
 
+/// One extent of a vectored call: where the device reaches its data, its first
+/// block on the device, and its bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Part {
+    pub iova: u64,
+    pub block: u64,
+    pub bytes: u32,
+}
+
+/// What the device made of a vectored call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Batch {
+    Done,
+    /// The time ran out: the extents before this one are done, and it and those
+    /// after it were not begun.
+    Stopped(usize),
+    /// This is the first extent that failed. Those before it are done, unless
+    /// the device is [`Outcome::Dead`]; those after it may be.
+    Failed(usize, Outcome),
+}
+
 /// One block device. Blocks are logical blocks of the whole device, and a
 /// transfer is between the device and the start of the client's buffer, which
 /// the device reaches at `iova`: the address of the calling session's window
@@ -112,6 +135,14 @@ pub trait Device {
     fn read(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome;
     fn write(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome;
     fn flush(&mut self) -> Outcome;
+    /// The extents of a vectored call, at most [`nacre_blk::MAX_EXTENTS`], each
+    /// admitted and no two of them sharing a byte of the buffer or, for a write, a
+    /// block. It returns only when the device is done with all it was given, or
+    /// retired. The time is bounded ([`nacre_blk::VECTOR_BUDGET_NS`]): past it no
+    /// further extent is begun, so that the client's own wait is always longer.
+    fn many(&mut self, write: bool, parts: &[Part]) -> Batch {
+        one_by_one(self, write, parts)
+    }
     /// Flushes and shuts the device down so that power may be removed. A
     /// device with nothing to shut down says [`Outcome::Unsupported`], and
     /// the loop goes on.
@@ -561,10 +592,10 @@ fn info_answer(session: Option<&Session>, info: &Info, guarded_copy: bool) -> ((
 /// as far as its words go. The list is copied out of the client's buffer once
 /// (the client may change it under us, or take the buffer away: then its
 /// session ends and nothing else does), admitted whole with the window check of
-/// every extent, and only then is the first extent posted. The extents are posted
-/// one after the other, none after a failure; the answer names the failing
-/// extent in word 1. Nothing here depends on that order: an extent is
-/// disjoint from every other in the buffer and, for a write, on the device.
+/// every extent, and only then is the first extent posted. In which order they are
+/// done is the device's affair ([`Device::many`]): an extent is disjoint from
+/// every other in the buffer and, for a write, on the device. The answer names
+/// the failing extent in word 1.
 /// The second value is whether to close the caller's session.
 #[allow(clippy::too_many_arguments)]
 fn vector(
@@ -615,38 +646,47 @@ fn vector(
     if *gone {
         return (reply_of(Status::Gone), false);
     }
-    let began = crate::clock();
-    for (index, extent) in plan.list().iter().enumerate() {
-        // The extents' time is bounded (`nacre_blk::VECTOR_BUDGET_NS`): a batch
-        // that has spent it posts no more, with nothing in flight, so the
-        // client's own wait is always longer than the driver's. The answer is
+    let mut parts = [Part::default(); nacre_blk::MAX_EXTENTS];
+    for ((part, extent), block) in parts.iter_mut().zip(plan.list()).zip(absolute) {
+        *part = Part { iova: iova + extent.offset, block, bytes: extent.bytes };
+    }
+    let (index, (label, mut words)) = match device.many(write, &parts[..plan.len]) {
+        Batch::Done => return (reply_of(Status::Ok), false),
         // `AGAIN`, not `TIMEOUT`: the device is fine, the client sends the rest.
-        if index > 0 && crate::clock().saturating_sub(began) > nacre_blk::VECTOR_BUDGET_NS {
-            let mut words = [0; 4];
-            words[1] = index as u64;
-            return ((answer::AGAIN, words), false);
-        }
-        let at = iova + extent.offset;
-        let outcome = if write {
-            traced("write", || device.write(at, absolute[index], extent.bytes))
-        } else {
-            device.read(at, absolute[index], extent.bytes)
-        };
-        let (label, mut words) = match outcome {
-            Outcome::Ok => continue,
-            Outcome::Medium => reply_of(Status::Medium(extent.block)),
+        Batch::Stopped(index) => (index, (answer::AGAIN, [0; 4])),
+        Batch::Failed(index, outcome) => (index, match outcome {
+            Outcome::Medium => reply_of(Status::Medium(plan.list().get(index).map_or(0, |e| e.block))),
             Outcome::Unsupported => reply_of(Status::Unsupported),
             Outcome::ReadOnly => reply_of(Status::ReadOnly),
-            Outcome::Invalid => reply_of(Status::Invalid),
+            Outcome::Ok | Outcome::Invalid => reply_of(Status::Invalid),
             Outcome::Dead => {
                 *gone = true;
                 (answer::TIMEOUT, [0; 4])
             }
+        }),
+    };
+    words[1] = index as u64;
+    ((label, words), false)
+}
+
+/// The extents of a vectored call one after the other, none after a failure:
+/// for a device that takes one request at a time.
+fn one_by_one<D: Device + ?Sized>(device: &mut D, write: bool, parts: &[Part]) -> Batch {
+    let began = crate::clock();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 && crate::clock().saturating_sub(began) > nacre_blk::VECTOR_BUDGET_NS {
+            return Batch::Stopped(index);
+        }
+        let outcome = if write {
+            traced("write", || device.write(part.iova, part.block, part.bytes))
+        } else {
+            device.read(part.iova, part.block, part.bytes)
         };
-        words[1] = index as u64;
-        return ((label, words), false);
+        if outcome != Outcome::Ok {
+            return Batch::Failed(index, outcome);
+        }
     }
-    (reply_of(Status::Ok), false)
+    Batch::Done
 }
 
 /// Posts a request the loop admitted against the caller's own session, so
@@ -668,7 +708,36 @@ fn transfer(gone: &mut bool, block: u64, post: impl FnOnce() -> Outcome) -> (u32
     }
 }
 
-fn traced(what: &str, post: impl FnOnce() -> Outcome) -> Outcome {
+/// As [`traced`], a batch of writes that the device takes at once: one line for all
+/// of them. Every third armed batch goes out in two halves with the hold
+/// between, so that an end of the driver leaves a part of it on the device.
+pub fn traced_batch(parts: &[Part], mut post: impl FnMut(&[Part]) -> Batch) -> Batch {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (n, signal) = (TRACED.load(Relaxed), INFLIGHT.load(Relaxed));
+    let halved = signal != 0 && n % ARM_EVERY == 0 && (n / ARM_EVERY) % 3 == 1 && parts.len() > 1;
+    if !TRACE.load(Relaxed) || !halved {
+        return traced("write", || post(parts));
+    }
+    TRACED.fetch_add(1, Relaxed);
+    crate::println!("drv: begin write {n}");
+    let (first, rest) = parts.split_at(parts.len() / 2);
+    let mut done = post(first);
+    if done == Batch::Done {
+        crate::println!("drv: half {n}");
+        let _ = crate::signal(signal);
+        hold();
+        done = match post(rest) {
+            Batch::Done => Batch::Done,
+            Batch::Stopped(at) => Batch::Stopped(first.len() + at),
+            Batch::Failed(at, why) => Batch::Failed(first.len() + at, why),
+        };
+    }
+    crate::println!("drv: done {n}");
+    done
+}
+
+/// Posts a write or a flush between the lines of [`set_trace`].
+fn traced<T>(what: &str, post: impl FnOnce() -> T) -> T {
     use core::sync::atomic::Ordering::Relaxed;
     if !TRACE.load(Relaxed) {
         return post();
@@ -676,10 +745,10 @@ fn traced(what: &str, post: impl FnOnce() -> Outcome) -> Outcome {
     let n = TRACED.fetch_add(1, Relaxed);
     crate::println!("drv: begin {what} {n}");
     // An armed request tells the supervisor it is in flight and holds, before
-    // the device is asked (even rounds) or after it has answered (odd ones).
+    // the device is asked or, every third time, after it has answered.
     let signal = INFLIGHT.load(Relaxed);
     let armed = signal != 0 && n % ARM_EVERY == 0;
-    let after = (n / ARM_EVERY) % 2 == 1;
+    let after = (n / ARM_EVERY) % 3 == 2;
     if armed {
         let _ = crate::signal(signal);
         if !after {
