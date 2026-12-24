@@ -1834,18 +1834,6 @@ def check_bench(text, used=False):
         if count == 0 or median == 0 or not median <= p90 <= high:
             problems.append(f"commit latency over {count}: median {median} us, p90 {p90} us, max {high} us")
         figures.append(f"commit median {median / 1000:.1f} ms")
-        # Vectored calls (docs/design-storage-perf.md S3): a checkpoint is two
-        # batched writes and two flushes, four calls to the driver, not a call
-        # a node. The window of the commits has no reads.
-        window = re.findall(r"^files: timing: window: reads 0 \(0 blocks, \d+ us\), writes (\d+) \(\d+ blocks, \d+ us\), flushes (\d+) ",
-                            text, re.MULTILINE)
-        if not window:
-            problems.append("no 'files: timing: window: reads 0 ...' line for the durable commits")
-        else:
-            calls = int(window[-1][0]) + int(window[-1][1])
-            if calls > 4 * count + 8:
-                problems.append(f"{count} durable commits made {calls} calls to the driver: more than four a checkpoint")
-            figures.append(f"{calls / count:.1f} calls a commit")
     lone = re.search(r"^bench: lone durable commit after idle over (\d+) commits: median (\d+) us, p90 (\d+) us, max (\d+) us",
                      text, re.MULTILINE)
     if not lone:
@@ -1855,6 +1843,20 @@ def check_bench(text, used=False):
         if count == 0 or not median <= p90 <= high:
             problems.append(f"lone commit latency over {count}: median {median} us, p90 {p90} us, max {high} us")
         figures.append(f"lone commit median {median / 1000:.1f} ms")
+    # Vectored calls (docs/design-storage-perf.md S3): a checkpoint is two
+    # batched writes and two flushes, four calls to the driver, not a call a
+    # node. The window of the commits has no reads and holds the back to back
+    # commits and the lone ones; grouping (S5) can only make fewer checkpoints.
+    window = re.findall(r"^files: timing: window: reads 0 \(0 blocks, \d+ us\), writes (\d+) \(\d+ blocks, \d+ us\), flushes (\d+) ",
+                        text, re.MULTILINE)
+    if not window:
+        problems.append("no 'files: timing: window: reads 0 ...' line for the durable commits")
+    elif commits and lone:
+        total = int(commits.group(1)) + int(lone.group(1))
+        calls = int(window[-1][0]) + int(window[-1][1])
+        if calls > 4 * total + 8:
+            problems.append(f"{total} durable commits made {calls} calls to the driver: more than four a checkpoint")
+        figures.append(f"{calls / total:.1f} calls a commit")
     windows = re.findall(r"^files: timing: window: reads (\d+) .*writes (\d+) .*flushes (\d+) ", text, re.MULTILINE)
     if len(windows) < len(BENCH_SIZES) + 1:
         problems.append(f"{len(windows)} 'files: timing: window' lines, wanted {len(BENCH_SIZES) + 1}")
