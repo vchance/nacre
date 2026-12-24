@@ -4,7 +4,7 @@
 //! (`user/src/bin/nvme.rs`) supplies the registers, the queue memory and the
 //! waiting.
 //!
-//! Every submission entry is written by `Controller::submit`, which asks
+//! Every submission entry is written by `Controller::stage`, which asks
 //! [`gate::permit`] first. No other code here writes a submission queue.
 //!
 //! The default build has no way to construct a Write entry (feature `write`).
@@ -17,6 +17,7 @@ mod controller;
 pub mod gate;
 pub mod guard;
 mod identify;
+mod inflight;
 mod prp;
 pub mod report;
 pub mod zero;
@@ -25,7 +26,9 @@ pub mod zero;
 mod fake;
 
 pub use cmd::{AdminEntry, Completion, IoEntry};
-pub use controller::{disable, Caps, Controller, Cold, Error, Hw, Namespace, PAGE, QUEUE_PAGES};
+pub use controller::{
+    disable, BatchError, Caps, Cold, Controller, Error, Extent, Hw, Namespace, DEPTH_MAX, PAGE, QUEUE_PAGES,
+};
 pub use identify::{ControllerData, NamespaceData};
 pub use prp::{prps, Prps};
 

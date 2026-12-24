@@ -17,7 +17,8 @@ target/laptop/hwreport-<rev>/EFI and target/laptop/nacre-hwreport-<rev>.img.
 With --nvme-report nothing is measured either: the kernel is REVISION's
 `nvme-report` build, which hands the PC's NVMe drive to the READ-ONLY driver,
 reads LBA 0 to 33 of it (Identify data, the GPT, a SHA-256), and the first and last 64 KiB of the Nacre
-partition, which say whether it holds a formatted Pearl pool, and writes one
+partition, which say whether it holds a formatted Pearl pool, times reads of the
+first 128 MiB of that partition with 1 to 16 in flight, and writes one
 report file to the stick it was loaded from; never anything to the drive
 (docs/laptop-measurements.md). The stick is refused unless the driver in it is
 the build with no Write command at all: see `check_read_only`. It leaves
