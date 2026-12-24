@@ -73,7 +73,9 @@ pub fn set_stuck_arm(slot: u64) {
 /// `HOLD_NS`, so that a supervisor that ends the driver on the signal lands in
 /// the middle of a request every time, not by luck (`docs/restart-r5.md`).
 static INFLIGHT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-const ARM_EVERY: u64 = 8;
+/// A checkpoint is four requests (nodes, flush, roots, flush), so this shares no
+/// factor with four: every one of them gets its turn.
+const ARM_EVERY: u64 = 7;
 const HOLD_NS: u64 = 40_000_000;
 
 /// Gives the in-flight signal's slot (see `INFLIGHT`).
@@ -706,9 +708,36 @@ fn transfer(gone: &mut bool, block: u64, post: impl FnOnce() -> Outcome) -> (u32
     }
 }
 
-/// Posts a write or a flush, or a batch of writes, between the lines of
-/// [`set_trace`].
-pub fn traced<T>(what: &str, post: impl FnOnce() -> T) -> T {
+/// As [`traced`], a batch of writes that the device takes at once: one line for all
+/// of them. Every third armed batch goes out in two halves with the hold
+/// between, so that an end of the driver leaves a part of it on the device.
+pub fn traced_batch(parts: &[Part], mut post: impl FnMut(&[Part]) -> Batch) -> Batch {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (n, signal) = (TRACED.load(Relaxed), INFLIGHT.load(Relaxed));
+    let halved = signal != 0 && n % ARM_EVERY == 0 && (n / ARM_EVERY) % 3 == 1 && parts.len() > 1;
+    if !TRACE.load(Relaxed) || !halved {
+        return traced("write", || post(parts));
+    }
+    TRACED.fetch_add(1, Relaxed);
+    crate::println!("drv: begin write {n}");
+    let (first, rest) = parts.split_at(parts.len() / 2);
+    let mut done = post(first);
+    if done == Batch::Done {
+        crate::println!("drv: half {n}");
+        let _ = crate::signal(signal);
+        hold();
+        done = match post(rest) {
+            Batch::Done => Batch::Done,
+            Batch::Stopped(at) => Batch::Stopped(first.len() + at),
+            Batch::Failed(at, why) => Batch::Failed(first.len() + at, why),
+        };
+    }
+    crate::println!("drv: done {n}");
+    done
+}
+
+/// Posts a write or a flush between the lines of [`set_trace`].
+fn traced<T>(what: &str, post: impl FnOnce() -> T) -> T {
     use core::sync::atomic::Ordering::Relaxed;
     if !TRACE.load(Relaxed) {
         return post();
@@ -716,10 +745,10 @@ pub fn traced<T>(what: &str, post: impl FnOnce() -> T) -> T {
     let n = TRACED.fetch_add(1, Relaxed);
     crate::println!("drv: begin {what} {n}");
     // An armed request tells the supervisor it is in flight and holds, before
-    // the device is asked (even rounds) or after it has answered (odd ones).
+    // the device is asked or, every third time, after it has answered.
     let signal = INFLIGHT.load(Relaxed);
     let armed = signal != 0 && n % ARM_EVERY == 0;
-    let after = (n / ARM_EVERY) % 2 == 1;
+    let after = (n / ARM_EVERY) % 3 == 2;
     if armed {
         let _ = crate::signal(signal);
         if !after {

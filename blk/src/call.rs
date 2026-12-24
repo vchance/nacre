@@ -322,7 +322,7 @@ pub const NVME_TRANSFER_BUDGET_NS: u64 = 30_000_000_000;
 /// so the client never reuses its buffer while the controller may master it.
 pub const NVME_RETIRE_PATIENCE_NS: u64 = 3_000_000_000;
 /// The longest the driver spends on the extents of one vectored call before it
-/// starts the next: past it the call is answered [`answer::TIMEOUT`] with the
+/// starts the next: past it the call is answered [`answer::AGAIN`] with the
 /// index of the extent not started, and nothing is in flight (the device is
 /// not retired for it). A batch is then at most this plus one extent's own
 /// worst, which ends in a retire at the latest, so the sums of

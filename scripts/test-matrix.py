@@ -2485,7 +2485,7 @@ def run_restart(machine, name, log, timeout):
     `machine["kills"]` times while the client commits, and starts it again each
     time. Across the sweep at least one kill must have landed among a request."""
     texts, problems, mid = [], [], 0
-    driver_mid = 0
+    driver_mid, driver_in = 0, []
     stale = machine["stale"]
     for i in range(1 if stale or machine.get("stuck") else RESTART_SWEEP):
         seed = (machine["seed"] + i) & 0xffff_ffff
@@ -2494,6 +2494,7 @@ def run_restart(machine, name, log, timeout):
         problems += [f"seed {seed}: {p}" for p in found]
         mid += len(MID_REQUEST.findall(text))
         driver_mid += driver_kills_mid_request(text)
+        driver_in += driver_kills_in(text)
         if found:
             break
     if machine.get("driver") and not machine.get("rewire") and not problems:
@@ -2516,7 +2517,11 @@ def run_restart(machine, name, log, timeout):
         texts.append(f"===== ends of the driver under a request: {under['request']}, under a checkpoint: {under['checkpoint']} =====\n")
     elif not stale and not problems and mid == 0:
         problems.append("no kill of the sweep landed among a request: the harness does not reach them")
-    return "".join(texts) + f"===== {mid} kills among a request, {driver_mid} of the driver mid write or flush =====\n", problems
+    if machine.get("driver") and not stale and not machine.get("stuck") and not problems \
+            and not {"a write", "half a batch"} & set(driver_in):
+        problems.append(f"no end of the driver of the sweep landed in a write, only in: {', '.join(driver_in)}")
+    return "".join(texts) + (f"===== {mid} kills among a request, {driver_mid} of the driver mid write or flush"
+                             f" (in: {', '.join(driver_in) or 'none'}) =====\n"), problems
 
 
 def run_restart_once(machine, name, log, timeout, seed):
@@ -2578,6 +2583,10 @@ def run_restart_once(machine, name, log, timeout, seed):
         # construction; at least one must have, whatever the host's speed.
         if not stale and not stuck and driver_kills_mid_request(text) < 1:
             problems.append("no end of the driver landed in the middle of a write or flush")
+        # NVMe takes a batch at once. That the driver asks to be ended with half
+        # of one written does not depend on luck; where the ends land does.
+        if nvme and not stale and not stuck and "drv: half" not in text:
+            problems.append("the driver never held a batch with half of it written")
     if rewire == "on" and not stale:
         problems += check_rewires(text, kills)
     else:
@@ -2664,6 +2673,15 @@ def run_driver_giveup(machine, name, log, timeout):
     if not problems:
         os.remove(disk)
     return text, problems
+
+
+def driver_kills_in(text):
+    """What the storage driver was doing at each of its ends, for the report."""
+    kinds = []
+    for end in re.finditer(r"^root: the storage driver \(instance \d+\) ended", text, re.MULTILINE):
+        last = re.findall(r"drv: (begin write|begin flush|half|done)", text[:end.start()])[-1:]
+        kinds += [{"begin write": "a write", "begin flush": "a flush", "half": "half a batch"}.get(k, "nothing") for k in last]
+    return kinds
 
 
 def driver_kills_mid_request(text):

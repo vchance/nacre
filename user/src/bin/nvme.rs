@@ -622,6 +622,35 @@ fn outcome(result: Result<(), Error>) -> Outcome {
     }
 }
 
+impl Disk {
+    /// The extents of a call at once, answered when none is in flight.
+    fn post(&mut self, write: bool, parts: &[Part]) -> Batch {
+        let depth = self.controller.depth();
+        let mut extents = [Extent { lba: 0, bytes: 0, buffer: 0 }; nacre_blk::MAX_EXTENTS];
+        let Some(extents) = extents.get_mut(..parts.len()) else {
+            return Batch::Failed(0, Outcome::Invalid);
+        };
+        for (extent, part) in extents.iter_mut().zip(parts) {
+            *extent = Extent { lba: part.block, bytes: u64::from(part.bytes), buffer: part.iova };
+        }
+        let done = if !write {
+            self.controller.read_many(extents, depth)
+        } else {
+            #[cfg(feature = "nvme-write")]
+            {
+                self.controller.write_many(extents, depth)
+            }
+            #[cfg(not(feature = "nvme-write"))]
+            return Batch::Failed(0, Outcome::ReadOnly);
+        };
+        match done {
+            Ok(done) if done < parts.len() => Batch::Stopped(done),
+            Ok(_) => Batch::Done,
+            Err(failed) => Batch::Failed(failed.extent, outcome(Err(failed.why))),
+        }
+    }
+}
+
 impl Device for Disk {
     fn read(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome {
         debug_assert!(u64::from(bytes) % self.block == 0);
@@ -645,33 +674,16 @@ impl Device for Disk {
     /// is given with no command in flight, so a Flush, which is a call of its own
     /// and covers only writes completed before it, never runs beside one.
     fn many(&mut self, write: bool, parts: &[Part]) -> Batch {
-        let depth = self.controller.depth();
-        let mut extents = [Extent { lba: 0, bytes: 0, buffer: 0 }; nacre_blk::MAX_EXTENTS];
-        let Some(extents) = extents.get_mut(..parts.len()) else {
-            return Batch::Failed(0, Outcome::Invalid);
-        };
-        for (extent, part) in extents.iter_mut().zip(parts) {
-            *extent = Extent { lba: part.block, bytes: u64::from(part.bytes), buffer: part.iova };
+        if !write {
+            return self.post(false, parts);
         }
-        let done = if write {
-            #[cfg(not(feature = "nvme-write"))]
-            return Batch::Failed(0, Outcome::ReadOnly);
-            #[cfg(feature = "nvme-write")]
-            {
-                // One count for each extent, as when they went one by one.
-                if parts.iter().any(|_| user::blockserve::stuck_now()) {
-                    end_stuck();
-                }
-                user::blockserve::traced("write", || self.controller.write_many(extents, depth))
-            }
-        } else {
-            self.controller.read_many(extents, depth)
-        };
-        match done {
-            Ok(done) if done < parts.len() => Batch::Stopped(done),
-            Ok(_) => Batch::Done,
-            Err(failed) => Batch::Failed(failed.extent, outcome(Err(failed.why))),
+        // One count for each extent, as when they went one by one: those before
+        // the one asked for are written.
+        if let Some(at) = parts.iter().position(|_| user::blockserve::stuck_now()) {
+            let _ = self.post(true, &parts[..at]);
+            end_stuck();
         }
+        user::blockserve::traced_batch(parts, |parts| self.post(true, parts))
     }
 
     fn flush(&mut self) -> Outcome {

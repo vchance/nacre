@@ -596,15 +596,22 @@ takes one request at a time, virtio-blk, keeps the loop it had as the default.
   `BlockDevice::write_many` always said so and the crash sweeps assume it: the pool
   fails, and what a failed checkpoint wrote is named by nothing. That holds for the
   two root records too, which are one batch: each checks itself, and the slots of
-  the checkpoint before are elsewhere.
+  the checkpoint before are elsewhere. `fs/tests/crash.rs` tries every pair of
+  fates of the two (`both_root_records_in_flight_with_every_pair_of_fates`).
 - **The 5 seconds of a vectored call** (`VECTOR_BUDGET_NS`) are kept inside
   `transfer`: past them no further extent is begun, what was begun is finished, and
   the answer is `AGAIN` with the first extent not begun. Extents are begun in the
   order of the list, so all before it are done.
 - **`withdraw_gate` asserts that nothing is in flight**; the program ends if
   something is, and the kernel then turns bus mastering off.
-- **In the trace of the restart tests a batch is one write**; the stuck counter
-  still counts extents.
+- **In the trace of the restart tests a batch is one write**, so a checkpoint is
+  four requests, and every 7th is held for a kill (it was every 8th: always the
+  same one of the four). Every third held batch goes out in two halves with the
+  hold between, so an end can leave part of a batch on the drive. The stuck
+  counter still counts extents, and those before the one named are written.
+- **What Flush covers.** Microsoft's reference for the command says it applies to
+  all commands completed before the Flush was submitted; the driver counts on no
+  more than that. The text of the NVMe specification itself was not at hand.
 - **A command's 5 seconds include its wait in the drive's queue.** A drive that needs
   more than 300 ms for each command would be retired at depth 16 and not at 1.
 
