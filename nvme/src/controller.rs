@@ -1,27 +1,35 @@
 //! Bring-up and requests (`docs/design-nvme.md` sections 4.2 and 4.3), one
-//! request at a time, one I/O queue pair.
+//! request at a time, one I/O queue pair. A request is one extent or several;
+//! `read_many` has up to [`DEPTH_MAX`] of its commands in flight at once
+//! (`docs/design-s4-queue-depth.md`), everything else one.
 
 use core::sync::atomic::{fence, Ordering};
 
 use crate::cmd::{cns, AdminEntry, Completion, IoEntry};
 use crate::gate::{permit, Context, Drive, Gate, Submission};
+use crate::inflight::{slot_of, InFlight, SLOTS};
 use crate::identify::{ControllerData, NamespaceData, IDENTIFY_READ};
 use crate::prp::prps;
 use crate::SERIAL_BYTES;
 
 /// The page size given to the controller.
 pub const PAGE: usize = 4096;
-/// Pages of queue memory: admin SQ and CQ, I/O SQ and CQ, the PRP list and the
-/// Identify buffer.
-pub const QUEUE_PAGES: usize = 6;
+/// Pages of queue memory: admin SQ and CQ, I/O SQ and CQ, a PRP list for each
+/// I/O command in flight and the Identify buffer.
+pub const QUEUE_PAGES: usize = 5 + SLOTS;
 const ADMIN_SQ: usize = 0;
 const ADMIN_CQ: usize = PAGE;
 const IO_SQ: usize = 2 * PAGE;
 const IO_CQ: usize = 3 * PAGE;
-const LIST: usize = 4 * PAGE;
-const DATA: usize = 5 * PAGE;
-/// Entries of each queue, at most.
-const DEPTH: u16 = 16;
+const LISTS: usize = 4 * PAGE;
+const DATA: usize = LISTS + SLOTS * PAGE;
+/// Entries of the admin queue, at most. It has one command in flight.
+const ADMIN_ENTRIES: u32 = 16;
+/// Entries of the I/O queue, at most: room for `DEPTH_MAX` commands, since a
+/// queue of `n` entries holds `n - 1`.
+const IO_ENTRIES: u32 = 32;
+/// I/O commands in flight, at most.
+pub const DEPTH_MAX: usize = SLOTS;
 /// How long one command may take.
 const PATIENCE_NS: u64 = nacre_blk::NVME_COMMAND_PATIENCE_NS;
 /// How long a Flush may take: a drive with a large volatile cache may need
@@ -226,6 +234,29 @@ pub struct Namespace {
     pub max_transfer: u64,
 }
 
+/// One piece of a request: `bytes` bytes at block `lba`, and page-aligned
+/// `buffer` in the device's address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent {
+    /// The first logical block.
+    pub lba: u64,
+    /// Whole logical blocks, at most 2 MiB.
+    pub bytes: u64,
+    /// Where the device finds the buffer.
+    pub buffer: u64,
+}
+
+/// Why a request of several extents failed. Every extent below `extent` was
+/// done, unless the controller is retired or stuck: then none is known. What
+/// became of those above it is not known either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchError {
+    /// The first extent that failed.
+    pub extent: usize,
+    /// Why.
+    pub why: Error,
+}
+
 struct Queue {
     number: u16,
     entries: u16,
@@ -234,12 +265,11 @@ struct Queue {
     tail: u16,
     head: u16,
     phase: bool,
-    cid: u16,
 }
 
 impl Queue {
     fn new(number: u16, entries: u16, sq: usize, cq: usize) -> Queue {
-        Queue { number, entries, sq, cq, tail: 0, head: 0, phase: true, cid: 0 }
+        Queue { number, entries, sq, cq, tail: 0, head: 0, phase: true }
     }
 }
 
@@ -252,6 +282,9 @@ pub struct Controller<H> {
     drive: Option<Drive>,
     admin: Queue,
     io: Queue,
+    /// The commands of the I/O queue. Empty between requests.
+    flight: InFlight,
+    admin_cid: u16,
     max_transfer: u64,
     gone: bool,
 }
@@ -286,7 +319,8 @@ impl<H: Hw> Controller<H> {
         for at in (0..QUEUE_PAGES * PAGE).step_by(zero.len()) {
             hw.store(at, &zero);
         }
-        let entries = caps.entries.min(u32::from(DEPTH)) as u16;
+        let entries = caps.entries.min(ADMIN_ENTRIES) as u16;
+        let io_entries = caps.entries.min(IO_ENTRIES) as u16;
         let size = u32::from(entries - 1);
         hw.write32(reg::AQA, size | size << 16);
         for (at, address) in [(reg::ASQ, iova + ADMIN_SQ as u64), (reg::ACQ, iova + ADMIN_CQ as u64)] {
@@ -303,7 +337,9 @@ impl<H: Hw> Controller<H> {
             gate,
             drive: None,
             admin: Queue::new(0, entries, ADMIN_SQ, ADMIN_CQ),
-            io: Queue::new(1, entries, IO_SQ, IO_CQ),
+            io: Queue::new(1, io_entries, IO_SQ, IO_CQ),
+            flight: InFlight::new(),
+            admin_cid: 0,
             max_transfer: PAGE as u64,
             gone: false,
         };
@@ -348,8 +384,8 @@ impl<H: Hw> Controller<H> {
         this.drive = Some(drive);
 
         this.admin_command(AdminEntry::one_queue_pair())?;
-        this.admin_command(AdminEntry::create_cq(entries, iova + IO_CQ as u64))?;
-        this.admin_command(AdminEntry::create_sq(entries, iova + IO_SQ as u64))?;
+        this.admin_command(AdminEntry::create_cq(io_entries, iova + IO_CQ as u64))?;
+        this.admin_command(AdminEntry::create_sq(io_entries, iova + IO_SQ as u64))?;
         let max_transfer = this.max_transfer;
         Ok((this, Namespace { drive, controller, max_transfer }))
     }
@@ -362,21 +398,64 @@ impl<H: Hw> Controller<H> {
         Ok(parse(&page))
     }
 
+    /// Sends an admin command and waits for it: one in flight.
     fn admin_command(&mut self, entry: AdminEntry) -> Result<(), Error> {
         let permitted = permit(Submission::Admin(&entry), &self.context());
-        self.submit(true, permitted, PATIENCE_NS, |cid| entry.bytes(cid))
+        self.admin_cid = self.admin_cid.wrapping_add(1);
+        let cid = self.admin_cid;
+        self.stage(true, permitted, &entry.bytes(cid))?;
+        self.ring(true);
+        let deadline = self.hw.now().saturating_add(PATIENCE_NS);
+        let mut turn = 0;
+        let done = loop {
+            if let Some(done) = self.next_completion(true) {
+                break done;
+            }
+            self.pause(deadline, turn)?;
+            turn += 1;
+        };
+        self.acknowledge(true);
+        if done.cid != cid {
+            return Err(self.retire(Error::Unusable("it completed a command that was not asked")));
+        }
+        match done.status {
+            0 => Ok(()),
+            status => Err(Error::Status(status)),
+        }
     }
 
+    /// Sends one I/O command, with nothing else in flight, and waits for it.
+    /// A Flush covers only writes completed before it is sent, so it must never
+    /// be in flight beside one.
     fn io_command(&mut self, entry: IoEntry) -> Result<(), Error> {
-        self.io_command_within(entry, u64::MAX)
-    }
-
-    /// `io_command`, waiting no longer than `most` nanoseconds.
-    fn io_command_within(&mut self, entry: IoEntry, most: u64) -> Result<(), Error> {
+        if self.gone {
+            return Err(Error::Gone);
+        }
+        self.expect_idle()?;
         let permitted = permit(Submission::Io(&entry), &self.context());
         let patience = if entry.opcode() == crate::cmd::io::FLUSH { FLUSH_PATIENCE_NS } else { PATIENCE_NS };
-        let patience = patience.min(most);
-        self.submit(false, permitted, patience, |cid| entry.bytes(cid))
+        let deadline = self.hw.now().saturating_add(patience);
+        let cid = self.flight.take(0, deadline).ok_or(Error::Invalid)?;
+        if let Err(why) = self.stage(false, permitted, &entry.bytes(cid)) {
+            self.flight.free(cid);
+            return Err(why);
+        }
+        self.ring(false);
+        let mut failed = None;
+        while !self.flight.is_empty() {
+            self.reap(&mut failed)?;
+        }
+        failed.map_or(Ok(()), |f: BatchError| Err(f.why))
+    }
+
+    /// Retires a controller that holds a command where none may be in flight.
+    /// No request ends with one, so this is a bug of this driver, never the
+    /// drive's doing.
+    fn expect_idle(&mut self) -> Result<(), Error> {
+        if self.flight.is_empty() {
+            return Ok(());
+        }
+        Err(self.retire(Error::Unusable("a command was still in flight between requests")))
     }
 
     fn context(&self) -> Context<'_> {
@@ -387,59 +466,113 @@ impl<H: Hw> Controller<H> {
         reg::DOORBELLS + (2 * usize::from(queue) + usize::from(completion)) * (4 << self.caps.stride)
     }
 
+    fn queue(&mut self, admin: bool) -> &mut Queue {
+        if admin { &mut self.admin } else { &mut self.io }
+    }
+
     /// The one place a submission queue is written. `permitted` is the gate's
-    /// answer for the entry `bytes` makes.
-    fn submit(&mut self, admin: bool, permitted: bool, patience: u64, bytes: impl FnOnce(u16) -> [u8; 64]) -> Result<(), Error> {
+    /// answer for the entry in `bytes`. The controller does not look at it
+    /// before `ring`.
+    fn stage(&mut self, admin: bool, permitted: bool, bytes: &[u8; 64]) -> Result<(), Error> {
         if self.gone {
             return Err(Error::Gone);
         }
         if !permitted {
             return Err(Error::Refused);
         }
-        let queue = if admin { &mut self.admin } else { &mut self.io };
-        queue.cid = queue.cid.wrapping_add(1);
-        let cid = queue.cid;
-        self.hw.store(queue.sq + usize::from(queue.tail) * 64, &bytes(cid));
+        let queue = self.queue(admin);
+        let at = queue.sq + usize::from(queue.tail) * 64;
         queue.tail = (queue.tail + 1) % queue.entries;
-        let (number, tail, head, phase, entries, cq) =
-            (queue.number, queue.tail, queue.head, queue.phase, queue.entries, queue.cq);
+        self.hw.store(at, bytes);
+        Ok(())
+    }
+
+    /// Hands every staged entry to the controller.
+    fn ring(&mut self, admin: bool) {
+        let queue = self.queue(admin);
+        let (number, tail) = (queue.number, queue.tail);
         fence(Ordering::SeqCst);
         self.hw.write32(self.doorbell(number, false), u32::from(tail));
+    }
 
-        let at = cq + usize::from(head) * 16;
-        let deadline = self.hw.now().saturating_add(patience);
-        let mut turn = 0;
-        let done = loop {
-            let mut entry = [0u8; 16];
-            self.hw.load(at, &mut entry);
-            if Completion::parse(&entry).phase == phase {
-                // The rest of the entry, and the data, after the phase.
-                fence(Ordering::Acquire);
-                self.hw.load(at, &mut entry);
-                break Completion::parse(&entry);
-            }
-            if self.hw.read32(reg::CSTS) & CFS != 0 {
-                return Err(self.retire(Error::Fatal));
-            }
-            if self.hw.now() >= deadline {
-                return Err(self.retire(Error::Timeout));
-            }
-            self.hw.idle(deadline, turn);
-            turn += 1;
-        };
-        let queue = if admin { &mut self.admin } else { &mut self.io };
-        queue.head = (head + 1) % entries;
+    /// Takes the next entry of the completion queue, if the controller has
+    /// written one. `acknowledge` gives the entries taken back to it.
+    fn next_completion(&mut self, admin: bool) -> Option<Completion> {
+        let queue = self.queue(admin);
+        let (at, phase) = (queue.cq + usize::from(queue.head) * 16, queue.phase);
+        let mut entry = [0u8; 16];
+        self.hw.load(at, &mut entry);
+        if Completion::parse(&entry).phase != phase {
+            return None;
+        }
+        // The rest of the entry, and the data, after the phase.
+        fence(Ordering::Acquire);
+        self.hw.load(at, &mut entry);
+        let queue = self.queue(admin);
+        queue.head = (queue.head + 1) % queue.entries;
         if queue.head == 0 {
             queue.phase = !phase;
         }
-        let head = queue.head;
+        Some(Completion::parse(&entry))
+    }
+
+    fn acknowledge(&mut self, admin: bool) {
+        let queue = self.queue(admin);
+        let (number, head) = (queue.number, queue.head);
         self.hw.write32(self.doorbell(number, true), u32::from(head));
-        if done.cid != cid {
-            return Err(self.retire(Error::Unusable("it completed a command that was not asked")));
+    }
+
+    /// Lets time pass while commands are out; retires on a fatal status or past
+    /// `deadline`.
+    fn pause(&mut self, deadline: u64, turn: u32) -> Result<(), Error> {
+        if self.hw.read32(reg::CSTS) & CFS != 0 {
+            return Err(self.retire(Error::Fatal));
         }
-        match done.status {
-            0 => Ok(()),
-            status => Err(Error::Status(status)),
+        if self.hw.now() >= deadline {
+            return Err(self.retire(Error::Timeout));
+        }
+        self.hw.idle(deadline, turn);
+        Ok(())
+    }
+
+    /// Waits for a completion of the I/O queue and takes all there are, in
+    /// whatever order the controller finished them. A failed command goes into
+    /// `failed` if it is of a lower extent than the one there. An error is
+    /// a retired controller: every command in flight is lost with it.
+    fn reap(&mut self, failed: &mut Option<BatchError>) -> Result<(), Error> {
+        let mut turn = 0;
+        loop {
+            let mut some = false;
+            while let Some(done) = self.next_completion(false) {
+                some = true;
+                // The queue head it reports is only checked to be one: nothing
+                // here depends on it, and completions may be written in another
+                // order than they were made.
+                if done.sq_id != self.io.number || done.sq_head >= self.io.entries {
+                    return Err(self.retire(Error::Unusable("a completion names a queue that does not exist")));
+                }
+                let Some(extent) = self.flight.free(done.cid) else {
+                    return Err(self.retire(Error::Unusable("it completed a command that was not asked")));
+                };
+                if done.status != 0 && failed.is_none_or(|f| extent < f.extent) {
+                    *failed = Some(BatchError { extent, why: Error::Status(done.status) });
+                }
+            }
+            if some {
+                self.acknowledge(false);
+            }
+            let Some(deadline) = self.flight.earliest() else {
+                return Ok(());
+            };
+            if some {
+                // Others completing do not excuse one that is overdue.
+                if self.hw.now() >= deadline {
+                    return Err(self.retire(Error::Timeout));
+                }
+                return Ok(());
+            }
+            self.pause(deadline, turn)?;
+            turn += 1;
         }
     }
 
@@ -451,6 +584,7 @@ impl<H: Hw> Controller<H> {
     /// controller may still master memory, and the caller ends the program.
     fn retire(&mut self, why: Error) -> Error {
         self.gone = true;
+        self.flight.clear();
         self.hw.write32(reg::CC, CC_SIZES);
         let patience = self.caps.timeout_ns.min(RETIRE_PATIENCE_MAX_NS);
         match wait_ready(&mut self.hw, false, patience, false) {
@@ -459,47 +593,130 @@ impl<H: Hw> Controller<H> {
         }
     }
 
-    /// Splits a request into commands of at most `MDTS`, with the buffer at
-    /// page-aligned `buffer` in the device's address space.
-    fn transfer(
-        &mut self,
-        lba: u64,
-        bytes: u64,
-        buffer: u64,
-        entry: fn(u32, u64, u32, u64, u64) -> IoEntry,
-    ) -> Result<(), Error> {
-        let drive = self.drive.ok_or(Error::Invalid)?;
+    /// Whether an extent can be sent at all: `Invalid` if it is not whole blocks
+    /// in a page-aligned buffer, `Refused` if it is not on the drive.
+    fn admit(drive: &Drive, extent: &Extent) -> Result<(), Error> {
         let block = u64::from(drive.block_bytes);
-        if bytes == 0 || bytes % block != 0 || bytes > MOST || lba.checked_add(bytes / block).is_none() {
+        let Extent { lba, bytes, buffer } = *extent;
+        if bytes == 0 || bytes % block != 0 || bytes > MOST {
             return Err(Error::Invalid);
         }
+        if buffer % PAGE as u64 != 0 || buffer.checked_add(bytes).is_none() {
+            return Err(Error::Invalid);
+        }
+        let end = lba.checked_add(bytes / block).ok_or(Error::Invalid)?;
+        if end <= drive.blocks { Ok(()) } else { Err(Error::Refused) }
+    }
+
+    /// Splits the extents into commands of at most `MDTS` and has up to `depth`
+    /// of them in flight. Every extent is admitted before a command is sent,
+    /// nothing is sent after a failure, and the answer is given only when no
+    /// command is in flight or the controller is retired: until then the device
+    /// may use the buffers.
+    fn transfer(
+        &mut self,
+        extents: &[Extent],
+        depth: usize,
+        entry: fn(u32, u64, u32, u64, u64) -> IoEntry,
+    ) -> Result<(), BatchError> {
+        let at = |extent: usize| move |why: Error| BatchError { extent, why };
+        if self.gone {
+            return Err(at(0)(Error::Gone));
+        }
+        self.expect_idle().map_err(at(0))?;
+        let drive = self.drive.ok_or(at(0)(Error::Invalid))?;
+        for (i, extent) in extents.iter().enumerate() {
+            Self::admit(&drive, extent).map_err(at(i))?;
+        }
+        let depth = depth.clamp(1, DEPTH_MAX.min(usize::from(self.io.entries) - 1));
         // All the commands of one call share a budget, so a drive with a small
         // MDTS cannot hold the call past what its client waits.
         let budget_ends = self.hw.now().saturating_add(nacre_blk::NVME_TRANSFER_BUDGET_NS);
-        let mut done = 0;
-        while done < bytes {
-            let left = budget_ends.saturating_sub(self.hw.now());
-            if left == 0 {
-                return Err(self.retire(Error::Timeout));
+        // The next command is of extent `next`, `done` bytes in.
+        let (mut next, mut done) = (0, 0);
+        let mut failed: Option<BatchError> = None;
+        loop {
+            // A wave: as many as there is room for, then one doorbell.
+            let (tail, start, mut staged) = (self.io.tail, next, [None; SLOTS]);
+            let mut count = 0;
+            while failed.is_none() && next < extents.len() && self.flight.len() < depth {
+                let now = self.hw.now();
+                if now >= budget_ends {
+                    let first = self.flight.first_extent().unwrap_or(next);
+                    return Err(at(first)(self.retire(Error::Timeout)));
+                }
+                let deadline = now.saturating_add(PATIENCE_NS).min(budget_ends);
+                let extent = extents[next];
+                let part = (extent.bytes - done).min(self.max_transfer);
+                let Some(cid) = self.flight.take(next, deadline) else { break };
+                staged[count] = Some(cid);
+                count += 1;
+                if let Err(why) = self.stage_part(&drive, &extent, done, part, cid, entry) {
+                    // The doorbell was not rung, so the controller has seen
+                    // nothing of this wave: it is taken back whole, and the
+                    // first extent not done is the one the wave began in.
+                    self.io.tail = tail;
+                    for cid in staged.iter().take(count).flatten() {
+                        self.flight.free(*cid);
+                    }
+                    failed = Some(at(start)(why));
+                    count = 0;
+                    break;
+                }
+                done += part;
+                if done == extent.bytes {
+                    (next, done) = (next + 1, 0);
+                }
             }
-            let part = (bytes - done).min(self.max_transfer);
-            let list = self.iova + LIST as u64;
-            let pages = prps(buffer + done, part, list).ok_or(Error::Invalid)?;
-            for i in 0..pages.listed {
-                let page = buffer + done + (i as u64 + 1) * PAGE as u64;
-                self.hw.store(LIST + i * 8, &page.to_le_bytes());
+            if count != 0 {
+                self.ring(false);
             }
-            let count = (part / block) as u32;
-            let command = entry(drive.nsid, lba + done / block, count, pages.first, pages.second);
-            self.io_command_within(command, left)?;
-            done += part;
+            let Some(first) = self.flight.first_extent() else {
+                return failed.map_or(Ok(()), Err);
+            };
+            self.reap(&mut failed).map_err(at(first))?;
         }
-        Ok(())
+    }
+
+    /// Stages the command for `part` bytes of `extent`, `done` bytes in, with
+    /// its page list in the page of its own slot.
+    fn stage_part(
+        &mut self,
+        drive: &Drive,
+        extent: &Extent,
+        done: u64,
+        part: u64,
+        cid: u16,
+        entry: fn(u32, u64, u32, u64, u64) -> IoEntry,
+    ) -> Result<(), Error> {
+        let block = u64::from(drive.block_bytes);
+        let (list, buffer) = (LISTS + slot_of(cid) * PAGE, extent.buffer + done);
+        let pages = prps(buffer, part, self.iova + list as u64).ok_or(Error::Invalid)?;
+        for i in 0..pages.listed {
+            let page = buffer + (i as u64 + 1) * PAGE as u64;
+            self.hw.store(list + i * 8, &page.to_le_bytes());
+        }
+        let command = entry(drive.nsid, extent.lba + done / block, (part / block) as u32, pages.first, pages.second);
+        let permitted = permit(Submission::Io(&command), &self.context());
+        self.stage(false, permitted, &command.bytes(cid))
     }
 
     /// Reads `bytes` bytes from block `lba` into the buffer.
     pub fn read(&mut self, lba: u64, bytes: u64, buffer: u64) -> Result<(), Error> {
-        self.transfer(lba, bytes, buffer, IoEntry::read)
+        self.transfer(&[Extent { lba, bytes, buffer }], 1, IoEntry::read).map_err(|e| e.why)
+    }
+
+    /// Reads every extent, with at most `depth` commands in flight (1 to
+    /// [`DEPTH_MAX`]; the drive's queue may allow fewer). Extents that share a
+    /// byte of the buffer are `Invalid`: the drive writes them in any order.
+    pub fn read_many(&mut self, extents: &[Extent], depth: usize) -> Result<(), BatchError> {
+        for (i, a) in extents.iter().enumerate() {
+            let shares = |b: &Extent| a.buffer < b.buffer.saturating_add(b.bytes) && b.buffer < a.buffer.saturating_add(a.bytes);
+            if extents[..i].iter().any(shares) {
+                return Err(BatchError { extent: i, why: Error::Invalid });
+            }
+        }
+        self.transfer(extents, depth, IoEntry::read)
     }
 
     /// Writes `bytes` bytes to block `lba` from the buffer. The gate judges
@@ -515,7 +732,7 @@ impl<H: Hw> Controller<H> {
         if !self.gate.is_some_and(|gate| gate.matches(&drive) && gate.covers(lba, bytes / block)) {
             return Err(Error::Refused);
         }
-        self.transfer(lba, bytes, buffer, IoEntry::write)
+        self.transfer(&[Extent { lba, bytes, buffer }], 1, IoEntry::write).map_err(|e| e.why)
     }
 
     /// Makes completed writes durable.
@@ -572,8 +789,9 @@ impl<H: Hw> Controller<H> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
-    use crate::fake::Fake;
+    use crate::fake::{Fake, Fault, Random};
 
     /// The clients' waits stay strictly longer than every wait this driver makes
     /// (a Flush between the old 15 s and 30 s used to fail the pool while the
@@ -643,6 +861,241 @@ mod tests {
         fn collect_in(mut self) -> [u64; 4] {
             core::array::from_fn(|_| self.next().unwrap())
         }
+    }
+
+    /// `count` extents of `pages` pages each, apart on the drive and in memory.
+    fn spread(count: usize, pages: u64) -> std::vec::Vec<Extent> {
+        let bytes = pages * PAGE as u64;
+        (0..count as u64).map(|i| Extent { lba: i * 8 * pages, bytes, buffer: BUFFER + i * bytes }).collect()
+    }
+
+    fn deep(seed: u64) -> Controller<Fake> {
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().reorder = Some(Random::new(seed));
+        c
+    }
+
+    #[test]
+    fn many_reads_complete_in_any_order_through_the_wrapping_queue() {
+        for seed in 1..60 {
+            let mut c = deep(seed);
+            // 1 to 12 pages: no list, a second pointer, lists, and MDTS splits.
+            for round in 0..12 {
+                let extents = spread(40, round % 12 + 1);
+                let from = c.hw().io.len();
+                c.read_many(&extents, DEPTH_MAX).unwrap();
+                // Each page of each extent once, from the right block, by
+                // lists read as late as the completion.
+                let mut moved = std::vec::Vec::new();
+                for n in from..c.hw().io.len() {
+                    let (op, lba, count) = c.hw().io[n];
+                    assert_eq!(op, 2);
+                    let pages = c.hw().pages[n].clone();
+                    assert_eq!(pages.len(), count as usize / 8);
+                    moved.extend(pages.iter().enumerate().map(|(i, &page)| (lba + i as u64 * 8, page)));
+                }
+                let wanted: std::vec::Vec<_> = extents
+                    .iter()
+                    .flat_map(|e| (0..e.bytes / 4096).map(|i| (e.lba + i * 8, e.buffer + i * 4096)))
+                    .collect();
+                assert_eq!(moved, wanted);
+            }
+            assert_eq!(c.hw().deepest, DEPTH_MAX);
+            assert!(!c.hw().completed.is_sorted(), "nothing was reordered");
+        }
+    }
+
+    #[test]
+    fn the_depth_asked_for_is_the_most_in_flight_and_a_wave_has_one_doorbell() {
+        for depth in [0, 1, 2, 5, 16, 100] {
+            let mut c = deep(7);
+            c.read_many(&spread(30, 1), depth).unwrap();
+            let most = depth.clamp(1, DEPTH_MAX);
+            assert_eq!(c.hw().deepest, most);
+            assert_eq!(c.hw().tails[0], most as u32);
+            assert!(c.hw().tails.len() <= 30);
+        }
+        // No extents, no command.
+        let mut c = deep(7);
+        assert_eq!(c.read_many(&[], 4), Ok(()));
+        assert!(c.hw().tails.is_empty());
+    }
+
+    #[test]
+    fn every_wave_has_one_doorbell() {
+        // In order and at once: each wave is done when the next is made.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.read_many(&spread(40, 1), 8).unwrap();
+        assert_eq!(c.hw().tails, [8, 16, 24, 0, 8]);
+    }
+
+    #[test]
+    fn queues_of_any_size_wrap_without_overflow() {
+        for mqes in [1u32, 2, 3, 4, 7, 14, 15, 16, 17, 30, 31, 63, 65535] {
+            for seed in 1..15 {
+                for reorder in [false, true] {
+                    let mut fake = Fake::new();
+                    fake.mqes = mqes;
+                    let (mut c, _) = start(fake, None).unwrap();
+                    if reorder {
+                        c.hw().reorder = Some(Random::new(seed));
+                    }
+                    for _ in 0..6 {
+                        c.read_many(&spread(40, 9), DEPTH_MAX).unwrap();
+                        c.read(0, 512, BUFFER).unwrap();
+                        c.flush().unwrap();
+                    }
+                    if reorder {
+                        assert_eq!(c.hw().deepest, DEPTH_MAX.min(mqes as usize));
+                    }
+                    let entries = (mqes + 1).min(IO_ENTRIES);
+                    assert!(c.hw().tails.iter().all(|&tail| tail < entries));
+                    assert_eq!(c.hw().completed.len(), c.hw().io.len());
+                }
+            }
+        }
+    }
+
+    /// Commands that go on completing do not excuse the one that never does.
+    #[test]
+    fn an_overdue_command_ends_a_call_that_is_still_moving() {
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().command_ns = 100_000_000;
+        c.hw().fault = Some((3, Fault::Drop));
+        let failed = c.read_many(&spread(400, 1), 8).unwrap_err();
+        assert_eq!(failed, BatchError { extent: 3, why: Error::Timeout });
+        // Five seconds of commands, not the thirty of the call's budget.
+        assert!(c.hw().io.len() < 70, "{} sent", c.hw().io.len());
+    }
+
+    #[test]
+    fn a_completion_nobody_asked_for_retires_at_depth() {
+        let (twice, other) = (Fault::Twice, Fault::Id(0x7773));
+        for fault in [twice, other, Fault::Queue(0), Fault::Queue(2), Fault::Head(32)] {
+            for seed in 1..40 {
+                let mut c = deep(seed);
+                c.hw().slow_disable = 3;
+                c.hw().fault = Some((9, fault));
+                let result = c.read_many(&spread(40, 3), DEPTH_MAX);
+                assert!(matches!(result, Err(BatchError { why: Error::Unusable(_), .. })), "{fault:?} {result:?}");
+                // Told to stop, and seen to have stopped, before the answer.
+                assert_eq!((c.hw().cc & CC_EN, c.hw().csts & RDY), (0, 0));
+                let sent = c.hw().io.len();
+                assert_eq!(c.read(0, 512, BUFFER), Err(Error::Gone));
+                assert_eq!(c.read_many(&spread(2, 1), 2).unwrap_err().why, Error::Gone);
+                assert_eq!(c.hw().io.len(), sent);
+            }
+        }
+    }
+
+    #[test]
+    fn one_lost_command_retires_the_controller_while_others_complete() {
+        for seed in 1..40 {
+            let mut c = deep(seed);
+            c.hw().fault = Some((3, Fault::Drop));
+            let from = c.hw().now();
+            let failed = c.read_many(&spread(64, 3), DEPTH_MAX).unwrap_err();
+            assert_eq!(failed, BatchError { extent: 3, why: Error::Timeout });
+            let waited = c.hw().now() - from;
+            assert!((PATIENCE_NS..PATIENCE_NS + 3_000_000_000).contains(&waited), "{waited}");
+            assert_eq!(c.hw().csts & RDY, 0);
+            assert!(c.flight.is_empty());
+        }
+        let mut c = deep(1);
+        c.hw().fault = Some((3, Fault::Drop));
+        c.hw().never_disables = true;
+        assert_eq!(c.read_many(&spread(20, 1), 8).unwrap_err().why, Error::Stuck);
+    }
+
+    #[test]
+    fn a_failed_command_stops_the_posting_and_the_rest_is_waited_for() {
+        for seed in 1..40 {
+            let mut c = deep(seed);
+            c.hw().fault = Some((5, Fault::Status(0x281)));
+            let failed = c.read_many(&spread(64, 1), 8).unwrap_err();
+            assert_eq!(failed, BatchError { extent: 5, why: Error::Status(0x281) });
+            // Every command sent was completed, those below it among them.
+            let (sent, done) = (c.hw().io.len(), c.hw().completed.len());
+            assert_eq!(sent, done);
+            assert!(sent < 64);
+            // The controller goes on.
+            c.hw().fault = None;
+            c.read_many(&spread(20, 1), 8).unwrap();
+        }
+        // All fail: the lowest extent is the one named, whatever came first.
+        for seed in 1..40 {
+            let mut c = deep(seed);
+            c.hw().status = 2;
+            assert_eq!(c.read_many(&spread(16, 1), 16).unwrap_err().extent, 0);
+        }
+    }
+
+    #[test]
+    fn a_bad_extent_anywhere_sends_nothing() {
+        let good = spread(20, 2);
+        let bad = [
+            (Extent { lba: 4095, ..good[7] }, Error::Refused),
+            (Extent { lba: u64::MAX, ..good[7] }, Error::Invalid),
+            (Extent { bytes: 0, ..good[7] }, Error::Invalid),
+            (Extent { bytes: 700, ..good[7] }, Error::Invalid),
+            (Extent { bytes: MOST + 4096, buffer: 0x4000_0000, ..good[7] }, Error::Invalid),
+            (Extent { buffer: BUFFER + 0x100_0200, ..good[7] }, Error::Invalid),
+            (Extent { buffer: good[6].buffer + 4096, ..good[7] }, Error::Invalid),
+        ];
+        for (extent, why) in bad {
+            let mut c = deep(3);
+            let mut extents = good.clone();
+            extents[7] = extent;
+            assert_eq!(c.read_many(&extents, 16), Err(BatchError { extent: 7, why }));
+            assert!(c.hw().tails.is_empty() && c.hw().io.is_empty());
+            c.read_many(&good, 16).unwrap();
+        }
+    }
+
+    /// Admission and the gate agree, so this cannot happen from outside; if
+    /// they ever did not, nothing of the wave would be sent.
+    #[test]
+    fn an_entry_the_gate_refuses_takes_its_whole_wave_back() {
+        fn odd(nsid: u32, lba: u64, count: u32, a: u64, b: u64) -> IoEntry {
+            if lba == 5 * 8 { IoEntry::new(0x08, nsid) } else { IoEntry::read(nsid, lba, count, a, b) }
+        }
+        let mut c = deep(3);
+        c.read(0, 512, BUFFER).unwrap();
+        let tails = c.hw().tails.clone();
+        // Extents 0 to 4 were taken back with it, so none of them was done.
+        let refused = |extent| Err(BatchError { extent, why: Error::Refused });
+        assert_eq!(c.transfer(&spread(20, 1), 16, odd), refused(0));
+        assert_eq!(c.hw().tails, tails);
+        // In a later wave: what was sent before is waited for.
+        c.hw().reorder = None;
+        assert_eq!(c.transfer(&spread(20, 1), 4, odd), refused(4));
+        assert_eq!(c.hw().io.len(), 1 + 4);
+        assert_eq!(c.hw().completed.len(), 1 + 4);
+        c.read_many(&spread(20, 1), 16).unwrap();
+        assert!(c.hw().io.iter().all(|io| io.0 == 2));
+    }
+
+    #[test]
+    fn nothing_is_sent_beside_a_command_left_in_flight() {
+        let mut c = deep(1);
+        c.flight.take(0, u64::MAX).unwrap();
+        assert!(matches!(c.flush(), Err(Error::Unusable(_))));
+        assert!(c.hw().io.is_empty());
+        assert_eq!(c.hw().cc & CC_EN, 0);
+        let mut c = deep(1);
+        c.flight.take(0, u64::MAX).unwrap();
+        assert!(matches!(c.read_many(&spread(2, 1), 2).unwrap_err().why, Error::Unusable(_)));
+        assert!(c.hw().io.is_empty());
+    }
+
+    #[test]
+    fn a_silent_drive_holds_a_deep_call_to_the_same_wait() {
+        let mut c = deep(1);
+        c.hw().silent = true;
+        let from = c.hw().now();
+        assert_eq!(c.read_many(&spread(64, 8), 16).unwrap_err(), BatchError { extent: 0, why: Error::Timeout });
+        let waited = c.hw().now() - from;
+        assert!((PATIENCE_NS..PATIENCE_NS + 2_000_000_000).contains(&waited), "{waited}");
     }
 
     #[test]

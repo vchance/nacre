@@ -145,6 +145,10 @@ impl IoEntry {
 pub struct Completion {
     /// Dword 0, specific to the command.
     pub result: u32,
+    /// How far the controller has read the submission queue.
+    pub sq_head: u16,
+    /// The submission queue the command came from.
+    pub sq_id: u16,
     /// The command it completes.
     pub cid: u16,
     /// The phase tag.
@@ -160,6 +164,8 @@ impl Completion {
         let last = word(12);
         Completion {
             result: word(0),
+            sq_head: word(8) as u16,
+            sq_id: (word(8) >> 16) as u16,
             cid: last as u16,
             phase: last & 1 << 16 != 0,
             status: (last >> 17 & 0x7ff) as u16,

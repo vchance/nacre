@@ -179,6 +179,65 @@ impl Pool {
     }
 }
 
+/// Depths the probe reads at (`docs/design-s4-queue-depth.md` section 11).
+pub const PROBE_DEPTHS: [usize; 5] = [1, 2, 4, 8, 16];
+/// Passes over the blocks of a shape: one that is not timed, so that no depth
+/// is the first to touch them, one at each depth, and depth 1 again, which says
+/// how much of a difference was the drive warming up.
+pub const PROBE_PASSES: usize = PROBE_DEPTHS.len() + 2;
+/// Reads given to the driver at once by the probe, at most.
+pub const PROBE_BATCH: usize = 64;
+
+/// One kind of read the probe times, over the start of the Pearl window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    /// Bytes of one read.
+    pub bytes: u64,
+    /// Bytes of a pass, at most: a smaller window gives a shorter one.
+    pub most: u64,
+    /// The reads of a pass in a fixed scattered order, not one after another.
+    pub scattered: bool,
+}
+
+/// What the probe times, each at every depth.
+pub const PROBE_SHAPES: [Shape; 4] = [
+    Shape { bytes: 64 << 10, most: 128 << 20, scattered: false },
+    Shape { bytes: 64 << 10, most: 128 << 20, scattered: true },
+    Shape { bytes: 4 << 10, most: 16 << 20, scattered: false },
+    Shape { bytes: 4 << 10, most: 16 << 20, scattered: true },
+];
+
+impl Shape {
+    /// Reads of one pass over a window: a power of two, or 0 if none fits.
+    pub fn reads(&self, pool: &Pool, block_bytes: u32) -> u64 {
+        let room = u128::from(pool.count) * u128::from(block_bytes);
+        let reads = room.min(u128::from(self.most)) as u64 / self.bytes;
+        if reads == 0 { 0 } else { 1 << reads.ilog2() }
+    }
+
+    /// Where the `n`th of `reads` reads is, counted in reads from the start of
+    /// the window. Each place comes once in a pass.
+    pub fn place(&self, n: u64, reads: u64) -> u64 {
+        if !self.scattered || reads < 4 {
+            return n;
+        }
+        // Every step can be undone modulo a power of two.
+        let (mask, half) = (reads - 1, reads.ilog2().div_ceil(2));
+        let mut x = n & mask;
+        for odd in [0x9e37_79b1u64, 0x85eb_ca6b] {
+            x = x.wrapping_mul(odd).wrapping_add(odd >> 7) & mask;
+            x ^= x >> half;
+        }
+        x
+    }
+}
+
+/// Drive blocks the whole probe reads.
+pub fn probe_blocks(pool: &Pool, block_bytes: u32) -> u64 {
+    let pass = |s: &Shape| s.reads(pool, block_bytes) * (s.bytes / u64::from(block_bytes));
+    PROBE_SHAPES.iter().map(pass).sum::<u64>() * PROBE_PASSES as u64
+}
+
 impl Plan {
     /// The ranges.
     pub fn ranges(&self) -> &[Range] {
@@ -780,6 +839,31 @@ impl fmt::Display for Capabilities {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_probe_pass_reads_each_place_once_and_inside_the_window() {
+        extern crate std;
+        for (blocks, block) in [(0u64, 512u32), (7, 512), (8, 512), (100, 512), (1000, 4096), (65536, 512), (1 << 30, 512)] {
+            let pool = super::Pool { partition: 4, first: 2048, count: blocks };
+            let mut total = 0;
+            for shape in super::PROBE_SHAPES {
+                let reads = shape.reads(&pool, block);
+                assert!(reads * shape.bytes <= shape.most.min(blocks * u64::from(block)));
+                let mut seen = std::vec![false; reads as usize];
+                let mut steps = 0;
+                for n in 0..reads {
+                    let at = shape.place(n, reads);
+                    assert!(!core::mem::replace(&mut seen[at as usize], true));
+                    steps += u64::from(n > 0 && at == shape.place(n - 1, reads) + 1);
+                }
+                if shape.scattered && reads > 64 {
+                    assert!(steps < reads / 16, "{steps} of {reads} follow on");
+                }
+                total += reads * shape.bytes / u64::from(block) * 7;
+            }
+            assert_eq!(total, super::probe_blocks(&pool, block));
+        }
+    }
+
     use super::*;
     extern crate std;
     use std::string::String;

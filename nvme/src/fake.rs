@@ -8,11 +8,54 @@ use alloc::vec::Vec;
 
 use crate::controller::{Hw, PAGE, QUEUE_PAGES};
 
+/// A small seeded generator (xorshift).
+pub struct Random(u64);
+
+impl Random {
+    pub fn new(seed: u64) -> Random {
+        Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    pub fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 16) % limit as u64) as usize
+    }
+}
+
+/// What goes wrong with one I/O command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Its completion is written twice.
+    Twice,
+    /// Its completion has this command id instead.
+    Id(u16),
+    /// Its completion names this submission queue.
+    Queue(u16),
+    /// Its completion says the queue was read this far.
+    Head(u16),
+    /// It is never completed.
+    Drop,
+    /// It fails with this status.
+    Status(u16),
+}
+
+/// An I/O command fetched and not completed.
+struct Pending {
+    /// Its place in `Fake::io`.
+    number: usize,
+    words: [u32; 16],
+}
+
 const IOVA: u64 = 0x1000_0000;
 
 pub struct Fake {
     pub cc: u32,
     pub csts: u32,
+    /// `CAP.MQES`: the largest queue, less one.
+    pub mqes: u32,
+    aqa: u32,
     memory: Vec<u8>,
     clock: u64,
     queues: [FakeQueue; 2],
@@ -46,6 +89,23 @@ pub struct Fake {
     pub nsid: u8,
     pub lbads: u8,
     pub blocks: u64,
+    /// With a generator, I/O commands complete while the driver idles, some at
+    /// a time, in any order. Without, at the doorbell and in order.
+    pub reorder: Option<Random>,
+    pending: Vec<Pending>,
+    /// What goes wrong with the I/O command of this number.
+    pub fault: Option<(usize, Fault)>,
+    /// The pages each I/O command moved, by its number, as its pointers and
+    /// its list said when it completed.
+    pub pages: Vec<Vec<u64>>,
+    /// The numbers of the I/O commands in the order they completed.
+    pub completed: Vec<usize>,
+    /// Values written to the I/O submission doorbell.
+    pub tails: Vec<u32>,
+    /// The most I/O commands held at once.
+    pub deepest: usize,
+    /// How far the driver has read the I/O completion queue.
+    io_seen: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -63,6 +123,8 @@ impl Fake {
         Fake {
             cc: 0,
             csts: 0,
+            mqes: 63,
+            aqa: 0,
             memory: vec![0xaa; QUEUE_PAGES * PAGE],
             clock: 0,
             queues: [FakeQueue::default(); 2],
@@ -87,6 +149,14 @@ impl Fake {
             nsid: 1,
             lbads: 9,
             blocks: 4096,
+            reorder: None,
+            pending: Vec::new(),
+            fault: None,
+            pages: Vec::new(),
+            completed: Vec::new(),
+            tails: Vec::new(),
+            deepest: 0,
+            io_seen: 0,
         }
     }
 
@@ -101,30 +171,85 @@ impl Fake {
             let words: [u32; 16] = core::array::from_fn(|i| self.word(at + i * 4));
             q.head = (q.head + 1) % q.entries;
             let opcode = words[0] as u8;
+            self.queues[number] = q;
             if number == 0 {
                 self.admin(opcode, &words);
+                self.complete(0, (words[0] >> 16) as u16, 0, q.head as u16, 0);
             } else {
+                assert!(opcode != 0 || self.pending.is_empty(), "a Flush beside another command");
+                assert!(self.pending.iter().all(|p| p.words[0] >> 16 != words[0] >> 16), "two commands with one id");
                 let lba = u64::from(words[10]) | u64::from(words[11]) << 32;
                 let count = (words[12] & 0xffff) + 1;
                 self.clock += self.command_ns;
+                self.pending.push(Pending { number: self.io.len(), words });
                 self.io.push((opcode, lba, count));
-                if words[8] as usize == IOVA as usize + 4 * PAGE {
-                    self.list = core::array::from_fn(|i| {
-                        u64::from(self.word(4 * PAGE + i * 8)) | u64::from(self.word(4 * PAGE + i * 8 + 4)) << 32
-                    });
+                self.deepest = self.deepest.max(self.pending.len());
+                if self.reorder.is_none() {
+                    self.finish(self.pending.len() - 1);
                 }
             }
-            let status = if number == 1 { self.status } else { 0 };
-            let entry = q.cq + q.tail as usize * 16;
-            self.memory[entry..entry + 12].fill(0);
-            let last = words[0] >> 16 | q.phase << 16 | u32::from(status) << 17;
-            self.memory[entry + 12..entry + 16].copy_from_slice(&last.to_le_bytes());
-            q.tail = (q.tail + 1) % q.entries;
-            if q.tail == 0 {
-                q.phase ^= 1;
-            }
+            q = self.queues[number];
         }
         self.queues[number] = q;
+    }
+
+    /// Completes the I/O command at `at` of those held, or does what the fault
+    /// chosen for it says.
+    fn finish(&mut self, at: usize) {
+        let fault = self.fault.filter(|f| f.0 == self.pending[at].number).map(|f| f.1);
+        if fault == Some(Fault::Drop) {
+            return;
+        }
+        let Pending { number, words } = self.pending.remove(at);
+        // The list is read as late as a drive may read it.
+        let pages = self.pages_of(&words);
+        self.pages.resize(self.pages.len().max(number + 1), Vec::new());
+        self.pages[number] = pages;
+        self.completed.push(number);
+        let (mut cid, mut queue, mut head, mut status) =
+            ((words[0] >> 16) as u16, 1, self.queues[1].head as u16, self.status);
+        match fault {
+            Some(Fault::Id(other)) => cid = other,
+            Some(Fault::Queue(other)) => queue = other,
+            Some(Fault::Head(other)) => head = other,
+            Some(Fault::Status(other)) => status = other,
+            _ => {}
+        }
+        self.complete(1, cid, queue, head, status);
+        if fault == Some(Fault::Twice) {
+            self.complete(1, cid, queue, head, status);
+        }
+    }
+
+    fn pages_of(&mut self, words: &[u32; 16]) -> Vec<u64> {
+        let pointer = |i: usize| u64::from(words[i]) | u64::from(words[i + 1]) << 32;
+        let bytes = ((words[12] & 0xffff) as usize + 1) << self.lbads;
+        let (first, second) = (pointer(6), pointer(8));
+        let mut pages = vec![first];
+        if (IOVA..IOVA + (QUEUE_PAGES * PAGE) as u64).contains(&second) {
+            let list = (second - IOVA) as usize;
+            for i in 0..bytes.div_ceil(PAGE) - 1 {
+                pages.push(u64::from(self.word(list + i * 8)) | u64::from(self.word(list + i * 8 + 4)) << 32);
+            }
+            self.list = core::array::from_fn(|i| pages.get(i + 1).copied().unwrap_or(0));
+        } else if second != 0 {
+            pages.push(second);
+        }
+        pages
+    }
+
+    fn complete(&mut self, number: usize, cid: u16, queue: u16, head: u16, status: u16) {
+        let q = &mut self.queues[number];
+        assert!(number == 0 || (q.tail + 1) % q.entries != self.io_seen, "the completion queue is full");
+        let entry = q.cq + q.tail as usize * 16;
+        let last = u32::from(cid) | q.phase << 16 | u32::from(status) << 17;
+        q.tail = (q.tail + 1) % q.entries;
+        if q.tail == 0 {
+            q.phase ^= 1;
+        }
+        self.memory[entry..entry + 8].fill(0);
+        self.memory[entry + 8..entry + 12].copy_from_slice(&(u32::from(head) | u32::from(queue) << 16).to_le_bytes());
+        self.memory[entry + 12..entry + 16].copy_from_slice(&last.to_le_bytes());
     }
 
     fn admin(&mut self, opcode: u8, words: &[u32; 16]) {
@@ -162,8 +287,8 @@ impl Fake {
 impl Hw for Fake {
     fn read32(&mut self, offset: usize) -> u32 {
         match offset {
-            // MQES 63, TO 2 (1 s), the NVM command set.
-            0x00 => 63 | 2 << 24,
+            // TO 2 (1 s), the NVM command set.
+            0x00 => self.mqes | 2 << 24,
             0x04 => 1 << 5,
             0x14 => self.cc,
             0x1c => {
@@ -198,7 +323,7 @@ impl Hw for Fake {
                     } else if !self.never_ready {
                         self.csts = 1;
                     }
-                    let entries = 16;
+                    let entries = (self.aqa & 0xfff) + 1;
                     self.queues[0] = FakeQueue {
                         sq: (self.asq - IOVA) as usize,
                         cq: (self.acq - IOVA) as usize,
@@ -207,6 +332,7 @@ impl Hw for Fake {
                         ..FakeQueue::default()
                     };
                     self.queues[1] = FakeQueue::default();
+                    self.io_seen = 0;
                 } else if value & 1 == 0 {
                     if self.never_disables && self.csts & 1 != 0 {
                         // RDY stays.
@@ -217,13 +343,18 @@ impl Hw for Fake {
                     }
                 }
             }
+            0x24 => self.aqa = value,
             0x28 => {
                 self.disabled_before_queues = self.cc & 1 == 0 && self.csts & 1 == 0;
                 self.asq = u64::from(value);
             }
             0x30 => self.acq = u64::from(value),
             0x1000 => self.run(0, value),
-            0x1008 => self.run(1, value),
+            0x1008 => {
+                self.tails.push(value);
+                self.run(1, value);
+            }
+            0x100c => self.io_seen = value,
             _ => {}
         }
     }
@@ -242,5 +373,15 @@ impl Hw for Fake {
 
     fn idle(&mut self, _deadline: u64, turn: u32) {
         self.clock += 1_000_000 << turn.min(10);
+        let Some(mut random) = self.reorder.take() else { return };
+        if !self.silent {
+            for _ in 0..random.below(4).min(self.pending.len()) {
+                if !self.pending.is_empty() {
+                    let at = random.below(self.pending.len());
+                    self.finish(at);
+                }
+            }
+        }
+        self.reorder = Some(random);
     }
 }
