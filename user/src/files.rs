@@ -113,11 +113,14 @@ pub mod wiring {
 /// How often a request is made again that was answered `LATER`.
 const LATER_TRIES: u32 = 50;
 
-/// Waits for `ns` nanoseconds, or not at all if there is nothing to wait on.
-fn pause(ns: u64) {
+/// Waits until `then`, on the processor if there is nothing to wait on.
+fn pause(then: u64) {
     if let Ok(never) = create_notification(BUDGET) {
-        let _ = wait_until(never, u64::MAX, clock().saturating_add(ns));
+        let _ = wait_until(never, u64::MAX, then);
         let _ = delete(never);
+    }
+    while clock() < then {
+        core::hint::spin_loop();
     }
 }
 
@@ -468,11 +471,18 @@ impl Session {
     /// back. What the answer left in the buffer is read with `fetch`.
     ///
     /// The answer `LATER` is not passed on: the request is made again after the
-    /// next checkpoint, for a second at the most (`docs/design-storage-fairness.md`).
+    /// next checkpoint, for about a second at the most and not past the session's
+    /// deadline (`docs/design-storage-fairness.md`).
     pub fn request(&mut self, label: u32, words: [u64; 4], input: &[u8]) -> Result<[u64; 4], Error> {
         for _ in 0..LATER_TRIES {
             match self.request_once(label, words, input) {
-                Err(Error::Status(status::LATER)) => pause(CHECKPOINT_GAP_NS),
+                Err(Error::Status(status::LATER)) => {
+                    let then = clock().saturating_add(CHECKPOINT_GAP_NS);
+                    if then >= self.deadline {
+                        return Err(Error::Status(status::LATER));
+                    }
+                    pause(then);
+                }
                 answer => return answer,
             }
         }

@@ -356,13 +356,14 @@ fn new_files_far_apart_count_as_leaves() {
     }
 }
 
-/// So do names in folders that were there.
+/// So do names in folders that were there, and twice: a client chooses where they
+/// go, and there they may split leaves or need nodes above that no other shares.
 #[test]
 fn names_in_many_folders_count() {
     for version in [1, 2] {
         let mut rig = Rig::of_format(version);
         let (greedy, normal) = (rig.open(capped(GREEDY, 1)), rig.open(NORMAL));
-        for n in 0..300 {
+        for n in 0..150 {
             let folder = rig.ok(normal, op::CREATE, [ROOT_HANDLE, 0, 11, kind::DIR], format!("folder {n:04}").as_bytes());
             let file = rig.ok(normal, op::CREATE, [folder, 0, 3, kind::FILE], b"old");
             for handle in [file, folder] {
@@ -370,7 +371,7 @@ fn names_in_many_folders_count() {
             }
         }
         let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
-        for n in 0..300 {
+        for n in 0..150 {
             let folder = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, txn, 11, 0], format!("folder {n:04}").as_bytes());
             let file = rig.ok(greedy, op::CREATE, [folder, txn, 3, kind::FILE], b"new");
             for handle in [file, folder] {

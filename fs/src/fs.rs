@@ -1141,8 +1141,10 @@ impl<D: BlockDevice> Fs<D> {
                     begins + trees * 2 * (k.len() + v.len() + ITEM) as u64
                 }
                 Over::Data(_) if created(&object) => chunk,
-                // A name is in one tree only.
-                Over::Put(_) | Over::Gone if kind == item::ENTRY => NODE as u64,
+                // A name is in one tree only. Names may be long, and a client chooses
+                // where in a large folder they go: beside the leaf it can take the
+                // other half of a split, or a node above that no other shares.
+                Over::Put(_) | Over::Gone if kind == item::ENTRY => 2 * NODE as u64,
                 // Those taken away from a file are side by side, and the leaf of
                 // its record is counted beside them.
                 Over::Gone if kind == item::CHUNK => chunk,

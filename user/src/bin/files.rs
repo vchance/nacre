@@ -2830,7 +2830,7 @@ fn greedy() -> Result<(), Refused> {
     let stored = free.saturating_sub(other.info()?[2]) * 4;
     let cap = u64::from(wiring::GREEDY_MIB) << 10;
     let right = matches!(refused, Some(user::files::Error::Status(status::NO_SPACE)));
-    if !right || made < 50 || stored > 2 * cap {
+    if !right || made < 5 || !(cap / 4..=2 * cap).contains(&stored) {
         println!("filegreedy: WRONG, {made} files and {stored} KiB with a cap of {cap} KiB, then {refused:?}");
         return Ok(());
     }

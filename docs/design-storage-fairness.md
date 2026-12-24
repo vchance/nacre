@@ -20,7 +20,9 @@ change the badge of the capability it holds.
 - A commit counts the blocks of its content. The nodes of the trees are counted
   when a checkpoint has written them: all it wrote, but no more than the grant's own
   changes can have needed. That most is a path of each tree and a leaf of each for
-  every item changed, but one leaf for a name, which is in one tree only. Objects
+  every item changed. A name is in one tree only, but counts as two leaves in either
+  format: far apart in a large folder of long names, each can split a leaf or need a
+  node above for itself. Objects
   that a transaction makes with one number after the other lie side by side, so they
   count twice their bytes and one leaf of each tree for each such run. Numbers are
   given out before the commit, so what another transaction makes in between ends the
@@ -38,8 +40,10 @@ change the badge of the capability it holds.
   can be split. So about twice the cap is the most, and three times with removals.
   Measured with a cap of 2 MiB: single changes ended at 1.0 to 1.2 times, removals at
   2.1. A large transaction may be refused that would have fitted: 1 MiB allows about
-  60 files changed in one (in format 2 half as many), or 50 small files made, and 16
-  MiB about 970 made.
+  60 files changed in one (in format 2 half as many), or 30 small files made, and 16
+  MiB about 500 made; more in a folder made with them. The worst found, with names
+  spread over a folder of 30,000 long ones, was 2.05 times the cap, and 3.0 with
+  removals.
 - `user::files` asks again by itself on `LATER`, every 20 ms and for about a second.
   This is not the retry that `docs/design-restart.md` forbids (decision 6): there
   no answer came and the change may have been made, here the service answered that
