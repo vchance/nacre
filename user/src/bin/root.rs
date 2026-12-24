@@ -7,6 +7,8 @@
 #![no_std]
 #![no_main]
 
+use core::cell::Cell;
+
 use abi::boot::{CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, INFO_SLOT, SEED_SLOT};
 use user::boot::Boot;
 use user::device_memory;
@@ -774,9 +776,8 @@ fn seeds_erased(boot: &Boot) {
     }
 }
 
-/// Starts the console and the shell (docs/terminal.md). The shell gets the
-/// images, in the slots the boot information names, and the console.
-fn interactive(boot: &Boot) -> Result<(), &'static str> {
+/// Starts the console (docs/terminal.md): the endpoint it serves.
+fn start_console(boot: &Boot) -> Result<u64, &'static str> {
     use user::link::console::{self, Argument};
     #[cfg(target_arch = "aarch64")]
     seeds_erased(boot);
@@ -819,21 +820,76 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
         &capabilities[..count],
         CONSOLE_PAGES,
     )
-    .ok_or("no console")?;
+    .ok_or("no console")
+    .and_then(|console| delete(console).map_err(|_| "could not delete"))?;
+    // The console holds its own; a kernel that goes on to serve a disk needs
+    // the slots.
+    for held in &capabilities[1..count] {
+        delete(held.from).map_err(|_| "could not delete")?;
+    }
+    Ok(service)
+}
+
+/// What the shell may do with files: read, write, look up, list, create and
+/// remove, but no history, policy, mapping or passing on (`nacre_fs::Rights`);
+/// and a number above them, which tells clients apart.
+const SHELL_GRANT: u64 = 0x2_0000 | 0b111_1011;
+
+/// Starts the shell on the console's endpoint and gives it the images, in the
+/// slots the boot information names, and with `files` a grant of the file
+/// service (`docs/design-shell-files.md`): its domain.
+fn start_shell(boot: &Boot, service: u64, files: Option<u64>) -> Result<u64, &'static str> {
     // The information, the console and the images.
     let mut capabilities = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); abi::SLOTS - 1];
     capabilities[1] = give(service, user::link::shell::CONSOLE, SEND | GRANT, 0);
     let mut count = 2;
+    if let Some(grants) = files {
+        capabilities[count] = give(grants, user::link::shell::FILES, SEND | GRANT, SHELL_GRANT);
+        count += 1;
+    }
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "store", "files"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
         count += 1;
     }
-    start(boot, "shell", 0, &capabilities[..count], SHELL_PAGES).ok_or("no shell")?;
+    let argument = if files.is_some() { user::link::shell::WITH_FILES } else { 0 };
+    let shell = start(boot, "shell", argument, &capabilities[..count], SHELL_PAGES).ok_or("no shell")?;
+    delete(service).map_err(|_| "could not delete")?;
+    // Room to supervise the disk: a service that is started anew takes four
+    // slots on the way.
+    forget_images(boot, &["shell", "demo", "crash"])?;
+    println!("root: {} slots are free beside the shell", user::slots::free());
+    Ok(shell)
+}
+
+/// Deletes the capabilities to images that are not started again, which unmaps
+/// them.
+fn forget_images(boot: &Boot, names: &[&str]) -> Result<(), &'static str> {
+    for (_, slot) in boot.entries().filter(|(name, _)| names.contains(name)) {
+        delete(slot).map_err(|_| "could not delete an image")?;
+    }
+    Ok(())
+}
+
+/// The console and the shell; with a `shell-files` kernel the disk, the file
+/// service on it and the shell as its client, for as long as the shell runs. A
+/// disk that cannot be used leaves a shell without files.
+fn interactive(boot: &Boot) -> Result<(), &'static str> {
+    let terminal = Cell::new(Some(start_console(boot)?));
+    forget_images(boot, &["console"])?;
+    if !boot.image("block").is_empty()
+        && let Err(what) = virtio(boot, &terminal)
+    {
+        println!("root: the disk's file system stopped: {what}");
+    }
+    if let Some(service) = terminal.take() {
+        println!("root: no file system; the shell starts without one");
+        start_shell(boot, service, None)?;
+    }
     Ok(())
 }
 
@@ -1001,13 +1057,15 @@ const LONGEST_PAUSE: u64 = 100_000_000;
 
 /// Starts the driver, the storage manager, the EFI updater, and the file
 /// service on the data partition.
-fn virtio(boot: &Boot) -> Result<(), &'static str> {
+/// `terminal` holds the console's endpoint when the client is to be the shell,
+/// which takes it.
+fn virtio(boot: &Boot, terminal: &Cell<Option<u64>>) -> Result<(), &'static str> {
     // The NVMe driver's endpoint, until the drive has been shut down: when
     // something fails on the way, the drive is still shut down before this
     // returns, so that a failed run does not end with power cut at a drive
     // with a volatile cache full.
     let mut asked = None;
-    let result = virtio_steps(boot, &mut asked);
+    let result = virtio_steps(boot, &mut asked, terminal);
     if let Some(endpoint) = asked
         && result.is_err()
     {
@@ -1016,7 +1074,7 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     result
 }
 
-fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str> {
+fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<u64>>) -> Result<(), &'static str> {
     use user::files::wiring;
     // The NVMe driver instead, where there is a function it may have
     // (docs/design-nvme.md). The EFI partition of such a disk is another
@@ -1047,7 +1105,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     // that may ask for `RANGE` and nothing else (not `SHUTDOWN`, not `RELEASE`).
     let range_cap = derive(driver_ep, SEND, nacre_blk::RANGE_BADGE).map_err(|_| "could not badge the driver for the storage manager's ranges")?;
     let manager = [
-        give(partitions, 2, SIGNAL, 0),
+        give(partitions, 2, SIGNAL, 1),
         give(store_cap, 0, SEND | GRANT, 0),
         give(client_ep, 1, RECEIVE, 0),
         give(range_cap, 3, SEND, 0),
@@ -1060,12 +1118,21 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     // each answered within `DRIVER_CALL_WAIT_NS` or failed; the first failure
     // ends its discovery. So one call at its longest, then the time to give up
     // and exit, bounds the wait; slow successes are not what this is for.
-    wait_until(partitions, 0, clock().saturating_add(2 * nacre_blk::DRIVER_CALL_WAIT_NS))
+    // It says 1; that it ended instead, which it does when there is no table to
+    // serve, is 2.
+    user::domain_notify(store, partitions, 2).map_err(|_| "could not ask to be told of the storage manager's end")?;
+    let said = wait_until(partitions, 0, clock().saturating_add(2 * nacre_blk::DRIVER_CALL_WAIT_NS))
         .map_err(|_| "storage manager did not finish partition discovery")?;
+    if said & 1 == 0 {
+        return Err("the storage manager found nothing to serve");
+    }
     delete(partitions).map_err(|_| "could not release storage readiness notification")?;
     let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
     let data_cap = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge the data partition")?;
-    let esp = if nvme {
+    // With the shell for a client nothing is tested or updated on the way: the
+    // first start only makes a pool on an empty partition.
+    let shell = terminal.get().is_some();
+    let esp = if nvme || shell {
         None
     } else {
         let esp = start(boot, "esp", 0, &[give(esp_cap, 0, SEND | GRANT, 0)], PAGES);
@@ -1085,6 +1152,29 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     ];
     let files = start_files(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
     delete(first_driver).map_err(|_| "could not release the file service's first capability")?;
+    if shell {
+        forget_images(boot, &["store"])?;
+        first_open(grants)?;
+        delete(esp_cap).map_err(|_| "virtio-blk could not delete")?;
+        domain_end(files).map_err(|_| "the file service did not end")?;
+        wait_ended(files, "the file service did not end")?;
+        delete(files).map_err(|_| "virtio-blk could not delete")?;
+        let range = take_range(data_cap);
+        domain_end(store).map_err(|_| "storage manager did not end")?;
+        wait_ended(store, "storage manager did not end")?;
+        // Its session and the file service's first, as below. The supervisor
+        // retries what fails here.
+        for badge in nacre_blk::FIRST_START_BADGES {
+            let _ = (0..2).any(|_| supervise_storage::release_session(driver_ep, badge));
+        }
+        for held in [store, client_ep, data_cap] {
+            delete(held).map_err(|_| "virtio-blk could not delete")?;
+        }
+        // Nothing here hands the driver back: this program ends when the shell
+        // does, which is never, and what a commit made durable stays so.
+        let first = driver.take().ok_or("no driver")?;
+        return supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range?, terminal).0;
+    }
     // The `storage-bench` kernel's marker: the client on the data partition
     // is the bench, not the boot counter (`docs/storage-bench.md`).
     let bench = !boot.image("sbench").is_empty();
@@ -1189,7 +1279,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
             // (`docs/restart-r5.md`). What is running comes back.
             let first = driver.take().ok_or("no driver")?;
             let (result, outcome) =
-                supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range);
+                supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range, terminal);
             driver = outcome.driver;
             again = Some(outcome.range);
             // A given-up pair closed the driver's endpoint: nothing to send a shutdown through.
@@ -1469,6 +1559,22 @@ fn nvme_there() -> bool {
     false
 }
 
+/// Waits until the first start of the file service serves, or has refused the
+/// partition: by then an empty one holds a pool. The question is an `OPEN` of a
+/// version there is none of, which opens nothing.
+fn first_open(grants: u64) -> Result<(), &'static str> {
+    let grant = derive(grants, SEND | GRANT, SHELL_GRANT).map_err(|_| "could not badge the file service")?;
+    let ask = Message::new(user::files::proto::op::OPEN, [u64::MAX, 0, 0, 0]);
+    let answer = call(grant, &ask, 0, clock().saturating_add(10 * VIRTIO_PATIENCE));
+    delete(grant).map_err(|_| "could not delete")?;
+    match answer {
+        // What a service without a pool says to every call.
+        Ok(answer) if answer.label == user::files::proto::status::FAILED => Err("the data partition was refused"),
+        Ok(_) => Ok(()),
+        Err(_) => Err("the file service did not start"),
+    }
+}
+
 /// `HANDOFF` on a badged storage-manager endpoint. The range capability.
 fn take_range(endpoint: u64) -> Result<u64, &'static str> {
     let message = Message::new(nacre_blk::op::HANDOFF, [0; 4]);
@@ -1557,7 +1663,7 @@ fn main(_: usize) {
     }
     // A kernel built with the `block` feature carries that image alone.
     if !boot.image("block").is_empty() {
-        if let Err(what) = virtio(&boot) {
+        if let Err(what) = virtio(&boot, &Cell::new(None)) {
             println!("root: WRONG, {what}");
         }
         return;

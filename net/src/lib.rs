@@ -20,6 +20,7 @@ pub mod arp;
 pub mod attach;
 pub mod arp_cache;
 pub mod checksum;
+pub mod client;
 pub mod dhcp;
 pub mod dns;
 pub mod ethernet;

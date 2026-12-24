@@ -1,7 +1,7 @@
 //! Parsing and the built-ins.
 
 use console::shell::{
-    Command, ERROR, EndError, PLAIN, PROMPT, ParseError, RunError, Shell, System, parse,
+    Command, ERROR, EndError, FileCommand, FileError, PLAIN, PROMPT, ParseError, RunError, Shell, System, parse, print_bytes,
 };
 use core::fmt::Write;
 
@@ -119,4 +119,98 @@ fn errors_and_the_prompt_are_coloured_around_their_text() {
         system.out,
         "\x1b[91munknown command; try help\x1b[0m\n\x1b[1;32m> \x1b[0m"
     );
+}
+
+#[test]
+fn file_commands() {
+    let file = |line: &'static str| match parse(line.as_bytes()) {
+        Ok(Command::File(command)) => Ok(command),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error),
+    };
+    assert_eq!(file("files"), Ok(FileCommand::List("")));
+    assert_eq!(file("files /"), Ok(FileCommand::List("")));
+    assert_eq!(file("files /a/b/"), Ok(FileCommand::List("a/b")));
+    assert_eq!(file("files a b"), Err(ParseError::Extra));
+    assert_eq!(file("show a/b"), Ok(FileCommand::Show("a/b")));
+    assert_eq!(file("show"), Err(ParseError::Missing));
+    assert_eq!(file("show /"), Err(ParseError::Missing));
+    assert_eq!(file("remove /x"), Ok(FileCommand::Remove("x")));
+    assert_eq!(file("remove x y"), Err(ParseError::Extra));
+    // The text is what was typed after one blank, with its own blanks.
+    assert_eq!(file("write a one two"), Ok(FileCommand::Write("a", "one two")));
+    assert_eq!(file(" \twrite \t a  one\ttwo "), Ok(FileCommand::Write("a", " one\ttwo ")));
+    // Nothing to write is a slip, not an empty file in place of a full one.
+    assert_eq!(file("write a"), Err(ParseError::Missing));
+    assert_eq!(file("write a "), Err(ParseError::Missing));
+    assert_eq!(file("write"), Err(ParseError::Missing));
+    assert_eq!(file("write / text"), Err(ParseError::Missing));
+    assert_eq!(file("writer a b"), Err(ParseError::Unknown));
+}
+
+#[test]
+fn what_a_file_holds_cannot_drive_the_terminal() {
+    let shown = |bytes: &[u8], lines| {
+        let mut out = String::new();
+        print_bytes(&mut out, bytes, lines).unwrap();
+        out
+    };
+    assert_eq!(shown(b"a line\n\tanother\n", true), "a line\n\tanother\n");
+    assert_eq!(shown(b"a\nname\t", false), "a\\x0aname\\x09");
+    assert_eq!(shown(b"\x1b[2J\r\x07ok\x7f\x9b", true), "\\x1b[2J\\x0d\\x07ok\\x7f\\x9b");
+    let all: Vec<u8> = (0..=255).collect();
+    for lines in [false, true] {
+        assert!(shown(&all, lines).bytes().all(|b| matches!(b, b' '..=b'~') || lines && matches!(b, b'\n' | b'\t')));
+    }
+}
+
+/// `Fake` with files: the default is a system that has none.
+#[derive(Default)]
+struct WithFiles(Fake);
+
+impl Write for WithFiles {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.write_str(s)
+    }
+}
+
+impl System for WithFiles {
+    fn program(&self, _: usize) -> Option<&str> {
+        None
+    }
+    fn running(&mut self, _: &mut dyn FnMut(u32, &str)) {}
+    fn run(&mut self, _: &str) -> Result<u32, RunError> {
+        Err(RunError::NoSuchProgram)
+    }
+    fn end(&mut self, _: u32) -> Result<(), EndError> {
+        Err(EndError::NoSuchProgram)
+    }
+    fn stats(&mut self) -> core::fmt::Result {
+        Ok(())
+    }
+    fn has_files(&self) -> bool {
+        true
+    }
+    fn file(&mut self, command: FileCommand<'_>) -> Result<(), FileError> {
+        match command {
+            FileCommand::Show("lost") => Err(FileError::Print),
+            FileCommand::Show(path) => Ok(writeln!(self, "in {path}")?),
+            _ => Err(FileError::Said("not today")),
+        }
+    }
+}
+
+#[test]
+fn file_commands_are_carried_out_where_there_are_files() {
+    let mut without = Fake::default();
+    Shell::new().input(b"files\nhelp\n", &mut without).unwrap();
+    assert!(without.text().starts_with("there is no file system\n> "));
+    assert!(!without.text().contains("remove <file>"));
+
+    let mut with = WithFiles::default();
+    Shell::new().input(b"show a\nremove a\nhelp\n", &mut with).unwrap();
+    assert!(with.0.text().starts_with("in a\n> not today\n> help "));
+    assert!(with.0.text().contains("remove <file>"));
+    // Only a terminal that is gone ends the shell.
+    assert!(Shell::new().input(b"show lost\n", &mut with).is_err());
 }
