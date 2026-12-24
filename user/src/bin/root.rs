@@ -838,43 +838,97 @@ const SHELL_GRANT: u64 = 0x2_0000 | 0b111_1011;
 /// Starts the shell on the console's endpoint and gives it the images, in the
 /// slots the boot information names, and with `files` a grant of the file
 /// service (`docs/design-shell-files.md`): its domain.
-fn start_shell(boot: &Boot, service: u64, files: Option<u64>) -> Result<u64, &'static str> {
+fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u64, &'static str> {
     // The information, the console and the images.
     let mut capabilities = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); abi::SLOTS - 1];
-    capabilities[1] = give(service, user::link::shell::CONSOLE, SEND | GRANT, 0);
+    capabilities[1] = give(terminal.console, user::link::shell::CONSOLE, SEND | GRANT, 0);
     let mut count = 2;
+    let mut argument = 0;
     if let Some(grants) = files {
         capabilities[count] = give(grants, user::link::shell::FILES, SEND | GRANT, SHELL_GRANT);
+        argument |= user::link::shell::WITH_FILES;
+        count += 1;
+    }
+    if let Some(network) = terminal.network {
+        capabilities[count] = give(network, user::link::shell::NETWORK, SEND | GRANT, 0);
+        argument |= user::link::shell::WITH_NETWORK;
         count += 1;
     }
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "store", "files"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "store", "files", "vnet", "net", "netroot"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
         count += 1;
     }
-    let argument = if files.is_some() { user::link::shell::WITH_FILES } else { 0 };
-    let shell = start(boot, "shell", argument, &capabilities[..count], SHELL_PAGES).ok_or("no shell")?;
-    delete(service).map_err(|_| "could not delete")?;
+    // Its commands on files and the network go deeper than most programs do.
+    let shell = start_on(boot, "shell", argument, &capabilities[..count], SHELL_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("no shell")?;
+    for held in [Some(terminal.console), terminal.network].into_iter().flatten() {
+        delete(held).map_err(|_| "could not delete")?;
+    }
+    forget_images(boot, &["shell", "demo", "crash"])?;
+    println!("root: {} slots are free beside the shell", user::slots::free());
     Ok(shell)
+}
+
+/// What the shell is started with beside the images: the console's endpoint,
+/// and the network's root grant if there is a network.
+#[derive(Clone, Copy)]
+struct Terminal {
+    console: u64,
+    network: Option<u64>,
+}
+
+/// Starts the network of a `shell-net` kernel: its root grant, which outlives
+/// restarts of the service (`docs/restart-n6.md`). The device and the service's
+/// endpoint are its supervisor's, and nothing of them stays here.
+fn start_network(boot: &Boot) -> Result<u64, &'static str> {
+    let net_ep = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let grant = derive(net_ep, SEND | GRANT, user::link::net::ROOT_BADGE).map_err(|_| "could not mint the root grant")?;
+    let started = network(boot, Some(net_ep));
+    delete(net_ep).map_err(|_| "could not delete")?;
+    if started.is_err() {
+        delete(grant).map_err(|_| "could not delete")?;
+    }
+    forget_images(boot, &["vnet", "net", "netroot"])?;
+    started.map(|()| grant)
+}
+
+/// Deletes the capabilities to images that are not started again, which unmaps
+/// them: beside the shell, this program needs the slots to supervise the disk,
+/// and to start its services anew.
+fn forget_images(boot: &Boot, names: &[&str]) -> Result<(), &'static str> {
+    for (_, slot) in boot.entries().filter(|(name, _)| names.contains(name)) {
+        delete(slot).map_err(|_| "could not delete an image")?;
+    }
+    Ok(())
 }
 
 /// The console and the shell; with a `shell-files` kernel the disk, the file
 /// service on it and the shell as its client, for as long as the shell runs. A
 /// disk that cannot be used leaves a shell without files.
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
-    let terminal = Cell::new(Some(start_console(boot)?));
+    let console = start_console(boot)?;
+    forget_images(boot, &["console"])?;
+    let mut network = None;
+    if !boot.image("netroot").is_empty() {
+        match start_network(boot) {
+            Ok(grant) => network = Some(grant),
+            Err(what) => println!("root: no network: {what}"),
+        }
+    }
+    let terminal = Cell::new(Some(Terminal { console, network }));
     if !boot.image("block").is_empty()
         && let Err(what) = virtio(boot, &terminal)
     {
         println!("root: the disk's file system stopped: {what}");
     }
-    if let Some(service) = terminal.take() {
+    if let Some(terminal) = terminal.take() {
         println!("root: no file system; the shell starts without one");
-        start_shell(boot, service, None)?;
+        start_shell(boot, terminal, None)?;
     }
     Ok(())
 }
@@ -1043,9 +1097,9 @@ const LONGEST_PAUSE: u64 = 100_000_000;
 
 /// Starts the driver, the storage manager, the EFI updater, and the file
 /// service on the data partition.
-/// `terminal` holds the console's endpoint when the client is to be the shell,
+/// `terminal` holds something when the client is to be the shell,
 /// which takes it.
-fn virtio(boot: &Boot, terminal: &Cell<Option<u64>>) -> Result<(), &'static str> {
+fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static str> {
     // The NVMe driver's endpoint, until the drive has been shut down: when
     // something fails on the way, the drive is still shut down before this
     // returns, so that a failed run does not end with power cut at a drive
@@ -1060,7 +1114,7 @@ fn virtio(boot: &Boot, terminal: &Cell<Option<u64>>) -> Result<(), &'static str>
     result
 }
 
-fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<u64>>) -> Result<(), &'static str> {
+fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static str> {
     use user::files::wiring;
     // The NVMe driver instead, where there is a function it may have
     // (docs/design-nvme.md). The EFI partition of such a disk is another
@@ -1133,6 +1187,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<u64
     let files = start_files(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
     delete(first_driver).map_err(|_| "could not release the file service's first capability")?;
     if shell {
+        forget_images(boot, &["store"])?;
         first_open(grants)?;
         delete(esp_cap).map_err(|_| "virtio-blk could not delete")?;
         domain_end(files).map_err(|_| "the file service did not end")?;
@@ -1352,7 +1407,11 @@ const NET_PATIENCE: u64 = 60_000_000_000;
 /// known, and every structure must lie inside it. The features are read by
 /// `vnet` after its reset, so a device without `ACCESS_PLATFORM` still costs
 /// the function (open question 5).
-fn network(boot: &Boot) -> Result<(), &'static str> {
+///
+/// With `shell`, the endpoint `net` is to serve, all of this goes to a
+/// supervisor of its own (`docs/design-shell-net.md`), and it returns once that
+/// has taken it.
+fn network(boot: &Boot, shell: Option<u64>) -> Result<(), &'static str> {
     // With the service (`net`) in the kernel's images, `vnet` serves it; without,
     // `vnet` runs its own self-test (stage N2).
     let with_net = !boot.image("net").is_empty();
@@ -1453,7 +1512,14 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
         // network: a driver that dies leaves the device claimed (not spent),
         // and the next one finds it (`docs/restart-n6.md`).
         let hardware = netsup::Hardware { function: function_cap, memory, pages, service, words };
-        return netsup::run(boot, hardware);
+        if let Some(net_ep) = shell {
+            let started = hand_over(boot, &hardware, net_ep);
+            for held in [hardware.function, hardware.memory, hardware.service] {
+                let _ = delete(held);
+            }
+            return started;
+        }
+        return netsup::run(boot, hardware, None);
     }
     let gives = [
         give(function_cap, FUNCTION, CONTROL, 0),
@@ -1475,6 +1541,57 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
     let _ = delete(service);
     println!("root: vnet ended");
     Ok(())
+}
+
+/// Starts this program once more, as the supervisor of the network beside the
+/// shell: it is given the device, the two endpoints and the two images, and no
+/// device control, so it can claim nothing else.
+fn hand_over(boot: &Boot, hw: &netsup::Hardware, net_ep: u64) -> Result<(), &'static str> {
+    use user::link::net as wire;
+    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 8];
+    gives[1] = give(ENTROPY_SLOT as u64, ENTROPY_SLOT as u64, READ, 0);
+    gives[2] = give(hw.function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
+    gives[3] = give(hw.memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
+    gives[4] = give(hw.service, wire::SUPERVISOR_VNET, ALL, 0);
+    gives[5] = give(net_ep, wire::SUPERVISOR_NET, ALL, 0);
+    for (place, image) in [(6, "vnet"), (7, "net")] {
+        let slot = boot.entries().find(|(name, _)| *name == image).ok_or("no network images")?.1;
+        gives[place] = give(slot, slot, READ, 0);
+    }
+    let argument = wire::SUPERVISOR | (hw.pages as u64) << user::link::vnet::PAGES_SHIFT;
+    let child = start_on(boot, "netroot", argument, &gives, NETROOT_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the network's supervisor did not start")?;
+    // The rest of what it needs to know: four words, through the endpoint
+    // `vnet` will serve.
+    let hello = Message::new(user::link::vnet::CONFIG, hw.words);
+    let answer = call(hw.service, &hello, 0, clock().saturating_add(NET_PATIENCE));
+    let taken = matches!(answer, Ok(ref a) if a.label == user::link::vnet::OK);
+    if !taken {
+        let _ = domain_end(child);
+    }
+    delete(child).map_err(|_| "could not delete")?;
+    if taken { Ok(()) } else { Err("the network's supervisor did not take the device") }
+}
+
+/// Its own memory, and what it starts: two programs at a time.
+const NETROOT_PAGES: usize = 3 * PAGES;
+
+/// This program as the network's supervisor: until the network is given up on.
+fn network_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
+    use user::link::net as wire;
+    let (service, net_ep) = (wire::SUPERVISOR_VNET, wire::SUPERVISOR_NET);
+    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    let hello = receive(service, answer, 0, clock().saturating_add(NET_PATIENCE)).map_err(|_| "nothing was handed over")?;
+    reply(answer, &Message::new(user::link::vnet::OK, [0; 4])).map_err(|_| "could not answer")?;
+    delete(answer).map_err(|_| "could not delete")?;
+    let hardware = netsup::Hardware {
+        function: wire::SUPERVISOR_FUNCTION,
+        memory: wire::SUPERVISOR_BAR,
+        pages: argument >> user::link::vnet::PAGES_SHIFT,
+        service,
+        words: hello.message.words,
+    };
+    netsup::run(boot, hardware, Some(net_ep))
 }
 
 /// The read-only report of an NVMe drive (`docs/laptop-measurements.md`):
@@ -1593,7 +1710,7 @@ fn wait_ended_for(domain: u64, what: &'static str, patience: u64) -> Result<(), 
     ended
 }
 
-fn main(_: usize) {
+fn main(argument: usize) {
     let boot = match Boot::read() {
         Ok(boot) => boot,
         Err(error) => {
@@ -1601,6 +1718,13 @@ fn main(_: usize) {
             return;
         }
     };
+    // The kernel gives the first of these no argument.
+    if argument as u64 & 0xff == user::link::net::SUPERVISOR {
+        if let Err(what) = network_supervisor(&boot, argument as u64) {
+            println!("root: the network stopped: {what}");
+        }
+        return;
+    }
     // The seed is this program's alone: taken and given up before any other
     // program exists.
     if let Err(what) = boot_seed() {
@@ -1635,7 +1759,7 @@ fn main(_: usize) {
     }
     // A kernel built with the `net` feature carries `vnet` alone.
     if !boot.image("vnet").is_empty() {
-        if let Err(what) = network(&boot) {
+        if let Err(what) = network(&boot, None) {
             println!("root: WRONG, {what}");
         }
         return;

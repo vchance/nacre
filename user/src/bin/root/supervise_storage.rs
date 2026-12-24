@@ -27,7 +27,7 @@ use user::{
     revoke, wait_until,
 };
 
-use super::{FILES_GRANT, FILES_PAGES, PAGES, VIRTIO_PATIENCE, give, sleep_until, start, start_on_kept, start_shell};
+use super::{FILES_GRANT, FILES_PAGES, PAGES, VIRTIO_PATIENCE, give, sleep_until, start, start_on_kept, start_shell, Terminal};
 
 /// What wakes the supervisor: bits of one notification.
 mod ev {
@@ -420,7 +420,7 @@ pub struct Outcome {
 /// 3, and so on, by `nacre_supervise`'s policy; a driver's death restarts the
 /// file service with it. Whatever happens, the file service and the client are
 /// ended and reaped before this returns; the driver is handed back running.
-/// With a console's endpoint in `terminal` the client is the shell, which does
+/// With something in `terminal` the client is the shell, which does
 /// not end.
 pub fn run(
     boot: &Boot,
@@ -431,7 +431,7 @@ pub fn run(
     function: Option<u64>,
     first: Driver,
     range: u64,
-    terminal: &Cell<Option<u64>>,
+    terminal: &Cell<Option<Terminal>>,
 ) -> (Result<(), &'static str>, Outcome) {
     let events = match create_notification(BUDGET) {
         Ok(events) => events,
@@ -495,7 +495,7 @@ fn wait_serving(st: &State<'_>) -> bool {
     }
 }
 
-fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<u64>>) -> Result<(), &'static str> {
+fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static str> {
     use user::files::wiring;
     let (boot, events, files_ep, driver_ep) = (st.boot, st.events, st.files_ep, st.driver_ep);
     // The first start's range client (`bound`) and the storage manager held the
@@ -560,7 +560,7 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<u64>>) -> R
     // is the client that never ends.
     let shell = terminal.take();
     let client = match shell {
-        Some(service) => start_shell(boot, service, Some(grants))?,
+        Some(terminal) => start_shell(boot, terminal, Some(grants))?,
         None => start(boot, "files", argument, caps, PAGES).ok_or("the second reader did not start")?,
     };
     st.client = Some(client);

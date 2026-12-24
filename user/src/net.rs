@@ -214,6 +214,8 @@ const RECV_PIECE: usize = proto::MAX_RECV as usize;
 
 pub struct Session {
     ring: Client<Bell>,
+    /// The capability `ring`'s bell signals the service through.
+    doorbell: u64,
     region: Region,
     pools: Pools,
     note: u64,
@@ -265,8 +267,15 @@ impl Session {
             .map_err(|_| undo(Error::Ring))?;
         ring::init(region, SUBMIT, COMPLETE).map_err(|_| undo(Error::Ring))?;
         let note = create_notification(BUDGET).map_err(|e| undo(Error::Call(e)))?;
+        let undo = |error: Error| {
+            let _ = delete(note);
+            undo(error)
+        };
         let to_us = derive(note, SIGNAL, 1).map_err(|e| undo(Error::Call(e)))?;
-        let lent = derive(memory, READ | WRITE, 0).map_err(|e| undo(Error::Call(e)))?;
+        let lent = derive(memory, READ | WRITE, 0).map_err(|e| {
+            let _ = delete(to_us);
+            undo(Error::Call(e))
+        })?;
         let mut request = Message::new(OPEN, [pool_pages as u64, 0, 0, 0]);
         request.slots[0] = lent as u16;
         request.slots[1] = to_us as u16;
@@ -277,9 +286,13 @@ impl Session {
         status(answer.label).map_err(undo)?;
         let doorbell = u64::from(answer.slots[0]);
         let ring = Client::attach(region, Bell { wait: note, signal: doorbell }, crate::link::poll())
-            .map_err(|_| undo(Error::Ring))?;
+            .map_err(|_| {
+                let _ = delete(doorbell);
+                undo(Error::Ring)
+            })?;
         Ok(Session {
             ring,
+            doorbell,
             region,
             pools: Pools::new(Some(pool_region), None),
             note,
@@ -506,6 +519,13 @@ impl Session {
     /// peer says no, `Refused(Timeout)` when nobody answers. Returns the
     /// socket's handle and the local port.
     pub fn connect(&mut self, grant: u64, peer: (Ipv4Addr, u16)) -> Result<(u16, u16), Error> {
+        self.connect_within(grant, peer, 90_000)
+    }
+
+    /// [`Session::connect`], given up on after `timeout_ms`: if the service
+    /// connects after that, the socket is closed when its answer is met, or with
+    /// the session.
+    pub fn connect_within(&mut self, grant: u64, peer: (Ipv4Addr, u16), timeout_ms: u64) -> Result<(u16, u16), Error> {
         let tag = self.tag();
         let raw = Raw {
             opcode: op::CONNECT,
@@ -513,7 +533,7 @@ impl Session {
             inline: [grant, proto::peer_word(peer.0, peer.1), 0, 0],
             ..Raw::default()
         };
-        let d = self.done(raw, 90_000)?;
+        let d = self.done(raw, timeout_ms)?;
         Ok((self.fresh(d.inline[1] as u16)?, d.inline[2] as u16))
     }
 
@@ -711,6 +731,7 @@ impl Drop for Session {
         let _ = revoke(self.memory);
         let _ = delete(self.memory);
         let _ = delete(self.note);
+        let _ = delete(self.doorbell);
         TAKEN.fetch_and(!(1 << self.place), Relaxed);
     }
 }

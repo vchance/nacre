@@ -8,9 +8,9 @@
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use console::shell::{EndError, FileCommand, FileError, RunError, Shell, System};
+use console::shell::{EndError, Failure as Refusal, FileCommand, NetCommand, RunError, Shell, System};
 use user::boot::Boot;
-use user::link::shell::{CONSOLE, FILES, LENT_CONSOLE, WITH_FILES};
+use user::link::shell::{CONSOLE, FILES, LENT_CONSOLE, NETWORK, WITH_FILES, WITH_NETWORK};
 use user::rights::{GRANT, SEND, SPEND};
 use user::spawn::{Failure, Give, Program, spawn_then};
 use user::terminal::{Client, Input, LENT};
@@ -22,6 +22,8 @@ use user::{
 
 #[path = "shell/storage.rs"]
 mod storage;
+#[path = "shell/network.rs"]
+mod network;
 
 /// What each program the shell runs may have the kernel use for it: 2 MiB.
 const PAGES: usize = 512;
@@ -148,6 +150,8 @@ struct Jobs {
     taken_back: u64,
     /// Whether `FILES` holds a grant.
     files: bool,
+    /// Whether `NETWORK` holds one.
+    network: bool,
 }
 
 impl Write for Jobs {
@@ -387,12 +391,24 @@ impl System for Jobs {
         self.files
     }
 
-    fn file(&mut self, command: FileCommand<'_>) -> Result<(), FileError> {
+    fn file(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
         if !self.files {
-            return Err(FileError::Said("there is no file system"));
+            return Err(Refusal::Said("there is no file system"));
         }
         let interrupt = self.interrupt;
         storage::run(command, FILES, interrupt, self)
+    }
+
+    fn has_network(&self) -> bool {
+        self.network
+    }
+
+    fn net(&mut self, command: NetCommand<'_>) -> Result<(), Refusal> {
+        if !self.network {
+            return Err(Refusal::Said("there is no network"));
+        }
+        let (files, interrupt) = (self.files.then_some(FILES), self.interrupt);
+        network::run(command, NETWORK, files, interrupt, self)
     }
 
     fn stats(&mut self) -> fmt::Result {
@@ -423,8 +439,23 @@ impl System for Jobs {
     }
 }
 
-fn setup(files: bool) -> Result<Jobs, Error> {
+fn setup(argument: u64) -> Result<Jobs, Error> {
     let boot = Boot::read()?;
+    // What this program was given is where an answer's capabilities must not
+    // be told to go (`user::slots`).
+    for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
+        user::slots::reserve(slot);
+    }
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_NETWORK, NETWORK)] {
+        if argument & with != 0 {
+            user::slots::reserve(slot);
+        }
+    }
+    for (name, slot) in boot.entries() {
+        if !boot.image(name).is_empty() {
+            user::slots::reserve(slot);
+        }
+    }
     let interrupt = create_notification(BUDGET)?;
     let console = Client { endpoint: CONSOLE };
     console.watch(interrupt, 1).map_err(|_| Error::Refused)?;
@@ -441,14 +472,15 @@ fn setup(files: bool) -> Result<Jobs, Error> {
         ended: 0,
         failed: 0,
         taken_back: 0,
-        files,
+        files: argument & WITH_FILES != 0,
+        network: argument & WITH_NETWORK != 0,
     })
 }
 
 user::program!(main);
 
 fn main(argument: usize) {
-    let mut jobs = match setup(argument as u64 == WITH_FILES) {
+    let mut jobs = match setup(argument as u64) {
         Ok(jobs) => jobs,
         Err(error) => {
             println!("shell: WRONG, could not start: {error:?}");

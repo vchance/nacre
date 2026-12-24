@@ -31,6 +31,13 @@ write <file> <text>  make a file of one line, or replace it
 remove <file>        remove a file, or an empty folder
 ";
 
+/// And where there is a network.
+const NET_HELP: &str = "network              this machine's address
+lookup <name>        the addresses of a name
+ping <host>          whether a machine answers
+fetch <url> <file>   get a file over HTTP
+";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command<'a> {
     /// A blank line.
@@ -41,6 +48,17 @@ pub enum Command<'a> {
     End(u32),
     Stats,
     File(FileCommand<'a>),
+    Net(NetCommand<'a>),
+}
+
+/// The commands on the network (`docs/design-shell-net.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetCommand<'a> {
+    Address,
+    Lookup(&'a str),
+    Ping(&'a str),
+    /// The URL, and the path of the file its content becomes.
+    Fetch(&'a str, &'a str),
 }
 
 /// The commands on files (`docs/design-shell-files.md`). A path has no `/` at
@@ -115,6 +133,10 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "files" => Command::File(FileCommand::List(words.next().unwrap_or("").trim_matches('/'))),
         "show" => Command::File(FileCommand::Show(file(argument()?)?)),
         "remove" => Command::File(FileCommand::Remove(file(argument()?)?)),
+        "network" => Command::Net(NetCommand::Address),
+        "lookup" => Command::Net(NetCommand::Lookup(argument()?)),
+        "ping" => Command::Net(NetCommand::Ping(argument()?)),
+        "fetch" => Command::Net(NetCommand::Fetch(argument()?, file(argument()?)?)),
         "run" => {
             let name = argument()?;
             if name.len() > NAME {
@@ -165,17 +187,19 @@ pub fn print_bytes(out: &mut (impl Write + ?Sized), mut bytes: &[u8], lines: boo
     Ok(())
 }
 
-/// Why a command on files did not do what it says.
+/// Why a command on files or the network did not do what it says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileError {
+pub enum Failure {
     /// The terminal is gone.
     Print,
     Said(&'static str),
+    /// The same, with a number after it.
+    Number(&'static str, u32),
 }
 
-impl From<core::fmt::Error> for FileError {
+impl From<core::fmt::Error> for Failure {
     fn from(_: core::fmt::Error) -> Self {
-        FileError::Print
+        Failure::Print
     }
 }
 
@@ -221,8 +245,16 @@ pub trait System: Write {
         false
     }
     /// Carries out a command on files, and prints what it has to say.
-    fn file(&mut self, _command: FileCommand<'_>) -> Result<(), FileError> {
-        Err(FileError::Said("there is no file system"))
+    fn file(&mut self, _command: FileCommand<'_>) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
+    /// Whether there is a network to ask.
+    fn has_network(&self) -> bool {
+        false
+    }
+    /// Carries out a command on the network, and prints what it has to say.
+    fn net(&mut self, _command: NetCommand<'_>) -> Result<(), Failure> {
+        Err(Failure::Said("there is no network"))
     }
 }
 
@@ -242,13 +274,19 @@ pub fn execute(
             if system.has_files() {
                 system.write_str(FILE_HELP)?;
             }
+            if system.has_network() {
+                system.write_str(NET_HELP)?;
+            }
             Ok(())
         }
-        Ok(Command::File(command)) => match system.file(command) {
-            Ok(()) => Ok(()),
-            Err(FileError::Print) => Err(core::fmt::Error),
-            Err(FileError::Said(what)) => complain(system, format_args!("{what}")),
-        },
+        Ok(Command::File(command)) => {
+            let done = system.file(command);
+            outcome(system, done)
+        }
+        Ok(Command::Net(command)) => {
+            let done = system.net(command);
+            outcome(system, done)
+        }
         Ok(Command::List) => list(system),
         Ok(Command::Run(name)) => match system.run(name) {
             Ok(number) => {
@@ -265,6 +303,16 @@ pub fn execute(
             Err(EndError::Failed) => complain(system, format_args!("could not end it")),
         },
         Ok(Command::Stats) => system.stats(),
+    }
+}
+
+/// Says what went wrong, if anything did.
+fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Result {
+    match done {
+        Ok(()) => Ok(()),
+        Err(Failure::Print) => Err(core::fmt::Error),
+        Err(Failure::Said(what)) => complain(system, format_args!("{what}")),
+        Err(Failure::Number(what, number)) => complain(system, format_args!("{what} {number}")),
     }
 }
 

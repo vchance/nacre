@@ -13,6 +13,10 @@ shell = []
 # and the shell as the file service's client. x86-64 only. It carries no NVMe
 # driver, so it cannot touch the drive of a PC.
 shell-files = ["shell"]
+# `shell-files` with a network (docs/design-shell-net.md): the virtio-net driver
+# and the network service, supervised by a second copy of the root task's
+# program. x86-64 only.
+shell-net = ["shell-files"]
 # Trigger faults at boot to exercise the handler.
 fault-test = []
 # Overflow the stack at boot to exercise the guard page.

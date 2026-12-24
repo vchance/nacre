@@ -130,7 +130,21 @@ mod programs {
     /// The console, the shell, two programs for it to run, and the disk its
     /// commands on files work on (docs/design-shell-files.md). Few images,
     /// because the root task has a slot for each beside the disk's.
-    #[cfg(feature = "shell-files")]
+    #[cfg(feature = "shell-net")]
+    pub const IMAGES: [(&str, &[u8]); 10] = [
+        ("console", program!("console")),
+        ("shell", program!("shell")),
+        ("demo", program!("demo")),
+        ("crash", program!("crash")),
+        ("block", program!("block")),
+        ("store", program!("store")),
+        ("files", program!("files")),
+        ("vnet", program!("vnet")),
+        ("net", program!("net")),
+        // The root task's program again: the network's supervisor.
+        ("netroot", program!("root")),
+    ];
+    #[cfg(all(feature = "shell-files", not(feature = "shell-net")))]
     pub const IMAGES: [(&str, &[u8]); 7] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
