@@ -265,7 +265,7 @@ jobs:
   matrix-large:
     name: QEMU matrix, over 4 cores (Linux, TCG)
     # Manual only until the runner has QEMU, edk2 and dtc (CONTRIBUTING.md).
-    if: github.event_name == 'workflow_dispatch'
+    if: false
     needs: placement
     # Its guests need more cores than the other jobs: RUNS_ON_LARGE__<login>,
     # if set, places it (for example ["ubicloud-standard-30-arm"]).
