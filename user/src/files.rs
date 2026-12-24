@@ -19,7 +19,8 @@ pub use nacre_files::proto;
 use proto::{BUFFER, DURABLE, op, status};
 
 use crate::rights::SEND;
-use crate::{BUDGET, Message, NEVER, call, create_endpoint, delete, derive, guarded, map};
+use crate::{BUDGET, call, clock, create_endpoint, create_notification, delete, derive, guarded, map, Message, NEVER, wait_until};
+use nacre_files::service::group::CHECKPOINT_GAP_NS;
 
 /// Where the root task puts things in the table of the file service and of
 /// its test (`user/src/bin/root.rs`, `user/src/bin/files.rs`).
@@ -70,6 +71,13 @@ pub mod wiring {
     /// (`docs/restart-w2.md`): it must never lose its session, and what it
     /// reads is whole and never goes back.
     pub const ROLE_READER: usize = 12;
+    /// Stores all it may through a grant with a cap of `GREEDY_MIB`, and looks
+    /// from another client's side what that did.
+    pub const ROLE_GREEDY: usize = 13;
+    /// In that program: a grant without a cap.
+    pub const OTHER: u64 = 2;
+    /// Its cap.
+    pub const GREEDY_MIB: u32 = 1;
     /// In the two clients above: a notification the root task waits on. A
     /// signal asks it to end the service, which it then restarts.
     pub const KILL: u64 = 2;
@@ -99,6 +107,17 @@ pub mod wiring {
     /// The argument for `role` as instance `instance`.
     pub const fn argument(role: usize, instance: u32) -> u64 {
         role as u64 | (instance as u64) << ROLE_BITS
+    }
+}
+
+/// How often a request is made again that was answered `LATER`.
+const LATER_TRIES: u32 = 50;
+
+/// Waits for `ns` nanoseconds, or not at all if there is nothing to wait on.
+fn pause(ns: u64) {
+    if let Ok(never) = create_notification(BUDGET) {
+        let _ = wait_until(never, u64::MAX, clock().saturating_add(ns));
+        let _ = delete(never);
     }
 }
 
@@ -447,7 +466,20 @@ impl Session {
 
     /// One request: `input` goes in the buffer, the answer's words come
     /// back. What the answer left in the buffer is read with `fetch`.
+    ///
+    /// The answer `LATER` is not passed on: the request is made again after the
+    /// next checkpoint, for a second at the most (`docs/design-storage-fairness.md`).
     pub fn request(&mut self, label: u32, words: [u64; 4], input: &[u8]) -> Result<[u64; 4], Error> {
+        for _ in 0..LATER_TRIES {
+            match self.request_once(label, words, input) {
+                Err(Error::Status(status::LATER)) => pause(CHECKPOINT_GAP_NS),
+                answer => return answer,
+            }
+        }
+        self.request_once(label, words, input)
+    }
+
+    fn request_once(&mut self, label: u32, words: [u64; 4], input: &[u8]) -> Result<[u64; 4], Error> {
         if !self.open {
             return Err(Error::Gone);
         }

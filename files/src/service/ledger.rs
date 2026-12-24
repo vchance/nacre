@@ -89,7 +89,7 @@ impl Ledger {
             let Some(waiting) = self.waiting.get(&self.grant) else {
                 // By itself a commit may need more than is left, or nobody could
                 // use the last of a cap, but not more than a whole cap.
-                return if total(fs, new.iter().map(|(_, most)| *most)) > cap { refuse(status::NO_SPACE) } else { self.room(fs, txn) };
+                return if total(fs, new.iter().map(|(_, most)| *most)) > cap { refuse(status::TOO_LARGE) } else { self.room(fs, txn) };
             };
             // With what waits for the checkpoint already it may not.
             let more = new.iter().filter_map(|(key, most)| Some(most.saturating_sub(*waiting.get(key)?)));
@@ -98,7 +98,7 @@ impl Ledger {
             let (most, left) = (total(fs, waiting.values().copied().chain(more).chain(fresh)), limit - stored);
             self.early |= most > left / 2 || keys > WAITING_KEYS / 2;
             if most > left || keys > WAITING_KEYS {
-                return refuse(status::FULL);
+                return refuse(status::LATER);
             }
         }
         self.room(fs, txn)

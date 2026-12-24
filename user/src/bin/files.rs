@@ -97,6 +97,10 @@ fn main(argument: usize) {
             Ok(()) => println!("filetest: done"),
             Err(error) => println!("filetest: WRONG, a request failed: {error:?}"),
         },
+        wiring::ROLE_GREEDY => match greedy() {
+            Ok(()) => {}
+            Err(error) => println!("filegreedy: WRONG, {error:?}"),
+        },
         wiring::ROLE_BETWEEN => match between() {
             Ok(()) => println!("filetest: filled every session and ended between requests"),
             Err(error) => println!("filetest: WRONG, the client that exits between requests failed: {error:?}"),
@@ -2796,6 +2800,41 @@ fn between() -> Result<(), Refused> {
     let lost = session.create(ROOT, t, "between-lost", kind::FILE, 0, false)?;
     session.write(lost, t, 0, b"never committed", false)?;
     call(wiring::REPORT, &Message::new(wiring::READY, [0; 4]), 0, NEVER).map_err(Refused::Call)?;
+    Ok(())
+}
+
+/// Small files as fast as they can be made through a grant with a cap, until the
+/// service says that the cap is used up. The library waits whenever it is told to
+/// ask again. The other client stores something then, and this one tidies up.
+fn greedy() -> Result<(), Refused> {
+    slots::reserve(wiring::OTHER);
+    let mut session = Session::open(wiring::SERVICE)?;
+    let mut other = Session::open(wiring::OTHER)?;
+    other.sync()?;
+    let free = other.info()?[2];
+    let mut made = 0;
+    let refused = loop {
+        let one = session.create(ROOT, 0, &format!("greedy {made}"), kind::FILE, 0, false).and_then(|file| {
+            session.write(file, 0, 0, &[7; 100], false)?;
+            session.release(file)
+        });
+        match one {
+            Ok(()) if made < 100_000 => made += 1,
+            Ok(()) => break None,
+            Err(error) => break Some(error),
+        }
+    };
+    let beside = other.create(ROOT, 0, "beside the greedy one", kind::FILE, 0, false)?;
+    other.write(beside, 0, 0, &[9; 5000], true)?;
+    session.remove(ROOT, 0, "greedy 0", true)?;
+    let stored = free.saturating_sub(other.info()?[2]) * 4;
+    let cap = u64::from(wiring::GREEDY_MIB) << 10;
+    let right = matches!(refused, Some(user::files::Error::Status(status::NO_SPACE)));
+    if !right || made < 50 || stored > 2 * cap {
+        println!("filegreedy: WRONG, {made} files and {stored} KiB with a cap of {cap} KiB, then {refused:?}");
+        return Ok(());
+    }
+    println!("filegreedy: a cap of {cap} KiB held after {made} files and {stored} KiB; another client went on, and one file was removed");
     Ok(())
 }
 

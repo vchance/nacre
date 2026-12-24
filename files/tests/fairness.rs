@@ -200,12 +200,12 @@ fn changes_far_apart_count_as_what_they_make_the_pool_write() {
 fn patient(rig: &mut Rig, slot: usize, label: u32, words: [u64; 4], input: &[u8]) -> (u32, u64) {
     for _ in 0..3 {
         let (status, words) = rig.call(slot, label, words, input);
-        if status != status::FULL {
+        if status != status::LATER {
             return (status, words[0]);
         }
         rig.now += Config::F3.checkpoint_gap;
     }
-    panic!("full for three gaps");
+    panic!("later for three gaps");
 }
 
 /// Nothing is free because it waits for a checkpoint, and asking again helps.
@@ -256,7 +256,7 @@ fn a_burst_is_told_to_wait() {
     let done = done.count() as u64;
     assert!((5..=64).contains(&done), "{done}");
     rig.now = at;
-    assert_eq!(longer(&mut rig, done), status::FULL);
+    assert_eq!(longer(&mut rig, done), status::LATER);
     rig.now = at + Config::F3.checkpoint_gap;
     assert_eq!(longer(&mut rig, done), status::OK);
 }
@@ -270,7 +270,7 @@ fn one_commit_is_held_to_a_cap_too() {
         let file = rig.create(normal, 0, &format!("file {n:04}"));
         rig.ok(normal, op::RELEASE, [file, 0, 0, 0], &[]);
     }
-    for (files, answer) in [(400, status::NO_SPACE), (50, status::OK)] {
+    for (files, answer) in [(400, status::TOO_LARGE), (50, status::OK)] {
         let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
         for n in 0..files {
             let file = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, txn, 9, 0], format!("file {n:04}").as_bytes());
@@ -278,6 +278,107 @@ fn one_commit_is_held_to_a_cap_too() {
             rig.ok(greedy, op::RELEASE, [file, 0, 0, 0], &[]);
         }
         assert_eq!(rig.call(greedy, op::COMMIT, [txn, 0, 0, 0], &[]).0, answer, "{files} files");
+    }
+}
+
+/// What a transaction makes itself lies side by side and counts by its size, so
+/// that many small files can be made at once.
+#[test]
+fn many_new_files_fit_in_one_commit() {
+    for version in [1, 2] {
+        let mut rig = Rig::of_format(version);
+        let (greedy, normal) = (rig.open(capped(GREEDY, 2)), rig.open(NORMAL));
+        for n in 0..500 {
+            let file = rig.create(normal, 0, &format!("file {n:04}"));
+            rig.ok(normal, op::RELEASE, [file, 0, 0, 0], &[]);
+        }
+        let before = free(&mut rig, normal);
+        let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+        let folder = rig.ok(greedy, op::CREATE, [ROOT_HANDLE, txn, 3, kind::DIR], b"new");
+        for n in 0..400 {
+            let name = format!("file {n:04}");
+            let file = rig.ok(greedy, op::CREATE, [folder, txn, 9, kind::FILE], name.as_bytes());
+            assert_eq!(rig.write(greedy, txn, file, 0, &[7; 100]), status::OK);
+            rig.ok(greedy, op::RELEASE, [file, 0, 0, 0], &[]);
+        }
+        rig.ok(greedy, op::COMMIT, [txn, 0, 0, 0], &[]);
+        let lost = (before - free(&mut rig, normal)) * 4096;
+        // And it was charged about that: as much again does not fit for ever.
+        assert!(lost > 100 << 10 && lost < 2 << 20, "{lost} bytes stored, format {version}");
+        let more = (0..100u64).take_while(|n| {
+            let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+            let folder = rig.ok(greedy, op::CREATE, [ROOT_HANDLE, txn, 5, kind::DIR], format!("new{n:02}").as_bytes());
+            for n in 0..400 {
+                let file = rig.ok(greedy, op::CREATE, [folder, txn, 9, kind::FILE], format!("file {n:04}").as_bytes());
+                assert_eq!(rig.write(greedy, txn, file, 0, &[7; 100]), status::OK);
+                rig.ok(greedy, op::RELEASE, [file, 0, 0, 0], &[]);
+            }
+            rig.ok(greedy, op::RELEASE, [folder, 0, 0, 0], &[]);
+            patient(&mut rig, greedy, op::COMMIT, [txn, 0, 0, 0], &[]).0 == status::OK
+        });
+        let more = more.count();
+        assert!((1..30).contains(&more), "{more} more, format {version}");
+        let lost = (before - free(&mut rig, normal)) * 4096;
+        assert!(lost < 4 << 20, "{lost} bytes stored, format {version}");
+    }
+}
+
+/// New files that something else was made between lie apart, and each counts as
+/// the leaf it makes the pool write, whatever filled the gaps.
+#[test]
+fn new_files_far_apart_count_as_leaves() {
+    for version in [1, 2] {
+        for apart in ["not", "by another", "by what it removed too"] {
+            let mut rig = Rig::of_format(version);
+            let (greedy, normal) = (rig.open(capped(GREEDY, 1)), rig.open(NORMAL));
+            let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+            let folder = rig.ok(greedy, op::CREATE, [ROOT_HANDLE, txn, 3, kind::DIR], b"new");
+            for n in 0..300 {
+                let name = format!("file {n:04}");
+                if apart == "by what it removed too" {
+                    let gone = rig.ok(greedy, op::CREATE, [folder, txn, 4, kind::FILE], b"gone");
+                    rig.ok(greedy, op::RELEASE, [gone, 0, 0, 0], &[]);
+                }
+                let file = rig.ok(greedy, op::CREATE, [folder, txn, 9, kind::FILE], name.as_bytes());
+                rig.ok(greedy, op::RELEASE, [file, 0, 0, 0], &[]);
+                if apart == "by what it removed too" {
+                    rig.ok(greedy, op::REMOVE, [folder, txn, 4, 0], b"gone");
+                }
+                if apart != "not" {
+                    let between = rig.create(normal, 0, &name);
+                    assert_eq!(rig.write(normal, 0, between, 0, &[7; 2048]), status::OK);
+                    rig.ok(normal, op::RELEASE, [between, 0, 0, 0], &[]);
+                }
+            }
+            let answer = if apart == "not" { status::OK } else { status::TOO_LARGE };
+            assert_eq!(rig.call(greedy, op::COMMIT, [txn, 0, 0, 0], &[]).0, answer, "format {version}, apart: {apart}");
+        }
+    }
+}
+
+/// So do names in folders that were there.
+#[test]
+fn names_in_many_folders_count() {
+    for version in [1, 2] {
+        let mut rig = Rig::of_format(version);
+        let (greedy, normal) = (rig.open(capped(GREEDY, 1)), rig.open(NORMAL));
+        for n in 0..300 {
+            let folder = rig.ok(normal, op::CREATE, [ROOT_HANDLE, 0, 11, kind::DIR], format!("folder {n:04}").as_bytes());
+            let file = rig.ok(normal, op::CREATE, [folder, 0, 3, kind::FILE], b"old");
+            for handle in [file, folder] {
+                rig.ok(normal, op::RELEASE, [handle, 0, 0, 0], &[]);
+            }
+        }
+        let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+        for n in 0..300 {
+            let folder = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, txn, 11, 0], format!("folder {n:04}").as_bytes());
+            let file = rig.ok(greedy, op::CREATE, [folder, txn, 3, kind::FILE], b"new");
+            for handle in [file, folder] {
+                rig.ok(greedy, op::RELEASE, [handle, 0, 0, 0], &[]);
+            }
+        }
+        let refused = rig.call(greedy, op::COMMIT, [txn, 0, 0, 0], &[]).0;
+        assert_eq!(refused, status::TOO_LARGE, "format {version}");
     }
 }
 
