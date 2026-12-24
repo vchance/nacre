@@ -44,8 +44,8 @@ pub struct Config {
 impl Config {
     /// The settings of stage F3, for a pool in memory.
     pub const F3: Self = Self {
-        checkpoint_gap: 20_000_000,
-        checkpoint_every: 5_000_000_000,
+        checkpoint_gap: group::CHECKPOINT_GAP_NS,
+        checkpoint_every: group::CHECKPOINT_EVERY_NS,
         txn_age: 30_000_000_000,
         idle: 60_000_000_000,
         retention_every: 60_000_000_000,
@@ -94,6 +94,9 @@ struct Open {
 }
 
 mod demand;
+pub mod group;
+
+use group::{Flushed, Owed, Parked, Submitted};
 
 struct Session {
     maps: demand::Maps,
@@ -230,6 +233,13 @@ pub struct Service<D: BlockDevice + Clone> {
     /// The pool was opened again after a failure and no checkpoint has
     /// succeeded since.
     unproven: bool,
+    /// Durable requests applied and not yet answered (group commit).
+    parked: Vec<Parked>,
+    /// Tickets of parked requests whose session closed: the program answers
+    /// them `NO_SESSION` and takes its reply objects back.
+    orphans: Vec<u64>,
+    /// What the request being run owes a checkpoint.
+    owed: Option<Owed>,
     /// The device's driver is gone (`BlockDevice::lost`) and the pool failed
     /// under it: nothing is done on the pool until [`Service::rewire`].
     detached: bool,
@@ -312,6 +322,9 @@ impl<D: BlockDevice + Clone> Service<D> {
             last_checkpoint: 0,
             last_retention: 0,
             unproven: false,
+            parked: Vec::new(),
+            orphans: Vec::new(),
+            owed: None,
             detached: false,
             interrupted: None,
             loss_read_only: false,
@@ -387,9 +400,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         if version != proto::VERSION {
             return Err(status::VERSION);
         }
-        let Some(fs) = self.fs.as_ref() else {
+        if self.fs.is_none() {
             return Err(status::FAILED);
-        };
+        }
         let slot = match self.sessions.iter().position(Option::is_none) {
             Some(slot) => slot,
             None => {
@@ -399,6 +412,12 @@ impl<D: BlockDevice + Clone> Service<D> {
                     _ => return Err(status::FULL),
                 }
             }
+        };
+        // An evicted session is closed first, so that what waits for a
+        // checkpoint in its name becomes an orphan the program answers.
+        self.close(slot);
+        let Some(fs) = self.fs.as_ref() else {
+            return Err(status::FAILED);
         };
         let rights = Rights((grant & u64::from(Rights::ALL.0)) as u16);
         let mut handles = vec![None; HANDLES];
@@ -437,6 +456,14 @@ impl<D: BlockDevice + Clone> Service<D> {
         if let Some(place) = self.sessions.get_mut(slot) {
             *place = None;
         }
+        let orphans = &mut self.orphans;
+        self.parked.retain(|p| {
+            let keep = p.slot != slot;
+            if !keep {
+                orphans.push(p.ticket);
+            }
+            keep
+        });
     }
 
     /// How long the program should wait before it hands this request over:
@@ -557,9 +584,19 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.interrupted = None;
         if self.generation & u64::from(u32::MAX) == u64::from(u32::MAX) {
             self.lost_at = expected;
+            self.detached = true;
             return Err(RewireError::Exhausted);
         }
+        // A parked request of the opening the driver went under is of the one
+        // after the rewire (its pool is the same one, read again); one of an
+        // opening that was already gone (generation 0) stays so.
+        let before = self.generation;
         self.generation += 1;
+        for p in &mut self.parked {
+            if p.generation == before {
+                p.generation = self.generation;
+            }
+        }
         for session in self.sessions.iter_mut().flatten() {
             session.txns.clear();
             session.maps.clear();
@@ -576,6 +613,10 @@ impl<D: BlockDevice + Clone> Service<D> {
                     self.alarm = true;
                     self.loss_read_only = true;
                     self.lost_at = expected;
+                    // No pool is open: the service is still waiting for a
+                    // driver, so that a second `REWIRE` is not probed against
+                    // the one that just failed.
+                    self.detached = true;
                     return Err(RewireError::NotThePool);
                 }
                 self.fs = Some(fs);
@@ -584,6 +625,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             Err(error) => {
                 self.loss_read_only = true;
                 self.lost_at = expected;
+                self.detached = true;
                 Err(RewireError::Open(error))
             }
         }
@@ -681,7 +723,203 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// what the request brought, and the answer's bytes are written from
     /// its start. It must be `proto::BUFFER` bytes long.
     pub fn request(&mut self, slot: usize, label: u32, words: [u64; 4], buffer: &mut [u8], clock: &Clock) -> Reply {
-        let fail = |status| Reply { status, words: [0; 4], out: 0 };
+        match self.submit(slot, None, label, words, buffer, clock) {
+            Submitted::Done(reply) => reply,
+            // Only a request with a ticket is parked.
+            Submitted::Parked => Reply { status: status::FAILED, words: [0; 4], out: 0 },
+        }
+    }
+
+    /// As [`Self::request`], for a program that groups commits
+    /// (`docs/design-storage-perf.md` 4.13): a request that must be durable
+    /// (the `DURABLE` label bit, or `SYNC`) is applied, kept under `ticket`
+    /// and not answered until [`Self::flush`] has made the checkpoint. The
+    /// program makes it at [`Self::due`], and not before, so that commits
+    /// that arrive within one gap share it.
+    pub fn request_grouped(&mut self, slot: usize, ticket: u64, label: u32, words: [u64; 4], buffer: &mut [u8], clock: &Clock) -> Submitted {
+        self.submit(slot, Some(ticket), label, words, buffer, clock)
+    }
+
+    /// When the checkpoint the parked requests wait for may be made, or
+    /// `None` if none waits. At or before `now` after an idle period.
+    #[must_use]
+    pub fn due(&self) -> Option<u64> {
+        // Not while the driver is lost: the group waits for the rewire.
+        (!self.parked.is_empty() && !self.detached).then(|| group::due(self.last_checkpoint, self.config.checkpoint_gap))
+    }
+
+    /// How many requests wait for a checkpoint.
+    #[must_use]
+    pub fn parked(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// The tickets of requests that waited for a checkpoint and whose
+    /// session was closed since: nothing will answer them but the program.
+    pub fn take_orphans(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.orphans)
+    }
+
+    /// Makes the one checkpoint every parked request waits for and answers
+    /// them all. Each answer is durable, or none is: if the checkpoint
+    /// fails, or the pool was opened again since a request was applied (what
+    /// it did is gone), the request is answered `FAILED`, or the error the
+    /// checkpoint gave. The program sends the answers, in order, after this
+    /// returns, so after the checkpoint's last flush.
+    pub fn flush(&mut self, clock: &Clock) -> Vec<Flushed> {
+        if self.detached || self.parked.is_empty() {
+            // Nothing touches a pool whose driver is gone; the group waits.
+            return Vec::new();
+        }
+        let (parked, stale): (Vec<Parked>, Vec<Parked>) =
+            core::mem::take(&mut self.parked).into_iter().partition(|p| p.generation == self.generation);
+        // Members of an opening that is gone are answered now, before the
+        // checkpoint: it is not theirs (it may be the same number as their
+        // target, made for another request).
+        let mut answered: Vec<Flushed> = stale.into_iter().map(|p| self.refused_stale(p)).collect();
+        if parked.is_empty() {
+            return answered;
+        }
+        let outcome = match self.fs.as_mut() {
+            None => Err(status::FAILED),
+            Some(fs) => {
+                fs.set_time(clock.stamp);
+                let before = fs.info().sequence;
+                let result = fs.checkpoint();
+                if self.settle(before, clock.monotonic) {
+                    if self.detached {
+                        // The driver went under the checkpoint: whether it
+                        // landed is for the pool after the rewire to say, for
+                        // every member of the group ([`Self::resolve_parked`]).
+                        self.parked = parked;
+                        return answered;
+                    }
+                    // The pool failed and was opened again: none of it is there.
+                    Err(status::FAILED)
+                } else {
+                    result.map_err(status_of)
+                }
+            }
+        };
+        answered.extend(parked.into_iter().map(|p| self.answer(p, outcome)));
+        answered
+    }
+
+    /// After a rewire: every parked request, resolved by what the reopened
+    /// pool holds, by the rules of `attach::resolve` for a durable commit.
+    /// `OK` only if the pool's head is exactly the checkpoint the request was
+    /// waiting for (and the device was flushed): then it is in the pool, and
+    /// is answered as if the checkpoint had been made, with the new
+    /// generation. A pool one checkpoint short of it did not get the request:
+    /// `ABORTED`. Anything else, `FAILED`: when in doubt, never `OK`. A
+    /// request is never applied again.
+    pub fn resolve_parked(&mut self) -> Vec<Flushed> {
+        let parked = core::mem::take(&mut self.parked);
+        let after = self.fs.as_ref().map(|fs| fs.info().sequence);
+        parked
+            .into_iter()
+            .map(|p| {
+                if p.generation != self.generation {
+                    return self.refused_stale(p);
+                }
+                let resolution = match after {
+                    None => Resolution::Failed,
+                    Some(after) => attach::resolve(
+                        op::COMMIT | DURABLE,
+                        0,
+                        attach::Facts { before: p.before, after, target: Some(p.target), flushed: self.reopened_flushed },
+                    ),
+                };
+                match resolution {
+                    Resolution::Landed => self.answer_landed(p, after.unwrap_or(0)),
+                    // `SYNC` says `LOST` of what was acknowledged and is not
+                    // durable (`op::SYNC`); the others were not made: `ABORTED`.
+                    Resolution::Aborted if p.owed == Owed::Sync => self.refused(p, status::LOST),
+                    Resolution::Aborted => self.refused(p, status::ABORTED),
+                    Resolution::Inconsistent => {
+                        // Older than the request began on is an alarm; a pool
+                        // that is past the checkpoint it waited for (another
+                        // checkpoint came between) is only not known to hold
+                        // it by the strict rule: `FAILED`, in doubt.
+                        self.alarm |= after.is_some_and(|after| after < p.before);
+                        self.refused(p, status::FAILED)
+                    }
+                    Resolution::Rerun | Resolution::Failed => self.refused(p, status::FAILED),
+                }
+            })
+            .collect()
+    }
+
+    /// A parked request of an opening of the pool that is gone: what it did is
+    /// not in the pool. `SYNC` says `LOST` of what was acknowledged and is not
+    /// durable; the others `FAILED`.
+    fn refused_stale(&mut self, parked: Parked) -> Flushed {
+        let status = if parked.owed == Owed::Sync { status::LOST } else { status::FAILED };
+        self.refused(parked, status)
+    }
+
+    /// A parked request answered without the checkpoint it waited for.
+    fn refused(&mut self, parked: Parked, status: u32) -> Flushed {
+        self.release_handle(&parked);
+        Flushed { ticket: parked.ticket, slot: parked.slot, reply: Reply { status, words: [0; 4], out: 0 }, bytes: [0; ID_BYTES] }
+    }
+
+    /// A create that did not become durable: the handle it was given names
+    /// nothing (a pool opened again keeps handles).
+    fn release_handle(&mut self, parked: &Parked) {
+        if parked.handle == 0 {
+            return;
+        }
+        if let Some(session) = self.sessions.get_mut(parked.slot).and_then(Option::as_mut) {
+            if let Some(place) = session.handles.get_mut(parked.handle as usize - 1) {
+                *place = None;
+            }
+        }
+    }
+
+    /// What a parked request is told, given the checkpoint's outcome.
+    fn answer(&mut self, parked: Parked, outcome: Result<u64, u32>) -> Flushed {
+        match outcome {
+            _ if parked.generation != self.generation => self.refused_stale(parked),
+            _ if self.fs.is_none() => self.refused(parked, status::FAILED),
+            Err(status) => self.refused(parked, status),
+            Ok(sequence) => self.answer_landed(parked, sequence),
+        }
+    }
+
+    /// The answer of a request the pool now holds, durable at `sequence`.
+    fn answer_landed(&mut self, parked: Parked, sequence: u64) -> Flushed {
+        let generation = self.generation;
+        let Some(fs) = self.fs.as_mut() else { return self.refused(parked, status::FAILED) };
+        let mut bytes = [0u8; ID_BYTES];
+        let mut words = parked.words;
+        words[3] = generation;
+        let reply = match parked.owed {
+            Owed::Change => {
+                words[2] = sequence;
+                Reply { status: status::OK, words, out: 0 }
+            }
+            Owed::Sync => {
+                words[2] = fs.head();
+                Reply { status: status::OK, words, out: 0 }
+            }
+            Owed::Commit => {
+                let head = fs.head();
+                words[2] = head;
+                match fs.commit_info(head) {
+                    Ok(info) => {
+                        bytes.copy_from_slice(&info.id[..ID_BYTES]);
+                        Reply { status: status::OK, words, out: ID_BYTES }
+                    }
+                    Err(error) => return self.refused(parked, status_of(error)),
+                }
+            }
+        };
+        Flushed { ticket: parked.ticket, slot: parked.slot, reply, bytes }
+    }
+
+    fn submit(&mut self, slot: usize, ticket: Option<u64>, label: u32, words: [u64; 4], buffer: &mut [u8], clock: &Clock) -> Submitted {
+        let fail = |status| Submitted::Done(Reply { status, words: [0; 4], out: 0 });
         if buffer.len() != BUFFER {
             return fail(status::INVALID);
         }
@@ -710,7 +948,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         fs.set_time(clock.stamp);
         fs.clear_commit_target();
         let before = fs.info().sequence;
-        let result = self.run(slot, label, words, input, buffer, clock);
+        self.owed = None;
+        let result = self.run(slot, label, words, input, buffer, clock, ticket.is_some());
+        let owed = self.owed.take();
         // Before the pool is looked at again: it may be dropped for a reopen.
         let target = self.fs.as_ref().and_then(|fs| fs.commit_target());
         // A read does not go through `mutate`, so a device error there has
@@ -731,13 +971,31 @@ impl<D: BlockDevice + Clone> Service<D> {
             return fail(status::FAILED);
         }
         match result {
-            Ok((words, out)) => Reply { status: status::OK, words, out },
+            Ok((words, out)) => {
+                let reply = Reply { status: status::OK, words, out };
+                let handle = if label & OP_MASK == op::CREATE { words[0] } else { 0 };
+                let (Some(owed), Some(ticket)) = (owed, ticket) else {
+                    return Submitted::Done(reply);
+                };
+                // Nothing to write: what was asked for is on the device
+                // already, and no checkpoint, and no gap, is needed.
+                if self.fs.as_ref().is_some_and(|fs| !fs.unsaved()) {
+                    let parked = Parked { ticket, slot, generation: self.generation, owed, words, handle, before, target: 0 };
+                    let sequence = self.fs.as_ref().map_or(0, |fs| fs.info().sequence);
+                    let flushed = self.answer(parked, Ok(sequence));
+                    buffer[..flushed.reply.out].copy_from_slice(&flushed.bytes[..flushed.reply.out]);
+                    return Submitted::Done(flushed.reply);
+                }
+                let target = self.fs.as_ref().map_or(0, |fs| fs.info().sequence) + 1;
+                self.parked.push(Parked { ticket, slot, generation: self.generation, owed, words, handle, before, target });
+                Submitted::Parked
+            }
             Err(Stop::Status(status)) => fail(status),
             Err(Stop::Fs(error)) => fail(status_of(error)),
         }
     }
 
-    fn run(&mut self, slot: usize, label: u32, words: [u64; 4], input: usize, buffer: &mut [u8], clock: &Clock) -> Result<([u64; 4], usize), Stop> {
+    fn run(&mut self, slot: usize, label: u32, words: [u64; 4], input: usize, buffer: &mut [u8], clock: &Clock, grouping: bool) -> Result<([u64; 4], usize), Stop> {
         let generation = self.generation;
         let flags = self.flags();
         let (Some(fs), Some(session)) = (self.fs.as_mut(), self.sessions[slot].as_mut()) else {
@@ -745,7 +1003,10 @@ impl<D: BlockDevice + Clone> Service<D> {
         };
         session.used = clock.monotonic;
         let [a, b, c, d] = words;
-        let durability = if label & DURABLE != 0 { Durability::Durable } else { Durability::Atomic };
+        // Grouped, a durable change is applied as an atomic one and owes
+        // the checkpoint ([`group`]).
+        let wants = label & DURABLE != 0;
+        let durability = if wants && !grouping { Durability::Durable } else { Durability::Atomic };
         // A change: in the transaction `b` names, or in one of its own that
         // is committed before the answer. Answers what the change gave and
         // the words that say where it landed.
@@ -758,6 +1019,9 @@ impl<D: BlockDevice + Clone> Service<D> {
                         let out: Result<_, Stop> = $body;
                         let out = out?;
                         let sequence = fs.commit(own, durability)?;
+                        if wants && grouping {
+                            self.owed = Some(Owed::Change);
+                        }
                         (out, sequence)
                     }
                     Some($txn) => {
@@ -947,6 +1211,11 @@ impl<D: BlockDevice + Clone> Service<D> {
                 }
                 let txn = session.take(a)?;
                 let sequence = fs.commit(txn, durability)?;
+                if wants && grouping {
+                    // Answered with the head and its id once the checkpoint is made.
+                    self.owed = Some(Owed::Commit);
+                    return Ok(([0, 0, sequence, generation], ID_BYTES));
+                }
                 if durability == Durability::Atomic {
                     return done(0, sequence);
                 }
@@ -1055,6 +1324,10 @@ impl<D: BlockDevice + Clone> Service<D> {
                         Err(Error::NotFound) => return refuse(status::LOST),
                         Err(error) => return Err(error.into()),
                     }
+                }
+                if grouping && fs.unsaved() {
+                    self.owed = Some(Owed::Sync);
+                    return Ok(([0, 0, 0, generation], 0));
                 }
                 fs.checkpoint()?;
                 Ok(([0, 0, fs.head(), generation], 0))

@@ -403,6 +403,11 @@ impl Service {
         self.budget_extents = extents;
     }
 
+    /// What the device holds (blocks written so far, flushed or not).
+    pub fn image(&self) -> &[u8] {
+        &self.disk.data
+    }
+
     /// Opens the one session.
     pub fn open(&mut self) -> Result<(), Status> {
         if self.disk.gone {

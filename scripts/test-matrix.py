@@ -112,6 +112,11 @@ BLOCK_TARGET = os.path.join(ROOT, "target", "block")
 DISK = os.path.join(OUT, "virtio-disk.img")
 # The durable commits the client makes each boot (`CHURN` in `files`).
 CHURN = 200
+# The second client of the boot (user/src/bin/files.rs CHURN_SECOND).
+CHURN_SECOND = 100
+# In a restart or rewire line (options on the stick) it commits fewer times:
+# those lines make four boots (files.rs CHURN_SECOND_SHORT).
+CHURN_SECOND_SHORT = 20
 # The host tool, which checks a pool a boot has written.
 NACRE_FS = os.path.join(ROOT, "target", "debug", "nacre-fs")
 
@@ -857,7 +862,7 @@ def restart_machine(stale=False):
                 note="the file service ended and restarted among durable commits")
 
 
-def driver_restart_machine(rewire=None):
+def driver_restart_machine(rewire=None, grouped=True):
     """`block_machine` on a disk of its own, with the `restart-test` kernel: the
     root task ends the virtio-blk driver while a client commits, and starts
     it again, with the file service after it (docs/restart-r5.md). The stick
@@ -868,28 +873,36 @@ def driver_restart_machine(rewire=None):
     `None`, the cascade, with `files-rewire=off` (`x86-virtio-blk-restart`)."""
     machine = restart_machine()
     name = {None: "x86-virtio-blk-restart", "on": "x86-files-rewire", "refuse": "x86-files-rewire-fallback"}[rewire]
+    if not grouped:
+        name += "-ungrouped"
     stick = os.path.join(OUT, name + "-stick.img")
     command = [a.replace(os.path.join(OUT, "x86-files-restart-stick.img"), stick) for a in machine["command"]]
     assert command != machine["command"]
     note = {None: "the block driver ended and restarted, the file service with it, among durable commits",
             "on": "the block driver ended and restarted, the file service kept with its sessions (rewire)",
             "refuse": "the block driver ended; the rewire of the file service is refused on purpose, so the cascade restarts it"}[rewire]
-    return dict(machine, name=name, command=command, driver=True, rewire=rewire, note=note)
+    if not grouped:
+        note = "as x86-files-rewire, the file service not grouping commits: the end of the driver lands under a plain request"
+    return dict(machine, name=name, command=command, driver=True, rewire=rewire, note=note, grouped=grouped)
 
 
-def nvme_restart_machine(rewire=None):
+def nvme_restart_machine(rewire=None, grouped=True):
     """The NVMe write build with the options image: the root task ends the
     NVMe driver while a client commits (docs/restart-r5.md). Every instance
     runs the partition-table guard again and the gate stays the same.
     `rewire` as for `driver_restart_machine`: `x86-nvme-rewire`,
     `x86-nvme-rewire-fallback` (docs/restart-w2.md, W3)."""
     name = {None: "x86-nvme-restart", "on": "x86-nvme-rewire", "refuse": "x86-nvme-rewire-fallback"}[rewire]
+    if not grouped:
+        name += "-ungrouped"
     stick = os.path.join(OUT, name + "-stick.img")
     note = {None: "the NVMe driver ended and restarted among durable commits",
             "on": "the NVMe driver ended and restarted, the file service kept with its sessions (rewire)",
             "refuse": "the NVMe driver ended; the rewire of the file service is refused on purpose, so the cascade restarts it"}[rewire]
+    if not grouped:
+        note = "as x86-nvme-rewire, the file service not grouping commits: the end of the driver lands under a plain request"
     machine = nvme_machine(name, note, kernel="restart", restart=True, stale=False, driver=True, rewire=rewire,
-                           runner=run_restart)
+                           grouped=grouped, runner=run_restart)
     command = [a.replace(nvme_file(STICK, "restart"), stick) for a in machine["command"]]
     assert command != machine["command"]
     return dict(machine, command=command)
@@ -898,7 +911,8 @@ def nvme_restart_machine(rewire=None):
 def stuck_machine(nvme):
     """`x86-files-rewire` (or `x86-nvme-rewire`) with no kill from the root
     task: the first storage driver ends itself, at its Nth write or flush after
-    the churn has begun, as it does when its device does not stop
+    the root task has armed it (the churn's first ask for a kill), as it does
+    when its device does not stop
     (docs/restart-r5.md, "A driver that ends itself"). The option is
     `driver-stuck=N`, read only from the test kernels' options image. The file
     service is rewired onto the second instance and the pool must be whole."""
@@ -909,9 +923,10 @@ def stuck_machine(nvme):
     command = [a.replace(old, stick) for a in base["command"]]
     assert command != base["command"]
     note = "the " + ("NVMe" if nvme else "virtio-blk") + " driver ends itself as if its device did not stop; the file service is rewired"
-    # About 1620 traced writes and flushes come before the churn; the request
-    # asked for is well inside it (the run checks that it was).
-    return dict(base, name=name, command=command, note=note, stuck=1660 if nvme else 1680, kills=1)
+    # N counts from the root task's arming, when the client's churn asks for its
+    # first kill (the driver does not count the boot's writes before it), so
+    # a small N lands inside the churn whatever the boot's timing.
+    return dict(base, name=name, command=command, note=note, stuck=40, kills=1)
 
 
 def nvme_giveup_machine():
@@ -1831,6 +1846,15 @@ def check_bench(text, used=False):
             if calls > 4 * count + 8:
                 problems.append(f"{count} durable commits made {calls} calls to the driver: more than four a checkpoint")
             figures.append(f"{calls / count:.1f} calls a commit")
+    lone = re.search(r"^bench: lone durable commit after idle over (\d+) commits: median (\d+) us, p90 (\d+) us, max (\d+) us",
+                     text, re.MULTILINE)
+    if not lone:
+        problems.append("no 'bench: lone durable commit after idle' line")
+    else:
+        count, median, p90, high = map(int, lone.groups())
+        if count == 0 or not median <= p90 <= high:
+            problems.append(f"lone commit latency over {count}: median {median} us, p90 {p90} us, max {high} us")
+        figures.append(f"lone commit median {median / 1000:.1f} ms")
     windows = re.findall(r"^files: timing: window: reads (\d+) .*writes (\d+) .*flushes (\d+) ", text, re.MULTILINE)
     if len(windows) < len(BENCH_SIZES) + 1:
         problems.append(f"{len(windows)} 'files: timing: window' lines, wanted {len(BENCH_SIZES) + 1}")
@@ -2325,7 +2349,7 @@ def read_only_boot_of_pool(disk, log, timeout):
     return text, problems
 
 
-def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True):
+def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True, second=CHURN_SECOND):
     """One boot of the machine with a disk, the `boot`th of its pool."""
     opened = "serving" if boot == 1 else "opened"
     size = layout.kib
@@ -2340,6 +2364,9 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True):
         f"files: boot {boot} of this pool",
         "files: churn found " + ("none" if boot == 1 else f"{(boot - 1) * CHURN}"),
         f"files: durable {boot * CHURN}",
+        # The second client, committing at the same time (group commit).
+        "files: churn2 found " + ("none" if boot == 1 else f"{(boot - 1) * second}"),
+        f"files: durable2 {boot * second}",
         "files: a block past the data partition was refused",
         f"files: opened a pool of {size} KiB on the data partition through the driver",
         *([f"files: read boot {boot} back from the data partition"] if reread else []),
@@ -2363,10 +2390,10 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True):
     return problems
 
 
-def durable(text):
-    """The highest commit the client was answered for, as far as the log has
-    whole lines; 0 for none."""
-    return max((int(k) for k in re.findall(r"^files: durable (\d+)\n", text, re.MULTILINE)), default=0)
+def durable(text, tag=""):
+    """The highest commit the client (the second one, with `tag` "2") was
+    answered for, as far as the log has whole lines; 0 for none."""
+    return max((int(k) for k in re.findall(rf"^files: durable{tag} (\d+)\n", text, re.MULTILINE)), default=0)
 
 
 def run_crash(machine, name, log, timeout):
@@ -2382,6 +2409,7 @@ def run_crash(machine, name, log, timeout):
     make_disk(disk, layout)
     outside = outside_gate(disk, layout)
     answered = 0
+    answered_second = 0
     for n in range(1, machine["kills"] + 2):
         last = n > machine["kills"]
         step = f"boot {n}"
@@ -2404,6 +2432,24 @@ def run_crash(machine, name, log, timeout):
             answered = max(durable(text), held)
             if not last and answered >= held + CHURN:
                 wrong.append("the churn had ended: the kill was not among the writes")
+        # The second client's commits are grouped with the first's: answered
+        # for means durable for it as well.
+        line = re.search(r"^files: churn2 found (\d+|none)$", text, re.MULTILINE)
+        if not line:
+            # A kill can land before the second client's thread has looked at
+            # its file: nothing of it was answered then, which is all that is
+            # asked. The boot that is let run to the end must show it.
+            if last or durable(text, "2"):
+                wrong.append("missing 'files: churn2 found'")
+        else:
+            held = 0 if line.group(1) == "none" else int(line.group(1))
+            if held < answered_second:
+                wrong.append(f"LOST: the pool holds commit {held} of the second client and it was answered for {answered_second}")
+            answered_second = max(durable(text, "2"), held)
+            # The last boot ends when the second client has made all of its
+            # commits, answered: its churn finished, not cut off.
+            if last and durable(text, "2") < held + CHURN_SECOND:
+                wrong.append(f"the second client's churn did not finish: durable2 {durable(text, '2')}, found {held}")
         if found:
             wrong.append(found)
         if last:
@@ -2423,9 +2469,6 @@ def run_crash(machine, name, log, timeout):
 MID_REQUEST = re.compile(r"^files: restart \d+: the session was lost in (?:atomic-)?(?:write|commit) |"
                          r"^files: restart \d+: in flight: landed, unanswered", re.MULTILINE)
 RESTART_SWEEP = 3
-# The file service was in the middle of a request when the driver went
-# (docs/restart-w2.md): it kept the request and answered it after the rewire.
-REWIRE_INTERRUPTED = re.compile(r"^files: the storage driver is gone under a request;", re.MULTILINE)
 
 
 def run_restart(machine, name, log, timeout):
@@ -2454,9 +2497,15 @@ def run_restart(machine, name, log, timeout):
         texts.append(text)
         problems += [f"stale, seed {seed}: {p}" for p in found]
     if machine.get("rewire") == "on" and not problems:
-        interrupted = sum(len(REWIRE_INTERRUPTED.findall(t)) for t in texts)
-        if interrupted == 0:
-            problems.append("no end of the driver of the sweep interrupted a request of the file service: the harness does not reach them")
+        # Grouped, the end lands under the group's checkpoint (the whole group
+        # is resolved by the pool); ungrouped, under a plain request (W2's
+        # in-flight resolve). Each line must reach its own kind.
+        under = {kind: sum(len(re.findall(rf"^files: the storage driver is gone under a {kind};", t, re.MULTILINE)) for t in texts)
+                 for kind in ("request", "checkpoint")}
+        need = "checkpoint" if machine.get("grouped", True) else "request"
+        if under[need] == 0:
+            problems.append(f"no end of the driver of the sweep landed under a {need} of the file service: the harness does not reach it")
+        texts.append(f"===== ends of the driver under a request: {under['request']}, under a checkpoint: {under['checkpoint']} =====\n")
     elif not stale and not problems and mid == 0:
         problems.append("no kill of the sweep landed among a request: the harness does not reach them")
     return "".join(texts) + f"===== {mid} kills among a request, {driver_mid} of the driver mid write or flush =====\n", problems
@@ -2477,6 +2526,7 @@ def run_restart_once(machine, name, log, timeout, seed):
     options = (f"kill-seed={seed} service-kills={kills}" + (" restart-test=stale" if stale else "")
                + (" kill-target=driver" if driver else "")
                + (f" files-rewire={rewire or 'off'}" if driver else "")
+               + ("" if machine.get("grouped", True) else " files-group=off")
                + (f" driver-stuck={stuck}" if stuck else ""))
     kernel = in_nvme_target(X86_KERNEL, "restart") if nvme else in_restart_target(X86_KERNEL)
     make_stick(kernel, stick, options=(options + "\n").encode())
@@ -2485,7 +2535,7 @@ def run_restart_once(machine, name, log, timeout, seed):
     outside = outside_gate(disk, SMALL) if nvme else None
     text = boot_once(command, log, timeout)
     os.remove(stick)
-    problems = check_block(text, 1, nvme=nvme, reread=False)
+    problems = check_block(text, 1, nvme=nvme, reread=False, second=CHURN_SECOND_SHORT)
     if nvme and outside_gate(disk, SMALL) != outside:
         problems.append("THE DISK CHANGED outside the gate")
     # The pool is opened by the second start and by each instance after it.
@@ -2502,6 +2552,8 @@ def run_restart_once(machine, name, log, timeout, seed):
                 else "block: the device did not stop when told to; ending so that bus mastering is turned off")
         if text.count(line) != 1:
             problems.append(f"the stuck line was printed {text.count(line)} times, wanted 1")
+        if text.count("root: the driver's end is armed") != 1:
+            problems.append("the root task did not arm the driver's end exactly once")
         if ended != 0:
             problems.append(f"the root task ended {what} {ended} times, wanted none: the driver ended itself")
         if "root: the storage driver (instance 0) ended" not in text:
@@ -3871,7 +3923,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

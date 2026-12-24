@@ -383,11 +383,170 @@ driver's.
 
 ### 4.13 Group commit (the 20 ms gap)
 
-The gap exists to bound checkpoints (F-16, 50 a second). Durable commits
-from several sessions arriving within one gap could share the next
-checkpoint instead of each sleeping 20 ms in turn: same checkpoint rate,
-K× the durable commits. This is the only option that changes the measured
-22 ms figure, and it is a service policy, not a path change (decision 3).
+Status: built (S5, branch `storage-s5`). The code is
+`files/src/service.rs` (`request_grouped`, `due`, `flush`),
+`files/src/service/group.rs` (the policy and its named constants) and the
+loop in `user/src/bin/files.rs`; tests are `files/tests/group.rs`.
+
+The gap exists to bound checkpoints (F-16, 50 a second). Before S5 the one
+service thread slept out the gap *before* handling a durable request, so
+commits of K sessions were served one after another, each a checkpoint
+20 ms after the last: K commits took K gaps, and every other session was
+blocked meanwhile.
+
+**What S5 does.** A durable request (the `DURABLE` label bit or `SYNC`) is
+applied as an atomic commit, kept with the reply object of its call
+("parked") and not answered. The service goes on receiving. When a
+checkpoint is due, it makes **one** checkpoint (`Fs::checkpoint`: nodes,
+flush, both root records, flush) and answers every parked request with the
+result, after the checkpoint has returned. A commit that did not need the
+checkpoint (nothing unsaved) is answered at once.
+
+**The policy** (documented with the constants in `service::group`):
+
+1. A checkpoint is made no sooner than `CHECKPOINT_GAP_NS` (20 ms) after the
+   last began. Unchanged: this is the F-16 rate bound, 50 checkpoints a
+   second, whoever asks.
+2. **After an idle period the first durable commit is not held**: the last
+   checkpoint is more than a gap old, so the checkpoint is due at once. The
+   service first takes what is already queued (at most `DRAIN_MAX` = 8
+   requests, so a client that keeps calling cannot postpone it), so commits
+   sent together share it, then makes it. A lone commit costs the service's
+   own time (checkpoint, ~2 ms on the laptop's drive) and not a gap. This
+   was already true of the old `delay` for a request that arrived after an
+   idle gap; the difference now is that nothing else is blocked while a
+   commit waits.
+3. Commits that arrive inside a gap wait for its end and share one
+   checkpoint: K commits in one gap cost one checkpoint, not K. The commits
+   that arrive *during* a checkpoint are queued while the thread is busy and
+   are taken after it, so they share the next.
+4. **A single client committing back to back is still held to one commit
+   a gap**: the gap is the rate bound and group commit does not change it.
+   The laptop's 20.0 ms median for a lone serial committer
+   (`docs/storage-bench-laptop.md`) is this, and is not changed by S5 except
+   by lowering the gap. That is an owner decision (below): at 5 ms the
+   bound would be 200 checkpoints a second and the ring of 64 root slots
+   would turn in 0.3 s. The gap is also what `REUSE_DELAY` (3, in
+   `fs/src/format.rs`) is worth in time: it counts **checkpoints**, not
+   time, so a freed block is protected from reuse for 3 gaps = 60 ms at
+   20 ms, and only 15 ms at 5 ms (the older-root protection window
+   shrinks with the gap).
+
+**What a parked commit is visible as.** A parked durable commit is applied
+before it is durable: other sessions read its data in the meantime (as they
+read any atomic commit), and a transaction of another session that
+conflicts with it answers `CONFLICT` even if the group's checkpoint then
+fails and the commit never lands. Both are as for non-durable commits; only
+the answer to the committer waits.
+
+**Every answer durable or none.** A parked request is answered `OK` only
+when the checkpoint returned `Ok` and the pool has not been opened again
+since the request was applied (`generation`). If the checkpoint fails (a
+write or a flush; `Fs::checkpoint` fails the pool), the pool is opened again
+and every parked request answers `FAILED`; if another request failed the
+pool while they waited (a read that met a failed device), they answer
+`FAILED` too: what they did is gone. The `SYNC` rules are as before: a
+number from a lost generation says `LOST`.
+
+**Restart.** A request parked when the service is killed gets no answer
+from it; the client's call ends `Restarted` (R1-R5) and nothing retries
+it, as for any call in flight. A parked commit is not durable, so the
+client is told nothing false.
+
+`NO_SESSION` answered to a parked call (its session closed or was evicted
+while it waited) means the **outcome is unknown**: the commit was applied and
+may or may not reach a checkpoint. A client treats it like `Restarted`.
+
+**With a driver that is replaced (W2/W3, `docs/restart-w2.md`).** One pool of
+`REPLY_OBJECTS` reply objects serves two kinds of parked call: **applied**
+(a grouped durable commit, applied in memory and waiting for the checkpoint:
+`Service::parked`) and **not started** (a call that came while the driver
+was gone, kept by `attach::Attachment` and run after the reopen). Rules:
+
+- An applied request is **never run again**; only the pool says what became
+  of it. A checkpoint that meets the driver's loss is not answered: the
+  whole group stays parked (`Service::flush` returns nothing and keeps it).
+- Nothing is flushed while detached (`Service::due` is `None`; the program
+  does not make the "every reply object is bound" wait either, it answers
+  `FULL`), so the group is held until the reattach.
+- After the rewire `Service::resolve_parked` answers **every** member by the
+  reopened pool's head with `attach::resolve`'s rules for a durable commit,
+  against the checkpoint **that member** waited for (`Parked::target`: the
+  one after the pool's last when it was applied, after any space it made, so
+  members of one group may differ): `OK` only if the head is exactly that
+  checkpoint and the new device was flushed; `ABORTED` if the head is the one
+  before; otherwise `FAILED` (a head past the member's target is in doubt: not
+  `OK`; one older than the request began on is also an alarm). `OK` carries
+  the new generation. A create that is not `OK` gives its handle back.
+- A parked member also remembers the opening (generation) of the pool it was
+  applied in. A pool opened again under it (a failed checkpoint of another
+  request) does not hold its change, and a later checkpoint may reach the
+  same number as its target for other requests: such a member is answered
+  `FAILED` at the next `flush` (before its checkpoint) and, if it is still
+  parked at a rewire, by `resolve_parked`, which follows the rewire's own
+  generation bump only for members of the opening the driver went under.
+- A parked `SYNC` whose checkpoint did not land is `LOST` (what `SYNC` says of
+  an acknowledged and not durable commit), the other members `ABORTED`.
+- The reply object a call that is not kept would take is not taken
+  (`Replies::take_if`): none is lost to a loss met with nothing to keep.
+- The matrix ends the driver under the group's checkpoint in `x86-files-rewire`
+  and `x86-nvme-rewire` and, with `files-group=off` on the stick (the file
+  service does not group), under a plain request in the `-ungrouped` lines
+  (W2's in-flight resolve). The restart and rewire lines use a second client
+  of 20 commits (`CHURN_SECOND_SHORT`), the crash and block lines 100.
+- The capability table has 32 slots (`abi::SLOTS`), and what a full set of
+  sessions needs is kept: a token each and the three an `OPEN` holds. Reply
+  objects are made when wanted, only while the free slots exceed
+  `group::MAKE_ABOVE`, and idle ones are given up (or the group's checkpoint
+  is made, which returns the answered ones) when they fall below
+  `group::SHRINK_BELOW`; a receive with no free slot takes no capability and
+  an `OPEN` is refused `FULL`, the service does not end. The program checks
+  at start, after its heap, that `SESSIONS` + 3 slots are free. With `files-group=off` no pool exists
+  (each call kept is made when wanted and deleted when answered). An earlier
+  build made nine objects at start and a ninth session could not open
+  (`receive` failed `Full`, seen as the crash line's last boot).
+- A request the loss interrupted *while it was being applied* is the single
+  `Interrupted` of W2 (its commit never began a checkpoint of its own when
+  grouped: `ABORTED`).
+- The answers of the resolved group go out before the calls that waited.
+- Host tests: `files/tests/group_rewire.rs` (the driver goes at every device
+  call of a K-session grouped checkpoint, applied or not, new device flushed
+  or not, with the drive's volatile cache and a power cut after every `OK`;
+  members with different targets).
+
+**Reply objects.** One thread, `REPLY_OBJECTS` = `SESSIONS + 1` reply
+objects: one armed to receive, and each parked call keeps its own until it
+is answered. A closed session's parked calls are answered `NO_SESSION`
+and their objects taken back; when every object is bound, the service
+waits for the checkpoint.
+
+**What is not weakened.** Checkpoint order and the flush before the root
+record are the engine's, untouched. The NVMe write gate and the driver are
+not touched. Atomic requests are not delayed any more than before (they
+never were); a request with `DURABLE` inside an open transaction, which
+makes no checkpoint, is no longer held for the gap.
+
+**Measured** (QEMU, TCG: emulation, host shared with other work, so
+figures move several ms between runs; the laptop was not run).
+
+- *Back-to-back durable commits, one client* (`bench`, 64 commits): median
+  34.4 ms (virtio-blk) and 28.6 ms (NVMe) before; 21.7 and 21.5 ms after, on
+  a quieter host. The runs are not comparable to better than the host's
+  noise, and S5 is not expected to move this figure: under TCG the
+  checkpoint itself takes 16-25 ms (`files: timing: durable requests`),
+  which is longer than the gap, so the gap does not bind. On the laptop it
+  does bind (checkpoint ~2.3 ms), and S5 leaves a serial committer at one
+  commit a gap (point 4 above).
+- *Lone commit after idle* (new bench line, 16 commits each after two idle
+  gaps): median 15.9 ms (virtio-blk), 16.1 ms (NVMe), which is the
+  checkpoint's own time under TCG; the service no longer adds a gap to it
+  (it did not before either: `delay` was already 0 after an idle gap).
+- *Two clients committing together* (the boot client of `x86-virtio-blk-persist`
+  and `-crash` is now two: `/churn` 200 commits and `/churn2` 100, in
+  threads with a session each): the line makes 300 durable commits a
+  boot in 29.1 s against 200 in 29.5 s with one client before. The extra
+  100 commits ride on the first client's checkpoints. Host test: K = 4
+  sessions, one new commit and one checkpoint's flushes, against K.
 
 ## 5. Recommendation and stages
 
@@ -400,7 +559,7 @@ Line counts are estimates, code then tests.
 | **S2** | 4.2: data always on the kernel range; `INFO_NACRE` before the handoff; driver sessions per range, at most four | 200 + 150 | block and NVMe lines unchanged in output; host tests of session admission in `blk`; `bound` gains "two sessions at once, neither sees the other's range" | One hop and two copies fewer on first start; the store path's figures become the range path's |
 | **S3** (built, section 9) | 4.3: `READV`/`WRITEV`, list copied out and admitted whole; `BlockDevice::write_many`/`read_many`; write-behind in `Store`; assert no two queued writes overlap | 250 + 300 | `blk` host fakes; fuzz target for the vectored admit (the list is hostile); `FaultDevice` power-cut harness with batches cut at every extent and in every order; crash lines | Calls a checkpoint: ~8 → 4 (two batches, two flushes); `bench` with S4 |
 | **S4** | 4.4: NVMe depth ≤ 16 with an id table and per-command PRP lists; virtio-blk N chains | 300 + 300 | `nvme/src/fake.rs` with out-of-order, duplicate and unknown completions, a timeout mid-batch; `gate::permit` property test unchanged; virtio fake in `blk/src/service.rs`; the kill lines | `bench` read MiB/s at 2 MiB batches on the laptop (expected several ×, **unverified**); checkpoint write phase ≈ one device latency instead of six. TCG may show nothing |
-| **S5** | 4.13: group commit in `files` | 120 + 150 | service host tests: K sessions, one checkpoint, every answer durable or none; crash line with two churning clients | Durable commits a second with K clients: 50 → up to 50·K, same checkpoint rate |
+| **S5** (built) | 4.13: group commit in `files` | 120 + 150 | service host tests: K sessions, one checkpoint, every answer durable or none; crash line with two churning clients | Durable commits a second with K clients: 50 → up to 50·K, same checkpoint rate |
 | deferred | 4.7 ring; FUA on root records (4.5); readahead beyond one chunk (4.6) | — | — | Only after S3/S4 figures |
 
 **First: S0, then S1.** S0 because no line measures what this note is
@@ -425,7 +584,14 @@ batch cuts before the stage merges.
    system calls dominate. *Recommend:* yes.
 3. **Group commit.** Let durable commits arriving within one 20 ms gap share
    one checkpoint (S5). It changes service behaviour clients can observe in
-   timing only. *Recommend:* yes, after S1.
+   timing only. *Approved by the owner; built.*
+3a. **The gap itself.** S5 keeps 20 ms as the rate bound, so a single client
+   committing back to back still gets one commit a gap (4.13, point 4). A
+   smaller gap (say 5 ms) would cut that client's latency to ~7 ms and
+   raise the bound to 200 checkpoints a second, which F-16 was written
+   against, and `REUSE_DELAY`'s 3 checkpoints would cover 15 ms, not
+   60 ms. (A reviewer puts the latency at ~5 ms, not 7: the gap is measured
+   from the start of the last checkpoint.) *Not changed; owner to decide.*
 4. **FUA through the NVMe gate.** Admit FUA on Write for root records only,
    saving one flush a checkpoint. *Recommend:* not now; measure flush and
    FUA cost on the laptop's drive in S0 first.

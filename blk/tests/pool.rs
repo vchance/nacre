@@ -15,6 +15,8 @@ const WINDOW: usize = 128 * 4096;
 struct Wired {
     svc: Rc<RefCell<Service>>,
     calls: Rc<RefCell<(u64, u64)>>,
+    /// The driver is lost when this many calls were made.
+    lose_at: Rc<std::cell::Cell<Option<u64>>>,
     blocks: u64,
 }
 
@@ -40,6 +42,9 @@ impl BlockDevice for Wired {
             |pack| {
                 nacre_blk::send(pack, |rest| {
                     self.calls.borrow_mut().0 += 1;
+                    if self.lose_at.get() == Some(self.calls.borrow().0) {
+                        self.svc.borrow_mut().retire();
+                    }
                     let mut buf = buf.borrow_mut();
                     for (i, entry) in rest.iter().enumerate() {
                         buf[i * EXTENT_BYTES..(i + 1) * EXTENT_BYTES].copy_from_slice(entry);
@@ -70,7 +75,7 @@ fn wired(stop: Option<usize>) -> Wired {
     let mut svc = Service::start(Mark::Confined, offer, vec![0; blocks as usize * 4096], [0; 20], 8).unwrap();
     assert_eq!(svc.call(op::OPEN, [128, 0, 0, 0], &mut []).0, answer::OK);
     svc.stop_batches_after(stop);
-    Wired { svc: Rc::new(RefCell::new(svc)), calls: Rc::default(), blocks }
+    Wired { svc: Rc::new(RefCell::new(svc)), calls: Rc::default(), lose_at: Rc::default(), blocks }
 }
 
 fn churn(stop: Option<usize>) -> (u64, u64) {
@@ -104,4 +109,43 @@ fn a_driver_that_stops_its_batches_costs_calls_and_not_the_pool() {
     let (calls, stopped) = churn(Some(1));
     assert!(stopped > 0, "the fake never stopped a batch");
     assert!(calls > whole, "{calls} calls against {whole}");
+}
+
+/// A driver that stops every batch after one extent and is then lost between
+/// two resumes of one call: the durable commit is never acknowledged, and the
+/// pool read back from what the driver holds is the earlier acknowledged state
+/// or the new one, sound, never torn.
+#[test]
+fn a_loss_between_resumes_is_never_an_ok() {
+    let mut failed = 0;
+    for after in 1..60u64 {
+        let device = wired(Some(1));
+        let (svc, calls, lose) = (device.svc.clone(), device.calls.clone(), device.lose_at.clone());
+        let options = FormatOptions { pool: *b"vectored on blk!", ..FormatOptions::default() };
+        let mut fs = Fs::format(device, options).unwrap();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file(&mut txn, &root, "kept").unwrap();
+        fs.write(&mut txn, &file, 0, &[7; 20_000]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let mut txn = fs.begin();
+        let file = fs.create_file(&mut txn, &root, "new").unwrap();
+        fs.write(&mut txn, &file, 0, &[9; 40_000]).unwrap();
+        lose.set(Some(calls.borrow().0 + after));
+        let result = fs.commit(txn, Durability::Durable);
+        drop(fs);
+        // A new driver on what the old one held (the image survives its loss).
+        let image = svc.borrow().image().to_vec();
+        let mut again = Fs::open(nacre_fs::MemDevice::from_image(image), OpenOptions::default()).unwrap();
+        assert!(again.check().is_ok(), "after {after}");
+        let root = again.root();
+        assert!(again.lookup(None, &root, "kept").is_ok());
+        let new = again.lookup(None, &root, "new");
+        if result.is_err() {
+            failed += 1;
+        } else {
+            assert!(new.is_ok(), "answered OK at {after}, and the commit is not in the pool");
+        }
+    }
+    assert!(failed > 0, "the loss never landed inside a commit");
 }

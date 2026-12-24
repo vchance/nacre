@@ -43,7 +43,29 @@ pub fn set_stuck_at(request: u16) {
 pub fn stuck_now() -> bool {
     use core::sync::atomic::Ordering::Relaxed;
     let at = STUCK_AT.load(Relaxed);
-    at != 0 && STUCK_SEEN.fetch_add(1, Relaxed) + 1 == at
+    if at == 0 {
+        return false;
+    }
+    // With an arming notification, the count starts when the supervisor has
+    // signalled it (the client's churn has begun), not at the driver's start:
+    // the end is tied to the churn, not to the boot's timing.
+    let arm = STUCK_ARM.load(Relaxed);
+    if arm != 0 && !STUCK_ARMED.load(Relaxed) {
+        if crate::wait_until(arm, 1, 0).is_err() {
+            return false;
+        }
+        STUCK_ARMED.store(true, Relaxed);
+    }
+    STUCK_SEEN.fetch_add(1, Relaxed) + 1 == at
+}
+
+/// The slot of the notification that arms the end (0: counted from the start).
+static STUCK_ARM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static STUCK_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Names the notification whose signal starts the count of [`set_stuck_at`].
+pub fn set_stuck_arm(slot: u64) {
+    STUCK_ARM.store(slot, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// The slot of a signal the supervisor gave a traced driver (0 when there is
