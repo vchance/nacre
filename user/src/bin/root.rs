@@ -1414,7 +1414,8 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
 fn nvme_report(boot: &Boot) -> Result<(), &'static str> {
     let unused = create_endpoint(BUDGET).map_err(|_| "could not make an endpoint")?;
     let driver = [give(CONTROL_SLOT as u64, 0, CONTROL, 0), give(unused, 1, RECEIVE, 0)];
-    let report = start_on(boot, "nvme", 2, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    // As much again as other programs, for the 4 MiB the depth probe reads into.
+    let report = start_on(boot, "nvme", 2, &driver, 2 * PAGES, DEEP_STACK_PAGES, &mut |_| {})
         .ok_or("the NVMe driver did not start")?;
     // A controller that does not answer is waited for twice by the driver, at
     // most about two minutes each.
