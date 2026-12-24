@@ -19,8 +19,9 @@ There is no wait, and no hostile read. The one-day wait (review of
 | What | Where | When |
 |---|---|---|
 | Host tests, loom, kernel builds, clippy safety lints | `ci.yml`, on the runner `RUNS_ON_SMALL__<login>` names (GitHub-hosted) | every push and pull request |
-| The QEMU matrix, `scripts/test-matrix.py --ci`, Linux, TCG | `ci.yml` job `matrix` | manual only (Actions tab) until the runner has QEMU, edk2 and dtc |
-| The QEMU matrix, all machines, with Apple's hypervisor | a Mac, by hand: `python3 scripts/test-matrix.py --jobs 3 --timeout 240` | before merging kernel changes |
+| The QEMU matrix, `scripts/test-matrix.py --ci`, Linux, TCG | `daily.yml` | once a day on master; by hand for any branch, `-f only=<name>` for a few machines |
+| A pool on a disk: two boots, three kills | `daily.yml` | once a day on master |
+| The QEMU matrix, all machines, with Apple's hypervisor | a Mac, by hand: `python3 scripts/test-matrix.py --jobs 3 --timeout 240` | the machines a change touches (`--only`) before it is merged; all of them now and then |
 | Miri (`scripts/miri.sh --local`) | `nightly.yml`, on the placement runner (GitHub-hosted) | nightly |
 | Fuzz targets, five minutes each | `nightly.yml`, the `RUNS_ON_SMALL` runner | nightly |
 

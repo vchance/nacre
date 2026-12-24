@@ -246,7 +246,7 @@ Differences from the sections above.
 - **`x86-virtio-blk-crash`** continues one churn across the kills, so each
   boot both checks the last kill and is the next one's target. `--kills N`,
   `--seed N`. It also runs `nacre-fs check` on the pool as the kill left it.
-- **In CI** the three machines with a disk run on every push, under TCG, not
+- **In CI** the three machines with a disk run once a day (`daily.yml`), under TCG, not
   KVM: the machine has VT-d, and that under KVM was not tried.
 
 Found on the way, and changed:
