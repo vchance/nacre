@@ -81,7 +81,9 @@ then X.
 With `DISK=target/shell-disk.img cargo x86-shell-files` there is a disk under
 the shell (`docs/design-shell-files.md`): `files`, `show <file>`, `write <file> <text>`
 and `remove <file>`. The disk file is made on the first
-run and kept.
+run and kept. `NET=1 DISK=target/shell-disk.img cargo x86-shell-net` adds a network
+(`docs/design-shell-net.md`): `network`, `lookup <name>`, `ping <host>` and
+`fetch <url> <file>`, over plain HTTP.
 
 To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page; every core's kernel and exception stacks have one, and `--features ap-stack-test` overflows core 1's.

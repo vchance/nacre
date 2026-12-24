@@ -7,6 +7,8 @@ arm-shell = "run -p kernel --features shell --target aarch64-unknown-none-softfl
 x86-shell = "run -p kernel --features shell --target x86_64-unknown-uefi"
 # With a disk (docs/design-shell-files.md): DISK=<file> cargo x86-shell-files
 x86-shell-files = "run -p kernel --features shell-files --target x86_64-unknown-uefi"
+# And a network (docs/design-shell-net.md): NET=1 DISK=<file> cargo x86-shell-net
+x86-shell-net = "run -p kernel --features shell-net --target x86_64-unknown-uefi"
 host-test = "test -p nacre-core -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-supervise"
 ring-test = "test -p ring"
 

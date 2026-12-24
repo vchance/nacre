@@ -3218,8 +3218,24 @@ def run_shell_net(machine, name, log, timeout):
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, path, wanted)]
     if not all(r.startswith(b"GET /") and b" HTTP/1.0\r\nHost: 10.0.2.2:" in r for r in web.asked):
         problems.append("a request is not what it should be")
+    # The same disk without a network card: files as before, and no wait.
+    bare = command[:command.index("-netdev")] + ["-net", "none"] + command[command.index("-netdev") + 4:]
+    with open(log + ".bare", "wb") as out:
+        process = subprocess.Popen(bare, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log + ".bare", timeout, script=[
+                (["root: no network: ", "nacre shell; type help", "> "], "ping 10.0.2.2\r"),
+                (["there is no network", "> "], "show escape\r"),
+                (["mine\\x07 seen", "> "], None),
+            ])
+        finally:
+            process.kill()
+            process.wait()
+    more = log_text(log + ".bare")
+    os.remove(log + ".bare")
+    problems += [f"without a card: {p}" for p in ([problem] if problem else []) + check_memory(more, machine["ram"])]
     os.remove(disk)
-    return text, problems
+    return text + "\n===== without a card =====\n" + more, problems
 
 
 def scale_machines():
