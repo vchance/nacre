@@ -247,7 +247,7 @@ pub(crate) struct Store<D> {
     pub key_max: usize,
 }
 
-/// Chunk bytes: owned, or shared with the one-chunk cache so a hit copies nothing.
+/// Chunk bytes: owned, or shared with the chunks kept so a hit copies nothing.
 pub(crate) enum Bytes {
     Owned(Vec<u8>),
     Shared(Arc<[u8]>),
@@ -278,21 +278,35 @@ impl Bytes {
 const RUN_KEPT: usize = 256 << 10;
 
 /// Files whose reading is followed at once. One more than this, read in turns,
-/// and each is forgotten before it is seen to be read in order: no readahead,
-/// and so none wasted.
+/// and each is forgotten when its turn is over: nothing is read ahead unless
+/// a turn covers more than two chunks.
 pub(crate) const STREAMS: usize = 2;
 /// The most one readahead request asks for, and so what a stream keeps: three
 /// chunks of the default size, which one session buffer of the block service
 /// holds (`BATCH_BYTES`).
 pub(crate) const STREAM_BYTES: usize = 384 << 10;
 
+/// Chunks read one after another before the first is read ahead, and the
+/// longest wait after chunks read ahead were lost again and again.
+const WAIT_FIRST: u32 = 2;
+const WAIT_MOST: u32 = 64;
+
 /// One file being read.
 struct Stream {
     object: u64,
     /// The chunk read last, by its offset in the file.
     at: u64,
-    /// The chunk before `at` was the one read before it.
-    in_order: bool,
+    /// How many more chunks must be read in order before more is read ahead.
+    wait: u32,
+    /// What `wait` starts from: doubled each time chunks read ahead are lost
+    /// before they are used, halved each time all of them were used.
+    hold: u32,
+    /// Bytes read ahead with the last request that did, beyond what it was
+    /// asked for: doubled when all of them were used, 0 after a loss.
+    window: usize,
+    /// Something ahead does not read: nothing more is read ahead until the
+    /// reader goes elsewhere.
+    off: bool,
     /// Chunks checked against their hashes: the one read last, and those read
     /// ahead of it.
     kept: Vec<Kept>,
@@ -313,6 +327,60 @@ pub(crate) struct Spot {
     pub offset: u64,
     /// The file's chunk size.
     pub chunk: u64,
+}
+
+impl Stream {
+    fn new(object: u64) -> Self {
+        Self { object, at: u64::MAX, wait: WAIT_FIRST, hold: WAIT_FIRST, window: 0, off: false, kept: Vec::new() }
+    }
+
+    /// Drops the chunks kept. If some were read ahead and not used, that was
+    /// for nothing, and it is longer until the next try: a file read a piece at
+    /// a time among durable writes, which drop everything, soon has next to
+    /// nothing read ahead.
+    fn forget(&mut self) {
+        if self.kept.iter().any(|k| k.offset > self.at) {
+            self.hold = (self.hold * 2).min(WAIT_MOST);
+            self.wait = self.hold;
+            self.window = 0;
+        }
+        self.kept.clear();
+    }
+
+    /// The reader is at the chunk at `offset` now.
+    fn move_to(&mut self, offset: u64, chunk: u64) {
+        if self.at == offset {
+            return;
+        }
+        if self.at.checked_add(chunk) == Some(offset) {
+            self.wait = self.wait.saturating_sub(1);
+            self.kept.retain(|k| k.offset >= offset);
+        } else {
+            self.forget();
+            self.wait = self.hold;
+            self.window = 0;
+            self.off = false;
+        }
+        self.at = offset;
+    }
+
+    /// The chunk the reader is at is not kept. How many bytes to ask for, that
+    /// chunk among them, when the request at hand reads `need` whatever happens.
+    fn ask(&mut self, need: usize, chunk: usize) -> usize {
+        // Chunks after it that are kept were read for another view of the file.
+        self.forget();
+        if self.off || self.wait > 0 {
+            return need.min(STREAM_BYTES);
+        }
+        if self.window == 0 {
+            self.window = need.max(chunk);
+        } else {
+            self.window *= 2;
+            self.hold = (self.hold / 2).max(WAIT_FIRST);
+        }
+        self.window = self.window.min(STREAM_BYTES);
+        need.saturating_add(self.window).min(STREAM_BYTES)
+    }
 }
 
 impl Kept {
@@ -365,15 +433,15 @@ impl<D: BlockDevice> Store<D> {
 
     /// Drops the remembered chunks. Called wherever the device may change or
     /// be asked to make things durable, so a cached chunk never outlives them.
-    /// A stream that loses chunks it had not used yet must be seen to be read
-    /// in order again before more is read ahead for it, so a pool written all
-    /// the time does not have the same chunks read ahead again and again.
     pub fn forget_run(&mut self) {
-        for stream in &mut self.streams {
-            if stream.kept.iter().any(|k| k.offset > stream.at) {
-                stream.in_order = false;
-            }
-            stream.kept.clear();
+        self.streams.iter_mut().for_each(Stream::forget);
+    }
+
+    /// Something ahead of the reader of `object` does not read: it is not
+    /// tried again for every chunk before it.
+    pub fn stop_ahead(&mut self, object: u64) {
+        if let Some(stream) = self.streams.iter_mut().find(|s| s.object == object) {
+            stream.off = true;
         }
     }
 
@@ -385,20 +453,18 @@ impl<D: BlockDevice> Store<D> {
         let found = self.streams.iter().position(|s| s.object == spot.object);
         let mut stream = match found {
             Some(at) => self.streams.remove(at),
-            None => Stream { object: spot.object, at: u64::MAX, in_order: false, kept: Vec::new() },
+            None => Stream::new(spot.object),
         };
-        if stream.at != spot.offset {
-            stream.in_order = stream.at.checked_add(spot.chunk) == Some(spot.offset);
-            stream.at = spot.offset;
-            // Behind the reader, or not where it is: not kept for it.
-            stream.kept.retain(|k| stream.in_order && k.offset >= spot.offset);
-        }
+        stream.move_to(spot.offset, spot.chunk);
         let hit = stream
             .kept
             .iter()
             .find(|k| k.offset == spot.offset && k.address == pointer.address && k.length == pointer.length && k.hash == pointer.hash)
             .map(|k| Bytes::Shared(k.bytes.clone()));
-        let ahead = if stream.in_order { STREAM_BYTES } else { usize::try_from(need).unwrap_or(STREAM_BYTES).min(STREAM_BYTES) };
+        let ahead = match hit {
+            Some(_) => 0,
+            None => stream.ask(usize::try_from(need).unwrap_or(STREAM_BYTES), usize::try_from(spot.chunk).unwrap_or(STREAM_BYTES)),
+        };
         if self.streams.len() >= STREAMS {
             self.streams.remove(0);
         }
@@ -456,9 +522,11 @@ impl<D: BlockDevice> Store<D> {
             whole.iter().zip(&mut buffers).map(|((_, p), b)| (self.geo.device_block(p.address), &mut b[..])).collect();
         match self.dev.read_many(&mut extents) {
             Ok(()) => {}
-            // It took as long as a request may: no second one on top of it.
-            Err(DeviceError::Timeout) => return Err(Error::Device(DeviceError::Timeout)),
-            Err(_) => return Ok(None),
+            Err(error) => {
+                self.stop_ahead(spot.object);
+                // It took as long as a request may: no second one on top of it.
+                return if error == DeviceError::Timeout { Err(Error::Device(error)) } else { Ok(None) };
+            }
         }
         let mut kept = Vec::new();
         for ((offset, p), mut bytes) in whole.into_iter().zip(buffers) {
@@ -467,6 +535,8 @@ impl<D: BlockDevice> Store<D> {
                 kept.push(Kept::new(offset, p, Arc::from(bytes)));
             } else if offset == spot.offset {
                 return Err(Error::Mismatch(p.address));
+            } else {
+                self.stop_ahead(spot.object);
             }
         }
         let first = kept.first().map(|k| k.bytes.clone());

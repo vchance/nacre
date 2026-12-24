@@ -851,9 +851,15 @@ impl<D: BlockDevice> Fs<D> {
                     next.push((at, pointer));
                 }
                 // The request took as long as one may: no second one after it.
-                Err(Error::Device(DeviceError::Timeout)) => return Err(Error::Device(DeviceError::Timeout)),
-                // A hole, a change not written yet, or something wrong there:
-                // for the read that asks for it.
+                // Something wrong there is for the read that asks for it.
+                Err(error) => {
+                    self.st.stop_ahead(object);
+                    if matches!(error, Error::Device(DeviceError::Timeout)) {
+                        return Err(error);
+                    }
+                    break;
+                }
+                // A hole, or a change not written yet.
                 _ => break,
             }
         }
@@ -1551,12 +1557,12 @@ mod readahead_tests {
             let mut fs = pool(version);
             let h = file(&mut fs, "f", 6 * CHUNK);
             let mut txn = fs.begin();
-            for c in 0..2 {
+            for c in 0..3 {
                 fs.read(Some(&mut txn), &h, (c * CHUNK) as u64, 100).unwrap();
             }
-            assert_eq!(fs.st.kept(), 3 * CHUNK, "one read, two ahead");
+            assert_eq!(fs.st.kept(), 2 * CHUNK, "one read, one ahead");
             let noted = |c: usize| txn.reads.contains(&format::chunk_key(h.object, (c * CHUNK) as u64));
-            assert_eq!([0, 1, 2, 3].map(noted), [true, true, false, false], "version {version}");
+            assert_eq!([0, 1, 2, 3].map(noted), [true, true, true, false], "version {version}");
         }
     }
 

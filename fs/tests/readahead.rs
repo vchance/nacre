@@ -21,12 +21,17 @@ struct Watched {
     /// The extents of each request, in bytes.
     calls: Vec<Vec<usize>>,
     bad: Option<(u64, DeviceError)>,
+    /// Requests failed for it.
+    failed: usize,
 }
 
 impl Watched {
-    fn check(&self, block: u64, length: usize) -> Result<(), DeviceError> {
+    fn check(&mut self, block: u64, length: usize) -> Result<(), DeviceError> {
         match self.bad {
-            Some((bad, error)) if (block..block + (length / BLOCK) as u64).contains(&bad) => Err(error),
+            Some((bad, error)) if (block..block + (length / BLOCK) as u64).contains(&bad) => {
+                self.failed += 1;
+                Err(error)
+            }
             _ => Ok(()),
         }
     }
@@ -63,7 +68,7 @@ impl BlockDevice for Watched {
 }
 
 fn pool(version: u32) -> Fs<Watched> {
-    let device = Watched { inner: MemDevice::new(8192), calls: Vec::new(), bad: None };
+    let device = Watched { inner: MemDevice::new(8192), calls: Vec::new(), bad: None, failed: 0 };
     Fs::format(device, FormatOptions { version, ..options() }).unwrap()
 }
 
@@ -91,7 +96,7 @@ fn read(fs: &mut Fs<Watched>, h: &Handle, at: usize) -> Result<Vec<u8>, Error> {
 }
 
 #[test]
-fn a_file_read_in_order_takes_a_third_of_the_requests_and_no_byte_twice() {
+fn a_file_read_in_order_takes_fewer_requests_and_no_byte_twice() {
     for version in [1, 2] {
         let mut fs = pool(version);
         // Sixteen chunks and a short one.
@@ -103,8 +108,8 @@ fn a_file_read_in_order_takes_a_third_of_the_requests_and_no_byte_twice() {
         }
         assert!(got == data);
         let calls = &fs.device().calls;
-        // The first alone, then three at a time.
-        assert_eq!(calls.len(), 1 + 6, "version {version}: {calls:?}");
+        // Two alone, then one ahead, then three at a time.
+        assert_eq!(calls.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 2, 3, 3, 3, 3, 1], "version {version}");
         assert_eq!(calls.iter().flatten().sum::<usize>(), 16 * CHUNK + 13 * BLOCK, "whole blocks, once each");
     }
 }
@@ -151,7 +156,7 @@ fn files_read_in_turns_waste_nothing() {
             }
             let calls = &fs.device().calls;
             assert_eq!(calls.iter().flatten().count(), 7 * readers as usize, "a chunk once: {calls:?}");
-            assert_eq!(calls.len(), if readers == 2 { 2 * 3 } else { 3 * 7 }, "version {version}: {calls:?}");
+            assert_eq!(calls.len(), if readers == 2 { 2 * 4 } else { 3 * 7 }, "version {version}: {calls:?}");
         }
     }
 }
@@ -192,13 +197,127 @@ fn a_timeout_is_answered_after_one_request() {
         let mut fs = pool(version);
         let data = pattern(7, 6 * CHUNK);
         let h = file(&mut fs, "f", &data);
-        let at = stored_at(&fs, &data, 2);
+        let at = stored_at(&fs, &data, 3);
         read(&mut fs, &h, 0).unwrap();
+        read(&mut fs, &h, CHUNK).unwrap();
         fs.device_mut().bad = Some((at, DeviceError::Timeout));
         fs.device_mut().calls.clear();
-        let got = read(&mut fs, &h, CHUNK);
+        let got = read(&mut fs, &h, 2 * CHUNK);
         assert!(matches!(got, Err(Error::Device(DeviceError::Timeout))), "{got:?}");
         assert_eq!(fs.device().calls.len(), 1);
+        // Asked again, it is read without the one that does not answer.
+        assert!(read(&mut fs, &h, 2 * CHUNK).unwrap() == data[2 * CHUNK..2 * CHUNK + HALF]);
+    }
+}
+
+/// Bytes and requests of reading `bytes` of a file in pieces, with a durable
+/// write to another file after every `every`th. A write drops what is kept.
+fn beside_a_writer(version: u32, shift: u8, bytes: usize, piece: usize, every: usize) -> (usize, usize) {
+    let mut fs = pool(version);
+    let root = fs.root();
+    let data = pattern(8, bytes);
+    let h = with(&mut fs, Durability::Durable, |fs, t| {
+        let h = fs.create_file_with(t, &root, "f", shift)?;
+        fs.write(t, &h, 0, &data)?;
+        Ok(h)
+    })
+    .unwrap();
+    let other = file(&mut fs, "other", b"0");
+    let (mut read, mut calls) = (0, 0);
+    for (n, want) in data.chunks(piece).enumerate() {
+        // Not cleared: `device_mut` drops what is kept, as a write does.
+        let before = fs.device().calls.len();
+        assert!(fs.read(None, &h, (n * piece) as u64, piece).unwrap() == want);
+        read += fs.device().calls[before..].iter().flatten().sum::<usize>();
+        calls += fs.device().calls.len() - before;
+        if (n + 1) % every == 0 {
+            with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &other, 0, &[n as u8])).unwrap();
+        }
+    }
+    (read, calls)
+}
+
+/// Chunks read ahead and lost to a write each time are soon hardly read ahead:
+/// little more is read than without readahead, and in no more requests.
+#[test]
+fn a_reader_beside_a_writer_wastes_little() {
+    const TOTAL: usize = 8 << 20;
+    for version in [1, 2] {
+        // (chunk, piece, a write after so many reads, bytes read without readahead)
+        for (shift, piece, every, least) in [
+            (17, CHUNK, 1, TOTAL),
+            // Each chunk is read twice: the write comes in its middle.
+            (17, HALF, 1, 2 * TOTAL),
+            (17, HALF, 2, TOTAL),
+            (15, HALF, 1, TOTAL),
+            (15, 1 << 15, 1, TOTAL),
+        ] {
+            let (read, calls) = beside_a_writer(version, shift, TOTAL, piece, every);
+            let what = format!("version {version}, chunk {}, piece {piece}: {read} for {least}", 1 << shift);
+            assert!(read >= least && read <= least + least / 5, "{what}");
+            assert!(calls <= least / piece.min(1 << shift), "{what}, {calls} calls");
+        }
+    }
+}
+
+/// Three files in turns, two chunks a turn, and one file read at two commits
+/// side by side: more is read ahead for none, or next to none.
+#[test]
+fn readers_that_take_each_others_place_waste_little() {
+    for version in [1, 2] {
+        let mut fs = pool(version);
+        let data = pattern(9, 8 * CHUNK);
+        let files: Vec<Handle> = (0..3).map(|n| file(&mut fs, &format!("f{n}"), &data)).collect();
+        for turn in 0..4 {
+            for h in &files {
+                for half in 0..4 {
+                    let at = turn * 2 * CHUNK + half * HALF;
+                    assert!(read(&mut fs, h, at).unwrap() == data[at..at + HALF]);
+                }
+            }
+        }
+        assert_eq!(fs.device().calls.iter().flatten().sum::<usize>(), 3 * data.len(), "version {version}");
+
+        let root = fs.root();
+        let then = fs.info().sequence;
+        let old = fs.open_at(&root, then).and_then(|root| fs.lookup(None, &root, "f0")).unwrap();
+        let new = pattern(10, data.len());
+        with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &files[0], 0, &new)).unwrap();
+        fs.checkpoint().unwrap();
+        fs.device_mut().calls.clear();
+        for at in (0..data.len()).step_by(HALF) {
+            assert!(read(&mut fs, &files[0], at).unwrap() == new[at..at + HALF]);
+            assert!(read(&mut fs, &old, at).unwrap() == data[at..at + HALF]);
+        }
+        // Each half of each chunk of both, as before readahead, and a little.
+        let read = fs.device().calls.iter().flatten().sum::<usize>();
+        assert!(read <= 4 * data.len() + 4 * CHUNK, "version {version}: {read}");
+    }
+}
+
+/// A chunk that does not read is not asked for with every chunk before it.
+#[test]
+fn a_bad_chunk_ahead_is_tried_once() {
+    const SMALL: usize = 1 << 15;
+    for version in [1, 2] {
+        let mut fs = pool(version);
+        let root = fs.root();
+        let data = pattern(11, 40 * SMALL);
+        let h = with(&mut fs, Durability::Durable, |fs, t| {
+            let h = fs.create_file_with(t, &root, "f", 15)?;
+            fs.write(t, &h, 0, &data)?;
+            Ok(h)
+        })
+        .unwrap();
+        fs.checkpoint().unwrap();
+        let bad = &data[24 * SMALL..24 * SMALL + BLOCK];
+        let at = fs.device().inner.image().chunks(BLOCK).position(|b| b == bad).unwrap() as u64;
+        fs.device_mut().calls.clear();
+        fs.device_mut().bad = Some((at, DeviceError::Medium(at)));
+        for c in 0..24 {
+            assert!(fs.read(None, &h, (c * SMALL) as u64, SMALL).unwrap() == data[c * SMALL..(c + 1) * SMALL], "chunk {c}");
+        }
+        assert_eq!(fs.device().failed, 1, "version {version}");
     }
 }
 
