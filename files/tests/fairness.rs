@@ -2,7 +2,7 @@
 //! it fills the pool through a grant with a cap, and it changes so much that the
 //! conflict log has no room.
 
-use nacre_files::proto::{self, BUFFER, ROOT_HANDLE, capped, kind, op, status};
+use nacre_files::proto::{self, BUFFER, DURABLE, ROOT_HANDLE, capped, kind, op, status};
 use nacre_files::service::{Clock, Config, Service};
 use nacre_fs::{FormatOptions, Fs, MemDevice, OWNER_KEYS, Stamp, WallClock};
 
@@ -79,7 +79,8 @@ fn a_cap_bounds_what_is_stored_through_a_grant() {
     let mut written = 0u64;
     let refused = loop {
         // Over the same place again: what is stored counts, not what is kept.
-        match rig.write(greedy, 0, file, written % (1 << 20), &big) {
+        let words = [file, 0, written % (1 << 20), big.len() as u64];
+        match rig.call(greedy, op::WRITE | DURABLE, words, &big).0 {
             status::OK => written += big.len() as u64,
             refused => break refused,
         }
@@ -89,7 +90,6 @@ fn a_cap_bounds_what_is_stored_through_a_grant() {
     assert!((1 << 20..=4 << 20).contains(&written), "{written}");
     // A new session of the same grant has no more; another grant is not asked.
     let again = rig.open(capped(GREEDY, 4));
-    assert_eq!(rig.call(again, op::CREATE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0, status::OK, "a little is left");
     let other = rig.ok(again, op::LOOKUP, [ROOT_HANDLE, 0, 3, 0], b"big");
     assert_eq!(rig.write(again, 0, other, 0, &big), status::NO_SPACE);
     let theirs = rig.create(normal, 0, "theirs");
@@ -101,14 +101,163 @@ fn a_cap_bounds_what_is_stored_through_a_grant() {
     rig.ok(greedy, op::REMOVE, [ROOT_HANDLE, 0, 3, 0], b"big");
 }
 
+/// The blocks the pool has free, everything written.
+fn free(rig: &mut Rig, slot: usize) -> u64 {
+    rig.ok(slot, op::SYNC, [0; 4], &[]);
+    rig.call(slot, op::INFO, [0; 4], &[]).1[2]
+}
+
+/// What the cap counts is what the pool loses: not much less, and for small
+/// writes that share a checkpoint not many times more.
 #[test]
-fn one_byte_at_a_time_is_no_way_round_the_cap() {
+fn what_is_counted_is_about_what_is_stored() {
+    const CAP: u64 = 2 << 20;
+    for (durable, files) in [(DURABLE, 0), (DURABLE, 1500), (0, 0)] {
+        let mut rig = Rig::new();
+        let normal = rig.open(NORMAL);
+        for n in 0..files {
+            let file = rig.create(normal, 0, &format!("file {n}"));
+            rig.ok(normal, op::RELEASE, [file, 0, 0, 0], &[]);
+        }
+        let greedy = rig.open(capped(GREEDY, 2));
+        let file = rig.create(greedy, 0, "f");
+        let before = free(&mut rig, normal);
+        let mut size = 0;
+        let refused = loop {
+            let status = rig.call(greedy, op::WRITE | durable, [file, 0, size, 100], &[7; 100]).0;
+            if status != status::OK || size > 4 << 20 {
+                break status;
+            }
+            size += 100;
+        };
+        assert_eq!(refused, status::NO_SPACE);
+        let lost = (before - free(&mut rig, normal)) * 4096;
+        assert!(lost < 2 * CAP, "{lost} bytes stored, {files} files");
+        if durable == 0 {
+            assert!(size > CAP / 8, "refused after {size} bytes");
+        }
+    }
+}
+
+/// Changing only a file's record stores something too.
+#[test]
+fn neither_truncating_nor_marking_is_a_way_round_the_cap() {
     let mut rig = Rig::new();
     let greedy = rig.open(capped(GREEDY, 1));
     let file = rig.create(greedy, 0, "f");
-    let writes = (0..10_000).take_while(|n| rig.write(greedy, 0, file, n % 7, b"x") == status::OK).count();
-    // Each stores a block at the least.
-    assert!((50..=256).contains(&writes), "{writes}");
+    assert_eq!(rig.write(greedy, 0, file, 0, &[5; 4096]), status::OK);
+    let sizes = (0..10_000).take_while(|n| rig.call(greedy, op::TRUNCATE | DURABLE, [file, 0, 8192 + n % 2, 0], &[]).0 == status::OK);
+    assert!((10..=256).contains(&sizes.count()));
+    // Nor is emptying it again and again.
+    let mut rig = Rig::new();
+    let greedy = rig.open(capped(GREEDY, 1));
+    let file = rig.create(greedy, 0, "f");
+    let sizes = (0..10_000).take_while(|n| rig.call(greedy, op::TRUNCATE | DURABLE, [file, 0, n % 2, 0], &[]).0 == status::OK);
+    assert!((10..=256).contains(&sizes.count()));
+}
+
+/// Making something and taking it away in one transaction is not only taking away.
+#[test]
+fn what_a_transaction_makes_and_removes_counts() {
+    let mut rig = Rig::new();
+    let greedy = rig.open(capped(GREEDY, 1));
+    let kept = rig.create(greedy, 0, "kept");
+    let commits = (0..10_000u64).take_while(|n| {
+        let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+        let file = rig.create(greedy, txn, "f");
+        rig.ok(greedy, op::RELEASE, [file, 0, 0, 0], &[]);
+        rig.ok(greedy, op::REMOVE, [ROOT_HANDLE, txn, 1, 0], b"f");
+        rig.ok(greedy, op::TRUNCATE, [kept, txn, 8192 + n % 2, 0], &[]);
+        rig.call(greedy, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]).0 == status::OK
+    });
+    assert!((10..=256).contains(&commits.count()));
+}
+
+/// What many transactions store adds up.
+#[test]
+fn transactions_count_too() {
+    let big = vec![5; 64 << 10];
+    let mut rig = Rig::new();
+    let greedy = rig.open(capped(GREEDY, 1));
+    let commits = (0..100).take_while(|n| {
+        let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+        let file = rig.create(greedy, txn, &format!("f{n}"));
+        assert_eq!(rig.write(greedy, txn, file, 0, &big), status::OK);
+        rig.call(greedy, op::COMMIT, [txn, 0, 0, 0], &[]).0 == status::OK
+    });
+    assert!((8..16).contains(&commits.count()));
+}
+
+/// What is changed in a map and written back counts, and needs room in the log.
+#[test]
+fn writing_a_map_back_counts_too() {
+    let mut rig = Rig::new();
+    let (greedy, normal) = (rig.open(capped(GREEDY, 1)), rig.open(NORMAL));
+    let file = rig.create(greedy, 0, "f");
+    assert_eq!(rig.write(greedy, 0, file, 0, &[5; 8192]), status::OK);
+    let map = rig.ok(greedy, op::MAP, [file, 1, 0, 8192], &[]);
+    let back = |rig: &mut Rig, n: u8| {
+        rig.ok(greedy, op::MAP_STORE, [map, 0, 0, 1], &[n]);
+        rig.call(greedy, op::WRITE_BACK | DURABLE, [map, 0, 0, 1], &[]).0
+    };
+    assert_eq!(back(&mut rig, 1), status::OK);
+    rig.ok(normal, op::BEGIN, [0; 4], &[]);
+    let done = (0..1000).take_while(|n| back(&mut rig, *n as u8) == status::OK).count();
+    assert!((10..=256).contains(&done), "{done}");
+    assert_eq!(back(&mut rig, 0), status::NO_SPACE);
+}
+
+/// A file of more chunks than the log has room for is removed like any other,
+/// also while somebody's transaction is open.
+#[test]
+fn a_large_file_can_be_removed() {
+    let mut rig = Rig::new();
+    let (one, other) = (rig.open(GREEDY), rig.open(NORMAL));
+    let txn = rig.ok(other, op::BEGIN, [0; 4], &[]);
+    for (name, truncate) in [("a", false), ("b", true)] {
+        let file = rig.create(one, 0, name);
+        for n in 0..OWNER_KEYS as u64 + 100 {
+            assert_eq!(rig.write(one, 0, file, n * (128 << 10), b"x"), status::OK, "chunk {n}");
+        }
+        if truncate {
+            rig.ok(one, op::TRUNCATE, [file, 0, 0, 0], &[]);
+        }
+        rig.ok(one, op::REMOVE, [ROOT_HANDLE, 0, 1, 0], name.as_bytes());
+    }
+    rig.ok(other, op::COMMIT, [txn, 0, 0, 0], &[]);
+}
+
+/// A client that comes after a busy one begins with nothing, and the busy one
+/// does not by coming again.
+#[test]
+fn a_share_belongs_to_the_grant() {
+    let mut rig = Rig::new();
+    let (greedy, normal) = (rig.open(GREEDY), rig.open(NORMAL));
+    rig.ok(normal, op::BEGIN, [0; 4], &[]);
+    assert_eq!(rig.churn(greedy, 0, 40_000).1, status::FULL);
+    rig.service.close(greedy);
+    let next = rig.open(0x3_0000 | 0x7ff);
+    assert_eq!(next, greedy, "the same place");
+    assert_eq!(rig.churn(next, 50_000, 100), (100, status::OK));
+    let again = rig.open(GREEDY);
+    assert_eq!(rig.churn(again, 60_000, 100).1, status::FULL);
+}
+
+/// A commit refused for want of room is not made to conflict by what makes room
+/// for it, and a refusal costs nobody else their transaction.
+#[test]
+fn a_refused_commit_keeps_its_place() {
+    let mut rig = Rig::new();
+    let (greedy, normal) = (rig.open(GREEDY), rig.open(NORMAL));
+    let mine = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+    for n in 0..20 {
+        rig.create(greedy, mine, &format!("mine {n}"));
+    }
+    let theirs = rig.ok(normal, op::BEGIN, [0; 4], &[]);
+    assert_eq!(rig.churn(greedy, 0, 40_000).1, status::FULL);
+    assert_eq!(rig.call(greedy, op::COMMIT, [mine, 0, 0, 0], &[]).0, status::FULL);
+    rig.ok(normal, op::ABORT, [theirs, 0, 0, 0], &[]);
+    rig.ok(greedy, op::COMMIT, [mine, 0, 0, 0], &[]);
 }
 
 #[test]

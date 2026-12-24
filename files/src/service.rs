@@ -1033,7 +1033,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let (Some(fs), Some(session)) = (self.fs.as_mut(), self.sessions[slot].as_mut()) else {
             return refuse(status::NO_SESSION);
         };
-        ledger.begin(slot, session.grant, open);
+        ledger.begin(session.grant, open);
         session.used = clock.monotonic;
         let [a, b, c, d] = words;
         // Grouped, a durable change is applied as an atomic one and owes
@@ -1051,7 +1051,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                         let ($fs, $txn) = (&mut *fs, &mut own);
                         let out: Result<_, Stop> = $body;
                         let out = out?;
-                        ledger.admit(fs, &own)?;
+                        ledger.admit(fs, &mut own)?;
                         let sequence = ledger.commit(fs, own, durability)?;
                         if wants && grouping {
                             self.owed = Some(Owed::Change);

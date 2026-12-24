@@ -6,69 +6,101 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ops::Bound;
 
+use crate::format::{item, object_key, object_key_parts};
 use crate::fs::Txn;
 
-/// The clients that are told apart.
+/// How many owners' shares the log holds. When it is full the oldest keys go, and
+/// a transaction from before them conflicts with everything.
 pub const OWNERS: usize = 8;
-/// Of the keys kept, the ones one owner may have that others still need. With
-/// `OWNERS` times as many the log is full: the oldest go, and a transaction from
-/// before them conflicts with everything.
+/// Of the keys kept, the ones one owner may have that others still need.
 pub const OWNER_KEYS: usize = 1 << 13;
 
 /// Where the oldest open transactions began ([`Txn::began`]), `None` for none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenSince {
-    /// Of the owner who is about to commit.
+    /// Of the client that is about to commit.
     pub own: Option<u64>,
-    /// Of everybody else.
+    /// Of every other client, also one that is the same owner.
     pub others: Option<u64>,
-    /// Of everybody else, among those that must not be made to conflict to make
-    /// room. Not older than `others`.
+    /// Of these, among those that must not be made to conflict to make room. Not
+    /// older than `others`.
     pub kept: Option<u64>,
 }
 
+#[derive(Default)]
+struct Owner {
+    /// How many of the keys are its.
+    count: usize,
+    /// The newest of its changes that was forgotten although one of its own
+    /// transactions could have needed it.
+    floor: u64,
+    /// When it was last refused: `OpenSince::kept`, `count`, and how many of its
+    /// keys could not be forgotten. So a client that asks again and again does
+    /// not have the log looked through each time.
+    refused: Option<(u64, usize, usize)>,
+}
+
 pub(crate) struct ConflictLog {
-    keys: BTreeMap<Vec<u8>, (u64, usize)>,
-    /// How many of `keys` are each owner's.
-    counts: [usize; OWNERS],
+    keys: BTreeMap<Vec<u8>, (u64, u64)>,
+    owners: BTreeMap<u64, Owner>,
     /// The newest change that was forgotten although a transaction could have
     /// needed it.
     floor: u64,
-    /// The same, needed only by transactions of the owner who made it.
-    own_floor: [u64; OWNERS],
     /// `OWNER_KEYS`, but for tests.
     share: usize,
 }
 
+/// The key of the record of the object that `key` is a part of. Whoever changes
+/// an attribute or content changes the record too, so the log keeps only that,
+/// and a file of any size is removed with two keys. `None` for a record itself
+/// and for a name in a folder, which are kept as they are.
+fn record_of(key: &[u8]) -> Option<Vec<u8>> {
+    let (object, kind, _) = object_key_parts(key).ok()?;
+    (kind != item::RECORD && kind != item::ENTRY).then(|| object_key(object, item::RECORD, &[]))
+}
+
 impl ConflictLog {
     pub(crate) fn new() -> Self {
-        Self { keys: BTreeMap::new(), counts: [0; OWNERS], floor: 0, own_floor: [0; OWNERS], share: OWNER_KEYS }
+        Self { keys: BTreeMap::new(), owners: BTreeMap::new(), floor: 0, share: OWNER_KEYS }
     }
 
-    pub(crate) fn conflicts(&self, owner: usize, txn: &Txn) -> bool {
-        if txn.base < self.floor || txn.base < self.own_floor[owner % OWNERS] {
+    /// Whether `key` itself is known to have changed after `tick`.
+    pub(crate) fn changed(&self, key: &[u8], tick: u64) -> bool {
+        self.keys.get(key).is_some_and(|(at, _)| *at > tick)
+    }
+
+    pub(crate) fn conflicts(&self, owner: u64, txn: &Txn) -> bool {
+        if txn.base < self.floor || self.owners.get(&owner).is_some_and(|o| txn.base < o.floor) {
             return true;
         }
-        let since = |key: &Vec<u8>| self.keys.get(key).is_some_and(|(tick, _)| *tick > txn.base);
+        let record = |key: &[u8]| record_of(key).is_some_and(|record| self.changed(&record, txn.base));
+        let since = |key: &Vec<u8>| self.changed(key, txn.base) || record(key);
         txn.reads.iter().any(since)
             || txn.over.keys().any(since)
             || txn.ranges.iter().any(|(low, high)| {
                 low < high
-                    && self
-                        .keys
-                        .range::<Vec<u8>, _>((Bound::Included(low), Bound::Excluded(high)))
-                        .any(|(_, (tick, _))| *tick > txn.base)
+                    && (record(low)
+                        || self
+                            .keys
+                            .range::<Vec<u8>, _>((Bound::Included(low), Bound::Excluded(high)))
+                            .any(|(_, (tick, _))| *tick > txn.base))
             })
     }
 
-    /// The keys a commit changed.
-    pub(crate) fn add(&mut self, tick: u64, owner: usize, keys: Vec<Vec<u8>>) {
-        let owner = owner % OWNERS;
-        for key in keys {
-            if let Some((_, before)) = self.keys.insert(key, (tick, owner)) {
-                self.counts[before] -= 1;
+    /// The keys a commit changed, in order.
+    pub(crate) fn add(&mut self, tick: u64, owner: u64, keys: Vec<Vec<u8>>) {
+        let covered = |key: &Vec<u8>| record_of(key).is_some_and(|record| keys.binary_search(&record).is_ok());
+        let covered: Vec<bool> = keys.iter().map(covered).collect();
+        for (key, covered) in keys.into_iter().zip(covered) {
+            if covered {
+                continue;
             }
-            self.counts[owner] += 1;
+            if let Some((_, before)) = self.keys.insert(key, (tick, owner))
+                && let Some(before) = self.owners.get_mut(&before)
+            {
+                before.count -= 1;
+            }
+            self.owners.entry(owner).or_default().count += 1;
         }
         if self.keys.len() > self.share * OWNERS {
             // Down to half, so that this is not done for each commit.
@@ -81,13 +113,15 @@ impl ConflictLog {
     }
 
     /// Forgets what `gone` says: the newest commit among it, 0 for nothing.
-    fn forget(&mut self, gone: impl Fn(u64, usize) -> bool) -> u64 {
-        let counts = &mut self.counts;
+    fn forget(&mut self, gone: impl Fn(u64, u64) -> bool) -> u64 {
+        let owners = &mut self.owners;
         let mut newest = 0;
         self.keys.retain(|_, (tick, owner)| {
             let gone = gone(*tick, *owner);
             if gone {
-                counts[*owner] -= 1;
+                if let Some(owner) = owners.get_mut(owner) {
+                    owner.count -= 1;
+                }
                 newest = newest.max(*tick);
             }
             !gone
@@ -95,32 +129,67 @@ impl ConflictLog {
         newest
     }
 
-    /// See `Fs::log_has_room`.
-    pub(crate) fn room(&mut self, owner: usize, txn: &Txn, open: &OpenSince) -> bool {
-        let owner = owner % OWNERS;
-        let wanted = txn.over.len();
-        let fits = |log: &Self| log.counts[owner] + wanted <= log.share;
-        if fits(self) {
+    /// See `Fs::log_has_room`. `now` is the last commit.
+    pub(crate) fn room(&mut self, owner: u64, txn: &mut Txn, open: &OpenSince, now: u64) -> bool {
+        // The commit itself will say so, and adds nothing.
+        if self.conflicts(owner, txn) {
+            return true;
+        }
+        if !self.make_room(owner, txn, open) {
+            return false;
+        }
+        // Nothing it depends on changed until now, so what was forgotten to make
+        // room for it is nothing to it.
+        txn.base = now;
+        true
+    }
+
+    fn make_room(&mut self, owner: u64, txn: &Txn, open: &OpenSince) -> bool {
+        // The keys it would add to the log, and of these the ones that are not
+        // its owner's already.
+        let (mut wanted, mut new) = (0, 0);
+        let covered = |key: &[u8]| record_of(key).is_some_and(|record| txn.over.contains_key(&record));
+        for key in txn.over.keys().filter(|key| !covered(key)) {
+            wanted += 1;
+            new += usize::from(self.keys.get(key).is_none_or(|(_, who)| *who != owner));
+        }
+        let share = self.share;
+        let known = self.owners.entry(owner).or_default();
+        if known.count + new <= share {
             return true;
         }
         let since = |began: Option<u64>| began.unwrap_or(u64::MAX);
         let (own, others, kept) = (since(open.own), since(open.others), since(open.kept));
-        // What nobody needs goes first: changes from before every transaction.
-        self.forget(|tick, _| tick <= own.min(others));
-        if fits(self) {
-            return true;
+        if known.refused.is_some_and(|(at, count, needed)| at == kept && count == known.count && needed + new > share) {
+            return false;
         }
-        // Then what only the owner's own transactions need.
-        let newest = self.forget(|tick, who| who == owner && tick <= others);
-        self.own_floor[owner] = self.own_floor[owner].max(newest);
-        if fits(self) {
-            return true;
+        // What can go, the least harmful first: changes from before every
+        // transaction, then what only the client's own transactions need, then
+        // what others need whose transactions are no longer kept from it. It is
+        // counted before anything goes, so that a refusal changes nothing.
+        let nobody = own.min(others);
+        let limits = [nobody, others, kept];
+        let (mut left, mut needed) = ([wanted; 3], 0);
+        for (key, (tick, _)) in self.keys.iter().filter(|(_, (_, who))| *who == owner) {
+            needed += usize::from(*tick > kept);
+            if !txn.over.contains_key(key) || covered(key) {
+                limits.iter().zip(&mut left).for_each(|(limit, left)| *left += usize::from(tick > limit));
+            }
         }
-        // Then what others need whose transactions are no longer kept from it.
-        let newest = self.forget(|tick, who| who == owner && tick <= kept);
-        self.floor = self.floor.max(newest);
-        self.own_floor[owner] = self.own_floor[owner].max(newest);
-        fits(self)
+        let Some(step) = left.iter().position(|left| *left <= share) else {
+            known.refused = Some((kept, known.count, needed));
+            return false;
+        };
+        let newest = self.forget(|tick, who| tick <= nobody || who == owner && tick <= limits[step]);
+        if step >= 1
+            && let Some(known) = self.owners.get_mut(&owner)
+        {
+            known.floor = known.floor.max(newest);
+        }
+        if step == 2 {
+            self.floor = self.floor.max(newest);
+        }
+        true
     }
 }
 
@@ -130,61 +199,107 @@ mod tests {
     use crate::fs::Over;
     use proptest::prelude::*;
 
+    /// Some key of one of four objects: its record, an attribute, a name in it or
+    /// a chunk.
+    fn key(k: u8) -> Vec<u8> {
+        let rest = [k];
+        let kind = [item::RECORD, item::ATTR, item::ENTRY, item::CHUNK][usize::from(k) % 4];
+        object_key(u64::from(k) / 4 % 4, kind, if kind == item::RECORD { &[] } else { &rest })
+    }
+
+    /// `Fs` reads an object's record before any part of it. The log does not
+    /// depend on that, though it keeps only the record.
+    #[test]
+    fn a_part_read_without_its_record_conflicts() {
+        let (record, chunk) = (object_key(7, item::RECORD, &[]), object_key(7, item::CHUNK, &[1]));
+        let mut log = ConflictLog::new();
+        log.add(5, 1, alloc::vec![record, chunk.clone()]);
+        assert_eq!(log.keys.len(), 1);
+        for (base, conflicts) in [(4, true), (5, false)] {
+            let mut t = Txn::at(base);
+            t.reads.insert(chunk.clone());
+            assert_eq!(log.conflicts(2, &t), conflicts);
+            let mut t = Txn::at(base);
+            t.ranges.push((object_key(7, item::CHUNK, &[]), object_key(7, item::CHUNK + 1, &[])));
+            assert_eq!(log.conflicts(2, &t), conflicts);
+        }
+    }
+
     #[derive(Clone, Debug)]
     enum Step {
-        /// An owner opens a transaction that reads these keys.
-        Open(usize, Vec<u8>),
+        /// A client opens a transaction that reads these keys, and all attributes
+        /// or chunks of an object.
+        Open(usize, Vec<u8>, Option<u8>),
         /// The `n`th open one ends.
         End(usize),
-        /// An owner commits a change of these keys, asking for room or not.
+        /// A client commits a change of these keys, asking for room or not.
         Commit(usize, Vec<u8>, bool),
     }
 
     fn step() -> impl Strategy<Value = Step> {
         let keys = |n| proptest::collection::vec(any::<u8>(), 1..n);
         prop_oneof![
-            1 => (0..3usize, keys(4)).prop_map(|(o, k)| Step::Open(o, k)),
+            1 => (0..4usize, keys(4), any::<Option<u8>>()).prop_map(|(c, k, r)| Step::Open(c, k, r)),
             1 => (0..8usize).prop_map(Step::End),
-            6 => (0..3usize, keys(6), prop::bool::weighted(0.98)).prop_map(|(o, k, asks)| Step::Commit(o, k, asks)),
+            6 => (0..4usize, keys(6), prop::bool::weighted(0.98)).prop_map(|(c, k, asks)| Step::Commit(c, k, asks)),
         ]
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(2000))]
+        #![proptest_config(ProptestConfig::with_cases(4000))]
         /// Beside a log that forgets nothing: a conflict is never missed, whoever
         /// asked for room or did not; and while everybody asks, no transaction
-        /// that is kept conflicts for want of memory.
+        /// that is kept conflicts for want of memory, unless its own client's
+        /// changes pushed it out. Clients 0 and 1 are one owner.
         #[test]
         fn like_a_log_that_never_forgets(steps in proptest::collection::vec(step(), 1..120), kept_for in 1..60usize) {
             let mut log = ConflictLog { share: 12, ..ConflictLog::new() };
+            let whose = |client: usize| client.max(1) as u64;
             let mut all: Vec<(u64, Vec<u8>)> = Vec::new();
             // Whose, when it began in steps, and itself.
             let mut open: Vec<(usize, usize, Txn)> = Vec::new();
+            // Up to where each client's own commits pushed its transactions out.
+            let mut pushed = [0u64; 4];
             let (mut tick, mut everybody_asked) = (0u64, true);
             for (now, step) in steps.into_iter().enumerate() {
                 let kept = |born: usize| now - born < kept_for;
                 match step {
-                    Step::Open(owner, keys) => {
+                    Step::Open(client, keys, range) => {
                         let mut t = Txn::at(tick);
-                        t.reads.extend(keys.into_iter().map(|k| alloc::vec![k]));
-                        open.push((owner, now, t));
+                        t.reads.extend(keys.into_iter().map(key));
+                        if let Some(r) = range {
+                            let (object, kind) = (u64::from(r) % 4, if r > 127 { item::ATTR } else { item::CHUNK });
+                            t.ranges.push((object_key(object, kind, &[]), object_key(object, kind + 1, &[])));
+                            t.reads.insert(object_key(object, item::RECORD, &[]));
+                        }
+                        // As `Fs` does: no part of an object without its record.
+                        let records: Vec<_> = t.reads.iter().filter_map(|k| record_of(k)).collect();
+                        t.reads.extend(records);
+                        open.push((client, now, t));
                     }
                     Step::End(n) => {
                         if n < open.len() {
                             open.remove(n);
                         }
                     }
-                    Step::Commit(owner, keys, asks) => {
+                    Step::Commit(client, keys, asks) => {
                         let first = |own: bool, all: bool| {
-                            let these = open.iter().filter(|(o, born, _)| (*o == owner) == own && (all || kept(*born)));
+                            let these = open.iter().filter(|(c, born, _)| (*c == client) == own && (all || kept(*born)));
                             these.map(|(.., t)| t.base).min()
                         };
                         let since = OpenSince { own: first(true, true), others: first(false, true), kept: first(false, false) };
                         let mut t = Txn::at(tick);
-                        t.over.extend(keys.iter().map(|&k| (alloc::vec![k], Over::Gone)));
+                        t.over.extend(keys.iter().map(|&k| (key(k), Over::Gone)));
                         if asks {
-                            if !log.room(owner, &t, &since) {
+                            let floors = |log: &ConflictLog| (log.floor, log.owners.get(&whose(client)).map_or(0, |o| o.floor));
+                            let (before, held) = (floors(&log), log.keys.len());
+                            if !log.room(whose(client), &mut t, &since, tick) {
+                                prop_assert_eq!((before, held), (floors(&log), log.keys.len()), "a refusal changed something");
+                                prop_assert!(since.kept.is_some(), "refused with nobody to protect");
                                 continue;
+                            }
+                            if floors(&log).1 > before.1 {
+                                pushed[client] = floors(&log).1;
                             }
                         } else {
                             everybody_asked = false;
@@ -192,22 +307,22 @@ mod tests {
                         tick += 1;
                         let keys: Vec<Vec<u8>> = t.over.into_keys().collect();
                         all.extend(keys.iter().map(|k| (tick, k.clone())));
-                        log.add(tick, owner, keys);
+                        log.add(tick, whose(client), keys);
                     }
                 }
-                for (owner, born, t) in &open {
-                    let really = all.iter().any(|(at, k)| *at > t.base && t.reads.contains(k));
-                    let says = log.conflicts(*owner, t);
+                for (client, born, t) in &open {
+                    let read = |k: &Vec<u8>| t.reads.contains(k) || t.ranges.iter().any(|(low, high)| low <= k && k < high);
+                    let really = all.iter().any(|(at, k)| *at > t.base && read(k));
+                    let says = log.conflicts(whose(*client), t);
                     prop_assert!(says || !really, "a conflict was missed");
-                    // Its owner's own changes may still have pushed it out.
-                    if everybody_asked && kept(*born) && t.base >= log.own_floor[*owner] {
+                    if everybody_asked && kept(*born) && t.base >= pushed[*client] {
                         prop_assert_eq!(says, really);
                     }
                 }
-                let mut counts = [0; OWNERS];
-                log.keys.values().for_each(|(_, o)| counts[*o] += 1);
-                prop_assert_eq!(counts, log.counts);
-                prop_assert!(!everybody_asked || counts.iter().all(|&c| c <= 12));
+                for (id, owner) in &log.owners {
+                    prop_assert_eq!(owner.count, log.keys.values().filter(|(_, who)| who == id).count());
+                    prop_assert!(!everybody_asked || owner.count <= 12);
+                }
             }
         }
     }

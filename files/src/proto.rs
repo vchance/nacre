@@ -39,7 +39,9 @@ pub const CAP_SHIFT: u32 = 32;
 /// most `mebibytes` are stored.
 pub const fn capped(grant: u64, mebibytes: u32) -> u64 {
     assert!(mebibytes != 0 && mebibytes < 1 << 31 && grant >> CAP_SHIFT == 0);
-    grant | (mebibytes as u64) << CAP_SHIFT
+    let badge = grant | (mebibytes as u64) << CAP_SHIFT;
+    assert!(badge != REWIRE_BADGE);
+    badge
 }
 /// Set in the badge of a session's endpoint capability, and never in a
 /// grant's.

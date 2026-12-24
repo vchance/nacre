@@ -177,7 +177,7 @@ impl Maps {
         if count == 0 {
             return Ok([0; 3]);
         }
-        ledger.admit(fs, &txn)?;
+        ledger.admit(fs, &mut txn)?;
         let sequence = ledger.commit(fs, txn, durability)?;
         for ch in self.chunks.iter_mut().filter(|ch| ch.map == map.id) {
             let part = ch.overlap(&range);

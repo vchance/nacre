@@ -177,21 +177,6 @@ impl Txn {
     pub fn began(&self) -> u64 {
         self.base
     }
-    /// What its commit stores, about: the blocks of its content, its items, and
-    /// a block for the tree. 0 if it only takes away.
-    pub fn stores(&self) -> u64 {
-        if !self.grows {
-            return 0;
-        }
-        let block = BLOCK as u64;
-        self.over.iter().fold(block, |sum, (k, over)| {
-            sum + match over {
-                Over::Put(v) => (k.len() + v.len()) as u64,
-                Over::Data(v) => (v.len() as u64).next_multiple_of(block),
-                Over::Gone => 0,
-            }
-        })
-    }
     /// Whether the transaction changed anything.
     pub fn is_empty(&self) -> bool {
         self.over.is_empty()
@@ -307,6 +292,8 @@ pub struct Fs<D: BlockDevice> {
     note: String,
     tick: u64,
     log: ConflictLog,
+    /// `tick` at the last checkpoint.
+    pub(crate) written_tick: u64,
     /// Format version of the root in use.
     pub(crate) version: u32,
     /// The object tree, when [`version`](Self::version) is 2.
@@ -419,6 +406,7 @@ impl<D: BlockDevice> Fs<D> {
             note: String::new(),
             tick: 0,
             log: ConflictLog::new(),
+            written_tick: 0,
             version: options.version,
             objects,
         };
@@ -569,6 +557,7 @@ impl<D: BlockDevice> Fs<D> {
                         note: String::new(),
                         tick: 0,
                         log: ConflictLog::new(),
+                        written_tick: 0,
                         version,
                         objects,
                     });
@@ -1006,7 +995,7 @@ impl<D: BlockDevice> Fs<D> {
         drop(txn);
     }
 
-    fn conflicts(&self, owner: usize, txn: &Txn) -> bool {
+    fn conflicts(&self, owner: u64, txn: &Txn) -> bool {
         self.log.conflicts(owner, txn)
     }
 
@@ -1081,19 +1070,58 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Whether what `txn` changes fits in the share of the conflict log that
-    /// `owner` (below [`OWNERS`](crate::OWNERS)) has. What makes room is
-    /// forgotten changes, and a transaction that may have needed one conflicts;
-    /// none that is among `open.kept` ever does for that.
+    /// `owner`, any number, has. What makes room is forgotten changes, and a
+    /// transaction that may have needed one conflicts; none that is among
+    /// `open.kept` ever does for that. If the answer is no, nothing was changed.
     ///
-    /// A caller with several clients asks this before [`Self::commit_as`]
+    /// A caller with several clients asks this right before [`Self::commit_as`]
     /// (`docs/design-storage-fairness.md`).
-    pub fn log_has_room(&mut self, owner: usize, txn: &Txn, open: &OpenSince) -> bool {
-        self.log.room(owner, txn, open)
+    pub fn log_has_room(&mut self, owner: u64, txn: &mut Txn, open: &OpenSince) -> bool {
+        self.log.room(owner, txn, open, self.tick)
+    }
+
+    /// How many bytes `txn` adds, about, to what the next checkpoint writes: 0 if
+    /// it only takes away. What waits for that checkpoint already is not counted
+    /// again.
+    pub fn stores(&self, txn: &Txn) -> u64 {
+        let kind = |k: &[u8]| format::object_key_parts(k).map_or(0, |(_, kind, _)| kind);
+        // What is taken away was counted when it was made, unless that was in this
+        // transaction.
+        if !txn.grows && txn.over.values().any(|over| matches!(over, Over::Gone)) {
+            return 0;
+        }
+        let (mut blocks, mut bytes) = (0, 0);
+        // The first change after a checkpoint makes the next one necessary, and
+        // that writes at least a path of each tree.
+        if !self.vol_dirty && !txn.over.is_empty() {
+            blocks += (self.tree.height() + self.objects.as_ref().map_or(0, |tree| tree.height())) * NODE_BLOCKS;
+        }
+        for (k, over) in &txn.over {
+            match over {
+                Over::Gone => {}
+                Over::Data(v) => {
+                    let waits = format::object_key_parts(k)
+                        .and_then(|(object, _, rest)| Ok((object, format::chunk_offset(rest)?)))
+                        .ok()
+                        .and_then(|at| self.dirty.get(&at));
+                    blocks += blocks_of(v.len()).saturating_sub(waits.map_or(0, |old| blocks_of(old.len())));
+                }
+                Over::Put(v) => {
+                    bytes += (k.len() + v.len()) as u64;
+                    // An object's items are side by side, and its record is
+                    // always among them: a block for the first change of each.
+                    if matches!(kind(k), item::RECORD | item::ENTRY) && !self.log.changed(k, self.written_tick) {
+                        blocks += 1;
+                    }
+                }
+            }
+        }
+        blocks * BLOCK as u64 + bytes
     }
 
     /// [`Self::commit`], by one of the clients [`Self::log_has_room`] tells
     /// apart.
-    pub fn commit_as(&mut self, owner: usize, mut txn: Txn, durability: Durability) -> Result<u64, Error> {
+    pub fn commit_as(&mut self, owner: u64, mut txn: Txn, durability: Durability) -> Result<u64, Error> {
         self.writable()?;
         self.target = None;
         if txn.over.is_empty() {
@@ -1466,6 +1494,7 @@ impl<D: BlockDevice> Fs<D> {
             self.commits.insert(k);
         }
         self.vol_dirty = false;
+        self.written_tick = self.tick;
         self.pool_dirty = false;
         if let Some(upto) = k.checked_sub(REUSE_DELAY) {
             self.st.space.mature(upto)?;
