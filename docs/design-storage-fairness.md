@@ -33,8 +33,9 @@ change the badge of the capability it holds.
   of a cap, but one that may need more than a whole cap answers `NO_SPACE`. The work
   can be split. So about twice the cap is the most, and three times with removals.
   Measured with a cap of 2 MiB: single changes ended at 1.0 to 1.2 times, removals at
-  2.1. With a small cap a large transaction may be refused that would have fitted: 1
-  MiB allows about 60 files changed in one.
+  2.1. A large transaction may be refused that would have fitted: 1 MiB allows about
+  60 files changed in one, or 20 small files made, and 16 MiB about 330 made; in
+  format 2 half as many.
 - In a pool of format 2 a client cannot change a file at all if the places of its
   chunks, 512 bytes for each as if none were missing, are more than its cap.
 - **A client may pay for nodes that others would have made it share.** In a pool of
@@ -97,6 +98,10 @@ transaction might need makes that transaction conflict.
   20 MiB, as the log was before. One client alone now makes about 3 MiB of it.
 - Fair shares of the service's time, of the eight sessions, or of the pool
   between grants with no cap.
+- **Before the first grant with a cap is given out:** `user::files` should wait and
+  ask again on `FULL`, or a fast client stops with an error long before its cap is
+  used; and files that a transaction makes itself, which lie side by side, should
+  count less than a leaf for every item.
 - No grant in the system has a cap yet. The shell is the only client beside the
   tests, and it is the user's own.
 
