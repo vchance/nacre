@@ -184,10 +184,9 @@ impl Txn {
         let stays = self.over.values().filter(|over| !matches!(over, Over::Gone)).count();
         !self.grows && stays <= 1 && stays < self.over.len()
     }
-    /// How many objects and names it changes.
-    pub fn changes(&self) -> u64 {
-        let own = |k: &&Vec<u8>| format::object_key_parts(k).is_ok_and(|(_, kind, _)| kind == item::RECORD || kind == item::ENTRY);
-        self.over.keys().filter(own).count() as u64
+    /// The keys of everything it changes.
+    pub fn keys(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.over.keys()
     }
     /// Whether the transaction changed anything.
     pub fn is_empty(&self) -> bool {
@@ -1114,6 +1113,13 @@ impl<D: BlockDevice> Fs<D> {
     /// without the pool's own tables, whose old nodes no version keeps.
     pub fn tree_bytes(&self) -> u64 {
         self.st.written.volume_node_bytes
+    }
+
+    /// The most that a checkpoint writes of these nodes for changes of `keys`
+    /// keys, about: a path of each tree, and a leaf of each for every key.
+    pub fn tree_bytes_at_most(&self, keys: usize) -> u64 {
+        let (paths, trees) = self.objects.as_ref().map_or((self.tree.height(), 1), |o| (self.tree.height() + o.height(), 2));
+        (paths + trees * keys as u64) * NODE as u64
     }
 
     /// [`Self::commit`], by one of the clients [`Self::log_has_room`] tells

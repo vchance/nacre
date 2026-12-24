@@ -487,11 +487,17 @@ impl<D: BlockDevice + Clone> Service<D> {
         (self.last_checkpoint + self.config.checkpoint_gap).saturating_sub(now).min(self.config.checkpoint_gap)
     }
 
+    /// How long after the last checkpoint the next is made if nobody asks for one:
+    /// never sooner than the gap.
+    fn checkpoint_within(&self) -> u64 {
+        if self.ledger.early { self.config.checkpoint_gap } else { self.config.checkpoint_every }
+    }
+
     /// When `tick` next has something to do.
     pub fn next_deadline(&self, now: u64) -> u64 {
         let mut at = self.last_retention + self.config.retention_every;
         if self.fs.as_ref().is_some_and(|fs| fs.unsaved()) {
-            at = at.min(self.last_checkpoint + self.config.checkpoint_every);
+            at = at.min(self.last_checkpoint + self.checkpoint_within());
         }
         for open in self.sessions.iter().flatten().flat_map(|s| &s.txns) {
             at = at.min(open.born + self.config.txn_age);
@@ -512,10 +518,11 @@ impl<D: BlockDevice + Clone> Service<D> {
         if self.detached {
             return;
         }
+        let within = self.checkpoint_within();
         let Some(fs) = self.fs.as_mut() else { return };
         fs.set_time(clock.stamp);
         let before = fs.info().sequence;
-        if fs.unsaved() && now.saturating_sub(self.last_checkpoint) >= self.config.checkpoint_every {
+        if fs.unsaved() && now.saturating_sub(self.last_checkpoint) >= within {
             let _ = fs.checkpoint();
         }
         if now.saturating_sub(self.last_retention) >= self.config.retention_every {

@@ -199,7 +199,9 @@ pub mod status {
     /// A limit of the session: sessions, handles, transactions, or what a
     /// transaction may hold (which is then aborted). From a commit: this
     /// client changed more in a short time than the others' open transactions
-    /// allow; the transaction stays open, and it may be tried again. From MAP_PAGE and
+    /// allow, or what it changed since the last checkpoint may need all that is
+    /// left of its grant's cap (tried again after the next one, that fits or
+    /// answers `NO_SPACE`); the transaction stays open. From MAP_PAGE and
     /// MAP_STORE, only the demand cache, which private maps hold until UNMAP.
     pub const FULL: u32 = 13;
     /// The object the handle names was removed. History keeps what it was.

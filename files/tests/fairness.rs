@@ -191,6 +191,100 @@ fn changes_far_apart_count_as_what_they_make_the_pool_write() {
     }
 }
 
+/// Asks again after a checkpoint gap when told that there is no room now.
+fn patient(rig: &mut Rig, slot: usize, label: u32, words: [u64; 4], input: &[u8]) -> (u32, u64) {
+    for _ in 0..3 {
+        let (status, words) = rig.call(slot, label, words, input);
+        if status != status::FULL {
+            return (status, words[0]);
+        }
+        rig.now += Config::F3.checkpoint_gap;
+    }
+    panic!("full for three gaps");
+}
+
+/// Nothing is free because it waits for a checkpoint, and asking again helps.
+#[test]
+fn what_waits_for_a_checkpoint_is_held_to_the_cap() {
+    const CAP: u64 = 2 << 20;
+    let mut rig = Rig::new();
+    let (greedy, normal) = (rig.open(capped(GREEDY, 2)), rig.open(NORMAL));
+    let before = free(&mut rig, normal);
+    let files = (0..20_000).take_while(|n| {
+        let name = format!("file {n:05}");
+        let words = [ROOT_HANDLE, 0, 10, kind::FILE];
+        let (made, file) = patient(&mut rig, greedy, op::CREATE, words, name.as_bytes());
+        if made != status::OK {
+            assert_eq!(made, status::NO_SPACE);
+            return false;
+        }
+        let wrote = patient(&mut rig, greedy, op::WRITE, [file, 0, 0, 2048], &[7; 2048]).0;
+        rig.ok(greedy, op::RELEASE, [file, 0, 0, 0], &[]);
+        wrote == status::OK
+    });
+    assert!((100..1000).contains(&files.count()));
+    let lost = (before - free(&mut rig, normal)) * 4096;
+    assert!((CAP / 2..CAP * 3 / 2).contains(&lost), "{lost} bytes stored");
+}
+
+/// However fast the changes come, what waits cannot be more than is left.
+#[test]
+fn a_burst_is_told_to_wait() {
+    let mut rig = Rig::new();
+    let (greedy, normal) = (rig.open(capped(GREEDY, 1)), rig.open(NORMAL));
+    for n in 0..200 {
+        let file = rig.create(normal, 0, &format!("file {n:04}"));
+        rig.ok(normal, op::RELEASE, [file, 0, 0, 0], &[]);
+    }
+    free(&mut rig, normal);
+    let at = rig.now;
+    let longer = |rig: &mut Rig, n: u64| {
+        let file = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, 0, 9, 0], format!("file {n:04}").as_bytes());
+        let status = rig.call(greedy, op::TRUNCATE, [file, 0, 8192, 0], &[]).0;
+        rig.ok(greedy, op::RELEASE, [file, 0, 0, 0], &[]);
+        status
+    };
+    let done = (0..200).take_while(|&n| {
+        rig.now = at;
+        longer(&mut rig, n) == status::OK
+    });
+    let done = done.count() as u64;
+    assert!((5..=64).contains(&done), "{done}");
+    rig.now = at;
+    assert_eq!(longer(&mut rig, done), status::FULL);
+    rig.now = at + Config::F3.checkpoint_gap;
+    assert_eq!(longer(&mut rig, done), status::OK);
+}
+
+/// Another client's many changes do not pay for a client's few expensive ones.
+#[test]
+fn a_busy_neighbour_does_not_pay() {
+    let rounds = |busy: u64| {
+        let mut rig = Rig::new();
+        let (greedy, normal) = (rig.open(capped(GREEDY, 2)), rig.open(NORMAL));
+        for n in 0..5000 {
+            let file = rig.create(normal, 0, &format!("file {n:04}"));
+            rig.ok(normal, op::RELEASE, [file, 0, 0, 0], &[]);
+        }
+        let log = rig.create(normal, 0, "log");
+        let rounds = (0..1000u64).take_while(|round| {
+            for _ in 0..busy {
+                assert_eq!(rig.write(normal, 0, log, 0, b"x"), status::OK);
+            }
+            let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+            for n in (0..5000).step_by(200) {
+                let file = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, txn, 9, 0], format!("file {n:04}").as_bytes());
+                rig.ok(greedy, op::TRUNCATE, [file, txn, 8192 + round % 2, 0], &[]);
+                rig.ok(greedy, op::RELEASE, [file, 0, 0, 0], &[]);
+            }
+            patient(&mut rig, greedy, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]).0 == status::OK
+        });
+        rounds.count()
+    };
+    let (alone, beside) = (rounds(0), rounds(100));
+    assert!(beside <= alone, "{alone} alone, {beside} beside a busy one");
+}
+
 /// Past the cap a client can take away, but not for ever: that stores new
 /// versions of the trees.
 #[test]
@@ -206,7 +300,9 @@ fn taking_away_has_an_end_too() {
     let before = free(&mut rig, normal);
     let writes = (0..1000).take_while(|_| rig.call(greedy, op::WRITE | DURABLE, [file, 0, 0, 1], b"x").0 == status::OK);
     assert!((10..=256).contains(&writes.count()));
-    // A removal beside other changes is not only taking away.
+    // A removal beside other changes is not only taking away, nor is a new name.
+    let both = [&b"file 1499"[..], b"another"].concat();
+    assert_eq!(rig.call(greedy, op::RENAME, [ROOT_HANDLE, 0, ROOT_HANDLE, 9 | 7 << 32], &both).0, status::NO_SPACE);
     for longer in [0, 2] {
         let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
         rig.ok(greedy, op::REMOVE, [ROOT_HANDLE, txn, 9, 0], b"file 1499");
