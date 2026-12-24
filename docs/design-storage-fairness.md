@@ -17,17 +17,21 @@ change the badge of the capability it holds.
   same block a hundred times, each time to the disk, counts a hundred times,
   because each may push a version out of history. Nothing is given back for a file
   removed.
-- A commit counts the blocks of its content and its other items, and a block for
-  each object or name it changes. The first change after a checkpoint also counts
-  a path of each tree, which the next checkpoint must write. What is changed again
-  before that checkpoint is counted once, so many small writes are not charged as
-  many large ones.
-- The count is close, not exact. Measured with writes of 100 bytes, each to the
-  disk, with 1 and with 1,500 files in the pool: what the pool lost was less than
-  twice the cap.
-- A change that only takes away counts nothing, since what it removes was counted
-  when it was made: a client at its cap can still remove files. Making a file
-  longer or marking it counts.
+- A commit counts the blocks of its content. The nodes of the trees are counted
+  when a checkpoint has written them, and shared among the grants whose changes
+  were in it, by how many files and names each changed. How many nodes a change
+  takes depends on where in the trees it is, so it is not known before. A first
+  version estimated it, and the review stored 57 times a cap with changes chosen to
+  be far apart.
+- What is changed again before the next checkpoint is counted once.
+- So a client can pass its cap by what it changes between two checkpoints.
+  Measured with a cap of 2 MiB: small writes, and making and removing files, ended
+  at 1.0 to 1.1 times the cap, and transactions of 250 files spread over 20,000 at
+  1.5 times.
+- When several clients write at once the shares are fair only on average: one with
+  few changes far apart pays less than it causes, and the others more.
+- Taking away also makes new nodes. So that a client at its cap can still remove
+  files, or cut one, it has as much again as its cap for changes that do only that.
 - The count is of the grant, over all its sessions. A commit that would pass the
   cap answers `NO_SPACE` and stores nothing; a transaction is aborted by that.
 
@@ -53,8 +57,13 @@ make all long transactions of the others fail, for ever.
   the transaction stays open and can be tried again.
 - So a client that changes more than 8,192 keys beside its own open transaction
   can make that transaction conflict. Before, it took 65,536 changes.
+- **Clients with the same grant are not protected from each other here:** when one
+  has used the share up, the others are refused too. Root gives its file clients one
+  grant today; when there is more than one of them that needs this, each must get a
+  number of its own.
 - The share is the grant's, so closing a session and opening another gives no new
-  one, and a client does not begin with what the last one in its place used. The
+  one, and a client of another grant does not begin with what the last one in its place
+  used. The
   log holds eight shares. With more than eight grants changing thousands of files
   within the same 10 seconds it could still overflow, and then old transactions
   conflict as before.

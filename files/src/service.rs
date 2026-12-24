@@ -1033,7 +1033,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let (Some(fs), Some(session)) = (self.fs.as_mut(), self.sessions[slot].as_mut()) else {
             return refuse(status::NO_SESSION);
         };
-        ledger.begin(session.grant, open);
+        ledger.begin(fs, session.grant, open);
         session.used = clock.monotonic;
         let [a, b, c, d] = words;
         // Grouped, a durable change is applied as an atomic one and owes

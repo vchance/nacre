@@ -177,6 +177,18 @@ impl Txn {
     pub fn began(&self) -> u64 {
         self.base
     }
+    /// Whether it does little but take away: a file or a name removed, or a file
+    /// cut at the end of a chunk. The one item it may change beside that is the
+    /// record of what is left.
+    pub fn takes_away(&self) -> bool {
+        let stays = self.over.values().filter(|over| !matches!(over, Over::Gone)).count();
+        !self.grows && stays <= 1 && stays < self.over.len()
+    }
+    /// How many objects and names it changes.
+    pub fn changes(&self) -> u64 {
+        let own = |k: &&Vec<u8>| format::object_key_parts(k).is_ok_and(|(_, kind, _)| kind == item::RECORD || kind == item::ENTRY);
+        self.over.keys().filter(own).count() as u64
+    }
     /// Whether the transaction changed anything.
     pub fn is_empty(&self) -> bool {
         self.over.is_empty()
@@ -292,8 +304,6 @@ pub struct Fs<D: BlockDevice> {
     note: String,
     tick: u64,
     log: ConflictLog,
-    /// `tick` at the last checkpoint.
-    pub(crate) written_tick: u64,
     /// Format version of the root in use.
     pub(crate) version: u32,
     /// The object tree, when [`version`](Self::version) is 2.
@@ -406,7 +416,6 @@ impl<D: BlockDevice> Fs<D> {
             note: String::new(),
             tick: 0,
             log: ConflictLog::new(),
-            written_tick: 0,
             version: options.version,
             objects,
         };
@@ -557,7 +566,6 @@ impl<D: BlockDevice> Fs<D> {
                         note: String::new(),
                         tick: 0,
                         log: ConflictLog::new(),
-                        written_tick: 0,
                         version,
                         objects,
                     });
@@ -1080,22 +1088,12 @@ impl<D: BlockDevice> Fs<D> {
         self.log.room(owner, txn, open, self.tick)
     }
 
-    /// How many bytes `txn` adds, about, to what the next checkpoint writes: 0 if
-    /// it only takes away. What waits for that checkpoint already is not counted
-    /// again.
-    pub fn stores(&self, txn: &Txn) -> u64 {
-        let kind = |k: &[u8]| format::object_key_parts(k).map_or(0, |(_, kind, _)| kind);
-        // What is taken away was counted when it was made, unless that was in this
-        // transaction.
-        if !txn.grows && txn.over.values().any(|over| matches!(over, Over::Gone)) {
-            return 0;
-        }
-        let (mut blocks, mut bytes) = (0, 0);
-        // The first change after a checkpoint makes the next one necessary, and
-        // that writes at least a path of each tree.
-        if !self.vol_dirty && !txn.over.is_empty() {
-            blocks += (self.tree.height() + self.objects.as_ref().map_or(0, |tree| tree.height())) * NODE_BLOCKS;
-        }
+    /// The bytes of content and of items that `txn` gives the next checkpoint to
+    /// write. Content that replaces what waits for that checkpoint already counts
+    /// only as far as it is larger. The trees' nodes are not here:
+    /// [`Self::tree_bytes`].
+    pub fn stores(&self, txn: &Txn) -> (u64, u64) {
+        let (mut content, mut items) = (0, 0);
         for (k, over) in &txn.over {
             match over {
                 Over::Gone => {}
@@ -1104,19 +1102,18 @@ impl<D: BlockDevice> Fs<D> {
                         .and_then(|(object, _, rest)| Ok((object, format::chunk_offset(rest)?)))
                         .ok()
                         .and_then(|at| self.dirty.get(&at));
-                    blocks += blocks_of(v.len()).saturating_sub(waits.map_or(0, |old| blocks_of(old.len())));
+                    content += blocks_of(v.len()).saturating_sub(waits.map_or(0, |old| blocks_of(old.len()))) * BLOCK as u64;
                 }
-                Over::Put(v) => {
-                    bytes += (k.len() + v.len()) as u64;
-                    // An object's items are side by side, and its record is
-                    // always among them: a block for the first change of each.
-                    if matches!(kind(k), item::RECORD | item::ENTRY) && !self.log.changed(k, self.written_tick) {
-                        blocks += 1;
-                    }
-                }
+                Over::Put(v) => items += (k.len() + v.len()) as u64,
             }
         }
-        blocks * BLOCK as u64 + bytes
+        (content, items)
+    }
+
+    /// The bytes of tree nodes that checkpoints of this open pool have written,
+    /// without the pool's own tables, whose old nodes no version keeps.
+    pub fn tree_bytes(&self) -> u64 {
+        self.st.written.volume_node_bytes
     }
 
     /// [`Self::commit`], by one of the clients [`Self::log_has_room`] tells
@@ -1494,7 +1491,6 @@ impl<D: BlockDevice> Fs<D> {
             self.commits.insert(k);
         }
         self.vol_dirty = false;
-        self.written_tick = self.tick;
         self.pool_dirty = false;
         if let Some(upto) = k.checked_sub(REUSE_DELAY) {
             self.st.space.mature(upto)?;

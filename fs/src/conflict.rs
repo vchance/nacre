@@ -65,7 +65,7 @@ impl ConflictLog {
     }
 
     /// Whether `key` itself is known to have changed after `tick`.
-    pub(crate) fn changed(&self, key: &[u8], tick: u64) -> bool {
+    fn changed(&self, key: &[u8], tick: u64) -> bool {
         self.keys.get(key).is_some_and(|(at, _)| *at > tick)
     }
 

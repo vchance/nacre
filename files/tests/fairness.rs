@@ -156,6 +156,94 @@ fn neither_truncating_nor_marking_is_a_way_round_the_cap() {
     assert!((10..=256).contains(&sizes.count()));
 }
 
+/// Few changes can make the pool write much, if they are far apart, and what is
+/// taken away does not hide them.
+#[test]
+fn changes_far_apart_count_as_what_they_make_the_pool_write() {
+    const CAP: u64 = 2 << 20;
+    for hide in [false, true] {
+        let mut rig = Rig::new();
+        let (greedy, normal) = (rig.open(capped(GREEDY, 2)), rig.open(NORMAL));
+        for n in 0..5000 {
+            let file = rig.create(normal, 0, &format!("file {n:04}"));
+            rig.ok(normal, op::RELEASE, [file, 0, 0, 0], &[]);
+        }
+        let mine = rig.create(greedy, 0, "mine");
+        let before = free(&mut rig, normal);
+        let rounds = (0..1000u64).take_while(|round| {
+            if hide && rig.write(greedy, 0, mine, 0, b"x") != status::OK {
+                return false;
+            }
+            let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+            for n in (0..5000).step_by(200) {
+                let file = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, txn, 9, 0], format!("file {n:04}").as_bytes());
+                rig.ok(greedy, op::TRUNCATE, [file, txn, 8192 + round % 2, 0], &[]);
+                rig.ok(greedy, op::RELEASE, [file, 0, 0, 0], &[]);
+            }
+            if hide {
+                rig.ok(greedy, op::TRUNCATE, [mine, txn, 0, 0], &[]);
+            }
+            rig.call(greedy, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]).0 == status::OK
+        });
+        assert!((1..100).contains(&rounds.count()));
+        let lost = (before - free(&mut rig, normal)) * 4096;
+        assert!((CAP / 2..2 * CAP).contains(&lost), "{lost} bytes stored");
+    }
+}
+
+/// Past the cap a client can take away, but not for ever: that stores new
+/// versions of the trees.
+#[test]
+fn taking_away_has_an_end_too() {
+    const CAP: u64 = 1 << 20;
+    let mut rig = Rig::new();
+    let (greedy, normal) = (rig.open(capped(GREEDY, 1)), rig.open(NORMAL));
+    for n in 0..1500 {
+        let file = rig.create(normal, 0, &format!("file {n:04}"));
+        rig.ok(normal, op::RELEASE, [file, 0, 0, 0], &[]);
+    }
+    let file = rig.create(greedy, 0, "f");
+    let before = free(&mut rig, normal);
+    let writes = (0..1000).take_while(|_| rig.call(greedy, op::WRITE | DURABLE, [file, 0, 0, 1], b"x").0 == status::OK);
+    assert!((10..=256).contains(&writes.count()));
+    // A removal beside other changes is not only taking away.
+    for longer in [0, 2] {
+        let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+        rig.ok(greedy, op::REMOVE, [ROOT_HANDLE, txn, 9, 0], b"file 1499");
+        for name in [&b"file 1498"[..], b"file 1497"].iter().take(longer) {
+            let file = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, txn, 9, 0], name);
+            rig.ok(greedy, op::TRUNCATE, [file, txn, 8192, 0], &[]);
+        }
+        if longer == 0 {
+            assert_eq!(rig.write(greedy, txn, file, 0, b"y"), status::OK);
+        }
+        assert_eq!(rig.call(greedy, op::COMMIT, [txn, 0, 0, 0], &[]).0, status::NO_SPACE);
+    }
+    let done = (0..1500).take_while(|n| {
+        rig.call(greedy, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 9, 0], format!("file {n:04}").as_bytes()).0 == status::OK
+    });
+    assert!((10..1000).contains(&done.count()));
+    let lost = (before - free(&mut rig, normal)) * 4096;
+    assert!(lost < CAP * 5 / 2, "{lost} bytes stored");
+}
+
+/// A transaction that loses to another's stored nothing.
+#[test]
+fn a_conflict_does_not_count() {
+    let mut rig = Rig::new();
+    let (greedy, normal) = (rig.open(capped(GREEDY, 1)), rig.open(NORMAL));
+    let file = rig.create(normal, 0, "f");
+    let theirs = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, 0, 1, 0], b"f");
+    let big = vec![5; 64 << 10];
+    for _ in 0..50 {
+        let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+        assert_eq!(rig.write(greedy, txn, theirs, 0, &big), status::OK);
+        assert_eq!(rig.write(normal, 0, file, 0, b"x"), status::OK);
+        assert_eq!(rig.call(greedy, op::COMMIT, [txn, 0, 0, 0], &[]).0, status::CONFLICT);
+    }
+    assert_eq!(rig.write(greedy, 0, theirs, 0, &big), status::OK);
+}
+
 /// Making something and taking it away in one transaction is not only taking away.
 #[test]
 fn what_a_transaction_makes_and_removes_counts() {

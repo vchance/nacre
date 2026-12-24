@@ -1136,7 +1136,6 @@ impl<D: BlockDevice> Fs<D> {
         self.vol.dead_blocks = dead_blocks;
         self.head_id = new_ids[&head_seq];
         self.vol_dirty = false;
-        self.written_tick = self.tick;
         self.pool_dirty = true;
         Ok(())
     }
