@@ -1361,6 +1361,7 @@ def finish_service(machine, text, got, pcap):
         f'netcheck: the host answered the UDP datagram: "host saw: {NET_SERVICE_PAYLOAD.decode()}"',
         "netcheck: 8 requests outside the grant were refused",
         "netcheck: two sessions exchanged datagrams over 10.0.2.15",
+        "netcheck: two sockets of one session each got their own datagram",
         "netcheck: a grant with no sockets has one session and costs quota",
         "netcheck: after REVOKE the grant's sockets, sessions, endpoints and the grant are gone",
         "netcheck: the quota is back",
