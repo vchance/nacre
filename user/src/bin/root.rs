@@ -1145,7 +1145,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     // that may ask for `RANGE` and nothing else (not `SHUTDOWN`, not `RELEASE`).
     let range_cap = derive(driver_ep, SEND, nacre_blk::RANGE_BADGE).map_err(|_| "could not badge the driver for the storage manager's ranges")?;
     let manager = [
-        give(partitions, 2, SIGNAL, 0),
+        give(partitions, 2, SIGNAL, 1),
         give(store_cap, 0, SEND | GRANT, 0),
         give(client_ep, 1, RECEIVE, 0),
         give(range_cap, 3, SEND, 0),
@@ -1158,8 +1158,14 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     // each answered within `DRIVER_CALL_WAIT_NS` or failed; the first failure
     // ends its discovery. So one call at its longest, then the time to give up
     // and exit, bounds the wait; slow successes are not what this is for.
-    wait_until(partitions, 0, clock().saturating_add(2 * nacre_blk::DRIVER_CALL_WAIT_NS))
+    // It says 1; that it ended instead, which it does when there is no table to
+    // serve, is 2.
+    user::domain_notify(store, partitions, 2).map_err(|_| "could not ask to be told of the storage manager's end")?;
+    let said = wait_until(partitions, 0, clock().saturating_add(2 * nacre_blk::DRIVER_CALL_WAIT_NS))
         .map_err(|_| "storage manager did not finish partition discovery")?;
+    if said & 1 == 0 {
+        return Err("the storage manager found nothing to serve");
+    }
     delete(partitions).map_err(|_| "could not release storage readiness notification")?;
     let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
     let data_cap = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge the data partition")?;

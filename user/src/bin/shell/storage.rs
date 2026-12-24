@@ -80,11 +80,9 @@ fn open(grant: u64) -> Result<Session, Failure> {
 }
 
 /// Carries out `command` through `grant`, printing to `out`. `interrupt` is
-/// signalled when Ctrl-C is pressed.
+/// signalled when Ctrl-C or the attention key is pressed.
 pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     let mut session = open(grant)?;
-    // Typed before this command: not for it.
-    let _ = wait_until(interrupt, 0, 0);
     let mut stop = || wait_until(interrupt, 0, 0).is_ok();
     let done = match command {
         FileCommand::List(path) => list(&mut session, path, &mut stop, out),

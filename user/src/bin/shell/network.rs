@@ -75,8 +75,6 @@ impl core::fmt::Display for Dotted {
 /// Ctrl-C is pressed; `files` is the file service's grant, if there is one.
 pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     let grant = Grant::new(grant);
-    // Typed before this command: not for it.
-    let _ = wait_until(interrupt, 0, 0);
     let mut session = grant.open(POOL_PAGES).map_err(said)?;
     let done = match command {
         NetCommand::Address => address(&mut session, out),
