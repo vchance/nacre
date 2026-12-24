@@ -838,40 +838,58 @@ engine path) and `x86-nvme-bench` passes the same check; the laptop has not been
 ## 10. S4d as built: readahead
 
 A file read in order has its next chunks read in the request that reads the
-current one (`fs/src/store.rs`, `Store::kept_chunk` and `read_chunk`;
+current one (`fs/src/store.rs`, `Stream`, `Store::kept_chunk` and `read_chunk`;
 `fs/src/fs.rs`, `Fs::stored_chunk`), on both pool versions.
 
-- **When.** The store follows the two files read last (`STREAMS`). When a chunk
-  is not in memory and the chunk read before it is the one before it in the
-  file, the request asks for up to 384 KiB (`STREAM_BYTES`: three chunks of the
-  default 128 KiB, what one session buffer holds). The first read of a file asks
-  for no more than it needs, and a read that covers several chunks asks for those
-  together from the start. Chunks above 128 KiB are too big for two to fit, so
-  files made with them are read as before.
-- **Memory.** Chunks are kept until the reader passes them: at most 768 KiB in
-  all, of the service's 12 MiB heap. Before, it was one chunk of at most 256 KiB.
-- **Waste.** Reads out of order ask for nothing more. Three or more files read in
-  turns push each other out before any is seen to be read in order, so nothing is
-  read ahead for them. What is kept is still dropped at every write and flush
-  (the rule of S1); a reader that loses chunks it had not used must read two in a
-  row again before more is read ahead, so at worst two chunks are wasted for every
-  two read.
+- **When.** The store follows the two files read last (`STREAMS`). From the third
+  chunk in a row on, a request for a chunk that is not in memory asks for more:
+  as much again as the reader's request at first, twice that each time all of it
+  was used, up to 384 KiB in one request (`STREAM_BYTES`: three chunks of the
+  default 128 KiB, what one session buffer holds). A read that covers several
+  chunks asks for those together from the start. Of chunks above 128 KiB two do
+  not fit, so files made with them are read as before, but for a short last
+  chunk.
+- **Waste.** Chunks read ahead are lost when the reader goes elsewhere, when
+  another file or another version of the file takes their place, and at every
+  write and flush, which drop everything kept (the rule of S1). Each loss doubles
+  the number of chunks that must be read in order before the next try (2 to 64),
+  and each window that was all used halves it. So a reader that alternates with
+  durable writes reads at most a fifth more over 8 MiB, in no more requests
+  (`a_reader_beside_a_writer_wastes_little`), and less the longer it goes on.
+  Files of three or more read in turns have nothing read ahead unless a turn is
+  longer than two chunks. The engine's own callers may read more than 384 KiB at
+  once; such a read at random places can have a window read past its end (the
+  service's requests are at most 64 KiB).
+- **Memory.** At most 768 KiB of chunks kept, of the service's 12 MiB heap, and
+  one request's buffers (384 KiB) while it is under way. Before, it was one chunk
+  of at most 256 KiB.
 - **Nothing is checked less.** Each chunk is checked against its pointer's hash
   before it is kept, and the pointer is looked up again when the chunk is asked
   for, so a kept chunk is used only for the content the reader's view names.
-- **A chunk ahead that fails** (its read, its hash, its pointer) is dropped, and
-  the chunk that was asked for is read alone; the error is that of the read that
-  asks for the bad chunk. Only a timeout is answered at once, so a request never
-  waits twice.
+- **A chunk ahead that fails** (its read, its hash, its pointer) is dropped, the
+  chunk that was asked for is read alone, and nothing more is read ahead for this
+  reader until it goes elsewhere. The error is that of the read that asks for the
+  bad chunk.
+- **A timeout is the exception.** It is answered at once, so that a request never
+  waits twice, also when the chunk that timed out is one nobody asked for yet. The
+  service then opens the pool again, as after any device error of a read: open
+  transactions and changes not yet durable are lost. Before readahead that came
+  only when the bad chunk itself was read.
 - **Transactions.** A chunk read ahead is not in the transaction's list of what
   it read, so it cannot make a commit conflict.
 - **What it does not do yet.** The NVMe driver still runs the extents of a
   `READV` one after another (S4b), and virtio-blk has one request in flight
   (S4c): today readahead saves calls, not device time in parallel.
 
-**Measured** (QEMU TCG, `x86-nvme-bench`, three runs each in turns, so
-emulation): 2 MiB read in order took 6 calls to the disk for the same 4096
-blocks, where it took 16, and 14 ms waiting for them where it took 24. Reads of
-64 KiB went from 22.5-23.7 to 25.7-25.9 MiB/s and reads of 4 KiB from 4.7-4.9 to
-5.0-5.1. Writes make the same calls with the same time at the disk; differences
-in their MiB/s between the two builds are not readahead's.
+Measured with `x86-nvme-bench` (QEMU, TCG: emulation, so only the counts carry
+over), four runs of each build in turn, on a machine that ran other tests too:
+
+| | Before | With readahead |
+|---|---|---|
+| calls to read 2 MiB in order | 16 | 7 |
+| time in those calls | 24 to 33 ms | 14 to 27 ms |
+| 64 KiB reads | 19.7 to 23.4 MiB/s | 22.0 to 26.6 MiB/s |
+| 4 KiB reads | 4.2 to 4.7 MiB/s | 4.2 to 5.1 MiB/s |
+
+One run of the four before was disturbed (5.4 MiB/s) and is left out. The ranges
+of the speeds overlap: the calls saved are certain, the speed gained is not.
