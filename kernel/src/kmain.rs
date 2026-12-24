@@ -34,6 +34,8 @@ compile_error!("restart-test is the x86-64 block kernel with the options image: 
 compile_error!("restart-test is not for a kernel that writes an NVMe drive: only as nvme-restart-test, on the test drive");
 #[cfg(all(feature = "net-restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "restart-test", feature = "net-tcp")))]
 compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options image: not with shell, scale, block, restart-test or net-tcp");
+#[cfg(all(feature = "shell-files", any(not(target_arch = "x86_64"), feature = "block", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
+compile_error!("shell-files is an x86-64 kernel of its own: not with block, scale, nvme-report, nvme-zero or net");
 #[cfg(all(feature = "storage-bench", any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("the storage bench is a kernel of its own: only with block and nvme-write");
 
@@ -125,9 +127,22 @@ mod programs {
         // their argument (docs/filesystem-service.md).
         ("files", program!("files")),
     ];
+    /// The console, the shell, two programs for it to run, and the disk its
+    /// commands on files work on (docs/design-shell-files.md). Few images,
+    /// because the root task has a slot for each beside the disk's.
+    #[cfg(feature = "shell-files")]
+    pub const IMAGES: [(&str, &[u8]); 7] = [
+        ("console", program!("console")),
+        ("shell", program!("shell")),
+        ("demo", program!("demo")),
+        ("crash", program!("crash")),
+        ("block", program!("block")),
+        ("store", program!("store")),
+        ("files", program!("files")),
+    ];
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
-    #[cfg(feature = "shell")]
+    #[cfg(all(feature = "shell", not(feature = "shell-files")))]
     pub const IMAGES: [(&str, &[u8]); 8] = [
         ("console", program!("console")),
         ("shell", program!("shell")),

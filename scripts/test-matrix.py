@@ -184,6 +184,9 @@ NVME_KERNELS = {
     # Its build refuses a gate that is not the test drive's.
     "restart": ("nvme-restart-test", NVME_GATE),
     "vbench": ("storage-bench", {"NACRE_STORAGE_BENCH_REV": BENCH_REV}),
+    # The shell with the virtio-blk disk under it (docs/design-shell-files.md):
+    # no NVMe driver, and so no gate.
+    "shellfiles": ("shell-files", {}),
 }
 
 
@@ -2929,6 +2932,108 @@ def run_persist(machine, name, log, timeout):
     return "".join(texts), problems
 
 
+# What is typed at the shell with a disk, boot by boot, on one disk that keeps
+# what is written; QEMU is killed after each. As `SCRIPT`.
+FILE_SCRIPTS = [
+    [
+        (["nacre shell; type help", "> "], "help\r"),
+        (["write <file> <text>", "> "], "files\r"),
+        (["nothing there", "> "], "show letter\r"),
+        (["no such file or folder", "> "], "write letter dear  reader, 1\r"),
+        (["wrote 16 bytes", "> "], "show letter\r"),
+        (["dear  reader, 1\n", "> "], "write letter a second one\r"),
+        (["wrote 13 bytes", "> "], "write other to be removed\r"),
+        (["wrote 14 bytes", "> "], "write no/such/folder text\r"),
+        (["no such file or folder", "> "], "files\r"),
+        (["  letter  13 bytes", "  other  14 bytes", "> "], "remove other\r"),
+        (["removed", "> "], "remove other\r"),
+        (["no such file or folder", "> "], "show /\r"),
+        (["argument missing", "> "], "run demo\r"),
+        (["demo: type a line: "], "hello there\r"),
+        (["demo: you typed: hello there", "> "], "write last before the power went\r"),
+        # Killed as soon as this is answered: it is on the disk by then.
+        (["wrote 22 bytes"], None),
+    ],
+    [
+        (["nacre shell; type help", "> "], "files\r"),
+        (["  last  22 bytes", "  letter  13 bytes", "> "], "show letter\r"),
+        (["a second one\n", "> "], "show last\r"),
+        (["before the power went\n", "> "], "show other\r"),
+        (["no such file or folder", "> "], "remove letter\r"),
+        (["removed"], None),
+    ],
+    [
+        (["nacre shell; type help", "> "], "files\r"),
+        (["  last  22 bytes", "> "], "show letter\r"),
+        (["no such file or folder", "> "], None),
+    ],
+]
+# On a disk whose partition is somebody else's.
+NO_FILES_SCRIPT = [
+    (["root: no file system; the shell starts without one", "nacre shell; type help", "> "], "files\r"),
+    (["there is no file system", "> "], "run demo\r"),
+    (["demo: type a line: "], "still here\r"),
+    (["demo: you typed: still here", "> "], None),
+]
+
+
+def shell_files_machine():
+    machine = dict(block_machine(), name="x86-virtio-blk-shell", kernel="shellfiles", runner=run_shell_files,
+                   note="types at the shell: files are written, and read after a power cut")
+    machine["command"] = [a.replace(block_file(STICK), nvme_file(STICK, "shellfiles")) for a in machine["command"]]
+    return machine
+
+
+def run_shell_files(machine, name, log, timeout):
+    """The boots of `shell_files_machine`: the shell's commands on files, each
+    boot ended by killing QEMU, and the host's own look at the disk after each."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+
+    def boot(step, script):
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== {step} =====\n{text}")
+        found = [problem] if problem else []
+        if PANIC.search(text):
+            found.append(f"saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            found.append("saw 'WRONG'")
+        problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
+        return text
+
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    for n, script in enumerate(FILE_SCRIPTS, 1):
+        boot(f"boot {n}", script)
+        problems.extend(f"boot {n}: {p}" for p in host_check(disk))
+    problems += [f"on the host: {p}" for p in host_reads(disk, "last", b"before the power went\n")]
+    write_pool_partition(disk, fat_esp(b"not ours"))
+    before = pool_partition(disk)
+    boot("a partition that is not ours", NO_FILES_SCRIPT)
+    if pool_partition(disk) != before:
+        problems.append("a partition that is not ours was written")
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def host_reads(disk, path, wanted):
+    """What is wrong with the file `path` as `nacre-fs` reads it on the host."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
+    os.remove(image)
+    return [] if cat.returncode == 0 and cat.stdout == wanted else [f"{path} is {cat.stdout!r}, not {wanted!r}"]
+
+
 def scale_machines():
     return [scale_machine(m) for m in (
         x86("x86-usb-q35-8", 8, memory="512M"),
@@ -3267,8 +3372,8 @@ def find(text, want, start=0):
     return -1
 
 
-def type_script(process, log, timeout, type_text=None):
-    """Carries out SCRIPT, typing with `type_text` or at the serial port;
+def type_script(process, log, timeout, type_text=None, script=None):
+    """Carries out `script` (`SCRIPT` if not said), typing with `type_text` or at the serial port;
     returns the problem, or None."""
     start = time.monotonic()
     seen = 0
@@ -3293,7 +3398,7 @@ def type_script(process, log, timeout, type_text=None):
             pass
         return f"no '{want}' after typing"
 
-    for expected, typed in SCRIPT:
+    for expected, typed in script or SCRIPT:
         for want in expected:
             while True:
                 with open(log, "rb") as f:
@@ -3916,7 +4021,13 @@ def main():
                              "(more emulated cores than the host has, or 6 GiB or more of RAM) run and are reported, "
                              "but do not fail the matrix")
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
+    parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
+    if args.make_disk:
+        # Never over a file that is there.
+        with open(args.make_disk, "xb") as f:
+            f.write(virtio_gpt())
+        return 0
     if not 1 <= args.service_kills <= 5:
         parser.error("--service-kills: 1 to 5 (a sixth restart in ten minutes is given up on)")
     global FAST_PATH_FLOOR
@@ -3925,7 +4036,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), shell_files_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

@@ -199,6 +199,10 @@ pub mod shell {
     /// The shell's console, where `root` puts it: slot 1, the boot
     /// information being in slot 0 and the images from slot 2.
     pub const CONSOLE: u64 = 1;
+    /// The grant of the file service (`docs/design-shell-files.md`), when the
+    /// shell's argument is [`WITH_FILES`].
+    pub const FILES: u64 = 2;
+    pub const WITH_FILES: u64 = 1;
     /// Where a program the shell runs finds the console it was lent.
     pub const LENT_CONSOLE: u64 = 0;
 }

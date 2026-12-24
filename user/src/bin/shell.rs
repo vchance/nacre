@@ -8,9 +8,9 @@
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use console::shell::{EndError, RunError, Shell, System};
+use console::shell::{EndError, FileCommand, FileError, RunError, Shell, System};
 use user::boot::Boot;
-use user::link::shell::{CONSOLE, LENT_CONSOLE};
+use user::link::shell::{CONSOLE, FILES, LENT_CONSOLE, WITH_FILES};
 use user::rights::{GRANT, SEND, SPEND};
 use user::spawn::{Failure, Give, Program, spawn_then};
 use user::terminal::{Client, Input, LENT};
@@ -19,6 +19,9 @@ use user::{
     create_reply, delete, derive, destroy, domain_info, end_faulted_program, fault_handler, map,
     println, receive, reply, revoke, split, thread_create, thread_start, wait_until,
 };
+
+#[path = "shell/storage.rs"]
+mod storage;
 
 /// What each program the shell runs may have the kernel use for it: 2 MiB.
 const PAGES: usize = 512;
@@ -143,6 +146,8 @@ struct Jobs {
     ended: u64,
     failed: u64,
     taken_back: u64,
+    /// Whether `FILES` holds a grant.
+    files: bool,
 }
 
 impl Write for Jobs {
@@ -378,6 +383,18 @@ impl System for Jobs {
         Ok(())
     }
 
+    fn has_files(&self) -> bool {
+        self.files
+    }
+
+    fn file(&mut self, command: FileCommand<'_>) -> Result<(), FileError> {
+        if !self.files {
+            return Err(FileError::Said("there is no file system"));
+        }
+        let interrupt = self.interrupt;
+        storage::run(command, FILES, interrupt, self)
+    }
+
     fn stats(&mut self) -> fmt::Result {
         self.reap();
         let (started, ended, failed, taken_back) =
@@ -406,7 +423,7 @@ impl System for Jobs {
     }
 }
 
-fn setup() -> Result<Jobs, Error> {
+fn setup(files: bool) -> Result<Jobs, Error> {
     let boot = Boot::read()?;
     let interrupt = create_notification(BUDGET)?;
     let console = Client { endpoint: CONSOLE };
@@ -424,13 +441,14 @@ fn setup() -> Result<Jobs, Error> {
         ended: 0,
         failed: 0,
         taken_back: 0,
+        files,
     })
 }
 
 user::program!(main);
 
-fn main(_: usize) {
-    let mut jobs = match setup() {
+fn main(argument: usize) {
+    let mut jobs = match setup(argument as u64 == WITH_FILES) {
         Ok(jobs) => jobs,
         Err(error) => {
             println!("shell: WRONG, could not start: {error:?}");
