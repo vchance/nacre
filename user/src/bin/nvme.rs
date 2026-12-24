@@ -956,9 +956,15 @@ fn depth_probe(
     space: u64,
     budget: &mut Budget,
 ) -> Result<(), &'static str> {
-    let memory = allocate(PROBE_PAGES).map_err(|_| "no memory for the depth probe")?;
-    map(memory, SCRATCH_AT).map_err(|_| "the probe's buffer could not be mapped")?;
-    dma_map(space, memory, SCRATCH_IOVA, true).map_err(|_| "the probe's buffer could not be mapped for the device")?;
+    // One window holds only so much: as many as it takes, side by side.
+    const PART: usize = abi::dma::WINDOW_PAGES;
+    const { assert!(PROBE_PAGES % PART == 0) };
+    for at in (0..PROBE_PAGES).step_by(PART).map(|page| page * PAGE) {
+        let memory = allocate(PART).map_err(|_| "no memory for the depth probe")?;
+        map(memory, SCRATCH_AT + at).map_err(|_| "the probe's buffer could not be mapped")?;
+        dma_map(space, memory, SCRATCH_IOVA + at as u64, true)
+            .map_err(|_| "the probe's buffer could not be mapped for the device")?;
+    }
     SPIN.store(true, Ordering::Relaxed);
     println!("nvr: depth probe: MiB/s (reads/s) with 1, 2, 4, 8 and 16 reads in flight, spinning for completions");
     for shape in &report::PROBE_SHAPES {
