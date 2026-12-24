@@ -44,6 +44,8 @@ pub enum Error {
     Ring,
     /// An argument that cannot be sent (a payload too long).
     TooLarge,
+    /// The notification of [`Session::stop_on`] was signalled.
+    Interrupted,
     /// The grant's capability answered `GONE`: the instance of the service
     /// that made it has ended (a restart, `docs/restart-n6.md`), and with it
     /// every session and socket that came from it; the outcome of any request
@@ -141,7 +143,12 @@ impl Grant {
     /// A session of `pool_pages` pages of pool (`MIN_POOL_PAGES` to
     /// `MAX_POOL_PAGES`), under this grant.
     pub fn open(&self, pool_pages: usize) -> Result<Session, Error> {
-        Session::open(self, pool_pages)
+        Session::open(self, pool_pages, NEVER)
+    }
+
+    /// [`Grant::open`], given up on after `wait_ms`.
+    pub fn open_within(&self, pool_pages: usize, wait_ms: u64) -> Result<Session, Error> {
+        Session::open(self, pool_pages, clock().saturating_add(wait_ms.saturating_mul(1_000_000)))
     }
 }
 
@@ -214,6 +221,8 @@ const RECV_PIECE: usize = proto::MAX_RECV as usize;
 
 pub struct Session {
     ring: Client<Bell>,
+    /// The capability `ring`'s bell signals the service through.
+    doorbell: u64,
     region: Region,
     pools: Pools,
     note: u64,
@@ -226,10 +235,11 @@ pub struct Session {
     /// of those that arrived while another was waited for.
     answers: Answers<Descriptor>,
     pool_bytes: usize,
+    stop: Option<u64>,
 }
 
 impl Session {
-    fn open(grant: &Grant, pool_pages: usize) -> Result<Session, Error> {
+    fn open(grant: &Grant, pool_pages: usize, deadline: u64) -> Result<Session, Error> {
         if !(MIN_POOL_PAGES..=MAX_POOL_PAGES).contains(&pool_pages) {
             return Err(Error::TooLarge);
         }
@@ -237,14 +247,14 @@ impl Session {
         let place = (0..PLACES)
             .find(|p| TAKEN.fetch_or(1 << p, Relaxed) & (1 << p) == 0)
             .ok_or(Error::Refused(Status::Quota))?;
-        let result = Self::open_at(grant, pool_pages, place);
+        let result = Self::open_at(grant, pool_pages, place, deadline);
         if result.is_err() {
             TAKEN.fetch_and(!(1 << place), Relaxed);
         }
         result
     }
 
-    fn open_at(grant: &Grant, pool_pages: usize, place: usize) -> Result<Session, Error> {
+    fn open_at(grant: &Grant, pool_pages: usize, place: usize, deadline: u64) -> Result<Session, Error> {
         let pages = RING_PAGES + pool_pages;
         let memory = allocate(pages).map_err(Error::Call)?;
         let base = AT + place * SPAN;
@@ -265,21 +275,32 @@ impl Session {
             .map_err(|_| undo(Error::Ring))?;
         ring::init(region, SUBMIT, COMPLETE).map_err(|_| undo(Error::Ring))?;
         let note = create_notification(BUDGET).map_err(|e| undo(Error::Call(e)))?;
+        let undo = |error: Error| {
+            let _ = delete(note);
+            undo(error)
+        };
         let to_us = derive(note, SIGNAL, 1).map_err(|e| undo(Error::Call(e)))?;
-        let lent = derive(memory, READ | WRITE, 0).map_err(|e| undo(Error::Call(e)))?;
+        let lent = derive(memory, READ | WRITE, 0).map_err(|e| {
+            let _ = delete(to_us);
+            undo(Error::Call(e))
+        })?;
         let mut request = Message::new(OPEN, [pool_pages as u64, 0, 0, 0]);
         request.slots[0] = lent as u16;
         request.slots[1] = to_us as u16;
-        let answer = call(grant.endpoint, &request, 1, NEVER);
+        let answer = call(grant.endpoint, &request, 1, deadline);
         let _ = delete(lent);
         let _ = delete(to_us);
         let answer = answer.map_err(|e| undo(Error::Call(e)))?;
         status(answer.label).map_err(undo)?;
         let doorbell = u64::from(answer.slots[0]);
         let ring = Client::attach(region, Bell { wait: note, signal: doorbell }, crate::link::poll())
-            .map_err(|_| undo(Error::Ring))?;
+            .map_err(|_| {
+                let _ = delete(doorbell);
+                undo(Error::Ring)
+            })?;
         Ok(Session {
             ring,
+            doorbell,
             region,
             pools: Pools::new(Some(pool_region), None),
             note,
@@ -290,6 +311,7 @@ impl Session {
             next_tag: 1,
             answers: Answers::new(),
             pool_bytes: pool_pages * PAGE,
+            stop: None,
         })
     }
 
@@ -300,9 +322,25 @@ impl Session {
         status(a.label)
     }
 
+    /// From now on a request that is waited for ends with `Interrupted` within
+    /// a tenth of a second of a signal on `notification`, as if its time were up.
+    pub fn stop_on(&mut self, notification: u64) {
+        self.stop = Some(notification);
+    }
+
     /// Ends the session: the service closes its sockets.
     pub fn close(self, grant: &Grant) -> Result<(), Error> {
-        let a = call(grant.endpoint, &Message::new(wire::CLOSE, [self.number, self.token, 0, 0]), 0, NEVER)
+        self.close_by(grant, NEVER)
+    }
+
+    /// [`Session::close`], given up on after `wait_ms`. The session's memory
+    /// goes in any case.
+    pub fn close_within(self, grant: &Grant, wait_ms: u64) -> Result<(), Error> {
+        self.close_by(grant, clock().saturating_add(wait_ms.saturating_mul(1_000_000)))
+    }
+
+    fn close_by(self, grant: &Grant, deadline: u64) -> Result<(), Error> {
+        let a = call(grant.endpoint, &Message::new(wire::CLOSE, [self.number, self.token, 0, 0]), 0, deadline)
             .map_err(Error::Call)?;
         status(a.label)
     }
@@ -367,10 +405,18 @@ impl Session {
                 Ok(None) => {}
                 Err(_) => return Err(Error::Ring),
             }
-            match wait_until(self.note, 0, deadline) {
+            let until = match self.stop {
+                Some(_) => deadline.min(clock().saturating_add(100_000_000)),
+                None => deadline,
+            };
+            match wait_until(self.note, 0, until) {
                 Ok(_) => {}
+                Err(crate::Error::TimedOut) if until < deadline => {}
                 Err(crate::Error::TimedOut) => return Err(Error::TimedOut),
                 Err(e) => return Err(Error::Call(e)),
+            }
+            if self.stop.is_some_and(|stop| wait_until(stop, 0, 0).is_ok()) {
+                return Err(Error::Interrupted);
             }
         }
     }
@@ -506,6 +552,13 @@ impl Session {
     /// peer says no, `Refused(Timeout)` when nobody answers. Returns the
     /// socket's handle and the local port.
     pub fn connect(&mut self, grant: u64, peer: (Ipv4Addr, u16)) -> Result<(u16, u16), Error> {
+        self.connect_within(grant, peer, 90_000)
+    }
+
+    /// [`Session::connect`], given up on after `timeout_ms`: if the service
+    /// connects after that, the socket is closed when its answer is met, or with
+    /// the session.
+    pub fn connect_within(&mut self, grant: u64, peer: (Ipv4Addr, u16), timeout_ms: u64) -> Result<(u16, u16), Error> {
         let tag = self.tag();
         let raw = Raw {
             opcode: op::CONNECT,
@@ -513,7 +566,7 @@ impl Session {
             inline: [grant, proto::peer_word(peer.0, peer.1), 0, 0],
             ..Raw::default()
         };
-        let d = self.done(raw, 90_000)?;
+        let d = self.done(raw, timeout_ms)?;
         Ok((self.fresh(d.inline[1] as u16)?, d.inline[2] as u16))
     }
 
@@ -711,6 +764,7 @@ impl Drop for Session {
         let _ = revoke(self.memory);
         let _ = delete(self.memory);
         let _ = delete(self.note);
+        let _ = delete(self.doorbell);
         TAKEN.fetch_and(!(1 << self.place), Relaxed);
     }
 }

@@ -77,6 +77,9 @@ would need a stick that writes to its drive, which is a decision of its own.
   without files, and not a byte written; and a disk with no table, on which the
   prompt must not wait for a timeout.
 
+That Ctrl-C stops a long `show` is tested where there is a long file
+(`x86-virtio-blk-shell-net`, `docs/design-shell-net.md`).
+
 A command that waits for the service cannot be stopped until the service answers
 or the supervisor gives it up: a request that was sent may still be done, and the
 shell would have to say so of each. With a driver that never comes back that is

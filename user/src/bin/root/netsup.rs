@@ -94,6 +94,8 @@ struct Held {
     /// The race happened; after the rewire it spoiled, every rewire is refused
     /// (the test client then expects the cascade).
     raced: bool,
+    /// There is no test client: the network is for the shell, for good.
+    serving: bool,
     /// The capability that sends `REATTACH` to `net`: the endpoint, badged.
     reattach: u64,
 }
@@ -238,16 +240,19 @@ fn end_and_reap_vnet(running: Vnet) {
 
 /// The network services, supervised until the test client ends. `vnet` has
 /// not been started: this starts it as instance 0, and `net` after it.
-pub fn run(boot: &Boot, hw: Hardware) -> Result<(), &'static str> {
-    if boot.image("netcheck").is_empty() {
+/// With `given`, the endpoint `net` is to serve, whose root grant somebody else
+/// has made and holds, there is no client here and this returns only when the
+/// services are given up on.
+pub fn run(boot: &Boot, hw: Hardware, given: Option<u64>) -> Result<(), &'static str> {
+    if given.is_none() && boot.image("netcheck").is_empty() {
         return Err("no test client in this kernel");
     }
     let events = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
-    let (net_ep, to_vnet) = match (create_endpoint(BUDGET), derive(hw.service, SEND | GRANT, VNET_BADGE)) {
+    let (net_ep, to_vnet) = match (given.map_or_else(|| create_endpoint(BUDGET), Ok), derive(hw.service, SEND | GRANT, VNET_BADGE)) {
         (Ok(net_ep), Ok(to_vnet)) => (net_ep, to_vnet),
         _ => return Err("could not make the service's endpoint"),
     };
-    let mut held = Held { events, net_ep, to_vnet, vnet: None, net: None, client: None, closed: false, rewire: Rewire::On, race: false, raced: false, reattach: NO_SLOT_U64 };
+    let mut held = Held { events, net_ep, to_vnet, vnet: None, net: None, client: None, closed: false, rewire: Rewire::On, race: false, raced: false, serving: given.is_some(), reattach: NO_SLOT_U64 };
     let result = run_held(boot, &hw, &mut held);
     // Whatever happened, nothing of the services or the client stays running.
     if let Some(client) = held.client.take() {
@@ -272,7 +277,7 @@ pub fn run(boot: &Boot, hw: Hardware) -> Result<(), &'static str> {
 
 fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static str> {
     let events = held.events;
-    let dhcp = !boot.image("dhcp").is_empty();
+    let dhcp = held.serving || !boot.image("dhcp").is_empty();
     // The root grant (badge 1) and `STOP` are minted here once; `net`'s copy of
     // the endpoint is derived below, an instance at a time.
     let root_grant = derive(held.net_ep, SEND | GRANT, ROOT_BADGE).map_err(|_| "could not mint the root grant")?;
@@ -314,27 +319,14 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
     policy.ready(VNET, clock());
     policy.ready(NET, clock());
 
-    // The `net-tcp` kernel's marker makes the test client run the TCP checks
-    // (argument 2, on the static address); the restart test is its own role.
-    let (argument, kill_cap): (u64, &[Give]) = match options {
-        Some(o) => {
-            let rewire = if held.rewire == Rewire::On && !held.race && target == Target::Vnet { netkill::REWIRE_BIT } else { 0 };
-            (netkill::client_argument(o.kills, o.seed, target) | rewire, &[give(events, KILL, SIGNAL, ev::KILL)])
-        }
-        None if dhcp => (1, &[]),
-        None if !boot.image("tcp").is_empty() => (2, &[]),
-        None => (0, &[]),
-    };
-    let mut caps = [give(root_grant, wire::GRANT, SEND | GRANT, 0); 2];
-    let n = 1 + kill_cap.len();
-    caps[1..n].copy_from_slice(kill_cap);
-    let client = start_on(boot, "netcheck", argument, &caps[..n], PAGES, NET_STACK_PAGES, &mut |_| {})
-        .ok_or("netcheck did not start")?;
-    held.client = Some(client);
+    if held.serving {
+        println!("root: the network is up");
+    } else {
+        start_client(boot, held, root_grant, options, target, dhcp)?;
+    }
     let _ = delete(root_grant);
-    user::domain_notify(client, events, ev::CLIENT_ENDED).map_err(|_| "could not ask to be told of the client's end")?;
 
-    let give_up = clock().saturating_add(4 * NET_PATIENCE);
+    let give_up = if held.serving { user::NEVER } else { clock().saturating_add(4 * NET_PATIENCE) };
     let seed = options.map_or(0, |o| o.seed);
     let (mut restarts, mut kill_number, mut given_up) = (0u32, 0u32, false);
     let mut wait_failed = false;
@@ -414,7 +406,7 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
                 }
             }
         }
-        if bits & ev::CLIENT_ENDED != 0 {
+        if bits & ev::CLIENT_ENDED != 0 || held.serving && given_up {
             break;
         }
     }
@@ -424,7 +416,9 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
     if wait_failed {
         return Err("the network test client did not end");
     }
-    println!("root: netcheck ended");
+    if !held.serving {
+        println!("root: netcheck ended");
+    }
     // `STOP`: the service revokes the driver's memory, the driver resets the
     // device and waits for another `ATTACH`; then it is asked to stop.
     if let Some(net) = held.net.take() {
@@ -454,6 +448,36 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
         return Err("the network services were given up on");
     }
     Ok(())
+}
+
+/// Starts the test client on `root_grant`, as the kernel's markers and the
+/// options say.
+fn start_client(
+    boot: &Boot,
+    held: &mut Held,
+    root_grant: u64,
+    options: Option<kills::Options>,
+    target: Target,
+    dhcp: bool,
+) -> Result<(), &'static str> {
+    // The `net-tcp` kernel's marker makes the test client run the TCP checks
+    // (argument 2, on the static address); the restart test is its own role.
+    let (argument, kill_cap): (u64, &[Give]) = match options {
+        Some(o) => {
+            let rewire = if held.rewire == Rewire::On && !held.race && target == Target::Vnet { netkill::REWIRE_BIT } else { 0 };
+            (netkill::client_argument(o.kills, o.seed, target) | rewire, &[give(held.events, KILL, SIGNAL, ev::KILL)])
+        }
+        None if dhcp => (1, &[]),
+        None if !boot.image("tcp").is_empty() => (2, &[]),
+        None => (0, &[]),
+    };
+    let mut caps = [give(root_grant, wire::GRANT, SEND | GRANT, 0); 2];
+    let n = 1 + kill_cap.len();
+    caps[1..n].copy_from_slice(kill_cap);
+    let client = start_on(boot, "netcheck", argument, &caps[..n], PAGES, NET_STACK_PAGES, &mut |_| {})
+        .ok_or("netcheck did not start")?;
+    held.client = Some(client);
+    user::domain_notify(client, held.events, ev::CLIENT_ENDED).map_err(|_| "could not ask to be told of the client's end")
 }
 
 /// How carrying out a plan ended.
