@@ -57,8 +57,8 @@ pub const EVENTS: usize = 512;
 /// late the caller takes them, and no session uses another's places.
 pub const OWED_PER_SESSION: usize = EVENTS / SESSIONS;
 // What a session can have outstanding (four buffers or accepts a handle, a
-// connect a connection, and its shares of the tables) fits, so a client whose
-// answers are taken is never refused for this.
+// connect a connection, and its shares of the tables) fits, so a client is
+// refused for this only with answers waiting to be taken.
 const _: () = assert!(
     HANDLES * POSTED + stream::TCP_PER_SESSION + HELD_PER_SESSION + PINGS_PER_SESSION + RESOLVES_PER_SESSION <= OWED_PER_SESSION
 );
@@ -66,6 +66,10 @@ const _: () = assert!(
 /// (no checksum offload, no GSO), and the driver does not look at it.
 pub const HEADER: usize = 12;
 pub const TX_HEADER: [u8; HEADER] = [0; HEADER];
+/// How long requests under way outlive the link, so that a short flap does not
+/// end them. After it they end as `Down`, as a request made without a link
+/// does, since nothing that would end them can happen without one.
+pub const LINK_GRACE_MS: u64 = 3_000;
 /// How long a ping waits.
 pub const PING_TIMEOUT_MS: u64 = 3_000;
 /// Names one session may have in flight, and cached: each session has a
@@ -378,6 +382,8 @@ fn dns_status(failure: Failure) -> Status {
 pub struct Stack {
     cfg: Config,
     link_up: bool,
+    /// When `poll` first found the link down.
+    down_at: Option<u64>,
     /// The link has been up at least once: a later up is a new link.
     seen_up: bool,
     /// The link came back: DHCP starts over at the next `transmit`.
@@ -499,6 +505,7 @@ impl Stack {
         Stack {
             cfg: config,
             link_up: false,
+            down_at: None,
             seen_up: false,
             relink: false,
             gone: false,
@@ -587,6 +594,9 @@ impl Stack {
         }
         self.seen_up |= up;
         self.link_up = up;
+        if up {
+            self.down_at = None;
+        }
     }
 
     /// Whether the stack has an address (a static one, or a lease).
@@ -1100,7 +1110,7 @@ impl Stack {
 
     /// Where a frame for `dst` goes: our own MAC for our own address (the
     /// service loops it back), the cache's answer, or a held slot waits.
-    fn route(&mut self, now: u64, session: usize, dst: Ipv4Addr) -> Result<Route, Status> {
+    fn route(&mut self, now: u64, session: usize, dst: Ipv4Addr, kind: HeldKind) -> Result<Route, Status> {
         if dst == self.cfg.ip {
             return Ok(Route::Mac(self.cfg.mac));
         }
@@ -1115,7 +1125,10 @@ impl Stack {
         if self.held.iter().filter(|h| h.used && h.session == session).count() >= HELD_PER_SESSION {
             return Err(Status::Full);
         }
-        self.may_owe(session)?;
+        // A ping asked already, and is counted.
+        if kind == HeldKind::Send {
+            self.may_owe(session)?;
+        }
         match self.arp.lookup(now, hop, Some(slot as u32)) {
             Lookup::Hit(mac) => Ok(Route::Mac(mac)),
             Lookup::Pending { .. } => Ok(Route::Pending),
@@ -1127,7 +1140,7 @@ impl Stack {
     /// Queues `frame` (an IP frame whose destination MAC is not known yet, if
     /// `route` says pending) after `route`.
     fn dispatch(&mut self, now: u64, dst: Ipv4Addr, protocol: u8, payload: &[u8], owner: Owner, session: usize, tag: u64, kind: HeldKind) -> Result<Sent, Status> {
-        let route = self.route(now, session, dst)?;
+        let route = self.route(now, session, dst, kind)?;
         let mac = match route {
             Route::Mac(mac) => mac,
             Route::Pending => Mac::ZERO,
@@ -1587,6 +1600,12 @@ impl Stack {
 
     pub fn poll(&mut self, now: u64) {
         self.last_now = now;
+        if !self.link_up && !self.gone {
+            let since = *self.down_at.get_or_insert(now);
+            if now.saturating_sub(since) >= LINK_GRACE_MS {
+                self.end_waiting_for_link();
+            }
+        }
         self.tcp_poll(now);
         for k in 0..PINGS {
             let Some(p) = self.pings.get(k).copied() else { continue };
@@ -1596,20 +1615,39 @@ impl Stack {
         }
     }
 
+    /// The link has been down too long: what waits to be sent ends.
+    fn end_waiting_for_link(&mut self) {
+        for k in 0..HELD {
+            self.finish_held(k, Status::Down);
+        }
+        for n in 0..SESSIONS {
+            self.fail_resolves(n, Status::Down);
+        }
+        self.tcp_end_connecting(Status::Down);
+    }
+
+    /// Whether something waits that [`Stack::end_waiting_for_link`] would end.
+    fn waiting_for_link(&self) -> bool {
+        self.held.iter().any(|h| h.used)
+            || self.sessions.iter().any(|s| s.resolves.iter().any(Option::is_some))
+            || self.tcp_connecting()
+    }
+
     /// When `poll` or `transmit` next has something to do.
     pub fn next_deadline(&self) -> Option<u64> {
         let pings = self.pings.iter().filter(|p| p.used).map(|p| p.sent.saturating_add(PING_TIMEOUT_MS)).min();
-        let mut next = match (self.arp.next_deadline(), pings) {
+        let mut next = pings;
+        let mut take = |t: Option<u64>| next = match (next, t) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         // Nothing is sent without a link, so a timer that needs a send is not
         // a reason to wake.
+        if !self.link_up && !self.gone && self.waiting_for_link() {
+            take(Some(self.down_at.unwrap_or(self.last_now).saturating_add(LINK_GRACE_MS)));
+        }
         if self.link_up && !self.gone {
-            let mut take = |t: Option<u64>| next = match (next, t) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            take(self.arp.next_deadline());
             take(self.dhcp.as_ref().and_then(dhcp::Client::next_deadline));
             take(self.tcp_next_deadline());
             // A query waits for the way to its server; ARP's own timer

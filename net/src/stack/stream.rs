@@ -945,6 +945,25 @@ impl Stack {
         }
     }
 
+    fn is_connecting(&self, i: usize) -> bool {
+        self.tcp.meta.get(i).is_some_and(|m| m.used && m.connect_tag.is_some())
+            && self.tcp.socks.get(i).and_then(Option::as_ref).is_some_and(|s| matches!(s.state(), State::SynSent | State::SynReceived))
+    }
+
+    /// Whether a `CONNECT` is under way.
+    pub(super) fn tcp_connecting(&self) -> bool {
+        (0..TCP_SOCKETS).any(|i| self.is_connecting(i))
+    }
+
+    /// Ends the connects under way: their client is told `why`, the peer nothing.
+    pub(super) fn tcp_end_connecting(&mut self, why: Status) {
+        for i in 0..TCP_SOCKETS {
+            if self.is_connecting(i) {
+                self.tcp_end(i, false, why);
+            }
+        }
+    }
+
     /// The device is gone, or the address changed: everything ends, silently.
     pub(super) fn tcp_end_all(&mut self, why: Status) {
         for l in 0..LISTENERS {

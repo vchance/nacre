@@ -1243,6 +1243,37 @@ fn completions_nobody_takes_are_never_lost() {
     }
 }
 
+/// What only the wire can end does not wait for a link that stays away, and
+/// the service is not woken for timers that need a send.
+#[test]
+fn requests_under_way_end_when_the_link_stays_down() {
+    let mut s = stack_with(MAC_A, IP_A, 1);
+    let root = s.root_badge();
+    let (n, _) = s.open_session(root).unwrap();
+    let u = s.udp_open(n, root, 0, None).unwrap();
+    let mut buf = [0u8; 2048];
+    s.poll(1_000);
+    assert_eq!(s.send_to(1_000, n, u, Some((IP_C, 9)), b"x", 1), Ok(nacre_net::stack::Sent::Pending));
+    s.tcp_connect(1_000, n, root, (IP_B, 7000), 2).unwrap();
+    s.recv(n, u, 3, 0, 64).unwrap();
+    while s.transmit(1_000, &mut buf).is_some() {}
+    s.link(false);
+    s.poll(1_010);
+    let end = 1_010 + nacre_net::stack::LINK_GRACE_MS;
+    assert_eq!(s.next_deadline(), Some(end));
+    s.poll(end - 1);
+    assert_eq!(s.event(), None, "a short flap ends nothing");
+    s.poll(end);
+    let mut got: Vec<Event> = std::iter::from_fn(|| s.event()).collect();
+    got.sort_by_key(|e| e.tag);
+    assert!(matches!(got[..], [
+        Event { tag: 1, kind: Kind::Send(Status::Down), .. },
+        Event { tag: 2, kind: Kind::Connect { status: Status::Down, .. }, .. },
+    ]), "{got:?}");
+    // The receive waits for a datagram, however long; nothing else is due.
+    assert_eq!(s.next_deadline(), None);
+}
+
 #[derive(Clone, Debug)]
 enum Act {
     Udp(u8),
@@ -1262,6 +1293,7 @@ enum Act {
     Deliver,
     Derive,
     Revoke(u8),
+    Link(bool),
 }
 
 fn act() -> impl proptest::strategy::Strategy<Value = Act> {
@@ -1285,13 +1317,17 @@ fn act() -> impl proptest::strategy::Strategy<Value = Act> {
         2 => Just(Act::Deliver),
         1 => Just(Act::Derive),
         1 => (1u8..4).prop_map(Act::Revoke),
+        1 => proptest::bool::weighted(0.7).prop_map(Act::Link),
     ]
 }
 
 proptest::proptest! {
     /// Whatever clients ask, in whatever order and however late the answers
     /// are taken: a request that was accepted is answered exactly once, and a
-    /// refused one never.
+    /// refused one never; and one that waits for no client or peer to act
+    /// (all but `RECV` and `ACCEPT`) is answered in a bounded time, with or
+    /// without a link. (That the queue cannot overflow is
+    /// `completions_nobody_takes_are_never_lost`: this makes too few answers.)
     #[test]
     fn every_accepted_request_is_answered_exactly_once(acts in proptest::collection::vec(act(), 1..400)) {
         use std::collections::BTreeSet;
@@ -1300,12 +1336,16 @@ proptest::proptest! {
         let opened: Vec<(usize, u64)> = (0..3).map(|_| s.open_session(root).unwrap()).collect();
         let ids: Vec<usize> = opened.iter().map(|o| o.0).collect();
         let (mut asked, mut answered) = (BTreeSet::new(), BTreeSet::new());
+        let mut patient = BTreeSet::new();
         let mut badge = root;
         let mut now = 1_000u64;
         let mut buf = [0u8; 2048];
         for (k, a) in acts.into_iter().enumerate() {
             let tag = k as u64;
             let n = |s: u8| ids[usize::from(s)];
+            if matches!(a, Act::Recv(..) | Act::Accept(..)) {
+                patient.insert(tag);
+            }
             let pending = match a {
                 Act::Udp(sn) => { let _ = s.udp_open(n(sn), badge, 0, None); false }
                 Act::Listen(sn, p) => { let _ = s.tcp_listen(n(sn), badge, 7000 + u16::from(p), 0); false }
@@ -1356,11 +1396,30 @@ proptest::proptest! {
                     false
                 }
                 Act::Revoke(i) => { let _ = s.revoke(root, u32::from(i)); badge = root; false }
+                Act::Link(up) => { s.link(up); false }
             };
             if pending {
                 asked.insert(tag);
             }
         }
+        // Left alone for a while.
+        for _ in 0..600 {
+            now += 250;
+            s.poll(now);
+            while let Some(len) = s.transmit(now, &mut buf) {
+                let frame = buf[HEADER..len].to_vec();
+                if frame[..6] == MAC_A.0 {
+                    if let Some(d) = s.receive_local(now, &frame) {
+                        proptest::prop_assert!(answered.insert(d.tag), "twice: {}", d.tag);
+                    }
+                }
+            }
+            while let Some(e) = s.event() {
+                proptest::prop_assert!(answered.insert(e.tag), "twice: {:?}", e);
+            }
+        }
+        let late: Vec<_> = asked.iter().filter(|t| !answered.contains(t) && !patient.contains(t)).collect();
+        proptest::prop_assert!(late.is_empty(), "never answered: {:?}", late);
         // The end of the device answers whatever is still waiting.
         s.gone();
         while let Some(e) = s.event() {

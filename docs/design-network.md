@@ -1180,10 +1180,22 @@ target and the matrix line `x86-net-tcp-q35` (about 4 s).
   together. A request past that is refused as `Full`, so the queue cannot
   overflow and one session cannot use another's places. What a session's limits
   let it have outstanding (41) is below it, checked at compile time, so a
-  session whose answers are taken every pass, as `net` does, is not refused.
+  session is refused for this only with answers waiting to be taken: in `net`,
+  which takes them every pass, only one near every limit at once.
   Receives posted while a `CONNECT` was under way were dropped without an
   answer when it failed; they now come back with the connect's status. The
-  property test `every_accepted_request_is_answered_exactly_once` holds both.
+  property test `every_accepted_request_is_answered_exactly_once` holds that,
+  and `completions_nobody_takes_are_never_lost` that the queue cannot overflow.
+- **Without a link.** Nothing that would end a send held for ARP, a name or a
+  `CONNECT` under way can happen without a link, so after 3 s of it
+  (`LINK_GRACE_MS`) they end as `Down`, as new requests do at once. Connections
+  that are up stay. `next_deadline` no longer reports ARP's timer then (`net`
+  went round without sleeping).
+- **The client library** (`user::net`) kept answers to other requests in 8
+  places and dropped one more without a word; the answers of closed sockets
+  filled them for good. It now keeps only what can still be asked for, the one
+  `RECV` and one `ACCEPT` a handle may have outstanding, in a place each
+  (`nacre_net::client::Answers`).
 - **Deferred.** (1) A "writable" notification and a `SEND` that waits for
   space or for the ACK instead of a client's retry. (2) Buffers sized per
   request from the client's budget, and a window scale (bulk throughput).

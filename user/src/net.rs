@@ -10,7 +10,8 @@
 use core::sync::atomic::{AtomicU32, Ordering::{Relaxed, SeqCst}, fence};
 
 use nacre_net::grant::Spec;
-use nacre_net::proto::{self, op, Raw, Status, HANDLES, MAX_PAYLOAD};
+use nacre_net::client::{Answers, Wait};
+use nacre_net::proto::{self, op, Raw, Status, MAX_PAYLOAD};
 use nacre_net::Ipv4Addr;
 use ring::{Client, Descriptor, Pool, Pools, Region, Word};
 
@@ -218,12 +219,9 @@ pub struct Session {
     number: u64,
     token: u64,
     next_tag: u64,
-    /// Completions that arrived while another was waited for.
-    stash: [Option<Descriptor>; 8],
-    /// A `RECV` is posted for this handle, with this tag.
-    posted: [Option<u64>; HANDLES],
-    /// An `ACCEPT` is outstanding for this listener, with this tag.
-    accepting: [Option<u64>; HANDLES],
+    /// The `RECV` and `ACCEPT` outstanding on each handle, and the completions
+    /// of those that arrived while another was waited for.
+    answers: Answers<Descriptor>,
     pool_bytes: usize,
 }
 
@@ -287,9 +285,7 @@ impl Session {
             number: answer.words[0],
             token: answer.words[1],
             next_tag: 1,
-            stash: [None; 8],
-            posted: [None; HANDLES],
-            accepting: [None; HANDLES],
+            answers: Answers::new(),
             pool_bytes: pool_pages * PAGE,
         })
     }
@@ -337,17 +333,13 @@ impl Session {
     /// The completion for `tag`, waiting until `deadline`.
     fn complete(&mut self, tag: u64, deadline: u64) -> Result<Descriptor, Error> {
         loop {
-            if let Some(at) = self.stash.iter().position(|d| d.is_some_and(|d| d.tag == tag)) {
-                if let Some(d) = self.stash.get_mut(at).and_then(Option::take) {
-                    return Ok(d);
-                }
+            if let Some(d) = self.answers.take(tag) {
+                return Ok(d);
             }
             match self.ring.try_complete() {
                 Ok(Some(d)) if d.tag == tag => return Ok(d),
                 Ok(Some(d)) => {
-                    if let Some(slot) = self.stash.iter_mut().find(|s| s.is_none()) {
-                        *slot = Some(d);
-                    }
+                    self.answers.keep(d.tag, d);
                     continue;
                 }
                 Ok(None) => {}
@@ -362,9 +354,7 @@ impl Session {
                     if d.tag == tag {
                         return Ok(d);
                     }
-                    if let Some(slot) = self.stash.iter_mut().find(|s| s.is_none()) {
-                        *slot = Some(d);
-                    }
+                    self.answers.keep(d.tag, d);
                     continue;
                 }
                 Ok(None) => {}
@@ -421,8 +411,7 @@ impl Session {
     /// is offered yet. A datagram that arrives with no buffer posted is
     /// dropped (design 6.5), so a caller that expects one posts first.
     pub fn post_recv(&mut self, handle: u16) -> Result<u64, Error> {
-        let slot = usize::from(handle);
-        if let Some(tag) = self.posted.get(slot).copied().flatten() {
+        if let Some(tag) = self.answers.outstanding(Wait::Recv, handle) {
             return Ok(tag);
         }
         let tag = self.tag();
@@ -436,25 +425,20 @@ impl Session {
             ..Raw::default()
         };
         self.submit(raw)?;
-        if let Some(p) = self.posted.get_mut(slot) {
-            *p = Some(tag);
-        }
+        self.answers.asked(Wait::Recv, handle, tag);
         Ok(tag)
     }
 
     /// Waits up to `timeout_ms` for a datagram on `handle`, copying it into
     /// `out`. `None` if none came; the buffer stays posted for the next call.
     pub fn recv(&mut self, handle: u16, out: &mut [u8], timeout_ms: u64) -> Result<Option<Datagram>, Error> {
-        let slot = usize::from(handle);
         let tag = self.post_recv(handle)?;
         let d = match self.complete(tag, clock().saturating_add(timeout_ms * 1_000_000)) {
             Ok(d) => d,
             Err(Error::TimedOut) => return Ok(None),
             Err(e) => return Err(e),
         };
-        if let Some(p) = self.posted.get_mut(slot) {
-            *p = None;
-        }
+        self.answers.done(Wait::Recv, handle);
         status(d.inline[0] as u32)?;
         let length = (d.length as usize).min(out.len());
         let source = Descriptor { pool: 0, offset: (self.pool_bytes / 2) as u64, length: length as u32, ..d };
@@ -466,9 +450,7 @@ impl Session {
     pub fn close_socket(&mut self, handle: u16) -> Result<(), Error> {
         let tag = self.tag();
         let raw = Raw { opcode: op::CLOSE, tag, inline: [u64::from(handle), 0, 0, 0], ..Raw::default() };
-        if let Some(p) = self.posted.get_mut(usize::from(handle)) {
-            *p = None;
-        }
+        self.answers.closed(handle);
         self.done(raw, 5_000).map(drop)
     }
 
@@ -499,16 +481,13 @@ impl Session {
     /// Waits up to `timeout_ms` for a connection on the listener `handle`.
     /// `None` if none came (the request stays outstanding for the next call).
     pub fn accept(&mut self, handle: u16, timeout_ms: u64) -> Result<Option<Accepted>, Error> {
-        let slot = usize::from(handle);
-        let tag = match self.accepting.get(slot).copied().flatten() {
+        let tag = match self.answers.outstanding(Wait::Accept, handle) {
             Some(tag) => tag,
             None => {
                 let tag = self.tag();
                 let raw = Raw { opcode: op::ACCEPT, tag, inline: [u64::from(handle), 0, 0, 0], ..Raw::default() };
                 self.submit(raw)?;
-                if let Some(a) = self.accepting.get_mut(slot) {
-                    *a = Some(tag);
-                }
+                self.answers.asked(Wait::Accept, handle, tag);
                 tag
             }
         };
@@ -517,9 +496,7 @@ impl Session {
             Err(Error::TimedOut) => return Ok(None),
             Err(e) => return Err(e),
         };
-        if let Some(a) = self.accepting.get_mut(slot) {
-            *a = None;
-        }
+        self.answers.done(Wait::Accept, handle);
         status(d.inline[0] as u32)?;
         let ip = Ipv4Addr((d.inline[2] as u32).to_be_bytes());
         Ok(Some(Accepted { handle: d.inline[1] as u16, peer: (ip, (d.inline[2] >> 32) as u16), local_port: d.inline[3] as u16 }))
@@ -567,16 +544,13 @@ impl Session {
     /// `None` is a timeout (the buffer stays posted). A reset is
     /// `Refused(Reset)`.
     pub fn read(&mut self, handle: u16, out: &mut [u8], timeout_ms: u64) -> Result<Option<usize>, Error> {
-        let slot = usize::from(handle);
         let tag = self.post_recv(handle)?;
         let d = match self.complete(tag, clock().saturating_add(timeout_ms * 1_000_000)) {
             Ok(d) => d,
             Err(Error::TimedOut) => return Ok(None),
             Err(e) => return Err(e),
         };
-        if let Some(p) = self.posted.get_mut(slot) {
-            *p = None;
-        }
+        self.answers.done(Wait::Recv, handle);
         status(d.inline[0] as u32)?;
         let length = (d.length as usize).min(out.len());
         let source = Descriptor { pool: 0, offset: (self.pool_bytes / 2) as u64, length: length as u32, ..d };
