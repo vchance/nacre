@@ -1,0 +1,178 @@
+name: Daily
+
+# The long boot tests of master, once a day: the QEMU matrix (about an hour) and
+# the pool on a disk (about 20 minutes). Neither is a pull request check, nor
+# waited for before a merge (owner, 2026-12-24): a failure here is looked into the
+# next day. By hand it runs for any branch, and for a few machines with `only`:
+#   gh workflow run daily.yml --ref <branch> -f only=x86-virtio-blk-shell
+on:
+  schedule:
+    - cron: '43 5 * * *'
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Run only the matrix machines whose name contains this text (empty: all)"
+        required: false
+        default: ""
+      repeat:
+        description: "Run each selected machine this many times"
+        required: false
+        default: "1"
+      large:
+        description: "Also the machines with more than 4 cores"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-${{ github.ref }}-${{ inputs.only }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # A missing placement variable fails the run here, as in ci.yml.
+  placement:
+    name: Runner placement (RUNS_ON_SMALL variable)
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["ubuntu-latest"]') }}
+    env:
+      PLACEMENT: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] }}
+      ACTOR: ${{ github.triggering_actor }}
+    steps:
+      - name: The repository variable names a runner
+        run: |
+          if [ -z "$PLACEMENT" ]; then
+            echo "::error::The repository variable RUNS_ON_SMALL__${ACTOR} is not set, so no job can be placed. Set it (Settings, Variables) to a JSON list of runner labels, for example [\"ubicloud-standard-4\"]." >&2
+            exit 1
+          fi
+          echo "placed on $PLACEMENT"
+
+  # What boots the kernel binary. The x86 machines boot a GPT stick image that
+  # the script writes itself (no disk tools); the firmware is edk2/OVMF. Under
+  # TCG on a small runner the largest machines (more than 8 cores or 6 GiB of
+  # RAM) run but do not gate (--ci); timing checks that fail alone are rerun
+  # alone once (see the script). The machines that need Apple's hypervisor are
+  # left out on Linux by the script.
+  matrix:
+    name: QEMU matrix, up to 4 cores (Linux, TCG)
+    # GitHub's own runners are free for this repository and have 4 cores, so
+    # everything that fits there runs there; the rest is matrix-large.
+    needs: placement
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: ". -> target"
+      - name: QEMU, firmware and device tree compiler
+        run: |
+          need="qemu-system-x86_64 qemu-system-aarch64 dtc"
+          missing=$(for t in $need; do command -v $t >/dev/null || echo $t; done)
+          if [ -n "$missing" ] || ! ls /usr/share/OVMF/OVMF_CODE*.fd /usr/share/qemu/edk2-x86_64-code.fd >/dev/null 2>&1; then
+            if sudo -n true 2>/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler
+            else
+              echo "::error::missing: ${missing:-edk2 firmware}. This runner needs qemu-system-x86, qemu-system-arm, qemu-system-data, ovmf and device-tree-compiler installed once by its owner." >&2
+              exit 1
+            fi
+          fi
+          qemu-system-x86_64 --version | head -1
+      - name: Matrix
+        env:
+          ONLY: ${{ github.event.inputs.only }}
+          REPEAT: ${{ github.event.inputs.repeat }}
+        run: |
+          extra=()
+          if [ -n "$ONLY" ]; then extra+=(--only "$ONLY"); fi
+          python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 4 --timeout 300 --repeat "${REPEAT:-1}" "${extra[@]}"
+      - name: Logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-logs-small
+          path: target/matrix/*.log
+          retention-days: 7
+
+  matrix-large:
+    name: QEMU matrix, over 4 cores (Linux, TCG)
+    # By hand only, when asked for: the runners have 4 cores.
+    if: inputs.large
+    needs: placement
+    # Its guests need more cores than the other jobs: RUNS_ON_LARGE__<login>,
+    # if set, places it (for example ["ubicloud-standard-30-arm"]).
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_LARGE__{0}', github.triggering_actor)] || vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: ". -> target"
+      - name: QEMU, firmware and device tree compiler
+        run: |
+          need="qemu-system-x86_64 qemu-system-aarch64 dtc"
+          missing=$(for t in $need; do command -v $t >/dev/null || echo $t; done)
+          if [ -n "$missing" ] || ! ls /usr/share/OVMF/OVMF_CODE*.fd /usr/share/qemu/edk2-x86_64-code.fd >/dev/null 2>&1; then
+            if sudo -n true 2>/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler
+            else
+              echo "::error::missing: ${missing:-edk2 firmware}. This runner needs qemu-system-x86, qemu-system-arm, qemu-system-data, ovmf and device-tree-compiler installed once by its owner." >&2
+              exit 1
+            fi
+          fi
+          qemu-system-x86_64 --version | head -1
+      - name: Matrix
+        env:
+          ONLY: ${{ github.event.inputs.only }}
+          REPEAT: ${{ github.event.inputs.repeat }}
+        run: |
+          extra=()
+          if [ -n "$ONLY" ]; then extra+=(--only "$ONLY"); fi
+          python3 scripts/test-matrix.py --ci --min-cores 5 --jobs 8 --timeout 300 --repeat "${REPEAT:-1}" "${extra[@]}"
+      - name: Logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-logs-large
+          path: target/matrix/*.log
+          retention-days: 7
+
+  # docs/design-files-on-disk.md section 6: a pool written in one boot is read
+  # in the next, foreign partitions are left as they are, and QEMU is killed
+  # three times among durable writes. Under TCG.
+  persist:
+    name: A pool on a disk (two boots, three kills)
+    # A run of chosen machines is the matrix's.
+    if: inputs.only == '' || inputs.only == null
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU and OVMF
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 qemu-system-data ovmf
+          qemu-system-x86_64 --version | head -1
+      - name: boot, write, kill, boot again
+        run: python3 scripts/test-matrix.py --only x86-virtio-blk --kills 3 --timeout 600
+      # docs/design-nvme.md section 6: the same on an NVMe drive, and a
+      # read-only driver on a Windows-like disk that must not change.
+      - name: NVMe
+        run: python3 scripts/test-matrix.py --only x86-nvme --kills 3 --timeout 600
+      - name: Logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: persist-logs
+          path: target/matrix/*.log
+          retention-days: 7
