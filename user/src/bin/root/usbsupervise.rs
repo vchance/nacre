@@ -61,6 +61,14 @@ fn ended(domain: u64) -> bool {
     domain_info(domain).map_or(true, |i| i.state == abi::domain::state::ENDED)
 }
 
+fn cannot_be_served() {
+    println!(
+        "root: usb: port {}: this stick cannot be served (an empty drive, or a disk that cannot be read); it is left \
+         alone until it is taken out and put back",
+        disk::DISK_PORT
+    );
+}
+
 /// One running `xhci`, and what the root task made for it.
 struct Instance {
     xhci: Xhci,
@@ -420,14 +428,21 @@ impl Held<'_> {
                     seen = Some((stick.generation, clock()));
                 }
                 if self.test.is_none() && !self.tested {
-                    self.tested = true;
                     match disk::test(self.boot, xhci)? {
                         Some(running) => {
+                            self.tested = true;
                             domain_notify(running.domain, instance.changed, BIT_DISK)
                                 .map_err(|_| "could not ask to be told of usbdisk's end")?;
                             *disk = Disk::Running(running);
                         }
-                        None => refused = Some(stick.generation),
+                        None => {
+                            listed.refresh(xhci)?;
+                            let still = |&w: &[u64; 4]| Record::from_words(w).generation == stick.generation;
+                            if listed.lists.printed[..listed.count].iter().any(still) {
+                                cannot_be_served();
+                                refused = Some(stick.generation);
+                            }
+                        }
                     }
                     self.badge += 0x1000;
                     // What the test did was not watched.
@@ -471,11 +486,7 @@ impl Held<'_> {
                         again = (again * 2).min(AGAIN_MOST_NS);
                     }
                     disk::Polled::Refused(running) => {
-                        println!(
-                            "root: usb: port {}: this stick cannot be served (an empty drive, or a disk that cannot \
-                             be read); it is left alone until it is taken out and put back",
-                            disk::DISK_PORT
-                        );
+                        cannot_be_served();
                         refused = Some(running.generation);
                         self.failed_at = None;
                         disk::end(xhci, running)?;

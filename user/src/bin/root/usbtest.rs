@@ -125,6 +125,8 @@ pub(super) struct Test {
     flagged: bool,
     stuck: bool,
     port_off: bool,
+    /// The second session has been made.
+    two: bool,
     done: bool,
 }
 
@@ -155,6 +157,7 @@ impl Test {
             flagged: false,
             stuck: false,
             port_off: false,
+            two: false,
             done: false,
         }))
     }
@@ -238,6 +241,10 @@ impl Test {
             );
         }
         let recovered = self.harmed.is_none();
+        if self.kind == usbtest::Test::Kill && !self.two && reads >= 1 {
+            self.two = true;
+            two_sessions(at.xhci)?;
+        }
         match self.kind {
             usbtest::Test::Kill => {
                 if self.n >= self.kills {
@@ -330,6 +337,23 @@ impl Test {
         self.finish();
         Ok(())
     }
+}
+
+/// A second session with a transfer under way, beside the driver that serves,
+/// which the client goes on reading from; then that one is ended.
+fn two_sessions(xhci: &Xhci) -> Result<(), &'static str> {
+    let Some(raw) = disk::second_session(xhci, 0x5544_ff00)? else {
+        return Ok(());
+    };
+    let (from, give_up) = (GOOD.load(SeqCst), clock().saturating_add(TOLD_NS));
+    while GOOD.load(SeqCst) < from + 5 {
+        if clock() >= give_up {
+            println!("root: usb: test: WRONG, no reads beside a second session");
+            return Err("no reads beside a second session");
+        }
+        disk::sleep(1_000_000);
+    }
+    disk::end_in_transfer(xhci, raw)
 }
 
 /// Stops the controller behind `xhci`'s back: `USBCMD`'s run bit, cleared.

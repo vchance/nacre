@@ -685,7 +685,7 @@ fn into(endpoint: u64, pool: u32, offset: u64) -> ring::Descriptor {
 }
 
 /// A session the root task lays out itself, as a class driver would.
-struct Raw {
+pub(super) struct Raw {
     badge: u64,
     session: u64,
     doorbell: u64,
@@ -785,10 +785,10 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
     Ok(())
 }
 
-/// A second session, on the stick of the port that is not named, with a
+/// For the restart test only: a second session, on the stick of the port that is not named, with a
 /// transfer under way: a bulk read that nothing was asked of, which pends.
-/// Nothing is sent to that stick.
-fn second_session(xhci: &Xhci, badge: u64) -> Result<Option<Raw>, &'static str> {
+/// Nothing but that is sent to that stick.
+pub(super) fn second_session(xhci: &Xhci, badge: u64) -> Result<Option<Raw>, &'static str> {
     let Some(record) = storage_on(xhci, |port| port != DISK_PORT)? else {
         return Ok(None);
     };
@@ -808,7 +808,7 @@ fn second_session(xhci: &Xhci, badge: u64) -> Result<Option<Raw>, &'static str> 
 
 /// That class driver is ended in the middle of its transfer: its memory goes,
 /// with no word to `xhci` before.
-fn end_in_transfer(xhci: &Xhci, raw: Raw) -> Result<(), &'static str> {
+pub(super) fn end_in_transfer(xhci: &Xhci, raw: Raw) -> Result<(), &'static str> {
     revoke(raw.ring).map_err(|_| "could not take the ring back")?;
     sleep(100_000_000);
     unbind(xhci, raw.badge)?;
@@ -870,17 +870,11 @@ pub(super) fn test(boot: &Boot, xhci: &Xhci) -> Result<Option<Running>, &'static
         return Ok(None);
     };
     expect(open(running.client, CLIENT_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
-    let second = second_session(xhci, badge - 0x200)?;
     if !whole(&running, FIRST_AT, other)? {
-        if let Some(raw) = second {
-            end_in_transfer(xhci, raw)?;
-        }
         free(&[first, other, big])?;
         return Ok(Some(running));
     }
-    if let Some(raw) = second {
-        end_in_transfer(xhci, raw)?;
-    }
+
     large(&running, big)?;
     checks(&running, first, other)?;
 
