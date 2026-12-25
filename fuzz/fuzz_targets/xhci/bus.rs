@@ -69,6 +69,9 @@ struct Machine<'a> {
     exempt: HashSet<u64>,
     /// Every command succeeds from now on.
     honest: bool,
+    /// What `CRCR` says: the command ring runs, from the first command
+    /// doorbell to the abort.
+    running: bool,
 }
 
 impl<'a> Machine<'a> {
@@ -103,6 +106,7 @@ impl<'a> Machine<'a> {
             slot_ports: HashMap::new(),
             exempt: HashSet::new(),
             honest: false,
+            running: false,
         }
     }
 
@@ -457,23 +461,37 @@ impl Hw for Machine<'_> {
     fn read32(&mut self, offset: usize) -> u32 {
         assert!(offset < BAR && offset % 4 == 0);
         self.now += 1_000;
-        self.registers.get(&offset).copied().unwrap_or(0)
+        match offset {
+            // CRR.
+            0x58 => u32::from(self.running) << 3,
+            0x5c => 0,
+            _ => self.registers.get(&offset).copied().unwrap_or(0),
+        }
     }
 
     fn write32(&mut self, offset: usize, value: u32) {
         assert!(offset < BAR && offset % 4 == 0);
         match offset {
             0x40 => {
+                self.running &= value & 1 != 0;
                 self.registers.insert(0x44, u32::from(value & 1 == 0));
                 self.registers.insert(offset, value & !2);
             }
             // Status: write 1 to clear.
             0x44 => {}
-            // Stop or abort: what is on the ring next is aborted.
+            // Stop or abort: what is on the ring next is aborted. Now and
+            // then without saying so, or the ring does not stop at all.
             0x58 if value & 6 != 0 => {
+                let how = if self.honest { 0 } else { self.input.byte() };
+                if how > 250 {
+                    return;
+                }
+                self.running = false;
                 if let Some((at, words, cycle)) = self.trb(self.command.0, self.command.1) {
                     self.command = (at + 16, cycle);
-                    self.post_command(at, 25, (words[3] >> 24) as u8);
+                    if how < 200 {
+                        self.post_command(at, 25, (words[3] >> 24) as u8);
+                    }
                 }
                 self.post_command(self.command.0, 24, 0);
             }
@@ -483,6 +501,7 @@ impl Hw for Machine<'_> {
             }
             0x5c => {}
             0x1800 => {
+                self.running = true;
                 self.commands();
                 self.publish();
             }

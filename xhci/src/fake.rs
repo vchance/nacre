@@ -149,6 +149,10 @@ pub struct Fake {
     /// Stop Endpoints of a running endpoint that are refused, as by a
     /// controller that has not yet seen its doorbell.
     pub stop_refused: u32,
+    /// Stop Endpoints of a running endpoint that are refused while its output
+    /// context says stopped, and it runs on.
+    pub stop_lies: u32,
+    lie: Option<(u8, u8)>,
     /// A silent control transfer is stopped in its setup stage.
     pub stop_at_setup: bool,
 }
@@ -229,6 +233,8 @@ impl Fake {
             wide: 0,
             finish_then_abort: false,
             stop_refused: 0,
+            stop_lies: 0,
+            lie: None,
             stop_at_setup: false,
         };
         for port in &mut fake.ports {
