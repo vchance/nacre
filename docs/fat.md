@@ -27,9 +27,17 @@ transfer's bytes.
   partition type is not trusted: each partition's first sector says what is
   there. Partitions that overlap or leave the disk refuse the whole table.
   Logical partitions of an extended partition are not looked at.
+- **A first sector that is both** a volume's boot sector and a plausible
+  partition table (status bytes 0 or 0x80, an entry with a type and a length)
+  is refused as ambiguous. A stick formatted whole and partitioned later can
+  look so, and writing through the old volume would destroy the new one.
+- **Which.** `find` gives every FAT32 volume with what its table calls it, and
+  marks an EFI system partition. `Volume::open` opens a disk's volume only if
+  there is one; with more, the caller chooses.
 - **What.** FAT32 with sectors of 512 to 4096 bytes (no smaller than the
   device's block), any cluster size, one or two FATs, mirrored or with one in
-  use. FAT12, FAT16, exFAT and NTFS are refused by name.
+  use. FAT12, FAT16, exFAT, NTFS and BitLocker (BitLocker To Go calls itself
+  FAT32) are refused by name.
 - **The backup boot sector** (sector 6) is used only when the first has lost
   its signature, and the volume is then read only: a backup left over from
   before another format must not be written through.
@@ -38,42 +46,57 @@ transfer's bytes.
 
 ## Writing a file
 
-`Volume::install` writes one file, new or in place of another. The parent
-directory must exist. A full directory grows by a cluster, up to the 65536
-entries FAT allows. A directory is not replaced, nor is a file marked
-read-only. Directories are not made.
+`Volume::create` writes a new file and refuses a name that is taken.
+`Volume::install` also replaces a file, and marks it with the archive bit; one
+marked read-only, hidden or system is not replaced. Names Windows keeps for
+devices (`CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to `LPT9`, with
+any extension) are not given to new files. The parent directory must exist:
+**no directories are made**, so a stick's reports go in its root. A full
+directory grows by a cluster, up to the 65536 entries FAT allows.
 
-Everything is looked up and checked before the first write. Then:
+**Neither writes a volume that is not clean** (the FAT's flags, or the boot
+sector's mark): it stays refused until another computer has checked it, after
+our own power cut too. `install_on_dirty` is for the system's own partition
+alone, which no other computer will check.
+
+Everything is looked up and checked before the first write: among that, that
+the FAT copies in use agree in every sector the change will write (but for the
+clean flag), since the sector written over them is made from the first. A
+cluster is free only if every copy in use says so. Then:
 
 | Step | Written | Then |
 |---|---|---|
-| 0 | FSInfo's free count as unknown; the FAT's clean flag cleared | |
-| 1 | The data, into free clusters. A directory's new cluster, or the end mark after the new entry | flush |
-| 2 | The new clusters' FAT entries, every copy in use | flush |
-| 3 | **The commit**: the directory sector with the entry, or the FAT entry that links the directory's new cluster | flush |
-| 4 | The old clusters freed | flush |
-| 5 | FSInfo's free count and hint; the clean flag set | flush |
+| 0 | The clean flag cleared | |
+| 1 | FSInfo's free count as unknown. The data, into free clusters. A directory's new cluster, or the end mark after the new entry | flush |
+| 2 | The new clusters' FAT entries | |
+| 3 | **The commit**: the directory sector with the entry, and a flush; or the FAT entry that links the directory's new cluster | |
+| 4 | The old clusters freed | |
+| 5 | FSInfo's free count and hint, and a flush. The clean flag set | |
 
-A volume that was dirty already stays dirty, and its free count stays unknown.
-The boot sector is never written.
+Each change of the FAT, the flag's too, is written to one copy, flushed, then
+to the next and flushed. So one cut tears at most one copy, and the second is
+never ahead of the first. The boot sector is never written.
 
 ## After a power cut
 
 The volume shows the old file or the new one, and every other file as it was.
-No cluster is in two files. What can be left over:
+No cluster is in two files. What can be left over, on a volume then marked
+dirty:
 
 - clusters marked used that belong to no file: the new file's before the
   commit, the old one's after it, and a directory's new cluster;
-- FAT copies that differ, in those entries or in the clean flag. The first
-  copy is the one read;
-- a free count that says "unknown";
-- the volume marked dirty, so that the next system checks it. `fsck` frees the
-  lost clusters.
+- FAT copies that differ in the entries being written. The first copy is the
+  one read;
+- a free count that says "unknown".
 
-A volume that says it is clean has none of these. When `install` returns
-without an error, the new file is on the medium. The tests cut the power at
-every write of each kind of change, losing any of the writes not yet flushed
-(`fat/tests/power.rs`).
+A volume whose first FAT says it is clean has no lost clusters, the copies
+agree, and its free count is right (unless it was unknown or wrong before).
+One thing may still differ: after a cut at the very end, the second copy's
+flag can still say dirty. When `create` or `install` returns without an error,
+the change is on the medium. After an error from the device, the new file may
+or may not be in place, and the volume takes no more writes until it is opened
+again. The tests cut the power at every write of each kind of change, losing
+any of the writes not yet flushed (`fat/tests/power.rs`).
 
 **What FAT cannot promise.** The above rests on two things about the device
 that nothing on the volume can check:
@@ -86,28 +109,41 @@ that nothing on the volume can check:
 - **A flush means it.** A stick that answers before the data is on its flash
   may keep the writes in any order, and then the order above is no order.
 
+**What cannot be seen.** A stick that a hibernated Windows still has mounted
+looks clean. Windows holds its own picture of the volume, and writes it back
+when it wakes, over anything written here in between. Do not move such a stick.
+
 ## A volume from anywhere
 
 It is hostile input. Every number is checked, every walk is bounded, and every
 write is inside the partition. A chain that loops, leaves the volume, or does
-not match its file's size is refused. A file is not replaced if its clusters
-are also a directory on its path, or another entry in its directory starts in
-them; nor is a path walked whose directories share clusters. **Two files in
-different directories that share clusters are not found**: that takes a walk
-of the whole volume. Freeing one then frees the other's clusters. Such a
-volume is damaged before we touch it, and the damage stays inside it.
+not match its file's size is refused. A file is not replaced if its chain runs
+into a directory on its path, or into a cluster where another entry of its
+directory **starts**; nor is a path walked whose directories share clusters.
+**Other shared clusters are not found**: two files that share a tail, in one
+directory or two, or a chain that runs into the middle of a file elsewhere.
+Finding those takes a walk of the whole volume. Replacing one such file frees
+clusters the other still uses. Such a volume is damaged before we touch it,
+and the damage stays inside it.
 
 Files up to 64 MiB are written or replaced. Free space is looked for from
-FSInfo's hint, which is only a place to start.
+FSInfo's hint, which is only a place to start, 64 KiB of the FAT at a time and
+through at most 4 Mi entries (16 MiB of each copy). That is the whole FAT of a
+stick up to 128 GiB with 32 KiB clusters. On a larger one that is very full
+from the hint on, a change is refused (`Searched`) though there is room further
+on.
 
 ## `esp`
 
 `esp` reads the boot file, installs a second copy beside it, and reads both
 back. It does this only on a partition of at most 256 blocks, the test
-volume. A boot that does not confirm itself uses the other copy. Choosing
+volume. It uses `install_on_dirty`: a power cut during one boot's update
+leaves that volume dirty with nothing to clean it, and the next update must
+still go in. If the cut fell between the two FAT copies, it is refused as
+`FatsDiffer` until the volume is repaired; the boot file is untouched. A boot that does not confirm itself uses the other copy. Choosing
 which name is bootable is the caller's, not this library's.
 
 ## What this note leaves out
 
-Long names, exFAT, making directories, and writing or repairing a partition
-table. `esp` calls the storage manager, which calls the driver.
+Long names, exFAT, making directories, repairing a volume, and writing or
+repairing a partition table. `esp` calls the storage manager, which calls the driver.
