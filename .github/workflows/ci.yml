@@ -264,6 +264,10 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -qy qemu-system-x86 ovmf
+      # docs/design-laptop-network.md stage L2: the driver's logic against
+      # QEMU's model of the 82576, with no guest. Seconds, once built.
+      - name: igb against QEMU's model
+        run: timeout 300 cargo test -p nacre-igb --test qemu -- --ignored --nocapture
       - name: build the report stick
         run: python3 scripts/laptop-stick.py --hardware-report HEAD
       - name: boot it, from USB and not
