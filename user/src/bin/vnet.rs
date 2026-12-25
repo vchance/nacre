@@ -41,7 +41,7 @@ use user::link::vnet::{
     RING_PAGES, RX_DONE, RX_POST, SELF_TEST, SERVICE, SUBMIT, TX as OP_TX, TX_DONE,
 };
 use user::netserve::{
-    answer_attach, flush, serve_stack, stopped_with, wait_attach, NoBell, Served, Stop, RING_AT, RING_BROKE,
+    answer_attach, flush, serve_stack, stopped_with, turn_down, wait_attach, NoBell, Served, Stop, RING_AT, RING_BROKE,
     RX_POOL_AT, STACK_BROKE, TICK_NS, TX_POOL_AT,
 };
 use user::window::{queue_memory, Mapped};
@@ -320,10 +320,45 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         lent = Some(Lent { answer, ring: caps.0, rx: caps.1, tx: caps.2, bell });
         caps
     };
-    dma_map(space, rx_pool, RX_POOL_IOVA, true).map_err(|_| "could not map the RX pool for the device")?;
+    // What can be wrong with what a stack lent is looked for before the device
+    // is brought up. It costs the driver nothing: it waits for the next one.
+    let refuse = |why: &str| {
+        let Some(lent) = &lent else { return Err("the self-test's memory could not be used") };
+        let _ = dma_unmap(space, RX_POOL_IOVA);
+        let _ = dma_unmap(space, TX_POOL_IOVA);
+        turn_down("vnet", why, lent.answer, &[lent.ring, lent.rx, lent.tx, lent.bell, lent.answer, note]);
+        Ok(Next::Again)
+    };
     // The device only reads what is sent (3, the device row).
-    dma_map(space, tx_pool, TX_POOL_IOVA, false).map_err(|_| "could not map the TX pool for the device")?;
+    if dma_map(space, rx_pool, RX_POOL_IOVA, true).is_err() || dma_map(space, tx_pool, TX_POOL_IOVA, false).is_err() {
+        return refuse("its pools could not be mapped for the device");
+    }
     let _ = ring_memory;
+
+    // SAFETY: each address is a memory object this program allocated (the
+    // self-test) or was lent (a stack's), mapped above with that many pages,
+    // and kept mapped until the end of this round, or until the stack's
+    // memory goes, which `guarded::arm` (in `run`) turns into an error, not a
+    // fault. The ring is shared only with the in-process client end of the
+    // self-test or with the stack; the RX pool is also written by the device
+    // through its DMA window and the TX pool is also read by it, which is why
+    // the ring crate copies each byte out once and treats everything in them
+    // as hostile.
+    let (region, rx_region, tx_region) = unsafe {
+        (
+            Region::new(RING_AT as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
+            Region::new(RX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
+            Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
+        )
+    };
+    // The self-test lays the ring out itself; a stack's was laid out by the
+    // stack, and `Server::attach` checks its header like any peer's.
+    if selftest {
+        ring::init(region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the ring")?;
+    }
+    let Ok(server) = Server::attach(region, NoBell(stack_bell), 0) else {
+        return refuse("its ring is not a ring");
+    };
 
     // The offer is seen once, by `bring_up`, and the bits it wrote come back:
     // no second read of what the device offers.
@@ -366,28 +401,6 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         match device.link_up { Some(true) => "up", Some(false) => "down", None => "unknown" },
     );
 
-    // SAFETY: each address is a memory object this program allocated (the
-    // self-test) or was lent (a stack's), mapped above with that many pages,
-    // and kept mapped until the end of this round, or until the stack's
-    // memory goes, which `guarded::arm` (in `run`) turns into an error, not a
-    // fault. The ring is shared only with the in-process client end of the
-    // self-test or with the stack; the RX pool is also written by the device
-    // through its DMA window and the TX pool is also read by it, which is why
-    // the ring crate copies each byte out once and treats everything in them
-    // as hostile.
-    let (region, rx_region, tx_region) = unsafe {
-        (
-            Region::new(RING_AT as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
-            Region::new(RX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
-            Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
-        )
-    };
-    // The self-test lays the ring out itself; a stack's was laid out by the
-    // stack, and `Server::attach` checks its header like any peer's.
-    if selftest {
-        ring::init(region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the ring")?;
-    }
-    let server = Server::attach(region, NoBell(stack_bell), 0).map_err(|_| "the stack's ring is not a ring")?;
     let mut driver = Driver {
         ring_region: region,
         regs,
@@ -432,8 +445,15 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         fixed.interrupt.set(driver.interrupt);
     }
     driver.backlog.link();
-    driver.flush().map_err(|_| "the ring broke")?;
-    let outcome = if selftest {
+    // The stack's memory may have gone meanwhile: the device is then reset
+    // below, as at the end of any round.
+    let outcome = if driver.flush().is_err() {
+        println!("vnet: the ring broke before the ATTACH was answered");
+        if let Some(answer) = attach_answer.take() {
+            let _ = reply(answer, &Message::new(BAD, [0; 4]));
+        }
+        Err(RING_BROKE)
+    } else if selftest {
         let client = Client::attach(region, NoBell(None), 0).map_err(|_| "could not join the ring")?;
         let mut test = Responder::new(client, Pools::new(Some(rx_region), Some(tx_region)), Mac(device.mac));
         let outcome = self_test(&mut driver, &mut test);
