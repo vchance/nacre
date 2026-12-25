@@ -8,10 +8,11 @@
 //!   against its own limit. The next instance halts and resets the controller
 //!   before it attaches a space of its own. A controller that does not halt is
 //!   not given to another.
-//! * **`usbdisk`** ends while its stick is listed: the session is unbound, the
-//!   next one's bind is told to wait and resets the device. After the limit the
-//!   port is turned off, until the stick is taken out and put back. A stick
-//!   that its driver says it cannot serve is left alone.
+//! * **`usbdisk`** ends, does not start or cannot serve its stick: the session
+//!   is unbound, the next one's bind is told to wait and resets the device.
+//!   After the limit the port is turned off, until the stick is taken out and
+//!   put back. What counts, and against which stick, is
+//!   `nacre_supervise::usbstick`'s.
 //! * **A hang.** `xhci` is asked how it is every few seconds (it looks at the
 //!   controller's status then: one that stopped sends nothing), and `usbdisk`
 //!   says at least once a second that it is alive.
@@ -20,6 +21,7 @@
 //! it, so a client of one that is gone is told at once.
 
 use abi::dma::quality::ATTACHED;
+use nacre_supervise::usbstick::{Next, Signals, Stick};
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
     verdict, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
@@ -50,6 +52,9 @@ const STARTING_NS: u64 = 10_000_000;
 /// How long a driver that ended is given for the list to say that its stick
 /// left, which is no failure of the driver's.
 const LEFT_NS: u64 = 500_000_000;
+/// How long a new `xhci` is given to say that it is there, before it is asked
+/// anything.
+const FIRST_SIGN_NS: u64 = 10_000_000_000;
 /// The clients' buffer for the check of a stick that is served again.
 const CHECK_AT: usize = 0x4000_d700_0000;
 
@@ -63,30 +68,17 @@ fn ended(domain: u64) -> bool {
 
 fn cannot_be_served() {
     println!(
-        "root: usb: port {}: this stick cannot be served (an empty drive, or a disk that cannot be read); it is left \
-         alone until it is taken out and put back",
+        "root: usb: port {}: this stick cannot be served (an empty drive, or a disk that cannot be read)",
         disk::DISK_PORT
     );
 }
 
-/// After a driver could not serve: the stick that is still on the port, which
-/// is left alone and said so. One that was taken out is given the time the list
-/// takes to say it.
-fn left_on_the_port(listed: &mut List, xhci: &Xhci, changed: u64) -> Result<Option<u32>, &'static str> {
-    // What it says beside a change is looked at again by the caller's wait.
-    let said = wait_until(changed, 0, clock().saturating_add(LEFT_NS)).unwrap_or(0);
-    if said & BIT_STUCK != 0 {
-        return Ok(None);
-    }
-    listed.refresh(xhci)?;
-    let stick = listed.lists.printed[..listed.count]
+/// The stick that may be driven, among the records read.
+fn stick_of(records: &[[u64; 4]]) -> Option<Record> {
+    records
         .iter()
         .map(|&w| Record::from_words(w))
-        .find(|r| r.port == disk::DISK_PORT && r.verdict == verdict::STORAGE);
-    if stick.is_some() {
-        cannot_be_served();
-    }
-    Ok(stick.map(|r| r.generation))
+        .find(|r| r.port == disk::DISK_PORT && r.verdict == verdict::STORAGE)
 }
 
 /// One running `xhci`, and what the root task made for it.
@@ -95,13 +87,13 @@ struct Instance {
     domain: u64,
     budget: u64,
     changed: u64,
+    signals: Signals,
 }
 
 /// Why an instance is to be ended.
 enum Why {
     Ended,
     Silent,
-    Stuck,
 }
 
 /// The driver of the stick.
@@ -119,7 +111,11 @@ struct Held<'a> {
     pages: usize,
     alive: u64,
     xhci_policy: Supervisor<1>,
-    disk_policy: Supervisor<1>,
+    stick: Stick,
+    /// The connection the driver that serves or starts was bound on, and
+    /// whether this instance of `xhci` has had one.
+    connection: u32,
+    drove: bool,
     /// Ports that are off, to be turned off again in a new instance.
     off: u64,
     badge: u64,
@@ -147,7 +143,9 @@ pub(super) fn run(
         pages,
         alive: create_notification(BUDGET).map_err(|_| "no notification")?,
         xhci_policy: policy()?,
-        disk_policy: policy()?,
+        stick: Stick::new().ok_or("no policy")?,
+        connection: 0,
+        drove: false,
         off: 0,
         badge: 0x5544_0000,
         tested: false,
@@ -159,12 +157,12 @@ pub(super) fn run(
     loop {
         let flags = held.test.as_mut().map_or(0, Test::xhci_flags);
         let why = match held.start(flags) {
-            Ok(instance) => {
+            Ok(mut instance) => {
                 let mut disk = Disk::None;
-                let why = held.follow(&instance, lists, &mut disk);
-                let clean = held.reap(instance, disk, matches!(why, Ok(Why::Ended)))?;
+                let why = held.follow(&mut instance, lists, &mut disk);
+                let clean = held.reap(instance, disk)?;
                 let why = why?;
-                if matches!(why, Why::Stuck) || !clean {
+                if !clean {
                     println!("root: usb: the controller did not stop; USB is off until the next boot");
                     break;
                 }
@@ -220,26 +218,42 @@ impl Held<'_> {
         for slot in [endpoint, tell, stuck] {
             delete(slot).map_err(|_| "could not delete")?;
         }
-        let (domain, budget) = started.ok_or("xhci did not start")?;
+        let made = [bell, changed, doorbell, service];
+        let free = |slots: &[u64]| slots.iter().try_for_each(|&slot| delete(slot).map_err(|_| "could not delete"));
+        let Some((domain, budget)) = started else {
+            free(&made)?;
+            return Err("xhci did not start");
+        };
+        // One whose end the root task would not be told of does not run on.
+        if domain_notify(domain, changed, BIT_ENDED).is_err() {
+            let _ = domain_end(domain);
+            destroy(budget).map_err(|_| "could not destroy xhci's budget")?;
+            free(&made)?;
+            free(&[domain, budget])?;
+            return Err("could not ask to be told of xhci's end");
+        }
         let xhci = Xhci { service, doorbell, bell, alive: self.alive };
-        domain_notify(domain, changed, BIT_ENDED).map_err(|_| "could not ask to be told of xhci's end")?;
-        Ok(Instance { xhci, domain, budget, changed })
+        self.stick.new_instance();
+        self.drove = false;
+        Ok(Instance { xhci, domain, budget, changed, signals: Signals::default() })
     }
 
     /// Ends an instance and its stick's driver. `false`: the controller is not
     /// to be given to another.
-    fn reap(&mut self, instance: Instance, disk: Disk, by_itself: bool) -> Result<bool, &'static str> {
-        let Instance { xhci, domain, budget, changed } = instance;
+    fn reap(&mut self, instance: Instance, disk: Disk) -> Result<bool, &'static str> {
+        let Instance { xhci, domain, budget, changed, mut signals } = instance;
         let _ = domain_end(domain);
         let give_up = clock().saturating_add(10_000_000_000);
         while !ended(domain) && clock() < give_up {
             disk::sleep(1_000_000);
         }
+        // Whatever it said and nobody has looked at yet.
+        signals.take(wait_until(changed, 0, clock()).unwrap_or(0));
         // The DMA space goes with the budget: bus mastering is off and nothing
         // is mapped before anything is used again.
         destroy(budget).map_err(|_| "could not destroy xhci's budget")?;
         let (mark, faults, windows) = user::dma_info(self.function).map_err(|_| "the function cannot be looked at")?;
-        let clean = mark & ATTACHED == 0 && windows == 0;
+        let clean = mark & ATTACHED == 0 && windows == 0 && !signals.has(BIT_STUCK);
         println!(
             "root: usb: xhci reaped: the function is {}, {windows} windows, {faults} DMA faults on it",
             if mark & ATTACHED != 0 { "STILL ATTACHED" } else { "detached" }
@@ -251,12 +265,12 @@ impl Held<'_> {
         };
         if let Some(running) = running {
             disk::reap(running)?;
-            // The controller gave up with faults under a class driver: that may
-            // be the driver's doing, so it counts against its limit too and in
-            // the end only its port is off.
-            if by_itself && faults > self.faults {
-                self.disk_failed(None)?;
-            }
+        }
+        // The controller's driver had faults while it drove the stick: that may
+        // be the stick's doing, and in the end only its port is off.
+        if self.drove && faults > self.faults {
+            let next = self.stick.faulted(clock());
+            self.counted(next, None)?;
         }
         self.faults = faults;
         for slot in [domain, budget, xhci.service, xhci.doorbell, xhci.bell, changed] {
@@ -267,9 +281,14 @@ impl Held<'_> {
 
     /// Counts a failure of the stick's driver: when to start the next one. At
     /// the limit the port is turned off.
-    fn disk_failed(&mut self, xhci: Option<&Xhci>) -> Result<u64, &'static str> {
+    fn disk_failed(&mut self, xhci: &Xhci) -> Result<u64, &'static str> {
+        let next = self.stick.failed(clock());
+        self.counted(next, Some(xhci))
+    }
+
+    fn counted(&mut self, next: Next, xhci: Option<&Xhci>) -> Result<u64, &'static str> {
         self.failed_at.get_or_insert(clock());
-        if let Action::Restart { not_before_ns, .. } = self.disk_policy.died(0, clock())[0] {
+        if let Next::Retry(not_before_ns) = next {
             return Ok(not_before_ns);
         }
         println!(
@@ -281,7 +300,6 @@ impl Held<'_> {
         if let Some(xhci) = xhci {
             xhci.call(PORT_OFF, u64::from(disk::DISK_PORT))?;
         }
-        self.disk_policy = policy()?;
         self.failed_at = None;
         if let Some(test) = &mut self.test {
             test.port_off();
@@ -291,15 +309,28 @@ impl Held<'_> {
 
     /// Follows one instance until it is to be ended. An `Err` is a test that
     /// failed, or a system call.
-    fn follow(&mut self, instance: &Instance, lists: &mut Lists, disk: &mut Disk) -> Result<Why, &'static str> {
+    fn follow(&mut self, instance: &mut Instance, lists: &mut Lists, disk: &mut Disk) -> Result<Why, &'static str> {
+        // Nothing is asked of a new one before its first sign of life.
+        let give_up = clock().saturating_add(FIRST_SIGN_NS);
+        while !instance.signals.has(BIT_CHANGED | BIT_ENDED | BIT_STUCK) {
+            if clock() >= give_up {
+                return Ok(Why::Silent);
+            }
+            let bits = wait_until(instance.changed, 0, give_up).unwrap_or(0);
+            instance.signals.take(bits);
+        }
+        if instance.signals.has(BIT_ENDED | BIT_STUCK) {
+            return Ok(Why::Ended);
+        }
         match self.serve(instance, lists, disk) {
             Err("xhci does not answer") => Ok(if ended(instance.domain) { Why::Ended } else { Why::Silent }),
             other => other,
         }
     }
 
-    fn serve(&mut self, instance: &Instance, lists: &mut Lists, disk: &mut Disk) -> Result<Why, &'static str> {
-        let xhci = &instance.xhci;
+    fn serve(&mut self, instance: &mut Instance, lists: &mut Lists, disk: &mut Disk) -> Result<Why, &'static str> {
+        let Instance { xhci, domain, changed: note, signals, .. } = instance;
+        let (domain, note) = (*domain, *note);
         for port in 1..=64u8 {
             if self.off & 1 << (port - 1) != 0 {
                 xhci.call(PORT_OFF, u64::from(port))?;
@@ -320,15 +351,16 @@ impl Held<'_> {
         let mut bind_at = 0;
         let mut again = AGAIN_NS;
         let mut seen: Option<(u32, u64)> = None;
-        // A stick whose driver said that it cannot serve it: left alone until
-        // it is listed anew.
-        let mut refused = None;
+        // The connection whose stick was last said to be one that cannot be
+        // served.
+        let mut told = None;
         loop {
-            let stick = listed.lists.printed[..listed.count]
-                .iter()
-                .map(|&w| Record::from_words(w))
-                .find(|r| r.port == disk::DISK_PORT && r.verdict == verdict::STORAGE)
-                .filter(|r| refused != Some(r.generation));
+            let stick = stick_of(&listed.lists.printed[..listed.count]);
+            if let Some(stick) = stick
+                && self.stick.listed(stick.connection)
+            {
+                (self.failed_at, bind_at, again) = (None, 0, AGAIN_NS);
+            }
             let mut deadline = quiet_at.min(beat_at);
             match disk {
                 Disk::None if stick.is_some() => deadline = deadline.min(bind_at),
@@ -338,31 +370,32 @@ impl Held<'_> {
             if let Some(test) = &self.test {
                 deadline = deadline.min(test.deadline());
             }
-            let bits = match wait_until(instance.changed, 0, deadline) {
-                Ok(bits) => bits,
-                Err(user::Error::TimedOut) => 0,
+            if signals.has(BIT_CHANGED) {
+                deadline = 0;
+            }
+            match wait_until(note, 0, deadline) {
+                Ok(bits) => signals.take(bits),
+                Err(user::Error::TimedOut) => {}
                 Err(_) => return Err("could not wait for the list"),
-            };
-            if bits & BIT_STUCK != 0 {
-                return Ok(Why::Stuck);
             }
-            if bits & BIT_ENDED != 0 || ended(instance.domain) {
-                // It may have said that the controller did not halt just before.
-                let last = wait_until(instance.changed, 0, clock()).unwrap_or(0);
-                return Ok(if last & BIT_STUCK != 0 { Why::Stuck } else { Why::Ended });
+            // A controller that did not halt ends the instance whatever else
+            // has come; `reap` sees which it was.
+            if signals.has(BIT_STUCK | BIT_ENDED) || ended(domain) {
+                return Ok(Why::Ended);
             }
-            let mut changed = bits & BIT_CHANGED != 0;
+            let _ = signals.consume(BIT_DISK);
+            let mut changed = signals.consume(BIT_CHANGED);
             // The driver ended: because its stick left, or for itself?
             let over = match disk {
                 Disk::Running(running) => ended(running.domain),
                 _ => false,
             };
             if over && !changed {
-                let waited = wait_until(instance.changed, 0, clock().saturating_add(LEFT_NS)).unwrap_or(0);
-                if waited & (BIT_ENDED | BIT_STUCK) != 0 {
-                    return Ok(if waited & BIT_STUCK != 0 { Why::Stuck } else { Why::Ended });
+                signals.take(wait_until(note, 0, clock().saturating_add(LEFT_NS)).unwrap_or(0));
+                if signals.has(BIT_STUCK | BIT_ENDED) {
+                    return Ok(Why::Ended);
                 }
-                changed = waited & BIT_CHANGED != 0;
+                changed = signals.consume(BIT_CHANGED);
             }
             let quiet = clock() >= quiet_at;
             if changed || over || (quiet && !whole) {
@@ -380,21 +413,24 @@ impl Held<'_> {
                         Disk::Running(running) => Some(running.generation),
                         _ => None,
                     };
-                    if let Some(generation) = generation
-                        && !has(records, generation)
+                    let gone = generation.is_some_and(|g| !has(records, g));
+                    // Another connection's stick is there: the one that was
+                    // bound was taken out, and there is nothing to count.
+                    let taken = stick_of(records).is_some_and(|s| s.connection != self.connection);
+                    if (gone || over)
+                        && let Disk::Running(running) = core::mem::replace(disk, Disk::None)
                     {
-                        if let Disk::Running(running) = core::mem::replace(disk, Disk::None) {
+                        if gone {
                             disk::left(xhci, running)?;
+                        } else {
+                            println!("root: usb: port {}: the stick's driver ended", disk::DISK_PORT);
+                            disk::end(xhci, running)?;
                         }
-                        // Taken out: the next stick starts with a clean record.
-                        self.disk_policy = policy()?;
-                        self.failed_at = None;
-                        again = AGAIN_NS;
-                        bind_at = 0;
-                    } else if over && let Disk::Running(running) = core::mem::replace(disk, Disk::None) {
-                        println!("root: usb: port {}: the stick's driver ended", disk::DISK_PORT);
-                        disk::end(xhci, running)?;
-                        bind_at = self.disk_failed(Some(xhci))?;
+                        // Reset or taken out, it is one failure of its stick,
+                        // which the next connection does not inherit.
+                        if !taken {
+                            bind_at = self.disk_failed(xhci)?;
+                        }
                     }
                 }
                 continue;
@@ -447,18 +483,19 @@ impl Held<'_> {
                 if seen.is_none_or(|(generation, _)| generation != stick.generation) {
                     seen = Some((stick.generation, clock()));
                 }
+                self.connection = stick.connection;
+                self.drove = true;
                 if self.test.is_none() && !self.tested {
                     match disk::test(self.boot, xhci)? {
                         Some(running) => {
                             self.tested = true;
-                            domain_notify(running.domain, instance.changed, BIT_DISK)
+                            domain_notify(running.domain, note, BIT_DISK)
                                 .map_err(|_| "could not ask to be told of usbdisk's end")?;
                             *disk = Disk::Running(running);
                         }
-                        // The test binds more than once, and a stick that is
-                        // bound again is reset and listed anew: the one that is
-                        // there now is the one that could not be served.
-                        None => refused = left_on_the_port(&mut listed, xhci, instance.changed)?,
+                        // It could not be served, or left: counted as any
+                        // other failure of its stick.
+                        None => bind_at = self.disk_failed(xhci)?,
                     }
                     self.badge += 0x1000;
                     // What the test did was not watched.
@@ -467,10 +504,10 @@ impl Held<'_> {
                 } else {
                     self.badge += 1;
                     let flags = self.test.as_mut().map_or(0, Test::disk_flags);
-                    self.disk_policy.started(0);
+                    self.stick.started();
                     match disk::begin(self.boot, xhci, &stick, self.badge, flags, false)? {
                         disk::Begun::Starting(starting) => {
-                            domain_notify(starting.running.domain, instance.changed, BIT_DISK)
+                            domain_notify(starting.running.domain, note, BIT_DISK)
                                 .map_err(|_| "could not ask to be told of usbdisk's end")?;
                             *disk = Disk::Starting(starting);
                         }
@@ -479,6 +516,7 @@ impl Held<'_> {
                             again = (again * 2).min(AGAIN_MOST_NS);
                         }
                         disk::Begun::Gone => bind_at = clock().saturating_add(AGAIN_NS),
+                        disk::Begun::Failed => bind_at = self.disk_failed(xhci)?,
                     }
                 }
             }
@@ -492,7 +530,7 @@ impl Held<'_> {
                         missed = 0;
                         let _ = wait_until(self.alive, 0, clock());
                         beat_at = clock().saturating_add(BEAT_NS);
-                        self.disk_policy.ready(0, clock());
+                        self.stick.ready(clock());
                         self.served(&running, seen.map_or(clock(), |(_, at)| at))?;
                         *disk = Disk::Running(running);
                     }
@@ -502,24 +540,17 @@ impl Held<'_> {
                         again = (again * 2).min(AGAIN_MOST_NS);
                     }
                     disk::Polled::Refused(running) => {
+                        if told != Some(self.connection) {
+                            cannot_be_served();
+                            told = Some(self.connection);
+                        }
                         disk::end(xhci, running)?;
-                        // Because its stick left?
-                        refused = left_on_the_port(&mut listed, xhci, instance.changed)?;
-                        self.failed_at = None;
-                        quiet_at = clock();
-                        whole = false;
+                        bind_at = self.disk_failed(xhci)?;
                     }
                     disk::Polled::Died(running) => {
                         println!("root: usb: port {}: the stick's driver ended as it started", disk::DISK_PORT);
                         disk::end(xhci, running)?;
-                        // Because its stick left?
-                        listed.refresh(xhci)?;
-                        let records = &listed.lists.printed[..listed.count];
-                        if records.iter().any(|&w| Record::from_words(w).port == disk::DISK_PORT) {
-                            bind_at = self.disk_failed(Some(xhci))?;
-                        }
-                        quiet_at = clock();
-                        whole = false;
+                        bind_at = self.disk_failed(xhci)?;
                     }
                 }
             }
@@ -529,7 +560,7 @@ impl Held<'_> {
                     Disk::Starting(starting) => Some(starting.running.domain),
                     Disk::Running(running) => Some(running.domain),
                 };
-                test.tick(&Where { xhci, xhci_domain: instance.domain, disk, memory: self.memory })?;
+                test.tick(&Where { xhci, xhci_domain: domain, disk, memory: self.memory })?;
             }
         }
     }
@@ -558,6 +589,7 @@ impl Held<'_> {
                 *self.check.insert(buffer)
             }
         };
-        disk::check(running, buffer, CHECK_AT)
+        disk::check(running, buffer, CHECK_AT);
+        Ok(())
     }
 }

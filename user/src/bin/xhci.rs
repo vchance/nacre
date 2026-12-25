@@ -641,6 +641,7 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
             configuration: info.configuration,
             sequence,
             faults: info.faults,
+            connection: bus.connections(id.port),
             verdict: verdict::NONE,
             interface: 0,
         };

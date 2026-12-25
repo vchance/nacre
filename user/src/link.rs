@@ -491,6 +491,10 @@ pub mod usb {
         pub sequence: u64,
         /// Descriptor faults of the device.
         pub faults: u16,
+        /// The port's connections since the controller's driver started: a
+        /// device under a new generation on the same one was reset, not taken
+        /// out.
+        pub connection: u32,
     }
 
     impl Record {
@@ -509,7 +513,7 @@ pub mod usb {
                     | c << 48
                     | u64::from(self.configuration) << 56,
                 self.sequence,
-                u64::from(self.faults),
+                u64::from(self.faults) | u64::from(self.connection) << 16,
             ]
         }
 
@@ -526,6 +530,7 @@ pub mod usb {
                 configuration: (w[1] >> 56) as u8,
                 sequence: w[2],
                 faults: w[3] as u16,
+                connection: (w[3] >> 16) as u32,
             }
         }
     }
