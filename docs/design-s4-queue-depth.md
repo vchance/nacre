@@ -302,6 +302,8 @@ command at all.
 
 ## 5. virtio-blk at depth N
 
+(Section 17 says what was built otherwise.)
+
 - **Descriptors.** Today's queue is 8 entries (`QUEUE_WANT`,
   `blk/src/virtio.rs:98`) and a data chain takes 3: two chains at most. Either
   ask for 64 entries (21 chains of 3) or negotiate indirect descriptors.
@@ -635,14 +637,19 @@ that the host tests run it against a device that reorders, loses, repeats and li
   that was fast enough for one at a time must be for 16. The whole call stays bounded
   (`docs/storage-waits.md`): 5 + 16 x 2 + 1 = 38 s.
 - **What retires the device**: nothing completed in time, a used element that names no
-  request in flight, more elements than requests, a length larger than what the device
-  may write, and an element whose status byte still holds the `0xff` of the post.
+  request in flight, more elements than requests, an index that moved and moved back,
+  for a read a length larger than what the device may write, and an element whose status byte still holds the `0xff` of the post.
   The last was an `INVALID` answer before, with the buffer given back.
-- **A successful read that says it wrote less than was asked** is a medium error.
+- **A successful read that says it wrote less than was asked** is a medium error, since
+  a driver may not rely on bytes past that length. A device that always reports 1, as
+  bhyve's does, cannot be read with this driver.
 - **The barrier is the answer**, as for NVMe: `run` returns with nothing in flight or
   the device reset, and a flush is a `run` of its own.
 - **`INFO`** says the depth, not the queue's size.
 - **The restart tests** trace and hold batches of virtio-blk as those of NVMe
-  (section 16), so `one_by_one` is gone from `blockserve`.
+  (section 16), so `one_by_one` is gone from `blockserve`. Every hold is at a point
+  where the device has nothing: before a batch, after it or between its halves. An end
+  with requests in the device's hands is met by luck only; the kernel's teardown (bus
+  mastering off before the memory goes) does not depend on how many there are.
 
 QEMU only: what it gains is the host's affair, and its figures are emulation.

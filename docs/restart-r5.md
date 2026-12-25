@@ -296,8 +296,9 @@ any of them. What the rules above need of it:
   traced request, which is held 40 ms: 7 so that each of the four requests of a
   checkpoint gets its turn. It is held before the device is asked, after it has
   answered or, for a batch, with half of it written (`drv: half N`), so a
-  kill lands inside a batch: the extents before it are in the drive's cache, the one in flight and the
-  rest of the batch are unknown, and nothing has been answered. The engine's rule
+  kill lands inside a batch: the first half is in the drive's cache, the second was
+  not sent, and nothing has been answered. (An unaimed kill may find up to 16 in
+  flight, each of them unknown.) The engine's rule
   is the one it already had: everything not covered by a completed `FLUSH` is
   unknown (`docs/design-restart.md` 5.4), and the pool is reopened in place on
   the new driver, flushed first, and a durable commit is answered by head versus

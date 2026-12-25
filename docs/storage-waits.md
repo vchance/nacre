@@ -46,7 +46,9 @@ with each completion, so the last 16 may take 32 s: 5 + 32 + 1 = 38 s; the budge
 bounded: the last extent started may take its own worst (a retire at the end:
 NVMe 30 + 5 + 3 s in the conservative sum), so a batch is at most
 5 + 38 = 43 s (5 + 30 + 5 + 3), under `DRIVER_CALL_WAIT_NS` (45 s) with a **2 s
-margin**; `a_client_outwaits_what_it_calls` pins both sums. A batch cut by its
+margin**; `a_client_outwaits_what_it_calls` pins both sums. These are sums for
+one call: a driver serves one at a time, so a client whose call waits behind another's
+worst batch can give up first. A batch cut by its
 budget leaves no command in flight and is answered `AGAIN`, not `TIMEOUT`: the
 client sends the rest (`nacre_blk::send`), so a slow drive costs calls, not a
 failed pool (a `TIMEOUT` fails the pool, and a pool that fails before its first

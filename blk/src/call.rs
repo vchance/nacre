@@ -324,8 +324,9 @@ pub const NVME_RETIRE_PATIENCE_NS: u64 = 3_000_000_000;
 /// The longest the driver spends on the extents of one vectored call before it
 /// starts the next: past it the call is answered [`answer::AGAIN`] with the
 /// index of the extent not started, and nothing is in flight (the device is
-/// not retired for it). A batch is then at most this plus one extent's own
-/// worst, which ends in a retire at the latest, so the sums of
+/// not retired for it). A batch is then at most this plus the
+/// worst of what is in flight (NVMe: its transfer budget; virtio-blk:
+/// [`crate::DEPTH_WANT`] completions, each just in time) and a retire, so the sums of
 /// [`DRIVER_CALL_WAIT_NS`] hold for it too (`wait_order_tests`).
 pub const VECTOR_BUDGET_NS: u64 = 5_000_000_000;
 /// How many times a client sends the rest of a vectored call after

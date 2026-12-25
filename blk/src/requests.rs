@@ -5,8 +5,8 @@
 //! Each request has a slot: three descriptors, a header and a status byte that
 //! no other request uses while it is in flight. The used ring is the device's
 //! word and is not believed: an element that names no request in flight, or one
-//! whose status byte was never written, or says that more was written than the
-//! device was given, retires the device. So does
+//! whose status byte was never written, or says that more was read than the
+//! device was given room for, retires the device. So does
 //! a device that completes nothing for [`VIRTIO_PATIENCE_NS`]. [`Requests::run`]
 //! returns only when nothing is in flight or the device has been reset, so a
 //! flush, which is a call of its own, never runs beside a write, and no buffer is
@@ -204,7 +204,9 @@ impl Requests {
     fn take(&mut self, lane: &mut impl Lane, used: usize, failed: &mut Option<Failed>) -> Option<()> {
         // Read once: the device may go on writing.
         let fresh = lane.read16(used).wrapping_sub(self.seen);
-        if usize::from(fresh) > self.in_flight() {
+        // None: the index moved, which ended the wait, and moved back. Taken for
+        // progress, that could go on for ever.
+        if fresh == 0 || usize::from(fresh) > self.in_flight() {
             return None;
         }
         for _ in 0..fresh {
@@ -216,7 +218,9 @@ impl Requests {
                 return None;
             }
             let busy = (*self.busy.get(slot)?)?;
-            if written > busy.writable {
+            // Of a write the length says nothing the driver uses, and kvmtool
+            // reports the bytes written to the disk there.
+            if busy.writable > 1 && written > busy.writable {
                 return None;
             }
             self.busy[slot] = None;

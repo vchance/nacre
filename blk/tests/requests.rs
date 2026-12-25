@@ -19,6 +19,8 @@ enum Fault {
     Id(u32),
     /// The element says so many bytes were written.
     Length(u32),
+    /// The used index moves, and is back when the driver looks again.
+    Flicker,
     /// The used index goes this much too far.
     Jump(u16),
 }
@@ -172,7 +174,7 @@ impl Device {
                 self.publish_used(self.used.wrapping_add(by));
                 self.jumped = true;
             }
-            Some(Fault::Drop) => unreachable!(),
+            Some(Fault::Drop | Fault::Flicker) => unreachable!(),
             None => self.element(u32::from(head), written),
         }
         true
@@ -223,6 +225,11 @@ impl Lane for Device {
         // One, or a few at once.
         let more = if self.in_order { 0 } else { self.pick(4) };
         self.jumped = false;
+        if self.fault == Some((0, Fault::Flicker)) {
+            self.clock += 1000;
+            assert!(self.clock < DRIVER_CALL_WAIT_NS, "waits without end");
+            return true;
+        }
         for _ in 0..=more {
             if self.jumped || self.clock + self.each_ns > deadline || !self.complete() {
                 break;
@@ -330,6 +337,25 @@ fn a_read_that_came_short_is_not_a_success() {
     let (mut device, mut queue) = Device::new(64, 3);
     device.fault = Some((4, Fault::Length(0)));
     assert_eq!(queue.run(&mut device, &requests(T_OUT, 9)), Ok(9));
+    // And kvmtool what went to the disk.
+    let (mut device, mut queue) = Device::new(64, 3);
+    device.fault = Some((4, Fault::Length(5 * 4096)));
+    assert_eq!(queue.run(&mut device, &requests(T_OUT, 9)), Ok(9));
+    // Of a read, more than there was room for is a lie.
+    for bytes in [5 * 4096 + 2, u32::MAX] {
+        let (mut device, mut queue) = Device::new(64, 0);
+        device.fault = Some((4, Fault::Length(bytes)));
+        assert_eq!(queue.run(&mut device, &requests(T_IN, 9)), Err(Failed { index: 4, why: Why::Gone }));
+        assert_eq!(device.resets, 1);
+    }
+}
+
+#[test]
+fn an_index_that_moves_and_moves_back_is_not_progress() {
+    let (mut device, mut queue) = Device::new(64, 0);
+    device.fault = Some((0, Fault::Flicker));
+    assert_eq!(queue.run(&mut device, &requests(T_OUT, 3)), Err(Failed { index: 0, why: Why::Gone }));
+    assert_eq!(device.resets, 1);
 }
 
 #[test]
@@ -348,8 +374,6 @@ fn a_device_that_loses_a_request_or_lies_is_retired_before_the_answer() {
         Fault::Id(u32::MAX),
         // "Done", with the status byte as the driver left it.
         Fault::Status(0xff),
-        Fault::Length(2),
-        Fault::Length(u32::MAX),
         Fault::Jump(1),
         Fault::Jump(40),
         Fault::Jump(0x8000),
