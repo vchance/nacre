@@ -160,7 +160,7 @@ fuzzed. **Hubs stay in `xhci`** for the same reason: a hub's port numbers go str
 | `root` | The function and its BAR for the whole boot, the budgets, the binding rule | Starts, stops, binds |
 | `xhci` | The function (`CONTROL` only), the BAR, one DMA space | Read and change all USB traffic; invent or hide devices. Not reach memory outside its windows |
 | `usbdisk` | One pipe session; the endpoint of a block service | Lie about its stick's contents. See no other device |
-| `usbfat` | One block session; the endpoint that takes report files | Damage the stick's FAT volume, inside its range |
+| `usbfat` | One block session, the one that may write (7.6); the endpoint that takes report files | Damage the stick |
 | `usbkbd` | One pipe session; a badged console capability that only adds keys | Type on that console. Not read it |
 | `usbnet` | One pipe session; the endpoint `net` attaches to | What a hostile `vnet` can: read, drop or forge frames |
 
@@ -630,17 +630,74 @@ build has the program: `scripts/test-matrix.py` refuses any other kernel that ho
   cut: the host keeps what was written and not flushed. The loss of unflushed writes is what
   `fat/tests/power.rs` covers.
 
+**Rules for the join**, from how `usbdisk` serves a call (7.6):
+
+- After a call that timed out, a client does not touch its buffer until a new `OPEN` has succeeded: the driver
+  may still be copying from it or into it.
+- The 45 s a client waits for an answer also cover the time the call waits behind other clients' calls, and the
+  40 s of `usbdisk` do not. So `usbfat` is to be the only client of a stick that may be written.
+
 To join with `usbdisk`:
 
-- Serve the same block session, with flush answered only when `SYNCHRONIZE CACHE` is done.
-- Writes must be allowed **for one badge**, `usbfat`'s. `blockserve`'s `writes_refused` and `roots.write` are
-  today the same for all clients, so this is a change there.
+- Serve the same block session, with flush answered only when `SYNCHRONIZE CACHE` is done. **Done** (7.6).
+- Writes must be allowed **for one badge**, `usbfat`'s. **Done** (7.6): `WRITER_BADGE`.
 - A new endpoint for each stick: `usbfat` holds one session on one disk for its life, so a new stick takes a new
   instance, and ends both when the stick goes. This is a condition of the join: a stick exchanged for one of
   the same size and block size is not noticed by `INFO`.
 - `usbdisk`'s own waits for a call must add up to under 45 s, which is how long `usbfat` waits for an answer
-  (`DRIVER_CALL_WAIT_NS`).
-- `usbstor`'s `write` feature turned on by `usb-write`.
+  (`DRIVER_CALL_WAIT_NS`). **Done** (7.6).
+- `usbstor`'s `write` feature turned on by `usb-write`. **Done** (7.6).
+- `usbfat`'s image in the `usb` + `usb-write` kernel (`kernel/src/kmain.rs`) and the root task starting it. The
+  root task has 32 capability places and in its stick test **none to spare**: one image more, or one client's
+  capability more, and `usbdisk` cannot be started. The join has to free some first.
+
+### 7.6 `usbdisk` writes, as built (second part of U8)
+
+Only the kernel built with `usb` and `usb-write` together has it: `xhci` and `usbdisk` able to write. `usbfat`
+joins it next (7.5); until then its image is not in this kernel, and only the root task's test (feature
+`usb-write-test`) holds the badge that may write. `usb-write` turns `usbstor`'s `write` feature on. Without it,
+`usbdisk` is as in 4.4, and no code that can send a `WRITE` is in the image.
+
+**Who can write.** One badge, `nacre_blk::WRITER_BADGE`. A badge is set once, on a capability derived from the
+endpoint without one, and only the root task ever holds that: it keeps none that receives, and `usbdisk` makes
+none. `blockserve` asks the driver for each call which disk its badge has. A client of any other badge has a
+read-only disk: the same `INFO`, and `READ_ONLY` for `WRITE`, `WRITEV`, `FLUSH` and a `DERIVE` that may write.
+`block` and `nvme` answer as before. The right is over the whole disk: that nothing but the report's volume is
+written, and only a stick with `NACRE.RPT`, is `usbfat`'s doing (5.2), which also narrows its session.
+
+**A write** goes to the stick in pieces of 64 KiB, each copied whole out of the client's buffer before it is
+sent, and each command sent once. All of one call shares the 40 s: a command is begun only with its 10 s and the
+9 s of a recovery left, and a `CLEAR` begun at the end has its 3 s. A further extent of a `WRITEV` that has not
+that is not begun (`AGAIN`: the client sends the rest). One transfer that uses the call's time up gives the disk
+up, as for a read. The one command sent twice is one that a stick refused before it took any data, because it
+was still waking (`usbstor`, "What common sticks do wrong").
+
+**`FLUSH`** is `OK` only after `SYNCHRONIZE CACHE` passed. A stick without it answers `UNSUPPORTED`; its `INFO`
+still has the flush flag, which says that the call is taken. `usbfat` flushes before it writes anything, and so
+refuses such a stick. **A write-protected stick** says so in `INFO` to every client. **Writes that may be lost**
+(a flush that failed with writes waiting, a command whose end is not known), whether a write, a flush or a read
+found it, and **a transport fault under a `WRITE`**, in its command, data or status, end `usbdisk` after the call
+in hand. A read that finds such a loss is answered `GONE`, not with what may be old data. Then the clients get `GONE`, the next instance resets the stick, and the supervisor counts it (6.5).
+
+**What is on the stick.** Nothing is durable before a `FLUSH` that answered `OK`.
+
+| After | On the stick |
+|---|---|
+| `FLUSH` answered `OK` | Every write answered `OK` before it, if the stick is honest |
+| `WRITE` answered `OK`, no flush | Each block old or new |
+| A write answered with an error, a time-out (`TIMEOUT`), a pull (`GONE`), or `usbdisk` ending in the middle | The pieces before the one that failed are written; its blocks may be old, new or part of each; none after it was sent. Nothing is durable without a flush |
+| The client's buffer gone in the middle (`GONE`) | Whole pieces copied before; of the piece that was being copied, nothing |
+| A write past the end, a refused one | Nothing of it |
+| `AGAIN` for a vectored write | The extents before the one named; it and those after it were not begun |
+| `usbdisk` or `xhci` started again | Nothing is written again |
+
+**The test that writes** is in the root task only with the kernel feature `usb-write-test`, which is `usb`,
+`usb-write` and the test; without it the kernel has a `usbdisk` that can write and no client that may. It runs
+after the read checks, and not if one of them failed.
+
+Boot lines (daily): `x86-usb-write` (the image compared byte for byte), `-protect`, `-unsigned` (the root task's
+test overwrites the stick, so it writes nothing unless sector 12600 says that it may), `-flush` (QEMU's `blkdebug`
+fails the flush) and `-pull` (in the middle of a 2 MiB write, held to 2 MiB/s).
 
 ## 8. Tests
 

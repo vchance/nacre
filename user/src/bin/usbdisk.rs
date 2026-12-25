@@ -5,9 +5,17 @@
 //! It holds no device and no DMA space: a ring of its own, lent to `xhci`
 //! with `ATTACH`, two pools that `xhci` lends back, the endpoint of its service
 //! and a doorbell
-//! (`user::link::usb::disk`). **It reads only**: the crate is built without its
+//! (`user::link::usb::disk`). **It reads only**, unless it is of the write
+//! build (the feature `usb-write`): without it the crate is built without its
 //! `write` feature, so no write command exists in it, and the service refuses
 //! every write.
+//!
+//! In the write build one client may write, the one whose badge is
+//! `nacre_blk::WRITER_BADGE` (`docs/design-usb.md` 7.6); every other has a
+//! read-only disk. A write goes to the stick in pieces that were first copied
+//! whole out of the client's buffer, each command once. `FLUSH` is answered
+//! `OK` only after the stick's `SYNCHRONIZE CACHE` passed. Writes that may be
+//! lost end this driver, after the call that found it has been answered.
 //!
 //! The pool the controller writes is read only after `xhci` has said a transfer
 //! is done, and copied before anything in it is judged.
@@ -19,6 +27,8 @@ use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 use nacre_blk::{Info, Mark, ID_BYTES};
 use nacre_usb::request::Setup;
 use nacre_blk::MAX_TRANSFER;
+#[cfg(feature = "usb-write")]
+use nacre_usbstor::{Flushed, FromError, Protect};
 use nacre_usbstor::{
     Dir, Disk, Error as DiskError, Pipe, PipeError, CALL_BUDGET_NS, COMMAND_PATIENCE_NS, OVERRUN_NS,
     RECOVERY_RESERVE_NS,
@@ -289,7 +299,8 @@ fn outcome(error: DiskError) -> Outcome {
         DiskError::Removed | DiskError::Changed | DiskError::NoMedium | DiskError::Failed | DiskError::NotStarted => {
             Outcome::Gone
         }
-        DiskError::BadBuffer | DiskError::Pipe | DiskError::WriteProtected => Outcome::Invalid,
+        DiskError::WriteProtected => Outcome::ReadOnly,
+        DiskError::BadBuffer | DiskError::Pipe => Outcome::Invalid,
         // `OutOfRange` too: the request was admitted inside the capacity the
         // stick gave, so it is the stick that fails it.
         _ => Outcome::Medium,
@@ -318,7 +329,14 @@ impl Stick {
             // mapped for its whole life and borrowed only here.
             let bounce = unsafe { core::slice::from_raw_parts_mut(BOUNCE_AT as *mut u8, length) };
             let left = deadline.saturating_sub(clock());
-            if let Err(error) = self.disk.read_within(block, bounce, left) {
+            let read = self.disk.read_within(block, bounce, left);
+            // A reset that a read needed can lose writes that no flush has
+            // confirmed. What the read brought may then be the old data.
+            #[cfg(feature = "usb-write")]
+            if self.note_lost() {
+                return Outcome::Gone;
+            }
+            if let Err(error) = read {
                 // The call's budget is used up: `TIMEOUT`, after which, as the
                 // block session has it, the disk is gone.
                 if error == DiskError::TimedOut && deadline.saturating_sub(clock()) <= RECOVERY_RESERVE_NS {
@@ -340,28 +358,112 @@ impl Stick {
     }
 }
 
+#[cfg(feature = "usb-write")]
+impl Stick {
+    /// `bytes` of the client's buffer at `offset` to blocks `block` on, for a
+    /// call that must be answered by `deadline`. No piece is sent twice.
+    fn put(&mut self, buffer: &mut ClientBuffer, offset: u64, block: u64, bytes: u32, deadline: u64) -> Outcome {
+        // SAFETY: as in `copy`.
+        let bounce = unsafe { core::slice::from_raw_parts_mut(BOUNCE_AT as *mut u8, MOST) };
+        let wrote = self.disk.write_from(block, bytes as usize, bounce, deadline, |at, piece| {
+            alive();
+            // SAFETY: `piece` is of the bounce buffer, this program's own.
+            unsafe { buffer.copy_in(offset + at as u64, piece.as_mut_ptr(), piece.len()) }.is_ok()
+        });
+        self.note_lost();
+        match wrote {
+            Ok(()) => Outcome::Ok,
+            // The loop answers `GONE` for a lost buffer whatever is said.
+            Err(FromError::Source { .. }) => Outcome::Invalid,
+            // The call's time ran out before the write was whole: as a read
+            // that used it up.
+            Err(FromError::Write(e))
+                if e.error == DiskError::TimedOut && deadline.saturating_sub(clock()) < EXTENT_LEAST_NS =>
+            {
+                println!("usbdisk: a client's call used up its time; the disk is given up");
+                self.given_up = true;
+                Outcome::Dead
+            }
+            Err(FromError::Write(e)) => outcome(e.error),
+        }
+    }
+
+    /// Whether this is when the disk is given up for its writes: ones that
+    /// were answered `OK`, or whose end is not known, may not be on the
+    /// stick, or the transport failed under a `WRITE`. This driver serves the
+    /// stick no further: the call in hand is answered, and then every session
+    /// ends.
+    fn note_lost(&mut self) -> bool {
+        if self.given_up {
+            return false;
+        }
+        if self.disk.lost_writes() {
+            println!("usbdisk: writes may be lost; the disk is given up");
+        } else if self.disk.write_broke() {
+            println!("usbdisk: the transport failed under a write; the disk is given up");
+        } else {
+            return false;
+        }
+        self.given_up = true;
+        true
+    }
+}
+
 impl CopyDevice for Stick {
     fn read(&mut self, buffer: &mut ClientBuffer, block: u64, bytes: u32) -> Outcome {
         self.copy(buffer, 0, block, bytes, clock().saturating_add(CALL_BUDGET_NS))
     }
 
+    #[cfg(not(feature = "usb-write"))]
     fn write(&mut self, _buffer: &mut ClientBuffer, _block: u64, _bytes: u32) -> Outcome {
         Outcome::ReadOnly
     }
 
+    #[cfg(not(feature = "usb-write"))]
     fn flush(&mut self) -> Outcome {
         Outcome::Unsupported
+    }
+
+    #[cfg(feature = "usb-write")]
+    fn write(&mut self, buffer: &mut ClientBuffer, block: u64, bytes: u32) -> Outcome {
+        self.put(buffer, 0, block, bytes, clock().saturating_add(CALL_BUDGET_NS))
+    }
+
+    /// `OK` only for a `SYNCHRONIZE CACHE` that passed: a stick without it,
+    /// or one that failed it, gets an error.
+    #[cfg(feature = "usb-write")]
+    fn flush(&mut self) -> Outcome {
+        let done = match self.disk.flush() {
+            Ok(Flushed::Done) => Outcome::Ok,
+            Ok(Flushed::Unsupported) => Outcome::Unsupported,
+            Err(error) => outcome(error),
+        };
+        self.note_lost();
+        done
+    }
+
+    #[cfg(feature = "usb-write")]
+    fn may_write(&self, badge: u64) -> bool {
+        badge == nacre_blk::WRITER_BADGE
     }
 
     fn many(&mut self, buffer: &mut ClientBuffer, write: bool, extents: &[Extent]) -> Batch {
         let deadline = clock().saturating_add(CALL_BUDGET_NS);
         for (index, e) in extents.iter().enumerate() {
+            #[cfg(not(feature = "usb-write"))]
             if write {
                 return Batch::Failed(index, Outcome::ReadOnly);
             }
             if index > 0 && deadline.saturating_sub(clock()) < EXTENT_LEAST_NS {
                 return Batch::Stopped(index);
             }
+            #[cfg(feature = "usb-write")]
+            let outcome = if write {
+                self.put(buffer, e.offset, e.block, e.bytes, deadline)
+            } else {
+                self.copy(buffer, e.offset, e.block, e.bytes, deadline)
+            };
+            #[cfg(not(feature = "usb-write"))]
             let outcome = self.copy(buffer, e.offset, e.block, e.bytes, deadline);
             if outcome != Outcome::Ok {
                 return Batch::Failed(index, outcome);
@@ -462,22 +564,33 @@ fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
     })?;
     let root = range_create(BUDGET, 0, info.blocks, 0).map_err(|_| Stop::Failed("no range"))?;
     let origin = range_info(root).map_err(|_| Stop::Failed("the range could not be read"))?.origin;
+    // What a client that may write is served; in the read-only build, every
+    // client.
+    #[cfg(not(feature = "usb-write"))]
+    let (read_only, how) = (true, "read only");
+    #[cfg(feature = "usb-write")]
+    let (read_only, how) = match info.protect {
+        Protect::Yes => (true, "write protected"),
+        Protect::No | Protect::Unknown => (false, "one client may write"),
+    };
     let served = Info {
         logical: info.block_size,
         physical: info.block_size,
         blocks: info.blocks,
         max_transfer: MAX_TRANSFER,
         depth: 1,
-        volatile_cache: false,
-        flush: false,
+        // `flush`: a `FLUSH` is taken and asked of the stick, which may have
+        // none: the answer says.
+        volatile_cache: !read_only,
+        flush: !read_only,
         fua: false,
-        read_only: true,
-        writes_refused: true,
+        read_only,
+        writes_refused: read_only,
         mark: Mark::Confined,
         identity: [0; ID_BYTES],
     };
     let roots = Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None };
-    println!("usbdisk: {} blocks of {} bytes, read only", info.blocks, info.block_size);
+    println!("usbdisk: {} blocks of {} bytes, {how}", info.blocks, info.block_size);
     report(link::disk::READY, [info.blocks, u64::from(info.block_size), 0, 0]);
     let _ = hang;
     let mut stick = Stick {

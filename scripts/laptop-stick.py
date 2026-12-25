@@ -325,12 +325,14 @@ def main():
     folder = f"{kind}-{short}" if report or nvme or write else short
     boot = os.path.join(OUT, folder, "EFI", "BOOT")
     os.makedirs(boot, exist_ok=True)
-    shutil.copy(kernel, os.path.join(boot, "BOOTX64.EFI"))
     spec = importlib.util.spec_from_file_location("matrix", os.path.join(ROOT, "scripts", "test-matrix.py"))
     matrix = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(matrix)
     image = os.path.join(OUT, f"nacre-{kind if report or nvme or write else 'bench'}-{short}.img")
+    # First: it refuses a kernel that must not be on this stick, and then none
+    # is left to copy to one.
     matrix.make_stick(kernel, image)
+    shutil.copy(kernel, os.path.join(boot, "BOOTX64.EFI"))
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
 
 
