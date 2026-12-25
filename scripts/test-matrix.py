@@ -2294,7 +2294,8 @@ def run_usb_disk(machine, name, log, timeout):
                     problems.append(f"xhci not idle at the end: woke {wakes} times")
             if not faults or any(int(n) for n in faults):
                 problems.append(f"DMA faults: {faults}")
-            expected = ["root: usb: port 1: a stick on a port that is not named; never driven"]
+            expected = ["root: usb: port 1: a stick on a port that is not named; never driven",
+                        "root: usbdisk: a session that does wrong is refused"]
             if not pull:
                 expected += [
                     f"root: usbdisk: read {USB_SECTORS} blocks, crc32 {checksum:08x};",
