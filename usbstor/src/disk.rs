@@ -1,11 +1,11 @@
 //! A stick as a disk: the start, reads, writes and what ends them.
 
-use crate::bot::{self, Broken, Carried, Data, Fault};
+use crate::bot::{self, Broken, Carried, Data, Fault, Residue};
 use crate::pipe::{Pipe, PipeError};
-use crate::scsi::{self, Cdb, Inquiry, Sense, asc, key};
+use crate::scsi::{self, Cdb, Inquiry, Sense, asc, key, opcode};
 use crate::{
-    CALL_BUDGET_NS, COMMAND_MAX, COMMAND_PATIENCE_NS, READY_PATIENCE_NS, READY_PAUSE_NS, RECOVERY_RESERVE_NS, TRIES,
-    UNITS_MAX,
+    ATTENTIONS, CALL_BUDGET_NS, COMMAND_MAX, COMMAND_PATIENCE_NS, OVERRUN_NS, PROBE_PATIENCE_NS, READY_PATIENCE_NS,
+    READY_PAUSE_NS, RECOVERY_RESERVE_NS, TRIES, UNITS_MAX,
 };
 
 #[cfg(feature = "write")]
@@ -51,6 +51,9 @@ pub enum Error {
     Transport,
     /// The time for this call ran out.
     TimedOut,
+    /// Writes that were reported done may not be on the medium. No flush says
+    /// otherwise before the mark is taken and the disk started again.
+    WritesLost,
 }
 
 /// What a unit turned out to be at the start.
@@ -92,6 +95,9 @@ pub struct Notes {
     pub no_max_lun: bool,
     /// The capacity was one block too large.
     pub one_too_many: bool,
+    /// `READ CAPACITY (10)` passed, all there, with a residue: a read whose
+    /// bytes all arrive is taken as whole whatever its residue says.
+    pub wrong_residue: bool,
 }
 
 /// The disk that was found.
@@ -109,9 +115,10 @@ pub struct Info {
     pub removable: bool,
     /// Write protection.
     pub protect: Protect,
-    /// The stick takes `SYNCHRONIZE CACHE`.
+    /// Whether the stick takes `SYNCHRONIZE CACHE`: `None` until it was
+    /// asked, before the first write.
     #[cfg(feature = "write")]
-    pub flush: bool,
+    pub flush: Option<bool>,
     /// Printable ASCII.
     pub vendor: [u8; 8],
     /// Printable ASCII.
@@ -188,6 +195,15 @@ impl Fail {
     }
 }
 
+/// What a read of one of the last blocks said.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Yes,
+    /// Out of range at the first try, or a failure at every try.
+    Missing,
+    Unsure,
+}
+
 /// The time limits of one call.
 #[derive(Clone, Copy)]
 struct Times {
@@ -209,8 +225,24 @@ pub struct Disk<P> {
     timeouts: u32,
     /// A reset recovery since the last command that passed.
     reset: bool,
-    /// Writes since the last flush.
+    /// Writes since the last flush that passed.
     dirty: bool,
+    /// Writes were lost, and the caller has not taken the mark.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    lost: bool,
+    /// Writes were lost since the last start.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    tainted: bool,
+    /// [`Notes::wrong_residue`].
+    wrong_residue: bool,
+    /// The residue of the last command that passed.
+    residue: u32,
+    /// Recoveries with a stalled class reset since a command was carried.
+    unreset: u32,
+    /// `SYNCHRONIZE CACHE` probes that broke the transport, and of those the
+    /// ones that were not answered.
+    #[cfg(feature = "write")]
+    probes: (u32, u32),
 }
 
 impl<P: Pipe> Disk<P> {
@@ -226,6 +258,13 @@ impl<P: Pipe> Disk<P> {
             timeouts: 0,
             reset: false,
             dirty: false,
+            lost: false,
+            tainted: false,
+            wrong_residue: false,
+            residue: 0,
+            unreset: 0,
+            #[cfg(feature = "write")]
+            probes: (0, 0),
         }
     }
 
@@ -262,9 +301,34 @@ impl<P: Pipe> Disk<P> {
         }
     }
 
+    /// Writes that were waiting for a flush may be gone.
+    fn lose(&mut self) {
+        self.lost = true;
+        self.tainted = true;
+    }
+
     fn die(&mut self, error: Error) -> Error {
+        if self.dirty {
+            self.lose();
+            self.dirty = false;
+        }
         self.state = State::Dead(error);
         error
+    }
+
+    /// Whether writes that were reported done, or that ended unknown in a
+    /// transport fault, may not be on the medium, and nobody has taken note.
+    #[cfg(feature = "write")]
+    pub fn lost_writes(&self) -> bool {
+        self.lost
+    }
+
+    /// Takes the mark, which no start clears. Flushes say
+    /// [`Error::WritesLost`] while it is there, and until the next start if it
+    /// was made since the last.
+    #[cfg(feature = "write")]
+    pub fn take_lost_writes(&mut self) -> bool {
+        core::mem::take(&mut self.lost)
     }
 
     fn running(&self) -> Result<Info, Error> {
@@ -286,10 +350,22 @@ impl<P: Pipe> Disk<P> {
                 started: false,
             });
         }
+        let policy = match cdb.bytes().first() {
+            Some(
+                &(opcode::INQUIRY
+                | opcode::REQUEST_SENSE
+                | opcode::MODE_SENSE_6
+                | opcode::READ_CAPACITY_10
+                | opcode::SERVICE_ACTION_IN_16),
+            ) => Residue::Arrived,
+            Some(&(opcode::READ_10 | opcode::READ_16)) if self.wrong_residue => Residue::IfWhole,
+            _ => Residue::Strict,
+        };
         self.tag = self.tag.wrapping_add(1);
-        match bot::transport(&mut self.pipe, self.tag, lun, cdb, data, limit, times.command) {
+        match bot::transport(&mut self.pipe, self.tag, lun, cdb, data, policy, (limit, times.command)) {
             Ok(carried) => {
                 self.timeouts = 0;
+                self.unreset = 0;
                 Ok(carried)
             }
             Err(fault) => Err(self.recover(fault, times)),
@@ -302,14 +378,33 @@ impl<P: Pipe> Disk<P> {
         if broken == Broken::Gone {
             return dead(self.die(Error::Removed));
         }
+        // A device that hung or lost its place may have reset itself, and its
+        // cache with it, without ever saying so.
+        if self.dirty {
+            self.lose();
+        }
         let timeout = broken == Broken::Timeout;
         self.timeouts = if timeout { self.timeouts + 1 } else { 0 };
         self.reset = true;
-        match bot::reset_recovery(&mut self.pipe, self.interface, times.end) {
+        // Later than a pipe that keeps its limits can make it: the clock
+        // jumped. A stick is not given up for that; recovery has its time.
+        let now = self.pipe.now_ns();
+        let end = if now > times.command.saturating_add(OVERRUN_NS) {
+            times.end.max(now.saturating_add(RECOVERY_RESERVE_NS))
+        } else {
+            times.end
+        };
+        match bot::reset_recovery(&mut self.pipe, self.interface, end) {
             Err(PipeError::Gone) => dead(self.die(Error::Removed)),
             Err(_) => dead(self.die(Error::Failed)),
-            Ok(()) if self.timeouts >= 2 => dead(self.die(Error::Failed)),
-            Ok(()) => Fail::Transport { timeout, started },
+            Ok(stalled) => {
+                self.unreset = if stalled { self.unreset + 1 } else { 0 };
+                if self.timeouts >= 2 || self.unreset >= 2 {
+                    dead(self.die(Error::Failed))
+                } else {
+                    Fail::Transport { timeout, started }
+                }
+            }
         }
     }
 
@@ -319,6 +414,7 @@ impl<P: Pipe> Disk<P> {
         let carried = self.carry(lun, cdb, data, limit, times)?;
         if carried.passed {
             self.reset = false;
+            self.residue = carried.residue;
             return Ok(carried.valid);
         }
         let mut sense = [0; scsi::SENSE_BYTES];
@@ -332,7 +428,11 @@ impl<P: Pipe> Disk<P> {
         match got {
             Ok(c) => {
                 let valid = if c.passed { c.valid } else { 0 };
-                Err(Fail::Command(Sense::parse(sense.get(..valid).unwrap_or(&[]))))
+                let sense = Sense::parse(sense.get(..valid).unwrap_or(&[]));
+                if sense.deferred && self.dirty {
+                    self.lose();
+                }
+                Err(Fail::Command(sense))
             }
             Err(Fail::Dead { error, .. }) => Err(Fail::Dead { error, started: true }),
             Err(_) => Err(Fail::Command(Sense::default())),
@@ -341,10 +441,13 @@ impl<P: Pipe> Disk<P> {
 
     /// What a failed command of a running disk says about the disk: `Err` ends
     /// it. A reset that this driver asked for may be told once by a unit
-    /// attention, unless writes are waiting for a flush.
+    /// attention, unless writes are waiting for a flush. A failure without
+    /// sense ends it: the device has dropped what it had to tell, which may
+    /// have been that the medium is another one.
     fn judge(&mut self, fail: Fail) -> Result<(), Error> {
         match fail {
             Fail::Dead { error, .. } => Err(error),
+            Fail::Command(s) if s.key == key::NO_SENSE => Err(self.die(Error::Changed)),
             Fail::Command(s) if s.key == key::UNIT_ATTENTION => {
                 if s.asc == asc::RESET && self.reset && !self.dirty {
                     self.reset = false;
@@ -358,27 +461,75 @@ impl<P: Pipe> Disk<P> {
         }
     }
 
+    /// For a unit that says it is becoming ready: waits and says to ask again,
+    /// for [`READY_PATIENCE_NS`] from the first time, within the call's time.
+    fn becoming_ready(&mut self, sense: Sense, until: &mut Option<u64>, times: Times) -> bool {
+        if sense.key != key::NOT_READY || sense.asc != asc::NOT_READY_CAUSE || sense.ascq != 1 {
+            return false;
+        }
+        let now = self.pipe.now_ns();
+        let until = *until.get_or_insert(now.saturating_add(READY_PATIENCE_NS));
+        if now.saturating_add(READY_PAUSE_NS) >= until.min(times.command) {
+            return false;
+        }
+        self.pipe.sleep_ns(READY_PAUSE_NS);
+        true
+    }
+
     /// Finds the units and takes the first that can be used. Also after the
-    /// disk has ended. Takes at most [`CALL_BUDGET_NS`].
+    /// disk has ended. Takes at most [`CALL_BUDGET_NS`], of which each unit
+    /// gets its share of what is left, so that all are reached.
+    ///
+    /// Writes that were waiting for a flush are marked lost: nothing says the
+    /// stick still has them. See [`Disk::take_lost_writes`].
     pub fn start(&mut self) -> Result<Info, Error> {
+        if self.dirty {
+            self.lost = true;
+        }
         self.state = State::Stopped;
         self.info = None;
         self.units = [Unit::NotTried; UNITS_MAX];
-        self.timeouts = 0;
         self.reset = false;
         self.dirty = false;
+        self.tainted = false;
+        #[cfg(feature = "write")]
+        {
+            self.probes = (0, 0);
+        }
         let times = self.times();
         if self.pipe.max_transfer() < BLOCK_MAX {
             return Err(Error::Pipe);
         }
         let (max, silent) = match bot::max_lun(&mut self.pipe, self.interface, times.command) {
             Ok(found) => found,
-            Err(PipeError::Gone) => return Err(self.die(Error::Removed)),
-            Err(_) => return Err(self.die(Error::Failed)),
+            Err(_) => return Err(self.die(Error::Removed)),
         };
-        let mut empty = 0;
+        let mut empty = false;
+        let mut failed = false;
         for lun in 0..=max {
-            let unit = match self.unit(lun, times) {
+            self.timeouts = 0;
+            self.unreset = 0;
+            self.wrong_residue = false;
+            let now = self.pipe.now_ns();
+            let share = times.command.saturating_sub(now) / u64::from(max - lun + 1);
+            let command = now.saturating_add(share);
+            let own = Times {
+                command,
+                end: command.saturating_add(RECOVERY_RESERVE_NS).min(times.end),
+            };
+            let found = self.unit(lun, own);
+            match self.state {
+                State::Dead(Error::Removed) => return Err(Error::Removed),
+                // This unit broke the transport; the next is still asked.
+                State::Dead(_) => {
+                    failed = true;
+                    self.state = State::Stopped;
+                    self.units[usize::from(lun)] = Unit::Broken;
+                    continue;
+                }
+                _ => {}
+            }
+            match found {
                 Ok(mut info) => {
                     info.units = max + 1;
                     info.notes.no_max_lun = silent;
@@ -387,21 +538,27 @@ impl<P: Pipe> Disk<P> {
                     self.state = State::Running;
                     return Ok(info);
                 }
-                Err(unit) => unit,
-            };
-            if let State::Dead(error) = self.state {
-                return Err(error);
+                Err(unit) => {
+                    self.units[usize::from(lun)] = unit;
+                    empty |= unit == Unit::NoMedium;
+                }
             }
-            self.units[usize::from(lun)] = unit;
-            empty += u8::from(unit == Unit::NoMedium);
         }
-        Err(if empty > 0 { Error::NoMedium } else { Error::NoDisk })
+        Err(if empty {
+            Error::NoMedium
+        } else if failed {
+            self.die(Error::Failed)
+        } else {
+            Error::NoDisk
+        })
     }
 
-    /// Sends a command of the start until it passes: [`TRIES`] times, unit
-    /// attentions apart.
+    /// Sends a command of the start until it passes: [`TRIES`] times, and the
+    /// first [`ATTENTIONS`] unit attentions not counted.
     fn ask(&mut self, lun: u8, cdb: &Cdb, data: &mut [u8], times: Times) -> Result<usize, Unit> {
-        for _ in 0..TRIES {
+        let mut tries = 0;
+        let mut attentions = 0;
+        while tries < TRIES {
             data.fill(0);
             match self.command(lun, cdb, Data::In(data), COMMAND_PATIENCE_NS, times) {
                 Ok(n) => return Ok(n),
@@ -409,16 +566,18 @@ impl<P: Pipe> Disk<P> {
                 Err(Fail::Command(s)) if s.key == key::NOT_READY && s.asc == asc::NO_MEDIUM => {
                     return Err(Unit::NoMedium);
                 }
-                Err(_) => {}
+                Err(Fail::Command(s)) if s.key == key::UNIT_ATTENTION && attentions < ATTENTIONS => attentions += 1,
+                Err(_) => tries += 1,
             }
         }
         Err(Unit::Broken)
     }
 
-    /// Waits for the unit: the unit attention of the start, and a medium that
-    /// is becoming ready.
+    /// Waits for the unit: the unit attention of the start, a medium that is
+    /// becoming ready, and a unit that has to be started.
     fn ready(&mut self, lun: u8, times: Times) -> Result<(), Unit> {
         let until = self.pipe.now_ns().saturating_add(READY_PATIENCE_NS);
+        let mut start = true;
         for _ in 0..LOOKS {
             match self.command(lun, &Cdb::test_unit_ready(), Data::None, COMMAND_PATIENCE_NS, times) {
                 Ok(_) => return Ok(()),
@@ -427,6 +586,13 @@ impl<P: Pipe> Disk<P> {
                     return Err(Unit::NoMedium);
                 }
                 Err(Fail::Command(s)) if s.key == key::UNIT_ATTENTION => {}
+                Err(Fail::Command(s))
+                    if start && s.key == key::NOT_READY && s.asc == asc::NOT_READY_CAUSE && s.ascq == 2 =>
+                {
+                    start = false;
+                    // What it answers is seen at the next look.
+                    let _ = self.command(lun, &Cdb::start_unit(), Data::None, COMMAND_PATIENCE_NS, times);
+                }
                 Err(_) => self.pause(times),
             }
             if self.pipe.now_ns() >= until.min(times.command) {
@@ -457,12 +623,11 @@ impl<P: Pipe> Disk<P> {
             Err(Fail::Dead { .. }) => return Err(Unit::Broken),
             Err(_) => Protect::Unknown,
         };
-        #[cfg(feature = "write")]
-        let flush = self.probe_flush(lun, times).map_err(|_| Unit::Broken)?;
 
         let mut data = [0; scsi::CAPACITY_10_BYTES];
         let n = self.ask(lun, &Cdb::read_capacity_10(), &mut data, times)?;
         let (last, size) = data.get(..n).and_then(scsi::capacity_10).ok_or(Unit::Broken)?;
+        self.wrong_residue = self.residue != 0;
         let (last, size) = if last == u32::MAX {
             let mut data = [0; scsi::CAPACITY_16_BYTES];
             let n = self.ask(lun, &Cdb::read_capacity_16(), &mut data, times)?;
@@ -483,11 +648,14 @@ impl<P: Pipe> Disk<P> {
             removable: inquiry.removable,
             protect,
             #[cfg(feature = "write")]
-            flush,
+            flush: None,
             vendor: inquiry.vendor,
             product: inquiry.product,
             revision: inquiry.revision,
-            notes: Notes::default(),
+            notes: Notes {
+                wrong_residue: self.wrong_residue,
+                ..Notes::default()
+            },
         };
         if self.one_too_many(lun, blocks, size as usize, times)? {
             info.blocks -= 1;
@@ -497,49 +665,83 @@ impl<P: Pipe> Disk<P> {
         Ok(info)
     }
 
-    /// Whether the block `number` can be read; `None` if the answer does not
-    /// speak of the address (a medium error does not). An error is a unit
-    /// attention that is not of a reset: the capacity may be another medium's.
-    fn readable(&mut self, lun: u8, number: u64, size: usize, times: Times) -> Result<Option<bool>, Unit> {
+    /// Whether the block `number` can be read. A medium that may be another
+    /// one is an error: the capacity would not be its.
+    fn readable(&mut self, lun: u8, number: u64, size: usize, times: Times) -> Result<Probe, Unit> {
         let mut block = [0; BLOCK_MAX];
         let data = block.get_mut(..size).ok_or(Unit::Unsupported)?;
-        // Twice: the first may meet a unit attention.
-        for _ in 0..2 {
-            match self.command(lun, &Cdb::read(number, 1), Data::In(data), COMMAND_PATIENCE_NS, times) {
-                Ok(n) => return Ok(Some(n == size)),
-                Err(Fail::Command(s)) if s.key == key::UNIT_ATTENTION && s.asc == asc::RESET => {}
+        let mut failures = 0;
+        let mut attentions = 0;
+        while failures < TRIES {
+            // Some sticks never answer for a block they do not have: here
+            // that does not end them.
+            self.timeouts = 0;
+            match self.command(lun, &Cdb::read(number, 1), Data::In(data), PROBE_PATIENCE_NS, times) {
+                Ok(n) if n == size => return Ok(Probe::Yes),
+                Ok(_) => failures += 1,
+                Err(Fail::Command(s)) if s.key == key::UNIT_ATTENTION && s.asc == asc::RESET => {
+                    if attentions == ATTENTIONS {
+                        return Ok(Probe::Unsure);
+                    }
+                    attentions += 1;
+                }
                 Err(Fail::Command(s)) if s.key == key::UNIT_ATTENTION => return Err(Unit::Broken),
-                Err(Fail::Command(s)) if s.key == key::MEDIUM_ERROR => return Ok(None),
+                Err(Fail::Command(s)) if s.key == key::NOT_READY && s.asc == asc::NO_MEDIUM => {
+                    return Err(Unit::NoMedium);
+                }
+                Err(Fail::Command(s))
+                    if failures == 0 && s.key == key::ILLEGAL_REQUEST && s.asc == asc::OUT_OF_RANGE && !s.deferred =>
+                {
+                    return Ok(Probe::Missing);
+                }
                 Err(Fail::Dead { .. }) => return Err(Unit::Broken),
-                Err(_) => return Ok(Some(false)),
+                Err(_) => failures += 1,
             }
         }
-        Ok(None)
+        Ok(Probe::Missing)
     }
 
     fn one_too_many(&mut self, lun: u8, blocks: u64, size: usize, times: Times) -> Result<bool, Unit> {
         Ok(blocks >= 2
-            && self.readable(lun, blocks - 1, size, times)? == Some(false)
-            && self.readable(lun, blocks - 2, size, times)? == Some(true))
+            && self.readable(lun, blocks - 1, size, times)? == Probe::Missing
+            && self.readable(lun, blocks - 2, size, times)? == Probe::Yes)
     }
 
-    /// Whether the stick takes `SYNCHRONIZE CACHE`. Asked at the start, when
-    /// there is nothing to lose. A stick that does not answer it does not.
     #[cfg(feature = "write")]
-    fn probe_flush(&mut self, lun: u8, times: Times) -> Result<bool, Error> {
-        for _ in 0..TRIES {
-            match self.command(lun, &Cdb::synchronize_cache(), Data::None, COMMAND_PATIENCE_NS, times) {
-                Ok(_) => return Ok(true),
-                Err(Fail::Dead { error, .. }) => return Err(error),
-                Err(Fail::Command(s)) if s.key == key::UNIT_ATTENTION => {}
-                Err(Fail::Command(s)) => return Ok(s.key != key::ILLEGAL_REQUEST),
-                Err(Fail::Transport { .. }) => {
+    fn set_flush(&mut self, flush: bool) {
+        if let Some(info) = self.info.as_mut() {
+            info.flush = Some(flush);
+        }
+    }
+
+    /// Asks whether the stick takes `SYNCHRONIZE CACHE`, before the first
+    /// write, so that the answer is known before anything relies on it. A
+    /// transport that broke leaves it open; a stick that twice does not
+    /// answer, or breaks it [`TRIES`] times, has none.
+    #[cfg(feature = "write")]
+    fn probe_flush(&mut self, lun: u8, times: Times) -> Result<(), Error> {
+        let cdb = Cdb::synchronize_cache();
+        match self.command(lun, &cdb, Data::None, COMMAND_PATIENCE_NS, times) {
+            Ok(_) => self.set_flush(true),
+            Err(Fail::Transport { timeout, started }) => {
+                // No time to ask is not an answer.
+                if started {
+                    self.probes.0 += 1;
+                    self.probes.1 += u32::from(timeout);
                     self.timeouts = 0;
-                    return Ok(false);
+                    if self.probes.0 >= TRIES || self.probes.1 >= 2 {
+                        self.set_flush(false);
+                    }
+                }
+            }
+            Err(fail) => {
+                self.judge(fail)?;
+                if matches!(fail, Fail::Command(s) if s.key == key::ILLEGAL_REQUEST && !s.deferred) {
+                    self.set_flush(false);
                 }
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Asks whether the disk is still there with the same medium. For a card
@@ -548,7 +750,9 @@ impl<P: Pipe> Disk<P> {
         let info = self.running()?;
         let times = self.times();
         let mut last = Error::Transport;
-        for _ in 0..TRIES {
+        let mut tries = 0;
+        let mut until = None;
+        while tries < TRIES {
             match self.command(
                 info.lun,
                 &Cdb::test_unit_ready(),
@@ -560,8 +764,12 @@ impl<P: Pipe> Disk<P> {
                 Err(fail) => {
                     self.judge(fail)?;
                     last = fail.error();
+                    if matches!(fail, Fail::Command(s) if self.becoming_ready(s, &mut until, times)) {
+                        continue;
+                    }
                 }
             }
+            tries += 1;
         }
         Err(last)
     }
@@ -609,7 +817,9 @@ impl<P: Pipe> Disk<P> {
 
     fn read_command(&mut self, lun: u8, block: u64, count: u32, part: &mut [u8], times: Times) -> Result<(), Error> {
         let mut last = Error::Transport;
-        for _ in 0..TRIES {
+        let mut tries = 0;
+        let mut until = None;
+        while tries < TRIES {
             let cdb = Cdb::read(block, count);
             match self.command(lun, &cdb, Data::In(part), COMMAND_PATIENCE_NS, times) {
                 Ok(n) if n == part.len() => return Ok(()),
@@ -617,7 +827,13 @@ impl<P: Pipe> Disk<P> {
                 Err(fail) => {
                     self.judge(fail)?;
                     last = fail.error();
-                    if let Fail::Command(s) = fail {
+                    // A deferred error is not about these blocks.
+                    if let Fail::Command(s) = fail
+                        && !s.deferred
+                    {
+                        if self.becoming_ready(s, &mut until, times) {
+                            continue;
+                        }
                         match s.key {
                             key::ILLEGAL_REQUEST if s.asc == asc::OUT_OF_RANGE => return Err(Error::OutOfRange),
                             key::ILLEGAL_REQUEST | key::DATA_PROTECT => return Err(last),
@@ -628,6 +844,7 @@ impl<P: Pipe> Disk<P> {
                     }
                 }
             }
+            tries += 1;
         }
         Err(last)
     }
@@ -648,6 +865,9 @@ impl<P: Pipe> Disk<P> {
         }
         let size = info.block_size as usize;
         let times = self.times();
+        if info.flush.is_none() && !data.is_empty() {
+            self.probe_flush(info.lun, times).map_err(none)?;
+        }
         let mut done = 0;
         for part in data.chunks(chunk) {
             let count = (part.len() / size) as u32;
@@ -667,21 +887,26 @@ impl<P: Pipe> Disk<P> {
                     return Err(fail(Outcome::Unknown, Error::Short));
                 }
                 Err(f) => {
-                    let ended = self.judge(f).err();
                     let outcome = match f {
                         Fail::Dead { started, .. } | Fail::Transport { started, .. } if !started => Outcome::NotDone,
                         Fail::Command(s)
-                            if matches!(s.key, key::ILLEGAL_REQUEST | key::DATA_PROTECT | key::UNIT_ATTENTION) =>
+                            if !s.deferred
+                                && matches!(s.key, key::ILLEGAL_REQUEST | key::DATA_PROTECT | key::UNIT_ATTENTION) =>
                         {
                             Outcome::NotDone
                         }
                         _ => Outcome::Unknown,
                     };
+                    // Before the judgement, which marks what is waiting.
                     self.dirty |= outcome == Outcome::Unknown;
-                    let error = match f {
-                        _ if ended.is_some() => ended.unwrap_or(Error::Failed),
-                        Fail::Command(s) if s.key == key::DATA_PROTECT => Error::WriteProtected,
-                        Fail::Command(s) if s.key == key::MEDIUM_ERROR => Error::Medium(block + done),
+                    if outcome == Outcome::Unknown && !matches!(f, Fail::Command(_)) {
+                        self.lose();
+                    }
+                    let error = match (self.judge(f), f) {
+                        (Err(ended), _) => ended,
+                        (_, Fail::Command(s)) if s.deferred => Error::Command(s),
+                        (_, Fail::Command(s)) if s.key == key::DATA_PROTECT => Error::WriteProtected,
+                        (_, Fail::Command(s)) if s.key == key::MEDIUM_ERROR => Error::Medium(block + done),
                         _ => f.error(),
                     };
                     return Err(fail(outcome, error));
@@ -691,32 +916,67 @@ impl<P: Pipe> Disk<P> {
         Ok(())
     }
 
-    /// Asks the stick to put what it was given on the medium. An error means
-    /// that it may not be there.
+    /// Asks the stick to put what it was given on the medium. [`Flushed::Done`]
+    /// means that every write reported done since the disk was started is
+    /// there. An error means that it may not be. A command that the stick
+    /// fails is an error at once, and [`Error::WritesLost`] from then on if
+    /// writes were waiting; only a stick that is not ready, or that reports
+    /// the reset this driver made with nothing waiting, is asked again.
     #[cfg(feature = "write")]
     pub fn flush(&mut self) -> Result<Flushed, Error> {
         let info = self.running()?;
-        if !info.flush {
+        if self.lost || self.tainted {
+            return Err(Error::WritesLost);
+        }
+        if info.flush == Some(false) {
             return Ok(Flushed::Unsupported);
         }
         let times = self.times();
         let mut last = Error::Transport;
-        for _ in 0..TRIES {
+        let mut tries = 0;
+        let mut until = None;
+        while tries < TRIES {
             let cdb = Cdb::synchronize_cache();
             match self.command(info.lun, &cdb, Data::None, FLUSH_PATIENCE_NS, times) {
                 Ok(_) => {
+                    self.set_flush(true);
                     self.dirty = false;
+                    if self.tainted {
+                        return Err(Error::WritesLost);
+                    }
                     return Ok(Flushed::Done);
                 }
                 Err(fail) => {
                     self.judge(fail)?;
                     last = fail.error();
-                    if matches!(fail, Fail::Command(s) if s.key == key::ILLEGAL_REQUEST) {
-                        if let Some(i) = self.info.as_mut() {
-                            i.flush = false;
+                    let Fail::Command(s) = fail else {
+                        // The recovery has marked what was waiting.
+                        return Err(last);
+                    };
+                    match s.key {
+                        _ if s.deferred => {}
+                        key::ILLEGAL_REQUEST => {
+                            self.set_flush(false);
+                            return Ok(Flushed::Unsupported);
                         }
-                        return Ok(Flushed::Unsupported);
+                        // Only the reset's: the judgement ended the others.
+                        key::UNIT_ATTENTION => {
+                            tries += 1;
+                            continue;
+                        }
+                        key::NOT_READY => {
+                            if !self.becoming_ready(s, &mut until, times) {
+                                self.pause(times);
+                                tries += 1;
+                            }
+                            continue;
+                        }
+                        _ => {}
                     }
+                    if self.dirty {
+                        self.lose();
+                    }
+                    return Err(last);
                 }
             }
         }

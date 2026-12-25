@@ -15,18 +15,22 @@
 //!
 //! | The device says | What is done |
 //! |---|---|
-//! | A status block | taken only if it is 13 bytes with the right signature and tag (BOT 6.3.1), a status of 0 or 1 and a residue no longer than the transfer (6.3.2); anything else ends in reset recovery |
-//! | A residue | only ever makes the data shorter: what counts is the less of what arrived and what the residue leaves |
+//! | A status block | taken only if it is 13 bytes with the right signature and tag (BOT 6.3.1) and a status of 0 or 1; anything else ends in reset recovery |
+//! | A residue | only ever makes data shorter. On reads and writes it must be no longer than the transfer (6.3.2), and what counts is the less of what arrived and what it leaves; see the faults below for what is passed over |
 //! | Less data than asked | a read fails; nothing of it is left in the caller's buffer |
 //! | More data than asked | the pipe reports babble; reset recovery |
 //! | A count of units | above 15 it is taken as one unit |
 //! | A capacity | 512 or 4096 bytes a block, and a byte count that fits 64 bits |
 //! | A name | printable ASCII only; decides nothing |
-//! | Sense data | decides only which error is reported and whether to try again |
+//! | Sense data | decides which error is reported and whether to try again; a unit attention, a missing medium or no sense at all ends the disk, a deferred error marks waiting writes lost |
 //!
 //! Every loop has a fixed count, every wait a time limit, and nothing
 //! allocates. One call on a [`Disk`] takes at most [`CALL_BUDGET_NS`],
-//! recovery included, if the pipe keeps the time limits it is given.
+//! recovery included, and the [`OVERRUN_NS`] of its last wait, if the pipe
+//! keeps the time limits it is given. If the clock jumps further than that
+//! while a command is waited for, the reset recovery that follows still gets
+//! [`RECOVERY_RESERVE_NS`], so that a good stick is not given up for it; that
+//! call is then late by the jump and up to the reserve.
 //!
 //! # Units
 //!
@@ -40,6 +44,16 @@
 //! After a removal, a changed or missing medium, or a failed recovery, every
 //! request fails with the same [`Error`] until [`Disk::start`] is called again.
 //!
+//! # Lost writes
+//!
+//! A stick holds writes in a cache until `SYNCHRONIZE CACHE`. They are marked
+//! lost when, with writes waiting, the disk ends, the transport breaks or
+//! hangs, a flush fails, a deferred error arrives or the disk is started
+//! again; and when a write ends unknown in a transport fault. From then on no
+//! flush says [`Flushed::Done`] until the mark has been taken
+//! ([`Disk::take_lost_writes`]) and, if it was made since the last start, the
+//! disk started again. No start clears it.
+//!
 //! # Writing
 //!
 //! Without the feature `write` there is no write, no `SYNCHRONIZE CACHE` and
@@ -51,17 +65,19 @@
 //!
 //! | Fault | What is done | Seen in |
 //! |---|---|---|
-//! | `GET_MAX_LUN` stalls | one unit | `BOT` 3.2 allows it; FreeBSD `umass.c` `NO_GETMAXLUN` |
+//! | `GET_MAX_LUN` stalls or fails otherwise | one unit | `BOT` 3.2 allows the stall; FreeBSD `umass.c` `NO_GETMAXLUN` |
 //! | `INQUIRY` longer than 36 bytes upsets them | only 36 are ever asked for | FreeBSD `umass.c` `FORCE_SHORT_INQUIRY` |
-//! | The capacity is one block too large | the last block is read at the start; if it cannot be and the one before can, it is dropped | FreeBSD `umass.c` `READ_CAPACITY_OFFBY1` |
+//! | The capacity is one block too large | the last block is read at the start; if it is out of range, or cannot be read at any of [`TRIES`] tries, and the one before can, it is dropped | FreeBSD `umass.c` `READ_CAPACITY_OFFBY1` |
+//! | A residue that is wrong | not looked at for transfers of no bytes, `INQUIRY`, sense, capacity and mode. If all of `READ CAPACITY (10)` arrives with one, reads whose bytes all arrive are whole. A short read and every write stay strict | FreeBSD `umass.c` `IGNORE_RESIDUE` |
+//! | The class reset is stalled | the halts are cleared all the same, and the next command decides | habit |
+//! | The unit has to be started (2/04/02) | `START STOP UNIT`, at the start only | habit |
 //! | No `MODE SENSE` | write protection is [`Protect::Unknown`]; the stick still refuses a write itself | habit |
-//! | No `SYNCHRONIZE CACHE` | [`Flushed::Unsupported`], never "done" | FreeBSD `umass.c` `NO_SYNCHRONIZE_CACHE`, `scsi_da.c` `DA_Q_NO_SYNC_CACHE` |
+//! | No `SYNCHRONIZE CACHE` | asked before the first write; [`Flushed::Unsupported`], never "done" | FreeBSD `umass.c` `NO_SYNCHRONIZE_CACHE`, `scsi_da.c` `DA_Q_NO_SYNC_CACHE` |
 //! | No `READ CAPACITY (16)` | it is only asked of a disk too large for `READ CAPACITY (10)` | FreeBSD `scsi_da.c` `DA_Q_NO_RC16` |
 //! | A packet of no bytes before the status | one is passed over | the short-packet rule of USB; no source |
 //!
-//! Not tolerated: a wrong status signature or tag, and a residue on a transfer
-//! that was whole (FreeBSD's `WRONG_CSWSIG`, `WRONG_CSWTAG` and
-//! `IGNORE_RESIDUE`, which it keeps for named devices).
+//! Not tolerated: a wrong status signature or tag (FreeBSD's `WRONG_CSWSIG`
+//! and `WRONG_CSWTAG`, which it keeps for named devices).
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -101,14 +117,22 @@ pub const CONTROL_PATIENCE_NS: u64 = 3 * SECOND;
 /// The part of [`CALL_BUDGET_NS`] kept for a last reset recovery: its three
 /// requests.
 pub const RECOVERY_RESERVE_NS: u64 = 3 * CONTROL_PATIENCE_NS;
+/// A read of the last blocks at the start, which some sticks never answer.
+pub const PROBE_PATIENCE_NS: u64 = 3 * SECOND;
+/// How far past its limit a wait of the [`Pipe`] may end.
+pub const OVERRUN_NS: u64 = SECOND;
 /// A command's transfers (design section 6.3).
 pub const COMMAND_PATIENCE_NS: u64 = 10 * SECOND;
 /// `SYNCHRONIZE CACHE` (design section 6.3).
 pub const FLUSH_PATIENCE_NS: u64 = 30 * SECOND;
-/// How long one unit may take to become ready at the start.
+/// Unit attentions in a row that are passed over at the start before they
+/// count as failures.
+pub const ATTENTIONS: u32 = 8;
+/// How long a unit may take to become ready, at the start (shared between the
+/// units) and on a running disk.
 pub const READY_PATIENCE_NS: u64 = 10 * SECOND;
 /// The pause between two looks at a unit that is not ready yet.
 pub const READY_PAUSE_NS: u64 = SECOND / 10;
 
 const _: () = assert!(FLUSH_PATIENCE_NS + RECOVERY_RESERVE_NS <= CALL_BUDGET_NS);
-const _: () = assert!(CALL_BUDGET_NS < 45 * SECOND);
+const _: () = assert!(CALL_BUDGET_NS + OVERRUN_NS < 45 * SECOND);

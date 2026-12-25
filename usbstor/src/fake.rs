@@ -2,6 +2,12 @@
 //! of SCSI, with a switch for each way a stick misbehaves. It is as strict as
 //! the specification about the order of the transport, so that a host that
 //! skips a step of recovery gets nothing more from it.
+//!
+//! Writes go to a cache, which a `SYNCHRONIZE CACHE` puts on the medium and a
+//! reset, a changed medium, a deferred error and a removal lose. Each bulk
+//! endpoint has a data toggle that a cancelled or failed transfer leaves out
+//! of step until the halt is cleared. A transfer that takes longer than its
+//! limit fails.
 
 // Some switches are for writes alone.
 #![cfg_attr(not(feature = "write"), allow(dead_code))]
@@ -66,6 +72,14 @@ pub enum Fault {
     GoneAtData,
     /// The device leaves at the status.
     GoneAtStatus,
+    /// The command is not carried out: an earlier write failed, and this key
+    /// and code say so. What was cached is gone.
+    Deferred(u8, u8),
+    /// The status comes after the limit; it is still there to be read if
+    /// nothing resets the device.
+    Late,
+    /// The pipe says more bytes arrived than were asked for.
+    OverCount,
 }
 
 /// One unit.
@@ -80,6 +94,8 @@ pub struct Lun {
     pub too_many: u64,
     /// The capacity says this instead: last block and block size.
     pub says: Option<(u64, u32)>,
+    /// Never becomes ready.
+    pub busy: bool,
 }
 
 impl Lun {
@@ -95,6 +111,7 @@ impl Lun {
             medium: Some(medium),
             too_many: 0,
             says: None,
+            busy: false,
         }
     }
 
@@ -121,6 +138,7 @@ pub enum MaxLun {
     Says(u8),
     NoByte,
     Gone,
+    Fails(PipeError),
 }
 
 enum Stage {
@@ -152,6 +170,17 @@ pub struct Fake {
     pub synchronize: bool,
     /// The class reset is refused.
     pub reset_fails: bool,
+    /// The class reset is carried out and answered with a stall.
+    pub reset_stalls: bool,
+    /// The unit is stopped until `START STOP UNIT`.
+    pub stopped: bool,
+    /// Every passed status says this residue.
+    pub residue_all: Option<u32>,
+    /// Every passed status of a transfer with data says this, at most the
+    /// transfer's length.
+    pub residue_in: Option<u32>,
+    /// The clock jumps this far at the next data stage of a read command.
+    pub jump: u64,
     /// The class reset is followed by a unit attention.
     pub reset_attention: bool,
     /// The device has left.
@@ -166,16 +195,20 @@ pub struct Fake {
     pub tags: Vec<u32>,
     /// Class resets and halts cleared, in order: 0, 1 (in), 2 (out).
     pub recovery: Vec<u8>,
-    /// Writes not yet covered by a `SYNCHRONIZE CACHE`.
-    pub cached: u32,
+    /// Writes not yet on the medium: unit, byte and data.
+    pub cache: Vec<(usize, usize, Vec<u8>)>,
     pub clock: u64,
     /// Time each transfer takes beside the step.
     pub slow: u64,
     halted: [bool; 2],
+    /// The two sides' toggles differ.
+    skewed: [bool; 2],
+    /// Operation code of the command in hand.
+    op: u8,
     /// A reset is owed: no command is taken before all three steps.
     wedged: u8,
     stage: Stage,
-    sense: (u8, u8, u8),
+    sense: (u8, u8, u8, bool),
     csw: [u8; CSW_BYTES],
     csw_len: usize,
     fault: Option<Fault>,
@@ -195,6 +228,11 @@ impl Fake {
             mode_sense: true,
             synchronize: true,
             reset_fails: false,
+            reset_stalls: false,
+            stopped: false,
+            residue_all: None,
+            residue_in: None,
+            jump: 0,
             reset_attention: false,
             gone: false,
             after_gone: 0,
@@ -202,13 +240,15 @@ impl Fake {
             ran: Vec::new(),
             tags: Vec::new(),
             recovery: Vec::new(),
-            cached: 0,
+            cache: Vec::new(),
             clock: 1,
             slow: 0,
             halted: [false; 2],
+            skewed: [false; 2],
+            op: 0,
             wedged: 0,
             stage: Stage::Command,
-            sense: (0, 0, 0),
+            sense: (0, 0, 0, false),
             csw: [0; CSW_BYTES],
             csw_len: CSW_BYTES,
             fault: None,
@@ -225,12 +265,33 @@ impl Fake {
         self.faults.push((opcode, fault));
     }
 
+    /// What is on the medium.
     pub fn medium(&self, lun: usize) -> &[u8] {
         self.luns[lun].medium.as_deref().unwrap_or(&[])
     }
 
-    fn hang<T>(&mut self, timeout: u64) -> Result<T, PipeError> {
+    /// What a read gives: the medium with the cache over it.
+    pub fn view(&self, lun: usize) -> Vec<u8> {
+        let mut view = self.medium(lun).to_vec();
+        for (unit, at, data) in &self.cache {
+            if *unit == lun {
+                view[*at..*at + data.len()].copy_from_slice(data);
+            }
+        }
+        view
+    }
+
+    fn synchronize(&mut self) {
+        for (lun, at, data) in core::mem::take(&mut self.cache) {
+            if let Some(m) = self.luns[lun].medium.as_mut() {
+                m[at..at + data.len()].copy_from_slice(&data);
+            }
+        }
+    }
+
+    fn hang<T>(&mut self, end: usize, timeout: u64) -> Result<T, PipeError> {
         self.clock = self.clock.saturating_add(timeout);
+        self.skewed[end] = true;
         // A transfer that was cancelled leaves the device out of step.
         self.wedged = 7;
         Err(PipeError::Timeout)
@@ -254,6 +315,7 @@ impl Fake {
         assert!(lun < self.luns.len(), "a command to a unit that is not there");
         let cdb = w[15..15 + usize::from(w[14])].to_vec();
         let op = cdb[0];
+        self.op = op;
         self.ran.push(op);
         self.tags.push(tag);
         self.fault = self
@@ -272,10 +334,16 @@ impl Fake {
         let mut write_at = None;
         let attention = !matches!(op, opcode::INQUIRY | opcode::REQUEST_SENSE);
         if let Some(Fault::Sense(k, a, q)) = self.fault {
-            fail = Some((k, a, q));
+            fail = Some((k, a, q, false));
+        } else if let Some(Fault::Deferred(k, a)) = self.fault {
+            self.cache.clear();
+            fail = Some((k, a, 0, true));
         } else if attention && !self.attention.is_empty() {
             let code = self.attention.pop_front().unwrap_or(0);
-            fail = Some((6, code, 0));
+            if matches!(code, 0x28 | 0x29) {
+                self.cache.clear();
+            }
+            fail = Some((6, code, 0, false));
         } else {
             let medium = self.luns[lun].medium.is_some();
             let size = u64::from(self.luns[lun].block);
@@ -299,26 +367,35 @@ impl Fake {
                     data[32..36].copy_from_slice(b"1.00");
                 }
                 opcode::REQUEST_SENSE => {
-                    let (k, a, q) = core::mem::take(&mut self.sense);
+                    let (k, a, q, deferred) = core::mem::take(&mut self.sense);
                     data = vec![0; 18];
-                    data[0] = 0x70;
+                    data[0] = if deferred { 0x71 } else { 0x70 };
                     data[2] = k;
                     data[7] = 10;
                     data[12] = a;
                     data[13] = q;
                 }
-                _ if !medium => fail = Some((2, 0x3a, 0)),
+                _ if !medium => fail = Some((2, 0x3a, 0, false)),
                 opcode::TEST_UNIT_READY => {
-                    if self.not_ready > 0 {
+                    if self.luns[lun].busy {
+                        fail = Some((2, 4, 1, false));
+                    } else if self.stopped {
+                        fail = Some((2, 4, 2, false));
+                    } else if self.not_ready > 0 {
                         self.not_ready -= 1;
-                        fail = Some((2, 4, 1));
+                        fail = Some((2, 4, 1, false));
                     }
+                }
+                opcode::START_STOP_UNIT => {
+                    assert_eq!(cdb[1..5], [1, 0, 0, 1], "not a start that returns at once");
+                    self.stopped = false;
+                    self.not_ready = 3;
                 }
                 opcode::MODE_SENSE_6 => {
                     if self.mode_sense {
                         data = vec![3, 0, if self.protected { 0x80 } else { 0 }, 0];
                     } else {
-                        fail = Some((5, 0x20, 0));
+                        fail = Some((5, 0x20, 0, false));
                     }
                 }
                 opcode::READ_CAPACITY_10 => {
@@ -338,19 +415,18 @@ impl Fake {
                 opcode::READ_10 | opcode::READ_16 => {
                     let (at, n) = address(&cdb);
                     if at + n > blocks {
-                        fail = Some((5, 0x21, 0));
+                        fail = Some((5, 0x21, 0, false));
                     } else {
-                        let medium = self.luns[lun].medium.as_ref().map(|m| &m[..]).unwrap_or(&[]);
-                        data = medium[(at * size) as usize..((at + n) * size) as usize].to_vec();
+                        data = self.view(lun)[(at * size) as usize..((at + n) * size) as usize].to_vec();
                     }
                 }
                 #[cfg(feature = "write")]
                 opcode::WRITE_10 | opcode::WRITE_16 => {
                     let (at, n) = address(&cdb);
                     if self.protected {
-                        fail = Some((7, 0x27, 0));
+                        fail = Some((7, 0x27, 0, false));
                     } else if at + n > blocks {
-                        fail = Some((5, 0x21, 0));
+                        fail = Some((5, 0x21, 0, false));
                     } else {
                         assert_eq!((n * size) as usize, length);
                         write_at = Some((at * size) as usize);
@@ -359,16 +435,16 @@ impl Fake {
                 #[cfg(feature = "write")]
                 opcode::SYNCHRONIZE_CACHE_10 => {
                     if self.synchronize {
-                        self.cached = 0;
+                        self.synchronize();
                     } else {
-                        fail = Some((5, 0x20, 0));
+                        fail = Some((5, 0x20, 0, false));
                     }
                 }
-                _ => fail = Some((5, 0x20, 0)),
+                _ => fail = Some((5, 0x20, 0, false)),
             }
         }
         if let Some(Fault::Partial(_, k, a)) = self.fault {
-            fail = Some((k, a, 0));
+            fail = Some((k, a, 0, false));
         }
         if let Some(sense) = fail {
             self.sense = sense;
@@ -394,7 +470,14 @@ impl Fake {
             Some(Fault::CswStatus(s)) => s,
             _ => u8::from(fail.is_some()),
         };
-        self.set_status(tag, residue.unwrap_or((length - moved) as u32), status);
+        let mut residue = residue.unwrap_or((length - moved) as u32);
+        if status == 0 {
+            residue = self.residue_all.unwrap_or(residue);
+            if length > 0 {
+                residue = self.residue_in.map_or(residue, |r| r.min(length as u32));
+            }
+        }
+        self.set_status(tag, residue, status);
         match self.fault {
             Some(Fault::CswSignature) => self.csw[0] ^= 1,
             Some(Fault::CswTag) => self.csw[4] ^= 1,
@@ -432,16 +515,33 @@ impl Fake {
         self.clock = self.clock.saturating_add((STEP_NS + self.slow).min(timeout));
         if self.gone {
             self.after_gone += 1;
+            self.cache.clear();
             Err(PipeError::Gone)
         } else {
             Ok(())
         }
+    }
+
+    /// A bulk transfer: too slow for its limit, or with the toggles out of
+    /// step, it is not answered.
+    fn transfer(&mut self, end: usize, timeout: u64) -> Result<(), PipeError> {
+        self.check(timeout)?;
+        if STEP_NS + self.slow > timeout || self.skewed[end] {
+            self.wedged = 7;
+            self.skewed[end] = true;
+            self.clock = self.clock.saturating_add(timeout - (STEP_NS + self.slow).min(timeout));
+            return Err(PipeError::Timeout);
+        }
+        Ok(())
     }
 }
 
 impl Pipe for Fake {
     fn control(&mut self, setup: [u8; 8], data: &mut [u8], timeout_ns: u64) -> Result<usize, PipeError> {
         self.check(timeout_ns)?;
+        if STEP_NS + self.slow > timeout_ns {
+            return Err(PipeError::Timeout);
+        }
         assert_eq!(setup[4], INTERFACE);
         match (setup[0], setup[1]) {
             (0xa1, MAX_LUN_REQUEST) => match self.max_lun {
@@ -456,6 +556,7 @@ impl Pipe for Fake {
                 MaxLun::Stall => Err(PipeError::Stall { moved: 0 }),
                 MaxLun::NoByte => Ok(0),
                 MaxLun::Gone => Err(PipeError::Gone),
+                MaxLun::Fails(e) => Err(e),
             },
             (0x21, RESET_REQUEST) => {
                 self.recovery.push(0);
@@ -465,8 +566,13 @@ impl Pipe for Fake {
                 self.wedged &= !1;
                 self.stage = Stage::Command;
                 self.fault = None;
+                // The worst a stick does: what it had not written is gone.
+                self.cache.clear();
                 if self.reset_attention {
                     self.attention.push_back(0x29);
+                }
+                if self.reset_stalls {
+                    return Err(PipeError::Stall { moved: 0 });
                 }
                 Ok(0)
             }
@@ -475,15 +581,19 @@ impl Pipe for Fake {
     }
 
     fn bulk_in(&mut self, data: &mut [u8], timeout_ns: u64) -> Result<usize, PipeError> {
-        self.check(timeout_ns)?;
+        self.transfer(0, timeout_ns)?;
         assert!(data.len() <= self.max);
         if self.halted[0] || self.wedged != 0 {
             return Err(PipeError::Stall { moved: 0 });
         }
         match core::mem::replace(&mut self.stage, Stage::Command) {
             Stage::DataIn { data: send, stall } => {
+                if matches!(self.op, opcode::READ_10 | opcode::READ_16) {
+                    self.clock = self.clock.saturating_add(core::mem::take(&mut self.jump));
+                }
                 match self.fault {
-                    Some(Fault::DataHang) => return self.hang(timeout_ns),
+                    Some(Fault::OverCount) => return Ok(data.len() + 1),
+                    Some(Fault::DataHang) => return self.hang(0, timeout_ns),
                     Some(Fault::Babble) => {
                         self.wedged = 7;
                         data.fill(0xee);
@@ -508,7 +618,12 @@ impl Pipe for Fake {
             Stage::Status => {
                 self.stage = Stage::Status;
                 match self.fault {
-                    Some(Fault::CswHang) => return self.hang(timeout_ns),
+                    Some(Fault::CswHang) => return self.hang(0, timeout_ns),
+                    Some(Fault::Late) => {
+                        self.fault = None;
+                        self.clock = self.clock.saturating_add(timeout_ns);
+                        return Err(PipeError::Timeout);
+                    }
                     Some(Fault::GoneAtStatus) => {
                         self.gone = true;
                         return Err(PipeError::Gone);
@@ -538,7 +653,7 @@ impl Pipe for Fake {
     }
 
     fn bulk_out(&mut self, data: &[u8], timeout_ns: u64) -> Result<usize, PipeError> {
-        self.check(timeout_ns)?;
+        self.transfer(1, timeout_ns)?;
         assert!(data.len() <= self.max);
         if self.halted[1] || self.wedged != 0 {
             return Err(PipeError::Stall { moved: 0 });
@@ -561,7 +676,7 @@ impl Pipe for Fake {
                             self.wedged = 7;
                             Ok(12)
                         }
-                        _ => self.hang(timeout_ns),
+                        _ => self.hang(1, timeout_ns),
                     };
                 }
                 self.take(data);
@@ -572,7 +687,7 @@ impl Pipe for Fake {
                     Some(Fault::DataHang) => {
                         // Half of it reaches the medium first.
                         self.store(lun, at, &data[..data.len() / 2]);
-                        return self.hang(timeout_ns);
+                        return self.hang(1, timeout_ns);
                     }
                     Some(Fault::GoneAtData) => {
                         self.store(lun, at, &data[..data.len() / 2]);
@@ -603,6 +718,7 @@ impl Pipe for Fake {
         };
         self.recovery.push(end as u8 + 1);
         self.halted[end] = false;
+        self.skewed[end] = false;
         // Only after the reset (BOT 5.3.4).
         if self.wedged & 1 == 0 {
             self.wedged &= !bit;
@@ -628,9 +744,6 @@ impl Fake {
         if at == usize::MAX || data.is_empty() {
             return;
         }
-        if let Some(m) = self.luns[lun].medium.as_mut() {
-            m[at..at + data.len()].copy_from_slice(data);
-            self.cached += 1;
-        }
+        self.cache.push((lun, at, data.to_vec()));
     }
 }

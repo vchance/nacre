@@ -23,7 +23,7 @@ fn reads(disk: &mut Disk<Fake>, block: u64, blocks: usize) {
     let mut buffer = vec![0xaa; blocks * size];
     disk.read(block, &mut buffer).unwrap();
     let at = block as usize * size;
-    assert_eq!(buffer, disk.pipe().medium(0)[at..at + buffer.len()]);
+    assert_eq!(buffer, disk.pipe().view(0)[at..at + buffer.len()]);
 }
 
 /// A read of one block that fails leaves zeros.
@@ -58,23 +58,22 @@ fn wrappers_have_the_layout_of_the_specification() {
 fn a_status_must_be_valid_and_meaningful() {
     let good = [0x55, 0x53, 0x42, 0x53, 7, 0, 0, 0, 16, 0, 0, 0, 1];
     let done = |passed, residue| Some(bot::Status::Done { passed, residue });
-    assert_eq!(bot::csw(&good, 7, 16), done(false, 16));
-    assert_eq!(bot::csw(&good, 7, 15), None, "residue longer than the transfer");
-    assert_eq!(bot::csw(&good, 8, 16), None, "tag");
-    assert_eq!(bot::csw(&good[..12], 7, 16), None, "short");
+    assert_eq!(bot::csw(&good, 7), done(false, 16));
+    assert_eq!(bot::csw(&good, 8), None, "tag");
+    assert_eq!(bot::csw(&good[..12], 7), None, "short");
     let mut long = good.to_vec();
     long.push(0);
-    assert_eq!(bot::csw(&long, 7, 16), None, "long");
+    assert_eq!(bot::csw(&long, 7), None, "long");
     let mut w = good;
     w[3] = 0x43;
-    assert_eq!(bot::csw(&w, 7, 16), None, "signature");
+    assert_eq!(bot::csw(&w, 7), None, "signature");
     let mut w = good;
     w[12] = 2;
-    assert_eq!(bot::csw(&w, 7, 0), Some(bot::Status::Phase), "residue is not looked at");
+    assert_eq!(bot::csw(&w, 7), Some(bot::Status::Phase));
     w[12] = 3;
-    assert_eq!(bot::csw(&w, 7, 16), None, "reserved status");
+    assert_eq!(bot::csw(&w, 7), None, "reserved status");
     w[12] = 0;
-    assert_eq!(bot::csw(&w, 7, 16), done(true, 16));
+    assert_eq!(bot::csw(&w, 7), done(true, 16));
 }
 
 #[test]
@@ -100,9 +99,15 @@ fn sense_and_inquiry_of_any_length() {
         key: 6,
         asc: 0x28,
         ascq: 1,
+        deferred: false,
     };
     assert_eq!(Sense::parse(&fixed), got);
     assert_eq!(Sense::parse(&[0x72, 6, 0x28, 1]), got);
+    let late = Sense { deferred: true, ..got };
+    assert_eq!(Sense::parse(&[0x73, 6, 0x28, 1]), late);
+    fixed[0] = 0x71;
+    assert_eq!(Sense::parse(&fixed), late);
+    fixed[0] = 0xf0;
     assert_eq!(Sense::parse(&[0x33, 6, 0x28, 1]), Sense::default());
     for n in 0..18 {
         let _ = Sense::parse(&fixed[..n]);
@@ -337,6 +342,8 @@ fn one_fault_of_a_read_is_recovered() {
         Fault::CswStatus(3),
         Fault::Residue(513),
         Fault::Residue(u32::MAX),
+        Fault::Late,
+        Fault::OverCount,
     ];
     let without = [
         Fault::Short(100),
@@ -351,8 +358,9 @@ fn one_fault_of_a_read_is_recovered() {
         Fault::CswEmpty(1),
         Fault::Sense(3, 0x11, 0),
         Fault::Sense(2, 4, 1),
-        Fault::Sense(0, 0, 0),
         Fault::Sense(1, 0x18, 0),
+        Fault::Deferred(3, 0x0c),
+        Fault::Deferred(5, 0x21),
     ];
     let all = reset
         .iter()
@@ -388,8 +396,7 @@ fn a_read_that_keeps_failing_is_tried_three_times() {
             Fault::Sense(4, 0, 0),
             Error::Command(Sense {
                 key: 4,
-                asc: 0,
-                ascq: 0,
+                ..Sense::default()
             }),
         ),
     ] {
@@ -414,7 +421,7 @@ fn a_read_that_cannot_help_is_tried_once() {
             Error::Command(Sense {
                 key: 5,
                 asc: 0x24,
-                ascq: 0,
+                ..Sense::default()
             }),
         ),
     ] {
@@ -472,7 +479,7 @@ fn a_reset_that_fails_ends_the_disk() {
     d.pipe().fault(opcode::READ_10, Fault::CswTag);
     clear(&mut d);
     assert_eq!(fails(&mut d, 0), Error::Failed);
-    assert_eq!(d.pipe().recovery, [0, 0], "tried twice");
+    assert_eq!(d.pipe().recovery, [0, 1, 2, 0, 1, 2], "the next command decides");
     assert_eq!(fails(&mut d, 0), Error::Failed);
 }
 
@@ -583,7 +590,10 @@ fn this_build_sends_no_command_that_changes_the_medium() {
     reads(&mut d, 0, 64);
     let _ = d.check();
     for op in &d.pipe().ran {
-        assert!([0x00, 0x03, 0x12, 0x1a, 0x25, 0x28, 0x88, 0x9e].contains(op), "{op:#x}");
+        assert!(
+            [0x00, 0x03, 0x12, 0x1a, 0x1b, 0x25, 0x28, 0x88, 0x9e].contains(op),
+            "{op:#x}"
+        );
     }
     assert_eq!(d.pipe().medium(0), before);
 }
@@ -653,6 +663,200 @@ fn faults_in_any_order() {
     }
 }
 
+#[test]
+fn a_wrong_residue_does_not_refuse_an_ordinary_stick() {
+    for (all, inn) in [
+        (Some(1), None),
+        (Some(512), None),
+        (None, Some(u32::MAX)),
+        (None, Some(1)),
+    ] {
+        let mut fake = Fake::one(512, 8);
+        (fake.residue_all, fake.residue_in) = (all, inn);
+        let mut d = started(fake);
+        assert!(d.info().unwrap().notes.wrong_residue, "{all:?} {inn:?}");
+        assert_eq!(d.info().unwrap().blocks, 8);
+        assert_eq!(d.info().unwrap().protect, Protect::No);
+        reads(&mut d, 0, 8);
+        assert!(d.pipe().recovery.is_empty());
+        // A short transfer is still short.
+        d.pipe().fault(opcode::READ_10, Fault::ShortNoResidue(100));
+        reads(&mut d, 0, 1);
+        for _ in 0..3 {
+            d.pipe().fault(opcode::READ_10, Fault::Short(100));
+        }
+        assert_eq!(fails(&mut d, 0), Error::Short);
+    }
+    // Nor is a short one excused: a residue past the transfer stays wrong.
+    let mut fake = Fake::one(512, 8);
+    fake.residue_all = Some(u32::MAX);
+    let mut d = started(fake);
+    d.pipe().fault(opcode::READ_10, Fault::Short(100));
+    reads(&mut d, 0, 1);
+    assert!(d.pipe().recovery.contains(&0));
+    // A stick whose capacity came with none is held to its residue.
+    let mut d = disk();
+    d.pipe().residue_in = Some(512);
+    assert_eq!(fails(&mut d, 0), Error::Short);
+}
+
+#[test]
+fn any_failure_of_the_unit_count_is_one_unit() {
+    for error in [PipeError::Timeout, PipeError::Transaction, PipeError::Babble] {
+        let mut fake = Fake::one(512, 8);
+        fake.max_lun = MaxLun::Fails(error);
+        assert!(started(fake).info().unwrap().notes.no_max_lun, "{error:?}");
+    }
+}
+
+#[test]
+fn a_last_block_that_fails_once_is_still_there() {
+    for fault in [
+        Fault::CswTag,
+        Fault::DataHang,
+        Fault::Sense(0xb, 0, 0),
+        Fault::Sense(4, 0, 0),
+        Fault::Sense(3, 0x11, 0),
+        Fault::Sense(2, 4, 1),
+        Fault::Short(100),
+        Fault::Deferred(5, 0x21),
+    ] {
+        let mut fake = Fake::one(512, 8);
+        fake.fault(opcode::READ_10, fault);
+        assert_eq!(started(fake).info().unwrap().blocks, 8, "{fault:?}");
+    }
+}
+
+/// "Out of range" is believed only as the first answer.
+#[test]
+fn a_last_block_out_of_range_after_another_failure_is_tried_again() {
+    let mut fake = Fake::one(512, 8);
+    fake.fault(opcode::READ_10, Fault::CswTag);
+    fake.fault(opcode::READ_10, Fault::Sense(5, 0x21, 0));
+    assert_eq!(started(fake).info().unwrap().blocks, 8);
+}
+
+#[test]
+fn a_last_block_that_fails_every_time_is_not_there() {
+    for fault in [
+        Fault::CswTag,
+        Fault::DataHang,
+        Fault::Sense(3, 0x11, 0),
+        Fault::Short(100),
+    ] {
+        let mut fake = Fake::one(512, 8);
+        for _ in 0..TRIES {
+            fake.fault(opcode::READ_10, fault);
+        }
+        let d = started(fake);
+        assert_eq!(d.info().unwrap().blocks, 7, "{fault:?}");
+    }
+}
+
+#[test]
+fn a_stalled_reset_that_is_obeyed() {
+    let mut d = disk();
+    d.pipe().reset_stalls = true;
+    for block in 0..3 {
+        d.pipe().fault(opcode::READ_10, Fault::CswTag);
+        reads(&mut d, block, 1);
+    }
+}
+
+#[test]
+fn a_clock_that_jumps_does_not_end_the_disk() {
+    let mut d = disk();
+    d.pipe().jump = 60_000_000_000;
+    let _ = d.read(0, &mut [0; 512]);
+    reads(&mut d, 0, 1);
+}
+
+#[test]
+fn a_running_disk_that_spins_up_is_waited_for() {
+    let mut d = disk();
+    for _ in 0..20 {
+        d.pipe().fault(opcode::READ_10, Fault::Sense(2, 4, 1));
+    }
+    let before = d.pipe().clock;
+    reads(&mut d, 0, 1);
+    assert!(d.pipe().clock - before >= 20 * READY_PAUSE_NS);
+    d.pipe().not_ready = 20;
+    assert_eq!(d.check(), Ok(()));
+    d.pipe().not_ready = u32::MAX;
+    let before = d.pipe().clock;
+    assert!(d.check().is_err());
+    let took = d.pipe().clock - before;
+    assert!(
+        (READY_PATIENCE_NS - READY_PAUSE_NS..2 * READY_PATIENCE_NS).contains(&took),
+        "{took}"
+    );
+}
+
+#[test]
+fn a_stopped_unit_is_started() {
+    let mut fake = Fake::one(512, 8);
+    fake.stopped = true;
+    let mut d = started(fake);
+    assert_eq!(count(&mut d, opcode::START_STOP_UNIT), 1);
+    reads(&mut d, 0, 8);
+    // A running disk does not start it again.
+    d.pipe().stopped = true;
+    assert!(d.check().is_err());
+    assert_eq!(count(&mut d, opcode::START_STOP_UNIT), 1);
+}
+
+#[test]
+fn a_unit_that_hangs_or_fails_does_not_keep_the_next_from_being_tried() {
+    for (fault, times) in [(Fault::DataHang, 2), (Fault::CswTag, 3), (Fault::Sense(4, 0, 0), 3)] {
+        let mut fake = Fake::new(vec![Lun::disk(512, 4), Lun::disk(512, 8)]);
+        for _ in 0..times {
+            fake.fault(opcode::INQUIRY, fault);
+        }
+        let mut d = Disk::new(fake, INTERFACE);
+        let before = d.pipe().clock;
+        assert_eq!(d.start().map(|i| i.lun), Ok(1), "{fault:?}");
+        assert_eq!(d.units()[0], Unit::Broken);
+        assert!(d.pipe().clock - before <= CALL_BUDGET_NS);
+        let mut buffer = [0; 8 * 512];
+        d.read(0, &mut buffer).unwrap();
+        assert_eq!(buffer[..], d.pipe().view(1));
+    }
+    // A single unit whose transport cannot be recovered fails the start.
+    let mut fake = Fake::one(512, 8);
+    fake.reset_fails = true;
+    fake.fault(opcode::INQUIRY, Fault::CswTag);
+    assert_eq!(Disk::new(fake, INTERFACE).start(), Err(Error::Failed));
+}
+
+/// Sixteen units that are slow to be ready share the time, and the last, a
+/// good one, is reached.
+#[test]
+fn every_slot_of_a_reader_is_reached() {
+    let mut luns: Vec<Lun> = (0..15).map(|_| Lun::disk(512, 4)).collect();
+    for l in &mut luns {
+        l.busy = true;
+    }
+    luns.push(Lun::disk(512, 8));
+    let mut d = Disk::new(Fake::new(luns), INTERFACE);
+    let before = d.pipe().clock;
+    assert_eq!(d.start().map(|i| i.lun), Ok(15), "{:?}", d.units());
+    assert!(d.pipe().clock - before <= CALL_BUDGET_NS);
+}
+
+#[test]
+fn unit_attentions_are_not_tries_of_the_start() {
+    let mut fake = Fake::one(512, 8);
+    fake.attention.extend([0x29, 0x28, 0x29, 0x28, 0x3f]);
+    assert_eq!(started(fake).info().unwrap().blocks, 8);
+    for (n, ok) in [(3, true), (ATTENTIONS, true), (ATTENTIONS + TRIES, false)] {
+        let mut fake = Fake::one(512, 8);
+        for _ in 0..n {
+            fake.fault(opcode::READ_CAPACITY_10, Fault::Sense(6, 0x29, 0));
+        }
+        assert_eq!(Disk::new(fake, INTERFACE).start().is_ok(), ok, "{n}");
+    }
+}
+
 #[cfg(feature = "write")]
 mod writes {
     use super::*;
@@ -661,7 +865,12 @@ mod writes {
         (0..blocks * 512).map(|i| (i % 251) as u8).collect()
     }
 
+    /// The stick has the data, in its cache or on the medium.
     fn written(d: &mut Disk<Fake>, block: usize, data: &[u8]) -> bool {
+        d.pipe().view(0)[block * 512..block * 512 + data.len()] == *data
+    }
+
+    fn durable(d: &mut Disk<Fake>, block: usize, data: &[u8]) -> bool {
         d.pipe().medium(0)[block * 512..block * 512 + data.len()] == *data
     }
 
@@ -680,9 +889,10 @@ mod writes {
         d.write(3, &data).unwrap();
         assert!(written(&mut d, 3, &data));
         assert_eq!(count(&mut d, opcode::WRITE_10), 3);
-        assert_eq!(d.pipe().cached, 3);
+        assert_eq!(d.pipe().cache.len(), 3);
+        assert!(!durable(&mut d, 3, &data));
         assert_eq!(d.flush(), Ok(Flushed::Done));
-        assert_eq!(d.pipe().cached, 0);
+        assert!(durable(&mut d, 3, &data));
         reads(&mut d, 0, 64);
     }
 
@@ -756,7 +966,8 @@ mod writes {
             let e = d.write(0, &data).unwrap_err();
             assert_eq!((e.done, e.outcome), (8, outcome), "{fault:?} {:?}", e.error);
             assert_eq!(count(&mut d, opcode::WRITE_10), 2, "{fault:?}");
-            assert!(written(&mut d, 0, &data[..4096]), "{fault:?}");
+            // A stick that was reset may have dropped the first: then it is said.
+            assert!(written(&mut d, 0, &data[..4096]) || d.lost_writes(), "{fault:?}");
         }
     }
 
@@ -785,6 +996,7 @@ mod writes {
         d.write(0, &pattern(1)).unwrap();
         d.pipe().fault(opcode::READ_10, Fault::CswTag);
         assert_eq!(fails(&mut d, 0), Error::Changed);
+        assert!(d.lost_writes());
         // After a flush there is nothing to lose.
         let mut d = small();
         d.pipe().reset_attention = true;
@@ -800,7 +1012,18 @@ mod writes {
         d.pipe().reset_attention = true;
         d.pipe().fault(opcode::WRITE_10, Fault::CswTag);
         assert_eq!(d.write(0, &pattern(1)).unwrap_err().outcome, Outcome::Unknown);
-        assert_eq!(d.flush(), Err(Error::Changed));
+        assert_eq!(d.flush(), Err(Error::WritesLost));
+    }
+
+    #[test]
+    fn synchronize_cache_is_asked_before_the_first_write_not_at_the_start() {
+        let mut d = disk();
+        assert_eq!(count(&mut d, opcode::SYNCHRONIZE_CACHE_10), 0);
+        assert_eq!(d.info().unwrap().flush, None);
+        d.write(0, &pattern(1)).unwrap();
+        d.write(1, &pattern(1)).unwrap();
+        assert_eq!(count(&mut d, opcode::SYNCHRONIZE_CACHE_10), 1);
+        assert_eq!(d.info().unwrap().flush, Some(true));
     }
 
     #[test]
@@ -808,42 +1031,316 @@ mod writes {
         let mut fake = Fake::one(512, 8);
         fake.synchronize = false;
         let mut d = started(fake);
-        assert!(!d.info().unwrap().flush);
         d.write(0, &pattern(1)).unwrap();
+        assert_eq!(d.info().unwrap().flush, Some(false));
         clear(&mut d);
         assert_eq!(d.flush(), Ok(Flushed::Unsupported));
         assert!(d.pipe().ran.is_empty());
-        // One that hangs on it is the same, and is not ended by the question.
-        let mut fake = Fake::one(512, 8);
-        fake.fault(opcode::SYNCHRONIZE_CACHE_10, Fault::CswHang);
-        let mut d = started(fake);
-        assert!(!d.info().unwrap().flush);
-        d.pipe().fault(opcode::READ_10, Fault::DataHang);
-        reads(&mut d, 0, 1);
-        // One that only later says so.
+        // A flush before any write asks itself.
         let mut d = small();
         d.pipe().synchronize = false;
         assert_eq!(d.flush(), Ok(Flushed::Unsupported));
-        assert!(!d.info().unwrap().flush);
+        assert_eq!(d.info().unwrap().flush, Some(false));
     }
 
     #[test]
-    fn a_flush_that_fails_is_never_done() {
-        for fault in [Fault::Sense(3, 0x0c, 0), Fault::CswTag, Fault::CswStatus(2)] {
+    fn one_bad_probe_does_not_turn_flushing_off() {
+        for fault in [Fault::CswTag, Fault::CswHang, Fault::Sense(3, 0, 0)] {
             let mut d = small();
+            d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, fault);
             d.write(0, &pattern(1)).unwrap();
-            for _ in 0..3 {
+            assert_eq!(d.info().unwrap().flush, None, "{fault:?}");
+            d.write(0, &pattern(1)).unwrap();
+            assert_eq!(d.info().unwrap().flush, Some(true));
+            assert_eq!(d.flush(), Ok(Flushed::Done));
+        }
+    }
+
+    #[test]
+    fn a_stick_that_never_answers_the_probe_has_no_flush() {
+        for (fault, probes) in [(Fault::CswHang, 2), (Fault::CswTag, 3)] {
+            let mut d = small();
+            for _ in 0..probes {
                 d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, fault);
             }
+            for _ in 0..probes {
+                assert_eq!(d.info().unwrap().flush, None, "{fault:?}");
+                d.write(0, &pattern(1)).unwrap();
+            }
+            assert_eq!(d.info().unwrap().flush, Some(false), "{fault:?}");
+        }
+    }
+
+    /// The mark, then: no `Done` until it is taken and the disk started again.
+    fn lost(d: &mut Disk<Fake>) {
+        assert!(d.lost_writes());
+        assert!(d.flush().is_err());
+        assert!(d.start().is_ok());
+        assert!(d.lost_writes(), "a start forgot");
+        assert_eq!(d.flush(), Err(Error::WritesLost));
+        assert!(d.take_lost_writes());
+        assert!(!d.lost_writes());
+        d.write(0, &pattern(1)).unwrap();
+        assert_eq!(d.flush(), Ok(Flushed::Done));
+        assert!(durable(d, 0, &pattern(1)));
+    }
+
+    #[test]
+    fn a_failed_flush_is_an_error_at_once_and_stays_one() {
+        for fault in [
+            Fault::Sense(3, 0x0c, 0),
+            Fault::Sense(4, 0x44, 0),
+            Fault::Sense(0xb, 0, 0),
+            Fault::Deferred(3, 0x0c),
+            Fault::Deferred(2, 4),
+            Fault::Deferred(5, 0x20),
+            Fault::CswHang,
+            Fault::CswTag,
+            Fault::CswStatus(2),
+            Fault::Late,
+        ] {
+            let mut d = small();
+            d.write(0, &pattern(1)).unwrap();
+            clear(&mut d);
+            d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, fault);
             assert!(d.flush().is_err(), "{fault:?}");
+            assert_eq!(count(&mut d, opcode::SYNCHRONIZE_CACHE_10), 1, "{fault:?}");
+            assert_eq!(d.flush(), Err(Error::WritesLost), "{fault:?}");
+            lost(&mut d);
         }
+    }
+
+    #[test]
+    fn a_flush_of_a_stick_not_ready_is_asked_again() {
         let mut d = small();
-        for _ in 0..3 {
-            d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, Fault::CswHang);
+        d.write(0, &pattern(1)).unwrap();
+        clear(&mut d);
+        for _ in 0..20 {
+            d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, Fault::Sense(2, 4, 1));
         }
+        assert_eq!(d.flush(), Ok(Flushed::Done));
+        assert!(durable(&mut d, 0, &pattern(1)));
+        for _ in 0..3 {
+            d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, Fault::Sense(2, 0, 0));
+        }
+        assert!(d.flush().is_err());
+        assert!(!d.lost_writes(), "nothing says they are gone");
+    }
+
+    #[test]
+    fn status_without_sense_ends_the_disk() {
+        for sense in [Fault::CswTag, Fault::Short(0), Fault::CswHang, Fault::CswStatus(1)] {
+            for code in [0x28, 0x29] {
+                let mut d = small();
+                d.write(0, &pattern(1)).unwrap();
+                d.pipe().attention.push_back(code);
+                d.pipe().fault(opcode::REQUEST_SENSE, sense);
+                let e = d.write(1, &pattern(1)).unwrap_err();
+                assert!(matches!(e.error, Error::Changed | Error::Failed), "{sense:?} {e:?}");
+                assert_eq!(d.write(1, &pattern(1)).unwrap_err().outcome, Outcome::NotDone);
+                assert!(d.flush().is_err());
+                lost(&mut d);
+            }
+        }
+        // Sense that says nothing is the same.
+        let mut d = small();
+        d.pipe().fault(opcode::READ_10, Fault::Sense(0, 0, 0));
+        assert_eq!(fails(&mut d, 0), Error::Changed);
+    }
+
+    #[test]
+    fn a_device_that_leaves_during_sense_leaves_the_write_unknown() {
+        let mut d = small();
+        d.pipe().fault(opcode::WRITE_10, Fault::Sense(3, 0x0c, 0));
+        d.pipe().fault(opcode::REQUEST_SENSE, Fault::GoneAtData);
+        let e = d.write(0, &pattern(1)).unwrap_err();
+        assert_eq!((e.outcome, e.error), (Outcome::Unknown, Error::Removed));
+        assert!(d.lost_writes());
+    }
+
+    /// A deferred error is of an earlier write: waiting writes are lost, and
+    /// the command that was told is not known to be untouched.
+    #[test]
+    fn a_deferred_error() {
+        let mut d = small();
+        d.write(0, &pattern(1)).unwrap();
+        d.pipe().fault(opcode::READ_10, Fault::Deferred(3, 0x0c));
+        reads(&mut d, 4, 1);
+        lost(&mut d);
+        for key in [3, 5, 6, 7] {
+            let mut d = small();
+            d.write(0, &pattern(1)).unwrap();
+            d.pipe().fault(opcode::WRITE_10, Fault::Deferred(key, 0x0c));
+            let e = d.write(1, &pattern(1)).unwrap_err();
+            assert_eq!(e.outcome, Outcome::Unknown, "key {key}");
+            assert!(!matches!(e.error, Error::Medium(_) | Error::WriteProtected), "{e:?}");
+            assert!(d.lost_writes(), "key {key}");
+        }
+    }
+
+    #[test]
+    fn a_hang_or_a_broken_transport_with_writes_waiting_loses_them() {
+        for fault in [
+            Fault::DataHang,
+            Fault::CswHang,
+            Fault::CswTag,
+            Fault::Babble,
+            Fault::Late,
+        ] {
+            let mut d = small();
+            d.write(0, &pattern(1)).unwrap();
+            d.pipe().fault(opcode::READ_10, fault);
+            reads(&mut d, 4, 1);
+            assert_eq!(d.flush(), Err(Error::WritesLost), "{fault:?}");
+            lost(&mut d);
+        }
+        // A write that ends unknown, with nothing else waiting.
+        let mut d = small();
+        d.pipe().fault(opcode::WRITE_10, Fault::CswHang);
+        assert_eq!(d.write(0, &pattern(1)).unwrap_err().outcome, Outcome::Unknown);
+        lost(&mut d);
+        // With nothing waiting nothing is lost.
+        let mut d = small();
+        d.pipe().fault(opcode::READ_10, Fault::CswTag);
+        reads(&mut d, 4, 1);
+        d.write(0, &pattern(1)).unwrap();
+        assert_eq!(d.flush(), Ok(Flushed::Done));
+        assert!(!d.lost_writes());
+    }
+
+    #[test]
+    fn a_start_with_writes_waiting_marks_them_lost() {
+        let mut d = small();
+        d.write(0, &pattern(1)).unwrap();
+        d.pipe().attention.push_back(0x29);
+        assert!(d.start().is_ok());
+        assert_eq!(d.flush(), Err(Error::WritesLost));
+        // The mark was made at the start, so taking it is enough.
+        assert!(d.take_lost_writes());
+        assert_eq!(d.flush(), Ok(Flushed::Done));
+    }
+
+    #[test]
+    fn taking_the_mark_does_not_let_the_same_start_say_done() {
+        let mut d = small();
+        d.write(0, &pattern(1)).unwrap();
+        d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, Fault::Sense(3, 0x0c, 0));
+        assert!(d.flush().is_err());
+        assert!(d.take_lost_writes());
+        clear(&mut d);
+        assert_eq!(d.flush(), Err(Error::WritesLost));
+        assert!(d.pipe().ran.is_empty());
+    }
+
+    #[test]
+    fn a_hung_flush_ends_within_the_budget() {
+        let mut d = small();
+        d.write(0, &pattern(1)).unwrap();
+        d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, Fault::CswHang);
+        d.pipe().slow = 300_000_000;
         let before = d.pipe().clock;
-        assert_eq!(d.flush(), Err(Error::Failed));
+        assert!(d.flush().is_err());
         assert!(d.pipe().clock - before <= CALL_BUDGET_NS);
+    }
+
+    /// A wrong residue is passed over on reads of a stick known for it, never
+    /// on a write.
+    #[test]
+    fn writes_stay_strict_about_the_residue() {
+        for all in [1, 512] {
+            let mut fake = Fake::one(512, 8);
+            fake.residue_all = Some(all);
+            let mut d = started(fake);
+            assert!(d.info().unwrap().notes.wrong_residue);
+            assert_eq!(d.write(0, &pattern(1)).unwrap_err().outcome, Outcome::Unknown);
+        }
+    }
+
+    /// Whatever goes wrong, `Done` is true only if every write that was
+    /// reported done is on the medium.
+    #[test]
+    fn done_means_on_the_medium_whatever_goes_wrong() {
+        let faults = [
+            Fault::CbwStall,
+            Fault::CbwHang,
+            Fault::DataStall(9),
+            Fault::Short(7),
+            Fault::DataHang,
+            Fault::Babble,
+            Fault::CswHang,
+            Fault::CswStall(2),
+            Fault::CswTag,
+            Fault::CswStatus(1),
+            Fault::CswStatus(2),
+            Fault::Late,
+            Fault::Sense(3, 0x0c, 0),
+            Fault::Sense(2, 4, 1),
+            Fault::Sense(6, 0x29, 0),
+            Fault::Sense(5, 0x20, 0),
+            Fault::Sense(0, 0, 0),
+            Fault::Deferred(3, 0x0c),
+            Fault::Deferred(6, 0x29),
+        ];
+        let ops = [
+            opcode::READ_10,
+            opcode::WRITE_10,
+            opcode::SYNCHRONIZE_CACHE_10,
+            opcode::TEST_UNIT_READY,
+            opcode::REQUEST_SENSE,
+        ];
+        let mut state = 7u64;
+        let mut random = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as usize % limit
+        };
+        let mut done = 0;
+        for _ in 0..20_000 {
+            let mut fake = Fake::one(512, 4);
+            fake.reset_attention = random(2) == 0;
+            fake.reset_stalls = random(4) == 0;
+            let mut d = started(fake);
+            // What was reported done since the mark was last taken.
+            let mut expect: [Option<u8>; 4] = [None; 4];
+            for step in 0..12u8 {
+                if random(2) == 0 {
+                    d.pipe().faults.clear();
+                    d.pipe().fault(ops[random(ops.len())], faults[random(faults.len())]);
+                }
+                match random(8) {
+                    0..3 => {
+                        let block = random(4);
+                        match d.write(block as u64, &[step; 512]) {
+                            Ok(()) => expect[block] = Some(step),
+                            Err(_) => expect[block] = None,
+                        }
+                    }
+                    3 | 4 => {
+                        if d.flush() == Ok(Flushed::Done) {
+                            done += 1;
+                            for (block, byte) in expect.iter().enumerate() {
+                                if let Some(byte) = byte {
+                                    assert_eq!(d.pipe().medium(0)[block * 512], *byte);
+                                }
+                            }
+                        }
+                    }
+                    5 => {
+                        let _ = d.read(0, &mut [0; 512]);
+                    }
+                    6 => {
+                        let _ = d.check();
+                    }
+                    _ => {
+                        if d.start().is_ok() && d.take_lost_writes() {
+                            expect = [None; 4];
+                        }
+                    }
+                }
+            }
+        }
+        assert!(done > 1000, "{done}");
     }
 
     #[test]

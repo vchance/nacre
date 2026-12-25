@@ -45,10 +45,12 @@ pub fn cbw(tag: u32, length: u32, to_host: bool, lun: u8, cdb: &Cdb) -> [u8; CBW
     w
 }
 
-/// A status wrapper that is valid and meaningful (`BOT` 6.3).
+/// A status wrapper that is valid (`BOT` 6.3.1) and has a status that means
+/// something. Whether its residue means something (6.3.2) depends on the
+/// command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
-    /// The command passed or failed; `residue` is no longer than the transfer.
+    /// The command passed or failed.
     Done {
         /// `bCSWStatus` 0.
         passed: bool,
@@ -59,9 +61,9 @@ pub enum Status {
     Phase,
 }
 
-/// Reads the status wrapper of the command `tag` that asked for `length`
-/// bytes. `None` is one that is not valid or not meaningful.
-pub fn csw(data: &[u8], tag: u32, length: u32) -> Option<Status> {
+/// Reads the status wrapper of the command `tag`. `None` is one that is not
+/// valid.
+pub fn csw(data: &[u8], tag: u32) -> Option<Status> {
     let d: &[u8; CSW_BYTES] = data.try_into().ok()?;
     let word = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
     if word(0) != CSW_SIGNATURE || word(4) != tag {
@@ -69,13 +71,29 @@ pub fn csw(data: &[u8], tag: u32, length: u32) -> Option<Status> {
     }
     let residue = word(8);
     match d[12] {
-        status @ (0 | 1) if residue <= length => Some(Status::Done {
+        status @ (0 | 1) => Some(Status::Done {
             passed: status == 0,
             residue,
         }),
         2 => Some(Status::Phase),
         _ => None,
     }
+}
+
+/// How much the residue of a command is believed. It can only make data
+/// shorter, and on a transfer of no bytes it says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Residue {
+    /// It must be no longer than the transfer, and the data ends where it
+    /// says.
+    Strict,
+    /// Not looked at: what arrived is the data. For answers that only inform
+    /// (`INQUIRY`, sense, capacity, mode), which many sticks give with a
+    /// wrong residue.
+    Arrived,
+    /// Not looked at if the command passed and every byte asked for arrived.
+    /// For the reads of a stick that is known to say a wrong residue.
+    IfWhole,
 }
 
 /// The data stage of a command. Without the feature `write` there is none
@@ -111,6 +129,8 @@ pub(crate) struct Carried {
     /// Bytes of the data stage that are data: no more than arrived or were
     /// taken, and no more than the residue leaves.
     pub valid: usize,
+    /// The residue as the device said it.
+    pub residue: u32,
 }
 
 fn broken(error: PipeError) -> Broken {
@@ -136,8 +156,8 @@ pub(crate) fn transport<P: Pipe>(
     lun: u8,
     cdb: &Cdb,
     data: Data<'_>,
-    limit: u64,
-    deadline: u64,
+    policy: Residue,
+    (limit, deadline): (u64, u64),
 ) -> Result<Carried, Fault> {
     let (length, to_host) = match &data {
         Data::None => (0, false),
@@ -200,42 +220,57 @@ pub(crate) fn transport<P: Pipe>(
             Err(e) => return Err(started(broken(e))),
         }
     };
-    match status.get(..got).and_then(|s| csw(s, tag, length as u32)) {
-        Some(Status::Done { passed, residue }) => Ok(Carried {
-            passed,
-            valid: moved.min(length - residue as usize),
-        }),
-        _ => Err(started(Broken::Protocol)),
-    }
+    let Some(Status::Done { passed, residue }) = status.get(..got).and_then(|s| csw(s, tag)) else {
+        return Err(started(Broken::Protocol));
+    };
+    let loose = match policy {
+        _ if length == 0 => true,
+        Residue::Strict => false,
+        Residue::Arrived => true,
+        Residue::IfWhole => passed && moved == length,
+    };
+    let valid = match usize::try_from(residue) {
+        _ if loose => moved,
+        Ok(r) if r <= length => moved.min(length - r),
+        _ => return Err(started(Broken::Protocol)),
+    };
+    Ok(Carried { passed, valid, residue })
 }
 
 /// Reset recovery (`BOT` 5.3.4): the class reset, then the halt of the bulk in
-/// and of the bulk out endpoint. Tried twice.
-pub(crate) fn reset_recovery<P: Pipe>(pipe: &mut P, interface: u8, deadline: u64) -> Result<(), PipeError> {
-    fn once<P: Pipe>(pipe: &mut P, interface: u8, deadline: u64) -> Result<(), PipeError> {
+/// and of the bulk out endpoint. Tried twice. `true` if the device stalled the
+/// class reset: some do and are well after the two halts are cleared, so the
+/// next command decides.
+pub(crate) fn reset_recovery<P: Pipe>(pipe: &mut P, interface: u8, deadline: u64) -> Result<bool, PipeError> {
+    fn once<P: Pipe>(pipe: &mut P, interface: u8, deadline: u64) -> Result<bool, PipeError> {
         let time = left(pipe, CONTROL_PATIENCE_NS, deadline)?;
-        pipe.control(reset_setup(interface), &mut [], time)?;
+        let stalled = match pipe.control(reset_setup(interface), &mut [], time) {
+            Ok(_) => false,
+            Err(PipeError::Stall { .. }) => true,
+            Err(e) => return Err(e),
+        };
         for dir in [Dir::In, Dir::Out] {
             let time = left(pipe, CONTROL_PATIENCE_NS, deadline)?;
             pipe.clear_halt(dir, time)?;
         }
-        Ok(())
+        Ok(stalled)
     }
     match once(pipe, interface, deadline) {
         Err(PipeError::Gone) => Err(PipeError::Gone),
         Err(_) => once(pipe, interface, deadline),
-        Ok(()) => Ok(()),
+        done => done,
     }
 }
 
 /// The highest unit number (`BOT` 3.2), and whether the device would not say:
-/// a stall, no byte or a number above 15 are all taken as unit 0 alone.
+/// any failure but its leaving, no byte and a number above 15 are all taken as
+/// unit 0 alone.
 pub(crate) fn max_lun<P: Pipe>(pipe: &mut P, interface: u8, deadline: u64) -> Result<(u8, bool), PipeError> {
     let mut answer = [0u8];
     let time = left(pipe, CONTROL_PATIENCE_NS, deadline)?;
     match pipe.control(max_lun_setup(interface), &mut answer, time) {
         Ok(1) if usize::from(answer[0]) < UNITS_MAX => Ok((answer[0], false)),
-        Ok(_) | Err(PipeError::Stall { .. }) => Ok((0, true)),
-        Err(e) => Err(e),
+        Err(PipeError::Gone) => Err(PipeError::Gone),
+        _ => Ok((0, true)),
     }
 }

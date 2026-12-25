@@ -19,6 +19,8 @@ pub mod opcode {
     pub const INQUIRY: u8 = 0x12;
     /// `MODE SENSE (6)`.
     pub const MODE_SENSE_6: u8 = 0x1a;
+    /// `START STOP UNIT`.
+    pub const START_STOP_UNIT: u8 = 0x1b;
     /// `READ CAPACITY (10)`.
     pub const READ_CAPACITY_10: u8 = 0x25;
     /// `READ (10)`.
@@ -74,6 +76,15 @@ impl Cdb {
     pub(crate) fn inquiry() -> Cdb {
         let mut c = Cdb::new(opcode::INQUIRY, 6);
         c.bytes[4] = INQUIRY_BYTES as u8;
+        c
+    }
+
+    /// Starts a stopped unit and returns at once. Nothing is loaded or
+    /// ejected.
+    pub(crate) fn start_unit() -> Cdb {
+        let mut c = Cdb::new(opcode::START_STOP_UNIT, 6);
+        c.bytes[1] = 1;
+        c.bytes[4] = 1;
         c
     }
 
@@ -147,6 +158,8 @@ pub mod key {
 
 /// Additional sense codes that are told apart.
 pub mod asc {
+    /// Logical unit not ready; the qualifier says why.
+    pub const NOT_READY_CAUSE: u8 = 0x04;
     /// Logical block address out of range.
     pub const OUT_OF_RANGE: u8 = 0x21;
     /// Power on, reset, or bus device reset occurred.
@@ -164,6 +177,10 @@ pub struct Sense {
     pub asc: u8,
     /// Its qualifier.
     pub ascq: u8,
+    /// It is of an earlier command (response code 71h or 73h): a write that
+    /// was said to be done may have failed, and the command that was told may
+    /// or may not have been carried out.
+    pub deferred: bool,
 }
 
 impl Sense {
@@ -171,16 +188,20 @@ impl Sense {
     /// is no sense.
     pub fn parse(data: &[u8]) -> Sense {
         let at = |i: usize| data.get(i).copied().unwrap_or(0);
-        match at(0) & 0x7f {
+        let code = at(0) & 0x7f;
+        let deferred = matches!(code, 0x71 | 0x73);
+        match code {
             0x70 | 0x71 => Sense {
                 key: at(2) & 0xf,
                 asc: at(12),
                 ascq: at(13),
+                deferred,
             },
             0x72 | 0x73 => Sense {
                 key: at(1) & 0xf,
                 asc: at(2),
                 ascq: at(3),
+                deferred,
             },
             _ => Sense::default(),
         }
