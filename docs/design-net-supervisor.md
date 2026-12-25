@@ -138,14 +138,23 @@ right is needed.
 - The shell then asks the root grant once (`INFO`, no effect). It answers, or
   is still waiting: "the network service was restarted; the command did not
   finish". It answers `Gone`: "the network is gone".
-- It does not call `CLOSE` for a lost session.
+- Only what the session itself said (`Restarted`, `TimedOut`, a broken ring)
+  is said that way. A full disk, a commit of unknown outcome, a file over 16
+  MiB or an HTTP status stands as it is, though `net` died at that moment.
+- It does not call `CLOSE` for a lost session, however the command ended.
+- An answer `net` posted just before it died is still delivered: the library
+  looks at the ring once more after it sees the death.
 
 **Getting a session.** In the probe loop a first `Gone` is asked again; only a
 second one means given up (the endpoint never closes while `netroot` holds it,
 so after a restart the second call queues). A `Gone` from `OPEN` is not
 answered with a second `OPEN`: the command ends with "the network service was
 restarted; try again". Before `ping`, `lookup`, `network` and `fetch`,
-`NoLease` is asked again for up to 10 s, with Ctrl-C.
+`NoLease` is asked again for up to 10 s, with Ctrl-C. A URL is checked before
+that, and with the link down and no lease `LEASE` answers `Down`, so neither is
+waited for. What is left of the wait: with the link up and no DHCP server
+answering, each of these commands takes the full 10 s to say there is no
+address. A link that is still coming up is said to be out at once.
 
 **No silent repeat.** Only `INFO` and the lease query are asked again; neither
 changes anything. `ping`, `lookup` and the HTTP request are never sent twice by
@@ -196,7 +205,7 @@ host's HTTP server, one path of which sends a file in pieces over 15 s:
 
 | Line | Shows |
 |---|---|
-| `x86-shell-net-restart` | `net` faults at an idle prompt, then `ping` and `fetch` work; under a `ping` and under a fetch: the message, within 8 s of the fault, the old file unchanged, the next command works; the doorbell answered `Gone` |
+| `x86-shell-net-restart` | `net` faults at an idle prompt, then `ping` and `fetch` work; under a `ping` and under a fetch: the message, within 4 s of the fault, the old file unchanged, the next command works; the doorbell answered `Gone`. Only the fetch proves the check while a request waits (a fault between two pings is found by the next one's signal). A second boot with no DHCP server: an `https` URL is refused within 5 s, `network` takes the 10 s wait, and with the link taken down `ping` says the cable is out within 5 s |
 | `x86-shell-vnet-restart` | the same two places for `vnet`; under a fetch the file arrives whole (rewire), and no session is taken for lost |
 | `x86-shell-net-giveup` | five restarts, the sixth fault under a `ping`: given up, the network is gone; `files`, `write`, `show` work |
 
@@ -204,8 +213,9 @@ Each also wants: as many restarts as asked for, the same free slots in
 `netroot` after each, nothing restarted in storage, no `.incoming-` file, the
 host's reading of the disk, each path asked of the server once, and the memory
 check. `x86-virtio-blk-shell-net` wants a kernel without the marks of the test
-build (`crash-net-`, `crash-vnet-`, `TEST BUILD`), and the three lines above
-want a test kernel with all of them, so that the check cannot be empty.
+build (`crash-net-`, `crash-vnet-`, `TEST BUILD`): the matrix refuses to make a
+stick of any x86 kernel that has one, the test kernel apart, and the three lines
+above want a test kernel with all of them, so that the check cannot be empty.
 
 **Host tests.** The parser of the test names (`supervise/src/netcrash.rs`) and,
 in `supervise/tests/policy.rs`, `net` at its limit and an end of `vnet`. The

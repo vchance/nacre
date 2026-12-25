@@ -6,7 +6,7 @@ use core::fmt::Write;
 
 use console::shell::{Failure, NetCommand};
 use nacre_net::Ipv4Addr;
-use nacre_net::http::{self, HttpError, Response, UrlError};
+use nacre_net::http::{self, HttpError, Response, Url, UrlError};
 use nacre_net::proto::Status;
 use user::net::{Error, Grant, Session};
 use user::{clock, wait_until};
@@ -74,6 +74,31 @@ fn said_of_answer(error: HttpError) -> Failure {
     }
 }
 
+/// Why a command did not end well. Only what the session said can be the
+/// service having ended: what the disk, the server or the person said stands.
+enum Ended {
+    Net(Error),
+    Said(Failure),
+}
+
+impl From<Error> for Ended {
+    fn from(error: Error) -> Self {
+        Ended::Net(error)
+    }
+}
+
+impl From<Failure> for Ended {
+    fn from(failure: Failure) -> Self {
+        Ended::Said(failure)
+    }
+}
+
+impl From<core::fmt::Error> for Ended {
+    fn from(error: core::fmt::Error) -> Self {
+        Ended::Said(error.into())
+    }
+}
+
 struct Dotted(Ipv4Addr);
 
 impl core::fmt::Display for Dotted {
@@ -86,6 +111,12 @@ impl core::fmt::Display for Dotted {
 /// Carries out `command`, printing to `out`. `interrupt` is signalled when
 /// Ctrl-C is pressed; `files` is the file service's grant, if there is one.
 pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+    // What is wrong with the command itself is said before the network is
+    // waited for.
+    let url = match command {
+        NetCommand::Fetch(url, _) => Some(parse(url)?),
+        _ => None,
+    };
     let grant = Grant::new(grant);
     // The service may be starting, or being started again. Asking whether it is
     // there changes nothing in it, so that can be given up on at any time.
@@ -117,22 +148,23 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
         NetCommand::Address => address(&mut session, out),
         NetCommand::Lookup(name) => lookup(&mut session, name, out),
         NetCommand::Ping(host) => ping(&mut session, host, interrupt, out),
-        NetCommand::Fetch(url, path) => match files {
-            Some(files) => fetch(&mut session, url, path, files, interrupt, out),
-            None => Err(Failure::Said("there is no file system to put it on")),
+        NetCommand::Fetch(_, path) => match (files, &url) {
+            (Some(files), Some(url)) => fetch(&mut session, url, path, files, interrupt, out),
+            _ => Err(Failure::Said("there is no file system to put it on").into()),
         },
     });
-    // A session whose service has ended is not closed: there is nothing to
-    // close it at. Whatever the command made of the silence, this is why.
-    if done.is_err() && session.is_lost() {
-        if matches!(done, Err(Failure::Said("interrupted"))) {
-            return done;
-        }
-        return Err(Failure::Said(if there(&grant) { LOST } else { GONE }));
+    // A session whose service has ended is not closed, however the command
+    // ended: there is nothing to close it at. Its sockets go with it.
+    let lost = session.is_lost();
+    if !lost {
+        let _ = session.close_within(&grant, SESSION_MS);
     }
-    // Its sockets go with it.
-    let _ = session.close_within(&grant, SESSION_MS);
-    done
+    done.map_err(|ended| match ended {
+        // Whatever the command made of the silence, this is why.
+        Ended::Net(Error::Restarted | Error::TimedOut | Error::Ring) if lost => Failure::Said(if there(&grant) { LOST } else { GONE }),
+        Ended::Net(error) => said(error),
+        Ended::Said(failure) => failure,
+    })
 }
 
 /// Whether there is, or is to be, a service behind the root grant: `false`
@@ -142,24 +174,25 @@ fn there(grant: &Grant) -> bool {
 }
 
 /// Waits, for at most `LEASE_MS`, until the service has an address. What else
-/// is wrong with the network is for the command to say.
-fn wait_for_address(session: &mut Session, interrupt: u64) -> Result<(), Failure> {
+/// is wrong with the network, a link that is down included, is for the command
+/// to say.
+fn wait_for_address(session: &mut Session, interrupt: u64) -> Result<(), Ended> {
     let give_up = clock().saturating_add(LEASE_MS * 1_000_000);
     loop {
         match session.lease(BADGE) {
             Err(Error::Refused(Status::NoLease)) if clock() < give_up => {
                 if wait_until(interrupt, 0, clock() + LOOK_MS * 1_000_000).is_ok() {
-                    return Err(Failure::Said("interrupted"));
+                    return Err(Failure::Said("interrupted").into());
                 }
             }
             Ok(_) | Err(Error::Refused(_)) => return Ok(()),
-            Err(error) => return Err(said(error)),
+            Err(error) => return Err(error.into()),
         }
     }
 }
 
-fn address(session: &mut Session, out: &mut impl Write) -> Result<(), Failure> {
-    let lease = session.lease(BADGE).map_err(said)?;
+fn address(session: &mut Session, out: &mut impl Write) -> Result<(), Ended> {
+    let lease = session.lease(BADGE)?;
     writeln!(out, "address {}/{}", Dotted(lease.address), lease.prefix)?;
     if let Some(router) = lease.router {
         writeln!(out, "router {}", Dotted(router))?;
@@ -173,8 +206,8 @@ fn address(session: &mut Session, out: &mut impl Write) -> Result<(), Failure> {
     Ok(())
 }
 
-fn lookup(session: &mut Session, name: &str, out: &mut impl Write) -> Result<(), Failure> {
-    let found = session.resolve(BADGE, name).map_err(said)?;
+fn lookup(session: &mut Session, name: &str, out: &mut impl Write) -> Result<(), Ended> {
+    let found = session.resolve(BADGE, name)?;
     for &address in found.addresses() {
         writeln!(out, "{}", Dotted(address))?;
     }
@@ -182,20 +215,20 @@ fn lookup(session: &mut Session, name: &str, out: &mut impl Write) -> Result<(),
 }
 
 /// The address `host` is or has.
-fn find(session: &mut Session, host: &str) -> Result<Ipv4Addr, Failure> {
+fn find(session: &mut Session, host: &str) -> Result<Ipv4Addr, Ended> {
     if let Some(address) = http::address(host) {
         return Ok(address);
     }
-    let found = session.resolve(BADGE, host).map_err(said)?;
-    found.addresses().first().copied().ok_or(said(Error::Refused(Status::NoName)))
+    let found = session.resolve(BADGE, host)?;
+    found.addresses().first().copied().ok_or(Ended::Net(Error::Refused(Status::NoName)))
 }
 
-fn ping(session: &mut Session, host: &str, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+fn ping(session: &mut Session, host: &str, interrupt: u64, out: &mut impl Write) -> Result<(), Ended> {
     let address = find(session, host)?;
     let mut answers = 0;
     for number in 1..=PINGS {
         if number > 1 && wait_until(interrupt, 0, clock() + 1_000_000_000).is_ok() {
-            return Err(Failure::Said("interrupted"));
+            return Err(Failure::Said("interrupted").into());
         }
         match session.ping(BADGE, address, number, b"nacre ping") {
             Ok(ms) => {
@@ -205,26 +238,29 @@ fn ping(session: &mut Session, host: &str, interrupt: u64, out: &mut impl Write)
             // Nobody there on this network: said of the second at once, since the
             // first asked.
             Err(Error::Refused(status)) if status == Status::Timeout || status == Status::Unreachable && number > 1 => writeln!(out, "{} did not answer", Dotted(address))?,
-            Err(error) => return Err(said(error)),
+            Err(error) => return Err(error.into()),
         }
     }
     writeln!(out, "{answers} of {PINGS} answered")?;
     Ok(())
 }
 
-fn fetch(session: &mut Session, url: &str, path: &str, files: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
-    let url = http::parse_url(url).map_err(|error| {
+fn parse(url: &str) -> Result<Url<'_>, Failure> {
+    http::parse_url(url).map_err(|error| {
         Failure::Said(match error {
             UrlError::Secure => "https is not supported",
             UrlError::Malformed => "not a URL this understands; http://host/path",
             UrlError::TooLong => "too long a URL",
         })
-    })?;
+    })
+}
+
+fn fetch(session: &mut Session, url: &Url<'_>, path: &str, files: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Ended> {
     let address = find(session, url.host)?;
     let mut request = [0; http::MAX_REQUEST];
-    let len = http::request(&url, &mut request).ok_or(Failure::Said("too long a URL"))?;
-    let (socket, _) = session.connect_within(BADGE, (address, url.port), CONNECT_MS).map_err(said)?;
-    session.send(socket, &request[..len], SILENCE_MS).map_err(said)?;
+    let len = http::request(url, &mut request).ok_or(Failure::Said("too long a URL"))?;
+    let (socket, _) = session.connect_within(BADGE, (address, url.port), CONNECT_MS)?;
+    session.send(socket, &request[..len], SILENCE_MS)?;
     // Nothing is made on the disk before there is something to put there.
     let mut response = Response::new();
     let mut incoming = None;
@@ -256,28 +292,28 @@ fn receive<'a>(
     files: u64,
     interrupt: u64,
     incoming: &mut Option<Incoming<'a>>,
-) -> Result<(), Failure> {
+) -> Result<(), Ended> {
     let too_large = Failure::Said("it is larger than 16 MiB");
     let give_up = clock().saturating_add(FETCH_NS);
     let mut heard = clock();
     let mut piece = [0; 2048];
     loop {
         if wait_until(interrupt, 0, 0).is_ok() {
-            return Err(Failure::Said("interrupted"));
+            return Err(Failure::Said("interrupted").into());
         }
         let now = clock();
         if now > give_up || now.saturating_sub(heard) > SILENCE_MS * 1_000_000 {
-            return Err(Failure::Said("nothing more came for too long"));
+            return Err(Failure::Said("nothing more came for too long").into());
         }
-        let got = match session.read(socket, &mut piece, LOOK_MS).map_err(said)? {
+        let got = match session.read(socket, &mut piece, LOOK_MS)? {
             None => continue,
-            Some(0) => return response.end().map_err(said_of_answer),
+            Some(0) => return Ok(response.end().map_err(said_of_answer)?),
             Some(got) => got,
         };
         heard = clock();
         let content = response.take(&piece[..got]).map_err(said_of_answer)?;
         if response.length().is_some_and(|length| length > FETCH_MOST) {
-            return Err(too_large);
+            return Err(too_large.into());
         }
         if !content.is_empty() {
             let incoming = match incoming {
@@ -285,7 +321,7 @@ fn receive<'a>(
                 None => incoming.insert(Incoming::start(path, files)?),
             };
             if incoming.written + content.len() as u64 > FETCH_MOST {
-                return Err(too_large);
+                return Err(too_large.into());
             }
             incoming.write(content)?;
         }

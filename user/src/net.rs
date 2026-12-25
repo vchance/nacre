@@ -413,6 +413,7 @@ impl Session {
 
     /// The completion for `tag`, waiting until `deadline`.
     fn complete(&mut self, tag: u64, deadline: u64) -> Result<Descriptor, Error> {
+        let mut gone = false;
         loop {
             if let Some(d) = self.answers.take(tag) {
                 return Ok(d);
@@ -427,6 +428,11 @@ impl Session {
                 }
                 Ok(None) => {}
                 Err(_) => return Err(self.broken()),
+            }
+            // Nothing has come, and nothing will: the instance was seen to be
+            // gone, and the ring has been looked at since.
+            if gone {
+                return Err(Error::Restarted);
             }
             // Say we are going to sleep, look once more, then sleep.
             let _ = self.region.store_at(Word::ClientWake.offset(), 1, Relaxed);
@@ -445,10 +451,12 @@ impl Session {
                 Ok(None) => {}
                 Err(_) => return Err(self.broken()),
             }
-            // Nothing has come, and nothing will if the instance is gone.
+            // An instance that is gone may have answered just before it went:
+            // the ring is looked at once more.
             if self.stop.is_some() && self.is_lost() {
                 let _ = self.region.store_at(Word::ClientWake.offset(), 0, Relaxed);
-                return Err(Error::Restarted);
+                gone = true;
+                continue;
             }
             let until = match self.stop {
                 Some(_) => deadline.min(clock().saturating_add(100_000_000)),
@@ -776,7 +784,8 @@ impl Session {
     }
 
     /// The address, router and resolvers the service has; `Refused(NoLease)`
-    /// while DHCP has not finished. `grant` must be one this session holds
+    /// while DHCP has not finished, `Refused(Down)` while there is neither an
+    /// address nor a link to ask for one over. `grant` must be one this session holds
     /// that allows something.
     pub fn lease(&mut self, grant: u64) -> Result<Lease, Error> {
         let tag = self.tag();

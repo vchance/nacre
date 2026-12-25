@@ -573,6 +573,11 @@ def make_stick(kernel=None, stick=None, options=None):
     stick = stick or STICK
     with open(kernel, "rb") as f:
         data = f.read()
+    # Every x86 kernel that is booted passes here, and the laptop stick's: only
+    # the test build may hold its hooks.
+    marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
+    if marks and kernel != in_nvme_target(X86_KERNEL, "shellcrash"):
+        raise SystemExit(f"{kernel} carries the test build's {marks}")
     os.makedirs(OUT, exist_ok=True)
     disk = gpt_disk(fat32_volume(data, SECTORS - FIRST_LBA - 33 - 1, options))
     with open(stick, "wb") as f:
@@ -3138,9 +3143,15 @@ class Web:
         self.listener.close()
 
 
-# How long after a fault of `net` the shell may take to say so: well under any
-# of its deadlines, the shortest of which under a command is 10 s.
-LOST_S = 8
+# How long after a fault of `net` the shell may take to say so: under the
+# shortest deadline a request has (`lease`, 5 s; `ping` 10 s; user/src/net.rs).
+# Only the fetch step proves that the doorbell is looked at while a request
+# waits: a `ping` sleeps between its requests, and a fault that comes then is
+# found by the next one's signal to the doorbell.
+LOST_S = 4
+# How long a command that has nothing to wait for may take: under the shell's
+# wait for an address, 10 s.
+NO_WAIT_S = 5
 
 # What only the test build `shell-net-crash` may hold.
 CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
@@ -3266,7 +3277,9 @@ def run_shell_restart(machine, name, log, timeout):
             return ([], ("wait", check))
 
         if case == "net":
-            script += crash(1) + [
+            # Two seconds to type the command and open its session before the
+            # fault; the ping itself takes three.
+            script += crash(2) + [
                 ([], "ping 10.0.2.2\r"), fault(2), ([lost, "> "], None), soon(2),
             ] + restarted(2) + [([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], None)]
         # Under a fetch: the fault is asked for first, and comes while the
@@ -3335,8 +3348,56 @@ def run_shell_restart(machine, name, log, timeout):
     problems += check_memory(text, machine["ram"]) + host_check(disk)
     for path, body in wanted.items():
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, path, body)]
+    if case == "net":
+        more, found = run_no_address(machine, command, log + ".quiet", timeout)
+        text += "\n===== no DHCP server =====\n" + more
+        problems += found
     os.remove(disk)
     return text, problems
+
+
+def run_no_address(machine, command, log, timeout):
+    """A boot of `command` on a network where nothing answers, and then with the
+    link taken down: what the shell says without an address, and how soon."""
+    at = command.index("-netdev") + 1
+    command = command[:at] + ["hubport,id=n0,hubid=0"] + command[at + 1:]
+    problems, started = [], []
+
+    def timed(typed, said, least, most):
+        def check():
+            took = time.monotonic() - started[-1]
+            if not least <= took <= most:
+                problems.append(f"without an address, '{said}' took {took:.1f} s")
+            return True
+        return [([], ("wait", lambda: started.append(time.monotonic()) or True)), ([], typed + "\r"),
+                ([said, "> "], None), ([], ("wait", check))]
+
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            monitor = Monitor(path, process)
+            script = [(["nacre shell; type help", "> "], None)]
+            # A URL that cannot be fetched, with no address to wait for.
+            script += timed("fetch https://10.0.2.2/ target", "https is not supported", 0, NO_WAIT_S)
+            # There is none: the wait is there.
+            script += timed("network", "this machine has no address yet", 9, 15)
+            script += [([], ("wait", lambda: monitor.command("set_link n0 off") or True)),
+                       (["net: link down"], None)]
+            script += timed("ping 10.0.2.2", "the network cable is out", 0, NO_WAIT_S)
+            problem = type_script(process, log, timeout, script=script)
+        except OSError as error:
+            problem = f"the monitor failed: {error}"
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    os.remove(log)
+    problems += [f"without an address: {problem}"] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    return text, problems + check_memory(text, machine["ram"])
 
 
 def run_shell_net(machine, name, log, timeout):
@@ -3420,7 +3481,7 @@ def run_shell_net(machine, name, log, timeout):
         (["fetched 5000 bytes", "> "], f"fetch {at}/last .incoming-x\r"),
         (["are for files on their way", "> "], None),
     ]
-    text, problems = "", [f"the kernel carries the test build's '{m}'" for m in crash_marks("shellnet")]
+    text, problems = "", []
     try:
         with open(log, "wb") as out:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
