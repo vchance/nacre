@@ -35,6 +35,12 @@ const RANGES: u64 = 3;
 const BUFFER_AT: usize = 0x4000_b000_0000;
 /// The most pages one client's buffer, and so one transfer, may be.
 const MAX_PAGES: u64 = nacre_blk::SESSION_PAGES;
+/// From one partition's buffer to the next.
+const WINDOW_STRIDE: usize = 0x20_0000;
+/// The most of it a buffer may take. Nothing is ever mapped after that, so
+/// that a larger object is found there.
+const WINDOW: usize = MAX_PAGES as usize * PAGE;
+const _: () = assert!(WINDOW < WINDOW_STRIDE);
 /// How long one call to the driver may take: longer than any wait the driver makes.
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 const PAGE: usize = 4096;
@@ -240,8 +246,10 @@ fn open_client(
     if let Some(old) = session.take() {
         let _ = delete(old.slot);
     }
-    let at = 0x4000_e000_0000 + index * 0x20_0000;
-    if map(slot, at).is_err() {
+    let at = 0x4000_e000_0000 + index * WINDOW_STRIDE;
+    // SAFETY: after this partition's window nothing is mapped but the rest of
+    // this object, if it has one.
+    if map(slot, at).is_err() || unsafe { guarded::reaches_past(at, WINDOW) } {
         let _ = delete(slot);
         return (answer::INVALID, [0; 4]);
     }

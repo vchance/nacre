@@ -415,6 +415,21 @@ pub unsafe fn copy_in(from: *const u8, into: &mut [u8]) -> Result<(), Lost> {
     unsafe { copy(into.as_mut_ptr(), from, into.len()) }
 }
 
+/// Whether the memory object just mapped at `at` is longer than `window`
+/// bytes. `map` maps the whole object, whatever its owner claims of it, and
+/// tells no program its size: a byte past the window that reads is the
+/// object's. A server asks before it uses a client's buffer, and refuses one
+/// that reaches past its window by deleting it.
+///
+/// # Safety
+/// As `copy`: nothing is mapped at `at + window` but what is left of that
+/// object, if anything.
+pub unsafe fn reaches_past(at: usize, window: usize) -> bool {
+    let mut past = [0u8; 1];
+    // SAFETY: the caller's promise; the copy is the guarded one.
+    unsafe { copy_in((at + window) as *const u8, &mut past) }.is_ok()
+}
+
 /// Writes `from` to shared memory at `to`.
 ///
 /// # Safety
