@@ -2256,7 +2256,9 @@ def run_usb_disk(machine, name, log, timeout):
             def until(pattern, count=1):
                 while True:
                     text = log_text(log)
-                    found = re.findall(pattern, text, re.MULTILINE)
+                    # Whole lines only: `$` also matches in the middle of one
+                    # that is still being printed.
+                    found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
                     if len(found) >= count:
                         return found
                     stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk): WRONG.*$", text, re.MULTILINE)
@@ -2372,7 +2374,9 @@ def run_usb(machine, name, log, timeout):
                 """The matches of `pattern`, once there are `count` of them."""
                 while True:
                     text = log_text(log)
-                    found = re.findall(pattern, text, re.MULTILINE)
+                    # Whole lines only: `$` also matches in the middle of one
+                    # that is still being printed.
+                    found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
                     if len(found) >= count:
                         return found
                     stop = PANIC.search(text) or re.search(r"^root: WRONG.*$|^xhci: WRONG.*$", text, re.MULTILINE)
