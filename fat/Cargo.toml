@@ -3,7 +3,10 @@ name = "nacre-fat"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "FAT32 for the EFI system partition (docs/fat.md). No unsafe, no system calls, no_std with alloc."
+description = "FAT32 over a block device (docs/fat.md). No unsafe, no system calls, no_std with alloc."
+
+[dependencies]
+nacre-gpt = { path = "../gpt" }
 
 [lib]
 bench = false

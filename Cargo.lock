@@ -367,6 +367,9 @@ dependencies = [
 [[package]]
 name = "nacre-fat"
 version = "0.1.0"
+dependencies = [
+ "nacre-gpt",
+]
 
 [[package]]
 name = "nacre-files"

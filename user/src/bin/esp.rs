@@ -8,11 +8,8 @@
 
 extern crate alloc;
 
-use alloc::vec;
-use alloc::vec::Vec;
-
 use nacre_blk::{answer, op};
-use nacre_fat::{install, read};
+use nacre_fat::{Device, Fault, Volume};
 use user::{allocate, call, clock, map, println, Message};
 
 const ENDPOINT: u64 = 0;
@@ -22,6 +19,8 @@ const PATIENCE_NS: u64 = nacre_blk::ESP_CALL_WAIT_NS;
 const PAGE: usize = 4096;
 const BOOT: &[&str] = &["EFI", "BOOT", "BOOTX64.EFI"];
 const OTHER: &[&str] = &["EFI", "BOOT", "BOOTB.EFI"];
+/// The most of a boot file this program reads: more than the test volume holds.
+const BOOT_LIMIT: usize = 64 * 1024;
 
 user::program!(main);
 
@@ -32,11 +31,61 @@ fn main(_argument: usize) {
     }
 }
 
+/// The session on the EFI partition, one page of it at a time.
+struct Partition {
+    blocks: u64,
+    block: usize,
+}
+
+impl Device for Partition {
+    fn block_bytes(&self) -> usize {
+        self.block
+    }
+
+    fn blocks(&self) -> u64 {
+        self.blocks
+    }
+
+    fn read(&mut self, block: u64, into: &mut [u8]) -> Result<(), Fault> {
+        let mut at = block;
+        for page in into.chunks_mut(PAGE) {
+            let count = (page.len() / self.block) as u64;
+            ask(op::READ, [at, count, 0, 0])?;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            for (i, byte) in page.iter_mut().enumerate() {
+                *byte = read_byte(AT + i);
+            }
+            at += count;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, from: &[u8]) -> Result<(), Fault> {
+        let mut at = block;
+        for page in from.chunks(PAGE) {
+            let count = (page.len() / self.block) as u64;
+            for (i, &byte) in page.iter().enumerate() {
+                write_byte(AT + i, byte);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            ask(op::WRITE, [at, count, 0, 0])?;
+            at += count;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Fault> {
+        ask(op::FLUSH, [0; 4])
+    }
+}
+
 fn run() -> Result<(), &'static str> {
     let info = call_ok(&Message::new(op::INFO, [0; 4]), "info failed")?;
     let blocks = info.words[0];
-    let logical = info.words[1] as usize;
-    if logical != 512 || blocks == 0 || blocks > 256 {
+    let block = info.words[1] as usize;
+    // The partition this program updates is the test volume, and no other: a
+    // larger one is somebody's.
+    if block != 512 || blocks == 0 || blocks > 256 {
         return Err("the EFI partition is not the volume this program updates");
     }
     let buffer = allocate(1).map_err(|_| "could not allocate the buffer")?;
@@ -44,56 +93,24 @@ fn run() -> Result<(), &'static str> {
     map(buffer, AT).map_err(|_| "could not map the buffer")?;
     let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
     call_ok(&open, "open failed")?;
-    let mut volume = read_partition(blocks, logical)?;
-    let original = read(&volume, BOOT).map_err(|_| "the boot file is not on the partition")?;
-    install(&mut volume, OTHER, b"boot-b").map_err(|_| "could not install the other copy")?;
-    if read(&volume, BOOT).map_err(|_| "the boot file is not on the partition")? != original {
-        return Err("installing the other copy changed the boot file");
+    let mut partition = Partition { blocks, block };
+    let mut volume = Volume::open(&mut partition).map_err(|_| "the partition holds no FAT32 volume")?;
+    let original = volume.read(BOOT, BOOT_LIMIT).map_err(|_| "the boot file is not on the partition")?;
+    volume.install(OTHER, b"boot-b").map_err(|_| "could not install the other copy")?;
+    // Opened again: what is read now comes from the disk.
+    let mut stored = Volume::open(&mut partition).map_err(|_| "the volume did not survive the update")?;
+    if stored.read(BOOT, BOOT_LIMIT).ok().as_deref() != Some(original.as_slice()) {
+        return Err("the boot file did not survive the update");
     }
-    write_partition(&volume, logical)?;
-    let stored = read_partition(blocks, logical)?;
-    if read(&stored, BOOT).ok().as_deref() != Some(original.as_slice()) {
-        return Err("the boot file did not survive being written back");
-    }
-    if read(&stored, OTHER).ok().as_deref() != Some(b"boot-b".as_slice()) {
-        return Err("the other copy was not written back");
+    if stored.read(OTHER, BOOT_LIMIT).ok().as_deref() != Some(b"boot-b".as_slice()) {
+        return Err("the other copy was not written");
     }
     println!("esp: the boot file is unchanged and the other copy is installed");
     Ok(())
 }
 
-fn read_partition(blocks: u64, logical: usize) -> Result<Vec<u8>, &'static str> {
-    let per = (PAGE / logical) as u64;
-    let mut volume = vec![0u8; blocks as usize * logical];
-    let mut at = 0u64;
-    while at < blocks {
-        let count = (blocks - at).min(per);
-        call_ok(&Message::new(op::READ, [at, count, 0, 0]), "read failed")?;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        let offset = at as usize * logical;
-        for i in 0..count as usize * logical {
-            volume[offset + i] = read_byte(AT + i);
-        }
-        at += count;
-    }
-    Ok(volume)
-}
-
-fn write_partition(volume: &[u8], logical: usize) -> Result<(), &'static str> {
-    let per = PAGE / logical;
-    let blocks = volume.len() / logical;
-    let mut at = 0usize;
-    while at < blocks {
-        let count = (blocks - at).min(per);
-        for i in 0..count * logical {
-            write_byte(AT + i, volume[at * logical + i]);
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        call_ok(&Message::new(op::WRITE, [at as u64, count as u64, 0, 0]), "write failed")?;
-        at += count;
-    }
-    call_ok(&Message::new(op::FLUSH, [0; 4]), "flush failed")?;
-    Ok(())
+fn ask(label: u32, words: [u64; 4]) -> Result<(), Fault> {
+    call_ok(&Message::new(label, words), "").map(|_| ()).map_err(|_| Fault)
 }
 
 fn call_ok(message: &Message, what: &'static str) -> Result<Message, &'static str> {
