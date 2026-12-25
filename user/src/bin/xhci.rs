@@ -445,6 +445,10 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
                 owed_since = clock();
             }
         }
+        // A doorbell whose call can no longer come.
+        for n in (0..SESSIONS).filter(|&n| !sessions.awaits(n)) {
+            owed &= !doorbell_bit(n);
+        }
         if owed != 0 {
             answer_calls(&mut bus, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed);
             // A class driver that rang and did not call.

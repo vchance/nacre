@@ -83,6 +83,8 @@ struct Place {
     badge: u64,
     device: DeviceId,
     interface: u8,
+    /// An `ATTACH` was taken: no other follows.
+    attached: bool,
     /// `UNBIND` came: the place is freed once the session's memory is.
     unbound: bool,
     open: Option<Open>,
@@ -105,10 +107,10 @@ impl Sessions {
         self.places.iter().position(|p| p.as_ref().is_some_and(|p| p.badge == badge && !p.unbound))
     }
 
-    /// Whether place `n` is bound and not attached: a signal of its doorbell
-    /// announces its `ATTACH`.
+    /// Whether place `n` is bound and was never attached: a signal of its
+    /// doorbell announces its `ATTACH`.
     pub fn awaits(&self, n: usize) -> bool {
-        self.places[n].as_ref().is_some_and(|p| p.open.is_none() && !p.unbound)
+        self.places[n].as_ref().is_some_and(|p| !p.attached && !p.unbound)
     }
 
     pub fn bind(&mut self, bus: &Bus<'_>, words: [u64; 4]) -> Message {
@@ -132,7 +134,7 @@ impl Sessions {
         let Some(n) = self.places.iter().position(Option::is_none) else {
             return answer(link::FULL, 0);
         };
-        self.places[n] = Some(Place { badge, device: id, interface, unbound: false, open: None });
+        self.places[n] = Some(Place { badge, device: id, interface, attached: false, unbound: false, open: None });
         answer(link::OK, n as u64)
     }
 
@@ -162,7 +164,7 @@ impl Sessions {
         };
         let complete = message.slots.iter().all(|&s| s != NO_SLOT);
         let claimed = [RING_PAGES as u64, POOL_PAGES as u64, POOL_PAGES as u64, 0];
-        let Some(place) = self.places[n].as_ref().filter(|p| p.open.is_none() && complete && message.words == claimed)
+        let Some(place) = self.places[n].as_ref().filter(|p| !p.attached && complete && message.words == claimed)
         else {
             drop_lent();
             return answer(link::BAD);
@@ -224,6 +226,7 @@ impl Sessions {
 
     fn opened(&mut self, n: usize, session: SessionId, ring: Region, server: Server<NoBell>, caps: [u64; 4]) {
         if let Some(place) = &mut self.places[n] {
+            place.attached = true;
             place.open = Some(Open {
                 session,
                 ring,
