@@ -123,7 +123,14 @@ impl<H: Host> Locked<'_, '_, H> {
         let address = u32::try_from(address).map_err(|_| status::INVALID)?;
         let mark = H::pci_quality(address)?;
         self.claimable(d, Claim::Function(address), destination)?;
-        if !H::pci_prepare(address) {
+        if let Err(why) = H::pci_prepare(address) {
+            self.s.log(format_args!(
+                "pci {:04x}:{:02x}:{:02x}.{}: claim refused: {why}",
+                address >> 16,
+                (address >> 8) & 0xff,
+                (address >> 3) & 0x1f,
+                address & 7,
+            ));
             return Err(status::NOT_PERMITTED);
         }
         // Only making the object can fail from here (`NO_MEMORY`); the port

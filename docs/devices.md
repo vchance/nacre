@@ -57,7 +57,10 @@ architectures (SMMU on AArch64, VT-d or AMD-Vi on x86). This includes
 Built for Intel VT-d on x86-64 (docs/iommu.md sections 11 and 12): a program
 with the device control takes a PCI function with `PCI_CLAIM`, which the
 kernel grants only if its rule says the function is confined by a unit it
-drives (or named trusted, below); the capability's quality word says
+drives (or named trusted, below), and no other function of its device
+answers. Each of the other seven is asked, whatever the device's header says,
+at boot and at the claim; one that is hidden and does not answer cannot be
+found (docs/iommu.md 12.2). The capability's quality word says
 `CONFINED`, `WEAKER` (no interrupt remapping) or `TRUSTED`. The device then
 reaches exactly the memory objects its holder maps as windows of a DMA space
 (`DMA_CREATE`, `DMA_ATTACH`, `DMA_MAP`), and a window's memory is not reused

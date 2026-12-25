@@ -346,6 +346,9 @@ pub fn write<C: ConfigRead>(out: &mut impl Write, input: &Input<C>) -> fmt::Resu
             };
             writeln!(out, "    BAR{n}: {kind} at {:#x}", bar.address)?;
         }
+        if rule::unlisted(&seen, at) {
+            writeln!(out, "    another function of its device answers and is not listed")?;
+        }
         write!(out, "    ")?;
         if i >= input.functions_kept {
             write!(out, "past the functions the kernel keeps; else ")?;

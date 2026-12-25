@@ -113,7 +113,10 @@ struct Bus {
 /// bridge always before what is behind it.
 ///
 /// With ARI forwarding turned on in a port, functions above 7 of the device
-/// behind it would be missed; this does not look for them.
+/// behind it would be missed; this does not look for them. Nor does it look
+/// for functions 1 to 7 of a device whose function 0 is absent or does not
+/// say that it has others: that a function is listed alone does not show that
+/// it is (`iommu::rule::siblings` asks).
 pub fn enumerate(config: &impl ConfigRead, ecam: &Ecam, visit: impl FnMut(Function)) {
     walk(config, ecam, false, visit);
 }
@@ -148,7 +151,8 @@ fn walk(config: &impl ConfigRead, ecam: &Ecam, every: bool, mut visit: impl FnMu
                 let Some((mut found, multi)) = at.and_then(|at| Function::read(config, at)) else {
                     continue;
                 };
-                // Only function 0 says whether there are others.
+                // Only function 0 says whether there are others, and it may
+                // not say so (`enumerate`).
                 if function == 1 && multi {
                     functions = 8;
                 }

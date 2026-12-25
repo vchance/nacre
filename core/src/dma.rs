@@ -76,10 +76,11 @@ pub trait DmaHost: Arch {
     }
     /// Sets up what is in the path of the function at `address` before it
     /// is handed out (a root port's isolation and forwarding), once the claim
-    /// is known to succeed but for this: `false` if it could not be, and the
-    /// function is not handed out. The default is a machine where nothing is.
-    fn pci_prepare(_address: u32) -> bool {
-        false
+    /// is known to succeed but for this. If it could not be, why, for the
+    /// log, and the function is not handed out. The default is a machine where
+    /// nothing is.
+    fn pci_prepare(_address: u32) -> Result<(), &'static str> {
+        Err("this machine hands out none")
     }
     /// A program now holds the function: its memory BARs may be given out.
     /// A trusted one may master the bus from here on.
