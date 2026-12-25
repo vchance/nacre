@@ -703,7 +703,8 @@ fn reserved_memory_of_any_member_or_the_port() {
         let machine = Machine::Units { dmar: &dmar, driven: &[true], remapping: true };
         assert_eq!(boot.answer_of(machine, &Config::NONE, State::Free), refused(Reason::Reserved));
     }
-    for reserved in [(ENDPOINT, at(1, 0, 1)), (BRIDGE, at(0, 0x1d, 0))] {
+    // The port named as an endpoint covers nothing behind it, and counts.
+    for reserved in [(ENDPOINT, at(1, 0, 1)), (BRIDGE, at(0, 0x1d, 0)), (ENDPOINT, at(0, 0x1d, 0))] {
         let boot = Boot::new(&card(&[NET, XHCI]), at(1, 0, 0));
         let dmar = catch_all(Some(reserved));
         assert_eq!(boot.under(&dmar, State::Free), refused(Reason::Reserved), "{reserved:?}");
