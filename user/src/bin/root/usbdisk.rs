@@ -19,14 +19,14 @@ use user::rights::{GRANT, RECEIVE, SEND, SIGNAL};
 use user::spawn::DEEP_STACK_PAGES;
 use user::{
     allocate, call, clock, create_endpoint, create_notification, create_reply, delete, derive, destroy, domain_info,
-    map, println, receive, reply, revoke, signal, thread_create, thread_exit, thread_start, thread_stop, wait_until, Error,
+    map, println, receive, reply, signal, thread_create, thread_exit, thread_start, thread_stop, wait_until, Error,
     Message, BUDGET,
 };
 
 use super::super::{give, start_on_kept, Boot};
 use super::Xhci;
 
-#[cfg(feature = "usb-write")]
+#[cfg(feature = "usb-write-test")]
 #[path = "usbwrite.rs"]
 mod write;
 
@@ -84,7 +84,7 @@ pub(super) struct Running {
     large: u64,
     supervisor: u64,
     /// The write build's: the client that may write.
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "usb-write-test")]
     writer: u64,
     pub blocks: u64,
     pub block_size: u64,
@@ -200,6 +200,8 @@ pub(super) enum Begun {
     Again,
     /// The stick is not there.
     Gone,
+    /// The bind was refused or no driver could be started.
+    Failed,
 }
 
 /// The clients of a driver whose capabilities are made, beside the first. The
@@ -212,7 +214,7 @@ pub(super) enum Clients {
     /// restart test.
     Read,
     /// With the one that may write.
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "usb-write-test")]
     Writer,
 }
 
@@ -232,7 +234,10 @@ pub(super) fn begin(
         OK => place_of(answered.words[0])?,
         GONE => return Ok(Begun::Gone),
         FULL | BIND_AGAIN => return Ok(Begun::Again),
-        _ => return Err("xhci refused the BIND"),
+        _ => {
+            println!("root: usb: xhci refused the BIND");
+            return Ok(Begun::Failed);
+        }
     };
     let clients = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
     let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
@@ -243,7 +248,7 @@ pub(super) fn begin(
     let other = other_badged(OTHER)?;
     let large = other_badged(LARGE)?;
     let supervisor = other_badged(nacre_blk::SHUTDOWN_BADGE)?;
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "usb-write-test")]
     let writer = if others == Clients::Writer { badged(nacre_blk::WRITER_BADGE)? } else { none };
     let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
     let doorbell = derive(xhci.bell, SIGNAL, doorbell_bit(place)).map_err(|_| "no doorbell")?;
@@ -263,7 +268,10 @@ pub(super) fn begin(
     }
     let Some((domain, budget)) = started else {
         unbind(xhci, badge)?;
-        return Err("usbdisk did not start");
+        for slot in [client, other, large, supervisor, report].into_iter().filter(|&s| s != none) {
+            delete(slot).map_err(|_| "could not delete")?;
+        }
+        return Ok(Begun::Failed);
     };
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
     let running = Running {
@@ -275,7 +283,7 @@ pub(super) fn begin(
         other,
         large,
         supervisor,
-        #[cfg(feature = "usb-write")]
+        #[cfg(feature = "usb-write-test")]
         writer,
         blocks: 0,
         block_size: 0,
@@ -351,6 +359,7 @@ fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64, clients: Clients
         Begun::Starting(starting) => starting,
         Begun::Again => return Ok(Served::Again),
         Begun::Gone => return Ok(Served::Gone),
+        Begun::Failed => return Ok(Served::Refused),
     };
     loop {
         match starting.poll()? {
@@ -402,7 +411,10 @@ fn unbind(xhci: &Xhci, badge: u64) -> Result<(), &'static str> {
         if label == OK {
             return Ok(());
         }
-        expect(label == BIND_AGAIN, "xhci refused the UNBIND")?;
+        if label != BIND_AGAIN {
+            println!("root: usb: xhci refused the UNBIND; the driver is ended all the same");
+            return Ok(());
+        }
         if clock() >= give_up {
             println!("root: usb: a session is not released yet; its driver is ended all the same");
             return Ok(());
@@ -422,7 +434,7 @@ pub(super) fn end(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
 /// Ends a `usbdisk` whose `xhci` is gone: nothing to unbind.
 pub(super) fn reap(running: Running) -> Result<(), &'static str> {
     destroy(running.budget).map_err(|_| "could not destroy usbdisk's budget")?;
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "usb-write-test")]
     if running.writer != u64::from(user::NO_SLOT) {
         delete(running.writer).map_err(|_| "could not delete")?;
     }
@@ -434,6 +446,14 @@ pub(super) fn reap(running: Running) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A check of the test that failed: said, for the script, and no more. Only a
+/// call of the root task's own that fails ends USB.
+fn said(checked: Result<(), &'static str>) {
+    if let Err(what) = checked {
+        println!("root: usbdisk: CHECK FAILED: {what}");
+    }
+}
+
 /// The stick left the list: `usbdisk` ends by itself, its clients are told.
 pub(super) fn left(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
     let give_up = clock().saturating_add(LEFT_NS);
@@ -442,7 +462,7 @@ pub(super) fn left(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
         sleep(10_000_000);
     }
     if ended() {
-        not_served(running.client)?;
+        said(not_served(running.client));
         end(xhci, running)?;
         println!("root: usbdisk: ended with the stick gone");
     } else {
@@ -735,6 +755,7 @@ fn into(endpoint: u64, pool: u32, offset: u64) -> ring::Descriptor {
 
 /// A session the root task lays out itself, as a class driver would.
 pub(super) struct Raw {
+    #[cfg_attr(not(feature = "usb-crash-test"), allow(dead_code))]
     badge: u64,
     session: u64,
     doorbell: u64,
@@ -807,6 +828,16 @@ impl Raw {
 /// session itself, for the interface `usbdisk` gets next. Nothing is moved.
 fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str> {
     let (mut raw, _) = Raw::bind(xhci, record, badge)?;
+    let refused = wrong(&mut raw, xhci, record, badge);
+    // Whatever it came to, nothing stays bound.
+    unbind(xhci, badge)?;
+    raw.free()?;
+    refused?;
+    println!("root: usbdisk: a session that does wrong is refused");
+    Ok(())
+}
+
+fn wrong(raw: &mut Raw, xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str> {
     let device = u64::from(record.port) | u64::from(record.generation) << 32;
     let twice = xhci.call3(BIND, [badge + 1, device, u64::from(record.interface)])?;
     expect(twice.label == BAD, "one interface was bound twice")?;
@@ -830,13 +861,10 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
     // A `CLEAR` given no time has the least one, and resets no healthy device.
     let clear = ring::Descriptor { opcode: CLEAR, inline: [0x81, 0, 0, 0], ..Default::default() };
     expect(status_of(&mut client, clear, 9)? == status::OK, "a CLEAR with no time did not end")?;
-    let badge = raw.badge;
-    unbind(xhci, badge)?;
-    raw.free()?;
-    println!("root: usbdisk: a session that does wrong is refused");
     Ok(())
 }
 
+#[cfg(feature = "usb-crash-test")]
 /// For the restart test only: a second session, on the stick of the port that is not named, with a
 /// transfer under way: a bulk read that nothing was asked of, which pends.
 /// Nothing but that is sent to that stick.
@@ -858,10 +886,11 @@ pub(super) fn second_session(xhci: &Xhci, badge: u64) -> Result<Option<Raw>, &'s
     Ok(Some(raw))
 }
 
+#[cfg(feature = "usb-crash-test")]
 /// That class driver is ended in the middle of its transfer: its memory goes,
 /// with no word to `xhci` before.
 pub(super) fn end_in_transfer(xhci: &Xhci, raw: Raw) -> Result<(), &'static str> {
-    revoke(raw.ring).map_err(|_| "could not take the ring back")?;
+    user::revoke(raw.ring).map_err(|_| "could not take the ring back")?;
     sleep(100_000_000);
     unbind(xhci, raw.badge)?;
     raw.free()?;
@@ -871,7 +900,11 @@ pub(super) fn end_in_transfer(xhci: &Xhci, raw: Raw) -> Result<(), &'static str>
 
 /// A few reads of a stick that is served again, whose disk holds the script's
 /// pattern or zeros. A stick that leaves meanwhile is no failure.
-pub(super) fn check(running: &Running, buffer: u64, at: usize) -> Result<(), &'static str> {
+pub(super) fn check(running: &Running, buffer: u64, at: usize) {
+    said(reads(running, buffer, at));
+}
+
+fn reads(running: &Running, buffer: u64, at: usize) -> Result<(), &'static str> {
     let &Running { blocks, block_size, client, .. } = running;
     let per = (CLIENT_PAGES * 4096) as u64 / block_size;
     let gone = |label: u32| label == u32::MAX || label & !TOLD == answer::GONE;
@@ -904,7 +937,7 @@ fn free(buffers: &[u64]) -> Result<(), &'static str> {
 }
 
 /// The test of the stick on [`DISK_PORT`]: the driver that is left running, if
-/// the stick is still there.
+/// the stick is still there. A check that fails is said and ends the test.
 pub(super) fn test(boot: &Boot, xhci: &Xhci) -> Result<Option<Running>, &'static str> {
     let first = allocate(CLIENT_PAGES).map_err(|_| "no buffer")?;
     let other = allocate(CLIENT_PAGES).map_err(|_| "no buffer")?;
@@ -912,37 +945,48 @@ pub(super) fn test(boot: &Boot, xhci: &Xhci) -> Result<Option<Running>, &'static
     map(other, OTHER_AT).map_err(|_| "the buffer could not be mapped")?;
     let big = allocate(LARGE_PAGES).map_err(|_| "no buffer")?;
     map(big, LARGE_AT).map_err(|_| "the buffer could not be mapped")?;
+    let mut left = None;
+    let checked = tests(boot, xhci, [first, other, big], &mut left);
+    said(checked);
+    free(&[first, other, big])?;
+    Ok(left)
+}
+
+fn tests(boot: &Boot, xhci: &Xhci, buffers: [u64; 3], left: &mut Option<Running>) -> Result<(), &'static str> {
+    let [first, other, big] = buffers;
     let badge = 0x5544_0000;
     if let Some(record) = stick(xhci)? {
         refusals(xhci, &record, badge - 0x100)?;
     }
-    let (running, _) = serve_patiently(boot, xhci, badge, Clients::Read)?;
-    let Some(running) = running else {
-        free(&[first, other, big])?;
-        return Ok(None);
+    let (served, _) = serve_patiently(boot, xhci, badge, Clients::Read)?;
+    let Some(served) = served else {
+        return Ok(());
     };
+    let running = left.insert(served);
     expect(open(running.client, CLIENT_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
-    if !whole(&running, FIRST_AT, other)? {
-        free(&[first, other, big])?;
-        return Ok(Some(running));
+    if !whole(running, FIRST_AT, other)? {
+        return Ok(());
     }
 
-    large(&running, big)?;
-    checks(&running, first, other)?;
+    large(running, big)?;
+    checks(running, first, other)?;
 
     // A driver that dies and is started again, on a grant that was used: it is
     // told to ask again, which resets the device.
     let generation = running.generation;
-    end(xhci, running)?;
-    // In the write build the second driver is the one that is written to.
-    #[cfg(not(feature = "usb-write"))]
+    if let Some(running) = left.take() {
+        end(xhci, running)?;
+    }
+    // In the write test the second driver is the one that is written to.
+    #[cfg(not(feature = "usb-write-test"))]
     let clients = Clients::Read;
-    #[cfg(feature = "usb-write")]
+    #[cfg(feature = "usb-write-test")]
     let clients = Clients::Writer;
     let (again, tries) = serve_patiently(boot, xhci, badge + 0x100, clients)?;
     let Some(again) = again else {
         return Err("the stick was not there for a second driver");
     };
+    let again = left.insert(again);
     expect(tries > 1 && again.generation != generation, "a used grant was opened without a reset")?;
     expect(open(again.client, CLIENT_PAGES as u64, first) == answer::OK, "OPEN was refused by the second driver")?;
     expect(
@@ -950,9 +994,10 @@ pub(super) fn test(boot: &Boot, xhci: &Xhci) -> Result<Option<Running>, &'static
         "the second driver's read",
     )?;
     println!("root: usbdisk: a second driver was told to ask again ({tries} tries), and reads the reset stick");
-    #[cfg(feature = "usb-write")]
-    write::run(&again, big)?;
-    free(&[first, other, big])?;
+    // After every read check: one that failed has returned, and nothing is
+    // written.
+    #[cfg(feature = "usb-write-test")]
+    write::run(again, big)?;
     println!("root: usbdisk: done");
-    Ok(Some(again))
+    Ok(())
 }

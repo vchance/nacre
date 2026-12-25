@@ -1003,6 +1003,8 @@ fn a_slot_that_cannot_be_disabled_keeps_its_memory() {
     rig.fake.hang.insert(trb::DISABLE_SLOT);
     rig.fake.pull(SS);
     rig.run(3 * SEC);
+    // The program ends itself on this, and the controller is reset.
+    assert!(rig.bus.quarantined());
     assert_eq!(rig.done(), [(1, Status::Gone, 0)]);
     assert_eq!(
         rig.take(),
@@ -1649,4 +1651,66 @@ fn a_port_turned_off_before_its_device_was_seen_stays_off() {
     assert_eq!(rig.bus.devices().count(), 0, "{:?}", rig.events);
     assert!(rig.bus.port_is_off(SS));
     assert!(!rig.bus.port_off(&mut rig.fake, 0));
+}
+
+#[test]
+fn off_by_a_departure_then_empty_is_taken_up() {
+    for port in [HS, SS] {
+        let device = || if port == HS { stick_high() } else { stick_super() };
+        let mut rig = rig();
+        for _ in 0..5 {
+            rig.fake.attach(port, device());
+            rig.run(SEC);
+            rig.fake.pull(port);
+            rig.run(SEC);
+        }
+        assert!(rig.events.contains(&BusEvent::PortOff(port)), "{:?}", rig.events);
+        rig.run(20 * SEC);
+        rig.fake.attach(port, device());
+        rig.run(3 * SEC);
+        let first = rig.bus.devices().count();
+        rig.fake.pull(port);
+        rig.run(4 * SEC);
+        rig.fake.attach(port, device());
+        rig.run(3 * SEC);
+        assert_eq!(first, 1);
+    }
+}
+
+#[test]
+fn resets_by_the_program_are_counted() {
+    let mut rig = rig();
+    rig.fake.attach(SS, stick_super());
+    rig.run(SEC);
+    for n in 0..100 {
+        let Some((id, _)) = rig.bus.devices().next() else {
+            assert!(n >= 5, "no device at {n}");
+            break;
+        };
+        assert!(rig.bus.reset_device(id));
+        rig.run(SEC / 2);
+    }
+    assert!(rig.bus.port_is_off(SS));
+}
+
+#[test]
+fn a_device_that_stays_two_seconds_does_not_go_on_for_ever() {
+    let mut rig = rig();
+    for _ in 0..200 {
+        rig.fake.attach(SS, stick_super());
+        rig.run(2500 * MS);
+        rig.fake.pull(SS);
+        rig.run(200 * MS);
+    }
+    assert!(rig.bus.port_is_off(SS));
+}
+
+#[test]
+fn a_long_empty_port_turned_off_takes_a_stick_put_in_soon() {
+    let mut rig = rig();
+    assert!(rig.bus.port_off(&mut rig.fake, SS));
+    rig.run(2 * SEC);
+    rig.fake.attach(SS, stick_super());
+    rig.run(5 * SEC);
+    assert_eq!(rig.bus.devices().count(), 1);
 }

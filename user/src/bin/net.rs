@@ -81,6 +81,11 @@ const TX_POOL_AT: usize = 0x4000_6200_0000;
 /// cannot spill into the next session's place.
 const SESSION_AT: usize = 0x4001_0000_0000;
 const SESSION_SPAN: usize = 1 << 30;
+/// The most of its span a session's memory may take: its ring and the largest
+/// pool. Nothing is ever mapped after that, so that a larger object is found
+/// there.
+const SESSION_WINDOW: usize = (SESSION_RING_PAGES + MAX_POOL_PAGES) * PAGE;
+const _: () = assert!(SESSION_WINDOW < SESSION_SPAN);
 /// Waiting for `vnet`'s answer to `ATTACH` at the start.
 const ATTACH_NS: u64 = 30_000_000_000;
 /// Waiting for it after a restart of the driver: the driver is configured and
@@ -805,6 +810,13 @@ impl Net {
         };
         let base = SESSION_AT + n * SESSION_SPAN;
         if map_with_notice(memory, base, self.note, unmap(n)).is_err() {
+            return undo(self, Status::Invalid);
+        }
+        // SAFETY: after this session's window nothing is mapped but the rest of
+        // this object, if it has one.
+        if unsafe { guarded::reaches_past(base, SESSION_WINDOW) } {
+            // Deleted first, so that its unmap notice is there to be taken.
+            let _ = delete(memory);
             return undo(self, Status::Invalid);
         }
         let ring_bytes = SESSION_RING_PAGES * PAGE;

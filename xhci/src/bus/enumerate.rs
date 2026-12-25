@@ -690,6 +690,10 @@ impl Bus<'_> {
         let Some(descriptor) = current.descriptor else {
             return;
         };
+        if !self.listing(hw, current.port, sink) {
+            self.store.work.current = None;
+            return;
+        }
         let state = &mut self.store.ports[usize::from(current.port) - 1];
         let changed = state.described != 0 && state.described != current.digest;
         state.described = current.digest;

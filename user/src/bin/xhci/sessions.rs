@@ -25,7 +25,7 @@ use user::link::usb::{
 };
 use user::netserve::NoBell;
 use user::{
-    allocate, delete, derive, dma_map, dma_unmap, guarded, map_with_notice, println, rights, Message, NEVER, NO_SLOT,
+    allocate, delete, derive, dma_map, dma_unmap, guarded, map_with_notice, rights, Message, NEVER, NO_SLOT,
 };
 
 use super::{Log, PAGE};
@@ -102,14 +102,11 @@ pub struct Sessions {
     /// The DMA space, and the notification the unmap notices go to.
     space: u64,
     note: u64,
-    /// Pairs of windows that sessions never released left mapped, a bit each:
-    /// not used again.
-    lost: u32,
 }
 
 impl Sessions {
     pub fn new(space: u64, note: u64) -> Sessions {
-        Sessions { places: [const { None }; SESSIONS], space, note, lost: 0 }
+        Sessions { places: [const { None }; SESSIONS], space, note }
     }
 
     /// The place bound to `badge`.
@@ -195,7 +192,7 @@ impl Sessions {
             drop_lent();
             return answer(link::GONE);
         };
-        let used = self.places.iter().flatten().filter_map(|p| p.open.as_ref()).fold(self.lost, |m, o| m | 1 << o.window);
+        let used = self.places.iter().flatten().filter_map(|p| p.open.as_ref()).fold(0u32, |m, o| m | 1 << o.window);
         let window = used.trailing_ones();
         if window >= u32::BITS {
             drop_lent();
@@ -475,18 +472,14 @@ impl Sessions {
                 if !open.gone {
                     continue;
                 }
-                // `Released` comes before `SessionGone`: without it the slot
-                // could not be disabled and the controller may write the pools
-                // for as long as it runs. Their windows are left as they are
-                // and not used again; the place is.
-                if open.released {
-                    let iova = IOVA + u64::from(open.window) * APART as u64;
-                    let _ = dma_unmap(self.space, iova);
-                    let _ = dma_unmap(self.space, iova + WINDOW as u64);
-                } else {
-                    self.lost |= 1 << open.window;
-                    println!("xhci: the controller kept a session's memory; its place is used again");
+                // `Released` comes before `SessionGone`. Without it the slot could
+                // not be disabled, and this program ends.
+                if !open.released {
+                    continue;
                 }
+                let iova = IOVA + u64::from(open.window) * APART as u64;
+                let _ = dma_unmap(self.space, iova);
+                let _ = dma_unmap(self.space, iova + WINDOW as u64);
                 for slot in open.caps {
                     let _ = delete(slot);
                 }

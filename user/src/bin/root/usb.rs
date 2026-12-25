@@ -14,7 +14,8 @@ use super::Boot;
 mod disk;
 #[path = "usbsupervise.rs"]
 mod supervise;
-#[path = "usbtest.rs"]
+#[cfg_attr(feature = "usb-crash-test", path = "usbtest.rs")]
+#[cfg_attr(not(feature = "usb-crash-test"), path = "usbnotest.rs")]
 mod test;
 
 /// A serial bus controller for USB with the xHCI programming interface.

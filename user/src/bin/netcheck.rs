@@ -22,9 +22,12 @@ use nacre_net::grant::{role, Prefix, Range, Spec};
 use nacre_net::proto::Status;
 use nacre_net::Ipv4Addr;
 use nacre_supervise::netkill::{self, Target};
-use user::link::net::{GRANT, KILL, REATTACH};
+use user::link::net::{COMPLETE, GRANT, KILL, MAX_POOL_PAGES, MIN_POOL_PAGES, OPEN, REATTACH, RING_PAGES, SUBMIT};
+use user::rights::{READ, SIGNAL, WRITE};
 use user::net::{Child, Error, Grant, Session};
-use user::{clock, println, signal, slots, wait_until, create_notification, BUDGET};
+use user::{
+    allocate, call, clock, create_notification, delete, derive, map, println, signal, slots, wait_until, Message, BUDGET,
+};
 
 user::program!(main);
 
@@ -210,6 +213,35 @@ fn run_dhcp() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The service takes a session's memory up to the largest a session can be
+/// (ring and pool), and refuses a page more, whatever pool is claimed of it,
+/// leaving its place as it was.
+fn session_memory(root: &Grant) -> Result<(), &'static str> {
+    const PAGE: usize = 4096;
+    const AT: usize = 0x4000_d000_0000;
+    root.open(MAX_POOL_PAGES).and_then(|s| s.close(root)).map_err(|_| "a session of the largest pool")?;
+    let memory = allocate(RING_PAGES + MAX_POOL_PAGES + 1).map_err(|_| "no memory for an oversized session")?;
+    map(memory, AT).map_err(|_| "could not map the oversized memory")?;
+    // A good ring, so that only the size is wrong.
+    // SAFETY: the pages just mapped writable at `AT`.
+    let region = unsafe { ring::Region::new(AT as *mut u8, RING_PAGES * PAGE) }.map_err(|_| "no ring region")?;
+    ring::init(region, SUBMIT, COMPLETE).map_err(|_| "the ring could not be laid out")?;
+    let note = create_notification(BUDGET).map_err(|_| "no notification")?;
+    let wake = derive(note, SIGNAL, 1).map_err(|_| "no signal")?;
+    let lent = derive(memory, READ | WRITE, 0).map_err(|_| "could not derive")?;
+    let request = Message::new(OPEN, [MIN_POOL_PAGES as u64, 0, 0, 0]).with_capabilities(&[lent as u16, wake as u16], false);
+    let answer = call(root.endpoint(), &request, 1, clock().saturating_add(10_000_000_000)).map_err(|_| "OPEN failed")?;
+    if answer.label != Status::Invalid.code() {
+        return Err("an oversized session memory was not refused");
+    }
+    for slot in [lent, wake, note, memory] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    root.open(16).and_then(|s| s.close(root)).map_err(|_| "no session after a refused one")?;
+    println!("netcheck: a session of the largest pool was opened; memory larger than that was refused");
+    Ok(())
+}
+
 fn run() -> Result<(), &'static str> {
     let root = Grant::new(GRANT);
     let info = root.info().map_err(|_| "INFO on the root grant")?;
@@ -291,6 +323,7 @@ fn run() -> Result<(), &'static str> {
     refused("a grant the session does not hold", session.udp(info.badge, 50_000, None), Status::Denied)?;
     denied += 1;
     println!("netcheck: {denied} requests outside the grant were refused");
+    session_memory(&root)?;
 
     // A grant with no sockets can open one session and no more (it must not
     // take the session table), and is a node that costs quota.

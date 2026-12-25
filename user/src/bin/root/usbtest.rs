@@ -30,6 +30,8 @@ const PAGES: usize = 16;
 const IDLE_NS: u64 = 100_000_000;
 /// How long `xhci` is given to take a call.
 const TAKEN_NS: u64 = 500_000_000;
+/// How long a new `xhci` is watched not to serve the port that is off.
+const OFF_NS: u64 = 2_000_000_000;
 /// How often [`Test::tick`] looks.
 const TICK_NS: u64 = 2_000_000;
 /// Reads of the last driver after which a test is done.
@@ -142,6 +144,11 @@ pub(super) struct Test {
     port_off: bool,
     /// The second session has been made.
     two: bool,
+    /// Instances of `xhci` started, and, in [`usbtest::Test::Off`], when the
+    /// one after the port went off was first seen; `u64::MAX`: its port was
+    /// seen to be off still.
+    instances: u32,
+    again: u64,
     done: bool,
 }
 
@@ -173,12 +180,15 @@ impl Test {
             stuck: false,
             port_off: false,
             two: false,
+            instances: 0,
+            again: 0,
             done: false,
         }))
     }
 
     /// What the next `xhci` is started with.
     pub(super) fn xhci_flags(&mut self) -> u64 {
+        self.instances += 1;
         if self.stuck { PRETEND_STUCK } else { 0 }
     }
 
@@ -345,6 +355,23 @@ impl Test {
                         self.harm();
                         self.base = u64::MAX / 2;
                         let _ = domain_end(domain);
+                    }
+                } else if self.instances < 2 {
+                    println!("root: usb: test: xhci is ended, with the port off");
+                    let _ = domain_end(at.xhci_domain);
+                    self.instances = 2;
+                } else if self.again != u64::MAX {
+                    // The new one has been told; a stick that is still in
+                    // stays unserved.
+                    if at.disk.is_some() {
+                        println!("root: usb: test: WRONG, a new xhci serves the port that is off");
+                        return Err("the port came on");
+                    }
+                    if self.again == 0 {
+                        self.again = clock();
+                    } else if clock() >= self.again.saturating_add(OFF_NS) {
+                        self.again = u64::MAX;
+                        println!("root: usb: test: a new xhci has the port off");
                     }
                 } else if serving && reads >= 5 {
                     self.finish();

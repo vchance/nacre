@@ -54,6 +54,9 @@ ramdisk-test = []
 # alone. The kernel's `usb-write` turns it on; no
 # other build has the program or anything that sends to it.
 usb-write = ["dep:nacre-report", "nacre-usbstor/write"]
+# Test only: the root task writes the stick through `usbdisk`. The kernel's
+# `usb-write-test` turns it on.
+usb-write-test = ["usb-write"]
 
 [lib]
 path = "src/lib.rs"
