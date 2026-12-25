@@ -180,7 +180,6 @@ fn a_flood_of_nonsense_stays_in_bounds_and_leaves_nothing_down() {
         note(k.report(&bytes[..length], n).as_bytes());
     }
     note(k.release_all().as_bytes());
-    drop(note);
     assert!(down.is_empty(), "{down:?}");
 }
 
