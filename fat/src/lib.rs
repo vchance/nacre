@@ -43,20 +43,22 @@ pub fn read(volume: &[u8], path: &[&str]) -> Result<Vec<u8>, Error> {
 
 /// Writes `data` at `path`, leaving every other file's bytes as they were.
 ///
-/// The parent directory must already exist. The directory entry is updated
-/// only after the new clusters and both FAT copies are written. An existing
-/// chain for this name is freed after that update.
+/// The parent directory must already exist, and `path` must not name a
+/// directory. The directory entry is updated only after the new clusters and
+/// both FAT copies are written. An existing chain for this name is freed
+/// after that update.
 pub fn install(volume: &mut [u8], path: &[&str], data: &[u8]) -> Result<(), Error> {
     let boot = boot(volume)?;
     let (parent, name) = parent_and_name(path)?;
     let directory = find(volume, &boot, parent, true)?;
+    let slot = find_slot(volume, &boot, directory.0, &name)?;
     let chain = allocate(&boot, volume, data.len())?;
     write_data(volume, &boot, &chain, data)?;
     link(&boot, volume, &chain)?;
     let start = chain.first().copied().unwrap_or(0);
-    let previous = write_entry(volume, &boot, directory.0, &name, start, data.len() as u32)?;
-    if previous != 0 && previous != start {
-        free(&boot, volume, previous)?;
+    write_entry(volume, &slot, &name, start, data.len() as u32)?;
+    if slot.previous != 0 && slot.previous != start {
+        free(&boot, volume, slot.previous)?;
     }
     Ok(())
 }
@@ -211,18 +213,25 @@ fn lookup(volume: &[u8], boot: &Boot, directory: u32, name: &[u8; 11]) -> Result
             if entry[0] == 0x00 {
                 return Err(Error::NotFound);
             }
-            if entry[0] == 0xE5 || entry[11] == 0x0F {
-                continue;
-            }
-            if &entry[..11] == name {
-                let high = u16::from_le_bytes(entry[20..22].try_into().unwrap()) as u32;
-                let low = u16::from_le_bytes(entry[26..28].try_into().unwrap()) as u32;
+            if named(entry, name) {
                 let size = u32::from_le_bytes(entry[28..32].try_into().unwrap());
-                return Ok((high << 16 | low, size, entry[11] & 0x10 != 0));
+                return Ok((first_cluster(entry), size, entry[11] & 0x10 != 0));
             }
         }
     }
     Err(Error::NotFound)
+}
+
+/// Whether `entry` is the file or directory `name`. Deleted entries, long
+/// name entries and the volume label (attribute bit 0x08) are neither.
+fn named(entry: &[u8], name: &[u8; 11]) -> bool {
+    entry[0] != 0xE5 && entry[11] & 0x08 == 0 && &entry[..11] == name
+}
+
+fn first_cluster(entry: &[u8]) -> u32 {
+    let high = u16::from_le_bytes(entry[20..22].try_into().unwrap()) as u32;
+    let low = u16::from_le_bytes(entry[26..28].try_into().unwrap()) as u32;
+    high << 16 | low
 }
 
 fn parent_and_name<'a>(path: &'a [&str]) -> Result<(&'a [&'a str], [u8; 11]), Error> {
@@ -296,42 +305,57 @@ fn free(boot: &Boot, volume: &mut [u8], start: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes the directory entry. Returns the cluster it replaced, or 0.
-fn write_entry(
-    volume: &mut [u8],
-    boot: &Boot,
-    directory: u32,
-    name: &[u8; 11],
-    cluster: u32,
-    size: u32,
-) -> Result<u32, Error> {
-    let clusters = chain(volume, boot, directory)?;
-    for cluster_id in clusters {
-        let at = data_at(boot, cluster_id)?;
-        let bytes = volume.get(at..at + boot.cluster).ok_or(Error::Chain)?.to_vec();
-        for (index, entry) in bytes.chunks_exact(ENTRY).enumerate() {
-            let free = entry[0] == 0x00 || entry[0] == 0xE5;
-            let same = entry[0] != 0x00 && entry[0] != 0xE5 && entry[11] != 0x0F && &entry[..11] == name;
-            if !same && !free {
-                continue;
+/// Where a directory entry is to be written.
+#[derive(Clone, Copy)]
+struct Slot {
+    /// Byte offset of the entry.
+    at: usize,
+    /// First cluster of the file it replaces, or 0.
+    previous: u32,
+    /// Byte offset of the entry to clear so the directory still ends.
+    end: Option<usize>,
+}
+
+/// The entry of `name`, looked for up to the end of the directory, or the
+/// first free slot if there is none. Changes nothing.
+fn find_slot(volume: &[u8], boot: &Boot, directory: u32, name: &[u8; 11]) -> Result<Slot, Error> {
+    let mut offsets = Vec::new();
+    for cluster in chain(volume, boot, directory)? {
+        let at = data_at(boot, cluster)?;
+        volume.get(at..at + boot.cluster).ok_or(Error::Chain)?;
+        offsets.extend((at..at + boot.cluster).step_by(ENTRY));
+    }
+    let mut free = None;
+    for (i, &at) in offsets.iter().enumerate() {
+        let entry = &volume[at..at + ENTRY];
+        if entry[0] == 0x00 {
+            // What follows the end marker may be stale, in this cluster or the next.
+            let end = offsets.get(i + 1).copied();
+            return Ok(free.unwrap_or(Slot { at, previous: 0, end }));
+        }
+        if entry[0] == 0xE5 {
+            free.get_or_insert(Slot { at, previous: 0, end: None });
+        } else if named(entry, name) {
+            if entry[11] & 0x10 != 0 {
+                return Err(Error::NotFound);
             }
-            let previous = if same {
-                let high = u16::from_le_bytes(entry[20..22].try_into().unwrap()) as u32;
-                let low = u16::from_le_bytes(entry[26..28].try_into().unwrap()) as u32;
-                high << 16 | low
-            } else {
-                0
-            };
-            let mut record = [0u8; ENTRY];
-            record[..11].copy_from_slice(name);
-            record[11] = 0x20;
-            record[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
-            record[26..28].copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
-            record[28..32].copy_from_slice(&size.to_le_bytes());
-            let dest = at + index * ENTRY;
-            volume.get_mut(dest..dest + ENTRY).ok_or(Error::Chain)?.copy_from_slice(&record);
-            return Ok(previous);
+            return Ok(Slot { at, previous: first_cluster(entry), end: None });
         }
     }
-    Err(Error::Full)
+    free.ok_or(Error::Full)
+}
+
+fn write_entry(volume: &mut [u8], slot: &Slot, name: &[u8; 11], cluster: u32, size: u32) -> Result<(), Error> {
+    // The new end goes first: the directory is terminated at every step.
+    if let Some(end) = slot.end {
+        volume.get_mut(end..end + ENTRY).ok_or(Error::Chain)?.fill(0);
+    }
+    let mut record = [0u8; ENTRY];
+    record[..11].copy_from_slice(name);
+    record[11] = 0x20;
+    record[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+    record[26..28].copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
+    record[28..32].copy_from_slice(&size.to_le_bytes());
+    volume.get_mut(slot.at..slot.at + ENTRY).ok_or(Error::Chain)?.copy_from_slice(&record);
+    Ok(())
 }
