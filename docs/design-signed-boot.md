@@ -1,14 +1,16 @@
 # Signed boot on x86-64
 
-Status: **proposed** (2026-12-24). Nothing in this note is built. It is item 1
-of ARCHITECTURE.md section 12 for x86-64 and part of the gate in section 17,
-question 1 (a). AArch64 boards are not covered: what their boot ROMs verify is
-a different mechanism.
+Status: **accepted** (2026-12-24). Stages S1 to S3 are built: the options rule,
+the test and its CI jobs. S4 and S5 are not, and no real key exists. This is
+item 1 of ARCHITECTURE.md section 12 for x86-64 and part of the gate in section
+17, question 1 (a). AArch64 boards are not covered: what their boot ROMs verify
+is a different mechanism.
 
 Written against `c349a61` (`master`). Claims about the code cite `file:line` at
-that commit. Claims about firmware or tools that were not checked against a
-document, a run or the source are marked **(unverified)**. Line counts are
-estimates. "Probe" means the boots of section 9, made for this note.
+that commit, except in sections 2.4 and 6, which describe what was built after
+it. Claims about firmware or tools that were not checked against a document, a
+run or the source are marked **(unverified)**. Line counts are estimates.
+"Probe" means the boots of section 9, made for the design.
 
 ## 1. Summary
 
@@ -17,10 +19,10 @@ estimates. "Probe" means the boots of section 9, made for this note.
   inside it, so one Authenticode signature covers them. No loader is added, and
   no cryptography is written in Nacre: the firmware does the check.
 - **One input is outside it and matters: `\EFI\BOOT\NACRE.CFG`.** It can name
-  devices that may do DMA with no IOMMU. With Secure Boot on, the kernel must
-  not read it. Options are compiled into the image instead, as the write gate
-  is. This carries out the owner's decision of 2026-12-16 ("signed together",
-  `docs/review-2026-12-15.md` 12m.3).
+  devices that may do DMA with no IOMMU. With Secure Boot on, the kernel does
+  not open it. Options are compiled into the image instead, as the write gate
+  is (2.4). This carries out the owner's decision of 2026-12-16 ("signed
+  together", `docs/review-2026-12-15.md` 12m.3).
 - **Signing tool: `osslsigncode`**, on the Mac and on the runners. The image
   needs no change to be signed.
 - **Tests: a script of its own**, with keys made at run time, enrolled by
@@ -75,12 +77,23 @@ the firmware refused the image.
 
 | Input | Read at | Covered | What someone who can write it gets |
 |---|---|---|---|
-| `NACRE.CFG` | `options.rs:91`, used at `iommu.rs:551` | **no** | `trusted-dma=`: on a machine with no DMAR table, a device is handed out with nothing confining its DMA. `hot-plug-ports=`: an endpoint behind a hot-plug slot is handed out. In the two restart-test kernels, also when services are killed (`kmain.rs:394`) |
+| `NACRE.CFG` | `options.rs:91`, used at `iommu.rs:551` | **no**; closed by 2.4 | `trusted-dma=`: on a machine with no DMAR table, a device is handed out with nothing confining its DMA. `hot-plug-ports=`: an endpoint behind a hot-plug slot is handed out. In the two restart-test kernels, also when services are killed (`kmain.rs:394`) |
 | `BENCH-RUN.MRK` | `benchreport.rs:389` | no | Bench stick only. Planted: the bench does not run. Removed: it runs again, inside its window |
-| Saved reports in firmware variables | `varstore.rs:221` | no | Report and bench sticks only. A CRC, not a signature: false figures in a report |
-| Load options (command line) | never read | n/a | nothing |
+| Saved reports in firmware variables | `varstore.rs:221` | no | Report and bench sticks only. A CRC, not a signature: a false report is written to the stick (below) |
+| Names of report files already there | `usbfile.rs`, `write_file` | no | Report sticks only: which number a new file gets, or that none is written |
+| `BootCurrent`, `BootNext`, `Boot####` | `varstore.rs:383` | no | Bench stick only: which entry it asks the firmware to start next. The firmware checks that image like any other |
+| `EFI/BOOT/BOOTX64.EFI`, read back | `user/src/bin/esp.rs` | no | The `block` test kernel's `esp` compares it and writes it back; nothing in it is run |
+| Load options (command line) | never read | n/a | nothing: no code looks at them |
 | The disk: GPT, pool, files | programs, at run time | no | Data, treated as hostile by its parsers; not authenticated |
 | ACPI tables, memory map, time, random bytes | the firmware | no | Firmware is trusted (ARCHITECTURE.md section 3) |
+
+Only `NACRE.CFG` widens what a running program may do. The next worst is **a
+false `NVMEREPORT-<rev>.TXT`**, by either road (the stick or the variables): the
+owner builds a write stick's window from that file. It does not open the drive
+by itself: the write build reads both partition tables on the drive and serves
+it read-only unless the window is the one Nacre partition
+(`docs/laptop-write-setup.md` section 4). Signing cannot close this, since the
+report is made after signing.
 
 (Paths without a directory are in `kernel/src/arch/x86_64/`, `kmain.rs` in
 `kernel/src/`.)
@@ -88,24 +101,74 @@ the firmware refused the image.
 Probe: a signed image, with Secure Boot on, read and parsed an unsigned
 `NACRE.CFG` (it reported the file's one unknown word). The probe had no device
 to hand out; that `trusted-dma=` then works is what the matrix's trusted stick
-shows. That is the hole to close.
+shows. That was the hole; 2.4 closes it.
 
 ### 2.4 The rule for the options
 
-1. Before the file is opened, the kernel reads the firmware variable
-   `SecureBoot`.
-2. If it is 1, or cannot be read for any reason but "not found", the file is
-   **not opened**. The options are the ones compiled in.
-3. If it is 0 or there is no such variable, the file is read as today, and
-   replaces the compiled-in options if it is there.
-4. The compiled-in options are the text of `NACRE_BOOT_OPTIONS` at build time,
-   empty if not set, parsed by the same parser. The kernel prints which source
-   it used.
+Built (S1). Decided by the owner, 2026-12-24: with Secure Boot on, or its state
+unreadable, `NACRE.CFG` is ignored and the options come only from the image; with
+it off, the file is read as before.
+
+Before the file is looked for, the kernel reads four variables of the firmware's
+(`EFI_GLOBAL_VARIABLE`): `SecureBoot`, `SetupMode`, `AuditMode`, `DeployedMode`.
+UEFI gives each as one byte, 0 or 1, with the attributes boot-service and runtime
+access and no other [6]. An answer that is anything else is *malformed*. The
+decision is a pure function (`core/src/secureboot.rs`, `State::of`):
+
+| `SecureBoot` | The other three | State | The file |
+|---|---|---|---|
+| 1 | any | on | not opened |
+| 0 | any | off (they say why: setup mode, audit mode, or switched off) | read |
+| not found | all not found | off: this firmware has none | read |
+| not found | any one there, malformed or failing | **unreadable** | not opened |
+| malformed: size, attributes, or another value | any | **unreadable** | not opened |
+| any other status, or no runtime services table | any | **unreadable** | not opened |
+
+**Why "not found" is off.** The specification does not say what a missing
+`SecureBoot` means. The reference firmware does: its verifier reads the same
+variable, and lets every image run in exactly two cases, `SecureBoot` not found,
+or 0 with exactly those attributes [1]. The rule's "off" is those two cases, the
+first made narrower. So wherever edk2's verifier is used, off means that nothing
+was checked. Linux reads "not found" as disabled too [9]. That other makers'
+verifiers behave the same is **unverified**.
+
+**Why an attacker cannot use it.** To have the file read on a machine that
+enforces, they must make `SecureBoot` vanish or be 0 before the kernel runs.
+
+- The FAT volume cannot do that: the variable is the firmware's, made at each
+  start and read-only [10].
+- Before the kernel runs, only code that `db` allows has run. Code that could
+  change the firmware's variables regardless is code the owner trusted, or a
+  firmware flaw (section 8).
+- If nothing was checked, the attacker needs no options file: they can replace
+  the kernel.
+- A variable of that name *stored* by an earlier program, on a firmware that has
+  none of its own, is non-volatile, so its attributes are wrong: unreadable.
+  The worst it does is to have the file ignored.
+
+**Audit mode** counts as off: the firmware then logs a bad signature and starts
+the image all the same. **`SecureBoot` 1 with `SetupMode` 1** (the platform key
+was removed since the start) counts as on.
+
+**The options in the image** are the text of `NACRE_BOOT_OPTIONS` at build time,
+at most 1,024 bytes, read by the same parser. Where the file may be read and is
+there, it stands in place of them, even if it is empty.
+`scripts/laptop-stick.py` drops that variable, so that nothing left in a shell
+gets into a stick.
+
+The kernel prints, on every x86-64 boot, `secure boot: <state>`, and then, where
+it applies:
+
+    options: NACRE.CFG ignored, not opened: Secure Boot is on
+    options: NACRE.CFG ignored, not opened: Secure Boot cannot be read
+    options: 24 bytes from the image
+    options: 25 bytes from NACRE.CFG
+
+It cannot say whether there was a file, since it does not look.
 
 The rule is taken at run time, not from a "signed" build feature, because a
-feature can be forgotten when signing and this cannot. It is as strong: someone
-who can turn Secure Boot off can run any kernel. A separately signed file would
-need signature checking in the kernel, which section 1 avoids.
+feature can be forgotten when signing and this cannot. A separately signed file
+would need signature checking in the kernel, which section 1 avoids.
 
 ### 2.5 What an attacker who can write the FAT volume can still do
 
@@ -125,16 +188,15 @@ that capability can stop the next boot but not choose its code.
 
 | Tool | This Mac | Ubuntu 24.04 / 26.04 | Notes |
 |---|---|---|---|
-| **`osslsigncode`** | Homebrew 2.16; **not installed** | universe, 2.8 / 2.13 | signs, verifies, takes PKCS#11 tokens |
+| **`osslsigncode`** | Homebrew 2.16; installed 2026-12-24 | universe, 2.8 / 2.13 | signs, verifies, takes PKCS#11 tokens |
 | `sbsign`, `sbverify` | not in Homebrew | main, `sbsigntool` 0.9.4 | |
 | `pesign` | not in Homebrew | not looked up | |
 
 **Choose `osslsigncode`**: it is the one that both places have, and it can use
 a key on a hardware token. On the runner, `sbverify` checks its output, so that
-two implementations agree. It has not been run on our image **(unverified)**.
-The probe signed with a throwaway script around `openssl`; that shows the image
-can be signed and that this firmware accepts it. That script is not for the
-repository.
+two implementations agree; `sbverify` has not run on our image yet
+**(unverified)**. The probe signed with a throwaway script around `openssl`; the
+test (section 6) uses `osslsigncode`, and OVMF accepts what it makes.
 
 ### 3.2 The image
 
@@ -262,21 +324,32 @@ This format is edk2's own. It is used for tests only, never for a real machine.
 
 ### 6.1 The cases
 
-A new script, `scripts/test-secure-boot.py`, using `make_stick`
-(`scripts/test-matrix.py:564`). All but the controls have Secure Boot on, with
-the owner's certificate in `db`:
+`scripts/test-secure-boot.py`, 17 boots of the shell kernel. "Keys" means that
+the owner's certificate is in `db` and Secure Boot is on.
 
-| Case | Expected |
-|---|---|
-| Signed by the owner | boots; `secure boot: on` |
-| Unsigned | refused |
-| Signed, then one byte flipped | refused |
-| Signed by another key | refused |
-| Signed, its hash in `dbx` | refused |
-| Signed, with a `NACRE.CFG` naming a `trusted-dma` device | boots; the file is not read; the device is not handed out |
-| Signed, with that option compiled in | boots; the device is handed out as `TRUSTED` |
-| Control: the unsigned image, no keys enrolled | boots; `secure boot: off` |
-| Control: the flipped image, no keys enrolled | boots, showing the flipped letter |
+| Case | Firmware, store | Expected |
+|---|---|---|
+| `signed` | secure, keys | boots; `secure boot: on` |
+| `unsigned`, `altered` (one bit), `stranger` (another key), `forbidden` (hash in `dbx`) | secure, keys | refused |
+| `no-keys-` `unsigned`, `altered`, `stranger`, `signed` | secure, empty | boots: the refused images' own bytes |
+| `file`: signed, `NACRE.CFG` names the test device | secure, keys | boots; file ignored; device not handed out |
+| `image`: signed, the option compiled in | secure, keys | boots; device `TRUSTED` |
+| `no-keys-file` | secure, empty | boots; the file is read; device `TRUSTED` |
+| `no-keys-file-over-image` | secure, empty | the file stands in place of the compiled-in option |
+| `not-enforced`: unsigned | today's, keys | boots, **and the check for a refusal objects** |
+| `no-support-file` | today's, empty | `off (this firmware has none)`; the file is read |
+| `planted-off`, `planted-setup`: a stored `SecureBoot` 0, or `SetupMode` 1 | today's | unreadable; file ignored |
+
+The private keys are made in a temporary directory with owner-only permission,
+outside the repository, and are deleted when the images are signed, before the
+first boot. A failure or SIGINT, SIGTERM or SIGHUP deletes them too. SIGKILL in
+those few seconds would leave them behind; they are throwaway keys that no
+machine trusts.
+
+That the file is *not opened* is shown as far as QEMU can see: its trace of the
+stick's reads must hold none of the file's sector, which is kept far from the
+kernel's, and must hold one in `no-keys-file`. An open without a read would not
+show; the code returns before it asks for the file system.
 
 ### 6.2 That the firmware refused it
 
@@ -297,17 +370,12 @@ An image that does not boot proves nothing by itself. "Refused" needs all of:
 4. **The same store does start** the owner's image.
 
 A firmware that does not enforce fails the test, because the refused images
-start.
+start. `not-enforced` shows that on every run.
 
 ### 6.3 What the kernel reports
 
-One boot line, from `SecureBoot` and `SetupMode` [6], read in `efi_main` before
-`options::collect` (`kernel/src/arch/x86_64/efi.rs:330`):
-
-    secure boot: on
-    secure boot: off
-    secure boot: off (setup mode: no platform key)
-    secure boot: unknown (<status>); treated as on
+`secure boot: <state>` on every x86-64 boot, and what became of the options
+(2.4).
 
 **What it is worth.** It tells an honest owner that the switch is on, and it
 drives the rule of 2.4. It is **not evidence** to anyone who doubts the image: a
@@ -318,9 +386,11 @@ a kernel ABI change, and nothing needs it.
 
 ### 6.4 Where it runs
 
-One job in `ci.yml`, beside `hardware-report` (`.github/workflows/ci.yml:249`),
-on `ubuntu-latest`. Nine boots; each took about 6 s on this Mac under TCG, so
-the build is most of the time.
+A job on `ubuntu-latest` in `daily.yml`, and the same in `ci.yml`. On this Mac
+the 17 boots take two minutes and the build ten seconds; a runner is slower, and
+the job has **not run on one yet**. If it turns out longer than a few minutes,
+the copy in `ci.yml` goes: pull-request checks stay short. The jobs also check
+each signature with `sbverify`. They use no secret and upload only serial logs.
 
 ## 7. The laptop, Windows and BitLocker
 
@@ -374,9 +444,9 @@ somewhere, the "built today" row says: tested under QEMU only.
 The threat model's "must hold" says the machine runs *the image the owner
 installed*. This gives *an image the owner signed and has not revoked*.
 
-## 9. What was run
+## 9. What was run for the design
 
-On this Mac, 2026-12-24: QEMU 11.2.0 with TCG, `q35`, 2 cores, 256 MiB, a USB
+Before anything was built, on this Mac, 2026-12-24: QEMU 11.2.0 with TCG, `q35`, 2 cores, 256 MiB, a USB
 stick image, a release `shell` kernel at `c349a61`, throwaway keys since deleted.
 
 | Boot | Firmware | Keys enrolled | Result |
@@ -393,30 +463,27 @@ stick image, a release `shell` kernel at `c349a61`, throwaway keys since deleted
 | Unsigned | today's | yes | boots: not enforced |
 | Signed | secure, `smm=off` | yes | no output in 25 s |
 
-Not run: `osslsigncode` and `sbsign`; anything on a runner; any real machine.
+Not run then: `osslsigncode` and `sbsign`; anything on a runner; any real
+machine.
 
 ## 10. Stages and size
 
-| Stage | What | Lines |
+| Stage | What | State |
 |---|---|---|
-| S1 | The kernel reads and prints the state; the options rule of 2.4; host tests of the decision | 120 |
-| S2 | `scripts/test-secure-boot.py` with the cases of 6.1 and the store builder | 300 |
-| S3 | The CI job; `sbverify` as the second opinion | 30 |
-| S4 | `scripts/sign-image.py` for the owner: builds a listed kernel, signs, verifies; tested with a throwaway key | 150 |
-| S5 | The documents of section 7 | 80 |
-
-S1 to S3 are one pull request: the rule is only shown by the tests. S4 can
-wait for the answers below. Local runs of S2 need `osslsigncode` on the Mac;
-without it only CI runs them.
+| S1 | The state and the options rule of 2.4, with host tests over every answer | built |
+| S2 | `scripts/test-secure-boot.py` | built |
+| S3 | The CI jobs, with `sbverify` as the second opinion | built; not yet run on a runner |
+| S4 | `scripts/sign-image.py` for the owner: builds a listed kernel, signs, verifies; about 150 lines | waits for questions 3 and 4 |
+| S5 | The documents of section 7 | with the first real key |
 
 ## 11. Questions for the owner
 
-1. **Is the options rule right?** With Secure Boot on, `NACRE.CFG` is ignored
-   and options are compiled in. It carries out decision 12m.3, but changing an
-   option on a signed machine then means building and signing again.
-   *Recommend:* yes.
-2. **May `osslsigncode` be installed on the Mac** (`brew install osslsigncode`)?
-   *Recommend:* yes; otherwise the test runs only in CI.
+1. **Decided, 2026-12-24: the options rule.** With Secure Boot on, or its state
+   unreadable, `NACRE.CFG` is ignored and options come only from the image; with
+   it off, as before. Changing an option on a signed machine then means building
+   and signing again.
+2. **Decided, 2026-12-24: `osslsigncode` on the Mac.** Installed with Homebrew
+   (2.16).
 3. **Where will the real `db` key live?** A hardware token, or an encrypted file
    kept offline. *Recommend:* a token, with PK and KEK offline. Nothing before
    S4 depends on it.
@@ -441,8 +508,14 @@ Read 2026-12-24.
 3. `actions/runner-images`, `README.md`.
 4. edk2, `OvmfPkg/README`: `SMM_REQUIRE`, Secure Boot.
 5. edk2, `OvmfPkg/Library/PlatformBmPrintScLib/StatusCodeHandler.c`.
-6. UEFI Specification 2.10, section 3.3, globally defined variables.
+6. UEFI Specification 2.10, section 3.3, globally defined variables, and 8.2,
+   `GetVariable`.
 7. Microsoft Learn, *BitLocker countermeasures*. That adding a certificate
    changes PCR 7 is from forum answers.
 8. Microsoft Support, *Windows Secure Boot certificate expiration and CA
    updates*.
+9. Linux, `include/linux/efi.h` (`master`): `efi_get_secureboot_mode`.
+10. edk2, `MdeModulePkg/Library/VarCheckUefiLib/VarCheckUefiLibNullClass.c`
+    (`SecureBoot` and `SetupMode` read-only, one byte) and
+    `SecurityPkg/Library/AuthVariableLib/AuthService.c` (written without the
+    non-volatile attribute).
