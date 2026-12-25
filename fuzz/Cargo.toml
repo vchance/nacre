@@ -59,6 +59,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "igb_device"
+path = "fuzz_targets/igb_device.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "igb_ring"
 path = "fuzz_targets/igb_ring.rs"
 test = false

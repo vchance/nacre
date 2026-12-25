@@ -92,7 +92,7 @@ fuzz_target!(|data: &[u8]| {
     let (mut rx_head, mut tx_head) = (0usize, 0usize);
     while let Some((&op, rest)) = script.split_first() {
         script = rest;
-        match op % 8 {
+        match op % 10 {
             // A receive post, or a run of them.
             0 => {
                 let Some((bytes, rest)) = script.split_at_checked(2) else { return };
@@ -126,7 +126,7 @@ fuzz_target!(|data: &[u8]| {
             2 | 3 => {
                 let Some((bytes, rest)) = script.split_at_checked(7) else { return };
                 script = rest;
-                let ring = usize::from(op % 8 == 3);
+                let ring = usize::from(op % 10 == 3);
                 let head = if ring == 0 { rx_head } else { tx_head };
                 let near = bytes[0] & 0x80 == 0;
                 let slot = if near { head + usize::from(bytes[1]) } else { usize::from(u16::from_le_bytes([bytes[0], bytes[1]])) } % RING;
@@ -134,7 +134,7 @@ fuzz_target!(|data: &[u8]| {
                 machine.rings[ring][at..at + 4].copy_from_slice(&bytes[3..7]);
             }
             4 | 5 => {
-                let room = op % 8 == 4;
+                let room = op % 10 == 4;
                 let held = count(&given);
                 let mut sink = Sink { held: &mut given, room, taken: 0 };
                 let before = rx.counts();
@@ -164,6 +164,47 @@ fuzz_target!(|data: &[u8]| {
                 });
                 assert!(taken <= PER_WAKE);
                 tx_head = (tx_head + taken) % RING;
+            }
+            // Both checks of a stack's post, with any pool, offset and length:
+            // what is allowed names a whole free buffer, and can be posted.
+            7 => {
+                let Some((bytes, rest)) = script.split_at_checked(12) else { return };
+                script = rest;
+                let pool = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize % (2 * 256 * BUFFER);
+                let mut offset = u64::from(u32::from_le_bytes(bytes[4..8].try_into().unwrap()));
+                if op & 0x10 == 0 {
+                    offset = offset % 600 * BUFFER as u64;
+                }
+                let length = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+                let length = if op & 0x20 == 0 { u32::from_le_bytes(bytes[8..12].try_into().unwrap()) } else { length };
+                let whole = |id: u16| {
+                    usize::from(id) < 256 && u64::from(id) * BUFFER as u64 == offset && offset + BUFFER as u64 <= pool as u64
+                };
+                if let Ok(id) = rx.check(pool, offset, length) {
+                    assert!(length == BUFFER as u32 && whole(id) && !given[usize::from(id)]);
+                    rx.post(&mut machine, id).unwrap();
+                    given[usize::from(id)] = true;
+                    rx.publish(&mut machine);
+                }
+                if let Ok(id) = tx.check(pool, offset, length) {
+                    let frame = length as usize - HEADER;
+                    assert!((MIN_FRAME..=MAX_FRAME).contains(&frame) && whole(id) && !sent[usize::from(id)]);
+                    let before = tx.dropped();
+                    match tx.post(&mut machine, id, length).unwrap() {
+                        Sent::Queued => sent[usize::from(id)] = true,
+                        Sent::Dropped => assert_eq!(tx.dropped(), before + 1),
+                    }
+                    tx.publish(&mut machine);
+                }
+            }
+            // A stop's end: every buffer back, then every receive one again.
+            8 => {
+                let held = rx.reset(&mut machine);
+                assert_eq!(named(held), marked(&given), "a buffer was lost");
+                assert_eq!(named(tx.reset(&mut machine)), marked(&sent));
+                sent = [false; 256];
+                (rx_head, tx_head) = (0, 0);
+                rx.repost(&mut machine, held);
             }
             _ => {
                 if rx.look(&mut machine).is_err() || op & 0x80 != 0 {
