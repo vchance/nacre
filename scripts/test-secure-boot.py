@@ -25,6 +25,7 @@ and the signed image does boot with the same keys. `--only` leaves the last two 
 the reader.
 """
 import argparse
+import atexit
 import hashlib
 import importlib.util
 import os
@@ -148,6 +149,9 @@ def signed_hash(image):
     return hashlib.sha256(image[:checksum] + image[checksum + 4:entry] + image[entry + 8:end]).digest()
 
 
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
 def altered(image):
     """`image` with one bit of one byte changed, in the shell's first words."""
     if image.count(PROMPT) != 1:
@@ -164,6 +168,8 @@ def prepare(sbverify):
             images[kind] = f.read()
     mask = os.umask(0o077)
     folder = tempfile.mkdtemp(prefix="nacre-secure-boot-")
+    # Again at the exit, if a signal cuts the deletion below short.
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
     try:
         if os.path.realpath(folder).startswith(os.path.realpath(ROOT) + os.sep):
             sys.exit("the temporary directory is inside the repository: no key is made there (TMPDIR)")
@@ -173,8 +179,11 @@ def prepare(sbverify):
         images["stranger"] = sign(folder, "stranger", images["plain"], sbverify)
         images["altered"] = altered(images["signed"])
     finally:
+        # A signal waits until the keys are gone.
+        signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
         shutil.rmtree(folder)
         os.umask(mask)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
     if os.path.exists(folder):
         sys.exit("the keys were not deleted")
     return certificates, images
@@ -364,6 +373,9 @@ def cases(certificates, images):
         ("altered", (images["altered"], keys), check_refused),
         ("stranger", (images["stranger"], keys), check_refused),
         ("forbidden", (images["signed"], enrolled(certificates, signed_hash(images["signed"]))), check_refused),
+        # The same kind of store, with another image's hash: it is the hash that
+        # refuses, not a `dbx` the firmware cannot read.
+        ("other-forbidden", (images["signed"], enrolled(certificates, signed_hash(images["stranger"]))), booted(ON)),
         # The refused images' own bytes, where nothing is checked.
         ("no-keys-unsigned", (images["plain"], no_keys), booted(OFF, without=("options:",))),
         ("no-keys-altered", (images["altered"], no_keys), booted(OFF, prompt=ALTERED)),
@@ -400,7 +412,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=150, help="seconds for each boot")
     args = parser.parse_args()
     # A signal unwinds as an exception does, past every `finally`.
-    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for number in SIGNALS:
         signal.signal(number, lambda number, _: sys.exit(128 + number))
     matrix.check_tools(["qemu-system-x86_64", "openssl", "osslsigncode"] + ["sbverify"] * args.sbverify)
     print(f"firmware with Secure Boot: {secure_firmware()}\nfirmware without: {matrix.firmware()}", flush=True)

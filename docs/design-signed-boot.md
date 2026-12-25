@@ -77,7 +77,7 @@ the firmware refused the image.
 
 | Input | Read at | Covered | What someone who can write it gets |
 |---|---|---|---|
-| `NACRE.CFG` | `options.rs:91`, used at `iommu.rs:551` | **no**; closed by 2.4 | `trusted-dma=`: on a machine with no DMAR table, a device is handed out with nothing confining its DMA. `hot-plug-ports=`: an endpoint behind a hot-plug slot is handed out. In the two restart-test kernels, also when services are killed (`kmain.rs:394`) |
+| `NACRE.CFG` | `options.rs:91`, used at `iommu.rs:551` | **no**; closed by 2.4 | `trusted-dma=`: on a machine with no DMAR table, or for a device that no remapping unit of the table covers (`iommu/src/rule.rs:423`), the device is handed out with nothing confining its DMA. `hot-plug-ports=`: an endpoint behind a hot-plug slot is handed out. In the two restart-test kernels, also when services are killed (`kmain.rs:394`) |
 | `BENCH-RUN.MRK` | `benchreport.rs:389` | no | Bench stick only. Planted: the bench does not run. Removed: it runs again, inside its window |
 | Saved reports in firmware variables | `varstore.rs:221` | no | Report and bench sticks only. A CRC, not a signature: a false report is written to the stick (below) |
 | Names of report files already there | `usbfile.rs`, `write_file` | no | Report sticks only: which number a new file gets, or that none is written |
@@ -180,7 +180,8 @@ would need signature checking in the kernel, which section 1 avoids.
 
 That attacker may be a Nacre program: `esp` writes that volume
 (`user/src/bin/esp.rs`, `docs/fat.md`). With Secure Boot on, a program with
-that capability can stop the next boot but not choose its code.
+that capability can stop the next boot, or choose among the images `db` allows,
+old ones included (section 7), but cannot start code of its own.
 
 ## 3. Signing
 
@@ -194,8 +195,7 @@ that capability can stop the next boot but not choose its code.
 
 **Choose `osslsigncode`**: it is the one that both places have, and it can use
 a key on a hardware token. On the runner, `sbverify` checks its output, so that
-two implementations agree; `sbverify` has not run on our image yet
-**(unverified)**. The probe signed with a throwaway script around `openssl`; the
+two implementations agree; it accepts our image. The probe signed with a throwaway script around `openssl`; the
 test (section 6) uses `osslsigncode`, and OVMF accepts what it makes.
 
 ### 3.2 The image
@@ -282,8 +282,7 @@ slots (ARCHITECTURE.md section 12 item 3) or a TPM (item 4).
   must not be used here. The new test finds its own firmware, and **fails** if
   there is none; it never skips.
 - On 26.04 the files are in `ovmf-generic`, which the `ovmf` page lists among
-  related packages. That installing `ovmf` brings it in is likely
-  **(unverified)**. `ubuntu-latest` is 26.04 today [3].
+  related packages. Installing `ovmf` brings it in (seen in the first run). `ubuntu-latest` is 26.04 today [3].
 - Homebrew's firmware description names a variable store,
   `edk2-i386-vars.fd`, that is not installed. It is not needed:
   `empty_variables()` (`scripts/test-laptop-stick.py:61`) makes an empty one,
@@ -324,12 +323,13 @@ This format is edk2's own. It is used for tests only, never for a real machine.
 
 ### 6.1 The cases
 
-`scripts/test-secure-boot.py`, 17 boots of the shell kernel. "Keys" means that
+`scripts/test-secure-boot.py`, 18 boots of the shell kernel. "Keys" means that
 the owner's certificate is in `db` and Secure Boot is on.
 
 | Case | Firmware, store | Expected |
 |---|---|---|
 | `signed` | secure, keys | boots; `secure boot: on` |
+| `other-forbidden`: signed, another image's hash in `dbx` | secure, keys | boots |
 | `unsigned`, `altered` (one bit), `stranger` (another key), `forbidden` (hash in `dbx`) | secure, keys | refused |
 | `no-keys-` `unsigned`, `altered`, `stranger`, `signed` | secure, empty | boots: the refused images' own bytes |
 | `file`: signed, `NACRE.CFG` names the test device | secure, keys | boots; file ignored; device not handed out |
@@ -342,7 +342,8 @@ the owner's certificate is in `db` and Secure Boot is on.
 
 The private keys are made in a temporary directory with owner-only permission,
 outside the repository, and are deleted when the images are signed, before the
-first boot. A failure or SIGINT, SIGTERM or SIGHUP deletes them too. SIGKILL in
+first boot. A failure or SIGINT, SIGTERM or SIGHUP deletes them too, also one that
+arrives during the deletion. SIGKILL in
 those few seconds would leave them behind; they are throwaway keys that no
 machine trusts.
 
@@ -367,7 +368,9 @@ An image that does not boot proves nothing by itself. "Refused" needs all of:
 3. **The same bytes do boot** when no keys are enrolled. The flipped byte is a
    letter the shell prints (`Nacre shell` for `nacre shell`), so the control
    shows the changed image itself running.
-4. **The same store does start** the owner's image.
+4. **The same store does start** the owner's image. The store of `forbidden` holds one
+   record more, the image's hash in `dbx`; `other-forbidden` has another hash there and
+   the image starts.
 
 A firmware that does not enforce fails the test, because the refused images
 start. `not-enforced` shows that on every run.
@@ -387,8 +390,8 @@ a kernel ABI change, and nothing needs it.
 ### 6.4 Where it runs
 
 A job on `ubuntu-latest` in `daily.yml`, and the same in `ci.yml`. On this Mac
-the 17 boots take two minutes and the build ten seconds; a runner is slower, and
-the job has **not run on one yet**. If it turns out longer than a few minutes,
+the 18 boots take two minutes and the build ten seconds. On a runner the first run
+took 4 minutes 15 seconds in all (Ubuntu 26.04). If it grows beyond that,
 the copy in `ci.yml` goes: pull-request checks stay short. The jobs also check
 each signature with `sbverify`. They use no secret and upload only serial logs.
 
@@ -472,7 +475,7 @@ machine.
 |---|---|---|
 | S1 | The state and the options rule of 2.4, with host tests over every answer | built |
 | S2 | `scripts/test-secure-boot.py` | built |
-| S3 | The CI jobs, with `sbverify` as the second opinion | built; not yet run on a runner |
+| S3 | The CI jobs, with `sbverify` as the second opinion | built; passed on a runner |
 | S4 | `scripts/sign-image.py` for the owner: builds a listed kernel, signs, verifies; about 150 lines | waits for questions 3 and 4 |
 | S5 | The documents of section 7 | with the first real key |
 
