@@ -24,6 +24,8 @@ nacre-blk = { path = "../blk" }
 nacre-igb = { path = "../igb" }
 nacre-usb = { path = "../usb" }
 nacre-xhci = { path = "../xhci" }
+nacre-fat = { path = "../fat", features = ["own-volume"] }
+nacre-usbstor = { path = "../usbstor", features = ["write"] }
 
 [[bin]]
 name = "blk_vector"
@@ -49,6 +51,13 @@ bench = false
 [[bin]]
 name = "elf"
 path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fat_volume"
+path = "fuzz_targets/fat_volume.rs"
 test = false
 doc = false
 bench = false
@@ -147,6 +156,13 @@ bench = false
 [[bin]]
 name = "usb_descriptors"
 path = "fuzz_targets/usb_descriptors.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "usbstor_answers"
+path = "fuzz_targets/usbstor_answers.rs"
 test = false
 doc = false
 bench = false

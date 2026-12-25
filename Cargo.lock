@@ -367,6 +367,10 @@ dependencies = [
 [[package]]
 name = "nacre-fat"
 version = "0.1.0"
+dependencies = [
+ "nacre-fat",
+ "nacre-gpt",
+]
 
 [[package]]
 name = "nacre-files"
@@ -428,12 +432,19 @@ name = "nacre-usb"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-usbstor"
+version = "0.1.0"
+
+[[package]]
 name = "nacre-virtio"
 version = "0.1.0"
 
 [[package]]
 name = "nacre-xhci"
 version = "0.1.0"
+dependencies = [
+ "nacre-usb",
+]
 
 [[package]]
 name = "nu-ansi-term"

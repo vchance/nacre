@@ -83,6 +83,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if env::var_os("CARGO_FEATURE_RAMDISK_TEST").is_some() {
         features.extend(["--features", "ramdisk-test"]);
     }
+    only_esp_replaces_files(&root.join("user/src"), &root.join("user/src/bin/esp.rs"));
     let status = Command::new(env::var("CARGO").unwrap())
         .current_dir(root)
         .args(["build"])
@@ -108,7 +109,47 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     }
     println!("cargo:rerun-if-changed={}", root.join("user").display());
     // The programs use these libraries too.
-    for library in ["abi", "console", "fdt", "font", "loader", "ring", "fs", "files", "blk", "nvme", "virtio", "igb", "net", "supervise"] {
+    for library in [
+        "abi",
+        "console",
+        "fdt",
+        "font",
+        "loader",
+        "ring",
+        "fs",
+        "files",
+        "blk",
+        "nvme",
+        "virtio",
+        "igb",
+        "net",
+        "supervise",
+        "fat",
+        "gpt",
+        "store",
+    ] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
+    }
+}
+
+/// `nacre-fat`'s feature `own-volume` lets a program replace a file, and
+/// write a dirty volume. `esp` needs it for the system's own partition. The
+/// programs are one crate, so cargo turns it on for all of them: this is what
+/// keeps it from a program that writes a stick (docs/fat.md).
+fn only_esp_replaces_files(dir: &std::path::Path, esp: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).expect("could not read the programs' sources") {
+        let path = entry.expect("could not read the programs' sources").path();
+        if path.is_dir() {
+            only_esp_replaces_files(&path, esp);
+        } else if path != esp && path.extension().is_some_and(|x| x == "rs") {
+            let text = std::fs::read_to_string(&path).expect("could not read a program's source");
+            for call in ["install_on_dirty", ".install(", "Volume::install"] {
+                assert!(
+                    !text.contains(call),
+                    "{}: `{call}` is for esp alone (docs/fat.md)",
+                    path.display()
+                );
+            }
+        }
     }
 }
