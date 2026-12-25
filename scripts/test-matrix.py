@@ -2158,19 +2158,20 @@ USB_LISTED = [
 ]
 
 
-def usb_machine(name, model, note):
+def usb_machine(name, model, note, remap=True):
     """docs/design-usb.md stage U4: the kernel that embeds `xhci` alone, on a
     PC with two controllers. The one of `model` at 00:03.0, the lower address,
     is the one the root task takes, with a stick, a keyboard and a network
     adapter; the other holds the boot stick. The stick listed has no file
-    behind it, and can be plugged in again."""
+    behind it, and can be plugged in again. Without `remap` there is no
+    message interrupt, and `xhci` looks on a timer."""
     command = [
         "qemu-system-x86_64", "-machine", "q35", "-smp", "4", "-m", "256M",
         "-nographic", "-net", "none", "-no-reboot",
         "-drive", f"if=pflash,format=raw,readonly=on,file={firmware()}",
         # The kernel arms no message in a table above 4 GiB.
         "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
-        "-device", "intel-iommu,intremap=on",
+        "-device", f"intel-iommu,intremap={'on' if remap else 'off'}",
         "-device", f"{model},id=usb,addr=3",
         "-device", "qemu-xhci,id=boot,addr=4",
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={usb_file(STICK)}",
@@ -2182,7 +2183,7 @@ def usb_machine(name, model, note):
         "-device", "usb-net,id=n1,netdev=u0,bus=usb.0,port=3",
     ]
     return dict(name=name, command=command, cores=4, ram=256, supported=True, note=note,
-                usb=True, runner=run_usb, variants=False, clock=2)
+                usb=True, runner=run_usb, variants=False, clock=2, message=remap)
 
 
 def run_usb(machine, name, log, timeout):
@@ -2241,16 +2242,20 @@ def run_usb(machine, name, log, timeout):
             settled = until(idle, 3)
             for devices, wakes, busy, window, faults, left_out in settled:
                 # The two calls that ask wake it; a driver that looked on a
-                # timer would wake far more often.
-                if int(wakes) > 3 or int(busy) > int(window) * 50 or int(faults) or int(left_out):
+                # timer would wake far more often. On a timer of 20 ms it
+                # wakes that often and no more, and is under half busy.
+                most, share = (3, 50) if machine["message"] else (int(window) // 20 + 3, 500)
+                if int(wakes) > most or int(busy) > int(window) * share or int(faults) or int(left_out):
                     problems.append(f"xhci not idle, or faults: woke {wakes} times, {busy} us of {window} ms, "
                                     f"{faults} DMA faults, {left_out} lines left out")
             if [int(s[0]) for s in settled][0] != 3 or int(settled[-1][0]) != 3:
                 problems.append(f"device counts: {[s[0] for s in settled]}")
             problems += expect_lines(log_text(log), (
                 "root: usb: controller 00:03.0 ",
-                "xhci: the interrupt is the controller's message",
-                "[kernel] pci 0000:00:03.0: handed out, confined",
+                "xhci: the interrupt is the controller's message" if machine["message"]
+                else "xhci: no message interrupt; looking every 20 ms",
+                "[kernel] pci 0000:00:03.0: handed out, confined" if machine["message"]
+                else "[kernel] pci 0000:00:03.0: handed out, confined, WEAKER (no interrupt remapping)",
             ))
         except OSError as error:
             problems.append(str(error))
@@ -4856,7 +4861,8 @@ def main():
     everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
-                  usb_machine("x86-usb-list-nec", "nec-usb-xhci", "the same on QEMU's NEC controller")]
+                  usb_machine("x86-usb-list-nec", "nec-usb-xhci", "the same on QEMU's NEC controller"),
+                  usb_machine("x86-usb-list-timer", "qemu-xhci", "the same with no message interrupt", remap=False)]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

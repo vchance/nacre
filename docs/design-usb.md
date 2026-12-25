@@ -234,11 +234,12 @@ The program `xhci` (`user/src/bin/xhci.rs`), the root task's claim and listing (
 kernel feature `usb`, and of the device list `LIST` and `STATS` (`user::link::usb`). `STATS` says how often
 `xhci` woke and how long it was awake, by its own clock. `BIND` and `UNBIND` come with U5, `PORT_OFF` with U6.
 
-- `xhci` sleeps on one notification and cannot receive while it does, so root signals it and then calls.
+- `xhci` sleeps on one notification and cannot receive while it does, so root signals it and then calls. Until
+  the call has come `xhci` looks for it between its other work, and root asks once more after a time-out.
 - A `LIST` record gives the **device's** class triple: the crate `xhci` does not keep the interfaces'. Its
   configuration is 0 for a device with nothing bound, which is left unconfigured.
 - No strings are read from devices, so none reaches a log.
-- Boot lines `x86-usb-list` and `x86-usb-list-nec` (daily).
+- Boot lines `x86-usb-list`, `x86-usb-list-nec` and, with no message interrupt, `x86-usb-list-timer` (daily).
 
 ## 5. Security
 
@@ -662,6 +663,8 @@ program 820.
 - U1, U2 and U7 do not depend on each other. U9 is two pull requests if hubs grow.
 - **The laptop** is a stage of its own (10.2), after U8 and after G0 to G3 of the other note: about 200 + 100
   lines, and the owner's time at the machine.
+- Left by U4 for later: a slow status check of an idle controller, which now sends nothing when it stops (U6);
+  and only the first confined controller is taken (the laptop's stage).
 
 ## 13. Decisions for the owner
 
