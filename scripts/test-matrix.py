@@ -38,6 +38,7 @@ import binascii
 import concurrent.futures
 import contextlib
 import hashlib
+import glob
 import importlib.util
 import os
 import random
@@ -148,6 +149,13 @@ def in_usb_target(kernel):
 def build_usb():
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "usb", "--target-dir", USB_TARGET], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                    "--features", "usb-restart-test", "--target-dir", USB_RESTART_TARGET], cwd=ROOT, check=True)
+
+
+# The same with the restart test's hooks and the boot options as an image
+# (docs/design-usb.md U6). Its stick is made for each run, with the options.
+USB_RESTART_TARGET = os.path.join(ROOT, "target", "usb-restart")
 
 
 # The `block` kernel with the boot options as an image (`restart-test`,
@@ -2256,7 +2264,9 @@ def run_usb_disk(machine, name, log, timeout):
             def until(pattern, count=1):
                 while True:
                     text = log_text(log)
-                    found = re.findall(pattern, text, re.MULTILINE)
+                    # Whole lines only: `$` also matches in the middle of one
+                    # that is still being printed.
+                    found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
                     if len(found) >= count:
                         return found
                     stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk): WRONG.*$", text, re.MULTILINE)
@@ -2277,6 +2287,9 @@ def run_usb_disk(machine, name, log, timeout):
                 before = len(until(listed))
                 monitor.command("device_add usb-storage,id=s2,drive=disk,bus=usb.0,port=2")
                 until(listed, before + 1)
+                # And served again, through a new driver and endpoint.
+                until(r"^root: usb: port 2: the stick is served, \d+ blocks, \d+ ms after it was listed$")
+                until(r"^root: usbdisk: a stick served again was read at 4 places$")
                 until(r"xhci idle: .* 0 DMA faults", 1)
             else:
                 until(r"^root: usbdisk: done$")
@@ -2330,6 +2343,155 @@ def run_usb_disk(machine, name, log, timeout):
     return log_text(log), problems
 
 
+# The lines of stage U6 (docs/design-usb.md): a stick put back, `xhci` and
+# `usbdisk` ended, hung or given up.
+USB_GONE = r"^root: usb: port 2 device (\d+): gone$"
+USB_LISTED_STICK = r"^root: usb: port 2 device (\d+): .*: storage, bound"
+USB_SERVED = r"^root: usb: port 2: the stick is served, \d+ blocks, (\d+) ms after it was listed$"
+
+
+def usb_restart_machine(what, note):
+    """`usb_disk_machine` with `what` done to it: `cycle` and `empty` with the
+    ordinary kernel, `kill`, `hang`, `halt` and `off` with the restart test's."""
+    machine = usb_disk_machine(f"x86-usb-{what}", "qemu-xhci", note, pull=what == "cycle")
+    machine.update(runner=run_usb_restart, what=what)
+    return machine
+
+
+def run_usb_restart(machine, name, log, timeout):
+    problems = []
+    what = machine["what"]
+    tested = what in ("kill", "hang", "halt", "off")
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    image = os.path.join(OUT, f"usb-disk-{name}.img")
+    named, unnamed = (os.path.join(OUT, f"usb-{n}-{name}.pcap") for n in ("named", "unnamed"))
+    for capture in (named, unnamed):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(capture)
+    command = list(machine["command"])
+    if tested:
+        stick = os.path.join(OUT, f"usb-stick-{name}.img")
+        options = f"kill-seed={machine.get('seed', 1)} service-kills=4 usb-test={what}\n"
+        kernel = os.path.join(USB_RESTART_TARGET, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target")))
+        make_stick(kernel, stick, options.encode())
+        command = [a.replace(usb_file(STICK), stick) for a in command]
+    content = b"".join(usb_sector(n) for n in range(USB_SECTORS))
+    with open(image, "wb") as f:
+        f.write(content)
+    command += ["-blockdev", f"driver=file,node-name=disk,filename={image}"]
+    if what == "cycle":
+        command += ["-blockdev", f"driver=null-co,node-name=large,size={1 << 30},read-zeroes=on"]
+    command += ["-device", f"usb-storage,id=o1,drive=other,bus=usb.0,port=1,pcap={unnamed}"]
+    if what == "empty":
+        # A CD drive with no disc.
+        command += ["-device", "usb-bot,id=s1,bus=usb.0,port=2", "-device", "scsi-cd,bus=s1.0"]
+    else:
+        drive = "large" if what == "cycle" else "disk"
+        command += ["-device", f"usb-storage,id=s1,drive={drive},bus=usb.0,port=2,pcap={named}"]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def until(pattern, count=1):
+                while True:
+                    text = log_text(log)
+                    found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
+                    if len(found) >= count:
+                        return found
+                    stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk): (usb: test: )?WRONG.*$", text,
+                                                           re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no '{pattern}' ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            monitor = Monitor(path, process)
+
+            def plug(n, drive):
+                monitor.command(f"device_add usb-storage,id=s{n},drive={drive},bus=usb.0,port=2,pcap={named}{n}")
+
+            if what == "cycle":
+                until(r"^root: usbdisk: at block \d+$")
+                monitor.command("device_del s1")
+                until(r"^root: usbdisk: ended with the stick gone$")
+                until(USB_GONE)
+                served = 0
+                for n in range(2, 12):
+                    before = len(until(USB_LISTED_STICK))
+                    plug(n, "large")
+                    until(USB_LISTED_STICK, before + 1)
+                    # One is pulled as its driver starts.
+                    if n != 6:
+                        served += 1
+                        until(USB_SERVED, served)
+                        # A device that was there for two seconds is no failure.
+                        time.sleep(2.2)
+                    monitor.command(f"device_del s{n}")
+                    until(USB_GONE, n)
+                    time.sleep(0.3)
+                plug(12, "large")
+                until(USB_SERVED, served + 1)
+                until(r"^root: usbdisk: a stick served again was read at 4 places$", served + 1)
+                until(r"xhci idle: .*$")
+            elif what == "empty":
+                until(r"^root: usb: port 2: this stick cannot be served .*$")
+                monitor.command("device_del s1")
+                until(USB_GONE)
+                time.sleep(0.5)
+                plug(2, "disk")
+                until(r"^root: usbdisk: done$")
+            elif what == "off":
+                until(r"^root: usb: port 2: turned off: .*$")
+                monitor.command("device_del s1")
+                # An off port is taken up again after it was empty three seconds.
+                time.sleep(4)
+                plug(2, "disk")
+                until(r"^xhci: port 2: connected again; the port is on$")
+                until(r"^root: usb: test: done, \d+ reads answered$")
+            else:
+                until(r"^root: usb: test: done, \d+ reads answered$")
+            text = log_text(log)
+            faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
+            if any(faults):
+                problems.append(f"DMA faults: {faults}")
+            expected = {
+                "kill": ["ends Xhci", "ends Disk",
+                         "root: usbdisk: a second session ran beside the driver, and was ended in the middle"],
+                "hang": ["root: usb: xhci stopped answering; starting it again", "usbdisk: hanging, as the test asks",
+                         "root: usb: port 2: the stick's driver stopped answering"],
+                "halt": ["root: usb: xhci ended; starting it again",
+                         "xhci: the controller did not halt within 100 ms; it is not to be used again",
+                         "root: usb: the controller did not stop; USB is off until the next boot"],
+                "off": ["root: usb: test: usbdisk is ended, time 6"],
+            }.get(what, [])
+            missing = [line for line in expected if line not in text]
+            problems += [f"no line '{line}'" for line in missing]
+            times = [int(ms) for ms in re.findall(r"working again (\d+) ms after", text)]
+            listed = [int(ms) for ms in re.findall(USB_SERVED, text, re.MULTILINE)]
+            figures = []
+            if times:
+                figures.append(f"working again after {min(times)}..{max(times)} ms")
+            if listed:
+                figures.append(f"served {min(listed)}..{max(listed)} ms after listed")
+            if figures:
+                machine["bench_note"] = "EMULATION (QEMU, TCG): " + ", ".join(figures)
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    try:
+        if usb_commands(unnamed):
+            problems.append("the stick on the unnamed port was driven")
+        for capture in glob.glob(named + "*"):
+            if set(usb_commands(capture)) - USB_COMMANDS:
+                problems.append(f"commands to the stick: {sorted(set(usb_commands(capture)))}")
+    except OSError as error:
+        problems.append(f"no capture: {error}")
+    return log_text(log), problems
+
+
 def usb_machine(name, model, note, remap=True):
     """docs/design-usb.md stage U4: the kernel that embeds `xhci` alone, on a
     PC with two controllers. The one of `model` at 00:03.0, the lower address,
@@ -2372,7 +2534,9 @@ def run_usb(machine, name, log, timeout):
                 """The matches of `pattern`, once there are `count` of them."""
                 while True:
                     text = log_text(log)
-                    found = re.findall(pattern, text, re.MULTILINE)
+                    # Whole lines only: `$` also matches in the middle of one
+                    # that is still being printed.
+                    found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
                     if len(found) >= count:
                         return found
                     stop = PANIC.search(text) or re.search(r"^root: WRONG.*$|^xhci: WRONG.*$", text, re.MULTILINE)
@@ -5039,7 +5203,13 @@ def main():
                   usb_machine("x86-usb-list-timer", "qemu-xhci", "the same with no message interrupt", remap=False),
                   usb_disk_machine("x86-usb-read", "qemu-xhci", "a USB stick read whole and at its end; another never driven"),
                   usb_disk_machine("x86-usb-read-nec", "nec-usb-xhci", "the same on QEMU's NEC controller"),
-                  usb_disk_machine("x86-usb-pull", "qemu-xhci", "a stick pulled in the middle of a read", pull=True)]
+                  usb_disk_machine("x86-usb-pull", "qemu-xhci", "a stick pulled in the middle of a read", pull=True),
+                  usb_restart_machine("cycle", "a stick pulled and put back ten times"),
+                  usb_restart_machine("empty", "a drive with no disc costs only itself"),
+                  usb_restart_machine("kill", "xhci and usbdisk ended by the seed"),
+                  usb_restart_machine("hang", "xhci and usbdisk hang, and are started again"),
+                  usb_restart_machine("halt", "a halted controller, and one that does not halt"),
+                  usb_restart_machine("off", "a stick whose driver keeps ending turns its port off")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
@@ -5049,6 +5219,8 @@ def main():
         if m.get("restart"):
             m.update(kills=args.service_kills, seed=seed,
                      note=f"{1 if m['stale'] else args.service_kills} service kills, --seed {seed}")
+        if m.get("what") == "kill":
+            m.update(seed=seed, note=f"{m['note']}, --seed {seed}")
         if m.get("service") == "restart" and not m.get("refused"):
             m.update(kills=args.service_kills, seed=seed, note=f"{m['note']}; {args.service_kills} kills, --seed {seed}")
     for m in everything:
