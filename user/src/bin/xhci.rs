@@ -371,6 +371,8 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
     // of `BELL`, and when the last of a class driver's rang.
     let mut owed = 0u64;
     let mut owed_since = 0;
+    // Calls were left over from the last pass.
+    let mut backlog = false;
     let mut sessions = Sessions::new(space, BELL);
     loop {
         let more = due && {
@@ -429,7 +431,7 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
             took = sessions.serve(&mut bus, machine);
         }
         let now = clock();
-        let mut deadline = if more || took { 0 } else { bus.next_deadline().unwrap_or(NEVER) };
+        let mut deadline = if more || took || backlog { 0 } else { bus.next_deadline().unwrap_or(NEVER) };
         deadline = deadline.min(sessions.next_deadline());
         // Deadlines that stay in the past must not take the whole core.
         eager = if deadline <= now { eager + 1 } else { 0 };
@@ -476,8 +478,9 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
             owed &= !doorbell_bit(n);
         }
         let mut asked = Asked::default();
-        if owed != 0 {
-            answer_calls(&mut bus, machine, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed, &mut asked);
+        if owed != 0 || backlog {
+            backlog =
+                answer_calls(&mut bus, machine, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed, &mut asked);
             if let Some(port) = asked.off {
                 log.line(format_args!("port {port}: turned off by the system; it is on again after a new connection"));
                 sequence += 1;
@@ -499,6 +502,10 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
     }
 }
 
+/// The most calls answered before the bus, the rings and the time limits are
+/// looked at again: a caller that calls without pause holds nothing else up.
+const CALLS_A_PASS: usize = 8;
+
 /// What the calls asked beyond their answers.
 #[derive(Default)]
 struct Asked {
@@ -507,7 +514,8 @@ struct Asked {
 }
 
 /// Takes the calls that have come, which doorbells announced, and answers
-/// them, clearing what of `owed` they were.
+/// [`CALLS_A_PASS`] of them, clearing what of `owed` they were. Whether more
+/// may be waiting.
 #[allow(clippy::too_many_arguments)]
 fn answer_calls(
     bus: &mut Bus<'_>,
@@ -519,9 +527,12 @@ fn answer_calls(
     left_out: u64,
     owed: &mut u64,
     asked: &mut Asked,
-) {
-    // A deadline that has passed takes a waiting caller and waits for none.
-    while let Ok(got) = receive(SERVICE, answer, 4, clock()) {
+) -> bool {
+    for _ in 0..CALLS_A_PASS {
+        // A deadline that has passed takes a waiting caller and waits for none.
+        let Ok(got) = receive(SERVICE, answer, 4, clock()) else {
+            return false;
+        };
         let m = got.message;
         let attaching = m.label == ATTACH && got.badge != 0;
         #[cfg(feature = "usb-crash-test")]
@@ -584,6 +595,7 @@ fn answer_calls(
             }
         }
     }
+    true
 }
 
 /// The `wanted`-th record of the list: one for each interface of each device,

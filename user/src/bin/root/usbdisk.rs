@@ -12,8 +12,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use nacre_blk::info_flag;
 use nacre_blk::{answer, op, MAX_TRANSFER};
 use user::link::usb::{
-    disk, doorbell_bit, status, verdict, Record, AGAIN as BIND_AGAIN, ATTACH, BAD, BIND, COMPLETE, CONTROL, DONE, FULL,
-    GONE, IN, LIST, OK, POOL_BYTES, POOL_PAGES, RING_PAGES, SUBMIT, UNBIND,
+    disk, doorbell_bit, status, verdict, Record, AGAIN as BIND_AGAIN, ATTACH, BAD, BIND, CLEAR, COMPLETE, CONTROL, DONE, FULL,
+    GONE, IN, LIST, OK, POOL_BYTES, POOL_PAGES, RING_PAGES, SESSIONS, SUBMIT, UNBIND,
 };
 use user::rights::{GRANT, RECEIVE, SEND, SIGNAL};
 use user::spawn::DEEP_STACK_PAGES;
@@ -173,6 +173,11 @@ fn storage_on(xhci: &Xhci, wanted: impl Fn(u8) -> bool) -> Result<Option<Record>
     Ok(None)
 }
 
+/// The place `xhci` named, if it is one.
+fn place_of(word: u64) -> Result<usize, &'static str> {
+    usize::try_from(word).ok().filter(|&n| n < SESSIONS).ok_or("xhci named a place there is not")
+}
+
 /// A `usbdisk` that was started and has not reported yet.
 pub(super) struct Starting {
     pub running: Running,
@@ -196,7 +201,7 @@ pub(super) fn begin(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64, flags
     let device = u64::from(record.port) | u64::from(record.generation) << 32;
     let answered = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
     let place = match answered.label {
-        OK => answered.words[0] as usize,
+        OK => place_of(answered.words[0])?,
         GONE => return Ok(Begun::Gone),
         FULL | BIND_AGAIN => return Ok(Begun::Again),
         _ => return Err("xhci refused the BIND"),
@@ -714,7 +719,7 @@ impl Raw {
         let device = u64::from(record.port) | u64::from(record.generation) << 32;
         let bound = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
         expect(bound.label == OK, "xhci refused the BIND")?;
-        let place = bound.words[0] as usize;
+        let place = place_of(bound.words[0])?;
         let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
         let doorbell = derive(xhci.bell, SIGNAL, doorbell_bit(place)).map_err(|_| "no doorbell")?;
         let note = create_notification(BUDGET).map_err(|_| "no notification")?;
@@ -778,6 +783,9 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
     for (tag, d) in asked.into_iter().enumerate() {
         expect(status_of(&mut client, d, 1 + tag as u64)? == status::REFUSED, "a request that must be refused was not")?;
     }
+    // A `CLEAR` given no time has the least one, and resets no healthy device.
+    let clear = ring::Descriptor { opcode: CLEAR, inline: [0x81, 0, 0, 0], ..Default::default() };
+    expect(status_of(&mut client, clear, 9)? == status::OK, "a CLEAR with no time did not end")?;
     let badge = raw.badge;
     unbind(xhci, badge)?;
     raw.free()?;

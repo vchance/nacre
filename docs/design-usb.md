@@ -252,7 +252,7 @@ and the root task's test of one stick (`user/src/bin/root/usbdisk.rs`).
   in 2 MiB of its own, and checks that each object holds what was claimed. `Bus` checks endpoints and ranges;
   `xhci` checks that a range is inside its pool.
 - **Time limits.** `IN` and `OUT` are `Bus`'s. A late `CONTROL` is cancelled by `xhci`, and then answered with a
-  time-out; a `CLEAR`, or a cancel that does not end within 1 s, resets the device.
+  time-out; a `CLEAR` (which has 3 s at least), or a cancel that does not end within 1 s, resets the device.
 - **Three sessions, not four**: a program has 32 capability places and a session takes 4.
 - **Only a stick on a named port is served**, which is stricter than 5.2: the root task names the SuperSpeed port
   of the second connector until the boot options of U9 exist.

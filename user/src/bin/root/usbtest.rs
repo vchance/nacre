@@ -122,7 +122,6 @@ pub(super) struct Test {
     last: u64,
     /// The client's copy of the serving driver's capability.
     copy: Option<u64>,
-    flagged: bool,
     stuck: bool,
     port_off: bool,
     /// The second session has been made.
@@ -154,7 +153,6 @@ impl Test {
             harmed: None,
             last: 0,
             copy: None,
-            flagged: false,
             stuck: false,
             port_off: false,
             two: false,

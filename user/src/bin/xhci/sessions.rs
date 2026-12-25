@@ -19,7 +19,8 @@ use nacre_usb::request::Setup;
 use nacre_xhci::{Bus, BusEvent, DeviceId, Hw, Refused, Region as Buffer, Request, SessionId, Status};
 use ring::{Descriptor, Region, Server, Word};
 use user::link::usb::{
-    self as link, status, unmapped_bit, CANCEL, CLEAR, CONTROL, DONE, GONE_NOW, IN, LIMIT_MOST_NS, OUT, OUTSTANDING,
+    self as link, status, unmapped_bit, CANCEL, CLEAR, CLEAR_LEAST_NS, CONTROL, DONE, GONE_NOW, IN, LIMIT_MOST_NS,
+    OUT, OUTSTANDING,
     POOL_BYTES, POOL_PAGES, RING_PAGES, SESSIONS,
 };
 use user::netserve::NoBell;
@@ -351,7 +352,11 @@ impl Sessions {
                         request(bus, hw, open, d);
                     }
                     Ok(None) => break,
-                    Err(_) => open.broken = true,
+                    // Closed at once: another pass is due.
+                    Err(_) => {
+                        open.broken = true;
+                        took = true;
+                    }
                 }
             }
         }
@@ -385,13 +390,17 @@ impl Sessions {
                 let Some(mut entry) = open.pending[index].filter(|p| p.deadline <= now) else {
                     continue;
                 };
-                let cancel = entry.kind == Kind::Control && !entry.late && open.pending[OUTSTANDING].is_none() && {
+                // One cancel of the session's own covers every late `CONTROL`.
+                let cancel = entry.kind == Kind::Control && !entry.late && (open.pending[OUTSTANDING].is_some() || {
                     let asked = Request::Cancel { endpoint: 0 };
-                    bus.submit(hw, open.session, OUTSTANDING as u64, asked).is_ok()
-                };
+                    let sent = bus.submit(hw, open.session, OUTSTANDING as u64, asked).is_ok();
+                    if sent {
+                        open.pending[OUTSTANDING] =
+                            Some(Pending { tag: 0, kind: Kind::Own, deadline: NEVER, late: false });
+                    }
+                    sent
+                });
                 if cancel {
-                    open.pending[OUTSTANDING] =
-                        Some(Pending { tag: 0, kind: Kind::Own, deadline: NEVER, late: false });
                     entry.late = true;
                     entry.deadline = now.saturating_add(GRACE_NS);
                 } else {
@@ -556,7 +565,8 @@ fn request(bus: &mut Bus<'_>, hw: &mut impl Hw, open: &mut Open, d: Descriptor) 
         return;
     };
     let deadline = match kind {
-        Kind::Control | Kind::Clear => hw.now().saturating_add(limit),
+        Kind::Control => hw.now().saturating_add(limit),
+        Kind::Clear => hw.now().saturating_add(limit.max(CLEAR_LEAST_NS)),
         _ => NEVER,
     };
     open.pending[index] = Some(Pending { tag: d.tag, kind, deadline, late: false });
