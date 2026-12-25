@@ -1,6 +1,20 @@
 //! A small FAT32 volume in the boot stick's shape.
 
-use nacre_fat::{install, read, Error};
+mod common;
+
+use common::Mem;
+use nacre_fat::{Error, Volume, MAX_FILE};
+
+fn read(volume: &[u8], path: &[&str]) -> Result<Vec<u8>, Error> {
+    Volume::open(Mem::new(volume.to_vec(), 512))?.read(path, MAX_FILE)
+}
+
+fn install(volume: &mut Vec<u8>, path: &[&str], data: &[u8]) -> Result<(), Error> {
+    let mut device = Mem::new(core::mem::take(volume), 512);
+    let result = Volume::open(&mut device).and_then(|mut open| open.install(path, data));
+    *volume = device.bytes;
+    result
+}
 
 #[test]
 fn a_boot_file_is_read_and_the_other_copy_does_not_change_it() {
@@ -119,16 +133,16 @@ fn a_deleted_entry_in_an_earlier_cluster_does_not_take_the_files_place() {
 }
 
 #[test]
-fn a_full_directory_still_replaces_its_file_and_takes_no_other() {
+fn a_full_directory_replaces_its_file_and_grows_for_another() {
     let mut volume = long_directory();
     for index in 0..16 {
         set(&mut volume, 6, index, b"FILL    BIN", 0x20, 0, 0);
     }
     put_other(&mut volume, 6, 15);
     replaces(&mut volume, &[4, 6]);
-    let before = volume.clone();
-    assert_eq!(install(&mut volume, &["EFI", "BOOT", "NEW.EFI"], b"new"), Err(Error::Full));
-    assert!(volume == before);
+    install(&mut volume, &["EFI", "BOOT", "NEW.EFI"], b"new").unwrap();
+    assert_eq!(read(&volume, &["EFI", "BOOT", "NEW.EFI"]).unwrap(), b"new");
+    assert_eq!(read(&volume, OTHER).unwrap(), b"newer");
 }
 
 #[test]
