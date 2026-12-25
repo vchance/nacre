@@ -677,6 +677,37 @@ impl Wakes {
     }
 }
 
+/// The passes of a serving loop from one sleep to the next, so that [`Wakes`]
+/// sees one observation for each wake. A loop that finds nothing says it will
+/// sleep and looks once more before it does; were that second look an
+/// observation of its own, one that no interrupt woke, it would clear the count
+/// after every wake, and a storm would never be masked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Passes {
+    armed: bool,
+    woke: bool,
+}
+
+impl Passes {
+    /// The device's interrupt ended the sleep.
+    pub fn woke(&mut self) {
+        self.woke = true;
+    }
+
+    /// After a pass that did something (`busy`) or nothing. `None`: the loop
+    /// is to say that it will sleep and pass once more. Otherwise, whether an
+    /// interrupt woke it, for [`Wakes::observe`], and it then sleeps if the
+    /// pass was not busy.
+    pub fn pass(&mut self, busy: bool) -> Option<bool> {
+        if !busy && !self.armed {
+            self.armed = true;
+            return None;
+        }
+        self.armed = false;
+        Some(core::mem::take(&mut self.woke))
+    }
+}
+
 /// Resets within a window, and when to stop resetting (4.7): at most
 /// `MAX_RESETS` in `RESET_WINDOW_NS`; one more retires the device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

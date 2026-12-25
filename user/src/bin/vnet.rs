@@ -22,11 +22,11 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{fence, Ordering::{Acquire, Relaxed, Release, SeqCst}};
+use core::sync::atomic::{fence, Ordering::{Acquire, Release, SeqCst}};
 
 use nacre_net::{arp, ethernet, frame, icmp, ipv4, udp, Ipv4Addr, Mac};
 use nacre_virtio::net::{
-    self as vn, bits, config, drain, negotiate, rx_batch, Action, Backlog, Event, Misuse, Queue,
+    self as vn, bits, config, drain, negotiate, rx_batch, Action, Backlog, Misuse, Queue,
     Attaches, Resets, RxSink, Stall, Used, UsedRing, Violation, Wakes, BUFFER, HEADER, MAX_FRAME, MIN_FRAME,
     PER_WAKE, POLL_NS, RX, TX, TX_HEADER,
 };
@@ -35,16 +35,19 @@ use nacre_virtio::{
     queue_size, queue_vector, reset, status, virtqueue, Mark, Queue as Placed, Regs, Virtqueue,
     BAR_BYTES, DESC_WRITE,
 };
-use ring::{Bell, Client, Descriptor, Pools, Region, Server, Word};
+use ring::{Client, Descriptor, Pools, Region, Server};
 use user::link::vnet::{
-    ATTACH, BAD, BAR, COMPLETE, CONFIG, FUNCTION, GONE, LINK, NO_ISR, OK, PAGES_SHIFT, POOL_PAGES,
-    RING_PAGES, RX_DONE, RX_POST, SELF_TEST, SERVICE, SHUTDOWN, SUBMIT, TX as OP_TX, TX_DONE,
+    BAD, BAR, COMPLETE, CONFIG, FUNCTION, GONE, LINK, NO_ISR, OK, PAGES_SHIFT, POOL_PAGES,
+    RING_PAGES, RX_DONE, RX_POST, SELF_TEST, SERVICE, SUBMIT, TX as OP_TX, TX_DONE,
 };
-use user::link::net::VNET_BADGE;
-use user::rights::SIGNAL;
+use user::netserve::{
+    answer_attach, flush, serve_stack, stopped_with, turn_down, wait_attach, NoBell, Served, Stop, RING_AT, RING_BROKE,
+    RX_POOL_AT, STACK_BROKE, TICK_NS, TX_POOL_AT,
+};
+use user::window::{queue_memory, Mapped};
 use user::{
-    allocate, clock, create_notification, create_reply, delete, derive, dma_attach, dma_create, dma_info, dma_map, dma_unmap,
-    guarded, interrupt_ack, interrupt_bind, map, map_with_notice, message, println, receive, reply, signal, slots,
+    allocate, clock, create_notification, create_reply, delete, dma_attach, dma_create, dma_info, dma_map, dma_unmap,
+    guarded, interrupt_ack, interrupt_bind, map, message, println, receive, reply, slots,
     wait_until, Error, Message, BUDGET, NO_SLOT,
 };
 
@@ -57,9 +60,6 @@ const RXQ_AT: usize = 0x4000_5800_0000;
 const TXQ_AT: usize = 0x4000_5801_0000;
 // The BAR is mapped at `BAR_AT`; the queue windows start `MAX_BAR` after it.
 const _: () = assert!(RXQ_AT - BAR_AT == vn::MAX_BAR);
-const RING_AT: usize = 0x4000_6000_0000;
-const RX_POOL_AT: usize = 0x4000_6100_0000;
-const TX_POOL_AT: usize = 0x4000_6200_0000;
 const RXQ_IOVA: u64 = 0x1000_0000;
 const TXQ_IOVA: u64 = 0x1001_0000;
 const RX_POOL_IOVA: u64 = 0x2000_0000;
@@ -68,20 +68,6 @@ const TX_POOL_IOVA: u64 = 0x3000_0000;
 const HAND_OVER_NS: u64 = 10_000_000_000;
 /// The self-test's whole run.
 const TEST_NS: u64 = 30_000_000_000;
-/// With one, it still wakes this often for its timers.
-const TICK_NS: u64 = 20_000_000;
-/// How long the stack may take to send `ATTACH` after the hand-over.
-const ATTACH_NS: u64 = 30_000_000_000;
-/// The driver's notification: bit 0 the device's message, bit 1 the stack's
-/// doorbell (the cap the stack is given), bit 2 the unmap notice of the
-/// stack's ring memory (4.6).
-const BIT_DOORBELL: u64 = 2;
-const BIT_UNMAP: u64 = 4;
-/// How long a faulted ring access waits for the unmap notice that explains it.
-const UNMAP_GRACE_NS: u64 = 1_000_000_000;
-/// What the stack's own notification is signalled with when the driver has
-/// posted completions (the badge on the cap the stack passes).
-const WAKE_ALL: u64 = 7;
 /// The link state is read this often (4.2: 1 Hz).
 const LINK_NS: u64 = 1_000_000_000;
 /// `VIRTQ_AVAIL_F_NO_INTERRUPT`: TX completions are reclaimed on other wakes.
@@ -210,8 +196,8 @@ fn run(argument: u64) -> Result<(), &'static str> {
 
     // The two queues, one memory object each, read and write (4.3).
     let space = dma_create(BUDGET).map_err(|_| "could not make a DMA space")?;
-    let (rxq, rxq_map) = queue_memory(rx_layout, RXQ_AT)?;
-    let (txq, txq_map) = queue_memory(tx_layout, TXQ_AT)?;
+    let (rxq, rxq_map) = queue_memory(rx_layout.bytes, RXQ_AT)?;
+    let (txq, txq_map) = queue_memory(tx_layout.bytes, TXQ_AT)?;
     dma_attach(space, FUNCTION).map_err(|_| "could not attach the DMA space")?;
     dma_map(space, rxq, RXQ_IOVA, true).map_err(|_| "could not map the RX queue for the device")?;
     dma_map(space, txq, TXQ_IOVA, true).map_err(|_| "could not map the TX queue for the device")?;
@@ -320,7 +306,7 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         map(tx_pool, TX_POOL_AT).map_err(|_| "could not map the TX pool")?;
         (ring_memory, rx_pool, tx_pool)
     } else {
-        let attach = wait_attach(note, attaches).map_err(|what| {
+        let attach = wait_attach("vnet", note, attaches).map_err(|what| {
             fail(&mut regs);
             what
         })?;
@@ -334,10 +320,45 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         lent = Some(Lent { answer, ring: caps.0, rx: caps.1, tx: caps.2, bell });
         caps
     };
-    dma_map(space, rx_pool, RX_POOL_IOVA, true).map_err(|_| "could not map the RX pool for the device")?;
+    // What can be wrong with what a stack lent is looked for before the device
+    // is brought up. It costs the driver nothing: it waits for the next one.
+    let refuse = |why: &str| {
+        let Some(lent) = &lent else { return Err("the self-test's memory could not be used") };
+        let _ = dma_unmap(space, RX_POOL_IOVA);
+        let _ = dma_unmap(space, TX_POOL_IOVA);
+        turn_down("vnet", why, lent.answer, &[lent.ring, lent.rx, lent.tx, lent.bell, lent.answer, note]);
+        Ok(Next::Again)
+    };
     // The device only reads what is sent (3, the device row).
-    dma_map(space, tx_pool, TX_POOL_IOVA, false).map_err(|_| "could not map the TX pool for the device")?;
+    if dma_map(space, rx_pool, RX_POOL_IOVA, true).is_err() || dma_map(space, tx_pool, TX_POOL_IOVA, false).is_err() {
+        return refuse("its pools could not be mapped for the device");
+    }
     let _ = ring_memory;
+
+    // SAFETY: each address is a memory object this program allocated (the
+    // self-test) or was lent (a stack's), mapped above with that many pages,
+    // and kept mapped until the end of this round, or until the stack's
+    // memory goes, which `guarded::arm` (in `run`) turns into an error, not a
+    // fault. The ring is shared only with the in-process client end of the
+    // self-test or with the stack; the RX pool is also written by the device
+    // through its DMA window and the TX pool is also read by it, which is why
+    // the ring crate copies each byte out once and treats everything in them
+    // as hostile.
+    let (region, rx_region, tx_region) = unsafe {
+        (
+            Region::new(RING_AT as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
+            Region::new(RX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
+            Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
+        )
+    };
+    // The self-test lays the ring out itself; a stack's was laid out by the
+    // stack, and `Server::attach` checks its header like any peer's.
+    if selftest {
+        ring::init(region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the ring")?;
+    }
+    let Ok(server) = Server::attach(region, NoBell(stack_bell), 0) else {
+        return refuse("its ring is not a ring");
+    };
 
     // The offer is seen once, by `bring_up`, and the bits it wrote come back:
     // no second read of what the device offers.
@@ -380,28 +401,6 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         match device.link_up { Some(true) => "up", Some(false) => "down", None => "unknown" },
     );
 
-    // SAFETY: each address is a memory object this program allocated (the
-    // self-test) or was lent (a stack's), mapped above with that many pages,
-    // and kept mapped until the end of this round, or until the stack's
-    // memory goes, which `guarded::arm` (in `run`) turns into an error, not a
-    // fault. The ring is shared only with the in-process client end of the
-    // self-test or with the stack; the RX pool is also written by the device
-    // through its DMA window and the TX pool is also read by it, which is why
-    // the ring crate copies each byte out once and treats everything in them
-    // as hostile.
-    let (region, rx_region, tx_region) = unsafe {
-        (
-            Region::new(RING_AT as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
-            Region::new(RX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
-            Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
-        )
-    };
-    // The self-test lays the ring out itself; a stack's was laid out by the
-    // stack, and `Server::attach` checks its header like any peer's.
-    if selftest {
-        ring::init(region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the ring")?;
-    }
-    let server = Server::attach(region, NoBell(stack_bell), 0).map_err(|_| "the stack's ring is not a ring")?;
     let mut driver = Driver {
         ring_region: region,
         regs,
@@ -446,8 +445,15 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         fixed.interrupt.set(driver.interrupt);
     }
     driver.backlog.link();
-    driver.flush().map_err(|_| "the ring broke")?;
-    let outcome = if selftest {
+    // The stack's memory may have gone meanwhile: the device is then reset
+    // below, as at the end of any round.
+    let outcome = if driver.flush().is_err() {
+        println!("vnet: the ring broke before the ATTACH was answered");
+        if let Some(answer) = attach_answer.take() {
+            let _ = reply(answer, &Message::new(BAD, [0; 4]));
+        }
+        Err(RING_BROKE)
+    } else if selftest {
         let client = Client::attach(region, NoBell(None), 0).map_err(|_| "could not join the ring")?;
         let mut test = Responder::new(client, Pools::new(Some(rx_region), Some(tx_region)), Mac(device.mac));
         let outcome = self_test(&mut driver, &mut test);
@@ -455,14 +461,7 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         outcome
     } else {
         let answer = attach_answer.take().ok_or("no ATTACH to answer")?;
-        let doorbell = derive(note, SIGNAL, BIT_DOORBELL).map_err(|_| "no doorbell")?;
-        let mut mac_and_link = Message::new(OK, [vn::mac_word(driver.mac), u64::from(driver.link_up), 0, 0]);
-        mac_and_link.slots[0] = doorbell as u16;
-        mac_and_link.flags |= user::flags::MOVE;
-        if reply(answer, &mac_and_link).is_err() {
-            println!("vnet: the stack did not take the doorbell");
-        }
-        println!("vnet: the stack is attached");
+        answer_attach("vnet", answer, note, driver.mac, driver.link_up)?;
         serve_stack(&mut driver)
     };
     // Stop the device before its windows go with this program, or with the stack's memory.
@@ -500,38 +499,6 @@ fn reset_within(regs: &mut Mmio) -> bool {
     reset(regs, || clock() > give_up)
 }
 
-/// One queue's memory: allocated, mapped here and zeroed.
-fn queue_memory(layout: Virtqueue, at: usize) -> Result<(u64, Mapped), &'static str> {
-    let pages = layout.bytes.div_ceil(PAGE);
-    let memory = allocate(pages).map_err(|_| "could not allocate a queue")?;
-    map(memory, at).map_err(|_| "could not map a queue")?;
-    // SAFETY: `memory` is `pages` pages, mapped writable at `at` just above and
-    // kept mapped until this program ends. The device reaches it only once
-    // `dma_map` gives it a window, after this zeroing.
-    let mapped = unsafe { Mapped::new(at, pages * PAGE) };
-    mapped.zero(0, pages * PAGE);
-    Ok((memory, mapped))
-}
-
-/// The ring's two ends live in one thread here, so neither ever sleeps on
-/// the other: only the non-blocking calls are used.
-/// With the stack in another program, its doorbell is a signal capability;
-/// with the self-test in this one there is nobody to wake.
-struct NoBell(Option<u64>);
-
-impl Bell for NoBell {
-    type Error = ();
-    fn wait(&mut self) -> Result<(), ()> {
-        Ok(())
-    }
-    fn signal(&mut self) -> Result<(), ()> {
-        match self.0 {
-            Some(bell) => signal(bell).map_err(drop),
-            None => Ok(()),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 struct Counts {
     received: u64,
@@ -540,17 +507,6 @@ struct Counts {
     sent: u64,
     runts: u64,
     interrupts: u64,
-}
-
-/// Why the driver stopped serving.
-enum Stop {
-    /// The device broke a rule and may not be reset again, or did not
-    /// finish a reset: retired (4.7).
-    Retired(&'static str),
-    /// The stack broke the ring protocol (4.4).
-    Stack(Misuse),
-    /// The ring itself is unusable.
-    Ring,
 }
 
 /// The serving end: device on one side, the stack's ring on the other.
@@ -690,6 +646,52 @@ impl RxSink for RxSide<'_> {
     }
 }
 
+impl Served for Driver {
+    const NAME: &'static str = "vnet";
+
+    fn note(&self) -> u64 {
+        self.note
+    }
+
+    fn ring_region(&self) -> Region {
+        self.ring_region
+    }
+
+    fn serve(&mut self) -> Result<bool, Stop> {
+        Driver::serve(self)
+    }
+
+    fn device(&mut self, now: u64) -> Result<bool, Stop> {
+        Driver::device(self, now)
+    }
+
+    fn stalled(&mut self, now: u64) -> bool {
+        self.stall.stalled(now, self.tx.outstanding() > 0, self.tx_progress, self.link_up)
+    }
+
+    fn recover(&mut self, now: u64) -> Result<(), Stop> {
+        Driver::recover(self, now)
+    }
+
+    fn pace(&mut self, woke: bool, progress: bool) -> Action {
+        Driver::pace(self, woke, progress)
+    }
+
+    fn has_interrupt(&self) -> bool {
+        self.interrupt.is_some()
+    }
+
+    fn interrupted(&mut self) {
+        self.counts.interrupts += 1;
+        self.quiet();
+    }
+
+    #[cfg(feature = "net-crash-test")]
+    fn alarm(&mut self) -> &mut user::crashtest::Alarm {
+        &mut self.alarm
+    }
+}
+
 impl Driver {
     /// RX on vector 0 with the message (4.6); TX and configuration changes
     /// raise nothing. Without a message the driver polls.
@@ -757,33 +759,7 @@ impl Driver {
         if self.backlog.is_empty() {
             return Ok(());
         }
-        let mut broken = false;
-        let (server, tx_tag) = (&mut self.server, &self.tx_tag);
-        self.backlog.flush(|event| {
-            let d = match event {
-                Event::TxDone(id) => Descriptor {
-                    opcode: TX_DONE,
-                    tag: tx_tag[usize::from(id)],
-                    pool: 1,
-                    offset: u64::from(id) * BUFFER as u64,
-                    ..Descriptor::default()
-                },
-                Event::Link => Descriptor {
-                    opcode: LINK,
-                    inline: [u64::from(self.link_up), vn::mac_word(self.mac), self.resets.total(), 0],
-                    ..Descriptor::default()
-                },
-                Event::Gone => Descriptor { opcode: GONE, ..Descriptor::default() },
-            };
-            match server.try_post(&d) {
-                Ok(posted) => posted,
-                Err(_) => {
-                    broken = true;
-                    false
-                }
-            }
-        });
-        if broken { Err(Stop::Ring) } else { Ok(()) }
+        flush(&mut self.backlog, &mut self.server, &self.tx_tag, self.link_up, self.mac, self.resets.total())
     }
 
     fn give_rx(&mut self, id: u16) -> Result<(), Misuse> {
@@ -1313,16 +1289,16 @@ fn self_test(driver: &mut Driver, test: &mut Responder) -> Result<(), &'static s
         let mut busy = test.step(now)?;
         busy |= match driver.serve() {
             Ok(any) => any,
-            Err(stop) => return Err(stopped_with(stop)),
+            Err(stop) => return Err(stopped_with("vnet", stop)),
         };
         busy |= match driver.device(now) {
             Ok(more) => more,
-            Err(stop) => return Err(stopped_with(stop)),
+            Err(stop) => return Err(stopped_with("vnet", stop)),
         };
         if driver.stall.stalled(now, driver.tx.outstanding() > 0, driver.tx_progress, driver.link_up) {
             println!("vnet: TX stalled for 5 s; resetting");
             if let Err(stop) = driver.recover(now) {
-                return Err(stopped_with(stop));
+                return Err(stopped_with("vnet", stop));
             }
         }
         busy |= test.take()?;
@@ -1352,246 +1328,6 @@ fn self_test(driver: &mut Driver, test: &mut Responder) -> Result<(), &'static s
             Err(Error::TimedOut) => {}
             Err(_) => return Err("could not wait"),
         }
-    }
-}
-
-/// Takes the stack's `ATTACH` (4.4): the call through the badge only `root`
-/// gave `net`, carrying the ring's memory, the two pools and a signal
-/// capability for the stack's notification. Maps them (the ring with an
-/// unmap notice: the stack ending ends the round). The answer is held until
-/// the device is up, because it carries the MAC. `Ok(None)`: the root task
-/// asked, with its own unbadged call, for the driver to stop. A stack that
-/// attaches more than `MAX_ATTACHES` times in a minute is not taken (4.7).
-#[allow(clippy::type_complexity)]
-fn wait_attach(note: u64, attaches: &mut Attaches) -> Result<Option<(u64, (u64, u64, u64), u64)>, &'static str> {
-    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
-    // A call that is refused (not an ATTACH, a stack that attaches too often,
-    // memory that cannot be mapped) costs the device nothing: it is answered
-    // and the driver goes on waiting, so that a buggy or hostile stack cannot
-    // end the driver for the next one. Whatever it lent is deleted.
-    loop {
-        let got = receive(SERVICE, answer, 4, clock().saturating_add(ATTACH_NS)).map_err(|_| "no ATTACH from the stack")?;
-        let m = got.message;
-        if got.badge == 0 && m.label == SHUTDOWN {
-            let _ = reply(answer, &Message::new(OK, [0; 4]));
-            let _ = delete(answer);
-            return Ok(None);
-        }
-        let lent = m.slots.map(u64::from);
-        let refuse = |what: &str| {
-            println!("vnet: refused a call: {what}");
-            let _ = reply(answer, &Message::new(BAD, [0; 4]));
-            for slot in lent.into_iter().zip(m.slots).filter(|(_, raw)| *raw != NO_SLOT).map(|(slot, _)| slot) {
-                let _ = delete(slot);
-            }
-        };
-        let complete = m.slots.iter().all(|&s| s != NO_SLOT);
-        if got.badge != VNET_BADGE
-            || m.label != ATTACH
-            || !complete
-            || m.words[0] != 0
-            || m.words[1] != POOL_PAGES as u64
-            || m.words[2] != POOL_PAGES as u64
-            || m.words[3] != RING_PAGES as u64
-        {
-            refuse("a bad ATTACH");
-            continue;
-        }
-        if !attaches.allow(clock()) {
-            refuse("too many ATTACHes in a minute");
-            continue;
-        }
-        let [ring, rx, tx, bell] = lent;
-        // The unmap notice from each: any of the three going is the stack's end.
-        if map_with_notice(ring, RING_AT, note, BIT_UNMAP).is_err()
-            || map_with_notice(rx, RX_POOL_AT, note, BIT_UNMAP).is_err()
-            || map_with_notice(tx, TX_POOL_AT, note, BIT_UNMAP).is_err()
-        {
-            refuse("could not map the stack's memory");
-            continue;
-        }
-        return Ok(Some((answer, (ring, rx, tx), bell)));
-    }
-}
-
-/// Serves the stack until it ends or the driver stops: ring in, device,
-/// ring out. When idle it says so in the ring's wake flag, looks once more,
-/// and only then sleeps on the notification (the doorbell protocol of
-/// `docs/ipc.md` 4.8). A stack that ends (its ring memory unmapped), or one
-/// that breaks the ring protocol, ends the driver after a device reset: its
-/// pools are going away, so no buffer may stay posted. Taking a new `ATTACH`
-/// is stage N6's (`cycle`).
-fn serve_stack(driver: &mut Driver) -> Result<(), &'static str> {
-    let mut woke = false;
-    let mut armed = false;
-    loop {
-        #[cfg(feature = "net-crash-test")]
-        driver.alarm.check("vnet");
-        let now = clock();
-        let mut busy = match driver.serve() {
-            Ok(any) => any,
-            Err(stop) => return gone_or_stopped(driver, stop),
-        };
-        busy |= match driver.device(now) {
-            Ok(more) => more,
-            Err(stop) => return gone_or_stopped(driver, stop),
-        };
-        if driver.stall.stalled(now, driver.tx.outstanding() > 0, driver.tx_progress, driver.link_up) {
-            println!("vnet: TX stalled for 5 s; resetting");
-            if let Err(stop) = driver.recover(now) {
-                return Err(stopped_with(stop));
-            }
-        }
-        let action = driver.pace(woke, busy);
-        woke = false;
-        let deadline = if busy {
-            armed = false;
-            0
-        } else if !armed {
-            // Not asleep yet: say so, then take one more look before sleeping.
-            let _ = driver.ring_region.store_at(Word::ServerWake.offset(), 1, Relaxed);
-            fence(SeqCst);
-            armed = true;
-            continue;
-        } else {
-            let wait = match action {
-                Action::Masked(wait) => wait,
-                _ if driver.interrupt.is_some() => TICK_NS,
-                _ => POLL_NS,
-            };
-            armed = false;
-            clock().saturating_add(wait)
-        };
-        match wait_until(driver.note, WAKE_ALL, deadline) {
-            Ok(bits) => {
-                if bits & BIT_UNMAP != 0 {
-                    println!("vnet: the stack's memory is gone; device reset");
-                    return Ok(());
-                }
-                if bits & 1 != 0 {
-                    woke = true;
-                    driver.counts.interrupts += 1;
-                    driver.quiet();
-                }
-            }
-            Err(Error::TimedOut) => {}
-            Err(_) => return Err("could not wait"),
-        }
-    }
-}
-
-/// A ring access that faulted is the stack's memory going away if the unmap
-/// notice follows at once (the stack revoked it, or ended): that is the
-/// normal end, not a broken ring (4.7).
-fn gone_or_stopped(driver: &Driver, stop: Stop) -> Result<(), &'static str> {
-    if matches!(stop, Stop::Ring) && wait_until(driver.note, BIT_UNMAP, clock().saturating_add(UNMAP_GRACE_NS)).is_ok() {
-        println!("vnet: the stack's memory is gone; device reset");
-        return Ok(());
-    }
-    Err(stopped_with(stop))
-}
-
-/// What a stop says when it is the stack's doing, not the device's: the round
-/// ends, the device is reset and the driver waits for the next `ATTACH`.
-const STACK_BROKE: &str = "the stack broke the ring protocol";
-const RING_BROKE: &str = "the ring broke";
-
-/// What a stop of the driver says, for the self-test's result.
-fn stopped_with(stop: Stop) -> &'static str {
-    match stop {
-        Stop::Stack(misuse) => {
-            println!("vnet: WRONG, the stack broke the ring protocol ({misuse:?})");
-            STACK_BROKE
-        }
-        Stop::Ring => RING_BROKE,
-        Stop::Retired(why) => {
-            println!("vnet: device retired: {why}");
-            "the device was retired"
-        }
-    }
-}
-
-/// A window of this program's address space that the device shares or
-/// answers from: the BAR, or a queue's memory. Every access is one volatile
-/// load or store, bounds and alignment checked against the window, so the
-/// `unsafe` is in this type alone and its one contract is the constructor's.
-/// Nothing read through it is trusted before `nacre_virtio::net` has checked
-/// it.
-#[derive(Clone, Copy)]
-struct Mapped {
-    base: usize,
-    len: usize,
-}
-
-impl Mapped {
-    /// # Safety
-    /// `base..base + len` must be mapped in this program, readable and
-    /// writable, and stay mapped for as long as any copy of the handle is
-    /// used (device registers, or memory the device may write at any time).
-    unsafe fn new(base: usize, len: usize) -> Mapped {
-        Mapped { base, len }
-    }
-
-    /// The part of the window at `offset`, `length` bytes. A part that does
-    /// not fit is a bug of this program (the layout was checked).
-    fn part(&self, offset: usize, length: usize) -> Mapped {
-        assert!(offset.checked_add(length).is_some_and(|end| end <= self.len));
-        Mapped { base: self.base + offset, len: length }
-    }
-
-    /// The address of `size` bytes at `offset`, aligned to `size`.
-    fn at(&self, offset: usize, size: usize) -> usize {
-        assert!(offset.checked_add(size).is_some_and(|end| end <= self.len), "access outside the window");
-        let at = self.base + offset;
-        assert!(at % size == 0, "unaligned access");
-        at
-    }
-
-    fn read32(&self, offset: usize) -> u32 {
-        // SAFETY: `at` is 4 bytes, aligned, inside the window `new` vouched for.
-        unsafe { (self.at(offset, 4) as *const u32).read_volatile() }
-    }
-
-    fn read16(&self, offset: usize) -> u16 {
-        // SAFETY: `at` is 2 bytes, aligned, inside the window `new` vouched for.
-        unsafe { (self.at(offset, 2) as *const u16).read_volatile() }
-    }
-
-    fn read8(&self, offset: usize) -> u8 {
-        // SAFETY: `at` is 1 byte inside the window `new` vouched for.
-        unsafe { (self.at(offset, 1) as *const u8).read_volatile() }
-    }
-
-    fn write32(&self, offset: usize, value: u32) {
-        // SAFETY: `at` is 4 bytes, aligned, inside the window `new` vouched for.
-        unsafe { (self.at(offset, 4) as *mut u32).write_volatile(value) }
-    }
-
-    fn write16(&self, offset: usize, value: u16) {
-        // SAFETY: `at` is 2 bytes, aligned, inside the window `new` vouched for.
-        unsafe { (self.at(offset, 2) as *mut u16).write_volatile(value) }
-    }
-
-    fn write8(&self, offset: usize, value: u8) {
-        // SAFETY: `at` is 1 byte inside the window `new` vouched for.
-        unsafe { (self.at(offset, 1) as *mut u8).write_volatile(value) }
-    }
-
-    /// Copies `bytes` to `offset` (a descriptor slot).
-    fn write_bytes(&self, offset: usize, bytes: &[u8]) {
-        assert!(offset.checked_add(bytes.len()).is_some_and(|end| end <= self.len), "access outside the window");
-        // SAFETY: the destination is inside the window `new` vouched for, the
-        // source is a slice of this program's own memory: they cannot overlap.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.base + offset) as *mut u8, bytes.len()) }
-    }
-
-    /// Zeroes `bytes` at `offset`, while the device does not use the memory:
-    /// before the first bring-up, or after a reset.
-    fn zero(&self, offset: usize, bytes: usize) {
-        assert!(offset.checked_add(bytes).is_some_and(|end| end <= self.len), "access outside the window");
-        // SAFETY: inside the window `new` vouched for; the callers' contract
-        // is that the device is not using it.
-        unsafe { core::ptr::write_bytes((self.base + offset) as *mut u8, 0, bytes) }
     }
 }
 

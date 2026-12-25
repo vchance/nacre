@@ -36,8 +36,9 @@
 //!
 //! - While the link is down the chip keeps the transmit descriptors it has and
 //!   sends their frames when the link comes back, however old. The program
-//!   posts nothing while the link is down, or stops and restarts the device to
-//!   be rid of them, and does not take a link that is down for a stall.
+//!   posts nothing while the link is down, stops and restarts the device when
+//!   it goes down with frames held, and does not take a link that is down for
+//!   a stall.
 //! - It asks [`device::link_up`] after every [`device::start`], and after each
 //!   [`device::link_changed`]: a link that was up before the mask was opened
 //!   sends no message.

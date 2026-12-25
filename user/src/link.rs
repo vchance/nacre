@@ -227,6 +227,9 @@ pub mod vnet {
     /// size in pages is above `PAGES_SHIFT`.
     pub const SELF_TEST: u64 = 1;
     pub const PAGES_SHIFT: u32 = 8;
+    /// `igb`'s argument, in the test kernels: stop and start the card once,
+    /// under the first frame the stack sends.
+    pub const RESTART_ONCE: u64 = 2;
 
     /// The hand-over call from the root task, unbadged, before anything
     /// else: where the virtio structures are in the BAR. Each word is

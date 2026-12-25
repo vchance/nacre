@@ -857,7 +857,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "store", "files", "vnet", "net", "netroot"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "store", "files", "vnet", "igb", "net", "netroot"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
@@ -893,7 +893,7 @@ fn start_network(boot: &Boot) -> Result<u64, &'static str> {
     if started.is_err() {
         delete(grant).map_err(|_| "could not delete")?;
     }
-    forget_images(boot, &["vnet", "net", "netroot"])?;
+    forget_images(boot, &[network_driver(boot), "net", "netroot"])?;
     started.map(|()| grant)
 }
 
@@ -1433,16 +1433,20 @@ const NET_PATIENCE: u64 = 60_000_000_000;
 /// `vnet` after its reset, so a device without `ACCESS_PLATFORM` still costs
 /// the function (open question 5).
 ///
+/// With the service (`net`) in the kernel's images, `vnet` serves it; without,
+/// `vnet` runs its own self-test (stage N2).
+///
 /// With `shell`, the endpoint `net` is to serve, all of this goes to a
 /// supervisor of its own (`docs/design-shell-net.md`), and it returns once that
 /// has taken it.
 fn network(boot: &Boot, shell: Option<u64>) -> Result<(), &'static str> {
-    // With the service (`net`) in the kernel's images, `vnet` serves it; without,
-    // `vnet` runs its own self-test (stage N2).
-    let with_net = !boot.image("net").is_empty();
+    if network_driver(boot) == "igb" {
+        let device = claim_igb(CONTROL_SLOT as u64)?;
+        return run_network(boot, shell, "igb", device);
+    }
     use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
     use nacre_virtio::net::{is_net, Refuse};
-    use user::link::vnet::{BAR, CONFIG, FUNCTION, NO_ISR, OK, PAGES_SHIFT, SELF_TEST, SERVICE};
+    use user::link::vnet::NO_ISR;
     let control = CONTROL_SLOT as u64;
     let mut index = 0;
     let function = loop {
@@ -1525,6 +1529,90 @@ fn network(boot: &Boot, shell: Option<u64>) -> Result<(), &'static str> {
             return Err(what);
         }
     };
+    let device = Claimed { function: function_cap, memory, pages, words };
+    run_network(boot, shell, "vnet", device)
+}
+
+/// The network driver this kernel carries: `igb` where it has that image,
+/// `vnet` otherwise.
+fn network_driver(boot: &Boot) -> &'static str {
+    if boot.image("igb").is_empty() { "vnet" } else { "igb" }
+}
+
+/// What a claim of the network card left: the function, its BAR, the BAR's
+/// size in pages, and the words of the driver's hand-over.
+struct Claimed {
+    function: u64,
+    memory: u64,
+    pages: u64,
+    words: [u64; 4],
+}
+
+/// The hand-over of an Intel I210 or 82576 to `igb`
+/// (`docs/design-laptop-network.md` 4.3): as `vnet`'s, with the function found
+/// by its identifiers and the memory BAR with the registers taken whole. The
+/// hand-over's first word is the two identifiers.
+fn claim_igb(control: u64) -> Result<Claimed, &'static str> {
+    use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
+    use nacre_igb::device::{identify, Refuse};
+    let mut index = 0;
+    let function = loop {
+        let Some(function) = user::pci_info(control, index, 0).map_err(|_| "no device control")? else {
+            return Err("no network card that igb serves");
+        };
+        match identify(function.vendor, function.device) {
+            Ok(_) => break function,
+            Err(Refuse::Blank) => return Err("the I210's flash is blank (8086:1531); refused before the claim"),
+            Err(_) => index += 1,
+        }
+    };
+    let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
+    if mark & TRUSTED != 0 || mark & CONFINED == 0 {
+        return Err("the network card is not confined; refused before the claim");
+    }
+    let (function_cap, claimed) =
+        user::pci_claim(control, function.address).map_err(|_| "the network card could not be claimed")?;
+    // From here the function is spent if anything fails: say so and stop.
+    let handed = (|| {
+        if claimed & (CONFINED | WEAKER | TRUSTED) != mark {
+            return Err("the network card's mark changed at the claim");
+        }
+        let (base, pages) = match user::pci_info(control, index, 0) {
+            Ok(Some(info)) => info.bar,
+            _ => return Err("the network card lost its function"),
+        };
+        if base == 0 || pages == 0 {
+            return Err("the network card's first BAR is not memory");
+        }
+        // A BAR that is longer shows more than the registers, the card's
+        // flash above all, and `DEVICE_MEMORY` gives only a whole BAR
+        // (4.4, open). A shorter one is not this card.
+        let bytes = (pages as u64).saturating_mul(4096);
+        if bytes != nacre_igb::regs::REGISTER_BYTES as u64 {
+            println!("root: the card's BAR is {} KiB, not the 128 KiB of its registers", bytes / 1024);
+            return Err("the network card's BAR shows more or less than its registers (its flash?); refused");
+        }
+        let memory = device_memory(control, base, pages).map_err(|_| "the card's BAR could not be taken")?;
+        Ok((memory, pages as u64))
+    })();
+    match handed {
+        Ok((memory, pages)) => {
+            let ids = u64::from(function.vendor) | u64::from(function.device) << 16;
+            Ok(Claimed { function: function_cap, memory, pages, words: [ids, 0, 0, 0] })
+        }
+        Err(what) => {
+            let _ = delete(function_cap);
+            Err(what)
+        }
+    }
+}
+
+/// Gives the claimed card to its driver, `driver`: to the network's supervisor
+/// if the kernel carries the service, else to `vnet`'s self-test.
+fn run_network(boot: &Boot, shell: Option<u64>, driver: &'static str, card: Claimed) -> Result<(), &'static str> {
+    use user::link::vnet::{BAR, CONFIG, FUNCTION, OK, PAGES_SHIFT, SELF_TEST, SERVICE};
+    let with_net = !boot.image("net").is_empty();
+    let Claimed { function: function_cap, memory, pages, words } = card;
     let Ok(service) = create_endpoint(BUDGET) else {
         // The function is spent and nobody will use it: neither it nor its
         // registers stay with the root task.
@@ -1545,6 +1633,9 @@ fn network(boot: &Boot, shell: Option<u64>) -> Result<(), &'static str> {
             return started;
         }
         return netsup::run(boot, hardware, None);
+    }
+    if driver != "vnet" {
+        return Err("this driver has no self-test: the kernel carries no network service");
     }
     let gives = [
         give(function_cap, FUNCTION, CONTROL, 0),
@@ -1579,7 +1670,7 @@ fn hand_over(boot: &Boot, hw: &netsup::Hardware, net_ep: u64) -> Result<(), &'st
     gives[3] = give(hw.memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
     gives[4] = give(hw.service, wire::SUPERVISOR_VNET, ALL, 0);
     gives[5] = give(net_ep, wire::SUPERVISOR_NET, ALL, 0);
-    for (place, image) in [(6, "vnet"), (7, "net")] {
+    for (place, image) in [(6, network_driver(boot)), (7, "net")] {
         let slot = boot.entries().find(|(name, _)| *name == image).ok_or("no network images")?.1;
         gives[place] = give(slot, slot, READ, 0);
     }
@@ -1793,7 +1884,7 @@ fn main(argument: usize) {
         return;
     }
     // A kernel built with the `net` feature carries `vnet` alone.
-    if !boot.image("vnet").is_empty() {
+    if !boot.image(network_driver(&boot)).is_empty() {
         if let Err(what) = network(&boot, None) {
             println!("root: WRONG, {what}");
         }

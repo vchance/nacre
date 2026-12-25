@@ -1,7 +1,9 @@
 # The laptop on the network
 
-Status: **proposal**, 2026-12-24. Nothing here is built. The owner's decisions
-are in section 10. Written against `c349a61` (`master`).
+Status: proposal of 2026-12-24, written against `c349a61` (`master`). **Stages
+L1 and L2 are built and pass in QEMU** (section 4.7); nothing has run on a real
+card or on the laptop. The owner's decisions are in section 10. Sections 1 to
+4.6 stand as proposed.
 
 The question: how does the test laptop (Lenovo 21A9) get on a network?
 `docs/design-network.md` 2.2 item 6 says that its wired Ethernet function
@@ -195,14 +197,37 @@ Missing:
 | The card reaches | the four windows of its DMA space and nothing else, by unit 2 |
 | Trusted for memory safety | the kernel and unit 2; the root port's ACS against a forged requester identifier |
 | Not trusted | the card, its firmware, `igb`, `net`, the network |
-| A hostile `igb` can | drop, change and invent frames, as the network can. It may also write the card's own flash, if the BAR shows it |
+| A hostile `igb` can | drop, change and invent frames, as the network can. It can also write, and in part erase, the card's own flash, through registers in the 128 KiB it is given (below) |
 | Rules changed | none |
 
 The last weakness lasts across boots: a changed card stays changed. Under Nacre
 it is still confined by the IOMMU; under Windows only as far as Windows confines
-it. So `root` should hand over only the first 128 KiB of the BAR.
-`DEVICE_MEMORY` today accepts only a whole BAR (`docs/iommu.md` 12.2), so that is
-an open point of stage L2, unless the chosen module does not show its flash.
+it. Handing over only the registers, and no flash BAR, does not close it,
+because the chips put their flash and EEPROM controls among the registers:
+
+- **I210** (datasheet 3.3, 8.4): `EEC` 0x12010, `EEWR` 0x12018, `FLA` 0x1201C
+  and the burst registers `FLSWCTL` to `FLSWCNT`, 0x12048 to 0x12050. In the
+  chip's secure mode a host cannot write the first 8 KB through the burst
+  registers, the protected areas of the shadow RAM, the secure firmware area,
+  or erase the whole device; it can still write and erase sectors elsewhere in
+  the flash, the option ROM's among them, and change the words that are not
+  protected. A card with no flash, a blank one or security strapped off is in
+  non-secure mode, where everything is open, bit-banging through `FLA`
+  included. A card without flash keeps its settings in one-time memory, whose
+  registers (from 0x12120) are in the range too.
+- **82576** (datasheet 3.3, 8.4): `EEC` 0x10, `FLA` 0x1C. Writing the flash by
+  bit-banging through `FLA` is not stopped by the write-enable bits of `EEC`,
+  so the whole flash can be rewritten or erased. The EEPROM can be rewritten
+  through `EEC` except the areas its own protection covers, if that is turned
+  on.
+
+`igb` as written touches none of these. Closing it against a hostile `igb`
+needs `root` or the kernel between the driver and those registers, at the
+granularity of a page (on the 82576 they share the first page with `CTRL`, so
+pages do not do it there); none of that is designed. Handing over only the
+first 128 KiB of a BAR that also shows the flash (`DEVICE_MEMORY` accepts only
+a whole BAR, `docs/iommu.md` 12.2) keeps the memory-mapped window away, no
+more. Both are the owner's to decide.
 
 ### 4.5 Speed
 
@@ -233,6 +258,67 @@ QEMU cannot show: the I210's differences from the 82576 (its internal PHY, its
 flash, its 4 queues each way), link negotiation, real interrupts and real loss.
 QEMU's `igb` also marks parts of its legacy descriptors as unfinished [9], so the
 driver uses the advanced ones, which both have.
+
+### 4.7 What is built (stages L1 and L2)
+
+| What | Where |
+|---|---|
+| Serving a stack, shared by both drivers (L1, a move with no change of behaviour) | `user/src/netserve.rs`, `user/src/window.rs` |
+| The logic: registers, rings, checks, stop and start | `igb/` (`nacre-igb`) |
+| The program | `user/src/bin/igb.rs` |
+| Hand-over, and supervision under the driver's name | `user/src/bin/root.rs` (`claim_igb`), `root/netsup.rs` |
+| The kernel | feature `igb`, x86-64 only, with `net-service` (or `net-dhcp`, `net-tcp`, `net-restart-test`) or `shell-net`, and refused with `scale`, `block` and the NVMe sticks; no image embeds another program list, `root` itself is changed in all |
+| Tests | the crate's host tests, fuzz targets and QEMU test; matrix lines `x86-igb-rootport`, `-restart`, `-shared` |
+
+`x86-igb-rxonly` of 4.6 is stage L3's and is not built. No rule, kernel call or
+message between the driver and `net` changed.
+
+The hand-over: `root` takes the function by its identifiers (`8086:1533` or
+`10c9`; a blank `1531` is refused) and refuses it unless the kernel marks it
+confined. It hands over BAR 0 only if that is exactly the 128 KiB of registers.
+A card that shows its flash there is refused with the BAR's size (what the
+registers themselves reach is in 4.4); to hand over
+its first 128 KiB, `DEVICE_MEMORY` would have to accept a part of a BAR
+(`docs/iommu.md` 12.2), which is still the owner's to decide.
+
+What differs from `vnet`:
+
+- The card is stopped and reset before it is given a window, and the driver
+  looks that it is stopped before it attaches the DMA space. A card that does
+  not stop ends the program.
+- The card is brought up at each `ATTACH` and stopped at the end of each round.
+- The answer to `ATTACH` waits, at most 3 s, for the link. Negotiation takes
+  time (about half a second in QEMU), and without the wait a command typed just
+  after a start, or a restart, would be told that the cable is out. With a
+  cable that is out each `ATTACH` takes 3 s longer, and the commands then say
+  so at once, as before. After a restart of the driver, a link slower than 3 s
+  is told to `net` as down and then up, and DHCP starts again. After a restart of the card inside a round a
+  link that is down is likewise not reported for 3 s. A link that goes down
+  otherwise is reported at once. The time limits of `net` and `root` for
+  `ATTACH` (30 s at a start, 8 s after a restart, 10 s and 15 s in `root`) leave
+  room for this and for the half second each that stop and start may take; none
+  was changed.
+- While the link is down nothing is given to the card to send; the frame's
+  buffer goes back to the stack at once. If the link drops while the card holds
+  frames, the driver stops and starts the card and gives their buffers back,
+  so that they are not sent later, maybe on another network.
+- A kernel with the service is needed: `igb` has no self-test of its own.
+- In the test kernels (with `netcheck`, without the restart test's options) the
+  driver stops and starts the card once, under the first frame the stack
+  sends, with the software semaphore taken between the two. It exists so that
+  QEMU runs that path at all; `shell-net` never does it.
+
+Unverified:
+
+- Everything on a real chip: the I210's paths are written from its datasheet
+  and QEMU has only the 82576. That copper negotiates within 3 s is assumed;
+  if not, a command in the gap still says that the cable is out.
+- A card whose BAR shows its flash, and the refusal of it.
+- Older QEMU than 11.2 for the matrix lines.
+- What the lines cannot show: that nothing is posted while the link is down
+  except through the driver's own count (QEMU drops such frames without a
+  trace), the semaphore against real firmware, and a link that drops while the
+  card holds frames (QEMU never holds one, so that restart has not run).
 
 ## 5. Route B: a USB Ethernet adapter
 
@@ -428,8 +514,8 @@ It is also the smallest, and QEMU can test it in the laptop's own PCI shape.
 | Stage | What | Lines | Proven by |
 |---|---|---|---|
 | L0 | The owner fits the module; the existing hardware report runs once (section 9) | 0 | the module's line says `may be handed out: confined by unit 2` |
-| L1 | Split `vnet`: the part that serves a stack becomes a shared module. No change in behaviour | 150 + 50 (700 moved) | every `x86-net-*` and `x86-vnet-*` line as before |
-| L2 | Crate `nacre-igb` (registers, rings, checks, no `unsafe`) and program `igb`; hand-over in `root`; the lines of 4.6 | 1 200 + 1 000 | host tests, fuzzing, QEMU |
+| L1 (built) | Split `vnet`: the part that serves a stack becomes a shared module. No change in behaviour | 150 + 50 (700 moved) | every `x86-net-*` and `x86-vnet-*` line as before |
+| L2 (built) | Crate `nacre-igb` (registers, rings, checks, no `unsafe`) and program `igb`; hand-over in `root`; the lines of 4.6 | 1 200 + 1 000 | host tests, fuzzing, QEMU |
 | L3 | Receive-only stick: a build in which no transmit descriptor can be made. Writes link state, counts and faults | 350 + 200 | QEMU's capture is empty; then the laptop's report |
 | L4 | `shell-net` with `igb`: DHCP, `ping`, `lookup`, `fetch` on the laptop | 100 + 100 | QEMU, then the laptop |
 | L5 | Measurements: throughput, loss, interrupts, against section 4.5 | 100 + 50 | a report from the laptop |

@@ -38,6 +38,10 @@ compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options 
 compile_error!("shell-files is an x86-64 kernel of its own: not with block, scale, nvme-report, nvme-zero or net");
 #[cfg(all(feature = "shell-net-crash", any(feature = "nvme-write", feature = "nvme-zero")))]
 compile_error!("shell-net-crash is a test kernel: never with nvme-write or nvme-zero");
+#[cfg(all(feature = "igb", any(not(target_arch = "x86_64"), not(any(feature = "net-service", feature = "shell-net")))))]
+compile_error!("igb is x86-64 only, in place of vnet beside the network service: with net-service (or net-dhcp, net-tcp, net-restart-test) or shell-net");
+#[cfg(all(feature = "igb", any(feature = "scale", feature = "block", feature = "restart-test", feature = "nvme-report", feature = "nvme-zero")))]
+compile_error!("igb is for the network kernels and shell-net: not with scale, block, restart-test, nvme-report or nvme-zero");
 #[cfg(all(feature = "storage-bench", any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("the storage bench is a kernel of its own: only with block and nvme-write");
 
@@ -48,6 +52,12 @@ mod programs {
         };
     }
     pub const ROOT: &[u8] = program!("root");
+    /// The driver under the network service: `igb` in a kernel built for it
+    /// (docs/design-laptop-network.md), else `vnet`.
+    #[cfg(all(any(feature = "net-service", feature = "shell-net"), not(feature = "igb")))]
+    const DRIVER: (&str, &[u8]) = ("vnet", program!("vnet"));
+    #[cfg(all(any(feature = "net-service", feature = "shell-net"), feature = "igb"))]
+    const DRIVER: (&str, &[u8]) = ("igb", program!("igb"));
     /// The one program of a kernel built to measure (docs/locking.md): the
     /// root task runs it alone.
     #[cfg(all(feature = "scale", not(feature = "bench")))]
@@ -95,17 +105,17 @@ mod programs {
     /// (docs/design-network.md stage N3).
     #[cfg(all(feature = "net-service", not(feature = "net-dhcp"), not(feature = "net-tcp"), not(any(feature = "shell", feature = "scale"))))]
     pub const IMAGES: [(&str, &[u8]); 3] =
-        [("vnet", program!("vnet")), ("net", program!("net")), ("netcheck", program!("netcheck"))];
+        [DRIVER, ("net", program!("net")), ("netcheck", program!("netcheck"))];
     /// The same, and a marker entry that makes the service ask DHCP for its
     /// address (docs/design-network.md stage N4).
     #[cfg(all(feature = "net-dhcp", not(any(feature = "shell", feature = "scale"))))]
     pub const IMAGES: [(&str, &[u8]); 4] =
-        [("vnet", program!("vnet")), ("net", program!("net")), ("netcheck", program!("netcheck")), ("dhcp", b"1")];
+        [DRIVER, ("net", program!("net")), ("netcheck", program!("netcheck")), ("dhcp", b"1")];
     /// The same with a marker entry that makes the test client run the TCP
     /// checks (docs/design-network.md stage N5).
     #[cfg(all(feature = "net-tcp", not(feature = "net-dhcp"), not(any(feature = "shell", feature = "scale"))))]
     pub const IMAGES: [(&str, &[u8]); 4] =
-        [("vnet", program!("vnet")), ("net", program!("net")), ("netcheck", program!("netcheck")), ("tcp", b"1")];
+        [DRIVER, ("net", program!("net")), ("netcheck", program!("netcheck")), ("tcp", b"1")];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [
@@ -141,7 +151,7 @@ mod programs {
         ("block", program!("block")),
         ("store", program!("store")),
         ("files", program!("files")),
-        ("vnet", program!("vnet")),
+        DRIVER,
         ("net", program!("net")),
         // The root task's program again: the network's supervisor.
         ("netroot", program!("root")),

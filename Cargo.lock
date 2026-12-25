@@ -834,6 +834,7 @@ dependencies = [
  "nacre-files",
  "nacre-fs",
  "nacre-gpt",
+ "nacre-igb",
  "nacre-net",
  "nacre-nvme",
  "nacre-store",

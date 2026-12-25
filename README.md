@@ -206,7 +206,8 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            and 82576 (docs/design-laptop-network.md, stage L2):
                            registers, descriptor rings and the checks on what
                            the device writes; no `unsafe`, so all of it runs on
-                           the host. No program uses it yet
+                           the host. The program is user/src/bin/igb.rs, in a kernel
+                           built with the feature igb
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring

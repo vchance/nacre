@@ -21,6 +21,7 @@ pub mod heap;
 pub mod link;
 pub mod latency;
 pub mod net;
+pub mod netserve;
 pub mod pager;
 pub mod priority;
 pub mod recover;
@@ -31,6 +32,7 @@ pub mod storetime;
 pub mod sync;
 pub mod terminal;
 pub mod time;
+pub mod window;
 #[cfg(target_arch = "x86_64")]
 pub mod simd;
 
