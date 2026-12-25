@@ -118,10 +118,11 @@ mod programs {
     #[cfg(all(feature = "net-tcp", not(feature = "net-dhcp"), not(any(feature = "shell", feature = "scale"))))]
     pub const IMAGES: [(&str, &[u8]); 4] =
         [DRIVER, ("net", program!("net")), ("netcheck", program!("netcheck")), ("tcp", b"1")];
-    /// The USB controller's driver alone (docs/design-usb.md stage U4): the
-    /// root task claims the controller and lists its devices.
+    /// The USB controller's driver (docs/design-usb.md stages U4 and U5) and
+    /// the class driver for sticks: the root task claims the controller, lists
+    /// its devices and reads a stick on the port it names.
     #[cfg(all(feature = "usb", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
-    pub const IMAGES: [(&str, &[u8]); 1] = [("xhci", program!("xhci"))];
+    pub const IMAGES: [(&str, &[u8]); 2] = [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk"))];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service", feature = "usb")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [
