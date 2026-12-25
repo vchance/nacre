@@ -86,10 +86,14 @@ So nothing that firmware left in the controller can reach memory. This is the or
 - **USB 3 ports enable themselves. USB 2 ports need a reset** by the driver, and the speed is valid only after
   it (4.3, 4.19.5).
 - **One device at a time** may be in the default state (4.5.3). So enumeration is a queue with one place, and
-  each step has a time limit: one slow device cannot hold the others for long.
-- **The steps**: Enable Slot; Address Device; 8 bytes of the device descriptor; Evaluate Context with the packet
-  size they give; then all 18; the configuration's header, then the whole; `SET_CONFIGURATION` with Configure
-  Endpoint (4.3, 4.6.6).
+  each step has a time limit. A device that does not answer holds the others for three tries of at most 5 s a
+  step, then is given up and its port disabled.
+- **The steps**: 10 ms after a USB 2 port reset; Enable Slot; Address Device; 8 bytes of the device descriptor;
+  Evaluate Context if the packet size they give is another; then all 18; each configuration's header, then the
+  whole; Configure Endpoint, then `SET_CONFIGURATION` (4.3, 4.6.6).
+- **Address Device is never put on the ring again** (4.6.5): after an abort, its own or another command's, the
+  device may or may not have its address. So after it, and after any failed step, the slot is disabled and the
+  port reset before any other device is addressed; two more tries, then the port is left.
 - **Behind a hub** the slot context carries the route, and for a slow device behind a high-speed hub also the
   hub's slot and port (4.3.7).
 - **What `xhci` configures** (U3): only the endpoints of the grants (`endpoints_in`), no others a device
@@ -309,7 +313,14 @@ stick can carry it and would be given the report. So a report must not hold secr
   adapter's data interface. An endpoint of a setting that is not selected is refused to `IN`, `OUT`, `CLEAR` and
   `GET_STATUS`.
 - **A grant is of one reading of one device.** After every reset the device is read again and compared; the
-  grants of the old generation end, and the rule is asked again.
+  grants of the old generation end, and the rule is asked again. A device that says something else after a
+  reset is marked so in the list.
+- **`SET_INTERFACE`**: `xhci` stops the interface's endpoints, answers what was on them "cancelled" and takes
+  nothing for them ("busy"), configures the new setting's and only then sends the request. The session has the
+  new setting only after success. If it stalls or times out, the device's setting is not known: the device is
+  reset and the session ends.
+- **A value that two configurations have**: if one that was refused has the same `bConfigurationValue` as a
+  good one after it, the good one is passed over, since `SET_CONFIGURATION` could select the broken one.
 - It may change its ring and pools at any time. `xhci` copies each descriptor once, and never reads a length
   from a pool.
 - **Not covered: its own device.** SCSI commands pass through as data. A hostile `usbdisk` can erase the stick,
@@ -347,8 +358,9 @@ first version.
 | What | Size |
 |---|---|
 | Command ring, event ring, segment table, context array | 1 window, 64 KiB |
-| Contexts and control buffers | 3 pages a device; 16 devices: 192 KiB |
-| Transfer rings | 1 page an endpoint, 255 TRBs |
+| Contexts and control buffers | 3 pages a device: the device context, the input context, enumeration's data |
+| Transfer rings | 1 page an endpoint, 255 TRBs: endpoint 0 and at most 6 others a device |
+| All of `xhci`'s own, but scratchpads | 10 pages a device; with 16 devices and the first row, 672 KiB in one piece |
 | A configuration's descriptors | 4 KiB as read; parsed under 1 KiB: 8 interfaces, 32 settings, 32 endpoints |
 | Scratchpads | As the controller asks, at most 1 023 pages: 2 windows. The laptop: 136 KiB |
 | A disk session's pools | 128 KiB each way; one command moves at most 64 KiB |
@@ -357,6 +369,7 @@ first version.
 - **16 devices, hubs included, 4 sessions.** The limit is capability places: a program has 32
   (`abi/src/lib.rs:31`). `xhci` uses about 12 for itself, 4 for each session and 4 in passing. A fifth session
   is refused with a line in the log. Larger capability tables (`docs/limits.md`) would lift it.
+  The crate has 8 session places: one that is closing holds its place until its transfers are stopped.
 - DMA windows are no limit: 64 of 2 MiB (`abi/src/lib.rs:689`), about 12 used.
 - Domains are close: 16 in all (`core/src/scheduler.rs:97`). Root, `xhci`, a disk with `usbfat`, a keyboard,
   console, shell, `usbnet` and `net` are 9.
@@ -387,6 +400,7 @@ included, must add up to less; a host test checks the sum, as `wait_order_tests`
 1. The port reports a change, or a transfer fails first. Both lead to the same place. A transfer in flight may
    never be answered: QEMU does not (8.1).
 2. `xhci` disables the slot and waits for the answer. Only then may its rings and the session's pools be reused.
+   If Disable Slot fails, they stay the controller's until it is halted.
 3. `xhci` itself answers every request in flight with "gone", then sends `GONE`.
 4. `usbdisk` answers its clients `GONE` and ends. Root releases it and frees the places.
 
@@ -504,6 +518,8 @@ two models behaved alike; only their ids and the NEC's extra MSI capability diff
 | An unknown command gives status 1 in the status block, no stall | Real sticks may stall instead. The fake does both |
 | A key pressed through the monitor arrives as two 8-byte reports | `usb-kbd` can be tested in full |
 | A keyboard pulled with a transfer waiting, a stick pulled between two halves of a write: a port event, and **the transfer is never answered**. Disable Slot is | Removal is driven by the port, and `xhci` answers what was in flight (6.4) |
+| `usb-net` takes class requests that it does not implement; `usb-storage` stalls `GET_STATUS` of an interface | The harness's control stall is the stick's |
+| `sendkey` holds the key for 100 ms: its release is a second report, that much later | The harness takes both before it goes on |
 | `usb-net` has RNDIS in its first configuration, of value 2; ECM is in the second, of value 1 | The configuration is chosen, not the first taken (7.4), and set by its value, not its index |
 | `usb-hub`'s hub descriptor has 10 bytes for 8 ports: its power mask has one byte where USB 2.0 (11.23.2.1) has two | U9 must not require the mask |
 | The script did not clear a ring when a slot number came back. The controller then ran the old device's requests on the new device | Zero every ring before its slot is used again. The fake checks it |

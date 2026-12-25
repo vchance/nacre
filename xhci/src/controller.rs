@@ -8,9 +8,10 @@ use crate::ring::{CommandRing, EVENT_TRBS, EventRing, MAX_COMMANDS, trb};
 use crate::start::{Failed, Halted, halt};
 use crate::{Hw, write_address};
 
-/// How long a command may take (`docs/design-usb.md` 6.3; Address Device,
-/// which waits for the device, will have longer: each command has its own).
+/// How long a command may take (`docs/design-usb.md` 6.3).
 pub const COMMAND_NS: u64 = 1_000_000_000;
+/// How long Address Device may take: it waits for the device.
+pub const ADDRESS_NS: u64 = 5_000_000_000;
 /// How long the command ring may take to stop after an abort, before the
 /// controller is to be reset (`xHCI` 4.6.1.2 suggests 5 s).
 pub const ABORT_NS: u64 = 5_000_000_000;
@@ -27,6 +28,20 @@ pub mod code {
     pub const SLOT_NOT_ENABLED: u8 = 11;
     /// The event ring was full.
     pub const EVENT_RING_FULL: u8 = 21;
+    /// A packet came that was larger than what was left of the buffer.
+    pub const BABBLE: u8 = 3;
+    /// The device stalled.
+    pub const STALL: u8 = 6;
+    /// Fewer bytes came than asked for.
+    pub const SHORT_PACKET: u8 = 13;
+    /// A context was not in a state the command allows.
+    pub const CONTEXT_STATE: u8 = 19;
+    /// A transfer was stopped.
+    pub const STOPPED: u8 = 26;
+    /// The same, with no length.
+    pub const STOPPED_NO_LENGTH: u8 = 27;
+    /// The same, after a short packet: the length is of what was moved.
+    pub const STOPPED_SHORT: u8 = 28;
     /// The command ring has stopped.
     pub const RING_STOPPED: u8 = 24;
     /// This command was aborted.
@@ -35,7 +50,9 @@ pub mod code {
     pub const EVENT_LOST: u8 = 32;
 }
 
-/// The commands that need no context (`xHCI` 4.6).
+/// The commands used (`xHCI` 4.6). An `input` is the address of an input
+/// context, below 4 GiB, which stays as it is until the command has ended: it
+/// may be put on the ring again. A `dci` is a device context index, 1 to 31.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Does nothing: shows that the rings work.
@@ -50,27 +67,104 @@ pub enum Command {
         /// The slot, from 1.
         slot: u8,
     },
+    /// Gives the device an address (4.6.5). The only command that is never
+    /// put on the ring again: after an abort the device may or may not have
+    /// its address ([`Outcome::Aborted`]).
+    AddressDevice {
+        /// The slot.
+        slot: u8,
+        /// The input context.
+        input: u32,
+    },
+    /// Adds and drops endpoints (4.6.6).
+    ConfigureEndpoint {
+        /// The slot.
+        slot: u8,
+        /// The input context.
+        input: u32,
+    },
+    /// Changes the packet size of endpoint 0 (4.6.7).
+    EvaluateContext {
+        /// The slot.
+        slot: u8,
+        /// The input context.
+        input: u32,
+    },
+    /// Takes a halted endpoint to the stopped state (4.6.8).
+    ResetEndpoint {
+        /// The slot.
+        slot: u8,
+        /// The endpoint.
+        dci: u8,
+    },
+    /// Stops a running endpoint (4.6.9).
+    StopEndpoint {
+        /// The slot.
+        slot: u8,
+        /// The endpoint.
+        dci: u8,
+    },
+    /// Moves a stopped endpoint's dequeue pointer (4.6.10).
+    SetDequeue {
+        /// The slot.
+        slot: u8,
+        /// The endpoint.
+        dci: u8,
+        /// The ring address, below 4 GiB, with the cycle state in bit 0.
+        pointer: u32,
+    },
 }
 
 impl Command {
     /// How long it may take once it is the oldest on the ring.
     fn limit_ns(self) -> u64 {
         match self {
-            Command::NoOp | Command::EnableSlot { .. } | Command::DisableSlot { .. } => COMMAND_NS,
+            Command::AddressDevice { .. } => ADDRESS_NS,
+            _ => COMMAND_NS,
         }
     }
 
-    /// The TRB's fourth word without the cycle bit (6.4.3). These commands
-    /// have no parameter and no status word.
-    fn control(self) -> u32 {
-        let (kind, rest) = match self {
-            Command::NoOp => (trb::NO_OP, 0),
+    /// The TRB's parameter and its fourth word without the cycle bit (6.4.3).
+    /// No command here has a status word.
+    fn trb(self) -> (u64, u32) {
+        let slot_only = |slot: u8| u32::from(slot) << 24;
+        let endpoint = |slot: u8, dci: u8| u32::from(slot) << 24 | u32::from(dci & 31) << 16;
+        let (kind, parameter, rest) = match self {
+            Command::NoOp => (trb::NO_OP, 0, 0),
             Command::EnableSlot { slot_type } => {
-                (trb::ENABLE_SLOT, u32::from(slot_type & 31) << 16)
+                (trb::ENABLE_SLOT, 0, u32::from(slot_type & 31) << 16)
             }
-            Command::DisableSlot { slot } => (trb::DISABLE_SLOT, u32::from(slot) << 24),
+            Command::DisableSlot { slot } => (trb::DISABLE_SLOT, 0, slot_only(slot)),
+            Command::AddressDevice { slot, input } => {
+                (trb::ADDRESS_DEVICE, u64::from(input), slot_only(slot))
+            }
+            Command::ConfigureEndpoint { slot, input } => {
+                (trb::CONFIGURE_ENDPOINT, u64::from(input), slot_only(slot))
+            }
+            Command::EvaluateContext { slot, input } => {
+                (trb::EVALUATE_CONTEXT, u64::from(input), slot_only(slot))
+            }
+            Command::ResetEndpoint { slot, dci } => (trb::RESET_ENDPOINT, 0, endpoint(slot, dci)),
+            Command::StopEndpoint { slot, dci } => (trb::STOP_ENDPOINT, 0, endpoint(slot, dci)),
+            Command::SetDequeue { slot, dci, pointer } => {
+                (trb::SET_TR_DEQUEUE, u64::from(pointer), endpoint(slot, dci))
+            }
         };
-        kind << trb::TYPE_SHIFT | rest
+        (parameter, kind << trb::TYPE_SHIFT | rest)
+    }
+
+    /// The slot the command names, 0 for one that names none.
+    fn slot(self) -> u8 {
+        match self {
+            Command::NoOp | Command::EnableSlot { .. } => 0,
+            Command::DisableSlot { slot }
+            | Command::AddressDevice { slot, .. }
+            | Command::ConfigureEndpoint { slot, .. }
+            | Command::EvaluateContext { slot, .. }
+            | Command::ResetEndpoint { slot, .. }
+            | Command::StopEndpoint { slot, .. }
+            | Command::SetDequeue { slot, .. } => slot,
+        }
     }
 }
 
@@ -91,6 +185,10 @@ pub enum Outcome {
     /// It was not answered in time and has been aborted. Whether it took
     /// effect is not known.
     TimedOut,
+    /// An Address Device that an abort hit, its own or another command's. The
+    /// device may or may not have its address: the slot is to be disabled and
+    /// the port reset before any device is addressed (4.6.5).
+    Aborted,
     /// Enable Slot "succeeded" with a slot that is not one of those enabled,
     /// or that is already held.
     Nonsense {
@@ -166,9 +264,10 @@ struct Pending {
     ticket: Ticket,
     command: Command,
     /// Where it is on the command ring.
-    place: usize,
-    /// How long it may take.
-    limit: u64,
+    place: u16,
+    /// A later command was answered: this one has run, and its completion is
+    /// lost.
+    passed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -239,6 +338,16 @@ impl Controller {
         }
     }
 
+    /// Where the shared memory is, as the controller sees it.
+    pub(crate) fn memory(&self) -> u64 {
+        self.memory
+    }
+
+    /// What it said of itself.
+    pub(crate) fn caps(&self) -> &Caps {
+        &self.caps
+    }
+
     /// Device slots enabled.
     pub fn slots(&self) -> u8 {
         self.slots
@@ -264,16 +373,16 @@ impl Controller {
         }
         let ticket = Ticket(self.next_ticket);
         self.next_ticket += 1;
-        let place = self.commands.push(hw, 0, 0, command.control());
-        let limit = command.limit_ns();
+        let (parameter, control) = command.trb();
+        let place = self.commands.push(hw, parameter, 0, control);
         self.pending[(self.head + self.used) % MAX_COMMANDS] = Some(Pending {
             ticket,
             command,
-            place,
-            limit,
+            place: place as u16,
+            passed: false,
         });
         if self.used == 0 {
-            self.head_deadline = hw.now().saturating_add(limit);
+            self.head_deadline = hw.now().saturating_add(command.limit_ns());
         }
         self.used += 1;
         // While the ring is being stopped the doorbell must not ring (4.6.1.2,
@@ -336,11 +445,23 @@ impl Controller {
     ///
     /// After an `Err` the controller is not to be used: [`Controller::abandon`],
     /// then reset it.
-    pub fn poll(&mut self, hw: &mut impl Hw, mut sink: impl FnMut(Event)) -> Result<bool, Dead> {
+    pub fn poll(&mut self, hw: &mut impl Hw, sink: impl FnMut(Event)) -> Result<bool, Dead> {
+        self.poll_up_to(hw, EVENT_TRBS, sink)
+    }
+
+    /// [`Controller::poll`], taking at most `limit` events of the ring. One
+    /// look then reports at most `limit`, [`MAX_COMMANDS`] ends of commands
+    /// and two events a port.
+    pub(crate) fn poll_up_to(
+        &mut self,
+        hw: &mut impl Hw,
+        limit: usize,
+        mut sink: impl FnMut(Event),
+    ) -> Result<bool, Dead> {
         if let Some(dead) = self.dead {
             return Err(dead);
         }
-        let result = self.run(hw, &mut sink);
+        let result = self.run(hw, limit, &mut sink);
         if let Err(dead) = result {
             self.dead = Some(dead);
         }
@@ -362,7 +483,12 @@ impl Controller {
         }
     }
 
-    fn run(&mut self, hw: &mut impl Hw, sink: &mut impl FnMut(Event)) -> Result<bool, Dead> {
+    fn run(
+        &mut self,
+        hw: &mut impl Hw,
+        limit: usize,
+        sink: &mut impl FnMut(Event),
+    ) -> Result<bool, Dead> {
         let status = self.check(hw)?;
         // Before the ring is read, so that what comes after raises them anew;
         // `EINT` before `IP` (5.4.2).
@@ -374,7 +500,7 @@ impl Controller {
             hw.write32(self.caps.runtime + IMAN, interrupter | IMAN_IE | IMAN_IP);
         }
         let mut taken = 0;
-        while taken < EVENT_TRBS {
+        while taken < limit {
             let Some(event) = self.events.next(hw) else {
                 break;
             };
@@ -397,7 +523,7 @@ impl Controller {
             .service(hw, &self.caps, &mut |event| sink(Event::Port(event)));
         // A port register of all ones reads as anything: ask the status again.
         self.check(hw)?;
-        Ok(taken == EVENT_TRBS)
+        Ok(taken == limit)
     }
 
     fn event(
@@ -450,21 +576,46 @@ impl Controller {
             .map(|offset| (self.head + offset) % MAX_COMMANDS)
             .find_map(|at| {
                 self.pending[at]
-                    .filter(|p| p.place == place)
+                    .filter(|p| usize::from(p.place) == place)
                     .map(|p| (at, p))
             });
         let Some((at, pending)) = found else {
             return self.spurious();
         };
+        // Commands run one after the other: the older ones have run.
+        for offset in 0..self.used {
+            let older = (self.head + offset) % MAX_COMMANDS;
+            if older == at {
+                break;
+            }
+            if let Some(older) = &mut self.pending[older] {
+                older.passed = true;
+                // A Disable Slot that has run gave its slot back, which may
+                // be given out again. If it failed, the doubt mark set when
+                // it ends has the slot disabled.
+                if let Command::DisableSlot { slot } = older.command {
+                    if slot <= self.slots {
+                        self.held &= !(1 << slot);
+                    }
+                }
+            }
+        }
         let outcome = if code == code::ABORTED {
             match self.abort {
+                Abort::Asked { .. } if matches!(pending.command, Command::AddressDevice { .. }) => {
+                    Outcome::Aborted
+                }
                 Abort::Asked { ticket, .. } if ticket == pending.ticket => Outcome::TimedOut,
                 // The slow one finished as the abort came, and the next one
                 // was hit (4.6.1.2). The controller has undone it: it stays
-                // and is put on the ring again. (An Address Device may have
-                // reached the device all the same; asking again then fails,
-                // and says so.)
-                Abort::Asked { .. } => return,
+                // and is put on the ring again. An Enable Slot may not have
+                // given its slot back.
+                Abort::Asked { .. } => {
+                    if matches!(pending.command, Command::EnableSlot { .. }) {
+                        self.doubt = true;
+                    }
+                    return;
+                }
                 Abort::No => return self.spurious(),
             }
         } else {
@@ -478,6 +629,16 @@ impl Controller {
                     }
                 }
                 Command::EnableSlot { .. } | Command::NoOp => Outcome::Done { code, slot: 0 },
+                // The slot is the command's, not what the event says.
+                Command::AddressDevice { .. }
+                | Command::ConfigureEndpoint { .. }
+                | Command::EvaluateContext { .. }
+                | Command::ResetEndpoint { .. }
+                | Command::StopEndpoint { .. }
+                | Command::SetDequeue { .. } => Outcome::Done {
+                    code,
+                    slot: pending.command.slot(),
+                },
                 Command::DisableSlot { slot } => {
                     if slot <= self.slots && matches!(code, code::SUCCESS | code::SLOT_NOT_ENABLED)
                     {
@@ -510,15 +671,7 @@ impl Controller {
             return;
         };
         if matches!(outcome, Outcome::TimedOut | Outcome::Nonsense { .. }) {
-            match command {
-                Command::EnableSlot { .. } => self.doubt = true,
-                Command::DisableSlot { slot }
-                    if slot <= self.slots && self.held & 1 << slot == 0 =>
-                {
-                    self.doubt = true;
-                }
-                _ => {}
-            }
+            self.doubts(command);
         }
         sink(Event::Command {
             ticket,
@@ -535,10 +688,22 @@ impl Controller {
         self.restart_clock(hw);
     }
 
+    /// A command whose end is not known may have left a slot enabled that
+    /// nobody holds.
+    fn doubts(&mut self, command: Command) {
+        match command {
+            Command::EnableSlot { .. } => self.doubt = true,
+            Command::DisableSlot { slot } if slot <= self.slots && self.held & 1 << slot == 0 => {
+                self.doubt = true;
+            }
+            _ => {}
+        }
+    }
+
     /// The oldest command's time starts now.
     fn restart_clock(&mut self, hw: &mut impl Hw) {
         if let Some(pending) = self.pending[self.head] {
-            self.head_deadline = hw.now().saturating_add(pending.limit);
+            self.head_deadline = hw.now().saturating_add(pending.command.limit_ns());
         }
     }
 
@@ -584,9 +749,17 @@ impl Controller {
                 self.abort = Abort::No;
                 // No "aborted" answer need come (4.6.1.2).
                 if self.used > 0 && self.pending[self.head].is_some_and(|p| p.ticket == ticket) {
-                    self.finish(hw, self.head, Outcome::TimedOut, sink);
+                    // One that timed out may have reached the device too.
+                    let outcome = match self.pending[self.head] {
+                        Some(Pending {
+                            command: Command::AddressDevice { .. },
+                            ..
+                        }) => Outcome::Aborted,
+                        _ => Outcome::TimedOut,
+                    };
+                    self.finish(hw, self.head, outcome, sink);
                 }
-                self.restart(hw);
+                self.restart(hw, sink);
             }
         }
         Ok(())
@@ -596,13 +769,31 @@ impl Controller {
     /// The ring is the driver's while it is stopped (4.6.1.1), so nothing is
     /// left to what the controller remembers, nor to what writing `CA` may
     /// have done to its pointer.
-    fn restart(&mut self, hw: &mut impl Hw) {
+    fn restart(&mut self, hw: &mut impl Hw, sink: &mut impl FnMut(Event)) {
+        // Those that have run are not run again.
+        for offset in 0..self.used {
+            let at = (self.head + offset) % MAX_COMMANDS;
+            if self.pending[at].is_some_and(|p| p.passed)
+                && let Some(Pending {
+                    ticket, command, ..
+                }) = self.pending[at].take()
+            {
+                self.doubts(command);
+                sink(Event::Command {
+                    ticket,
+                    command,
+                    outcome: Outcome::TimedOut,
+                });
+            }
+        }
         self.commands = CommandRing::new(hw, self.memory);
         // Closed up in place: a command only moves towards the head.
         let mut count = 0;
         for offset in 0..self.used {
             if let Some(mut pending) = self.pending[(self.head + offset) % MAX_COMMANDS].take() {
-                pending.place = self.commands.push(hw, 0, 0, pending.command.control());
+                let (parameter, control) = pending.command.trb();
+                // Below 256.
+                pending.place = self.commands.push(hw, parameter, 0, control) as u16;
                 self.pending[(self.head + count) % MAX_COMMANDS] = Some(pending);
                 count += 1;
             }
@@ -659,6 +850,14 @@ impl Controller {
     /// for the caller to keep.
     pub fn reset_port(&mut self, hw: &mut impl Hw, port: u8) -> bool {
         self.dead.is_none() && self.ports.reset(hw, &self.caps, port)
+    }
+
+    /// Disables a USB 2 port; nothing for another. [`Controller::reset_port`]
+    /// enables it again.
+    pub fn disable_port(&mut self, hw: &mut impl Hw, port: u8) {
+        if self.dead.is_none() {
+            self.ports.disable(hw, &self.caps, port);
+        }
     }
 
     /// The next time [`Controller::poll`] has something to do without an

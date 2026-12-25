@@ -159,7 +159,6 @@ fn hostile_capabilities_are_refused() {
     refused(&[(CAPLENGTH, 0)], Refuse::Length);
     refused(&[(CAPLENGTH, 0x1c)], Refuse::Length);
     refused(&[(CAPLENGTH, 0x82)], Refuse::Length);
-    refused(&[(CAPLENGTH, 0x84)], Refuse::Length);
     refused(&[(HCSPARAMS1, u32::MAX)], Refuse::Gone);
     refused(&[(HCCPARAMS1, u32::MAX)], Refuse::Gone);
     refused(&[(HCSPARAMS1, 6 << 24)], Refuse::Empty);
@@ -1499,10 +1498,11 @@ fn a_port_that_reads_all_ones() {
     fake.port_event(2);
     let (polls, events) = served(&mut fake, &mut controller, SEC);
     assert!(polls < 20, "{polls}");
-    assert_eq!(events, [failed(2, PortFault::Stuck)]);
+    // The device that was announced is said to be gone.
+    assert_eq!(events, [gone(2), failed(2, PortFault::Stuck)]);
     fake.ports[1].sc = good;
     fake.unplug(2);
-    assert_eq!(ran(&mut fake, &mut controller, 100 * MS), [gone(2)]);
+    assert_eq!(ran(&mut fake, &mut controller, 2 * SEC), []);
     clean(&fake);
 }
 
@@ -1834,4 +1834,92 @@ fn the_size_of_the_driver() {
         "{}",
         size_of::<Controller>()
     );
+}
+
+/// An Address Device that an abort hits may have reached its device: it is
+/// ended, never put on the ring again (`xHCI` 4.6.5).
+#[test]
+fn an_address_device_is_never_queued_again() {
+    for hit_by_another in [false, true] {
+        let (mut fake, mut c) = machine();
+        c.submit(&mut fake, Command::EnableSlot { slot_type: 0 })
+            .unwrap();
+        poll(&mut fake, &mut c).unwrap();
+        let address = Command::AddressDevice {
+            slot: 1,
+            input: 0x1000,
+        };
+        let slow = if hit_by_another {
+            fake.hang.insert(trb::NO_OP);
+            fake.finish_then_abort = true;
+            Some(c.submit(&mut fake, Command::NoOp).unwrap())
+        } else {
+            fake.hang.insert(trb::ADDRESS_DEVICE);
+            None
+        };
+        let ticket = c.submit(&mut fake, address).unwrap();
+        let executed = fake.executed;
+        let events = run(&mut fake, &mut c, 7 * SEC).unwrap();
+        let ended = outcomes(&events);
+        assert!(ended.contains(&(ticket, Outcome::Aborted)), "{ended:?}");
+        assert_eq!(ended.len(), 1 + usize::from(slow.is_some()));
+        // Only what was in front of it ran.
+        assert!(fake.executed - executed <= 1);
+        clean(&fake);
+    }
+}
+
+#[test]
+fn commands_that_have_run_are_not_run_again() {
+    let (mut fake, mut c) = machine();
+    c.submit(&mut fake, Command::EnableSlot { slot_type: 0 })
+        .unwrap();
+    poll(&mut fake, &mut c).unwrap();
+    fake.lose_events = 2;
+    let first = c.submit(&mut fake, Command::NoOp).unwrap();
+    let second = c
+        .submit(&mut fake, Command::DisableSlot { slot: 1 })
+        .unwrap();
+    let third = c
+        .submit(&mut fake, Command::EnableSlot { slot_type: 0 })
+        .unwrap();
+    // The slot that was disabled is given out again, and taken.
+    let events = poll(&mut fake, &mut c).unwrap();
+    assert_eq!(outcomes(&events), [(third, done(code::SUCCESS, 1))]);
+    let executed = fake.executed;
+    let events = run(&mut fake, &mut c, 2 * SEC).unwrap();
+    assert_eq!(
+        outcomes(&events),
+        [(first, Outcome::TimedOut), (second, Outcome::TimedOut)]
+    );
+    assert_eq!(fake.executed, executed);
+    assert!(fake.slots.contains(&1));
+}
+
+/// Pulled as the warm reset is written: no event, no failure.
+#[test]
+fn a_port_that_is_empty_after_its_recovery() {
+    let (mut fake, mut c) = machine();
+    fake.plug(5, 4);
+    ran(&mut fake, &mut c, 200 * MS);
+    fake.link_error(5);
+    poll(&mut fake, &mut c).unwrap();
+    let mut events = Vec::new();
+    for _ in 0..3000 {
+        fake.ports[4].device = None;
+        fake.ports[4].done_at = None;
+        fake.ports[4].inactive = false;
+        fake.ports[4].sc = PORT_PP | 5 << PORT_PLS_SHIFT;
+        events.extend(ports(&poll(&mut fake, &mut c).unwrap()));
+        fake.time += MS;
+    }
+    assert_eq!(events, []);
+}
+
+#[test]
+fn registers_at_a_multiple_of_4_only() {
+    let mut fake = Fake::new();
+    fake.rom.insert(CAPLENGTH, 0x0110_0000 | 0x84);
+    let caps = probe(&mut fake, BAR).expect("taken");
+    assert_eq!(caps.operational, 0x84);
 }

@@ -104,8 +104,7 @@ impl Caps {
 pub enum Refuse {
     /// A register reads all ones.
     Gone,
-    /// `CAPLENGTH` is under 32 or not a multiple of 8, which the 64-bit
-    /// registers behind it need.
+    /// `CAPLENGTH` is under 32 or not a multiple of 4.
     Length,
     /// Something the registers point to does not lie in the BAR.
     OutOfBar,
@@ -131,7 +130,7 @@ pub fn probe(hw: &mut impl Hw, bar: usize) -> Result<Caps, Refuse> {
         return Err(Refuse::Gone);
     }
     let operational = (first & 0xff) as usize;
-    if operational < CAPABILITY_BYTES || operational % 8 != 0 {
+    if operational < CAPABILITY_BYTES || !operational.is_multiple_of(4) {
         return Err(Refuse::Length);
     }
     let structural = hw.read32(HCSPARAMS1);

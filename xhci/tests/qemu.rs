@@ -12,6 +12,9 @@
 //! It needs `qemu-system-x86_64` (or `QEMU_SYSTEM_X86_64` naming one), tried
 //! with 11.2; runs in seconds once built; and gives up after [`LIMIT`].
 //!
+//! The bus tests enumerate a stick, a keyboard and a network adapter, at
+//! SuperSpeed and at high speed, and use them.
+//!
 //! What QEMU's models do not have is in the crate's own tests (`src/fake.rs`):
 //! the hand-off from the firmware, scratchpads, 64-byte contexts and a
 //! controller that is slow or never ready.
@@ -24,6 +27,8 @@ use std::process::{Child, Command as Process, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use nacre_usb::bind::{Kind, Named, PortPath};
+use nacre_usb::request::Setup;
 use nacre_xhci::ring::{COMMAND_TRBS, EVENT_TRBS, MAX_COMMANDS};
 use nacre_xhci::*;
 
@@ -78,15 +83,32 @@ fn number(text: &str) -> u64 {
 
 impl Machine {
     fn start(model: &str) -> Self {
+        // There from the start: one device on each bus.
+        let devices = [
+            "-device",
+            "usb-storage,id=stick,drive=disk,bus=xhci.0,port=1",
+            "-device",
+            "usb-kbd,id=kbd,bus=xhci.0,port=2",
+        ];
+        Machine::start_with(model, "u2", "", &devices, &vec![0; 1 << 20])
+    }
+
+    /// QEMU with the controller `model` with `options`, a drive `disk` that
+    /// holds `image`, and `devices`.
+    fn start_with(model: &str, name: &str, options: &str, devices: &[&str], image: &[u8]) -> Self {
         // Short names: a socket's path holds about a hundred bytes.
-        let dir = std::env::temp_dir().join(format!("xhci-{}-{}", std::process::id(), &model[..3]));
+        let dir = std::env::temp_dir().join(format!(
+            "xhci-{}-{}-{name}",
+            std::process::id(),
+            &model[..3]
+        ));
         std::fs::create_dir(&dir).expect("a new directory");
         let [control, hmp, stick, firmware] =
             ["q", "m", "stick", "halt"].map(|name| dir.join(name));
-        let mut image = vec![0xf4; 0x1_0000];
-        image[0xfff0..0xfff4].copy_from_slice(&HALT);
-        std::fs::write(&firmware, image).expect("the firmware");
-        std::fs::write(&stick, vec![0; 1 << 20]).expect("the stick");
+        let mut rom = vec![0xf4; 0x1_0000];
+        rom[0xfff0..0xfff4].copy_from_slice(&HALT);
+        std::fs::write(&firmware, rom).expect("the firmware");
+        std::fs::write(&stick, image).expect("the stick");
         let qemu =
             std::env::var("QEMU_SYSTEM_X86_64").unwrap_or_else(|_| "qemu-system-x86_64".into());
         let mut child = Process::new(&qemu)
@@ -107,18 +129,13 @@ impl Machine {
             .arg(format!("unix:{},server=on,wait=off", control.display()))
             .args(["-qtest-log", "none", "-monitor"])
             .arg(format!("unix:{},server=on,wait=off", hmp.display()))
-            .args(["-device", &format!("{model},id=xhci,addr=3")])
+            .args(["-device", &format!("{model},id=xhci,addr=3{options}")])
             .arg("-drive")
             .arg(format!(
                 "if=none,id=disk,format=raw,file={}",
                 stick.display()
             ))
-            // There from the start: one device on each bus.
-            .args([
-                "-device",
-                "usb-storage,id=stick,drive=disk,bus=xhci.0,port=1",
-            ])
-            .args(["-device", "usb-kbd,id=kbd,bus=xhci.0,port=2"])
+            .args(devices)
             .stdin(Stdio::null())
             .spawn()
             .unwrap_or_else(|error| panic!("{qemu}: {error}"));
@@ -288,12 +305,12 @@ impl Hw for Machine {
     }
 
     fn load(&mut self, at: usize) -> u32 {
-        assert!(at < MEMORY_BYTES);
+        assert!(at < BUS_MEMORY_BYTES);
         self.readl(MEMORY + at as u64)
     }
 
     fn store(&mut self, at: usize, value: u32) {
-        assert!(at < MEMORY_BYTES);
+        assert!(at < BUS_MEMORY_BYTES);
         self.writel(MEMORY + at as u64, value);
     }
 
@@ -653,4 +670,474 @@ fn against_qemu_xhci() {
 #[ignore = "needs qemu-system-x86_64"]
 fn against_nec_usb_xhci() {
     against("nec-usb-xhci", 0x0194_1033);
+}
+
+// The bus: devices and their transfers.
+
+/// Where sessions' regions are, one of [`REGION`] bytes each.
+const REGIONS: u64 = 0x20_0000;
+const REGION: u32 = 0x1_0000;
+/// The block that is read, and the stick's blocks.
+const BLOCK: u32 = 3;
+const BLOCK_BYTES: usize = 512;
+
+impl Machine {
+    fn read_bytes(&mut self, address: u64, length: usize) -> Vec<u8> {
+        let hex = self.command(&format!("read {address:#x} {length:#x}"));
+        let hex = hex.strip_prefix("0x").expect("hex");
+        (0..length)
+            .map(|at| u8::from_str_radix(&hex[2 * at..2 * at + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn write_bytes(&mut self, address: u64, bytes: &[u8]) {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        self.command(&format!("write {address:#x} {:#x} 0x{hex}", bytes.len()));
+    }
+}
+
+struct Served<'s> {
+    m: Machine,
+    bus: Bus<'s>,
+    events: Vec<BusEvent>,
+    tag: u64,
+}
+
+impl Served<'_> {
+    fn poll(&mut self) {
+        let events = &mut self.events;
+        while self
+            .bus
+            .poll(&mut self.m, |event| events.push(event))
+            .expect("the controller died")
+        {
+            self.m.check_time();
+        }
+    }
+
+    /// Polls until `done` says so, for 30 s at most.
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.poll();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < limit, "no {what}: {:?}", self.events);
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn id(&self, port: u8) -> Option<DeviceId> {
+        self.bus
+            .devices()
+            .map(|(id, _)| id)
+            .find(|id| id.port == port)
+    }
+
+    fn open(&mut self, port: u8, region: u32) -> (DeviceId, SessionId, u64) {
+        self.until("device", |s| s.id(port).is_some());
+        let id = self.id(port).expect("listed");
+        let base = REGIONS + u64::from(region * REGION);
+        let region = Region::new(base, REGION).expect("low");
+        let session = self.bus.open(id, 0, region).expect("open");
+        (id, session, base)
+    }
+
+    fn submit(&mut self, session: SessionId, request: Request) -> u64 {
+        self.tag += 1;
+        self.bus
+            .submit(&mut self.m, session, self.tag, request)
+            .unwrap_or_else(|why| panic!("{request:?}: {why:?}"));
+        self.tag
+    }
+
+    fn answer(&self, tag: u64) -> Option<(Status, u32)> {
+        self.events.iter().find_map(|event| match *event {
+            BusEvent::Done {
+                tag: of,
+                status,
+                bytes,
+                ..
+            } if of == tag => Some((status, bytes)),
+            _ => None,
+        })
+    }
+
+    fn wait(&mut self, tag: u64) -> (Status, u32) {
+        self.until("answer", |s| s.answer(tag).is_some());
+        let answer = self.answer(tag).expect("an answer");
+        self.events
+            .retain(|e| !matches!(e, BusEvent::Done { tag: of, .. } if *of == tag));
+        answer
+    }
+
+    fn ask(&mut self, session: SessionId, request: Request) -> (Status, u32) {
+        let tag = self.submit(session, request);
+        self.wait(tag)
+    }
+
+    fn control(&mut self, session: SessionId, setup: Setup, offset: u32) -> (Status, u32) {
+        self.ask(session, Request::Control { setup, offset })
+    }
+}
+
+/// A bulk-only stick in use.
+struct Stick {
+    session: SessionId,
+    base: u64,
+    bulk_in: u8,
+    bulk_out: u8,
+    tag: u32,
+}
+
+fn bulk(endpoint: u8, offset: u32, length: u32) -> Request {
+    if endpoint & 0x80 != 0 {
+        Request::In {
+            endpoint,
+            offset,
+            length,
+            limit_ns: Some(10_000_000_000),
+        }
+    } else {
+        Request::Out {
+            endpoint,
+            offset,
+            length,
+            limit_ns: 10_000_000_000,
+        }
+    }
+}
+
+impl Stick {
+    fn command_block(&mut self, s: &mut Served, command: &[u8], length: u32) {
+        self.tag += 1;
+        let mut block = [0u8; 31];
+        block[..4].copy_from_slice(b"USBC");
+        block[4..8].copy_from_slice(&self.tag.to_le_bytes());
+        block[8..12].copy_from_slice(&length.to_le_bytes());
+        block[12] = 0x80;
+        block[14] = command.len() as u8;
+        block[15..15 + command.len()].copy_from_slice(command);
+        s.m.write_bytes(self.base, &block);
+        let sent = s.ask(self.session, bulk(self.bulk_out, 0, 31));
+        assert_eq!(sent, (Status::Ok, 31));
+    }
+
+    /// One SCSI command that reads: its data and its status. The data is at
+    /// offset 0x1000.
+    fn scsi(&mut self, s: &mut Served, command: &[u8], length: u32) -> (Vec<u8>, u8) {
+        self.command_block(s, command, length);
+        let (status, bytes) = s.ask(self.session, bulk(self.bulk_in, 0x1000, length));
+        assert_eq!(status, Status::Ok);
+        let data = s.m.read_bytes(self.base + 0x1000, bytes as usize);
+        let wrapper = s.ask(self.session, bulk(self.bulk_in, 64, 13));
+        assert_eq!(wrapper, (Status::Ok, 13));
+        let wrapper = s.m.read_bytes(self.base + 64, 13);
+        assert_eq!(&wrapper[..4], b"USBS");
+        (data, wrapper[12])
+    }
+
+    fn inquiry(&mut self, s: &mut Served) {
+        let (data, status) = self.scsi(s, &[0x12, 0, 0, 0, 36, 0], 36);
+        assert_eq!((data.len(), status), (36, 0));
+        assert_eq!(&data[8..12], b"QEMU");
+    }
+
+    fn read_block(&mut self, s: &mut Served, want: &[u8]) {
+        let mut command = [0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+        command[2..6].copy_from_slice(&BLOCK.to_be_bytes());
+        // The first command after a plug may be told of it.
+        for _ in 0..3 {
+            let (data, status) = self.scsi(s, &command, BLOCK_BYTES as u32);
+            if status == 0 {
+                assert_eq!(data, want);
+                return;
+            }
+        }
+        panic!("the block is not read");
+    }
+}
+
+fn open_stick(s: &mut Served, port: u8, region: u32) -> (DeviceId, Stick) {
+    let (id, session, base) = s.open(port, region);
+    let info = *s.bus.device(id).expect("listed");
+    let grant = *s.bus.grant(id, 0).expect("a grant");
+    println!("the stick: {:?}, {:?}", info.speed, info.descriptor);
+    assert_eq!(grant.kind(), Kind::Storage);
+    let stick = Stick {
+        session,
+        base,
+        bulk_in: grant.bulk_in().expect("in").address,
+        bulk_out: grant.bulk_out().expect("out").address,
+        tag: 0,
+    };
+    (id, stick)
+}
+
+/// A key is pressed and released: a report for each, and then no more.
+fn key(s: &mut Served, session: SessionId, base: u64, endpoint: u8) {
+    let report = Request::In {
+        endpoint,
+        offset: 0,
+        length: 8,
+        limit_ns: None,
+    };
+    let tag = s.submit(session, report);
+    s.m.monitor("sendkey a");
+    assert_eq!(s.wait(tag), (Status::Ok, 8));
+    assert_eq!(s.m.read_bytes(base, 8)[2], 4, "the key A");
+    // The release comes when the monitor lets go of the key.
+    assert_eq!(s.ask(session, report), (Status::Ok, 8));
+    assert_eq!(s.m.read_bytes(base, 8)[2], 0);
+}
+
+/// What a pull must do, with the requests `tags` unanswered.
+fn pulled(s: &mut Served, name: &str, id: DeviceId, session: SessionId, tags: &[u64]) {
+    let before = s.events.len();
+    assert_eq!(before, 0, "{:?}", s.events);
+    s.m.monitor(&format!("device_del {name}"));
+    s.until("removal", |s| s.events.contains(&BusEvent::Removed(id)));
+    for &tag in tags {
+        assert_eq!(s.answer(tag), Some((Status::Gone, 0)), "{:?}", s.events);
+    }
+    let done = s
+        .events
+        .iter()
+        .filter(|e| matches!(e, BusEvent::Done { .. }))
+        .count();
+    assert_eq!(done, tags.len(), "each once: {:?}", s.events);
+    assert!(s.events.contains(&BusEvent::SessionGone(session)));
+    assert!(
+        s.events.iter().any(|e| matches!(e, BusEvent::Released(_))),
+        "{:?}",
+        s.events
+    );
+    s.events.clear();
+}
+
+fn serve(model: &str, id: u32, usb3: bool) {
+    let block: Vec<u8> = (0..BLOCK_BYTES).map(|k| (k * 13 + 5) as u8).collect();
+    let mut image = vec![0; 1 << 20];
+    image[BLOCK as usize * BLOCK_BYTES..][..BLOCK_BYTES].copy_from_slice(&block);
+    let devices = [
+        "-netdev",
+        "hubport,hubid=0,id=n0",
+        "-device",
+        "usb-storage,id=stick,drive=disk,bus=xhci.0,port=1",
+        "-device",
+        "usb-kbd,id=kbd,bus=xhci.0,port=2",
+        "-device",
+        "usb-net,id=net,netdev=n0,bus=xhci.0,port=3",
+    ];
+    let (name, options) = if usb3 { ("ss", "") } else { ("hs", ",p3=0") };
+    let mut m = Machine::start_with(model, name, options, &devices, &image);
+    m.configure(id);
+    m.phase(&format!("{model}, {name}"));
+    let caps = probe(&mut m, BAR_BYTES).expect("probe");
+    m.doorbells = BAR + u64::from(m.readl(BAR + 0x14) & !3);
+    assert_eq!(hand_off(&mut m, &caps), Ok(HandOff::None));
+    let halted = halt(&mut m, &caps).expect("halt");
+    let done = reset(&mut m, &caps, halted).expect("reset");
+    let controller = start(&mut m, &caps, done, MEMORY, 32).expect("start");
+    // QEMU numbers the ports of each bus from the `port=` of the device.
+    let first = |usb| {
+        (1..=caps.max_ports)
+            .find(|&p| caps.protocol(p).is_some_and(|p| p.usb == usb))
+            .expect("a bus")
+    };
+    let two = first(Usb::Two);
+    let stick_port = if usb3 { first(Usb::Three) } else { two };
+    let (keyboard_port, net_port) = (two + 1, two + 2);
+    let named = Named {
+        keyboard: PortPath::root(keyboard_port),
+        net: PortPath::root(net_port),
+    };
+    let store = Box::leak(Box::new(Store::new()));
+    let bus = Bus::new(controller, store, named).ok().expect("low memory");
+    let mut s = Served {
+        m,
+        bus,
+        events: Vec::new(),
+        tag: 0,
+    };
+
+    s.m.phase("enumeration");
+    s.until("three devices", |s| s.bus.devices().count() == 3);
+    let added = s.events.iter().filter(|e| matches!(e, BusEvent::Added(_)));
+    assert_eq!(added.count(), 3, "{:?}", s.events);
+    s.events.clear();
+
+    s.m.phase("control read");
+    let (stick_id, mut stick) = open_stick(&mut s, stick_port, 0);
+    let speed = s.bus.device(stick_id).expect("listed").speed;
+    let want = if usb3 {
+        nacre_usb::Speed::Super
+    } else {
+        nacre_usb::Speed::High
+    };
+    assert_eq!(speed, want);
+    let setup = Setup::get_descriptor(1, 0, 0, 18);
+    assert_eq!(s.control(stick.session, setup, 0x2000), (Status::Ok, 18));
+    let descriptor = s.m.read_bytes(stick.base + 0x2000, 18);
+    assert_eq!(descriptor[..2], [18, 1]);
+    assert_eq!(&descriptor[8..10], &0x46f4_u16.to_le_bytes());
+    let max_lun = Setup::get_max_lun(0);
+    assert_eq!(s.control(stick.session, max_lun, 0), (Status::Ok, 1));
+
+    s.m.phase("INQUIRY and READ");
+    stick.inquiry(&mut s);
+    stick.read_block(&mut s, &block);
+
+    s.m.phase("stalls");
+    // GET_STATUS of the interface, which QEMU's stick does not do: endpoint 0
+    // stalls and is had back.
+    let interface_status = Setup::from_bytes([0x81, 0, 0, 0, 0, 0, 2, 0]);
+    assert_eq!(
+        s.control(stick.session, interface_status, 0),
+        (Status::Stall, 0)
+    );
+    assert_eq!(s.control(stick.session, max_lun, 0), (Status::Ok, 1));
+    // A command block of the wrong length.
+    let short = s.ask(stick.session, bulk(stick.bulk_out, 0, 30));
+    assert_eq!(short.0, Status::Stall);
+    let refused = s
+        .bus
+        .submit(&mut s.m, stick.session, 0, bulk(stick.bulk_out, 0, 31));
+    assert_eq!(refused, Err(Refused::Halted));
+    let reset = Setup::bulk_only_reset(0);
+    assert_eq!(s.control(stick.session, reset, 0), (Status::Ok, 0));
+    for endpoint in [stick.bulk_in, stick.bulk_out] {
+        let cleared = s.ask(stick.session, Request::Clear { endpoint });
+        assert_eq!(cleared, (Status::Ok, 0));
+    }
+    stick.inquiry(&mut s);
+    stick.read_block(&mut s, &block);
+
+    s.m.phase("keyboard");
+    let (kbd_id, kbd, kbd_base) = s.open(keyboard_port, 1);
+    let interrupt = s.bus.grant(kbd_id, 0).expect("a grant").interrupt_in();
+    let interrupt = interrupt.expect("in").address;
+    key(&mut s, kbd, kbd_base, interrupt);
+    s.events.clear();
+    let report = Request::In {
+        endpoint: interrupt,
+        offset: 0,
+        length: 8,
+        limit_ns: None,
+    };
+    let waiting = s.submit(kbd, report);
+    let cancel = s.submit(
+        kbd,
+        Request::Cancel {
+            endpoint: interrupt,
+        },
+    );
+    assert_eq!(s.wait(cancel), (Status::Ok, 0));
+    assert_eq!(s.wait(waiting), (Status::Cancelled, 0));
+    let late = Request::In {
+        endpoint: interrupt,
+        offset: 0,
+        length: 8,
+        limit_ns: Some(200_000_000),
+    };
+    assert_eq!(s.ask(kbd, late), (Status::Timeout, 0));
+    key(&mut s, kbd, kbd_base, interrupt);
+
+    s.m.phase("network adapter");
+    let (net_id, net, net_base) = s.open(net_port, 2);
+    let info = *s.bus.device(net_id).expect("listed");
+    assert_eq!(info.configuration, 1, "CDC ECM");
+    let grant = *s.bus.grant(net_id, 0).expect("a grant");
+    assert_eq!(grant.kind(), Kind::Ecm);
+    let (data, alternate) = grant.data().expect("a data interface");
+    let mac = Setup::get_descriptor(3, grant.mac_string(), 0x409, 64);
+    assert_eq!(s.control(net, mac, 0).0, Status::Ok);
+    let select = Setup::set_interface(data, alternate);
+    assert_eq!(s.control(net, select, 0), (Status::Ok, 0));
+    let out = grant.bulk_out().expect("out").address;
+    let mut frame = [0u8; 64];
+    frame[..6].fill(0xff);
+    frame[12..14].copy_from_slice(&[0x88, 0xb5]);
+    s.m.write_bytes(net_base, &frame);
+    assert_eq!(s.ask(net, bulk(out, 0, 64)), (Status::Ok, 64));
+    let received = Request::In {
+        endpoint: grant.bulk_in().expect("in").address,
+        offset: 0x1000,
+        length: 2048,
+        limit_ns: None,
+    };
+
+    s.m.phase("pulls with transfers waiting");
+    s.events.clear();
+    let waiting = s.submit(net, received);
+    pulled(&mut s, "net", net_id, net, &[waiting]);
+    let first = s.submit(kbd, report);
+    let second = s.submit(kbd, report);
+    pulled(&mut s, "kbd", kbd_id, kbd, &[first, second]);
+    // In the middle of a command: its data is never asked for.
+    stick.command_block(&mut s, &[0x12, 0, 0, 0, 36, 0], 36);
+    s.events.clear();
+    pulled(&mut s, "stick", stick_id, stick.session, &[]);
+    assert_eq!(s.bus.devices().count(), 0);
+
+    s.m.phase("the same ports again");
+    let path = s.m.dir.join("stick");
+    s.m.monitor(&format!(
+        "drive_add 0 if=none,id=disk2,format=raw,file={}",
+        path.display()
+    ));
+    s.m.monitor("device_add usb-storage,id=stick,drive=disk2,bus=xhci.0,port=1");
+    s.m.monitor("device_add usb-kbd,id=kbd,bus=xhci.0,port=2");
+    let (new_id, mut new_stick) = open_stick(&mut s, stick_port, 0);
+    assert_ne!(new_id, stick_id);
+    new_stick.inquiry(&mut s);
+    new_stick.read_block(&mut s, &block);
+    let (new_kbd_id, new_kbd, base) = s.open(keyboard_port, 1);
+    assert_ne!(new_kbd_id, kbd_id);
+    let old = s.bus.submit(&mut s.m, kbd, 0, report);
+    assert_eq!(old, Err(Refused::NoSession));
+    key(&mut s, new_kbd, base, interrupt);
+
+    s.m.phase("a port reset");
+    s.events.clear();
+    assert!(s.bus.reset_device(new_id));
+    s.until("the stick anew", |s| {
+        s.id(stick_port).is_some_and(|id| id != new_id)
+    });
+    let (_, mut again) = open_stick(&mut s, stick_port, 0);
+    again.inquiry(&mut s);
+
+    s.m.phase("stop");
+    s.events.clear();
+    let Served { mut m, bus, .. } = s;
+    let mut events = Vec::new();
+    bus.stop(&mut m, |e| events.push(e)).ok().expect("halted");
+    let released = events.iter().filter(|e| matches!(e, BusEvent::Released(_)));
+    assert_eq!(released.count(), 2, "{events:?}");
+    m.phase("done");
+}
+
+#[test]
+#[ignore = "needs qemu-system-x86_64"]
+fn bus_against_qemu_xhci_super_speed() {
+    serve("qemu-xhci", 0x000d_1b36, true);
+}
+
+#[test]
+#[ignore = "needs qemu-system-x86_64"]
+fn bus_against_qemu_xhci_high_speed() {
+    serve("qemu-xhci", 0x000d_1b36, false);
+}
+
+#[test]
+#[ignore = "needs qemu-system-x86_64"]
+fn bus_against_nec_usb_xhci_super_speed() {
+    serve("nec-usb-xhci", 0x0194_1033, true);
+}
+
+#[test]
+#[ignore = "needs qemu-system-x86_64"]
+fn bus_against_nec_usb_xhci_high_speed() {
+    serve("nec-usb-xhci", 0x0194_1033, false);
 }

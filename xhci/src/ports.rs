@@ -20,6 +20,9 @@ const CLEAR_ROUNDS: usize = 4;
 pub const RETRY_NS: u64 = 10_000_000;
 /// After this many such looks in a row the port has failed.
 const BAD_LOOKS: u8 = 10;
+/// How long between the looks at a port that has failed so: no event comes
+/// while a change bit stays set (`xHCI` 4.19.2).
+pub const STUCK_NS: u64 = 1_000_000_000;
 /// Warm resets given to a port in error before it has failed.
 const WARM_TRIES: u8 = 3;
 /// The ports the driver looks after. Controllers have up to about 30.
@@ -90,7 +93,8 @@ pub enum PortFault {
     Disabled,
     /// Over-current.
     OverCurrent,
-    /// Its register would not read cleanly.
+    /// Its register would not read cleanly. A device that was announced is
+    /// said to be gone, and the port is looked at again every second.
     Stuck,
 }
 
@@ -192,7 +196,6 @@ impl Port {
     fn deadline(&self) -> Option<u64> {
         match self.bad {
             0 => self.phase.deadline(),
-            BAD_LOOKS.. => None,
             _ => Some(self.retry_at),
         }
     }
@@ -255,12 +258,29 @@ impl Ports {
             .min()
     }
 
+    /// Disables a USB 2 port, so that its device no longer answers: writing 1
+    /// to `PED` does that (4.19.1.1). A disconnect is still seen. A USB 3 port
+    /// is left alone: disabled, it would see none.
+    pub(crate) fn disable(&mut self, hw: &mut impl Hw, caps: &Caps, number: u8) {
+        if caps.protocol(number).is_none_or(|p| p.usb != Usb::Two) {
+            return;
+        }
+        let at = caps.portsc(number);
+        let value = hw.read32(at);
+        if value != u32::MAX && value & PORT_PED != 0 {
+            hw.write32(at, value & PORT_KEEP | PORT_PED);
+            self.ports[usize::from(number) - 1].phase = Phase::Failed;
+        }
+    }
+
     pub(crate) fn reset(&mut self, hw: &mut impl Hw, caps: &Caps, number: u8) -> bool {
         let Some(protocol) = caps.protocol(number) else {
             return false;
         };
         let port = &mut self.ports[usize::from(number) - 1];
         if port.bad != 0 {
+            // One that was given up gets a fresh look at the next poll.
+            port.dirty |= port.bad >= BAD_LOOKS;
             return false;
         }
         let at = caps.portsc(number);
@@ -417,10 +437,18 @@ fn look(
             port.bad += 1;
             port.retry_at = now.saturating_add(RETRY_NS);
             if port.bad == BAD_LOOKS {
+                leave(number, port, sink);
                 fail(number, port, PortFault::Stuck, sink);
+                port.retry_at = now.saturating_add(STUCK_NS);
             }
+        } else {
+            port.retry_at = now.saturating_add(STUCK_NS);
         }
         return;
+    }
+    // A port that was given up and reads cleanly again starts anew.
+    if port.bad == BAD_LOOKS {
+        port.phase = Phase::Empty;
     }
     let changes = changes | core::mem::take(&mut port.seen);
     port.bad = 0;
@@ -445,7 +473,8 @@ fn look(
         }
         if connected && value & PORT_PR == 0 {
             announce(protocol, number, value, now, port, sink);
-        } else if !error && ended {
+        } else if !error && value & PORT_PR == 0 {
+            // Nothing is there, and nothing is wrong.
             port.phase = Phase::Empty;
         } else if tries < WARM_TRIES {
             warm_reset(hw, at, value);

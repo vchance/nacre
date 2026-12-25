@@ -14,7 +14,14 @@ use std::vec::Vec;
 
 use crate::regs::*;
 use crate::ring::*;
-use crate::{Hw, MEMORY_BYTES};
+use crate::{BUS_MEMORY_BYTES, Hw, MEMORY_BYTES};
+
+pub mod usb;
+
+/// The shared memory's device address for a bus: below 4 GiB.
+pub const LOW: u64 = 0x0340_0000;
+/// Memory past the bus's, for sessions' regions.
+pub const DATA_BYTES: usize = 0x8_0000;
 
 pub const BAR: usize = 0x4000;
 /// The shared memory's device address: above 4 GiB.
@@ -50,6 +57,10 @@ pub struct Port {
     warm: bool,
     /// Sets its change bit again as soon as it is cleared.
     pub sticky_change: bool,
+    /// When it was last enabled, and whether it has been since the last
+    /// Address Device for it.
+    pub enabled_at: u64,
+    pub fresh: bool,
 }
 
 pub struct Fake {
@@ -75,6 +86,12 @@ pub struct Fake {
     pub ports: [Port; PORTS],
 
     pub memory: Vec<u32>,
+    /// The memory's device address.
+    pub base: u64,
+    /// What [`Hw::load`] and [`Hw::store`] reach.
+    pub limit: usize,
+    pub devices: [Option<usb::Device>; PORTS],
+    pub usb_slots: BTreeMap<u8, usb::Slot>,
     pub zeroed: BTreeSet<u16>,
 
     // The controller's own state.
@@ -168,6 +185,10 @@ impl Fake {
             legctl: 0xe000_e011 | 7 << 1,
             ports: [Port::default(); PORTS],
             memory: vec![0xa5a5_a5a5; MEMORY_BYTES / 4],
+            base: MEMORY,
+            limit: MEMORY_BYTES,
+            devices: Default::default(),
+            usb_slots: BTreeMap::new(),
             zeroed: BTreeSet::new(),
             command_at: 0,
             command_cycle: false,
@@ -206,6 +227,15 @@ impl Fake {
         for port in &mut fake.ports {
             port.sc = PORT_PP | 5 << PORT_PLS_SHIFT;
         }
+        fake
+    }
+
+    /// One whose memory holds a bus and session regions.
+    pub fn for_bus() -> Self {
+        let mut fake = Fake::new();
+        fake.base = LOW;
+        fake.limit = BUS_MEMORY_BYTES;
+        fake.memory = vec![0xa5a5_a5a5; (BUS_MEMORY_BYTES + DATA_BYTES) / 4];
         fake
     }
 
@@ -330,6 +360,8 @@ impl Fake {
         p.sc = p.sc & !(15 << PORT_PLS_SHIFT | 15 << PORT_SPEED_SHIFT | PORT_PR)
             | PORT_PED
             | speed << PORT_SPEED_SHIFT;
+        self.ports[n].enabled_at = self.time;
+        self.ports[n].fresh = true;
         self.change(n, extra);
     }
 
@@ -339,7 +371,11 @@ impl Fake {
         }
         let old = self.ports[n].sc;
         if value & PORT_PED != 0 {
-            self.wrong("a write that disables a port");
+            // Only a USB 2 port whose device cannot be served is disabled.
+            if Self::usb3(n as u8 + 1) {
+                self.wrong("a write that disables a port");
+            }
+            self.ports[n].sc &= !PORT_PED;
         }
         if old & PORT_PP != 0 && value & PORT_PP == 0 {
             self.wrong("a write that takes a port's power");
@@ -368,6 +404,9 @@ impl Fake {
             port.warm = false;
             port.sc = port.sc & !PORT_PED | PORT_PR;
             port.done_at = Some(takes);
+            if let Some(device) = &mut self.devices[n] {
+                device.reset();
+            }
         }
     }
 
@@ -408,10 +447,10 @@ impl Fake {
 
     fn word(&self, address: u64) -> usize {
         assert!(
-            address >= MEMORY && address < MEMORY + MEMORY_BYTES as u64,
+            address >= self.base && address < self.base + 4 * self.memory.len() as u64,
             "DMA at {address:#x}"
         );
-        ((address - MEMORY) / 4) as usize
+        ((address - self.base) / 4) as usize
     }
 
     fn address(&self, address: u64) -> u64 {
@@ -471,7 +510,7 @@ impl Fake {
             return;
         }
         self.crcr |= u64::from(CRCR_CRR);
-        let base = MEMORY + COMMAND_RING.0 as u64;
+        let base = self.base + COMMAND_RING.0 as u64;
         for _ in 0..2 * COMMAND_TRBS {
             let at = self.command_at;
             if at < base || at >= base + COMMAND_RING.1 as u64 {
@@ -511,8 +550,14 @@ impl Fake {
                         (None, None) => (9, 0),
                     }
                 }
-                trb::DISABLE_SLOT => (if self.slots.remove(&slot) { 1 } else { 11 }, slot),
-                _ => (5, 0),
+                trb::DISABLE_SLOT => {
+                    self.usb_slots.remove(&slot);
+                    (if self.slots.remove(&slot) { 1 } else { 11 }, slot)
+                }
+                _ => {
+                    let parameter = self.address(at);
+                    (self.slot_command(kind, parameter, control), slot)
+                }
             };
             self.complete(at, code, slot);
         }
@@ -549,6 +594,7 @@ impl Fake {
         self.hanging = None;
         self.abort_at = None;
         self.slots.clear();
+        self.usb_slots.clear();
         self.zeroed.clear();
         for n in 0..PORTS {
             let device = self.ports[n].device;
@@ -585,6 +631,7 @@ impl Fake {
                 self.port_done(n);
             }
         }
+        self.run_endpoints();
     }
 
     /// What must be there when the controller is set running (4.2).
@@ -592,13 +639,13 @@ impl Fake {
         if !self.unreleased.is_empty() {
             self.wrong("run before the memory was released");
         }
-        if self.config & 0xff == 0 || self.erstsz != 1 || self.dcbaap != MEMORY {
+        if self.config & 0xff == 0 || self.erstsz != 1 || self.dcbaap != self.base {
             return self.wrong("run without its registers");
         }
-        if self.address(self.erstba) != MEMORY + EVENT_RING.0 as u64
+        if self.address(self.erstba) != self.base + EVENT_RING.0 as u64
             || self.memory[self.word(self.erstba + 8)] != EVENT_TRBS as u32
-            || self.erdp & !15 != MEMORY + EVENT_RING.0 as u64
-            || self.command_at != MEMORY + COMMAND_RING.0 as u64
+            || self.erdp & !15 != self.base + EVENT_RING.0 as u64
+            || self.command_at != self.base + COMMAND_RING.0 as u64
             || !self.command_cycle
         {
             self.wrong("run with the rings not set up");
@@ -617,7 +664,7 @@ impl Fake {
             if array != 0 {
                 self.wrong("a scratchpad array that was not asked for");
             }
-        } else if array != MEMORY + SCRATCHPAD_ARRAY.0 as u64 {
+        } else if array != self.base + SCRATCHPAD_ARRAY.0 as u64 {
             self.wrong("no scratchpad array");
         } else {
             for page in 0..count {
@@ -823,6 +870,8 @@ impl Hw for Fake {
             if !self.ignore_doorbell {
                 self.run_commands();
             }
+        } else if (DOORBELLS + 4..DOORBELLS + 4 * 33).contains(&offset) {
+            self.doorbell(((offset - DOORBELLS) / 4) as u8, value);
         } else {
             self.wrong(&format!("write of register {offset:#x}"));
         }
@@ -860,8 +909,8 @@ impl Hw for Fake {
     }
 
     fn load(&mut self, at: usize) -> u32 {
-        assert!(at % 4 == 0 && at < MEMORY_BYTES, "load at {at:#x}");
-        if at >= EVENT_RING.0 {
+        assert!(at % 4 == 0 && at < self.limit, "load at {at:#x}");
+        if at >= EVENT_RING.0 && at < MEMORY_BYTES {
             self.events_read = true;
             if at % 16 == 12 {
                 self.cycle_read = true;
@@ -873,7 +922,7 @@ impl Hw for Fake {
     }
 
     fn store(&mut self, at: usize, value: u32) {
-        assert!(at % 4 == 0 && at < MEMORY_BYTES, "store at {at:#x}");
+        assert!(at % 4 == 0 && at < self.limit, "store at {at:#x}");
         let commands = COMMAND_RING.0..COMMAND_RING.0 + COMMAND_RING.1;
         if commands.contains(&at) && at % 16 == 12 && value != 0 {
             if (1..4).any(|k| self.unreleased.contains(&(at - 4 * k))) {
