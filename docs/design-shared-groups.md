@@ -1,8 +1,10 @@
 # Handing out devices that share an isolation group
 
-Status: **proposal**, 2026-12-25. Nothing here is built, and no rule has
-changed. The owner's decisions are in section 10. Written against `8097ae0`
-(`master`).
+Status: **G1 built**, 2026-12-25: the rule, the setting and the fuzz target are
+in the `iommu` crate (`iommu/src/share.rs`, `iommu/tests/share.rs`). The kernel
+does not use them: what it hands out has not changed. The owner's decisions of
+the same day are in section 10, and sections 1, 4 to 6, 9 and 10 follow them.
+Written against `8097ae0` (`master`).
 
 The question: Nacre refuses every function of a multi-function device, because
 such functions may reach each other without passing the IOMMU. On the
@@ -17,31 +19,36 @@ estimates.
 
 ## 1. Summary
 
-- **Recommendation: hand out one function of a shared group, with every other
-  function of the group switched off by the kernel, and only where the owner has
-  named the whole group in the boot options.** Off means no memory or I/O
-  decoding, no bus mastering, no interrupts, and no program can claim it.
-- **Some groups are never shared, whatever the owner says**: those with a host
-  bridge, an eSPI or LPC bridge, SMBus, a flash controller or the management
-  engine, one with firmware-reserved memory, one behind a hot-plug slot, and one
-  the kernel itself uses.
+- **Hand out one function of a shared group, with every other function of the
+  group switched off by the kernel. This is automatic**, wherever the table of
+  5.2 allows it. Off means no memory or I/O decoding, no bus mastering, no
+  interrupts, and no program can claim it. The first claim decides which member
+  it is, for the boot.
+- **What may be in such a group is a list, and so is what may be handed out.**
+  Held off: network, RAM, USB, multimedia and wireless functions. Handed out:
+  network functions and USB host controllers. A member of any other class, one
+  that is unknown, or a value that cannot be read refuses the whole group.
+- **Some groups are never shared**: those with a host bridge, an eSPI or LPC
+  bridge, SMBus, a flash controller or the management engine, one with
+  firmware-reserved memory, one behind a hot-plug slot, and one the kernel
+  itself uses.
+- **`shared-groups=off` gives the old rule back exactly** (5.4).
 - **What stays protected.** The IOMMU still confines the function's access to
   memory. A hostile driver does not get at the kernel's memory by way of a
   sibling either: a sibling that is off issues nothing, and has no entry in the
   IOMMU's tables.
-- **What is lost.** Today isolation follows from the paths alone. For a named
+- **What is lost.** Today isolation follows from the paths alone. For a shared
   group it rests on two things more: that the siblings obey their "off" switch,
   and that the vendor left no other way between them. If that is wrong, a hostile
-  driver can work the registers of its siblings.
+  driver can work the registers of its siblings. Nobody is asked first.
 - **This is not `trusted-dma=`.** That option gives a driver all of memory, on a
-  machine with no IOMMU. This one needs a driven IOMMU.
-- **On the laptop** the rule could allow either USB controller, or the Wi-Fi in
+  machine with no IOMMU. This needs a driven IOMMU.
+- **On the laptop** the rule allows either USB controller, or the Wi-Fi in
   place of the first of them. The **wired port stays refused**: the eSPI bridge
   beside it cannot be switched off [3], and the flash controller is there too.
-- **This alone makes no device work.** Nacre has no USB controller driver and no
-  Wi-Fi driver.
-- **A gap in today's rule, found on the way**: a root-bus device whose function 0
-  does not announce its other functions passes as alone (4.5).
+- **This alone makes no device work.** Nacre has no Wi-Fi driver.
+- **A gap in the old rule, found on the way**: a root-bus device whose function 0
+  does not announce its other functions passed as alone (4.5). Closed since.
 
 ## 2. What the hardware does
 
@@ -180,21 +187,23 @@ Two functions of a group go to two programs, each with **a DMA space of its own*
 A **shared** DMA space would give up the separation and gain nothing. The kernel
 has one device for each space today (`core/src/dma.rs:499`), and that can stay.
 
-This is what "USB and Wi-Fi together" needs. **Proposed as a later stage**, with
-the same option: the owner names both.
+This is what "USB and Wi-Fi together" needs. **Not built** (decision 5): the
+first claim decides, and the other members answer `HELD_OFF`.
 
 ### 4.4 (d) Consent of the owner, for one machine
 
-A boot option that names the group. It is not a model by itself but the condition
-for (b) and (c).
+A boot option that names the group. **Not taken** (decision 2): sharing is
+automatic, so that a PC nobody has prepared has its USB. What naming would have
+given, a person who looked at what a sibling is, has to come from the two class
+lists of 5.3 instead, and the owner keeps one switch, `shared-groups=off`.
 
-| | `trusted-dma=` today | `shared-group=` proposed |
+| | `trusted-dma=` | a shared group |
 |---|---|---|
 | Machine | has no IOMMU on the path | has one, and the kernel drives it |
 | The driver reaches | **all of memory**, the kernel's too | its windows; at worst its siblings' registers |
 | The driver joins | the trusted base of everything | the trusted base of its group |
-| Names | one function | the function **and every sibling**, with their identifiers |
-| Can override the kernel's refusal | no | no: section 5.2 comes first |
+| Who asks for it | the owner, for one function | nobody: it is the default |
+| Can override the kernel's refusal | no | no |
 
 ### 4.5 Rejected, and one repair
 
@@ -204,117 +213,170 @@ for (b) and (c).
 | Believe integrated functions are separate, by VT-d 3.17 | It speaks of requests through the root complex. The laptop's USB controller has no PCI Express capability in its datasheet [3], so not even Linux's exception covers it |
 | Everything behind a PCIe-to-PCI bridge or a switch as one group | Possible later; no machine of ours needs it. Stays refused |
 
-**The repair.** For a function on a root bus the rule counts the functions that the
-walk listed (`iommu/src/rule.rs:316`), and the walk asks for functions 1 to 7 only
-if function 0 says there are some (`pci/src/scan.rs:152`). For ports the rule asks
-regardless (`iommu/src/rule.rs:213`). A root-bus device whose function 0 does not
-say so would pass as alone. No such device is known; the laptop's `00:04.0` has not
-been asked. Stage G0 closes this, and it makes the rule stricter.
+**The repair.** For a function on a root bus the rule counted the functions that
+the walk listed, and the walk asks for functions 1 to 7 only if function 0 says
+there are some (`pci/src/scan.rs`). A root-bus device whose function 0 does not
+say so passed as alone. Since built: the functions are asked directly
+(`iommu/src/rule.rs`, `siblings`), at boot and at the claim.
 
-## 5. The rule proposed
+## 5. The rule
 
 ### 5.1 The group
 
-Computed at boot, and again at each claim and attach, from configuration space and
-not from the walk's list.
+Read from configuration space at boot, and again at each claim and attach
+(`share::read`). The walk's list is compared with it and does not make it.
 
 | Where the function is | Its group |
 |---|---|
 | On a root bus | Functions 0 to 7 of its device, each asked directly |
-| Behind a root port on a root bus, the port alone in its device, with one bus below | The port, and every function that answers on that bus |
-| Anywhere else | Not known: refused, as today |
+| Behind a root port on a root bus, the port alone in its device, with one bus below | The port, and functions 0 to 7 of device 0 on that bus, each asked directly |
+| Anywhere else | Not known: refused, as before |
 
-A port that is itself one of several functions (`SHARED_PORT` today) stays refused
-in the first version. Stage G6 has a narrow case for it.
+So a group has at most 8 members, besides the port. A port that forwards ARI may
+have functions 8 to 255 behind it: refused. A port that is itself one of several
+functions (`SHARED_PORT`) stays refused; stage G6 has a narrow case for it.
+
+Of each member the kernel keeps its IDs, class and header type, where its MSI,
+MSI-X and ATS capabilities are, whether it has virtual functions on, and whether
+the kernel uses it. The capability lists are followed strictly: all ones, a
+pointer into the header, a loop, or a second capability of a kind that is to be
+switched off make the member **unreadable**, since a list cut short would leave
+a switch on. The extended list is read only of a function with a PCI Express
+capability: without one there is no extended configuration space.
 
 ### 5.2 The decision table
 
-For function `f` with group `G`. **The first row that applies decides.** An
-unreadable value (all ones where the function answers, a capability list that does
-not end) counts as the refusing answer of its row.
+For function `f` with group `G` (`share::verdict`). **The first row that applies
+decides.**
 
 | # | Condition | Answer |
 |---|---|---|
-| 1 | `f` is not an endpoint, or is a host bridge | `NOT_ENDPOINT`, `HOST_BRIDGE` |
-| 2 | `G` is not known | `BEHIND_BRIDGE` or `SHARED_PORT`, as today |
-| 3 | `f` is the only endpoint of `G` | **today's rule**, unchanged |
-| 4 | No option names `G` | `MULTI_FUNCTION` or `SHARED_GROUP`, as today |
-| 5 | A member is one that may never share (5.3); or the kernel did not keep every function it found; or the port forwards ARI; or a member has virtual functions on | `GROUP_UNSAFE` |
-| 6 | There is no IOMMU, or the members are not all under one unit that the kernel drives | `NOT_TRUSTED`, `NOT_DRIVEN`, `CONFLICT` |
-| 7 | Interrupts are not remapped | `GROUP_UNSAFE` |
-| 8 | An `RMRR` names a member or the port | `RESERVED` |
-| 9 | The port's slot is hot-plug capable, whatever `hot-plug-ports=` says | `HOT_PLUG` |
-| 10 | The option's list and `G` differ: a member missing, one too many, another vendor or device | `GROUP_CHANGED` |
-| 11 | `G` was marked this boot: a member changed, or did not switch off | `GROUP_CHANGED` |
-| 12 | The option lists `f` as held off | `HELD_OFF` |
-| 13 | Otherwise | **confined by the unit, marked `SHARED`** |
+| 0 | `shared-groups=off` | **today's rule** |
+| 1 | `f` is not an endpoint, or is a host bridge | today's rule: `NOT_ENDPOINT`, `HOST_BRIDGE` |
+| 2 | `G` is not known | today's rule: `BEHIND_BRIDGE`, `SHARED_PORT` |
+| 3 | `G` is `f` alone (the port not counted), and the port does not forward ARI | **today's rule**, unchanged |
+| 4 | The port forwards ARI | `GROUP_UNSAFE` |
+| 5 | A member may never share (5.3) | `GROUP_UNSAFE` |
+| 6 | A member is unreadable, has virtual functions on, or is of a class that may not be held off | `GROUP_UNSAFE` |
+| 7 | The members are not exactly what the walk found and kept, with the same IDs, class and kind of header; or it did not keep every function | `GROUP_UNSAFE` |
+| 8 | No IOMMU table, or one that cannot be read | `NOT_TRUSTED`, `NOT_DRIVEN` |
+| 9 | An `RMRR` names a member or the port | `RESERVED` |
+| 10 | The members and the port are not all under one unit that the kernel drives | `CONFLICT`, `NOT_TRUSTED`, `NOT_DRIVEN` |
+| 11 | Interrupts are not remapped | `GROUP_UNSAFE` |
+| 12 | The port's slot is hot-plug capable, whatever `hot-plug-ports=` says | `HOT_PLUG` |
+| 13 | The port did not take its settings before | `PORT_REFUSED` |
+| 14 | `G` is marked: it changed, or a member did not switch off or was on again | `GROUP_CHANGED` |
+| 15 | Another member was claimed this boot | `HELD_OFF` |
+| 16 | `f` is not of a class that may be handed out | `HELD_OFF` |
+| 17 | Otherwise | **confined by the unit, marked `SHARED`** |
 
-Without the option, rows 1 to 4 give today's answers, except for the repair of 4.5.
-That is a property a test can check on any input.
+`trusted-dma=` never makes a member of a shared group trusted.
 
-### 5.3 Members that may never share
+Rows 0 to 3 mean: where the old rule hands a function out, the new one gives the
+same answer, and it shares only where the old one said `MULTI_FUNCTION` or
+`SHARED_GROUP`. A property test checks both on made-up machines.
+
+What differs from the proposal: there is no row for an option that names the
+group or whose list differs. What stands in its place is row 7 at boot, and at
+each claim and attach the whole group read again and compared with boot (5.5).
+`RESERVED` is said before the unit is looked at, as the old rule does: a unit
+with such memory is not driven, and `NOT_DRIVEN` would hide the reason.
+
+Row 7 also refuses a device whose function 0 does not say it has others, and a
+conventional PCI device that answers alike at every function number: the walk
+lists function 0 alone.
+
+### 5.3 Who may be a member, and who may be handed out
+
+**May never share**, said before anything else about the members:
 
 | Member | How it is known | Why |
 |---|---|---|
 | Host bridge | class `0600` | the chipset itself |
 | ISA, LPC or eSPI bridge | `0601` | firmware, embedded controller, keyboard; cannot be switched off |
-| Any other bridge but the group's own root port | other `06xx` | leads elsewhere |
+| Any other bridge | other `06xx`, or a bridge's header | leads elsewhere |
 | SMBus | `0c05` | memory modules' chips, sensors, chargers |
 | Flash or other serial bus controller | `0c80` | the firmware's own storage |
 | Management engine | `0780`, on a root bus | a second computer with its own access |
 | Unnamed "memory controller, other" and "system peripheral, other" | `0580`, `0880` | often chipset control registers |
-| A function the kernel uses | its BAR holds the kernel's screen, or it is a bridge above such a one | the kernel would lose it |
+| A function the kernel uses | its BAR holds the kernel's screen | the kernel would lose it |
 
-Class codes are what the device says of itself. This list is therefore a second
-net. The first is that the owner names each member.
+**May be held off**, and nothing else may (`share::may_hold_off`). Class codes
+are what a device says of itself, and nobody looks first, so the list is what is
+allowed and not what is forbidden.
 
-Two kinds may be **held off but never handed out**: RAM (`0500`, the laptop's shared
-SRAM; decision 4) and a USB4 or Thunderbolt controller (`0c0340`), which makes new
-paths on the bus.
+| Class | What | Why it may answer nothing | May be handed out |
+|---|---|---|---|
+| `02xx` | network | a port or radio that is off is off; nothing of the machine runs through it for the kernel. The management engine's own way to a wired port is not this | **yes** |
+| `0500` | RAM | the laptop's shared SRAM: memory decoding is off after reset [3] (decision 4) | no |
+| `0c03`, interface `00`, `10`, `20`, `30` | USB host controller | the firmware's keyboard emulation ends with it (4.2) | **yes** |
+| `0c03`, other | USB4 and Thunderbolt (`40`), USB device controller, unnamed | idle when off. USB4 makes new paths on the bus | no |
+| `04xx` | multimedia: audio, video | nothing of the machine waits for it | no |
+| `0dxx` | wireless: Bluetooth, infrared | as network | no: no driver, and none planned |
 
-### 5.4 The option
+**Not on the list, with the reason.** *Recommendation: leave both off.*
 
-    shared-group=00:14.0=8086:43ed/00:14.2=8086:43ef,00:14.3=8086:43f0
+| Class | Why not |
+|---|---|
+| `01xx`, storage | Holding it off takes a disk away for the boot, and without anyone asked: the first claim of a USB or network function would do it, before the disk's driver has had its turn or after. It may hold what firmware still writes, or an unflushed cache. A storage function is never handed out of a group anyway (decision 7), so allowing it as a sibling only buys the *other* member, at the price of the disk |
+| `03xx`, display | It may be showing the screen. The kernel knows its own screen (the list above) but not what firmware or a later program draws on. Plug-in graphics cards with a USB-C controller, the case that would gain, also have a `0c80` function, which refuses them already |
+| all else | nobody has thought about it |
 
-Before the slash: what may be handed out. After it: what is held off. Every member
-must be there; a root port is implied by the bus. At most 4 groups. As with the
-other options (`iommu/src/config.rs:14`), a word with anything wrong in it names
-nothing. Naming the siblings has three effects:
+**May be handed out** (`share::may_hand_out`): `02xx`, and USB host controllers.
 
-- the owner sees what is given up;
-- the stick does nothing on another machine, or after a firmware update that shows
-  one function more;
-- a list cut short by the 1 024-byte limit no longer matches, so it is refused.
+### 5.4 The setting
 
-The hardware report prints the line, ready to copy, or the row that refuses it.
+    shared-groups=off
+
+gives the old rule back exactly: no function is shared, and every answer is what
+it was before. `shared-groups=on` is the default. Because it only narrows, it is
+read the other way from the lists (`iommu/src/config.rs`): **any word that begins
+with `shared-group` and is not exactly `shared-groups=on` turns sharing off**,
+and is counted as not understood unless it is exactly `off`.
+
+It comes from where the other options come from (6.5). The options text is cut at
+1 024 bytes; G2 must treat a cut file as `off`, since the word may be what was
+cut off.
 
 ### 5.5 Holding off, and what happens later
 
-At the claim, before `f` answers anything, the kernel does this for each sibling:
+At the first claim (`share::claim`), before `f` is switched on:
 
-1. compares its identity with boot and with the option;
-2. switches off its message interrupts (`pci/src/cap.rs:130`) and, if present, ATS;
-3. clears I/O, memory and bus-master enable, and sets Interrupt Disable;
-4. reads all of it back. If anything did not take, `G` is marked and the claim
-   refused. Nothing is switched on again.
+1. the group and the port are read again and compared with boot;
+2. for each sibling: the command register (no I/O, no memory, no bus mastering,
+   Interrupt Disable), which stops it at once; then MSI, MSI-X and ATS off
+   (`share::plan`). The command comes first: with bus mastering off it can send
+   nothing while the rest is done;
+3. the port is set to isolate (`rule::isolate`);
+4. every switch of every sibling is read back, after all the writes, and the
+   group and port compared again. If anything did not take, `G` is marked and
+   the claim refused. Nothing is switched on again.
 
-No BAR of a sibling is measured, since measuring writes it. The cost is some ten
-configuration accesses for each of at most 7 siblings.
+Interrupt Disable is asked of a sibling only if it has a pin interrupt: without
+one the bit may be fixed at 0. No BAR of a sibling is measured, since measuring
+writes it, and no power state is changed. The cost is some tens of configuration
+accesses for each of at most 7 siblings.
+
+The state of a group over a boot is free, claimed by one, or marked
+(`share::State`). It never becomes free again.
 
 | Later event | Effect |
 |---|---|
-| A sibling appears, changes, or is found switched on again | Seen at the next claim or attach of any member. That call is refused, `G` is marked for the boot, and the kernel detaches the members already attached and says so |
+| A function appears or vanishes, changes, or a sibling is found switched on again | Seen at the next claim or attach of any member. That call is refused with `GROUP_CHANGED`, `G` is marked for the boot, and the kernel detaches what is attached and says so |
 | It appears between two checks | **Not seen.** Without hot plug only firmware can do this. Section 11 |
-| Hot plug | Cannot happen: row 9 |
-| `f` is released | As today, bus mastering off and spent; new: memory decoding off too. Today it stays on (`kernel/src/arch/x86_64/iommu.rs:1261`), which would leave registers open to a neighbour |
+| Hot plug | Cannot happen: row 12 |
+| `f` is released | As today, bus mastering off and spent; new (G2): memory decoding off too. Today it stays on, which would leave registers open to a neighbour |
 | The last member goes | The siblings stay off until the next boot |
+
+A claim that finds `f` itself silent marks the group, where the old rule asks
+again at the next claim: for a shared group silence is a change.
 
 ## 6. Effects
 
 ### 6.1 Kernel interface
 
-One minor version (4.3), if the owner agrees. A program that does not know the new
-mark cannot get such a device.
+One minor version (4.3). A program that does not know the new mark cannot get
+such a device. The numbers are free in `abi/src/lib.rs` as of 2026-12-25 (9.1).
 
 | Change | Detail |
 |---|---|
@@ -356,33 +418,52 @@ Held-off siblings send none. Shared interrupt lines stay unsupported.
 
 ### 6.4 What the kernel prints at boot
 
-    pci 0000:00:14.0: SHARED GROUP by the boot option: confined by unit 2, but
-      functions of one device may reach each other; held off when claimed:
-      00:14.2 8086:43ef class 050000, 00:14.3 8086:43f0 class 028000
-    pci 0000:00:1f.6: shared-group= REFUSED: 00:1f.0 is a bridge (reason 13)
+One entry for each group of more than one function, the refused ones too:
 
-One entry for each option, the refused ones too. The claim is logged with `SHARED`,
-and the count of such claims joins the report at the end.
+    pci 0000:00:14.0: SHARED GROUP: confined by unit 2, but functions of one
+      device may reach each other; one of them may be claimed, the others are
+      then held off: 00:14.0 8086:43ed class 0c0330, 00:14.2 8086:43ef class
+      050000 (held off only), 00:14.3 8086:43f0 class 028000
+    pci 0000:00:1f.6: group not shared: 00:1f.0 is a bridge (reason 13)
+
+With `shared-groups=off` it prints one line saying so. The claim is logged with
+`SHARED` and the members held off, and the count of such claims joins the report
+at the end.
 
 ### 6.5 Signed boot
 
-The option goes the way of the others (`docs/design-signed-boot.md` 2.4). With
-Secure Boot on, or its state unreadable, `NACRE.CFG` is not opened, and only options
-compiled into the signed image count. So an unsigned file cannot widen the rule on a
-machine that checks signatures. With Secure Boot off it can, but whoever writes that
-file can replace the kernel. The table of what an attacker gains
-(`docs/design-signed-boot.md` 2.3) gets a line for this option, and
-`scripts/test-secure-boot.py` a case.
+The setting goes the way of the others (`docs/design-signed-boot.md` 2.4). With
+Secure Boot on, or its state unreadable, `NACRE.CFG` is not opened, and only
+options compiled into the signed image count. With it off, the file, if there is
+one, stands in place of the compiled-in text.
+
+**Sharing is the default, so a signed image with no options shares.** A strict
+image is made by compiling the setting in and signing what comes out:
+
+    NACRE_BOOT_OPTIONS='shared-groups=off' \
+      cargo build --release -p kernel --target x86_64-unknown-uefi
+
+with the features the image needs, then signed as `docs/design-signed-boot.md`
+3 says. Two limits. `scripts/laptop-stick.py` drops `NACRE_BOOT_OPTIONS`, so it
+does not make a strict image as it stands. And with Secure Boot **off** a
+`NACRE.CFG` that lacks the word turns sharing back on; whoever writes that file
+can replace the kernel anyway.
+
+Whoever can write the file can now only narrow this rule, not widen it. G2 adds
+the line to the table of `docs/design-signed-boot.md` 2.3 and a case to
+`scripts/test-secure-boot.py`.
 
 ## 7. Where it helps
 
 ### 7.1 The laptop, function by function
 
-From its report, as `iommu/tests/rule.rs:216-262` reproduces it; names from the
-datasheet [3]. **Nothing in this table was tried.** "Could" means that the rule would
-not refuse what the report shows.
+From its report, as `iommu/tests/space/mod.rs` reproduces it; names from the
+datasheet [3]. The column "(b)" is what G1's rule answers for that tree
+(`iommu/tests/share.rs`, `the_laptop_as_section_7_1_says`). **Nothing was tried on
+the machine**: its capability lists, and whether its functions take "off", are
+not known, and either can refuse a group that this table allows.
 
-| Function | What | Today | (a) one owner | (b) proposed | (c) later |
+| Function | What | Today | (a) one owner | (b) built in G1 | (c) later |
 |---|---|---|---|---|---|
 | `00:14.0` | USB controller | refused | with `.2`, `.3` | **could**; SRAM and Wi-Fi off | could, with Wi-Fi |
 | `00:14.2` | shared SRAM | refused | with the group | held off only | held off only |
@@ -409,7 +490,7 @@ What could still stop it, all **(unverified)**:
 
 | Device | Missing |
 |---|---|
-| USB controller | Controller driver, 2 000 + 1 300 lines; USB core, 1 100 + 900. Then one driver for each kind of device; for a network adapter 700 + 600 |
+| USB controller | An xHCI driver and a USB core are built since this was written (`docs/design-usb.md`), tried in QEMU; neither on this machine. A network adapter on it still needs its driver |
 | Wi-Fi | A borrowed driver and 802.11 stack, about 48 000 lines of C, Intel's closed firmware file, and a layer to run them. Months for people |
 | Wired port | Would be 1 700 + 1 300 lines, but stays refused |
 
@@ -451,14 +532,13 @@ QEMU even if the kernel switched nothing off. The tests must look at the switche
 
 | Where | What |
 |---|---|
-| Host, `iommu/tests/rule.rs` | Each row of 5.2, and pairs of rows for the order. The laptop's tree: every function against 7.1. The table in code is the table here |
-| Host, on a made-up configuration space | A sibling that ignores a switch, comes back on, changes its identity, appears late, answers ones, or loops its capability list |
+| Host, `iommu/tests/share.rs` (built) | The rows of 5.2, and pairs of rows for the order. The laptop's tree: every function against 7.1. `shared-groups=off` against the old rule on made-up machines |
+| Host, the same file (built) | A sibling that ignores a switch, comes back on, changes its identity, appears late, answers ones, or loops its capability list |
 | Host, `core/src/tests/dma.rs` | Claim with and without `accept::SHARED`; the window over a neighbour's BAR; a marked group detaches; the end of one of two holders |
-| Fuzz target `group` | Any configuration space, `DMAR` and options. Checks: no panic, bounded reads; without an option the answer of today's rule; never `SHARED` with a member of 5.3; after a claim every sibling is off, or the claim was refused |
-| QEMU `x86-shared-edu` | `edu,multifunction=on` and a second `edu`, the option given: the DMA test of `docs/iommu.md` 12.5 on function 0; the kernel's line that function 1 is off; function 1 refused with reason 15 |
-| QEMU `x86-shared-refused` | No option; an option that leaves one out; one that names `00:1f`, which `q35` also has as a shared device; `intremap=off`; a hot-plug port |
-| QEMU `x86-shared-rootport`, `-restart` | The group behind a root port; the driver ended and started again, function 1 off throughout |
-| QEMU `x86-shared-two` (G5) | Both named, two programs, two spaces; each outside its own windows is refused |
+| Fuzz target `group` (built) | Made-up devices, ports, machines and options, and changes between claims. Checks against its own reading of 5.3: never a shared group with a member that may not be one; never two members; never without every sibling in the plan and off; never without a driven unit and remapped interrupts |
+| QEMU `x86-shared` (G2) | Two functions of one device of listed classes, for example `virtio-net-pci` or `e1000e` with `multifunction=on` and `qemu-xhci`: one claimed and doing DMA; the kernel's line that the other is off; the other refused with reason 15. **`edu` cannot be used**: its class `00ff` is not listed, and its group is refused |
+| QEMU `x86-shared-refused` (G2) | `shared-groups=off`; `00:1f`, which `q35` also has as a shared device; an `edu` beside a network function; `intremap=off`; a hot-plug port |
+| QEMU `x86-shared-rootport`, `-restart` (G2) | The group behind a root port; the driver ended and started again, the other function off throughout |
 
 **Not to be had in QEMU**: a direct path between functions; a function that ignores
 its switch; hidden functions; firmware that interferes; ACS that has an effect. Such
@@ -484,46 +564,67 @@ Sizes are code + tests, in lines.
 
 | Stage | What | Size | Useful by itself because |
 |---|---|---|---|
-| G0 | The repair of 4.5. The hardware report prints each group, its members' switches and capabilities, and the row of 5.2 that applies | 180 + 160 | Closes a gap; one read-only boot of the laptop answers several questions of 7.1 |
-| G1 | The rule, the option and the fuzz target in the `iommu` crate, not yet used by the kernel | 350 + 600 | The table can be reviewed and attacked before it decides anything |
-| G2 | The kernel: holding off, checks, `accept::SHARED`, the printed lines, ABI 4.3; `root`'s policy; the first four QEMU lines | 300 + 350 | Model (b) works, in QEMU |
-| G3 | A laptop stick that claims `00:14.0`, holds the siblings off, reads the controller's fixed registers and lets go. No DMA | 150 + 60 | Shows that real siblings take the switches, before a USB driver is written |
-| G4 | The USB controller driver, with its own design note | 2 000 + 1 300, then the core | The first real use |
-| G5 | Model (c): several named functions, two programs | 120 + 200 | USB and Wi-Fi together, once there is Wi-Fi |
-| G6 | No consent needed where ACS does it: every function of a card has the capability, and its redirects are on or declared absent, behind a port with ACS. And a port that shares its device with *empty* ports, which are held off: the card reader | 150 + 250 | Narrower than sharing; helps server cards |
+| G0 | The repair of 4.5 (built). The hardware report prints each group, its members' switches and capabilities, and the row of 5.2 that applies (not built) | 180 + 160 | One read-only boot of the laptop answers several questions of 7.1 |
+| G1 | **Built.** The rule, the setting and the fuzz target in the `iommu` crate | 450 + 900 | The table can be reviewed and attacked before it decides anything |
+| G2 | The kernel: 9.1; `root`'s policy; the QEMU lines of 8.2 | 300 + 350 | Model (b) works, in QEMU |
+| G3 | A laptop stick that claims `00:14.0`, holds the siblings off, reads the controller's fixed registers and lets go. No DMA | 150 + 60 | Shows that real siblings take the switches |
+| G4 | The experiment of 8.3 with the USB driver running | small | Evidence on the main assumption |
+| G5 | Model (c): two members, two programs. Not decided to build | 120 + 200 | USB and Wi-Fi together, once there is Wi-Fi |
+| G6 | No holding off where ACS does it: every function of a card has the capability, and its redirects are on or declared absent, behind a port with ACS. And a port that shares its device with *empty* ports, which are held off: the card reader | 150 + 250 | Narrower than sharing; helps server cards |
 
-G0 needs no decision on the rule. G4 is the large one, and G1 to G3 are worth
-building only if it is wanted.
+### 9.1 What G2 needs
 
-## 10. Decisions for the owner
+**ABI**, checked against `abi/src/lib.rs` on 2026-12-25 (version 4.2):
 
-1. **May the rule change at all, in the form of section 5?** It costs a proof: for
-   a named group, isolation inside a device is then assumed and not shown. Not
-   doing it leaves the laptop, and PCs built like it, without built-in USB. *Recommend:* yes.
-2. **Must the owner name each group, or is it automatic wherever the table allows?**
-   Naming costs a rebuild or an edited file for each machine, and an unprepared PC
-   has no USB. Automatic means that nobody has looked. *Recommend:* naming, and ask
-   again after G4 and the experiment of 8.3.
-3. **Where may the option come from?** *Recommend:* as today's options: the file
-   with Secure Boot off, the image alone with it on. "Only ever the image" costs a
-   build for each try, and gains nothing while the kernel can be replaced.
-4. **May the laptop's shared SRAM be held off?** We do not know what the power
-   controller's firmware does with it. At worst the machine hangs or sleeps badly
-   until it is switched off. If not, `00:14.0` and `00:14.3` stay refused.
-   *Recommend:* yes, after G0 has shown its state, and first on the G3 stick.
-5. **May two drivers share a group (c)?** It costs the separation between them if
-   one is hostile. *Recommend:* yes in principle, built only when a second driver
-   exists.
-6. **Is the wired port closed for good?** *Recommend:* yes, and the option cannot
-   open it. Its neighbours lead to the firmware's storage.
-7. **May a storage driver use a shared function?** It would help PCs whose disk
-   controller shares a device, and would put the disk's data at risk from a
-   neighbour. *Recommend:* no.
-8. **May the laptop run the experiment of 8.3 with a sibling switched on?** It costs
-   a small risk to that boot. *Recommend:* yes, reads only, when G4 runs there.
-9. **When a group changes under a running driver: cut it off, or only refuse new
-   claims?** Cutting off can end USB in the middle of work. *Recommend:* cut off;
-   the ground on which it was given has gone.
+| Addition | Number | Free because |
+|---|---|---|
+| Version | 4.3 (`VERSION_MINOR` 3) | it is 2 |
+| `PCI_CLAIM`, fourth argument, `accept::SHARED` | 1 | the argument is ignored; there is no `accept` module yet |
+| `dma::quality::SHARED` | 128 | bits 1 to 64 are used; the reason begins at bit 8 |
+| `dma::reason::GROUP_UNSAFE`, `GROUP_CHANGED`, `HELD_OFF` | 13, 14, 15 | the last is `HOT_PLUG`, 12 |
+| `PCI_INFO`, `which` = 5 | 5 | 0 is a BAR, 1 to 4 are virtio |
+
+No new call and no new feature bit. `share::Refusal` maps to them: `Rule(r)` to
+`r`, `Unsafe` to 13, `Changed` to 14, `HeldOff` to 15.
+
+**The kernel.**
+
+- At boot, `share::read` for each endpoint, with "used" true for the function
+  whose BAR holds the screen; one `share::State` for each group, shared by its
+  members. At most 64 functions are kept, so at most 32 groups.
+- `pci_quality` asks `share::verdict`. A `Shared` function is claimed through
+  `share::claim`, not `rule::prepare`, which refuses any sibling. The claim
+  comes before the function is measured or switched on.
+- A claim of a member of a claimed group must reach `share::claim` although the
+  verdict already says `HELD_OFF`: that is where a sibling found on again is
+  seen. Today `PCI_CLAIM` stops at the verdict.
+- Each attach calls `share::attach`; on `Marked` the kernel detaches what of the
+  group is attached.
+- `share::context_buses` in place of `rule::context_buses`, or a card behind a
+  root port has no context table. No context entry for a held-off member.
+- Release: memory decoding off too.
+- `DMA_MAP` and attach refuse a window over a claimed member's BAR (6.1).
+- An options file cut at 1 024 bytes turns sharing off.
+- The lines of 6.4; the hardware report.
+
+## 10. Decisions
+
+Taken by the owner, 2026-12-25, unless marked open.
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | May the rule change? | **Yes**, as in section 5 |
+| 2 | Named, or automatic? | **Automatic** wherever the table allows. No option names a group. `shared-groups=off` gives the old rule back |
+| 3 | Where may the setting come from? | As today's options; the proposal's recommendation, built so |
+| 4 | May the laptop's shared SRAM be held off? | **Yes**. It is never handed out |
+| 5 | May two drivers share a group (c)? | **Open** in principle; not built. The first claim decides |
+| 6 | Is the wired port closed for good? | **Yes**: the list of 5.3 that never shares comes first |
+| 7 | May a storage driver use a shared function? | **No**: storage is on neither list |
+| 8 | May the laptop run the experiment of 8.3 with a sibling switched on? | **Open**, until G4 |
+| 9 | A group changes under a running driver? | **Cut it off**, and refuse for the boot |
+
+With the decisions came the instruction that the class list is now the strong
+net, and starts narrow (5.3). Storage and display are recommended to stay off it.
 
 ## 11. What is unverified
 
@@ -531,6 +632,11 @@ building only if it is wanted.
   other that passes no IOMMU. No source found settles it. Nor whether the laptop has
   hidden functions, in `00:1f` or elsewhere.
 - That real siblings take and keep the switches, and that nothing misses them.
+  Nobody is asked first, so this is assumed of every PC, not of one.
+- That a device says its class truly. A sibling that calls itself something on
+  the list and is chipset control would be held off.
+- That real functions have capability lists as strict as 5.1 asks. A device that
+  ends a list with all ones is refused.
   That firmware leaves them alone between two checks: the kernel does not watch.
 - What the PCI Express specification says now, where marked "from memory". Only the
   change of 2006 was read; the numbering and details of today's text may differ.
