@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
-use nacre_virtio::net::{mac_word, Action, Attaches, Backlog, Event, Misuse, BUFFER, POLL_NS};
+use nacre_virtio::net::{mac_word, Action, Attaches, Backlog, Event, Misuse, Passes, BUFFER, POLL_NS};
 use ring::{Bell, Descriptor, Region, Server, Word};
 
 use crate::link::vnet::{ATTACH, BAD, GONE, LINK, OK, POOL_PAGES, RING_PAGES, SERVICE, SHUTDOWN, TX_DONE};
@@ -215,8 +215,7 @@ pub fn flush(
 /// pools are going away, so no buffer may stay posted. Taking a new `ATTACH`
 /// is stage N6's (`cycle`).
 pub fn serve_stack<D: Served>(driver: &mut D) -> Result<(), &'static str> {
-    let mut woke = false;
-    let mut armed = false;
+    let mut passes = Passes::default();
     loop {
         #[cfg(feature = "net-crash-test")]
         driver.alarm().check(D::NAME);
@@ -235,24 +234,21 @@ pub fn serve_stack<D: Served>(driver: &mut D) -> Result<(), &'static str> {
                 return Err(stopped_with(D::NAME, stop));
             }
         }
-        let action = driver.pace(woke, busy);
-        woke = false;
-        let deadline = if busy {
-            armed = false;
-            0
-        } else if !armed {
+        let Some(woke) = passes.pass(busy) else {
             // Not asleep yet: say so, then take one more look before sleeping.
             let _ = driver.ring_region().store_at(Word::ServerWake.offset(), 1, Relaxed);
             fence(SeqCst);
-            armed = true;
             continue;
+        };
+        let action = driver.pace(woke, busy);
+        let deadline = if busy {
+            0
         } else {
             let wait = match action {
                 Action::Masked(wait) => wait,
                 _ if driver.has_interrupt() => TICK_NS,
                 _ => POLL_NS,
             };
-            armed = false;
             clock().saturating_add(wait)
         };
         match wait_until(driver.note(), WAKE_ALL, deadline) {
@@ -262,7 +258,7 @@ pub fn serve_stack<D: Served>(driver: &mut D) -> Result<(), &'static str> {
                     return Ok(());
                 }
                 if bits & 1 != 0 {
-                    woke = true;
+                    passes.woke();
                     driver.interrupted();
                 }
             }

@@ -678,3 +678,30 @@ fn a_tx_header_that_asks_for_an_offload_is_refused() {
         }
     }
 }
+
+/// What `netserve` does with its passes: a storm of interrupts with nothing to
+/// do reaches the mask, although each wake is followed by a second look before
+/// the sleep; wakes with work between them never do.
+#[test]
+fn a_storm_is_masked_through_the_look_before_the_sleep() {
+    use nacre_virtio::net::{Action, Passes, Wakes, STORM_WAKES};
+    // How many wakes until the mask, when every `work`th wake finds work.
+    let until_masked = |work: u32| {
+        let (mut wakes, mut passes) = (Wakes::default(), Passes::default());
+        (1..=1000u32).find(|&wake| {
+            passes.woke();
+            let mut busy = work != 0 && wake % work == 0;
+            loop {
+                if let Some(woke) = passes.pass(busy) {
+                    let action = wakes.observe(woke, busy);
+                    if !busy {
+                        return matches!(action, Action::Masked(_));
+                    }
+                    busy = false;
+                }
+            }
+        })
+    };
+    assert_eq!(until_masked(0), Some(STORM_WAKES));
+    assert_eq!(until_masked(STORM_WAKES), None);
+}
