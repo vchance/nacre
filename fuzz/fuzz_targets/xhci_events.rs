@@ -3,7 +3,8 @@
 //! and the input writes what it likes into the event ring. Nothing may panic or
 //! reach past the BAR or the shared memory; every wait ends; a pass takes one
 //! event ring at most; every command ends exactly once, and a port is never
-//! announced twice without leaving.
+//! announced twice without leaving. An input that begins with an odd byte goes
+//! to the bus instead ([`bus`]).
 //!
 //! Run with `cargo +nightly fuzz run xhci_events` from the repository root.
 #![no_main]
@@ -14,6 +15,9 @@ use libfuzzer_sys::fuzz_target;
 use nacre_xhci::ring::{COMMAND_RING, EVENT_RING, EVENT_TRBS};
 use nacre_xhci::*;
 
+#[path = "xhci/bus.rs"]
+mod bus;
+
 /// Far longer than a bring-up takes, by the machine's clock.
 const BOUND_NS: u64 = 15_000_000_000;
 const BAR: usize = 0x2000;
@@ -23,7 +27,9 @@ struct Input<'a>(&'a [u8]);
 
 impl Input<'_> {
     fn byte(&mut self) -> u8 {
-        let Some((&byte, rest)) = self.0.split_first() else { return 0 };
+        let Some((&byte, rest)) = self.0.split_first() else {
+            return 0;
+        };
         self.0 = rest;
         byte
     }
@@ -97,7 +103,11 @@ impl<'a> Machine<'a> {
                 33
             }
         };
-        let slot = if choice & 8 != 0 { u32::from(self.input.byte()) } else { 1 };
+        let slot = if choice & 8 != 0 {
+            u32::from(self.input.byte())
+        } else {
+            1
+        };
         let cycle = self.cycle ^ (choice & 0xf0 == 0xf0);
         event[3] = slot << 24 | kind << 10 | u32::from(cycle);
         let at = EVENT_RING.0 / 4 + 4 * self.place;
@@ -201,7 +211,9 @@ struct Seen {
 impl Seen {
     fn event(&mut self, event: Event) {
         match event {
-            Event::Command { ticket, command, .. } => {
+            Event::Command {
+                ticket, command, ..
+            } => {
                 let own = self.unknown && matches!(command, Command::DisableSlot { .. });
                 assert!(self.open.remove(&ticket) || own, "ended twice");
             }
@@ -226,8 +238,12 @@ fn session(machine: &mut Machine) -> Option<()> {
             0 => {
                 let command = match machine.input.byte() % 3 {
                     0 => Command::NoOp,
-                    1 => Command::EnableSlot { slot_type: machine.input.byte() },
-                    _ => Command::DisableSlot { slot: machine.input.byte() },
+                    1 => Command::EnableSlot {
+                        slot_type: machine.input.byte(),
+                    },
+                    _ => Command::DisableSlot {
+                        slot: machine.input.byte(),
+                    },
                 };
                 for _ in 0..1 + u32::from(machine.input.byte()) {
                     if let Ok(ticket) = controller.submit(machine, command) {
@@ -283,6 +299,12 @@ fn session(machine: &mut Machine) -> Option<()> {
 }
 
 fuzz_target!(|data: &[u8]| {
+    let Some((&first, data)) = data.split_first() else {
+        return;
+    };
+    if first & 1 != 0 {
+        return bus::run(data);
+    }
     let mut machine = Machine::new(data);
     // And once more over what the first left.
     session(&mut machine);
