@@ -317,7 +317,11 @@ stick can carry it and would be given the report. So a report must not hold secr
   grants of the old generation end, and the rule is asked again. A device that says something else after a
   reset is marked so in the list.
 - **A new session starts from a reset.** A grant whose session asked anything opens again only after a port
-  reset: the call is refused and starts one, and the device comes back under a new name.
+  reset: the call is refused and starts one, and the device comes back under a new name. So that one class
+  driver's restarts do not end another's sessions, or reset a port without end, the call is refused "busy"
+  instead while another session of the device is open, and after 5 such resets of a port in 60 s. The program
+  passes "busy" on, and root asks again later, backing off as for a driver that fails. To restart one driver of
+  a device with two while the other keeps running, root has to end both.
 - **`SET_INTERFACE`**: `xhci` stops the interface's endpoints and takes nothing for them ("busy"), configures
   the new setting's, answers what was on the old ones "cancelled" and only then sends the request. The session has the
   new setting only after success. If it stalls or times out, the device's setting is not known: the device is

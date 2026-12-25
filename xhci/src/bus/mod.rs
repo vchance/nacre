@@ -69,6 +69,10 @@ const BATCH: usize = BATCH_RING + crate::ring::MAX_COMMANDS + 2 * MAX_PORTS as u
 /// (6.3).
 const FAILURES: usize = 5;
 const FAILURE_NS: u64 = 60_000_000_000;
+/// Resets that [`Bus::open`] starts at one port, at most, and the time in
+/// which.
+const REOPENS: usize = 5;
+const REOPEN_NS: u64 = FAILURE_NS;
 
 /// A device: its port, and which of the devices that were there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +322,12 @@ struct PortState {
     attempts: u8,
     off: bool,
     failures: [u64; FAILURES],
+    /// When [`Bus::open`] reset the port's device, the latest last.
+    reopens: [u64; REOPENS],
+    /// One whose time the next poll is to note.
+    reopened: bool,
+    /// `REOPENS` within `REOPEN_NS`: `open` starts no more for now.
+    limited: bool,
     /// A digest of what the device at the port said of itself when it was
     /// last listed; 0: none.
     described: u64,
@@ -335,6 +345,9 @@ impl PortState {
         attempts: 0,
         off: false,
         failures: [0; FAILURES],
+        reopens: [0; REOPENS],
+        reopened: false,
+        limited: false,
         described: 0,
     };
 }
@@ -482,7 +495,19 @@ impl<'s> Bus<'s> {
     /// A grant whose earlier session asked anything opens only after a port
     /// reset, so that nothing of that session reaches the new one: such a call
     /// is refused [`Refused::NoSession`] and resets the device, which comes
-    /// back as [`BusEvent::Added`] under a new name.
+    /// back as [`BusEvent::Added`] under a new name. A call that would fail
+    /// for another reason resets nothing.
+    ///
+    /// The reset would end every session of the device, so while another of
+    /// them is open such a call is refused [`Refused::Busy`] instead. And a
+    /// port is reset for this 5 times in 60 s at most; then the call is
+    /// refused `Busy` until the first of those is 60 s old.
+    ///
+    /// The program passes `Busy` on: whoever starts class drivers asks again
+    /// later, backing off as for a driver that fails. A driver that has to be
+    /// restarted beside one that keeps running gets its grant again only when
+    /// that one's session ends too, which root can bring about by restarting
+    /// both.
     pub fn open(
         &mut self,
         id: DeviceId,
@@ -508,14 +533,25 @@ impl<'s> Bus<'s> {
         if held {
             return Err((Refused::Busy, region));
         }
-        // What an earlier session left in the device is not handed on.
-        if self.store.devices[device].used & 1 << grant != 0 {
-            self.reset_device(id);
-            return Err((Refused::NoSession, region));
-        }
         let Some(index) = self.store.sessions.iter().position(Option::is_none) else {
             return Err((Refused::Full, region));
         };
+        // What an earlier session left in the device is not handed on.
+        if self.store.devices[device].used & 1 << grant != 0 {
+            let others = self
+                .store
+                .sessions
+                .iter()
+                .flatten()
+                .any(|s| usize::from(s.device) == device && !s.gone);
+            let port = usize::from(id.port) - 1;
+            if others || self.store.ports[port].limited {
+                return Err((Refused::Busy, region));
+            }
+            self.store.ports[port].reopened = true;
+            self.reset_device(id);
+            return Err((Refused::NoSession, region));
+        }
         let generation = self.store.next_generation();
         self.store.sessions[index] = Some(SessionState {
             generation,
@@ -587,6 +623,7 @@ impl<'s> Bus<'s> {
     /// waits. `Ok(true)`: call again. After an `Err`, [`Bus::abandon`].
     pub fn poll(&mut self, hw: &mut impl Hw, mut sink: impl FnMut(BusEvent)) -> Result<bool, Dead> {
         self.dirty = false;
+        self.count_reopens(hw.now());
         // The controller's sink cannot reach the rest of the bus: its events
         // are taken a batch at a time, which holds all that one look reports.
         let mut more = true;
@@ -611,6 +648,19 @@ impl<'s> Bus<'s> {
         match self.controller.dead() {
             Some(dead) => Err(dead),
             None => Ok(more),
+        }
+    }
+
+    /// Notes the resets that [`Bus::open`] has started, and lifts a limit
+    /// whose time is over.
+    fn count_reopens(&mut self, now: u64) {
+        for state in &mut self.store.ports {
+            if core::mem::take(&mut state.reopened) {
+                state.reopens.rotate_left(1);
+                state.reopens[REOPENS - 1] = now.max(1);
+            }
+            let oldest = state.reopens[0];
+            state.limited = oldest != 0 && now.saturating_sub(oldest) < REOPEN_NS;
         }
     }
 
@@ -646,6 +696,9 @@ impl<'s> Bus<'s> {
                 state.attempts = 0;
                 state.described = 0;
                 state.want = !state.off;
+                // Another device, perhaps: it starts anew.
+                state.reopens = [0; REOPENS];
+                state.limited = false;
             }
             PortEvent::Enabled {
                 speed, speed_id, ..
@@ -711,8 +764,10 @@ impl<'s> Bus<'s> {
         }
         let requests = self.store.requests.iter().flatten();
         let devices = self.store.devices.iter();
+        let limits = self.store.ports.iter().filter(|p| p.limited);
         requests
             .filter_map(|s| s.deadline(&self.store.devices))
+            .chain(limits.map(|p| p.reopens[0].saturating_add(REOPEN_NS)))
             .chain(devices.filter_map(Device::deadline))
             .chain(self.store.work.deadline(&self.store.ports))
             .chain(self.controller.next_deadline())

@@ -262,7 +262,10 @@ impl Fake {
                 })
             })
             .collect();
-        for (slot, dci, state) in states {
+        for (slot, dci, mut state) in states {
+            if self.lie == Some((slot, dci)) {
+                state = 3;
+            }
             let output = self.address(self.dcbaap + 8 * u64::from(slot));
             if output != 0 {
                 self.put(output + u64::from(dci) * self.context_bytes(), state);
@@ -271,6 +274,7 @@ impl Fake {
     }
 
     pub(super) fn slot_command(&mut self, kind: u32, parameter: u64, control: u32) -> u32 {
+        self.lie = None;
         let code = self.run_slot_command(kind, parameter, control);
         self.publish();
         code
@@ -297,6 +301,11 @@ impl Fake {
                 };
                 match kind {
                     trb::RESET_ENDPOINT if ep.state == State::Halted => ep.state = State::Stopped,
+                    trb::STOP_ENDPOINT if ep.state == State::Running && self.stop_lies > 0 => {
+                        self.stop_lies -= 1;
+                        self.lie = Some((slot, dci));
+                        return 19;
+                    }
                     trb::STOP_ENDPOINT if ep.state == State::Running && self.stop_refused > 0 => {
                         self.stop_refused -= 1;
                         return 19;
@@ -484,8 +493,8 @@ impl Fake {
                 match new.endpoints.remove(&dci) {
                     None => self.wrong("a drop of an endpoint that is not there"),
                     Some(ep) => {
-                        if ep.state == State::Running && self.peek(ep.dequeue, ep.cycle).is_some() {
-                            self.wrong("a drop of an endpoint with work");
+                        if ep.state == State::Running {
+                            self.wrong("a drop of an endpoint that runs");
                         }
                     }
                 }
