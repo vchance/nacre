@@ -1,0 +1,473 @@
+//! The driver for xHCI USB controllers (`docs/design-usb.md`, stage U4). The
+//! logic is in the crate `nacre-xhci`, whose documentation lists what a program
+//! owes it; this program gives it the registers, memory the controller shares,
+//! its interrupt and the loop around `Bus`, and serves the device list to the
+//! root task.
+//!
+//! The root task claims the function and gives this program the function (with
+//! `CONTROL` only), the BAR, an endpoint and two notifications
+//! (`user::link::usb`). The program holds the only DMA space of the function and
+//! maps nothing but its own memory in it, all below 4 GiB. It takes the
+//! controller over and resets it with bus mastering off, then attaches the
+//! space. It sleeps until the controller's message, a call of the root task or
+//! the bus's next deadline; only on a machine that does not remap interrupts,
+//! which gives no message, does it look on a timer, and it says so.
+//!
+//! What the controller and the devices say reaches the log only as numbers, and
+//! the lines they can cause are limited in number. No class driver, session,
+//! hub or boot option yet: nothing is named, so only sticks are bound.
+#![no_std]
+#![no_main]
+
+use core::sync::atomic::{compiler_fence, Ordering};
+
+use nacre_usb::bind::{Kind, Named, Outcome, Why};
+use nacre_usb::Speed;
+use nacre_xhci::{
+    halt, hand_off, probe, reset, start, Bus, BusEvent, Caps, DeviceId, DeviceInfo, HandOff, Hw, Reset, Store,
+    BUS_MEMORY_BYTES, MAX_DEVICES, PAGE_BYTES,
+};
+use user::link::usb::{
+    verdict, Record, BAD, BAR, BELL, BIT_CALL, BIT_INTERRUPT, CHANGED, END, FUNCTION, LIST, OK, SERVICE, STATS,
+};
+use user::sync::Mutex;
+use user::window::Mapped;
+use user::{
+    allocate, clock, create_notification, create_reply, delete, dma_attach, dma_create, dma_info, dma_map,
+    interrupt_ack, interrupt_bind, map, message, println, receive, reply, signal, slots, wait_until, Message, BUDGET,
+    NEVER,
+};
+
+user::program!(main);
+
+const PAGE: usize = PAGE_BYTES as usize;
+/// Where things are mapped in this program.
+const BAR_AT: usize = 0x4000_5000_0000;
+const SHARED_AT: usize = 0x4000_5800_0000;
+const SCRATCH_AT: usize = 0x4000_5900_0000;
+/// Where the controller sees them: below 4 GiB, whatever it says it can
+/// address, and the shared memory at a multiple of 64 KiB.
+const SHARED_IOVA: u64 = 0x1000_0000;
+const SCRATCH_IOVA: u64 = 0x2000_0000;
+/// The most of a BAR that is taken: real controllers have 64 KiB or less.
+const BAR_MOST: usize = 1 << 20;
+/// How long a call of the root task may take to arrive after its doorbell: it
+/// makes the call next, but may not be running.
+const CALL_NS: u64 = 1_000_000_000;
+/// Without a message interrupt the event ring is looked at this often.
+const POLL_NS: u64 = 20_000_000;
+/// Passes in a row that asked not to sleep before one is made to.
+const EAGER_MOST: u32 = 64;
+/// Lines that the controller and the devices can cause, in each [`LOG_NS`].
+const LOG_LINES: u32 = 16;
+const LOG_NS: u64 = 60_000_000_000;
+
+/// The bus's state, about 57 KiB: not on the stack.
+static STORE: Mutex<Store> = Mutex::new(Store::new());
+
+fn main(argument: usize) {
+    for slot in [FUNCTION, BAR, SERVICE, BELL, CHANGED] {
+        slots::reserve(slot);
+    }
+    if let Err(what) = run(argument) {
+        println!("xhci: {what}");
+    }
+}
+
+// The barriers of `Hw`. The shared memory is ordinary cached memory that the
+// controller's accesses are coherent with; the registers are uncached.
+
+/// x86 does not reorder a store with an earlier load or store, and a store to
+/// an uncached register is not passed by earlier stores: only the compiler has
+/// to be held.
+#[cfg(target_arch = "x86_64")]
+fn barrier_release() {
+    compiler_fence(Ordering::Release);
+}
+
+/// x86 does not reorder a load with a later load.
+#[cfg(target_arch = "x86_64")]
+fn barrier_acquire() {
+    compiler_fence(Ordering::Acquire);
+}
+
+/// Arm reorders freely, and a device is an observer outside the inner shareable
+/// domain that `fence` covers: `dmb osh` orders every earlier load and store
+/// before every later store, to memory and to device registers.
+#[cfg(target_arch = "aarch64")]
+fn barrier_release() {
+    compiler_fence(Ordering::Release);
+    // SAFETY: a barrier instruction: it touches no memory, register or stack.
+    // Without `nomem` the compiler keeps accesses on their side of it.
+    unsafe { core::arch::asm!("dmb osh", options(nostack, preserves_flags)) }
+}
+
+/// `dmb oshld` orders earlier loads, those of registers too, before later
+/// loads and stores.
+#[cfg(target_arch = "aarch64")]
+fn barrier_acquire() {
+    // SAFETY: as above.
+    unsafe { core::arch::asm!("dmb oshld", options(nostack, preserves_flags)) }
+    compiler_fence(Ordering::Acquire);
+}
+
+/// The controller: its registers, the memory it shares, its scratchpads, and a
+/// notification nothing signals, to sleep on.
+struct Machine {
+    bar: Mapped,
+    shared: Mapped,
+    scratch: Option<Mapped>,
+    never: u64,
+}
+
+impl Hw for Machine {
+    fn read32(&mut self, offset: usize) -> u32 {
+        let value = self.bar.read32(offset);
+        // A load of memory must not be done before the status that says to
+        // look there.
+        barrier_acquire();
+        value
+    }
+
+    fn write32(&mut self, offset: usize, value: u32) {
+        self.bar.write32(offset, value)
+    }
+
+    fn write64(&mut self, offset: usize, value: u64) {
+        self.bar.write64(offset, value)
+    }
+
+    fn write8(&mut self, offset: usize, value: u8) {
+        self.bar.write8(offset, value)
+    }
+
+    fn load(&mut self, at: usize) -> u32 {
+        self.shared.read32(at)
+    }
+
+    fn store(&mut self, at: usize, value: u32) {
+        self.shared.write32(at, value)
+    }
+
+    fn scratchpad(&mut self, page: u16) -> u64 {
+        // The crate asks only for pages below `Caps::scratchpads`, which the
+        // memory was sized for; the window's own check ends the program else.
+        let at = usize::from(page) * PAGE;
+        if let Some(scratch) = self.scratch {
+            scratch.zero(at, PAGE);
+        }
+        SCRATCH_IOVA + at as u64
+    }
+
+    fn release(&mut self) {
+        barrier_release()
+    }
+
+    fn acquire(&mut self) {
+        barrier_acquire()
+    }
+
+    fn now(&mut self) -> u64 {
+        clock()
+    }
+
+    fn idle(&mut self, deadline: u64, turn: u32) {
+        // From a microsecond to a millisecond.
+        let pause = 1000u64 << turn.min(10);
+        let _ = wait_until(self.never, u64::MAX, clock().saturating_add(pause).min(deadline));
+    }
+}
+
+fn run(pages: usize) -> Result<(), &'static str> {
+    let bytes = pages.checked_mul(PAGE).filter(|&n| n != 0 && n <= BAR_MOST).ok_or("the BAR's size is refused")?;
+    map(BAR, BAR_AT).map_err(|_| "could not map the BAR")?;
+    // SAFETY: `BAR` is the function's whole BAR of `bytes` (the root task takes
+    // it at the size the kernel measured), mapped at `BAR_AT` just above,
+    // uncached, and not unmapped while this program runs.
+    let bar = unsafe { Mapped::new(BAR_AT, bytes) };
+    let (quality, _, _) = dma_info(FUNCTION).map_err(|_| "no function")?;
+    if quality & abi::dma::quality::CONFINED == 0 || quality & abi::dma::quality::TRUSTED != 0 {
+        return Err("the controller is not confined; refused");
+    }
+    let never = create_notification(BUDGET).map_err(|_| "no notification")?;
+    let mut machine = Machine { bar, shared: bar, scratch: None, never };
+
+    // Bus mastering is off until the space is attached, below: nothing the
+    // firmware left in the controller reaches memory.
+    let caps = probe(&mut machine, bytes).map_err(|why| {
+        println!("xhci: the registers were refused: {why:?}");
+        "not a controller this driver serves"
+    })?;
+    let failed = |step: &'static str| {
+        move |why: nacre_xhci::Failed| {
+            println!("xhci: {step}: {why:?}");
+            "the controller could not be taken over"
+        }
+    };
+    let hand = hand_off(&mut machine, &caps).map_err(failed("the hand-off"))?;
+    let halted = halt(&mut machine, &caps).map_err(failed("the halt"))?;
+    let reset = reset(&mut machine, &caps, halted).map_err(failed("the reset"))?;
+    println!(
+        "xhci: version {:x}.{:02x}, {} ports, {} slots, {} scratchpads, contexts of {} bytes; {}",
+        caps.hci_version >> 8,
+        caps.hci_version & 0xff,
+        caps.max_ports,
+        caps.max_slots,
+        caps.scratchpads,
+        caps.context_bytes,
+        match hand {
+            HandOff::None => "no firmware hand-off",
+            HandOff::Released => "the firmware has let go",
+            HandOff::Taken => "TAKEN from a firmware that did not let go",
+        }
+    );
+
+    let shared = own_memory(BUS_MEMORY_BYTES.div_ceil(PAGE), SHARED_AT)?;
+    machine.shared = shared.1;
+    // Scratchpads in pieces of one window each (at most 1 023 pages: two).
+    let mut scratch = [None; 2];
+    let wanted = usize::from(caps.scratchpads);
+    let mut done = 0;
+    for piece in &mut scratch {
+        let pages = (wanted - done).min(abi::dma::WINDOW_PAGES);
+        if pages == 0 {
+            break;
+        }
+        *piece = Some(own_memory(pages, SCRATCH_AT + done * PAGE)?);
+        done += pages;
+    }
+    if done != wanted {
+        return Err("too many scratchpads");
+    }
+    if wanted > 0 {
+        // SAFETY: the pieces above are mapped one after the other from
+        // `SCRATCH_AT`, `wanted` pages in all, writable, until the program ends.
+        machine.scratch = Some(unsafe { Mapped::new(SCRATCH_AT, wanted * PAGE) });
+    }
+
+    let space = dma_create(BUDGET).map_err(|_| "could not make a DMA space")?;
+    // From here every way out goes through the `delete` below, which turns bus
+    // mastering off before this program's memory goes anywhere.
+    let result = (|| {
+        dma_map(space, shared.0, SHARED_IOVA, true).map_err(|_| "could not map the rings for the controller")?;
+        for (n, (memory, _)) in scratch.iter().flatten().enumerate() {
+            let at = SCRATCH_IOVA + (n * abi::dma::WINDOW_PAGES * PAGE) as u64;
+            dma_map(space, *memory, at, true).map_err(|_| "could not map the scratchpads for the controller")?;
+        }
+        dma_attach(space, FUNCTION).map_err(|_| "could not attach the DMA space")?;
+        let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
+        STORE.with(wake, |store| serve(&mut machine, &caps, reset, store))
+    })();
+    // A controller that was given up is halted if it will be; then its bus
+    // mastering goes, whether it halted or not.
+    if result.is_err() {
+        let _ = halt(&mut machine, &caps);
+    }
+    if delete(space).is_err() {
+        println!("xhci: WRONG, could not delete the DMA space");
+    }
+    result
+}
+
+/// `pages` pages of this program's budget, mapped here at `at` and zeroed.
+fn own_memory(pages: usize, at: usize) -> Result<(u64, Mapped), &'static str> {
+    let memory = allocate(pages).map_err(|_| "no memory for the controller")?;
+    map(memory, at).map_err(|_| "could not map the controller's memory")?;
+    // SAFETY: `memory` is `pages` pages, mapped writable at `at` just above and
+    // kept mapped until this program ends; the controller reaches it only once
+    // it has a window, after this zeroing.
+    let mapped = unsafe { Mapped::new(at, pages * PAGE) };
+    mapped.zero(0, pages * PAGE);
+    Ok((memory, mapped))
+}
+
+/// The lines that the controller and the devices can cause.
+struct Log {
+    since: u64,
+    lines: u32,
+    left_out: u64,
+}
+
+impl Log {
+    fn line(&mut self, text: core::fmt::Arguments<'_>) {
+        let now = clock();
+        if now.saturating_sub(self.since) >= LOG_NS {
+            self.since = now;
+            self.lines = 0;
+        }
+        if self.lines < LOG_LINES {
+            self.lines += 1;
+            println!("xhci: {text}");
+        } else {
+            self.left_out += 1;
+        }
+    }
+}
+
+/// What `STATS` answers.
+#[derive(Default)]
+struct Stats {
+    wakes: u64,
+    busy: u64,
+    /// When the program last woke.
+    awake: u64,
+}
+
+/// Starts the controller and runs the bus until it is given up.
+fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) -> Result<(), &'static str> {
+    let controller = start(machine, caps, reset, SHARED_IOVA, MAX_DEVICES as u8).map_err(|why| {
+        println!("xhci: the start: {why:?}");
+        "the controller did not start"
+    })?;
+    let mut bus = Bus::new(controller, store, Named::default()).map_err(|_| "the memory is not below 4 GiB")?;
+
+    let interrupt = message(FUNCTION).ok().filter(|&i| interrupt_bind(i, BELL, BIT_INTERRUPT).is_ok());
+    match interrupt {
+        Some(_) => println!("xhci: the interrupt is the controller's message"),
+        None => println!("xhci: no message interrupt; looking every {} ms", POLL_NS / 1_000_000),
+    }
+    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    let mut log = Log { since: clock(), lines: 0, left_out: 0 };
+    let mut stats = Stats { awake: clock(), ..Stats::default() };
+    let mut counts = bus.controller().counts();
+    let mut sequence = 1;
+    let mut eager = 0;
+    loop {
+        let mut changed = false;
+        let more = bus.poll(machine, |event| match event {
+            BusEvent::Added(_) | BusEvent::Removed(_) => changed = true,
+            BusEvent::Failed { port, why } => log.line(format_args!("port {port}: no device listed: {why:?}")),
+            BusEvent::PortOff(port) => {
+                log.line(format_args!("port {port}: turned off, five failures or returns in a minute"));
+                changed = true;
+            }
+            // There are no sessions before stage U5.
+            BusEvent::Done { .. } | BusEvent::SessionGone(_) | BusEvent::Released(_) => {}
+        });
+        let more = match more {
+            Ok(more) => more,
+            Err(dead) => {
+                println!("xhci: the controller is given up: {dead:?}");
+                let stopped = bus.abandon(|_| {});
+                if let Ok(halted) = halt(machine, caps) {
+                    stopped.release(&halted, |_| {});
+                }
+                return Err("ending");
+            }
+        };
+        if changed {
+            sequence += 1;
+            let _ = signal(CHANGED);
+        }
+        if bus.controller().counts() != counts {
+            counts = bus.controller().counts();
+            log.line(format_args!(
+                "ignored so far: {} completions, {} port events, {} other events",
+                counts.spurious_completions, counts.bad_ports, counts.other_events
+            ));
+        }
+        let now = clock();
+        let mut deadline = if more { 0 } else { bus.next_deadline().unwrap_or(NEVER) };
+        // Deadlines that stay in the past must not take the whole core.
+        eager = if deadline <= now { eager + 1 } else { 0 };
+        if eager > EAGER_MOST {
+            deadline = now.saturating_add(1_000_000);
+        }
+        if interrupt.is_none() {
+            deadline = deadline.min(now.saturating_add(POLL_NS));
+        }
+        let asleep = deadline > now;
+        if asleep {
+            stats.busy += now.saturating_sub(stats.awake);
+        }
+        let bits = wait_until(BELL, 0, deadline).unwrap_or(0);
+        if asleep {
+            stats.awake = clock();
+            stats.wakes += 1;
+        }
+        if bits & BIT_INTERRUPT != 0
+            && let Some(interrupt) = interrupt
+        {
+            // Before the ring is looked at again.
+            let _ = interrupt_ack(interrupt);
+        }
+        if bits & BIT_CALL != 0 {
+            answer_call(&bus, answer, sequence, &stats, log.left_out);
+        }
+    }
+}
+
+/// Takes the root task's call, which its doorbell announced, and answers it.
+fn answer_call(bus: &Bus<'_>, answer: u64, sequence: u64, stats: &Stats, left_out: u64) {
+    let Ok(got) = receive(SERVICE, answer, 0, clock().saturating_add(CALL_NS)) else {
+        return;
+    };
+    let said = match (got.badge, got.message.label) {
+        (0, LIST) => match record(bus, got.message.words[0], sequence) {
+            Some(record) => Message::new(OK, record.words()),
+            None => Message::new(END, [0, 0, sequence, 0]),
+        },
+        (0, STATS) => {
+            let faults = dma_info(FUNCTION).map_or(u64::MAX, |(_, faults, _)| faults);
+            let busy = stats.busy + clock().saturating_sub(stats.awake);
+            Message::new(OK, [stats.wakes, busy, faults, left_out])
+        }
+        _ => Message::new(BAD, [0; 4]),
+    };
+    let _ = reply(answer, &said);
+}
+
+/// The `wanted`-th record of the list: one for each interface of each device,
+/// in the order of the ports.
+fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
+    let mut devices: [Option<(DeviceId, &DeviceInfo)>; MAX_DEVICES] = [None; MAX_DEVICES];
+    for (place, device) in devices.iter_mut().zip(bus.devices()) {
+        *place = Some(device);
+    }
+    devices.sort_unstable_by_key(|d| d.map_or(u8::MAX, |(id, _)| id.port));
+    let mut left = usize::try_from(wanted).ok()?;
+    for (id, info) in devices.into_iter().flatten() {
+        let interfaces = info.bindings.map_or(0, |b| b.iter().count());
+        if left >= interfaces.max(1) {
+            left -= interfaces.max(1);
+            continue;
+        }
+        let descriptor = info.descriptor;
+        let mut record = Record {
+            port: id.port,
+            generation: id.generation,
+            speed: match info.speed {
+                Speed::Low => 1,
+                Speed::Full => 2,
+                Speed::High => 3,
+                Speed::Super => 4,
+            },
+            vendor: descriptor.vendor,
+            product: descriptor.product,
+            class: [descriptor.class, descriptor.subclass, descriptor.protocol],
+            configuration: info.configuration,
+            sequence,
+            faults: info.faults,
+            verdict: verdict::NONE,
+            interface: 0,
+        };
+        if let Some((interface, outcome)) = info.bindings.and_then(|b| b.iter().nth(left)) {
+            record.interface = interface;
+            record.verdict = match outcome {
+                Outcome::Bound(grant) => match grant.kind() {
+                    Kind::Storage => verdict::STORAGE,
+                    Kind::Keyboard => verdict::KEYBOARD,
+                    Kind::Ecm => verdict::ECM,
+                    Kind::Ncm => verdict::NCM,
+                    Kind::Hub => verdict::HUB,
+                },
+                Outcome::PartOf(_) => verdict::PART,
+                Outcome::Listed(Why::NotServed) => verdict::NOT_SERVED,
+                Outcome::Listed(Why::PortNotNamed) => verdict::PORT_NOT_NAMED,
+                Outcome::Listed(Why::Second) => verdict::SECOND,
+            };
+        }
+        return Some(record);
+    }
+    None
+}

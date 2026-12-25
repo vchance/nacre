@@ -16,6 +16,8 @@ nacre-virtio = { path = "../virtio" }
 nacre-igb = { path = "../igb" }
 nacre-net = { path = "../net" }
 nacre-nvme = { path = "../nvme" }
+nacre-usb = { path = "../usb" }
+nacre-xhci = { path = "../xhci" }
 nacre-fat = { path = "../fat" }
 nacre-store = { path = "../store" }
 nacre-gpt = { path = "../gpt" }
@@ -201,5 +203,10 @@ bench = false
 
 [[bin]]
 name = "netcheck"
+test = false
+bench = false
+
+[[bin]]
+name = "xhci"
 test = false
 bench = false

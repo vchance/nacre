@@ -270,6 +270,124 @@ pub mod vnet {
     pub const POOL_PAGES: usize = 128;
 }
 
+/// The USB controller's driver, `xhci`, and the root task (`docs/design-usb.md`
+/// 3.2, 4.2 (2)).
+pub mod usb {
+    /// `xhci`'s slots, as `root` fills them: the function (with `CONTROL` only),
+    /// the BAR, the endpoint the root task's calls arrive on, the notification
+    /// `xhci` sleeps on (the message interrupt and the root task's doorbell set
+    /// its bits), and the one it signals when the device list has changed.
+    pub const FUNCTION: u64 = 0;
+    pub const BAR: u64 = 1;
+    pub const SERVICE: u64 = 2;
+    pub const BELL: u64 = 3;
+    pub const CHANGED: u64 = 4;
+
+    /// The argument is the BAR's size in pages.
+    ///
+    /// The bits of `BELL`: the controller's message, and "a call follows".
+    pub const BIT_INTERRUPT: u64 = 1;
+    pub const BIT_CALL: u64 = 2;
+    /// The bits of `CHANGED`, as the root task sees it: the list changed, and
+    /// the driver ended.
+    pub const BIT_CHANGED: u64 = 1;
+    pub const BIT_ENDED: u64 = 2;
+
+    /// `LIST`, unbadged: word 0 is the record wanted, from 0. The answer is
+    /// `OK` with a [`Record`], or `END` with only the list's sequence number
+    /// (word 2) when there is no such record.
+    pub const LIST: u32 = 1;
+    /// `STATS`, unbadged: answered `OK` with what `xhci` has done since it
+    /// started: word 0 the times it woke, word 1 the nanoseconds it was
+    /// awake, word 2 the DMA faults the kernel has counted for the function,
+    /// word 3 the log lines it left out.
+    pub const STATS: u32 = 2;
+    // `BIND`, `UNBIND` and `PORT_OFF` come with the pipe session (stage U5) and
+    // with removal (stage U6).
+
+    pub const OK: u32 = 0;
+    pub const END: u32 = 1;
+    pub const BAD: u32 = 2;
+
+    /// What became of an interface.
+    pub mod verdict {
+        /// The device has no configuration or no interface.
+        pub const NONE: u8 = 0;
+        pub const STORAGE: u8 = 1;
+        pub const KEYBOARD: u8 = 2;
+        pub const ECM: u8 = 3;
+        pub const NCM: u8 = 4;
+        pub const HUB: u8 = 5;
+        /// Listed, no driver: nothing serves it.
+        pub const NOT_SERVED: u8 = 6;
+        /// Listed: a keyboard or adapter on a port the owner did not name.
+        pub const PORT_NOT_NAMED: u8 = 7;
+        /// Listed: the device already has a bound function of this kind.
+        pub const SECOND: u8 = 8;
+        /// The data interface of a bound network adapter.
+        pub const PART: u8 = 9;
+    }
+
+    /// One interface of one device. The device's class triple is given, not
+    /// the interface's, which the crate `nacre-xhci` does not keep.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Record {
+        /// The controller's port; hubs come with stage U9.
+        pub port: u8,
+        pub interface: u8,
+        /// 1 low, 2 full, 3 high, 4 SuperSpeed.
+        pub speed: u8,
+        pub verdict: u8,
+        /// Never used twice.
+        pub generation: u32,
+        pub vendor: u16,
+        pub product: u16,
+        pub class: [u8; 3],
+        pub configuration: u8,
+        /// Changes when the list does.
+        pub sequence: u64,
+        /// Descriptor faults of the device.
+        pub faults: u16,
+    }
+
+    impl Record {
+        pub fn words(&self) -> [u64; 4] {
+            let [a, b, c] = self.class.map(u64::from);
+            [
+                u64::from(self.port)
+                    | u64::from(self.interface) << 8
+                    | u64::from(self.speed) << 16
+                    | u64::from(self.verdict) << 24
+                    | u64::from(self.generation) << 32,
+                u64::from(self.vendor)
+                    | u64::from(self.product) << 16
+                    | a << 32
+                    | b << 40
+                    | c << 48
+                    | u64::from(self.configuration) << 56,
+                self.sequence,
+                u64::from(self.faults),
+            ]
+        }
+
+        pub fn from_words(w: [u64; 4]) -> Record {
+            Record {
+                port: w[0] as u8,
+                interface: (w[0] >> 8) as u8,
+                speed: (w[0] >> 16) as u8,
+                verdict: (w[0] >> 24) as u8,
+                generation: (w[0] >> 32) as u32,
+                vendor: w[1] as u16,
+                product: (w[1] >> 16) as u16,
+                class: [(w[1] >> 32) as u8, (w[1] >> 40) as u8, (w[1] >> 48) as u8],
+                configuration: (w[1] >> 56) as u8,
+                sequence: w[2],
+                faults: w[3] as u16,
+            }
+        }
+    }
+}
+
 /// What `root`, `net` and its clients share (`docs/design-network.md` 6 and
 /// 7, stage N3).
 pub mod net {
