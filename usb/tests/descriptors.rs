@@ -4,7 +4,7 @@
 mod sets;
 
 use nacre_usb::descriptor::{
-    Configuration, Device, Error, Name, Transfer, packet_size0, total_length,
+    Configuration, Device, Error, Name, Note, Transfer, packet_size0, total_length,
 };
 use nacre_usb::{ENDPOINTS_MAX, INTERFACES_MAX, SETTINGS_MAX, Speed};
 use sets::hex;
@@ -13,10 +13,12 @@ use sets::hex;
 fn check(config: &Configuration) {
     assert!(config.value != 0);
     assert!((1..=INTERFACES_MAX).contains(&usize::from(config.interfaces)));
+    assert_eq!(config.numbers().len(), usize::from(config.interfaces));
+    assert!(config.numbers().is_sorted_by(|a, b| a < b));
     assert!(config.settings().len() <= SETTINGS_MAX);
     let mut endpoints = 0;
     for s in config.settings() {
-        assert!(s.number < config.interfaces);
+        assert!(config.numbers().contains(&s.number));
         for e in config.endpoints(s) {
             assert!(e.address & 0x70 == 0 && e.address & 0x0f != 0);
             assert!(e.packet_size <= 1024);
@@ -25,7 +27,7 @@ fn check(config: &Configuration) {
         endpoints += config.endpoints(s).len();
     }
     assert!(endpoints <= ENDPOINTS_MAX);
-    for n in 0..config.interfaces {
+    for &n in config.numbers() {
         assert_eq!(config.settings_of(n).next().unwrap().alternate, 0);
     }
 }
@@ -69,9 +71,9 @@ fn what_is_in_them() {
     let ecm = sets::net_ecm().configuration();
     assert_eq!(ecm.value, 1);
     assert_eq!(ecm.settings().len(), 3);
-    assert_eq!(ecm.settings()[0].cdc.union, Some((0, 1)));
-    assert_eq!(ecm.settings()[0].cdc.ethernet, Some((3, 1514)));
-    assert!(!ecm.settings()[0].cdc.broken);
+    assert_eq!(ecm.cdc(0).union, Some((0, 1)));
+    assert_eq!(ecm.cdc(0).ethernet, Some((3, 1514)));
+    assert!(!ecm.cdc(0).broken);
 
     let audio = sets::audio().configuration();
     assert_eq!(audio.settings().len(), 5);
@@ -84,16 +86,36 @@ fn what_is_in_them() {
     );
 }
 
+/// What a cut configuration keeps is what the whole one has: no setting is
+/// made up, and a usable setting has all its endpoints.
+fn assert_prefix(cut: &Configuration, whole: &Configuration, name: &str) {
+    for (a, b) in cut.settings().iter().zip(whole.settings()) {
+        assert_eq!(a.triple(), b.triple(), "{name}");
+        assert_eq!((a.number, a.alternate), (b.number, b.alternate), "{name}");
+        if a.fault().is_none() {
+            let (a, b) = (cut.endpoints(a), whole.endpoints(b));
+            assert_eq!(a.len(), b.len(), "{name}");
+            for (a, b) in a.iter().zip(b) {
+                assert_eq!(a.address, b.address, "{name}");
+            }
+        }
+    }
+    assert!(cut.settings().len() <= whole.settings().len(), "{name}");
+}
+
 #[test]
 fn every_truncation() {
     for set in sets::all() {
         for n in 0..set.config.len() {
             let cut = &set.config[..n];
-            assert!(
-                Configuration::parse(cut, set.speed).is_err(),
-                "{}: {n}",
-                set.name
-            );
+            // A short read: what came is parsed, and said to be short.
+            if let Ok(config) = Configuration::parse(cut, set.speed) {
+                check(&config);
+                assert!(config.notes().any(|note| note == Note::ShortRead));
+                assert_prefix(&config, &set.configuration(), set.name);
+            } else {
+                assert!(n < 18, "{}: {n}", set.name);
+            }
             // With a total length that says the same: it must be refused or
             // be whole, and never panic.
             if n >= 9 {
@@ -101,13 +123,7 @@ fn every_truncation() {
                 cut[2..4].copy_from_slice(&(n as u16).to_le_bytes());
                 if let Ok(config) = Configuration::parse(&cut, set.speed) {
                     check(&config);
-                    // Whole settings at the end can be lost, never an
-                    // endpoint a setting counts on.
-                    let whole = set.configuration();
-                    assert_eq!(
-                        config.settings(),
-                        &whole.settings()[..config.settings().len()]
-                    );
+                    assert_prefix(&config, &set.configuration(), set.name);
                 }
             }
         }
@@ -173,7 +189,6 @@ fn false_lengths() {
             let least = match set.config[at + 1] {
                 2 | 4 => 9,
                 5 => 7,
-                0x30 if set.speed == Speed::Super => 6,
                 _ => continue,
             };
             let mut bytes = set.config.clone();
@@ -245,27 +260,23 @@ fn interfaces_at_the_limit_and_past_it() {
     assert_eq!(build(9, &parts).parse_high(), Err(Error::TooManyInterfaces));
     assert_eq!(build::<&str>(0, &[]).parse_high(), Err(Error::Interfaces));
 
-    let parts: Vec<_> = (0..16).map(|a| interface(0, a, 0)).collect();
-    assert_eq!(build(1, &parts).parse_high().unwrap().settings().len(), 16);
-    let parts: Vec<_> = (0..17).map(|a| interface(0, a, 0)).collect();
+    let parts: Vec<_> = (0..32).map(|a| interface(0, a, 0)).collect();
+    assert_eq!(build(1, &parts).parse_high().unwrap().settings().len(), 32);
+    let parts: Vec<_> = (0..33).map(|a| interface(0, a, 0)).collect();
     assert_eq!(build(1, &parts).parse_high(), Err(Error::TooManyInterfaces));
 }
 
 #[test]
 fn endpoints_at_the_limit_and_past_it() {
-    // Across settings: fifteen numbers one way, and one the other.
+    // Two settings of one interface, which may share addresses.
     let addresses: Vec<u8> = (1..=15).chain([0x81, 0x82]).collect();
-    for (count, expect) in [(16, None), (17, Some(Error::TooManyEndpoints))] {
-        let mut parts = vec![interface(0, 0, count)];
-        parts.extend(addresses[..usize::from(count)].iter().map(|&a| bulk(a)));
+    for (second, expect) in [(16u8, None), (17, Some(Error::TooManyEndpoints))] {
+        let mut parts = vec![interface(0, 0, 16)];
+        parts.extend(addresses[..16].iter().map(|&a| bulk(a)));
+        parts.push(interface(0, 1, second));
+        parts.extend(addresses[..usize::from(second)].iter().map(|&a| bulk(a)));
         assert_eq!(build(1, &parts).parse_high().err(), expect);
     }
-    // The same through alternate settings.
-    let mut parts = vec![interface(0, 0, 8)];
-    parts.extend((1..=8).map(bulk));
-    parts.push(interface(0, 1, 9));
-    parts.extend((1..=9).map(bulk));
-    assert_eq!(build(1, &parts).parse_high(), Err(Error::TooManyEndpoints));
 }
 
 #[test]
@@ -334,22 +345,8 @@ fn numbers_and_settings() {
         &[interface(0, 1, 0), interface(0, 0, 0)],
         Error::Interfaces,
     );
-    // A number past the count, one missing, and far out.
-    refuse(1, &[interface(1, 0, 0)], Error::Interfaces);
-    refuse(2, &[interface(0, 0, 0)], Error::Interfaces);
-    refuse(1, &[interface(200, 0, 0)], Error::Interfaces);
-    // In any order is fine.
-    assert!(
-        build(
-            2,
-            &[interface(1, 0, 0), interface(0, 0, 0), interface(1, 1, 0)]
-        )
-        .parse_high()
-        .is_ok()
-    );
-    // Endpoint counts.
+    // Endpoint counts: fewer than said.
     refuse(1, &[interface(0, 0, 1)], Error::EndpointCount);
-    refuse(1, &[interface(0, 0, 0), bulk(1)], Error::EndpointCount);
     refuse(1, &[interface(0, 0, 2), bulk(1)], Error::EndpointCount);
     refuse(
         1,
@@ -432,7 +429,14 @@ fn packet_sizes_and_intervals() {
         if speed == Super {
             parts.push("063000000000".into());
         }
-        Configuration::parse(&build(1, &parts).0, speed).err()
+        let config = Configuration::parse(&build(1, &parts).0, speed).unwrap();
+        let setting = &config.settings()[0];
+        // A faulty setting has no endpoint to show.
+        assert_eq!(
+            config.endpoints(setting).is_empty(),
+            setting.fault().is_some()
+        );
+        setting.fault()
     };
     const CONTROL: u8 = 0;
     const ISO: u8 = 1;
@@ -481,7 +485,6 @@ fn packet_sizes_and_intervals() {
         (Full, ISO, 1024),
         (Full, CONTROL, 0),
         (High, BULK, 0),
-        (High, BULK, 64),
         (High, BULK, 1024),
         (High, INT, 0),
         (High, INT, 1025),
@@ -507,9 +510,7 @@ fn packet_sizes_and_intervals() {
     for (speed, interval, ok) in [
         (Low, 0, false),
         (Full, 255, true),
-        (High, 0, false),
         (High, 16, true),
-        (High, 17, false),
         (Super, 16, true),
         (Super, 17, false),
     ] {
@@ -528,22 +529,40 @@ fn companions() {
     let bulk = "07058102000400";
     let int = "07058103000401";
     let short_int = "07058103400001";
-    assert!(parse(&[bulk, "06300f000000"]).is_ok());
-    assert_eq!(parse(&[bulk]), Err(Error::Companion));
+    let fault = |parts: &[&str]| parse(parts).unwrap().settings()[0].fault();
+    let notes = |parts: &[&str]| parse(parts).unwrap().notes().collect::<Vec<_>>();
+    assert_eq!(fault(&[bulk, "06300f000000"]), None);
+    assert_eq!(notes(&[bulk, "06300f000000"]), []);
+    // None at all: it does not burst.
+    for none in [&[bulk][..], &[bulk, "04240100", "06300f000000"]] {
+        let c = parse(none).unwrap();
+        assert_eq!(c.endpoints(&c.settings()[0])[0].max_burst, 0);
+        assert_eq!(notes(none), [Note::NoCompanion]);
+    }
+    assert_eq!(fault(&[bulk, "063010000000"]), Some(Error::Companion));
+    assert_eq!(fault(&[bulk, "05300f0000"]), Some(Error::Companion));
+    let one = |parts: &[&str]| {
+        let c = parse(parts).unwrap();
+        let e = c.endpoints(&c.settings()[0])[0];
+        (e.max_burst, e.bytes_per_interval)
+    };
+    assert_eq!(one(&[int, "063001000008"]), (1, 2048));
+    // Capped at packets times burst.
+    assert_eq!(one(&[int, "06300100ffff"]), (1, 2048));
+    // An interrupt endpoint has no mult, whatever the byte says.
+    assert_eq!(one(&[int, "06300102ffff"]), (1, 2048));
+    assert_eq!(one(&[short_int, "06300000ffff"]), (0, 64));
+    // Bulk has none, and its attributes are streams, not a mult.
+    assert_eq!(one(&[bulk, "06300f05ffff"]), (15, 0));
+    // Isochronous: the mult too, 2 at most.
+    let iso = "07058101000401";
+    assert_eq!(one(&[iso, "06300102ffff"]), (1, 6144));
+    assert_eq!(one(&[iso, "06300100ffff"]), (1, 2048));
+    assert_eq!(fault(&[iso, "06300103ffff"]), Some(Error::Companion));
+    assert_eq!(fault(&[short_int, "063001004000"]), Some(Error::Companion));
     assert_eq!(
-        parse(&[bulk, "04240100", "06300f000000"]),
-        Err(Error::Companion)
-    );
-    assert_eq!(parse(&[bulk, "063010000000"]), Err(Error::Companion));
-    assert_eq!(parse(&[bulk, "05300f0000"]), Err(Error::Length));
-    let c = parse(&[int, "063001000008"]).unwrap();
-    let e = c.endpoints(&c.settings()[0])[0];
-    assert_eq!((e.max_burst, e.bytes_per_interval), (1, 2048));
-    assert!(parse(&[short_int, "063000004000"]).is_ok());
-    assert_eq!(parse(&[short_int, "063001004000"]), Err(Error::Companion));
-    assert_eq!(
-        parse(&["07058100000200", "063001000000"]),
-        Err(Error::Companion)
+        fault(&["07058100000200", "063001000000"]),
+        Some(Error::Companion)
     );
     // Below SuperSpeed a companion is a type not known.
     let mut all = vec![interface(0, 0, 1)];
@@ -556,7 +575,7 @@ fn class_descriptors_of_cdc() {
     let cdc = |parts: &[&str]| {
         let mut all = vec!["090400000002060000".to_string()];
         all.extend(parts.iter().map(|p| p.to_string()));
-        build(1, &all).parse_high().unwrap().settings()[0].cdc
+        build(1, &all).parse_high().unwrap().cdc(0)
     };
     let union = "0524060001";
     let ether = "0d240f0300000000ea05000000";
@@ -575,11 +594,14 @@ fn class_descriptors_of_cdc() {
         assert!(cdc(broken).broken, "{broken:?}");
     }
     assert!(!cdc(&["02 24", "03240f0300"][..1]).broken);
+    // Only setting 0 is asked.
+    let later = build(1, &["090400000002060000", "090400010002060000", union]);
+    assert_eq!(later.parse_high().unwrap().cdc(0).union, None);
     // In another class the type 0x24 means something else.
     let audio = build(1, &["090400000001010000", union])
         .parse_high()
         .unwrap();
-    assert_eq!(audio.settings()[0].cdc.union, None);
+    assert_eq!(audio.cdc(0).union, None);
 }
 
 #[test]

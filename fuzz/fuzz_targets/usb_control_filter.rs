@@ -4,13 +4,14 @@
 //! no vendor's request.
 //!
 //! The input is a byte of speed, a byte of the pool's room in 32s, the number
-//! of setup packets and those, and the rest as a configuration.
+//! of setup packets and those, and the rest as a configuration. Each allowed
+//! `SET_INTERFACE` is carried out.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nacre_usb::bind::function;
+use nacre_usb::bind::{Kind, function};
 use nacre_usb::descriptor::{Configuration, Device};
-use nacre_usb::filter::Permit;
+use nacre_usb::filter::{Permit, Session};
 use nacre_usb::request::Setup;
 use nacre_usb::{CONFIGURATION_MAX, Speed};
 
@@ -35,13 +36,17 @@ fuzz_target!(|data: &[u8]| {
     };
     let first = descriptor[..8].try_into().unwrap();
     let device = Device::parse(&descriptor, &first, speed).unwrap();
-    for number in 0..config.interfaces {
+    for &number in config.numbers() {
         let Some(grant) = function(&device, &config, number) else {
             continue;
         };
+        let kind = grant.kind();
+        let mut session = Session::new(grant);
+        // The data interface's setting, followed here as the session does.
+        let mut selected = 0;
         for bytes in setups.chunks_exact(8) {
             let setup = Setup::from_bytes(bytes.try_into().unwrap());
-            let Ok(permit) = grant.permit(setup, room) else {
+            let Ok(permit) = session.permit(setup, room) else {
                 continue;
             };
             assert!(usize::from(setup.length) <= room.min(CONFIGURATION_MAX));
@@ -59,15 +64,26 @@ fuzz_target!(|data: &[u8]| {
                     assert!(grant.owns(index));
                     if class {
                         assert!(index == number);
-                        // Not the adapter's address.
-                        assert!(setup.request != 0x82);
+                        assert!(named(kind, setup.request_type, setup.request), "{setup:?}");
                     } else {
                         assert!(matches!(setup.request, 0 | 11));
                     }
                 }
                 2 => {
                     assert!(!class && setup.is_in() && setup.request == 0);
-                    assert!(grant.endpoint(index.unwrap()).is_some());
+                    let address = index.unwrap();
+                    assert!(session.endpoint(address).is_some());
+                    assert!(
+                        grant
+                            .endpoints_in(number, grant.alternate())
+                            .chain(
+                                grant
+                                    .data()
+                                    .into_iter()
+                                    .flat_map(|(n, _)| grant.endpoints_in(n, selected))
+                            )
+                            .any(|e| e.address == address)
+                    );
                 }
                 _ => panic!("{setup:?}"),
             }
@@ -78,9 +94,33 @@ fuzz_target!(|data: &[u8]| {
                 } => {
                     assert!(grant.may_select(interface, alternate));
                     assert!(setup == Setup::set_interface(interface, alternate));
+                    assert!(session.select(interface, alternate));
+                    if grant.data().is_some_and(|(n, _)| n == interface) {
+                        selected = alternate;
+                    }
                 }
                 Permit::Send => assert!(!(setup.request_type == 1 && setup.request == 11)),
             }
         }
     }
 });
+
+/// The class requests of each kind, written out again.
+fn named(kind: Kind, request_type: u8, request: u8) -> bool {
+    let list: &[(u8, u8)] = match kind {
+        Kind::Hub => &[],
+        Kind::Storage => &[(0x21, 0xff), (0xa1, 0xfe)],
+        Kind::Keyboard => &[(0x21, 0x09), (0x21, 0x0a), (0x21, 0x0b)],
+        Kind::Ecm => &[(0x21, 0x43)],
+        Kind::Ncm => &[
+            (0x21, 0x43),
+            (0xa1, 0x80),
+            (0x21, 0x84),
+            (0xa1, 0x85),
+            (0x21, 0x86),
+            (0xa1, 0x87),
+            (0x21, 0x88),
+        ],
+    };
+    list.contains(&(request_type, request))
+}

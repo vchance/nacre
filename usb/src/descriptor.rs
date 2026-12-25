@@ -62,10 +62,9 @@ pub enum Error {
     PacketSize0,
     /// The second read of the device descriptor differs from the first.
     Changed,
-    /// Interface numbers that do not run from 0 to the number given, a
-    /// setting twice, or a first setting that is not 0.
+    /// No interface, a setting twice, or a first setting that is not 0.
     Interfaces,
-    /// An interface's endpoint count is not the number that follows it.
+    /// Fewer endpoints follow an interface than it says.
     EndpointCount,
     /// An endpoint outside an interface, endpoint 0, a reserved address bit,
     /// or an address used twice.
@@ -74,8 +73,7 @@ pub enum Error {
     PacketSize,
     /// An interval the type and speed do not allow.
     Interval,
-    /// A SuperSpeed endpoint without its companion, or a companion with
-    /// values out of range.
+    /// A companion that is short or has values out of range.
     Companion,
 }
 
@@ -90,7 +88,7 @@ impl Error {
             Error::TooManyInterfaces => "too many interfaces",
             Error::TooManyEndpoints => "too many endpoints",
             Error::Configurations => "a bad number of configurations",
-            Error::ConfigurationValue => "configuration value 0",
+            Error::ConfigurationValue => "a configuration value of 0 or used twice",
             Error::PacketSize0 => "a bad packet size of endpoint 0",
             Error::Changed => "the device descriptor changed",
             Error::Interfaces => "bad interface numbers",
@@ -99,6 +97,52 @@ impl Error {
             Error::PacketSize => "a bad packet size",
             Error::Interval => "a bad interval",
             Error::Companion => "a bad SuperSpeed companion",
+        }
+    }
+}
+
+/// A fault that was put right, or passed over, for the log. None of them
+/// refuses anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// `bNumInterfaces` is not the number of interfaces there are.
+    InterfaceCount,
+    /// Fewer bytes came than `wTotalLength` says.
+    ShortRead,
+    /// Bytes or zeros after the last descriptor.
+    TrailingBytes,
+    /// A high-speed interrupt interval of 0 or over 16, brought into range.
+    Interval,
+    /// A high-speed bulk endpoint that says 64 bytes; 512 is used.
+    BulkPacketSize,
+    /// A SuperSpeed endpoint without its companion; it does not burst.
+    NoCompanion,
+    /// More endpoints than the interface says; the rest are not used.
+    ExtraEndpoint,
+}
+
+impl Note {
+    /// All of them.
+    pub const ALL: [Note; 7] = [
+        Note::InterfaceCount,
+        Note::ShortRead,
+        Note::TrailingBytes,
+        Note::Interval,
+        Note::BulkPacketSize,
+        Note::NoCompanion,
+        Note::ExtraEndpoint,
+    ];
+
+    /// A few words for the log.
+    pub fn name(self) -> &'static str {
+        match self {
+            Note::InterfaceCount => "a false interface count",
+            Note::ShortRead => "shorter than it says",
+            Note::TrailingBytes => "bytes after the end",
+            Note::Interval => "an interval out of range",
+            Note::BulkPacketSize => "bulk packets of 64 bytes at high speed",
+            Note::NoCompanion => "no SuperSpeed companion",
+            Note::ExtraEndpoint => "more endpoints than said",
         }
     }
 }
@@ -218,11 +262,13 @@ pub struct Endpoint {
     pub packet_size: u16,
     /// Extra transactions in a microframe: high speed, periodic.
     pub additional: u8,
-    /// `bInterval`, as sent.
+    /// `bInterval`, as sent; brought into range for a high-speed interrupt
+    /// endpoint.
     pub interval: u8,
     /// Packets of a burst less one; SuperSpeed.
     pub max_burst: u8,
-    /// Bytes of a service interval; SuperSpeed, periodic.
+    /// Bytes of a service interval; SuperSpeed, periodic. At most what the
+    /// packet size, burst and (isochronous) mult allow.
     pub bytes_per_interval: u16,
 }
 
@@ -242,8 +288,14 @@ impl Endpoint {
         self.address & 0x80 != 0
     }
 
-    /// From a descriptor of at least 7 bytes.
-    fn parse(d: &[u8], speed: Speed) -> Result<Endpoint, Error> {
+    /// From a descriptor of at least 7 bytes. The error refuses the
+    /// configuration; the fault returned beside the endpoint costs only its
+    /// setting.
+    fn parse(
+        d: &[u8],
+        speed: Speed,
+        notes: &mut Notes,
+    ) -> Result<(Endpoint, Option<Error>), Error> {
         if d.len() < 7 {
             return Err(Error::Length);
         }
@@ -258,20 +310,19 @@ impl Endpoint {
             _ => Transfer::Interrupt,
         };
         let field = word(d[4], d[5]);
-        let packet_size = field & 0x7ff;
+        let mut packet_size = field & 0x7ff;
         let additional = (field >> 11 & 3) as u8;
-        let interval = d[6];
+        let mut interval = d[6];
+        if transfer == Transfer::Bulk && speed == Speed::High && field == 64 {
+            packet_size = 512;
+            notes.add(Note::BulkPacketSize);
+        }
         let periodic = matches!(transfer, Transfer::Isochronous | Transfer::Interrupt);
-        if field >> 13 != 0 || additional == 3 {
-            return Err(Error::PacketSize);
-        }
-        if additional != 0 {
-            // USB2 Table 9-14.
-            let least = if additional == 1 { 513 } else { 683 };
-            if speed != Speed::High || !periodic || packet_size < least {
-                return Err(Error::PacketSize);
-            }
-        }
+        let mut fault = None;
+        // USB2 Table 9-14.
+        let least = if additional == 1 { 513 } else { 683 };
+        let bad_additional =
+            additional != 0 && (speed != Speed::High || !periodic || packet_size < least);
         // USB2 5.5.3, 5.6.3, 5.7.3, 5.8.3; USB3 Table 9-26.
         let fits = match (transfer, speed) {
             (Transfer::Control, Speed::Low) => packet_size == 8,
@@ -290,16 +341,21 @@ impl Endpoint {
             (Transfer::Isochronous, Speed::Full) => packet_size <= 1023,
             (Transfer::Isochronous, _) => packet_size <= 1024,
         };
-        if !fits {
-            return Err(Error::PacketSize);
+        if field >> 13 != 0 || additional == 3 || bad_additional || !fits {
+            fault = Some(Error::PacketSize);
         }
         if transfer == Transfer::Interrupt {
-            let slow = matches!(speed, Speed::Low | Speed::Full);
-            if interval == 0 || (!slow && interval > 16) {
-                return Err(Error::Interval);
+            match speed {
+                Speed::High if !(1..=16).contains(&interval) => {
+                    interval = interval.clamp(1, 16);
+                    notes.add(Note::Interval);
+                }
+                Speed::Super if !(1..=16).contains(&interval) => fault = Some(Error::Interval),
+                Speed::Low | Speed::Full if interval == 0 => fault = Some(Error::Interval),
+                _ => {}
             }
         }
-        Ok(Endpoint {
+        let endpoint = Endpoint {
             address,
             transfer,
             packet_size,
@@ -307,13 +363,14 @@ impl Endpoint {
             interval,
             max_burst: 0,
             bytes_per_interval: 0,
-        })
+        };
+        Ok((endpoint, fault))
     }
 
     /// Takes in the companion that follows at SuperSpeed (USB3 9.6.7).
     fn companion(&mut self, d: &[u8]) -> Result<(), Error> {
         if d.len() < 6 {
-            return Err(Error::Length);
+            return Err(Error::Companion);
         }
         let burst = d[2];
         // An interrupt endpoint that bursts has packets of 1024 bytes.
@@ -322,8 +379,29 @@ impl Endpoint {
             return Err(Error::Companion);
         }
         self.max_burst = burst;
-        self.bytes_per_interval = word(d[4], d[5]);
+        let mult = match self.transfer {
+            Transfer::Isochronous => d[3] & 3,
+            Transfer::Interrupt => 0,
+            // Reserved for the others.
+            Transfer::Bulk | Transfer::Control => return Ok(()),
+        };
+        if mult > 2 {
+            return Err(Error::Companion);
+        }
+        let most = u32::from(self.packet_size) * (u32::from(burst) + 1) * (u32::from(mult) + 1);
+        // At most 2047 * 16 * 3, but never over what the field holds.
+        self.bytes_per_interval = u32::from(word(d[4], d[5])).min(most).min(0xffff) as u16;
         Ok(())
+    }
+}
+
+/// The notes of one configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Notes(u8);
+
+impl Notes {
+    fn add(&mut self, note: Note) {
+        self.0 |= 1 << note as u8;
     }
 }
 
@@ -367,7 +445,7 @@ impl Cdc {
 /// One interface descriptor: an interface in one alternate setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Setting {
-    /// `bInterfaceNumber`.
+    /// `bInterfaceNumber`, as sent.
     pub number: u8,
     /// `bAlternateSetting`.
     pub alternate: u8,
@@ -377,10 +455,9 @@ pub struct Setting {
     pub subclass: u8,
     /// Protocol.
     pub protocol: u8,
-    /// Its CDC descriptors, if its class is communications.
-    pub cdc: Cdc,
     first: u8,
     endpoints: u8,
+    fault: Option<Error>,
 }
 
 impl Setting {
@@ -390,18 +467,20 @@ impl Setting {
         class: 0,
         subclass: 0,
         protocol: 0,
-        cdc: Cdc {
-            union: None,
-            ethernet: None,
-            broken: false,
-        },
         first: 0,
         endpoints: 0,
+        fault: None,
     };
 
     /// Class, subclass and protocol.
     pub fn triple(&self) -> (u8, u8, u8) {
         (self.class, self.subclass, self.protocol)
+    }
+
+    /// Why this setting cannot be used, if it cannot. It then has no
+    /// endpoints and nothing is bound to it.
+    pub fn fault(&self) -> Option<Error> {
+        self.fault
     }
 }
 
@@ -427,19 +506,25 @@ pub fn total_length(header: &[u8]) -> Result<u16, Error> {
     Ok(total)
 }
 
-/// A configuration that passed every check.
+/// A configuration whose structure passed every check. Under 1 KiB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Configuration {
     /// The value for `SET_CONFIGURATION`; never 0.
     pub value: u8,
-    /// Number of interfaces, 1 to [`INTERFACES_MAX`]; they are numbered from 0.
+    /// Number of different interfaces there are, 1 to [`INTERFACES_MAX`].
+    /// Their numbers need not run from 0: see [`Configuration::numbers`].
     pub interfaces: u8,
     /// The speed it was read at.
     pub speed: Speed,
+    /// The interface numbers, in ascending order.
+    numbers: [u8; INTERFACES_MAX],
+    /// The CDC descriptors of setting 0 of each, in the same order.
+    cdc: [Cdc; INTERFACES_MAX],
     settings: [Setting; SETTINGS_MAX],
     settings_used: usize,
     endpoints: [Endpoint; ENDPOINTS_MAX],
     endpoints_used: usize,
+    notes: Notes,
 }
 
 impl Configuration {
@@ -453,58 +538,102 @@ impl Configuration {
         self.settings().iter().filter(move |s| s.number == number)
     }
 
-    /// The endpoints of a setting of this configuration.
+    /// The interface numbers there are, in ascending order.
+    pub fn numbers(&self) -> &[u8] {
+        &self.numbers[..usize::from(self.interfaces)]
+    }
+
+    /// The CDC descriptors of setting 0 of an interface.
+    pub fn cdc(&self, number: u8) -> Cdc {
+        self.numbers()
+            .iter()
+            .position(|&n| n == number)
+            .map_or(Cdc::default(), |at| self.cdc[at])
+    }
+
+    /// The faults that were put right.
+    pub fn notes(&self) -> impl Iterator<Item = Note> {
+        let notes = self.notes.0;
+        Note::ALL
+            .into_iter()
+            .filter(move |&n| notes & 1 << n as u8 != 0)
+    }
+
+    /// The endpoints of a setting of this configuration: none if the setting
+    /// cannot be used, or is not a reference into this configuration.
     pub fn endpoints(&self, setting: &Setting) -> &[Endpoint] {
+        let own = self.settings().iter().any(|s| core::ptr::eq(s, setting));
+        if !own || setting.fault.is_some() {
+            return &[];
+        }
+        self.all_endpoints(setting)
+    }
+
+    fn all_endpoints(&self, setting: &Setting) -> &[Endpoint] {
         let first = usize::from(setting.first);
         self.endpoints[..self.endpoints_used]
             .get(first..first + usize::from(setting.endpoints))
             .unwrap_or(&[])
     }
 
-    /// Walks the whole of a configuration once. `bytes` is what the second
-    /// read returned; what follows the total length is ignored.
+    /// Walks a configuration once. `bytes` is what the second read returned:
+    /// what follows the total length is ignored, and if it is shorter than
+    /// that, what came is parsed and a descriptor cut in half ends the walk.
     pub fn parse(bytes: &[u8], speed: Speed) -> Result<Configuration, Error> {
-        let total = usize::from(total_length(bytes)?);
-        let bytes = bytes.get(..total).ok_or(Error::Short)?;
-        let interfaces = bytes[4];
-        if usize::from(interfaces) > INTERFACES_MAX {
-            return Err(Error::TooManyInterfaces);
-        }
-        if interfaces == 0 {
-            return Err(Error::Interfaces);
+        let declared = usize::from(total_length(bytes)?);
+        let short = bytes.len() < declared;
+        let bytes = &bytes[..declared.min(bytes.len())];
+        let total = bytes.len();
+        if usize::from(bytes[0]) > total {
+            return Err(Error::Short);
         }
         if bytes[5] == 0 {
             return Err(Error::ConfigurationValue);
         }
         let mut config = Configuration {
             value: bytes[5],
-            interfaces,
+            interfaces: 0,
             speed,
+            numbers: [0; INTERFACES_MAX],
+            cdc: [Cdc::default(); INTERFACES_MAX],
             settings: [Setting::NONE; SETTINGS_MAX],
             settings_used: 0,
             endpoints: [Endpoint::NONE; ENDPOINTS_MAX],
             endpoints_used: 0,
+            notes: Notes::default(),
         };
-        // The interface numbers seen, one bit each.
-        let mut seen = 0u8;
+        if short {
+            config.notes.add(Note::ShortRead);
+        }
         // Endpoints the current setting still has to show.
         let mut owed = 0u8;
+        // The last descriptor was a SuperSpeed endpoint that was taken.
         let mut companion_due = false;
         let mut at = usize::from(bytes[0]);
         while at < total {
-            let length = usize::from(*bytes.get(at).ok_or(Error::Short)?);
+            let rest = bytes.get(at..).ok_or(Error::Short)?;
+            let length = usize::from(*rest.first().ok_or(Error::Short)?);
+            if short && (rest.len() < 2 || length > rest.len()) {
+                break;
+            }
+            let padding = rest.len() < 2 || rest.iter().all(|&b| b == 0);
+            if padding && owed == 0 && !companion_due {
+                config.notes.add(Note::TrailingBytes);
+                break;
+            }
             if length < 2 {
                 return Err(Error::Length);
             }
-            let d = bytes.get(at..at + length).ok_or(Error::Length)?;
+            let d = rest.get(..length).ok_or(Error::Length)?;
             at += length;
-            if companion_due {
-                if d[1] != kind::COMPANION {
-                    return Err(Error::Companion);
+            if core::mem::take(&mut companion_due) {
+                if d[1] == kind::COMPANION {
+                    if let Err(fault) = config.endpoints[config.endpoints_used - 1].companion(d) {
+                        config.settings[config.settings_used - 1].fault = Some(fault);
+                    }
+                    continue;
                 }
-                companion_due = false;
-                config.endpoints[config.endpoints_used - 1].companion(d)?;
-                continue;
+                config.notes.add(Note::NoCompanion);
             }
             match d[1] {
                 kind::CONFIGURATION => return Err(Error::Type),
@@ -512,53 +641,70 @@ impl Configuration {
                     if owed != 0 {
                         return Err(Error::EndpointCount);
                     }
-                    config.add_setting(d, &mut seen)?;
+                    config.add_setting(d)?;
                     owed = d[4];
                 }
                 kind::ENDPOINT => {
                     if config.settings_used == 0 {
                         return Err(Error::EndpointAddress);
                     }
-                    owed = owed.checked_sub(1).ok_or(Error::EndpointCount)?;
+                    if owed == 0 {
+                        config.notes.add(Note::ExtraEndpoint);
+                        continue;
+                    }
+                    owed -= 1;
                     config.add_endpoint(d)?;
                     companion_due = speed == Speed::Super;
                 }
-                kind::CLASS_INTERFACE => {
-                    if let Some(setting) = config.settings[..config.settings_used].last_mut()
-                        && setting.class == class::COMMUNICATIONS
-                    {
-                        setting.cdc.take(d);
-                    }
-                }
+                kind::CLASS_INTERFACE => config.add_class_descriptor(d),
                 _ => {}
             }
         }
         if owed != 0 {
-            return Err(Error::EndpointCount);
+            if !short {
+                return Err(Error::EndpointCount);
+            }
+            // The read ended inside this setting.
+            config.settings[config.settings_used - 1].fault = Some(Error::EndpointCount);
         }
         if companion_due {
-            return Err(Error::Companion);
+            config.notes.add(Note::NoCompanion);
         }
-        if seen.count_ones() != u32::from(interfaces) {
+        if config.interfaces == 0 {
             return Err(Error::Interfaces);
+        }
+        if config.interfaces != bytes[4] {
+            config.notes.add(Note::InterfaceCount);
         }
         Ok(config)
     }
 
-    fn add_setting(&mut self, d: &[u8], seen: &mut u8) -> Result<(), Error> {
+    fn add_setting(&mut self, d: &[u8]) -> Result<(), Error> {
         if d.len() < 9 {
             return Err(Error::Length);
         }
         let (number, alternate) = (d[2], d[3]);
-        if number >= self.interfaces {
-            return Err(Error::Interfaces);
+        let used = usize::from(self.interfaces);
+        match self.numbers().binary_search(&number) {
+            Ok(_) => {
+                if self.settings_of(number).any(|s| s.alternate == alternate) {
+                    return Err(Error::Interfaces);
+                }
+            }
+            Err(at) => {
+                if alternate != 0 {
+                    return Err(Error::Interfaces);
+                }
+                if used == INTERFACES_MAX {
+                    return Err(Error::TooManyInterfaces);
+                }
+                self.numbers.copy_within(at..used, at + 1);
+                self.cdc.copy_within(at..used, at + 1);
+                self.numbers[at] = number;
+                self.cdc[at] = Cdc::default();
+                self.interfaces += 1;
+            }
         }
-        let known = *seen & 1 << number != 0;
-        if (!known && alternate != 0) || self.settings_of(number).any(|s| s.alternate == alternate)
-        {
-            return Err(Error::Interfaces);
-        }
-        *seen |= 1 << number;
         let used = self.settings_used;
         *self
             .settings
@@ -569,13 +715,25 @@ impl Configuration {
             class: d[5],
             subclass: d[6],
             protocol: d[7],
-            cdc: Cdc::default(),
             // At most ENDPOINTS_MAX, so it fits.
             first: self.endpoints_used as u8,
             endpoints: 0,
+            fault: None,
         };
         self.settings_used += 1;
         Ok(())
+    }
+
+    fn add_class_descriptor(&mut self, d: &[u8]) {
+        let Some(setting) = self.settings().last() else {
+            return;
+        };
+        if setting.class != class::COMMUNICATIONS || setting.alternate != 0 {
+            return;
+        }
+        if let Ok(at) = self.numbers().binary_search(&setting.number) {
+            self.cdc[at].take(d);
+        }
     }
 
     /// Adds an endpoint to the last setting.
@@ -583,15 +741,15 @@ impl Configuration {
         if self.endpoints_used == ENDPOINTS_MAX {
             return Err(Error::TooManyEndpoints);
         }
-        let endpoint = Endpoint::parse(d, self.speed)?;
-        let number = self.settings[self.settings_used - 1].number;
+        let (endpoint, fault) = Endpoint::parse(d, self.speed, &mut self.notes)?;
+        let current = self.settings_used - 1;
+        let number = self.settings[current].number;
         // Twice in one setting, or in two interfaces (USB2 9.6.3). Two
         // settings of one interface may share an address.
-        let current = self.settings_used - 1;
         for (index, other) in self.settings().iter().enumerate() {
             if (index == current || other.number != number)
                 && self
-                    .endpoints(other)
+                    .all_endpoints(other)
                     .iter()
                     .any(|e| e.address == endpoint.address)
             {
@@ -600,7 +758,9 @@ impl Configuration {
         }
         self.endpoints[self.endpoints_used] = endpoint;
         self.endpoints_used += 1;
-        self.settings[current].endpoints += 1;
+        let setting = &mut self.settings[current];
+        setting.endpoints += 1;
+        setting.fault = setting.fault.or(fault);
         Ok(())
     }
 }

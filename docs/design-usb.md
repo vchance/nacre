@@ -92,6 +92,9 @@ So nothing that firmware left in the controller can reach memory. This is the or
   Endpoint (4.3, 4.6.6).
 - **Behind a hub** the slot context carries the route, and for a slow device behind a high-speed hub also the
   hub's slot and port (4.3.7).
+- **What `xhci` configures** (U3): only the endpoints of the grants (`endpoints_in`), no others a device
+  describes. An alternate setting other than 0 that a grant needs, such as bulk-only behind UAS, is selected
+  before the class driver starts. A control read of length 0 has no data stage.
 - **Detach**: Disable Slot. Its rings are free only after the answer (4.6.4).
 
 ### 2.5 Interrupts
@@ -186,7 +189,8 @@ driver copies between the client's buffer and the USB pool. `block` and `nvme` k
 **(1) The pipe session**, `xhci` to a class driver. `ATTACH` is a call on an endpoint whose badge root made for
 exactly one (device, generation, interface). A CDC network adapter's function has two interfaces: the badge
 names the communications interface, and the session also covers the data interface that its union descriptor
-names, whose bulk endpoints are in an alternate setting other than 0 (CDC 5.2.3.2; NCM 1.0 section 5.3). It carries what `vnet`'s does: the ring's memory, two pools and a
+names (CDC 5.2.3.2). Its bulk endpoints are in an alternate setting other than 0 (NCM 1.0 section 5.3), or, on
+some ECM adapters, in setting 0. It carries what `vnet`'s does: the ring's memory, two pools and a
 signal. Pool 0 is mapped writable for the device and pool 1 read-only, as `igb` does
 (`user/src/bin/igb.rs:303`). The answer gives the interface's checked descriptors: class, endpoints, packet
 sizes, speed.
@@ -227,7 +231,7 @@ A USB device cannot do DMA. It answers, late, wrongly or not at all.
 
 | It does | What happens |
 |---|---|
-| Descriptors with false lengths, loops, too many interfaces | One bounded walk over a copy. Limits for a configuration: 4 KiB, 8 interfaces, 16 interface descriptors (alternate settings included), 16 endpoint descriptors (all settings together); 8 configurations for a device. Beyond them, or with a number or address twice, the device is refused, by name, in the log |
+| Descriptors with false lengths, loops, too many interfaces | One bounded walk over a copy. Limits for a configuration: 4 KiB, 8 interfaces, 32 interface descriptors (alternate settings included), 32 endpoint descriptors (all settings together); 8 configurations for a device. Beyond them, or with a false length in the walk or an address in two interfaces, the configuration is refused, by name, in the log, and the device only if none is left (below) |
 | A different descriptor at the second read | Lengths and values come only from the last copy; the 8-byte and 18-byte reads must agree |
 | More data than asked | The controller stops at the buffer's end and reports babble (4.10.2.4) |
 | Less data than asked | `DONE` gives the bytes moved. The rest of the buffer is never passed on as data |
@@ -235,6 +239,22 @@ A USB device cannot do DMA. It answers, late, wrongly or not at all.
 | Leaves and returns without end | Five failures or returns in 60 s turn the port off until the next boot, or until the owner says so. It does not restart `xhci` |
 | A name with control characters | Strings are printed as plain ASCII, 32 characters at most, and decide nothing |
 | A capacity that changes, or wrong data | The stick is not trusted by its readers. `fat` and `gpt` already take hostile input |
+
+**Real devices break small rules.** So not every fault refuses (`usb/src/descriptor.rs`):
+
+| Fault | What happens |
+|---|---|
+| A wrong packet size, interval or companion | That alternate setting is not used; the rest of the device is |
+| Interface numbers with gaps or not from 0; a wrong `bNumInterfaces` | The real numbers are kept; the count is of those there are |
+| A high-speed interrupt interval of 0 or over 16 | Brought into range |
+| A high-speed bulk endpoint of 64 bytes | 512 is used |
+| A SuperSpeed endpoint without its companion | It does not burst |
+| More endpoints than the interface says | The first ones are used |
+| Bytes or zeros after the last descriptor; a read shorter than `wTotalLength` | The walk ends; a descriptor cut in half is not used, nor a setting that lacks an endpoint |
+| `wBytesPerInterval` over what packet size, burst and mult allow | Cut to that |
+| Two configurations of one value | Only the first is used |
+
+Each is noted for the log. None gives a class driver more than the same device without the fault would.
 
 **BadUSB**, a stick that is or becomes a keyboard:
 
@@ -261,6 +281,11 @@ union may name only an interface of the CDC data class, so it cannot take in a k
 controller's port and then each hub's, in decimal with dots (`3.1.4`), at most five hubs deep, which is what the
 route string holds.
 
+**A named path trusts whatever is on it.** The path names a place, not a device: a hostile device plugged in
+there, or anywhere on the way, can pose as a hub and put a keyboard at any port behind the path's hubs,
+including the named one. And one connector is two of the controller's ports, one for USB 2 and one for
+SuperSpeed: `usb-net=` names one of them, the one the adapter's speed uses.
+
 A keyboard on an approved port is trusted as the built-in one is: `Ctrl-]` works on it, so it can take the
 terminal back from a program. Asking for a code from the screen to be typed first would allow any port; that is
 a later step.
@@ -280,6 +305,11 @@ stick can carry it and would be given the report. So a report must not hold secr
   or an own interface or endpoint, and `SET_INTERFACE` to a setting of its own, which `xhci` carries out itself,
   since the controller's endpoints change with it. Everything else is refused, `CLEAR_FEATURE` included (the
   ring's `CLEAR` does that).
+- **Only the selected setting's endpoints.** `xhci` holds a session for each grant that knows the setting of an
+  adapter's data interface. An endpoint of a setting that is not selected is refused to `IN`, `OUT`, `CLEAR` and
+  `GET_STATUS`.
+- **A grant is of one reading of one device.** After every reset the device is read again and compared; the
+  grants of the old generation end, and the rule is asked again.
 - It may change its ring and pools at any time. `xhci` copies each descriptor once, and never reads a length
   from a pool.
 - **Not covered: its own device.** SCSI commands pass through as data. A hostile `usbdisk` can erase the stick,
@@ -319,6 +349,7 @@ first version.
 | Command ring, event ring, segment table, context array | 1 window, 64 KiB |
 | Contexts and control buffers | 3 pages a device; 16 devices: 192 KiB |
 | Transfer rings | 1 page an endpoint, 255 TRBs |
+| A configuration's descriptors | 4 KiB as read; parsed under 1 KiB: 8 interfaces, 32 settings, 32 endpoints |
 | Scratchpads | As the controller asks, at most 1 023 pages: 2 windows. The laptop: 136 KiB |
 | A disk session's pools | 128 KiB each way; one command moves at most 64 KiB |
 | Other pools | Network: 256 KiB each way. Keyboard: 1 page each |
@@ -450,8 +481,9 @@ setting. One that offers UAS only is refused.
 
 From `docs/design-laptop-network.md` section 5. NCM first, ECM with it, since QEMU's `usb-net` has only ECM (and
 RNDIS, which we leave out). `usb-net` and some adapters have it in their second configuration. So `xhci` chooses
-the configuration, by one rule in `usb/`: the first with a function we serve, or else the first. It reads them
-all before it chooses, and one that is refused refuses the device.
+the configuration, by one rule in `usb/`: the first in which something is bound on this port, or else the first
+with a function we serve, or else the first. It reads them all before it chooses. One that is refused is passed
+over and logged; the device is refused if none is left.
 
 **Keyboard**: HID boot protocol only: 8-byte reports, no report descriptor parser. `usbkbd` compares two
 reports, makes press and release codes, and repeats a held key itself. Keyboards without the boot interface are
@@ -631,8 +663,9 @@ program 820.
 - All sizes, boot times and the speed of the extra copy are estimates.
 - For U1 the descriptors and requests were checked against USB 2.0 chapter 9, USB 3.2 section 9.6, bulk-only
   1.0, HID 1.11 and CDC 1.2 with ECM 1.2 and NCM 1.0, all from usb.org. The rest of those documents, SCSI and
-  UAS were **not** read; what this note says of them is from memory and from the sources in section 11. No real
-  device's descriptors were parsed, only QEMU's: a real one that breaks a rule of `usb/` is refused.
+  UAS were **not** read; what this note says of them is from memory and from the sources in section 11. Of real
+  devices only published `lsusb` listings were parsed, turned back into bytes, so lengths and order may differ
+  from what the devices send; none was driven.
 
 ## 15. Sources
 

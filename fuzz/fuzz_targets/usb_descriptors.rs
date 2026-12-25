@@ -3,12 +3,13 @@
 //! limits, and nothing is bound that the rule does not allow.
 //!
 //! The input is a byte of speed, 18 bytes of device descriptor, and the rest
-//! as the configuration (and again as a string).
+//! as configurations, one after another by the total lengths they give (and
+//! the first again as a string).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nacre_usb::bind::{Kind, Named, Outcome, PortPath, bind, choose};
-use nacre_usb::descriptor::{Configuration, Device, Name, total_length};
+use nacre_usb::bind::{Kind, Named, Outcome, PortPath, bind, choose, function};
+use nacre_usb::descriptor::{Configuration, Device, Error, Name, total_length};
 use nacre_usb::{CONFIGURATION_MAX, ENDPOINTS_MAX, INTERFACES_MAX, SETTINGS_MAX, Speed};
 
 fuzz_target!(|data: &[u8]| {
@@ -26,10 +27,21 @@ fuzz_target!(|data: &[u8]| {
     let _ = total_length(rest);
     let first = device[..8].try_into().unwrap();
     let device = Device::parse(device, &first, speed);
+    // Up to eight configurations.
+    let mut configs = Vec::new();
+    let mut left = rest;
+    while !left.is_empty() && configs.len() < 8 {
+        let n = total_length(left).map_or(left.len(), |n| usize::from(n).min(left.len()));
+        configs.push(Configuration::parse(&left[..n.max(1)], speed));
+        left = &left[n.max(1)..];
+    }
+    if let Ok(device) = device {
+        check_choice(&device, &configs);
+    }
     let Ok(config) = Configuration::parse(rest, speed) else {
         return;
     };
-    assert!(usize::from(total_length(rest).unwrap()) <= CONFIGURATION_MAX.min(rest.len()));
+    assert!(usize::from(total_length(rest).unwrap()) <= CONFIGURATION_MAX);
     assert!((1..=INTERFACES_MAX).contains(&usize::from(config.interfaces)));
     assert!(config.settings().len() <= SETTINGS_MAX);
     let endpoints: usize = config
@@ -39,7 +51,8 @@ fuzz_target!(|data: &[u8]| {
         .sum();
     assert!(endpoints <= ENDPOINTS_MAX);
     for s in config.settings() {
-        assert!(s.number < config.interfaces);
+        assert!(config.numbers().contains(&s.number));
+        assert!(s.fault().is_none() || config.endpoints(s).is_empty());
         for e in config.endpoints(s) {
             assert!(e.address & 0x70 == 0 && e.address & 0x0f != 0);
             assert!(e.packet_size <= 1024 && e.max_burst <= 15);
@@ -57,7 +70,6 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let Ok(device) = device else { return };
-    let _ = choose(&device, [Ok(config)]);
     let port = PortPath::root(1).unwrap();
     for named in [
         Named::default(),
@@ -67,11 +79,12 @@ fuzz_target!(|data: &[u8]| {
         },
     ] {
         let mut bound = [0; 4];
-        for outcome in bind(&device, &config, port, &named).into_iter().flatten() {
+        for (number, outcome) in bind(&device, &config, port, &named).iter() {
             let Outcome::Bound(grant) = outcome else {
                 continue;
             };
-            let slot = match grant.kind {
+            assert!(grant.interface() == number && grant.configuration() == config.value);
+            let slot = match grant.kind() {
                 Kind::Hub => 0,
                 Kind::Storage => 1,
                 Kind::Keyboard => {
@@ -85,13 +98,12 @@ fuzz_target!(|data: &[u8]| {
             };
             bound[slot] += 1;
             assert!(bound[slot] == 1);
-            assert!((grant.kind == Kind::Hub) == (device.class == 9));
-            assert!(grant.interface < config.interfaces);
-            if let Some((data, _)) = grant.data {
-                assert!(data != grant.interface);
+            assert!((grant.kind() == Kind::Hub) == (device.class == 9));
+            if let Some((data, _)) = grant.data() {
+                assert!(data != grant.interface());
                 assert!(config.settings_of(data).all(|s| s.class == 0x0a));
             }
-            for e in [grant.bulk_in, grant.bulk_out, grant.interrupt_in]
+            for e in [grant.bulk_in(), grant.bulk_out(), grant.interrupt_in()]
                 .into_iter()
                 .flatten()
             {
@@ -99,9 +111,48 @@ fuzz_target!(|data: &[u8]| {
                     config
                         .settings()
                         .iter()
-                        .any(|s| grant.owns(s.number) && config.endpoints(s).contains(&e))
+                        .any(|s| grant.owns(s.number) && config.endpoints(s).contains(e))
                 );
             }
         }
     }
 });
+
+/// What is chosen is one of those given, and nothing bound in an earlier one
+/// was passed over.
+fn check_choice(device: &Device, configs: &[Result<Configuration, Error>]) {
+    let port = PortPath::root(1).unwrap();
+    let named = Named {
+        keyboard: Some(port),
+        net: None,
+    };
+    let looked = configs.len().min(usize::from(device.configurations));
+    let usable = |i: usize| {
+        configs[i].ok().filter(|c| {
+            !configs[..i]
+                .iter()
+                .any(|e| e.is_ok_and(|e| e.value == c.value))
+        })
+    };
+    let bound = |c: &Configuration| bind(device, c, port, &named).any_bound();
+    let served = |c: &Configuration| {
+        c.numbers()
+            .iter()
+            .any(|&n| function(device, c, n).is_some())
+    };
+    match choose(device, port, &named, configs.iter().copied()) {
+        Ok(Some(chosen)) => {
+            let at = usize::from(chosen.index);
+            assert!(at < looked && usable(at) == Some(chosen.configuration));
+            for i in 0..looked {
+                assert_eq!(chosen.refused[i].is_some(), usable(i).is_none());
+                let Some(other) = usable(i) else { continue };
+                let rank = |c: &Configuration| (bound(c), served(c));
+                let (mine, theirs) = (rank(&chosen.configuration), rank(&other));
+                assert!(mine >= theirs && (i >= at || mine > theirs));
+            }
+        }
+        Ok(None) => assert!(looked == 0),
+        Err(_) => assert!((0..looked).all(|i| usable(i).is_none())),
+    }
+}

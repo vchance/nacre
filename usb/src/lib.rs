@@ -19,18 +19,21 @@
 //!
 //! | The device says | What is done |
 //! |---|---|
-//! | A length | used only after it was checked against the bytes there are; 0 and 1 are refused |
+//! | A length | used only after it was checked against the bytes there are; 0 and 1 are refused in the walk |
 //! | A total length | at most [`CONFIGURATION_MAX`], and no more than the bytes read |
 //! | A number of interfaces, endpoints, alternate settings | counted, compared, and limited ([`INTERFACES_MAX`], [`SETTINGS_MAX`], [`ENDPOINTS_MAX`]) |
-//! | An interface number, endpoint address or packet size | refused if it is not one the specification allows, or appears twice |
+//! | An endpoint address | refused if reserved, twice in a setting or in two interfaces |
+//! | A packet size, interval or companion | a wrong one makes its setting unusable ([`descriptor::Setting::fault`]) |
 //! | A descriptor of a type not known here | skipped by its length |
 //! | A class | decides what is *asked of* the rule in [`bind`], never what the rule answers |
 //! | A string | cut to 32 printable ASCII characters ([`descriptor::Name`]); decides nothing |
 //! | Its vendor and product ids | decide nothing |
 //!
-//! A configuration that breaks a rule is refused whole, and the device with
-//! it ([`bind::choose`]). A class's own descriptor that is wrong costs that
-//! function only.
+//! A configuration whose structure is broken is refused whole, and the device
+//! only if none is left ([`bind::choose`]). A class's own descriptor that is
+//! wrong costs that function only. A few faults that real devices have are put
+//! right and noted ([`descriptor::Note`]). None of them gives a class driver
+//! more than a device without the fault would.
 //!
 //! Nothing allocates: every table has a fixed size, and every walk goes
 //! forward by at least two bytes a step.
@@ -49,10 +52,10 @@ pub const CONFIGURATION_MAX: usize = 4096;
 pub const INTERFACES_MAX: usize = 8;
 /// Interface descriptors of a configuration, alternate settings included, at
 /// most.
-pub const SETTINGS_MAX: usize = 16;
+pub const SETTINGS_MAX: usize = 32;
 /// Endpoint descriptors of a configuration, all alternate settings together,
 /// at most.
-pub const ENDPOINTS_MAX: usize = 16;
+pub const ENDPOINTS_MAX: usize = 32;
 /// Configurations of a device, at most.
 pub const CONFIGURATIONS_MAX: u8 = 8;
 

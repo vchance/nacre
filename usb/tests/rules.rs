@@ -2,9 +2,10 @@
 
 mod sets;
 
+use nacre_usb::Speed;
 use nacre_usb::bind::{Grant, Kind, Named, Outcome, PortPath, Why, bind, choose, function};
-use nacre_usb::descriptor::{Configuration, Error};
-use nacre_usb::filter::{Permit, Refused};
+use nacre_usb::descriptor::{Configuration, Endpoint, Error};
+use nacre_usb::filter::{Permit, Refused, Session};
 use nacre_usb::request::Setup;
 use sets::{Set, hex};
 
@@ -22,14 +23,13 @@ fn named() -> Named {
 fn outcomes(set: &Set, port: PortPath, named: &Named) -> Vec<Outcome> {
     let config = set.configuration();
     let out = bind(&set.device(), &config, port, named);
-    let n = usize::from(config.interfaces);
-    assert!(out[n..].iter().all(Option::is_none));
-    out[..n].iter().map(|o| o.unwrap()).collect()
+    assert_eq!(out.iter().count(), usize::from(config.interfaces));
+    out.iter().map(|(_, outcome)| outcome).collect()
 }
 
 fn kind(outcome: Outcome) -> Option<Kind> {
     match outcome {
-        Outcome::Bound(grant) => Some(grant.kind),
+        Outcome::Bound(grant) => Some(grant.kind()),
         _ => None,
     }
 }
@@ -101,32 +101,76 @@ fn what_is_bound() {
 #[test]
 fn what_each_grant_reaches() {
     let stick = grant(&sets::stick_super());
-    assert_eq!(stick.bulk_in.unwrap().address, 0x81);
-    assert_eq!(stick.bulk_out.unwrap().address, 0x02);
-    assert_eq!((stick.interrupt_in, stick.data), (None, None));
+    assert_eq!(stick.bulk_in().unwrap().address, 0x81);
+    assert_eq!(stick.bulk_out().unwrap().address, 0x02);
+    assert_eq!((stick.interrupt_in(), stick.data()), (None, None));
+    assert_eq!((stick.configuration(), stick.speed()), (1, Speed::Super));
     assert!(stick.owns(0) && !stick.owns(1));
     assert!(stick.may_select(0, 0) && !stick.may_select(0, 1));
+    assert_eq!(addresses(stick.endpoints_in(0, 0)), [0x81, 0x02]);
+    assert_eq!(addresses(stick.endpoints_in(0, 1)), []);
+    assert_eq!(addresses(stick.endpoints_in(1, 0)), []);
 
     let kbd = grant(&sets::keyboard());
-    assert_eq!(kbd.interrupt_in.unwrap().address, 0x81);
-    assert_eq!((kbd.bulk_in, kbd.bulk_out), (None, None));
+    assert_eq!(kbd.interrupt_in().unwrap().address, 0x81);
+    assert_eq!((kbd.bulk_in(), kbd.bulk_out()), (None, None));
+    assert_eq!(addresses(kbd.endpoints_in(0, 0)), [0x81]);
 
     let ecm = grant(&sets::net_ecm());
-    assert_eq!(ecm.data, Some((1, 1)));
-    assert_eq!(ecm.mac_string, 3);
-    let addresses: Vec<_> = [ecm.bulk_in, ecm.bulk_out, ecm.interrupt_in]
-        .iter()
-        .map(|e| e.unwrap().address)
-        .collect();
-    assert_eq!(addresses, [0x82, 0x02, 0x81]);
+    assert_eq!(ecm.data(), Some((1, 1)));
+    assert_eq!(ecm.mac_string(), 3);
+    assert_eq!(addresses(ecm.endpoints_in(0, 0)), [0x81]);
+    assert_eq!(addresses(ecm.endpoints_in(1, 0)), []);
+    assert_eq!(addresses(ecm.endpoints_in(1, 1)), [0x82, 0x02]);
     assert!(ecm.may_select(1, 0) && ecm.may_select(1, 1) && ecm.may_select(0, 0));
     assert!(!ecm.may_select(1, 2) && !ecm.may_select(0, 1) && !ecm.may_select(2, 0));
-    for e in [0x81, 0x82, 0x02] {
-        assert!(ecm.endpoint(e).is_some());
+}
+
+fn addresses<'a>(endpoints: impl Iterator<Item = &'a Endpoint>) -> Vec<u8> {
+    endpoints.map(|e| e.address).collect()
+}
+
+#[test]
+fn endpoints_of_a_setting_not_selected_are_refused() {
+    let status = |address: u16| Setup {
+        request_type: 0x82,
+        request: 0,
+        value: 0,
+        index: address,
+        length: 2,
+    };
+    let mut ecm = Session::new(grant(&sets::net_ecm()));
+    for (selected, data) in [(None, false), (Some(1), true), (Some(0), false)] {
+        if let Some(alternate) = selected {
+            assert!(ecm.select(1, alternate));
+        }
+        assert!(ecm.endpoint(0x81).is_some());
+        for address in [0x82u8, 0x02] {
+            assert_eq!(ecm.endpoint(address).is_some(), data, "{selected:?}");
+            assert_eq!(ecm.permit(status(address.into()), 2).is_ok(), data);
+        }
+        for address in [0x00, 0x80, 0x01, 0x83, 0x03] {
+            assert!(ecm.endpoint(address).is_none());
+        }
     }
-    for e in [0x00, 0x80, 0x01, 0x83, 0x03] {
-        assert!(ecm.endpoint(e).is_none());
-    }
+    // What the grant does not allow changes nothing.
+    assert!(ecm.select(1, 1));
+    assert!(!ecm.select(1, 2) && !ecm.select(0, 1) && !ecm.select(7, 0));
+    assert!(ecm.endpoint(0x82).is_some());
+    // The other interface's selection is not the data interface's.
+    assert!(ecm.select(0, 0));
+    assert!(ecm.endpoint(0x82).is_some());
+}
+
+#[test]
+fn an_adapter_with_its_bulk_endpoints_in_setting_0() {
+    let mut set = sets::net_ecm();
+    set.config = hex("09024200020101c032 090400000102060000 0524060001
+         0d240f0300000000ea05000000 07058103100020
+         09040100020a000000 07058202400000 07050202400000");
+    let grant = grant(&set);
+    assert_eq!(grant.data(), Some((1, 0)));
+    assert!(Session::new(grant).endpoint(0x82).is_some());
 }
 
 #[test]
@@ -262,32 +306,86 @@ fn a_disk_with_uas_gets_its_bulk_only_setting() {
          090400000208066200 07058102000200 07050202000200
          090400010208065000 07058302000200 07050402000200");
     let grant = grant(&set);
-    assert_eq!((grant.alternate, grant.bulk_in.unwrap().address), (1, 0x83));
+    assert_eq!(
+        (grant.alternate(), grant.bulk_in().unwrap().address),
+        (1, 0x83)
+    );
     assert!(grant.may_select(0, 1) && !grant.may_select(0, 0));
+}
+
+/// A set's configuration with another value.
+fn valued(set: &Set, value: u8) -> Result<Configuration, Error> {
+    let mut config = set.config.clone();
+    config[5] = value;
+    Configuration::parse(&config, set.speed)
+}
+
+/// The index chosen and why each was refused.
+type Picked = (u8, Vec<Option<Error>>);
+
+fn pick(
+    configurations: &[Result<Configuration, Error>],
+    named: &Named,
+) -> Result<Option<Picked>, Error> {
+    let mut set = sets::stick_high();
+    set.device[17] = 8;
+    let chosen = choose(&set.device(), port(), named, configurations.iter().copied())?;
+    Ok(chosen.map(|c| {
+        assert_eq!(Ok(c.configuration), configurations[usize::from(c.index)]);
+        (c.index, c.refused[..configurations.len()].to_vec())
+    }))
 }
 
 #[test]
 fn which_configuration() {
     let rndis = sets::net_rndis();
     let ecm = sets::net_ecm();
-    let device = ecm.device();
+    let nothing = Named::default();
+    let index = |c: &[_], named: Named| pick(c, &named).unwrap().unwrap().0;
+    // QEMU's adapter: the second, value 1.
     let both = [Ok(rndis.configuration()), Ok(ecm.configuration())];
-    let (index, config) = choose(&device, both).unwrap().unwrap();
-    assert_eq!((index, config.value), (1, 1));
+    assert_eq!(index(&both, named()), 1);
+    assert_eq!(index(&both, nothing), 1);
     // None served: the first.
-    let neither = [Ok(rndis.configuration()), Ok(rndis.configuration())];
-    assert_eq!(choose(&device, neither).unwrap().unwrap().0, 0);
-    // Two served: the first.
-    let two = [Ok(ecm.configuration()), Ok(ecm.configuration())];
-    assert_eq!(choose(&device, two).unwrap().unwrap().0, 0);
-    // One refused refuses the device, wherever it is.
-    let bad = [Ok(ecm.configuration()), Err(Error::Short)];
-    assert_eq!(choose(&device, bad), Err(Error::Short));
-    assert_eq!(choose(&device, []), Ok(None));
+    let neither = [valued(&rndis, 1), valued(&rndis, 2)];
+    assert_eq!(index(&neither, named()), 0);
+    // Two bound: the first.
+    let two = [valued(&ecm, 1), valued(&ecm, 2)];
+    assert_eq!(index(&two, named()), 0);
+    // A keyboard first and a disk second: the disk, unless the port is named.
+    let keyboard = valued(&sets::keyboard(), 1);
+    let disk = valued(&sets::stick_high(), 2);
+    let pair = [keyboard, disk];
+    assert_eq!(index(&pair, nothing), 1);
+    assert_eq!(index(&pair, named()), 0);
+}
+
+#[test]
+fn a_refused_configuration_is_passed_over() {
+    let ecm = sets::net_ecm();
+    let nothing = Named::default();
+    let bad = [Err(Error::Short), valued(&ecm, 1), Err(Error::Length)];
+    assert_eq!(
+        pick(&bad, &nothing),
+        Ok(Some((
+            1,
+            vec![Some(Error::Short), None, Some(Error::Length)]
+        )))
+    );
+    let all = [Err(Error::Type), Err(Error::Short)];
+    assert_eq!(pick(&all, &nothing), Err(Error::Type));
+    assert_eq!(pick(&[], &nothing), Ok(None));
+    // Two of one value: only the first, though the second would be preferred.
+    let twice = [valued(&sets::keyboard(), 1), valued(&sets::stick_high(), 1)];
+    assert_eq!(
+        pick(&twice, &nothing),
+        Ok(Some((0, vec![None, Some(Error::ConfigurationValue)])))
+    );
     // No more are looked at than the device has.
     let one = sets::stick_high().device();
-    let more = [Ok(rndis.configuration()), Err(Error::Short)];
-    assert_eq!(choose(&one, more).unwrap().unwrap().0, 0);
+    let more = [valued(&ecm, 1), Err(Error::Short)];
+    let chosen = choose(&one, port(), &nothing, more).unwrap().unwrap();
+    assert_eq!((chosen.index, chosen.refused[1]), (0, None));
 }
 
 #[test]
@@ -326,19 +424,27 @@ fn port_paths() {
     assert_ne!(PortPath::parse("3"), PortPath::parse("3.1"));
 }
 
-fn grants() -> [Grant; 4] {
+/// A stick, a keyboard and the two adapters, their data interfaces selected.
+fn grants() -> [Session; 4] {
     [
-        grant(&sets::stick_high()),
-        grant(&sets::keyboard()),
-        grant(&sets::net_ecm()),
-        grant(&sets::net_ncm()),
+        sets::stick_high(),
+        sets::keyboard(),
+        sets::net_ecm(),
+        sets::net_ncm(),
     ]
+    .map(|set| {
+        let mut session = Session::new(grant(&set));
+        if let Some((n, a)) = session.grant().data() {
+            assert!(session.select(n, a));
+        }
+        session
+    })
 }
 
 #[test]
 fn what_the_drivers_send_is_allowed_to_its_kind_only() {
     let [stick, kbd, ecm, ncm] = grants();
-    let cases: &[(Setup, &[&Grant])] = &[
+    let cases: &[(Setup, &[&Session])] = &[
         (Setup::bulk_only_reset(0), &[&stick]),
         (Setup::get_max_lun(0), &[&stick]),
         (Setup::set_boot_protocol(0), &[&kbd]),
@@ -368,12 +474,17 @@ fn what_the_drivers_send_is_allowed_to_its_kind_only() {
     ];
     for &(setup, allowed) in cases {
         for g in [&stick, &kbd, &ecm, &ncm] {
-            let expect = if allowed.iter().any(|a| a.kind == g.kind) {
+            let expect = if allowed.iter().any(|a| a.grant().kind() == g.grant().kind()) {
                 Ok(Permit::Send)
             } else {
                 Err(Refused)
             };
-            assert_eq!(g.permit(setup, 4096), expect, "{:?} {setup:?}", g.kind);
+            assert_eq!(
+                g.permit(setup, 4096),
+                expect,
+                "{:?} {setup:?}",
+                g.grant().kind()
+            );
         }
     }
     assert_eq!(
@@ -390,7 +501,7 @@ fn what_the_drivers_send_is_allowed_to_its_kind_only() {
             assert_eq!(g.permit(Setup::clear_halt(e), 0), Err(Refused));
         }
     }
-    let hub = grant(&sets::hub());
+    let hub = Session::new(grant(&sets::hub()));
     assert_eq!(hub.permit(Setup::get_status(), 64), Err(Refused));
 }
 
@@ -401,7 +512,7 @@ fn one_wrong_value_is_refused() {
         f(&mut s);
         s
     };
-    let refused = |g: &Grant, s: Setup| assert_eq!(g.permit(s, 4096), Err(Refused), "{s:?}");
+    let refused = |g: &Session, s: Setup| assert_eq!(g.permit(s, 4096), Err(Refused), "{s:?}");
     for (g, s) in [
         (&stick, Setup::bulk_only_reset(0)),
         (&stick, Setup::get_max_lun(0)),
@@ -464,11 +575,42 @@ fn one_wrong_value_is_refused() {
     for kind in [0, 4, 5, 6, 7, 0x21, 0x22, 0x29] {
         refused(&stick, Setup::get_descriptor(kind, 0, 0, 8));
     }
-    // A string has no more configurations than the device.
-    let mut two = stick;
-    two.configurations = 2;
+    // A configuration index past the device's count.
+    let mut set = sets::stick_high();
+    set.device[17] = 2;
+    let two = Session::new(grant(&set));
     assert!(two.permit(Setup::get_descriptor(2, 1, 0, 9), 9).is_ok());
     refused(&two, Setup::get_descriptor(2, 2, 0, 9));
+
+    // GET_STATUS with a value, or of the device with an index.
+    let status = |request_type, value, index| Setup {
+        request_type,
+        request: 0,
+        value,
+        index,
+        length: 2,
+    };
+    for (request_type, index) in [(0x80, 0), (0x81, 0), (0x82, 0x81)] {
+        assert!(stick.permit(status(request_type, 0, index), 2).is_ok());
+        refused(&stick, status(request_type, 1, index));
+        refused(&stick, status(request_type, 0x100, index));
+    }
+    refused(&stick, status(0x80, 0, 1));
+    refused(&stick, status(0x80, 0, 0x81));
+    // An alternate setting with a high byte.
+    let mut select = Setup::set_interface(1, 1);
+    assert!(ecm.permit(select, 0).is_ok());
+    select.value = 0x101;
+    refused(&ecm, select);
+    // The two NCM sizes with a value.
+    for setup in [
+        Setup::get_ntb_input_size(0, 4),
+        Setup::set_ntb_input_size(0, 4),
+        Setup::get_max_datagram_size(0),
+        Setup::set_max_datagram_size(0),
+    ] {
+        refused(&ncm, change(setup, &|s| s.value = 1));
+    }
 }
 
 /// Every type and request, with values, indices and lengths that are the
@@ -517,7 +659,7 @@ fn nothing_else_is_allowed() {
                             match request_type & 0x1f {
                                 // To the device: reads only.
                                 0 => assert!(request_type == 0x80),
-                                1 => assert!(u8::try_from(index).is_ok_and(|i| g.owns(i))),
+                                1 => assert!(u8::try_from(index).is_ok_and(|i| g.grant().owns(i))),
                                 2 => {
                                     assert!(request_type == 0x82);
                                     assert!(
@@ -531,7 +673,7 @@ fn nothing_else_is_allowed() {
                                 alternate,
                             } = permit
                             {
-                                assert!(g.may_select(interface, alternate));
+                                assert!(g.grant().may_select(interface, alternate));
                             }
                         }
                     }
@@ -539,7 +681,7 @@ fn nothing_else_is_allowed() {
             }
         }
         let expect: std::collections::BTreeSet<_> = common.iter().chain(own).copied().collect();
-        assert_eq!(seen, expect, "{:?}", g.kind);
+        assert_eq!(seen, expect, "{:?}", g.grant().kind());
     }
 }
 
@@ -587,7 +729,7 @@ fn a_union_or_address_descriptor_said_twice_serves_nothing() {
             .unwrap();
         set.config.splice(at..at, hex(twice));
         let set = with(&set, "");
-        assert!(set.configuration().settings()[0].cdc.broken);
+        assert!(set.configuration().cdc(0).broken);
         assert_eq!(function(&set.device(), &set.configuration(), 0), None);
     }
 }

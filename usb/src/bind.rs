@@ -13,10 +13,13 @@
 //!
 //! At most one function of each kind is bound on a device, the one with the
 //! lowest interface number. A device whose class is hub is a hub and nothing
-//! else.
+//! else. A setting with a fault serves nothing.
+//!
+//! A path names a port, not a device: whatever is plugged in there, hubs
+//! included, is trusted for what the port was named for.
 
-use crate::INTERFACES_MAX;
 use crate::descriptor::{Configuration, Device, Endpoint, Error, Setting, Transfer, class};
+use crate::{CONFIGURATIONS_MAX, INTERFACES_MAX, Speed};
 
 /// Ports of hubs between the root port and a device, at most: what a route
 /// string holds (USB3 8.9).
@@ -113,38 +116,100 @@ pub enum Kind {
 }
 
 /// Which interfaces and endpoints one session reaches, and nothing else
-/// does. [`function`] makes it from descriptors that were checked;
-/// [`crate::filter`] reads it.
+/// does. Only [`function`] makes one, from descriptors that were checked. It
+/// holds for one reading of one device: after a reset the device is read
+/// again, and the grants made before end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grant {
-    /// What it is served as.
-    pub kind: Kind,
-    /// The interface that class requests go to.
-    pub interface: u8,
-    /// Its alternate setting.
-    pub alternate: u8,
-    /// A network adapter's second interface: its number, and the alternate
-    /// setting that has the bulk endpoints. Setting 0 is allowed with it.
-    pub data: Option<(u8, u8)>,
-    /// Bulk, device to host.
-    pub bulk_in: Option<Endpoint>,
-    /// Bulk, host to device.
-    pub bulk_out: Option<Endpoint>,
-    /// Interrupt, device to host.
-    pub interrupt_in: Option<Endpoint>,
-    /// String that holds a network adapter's MAC address; 0 for others.
-    pub mac_string: u8,
-    /// Configurations of the device, for reading their descriptors.
-    pub configurations: u8,
+    kind: Kind,
+    interface: u8,
+    alternate: u8,
+    data: Option<(u8, u8)>,
+    bulk_in: Option<Endpoint>,
+    bulk_out: Option<Endpoint>,
+    interrupt_in: Option<Endpoint>,
+    mac_string: u8,
+    configurations: u8,
+    configuration: u8,
+    speed: Speed,
 }
 
 impl Grant {
-    /// The endpoint of this address, if it is the session's.
-    pub fn endpoint(&self, address: u8) -> Option<&Endpoint> {
-        [&self.bulk_in, &self.bulk_out, &self.interrupt_in]
-            .into_iter()
-            .flatten()
-            .find(|e| e.address == address)
+    /// What it is served as.
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The interface that class requests go to.
+    pub fn interface(&self) -> u8 {
+        self.interface
+    }
+
+    /// Its alternate setting. `xhci` selects it, if it is not 0, before the
+    /// class driver starts.
+    pub fn alternate(&self) -> u8 {
+        self.alternate
+    }
+
+    /// A network adapter's second interface: its number, and the alternate
+    /// setting that has the bulk endpoints, which may be 0. Setting 0 is
+    /// allowed with it.
+    pub fn data(&self) -> Option<(u8, u8)> {
+        self.data
+    }
+
+    /// Bulk, device to host.
+    pub fn bulk_in(&self) -> Option<&Endpoint> {
+        self.bulk_in.as_ref()
+    }
+
+    /// Bulk, host to device.
+    pub fn bulk_out(&self) -> Option<&Endpoint> {
+        self.bulk_out.as_ref()
+    }
+
+    /// Interrupt, device to host.
+    pub fn interrupt_in(&self) -> Option<&Endpoint> {
+        self.interrupt_in.as_ref()
+    }
+
+    /// String that holds a network adapter's MAC address; 0 for others.
+    pub fn mac_string(&self) -> u8 {
+        self.mac_string
+    }
+
+    /// Configurations of the device, for reading their descriptors.
+    pub fn configurations(&self) -> u8 {
+        self.configurations
+    }
+
+    /// The configuration it was made from: the value for
+    /// `SET_CONFIGURATION`.
+    pub fn configuration(&self) -> u8 {
+        self.configuration
+    }
+
+    /// The speed the descriptors were read at.
+    pub fn speed(&self) -> Speed {
+        self.speed
+    }
+
+    /// The session's endpoints that exist when `interface` is in setting
+    /// `alternate`: what `xhci` configures in the controller, and nothing
+    /// else.
+    pub fn endpoints_in(&self, interface: u8, alternate: u8) -> impl Iterator<Item = &Endpoint> {
+        let main = interface == self.interface && alternate == self.alternate;
+        let data = self.data == Some((interface, alternate));
+        // An adapter's bulk endpoints are its data interface's, the others
+        // their own interface's.
+        let bulk = if self.data.is_some() { data } else { main };
+        [
+            self.bulk_in.as_ref().filter(|_| bulk),
+            self.bulk_out.as_ref().filter(|_| bulk),
+            self.interrupt_in.as_ref().filter(|_| main),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     /// `alternate` is a setting of `interface` that the session may select.
@@ -185,6 +250,8 @@ fn first_setting(config: &Configuration, number: u8) -> Option<&Setting> {
 /// with what. The rule of ports is not asked here.
 pub fn function(device: &Device, config: &Configuration, number: u8) -> Option<Grant> {
     let first = first_setting(config, number)?;
+    // Endpoints of a setting with a fault are none, so it has no `only` one;
+    // the network adapter asks for itself, as it needs none in setting 0.
     let grant = |kind, setting: &Setting| Grant {
         kind,
         interface: number,
@@ -195,6 +262,8 @@ pub fn function(device: &Device, config: &Configuration, number: u8) -> Option<G
         interrupt_in: None,
         mac_string: 0,
         configurations: device.configurations,
+        configuration: config.value,
+        speed: config.speed,
     };
     if device.class == class::HUB {
         if first.class != class::HUB {
@@ -236,9 +305,14 @@ pub fn function(device: &Device, config: &Configuration, number: u8) -> Option<G
             } else {
                 Kind::Ncm
             };
-            let cdc = first.cdc;
+            let cdc = config.cdc(number);
             let ((control, data), (mac, _)) = (cdc.union?, cdc.ethernet?);
-            if cdc.broken || control != number || data == number || mac == 0 {
+            if first.fault().is_some()
+                || cdc.broken
+                || control != number
+                || data == number
+                || mac == 0
+            {
                 return None;
             }
             // The union may name no interface but a data interface: a network
@@ -290,19 +364,36 @@ pub enum Outcome {
     Listed(Why),
 }
 
-/// The rule of section 5.2 for every interface of a configuration, by
-/// interface number. Entries past `config.interfaces` are `None`.
-pub fn bind(
-    device: &Device,
-    config: &Configuration,
-    port: PortPath,
-    named: &Named,
-) -> [Option<Outcome>; INTERFACES_MAX] {
-    let mut out = [None; INTERFACES_MAX];
+/// The answers for a configuration's interfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bindings {
+    entries: [Option<(u8, Outcome)>; INTERFACES_MAX],
+}
+
+impl Bindings {
+    /// Interface number and answer, in ascending order of the numbers.
+    pub fn iter(&self) -> impl Iterator<Item = (u8, Outcome)> + use<> {
+        self.entries.into_iter().flatten()
+    }
+
+    /// The answer for an interface number; `None` if there is no such
+    /// interface.
+    pub fn get(&self, number: u8) -> Option<Outcome> {
+        self.iter().find(|&(n, _)| n == number).map(|(_, o)| o)
+    }
+
+    /// Something is bound.
+    pub fn any_bound(&self) -> bool {
+        self.iter().any(|(_, o)| matches!(o, Outcome::Bound(_)))
+    }
+}
+
+/// The rule of section 5.2 for every interface of a configuration.
+pub fn bind(device: &Device, config: &Configuration, port: PortPath, named: &Named) -> Bindings {
+    let mut entries = [None; INTERFACES_MAX];
     let mut taken = [false; 4];
-    let numbers = 0..config.interfaces;
-    for (number, to) in numbers.clone().zip(out.iter_mut()) {
-        *to = Some(match function(device, config, number) {
+    for (&number, to) in config.numbers().iter().zip(entries.iter_mut()) {
+        let outcome = match function(device, config, number) {
             None => Outcome::Listed(Why::NotServed),
             Some(grant) => {
                 let (slot, allowed) = match grant.kind {
@@ -319,39 +410,84 @@ pub fn bind(
                     Outcome::Bound(grant)
                 }
             }
-        });
+        };
+        *to = Some((number, outcome));
     }
-    for number in numbers {
-        let Some(Outcome::Bound(grant)) = out[usize::from(number)] else {
+    let mut out = Bindings { entries };
+    for (number, outcome) in out.iter() {
+        let Outcome::Bound(grant) = outcome else {
             continue;
         };
-        if let Some((data, _)) = grant.data
-            && let Some(to @ Some(Outcome::Listed(Why::NotServed))) = out.get_mut(usize::from(data))
-        {
-            *to = Some(Outcome::PartOf(number));
+        let Some((data, _)) = grant.data else {
+            continue;
+        };
+        for entry in out.entries.iter_mut().flatten() {
+            if *entry == (data, Outcome::Listed(Why::NotServed)) {
+                entry.1 = Outcome::PartOf(number);
+            }
         }
     }
     out
 }
 
-/// Which configuration to set (section 7.4): the first with a function that is
-/// served, or else the first, to list its interfaces. `configurations` are
-/// the parse results in index order. One that is refused refuses the device;
-/// `Ok(None)` if there were none.
+/// The configuration to set, and those that were refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    /// Its index.
+    pub index: u8,
+    /// Its descriptors.
+    pub configuration: Configuration,
+    /// Why each index was refused, for the log.
+    pub refused: [Option<Error>; CONFIGURATIONS_MAX as usize],
+}
+
+/// Which configuration to set (section 7.4): the first in which something is
+/// bound on this port; or else the first with a function that is served; or
+/// else the first. `configurations` are the parse results in index order.
+///
+/// A refused one is passed over and reported, as is one whose value an
+/// earlier one has, which `SET_CONFIGURATION` could not tell apart. The device
+/// is refused, with the first reason, if none is left; `Ok(None)` if there
+/// were none.
 pub fn choose(
     device: &Device,
+    port: PortPath,
+    named: &Named,
     configurations: impl IntoIterator<Item = Result<Configuration, Error>>,
-) -> Result<Option<(u8, Configuration)>, Error> {
-    let mut first = None;
-    let mut served = None;
-    for (index, config) in (0..device.configurations).zip(configurations) {
-        let config = config?;
-        first.get_or_insert((index, config));
-        if served.is_none()
-            && (0..config.interfaces).any(|n| function(device, &config, n).is_some())
-        {
-            served = Some((index, config));
+) -> Result<Option<Chosen>, Error> {
+    let mut refused = [None; CONFIGURATIONS_MAX as usize];
+    let mut values = [0u8; CONFIGURATIONS_MAX as usize];
+    let mut best: Option<(u8, u8, Configuration)> = None;
+    for (index, config) in (0..device.configurations.min(CONFIGURATIONS_MAX)).zip(configurations) {
+        let at = usize::from(index);
+        let config = match config {
+            Ok(config) if !values.contains(&config.value) => config,
+            Ok(_) => {
+                refused[at] = Some(Error::ConfigurationValue);
+                continue;
+            }
+            Err(error) => {
+                refused[at] = Some(error);
+                continue;
+            }
+        };
+        values[at] = config.value;
+        let rank = if bind(device, &config, port, named).any_bound() {
+            2
+        } else {
+            let mut numbers = config.numbers().iter();
+            u8::from(numbers.any(|&n| function(device, &config, n).is_some()))
+        };
+        if best.as_ref().is_none_or(|&(have, ..)| rank > have) {
+            best = Some((rank, index, config));
         }
     }
-    Ok(served.or(first))
+    match best {
+        Some((_, index, configuration)) => Ok(Some(Chosen {
+            index,
+            configuration,
+            refused,
+        })),
+        None => refused.into_iter().flatten().next().map_or(Ok(None), Err),
+    }
 }
