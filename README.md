@@ -213,6 +213,11 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            hand-off from the firmware, reset, the command and
                            event rings, the root ports; no `unsafe`, so all of
                            it runs on the host. No program uses it yet
+    usb/                   `nacre-usb`: what of USB is pure code
+                           (docs/design-usb.md, stage U1): descriptors, control
+                           requests, the filter of a class driver's requests and
+                           the rule for what is bound; no `unsafe`; builds on the
+                           host. No program uses it yet
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring

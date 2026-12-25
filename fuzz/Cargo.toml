@@ -23,6 +23,7 @@ nacre-virtio = { path = "../virtio" }
 nacre-blk = { path = "../blk" }
 nacre-igb = { path = "../igb" }
 nacre-xhci = { path = "../xhci" }
+nacre-usb = { path = "../usb" }
 
 [[bin]]
 name = "blk_vector"
@@ -132,6 +133,20 @@ bench = false
 [[bin]]
 name = "syscall"
 path = "fuzz_targets/syscall.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "usb_control_filter"
+path = "fuzz_targets/usb_control_filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "usb_descriptors"
+path = "fuzz_targets/usb_descriptors.rs"
 test = false
 doc = false
 bench = false
