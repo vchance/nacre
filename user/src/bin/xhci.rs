@@ -374,6 +374,8 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
     // Calls were left over from the last pass.
     let mut backlog = false;
     let mut sessions = Sessions::new(space, BELL);
+    // The first sign of life: the root task asks nothing before it.
+    let _ = signal(CHANGED);
     loop {
         let more = due && {
             let mut changed = false;
@@ -395,10 +397,20 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
                     sessions.event(event)
                 }
             });
+            // A slot the controller will not disable keeps its memory until the
+            // controller is reset, which is the next instance's start.
+            let again = match again {
+                Ok(again) if !bus.quarantined() => Ok(again),
+                Ok(_) => Err(None),
+                Err(dead) => Err(Some(dead)),
+            };
             let again = match again {
                 Ok(again) => again,
                 Err(dead) => {
-                    println!("xhci: the controller is given up: {dead:?}");
+                    match dead {
+                        Some(dead) => println!("xhci: the controller is given up: {dead:?}"),
+                        None => println!("xhci: a slot could not be disabled; ending, to have the controller reset"),
+                    }
                     // Its class drivers are told, with what they asked.
                     let stopped = bus.abandon(|event| sessions.event(event));
                     match halt(machine, caps) {
