@@ -194,7 +194,7 @@ jobs:
             cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
-          for feature in block shell-files shell-net shell-net-crash restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb shell-net,igb bench hw-report nvme-report; do
+          for feature in block ramdisk-test shell-files shell-net shell-net-crash restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb shell-net,igb bench hw-report nvme-report; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
           # The test kernel that ends its NVMe driver: its build wants QEMU's test drive's gate.
@@ -207,6 +207,7 @@ jobs:
             cargo clippy -p user --bins --features nvme-write --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features nvme-zero --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features net-crash-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+            cargo clippy -p user --bins --features ramdisk-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
 
   # Miri runs nightly, not here: see nightly.yml and scripts/miri.sh.

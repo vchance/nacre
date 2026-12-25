@@ -219,6 +219,11 @@ word is the page count the client allocated. The driver admits a
 transfer that fits in that many pages. A count larger than the object
 walks off the DMA window.
 
+A driver with no DMA space (`serve_copying`, `docs/design-usb.md` 4.1)
+takes the same calls. At `OPEN` it writes the last claimed byte of the
+buffer back as it read it, so that a capability without the right to write
+is refused there, as the DMA space refuses it.
+
 One session is enough for the first program. More than one is the
 storage manager's problem: two file services on one controller, or a
 file service and a GPT reader. This driver may refuse a second session

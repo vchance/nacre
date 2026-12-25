@@ -379,6 +379,9 @@ pub struct Limits {
     pub blocks: u64,
     /// Bytes of the open buffer. Zero when no session is open.
     pub window: u64,
+    /// The most bytes one transfer may move, where the driver's device takes
+    /// less than [`MAX_TRANSFER`]; `MAX_TRANSFER` where it does not say.
+    pub max_transfer: u64,
     /// [`crate::Negotiated::writes_refused`].
     pub writes_refused: bool,
     /// `FLUSH` was negotiated.
@@ -564,6 +567,12 @@ pub fn inside(first: u64, blocks: u64, start: u64, count: u64) -> bool {
     count != 0 && start >= first && end <= window_end
 }
 
+/// Whether the `length` bytes at `offset` lie inside a buffer of `window`
+/// bytes: the bound of a copy to or from a client's buffer.
+pub fn in_buffer(window: u64, offset: u64, length: u64) -> bool {
+    offset.checked_add(length).is_some_and(|end| end <= window)
+}
+
 pub(crate) fn transfer(limits: &Limits, block: u64, count: u64) -> Result<(u64, u32), Status> {
     if !limits.open {
         return Err(Status::Invalid);
@@ -572,7 +581,7 @@ pub(crate) fn transfer(limits: &Limits, block: u64, count: u64) -> Result<(u64, 
     let Some(bytes) = count.checked_mul(logical) else {
         return Err(Status::Invalid);
     };
-    if count == 0 || bytes > limits.window || bytes > MAX_TRANSFER {
+    if count == 0 || bytes > limits.window || bytes > MAX_TRANSFER || bytes > limits.max_transfer {
         return Err(Status::Invalid);
     }
     let Some(parent) = limits.range_start.checked_add(limits.range_blocks) else {
@@ -648,7 +657,47 @@ fn mark_bits(mark: crate::Mark) -> u64 {
 
 #[cfg(test)]
 mod window_tests {
-    use super::inside;
+    use super::{in_buffer, inside};
+
+    #[test]
+    fn a_transfer_stays_within_the_drivers_maximum() {
+        use super::{admit, Limits, MAX_TRANSFER};
+        use super::op;
+        use crate::Status;
+        let small = Limits {
+            logical: 512,
+            blocks: 1 << 20,
+            window: MAX_TRANSFER,
+            max_transfer: 8192,
+            writes_refused: false,
+            flush: true,
+            open: true,
+            gone: false,
+            range_start: 0,
+            range_blocks: 1 << 20,
+            range_write: true,
+        };
+        assert!(admit(&small, op::READ, [0, 16, 0, 0]).is_ok());
+        assert!(admit(&small, op::WRITE, [0, 16, 0, 0]).is_ok());
+        assert_eq!(admit(&small, op::READ, [0, 17, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&small, op::WRITE, [0, 17, 0, 0]), Err(Status::Invalid));
+        let list = crate::entry(4096, 0, 17);
+        assert_eq!(crate::plan(&small, false, 1, &list), Err(Status::BadList));
+        assert!(crate::plan(&Limits { max_transfer: MAX_TRANSFER, ..small }, false, 1, &list).is_ok());
+    }
+
+    #[test]
+    fn a_copy_stays_inside_the_buffer() {
+        assert!(in_buffer(4096, 0, 4096));
+        assert!(in_buffer(4096, 4095, 1));
+        assert!(in_buffer(4096, 4096, 0));
+        assert!(!in_buffer(4096, 0, 4097));
+        assert!(!in_buffer(4096, 4095, 2));
+        assert!(!in_buffer(4096, 4097, 0));
+        assert!(!in_buffer(4096, u64::MAX, 2));
+        assert!(!in_buffer(4096, 1, u64::MAX));
+        assert!(!in_buffer(0, 0, 1));
+    }
 
     #[test]
     fn a_write_stays_in_its_window() {
@@ -790,6 +839,7 @@ mod badge_tests {
             logical: 512,
             blocks: 1 << 20,
             window: 4096,
+            max_transfer: MAX_TRANSFER,
             writes_refused: false,
             flush: true,
             open: true,

@@ -79,6 +79,10 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if env::var_os("CARGO_FEATURE_SHELL_NET_CRASH").is_some() {
         features.extend(["--features", "net-crash-test"]);
     }
+    // The test kernel of the copying block session: in no other build.
+    if env::var_os("CARGO_FEATURE_RAMDISK_TEST").is_some() {
+        features.extend(["--features", "ramdisk-test"]);
+    }
     only_esp_replaces_files(&root.join("user/src"), &root.join("user/src/bin/esp.rs"));
     let status = Command::new(env::var("CARGO").unwrap())
         .current_dir(root)

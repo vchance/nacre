@@ -293,6 +293,7 @@ mod tests {
             logical: 4096,
             blocks: 1000,
             window: 512 << 10,
+            max_transfer: MAX_TRANSFER,
             writes_refused: false,
             flush: true,
             open: true,
