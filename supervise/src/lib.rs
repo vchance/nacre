@@ -27,6 +27,7 @@
 pub mod netkill;
 #[cfg(any(test, feature = "crash-names"))]
 pub mod netcrash;
+pub mod usbtest;
 
 /// One millisecond, in nanoseconds.
 pub const MS: u64 = 1_000_000;
