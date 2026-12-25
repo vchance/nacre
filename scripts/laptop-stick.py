@@ -184,10 +184,11 @@ def write_features(zero, bench=False):
 def write_environment(environment, window):
     """The build environment with the window of the report and nothing else's
     NACRE_NVME_ variables, and nothing of the caller's that changes what is
-    compiled: RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, CARGO_BUILD_* and CARGO_FEATURE_*."""
+    compiled: RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, CARGO_BUILD_*, CARGO_FEATURE_* and the
+    boot options (NACRE_BOOT_OPTIONS)."""
     clean = {k: v for k, v in environment.items()
              if not k.startswith(("NACRE_NVME_", "CARGO_BUILD_", "CARGO_FEATURE_"))
-             and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
+             and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "NACRE_BOOT_OPTIONS")}
     return dict(clean, NACRE_NVME_SERIAL=window["serial"], NACRE_NVME_NSID=str(window["nsid"]),
                 NACRE_NVME_BLOCK=str(window["block"]), NACRE_NVME_FIRST=str(window["first"]),
                 NACRE_NVME_COUNT=str(window["count"]))
@@ -231,7 +232,7 @@ def read_only_environment(environment):
     the owner's shell holds can name a window."""
     return {k: v for k, v in environment.items()
             if not (k.startswith("NACRE_NVME_") and k[len("NACRE_NVME_"):] in GATE_VARIABLES)
-            and k != "CARGO_FEATURE_NVME_WRITE"}
+            and k not in ("CARGO_FEATURE_NVME_WRITE", "NACRE_BOOT_OPTIONS")}
 
 
 def check_read_only(kernel):
@@ -297,6 +298,8 @@ def main():
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("hw-report", "NACRE_REPORT_REV") if report else ("bench", "NACRE_BENCH_REV")
     environment = dict(os.environ, **{variable: short})
+    # Options in the shell are not this stick's.
+    environment.pop("NACRE_BOOT_OPTIONS", None)
     if nvme:
         feature = ",".join(read_only_features([feature]))
         environment = read_only_environment(environment)
