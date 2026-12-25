@@ -3829,16 +3829,6 @@ def usb_parts(disk):
     return disk[:at], disk[at:]
 
 
-def usb_efi(disk):
-    """What of the table and the EFI system partition is not the firmware's to
-    change: OVMF, which has no variable store here, keeps its variables in a
-    file of its own, `NvVars`, on any such partition it finds."""
-    before = usb_parts(disk)[0]
-    files, *_ = usb_read(before[USB_FIRST * SECTOR:])
-    files.pop("NVVARS", None)
-    return before[:SECTOR], files
-
-
 def usb_read(volume):
     """What is on the volume: each path's 32-byte entry and bytes, whether it
     is marked dirty, and what is wrong with the volume apart from that."""
@@ -3903,6 +3893,49 @@ def usb_read(volume):
     return files, fat[1] & 0x0C000000 != 0x0C000000, wrong
 
 
+def usb_kept(found, after, taken, label):
+    """`after` differs from `found`, the disk as `usbfat` got it, only where a
+    new file is written: nothing outside the data partition; in it, FSInfo,
+    the FATs' entries for clusters that were free, the root directory, and the
+    data of the clusters `taken` (those of them that were free)."""
+    (outside, old), (now, new) = usb_parts(found), usb_parts(after)
+    problems = [] if now == outside and len(new) == len(old) else \
+        [f"{label}: the disk changed outside the data partition"]
+    reserved = struct.unpack_from("<H", old, 14)[0]
+    fat_sectors = struct.unpack_from("<I", old, 36)[0]
+    fat = struct.unpack_from(f"<{USB_CLUSTERS + 2}I", old, reserved * SECTOR)
+    for n in range(reserved):
+        if n != 1 and new[n * SECTOR:(n + 1) * SECTOR] != old[n * SECTOR:(n + 1) * SECTOR]:
+            problems.append(f"{label}: reserved sector {n} changed")
+    for copy in (0, 1):
+        held = struct.unpack_from(f"<{USB_CLUSTERS + 2}I", new, (reserved + copy * fat_sectors) * SECTOR)
+        used = [c for c in range(USB_CLUSTERS + 2) if c != 1 and fat[c] and held[c] != fat[c]]
+        if used:
+            problems.append(f"{label}: FAT {copy}: entries of used clusters changed: {used[:4]}")
+    start = (reserved + 2 * fat_sectors) * SECTOR
+    changed = [c for c in range(3, USB_CLUSTERS + 2) if (fat[c] or c not in taken)
+               and new[start + (c - 2) * SECTOR:start + (c - 1) * SECTOR]
+               != old[start + (c - 2) * SECTOR:start + (c - 1) * SECTOR]]
+    if changed:
+        problems.append(f"{label}: {len(changed)} clusters the report did not take changed: {changed[:4]}")
+    return problems
+
+
+def usb_chain(volume, name):
+    """The clusters of the root file `name`."""
+    files, *_ = usb_read(volume)
+    if name not in files:
+        return set()
+    raw = files[name][0]
+    reserved = struct.unpack_from("<H", volume, 14)[0]
+    cluster = struct.unpack_from("<H", raw, 20)[0] << 16 | struct.unpack_from("<H", raw, 26)[0]
+    taken = set()
+    while 2 <= cluster < USB_CLUSTERS + 2 and cluster not in taken:
+        taken.add(cluster)
+        cluster = struct.unpack_from("<I", volume, reserved * SECTOR + 4 * cluster)[0] & 0x0FFFFFFF
+    return taken
+
+
 def fsck_volume(volume, name):
     """The host's checker's opinion of the volume, as a file; none where the
     host has no checker."""
@@ -3919,11 +3952,15 @@ def fsck_volume(volume, name):
     return []
 
 
-def usb_command(machine, disk, throttle=None):
-    drive = f"if=none,id=disk,format=raw,file={disk}" + (f",throttling.iops-write={throttle}" if throttle else "")
+def usb_command(machine, disk):
     command = list(machine["command"])
     at = command.index("-device", command.index("intel-iommu,intremap=on"))
-    return command[:at] + ["-drive", drive] + command[at:]
+    return command[:at] + ["-drive", f"if=none,id=disk,format=raw,file={disk}"] + command[at:]
+
+
+def usb_read_file(path):
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def usb_prepare(name):
@@ -3935,19 +3972,29 @@ def usb_prepare(name):
     return [f"the write build lacks the mark {m}" for m in USB_WRITE_MARKS if m not in image]
 
 
-def usb_boot(machine, name, log, timeout, image):
-    """One boot on the disk `image`: what was said, and the disk afterwards."""
+def usb_boot(machine, name, log, timeout, image, flushes=True):
+    """One boot on the disk `image`: what was said, the disk as `usbfat` got
+    it (read when it says it is ready, after all the firmware writes there) and
+    the disk afterwards. `flushes`: whether the disk has a cache to flush."""
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(image)
+    command = usb_command(machine, disk)
+    if not flushes:
+        command = [a + ",cache=writethrough" if a.startswith("if=none,id=disk,")
+                   else a + ",config-wce=off" if a.startswith("virtio-blk-pci,drive=disk") else a for a in command]
+    found = None
     with open(log, "wb") as out:
-        process = subprocess.Popen(usb_command(machine, disk), stdin=subprocess.DEVNULL, stdout=out,
-                                   stderr=subprocess.STDOUT)
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
         try:
             start = time.monotonic()
             while time.monotonic() - start < timeout and process.poll() is None:
-                time.sleep(0.25)
+                time.sleep(0.01)
                 said = log_text(log)
+                if found is None and "usbfat: ready" in said:
+                    held = usb_read_file(disk)
+                    # Only good if nothing was being written yet.
+                    found = held if "usbfat: writing" not in log_text(log) else b""
                 # A test that went wrong leaves programs serving: do not wait.
                 if "all programs done" in said or "WRONG" in said or PANIC.search(said):
                     time.sleep(0.5)
@@ -3955,9 +4002,7 @@ def usb_boot(machine, name, log, timeout, image):
         finally:
             process.kill()
             process.wait()
-    text = log_text(log)
-    with open(disk, "rb") as f:
-        return text, f.read()
+    return log_text(log), found, usb_read_file(disk)
 
 
 def usb_said(text, lines):
@@ -3969,11 +4014,12 @@ def usb_said(text, lines):
     return problems
 
 
-def usb_saved(before, after, name, label):
-    """The volume holds the report as `name`, and every other entry and file
-    as before."""
-    problems = [f"{label}: the EFI system partition or the table changed"] \
-        if usb_efi(after) != usb_efi(before) else []
+def usb_saved(before, found, after, name, label):
+    """The volume holds the report as `name`, every other entry and file as
+    before, and nothing else was written."""
+    if not found:
+        return [f"{label}: the disk was not read before the report was written"]
+    problems = usb_kept(found, after, usb_chain(usb_parts(after)[1], name), label)
     old, *_ = usb_read(usb_parts(before)[1])
     new, dirty, wrong = usb_read(usb_parts(after)[1])
     problems += [f"{label}: {w}" for w in wrong]
@@ -3996,7 +4042,7 @@ USB_DONE = ("root: the report test is done", "all programs done")
 def run_usb_report(machine, name, log, timeout):
     problems = usb_prepare(name)
     before = usb_disk(usb_volume(usb_files()))
-    text, after = usb_boot(machine, name, log, timeout, before)
+    text, found, after = usb_boot(machine, name, log, timeout, before)
     size = len(USB_REPORT)
     problems += usb_said(text, USB_DONE + (
         "sender: ending half way through a report",
@@ -4007,32 +4053,34 @@ def run_usb_report(machine, name, log, timeout):
         f"usbfat: saved BENCH.TXT, {size} bytes, read back and the same",
         f"root: report saved as BENCH.TXT, {size} bytes",
     ))
-    return text, problems + usb_saved(before, after, "BENCH.TXT", name)
+    return text, problems + usb_saved(before, found, after, "BENCH.TXT", name)
 
 
 def run_usb_refused(machine, name, log, timeout):
     problems = usb_prepare(name)
     unmarked = {k: v for k, v in usb_files().items() if k != "NACRE.RPT"}
     cases = (
-        ("unmarked", usb_volume(unmarked), "no stick for reports: make an empty file NACRE.RPT"),
-        ("dirty", usb_volume(usb_files(), dirty=True), "this stick needs a check on another computer"),
-        ("full", usb_volume(usb_files(), leave=100), "the stick is full"),
+        # Only the EFI system partition has the marker.
+        ("unmarked", usb_volume(unmarked), True, "this is a boot stick: use another"),
+        ("dirty", usb_volume(usb_files(), dirty=True), True, "this stick needs a check on another computer"),
+        ("full", usb_volume(usb_files(), leave=100), True, "the stick is full"),
+        ("no flush", usb_volume(usb_files()), False, "this stick cannot confirm that data is stored"),
     )
     said = ""
-    for case, volume, why in cases:
+    for case, volume, flushes, why in cases:
         before = usb_disk(volume)
-        text, after = usb_boot(machine, name, log, timeout, before)
+        text, found, after = usb_boot(machine, name, log, timeout, before, flushes)
         said += f"--- {case}\n{text}"
         problems += [f"{case}: {p}" for p in usb_said(text, USB_DONE + (f"root: report not saved: {why}",))]
         if "report saved" in text or "usbfat: saved" in text:
             problems.append(f"{case}: something was said to be saved")
-        if usb_efi(after) != usb_efi(before) or usb_parts(after)[1] != usb_parts(before)[1]:
+        if not found or after != found or usb_parts(after)[1] != usb_parts(before)[1]:
             problems.append(f"{case}: the disk changed")
     before = usb_disk(usb_volume(usb_files(taken=True)))
-    text, after = usb_boot(machine, name, log, timeout, before)
+    text, found, after = usb_boot(machine, name, log, timeout, before)
     said += f"--- taken\n{text}"
     problems += usb_said(text, USB_DONE + (f"root: report saved as BENCH1.TXT, {len(USB_REPORT)} bytes",))
-    return said, problems + usb_saved(before, after, "BENCH1.TXT", "taken")
+    return said, problems + usb_saved(before, found, after, "BENCH1.TXT", "taken")
 
 
 # The disk is held to USB_IOPS writes a second from the moment `usbfat` is
@@ -4077,6 +4125,7 @@ def run_usb_cut(machine, name, log, timeout):
     for point, expected, there in usb_cut_points(before):
         with open(disk, "wb") as f:
             f.write(before)
+        found = None
         with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
             path = os.path.join(sockets, "monitor")
             command = usb_command(machine, disk) + ["-monitor", f"unix:{path},server=on,wait=off"]
@@ -4089,6 +4138,9 @@ def run_usb_cut(machine, name, log, timeout):
                     while True:
                         text = log_text(log)
                         if not throttled and "usbfat: ready" in text:
+                            found = usb_read_file(disk)
+                            if "usbfat: writing" in log_text(log):
+                                found = None
                             monitor.command(f"block_set_io_throttle disk 0 0 0 0 0 {USB_IOPS}")
                             throttled = True
                         if "usbfat: writing BENCH.TXT" in text and there(image, text):
@@ -4106,8 +4158,13 @@ def run_usb_cut(machine, name, log, timeout):
         with open(disk, "rb") as f:
             after = f.read()
         label = f"cut with {point}"
-        if usb_efi(after) != usb_efi(before):
-            problems.append(f"{label}: the EFI system partition or the table changed")
+        if found:
+            # Not yet in the FAT, the report's clusters are the ones it is to
+            # take: from the first free one on.
+            first = struct.unpack_from("<I", usb_parts(found)[1], SECTOR + 492)[0]
+            problems += usb_kept(found, after, set(range(first, first - (-len(USB_REPORT) // SECTOR))), label)
+        else:
+            problems.append(f"{label}: the disk was not read before the report was written")
         new, dirty, wrong = usb_read(usb_parts(after)[1])
         report = new.pop("BENCH.TXT", None)
         if new != old:
@@ -4150,7 +4207,7 @@ def usb_machines():
     return [
         usb_machine("x86-usbfat-report", "a report written to a FAT32 volume, checked from outside",
                     run_usb_report),
-        usb_machine("x86-usbfat-refused", "no NACRE.RPT, a dirty volume, a full one, the name taken",
+        usb_machine("x86-usbfat-refused", "no NACRE.RPT, a dirty volume, a full one, a disk that cannot flush, the name taken",
                     run_usb_refused),
         usb_machine("x86-usbfat-cut", "QEMU killed while the report is written", run_usb_cut),
     ]
