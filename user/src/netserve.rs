@@ -17,7 +17,10 @@ use crate::{
     Message, BUDGET, NO_SLOT,
 };
 
-/// Where a driver maps the stack's ring and pools.
+/// Where a driver maps the stack's ring and pools. An object larger than
+/// claimed reaches over what follows it; with one peer, the stack, that is only
+/// its own other windows (the `ATTACH` is then refused) or unused addresses, so
+/// there is no guard as `guarded::reaches_past` is for.
 pub const RING_AT: usize = 0x4000_6000_0000;
 pub const RX_POOL_AT: usize = 0x4000_6100_0000;
 pub const TX_POOL_AT: usize = 0x4000_6200_0000;
