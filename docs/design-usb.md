@@ -247,10 +247,10 @@ kernel feature `usb`, and of the device list `LIST` and `STATS` (`user::link::us
 `BIND` and `UNBIND`, the pipe session (`user/src/bin/xhci/sessions.rs`, `user::link::usb`), the program `usbdisk`,
 and the root task's test of one stick (`user/src/bin/root/usbdisk.rs`).
 
-- **The session.** The class driver lays out a ring (32 requests, 64 answers, 2 pages) and two pools of 128 KiB,
-  signals its doorbell and calls `ATTACH`. `xhci` maps the pools for the controller, the second read-only, each
-  in 2 MiB of its own, and checks that each object holds what was claimed. `Bus` checks endpoints and ranges;
-  `xhci` checks that a range is inside its pool.
+- **The session.** The class driver lays out a ring (32 requests, 64 answers, 2 pages), signals its doorbell and
+  calls `ATTACH`. The two pools of 128 KiB are `xhci`'s memory (U6): it maps them for the controller, the second
+  read-only, and lends them with the answer. `Bus` checks endpoints and ranges; `xhci` checks that a range is
+  inside its pool.
 - **Time limits.** `IN` and `OUT` are `Bus`'s. A late `CONTROL` is cancelled by `xhci`, and then answered with a
   time-out; a `CLEAR` (which has 3 s at least), or a cancel that does not end within 1 s, resets the device.
 - **Three sessions, not four**: a program has 32 capability places and a session takes 4.
@@ -259,9 +259,28 @@ and the root task's test of one stick (`user/src/bin/root/usbdisk.rs`).
 - **A client's request** may be `MAX_TRANSFER`: `usbdisk` reads it in pieces of 64 KiB, all within one call's
   40 s. A call that uses that up gives the disk up, as the block session's `TIMEOUT` says.
 - **Two copies.** A stick's data goes from the pool to `usbdisk`'s buffer and from there to the client's.
-- **Not covered:** a class driver that takes its pool away while a transfer is on it makes the controller's write
-  fault. On QEMU that is a recorded fault; on a real controller it may be a host system error.
 - Boot lines `x86-usb-read`, `x86-usb-read-nec` and `x86-usb-pull` (daily).
+
+### 4.5 What U6 built
+
+The root task supervises `xhci` and `usbdisk` (`user/src/bin/root/usbsupervise.rs`), with the policy of
+`nacre_supervise`: started again at once, then after 100 ms doubling to 10 s, five times in ten minutes.
+
+- **`xhci` ends or does not answer** `STATS` (asked every 3 s; it also looks at the controller's status then): it is
+  reaped, its budget and with it its DMA space destroyed, then `usbdisk`, which is not counted against its own
+  limit unless the controller ended with new DMA faults. After the limit USB is off until the next boot. A
+  controller that did not halt within 100 ms is not given to another instance.
+- **`usbdisk` ends or says nothing** for two looks: unbound (`UNBIND` now answers `AGAIN` until the session is
+  released), ended, started again. After the limit the port is turned off (`PORT_OFF`), until the stick is taken
+  out, the port has been empty for 3 s, and one is put in.
+- **A stick that cannot be served** (an empty drive) is left alone until it is listed anew.
+- **The pools are `xhci`'s.** A class driver can drop its own mapping and nothing else, so no transfer is left
+  writing to memory that is gone. `xhci` pays for them: 256 KiB a session, and an ended session's until the class
+  driver's capabilities are gone.
+- **A port's failures** (five in 60 s, 5.1): a device that was listed for 2 s and left is not one, or ten pulls
+  would turn the port off.
+- Boot lines (daily): `x86-usb-cycle`, `-empty`, `-kill`, `-hang`, `-halt`, `-off`; the last four in the kernel
+  `usb-restart-test`, whose boot options name the test (`usb-test=`, `kill-seed=`, `service-kills=`).
 
 ## 5. Security
 
@@ -689,8 +708,7 @@ program 820.
 - U1, U2 and U7 do not depend on each other. U9 is two pull requests if hubs grow.
 - **The laptop** is a stage of its own (10.2), after U8 and after G0 to G3 of the other note: about 200 + 100
   lines, and the owner's time at the machine.
-- Left by U4 for later: a slow status check of an idle controller, which now sends nothing when it stops (U6);
-  and only the first confined controller is taken (the laptop's stage).
+- Left by U4 for later: only the first confined controller is taken (the laptop's stage).
 
 ## 13. Decisions for the owner
 
