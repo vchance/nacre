@@ -326,8 +326,10 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
         // Random bytes and the time, which only boot services give
         // (docs/entropy-and-time.md).
         super::firmware::collect(services, (*table).runtime_services.cast());
-        // The boot options, which only the firmware's file system gives.
-        super::options::collect(image, services);
+        // The boot options: a file only the firmware's file system gives, which
+        // is left alone if the firmware checks signatures.
+        let state = super::firmware::secure_boot((*table).runtime_services.cast());
+        super::options::collect(image, services, state);
         // A report the last boot left for this one to put on the stick.
         #[cfg(feature = "bench")]
         super::laptop::at_boot(image, services, (*table).runtime_services);

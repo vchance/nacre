@@ -121,11 +121,11 @@ fn run_dhcp() -> Result<(), &'static str> {
     let lease = loop {
         match session.lease(info.badge) {
             Ok(lease) => break lease,
-            Err(Error::Refused(Status::NoLease)) if waited < 300 => {
+            Err(Error::Refused(Status::NoLease | Status::Down)) if waited < 300 => {
                 pause(100);
                 waited += 1;
             }
-            Err(Error::Refused(Status::NoLease)) => return Err("no lease after 30 s"),
+            Err(Error::Refused(Status::NoLease | Status::Down)) => return Err("no lease after 30 s"),
             Err(_) => return Err("LEASE failed"),
         }
     };
@@ -645,11 +645,11 @@ fn wait_lease(root: &Grant) -> Result<(), &'static str> {
     let lease = loop {
         match session.lease(info.badge) {
             Ok(lease) => break lease,
-            Err(Error::Refused(Status::NoLease)) if waited < 300 => {
+            Err(Error::Refused(Status::NoLease | Status::Down)) if waited < 300 => {
                 pause(100);
                 waited += 1;
             }
-            Err(Error::Refused(Status::NoLease)) => return Err("no lease after 30 s"),
+            Err(Error::Refused(Status::NoLease | Status::Down)) => return Err("no lease after 30 s"),
             Err(_) => return Err("LEASE failed"),
         }
     };

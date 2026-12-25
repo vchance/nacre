@@ -249,6 +249,8 @@ struct Net {
     stash_len: usize,
     /// The stack's lease counters at the last look, to say when they change.
     leases: (u64, u64),
+    #[cfg(feature = "net-crash-test")]
+    alarm: user::crashtest::Alarm,
 }
 
 /// What the driver's answer to `ATTACH` carries.
@@ -381,6 +383,8 @@ fn run(argument: u64) -> Result<(), &'static str> {
         stash: [0; BUFFER],
         stash_len: 0,
         leases: (0, 0),
+        #[cfg(feature = "net-crash-test")]
+        alarm: Default::default(),
     };
     // The RX buffers go to the device before anything else.
     for id in 0..BUFFERS as u64 {
@@ -424,6 +428,8 @@ impl Net {
     fn serve(&mut self) -> Result<(), &'static str> {
         let mut armed = false;
         loop {
+            #[cfg(feature = "net-crash-test")]
+            self.alarm.check("net");
             let now = clock() / 1_000_000;
             let mut busy = self.control(now);
             if self.stopping {
@@ -971,6 +977,10 @@ impl Net {
 
     fn request(&mut self, now: u64, n: usize, d: &Descriptor) {
         let raw = raw_of(d);
+        #[cfg(feature = "net-crash-test")]
+        if self.test_crash(n, &raw) {
+            return;
+        }
         let Some(session) = self.sessions.get_mut(n).and_then(Option::as_mut) else { return };
         let opcode = d.opcode;
         let request = match proto::decode(&raw) {
@@ -1113,6 +1123,31 @@ impl Net {
                 }
             }
         }
+    }
+
+    /// Test build only: a lookup of one of the reserved names arms a fault in
+    /// `net`, or is passed on to `vnet`, and is answered with "no such name"
+    /// without leaving the machine.
+    #[cfg(feature = "net-crash-test")]
+    fn test_crash(&mut self, n: usize, raw: &Raw) -> bool {
+        use nacre_supervise::netkill::Target;
+        let Ok(Op::Resolve { offset, length, .. }) = proto::decode(raw) else { return false };
+        let Some(session) = self.sessions.get_mut(n).and_then(Option::as_mut) else { return false };
+        let mut name = [0u8; proto::MAX_NAME];
+        let source = Descriptor { pool: 0, offset, length, ..Descriptor::default() };
+        let Ok(len) = session.pools.copy_out(&source, &mut name) else { return false };
+        let Some((target, seconds)) = nacre_supervise::netcrash::parse(name.get(..len).unwrap_or(&[])) else { return false };
+        session.complete(op::RESOLVE, raw.tag, Status::NoName, 0, 0, 0, 0);
+        match target {
+            Target::Net => self.alarm.set("net", seconds),
+            Target::Vnet => {
+                let d = Descriptor { opcode: user::link::vnet::TEST_CRASH, inline: [seconds, 0, 0, 0], ..Descriptor::default() };
+                if !matches!(self.ring.try_submit(&d), Ok(true)) {
+                    println!("net: WRONG, the test request did not reach vnet");
+                }
+            }
+        }
+        true
     }
 
     fn complete_resolve(s: &mut Session, tag: u64, answer: &nacre_net::dns::Answer) {

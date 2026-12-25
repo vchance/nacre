@@ -36,6 +36,8 @@ compile_error!("restart-test is not for a kernel that writes an NVMe drive: only
 compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options image: not with shell, scale, block, restart-test or net-tcp");
 #[cfg(all(feature = "shell-files", any(not(target_arch = "x86_64"), feature = "block", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("shell-files is an x86-64 kernel of its own: not with block, scale, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "shell-net-crash", any(feature = "nvme-write", feature = "nvme-zero")))]
+compile_error!("shell-net-crash is a test kernel: never with nvme-write or nvme-zero");
 #[cfg(all(feature = "storage-bench", any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("the storage bench is a kernel of its own: only with block and nvme-write");
 

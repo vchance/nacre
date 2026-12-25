@@ -614,8 +614,11 @@ through the firmware's file protocol before boot services end; at most 1 024
 bytes; `#` starts a comment. The kernel had no boot option mechanism: it is
 started as the removable-media default, which gets no load options, and an
 UEFI variable can be written by anything that runs before it with less
-effort than the boot volume. The file is not signed; neither is the kernel
-(ARCHITECTURE.md section 3), and whoever can write one can write the other.
+effort than the boot volume. The file is not signed. So, since 2026-12-24, it is
+opened only while the firmware checks no signatures: with Secure Boot on, or its
+state unreadable, the options are those compiled into the image from
+`NACRE_BOOT_OPTIONS` (docs/design-signed-boot.md 2.4). With it off, whoever can
+write the file can write the kernel.
 
     trusted-dma=0000:00:10.0,01:00.0
 

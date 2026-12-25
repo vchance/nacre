@@ -11,6 +11,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use nacre_core::entropy::wipe;
+use nacre_core::secureboot::{Answers, State, Unreadable, Variable};
 use nacre_core::wallclock::{Civil, firmware_time};
 
 use super::efi::{BootServices, Guid, Status, TableHeader};
@@ -25,12 +26,16 @@ struct RngProtocol {
     get_rng: unsafe extern "efiapi" fn(*mut RngProtocol, *const Guid, usize, *mut u8) -> Status,
 }
 
-/// The start of the runtime services table: `GetTime` is its first service.
+/// The start of the runtime services table: `GetTime` is its first service,
+/// `GetVariable` its seventh.
 #[repr(C)]
 pub(super) struct RuntimeServices {
     header: TableHeader,
     /// (time, capabilities: may be null).
     get_time: unsafe extern "efiapi" fn(*mut Time, *mut c_void) -> Status,
+    unused: [usize; 5],
+    /// (name, vendor, attributes, size: in and out, data).
+    get_variable: unsafe extern "efiapi" fn(*const u16, *const Guid, *mut u32, *mut usize, *mut u8) -> Status,
 }
 
 /// EFI_TIME.
@@ -114,6 +119,38 @@ pub(super) unsafe fn collect(services: *mut BootServices, runtime: *mut RuntimeS
     TIME.store(wall, Relaxed);
     TIME_ZONED.store(zoned, Relaxed);
     TIME_CYCLES.store(cycles, Relaxed);
+}
+
+/// `EFI_GLOBAL_VARIABLE`: the vendor of the firmware's own variables.
+const GLOBAL: Guid = Guid(0x8be4_df61, 0x93ca, 0x11d2, [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]);
+
+/// What the firmware says of Secure Boot (`docs/design-signed-boot.md` 2.4).
+///
+/// # Safety
+/// `runtime` must be null or the firmware's live table, before boot services
+/// end.
+pub(super) unsafe fn secure_boot(runtime: *mut RuntimeServices) -> State {
+    if runtime.is_null() {
+        return State::Unreadable(Unreadable::NoService);
+    }
+    let read = |name: &str| {
+        // UCS-2 with its terminator: the longest name has 12 letters.
+        let mut wide = [0u16; 16];
+        for (to, from) in wide.iter_mut().zip(name.bytes().take(15)) {
+            *to = u16::from(from);
+        }
+        let (mut attributes, mut size, mut value) = (0u32, 1usize, 0xffu8);
+        // SAFETY: the caller's table is live; the name is terminated, and
+        // `size` says how long `value` is.
+        let status = unsafe { ((*runtime).get_variable)(wide.as_ptr(), &GLOBAL, &mut attributes, &mut size, &mut value) };
+        Variable::answered(status as u64, size, attributes, value)
+    };
+    State::of(&Answers {
+        secure_boot: read("SecureBoot"),
+        setup_mode: read("SetupMode"),
+        audit_mode: read("AuditMode"),
+        deployed_mode: read("DeployedMode"),
+    })
 }
 
 /// The firmware's random bytes, once: they are erased here as they are given.

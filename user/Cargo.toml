@@ -29,6 +29,9 @@ nvme-write = ["nacre-nvme/write"]
 # The zeroing stick's driver: the write build, and the program that zeroes the
 # window once (docs/design-nvme.md section 15). Never in the stick that serves.
 nvme-zero = ["nvme-write"]
+# Test only (docs/design-net-supervisor.md section 7): `net` and `vnet` fault
+# when a reserved name is looked up. The kernel's `shell-net-crash` turns it on.
+net-crash-test = ["nacre-supervise/crash-names"]
 
 [lib]
 path = "src/lib.rs"

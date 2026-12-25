@@ -188,7 +188,7 @@ jobs:
             cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
-          for feature in block shell-files shell-net restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test bench hw-report nvme-report; do
+          for feature in block shell-files shell-net shell-net-crash restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test bench hw-report nvme-report; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
           # The test kernel that ends its NVMe driver: its build wants QEMU's test drive's gate.
@@ -200,6 +200,7 @@ jobs:
             cargo clippy -p user --bins --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features nvme-write --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features nvme-zero --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+            cargo clippy -p user --bins --features net-crash-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
 
   # Miri runs nightly, not here: see nightly.yml and scripts/miri.sh.
@@ -307,3 +308,31 @@ jobs:
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --no-iommu
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port --hot-plug-option
+
+  # docs/design-signed-boot.md section 6: the firmware refuses what the owner's
+  # key did not sign, and the kernel then leaves the unsigned options file
+  # alone. The keys are made in the job, in a directory of its own outside the
+  # checkout, and deleted before the first boot; no secret is used. Also in
+  # daily.yml: this copy is for as long as it stays a few minutes.
+  secure-boot:
+    name: Secure Boot (signed, unsigned and altered images)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU, OVMF and the signing tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 ovmf osslsigncode sbsigntool
+      - name: sign, enrol, boot
+        run: python3 scripts/test-secure-boot.py --sbverify
+      - name: keep the serial logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: secure-boot-logs
+          path: target/secure-boot/*.log
+          retention-days: 7

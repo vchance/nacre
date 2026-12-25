@@ -620,6 +620,24 @@ fn net_dying_while_the_driver_backs_off_is_its_own_counted_death() {
     assert!(matches!(own[1], Action::Restart { instance: 1, counted: true, .. }), "{own:?}");
 }
 
+#[test]
+fn net_at_its_limit_outlives_an_end_of_vnet() {
+    let mut s = net_pair();
+    s.ready(0, 0);
+    for k in 0..5u64 {
+        assert!(matches!(s.died(1, 1_000 + k)[1], Action::Restart { counted: true, .. }));
+        s.started(1);
+    }
+    // Five restarts of `net` use up its limit, not `vnet`'s: the driver's end
+    // rewires it, and a failed rewire is a restart that does not count.
+    let plan = s.died(0, 2_000);
+    assert!(matches!(plan[0], Action::Restart { counted: true, .. }), "{plan:?}");
+    assert_eq!(plan[1], Action::Rewire { dependency: 0 });
+    s.started(0);
+    let plan = s.rewire_failed(1, 3_000);
+    assert!(matches!(plan[1], Action::Restart { counted: false, .. }), "{plan:?}");
+}
+
 // ---- Rewire: cycles, several dependencies, outstanding rewires ----
 
 #[test]

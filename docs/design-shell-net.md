@@ -36,6 +36,12 @@ supervisor gives the network up its endpoint closes, and the shell's next comman
 says that the network is gone. If the supervisor itself ends, the driver and the
 service run on, since they hold what they need, but nothing starts them again.
 
+Either service is restarted if it crashes (`docs/design-net-supervisor.md`).
+After a restart of `vnet` a command goes on. After one of `net` the command in
+progress ends with "the network service was restarted; the command did not
+finish", a half-fetched file is removed, and the next command opens a new
+session. Nothing is sent again.
+
 Without a network card the shell starts without a network and says so when asked.
 
 ## 3. Choices
@@ -72,11 +78,13 @@ Without a network card the shell starts without a network and says so when asked
   not change; one that falls silent is stopped with Ctrl-C, and so is a long
   `show`. The host then reads the files from the disk and compares them with what
   was sent. A second boot has no network card.
+- QEMU (`x86-shell-net-restart`, `-vnet-restart`, `-net-giveup`): restarts and
+  the give-up under commands, on a test kernel
+  (`docs/design-net-supervisor.md` section 7).
 - `netcheck` opens and closes more sessions than it has capability slots.
 
 Not tested by a line of the matrix: a name that resolves (it would need a name
-server everywhere the tests run; tried by hand), a restart of either service under
-a command, the network being given up under the shell, a disk that fills
+server everywhere the tests run; tried by hand), a disk that fills
 up in the last step of a fetch (tried by hand, as it takes minutes), and a fetch that a power cut
 ends. A request to the file service cannot be stopped with Ctrl-C
 (`docs/design-shell-files.md`).

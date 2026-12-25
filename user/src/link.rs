@@ -253,6 +253,10 @@ pub mod vnet {
     pub const LINK: u32 = 6;
     /// The device is retired: no more frames, no more resets.
     pub const GONE: u32 = 7;
+    /// Test build only (`net-crash-test`): `net` passes on a lookup of
+    /// `crash-vnet-<s>.test`; the first word is `s`. `vnet` answers nothing.
+    #[cfg(feature = "net-crash-test")]
+    pub const TEST_CRASH: u32 = 0x7e57;
     /// Ring geometry: at least the RX and TX buffers together, so `vnet`
     /// never waits to post a completion.
     pub const SUBMIT: u32 = 512;

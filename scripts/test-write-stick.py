@@ -158,9 +158,11 @@ class Build(unittest.TestCase):
 
     def test_the_build_environment_has_nothing_that_changes_what_is_compiled(self):
         dirty = {"RUSTFLAGS": "-C opt-level=0", "CARGO_ENCODED_RUSTFLAGS": "x", "CARGO_BUILD_RUSTFLAGS": "y",
-                 "CARGO_BUILD_TARGET": "z", "CARGO_FEATURE_FOO": "1", "CARGO_HOME": "/h", "PATH": "/bin"}
+                 "CARGO_BUILD_TARGET": "z", "CARGO_FEATURE_FOO": "1", "CARGO_HOME": "/h", "PATH": "/bin",
+                 "NACRE_BOOT_OPTIONS": "trusted-dma=0:1.0"}
         env = stick.write_environment(dirty, self.window)
         self.assertEqual({k for k in env if not k.startswith("NACRE_NVME_")}, {"CARGO_HOME", "PATH"})
+        self.assertNotIn("NACRE_BOOT_OPTIONS", stick.read_only_environment(dirty))
 
     def test_the_features_are_one_build_or_the_other(self):
         self.assertEqual(stick.write_features(False), ["nvme-write"])

@@ -1,15 +1,26 @@
-//! The kernel's boot options (`docs/iommu.md` section 11.5): the text of the
+//! The kernel's boot options (`docs/iommu.md` section 11.5): text compiled into
+//! the image from `NACRE_BOOT_OPTIONS`, or in its place the text of the
 //! file `\EFI\BOOT\NACRE.CFG` on the volume the kernel was loaded from, read
 //! through the firmware's file system before boot services end. The kernel
 //! has no command line: it is started as the removable-media default
 //! (`BOOTX64.EFI`), which firmware gives no arguments.
 //!
-//! A machine without the file has no options. Nothing here can stop a boot:
-//! any failure is "no options". What the text means is `iommu::config`'s.
+//! **The file is not signed, so it is not opened while the firmware checks
+//! signatures**, or when it cannot be told whether it does
+//! (`docs/design-signed-boot.md` 2.4). The compiled-in text is part of what was
+//! signed.
+//!
+//! Without the file and the variable there are no options. Nothing here can
+//! stop a boot: a file that cannot be opened is no file, and one that cannot be
+//! read is an empty one. What the text means is `iommu::config`'s.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
+use nacre_core::secureboot::{State, Unreadable};
+
+use crate::arch::Console;
 use crate::raw_cell::RawCell;
 
 use super::efi::{BootServices, Guid, Status};
@@ -20,13 +31,44 @@ const MOST: usize = 1024;
 
 static TEXT: RawCell<[u8; MOST]> = RawCell::new([0; MOST]);
 static LENGTH: AtomicUsize = AtomicUsize::new(0);
+/// Whether there was a file, whose text then stands in place of `BUILT_IN`.
+static FILE_OPENED: AtomicBool = AtomicBool::new(false);
 
-/// The options' text; empty if there is no file.
+/// The options this image was built with.
+const BUILT_IN: &str = match option_env!("NACRE_BOOT_OPTIONS") {
+    Some(text) => text,
+    None => "",
+};
+const _: () = assert!(BUILT_IN.len() <= MOST, "NACRE_BOOT_OPTIONS is too long");
+
+/// What `collect` was told of Secure Boot; until then, nothing is known.
+static STATE: RawCell<State> = RawCell::new(State::Unreadable(Unreadable::NoService));
+
+/// The options' text; empty if there are none.
 pub fn bytes() -> &'static [u8] {
+    if !FILE_OPENED.load(Relaxed) {
+        return BUILT_IN.as_bytes();
+    }
     let length = LENGTH.load(Relaxed).min(MOST);
     // SAFETY: written only by `collect`, on the one core that runs before
     // boot services end, and never after; `length` bytes of it are text.
     unsafe { &(&*TEXT.get())[..length] }
+}
+
+/// Says at boot what Secure Boot is, and where the options came from.
+pub fn report() {
+    // SAFETY: written only by `collect`, before boot services ended.
+    let state = unsafe { &*STATE.get() };
+    let _ = writeln!(Console, "secure boot: {state}");
+    if !state.allows_unsigned() {
+        let why = if *state == State::On { "is on" } else { "cannot be read" };
+        let _ = writeln!(Console, "options: NACRE.CFG ignored, not opened: Secure Boot {why}");
+    }
+    if FILE_OPENED.load(Relaxed) {
+        let _ = writeln!(Console, "options: {} bytes from NACRE.CFG", LENGTH.load(Relaxed));
+    } else if !BUILT_IN.is_empty() {
+        let _ = writeln!(Console, "options: {} bytes from the image", BUILT_IN.len());
+    }
 }
 
 const LOADED_IMAGE: Guid = Guid(
@@ -83,12 +125,18 @@ const PATH: [u16; 21] = {
 };
 const _: () = assert!(b"\\EFI\\BOOT\\NACRE.CFG\0".len() == 20 && PATH[19] == 0);
 
-/// Reads the options file, if the firmware has one for us.
+/// Reads the options file, if the firmware has one for us and `state` allows
+/// a file nobody signed.
 ///
 /// # Safety
 /// `image` and `services` must be the ones the firmware passed in, and boot
 /// services must not have ended.
-pub(super) unsafe fn collect(image: *mut c_void, services: *mut BootServices) {
+pub(super) unsafe fn collect(image: *mut c_void, services: *mut BootServices, state: State) {
+    // SAFETY: one core runs, and nothing reads it until boot services end.
+    unsafe { *STATE.get() = state };
+    if !state.allows_unsigned() {
+        return;
+    }
     // SAFETY: the caller's table and handle are the firmware's; each call is
     // made as the UEFI specification gives it (sections 9.1, 13.4 and 13.5),
     // each returned pointer is used only after its call succeeded and gave
@@ -115,6 +163,7 @@ pub(super) unsafe fn collect(image: *mut c_void, services: *mut BootServices) {
         }
         let mut file: *mut File = core::ptr::null_mut();
         if ((*root).open)(root, &mut file, PATH.as_ptr(), READ, 0) == 0 && !file.is_null() {
+            FILE_OPENED.store(true, Relaxed);
             let mut size = MOST;
             if ((*file).read)(file, &mut size, TEXT.get().cast()) == 0 {
                 LENGTH.store(size.min(MOST), Relaxed);

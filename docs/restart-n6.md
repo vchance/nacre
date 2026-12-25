@@ -119,9 +119,9 @@ ACK per instance, only DHCP between them. CI clippy list gets the feature;
 7. Not done: watchdog (R8), poison-request attribution, TCP quiet time,
    `x86-net-restart` in CI's matrix list (local lines only), the stale-session
    second client of `-stale` for the network.
-8. Supervision exists only in the kernels with the test client (`netcheck`
-   is the client the supervisor waits for, within a fixed `4 * NET_PATIENCE`).
-   A product `net` has no supervisor yet; R6's manifest comes with it.
+8. The test client is waited for within a fixed `4 * NET_PATIENCE`. The shell
+   system has the same supervisor without one (`docs/design-shell-net.md`
+   section 2, `docs/design-net-supervisor.md`). R6's manifest is not built.
 9. After a restart, a TCP peer's new connection can pick an ephemeral port and
    ISN that a lingering connection of the old instance used (no quiet time:
    open question 5 of the design note): a rare flake, not seen.

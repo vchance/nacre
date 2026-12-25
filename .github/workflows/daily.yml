@@ -179,3 +179,32 @@ jobs:
           name: persist-logs
           path: target/matrix/*.log
           retention-days: 7
+
+  # docs/design-signed-boot.md section 6: the firmware refuses what the owner's
+  # key did not sign, and the kernel then leaves the unsigned options file
+  # alone. The keys are made in the job, in a directory of its own outside the
+  # checkout, and deleted before the first boot; no secret is used.
+  secure-boot:
+    name: Secure Boot (signed, unsigned and altered images)
+    # A run of chosen machines is the matrix's.
+    if: inputs.only == '' || inputs.only == null
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU, OVMF and the signing tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 ovmf osslsigncode sbsigntool
+      - name: sign, enrol, boot
+        run: python3 scripts/test-secure-boot.py --sbverify
+      - name: keep the serial logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: secure-boot-logs
+          path: target/secure-boot/*.log
+          retention-days: 7
