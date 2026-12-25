@@ -3447,8 +3447,15 @@ def run_shell_net(machine, name, log, timeout):
         ("/head", "the server's answer does not come to the point"), ("/claims", "it is larger than 16 MiB"),
         ("/endless", "it is larger than 16 MiB"),
     ]
+    def files_ready():
+        """The shell's prompt does not wait for its file service, whose last
+        line at the start would land in the middle of the help text."""
+        with open(log, "rb") as f:
+            return re.search(rb"files: opened a pool [^\n]* sessions at most", f.read())
+
     script = [
-        (["nacre shell; type help", "> "], "help\r"),
+        (["nacre shell; type help", "> "], ("wait", files_ready)),
+        ([], "help\r"),
         (["fetch <url> <file>", "> "], None),
     ]
     # The address comes from DHCP, a moment after the prompt.
