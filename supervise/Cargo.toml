@@ -8,5 +8,10 @@ description = "Restart policy for supervised services (docs/design-restart.md 7)
 [lib]
 bench = false
 
+[features]
+# The names that ask `net` and `vnet` to fault: for their test build only
+# (docs/design-net-supervisor.md section 7).
+crash-names = []
+
 [dev-dependencies]
 proptest = "1"

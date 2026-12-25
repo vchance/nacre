@@ -438,6 +438,8 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         faults: 0,
         backlog: Backlog::default(),
         wakes: Wakes::default(),
+        #[cfg(feature = "net-crash-test")]
+        alarm: Default::default(),
     };
     driver.arm();
     if driver.interrupt.is_some() {
@@ -601,6 +603,8 @@ struct Driver {
     backlog: Backlog,
     /// Wakes that found no work: a storm of them masks the interrupt.
     wakes: Wakes,
+    #[cfg(feature = "net-crash-test")]
+    alarm: user::crashtest::Alarm,
 }
 
 /// The used ring of one queue, read in place. Each call is one read.
@@ -836,6 +840,8 @@ impl Driver {
                     self.counts.sent += 1;
                     tx = true;
                 }
+                #[cfg(feature = "net-crash-test")]
+                user::link::vnet::TEST_CRASH => self.alarm.set("vnet", d.inline[0]),
                 // Nothing else is the stack's to send.
                 _ => return Err(Stop::Stack(Misuse::Opcode)),
             }
@@ -1419,6 +1425,8 @@ fn serve_stack(driver: &mut Driver) -> Result<(), &'static str> {
     let mut woke = false;
     let mut armed = false;
     loop {
+        #[cfg(feature = "net-crash-test")]
+        driver.alarm.check("vnet");
         let now = clock();
         let mut busy = match driver.serve() {
             Ok(any) => any,

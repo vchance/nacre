@@ -189,6 +189,9 @@ NVME_KERNELS = {
     "shellfiles": ("shell-files", {}),
     # The same with a network (docs/design-shell-net.md).
     "shellnet": ("shell-net", {}),
+    # The same whose `net` and `vnet` fault when asked
+    # (docs/design-net-supervisor.md section 7).
+    "shellcrash": ("shell-net-crash", {}),
 }
 
 
@@ -570,6 +573,11 @@ def make_stick(kernel=None, stick=None, options=None):
     stick = stick or STICK
     with open(kernel, "rb") as f:
         data = f.read()
+    # Every x86 kernel that is booted passes here, and the laptop stick's: only
+    # the test build may hold its hooks.
+    marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
+    if marks and kernel != in_nvme_target(X86_KERNEL, "shellcrash"):
+        raise SystemExit(f"{kernel} carries the test build's {marks}")
     os.makedirs(OUT, exist_ok=True)
     disk = gpt_disk(fat32_volume(data, SECTORS - FIRST_LBA - 33 - 1, options))
     with open(stick, "wb") as f:
@@ -3135,6 +3143,263 @@ class Web:
         self.listener.close()
 
 
+# How long after a fault of `net` the shell may take to say so: under the
+# shortest deadline a request has (`lease`, 5 s; `ping` 10 s; user/src/net.rs).
+# Only the fetch step proves that the doorbell is looked at while a request
+# waits: a `ping` sleeps between its requests, and a fault that comes then is
+# found by the next one's signal to the doorbell.
+LOST_S = 4
+# How long a command that has nothing to wait for may take: under the shell's
+# wait for an address, 10 s.
+NO_WAIT_S = 5
+
+# What only the test build `shell-net-crash` may hold.
+CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
+
+
+def crash_marks(kind):
+    """Which of `CRASH_MARKS` the kernel of the NVMe kind `kind` carries, its
+    programs included."""
+    with open(in_nvme_target(X86_KERNEL, kind), "rb") as f:
+        image = f.read()
+    return [mark.decode() for mark in CRASH_MARKS if mark in image]
+
+
+def shell_restart_machine(case):
+    """`shell_net_machine` on the `shell-net-crash` kernel: `net` or `vnet` is
+    made to fault under the shell (docs/design-net-supervisor.md section 7)."""
+    machine = shell_net_machine()
+    command = [a.replace(nvme_file(STICK, "shellnet"), nvme_file(STICK, "shellcrash")) for a in machine["command"]]
+    assert command != machine["command"]
+    name, note = {
+        "net": ("x86-shell-net-restart", "`net` faults at the shell's prompt and under a fetch, and is restarted"),
+        "vnet": ("x86-shell-vnet-restart", "`vnet` faults at the shell's prompt and under a fetch, and is restarted"),
+        "giveup": ("x86-shell-net-giveup", "`net` faults six times and is given up on; files go on"),
+    }[case]
+    return dict(machine, name=name, command=command, kernel="shellcrash", runner=run_shell_restart, case=case,
+                note=note)
+
+
+def run_shell_restart(machine, name, log, timeout):
+    """One boot of `shell_restart_machine`."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    case = machine["case"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    random_bytes = random.Random(11).randbytes
+    old, one, two, slow = random_bytes(3_000), random_bytes(5_000), random_bytes(7_000), random_bytes(30_000)
+    ok = b"HTTP/1.1 200 OK\r\n"
+
+    def sized(body):
+        return ok + b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+    sent = [0]
+
+    def trickle():
+        yield ok + b"Content-Length: %d\r\n\r\n" % len(slow)
+        for at in range(0, len(slow), 1000):
+            time.sleep(0.5)
+            sent[0] += 1
+            yield slow[at:at + 1000]
+
+    web = Web({"/old": sized(old), "/one": sized(one), "/two": sized(two), "/slow": trickle})
+    at = f"http://10.0.2.2:{web.port}"
+    problems = []
+    who = "vnet" if case == "vnet" else "net"
+
+    def said(text):
+        return log_text(log).count(text)
+
+    def until(text, count):
+        return ([], ("wait", lambda: said(text) >= count))
+
+    def restarted(instance):
+        steps = [until(f"root: {who} restarted (instance {instance},", 1)]
+        # A new `vnet` is joined. For a new `net` nothing is waited for: it asks
+        # for its address again, and the shell's command waits for that.
+        if who == "vnet":
+            steps.append(until("root: net rewired", instance))
+        return steps
+
+    def crash(seconds):
+        return [([], f"lookup crash-{who}-{seconds}.test\r"), (["there is no such name", "> "], None)]
+
+    script = [
+        (["nacre shell; type help", "> "], "ping 10.0.2.2\r"),
+        (["4 of 4 answered", "> "], f"fetch {at}/old target\r"),
+        (["fetched 3000 bytes", "> "], None),
+    ]
+    wanted = {}
+    if case == "giveup":
+        for instance in range(1, 6):
+            script += crash(1) + restarted(instance)
+        # The last one comes under a ping: its session is lost, and there is
+        # no next instance to say so of.
+        script += crash(2) + [
+            ([], "ping 10.0.2.2\r"),
+            until("root: net given up after 5 restarts", 1),
+            (["the network is gone", "> "], "ping 10.0.2.2\r"), (["the network is gone", "> "], f"fetch {at}/one one\r"),
+            (["the network is gone", "> "], "write note still here\r"),
+            (["> "], "show note\r"),
+            (["still here", "> "], "files\r"),
+            (["  note  ", "  target  3000 bytes", "> "], None),
+        ]
+        wanted = {"target": old, "note": b"still here\n"}
+    else:
+        # At an idle prompt.
+        script += crash(1) + restarted(1) + [
+            ([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], f"fetch {at}/one one\r"),
+            (["fetched 5000 bytes", "> "], None),
+        ]
+        # Under a ping, which takes some seconds.
+        lost = "the network service was restarted; the command did not finish"
+        at_fault = {}
+
+        def fault(number):
+            """Waits for fault `number`, and notes when it came."""
+            def came():
+                if said(f"{who}: TEST BUILD: faulting now") < number:
+                    return False
+                at_fault.setdefault(number, time.monotonic())
+                return True
+            return ([], ("wait", came))
+
+        def soon(number):
+            """Right after the message: within `LOST_S` of the fault."""
+            def check():
+                took = time.monotonic() - at_fault[number]
+                if took > LOST_S:
+                    problems.append(f"the shell noticed fault {number} only after {took:.1f} s")
+                return True
+            return ([], ("wait", check))
+
+        if case == "net":
+            # Two seconds to type the command and open its session before the
+            # fault; the ping itself takes three.
+            script += crash(2) + [
+                ([], "ping 10.0.2.2\r"), fault(2), ([lost, "> "], None), soon(2),
+            ] + restarted(2) + [([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], None)]
+        # Under a fetch: the fault is asked for first, and comes while the
+        # server is still sending.
+        number = 3 if case == "net" else 2
+        faults = []
+        script += crash(6) + [
+            ([], f"fetch {at}/slow target\r"),
+            ([], ("wait", lambda: sent[0] >= 2)),
+            ([], ("wait", lambda: faults.append(said(f"{who}: TEST BUILD: faulting now")) or True)),
+            fault(number),
+        ]
+        if case == "net":
+            script += [([lost, "> "], None), soon(number)]
+        else:
+            script += [(["fetched 30000 bytes", "> "], None)]
+        script += restarted(number) + [
+            ([], f"fetch {at}/two two\r"), (["fetched 7000 bytes", "> "], "files\r"),
+            (["  one  5000 bytes", "  two  7000 bytes", "> "], None),
+        ]
+        wanted = {"target": slow if case == "vnet" else old, "one": one, "two": two}
+    text = ""
+    try:
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+    finally:
+        web.close()
+    problems += [problem] if problem else []
+    if case != "giveup" and faults != [2 if case == "net" else 1]:
+        problems.append(f"the second fault did not land under the fetch ({faults})")
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"saw '{wrong}'" for wrong in ("WRONG", "  .incoming-", "root: files restarted", "storage driver")
+                 if wrong in text]
+    # Never the other message. Looked for as it is written: `find` also takes
+    # a string with others in the middle, and one message holds the other so.
+    other = "the network service was restarted" if case == "giveup" else "the network is gone"
+    if other in text:
+        problems.append(f"saw '{other}'")
+    restarts = {"net": 3, "vnet": 2, "giveup": 5}[case]
+    # The doorbell of a session says that its instance is gone.
+    if case == "net" and text.count("net client: TEST BUILD: the doorbell answers Gone") < 2:
+        problems.append("a lost session's doorbell did not answer Gone")
+    if case == "vnet" and "the doorbell answers" in text:
+        problems.append("a session was taken for lost under a restart of `vnet`")
+    count = len(re.findall(r"root: (net|vnet) restarted \(instance", text))
+    if count != restarts:
+        problems.append(f"{count} restarts, not {restarts}")
+    free = re.findall(r"root: netroot has (\d+) slots free", text)
+    if len(free) != restarts or len(set(free)) != 1:
+        problems.append(f"netroot's free slots after the restarts: {free}")
+    # What was asked of the server, once each: nothing is sent again by the shell.
+    paths = sorted(r.split()[1].decode() for r in web.asked)
+    expected = {"net": ["/old", "/one", "/slow", "/two"], "vnet": ["/old", "/one", "/slow", "/two"],
+                "giveup": ["/old"]}[case]
+    if paths != sorted(expected):
+        problems.append(f"the server was asked for {paths}, not {sorted(expected)}")
+    if len(crash_marks("shellcrash")) != len(CRASH_MARKS):
+        problems.append("the test image lacks the marks the check of the other image looks for")
+    problems += check_memory(text, machine["ram"]) + host_check(disk)
+    for path, body in wanted.items():
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, path, body)]
+    if case == "net":
+        more, found = run_no_address(machine, command, log + ".quiet", timeout)
+        text += "\n===== no DHCP server =====\n" + more
+        problems += found
+    os.remove(disk)
+    return text, problems
+
+
+def run_no_address(machine, command, log, timeout):
+    """A boot of `command` on a network where nothing answers, and then with the
+    link taken down: what the shell says without an address, and how soon."""
+    at = command.index("-netdev") + 1
+    command = command[:at] + ["hubport,id=n0,hubid=0"] + command[at + 1:]
+    problems, started = [], []
+
+    def timed(typed, said, least, most):
+        def check():
+            took = time.monotonic() - started[-1]
+            if not least <= took <= most:
+                problems.append(f"without an address, '{said}' took {took:.1f} s")
+            return True
+        return [([], ("wait", lambda: started.append(time.monotonic()) or True)), ([], typed + "\r"),
+                ([said, "> "], None), ([], ("wait", check))]
+
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            monitor = Monitor(path, process)
+            script = [(["nacre shell; type help", "> "], None)]
+            # A URL that cannot be fetched, with no address to wait for.
+            script += timed("fetch https://10.0.2.2/ target", "https is not supported", 0, NO_WAIT_S)
+            # There is none: the wait is there.
+            script += timed("network", "this machine has no address yet", 9, 15)
+            script += [([], ("wait", lambda: monitor.command("set_link n0 off") or True)),
+                       (["net: link down"], None)]
+            script += timed("ping 10.0.2.2", "the network cable is out", 0, NO_WAIT_S)
+            problem = type_script(process, log, timeout, script=script)
+        except OSError as error:
+            problem = f"the monitor failed: {error}"
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    os.remove(log)
+    problems += [f"without an address: {problem}"] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    return text, problems + check_memory(text, machine["ram"])
+
+
 def run_shell_net(machine, name, log, timeout):
     """One boot of `shell_net_machine`, ended by killing QEMU as soon as the
     last file is there, and the host's look at the disk."""
@@ -3182,8 +3447,15 @@ def run_shell_net(machine, name, log, timeout):
         ("/head", "the server's answer does not come to the point"), ("/claims", "it is larger than 16 MiB"),
         ("/endless", "it is larger than 16 MiB"),
     ]
+    def files_ready():
+        """The shell's prompt does not wait for its file service, whose last
+        line at the start would land in the middle of the help text."""
+        with open(log, "rb") as f:
+            return re.search(rb"files: opened a pool [^\n]* sessions at most", f.read())
+
     script = [
-        (["nacre shell; type help", "> "], "help\r"),
+        (["nacre shell; type help", "> "], ("wait", files_ready)),
+        ([], "help\r"),
         (["fetch <url> <file>", "> "], None),
     ]
     # The address comes from DHCP, a moment after the prompt.
@@ -4266,7 +4538,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

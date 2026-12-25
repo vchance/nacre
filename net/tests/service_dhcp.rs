@@ -460,6 +460,8 @@ fn a_lease_past_its_end_is_no_address_even_with_the_link_down() {
     // Nothing runs the client's timers while the link is down.
     assert!(net.s.lease_info(net.now).is_none());
     let (n, _, root) = session(&mut net.s);
+    assert_eq!(net.s.lease_for(net.now, n, root), Err(Status::Down));
+    net.s.link(true);
     assert_eq!(net.s.lease_for(net.now, n, root), Err(Status::NoLease));
 }
 

@@ -1292,7 +1292,8 @@ impl Stack {
         if spec.roles == 0 {
             return Err(Status::Denied);
         }
-        self.lease_info(now).ok_or(Status::NoLease)
+        // Without a link none is on its way, which is what there is to say.
+        self.lease_info(now).ok_or(if self.link_up { Status::NoLease } else { Status::Down })
     }
 
     /// `RESOLVE`: the A records of `name` through the session's resolver.

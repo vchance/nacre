@@ -998,7 +998,8 @@ stage is the glue, all of it in `nacre_net::stack` so that it is host-tested
 - **`LEASE`** (7): the address, prefix, router, first two resolvers and
   seconds of lease left (`u32::MAX` for a static address). The grant must be
   one the session holds and must allow something (a grant of no roles gets
-  `Denied`). Remaining time is counted from when the stack applied the lease,
+  `Denied`). With no lease the answer is `NoLease`, or `Down` if the link is
+  down. Remaining time is counted from when the stack applied the lease,
   not from the exchange's start (a few milliseconds).
 - **Client library.** `Session::resolve(grant, name)`, `Session::lease(grant)`.
 - **Test.** `x86-net-dhcp-q35` (about 4 s): QEMU's user network gives

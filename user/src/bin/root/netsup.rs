@@ -596,6 +596,9 @@ fn restart_plan(
                         let name = if id == VNET { "vnet" } else { "net" };
                         let why = if counted { "after an end of kind" } else { "with vnet, after an end of kind" };
                         println!("root: {name} restarted (instance {instance}, {why} {how})");
+                        // Test build only: what a restart left in this table.
+                        #[cfg(feature = "net-crash-test")]
+                        println!("root: netroot has {} slots free", user::slots::free());
                         break;
                     }
                     // It did not start: a death of that instance, to the policy.

@@ -69,15 +69,20 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     }
     // The zeroing stick's driver includes the write build's; the serving
     // stick's has neither the zero mode nor its text.
-    let features: &[&str] = match (zero, write) {
-        (true, _) => &["--features", "nvme-zero"],
-        (false, true) => &["--features", "nvme-write"],
-        (false, false) => &[],
+    let mut features: Vec<&str> = match (zero, write) {
+        (true, _) => vec!["--features", "nvme-zero"],
+        (false, true) => vec!["--features", "nvme-write"],
+        (false, false) => vec![],
     };
+    // The test kernel whose network services fault when asked
+    // (docs/design-net-supervisor.md): in no other build.
+    if env::var_os("CARGO_FEATURE_SHELL_NET_CRASH").is_some() {
+        features.extend(["--features", "net-crash-test"]);
+    }
     let status = Command::new(env::var("CARGO").unwrap())
         .current_dir(root)
         .args(["build"])
-        .args(features)
+        .args(&features)
         .args([
             "--release",
             "--package",
