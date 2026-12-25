@@ -92,6 +92,12 @@ pub const PROBE_BADGE: u64 = client_badge(0x7fff_fffe);
 /// and each holds one of the driver's places until released.
 pub const FIRST_START_BADGES: [u64; 3] = [CLIENT_BADGE, FIRST_FILES_BADGE, PROBE_BADGE];
 
+/// The badge of the one client of `usbdisk` that may write
+/// (`docs/design-usb.md` 7.6): the report saver's, `usbfat`'s. Only the root
+/// task can make a capability that carries it, and every instance of the
+/// report saver has the same, released between two of them.
+pub const WRITER_BADGE: u64 = client_badge(0x7fff_fffd);
+
 /// Whether a call uses the session's buffer, and so only the client that
 /// opened the session may make it. `INFO`, `RANGE` and the rest name no
 /// buffer: a client reads the disk's size before it opens its session.

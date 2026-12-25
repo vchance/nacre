@@ -141,6 +141,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         "gpt",
         "store",
         "report",
+        "usb",
+        "usbstor",
+        "xhci",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
     }

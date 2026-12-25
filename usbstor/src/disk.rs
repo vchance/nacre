@@ -140,6 +140,25 @@ pub enum Outcome {
     Unknown,
 }
 
+/// In every image that holds code that can send a `WRITE`, and in no other:
+/// what the boot scripts look for to tell the write build apart.
+#[cfg(feature = "write")]
+static WRITE_MARK: &str = "nacre-usbstor: this image can send WRITE(10) to a stick";
+
+/// Why [`Disk::write_from`] did not write everything. `done` blocks from the
+/// first were reported written; nothing after the piece that failed was sent.
+#[cfg(feature = "write")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FromError {
+    /// The source could not give a piece: nothing of that piece was sent.
+    Source {
+        /// Blocks written before it.
+        done: u64,
+    },
+    /// A write failed.
+    Write(WriteError),
+}
+
 /// A write that did not finish.
 #[cfg(feature = "write")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -883,6 +902,65 @@ impl<P: Pipe> Disk<P> {
     /// durable before [`Disk::flush`].
     #[cfg(feature = "write")]
     pub fn write(&mut self, block: u64, data: &[u8]) -> Result<(), WriteError> {
+        self.write_within(block, data, CALL_BUDGET_NS)
+    }
+
+    /// Writes `bytes` bytes from `block` in pieces of `bounce`'s size, as one
+    /// call that must be over at `deadline` (the pipe's clock). `fill` gives
+    /// the bytes at an offset of the whole. It fills `bounce` wholly or says
+    /// `false`, and a piece is sent only after it was given whole: a source
+    /// that goes away in the middle puts nothing partly given on the medium.
+    /// The whole range is checked before the first piece.
+    #[cfg(feature = "write")]
+    pub fn write_from(
+        &mut self,
+        block: u64,
+        bytes: usize,
+        bounce: &mut [u8],
+        deadline: u64,
+        mut fill: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Result<(), FromError> {
+        let none = |error| {
+            FromError::Write(WriteError {
+                done: 0,
+                outcome: Outcome::NotDone,
+                error,
+            })
+        };
+        let info = self.running().map_err(none)?;
+        let size = info.block_size as usize;
+        let piece = bounce.len() / size * size;
+        if piece == 0 || !bytes.is_multiple_of(size) {
+            return Err(none(Error::BadBuffer));
+        }
+        let count = (bytes / size) as u64;
+        if block.checked_add(count).is_none_or(|end| end > info.blocks) {
+            return Err(none(Error::OutOfRange));
+        }
+        let mut done = 0;
+        while done < bytes {
+            let length = (bytes - done).min(piece);
+            let part = bounce.get_mut(..length).ok_or_else(|| none(Error::BadBuffer))?;
+            let blocks = (done / size) as u64;
+            if !fill(done, part) {
+                return Err(FromError::Source { done: blocks });
+            }
+            let left = deadline.saturating_sub(self.pipe.now_ns());
+            self.write_within(block + blocks, part, left).map_err(|mut e| {
+                e.done += blocks;
+                FromError::Write(e)
+            })?;
+            done += length;
+        }
+        Ok(())
+    }
+
+    /// As [`Disk::write`], as part of a call that has `budget_ns` left. A
+    /// command is sent only with its whole time and the recovery's reserve
+    /// left; else the answer is [`Error::TimedOut`], nothing of it sent.
+    #[cfg(feature = "write")]
+    pub fn write_within(&mut self, block: u64, data: &[u8], budget_ns: u64) -> Result<(), WriteError> {
+        core::hint::black_box(WRITE_MARK.as_ptr());
         let none = |error| WriteError {
             done: 0,
             outcome: Outcome::NotDone,
@@ -894,7 +972,7 @@ impl<P: Pipe> Disk<P> {
             return Err(none(Error::WriteProtected));
         }
         let size = info.block_size as usize;
-        let times = self.times();
+        let times = self.times_within(budget_ns);
         if info.flush.is_none() && !self.dirty && !self.tainted && !data.is_empty() {
             self.probe_flush(info.lun, times).map_err(none)?;
         }

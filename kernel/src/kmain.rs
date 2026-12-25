@@ -38,8 +38,10 @@ compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options 
 compile_error!("usb is an x86-64 kernel of its own: not with shell, scale, block, net, nvme-report or nvme-zero");
 #[cfg(all(feature = "shell-files", any(not(target_arch = "x86_64"), feature = "block", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("shell-files is an x86-64 kernel of its own: not with block, scale, nvme-report, nvme-zero or net");
-#[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "usb", feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
-compile_error!("usb-write is, until usbdisk exists, an x86-64 test kernel of its own: not with usb, shell, scale, block, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
+compile_error!("usb-write is x86-64 only, with usb or alone: not with shell, scale, block, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "usb-write", feature = "usb-restart-test"))]
+compile_error!("the USB restart test kills and hangs its programs: never in the write build");
 #[cfg(all(feature = "shell-net-crash", any(feature = "nvme-write", feature = "nvme-zero")))]
 compile_error!("shell-net-crash is a test kernel: never with nvme-write or nvme-zero");
 #[cfg(all(feature = "igb", any(not(target_arch = "x86_64"), not(any(feature = "net-service", feature = "shell-net")))))]
@@ -123,14 +125,20 @@ mod programs {
     /// The write build's test of `usbfat` on a virtio-blk disk
     /// (docs/design-usb.md stage U8), with the root task's program again as a
     /// sender.
-    #[cfg(all(feature = "usb-write", not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service"))))]
+    #[cfg(all(feature = "usb-write", not(any(feature = "usb", feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service"))))]
     pub const IMAGES: [(&str, &[u8]); 3] =
         [("block", program!("block")), ("usbfat", program!("usbfat")), ("sender", program!("root"))];
     /// The USB controller's driver (docs/design-usb.md stages U4 and U5) and
     /// the class driver for sticks: the root task claims the controller, lists
     /// its devices and reads a stick on the port it names.
-    #[cfg(all(feature = "usb", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    #[cfg(all(feature = "usb", not(any(feature = "usb-write", feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
     pub const IMAGES: [(&str, &[u8]); 2] = [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk"))];
+    /// The write build of the USB stack (stage U8): the same two, `usbdisk`
+    /// able to write for one client, and `usbfat`, which is to be that client
+    /// and is not started yet.
+    #[cfg(all(feature = "usb", feature = "usb-write", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    pub const IMAGES: [(&str, &[u8]); 3] =
+        [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk")), ("usbfat", program!("usbfat"))];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service", feature = "usb", feature = "usb-write")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [

@@ -1527,4 +1527,108 @@ mod writes {
         assert_eq!(Cdb::write(1 << 32, 1).bytes()[0], opcode::WRITE_16);
         assert_eq!(Cdb::write(5, 1).bytes()[0], opcode::WRITE_10);
     }
+
+    /// A source that gives the whole data, and counts what it was asked for;
+    /// from the `fails`th piece on it is gone, having given half of it.
+    fn source<'a>(data: &'a [u8], fails: usize, asked: &'a mut usize) -> impl FnMut(usize, &mut [u8]) -> bool + 'a {
+        move |at, part| {
+            *asked += 1;
+            if *asked >= fails {
+                let half = part.len() / 2;
+                part[..half].copy_from_slice(&data[at..at + half]);
+                return false;
+            }
+            part.copy_from_slice(&data[at..at + part.len()]);
+            true
+        }
+    }
+
+    fn deadline(d: &mut Disk<Fake>, left: u64) -> u64 {
+        d.pipe().clock + left
+    }
+
+    #[test]
+    fn a_write_in_pieces_sends_each_piece_once() {
+        let mut d = small();
+        let data = pattern(20);
+        let (mut asked, mut bounce) = (0, [0; 4096]);
+        let by = deadline(&mut d, CALL_BUDGET_NS);
+        d.write_from(3, data.len(), &mut bounce, by, source(&data, 99, &mut asked)).unwrap();
+        assert_eq!((asked, count(&mut d, opcode::WRITE_10)), (3, 3));
+        assert!(written(&mut d, 3, &data));
+    }
+
+    /// Nothing of a piece that was not given whole is sent: neither the half
+    /// that arrived nor what an earlier piece left in the bounce buffer.
+    #[test]
+    fn a_source_that_goes_away_sends_nothing_of_that_piece() {
+        for fails in 1..=3 {
+            let mut d = small();
+            let data = pattern(20);
+            let (mut asked, mut bounce) = (0, [0xee; 4096]);
+            let by = deadline(&mut d, CALL_BUDGET_NS);
+            let given = (fails - 1) * 8;
+            let got = d.write_from(3, data.len(), &mut bounce, by, source(&data, fails, &mut asked));
+            assert_eq!(got, Err(FromError::Source { done: given as u64 }));
+            assert_eq!(count(&mut d, opcode::WRITE_10), fails - 1);
+            assert_eq!(asked, fails, "the source was asked again");
+            assert!(written(&mut d, 3, &data[..given * 512]));
+            let rest = (3 + given) * 512;
+            let untouched = small().pipe().view(0);
+            assert!(d.pipe().view(0)[rest..] == untouched[rest..], "a partly given piece reached the stick");
+        }
+    }
+
+    #[test]
+    fn a_range_that_leaves_the_disk_writes_nothing_of_itself() {
+        let mut d = small();
+        let data = pattern(20);
+        let (mut asked, mut bounce) = (0, [0; 4096]);
+        let by = deadline(&mut d, CALL_BUDGET_NS);
+        let got = d.write_from(50, data.len(), &mut bounce, by, source(&data, 99, &mut asked));
+        let not = WriteError { done: 0, outcome: Outcome::NotDone, error: Error::OutOfRange };
+        assert_eq!(got, Err(FromError::Write(not)));
+        assert!(d.pipe().ran.is_empty() && asked == 0);
+    }
+
+    #[test]
+    fn a_failed_piece_ends_the_write_and_nothing_is_repeated() {
+        let mut d = small();
+        d.pipe().fault(opcode::WRITE_10, Fault::CswEmpty(0));
+        d.pipe().fault(opcode::WRITE_10, Fault::Sense(3, 0x0c, 0));
+        let data = pattern(20);
+        let (mut asked, mut bounce) = (0, [0; 4096]);
+        let by = deadline(&mut d, CALL_BUDGET_NS);
+        let Err(FromError::Write(e)) = d.write_from(3, data.len(), &mut bounce, by, source(&data, 99, &mut asked)) else {
+            panic!("the write passed");
+        };
+        assert_eq!((e.done, e.outcome, e.error), (8, Outcome::Unknown, Error::Medium(11)));
+        assert_eq!((asked, count(&mut d, opcode::WRITE_10)), (2, 2));
+    }
+
+    #[test]
+    fn a_write_ends_in_its_call_and_sends_nothing_without_the_time() {
+        let mut d = small();
+        let data = pattern(20);
+        let (mut asked, mut bounce) = (0, [0; 4096]);
+        let least = COMMAND_PATIENCE_NS + RECOVERY_RESERVE_NS;
+        let by = deadline(&mut d, least - 1);
+        let Err(FromError::Write(e)) = d.write_from(0, data.len(), &mut bounce, by, source(&data, 99, &mut asked)) else {
+            panic!("the write passed");
+        };
+        assert_eq!((e.done, e.outcome, e.error), (0, Outcome::NotDone, Error::TimedOut));
+        assert_eq!(count(&mut d, opcode::WRITE_10), 0);
+        // Each transfer takes two seconds: the pieces share one budget.
+        let mut d = small();
+        let data = pattern(64);
+        d.pipe().slow = 2_000_000_000;
+        let by = deadline(&mut d, CALL_BUDGET_NS);
+        let before = d.pipe().clock;
+        let Err(FromError::Write(e)) = d.write_from(0, data.len(), &mut bounce, by, source(&data, 99, &mut asked)) else {
+            panic!("the write passed");
+        };
+        assert_eq!((e.outcome, e.error), (Outcome::NotDone, Error::TimedOut));
+        assert!(e.done > 0 && e.done < 64 && e.done % 8 == 0, "{}", e.done);
+        assert!(d.pipe().clock - before <= CALL_BUDGET_NS);
+    }
 }
