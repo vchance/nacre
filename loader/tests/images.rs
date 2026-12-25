@@ -16,6 +16,8 @@ fn build(target: &str, flags: &str) -> PathBuf {
     let status = Command::new(env!("CARGO"))
         .current_dir(root)
         .args(["build", "--release", "--package", "user", "--bins"])
+        // `usbfat` is in no other build, and is to parse and plan as the rest.
+        .args(["--features", "usb-write"])
         .args(["--target", target, "--target-dir"])
         .arg(&target_dir)
         .env_remove("RUSTFLAGS")

@@ -430,7 +430,8 @@ fn attach() -> Result<Session, Stop> {
         .map_err(|_| Stop::Failed("xhci does not answer"))?;
     match answer.label {
         link::OK => {}
-        link::AGAIN => return Err(Stop::Again),
+        // `FULL`: no memory for the pools yet.
+        link::AGAIN | link::FULL => return Err(Stop::Again),
         _ => return Err(Stop::Failed("xhci refused the session")),
     }
     // The pools are `xhci`'s memory, lent with the answer.

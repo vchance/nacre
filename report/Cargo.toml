@@ -1,0 +1,14 @@
+[package]
+name = "nacre-report"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "What usbfat does with a report (docs/design-usb.md 4.2 (4), stage U8). No unsafe, no system calls, no_std with alloc."
+
+[dependencies]
+nacre-blk = { path = "../blk" }
+# Never with `own-volume`: a report is only ever a new file.
+nacre-fat = { path = "../fat" }
+
+[lib]
+bench = false

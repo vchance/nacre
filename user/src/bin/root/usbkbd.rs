@@ -11,7 +11,7 @@
 //! held.
 
 use console::protocol::{Chunk, Reply, Request};
-use nacre_supervise::{Action, Supervisor};
+use nacre_supervise::usbstick::{Next, Stick};
 use nacre_usb::hid::RESET;
 use user::link::usb::{
     disk::{AGAIN, READY},
@@ -61,14 +61,20 @@ pub(super) struct KeyboardPort {
     /// The console's endpoint with the badge that may send `KEYS`.
     console: u64,
     alive: u64,
-    policy: Supervisor<1>,
+    /// What counts as a failure and when the record is clean again: the rule
+    /// of the stick's port (`nacre_supervise::usbstick`).
+    record: Stick,
+    /// The connection the driver that serves or starts was bound on, and
+    /// whether this instance of `xhci` has had one.
+    connection: u32,
+    typed: bool,
     running: Option<Running>,
     badge: u64,
     bind_at: u64,
     again: u64,
-    /// The generation of a keyboard its driver cannot serve: left alone until
-    /// it is listed anew.
-    refused: Option<u32>,
+    /// The connection whose keyboard was last said to be one that cannot be
+    /// served.
+    told: Option<u32>,
     look_at: u64,
     missed: u32,
     /// A failure that is not yet made good.
@@ -81,12 +87,14 @@ impl KeyboardPort {
             port,
             console,
             alive: create_notification(BUDGET).map_err(|_| "no notification")?,
-            policy: super::supervise::policy()?,
+            record: Stick::new().ok_or("no policy")?,
+            connection: 0,
+            typed: false,
             running: None,
             badge: 0x4b00_0000,
             bind_at: 0,
             again: AGAIN_NS,
-            refused: None,
+            told: None,
             look_at: 0,
             missed: 0,
             failed_at: None,
@@ -100,6 +108,22 @@ impl KeyboardPort {
     /// The domain of the driver that runs or starts.
     pub(super) fn domain(&self) -> Option<u64> {
         self.running.as_ref().map(|r| r.domain)
+    }
+
+    /// A new controller's driver.
+    pub(super) fn new_instance(&mut self) {
+        self.record.new_instance();
+        self.typed = false;
+        self.bind_at = 0;
+    }
+
+    /// The controller's driver ended with DMA faults: `true` if the port is to
+    /// be turned off for it.
+    pub(super) fn faulted(&mut self) -> bool {
+        self.typed && {
+            let next = self.record.faulted(clock());
+            self.counted(next)
+        }
     }
 
     pub(super) fn ended(&self) -> bool {
@@ -122,7 +146,6 @@ impl KeyboardPort {
             .iter()
             .map(|&w| Record::from_words(w))
             .find(|r| r.port == self.port && r.verdict == verdict::KEYBOARD)
-            .filter(|r| self.refused != Some(r.generation))
     }
 
     /// When [`KeyboardPort::tick`] is next to be called.
@@ -146,6 +169,11 @@ impl KeyboardPort {
         bit: u64,
     ) -> Result<bool, &'static str> {
         let now = clock();
+        if let Some(record) = self.wanted(records)
+            && self.record.listed(record.connection)
+        {
+            (self.failed_at, self.bind_at, self.again) = (None, 0, AGAIN_NS);
+        }
         if self.running.is_none() {
             if let Some(record) = self.wanted(records)
                 && now >= self.bind_at
@@ -192,7 +220,7 @@ impl KeyboardPort {
                 self.missed = 0;
                 let _ = wait_until(self.alive, 0, clock());
                 self.look_at = clock().saturating_add(BEAT_NS);
-                self.policy.ready(0, clock());
+                self.record.ready(clock());
                 println!("root: usb: port {}: the keyboard types", self.port);
                 if let Some(at) = self.failed_at.take() {
                     println!("root: usb: typing again {} ms after the failure was noticed", (clock() - at) / 1_000_000);
@@ -203,13 +231,12 @@ impl KeyboardPort {
                 self.later();
             }
             Some(_) => {
-                self.refused = self.running.as_ref().map(|r| r.generation);
+                if self.told != Some(self.connection) {
+                    println!("root: usb: port {}: this keyboard cannot be served", self.port);
+                    self.told = Some(self.connection);
+                }
                 self.end(xhci)?;
-                println!(
-                    "root: usb: port {}: this keyboard cannot be served; it is left alone until it is taken out and \
-                     put back",
-                    self.port
-                );
+                return self.failed(xhci);
             }
             None => {
                 println!("root: usb: port {}: the keyboard's driver ended as it started", self.port);
@@ -220,38 +247,39 @@ impl KeyboardPort {
         Ok(false)
     }
 
-    /// The list was read whole: `records` is what there is. `over`: the driver
-    /// has ended. `true` as for [`KeyboardPort::tick`].
+    /// The list was read whole: `records` is what there is. A driver that has
+    /// ended, or whose keyboard is gone, is ended. `true` as for
+    /// [`KeyboardPort::tick`].
     pub(super) fn listed(&mut self, xhci: &Xhci, records: &[[u64; 4]]) -> Result<bool, &'static str> {
-        // Only a keyboard that typed can have left. One that is still starting
-        // may have been bound on a record of before the reset that follows a
-        // driver's end: its report says how it went, and the failures stand.
+        // One that is still starting says itself how it went.
         let Some(generation) = self.running.as_ref().filter(|r| r.starting.is_none()).map(|r| r.generation) else {
             return Ok(false);
         };
-        let there = records.iter().any(|&w| Record::from_words(w).generation == generation);
-        if !there {
-            // Taken out: it releases what it held and ends by itself.
+        let gone = !records.iter().any(|&w| Record::from_words(w).generation == generation);
+        if !gone && !self.ended() {
+            return Ok(false);
+        }
+        // Another connection's keyboard is there: the one that was bound was
+        // taken out, and there is nothing to count.
+        let taken = self.wanted(records).is_some_and(|r| r.connection != self.connection);
+        if gone {
+            // It releases what it held and ends by itself.
             let domain = self.domain().unwrap_or(0);
             let give_up = clock().saturating_add(LEFT_NS);
             while !ended(domain) && clock() < give_up {
                 sleep(10_000_000);
             }
-            self.end(xhci)?;
             println!("root: usb: port {}: the keyboard left", self.port);
-            // The next one starts with a clean record.
-            self.policy = super::supervise::policy()?;
-            self.failed_at = None;
-            self.again = AGAIN_NS;
-            self.bind_at = 0;
+        } else {
+            println!("root: usb: port {}: the keyboard's driver ended", self.port);
+        }
+        self.end(xhci)?;
+        if taken {
             return Ok(false);
         }
-        if self.ended() {
-            println!("root: usb: port {}: the keyboard's driver ended", self.port);
-            self.end(xhci)?;
-            return self.failed(xhci);
-        }
-        Ok(false)
+        // Reset or taken out, it is one failure of its keyboard, which the
+        // next connection does not inherit.
+        self.failed(xhci)
     }
 
     fn later(&mut self) {
@@ -259,24 +287,31 @@ impl KeyboardPort {
         self.again = (self.again * 2).min(AGAIN_MOST_NS);
     }
 
-    /// Counts a failure: when to start the next one. At the limit the port is
-    /// turned off, and `true` said.
-    fn failed(&mut self, xhci: &Xhci) -> Result<bool, &'static str> {
+    /// Takes what the record says of a failure: `true` if the port is to be
+    /// turned off.
+    fn counted(&mut self, next: Next) -> bool {
         self.failed_at.get_or_insert(clock());
-        if let Action::Restart { not_before_ns, .. } = self.policy.died(0, clock())[0] {
+        if let Next::Retry(not_before_ns) = next {
             self.bind_at = not_before_ns;
-            self.policy.started(0);
-            return Ok(false);
+            return false;
         }
         println!(
             "root: usb: port {}: turned off: the keyboard's driver failed too often; take the keyboard out, wait a few \
              seconds and put it back to try again",
             self.port
         );
-        xhci.call(PORT_OFF, u64::from(self.port))?;
-        self.policy = super::supervise::policy()?;
         self.failed_at = None;
-        Ok(true)
+        true
+    }
+
+    /// Counts a failure, and turns the port off at the limit: `true` then.
+    fn failed(&mut self, xhci: &Xhci) -> Result<bool, &'static str> {
+        let next = self.record.failed(clock());
+        let off = self.counted(next);
+        if off {
+            xhci.call(PORT_OFF, u64::from(self.port))?;
+        }
+        Ok(off)
     }
 
     fn start(
@@ -289,6 +324,8 @@ impl KeyboardPort {
     ) -> Result<(), &'static str> {
         self.badge += 1;
         let badge = self.badge;
+        self.connection = record.connection;
+        self.typed = true;
         let device = u64::from(record.port) | u64::from(record.generation) << 32;
         let answered = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
         let place = match answered.label {
@@ -330,6 +367,7 @@ impl KeyboardPort {
         };
         let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
         domain_notify(domain, changed, bit).map_err(|_| "could not ask to be told of usbkbd's end")?;
+        self.record.started();
         self.running = Some(Running {
             generation: record.generation,
             domain,

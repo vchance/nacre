@@ -383,6 +383,8 @@ fn serve(
     // Calls were left over from the last pass.
     let mut backlog = false;
     let mut sessions = Sessions::new(space, BELL);
+    // The first sign of life: the root task asks nothing before it.
+    let _ = signal(CHANGED);
     loop {
         let more = due && {
             let mut changed = false;
@@ -391,7 +393,7 @@ fn serve(
                 BusEvent::Failed { port, why } => log.line(format_args!("port {port}: no device listed: {why:?}")),
                 BusEvent::PortOff(port) => {
                     log.line(format_args!(
-                        "port {port}: turned off after five failures or returns in a minute; take the device out, \
+                        "port {port}: turned off after too many failures or returns; take the device out, \
                          wait a few seconds and put it back to try again"
                     ));
                     changed = true;
@@ -404,10 +406,20 @@ fn serve(
                     sessions.event(event)
                 }
             });
+            // A slot the controller will not disable keeps its memory until the
+            // controller is reset, which is the next instance's start.
+            let again = match again {
+                Ok(again) if !bus.quarantined() => Ok(again),
+                Ok(_) => Err(None),
+                Err(dead) => Err(Some(dead)),
+            };
             let again = match again {
                 Ok(again) => again,
                 Err(dead) => {
-                    println!("xhci: the controller is given up: {dead:?}");
+                    match dead {
+                        Some(dead) => println!("xhci: the controller is given up: {dead:?}"),
+                        None => println!("xhci: a slot could not be disabled; ending, to have the controller reset"),
+                    }
                     // Its class drivers are told, with what they asked.
                     let stopped = bus.abandon(|event| sessions.event(event));
                     match halt(machine, caps) {
@@ -638,6 +650,7 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
             configuration: info.configuration,
             sequence,
             faults: info.faults,
+            connection: bus.connections(id.port),
             verdict: verdict::NONE,
             interface: 0,
         };

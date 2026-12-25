@@ -414,6 +414,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacre-report"
+version = "0.1.0"
+dependencies = [
+ "nacre-blk",
+ "nacre-fat",
+]
+
+[[package]]
 name = "nacre-store"
 version = "0.1.0"
 dependencies = [
@@ -856,6 +864,7 @@ dependencies = [
  "nacre-igb",
  "nacre-net",
  "nacre-nvme",
+ "nacre-report",
  "nacre-store",
  "nacre-supervise",
  "nacre-usb",
