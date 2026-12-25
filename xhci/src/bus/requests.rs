@@ -201,7 +201,9 @@ impl Bus<'_> {
                 expired: false,
             });
             self.ring(hw, slot_id, dci);
+            self.store.devices[device].used |= 1 << grant;
         } else {
+            self.store.devices[device].used |= 1 << grant;
             self.dirty = true;
         }
         self.store.sequence += 1;
@@ -285,6 +287,7 @@ impl Bus<'_> {
         let dev = &mut self.store.devices[device];
         if let Ep0::Active(control) = dev.ep0 {
             dev.ep0 = Ep0::Recover(control, Status::Cancelled, Recover::Stop);
+            dev.tries0 = 0;
         }
     }
 
@@ -325,28 +328,31 @@ impl Bus<'_> {
             self.begin_stop(device, run.pipe, None);
             return;
         }
-        let asked = |s: &Slot| {
-            s.run.is_none()
-                && self.on_device(usize::from(s.session), device)
-                && matches!(s.request, Request::Clear { .. } | Request::Cancel { .. })
-        };
-        let Some(index) = self.oldest(asked) else {
-            return;
-        };
-        let Some(slot) = self.store.requests[index] else {
-            return;
-        };
-        let find = |bus: &Self, address: u8| {
-            let dci = context::dci(address);
-            let pipes = &bus.store.devices[device].pipes;
-            (0..PIPES).find(|&n| pipes[n].is_some_and(|p| p.dci == dci))
-        };
-        match slot.request {
-            Request::Cancel { endpoint: 0 } => {
-                if self.controlling(device) == Some(slot.session) {
-                    // Answered once the transfer is off the ring.
-                    self.stop_control(device);
-                } else {
+        // Until one needs the controller or none is left: what is answered
+        // here brings no event to come back for the next.
+        for _ in 0..REQUESTS {
+            let Some(index) = self.oldest(|s| {
+                s.run.is_none()
+                    && self.on_device(usize::from(s.session), device)
+                    && matches!(s.request, Request::Clear { .. } | Request::Cancel { .. })
+            }) else {
+                return;
+            };
+            let Some(slot) = self.store.requests[index] else {
+                return;
+            };
+            let find = |bus: &Self, address: u8| {
+                let dci = context::dci(address);
+                let pipes = &bus.store.devices[device].pipes;
+                (0..PIPES).find(|&n| pipes[n].is_some_and(|p| p.dci == dci))
+            };
+            match slot.request {
+                Request::Cancel { endpoint: 0 } => {
+                    if self.controlling(device) == Some(slot.session) {
+                        // Answered once the transfer is off the ring.
+                        self.stop_control(device);
+                        return;
+                    }
                     while let Some(other) = self.oldest(|s| {
                         s.run.is_none()
                             && s.session == slot.session
@@ -356,35 +362,38 @@ impl Bus<'_> {
                     }
                     self.answer(index, Status::Ok, 0, sink);
                 }
-            }
-            Request::Cancel { endpoint } => match find(self, endpoint) {
-                Some(n) if self.oldest(|s| on_pipe(s, device, n as u8)).is_some() => {
-                    self.begin_stop(device, n as u8, Some(index as u16));
-                }
-                _ => self.answer(index, Status::Ok, 0, sink),
-            },
-            Request::Clear { endpoint } => {
-                let Some(n) = find(self, endpoint) else {
-                    self.answer(index, Status::Cancelled, 0, sink);
-                    return;
-                };
-                self.mark_taken(index, device);
-                let dev = &mut self.store.devices[device];
-                if let Some(p) = &mut dev.pipes[n] {
-                    let step = if p.state == PipeState::Halted {
-                        Step::Unhalt
-                    } else {
-                        Step::Stop
+                Request::Cancel { endpoint } => match find(self, endpoint) {
+                    Some(n) if self.oldest(|s| on_pipe(s, device, n as u8)).is_some() => {
+                        self.begin_stop(device, n as u8, Some(index as u16));
+                        return;
+                    }
+                    _ => self.answer(index, Status::Ok, 0, sink),
+                },
+                Request::Clear { endpoint } => {
+                    let Some(n) = find(self, endpoint) else {
+                        self.answer(index, Status::Cancelled, 0, sink);
+                        continue;
                     };
-                    p.state = PipeState::Busy;
-                    dev.job = Some(Job::Clear {
-                        pipe: n as u8,
-                        request: index as u16,
-                        step,
-                    });
+                    self.mark_taken(index, device);
+                    let dev = &mut self.store.devices[device];
+                    if let Some(p) = &mut dev.pipes[n] {
+                        let step = if p.state == PipeState::Halted {
+                            Step::Unhalt
+                        } else {
+                            Step::Stop
+                        };
+                        p.state = PipeState::Busy;
+                        dev.tries = 0;
+                        dev.job = Some(Job::Clear {
+                            pipe: n as u8,
+                            request: index as u16,
+                            step,
+                        });
+                    }
+                    return;
                 }
+                _ => return,
             }
-            _ => {}
         }
     }
 
@@ -395,6 +404,7 @@ impl Bus<'_> {
         let dev = &mut self.store.devices[device];
         if let Some(Some(p)) = dev.pipes.get_mut(usize::from(pipe)) {
             p.state = PipeState::Busy;
+            dev.tries = 0;
             dev.job = Some(Job::Stop {
                 pipe,
                 step: Step::Stop,
@@ -480,6 +490,7 @@ impl Bus<'_> {
                         p.state = PipeState::Busy;
                     }
                 }
+                dev.tries = 0;
                 dev.job = Some(Job::Select {
                     request: index as u16,
                     grant,
@@ -576,6 +587,15 @@ impl Bus<'_> {
             code::STOPPED_SHORT => partial(residual.min(run.asked)),
             code::STOPPED_NO_LENGTH => {}
             error => {
+                // A stall, a babble and the two bus errors halt the endpoint
+                // (4.10.2). For any other the output context must say that it
+                // runs no more, or only Disable Slot makes sure of it.
+                if !matches!(error, code::STALL | code::BABBLE | 4 | 36)
+                    && !matches!(self.endpoint_state(hw, device, dci), 2 | 4)
+                {
+                    self.restart_device(hw, device, sink);
+                    return;
+                }
                 self.answer(index, status_of(error), bytes, sink);
                 // The controller has halted the endpoint and writes no more.
                 self.answer_pipe(device, n as u8, None, sink);

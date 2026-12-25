@@ -70,6 +70,10 @@ jobs:
       # builds; the line above has the read-only one.
       - name: NVMe command gate, write build
         run: cargo test -p nacre-nvme --features write
+      # docs/design-usb.md stage U5: a fake stick and a hostile one. The line
+      # above has the read-only build.
+      - name: USB mass storage, write build
+        run: cargo test -p nacre-usbstor --features write
       - name: ring unit and property tests
         run: cargo ring-test
       - name: virtio transport and queue tests
@@ -187,7 +191,7 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         run: python3 scripts/unsafe-lines.py --max 10.0
       - name: Host crates
-        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-usb -p nacre-xhci --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-usb -p nacre-xhci -p nacre-usbstor --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets
         run: |
           for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do

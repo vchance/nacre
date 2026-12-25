@@ -20,6 +20,50 @@ pub(super) const PIPES: usize = 6;
 pub(super) const GRANTS: usize = nacre_usb::INTERFACES_MAX;
 /// How long a control transfer may take (`docs/design-usb.md` 6.3).
 const CONTROL_NS: u64 = 5_000_000_000;
+/// Answers other than success that a stop or a recovery takes before the
+/// device is given up.
+const TRIES: u8 = 3;
+
+/// Endpoint states of an output endpoint context (6.2.3).
+mod state {
+    pub const RUNNING: u32 = 1;
+    pub const HALTED: u32 = 2;
+    pub const STOPPED: u32 = 3;
+    pub const ERROR: u32 = 4;
+}
+
+/// What makes an endpoint quiet, after a command for that ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    Reset,
+    Stop,
+    /// It runs no more: it may be moved past what was queued, or dropped.
+    Dequeue,
+    /// Set TR Dequeue Pointer succeeded.
+    Done,
+    /// Only Disable Slot can end it.
+    GiveUp,
+}
+
+/// `state` is what the output context says, read after the command's answer. A
+/// refusal (Context State Error) says only that the state was another: a Stop
+/// that came before the controller had seen the doorbell finds it running
+/// still.
+fn after(command: Command, code: u8, state: u32) -> Next {
+    match (command, code) {
+        (Command::ResetEndpoint { .. } | Command::StopEndpoint { .. }, code::SUCCESS) => {
+            Next::Dequeue
+        }
+        (Command::SetDequeue { .. }, code::SUCCESS) => Next::Done,
+        (_, code::CONTEXT_STATE) => match state {
+            state::RUNNING => Next::Stop,
+            state::HALTED => Next::Reset,
+            state::STOPPED | state::ERROR => Next::Dequeue,
+            _ => Next::GiveUp,
+        },
+        _ => Next::GiveUp,
+    }
+}
 
 /// The pages of a device in the shared memory.
 pub(super) const OUTPUT: usize = 0;
@@ -82,8 +126,8 @@ pub(super) struct Control {
     /// Bytes asked, and of them in the first data TRB.
     asked: u32,
     len0: u32,
-    /// Bytes moved.
-    got: u32,
+    /// Bytes moved, as far as an event has said.
+    got: Option<u32>,
     deadline: u64,
 }
 
@@ -164,6 +208,14 @@ pub(super) struct Device {
     pub job: Option<Job>,
     pub grants: [Option<Session>; GRANTS],
     pub info: Option<DeviceInfo>,
+    /// Endpoint 0's packet size.
+    pub packet0: u16,
+    /// Grants whose sessions have asked something: a bit each.
+    pub used: u16,
+    /// Commands of the present stop or recovery that did not succeed.
+    pub tries: u8,
+    /// The same, of endpoint 0's recovery.
+    pub tries0: u8,
 }
 
 impl Device {
@@ -180,6 +232,10 @@ impl Device {
         job: None,
         grants: [const { None }; GRANTS],
         info: None,
+        packet0: 8,
+        used: 0,
+        tries: 0,
+        tries0: 0,
     };
 
     pub(super) fn listed(&self) -> Option<(DeviceId, &DeviceInfo)> {
@@ -243,6 +299,8 @@ pub(super) fn before_line(address: u64, length: u32) -> u32 {
 
 /// The status of a completion code that halts an endpoint.
 pub(super) fn status_of(code: u8) -> Status {
+    // Codes 224 to 255 are a vendor's information codes. What one says of the
+    // transfer it names is not known here, so it is taken for an error.
     match code {
         code::STALL => Status::Stall,
         code::BABBLE => Status::Babble,
@@ -314,7 +372,7 @@ impl Bus<'_> {
         };
         let length = u32::from(setup.length);
         let is_in = setup.is_in();
-        let packet = 64;
+        let packet = dev.packet0;
         let mut trbs = [Trb::default(); transfer::TD_MAX];
         let kind = |kind: u32| kind << trb::TYPE_SHIFT;
         let trt = match (length, is_in) {
@@ -367,7 +425,7 @@ impl Bus<'_> {
             trbs: count as u8,
             asked: length,
             len0,
-            got: length,
+            got: None,
             deadline,
         });
         let slot = dev.slot;
@@ -401,27 +459,36 @@ impl Bus<'_> {
         let in_data = offset >= 1 && offset + 1 < usize::from(control.trbs);
         let got = in_data.then(|| moved(offset - 1, control.asked, control.len0, residual));
         if let Some((status, step)) = recovering {
-            // Stopped: what the data stage had moved by then.
-            if code == code::STOPPED {
-                control.got = got.unwrap_or(control.got);
+            // Stopped: what the data stage had moved by then. An event of the
+            // setup or the status stage says nothing of that.
+            let stopped = match code {
+                code::STOPPED => got,
+                code::STOPPED_SHORT if in_data => Some(residual.min(control.asked)),
+                _ => None,
+            };
+            if stopped.is_some() {
+                control.got = stopped;
                 dev.ep0 = Ep0::Recover(control, status, step);
             }
             return true;
         }
         match code {
             code::SUCCESS | code::SHORT_PACKET if in_data => {
-                control.got = got.unwrap_or(control.got);
+                control.got = got;
                 dev.ep0 = Ep0::Active(control);
             }
             code::SUCCESS if offset + 1 == usize::from(control.trbs) => {
                 dev.ep0 = Ep0::Idle;
-                self.control_done(hw, device, control.owner, Status::Ok, control.got, sink);
+                // With no short packet the data stage moved all of it.
+                let bytes = control.got.unwrap_or(control.asked);
+                self.control_done(hw, device, control.owner, Status::Ok, bytes, sink);
             }
             code::STOPPED | code::STOPPED_NO_LENGTH | code::STOPPED_SHORT => {}
             code::SUCCESS | code::SHORT_PACKET => return false,
             error => {
-                control.got = got.unwrap_or(0);
+                control.got = got.or(control.got);
                 dev.ep0 = Ep0::Recover(control, status_of(error), Recover::Reset);
+                dev.tries0 = 0;
             }
         }
         true
@@ -471,7 +538,7 @@ impl Bus<'_> {
                 self.set_context_array(hw, slot, 0);
                 self.removed(hw, device, sink);
             } else {
-                self.quarantine(hw, device, sink);
+                self.quarantine(hw, device, code, sink);
             }
             return;
         }
@@ -491,6 +558,39 @@ impl Bus<'_> {
         }
     }
 
+    /// What the output context says of an endpoint.
+    pub(super) fn endpoint_state(&self, hw: &mut impl Hw, device: usize, dci: u8) -> u32 {
+        hw.acquire();
+        let context = usize::from(self.controller.caps().context_bytes);
+        hw.load(at(device, OUTPUT) + usize::from(dci) * context) & 7
+    }
+
+    /// What is next for an endpoint after `command`, and no more than
+    /// [`TRIES`] times anything but success.
+    fn next_for(
+        &mut self,
+        hw: &mut impl Hw,
+        device: usize,
+        dci: u8,
+        command: Command,
+        code: u8,
+    ) -> Next {
+        let state = self.endpoint_state(hw, device, dci);
+        let dev = &mut self.store.devices[device];
+        let tries = if dci == 1 {
+            &mut dev.tries0
+        } else {
+            &mut dev.tries
+        };
+        if code != code::SUCCESS {
+            *tries += 1;
+            if *tries > TRIES {
+                return Next::GiveUp;
+            }
+        }
+        after(command, code, state)
+    }
+
     fn ep0_command(
         &mut self,
         hw: &mut impl Hw,
@@ -499,29 +599,27 @@ impl Bus<'_> {
         code: u8,
         sink: Sink,
     ) {
+        let next = self.next_for(hw, device, 1, command, code);
         let dev = &mut self.store.devices[device];
         let Ep0::Recover(control, status, _) = dev.ep0 else {
             return;
         };
-        // A Stop finds an endpoint that halted meanwhile; a Reset one that did
-        // not: each then needs the other.
-        let next = match (command, code) {
-            (Command::ResetEndpoint { .. }, code::SUCCESS)
-            | (Command::StopEndpoint { .. }, code::SUCCESS) => Recover::Dequeue,
-            (Command::ResetEndpoint { .. }, code::CONTEXT_STATE) => Recover::Stop,
-            (Command::StopEndpoint { .. }, code::CONTEXT_STATE) => Recover::Reset,
-            (Command::SetDequeue { .. }, code::SUCCESS) => {
+        let step = match next {
+            Next::Reset => Recover::Reset,
+            Next::Stop => Recover::Stop,
+            Next::Dequeue => Recover::Dequeue,
+            Next::Done => {
                 dev.ep0 = Ep0::Idle;
-                self.control_done(hw, device, control.owner, status, control.got, sink);
+                let bytes = control.got.unwrap_or(0);
+                self.control_done(hw, device, control.owner, status, bytes, sink);
                 return;
             }
-            _ => {
-                // The endpoint cannot be had back.
+            Next::GiveUp => {
                 self.restart_device(hw, device, sink);
                 return;
             }
         };
-        dev.ep0 = Ep0::Recover(control, status, next);
+        dev.ep0 = Ep0::Recover(control, status, step);
     }
 
     /// Takes a device that has stopped answering as it should out of service,
@@ -561,6 +659,7 @@ impl Bus<'_> {
             && now >= control.deadline
         {
             dev.ep0 = Ep0::Recover(control, Status::Timeout, Recover::Stop);
+            dev.tries0 = 0;
         }
         if dev.life == Life::Ready {
             self.pick_job(hw, device, sink);
@@ -660,11 +759,14 @@ impl Bus<'_> {
     }
 
     /// Builds the input context of the job's Configure Endpoint and submits
-    /// it. Every endpoint it names is stopped.
+    /// it. Every endpoint it drops is stopped or halted, so the page of its
+    /// ring may be zeroed for a new one. The device's pipes are changed only
+    /// once the command is on the ring: a full command ring has this run again.
     fn configure_job(&mut self, hw: &mut impl Hw, device: usize) {
         let memory = self.controller.memory();
         let input = self.input(device);
         let dev = &mut self.store.devices[device];
+        let mut pipes = dev.pipes;
         let speed = dev.info.map(|i| i.speed);
         let Some(speed) = speed else {
             return;
@@ -675,7 +777,7 @@ impl Bus<'_> {
         match dev.job {
             Some(Job::Clear { pipe, .. }) => {
                 let n = usize::from(pipe);
-                let Some(mut p) = dev.pipes.get(n).copied().flatten() else {
+                let Some(mut p) = pipes.get(n).copied().flatten() else {
                     return;
                 };
                 p.ring = Ring::new(hw, memory, at(device, RINGS + n));
@@ -683,7 +785,7 @@ impl Bus<'_> {
                     drop |= 1 << p.dci;
                     add |= 1 << p.dci;
                     new[n] = Some((p.dci, words));
-                    dev.pipes[n] = Some(p);
+                    pipes[n] = Some(p);
                 }
             }
             Some(Job::Select {
@@ -703,15 +805,15 @@ impl Bus<'_> {
                     *place = Some(*endpoint);
                 }
                 for n in 0..PIPES {
-                    if let Some(p) = dev.pipes[n].filter(|p| p.interface == interface) {
+                    if let Some(p) = pipes[n].filter(|p| p.interface == interface) {
                         drop |= 1 << p.dci;
-                        dev.pipes[n] = None;
+                        pipes[n] = None;
                     }
                 }
                 for endpoint in endpoints.into_iter().flatten() {
                     let dci = context::dci(endpoint.address);
-                    let taken = dev.pipes.iter().flatten().any(|p| p.dci == dci);
-                    let Some(n) = dev.pipes.iter().position(Option::is_none) else {
+                    let taken = pipes.iter().flatten().any(|p| p.dci == dci);
+                    let Some(n) = pipes.iter().position(Option::is_none) else {
                         break;
                     };
                     if taken || dci < 2 {
@@ -721,7 +823,7 @@ impl Bus<'_> {
                     if let Some(words) = context::transfer(speed, &endpoint, ring.dequeue(memory)) {
                         add |= 1 << dci;
                         new[n] = Some((dci, words));
-                        dev.pipes[n] = Some(Pipe {
+                        pipes[n] = Some(Pipe {
                             endpoint,
                             dci,
                             interface,
@@ -737,12 +839,17 @@ impl Bus<'_> {
             // Nothing changes for the controller.
             if let Some(Job::Select { step, .. }) = &mut dev.job {
                 *step = Step::Control;
+                self.dirty = true;
+            } else {
+                // An endpoint to clear that cannot be configured.
+                dev.remove(true);
+                self.dirty = true;
             }
             return;
         }
         let slot = dev.slot;
         let port = dev.port;
-        let entries = dev.entries();
+        let entries = pipes.iter().flatten().map(|p| p.dci).max().unwrap_or(1);
         let speed_id = self.store.ports[usize::from(port) - 1].speed_id;
         input.begin(hw, drop, add | 1);
         input.slot(hw, 0, speed_id, port, entries);
@@ -754,6 +861,10 @@ impl Bus<'_> {
             input: self.input_address(device),
         };
         self.command(hw, device, Purpose::Job, command);
+        let dev = &mut self.store.devices[device];
+        if dev.waiting.is_some() {
+            dev.pipes = pipes;
+        }
     }
 
     fn job_command(
@@ -764,106 +875,128 @@ impl Bus<'_> {
         code: u8,
         sink: Sink,
     ) {
-        let now = hw.now();
-        let stopped = matches!(code, code::SUCCESS | code::CONTEXT_STATE);
-        let dev = &mut self.store.devices[device];
-        let Some(job) = dev.job else {
+        let Some(job) = self.store.devices[device].job else {
             return;
         };
-        match (job, command) {
-            (Job::Stop { pipe, cancel, .. }, Command::StopEndpoint { .. }) if stopped => {
-                dev.job = Some(Job::Stop {
-                    pipe,
-                    cancel,
-                    step: Step::Dequeue,
-                });
+        if let Command::ConfigureEndpoint { .. } = command {
+            if code != code::SUCCESS {
+                self.restart_device(hw, device, sink);
+                return;
             }
-            (Job::Stop { pipe, cancel, .. }, Command::SetDequeue { .. }) if stopped => {
-                dev.job = None;
-                if let Some(Some(p)) = dev.pipes.get_mut(usize::from(pipe)) {
-                    // Set TR Dequeue is refused to a halted endpoint.
-                    p.state = if code == code::SUCCESS {
-                        PipeState::Running
-                    } else {
-                        PipeState::Halted
-                    };
+            // Only now is what was queued on the old rings gone for good.
+            match job {
+                Job::Clear { pipe, request, .. } => {
+                    self.answer_pipe(device, pipe, None, sink);
+                    self.store.devices[device].job = Some(Job::Clear {
+                        pipe,
+                        request,
+                        step: Step::Control,
+                    });
                 }
+                Job::Select { interface, .. } => {
+                    for n in 0..PIPES {
+                        let pipe = self.store.devices[device].pipes[n];
+                        if pipe.is_none_or(|p| p.interface == interface) {
+                            self.answer_pipe(device, n as u8, None, sink);
+                        }
+                    }
+                    if let Some(Job::Select { step, .. }) = &mut self.store.devices[device].job {
+                        *step = Step::Control;
+                    }
+                }
+                Job::Stop { .. } => {}
+            }
+            return;
+        }
+        let pipe = match job {
+            Job::Stop { pipe, .. } | Job::Clear { pipe, .. } => pipe,
+            Job::Select { next, .. } => next,
+        };
+        let Some(dci) = self.store.devices[device]
+            .pipes
+            .get(usize::from(pipe))
+            .copied()
+            .flatten()
+            .map(|p| p.dci)
+        else {
+            self.restart_device(hw, device, sink);
+            return;
+        };
+        let next = self.next_for(hw, device, dci, command, code);
+        let dev = &mut self.store.devices[device];
+        let step = match next {
+            Next::GiveUp => {
+                self.restart_device(hw, device, sink);
+                return;
+            }
+            Next::Reset => {
+                // The device's side stays halted until a Clear.
+                if let Some(p) = &mut dev.pipes[usize::from(pipe)] {
+                    p.state = PipeState::Halted;
+                }
+                Step::Unhalt
+            }
+            Next::Stop => Step::Stop,
+            Next::Dequeue => Step::Dequeue,
+            Next::Done => Step::Configure,
+        };
+        match job {
+            Job::Stop { cancel, .. } => {
+                if next != Next::Done {
+                    dev.job = Some(Job::Stop { pipe, cancel, step });
+                    return;
+                }
+                dev.job = None;
+                if let Some(p) = &mut dev.pipes[usize::from(pipe)]
+                    && p.state == PipeState::Busy
+                {
+                    p.state = PipeState::Running;
+                }
+                let now = hw.now();
                 self.answer_pipe(device, pipe, Some(now), sink);
                 if let Some(request) = cancel {
                     self.answer(usize::from(request), Status::Ok, 0, sink);
                 }
             }
-            (Job::Clear { pipe, request, .. }, Command::ResetEndpoint { .. }) if stopped => {
-                let step = if code == code::SUCCESS {
+            Job::Clear { request, .. } => {
+                // A new ring comes with Configure Endpoint: no need to move
+                // the old one's.
+                let step = if step == Step::Dequeue {
                     Step::Configure
                 } else {
-                    Step::Stop
+                    step
                 };
                 dev.job = Some(Job::Clear {
                     pipe,
                     request,
                     step,
                 });
-                if step == Step::Configure {
-                    self.answer_pipe(device, pipe, None, sink);
-                }
             }
-            (Job::Clear { pipe, request, .. }, Command::StopEndpoint { .. }) if stopped => {
-                dev.job = Some(Job::Clear {
-                    pipe,
-                    request,
-                    step: Step::Configure,
-                });
-                self.answer_pipe(device, pipe, None, sink);
-            }
-            (Job::Clear { pipe, request, .. }, Command::ConfigureEndpoint { .. })
-                if code == code::SUCCESS =>
-            {
-                dev.job = Some(Job::Clear {
-                    pipe,
-                    request,
-                    step: Step::Control,
-                });
-            }
-            (
-                Job::Select {
-                    request,
-                    grant,
-                    interface,
-                    alternate,
-                    next,
-                    ..
-                },
-                Command::StopEndpoint { .. },
-            ) if stopped => {
-                let after = dev.next_pipe(interface, usize::from(next) + 1);
+            Job::Select {
+                request,
+                grant,
+                interface,
+                alternate,
+                ..
+            } => {
+                let (step, next) = if step == Step::Dequeue {
+                    dev.tries = 0;
+                    match dev.next_pipe(interface, usize::from(pipe) + 1) {
+                        Some(after) => (Step::Stop, after),
+                        None => (Step::Configure, 0),
+                    }
+                } else {
+                    (step, pipe)
+                };
                 dev.job = Some(Job::Select {
                     request,
                     grant,
                     interface,
                     alternate,
-                    step: if after.is_some() {
-                        Step::Stop
-                    } else {
-                        Step::Configure
-                    },
-                    next: after.unwrap_or(0),
+                    step,
+                    next,
                 });
-                if after.is_none() {
-                    for n in 0..PIPES {
-                        let dev = &self.store.devices[device];
-                        if dev.pipes[n].is_some_and(|p| p.interface == interface) {
-                            self.answer_pipe(device, n as u8, None, sink);
-                        }
-                    }
-                }
             }
-            (Job::Select { .. }, Command::ConfigureEndpoint { .. }) if code == code::SUCCESS => {
-                if let Some(Job::Select { step, .. }) = &mut dev.job {
-                    *step = Step::Control;
-                }
-            }
-            _ => self.restart_device(hw, device, sink),
         }
     }
 
@@ -908,8 +1041,10 @@ impl Bus<'_> {
     }
 
     /// Disable Slot failed: the pages and the regions stay the controller's.
-    fn quarantine(&mut self, hw: &mut impl Hw, device: usize, sink: Sink) {
+    fn quarantine(&mut self, hw: &mut impl Hw, device: usize, code: u8, sink: Sink) {
         let dev = &mut self.store.devices[device];
+        // It was to be enumerated anew, which its slot stands in the way of.
+        let again = matches!(dev.life, Life::Removing { again: true });
         dev.life = Life::Quarantined;
         let port = dev.port;
         let id = DeviceId {
@@ -935,6 +1070,12 @@ impl Bus<'_> {
         }
         if announced {
             sink(BusEvent::Removed(id));
+        }
+        if again {
+            sink(BusEvent::Failed {
+                port,
+                why: super::Failure::Command(code),
+            });
         }
         self.left(hw, device, false, sink);
     }

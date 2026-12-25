@@ -1,7 +1,9 @@
 //! The bus over a controller and devices that the input steers: commands are
 //! run, rings are read and descriptors answered, mostly rightly. Every request
 //! must end once, never with more bytes than asked, and no region may come
-//! back while the controller, as it really is, could still write to it.
+//! back while the controller, as it really is, could still write to it. At the
+//! end the controller behaves and time goes on: every request with a time
+//! limit and every closed session must then have ended.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -63,8 +65,10 @@ struct Machine<'a> {
     /// What device each port has.
     devices: [Option<usize>; 9],
     slot_ports: HashMap<u8, u8>,
-    /// An event was made up: what the controller says is no longer true.
-    lied: bool,
+    /// Regions that a made up event may have lied about.
+    exempt: HashSet<u64>,
+    /// Every command succeeds from now on.
+    honest: bool,
 }
 
 impl<'a> Machine<'a> {
@@ -97,7 +101,8 @@ impl<'a> Machine<'a> {
             endpoints: BTreeMap::new(),
             devices: [None; 9],
             slot_ports: HashMap::new(),
-            lied: false,
+            exempt: HashSet::new(),
+            honest: false,
         }
     }
 
@@ -167,6 +172,9 @@ impl<'a> Machine<'a> {
 
     /// A completion code for a command that would succeed: mostly it does.
     fn verdict(&mut self) -> u8 {
+        if self.honest {
+            return 1;
+        }
         match self.input.byte() {
             0..=230 => 1,
             231..=240 => 4,
@@ -263,6 +271,41 @@ impl<'a> Machine<'a> {
         ]);
     }
 
+    /// The output contexts say what the endpoints are.
+    fn publish(&mut self) {
+        let base = u64::from(self.registers.get(&0x70).copied().unwrap_or(0));
+        for slot in 1..=32u8 {
+            let output = self.address(base + 8 * u64::from(slot));
+            if !self.slots.contains(&slot) || output == 0 {
+                continue;
+            }
+            for dci in 1..32u8 {
+                let state = match self.endpoints.get(&(slot, dci)) {
+                    None => 0,
+                    Some(ep) if ep.halted => 2,
+                    Some(ep) if ep.running => 1,
+                    Some(_) => 3,
+                };
+                let at = (output + 32 * u64::from(dci)).wrapping_sub(MEMORY) / 4;
+                if let Some(word) = self.memory.get_mut(at as usize) {
+                    *word = state;
+                }
+            }
+        }
+    }
+
+    /// Takes note of the regions that the ring at `at` names.
+    fn exempt_ring(&mut self, at: u64) {
+        let page = at & !0xfff;
+        for k in 0..256 {
+            let buffer = u64::from(self.word(page + 16 * k));
+            if buffer >= REGIONS {
+                let base = buffer - (buffer - REGIONS) % u64::from(REGION);
+                self.exempt.insert(base);
+            }
+        }
+    }
+
     fn context(&mut self, slot: u8, input: u64, dci: u8) {
         let at = input + 32 * (u64::from(dci) + 1);
         let low = self.word(at + 8);
@@ -288,7 +331,7 @@ impl<'a> Machine<'a> {
             _ => vec![0; 8],
         };
         // Now and then other bytes.
-        while self.input.byte() > 240 && !bytes.is_empty() {
+        while !self.honest && self.input.byte() > 240 && !bytes.is_empty() {
             let at = usize::from(self.input.byte()) % bytes.len();
             bytes[at] = self.input.byte();
         }
@@ -315,7 +358,7 @@ impl<'a> Machine<'a> {
             }
             ep.running = true;
             self.endpoints.insert((slot, dci), ep);
-            let choice = self.input.byte();
+            let choice = if self.honest { 0 } else { self.input.byte() };
             // It waits for the device.
             if choice > 225 {
                 return;
@@ -426,15 +469,27 @@ impl Hw for Machine<'_> {
             }
             // Status: write 1 to clear.
             0x44 => {}
+            // Stop or abort: what is on the ring next is aborted.
+            0x58 if value & 6 != 0 => {
+                if let Some((at, words, cycle)) = self.trb(self.command.0, self.command.1) {
+                    self.command = (at + 16, cycle);
+                    self.post_command(at, 25, (words[3] >> 24) as u8);
+                }
+                self.post_command(self.command.0, 24, 0);
+            }
             0x58 => {
                 self.registers.insert(offset, 0);
                 self.command = (u64::from(value & !63), value & 1 != 0);
             }
             0x5c => {}
-            0x1800 => self.commands(),
+            0x1800 => {
+                self.commands();
+                self.publish();
+            }
             0x1804..=0x1880 => {
                 let slot = ((offset - 0x1800) / 4) as u8;
                 self.transfers(slot, value as u8);
+                self.publish();
             }
             _ if (PORTSC..PORTSC + 8 * 16).contains(&offset) && offset % 16 == 0 => {
                 let port = ((offset - PORTSC) / 16 + 1) as u8;
@@ -493,8 +548,12 @@ impl Hw for Machine<'_> {
 
 #[derive(Default)]
 struct Seen {
-    /// Requests not yet answered, with what they asked.
-    open: HashMap<(u64, u64), u32>,
+    /// Requests not yet answered: what they asked, and whether they have a
+    /// time limit.
+    open: HashMap<(u64, u64), (u32, bool)>,
+    /// Sessions that were closed and have not ended.
+    closed: HashSet<u64>,
+    gone: HashSet<u64>,
     regions: HashSet<u64>,
     sessions: Vec<(SessionId, u64)>,
     released: Vec<u64>,
@@ -518,8 +577,13 @@ impl Seen {
                 ..
             } => {
                 let key = (self.number(session), tag);
-                let asked = self.open.remove(&key).expect("answered twice");
+                let (asked, _) = self.open.remove(&key).expect("answered twice");
                 assert!(bytes <= asked, "{bytes} of {asked}");
+            }
+            BusEvent::SessionGone(session) => {
+                let number = self.number(session);
+                self.closed.remove(&number);
+                self.gone.insert(number);
             }
             BusEvent::Released(region) => {
                 assert!(self.regions.remove(&region.base()), "released twice");
@@ -602,6 +666,7 @@ pub fn run(data: &[u8]) {
                     if !seen.regions.contains(&base) {
                         let region = Region::new(base, REGION).expect("low");
                         if let Ok(session) = bus.open(id, interface / 2, region) {
+                            hw.exempt.remove(&base);
                             seen.regions.insert(base);
                             seen.sessions.push((session, seen.sessions.len() as u64));
                         }
@@ -654,12 +719,17 @@ pub fn run(data: &[u8]) {
                 };
                 tag += 1;
                 if bus.submit(hw, session, tag, request).is_ok() {
-                    seen.open.insert((number, tag), asked);
+                    let limited = !matches!(request, Request::In { limit_ns: None, .. });
+                    seen.open.insert((number, tag), (asked, limited));
                 }
             }
             5 => {
                 let back = usize::from(hw.input.byte() % 4) % seen.sessions.len().max(1);
-                if let Some(&(session, _)) = seen.sessions.iter().rev().nth(back) {
+                if let Some(&(session, number)) = seen.sessions.iter().rev().nth(back) {
+                    // One that has ended already stays ended.
+                    if !seen.gone.contains(&number) {
+                        seen.closed.insert(number);
+                    }
                     bus.close(session);
                 }
             }
@@ -687,16 +757,31 @@ pub fn run(data: &[u8]) {
             }
             10 if hw.input.byte() > 200 => {
                 // An event out of nothing.
-                hw.lied = true;
-                let words = [
-                    hw.input.word(),
-                    0,
-                    hw.input.word(),
-                    u32::from(32 + hw.input.byte() % 2) << 10
-                        | u32::from(hw.input.byte() % 8) << 24
-                        | u32::from(hw.input.byte() % 32) << 16,
-                ];
-                hw.post(words);
+                let status = hw.input.word();
+                let live: Vec<_> = hw
+                    .endpoints
+                    .iter()
+                    .map(|(&k, ep)| (k, ep.dequeue))
+                    .collect();
+                let pick = usize::from(hw.input.byte());
+                if hw.input.byte() & 1 != 0 && !live.is_empty() {
+                    // Of a transfer that is there.
+                    let ((slot, dci), at) = live[pick % live.len()];
+                    hw.exempt_ring(at);
+                    let kind = 32 << 10 | u32::from(slot) << 24 | u32::from(dci) << 16;
+                    hw.post([at as u32, 0, status, kind]);
+                } else {
+                    // Of nothing: no ring and no command is up there.
+                    let words = [
+                        hw.input.word() | 1 << 31,
+                        0,
+                        status,
+                        u32::from(32 + hw.input.byte() % 2) << 10
+                            | u32::from(hw.input.byte() % 8) << 24
+                            | u32::from(hw.input.byte() % 32) << 16,
+                    ];
+                    hw.post(words);
+                }
             }
             _ => {
                 let mut events = Vec::new();
@@ -710,12 +795,32 @@ pub fn run(data: &[u8]) {
                 }
                 for base in seen.released.drain(..) {
                     assert!(
-                        hw.lied || !hw.can_write(base, u64::from(REGION)),
+                        hw.exempt.contains(&base) || !hw.can_write(base, u64::from(REGION)),
                         "a region came back while it could be written"
                     );
                 }
             }
         }
+    }
+    // The controller behaves and time goes on.
+    hw.honest = true;
+    let until = hw.now + 120_000_000_000;
+    while hw.now < until
+        && bus.controller().dead().is_none()
+        && (!seen.closed.is_empty() || seen.open.values().any(|r| r.1))
+    {
+        let mut events = Vec::new();
+        let _ = bus.poll(hw, |event| events.push(event));
+        for event in events {
+            seen.event(event);
+        }
+        let next = bus.next_deadline().unwrap_or(until);
+        hw.now = next.clamp(hw.now + 1_000_000, hw.now + 500_000_000);
+    }
+    if bus.controller().dead().is_none() {
+        let waiting = seen.open.values().filter(|r| r.1).count();
+        assert_eq!(waiting, 0, "a request that was to end has not");
+        assert!(seen.closed.is_empty(), "a closed session has not ended");
     }
     let mut events = Vec::new();
     let stopped = bus.abandon(|event| events.push(event));

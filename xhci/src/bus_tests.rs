@@ -2,6 +2,7 @@
 
 extern crate std;
 
+use crate::fake::usb::State;
 use std::boxed::Box;
 use std::format;
 use std::vec;
@@ -108,23 +109,26 @@ impl Rig {
         panic!("events without an end");
     }
 
-    /// Polls at every deadline until `ns` have passed.
+    /// Runs `ns` as a program would: polls only after an interrupt or at a
+    /// deadline, so that nothing waits for a poll that would not come.
     fn run(&mut self, ns: u64) {
         let until = self.fake.time + ns;
-        for _ in 0..200_000 {
-            self.poll();
-            if self.fake.time >= until {
-                assert!(self.fake.wrongs.is_empty(), "{:?}", self.fake.wrongs);
-                return;
+        let mut idle = 0;
+        while self.fake.time < until {
+            let raised = self.fake.iman & crate::regs::IMAN_IP != 0;
+            let due = self.bus.next_deadline();
+            let due = due.is_some_and(|d| d <= self.fake.time);
+            if raised || due {
+                idle = if raised { 0 } else { idle + 1 };
+                let at = self.fake.time;
+                assert!(idle < 1000, "a deadline that does not move at {at}");
+                self.poll();
+            } else {
+                self.fake.time += MS / 4;
+                let _ = crate::Hw::now(&mut self.fake);
             }
-            let next = self
-                .bus
-                .next_deadline()
-                .unwrap_or(until)
-                .clamp(self.fake.time + MS / 2, until);
-            self.fake.time = next.min(self.fake.time + 5 * MS);
         }
-        panic!("a deadline that does not move");
+        assert!(self.fake.wrongs.is_empty(), "{:?}", self.fake.wrongs);
     }
 
     fn take(&mut self) -> Vec<BusEvent> {
@@ -173,6 +177,11 @@ impl Rig {
         assert_eq!(done.len(), 1, "{done:?}");
         (done[0].1, done[0].2)
     }
+}
+
+fn lun() -> Request {
+    let setup = Setup::get_max_lun(0);
+    Request::Control { setup, offset: 0 }
 }
 
 fn input(endpoint: u8, offset: u32, length: u32) -> Request {
@@ -621,7 +630,14 @@ fn a_session_that_is_closed() {
         [BusEvent::Released(region(0)), BusEvent::SessionGone(s)]
     );
     let id = rig.id(SS);
-    let again = rig.bus.open(id, 0, region(0)).expect("open");
+    // The grant was used: the device is reset before it opens again.
+    let refused = rig.bus.open(id, 0, region(0)).unwrap_err();
+    assert_eq!(refused.0, Refused::NoSession);
+    rig.run(SEC);
+    assert_eq!(rig.take().first(), Some(&BusEvent::Removed(id)));
+    let new = rig.id(SS);
+    assert_ne!(new, id);
+    let again = rig.bus.open(new, 0, refused.1).expect("open");
     assert_ne!(again, s);
 }
 
@@ -1090,6 +1106,344 @@ fn events_that_name_nothing_of_the_drivers() {
     rig.poll();
     assert_eq!(rig.done(), []);
     let _ = format!("{s:?}");
+}
+
+/// Once a region is back, nothing that the device still sends lands in it.
+fn assert_quiet(rig: &mut Rig, port: u8) {
+    let before = rig.fake.bytes(region_base(0), 64);
+    let inbox = &mut rig.fake.dev(port).inbox;
+    inbox.entry(0x81).or_default().push_back(pattern(64));
+    rig.run(20 * MS);
+    let after = rig.fake.bytes(region_base(0), 64);
+    assert_eq!(before, after, "written after Released");
+}
+
+fn released(rig: &Rig) -> bool {
+    let events = rig.events.iter();
+    events
+        .into_iter()
+        .any(|e| matches!(e, BusEvent::Released(_)))
+}
+
+#[test]
+fn a_stop_that_is_refused_while_the_endpoint_runs() {
+    // Once, and always: then only Disable Slot ends it.
+    for refusals in [1, 100] {
+        let mut rig = rig();
+        let s = rig.session(SS, stick_super(), 0);
+        let id = rig.id(SS);
+        rig.submit(s, 1, input(0x81, 0, 512)).unwrap();
+        rig.fake.stop_refused = refusals;
+        rig.bus.close(s);
+        rig.run(100 * MS);
+        assert!(released(&rig), "{:?}", rig.events);
+        assert_eq!(rig.events.contains(&BusEvent::Removed(id)), refusals > 1);
+        assert_quiet(&mut rig, SS);
+    }
+}
+
+#[test]
+fn a_cancel_a_clear_and_a_selection_whose_stop_is_refused() {
+    for request in [
+        Request::Cancel { endpoint: 0x81 },
+        Request::Clear { endpoint: 0x81 },
+    ] {
+        let mut rig = rig();
+        let s = rig.session(SS, stick_super(), 0);
+        rig.submit(s, 1, input(0x81, 0, 512)).unwrap();
+        rig.fake.stop_refused = 1;
+        rig.submit(s, 2, request).unwrap();
+        rig.run(100 * MS);
+        let done = rig.done();
+        assert_eq!(done, [(1, Status::Cancelled, 0), (2, Status::Ok, 0)]);
+        assert_quiet(&mut rig, SS);
+        rig.fake.dev(SS).inbox.clear();
+        rig.submit(s, 3, input(0x81, 0, 8)).unwrap();
+        rig.fake
+            .dev(SS)
+            .inbox
+            .entry(0x81)
+            .or_default()
+            .push_back(pattern(8));
+        rig.run(20 * MS);
+        assert_eq!(rig.done(), [(3, Status::Ok, 8)]);
+    }
+    let mut rig = rig();
+    let s = rig.session(NET, net(), 0);
+    let select = |alternate| Request::Control {
+        setup: Setup::set_interface(1, alternate),
+        offset: 0,
+    };
+    assert_eq!(rig.ask(s, select(1)), (Status::Ok, 0));
+    rig.submit(s, 1, input(0x82, 0, 512)).unwrap();
+    rig.fake.stop_refused = 1;
+    rig.submit(s, 2, select(0)).unwrap();
+    rig.run(100 * MS);
+    assert_eq!(rig.done(), [(1, Status::Cancelled, 0), (2, Status::Ok, 0)]);
+}
+
+#[test]
+fn an_endpoint_that_halted_unseen_is_reset_and_stays_halted() {
+    let mut rig = rig();
+    let s = rig.session(SS, stick_super(), 0);
+    rig.submit(s, 1, input(0x81, 0, 512)).unwrap();
+    let ep = rig.fake.usb_slots.get_mut(&1).unwrap();
+    ep.endpoints.get_mut(&3).unwrap().state = State::Halted;
+    // The context says so only once the fake has looked.
+    rig.run(10 * MS);
+    rig.submit(s, 2, Request::Cancel { endpoint: 0x81 })
+        .unwrap();
+    rig.run(100 * MS);
+    assert_eq!(rig.done(), [(1, Status::Cancelled, 0), (2, Status::Ok, 0)]);
+    assert_eq!(rig.submit(s, 3, input(0x81, 0, 8)), Err(Refused::Halted));
+}
+
+#[test]
+fn a_clear_answers_after_the_endpoint_is_configured_anew() {
+    let mut rig = rig();
+    let s = rig.session(SS, stick_super(), 0);
+    rig.submit(s, 1, input(0x81, 0, 512)).unwrap();
+    rig.fake.hang.insert(trb::CONFIGURE_ENDPOINT);
+    rig.submit(s, 2, Request::Clear { endpoint: 0x81 }).unwrap();
+    rig.run(500 * MS);
+    assert_eq!(rig.done(), []);
+}
+
+#[test]
+fn an_error_that_does_not_halt_takes_the_device() {
+    let mut rig = rig();
+    let s = rig.session(SS, stick_super(), 0);
+    let id = rig.id(SS);
+    rig.submit(s, 1, input(0x81, 0, 16)).unwrap();
+    rig.submit(s, 2, input(0x81, 16, 16)).unwrap();
+    rig.run(10 * MS);
+    let ring = rig.fake.usb_slots[&1].endpoints[&3].dequeue;
+    rig.fake.transfer_event(1, 3, ring, 200, 0);
+    rig.fake.hang.insert(trb::DISABLE_SLOT);
+    rig.run(100 * MS);
+    // The endpoint runs still: nothing is answered, nothing given back.
+    assert_eq!(rig.done(), []);
+    assert!(!released(&rig));
+    rig.fake.hang.clear();
+    rig.bus.close(s);
+    rig.run(30 * SEC);
+    assert!(rig.events.contains(&BusEvent::Removed(id)));
+}
+
+#[test]
+fn an_endpoint_0_that_no_command_recovers() {
+    let mut rig = rig();
+    let s = rig.session(SS, stick_super(), 0);
+    let id = rig.id(SS);
+    rig.fake.dev(SS).silent.insert((0xa1, 0xfe));
+    rig.submit(s, 1, lun()).unwrap();
+    // It runs, and every Stop Endpoint says that it does not.
+    rig.fake.stop_refused = u32::MAX;
+    rig.run(6 * SEC);
+    assert_eq!(rig.done(), [(1, Status::Gone, 0)]);
+    assert!(
+        rig.events.contains(&BusEvent::Removed(id)),
+        "{:?}",
+        rig.events
+    );
+    assert!(released(&rig));
+    assert!(rig.fake.executed < 100);
+}
+
+#[test]
+fn an_endpoint_0_in_the_error_state() {
+    let mut rig = rig();
+    let s = rig.session(SS, stick_super(), 0);
+    rig.fake.dev(SS).silent.insert((0xa1, 0xfe));
+    rig.submit(s, 1, lun()).unwrap();
+    rig.run(10 * MS);
+    let slot = rig.fake.usb_slots.get_mut(&1).unwrap();
+    let ep = slot.endpoints.get_mut(&1).unwrap();
+    ep.state = State::Error;
+    let at = ep.dequeue;
+    rig.fake.transfer_event(1, 1, at, 5, 0);
+    rig.run(100 * MS);
+    assert_eq!(rig.done(), [(1, Status::Failed(5), 0)]);
+    rig.fake.dev(SS).silent.clear();
+    assert_eq!(rig.ask(s, lun()), (Status::Ok, 1));
+}
+
+#[test]
+fn every_cancel_is_answered() {
+    let mut rig = rig();
+    let s = rig.session(SS, stick_super(), 0);
+    for tag in 0..10 {
+        let endpoint = [0x81, 2, 0][tag as usize % 3];
+        rig.submit(s, tag, Request::Cancel { endpoint }).unwrap();
+    }
+    rig.run(10 * MS);
+    assert_eq!(rig.done().len(), 10);
+}
+
+#[test]
+fn a_control_transfer_stopped_before_its_data_reports_nothing() {
+    for stop_at_setup in [false, true] {
+        let mut rig = rig();
+        let s = rig.session(SS, stick_super(), 0);
+        rig.fake.dev(SS).silent.insert((0x80, 6));
+        rig.fake.stop_at_setup = stop_at_setup;
+        let setup = Setup::get_descriptor(2, 0, 0, 64);
+        let request = Request::Control { setup, offset: 0 };
+        rig.submit(s, 1, request).unwrap();
+        rig.run(6 * SEC);
+        assert_eq!(rig.done(), [(1, Status::Timeout, 0)]);
+    }
+}
+
+#[test]
+fn a_cancel_of_endpoint_0_waits_for_the_sessions_own_selection() {
+    let mut rig = rig();
+    let s = rig.session(NET, net(), 0);
+    let select = Request::Control {
+        setup: Setup::set_interface(1, 1),
+        offset: 0,
+    };
+    rig.fake.dev(NET).slow = 100 * MS;
+    rig.submit(s, 1, select).unwrap();
+    rig.run(10 * MS);
+    rig.submit(s, 2, Request::Cancel { endpoint: 0 }).unwrap();
+    rig.run(20 * MS);
+    assert_eq!(rig.done(), []);
+    rig.run(200 * MS);
+    assert_eq!(rig.done(), [(1, Status::Ok, 0), (2, Status::Ok, 0)]);
+}
+
+#[test]
+fn a_try_has_one_time_limit_and_a_failed_port_waits_its_turn() {
+    let mut rig = rig();
+    // Every answer comes within the 5 s of a control transfer.
+    let mut slow = stick_high();
+    slow.slow = 4 * SEC;
+    rig.fake.attach(HS, slow);
+    rig.run(SEC);
+    rig.fake.attach(SS, stick_super());
+    rig.run(10 * SEC);
+    // The other was listed after one try of the slow one, not after all.
+    assert_eq!(
+        rig.bus.devices().map(|d| d.0.port).collect::<Vec<_>>(),
+        [SS]
+    );
+    rig.run(25 * SEC);
+    let why = Failure::Transfer(Status::Timeout);
+    let failed = BusEvent::Failed { port: HS, why };
+    assert!(rig.events.contains(&failed), "{:?}", rig.events);
+    // Three tries count three times: two more turn the port off.
+    rig.take();
+    rig.fake.pull(HS);
+    rig.run(500 * MS);
+    let mut mute = stick_high();
+    mute.address_errors = 100;
+    rig.fake.attach(HS, mute);
+    rig.run(SEC);
+    assert!(
+        rig.events.contains(&BusEvent::PortOff(HS)),
+        "{:?}",
+        rig.events
+    );
+}
+
+#[test]
+fn a_reset_whose_slot_cannot_be_disabled_is_reported() {
+    let mut rig = rig();
+    rig.fake.attach(SS, stick_super());
+    rig.run(SEC);
+    let id = rig.id(SS);
+    rig.take();
+    rig.fake.hang.insert(trb::DISABLE_SLOT);
+    rig.bus.reset_device(id);
+    rig.run(5 * SEC);
+    let why = Failure::Command(0);
+    assert_eq!(
+        rig.take(),
+        [BusEvent::Removed(id), BusEvent::Failed { port: SS, why }]
+    );
+}
+
+#[test]
+fn a_port_that_was_turned_off_is_reset_when_allowed() {
+    for port in [HS, SS] {
+        let mut rig = rig();
+        let device = || {
+            if port == HS {
+                stick_high()
+            } else {
+                stick_super()
+            }
+        };
+        for _ in 0..8 {
+            rig.fake.attach(port, device());
+            rig.run(500 * MS);
+            if rig.events.contains(&BusEvent::PortOff(port)) {
+                break;
+            }
+            rig.fake.pull(port);
+            rig.run(500 * MS);
+        }
+        assert!(rig.events.contains(&BusEvent::PortOff(port)));
+        rig.bus.allow_port(port);
+        rig.run(SEC);
+        assert_eq!(rig.bus.devices().count(), 1, "{:?}", rig.events);
+    }
+}
+
+#[test]
+fn a_usb_3_port_turned_off_with_its_device_still_there() {
+    let mut rig = rig();
+    rig.fake.attach(SS, stick_super());
+    for _ in 0..5 {
+        rig.run(SEC);
+        let id = rig.id(SS);
+        let s = rig.bus.open(id, 0, region(0)).unwrap();
+        rig.submit(s, 1, input(0x81, 0, 16)).unwrap();
+        rig.run(10 * MS);
+        let (&slot, state) = rig.fake.usb_slots.iter().next().unwrap();
+        let ring = state.endpoints[&3].dequeue;
+        // An error that does not halt: the device is taken and enumerated anew.
+        rig.fake.transfer_event(slot, 3, ring, 200, 0);
+        rig.run(100 * MS);
+    }
+    assert!(
+        rig.events.contains(&BusEvent::PortOff(SS)),
+        "{:?}",
+        rig.events
+    );
+    rig.bus.allow_port(SS);
+    rig.run(SEC);
+    assert_eq!(rig.bus.devices().count(), 1, "{:?}", rig.events);
+}
+
+#[test]
+fn a_long_control_transfer_across_a_64_kib_line() {
+    let mut rig = rig();
+    let s = rig.session(SS, stick_super(), 0);
+    let setup = Setup::get_descriptor(2, 0, 0, 600);
+    let request = Request::Control {
+        setup,
+        offset: 0xfff0,
+    };
+    let (status, bytes) = rig.ask(s, request);
+    assert_eq!(status, Status::Ok);
+    assert!(bytes > 16);
+}
+
+#[test]
+fn a_port_that_failed_does_not_answer_beside_the_next() {
+    let mut rig = rig();
+    let mut mute = stick_high();
+    mute.address_errors = 100;
+    rig.fake.attach(HS, mute);
+    rig.fake.attach(KBD, keyboard());
+    // The fake refuses two devices at the default address.
+    rig.run(2 * SEC);
+    assert_eq!(
+        rig.bus.devices().map(|d| d.0.port).collect::<Vec<_>>(),
+        [KBD]
+    );
 }
 
 /// The program keeps the store in a static and the bus on its stack.

@@ -218,6 +218,11 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            hand-off from the firmware, reset, the command and
                            event rings, the root ports; no `unsafe`, so all of
                            it runs on the host. No program uses it yet
+    usbstor/               `nacre-usbstor`: USB mass storage (docs/design-usb.md,
+                           stage U5): the bulk-only transport and the SCSI
+                           commands a stick needs, over a trait for the pipe;
+                           writing only with the feature `write`; no `unsafe`,
+                           so all of it runs on the host. No program uses it yet
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring
@@ -418,6 +423,7 @@ too and records what it was asked, so the system-call tests drive a
                                                      # model-check doorbell suppression
     cargo +nightly fuzz run ring                     # a hostile ring peer
     cargo +nightly fuzz run syscall                  # random system calls from fake processes
+    cargo +nightly fuzz run usbstor_answers          # a hostile USB stick
     scripts/miri.sh                                  # ring and nacre-core under Miri, on a
                                                      # build box; CI runs it nightly
 

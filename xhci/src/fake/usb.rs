@@ -37,6 +37,9 @@ pub struct Device {
     pub inject: BTreeMap<u8, u8>,
     /// Transaction errors that Address Device answers first.
     pub address_errors: u32,
+    /// How long each control transfer takes to be answered.
+    pub slow: u64,
+    pub since: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,6 +47,8 @@ pub enum State {
     Running,
     Halted,
     Stopped,
+    /// After a TRB it cannot run: neither Reset nor Stop Endpoint is for it.
+    Error,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -239,7 +244,39 @@ impl Fake {
         }
     }
 
+    /// Writes every endpoint's state into its output context (6.2.3).
+    fn publish(&mut self) {
+        let states: Vec<(u8, u8, u32)> = self
+            .usb_slots
+            .iter()
+            .flat_map(|(&slot, s)| {
+                (1..32).map(move |dci| {
+                    let state = match s.endpoints.get(&dci).map(|e| e.state) {
+                        None => 0,
+                        Some(State::Running) => 1,
+                        Some(State::Halted) => 2,
+                        Some(State::Stopped) => 3,
+                        Some(State::Error) => 4,
+                    };
+                    (slot, dci, state)
+                })
+            })
+            .collect();
+        for (slot, dci, state) in states {
+            let output = self.address(self.dcbaap + 8 * u64::from(slot));
+            if output != 0 {
+                self.put(output + u64::from(dci) * self.context_bytes(), state);
+            }
+        }
+    }
+
     pub(super) fn slot_command(&mut self, kind: u32, parameter: u64, control: u32) -> u32 {
+        let code = self.run_slot_command(kind, parameter, control);
+        self.publish();
+        code
+    }
+
+    fn run_slot_command(&mut self, kind: u32, parameter: u64, control: u32) -> u32 {
         let slot = (control >> 24) as u8;
         let dci = (control >> 16 & 31) as u8;
         if !self.slots.contains(&slot) {
@@ -260,17 +297,23 @@ impl Fake {
                 };
                 match kind {
                     trb::RESET_ENDPOINT if ep.state == State::Halted => ep.state = State::Stopped,
+                    trb::STOP_ENDPOINT if ep.state == State::Running && self.stop_refused > 0 => {
+                        self.stop_refused -= 1;
+                        return 19;
+                    }
                     trb::STOP_ENDPOINT if ep.state == State::Running => {
                         // A transfer under way is reported as stopped.
                         if let Some(t) = self.peek(ep.dequeue, ep.cycle) {
                             let residual = t.length();
-                            let at = if t.kind() == trb::SETUP {
+                            let at = if t.kind() == trb::SETUP && !self.stop_at_setup {
                                 self.peek(t.at + 16, ep.cycle).map_or(t, |d| d)
                             } else {
                                 t
                             };
                             let left = if at.kind() == trb::STATUS {
                                 0
+                            } else if at.kind() == trb::SETUP {
+                                8
                             } else if t.kind() == trb::SETUP {
                                 at.length()
                             } else {
@@ -280,7 +323,9 @@ impl Fake {
                         }
                         ep.state = State::Stopped;
                     }
-                    trb::SET_TR_DEQUEUE if ep.state == State::Stopped => {
+                    trb::SET_TR_DEQUEUE if matches!(ep.state, State::Stopped | State::Error) => {
+                        // Stopped again, also from Error.
+                        ep.state = State::Stopped;
                         ep.dequeue = parameter & !15;
                         ep.cycle = parameter & 1 != 0;
                     }
@@ -374,6 +419,16 @@ impl Fake {
         // USB 2.0 7.1.7.5.
         if !Self::usb3(port) && self.time < self.ports[n].enabled_at + 10_000_000 {
             self.wrong("Address Device within 10 ms of the reset");
+        }
+        // Another that would take the command too.
+        let at_default = (0..PORTS).any(|other| {
+            other != n
+                && !Self::usb3(other as u8 + 1)
+                && self.ports[other].sc & crate::regs::PORT_PED != 0
+                && self.devices[other].as_ref().is_some_and(|d| !d.addressed)
+        });
+        if at_default && !Self::usb3(port) {
+            self.wrong("two devices at the default address");
         }
         let device = self.devices[n].as_mut().unwrap();
         if device.address_errors > 0 {
@@ -515,11 +570,12 @@ impl Fake {
         else {
             return self.wrong("a doorbell for an endpoint that is not configured");
         };
-        if ep.state == State::Halted {
+        if matches!(ep.state, State::Halted | State::Error) {
             return;
         }
         ep.state = State::Running;
         self.run_endpoint(slot, dci);
+        self.publish();
     }
 
     /// Endpoints that waited for their devices.
@@ -535,6 +591,7 @@ impl Fake {
         for (slot, dci) in waiting {
             self.run_endpoint(slot, dci);
         }
+        self.publish();
     }
 
     fn run_endpoint(&mut self, slot: u8, dci: u8) {
@@ -622,6 +679,25 @@ impl Fake {
         if length > 8 && ep.packet != device.packet0() {
             self.wrong("endpoint 0 with another packet size than the device's");
         }
+        if data.len() == 2 {
+            // Packets still to come after the first TRB (4.11.2.4).
+            let size = data[0].status >> 17 & 31;
+            let packet = u32::from(ep.packet);
+            let want = (total.div_ceil(packet) - data[0].length() / packet).min(31);
+            if size != want {
+                self.wrong("a TD Size that is not so");
+            }
+        }
+        let now = self.time;
+        let device = self.devices[usize::from(port) - 1].as_mut().unwrap();
+        if device.slow > 0 {
+            let since = *device.since.get_or_insert(now);
+            if now < since + device.slow {
+                *ep = start;
+                return false;
+            }
+            device.since = None;
+        }
         let answer = self.devices[usize::from(port) - 1]
             .as_mut()
             .unwrap()
@@ -697,7 +773,12 @@ impl Fake {
             if code == 6 {
                 device.halted.insert(address);
             }
-            ep.state = State::Halted;
+            // A TRB Error leaves the Error state, the others halt (4.8.3).
+            ep.state = if code == 5 {
+                State::Error
+            } else {
+                State::Halted
+            };
             self.transfer_event(slot, dci, td[0].at, code, td[0].length());
             return false;
         }
@@ -732,6 +813,10 @@ impl Fake {
                 if t.control & (ISP | IOC) != 0 {
                     self.transfer_event(slot, dci, t.at, 13, t.length() - have as u32);
                     told = true;
+                    // The last TRB of the TD says it again (4.10.1.1).
+                    if t.at != last.at && last.control & IOC != 0 {
+                        self.transfer_event(slot, dci, last.at, 13, last.length());
+                    }
                 }
                 break;
             }

@@ -428,6 +428,10 @@ name = "nacre-usb"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-usbstor"
+version = "0.1.0"
+
+[[package]]
 name = "nacre-virtio"
 version = "0.1.0"
 
