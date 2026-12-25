@@ -13,6 +13,7 @@ loader = { path = "../loader" }
 nacre-files = { path = "../files" }
 nacre-blk = { path = "../blk" }
 nacre-virtio = { path = "../virtio" }
+nacre-igb = { path = "../igb" }
 nacre-net = { path = "../net" }
 nacre-nvme = { path = "../nvme" }
 nacre-fat = { path = "../fat" }
@@ -185,6 +186,11 @@ bench = false
 
 [[bin]]
 name = "vnet"
+test = false
+bench = false
+
+[[bin]]
+name = "igb"
 test = false
 bench = false
 

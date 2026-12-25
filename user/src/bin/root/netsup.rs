@@ -1,7 +1,8 @@
 //! The root task as the supervisor of the network services (`docs/restart-n6.md`,
 //! stage N6 of `docs/design-network.md` and R6/R7 of `docs/design-restart.md`).
 //!
-//! `vnet` (service 0) and `net` (service 1, which depends on `vnet`) run under
+//! The driver (`vnet`, or `igb` in a kernel that carries it; service 0) and
+//! `net` (service 1, which depends on the driver) run under
 //! `nacre_supervise`'s policy. The root task keeps what outlives an instance:
 //!
 //! * for `vnet`: the function (`CONTROL`) and its BAR (so that the device is
@@ -32,7 +33,7 @@ use super::*;
 use nacre_supervise::netkill::{self, Rewire, Target};
 use nacre_supervise::{Action, NET_MAX_INSTANCE, Spec, Supervisor, kills};
 use user::link::net::{self as wire, ATTACHED, KILL, REATTACH_BADGE, ROOT_BADGE, STOP_BADGE, VNET_BADGE};
-use user::link::vnet::{BAR, CONFIG, FUNCTION, OK, PAGES_SHIFT, SERVICE};
+use user::link::vnet::{BAR, CONFIG, FUNCTION, OK, PAGES_SHIFT, RESTART_ONCE, SERVICE};
 
 /// `net`'s first stack is built by value a few copies deep before it moves to
 /// the heap (about 93 KiB with TCP): room for them.
@@ -122,17 +123,22 @@ fn start_vnet(boot: &Boot, hw: &Hardware, events: u64) -> Option<Vnet> {
         give(hw.memory, BAR, READ | user::rights::WRITE, 0),
         give(hw.service, SERVICE, RECEIVE, 0),
     ];
-    let argument = hw.pages << PAGES_SHIFT;
-    let (domain, budget) = start_on_kept(boot, "vnet", argument, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {})?;
+    let driver = network_driver(boot);
+    // The test kernels have `igb` stop and start its card once under the first
+    // frame, to run that path: not where the test ends the services (its
+    // marker is the options), nor beside the shell.
+    let once = driver == "igb" && !boot.image("netcheck").is_empty() && boot.image("options").is_empty();
+    let argument = hw.pages << PAGES_SHIFT | if once { RESTART_ONCE } else { 0 };
+    let (domain, budget) = start_on_kept(boot, driver, argument, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {})?;
     let running = Vnet { domain, budget };
     if user::domain_notify(domain, events, ev::VNET_ENDED).is_err() {
-        println!("root: could not ask to be told of the end of vnet");
+        println!("root: could not ask to be told of the end of {driver}");
         end_and_reap_vnet(running);
         return None;
     }
     let answer = call(hw.service, &Message::new(CONFIG, hw.words), 0, clock().saturating_add(NET_PATIENCE));
     if !matches!(answer, Ok(ref a) if a.label == OK) {
-        println!("root: vnet refused the hand-over");
+        println!("root: {driver} refused the hand-over");
         end_and_reap_vnet(running);
         return None;
     }
@@ -311,7 +317,7 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
         policy.set_rewirable(NET, VNET);
     }
 
-    held.vnet = Some(start_vnet(boot, hw, events).ok_or("vnet did not start")?);
+    held.vnet = Some(start_vnet(boot, hw, events).ok_or(if network_driver(boot) == "igb" { "igb did not start" } else { "vnet did not start" })?);
     held.net = Some(start_net(boot, held, dhcp, 0).ok_or("net did not start")?);
     if !net_attached(held) {
         return Err("net did not attach to vnet");
@@ -360,7 +366,7 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
                 Target::Vnet => {
                     if let Some(vnet) = &held.vnet {
                         let _ = domain_end(vnet.domain);
-                        println!("root: ended vnet, as the test asked");
+                        println!("root: ended {}, as the test asked", network_driver(boot));
                     }
                 }
             }
@@ -436,12 +442,12 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
     if let Some(vnet) = held.vnet.take() {
         let stopped = call(hw.service, &Message::new(user::link::vnet::SHUTDOWN, [0; 4]), 0, clock().saturating_add(NET_PATIENCE));
         if !matches!(stopped, Ok(ref a) if a.label == OK) {
-            println!("root: vnet did not take SHUTDOWN");
+            println!("root: {} did not take SHUTDOWN", network_driver(boot));
             let _ = domain_end(vnet.domain);
         }
-        let ended = wait_ended_for(vnet.domain, "vnet did not end", NET_PATIENCE);
+        let ended = wait_ended_for(vnet.domain, if network_driver(boot) == "igb" { "igb did not end" } else { "vnet did not end" }, NET_PATIENCE);
         reap_vnet(vnet);
-        println!("root: vnet ended");
+        println!("root: {} ended", network_driver(boot));
         ended?;
     }
     if given_up {
@@ -516,11 +522,11 @@ fn restart_plan(
                 let alive = held.net.as_ref().is_some_and(|n| domain_info(n.domain).is_ok_and(|i| i.state != abi::domain::state::ENDED));
                 if alive && held.rewire == Rewire::On && rewire_net(held) {
                     policy.rewired(id);
-                    println!("root: net rewired (vnet instance {vnet_instance})");
+                    println!("root: net rewired ({} instance {vnet_instance})", network_driver(boot));
                     break;
                 }
                 if alive {
-                    println!("root: net did not attach to the new vnet; ending it, as the cascade does");
+                    println!("root: net did not attach to the new {}; ending it, as the cascade does", network_driver(boot));
                     if let Some(net) = held.net.take() {
                         end_and_reap_net(net);
                     }
@@ -541,7 +547,7 @@ fn restart_plan(
             match action {
                 Action::None | Action::Rewire { .. } => break,
                 Action::GiveUp(why) => {
-                    let name = if id == VNET { "vnet" } else { "net" };
+                    let name = if id == VNET { network_driver(boot) } else { "net" };
                     println!("root: {name} given up after {restarts} restarts ({why:?})");
                     return Plan::GivenUp;
                 }
@@ -562,7 +568,7 @@ fn restart_plan(
                             held.raced = true;
                             if let Some(vnet) = &held.vnet {
                                 let _ = domain_end(vnet.domain);
-                                println!("root: ended vnet again right after its restart, as the test asked");
+                                println!("root: ended {} again right after its restart, as the test asked", network_driver(boot));
                             }
                         }
                         held.vnet.is_some()
@@ -593,7 +599,7 @@ fn restart_plan(
                         if counted {
                             *restarts += 1;
                         }
-                        let name = if id == VNET { "vnet" } else { "net" };
+                        let name = if id == VNET { network_driver(boot) } else { "net" };
                         let why = if counted { "after an end of kind" } else { "with vnet, after an end of kind" };
                         println!("root: {name} restarted (instance {instance}, {why} {how})");
                         // Test build only: what a restart left in this table.

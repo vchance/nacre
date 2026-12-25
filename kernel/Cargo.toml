@@ -57,6 +57,11 @@ net-dhcp = ["net-service"]
 # `net-service` with the TCP checks (docs/design-network.md stage N5; matrix
 # line `x86-net-tcp-q35`): a marker image `tcp` makes the test client run them.
 net-tcp = ["net-service"]
+# A network kernel (`net-service` and those on it, or `shell-net`) with `igb`,
+# the driver for Intel's I210 and the 82576, in place of `vnet`
+# (docs/design-laptop-network.md stage L2; matrix lines `x86-igb-*`). x86-64
+# only.
+igb = []
 # The `block` kernel whose `nvme` driver can write (docs/design-nvme.md section
 # 5.2): only inside the window that NACRE_NVME_SERIAL, _NSID, _BLOCK, _FIRST
 # and _COUNT name at build time. Without this the driver cannot write.
