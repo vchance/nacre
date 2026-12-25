@@ -1,0 +1,686 @@
+# USB in user space
+
+Status: **proposal** of 2026-12-25, written against `fca17b6` (`master`). The owner approved stages U0 to U8
+with the recommended decisions of section 13. Of these U1 is built (`usb/`); what building it changed here is in
+sections 4.2, 5, 7.4, 8.1 and 14.
+
+The goal: a USB stack made of user programs, an xHCI controller driver first, built and tested in QEMU, that can
+later serve sticks, keyboards and network adapters on real PCs.
+
+Claims about the code cite `file:line` at `fca17b6`. "xHCI 4.22.1" is a section of the specification [1]. What
+was not checked against a document, a source or a machine is marked **(unverified)**.
+
+## 1. Summary
+
+**Recommendation: build it, in eleven small stages in QEMU, sticks first. Do not count on it for the laptop's
+reports soon.**
+
+- **One controller program and one program for each class.** `xhci` holds the controller, finds the devices and
+  runs the hubs. `usbdisk`, `usbkbd` and `usbnet` hold no device and no DMA space. Each gets a session to one
+  interface of one device, and nothing else (section 3).
+- **No kernel ABI change, and no change to the hand-out rule, for QEMU.** The existing calls are enough. Above
+  the class drivers the existing interfaces stay: the block session, the frame ring, the console.
+- **Sticks are served without asking. Keyboards and network adapters only when the owner names the port.** A
+  stick that turns into a keyboard types nothing (section 5).
+- **Order:** list devices, read a stick, removal and restart, write files, keyboard, Ethernet (section 7).
+- **The laptop needs other work first.** Its USB controllers are refused by today's rule. The shared-groups note
+  [2] would allow them, but it is not decided, and as written it also refuses storage drivers there. Until both
+  are settled, a report on the laptop still goes through the firmware's variables (section 10).
+- **Our own code**, with OpenBSD's driver as companion reading (section 11).
+- **Size:** about 7 400 lines of code and 6 100 of tests for all stages; the first useful one (a stick that can
+  be read) is reached after about 7 600 of the two together (section 12).
+
+## 2. What xHCI requires
+
+### 2.1 Registers
+
+All in one memory BAR. The first group gives the offsets of the others.
+
+| Group | What the driver uses | Section |
+|---|---|---|
+| Capability | `CAPLENGTH`; `HCSPARAMS1` (slots, interrupters, ports); `HCSPARAMS2` (scratchpads, event ring segments); `HCCPARAMS1` (64-bit addresses, context size, extended capabilities); `DBOFF`, `RTSOFF` | 5.3 |
+| Operational | `USBCMD`, `USBSTS`, `PAGESIZE`, `CRCR`, `DCBAAP`, `CONFIG`, one `PORTSC` for each port | 5.4 |
+| Runtime, doorbells | Interrupter 0: `IMAN`, `IMOD`, `ERSTSZ`, `ERSTBA`, `ERDP`. One doorbell for each slot; number 0 is the command ring | 5.5, 5.6 |
+| Extended capabilities | A list. Two matter: Legacy Support (7.1), Supported Protocol (7.2) | 7 |
+
+Every offset comes from the device. The crate checks each against the BAR's length once, before the first use.
+
+### 2.2 Taking the controller over and starting it
+
+1. **Hand-off from firmware** (4.22.1, 7.1). If the Legacy Support capability exists: set "OS owned", wait until
+   "BIOS owned" is 0, at most 1 s. Then clear the SMI enables in `USBLEGCTLSTS` and its write-one-to-clear
+   status bits. OpenBSD waits up to 5 s and then goes on [5]. We wait 5 s, then take the bit and say so.
+2. **Halt**: clear Run/Stop, wait for `HCHalted`: at most 16 ms (5.4.1).
+3. **Reset**: `HCRST`, only when halted. No other write until it reads 0 and `CNR` (not ready) is 0 (4.2,
+   5.4.1). EDK II waits 1 ms before the first read for some controllers [7].
+4. **Memory**: device context array, scratchpads, command ring, event ring and its segment table. Then `CONFIG`,
+   `DCBAAP`, `CRCR`, interrupter 0 (4.2).
+5. **Run**, then look at every port once. The specification promises an event for a device that was plugged in
+   earlier (4.19.4); QEMU sends none (8.1).
+
+Steps 1 to 3 are done with bus mastering off: the kernel keeps it off until `DMA_ATTACH` (`docs/iommu.md` 12.2).
+So nothing that firmware left in the controller can reach memory. This is the order `igb` has.
+
+### 2.3 Rings, contexts, commands
+
+- **A TRB is 16 bytes.** A cycle bit says who owns it. A link TRB closes the ring (4.9).
+- **Three kinds of ring** (4.9.2 to 4.9.4): one command ring; one event ring, with a segment table; one transfer
+  ring for each endpoint in use.
+- **Alignment** (Table 6-1): ring segments are at most 64 KiB and may not cross a 64 KiB line. Contexts may not
+  cross a page. A TRB's data may not cross 64 KiB either, so longer transfers are chained (6.4.1).
+- **Contexts** are 32 or 64 bytes, as `HCCPARAMS1.CSZ` says (6.2). The crate takes the size as a value from the
+  first line on. QEMU only ever shows 32.
+- **Scratchpads** (4.20): 0 to 1 023 pages that only the controller uses. They must be zero and in place before
+  Run.
+- **Commands used** (4.6): Enable Slot, Disable Slot, Address Device, Configure Endpoint, Evaluate Context,
+  Reset Endpoint, Stop Endpoint, Set TR Dequeue Pointer, Reset Device. Each is answered on the event ring. A
+  command that is not answered is aborted through `CRCR` (4.6.1.2). If that fails, the controller is reset.
+- **Errors** (4.10.2): a stall, a babble or a transaction error halts the endpoint. It takes Reset Endpoint and
+  Set TR Dequeue Pointer to use it again. "Host controller error" means a full reset (4.24.1).
+- **Streams** (4.12) are not used. UAS at SuperSpeed needs them; section 7.3.
+
+### 2.4 Devices and ports
+
+- **A USB 3 connector is two ports** in the register list, one for each protocol. The Supported Protocol
+  capability says which number is which (4.19.7, 7.2).
+- **USB 3 ports enable themselves. USB 2 ports need a reset** by the driver, and the speed is valid only after
+  it (4.3, 4.19.5).
+- **One device at a time** may be in the default state (4.5.3). So enumeration is a queue with one place, and
+  each step has a time limit: one slow device cannot hold the others for long.
+- **The steps**: Enable Slot; Address Device; 8 bytes of the device descriptor; Evaluate Context with the packet
+  size they give; then all 18; the configuration's header, then the whole; `SET_CONFIGURATION` with Configure
+  Endpoint (4.3, 4.6.6).
+- **Behind a hub** the slot context carries the route, and for a slow device behind a high-speed hub also the
+  hub's slot and port (4.3.7).
+- **What `xhci` configures** (U3): only the endpoints of the grants (`endpoints_in`), no others a device
+  describes. An alternate setting other than 0 that a grant needs, such as bulk-only behind UAS, is selected
+  before the class driver starts. A control read of length 0 has no data stage.
+- **Detach**: Disable Slot. Its rings are free only after the answer (4.6.4).
+
+### 2.5 Interrupts
+
+The controller must offer MSI or MSI-X (5.2.8). The kernel gives a function one message (`abi/src/lib.rs:558`),
+and one is enough: interrupter 0, one event ring. Where the machine does not remap interrupts there is no
+message, and the driver looks at the ring on a timer. `IMOD` limits the rate to one in 125 µs (4.17.2). An
+endless event storm then costs at most 8 000 wake-ups a second, and the driver's passes are bounded.
+
+### 2.6 What differs between controllers
+
+| | QEMU `qemu-xhci` | QEMU `nec-usb-xhci` | The laptop's `00:14.0` [4] |
+|---|---|---|---|
+| Id | `1b36:000d` | `1033:0194` | `8086:43ed` |
+| BAR | 16 KiB | 16 KiB | 64 KiB, 64-bit |
+| Interrupt | MSI-X; table in the same BAR | MSI and MSI-X | **MSI only**, 8 messages |
+| Ports | 4 + 4 | 4 + 4 | 16 USB 2; USB 3 from port 17; 26 in all |
+| Slots | 64 | 64 | 64 |
+| Scratchpads | none | none | **34 pages** |
+| Context size | 32 bytes | 32 bytes | 32 bytes |
+| Legacy Support | **none** | **none** | yes, at `846Ch` |
+
+The laptop's column is the datasheet's defaults. Firmware may change most of them, so the driver reads them all.
+The second controller, `00:0d.0`, belongs to the processor and was not looked up.
+
+- **Older Intel chipsets** route ports between two controllers with registers in configuration space. FreeBSD
+  does it for six ids, Bay Trail to Broadwell, and lists the laptop's two controllers without any quirk [6].
+  Nacre does not support it: a program cannot write configuration space.
+- **In the same BAR**: Intel's vendor registers (port disable override at `84F4h`, power management), which an
+  honest driver never writes; and QEMU's MSI-X table, with which a driver can only raise or lose its own
+  interrupts (`docs/iommu.md:109`).
+- **Table above 4 GiB.** The kernel refuses to arm it (`kernel/src/arch/x86_64/iommu.rs:1011`). OVMF may place a
+  64-bit BAR there. The NVMe lines already avoid that with `X-PciMmio64Mb=0` (`scripts/test-matrix.py:2157`).
+  The USB lines do the same.
+
+## 3. Programs
+
+### 3.1 One or several
+
+| | A: one program | **B: controller, and one program a class** | C: as B, enumeration apart |
+|---|---|---|---|
+| A bug in SCSI, HID or NCM parsing gives | the controller, every device | **one interface of one device** | the same |
+| A bug in descriptor parsing gives | everything | the controller, every device | the enumerator, which may address any device |
+| Copies on the way to `files` or `net` | none or one | one | one |
+| New interfaces | none | the pipe session, the device list | those, and one for slots and contexts |
+| Code | smallest | about 600 lines more | about 1 200 more |
+
+**B.** The code that reads what a stranger's device sends is mostly class code. B takes the controller away from
+it. C buys little: whoever enumerates sets the address, the route and the endpoints of every device, which is
+nearly the controller's power. Instead, descriptor parsing is a crate with `forbid(unsafe_code)`, bounded and
+fuzzed. **Hubs stay in `xhci`** for the same reason: a hub's port numbers go straight into slot contexts.
+
+### 3.2 Who has what
+
+| Program | Holds | Can do to the others |
+|---|---|---|
+| `root` | The function and its BAR for the whole boot, the budgets, the binding rule | Starts, stops, binds |
+| `xhci` | The function (`CONTROL` only), the BAR, one DMA space | Read and change all USB traffic; invent or hide devices. Not reach memory outside its windows |
+| `usbdisk` | One pipe session; the endpoint of a block service | Lie about its stick's contents. See no other device |
+| `usbfat` | One block session; the endpoint that takes report files | Damage the stick's FAT volume, inside its range |
+| `usbkbd` | One pipe session; a badged console capability that only adds keys | Type on that console. Not read it |
+| `usbnet` | One pipe session; the endpoint `net` attaches to | What a hostile `vnet` can: read, drop or forge frames |
+
+### 3.3 Crates
+
+| Crate | Contents | Pattern |
+|---|---|---|
+| `usb/` | Descriptors, requests, the request filter, the binding rule, hub logic, HID's boot protocol | New; no `unsafe`; pure |
+| `xhci/` | Registers, rings, contexts, commands, ports, the enumeration steps; a fake controller | As `igb/`: a trait for registers and memory, `fake.rs`, `tests/qemu.rs` |
+| `usbstor/` | Bulk-only transport and SCSI | As `nvme/`: the write command exists only with the `write` feature (`nvme/src/cmd.rs:133`) |
+| `fat/` | A volume read block by block (section 7.2) | Changed |
+| `usbnic/` | CDC-ECM and NCM framing | New |
+
+## 4. Interfaces
+
+### 4.1 Kept
+
+- **Block session** (`blk/src/call.rs:18`): `usbdisk` serves it, so every client of `block` and `nvme` can use a
+  stick.
+- **Frame ring** (`user/src/link.rs:216`, `user/src/netserve.rs:40`): `usbnet` serves it, so `net` does not
+  change.
+- **Console decoder** (`console/src/keyboard.rs:97`): `usbkbd` sends set 1 scan codes, so layouts and shift
+  handling stay in one place.
+- **`ring/`**, as in the network: descriptors of 64 bytes, two pools, a peer that is not trusted.
+
+One change in shared code: `blockserve` maps a client's buffer straight into the driver's DMA space
+(`user/src/blockserve.rs:560`). `usbdisk` has none. `Buffers::space` (`:193`) becomes optional; without it the
+driver copies between the client's buffer and the USB pool. `block` and `nvme` keep their path.
+
+### 4.2 New
+
+**(1) The pipe session**, `xhci` to a class driver. `ATTACH` is a call on an endpoint whose badge root made for
+exactly one (device, generation, interface). A CDC network adapter's function has two interfaces: the badge
+names the communications interface, and the session also covers the data interface that its union descriptor
+names (CDC 5.2.3.2). Its bulk endpoints are in an alternate setting other than 0 (NCM 1.0 section 5.3), or, on
+some ECM adapters, in setting 0. It carries what `vnet`'s does: the ring's memory, two pools and a
+signal. Pool 0 is mapped writable for the device and pool 1 read-only, as `igb` does
+(`user/src/bin/igb.rs:303`). The answer gives the interface's checked descriptors: class, endpoints, packet
+sizes, speed.
+
+| Ring opcode | Direction | Meaning |
+|---|---|---|
+| `CONTROL` | to `xhci` | A setup packet and a pool range. Filtered (5.3) |
+| `IN`, `OUT` | to `xhci` | Endpoint number, pool range, time limit |
+| `CANCEL` | to `xhci` | Stop an endpoint; everything queued on it is answered |
+| `CLEAR` | to `xhci` | Clear a halt: the controller's side and the device's |
+| `DONE` | to the class driver | Tag, status, bytes moved |
+| `GONE` | to the class driver | The device left or the port was turned off. Nothing follows |
+
+**(2) The device list**, `xhci` to root. `xhci` signals; root calls. `LIST` gives one record for each interface:
+port path, generation, ids, class triple, speed. `BIND` ties a badge to a record. `UNBIND` ends a session.
+`PORT_OFF` turns a port off. Every call root makes has a time limit; an `xhci` that does not answer is
+restarted.
+
+**(3) `KEYS`**, operation 7 of the console protocol (`docs/terminal.md`, "As built", has 1 to 6). It adds up to
+24 scan code bytes. Only the badge root gave to `usbkbd` may send it, and that badge may send nothing else.
+
+**(4) `REPORT`**, root and programs to `usbfat`: open a name, append text, finish. One file at a time, at most
+256 KiB, no reading back.
+
+**(5) Boot options**: `usb-keyboard=<port path>`, `usb-net=<port path>`, `usb=off`. They reach root as the
+existing `options` image does (`kernel/src/kmain.rs:402`), which today only the restart test kernels carry. With
+Secure Boot on they are compiled in (`docs/design-signed-boot.md` 2.4).
+
+**No kernel ABI change.** `PCI_INFO` already gives the class, so root finds `0c0330` before the claim. The
+kernel needs only a `usb` feature with its list of images, as `nvme` and `net` have (`kernel/src/kmain.rs:103`).
+The usual kernel's list is full: 17 of 17 (`kernel/src/kmain.rs:121`, `abi/src/lib.rs:1210`).
+
+## 5. Security
+
+### 5.1 A hostile device
+
+A USB device cannot do DMA. It answers, late, wrongly or not at all.
+
+| It does | What happens |
+|---|---|
+| Descriptors with false lengths, loops, too many interfaces | One bounded walk over a copy. Limits for a configuration: 4 KiB, 8 interfaces, 32 interface descriptors (alternate settings included), 32 endpoint descriptors (all settings together); 8 configurations for a device. Beyond them, or with a false length in the walk or an address in two interfaces, the configuration is refused, by name, in the log, and the device only if none is left (below) |
+| A different descriptor at the second read | Lengths and values come only from the last copy; the 8-byte and 18-byte reads must agree |
+| More data than asked | The controller stops at the buffer's end and reports babble (4.10.2.4) |
+| Less data than asked | `DONE` gives the bytes moved. The rest of the buffer is never passed on as data |
+| Silence | Every transfer has a time limit (6.3) |
+| Leaves and returns without end | Five failures or returns in 60 s turn the port off until the next boot, or until the owner says so. It does not restart `xhci` |
+| A name with control characters | Strings are printed as plain ASCII, 32 characters at most, and decide nothing |
+| A capacity that changes, or wrong data | The stick is not trusted by its readers. `fat` and `gpt` already take hostile input |
+
+**Real devices break small rules.** So not every fault refuses (`usb/src/descriptor.rs`):
+
+| Fault | What happens |
+|---|---|
+| A wrong packet size, interval or companion | That alternate setting is not used; the rest of the device is |
+| Interface numbers with gaps or not from 0; a wrong `bNumInterfaces` | The real numbers are kept; the count is of those there are |
+| A high-speed interrupt interval of 0 or over 16 | 8 ms are used: the longest allowed is 4 s, too slow for a keyboard |
+| A high-speed bulk endpoint of 64 bytes | 512 is used |
+| A SuperSpeed endpoint without its companion | It does not burst |
+| More endpoints than the interface says | The first ones are used |
+| Bytes or zeros after the last descriptor; a read shorter than `wTotalLength` | The walk ends; a descriptor cut in half is not used, nor a setting that lacks an endpoint |
+| `wBytesPerInterval` over what packet size, burst and mult allow | Cut to that |
+| Two configurations of one value | Only the first is used |
+
+Each is noted for the log. None gives a class driver more than the same device without the fault would.
+
+**BadUSB**, a stick that is or becomes a keyboard:
+
+- A device may show a disk and a keyboard at once. Only the interface the rule allows is bound. The other is
+  listed and gets no driver.
+- A device that returns on a port as another class is a new device with a new generation. The old session is
+  gone, and the rule is asked again.
+- Its ids prove nothing: a hostile device copies them. So the options name a **port**, not a device.
+
+### 5.2 What is bound, and when
+
+| Class | Bound | Why |
+|---|---|---|
+| Hub | Always | It has no user; it is walked by `xhci` |
+| Mass storage (SCSI command set, bulk-only) | Always, read-only | Reading it changes nothing but what a client asked for |
+| Mass storage, for writing | Only if its FAT volume has a file `NACRE.RPT` in the root | A borrowed stick is never written. The stick builder can make the file |
+| Keyboard (HID boot interface) | Only on the port in `usb-keyboard=` | A keyboard has the power of the person at the shell |
+| Network adapter (CDC ECM or NCM) | Only on the port in `usb-net=` | It would see and change all traffic |
+| Anything else | Never | Listed only |
+
+At most one function of each kind is bound on a device, the lowest interface number first. A device whose class
+is hub is bound as a hub and nothing else; a hub interface on any other device is not walked. A network adapter's
+union may name only an interface of the CDC data class, so it cannot take in a keyboard. A port path is the
+controller's port and then each hub's, in decimal with dots (`3.1.4`), at most five hubs deep, which is what the
+route string holds.
+
+**A named path trusts whatever is on it.** The path names a place, not a device: a hostile device plugged in
+there, or anywhere on the way, can pose as a hub and put a keyboard at any port behind the path's hubs,
+including the named one. And one connector is two of the controller's ports, one for USB 2 and one for
+SuperSpeed: `usb-net=` names one of them, the one the adapter's speed uses.
+
+A keyboard on an approved port is trusted as the built-in one is: `Ctrl-]` works on it, so it can take the
+terminal back from a program. Asking for a code from the screen to be typed first would allow any port; that is
+a later step.
+
+`usbfat` looks for `NACRE.RPT`, and only `usbfat` gets a range it may write. The file is no secret: a hostile
+stick can carry it and would be given the report. So a report must not hold secrets.
+
+### 5.3 A hostile class driver
+
+- It reaches one interface. `xhci` checks each request again: endpoint of this interface, range inside the pool,
+  length, count in flight.
+- **Control requests are filtered by a list of what is allowed** (`usb/src/filter.rs`). Class requests only as
+  named for the function, to its own interface: bulk-only reset and Get Max LUN; `SET_PROTOCOL` to the boot
+  protocol, `SET_IDLE` and the one-byte lamp report; the Ethernet packet filter; for NCM also its parameters,
+  format, input size and datagram size. Not every class request: `SET_NET_ADDRESS`, for one, changes an
+  adapter's address. Standard ones: the device, configuration and string descriptors, `GET_STATUS` of the device
+  or an own interface or endpoint, and `SET_INTERFACE` to a setting of its own, which `xhci` carries out itself,
+  since the controller's endpoints change with it. Everything else is refused, `CLEAR_FEATURE` included (the
+  ring's `CLEAR` does that).
+- **Only the selected setting's endpoints.** `xhci` holds a session for each grant that knows the setting of an
+  adapter's data interface. An endpoint of a setting that is not selected is refused to `IN`, `OUT`, `CLEAR` and
+  `GET_STATUS`.
+- **A grant is of one reading of one device.** After every reset the device is read again and compared; the
+  grants of the old generation end, and the rule is asked again.
+- It may change its ring and pools at any time. `xhci` copies each descriptor once, and never reads a length
+  from a pool.
+- **Not covered: its own device.** SCSI commands pass through as data. A hostile `usbdisk` can erase the stick,
+  and on some sticks rewrite the firmware, which is how a BadUSB stick is made. `xhci` does not parse SCSI. The
+  `write` feature keeps the command out of an honest build only.
+
+### 5.4 A hostile controller, or a hostile `xhci`
+
+The controller can reach its windows and nothing else. In the windows are its rings and contexts, the
+scratchpads, and **the pools of every session**. So it can:
+
+- read and change all USB data, of every device;
+- invent a keyboard on an approved port and type;
+- write into a pool after it said `DONE`. Class drivers copy first, then check.
+
+DMA confinement separates the controller from the system, not USB devices from each other. The specification has
+a way to tag each slot's requests (VTIO, 4.25). It is optional and not used here. A hostile `xhci` can do the
+same as the controller, and can write vendor registers, which may outlast it until power off **(unverified)**. A
+Nacre pool on USB is not proposed.
+
+**Root** refuses a controller that is `TRUSTED` or not `CONFINED`, as `claim_igb` does
+(`user/src/bin/root.rs:1555`). So there is no USB on a PC whose IOMMU is absent or switched off in the firmware.
+
+## 6. Memory, limits, time, and things that go away
+
+### 6.1 Buffers and copies
+
+A stick's data is copied once in programs, between the USB pool and the client's buffer. So is a frame, out of
+the NCM block, which holds many frames, into a frame buffer. Keyboard reports travel in message words. If a
+stick's speed ever matters, the client's buffer can be mapped as `blockserve` does today. That is not in the
+first version.
+
+### 6.2 Sizes and limits
+
+| What | Size |
+|---|---|
+| Command ring, event ring, segment table, context array | 1 window, 64 KiB |
+| Contexts and control buffers | 3 pages a device; 16 devices: 192 KiB |
+| Transfer rings | 1 page an endpoint, 255 TRBs |
+| A configuration's descriptors | 4 KiB as read; parsed under 1 KiB: 8 interfaces, 32 settings, 32 endpoints |
+| Scratchpads | As the controller asks, at most 1 023 pages: 2 windows. The laptop: 136 KiB |
+| A disk session's pools | 128 KiB each way; one command moves at most 64 KiB |
+| Other pools | Network: 256 KiB each way. Keyboard: 1 page each |
+
+- **16 devices, hubs included, 4 sessions.** The limit is capability places: a program has 32
+  (`abi/src/lib.rs:31`). `xhci` uses about 12 for itself, 4 for each session and 4 in passing. A fifth session
+  is refused with a line in the log. Larger capability tables (`docs/limits.md`) would lift it.
+- DMA windows are no limit: 64 of 2 MiB (`abi/src/lib.rs:689`), about 12 used.
+- Domains are close: 16 in all (`core/src/scheduler.rs:97`). Root, `xhci`, a disk with `usbfat`, a keyboard,
+  console, shell, `usbnet` and `net` are 9.
+- **Back-pressure**: a class driver's ring is the queue. `xhci` takes at most 32 requests of a session at once
+  and serves sessions in turn. A full ring stops only its owner.
+- **The event ring must not overflow.** It has 1 024 places. The sum of what may be in flight, plus port
+  changes, is kept below that.
+
+### 6.3 Time limits
+
+| Wait | Limit | Then |
+|---|---|---|
+| Firmware hand-off | 5 s | Take the controller, say so |
+| Halt | 16 ms (5.4.1); we allow 100 ms | Give the controller up: a reset is allowed only when halted |
+| Reset and "not ready" | 1 s | Give the controller up |
+| A command | 1 s; Address Device 5 s | Abort; 1 s later reset the controller |
+| A steady connection; a port reset | 100 ms; 500 ms | Port failed, counted |
+| A control transfer | 5 s | Stop the endpoint, `DONE` with a time-out |
+| A disk read or write | 10 s | Bulk-only reset; second time: device failed |
+| `SYNCHRONIZE CACHE` | 30 s | As above |
+| Root's calls to `xhci` | 2 s | Restart it |
+
+A disk client waits 45 s for one call (`blk/src/call.rs:350`). All of `usbdisk`'s waits for one call, recovery
+included, must add up to less; a host test checks the sum, as `wait_order_tests` does today.
+
+### 6.4 Removal
+
+1. The port reports a change, or a transfer fails first. Both lead to the same place. A transfer in flight may
+   never be answered: QEMU does not (8.1).
+2. `xhci` disables the slot and waits for the answer. Only then may its rings and the session's pools be reused.
+3. `xhci` itself answers every request in flight with "gone", then sends `GONE`.
+4. `usbdisk` answers its clients `GONE` and ends. Root releases it and frees the places.
+
+**In the middle of a write** it is a power cut for the stick:
+
+- What a completed `SYNCHRONIZE CACHE` covers is on the stick, if the stick is honest. Anything later may be
+  there, or not, or partly.
+- `fat`'s order is data, then the FAT copies, then the directory entry, then freeing the old clusters
+  (`fat/src/lib.rs:49`). With a flush between the steps, a cut leaves the old file or the new one, and at worst
+  lost clusters, which any disk check frees.
+- `usbfat` says "saved" only after the last flush and after reading the file back.
+- Cheap sticks may lose data that was not being written at the time **(unverified, commonly reported)**. No
+  order of writes helps there.
+
+### 6.5 When a program dies
+
+| Dies | Effect | State kept |
+|---|---|---|
+| `usbkbd`, `usbdisk`, `usbfat`, `usbnet` | `xhci` sees the memory go, stops the endpoints and resets the device. Root starts the program again on the same record | None. A client of a disk gets `GONE` and opens again |
+| `xhci` | All class drivers end first (the cascade of `docs/restart-n6.md`). Its budget is destroyed: the DMA space goes, bus mastering is off, the invalidation is awaited. The next one does 2.2 from step 1 with bus mastering off, then attaches a new space | Root's function and BAR, the ports turned off, the failure counts |
+
+- **A controller reset does not reset USB 2 devices** (5.4.1). Every port is therefore reset, and every device
+  gets a new generation.
+- Limits are the supervisor's: 5 restarts in 10 minutes (`supervise/src/lib.rs:42`), then USB is given up until
+  the next boot. The rest of the system goes on.
+- **If the controller does not stop**, `xhci` deletes its DMA space before it exits (`docs/restart-r5.md`, "A
+  driver that ends itself").
+
+## 7. Features, in order
+
+### 7.1 The order and why
+
+| | Feature | Why here |
+|---|---|---|
+| 1 | Find and list devices | Everything needs it. Safe: nothing is bound |
+| 2 | Read a stick | The simplest class with a real use. Every x86 test already boots from such a stick (`scripts/test-matrix.py:736`) |
+| 3 | Removal and restart | Before the first write, not after |
+| 4 | Write files to the stick's FAT volume | What the owner needs: results without firmware variables or photographs |
+| 5 | Hubs, then a keyboard | Docks and many keyboards are hubs. Some laptops have no PS/2 keyboard (`docs/hardware.md:61`). The owner's works today |
+| 6 | Ethernet adapter | Route B of `docs/design-laptop-network.md` section 5. The largest, and the wired port has its own plan |
+
+### 7.2 A stick's file system
+
+What the `fat` crate has: reading and installing a file on FAT32 with 512-byte sectors, all FAT copies, errors
+for hostile volumes. What a real stick needs beyond it:
+
+| Missing | Why it matters |
+|---|---|
+| Reading block by block | It takes the whole volume as one slice (`fat/src/lib.rs:38`, `:49`). A 32 GB stick does not fit in memory |
+| The free-space hint (FSInfo) | Not updated. It stays wrong after our write, and other systems then show a wrong free size |
+| Replacing a file | **A defect.** `write_entry` takes the first free place *or* the same name (`fat/src/lib.rs:313`). With a deleted entry before the file, a second entry of the same name appears, and the old clusters stay taken |
+| Names | 8.3, letters and digits only. `BENCH-NVME-<rev>.TXT` does not fit |
+| A full directory | An error; it does not grow |
+| The partition table | None. Sticks come with MBR, GPT or no table |
+
+A host program against the crate showed the second entry, the unchanged hint and the full directory. The defect
+matters today only for `esp`, which uses this crate on Nacre's own volume. **It should be fixed by itself,
+now.**
+
+Proposed: a volume trait (read a block, write a block, flush), MBR and GPT and no table, FSInfo, directory
+growth, the fix. Names stay 8.3, for example `BENCH/1A2B3C4D.TXT`: long names cost about 200 lines and only look
+better. exFAT, which new sticks above 32 GB usually have, is not read. The log then says so.
+
+**Where the text comes from.** Today the kernel keeps the bench's lines and writes them itself. `usbfat` is a
+program and cannot read what the kernel keeps. So programs that produce figures send them through `REPORT` too.
+The measuring kernel for the laptop (`docs/laptop-measurements.md`) holds its report itself. It would have to
+start the USB programs after its run and hand them the text as one more image, as `options` is. That needs no
+new call, and belongs to the laptop's stage.
+
+### 7.3 Bulk-only transport or UAS
+
+| | Bulk-only (BOT) | UAS |
+|---|---|---|
+| Devices | All sticks, and nearly all disks as a fallback; one command at once | Faster disks and enclosures; many commands |
+| Needs | Two bulk endpoints | Four, and **streams** at SuperSpeed |
+| Recovery | One known sequence | Task management; known for quirks |
+
+**BOT only.** A command block of 31 bytes, data, a status of 13. Commands: `INQUIRY`, `TEST UNIT READY`,
+`REQUEST SENSE`, `READ CAPACITY` (10 and 16), `MODE SENSE` for write protection, `READ(10)`, and in the write
+build `WRITE(10)` and `SYNCHRONIZE CACHE`. OpenBSD keeps a table of sticks with wrong status signatures and tags
+[5]. We start without one: a stick that breaks the rules is refused. A disk that offers both gets its BOT
+setting. One that offers UAS only is refused.
+
+### 7.4 Ethernet adapters and keyboards
+
+| Chip | Speaks | Note |
+|---|---|---|
+| ASIX AX88179A | CDC-NCM | The best first target |
+| Realtek RTL8156 | CDC-NCM, CDC-ECM | 2.5 Gbit/s |
+| Realtek RTL8153 | CDC-ECM | In its second configuration |
+| ASIX AX88179 | Its own protocol | Not supported |
+
+From `docs/design-laptop-network.md` section 5. NCM first, ECM with it, since QEMU's `usb-net` has only ECM (and
+RNDIS, which we leave out). `usb-net` and some adapters have it in their second configuration. So `xhci` chooses
+the configuration, by one rule in `usb/`: the first in which something is bound on this port, or else the first
+with a function we serve, or else the first. It reads them all before it chooses. One that is refused is passed
+over and logged; the device is refused if none is left.
+
+**Keyboard**: HID boot protocol only: 8-byte reports, no report descriptor parser. `usbkbd` compares two
+reports, makes press and release codes, and repeats a held key itself. Keyboards without the boot interface are
+refused. Lamps are set through the control pipe.
+
+## 8. Tests
+
+### 8.1 What was tried for this note
+
+A script drove QEMU 11.2.0's `qemu-xhci` and `nec-usb-xhci` on the qtest and monitor sockets, with no guest. It
+enumerated a stick, a keyboard, `usb-net` and a hub with a stick behind it, and the MSI-X message arrived. The
+two models behaved alike; only their ids and the NEC's extra MSI capability differ.
+
+| Seen | What it means for the driver |
+|---|---|
+| Devices that were there from the start gave **no port event** after Run | Look at every port once. Never wait for the event |
+| `INQUIRY`, capacity, a 64 KiB read and `SYNCHRONIZE CACHE` work. The first `TEST UNIT READY` fails with "unit attention" | Ask again before giving up |
+| An unknown command gives status 1 in the status block, no stall | Real sticks may stall instead. The fake does both |
+| A key pressed through the monitor arrives as two 8-byte reports | `usb-kbd` can be tested in full |
+| A keyboard pulled with a transfer waiting, a stick pulled between two halves of a write: a port event, and **the transfer is never answered**. Disable Slot is | Removal is driven by the port, and `xhci` answers what was in flight (6.4) |
+| `usb-net` has RNDIS in its first configuration, of value 2; ECM is in the second, of value 1 | The configuration is chosen, not the first taken (7.4), and set by its value, not its index |
+| `usb-hub`'s hub descriptor has 10 bytes for 8 ports: its power mask has one byte where USB 2.0 (11.23.2.1) has two | U9 must not require the mask |
+| The script did not clear a ring when a slot number came back. The controller then ran the old device's requests on the new device | Zero every ring before its slot is used again. The fake checks it |
+
+### 8.2 Layers
+
+| Layer | What | Where it runs |
+|---|---|---|
+| Host tests | `usb`, `usbstor`, `fat`, `usbnic`: tables of good and bad input | Pull requests, seconds |
+| Fake controller | `xhci/src/fake.rs`: runs our rings, answers wrongly on demand: 64-byte contexts, 34 and 1 023 scratchpads, a firmware that does not let go, lost events, a halted endpoint, a stale cycle bit | Pull requests, seconds |
+| QEMU's model, no guest | `xhci/tests/qemu.rs`, as `igb/tests/qemu.rs`: the qtest socket with `-accel tcg` and a halted processor, since Ubuntu's QEMU 10.2 has no `-accel qtest`. Real stick, keyboard, hub, `usb-net`; plug and unplug through the monitor | Pull requests, beside the `igb` step (`.github/workflows/ci.yml:270`); under a minute **(estimate)** |
+| Fuzz | `usb_descriptors`, `usb_control_filter`, `xhci_events`, `usbstor_answers`, `fat_volume`, `cdc_ncm` | The nightly run |
+| Boots | Below | The daily run |
+
+**Boot lines**, all with `intel-iommu`, 1 and 4 cores where it matters:
+
+| Line | Checks | Stage |
+|---|---|---|
+| `usb-list` | Stick and keyboard are listed; nothing is bound; 0 DMA faults | U4 |
+| `usb-read` | A file on a stick is read; the image is unchanged | U5 |
+| `usb-pull`, `usb-kill` | The stick is removed through the monitor during a read, and put back. `xhci` and `usbdisk` are killed by seed, as in the network lines | U6 |
+| `usb-report` | A report file is written; the host reads it and checks the volume. With removal in the middle: old or new, never broken | U8 |
+| `usb-kbd` | A line typed through the monitor reaches the shell; a second keyboard on a port that was not named types nothing | U9 |
+| `usb-net` | DHCP and one fetch over ECM; `pcap=` shows the frames | U10 |
+
+Eight boots or so of about 30 s: 4 to 6 minutes a day more **(estimate)**. A pull request that touches USB runs
+its own lines by hand, as is the habit. The `pcap=` property of QEMU's USB devices records the traffic; a check
+reads it to prove that a read-only build sent no write command.
+
+**Only real hardware shows** the firmware hand-off and SMIs, scratchpads in use, real times, power, link errors,
+sticks that break the rules, NCM, MSI without MSI-X, and a hub's transaction translator.
+
+## 9. Why QEMU needs no rule change
+
+`qemu-xhci` is a single function on the root bus, which the rule hands out today, confined (`docs/iommu.md`
+11.4). Most boot lines have two: OVMF's, with the boot stick, and one for Nacre at a lower address, since root
+takes the first of class `0c0330` that the rule allows. One takes over the boot stick's own controller.
+
+## 10. The laptop
+
+### 10.1 What is in the way
+
+`00:14.0` shares its device with shared SRAM and the Wi-Fi, `00:0d.0` with Thunderbolt
+(`docs/design-laptop-network.md:46`). Both are refused as `MultiFunction` (`iommu/src/rule.rs:390`). That is
+right as the rule stands: the functions could reach each other without the IOMMU seeing it.
+
+### 10.2 Steps
+
+1. **The owner decides the shared-groups note** [2]: its stages G0 to G2 let the owner name `00:14.0` with its
+   two siblings held off. They need ABI 4.3. That is that note's change, not this one's.
+2. **Its G3**: a stick that claims `00:14.0` and only reads registers. It gives the real values of 2.6 and shows
+   whether firmware let go. EDK II halts the controller and gives it up at the end of boot services [7]. The
+   laptop's firmware is Lenovo's: **(unverified)**.
+3. **List only** (U4's program on the laptop): the first run that writes registers. It shows the devices on the
+   screen.
+4. **Read a stick**, then **write one report**, to a second stick with `NACRE.RPT` on it.
+5. **The boot stick** as the target, when 4 has worked several times.
+
+**Step 4 needs one more decision.** The shared-groups note says that storage drivers refuse a `SHARED` function
+(its 6.3). That protects pools. A report on a FAT stick is a smaller thing: we propose an exception for
+`usbdisk` with `usbfat` as its only client, never for a pool.
+
+### 10.3 What may go wrong
+
+| Risk | Answer |
+|---|---|
+| **The boot stick is on this controller.** After the take-over the firmware cannot reach it | Nacre is in memory by then and needs the stick no more. The file is written by our driver or not at all |
+| Firmware left "SMI on PCI command" or "SMI on BAR" on. The kernel writes both when it hands the function out, **before** the driver's hand-off | Firmware should ignore it. If the machine hangs at the claim, this is the first suspect. If firmware does not let go, we take the controller after 5 s and clear these switches |
+| The firmware's keyboard emulation uses the controller | The built-in keyboard is PS/2. After the hand-off, a USB keyboard is dead until `usbkbd` |
+| No function-level reset, and D3 does not reset it either [2] | `HCRST` and a reset of each port. If the controller is stuck: power off |
+| The camera, Bluetooth and perhaps the fingerprint reader are on the same controller **(unverified)** | Listed, never bound. They lose power management, no more |
+| A write to the wrong stick | `NACRE.RPT`. No other volume is written. Internal disks are not on USB |
+
+### 10.4 The reports, honestly
+
+The report of 2026-12-25 was lost because the firmware had 82 of 245 KiB free and the kernel keeps 64 KiB back
+(`kernel/src/arch/x86_64/varstore.rs:49`, `:264`). USB on the laptop is eight stages of this note (U1 to U8) and
+four of the other (G0 to G3) away. That report also came from the kernel, not from a program (7.2). Something
+smaller has to serve until then: a shorter report, or a smaller reserve. That is outside this note. **USB should
+be built for its own sake, not as the quick repair.**
+
+## 11. Borrowed code
+
+| Source | Licence | Use |
+|---|---|---|
+| OpenBSD `xhci.c` (3 376 lines), `umass.c` (1 837), `uhub.c` (611) [5] | ISC, BSD-2 | **Companion reading**: order of steps, waits, recovery |
+| FreeBSD `xhci.c` (4 408), `xhci_pci.c` [6] | BSD-2 | Quirk lists. Its `if_cdce.c` has the 4-clause licence: not used |
+| EDK II `XhciDxe` [7] | BSD-2-Patent | What firmware does before us |
+| Crate `xhci` 0.9.2 | MIT or Apache-2.0 | Register and TRB types only, 5 dependencies, 30 lines with `unsafe`, last release 2023-07 |
+| Crate `crab-usb` 0.12.1 | Apache-2.0 | A whole host stack: 21 600 lines, async, 17 dependencies, 234 lines with `unsafe` |
+| Crate `universal_serial_bus_host` 0.2.0 | MIT or Apache-2.0 | Descriptors and enumeration as pure code, no dependencies, no `unsafe`. 43 000 lines, a week old |
+| Linux and other GPL drivers | GPL | **Not opened, not used** |
+
+**Our own.** Nacre has no foreign code at run time. The part a crate could take over, register layouts and
+descriptors, is about 700 lines and is exactly what must be bounded our way. A BSD driver in C would need its
+whole kernel around it. `universal_serial_bus_host` may serve later as a cross-check in host tests.
+
+## 12. Stages
+
+Each is one pull request. Sizes are estimates, code + tests. For comparison: `igb/` is 1 454 + 871 lines, its
+program 820.
+
+| | Stage | Lines | Useful by itself |
+|---|---|---|---|
+| U0 | `fat`: the defect of 7.2 | 20 + 60 | Yes: `esp` uses it |
+| U1 | `usb/`: descriptors, requests, filter, binding rule; two fuzz targets | 600 + 600 | A tested parser |
+| U2 | `xhci/`, first half: registers, hand-off, reset, rings, commands, ports; the fake; the QEMU harness | 1 000 + 900 | The harness starts QEMU's controller |
+| U3 | `xhci/`, second half: contexts, enumeration, transfers, recovery | 900 + 800 | The harness reads a stick's descriptors |
+| U4 | Program `xhci`, root's claim, kernel feature `usb`, the device list | 800 + 200 | A boot lists its USB devices |
+| U5 | The pipe session, `usbstor/`, `usbdisk` read-only, `blockserve` without a DMA space | 1 100 + 700 | **A stick can be read** |
+| U6 | Removal, port off, supervision and restart | 500 + 500 | It survives pulling and killing |
+| U7 | `fat` block by block, partition tables, FSInfo, directory growth | 600 + 700 | Real sticks are understood |
+| U8 | The `write` feature, `usbfat`, `REPORT` | 500 + 450 | **Reports on a stick**, in QEMU |
+| U9 | Hubs, `usbkbd`, `KEYS`, the options | 650 + 550 | A USB keyboard |
+| U10 | `usbnic/`, `usbnet` | 700 + 600 | `net` over an adapter |
+| | Together | 7 370 + 6 060 | |
+
+- U1, U2 and U7 do not depend on each other. U9 is two pull requests if hubs grow.
+- **The laptop** is a stage of its own (10.2), after U8 and after G0 to G3 of the other note: about 200 + 100
+  lines, and the owner's time at the machine.
+
+## 13. Decisions for the owner
+
+1. **Build USB now, in QEMU?** Recommended: **yes, U0 to U8, then look again.** Cost: about 6 000 + 4 900 lines,
+   nine reviews, and nothing on the laptop from it alone.
+2. **Several programs?** Recommended: **controller with hubs, one program a class.** Cost: about 600 lines and
+   one copy of the data more than one big program.
+3. **What is bound without asking?** Recommended: **sticks, read-only.** Keyboards and network adapters only on
+   a named port. Cost: a new USB keyboard needs a line in the options first.
+4. **When may a stick be written?** Recommended: **only with `NACRE.RPT` in its root**, and only by a build with
+   the write feature. Cost: one file to make once on each stick.
+5. **Bulk-only transport alone?** Recommended: **yes.** Cost: fast USB disks run slower, and the few that speak
+   only UAS do not work.
+6. **File names?** Recommended: **8.3 names in a folder**, no long names, no exFAT. Cost: plain names; large new
+   sticks must be formatted as FAT32.
+7. **Fix the `fat` defect now**, apart from USB? Recommended: **yes** (U0). Cost: one small pull request.
+8. **Keyboard before Ethernet?** Recommended: **yes**; hubs come with it. Cost: an adapter for the laptop waits
+   longer. If the wired port is not to be made to work, turn them round.
+9. **The laptop's controller?** Recommended: **decide the shared-groups note on its own merits first**, then
+   allow the exception of 10.2 for reports only. Cost: a confinement that rests on the sibling functions being
+   held off.
+10. **The laptop's reports until then?** Recommended: **a separate small fix**, not this work. Cost: the
+    variables stay in use for some time.
+
+## 14. Unverified
+
+- What the laptop's firmware does with the controller at the end of boot services, and which SMI enables it
+  leaves on.
+- The laptop's real register values: 2.6 has the datasheet's defaults. The second controller was not looked up
+  at all.
+- That the BAR of the laptop's controller can be mapped where firmware put it.
+- Behaviour with 64-byte contexts and with scratchpads. QEMU has neither, and checks little: it resets at once,
+  halted or not.
+- Ubuntu's QEMU 10.2 was not run. The adapters' protocols (7.4) are taken over from the network note.
+- The time limits of 6.3 without a section number are habit (OpenBSD's constants, our own sums), not
+  specification. No slow stick was measured.
+- All sizes, boot times and the speed of the extra copy are estimates.
+- For U1 the descriptors and requests were checked against USB 2.0 chapter 9, USB 3.2 section 9.6, bulk-only
+  1.0, HID 1.11 and CDC 1.2 with ECM 1.2 and NCM 1.0, all from usb.org. The rest of those documents, SCSI and
+  UAS were **not** read; what this note says of them is from memory and from the sources in section 11. Of real
+  devices only published `lsusb` listings were parsed, turned back into bytes, so lengths and order may differ
+  from what the devices send; none was driven.
+
+## 15. Sources
+
+1. Intel, *eXtensible Host Controller Interface for USB*, revision 1.2, May 2019:
+   <https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf>
+2. `docs/design-shared-groups.md` on branch `shared-groups` (`496cf27`), not merged, not decided.
+3. QEMU, `hw/usb/hcd-xhci.c`, `hcd-xhci-pci.c`, `hcd-xhci-nec.c`, `dev-storage.c`, `dev-network.c`, read at
+   v10.0.0 for facts only (GPL: no code taken):
+   <https://github.com/qemu/qemu/tree/v10.0.0/hw/usb>
+4. Intel, *500 Series Chipset Family PCH Datasheet, volume 2* (636174), chapter 19:
+   <https://cdrdv2.intel.com/v1/dl/getContent/636174>
+5. OpenBSD: <https://github.com/openbsd/src/tree/master/sys/dev/usb>, `sys/dev/pci/xhci_pci.c`
+6. FreeBSD 14.2:
+   <https://github.com/freebsd/freebsd-src/tree/releng/14.2/sys/dev/usb>
+7. EDK II:
+   <https://github.com/tianocore/edk2/tree/master/MdeModulePkg/Bus/Pci/XhciDxe>
+8. Crates: <https://crates.io/crates/xhci>, <https://crates.io/crates/crab-usb>,
+   <https://crates.io/crates/universal_serial_bus_host>
