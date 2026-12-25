@@ -519,6 +519,7 @@ fn checks(running: &Running, first: u64, other_buffer: u64) -> Result<(), &'stat
 
 /// Where the pipe session the root task lays out itself has its ring.
 const RAW_AT: usize = 0x4000_d300_0000;
+const RAW_LARGE_AT: usize = 0x4000_d400_0000;
 
 struct RawBell(u64);
 
@@ -570,6 +571,11 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
     // and is trusted no more than the ring crate trusts any.
     let region = unsafe { ring::Region::new(RAW_AT as *mut u8, RING_PAGES * 4096) }.map_err(|_| "no ring")?;
     ring::init(region, SUBMIT, COMPLETE).map_err(|_| "the ring could not be laid out")?;
+    // The large object holds a good ring too: only its size is wrong.
+    map(large, RAW_LARGE_AT).map_err(|_| "the large ring could not be mapped")?;
+    // SAFETY: as above.
+    let second = unsafe { ring::Region::new(RAW_LARGE_AT as *mut u8, RING_PAGES * 4096) }.map_err(|_| "no ring")?;
+    ring::init(second, SUBMIT, COMPLETE).map_err(|_| "the ring could not be laid out")?;
     let claimed = [RING_PAGES as u64, POOL_PAGES as u64, POOL_PAGES as u64, 0];
     let attach = |ring: u64, pool_in: u64| {
         let lent = [ring as u16, pool_in as u16, pool_out as u16, wake as u16];
