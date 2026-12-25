@@ -17,7 +17,11 @@ use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
 use nacre_blk::{Info, Mark, ID_BYTES};
 use nacre_usb::request::Setup;
-use nacre_usbstor::{Dir, Disk, Error as DiskError, Pipe, PipeError, OVERRUN_NS};
+use nacre_blk::MAX_TRANSFER;
+use nacre_usbstor::{
+    Dir, Disk, Error as DiskError, Pipe, PipeError, CALL_BUDGET_NS, COMMAND_PATIENCE_NS, OVERRUN_NS,
+    RECOVERY_RESERVE_NS,
+};
 use ring::{Bell, Client, Descriptor, Region, Word};
 use user::blockserve::{serve_copying, Batch, ClientBuffer, CopyDevice, Ended, Extent, Outcome, Root, Roots};
 use user::link::usb::{
@@ -40,7 +44,9 @@ const IN_AT: usize = 0x4000_5100_0000;
 const OUT_AT: usize = 0x4000_5200_0000;
 const BOUNCE_AT: usize = 0x4000_5300_0000;
 const CLIENT_AT: usize = 0x4000_c000_0000;
-/// The longest bulk transfer, and the most a request of a client moves.
+/// The longest bulk transfer. A client's request may be far longer
+/// (`MAX_TRANSFER`, which is what the service says it takes: not every client
+/// asks): it is read in pieces of this.
 const MOST: usize = 64 * 1024;
 /// Where in each pool a control request's data is, past the bulk data.
 const CONTROL_AT: usize = MOST;
@@ -51,10 +57,12 @@ const WAIT_MORE_NS: u64 = 900_000_000;
 const _: () = assert!(WAIT_MORE_NS < OVERRUN_NS);
 /// How often an idle driver looks whether the stick is there.
 const POLL_NS: u64 = 200_000_000;
-/// A further extent of a vectored call is begun only within this: one call of
-/// `usbstor` may take 40 s, and a client waits 45 s.
-const MANY_NS: u64 = 4_000_000_000;
-const _: () = assert!(MANY_NS + nacre_usbstor::CALL_BUDGET_NS + OVERRUN_NS <= nacre_blk::DRIVER_CALL_WAIT_NS);
+// All the waits for one client's call share one budget, however many pieces it
+// is read in, and that is less than the client waits.
+const _: () = assert!(CALL_BUDGET_NS + OVERRUN_NS < nacre_blk::DRIVER_CALL_WAIT_NS);
+/// A further extent of a vectored call is begun only with this much of the
+/// budget left, so that it has a command's time.
+const EXTENT_LEAST_NS: u64 = RECOVERY_RESERVE_NS + COMMAND_PATIENCE_NS;
 const ATTACH_NS: u64 = 10_000_000_000;
 const REPORT_NS: u64 = 10_000_000_000;
 
@@ -261,15 +269,23 @@ fn outcome(error: DiskError) -> Outcome {
 }
 
 impl Stick {
-    /// Blocks `block` on into the client's buffer at `offset`.
-    fn copy(&mut self, buffer: &mut ClientBuffer, offset: u64, mut block: u64, bytes: u32) -> Outcome {
+    /// Blocks `block` on into the client's buffer at `offset`, for a call that
+    /// must be answered by `deadline`.
+    fn copy(&mut self, buffer: &mut ClientBuffer, offset: u64, mut block: u64, bytes: u32, deadline: u64) -> Outcome {
         let mut done = 0;
         while done < bytes as usize {
             let length = (bytes as usize - done).min(MOST);
             // SAFETY: `BOUNCE_AT` is `MOST` bytes of this program's own memory,
             // mapped for its whole life and borrowed only here.
             let bounce = unsafe { core::slice::from_raw_parts_mut(BOUNCE_AT as *mut u8, length) };
-            if let Err(error) = self.disk.read(block, bounce) {
+            let left = deadline.saturating_sub(clock());
+            if let Err(error) = self.disk.read_within(block, bounce, left) {
+                // The call's budget is used up: `TIMEOUT`, after which, as the
+                // block session has it, the disk is gone.
+                if error == DiskError::TimedOut && deadline.saturating_sub(clock()) <= RECOVERY_RESERVE_NS {
+                    println!("usbdisk: a client's call used up its time; the disk is given up");
+                    return Outcome::Dead;
+                }
                 return outcome(error);
             }
             // SAFETY: the bytes just read, this program's own.
@@ -286,7 +302,7 @@ impl Stick {
 
 impl CopyDevice for Stick {
     fn read(&mut self, buffer: &mut ClientBuffer, block: u64, bytes: u32) -> Outcome {
-        self.copy(buffer, 0, block, bytes)
+        self.copy(buffer, 0, block, bytes, clock().saturating_add(CALL_BUDGET_NS))
     }
 
     fn write(&mut self, _buffer: &mut ClientBuffer, _block: u64, _bytes: u32) -> Outcome {
@@ -298,15 +314,15 @@ impl CopyDevice for Stick {
     }
 
     fn many(&mut self, buffer: &mut ClientBuffer, write: bool, extents: &[Extent]) -> Batch {
-        let start = clock();
+        let deadline = clock().saturating_add(CALL_BUDGET_NS);
         for (index, e) in extents.iter().enumerate() {
             if write {
                 return Batch::Failed(index, Outcome::ReadOnly);
             }
-            if index > 0 && clock().saturating_sub(start) > MANY_NS {
+            if index > 0 && deadline.saturating_sub(clock()) < EXTENT_LEAST_NS {
                 return Batch::Stopped(index);
             }
-            let outcome = self.copy(buffer, e.offset, e.block, e.bytes);
+            let outcome = self.copy(buffer, e.offset, e.block, e.bytes, deadline);
             if outcome != Outcome::Ok {
                 return Batch::Failed(index, outcome);
             }
@@ -406,7 +422,7 @@ fn run(interface: u8) -> Result<Ended, Stop> {
         logical: info.block_size,
         physical: info.block_size,
         blocks: info.blocks,
-        max_transfer: MOST as u64,
+        max_transfer: MAX_TRANSFER,
         depth: 1,
         volatile_cache: false,
         flush: false,
