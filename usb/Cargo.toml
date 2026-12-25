@@ -1,0 +1,9 @@
+[package]
+name = "nacre-usb"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "USB descriptors, control requests, the request filter and the binding rule (docs/design-usb.md stage U1). No unsafe, no system calls, no_std, so it runs under cargo test."
+
+[lib]
+bench = false
