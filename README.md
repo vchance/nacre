@@ -208,6 +208,11 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            the device writes; no `unsafe`, so all of it runs on
                            the host. The program is user/src/bin/igb.rs, in a kernel
                            built with the feature igb
+    xhci/                  `nacre-xhci`: the logic of the driver for xHCI USB
+                           controllers (docs/design-usb.md, stage U2): the
+                           hand-off from the firmware, reset, the command and
+                           event rings, the root ports; no `unsafe`, so all of
+                           it runs on the host. No program uses it yet
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring

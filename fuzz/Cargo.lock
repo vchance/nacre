@@ -186,6 +186,7 @@ dependencies = [
  "nacre-igb",
  "nacre-net",
  "nacre-virtio",
+ "nacre-xhci",
  "pci",
  "ring",
 ]
@@ -203,6 +204,10 @@ version = "0.1.0"
 
 [[package]]
 name = "nacre-virtio"
+version = "0.1.0"
+
+[[package]]
+name = "nacre-xhci"
 version = "0.1.0"
 
 [[package]]
