@@ -1,0 +1,14 @@
+[package]
+name = "nacre-usbstor"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "USB mass storage: the bulk-only transport and the SCSI commands a stick needs (docs/design-usb.md stage U5). No unsafe, no system calls, no_std, so it runs under cargo test."
+
+[features]
+# The write build: WRITE(10), WRITE(16) and SYNCHRONIZE CACHE exist, and so
+# does the only way to send data to a stick. Off by default.
+write = []
+
+[lib]
+bench = false
