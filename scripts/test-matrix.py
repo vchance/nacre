@@ -131,6 +131,25 @@ def in_block_target(kernel):
     return os.path.join(BLOCK_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
 
+# The kernel that embeds `xhci` alone (docs/design-usb.md stage U4).
+USB_TARGET = os.path.join(ROOT, "target", "usb")
+
+
+def usb_file(path):
+    """The file a machine boots, as made for the kernel that embeds `xhci`."""
+    name, extension = os.path.splitext(os.path.basename(path))
+    return os.path.join(OUT, f"{name}-usb{extension}")
+
+
+def in_usb_target(kernel):
+    return os.path.join(USB_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
+
+
+def build_usb():
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                    "--features", "usb", "--target-dir", USB_TARGET], cwd=ROOT, check=True)
+
+
 # The `block` kernel with the boot options as an image (`restart-test`,
 # docs/restart-r3.md): the root task reads the seed and the number of service
 # kills there. Its stick is made for each run, with the options file in it.
@@ -537,6 +556,7 @@ def build(block_only=False, net_only=False, services=ALL_NET_KERNELS, kernels=No
     build_block()
     build_restart()
     build_net(ALL_NET_KERNELS)
+    build_usb()
 
 
 def build_net(services=ALL_NET_KERNELS):
@@ -2127,6 +2147,117 @@ def crash_machine():
     booted again (docs/design-files-on-disk.md section 6.1)."""
     return dict(block_machine(), name="x86-virtio-blk-crash", crash=True,
                 note="SIGKILL among durable commits")
+
+
+# What the list holds at the start: port, speed, ids, interface and verdict.
+USB_LISTED = [
+    (1, "SuperSpeed", "46f4:0001", 0, "storage, bound"),
+    (6, "high", "0627:0001", 0, "port not named, listed only"),
+    (7, "full", "0525:a4a2", 0, "port not named, listed only"),
+    (7, "full", "0525:a4a2", 1, "not served, listed only"),
+]
+
+
+def usb_machine(name, model, note):
+    """docs/design-usb.md stage U4: the kernel that embeds `xhci` alone, on a
+    PC with two controllers. The one of `model` at 00:03.0, the lower address,
+    is the one the root task takes, with a stick, a keyboard and a network
+    adapter; the other holds the boot stick. The stick listed has no file
+    behind it, and can be plugged in again."""
+    command = [
+        "qemu-system-x86_64", "-machine", "q35", "-smp", "4", "-m", "256M",
+        "-nographic", "-net", "none", "-no-reboot",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={firmware()}",
+        # The kernel arms no message in a table above 4 GiB.
+        "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
+        "-device", "intel-iommu,intremap=on",
+        "-device", f"{model},id=usb,addr=3",
+        "-device", "qemu-xhci,id=boot,addr=4",
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={usb_file(STICK)}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-blockdev", "driver=null-co,node-name=spare,size=1048576,read-zeroes=on",
+        "-netdev", "hubport,hubid=0,id=u0",
+        "-device", "usb-storage,id=s1,drive=spare,bus=usb.0,port=1",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+        "-device", "usb-net,id=n1,netdev=u0,bus=usb.0,port=3",
+    ]
+    return dict(name=name, command=command, cores=4, ram=256, supported=True, note=note,
+                usb=True, runner=run_usb, variants=False, clock=2)
+
+
+def run_usb(machine, name, log, timeout):
+    """Boots, waits for the list, pulls and plugs through the monitor and
+    checks each line as it comes. Nothing waits a fixed time."""
+    problems = []
+    deadline = time.monotonic() + timeout
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(machine["command"] + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def until(pattern, count=1):
+                """The matches of `pattern`, once there are `count` of them."""
+                while True:
+                    text = log_text(log)
+                    found = re.findall(pattern, text, re.MULTILINE)
+                    if len(found) >= count:
+                        return found
+                    stop = PANIC.search(text) or re.search(r"^root: WRONG.*$|^xhci: WRONG.*$", text, re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no '{pattern}' ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.1)
+
+            monitor = Monitor(path, process)
+            listed = r"^root: usb: port (\d+) device (\d+): (\w+) speed, (\w{4}:\w{4}) .*interface (\d+): (.*) \((\d+) "
+            idle = r"^root: usb: (\d+) devices; xhci idle: woke (\d+) times, (\d+) us awake in (\d+) ms; " \
+                   r"(\d+) DMA faults, (\d+) lines left out$"
+            until(idle)
+            first = until(listed, 4)
+            # Port, speed, ids, interface and verdict of the three that are
+            # there from the start. The SuperSpeed stick is on the port of its
+            # own that its connector has for that.
+            seen = sorted((int(p), s, i, int(n), v) for p, _, s, i, n, v, _ in first)
+            if seen != USB_LISTED:
+                problems.append(f"listed {seen}, not {USB_LISTED}")
+            gone = r"^root: usb: port (\d+) device (\d+): gone$"
+            monitor.command("device_del n1")
+            left = until(gone)[0]
+            monitor.command("device_add usb-mouse,id=m1,bus=usb.0,port=4")
+            until(idle, 2)
+            monitor.command("device_del s1")
+            until(gone, 2)
+            monitor.command("device_add usb-storage,id=s2,drive=spare,bus=usb.0,port=1")
+            every = until(listed, 6)
+            stick = [d for d in first if d[5] == "storage, bound"]
+            again = [d for d in every[4:] if d[5] == "storage, bound"]
+            if not stick or not again or again[0][0] != stick[0][0] or int(again[0][1]) <= int(stick[0][1]):
+                problems.append(f"the stick plugged in again is not a new device on its port: {stick} then {again}")
+            net = [d for d in first if d[3] == "0525:a4a2"]
+            if not net or left != (net[0][0], net[0][1]):
+                problems.append(f"the adapter pulled was {net}, the list lost {left}")
+            if not any(d[5] == "not served, listed only" and d[3] == "0627:0001" and d[0] != stick[0][0]
+                       for d in every[4:]):
+                problems.append("the mouse plugged in is not listed")
+            settled = until(idle, 3)
+            for devices, wakes, busy, window, faults, left_out in settled:
+                # The two calls that ask wake it; a driver that looked on a
+                # timer would wake far more often.
+                if int(wakes) > 3 or int(busy) > int(window) * 50 or int(faults) or int(left_out):
+                    problems.append(f"xhci not idle, or faults: woke {wakes} times, {busy} us of {window} ms, "
+                                    f"{faults} DMA faults, {left_out} lines left out")
+            if [int(s[0]) for s in settled][0] != 3 or int(settled[-1][0]) != 3:
+                problems.append(f"device counts: {[s[0] for s in settled]}")
+            problems += expect_lines(log_text(log), (
+                "root: usb: controller 00:03.0 ",
+                "xhci: the interrupt is the controller's message",
+                "[kernel] pci 0000:00:03.0: handed out, confined",
+            ))
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    return log_text(log), problems
 
 
 def nvme_machine(name, note, write=True, serial=NVME_SERIAL, low=True, behind=(), kernel="write", **kind):
@@ -4723,7 +4854,9 @@ def main():
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
     everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
-                  igb_machine("rootport"), igb_machine("restart"), igb_machine("shared")]
+                  igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
+                  usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
+                  usb_machine("x86-usb-list-nec", "nec-usb-xhci", "the same on QEMU's NEC controller")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
@@ -4746,7 +4879,8 @@ def main():
     x86_only = bool(chosen) and all(m.get("block") or m.get("net") for m in chosen)
     if x86_only and not (block_only or net_only):
         block_only = net_only = True
-    needed = ["qemu-system-x86_64"] if x86_only else ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
+    usb_only = bool(chosen) and all(m.get("usb") for m in chosen)
+    needed = ["qemu-system-x86_64"] if x86_only or usb_only else ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
     if not args.no_build:
         needed.append("cargo")
     if not args.list:
@@ -4756,11 +4890,17 @@ def main():
     wanted = {k for m in chosen if m.get("net") for k in m["kernels"]}
     services = tuple(k for k in ALL_NET_KERNELS if k in wanted) or ALL_NET_KERNELS
     kernels = sorted({m.get("kernel", "write") for m in chosen if (m.get("nvme") or m.get("kernel")) and m.get("kernel") != "readonly"})
-    if not args.list and not args.no_build:
-        build(block_only, net_only, services, kernels if block_only else None,
-              restart=any(m.get("restart") for m in chosen))
-    if not args.list:
-        make_files(block_only, net_only, services, kernels if block_only else None)
+    if not args.list and usb_only:
+        if not args.no_build:
+            build_usb()
+        os.makedirs(OUT, exist_ok=True)
+        make_stick(in_usb_target(X86_KERNEL), usb_file(STICK))
+    else:
+        if not args.list and not args.no_build:
+            build(block_only, net_only, services, kernels if block_only else None,
+                  restart=any(m.get("restart") for m in chosen))
+        if not args.list:
+            make_files(block_only, net_only, services, kernels if block_only else None)
     if not args.ci:
         over = [m["name"] for m in chosen if m["cores"] > host_cores()]
         if over:
@@ -4796,6 +4936,7 @@ def make_files(block_only=False, net_only=False, net_services=ALL_NET_KERNELS, k
     for service in ALL_NET_KERNELS:
         make_stick(in_net_target(X86_KERNEL, service), net_file(STICK, service))
     make_virtio_disk()
+    make_stick(in_usb_target(X86_KERNEL), usb_file(STICK))
     make_arm_files()
 
 
