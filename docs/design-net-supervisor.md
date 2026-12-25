@@ -1,6 +1,6 @@
 # Supervision of `net` and `vnet` in the shell system
 
-Status: **design, not built** (2026-12-24). It follows `docs/restart-n6.md`,
+Status: **being built** (stage S1 done, 2026-12-24). It follows `docs/restart-n6.md`,
 `docs/design-restart.md` and `docs/design-shell-net.md`. No disk format, kernel
 ABI or security rule changes. Nothing below was run; "read" means read in the
 code, "assumed" is marked.
@@ -27,7 +27,19 @@ client library. The supervisor itself should need little or nothing.
 
 ## 2. What happens today when a service ends
 
-Read in the code; assumed until the first matrix line runs it.
+Read in the code, then run with stage S1's lines, the shell unchanged.
+
+**Run (S1).** Restarts under `netroot` work as read, both of `net` and of
+`vnet` (rewire), five in a row and the give-up at the sixth; `netroot` has the
+same free slots (20) after each. Under a fetch, a `vnet` fault leaves the fetch
+to complete byte for byte; a `net` fault ends it after the silence limit with
+"nothing more came for too long" and the old file unchanged. After the give-up
+the network commands say "the network is gone" and files work. One thing the
+reading missed, with no crash involved: a `ping` typed as soon as the prompt
+is there can come before the DHCP lease and say "this machine has no address
+yet" (seen in the first run; `x86-virtio-blk-shell-net` types one there too,
+so it can fail that way). Not run: an end under `ping` or `lookup`, or while
+the shell's `INFO` or `OPEN` is held; those rows are still the reading.
 
 **Supervisor.** `vnet` ends: `net` is kept and told to attach to the new driver
 (rewire, `netsup.rs:311`, `docs/restart-w1.md`), so sessions and TCP

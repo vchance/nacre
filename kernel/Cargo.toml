@@ -17,6 +17,10 @@ shell-files = ["shell"]
 # and the network service, supervised by a second copy of the root task's
 # program. x86-64 only.
 shell-net = ["shell-files"]
+# Test only (docs/design-net-supervisor.md section 7): `shell-net` whose `net`
+# and `vnet` fault when a reserved name is looked up. Never with a build that
+# writes a drive.
+shell-net-crash = ["shell-net"]
 # Trigger faults at boot to exercise the handler.
 fault-test = []
 # Overflow the stack at boot to exercise the guard page.

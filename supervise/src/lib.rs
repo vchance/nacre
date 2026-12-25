@@ -25,6 +25,8 @@
 #![warn(missing_docs)]
 
 pub mod netkill;
+#[cfg(any(test, feature = "crash-names"))]
+pub mod netcrash;
 
 /// One millisecond, in nanoseconds.
 pub const MS: u64 = 1_000_000;

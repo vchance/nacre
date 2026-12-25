@@ -189,6 +189,9 @@ NVME_KERNELS = {
     "shellfiles": ("shell-files", {}),
     # The same with a network (docs/design-shell-net.md).
     "shellnet": ("shell-net", {}),
+    # The same whose `net` and `vnet` fault when asked
+    # (docs/design-net-supervisor.md section 7).
+    "shellcrash": ("shell-net-crash", {}),
 }
 
 
@@ -3135,6 +3138,166 @@ class Web:
         self.listener.close()
 
 
+# What only the test build `shell-net-crash` may hold.
+CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
+
+
+def crash_marks(kind):
+    """Which of `CRASH_MARKS` the kernel of the NVMe kind `kind` carries, its
+    programs included."""
+    with open(in_nvme_target(X86_KERNEL, kind), "rb") as f:
+        image = f.read()
+    return [mark.decode() for mark in CRASH_MARKS if mark in image]
+
+
+def shell_restart_machine(case):
+    """`shell_net_machine` on the `shell-net-crash` kernel: `net` or `vnet` is
+    made to fault under the shell (docs/design-net-supervisor.md section 7)."""
+    machine = shell_net_machine()
+    command = [a.replace(nvme_file(STICK, "shellnet"), nvme_file(STICK, "shellcrash")) for a in machine["command"]]
+    assert command != machine["command"]
+    name, note = {
+        "net": ("x86-shell-net-restart", "`net` faults at the shell's prompt and under a fetch, and is restarted"),
+        "vnet": ("x86-shell-vnet-restart", "`vnet` faults at the shell's prompt and under a fetch, and is restarted"),
+        "giveup": ("x86-shell-net-giveup", "`net` faults six times and is given up on; files go on"),
+    }[case]
+    return dict(machine, name=name, command=command, kernel="shellcrash", runner=run_shell_restart, case=case,
+                note=note)
+
+
+def run_shell_restart(machine, name, log, timeout):
+    """One boot of `shell_restart_machine`."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    case = machine["case"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    random_bytes = random.Random(11).randbytes
+    old, one, two, slow = random_bytes(3_000), random_bytes(5_000), random_bytes(7_000), random_bytes(30_000)
+    ok = b"HTTP/1.1 200 OK\r\n"
+
+    def sized(body):
+        return ok + b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+    sent = [0]
+
+    def trickle():
+        yield ok + b"Content-Length: %d\r\n\r\n" % len(slow)
+        for at in range(0, len(slow), 1000):
+            time.sleep(0.5)
+            sent[0] += 1
+            yield slow[at:at + 1000]
+
+    web = Web({"/old": sized(old), "/one": sized(one), "/two": sized(two), "/slow": trickle})
+    at = f"http://10.0.2.2:{web.port}"
+    problems = []
+    who = "vnet" if case == "vnet" else "net"
+
+    def said(text):
+        return log_text(log).count(text)
+
+    def until(text, count):
+        return ([], ("wait", lambda: said(text) >= count))
+
+    def restarted(instance):
+        steps = [until(f"root: {who} restarted (instance {instance},", 1)]
+        # A new `net` asks for its address again; a new `vnet` is joined.
+        if who == "net":
+            steps.append(until("net: lease 10.0.2.15", instance + 1))
+        else:
+            steps.append(until("root: net rewired", instance))
+        return steps
+
+    def crash(seconds):
+        return [([], f"lookup crash-{who}-{seconds}.test\r"), (["there is no such name", "> "], None)]
+
+    script = [
+        (["nacre shell; type help", "> "], None),
+        until("net: lease 10.0.2.15", 1),
+        ([], "ping 10.0.2.2\r"),
+        (["4 of 4 answered", "> "], f"fetch {at}/old target\r"),
+        (["fetched 3000 bytes", "> "], None),
+    ]
+    wanted = {}
+    if case == "giveup":
+        for instance in range(1, 6):
+            script += crash(1) + restarted(instance)
+        script += crash(1) + [
+            until("root: net given up after 5 restarts", 1),
+            ([], "ping 10.0.2.2\r"), (["the network is gone", "> "], f"fetch {at}/one one\r"),
+            (["the network is gone", "> "], "write note still here\r"),
+            (["> "], "show note\r"),
+            (["still here", "> "], "files\r"),
+            (["  note  ", "  target  3000 bytes", "> "], None),
+        ]
+        wanted = {"target": old, "note": b"still here\n"}
+    else:
+        # At an idle prompt.
+        script += crash(1) + restarted(1) + [
+            ([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], f"fetch {at}/one one\r"),
+            (["fetched 5000 bytes", "> "], None),
+        ]
+        # Under a fetch: the fault is asked for first, and comes while the
+        # server is still sending.
+        faults = []
+        script += crash(6) + [
+            ([], f"fetch {at}/slow target\r"),
+            ([], ("wait", lambda: sent[0] >= 2)),
+            ([], ("wait", lambda: faults.append(said(f"{who}: TEST BUILD: faulting now")) or True)),
+            until(f"{who}: TEST BUILD: faulting now", 2),
+        ]
+        if case == "net":
+            script += [(["> "], None)]
+        else:
+            script += [(["fetched 30000 bytes", "> "], None)]
+        script += restarted(2) + [
+            ([], f"fetch {at}/two two\r"), (["fetched 7000 bytes", "> "], "files\r"),
+            (["  one  5000 bytes", "  two  7000 bytes", "> "], None),
+        ]
+        wanted = {"target": slow if case == "vnet" else old, "one": one, "two": two}
+    text = ""
+    try:
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+    finally:
+        web.close()
+    problems += [problem] if problem else []
+    if case != "giveup" and faults != [1]:
+        problems.append(f"the second fault did not land under the fetch ({faults})")
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"saw '{wrong}'" for wrong in ("WRONG", "  .incoming-", "root: files restarted", "storage driver")
+                 if wrong in text]
+    restarts = {"net": 2, "vnet": 2, "giveup": 5}[case]
+    count = len(re.findall(r"root: (net|vnet) restarted \(instance", text))
+    if count != restarts:
+        problems.append(f"{count} restarts, not {restarts}")
+    free = re.findall(r"root: netroot has (\d+) slots free", text)
+    if len(free) != restarts or len(set(free)) != 1:
+        problems.append(f"netroot's free slots after the restarts: {free}")
+    # What was asked of the server, once each: nothing is sent again by the shell.
+    paths = sorted(r.split()[1].decode() for r in web.asked)
+    expected = {"net": ["/old", "/one", "/slow", "/two"], "vnet": ["/old", "/one", "/slow", "/two"],
+                "giveup": ["/old"]}[case]
+    if paths != sorted(expected):
+        problems.append(f"the server was asked for {paths}, not {sorted(expected)}")
+    if len(crash_marks("shellcrash")) != len(CRASH_MARKS):
+        problems.append("the test image lacks the marks the check of the other image looks for")
+    problems += check_memory(text, machine["ram"]) + host_check(disk)
+    for path, body in wanted.items():
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, path, body)]
+    os.remove(disk)
+    return text, problems
+
+
 def run_shell_net(machine, name, log, timeout):
     """One boot of `shell_net_machine`, ended by killing QEMU as soon as the
     last file is there, and the host's look at the disk."""
@@ -3216,7 +3379,7 @@ def run_shell_net(machine, name, log, timeout):
         (["fetched 5000 bytes", "> "], f"fetch {at}/last .incoming-x\r"),
         (["are for files on their way", "> "], None),
     ]
-    text, problems = "", []
+    text, problems = "", [f"the kernel carries the test build's '{m}'" for m in crash_marks("shellnet")]
     try:
         with open(log, "wb") as out:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
@@ -4266,7 +4429,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

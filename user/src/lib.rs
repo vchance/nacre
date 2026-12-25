@@ -10,6 +10,10 @@ use core::fmt;
 
 pub mod blockserve;
 pub mod boot;
+#[cfg(feature = "net-crash-test")]
+pub mod crashtest;
+#[cfg(all(feature = "net-crash-test", any(feature = "nvme-write", feature = "nvme-zero")))]
+compile_error!("net-crash-test is never in a build that writes a drive");
 pub mod entropy;
 pub mod files;
 pub mod guarded;
