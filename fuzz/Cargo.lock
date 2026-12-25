@@ -185,6 +185,7 @@ dependencies = [
  "nacre-fs",
  "nacre-igb",
  "nacre-net",
+ "nacre-usb",
  "nacre-virtio",
  "pci",
  "ring",
@@ -199,6 +200,10 @@ dependencies = [
 
 [[package]]
 name = "nacre-net"
+version = "0.1.0"
+
+[[package]]
+name = "nacre-usb"
 version = "0.1.0"
 
 [[package]]
