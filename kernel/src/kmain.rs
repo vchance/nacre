@@ -131,14 +131,12 @@ mod programs {
     /// The USB controller's driver (docs/design-usb.md stages U4 and U5) and
     /// the class driver for sticks: the root task claims the controller, lists
     /// its devices and reads a stick on the port it names.
-    #[cfg(all(feature = "usb", not(any(feature = "usb-write", feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    ///
+    /// With `usb-write` (stage U8) `usbdisk` can write, for one client.
+    /// `usbfat`, which is to be that client, is not here until the root task
+    /// starts it: its image would take one of the root task's last slots.
+    #[cfg(all(feature = "usb", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
     pub const IMAGES: [(&str, &[u8]); 2] = [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk"))];
-    /// The write build of the USB stack (stage U8): the same two, `usbdisk`
-    /// able to write for one client, and `usbfat`, which is to be that client
-    /// and is not started yet.
-    #[cfg(all(feature = "usb", feature = "usb-write", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
-    pub const IMAGES: [(&str, &[u8]); 3] =
-        [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk")), ("usbfat", program!("usbfat"))];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service", feature = "usb", feature = "usb-write")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [

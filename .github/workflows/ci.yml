@@ -138,6 +138,11 @@ jobs:
       - name: Build the USB write build
         if: matrix.target == 'x86_64-unknown-uefi'
         run: cargo build -p kernel --features usb-write --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
+      # docs/design-usb.md 7.6: `xhci` and a `usbdisk` that can write, for one
+      # client.
+      - name: Build the USB write build with the USB driver
+        if: matrix.target == 'x86_64-unknown-uefi'
+        run: cargo build -p kernel --features usb,usb-write --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/design-usb.md stage U4: an x86-64 kernel of its own.
       - name: Build with the USB driver
         if: matrix.target == 'x86_64-unknown-uefi'
@@ -205,7 +210,7 @@ jobs:
             cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
-          for feature in block ramdisk-test shell-files shell-net shell-net-crash restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb shell-net,igb bench hw-report nvme-report usb usb-restart-test; do
+          for feature in block ramdisk-test shell-files shell-net shell-net-crash restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb shell-net,igb bench hw-report nvme-report usb usb-restart-test usb,usb-write; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
           # The write build of the USB stack (docs/design-usb.md stage U8).

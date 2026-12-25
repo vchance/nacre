@@ -94,7 +94,8 @@ hw-report = []
 # `usbfat`, which writes reports to a FAT32 volume that has NACRE.RPT in its
 # root, and `usbdisk` able to write, for one client alone. Off by default, and
 # no other build has either. With `usb` it is the kernel that is to hold
-# `xhci`, `usbdisk` and `usbfat` (matrix lines `x86-usb-write*`). Without, a
+# `xhci`, `usbdisk` and `usbfat` (matrix lines `x86-usb-write*`); `usbfat`
+# comes into it when the root task starts it. Without, a
 # test kernel of its own on a virtio-blk disk (matrix lines `x86-usbfat-*`):
 # `block`, `usbfat`, and the root program again as a sender. x86-64 only; never
 # with `usb-restart-test`.
