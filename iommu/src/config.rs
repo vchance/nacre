@@ -2,14 +2,15 @@
 //! kernel, or from the device tree's `bootargs`.
 //!
 //! Words are separated by spaces, tabs or line ends; `#` begins a comment that
-//! runs to the end of its line. Two words are understood:
+//! runs to the end of its line. Three words are understood:
 //!
 //! ```text
 //! trusted-dma=0000:00:03.0,01:00.0
 //! hot-plug-ports=00:1d.0
+//! shared-groups=off
 //! ```
 //!
-//! each a list of PCI functions as `segment:bus:device.function` in
+//! the first two each a list of PCI functions as `segment:bus:device.function` in
 //! hexadecimal, the segment optional (0). A list with anything wrong in it
 //! names nothing: half a list of devices allowed to write all of memory is
 //! not a thing to guess at.
@@ -17,6 +18,12 @@
 //! `hot-plug-ports` names root ports whose slot is Hot-Plug Capable behind
 //! which an endpoint found at boot may still be handed out (the owner's
 //! decision, `docs/design-nvme.md` section 12); without it, it is not.
+//!
+//! `shared-groups=off` gives back the rule that hands out no function of a
+//! shared isolation group (`docs/design-shared-groups.md`; the owner's
+//! decision of 2026-12-25 is that without it one may be). It only narrows,
+//! so it is read the other way from the lists: any word that begins with
+//! `shared-group` and is not exactly `shared-groups=on` turns sharing off.
 
 use pci::Address;
 
@@ -28,6 +35,7 @@ pub const TRUSTED: usize = 8;
 pub struct Config {
     trusted: [Option<Address>; TRUSTED],
     hot_plug: [Option<Address>; TRUSTED],
+    shared: bool,
     /// Words that were not understood, or were wrong: reported at boot.
     pub ignored: usize,
 }
@@ -37,6 +45,7 @@ impl Config {
     pub const NONE: Config = Config {
         trusted: [None; TRUSTED],
         hot_plug: [None; TRUSTED],
+        shared: true,
         ignored: 0,
     };
 
@@ -50,7 +59,12 @@ impl Config {
                     continue;
                 }
                 // Said twice: the later one stands.
-                if let Some(Some(trusted)) = word.strip_prefix(b"trusted-dma=").map(list) {
+                if word.starts_with(b"shared-group") {
+                    config.shared = word == b"shared-groups=on";
+                    if !config.shared && word != b"shared-groups=off" {
+                        config.ignored += 1;
+                    }
+                } else if let Some(Some(trusted)) = word.strip_prefix(b"trusted-dma=").map(list) {
                     config.trusted = trusted;
                 } else if let Some(Some(ports)) = word.strip_prefix(b"hot-plug-ports=").map(list) {
                     config.hot_plug = ports;
@@ -70,6 +84,12 @@ impl Config {
     /// Whether `function` is named.
     pub fn trusts(&self, function: Address) -> bool {
         self.trusted().any(|named| named == function)
+    }
+
+    /// Whether one function of a shared group may be handed out
+    /// ([`crate::share`]). True without an option.
+    pub fn shared_groups(&self) -> bool {
+        self.shared
     }
 
     /// Whether the root port `port` is named in `hot-plug-ports`.
