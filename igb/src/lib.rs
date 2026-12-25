@@ -8,7 +8,8 @@
 //! Datasheet", revision 3.7 (cited as `I210`), and "Intel 82576 Gigabit
 //! Ethernet Controller Datasheet", revision 2.0 (cited as `82576`). FreeBSD's
 //! `sys/dev/e1000` (BSD) was read for the order of the stop, and is named
-//! where it taught that. No GPL source was read.
+//! where it taught that. No GPL source was read. What QEMU's model does was
+//! learned by running it (`tests/qemu.rs`).
 //!
 //! # What of the device is believed
 //!
@@ -30,6 +31,21 @@
 //! set twice finds the buffer no longer given. What the driver decides depends
 //! only on its own record of what it gave; each word the device writes is read
 //! once. None of this confines the device: its DMA windows do.
+//!
+//! # What the program does that `vnet` does not
+//!
+//! - While the link is down the chip keeps the transmit descriptors it has and
+//!   sends their frames when the link comes back, however old. The program
+//!   posts nothing while the link is down, or stops and restarts the device to
+//!   be rid of them, and does not take a link that is down for a stall.
+//! - It asks [`device::link_up`] after every [`device::start`], and after each
+//!   [`device::link_changed`]: a link that was up before the mask was opened
+//!   sends no message.
+//! - [`device::stop`] and [`device::start`] each take up to about half a
+//!   second, so it answers nobody for that long.
+//! - It makes one [`device::StaleSemaphore`] at its start and keeps it.
+//! - It calls [`rings::Rx::look`] about once a second.
+//! - A [`rings::Sent::Dropped`] frame is owed its completion at once.
 //!
 //! Nothing here touches memory or makes a system call. The program supplies
 //! the [`Hw`].

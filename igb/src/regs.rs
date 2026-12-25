@@ -17,6 +17,8 @@
 //! | `EEC` | `0x00010` | `0x12010` | by chip |
 //! | `EEMNGCTL` | `0x01010` | `0x12030` | by chip |
 //! | `STATUS.PF_RST_DONE` | reserved | bit 21 | waited for on the I210 only |
+//! | What shows a finished reset | `CTRL.RST` reads 0 | and `Auto_RD`, `PF_RST_DONE` | by chip; the 82576's `Auto_RD` is waited for, not required |
+//! | PHY registers | not paged here | paged; a second power-down bit | page 0 and `16_0.2` on the I210 |
 //! | Wait after `CTRL.RST` | 1 ms | 3 ms | 3 ms for both |
 //! | Ports | two, `STATUS` bits 3:2 | one | picks the `CFG_DONE` and PHY semaphore bits |
 //! | PHY address in `MDIC` | 1 | no such field | by chip |
@@ -26,16 +28,30 @@
 //! | Queues, vectors | 16 each way, 25 | 4, 5 | queue 0, vector 0; `IVAR0`, `IVAR_MISC` read the same |
 //! | `EITR` of 0 | no throttling | not valid | never written |
 //!
-//! # Not verified
+//! # What has run, and what is not verified
 //!
-//! - Nothing here has run on a chip or on QEMU's `igb`: the tests use a fake
-//!   written from the same reading of the datasheets. In particular not
-//!   whether QEMU reports `GIO Master Enable Status`, `PF_RST_DONE`,
-//!   `Auto_RD` and `CFG_DONE` as the chips do.
+//! `tests/qemu.rs` runs the crate against QEMU's model of the 82576 (with no
+//! guest, over the qtest protocol): stop, bring-up, link, interrupt, frames
+//! both ways across the ring's end, restart. It passed on QEMU 11.2. That
+//! model does not set `Auto_RD` or `CFG_DONE`, raises the link only after
+//! auto-negotiation is restarted, and does not know the interrupt registers at
+//! `0x1500`.
+//!
+//! Not verified:
+//!
+//! - Nothing has run on a chip; the I210 has no model at all, and the unit
+//!   tests' fake is written from the datasheets.
+//! - Whether an 82576's queue enable bit reads 0 while the MAC is off, and
+//!   what the device does between the two (the order in
+//!   [`start`](super::device::start) holds either way).
 //! - The 82576 datasheet used is revision 2.0, not the latest; neither chip's
 //!   specification update (errata) was read.
 //! - That the I210 module's receive address is loaded from its flash, that its
 //!   PHY comes up as written, and that a filled flash shows only above 128 KiB.
+//! - Four memory fences, which no test can see: in
+//!   [`start`](super::device::start) before the queues are enabled, before a
+//!   tail is written ([`rings`](super::rings)), after the done bit of a
+//!   received descriptor, and after the done bit of a sent one.
 
 /// What the driver maps of BAR0.
 pub const REGISTER_BYTES: usize = 128 << 10;
@@ -98,8 +114,16 @@ pub const MDIC_READY: u32 = 1 << 28;
 /// It failed.
 pub const MDIC_ERROR: u32 = 1 << 30;
 
-/// PHY register 0, control (IEEE 802.3 clause 22; `82576` 8.24.1).
+/// PHY register 0, control (IEEE 802.3 clause 22; `I210` 8.27.3.1, `82576`
+/// 8.24.1).
 pub const PHY_CONTROL: u32 = 0;
+/// PHY register 16 of page 0, Copper Specific Control 1. I210 only (`I210`
+/// 8.27.3.15).
+pub const PHY_COPPER_CONTROL: u32 = 16;
+/// Its power-down bit: this one and [`PHY_POWER_DOWN`] must both be clear.
+pub const PHY_COPPER_POWER_DOWN: u16 = 1 << 2;
+/// PHY register 22, the page the others are of. I210 only (`I210` 8.27.3.21).
+pub const PHY_PAGE: u32 = 22;
 /// Restart auto-negotiation.
 pub const PHY_RESTART: u16 = 1 << 9;
 /// Power down.
@@ -131,12 +155,16 @@ pub const SYNC_PHY1: u32 = 1 << 2;
 /// How far the firmware's bits are above software's.
 pub const SYNC_FIRMWARE_SHIFT: u32 = 16;
 
+// The next three are used at the addresses that both chips keep for older
+// drivers, beside `0x1500`, `0x1508` and `0x150c`: QEMU's model knows only
+// these (`I210` 8.1.3 and table 8-6, `82576` 8.1.3).
+
 /// Interrupt cause, read and cleared (`I210` 8.8.9, `82576` 8.8.7).
-pub const ICR: usize = 0x1500;
+pub const ICR: usize = 0x00c0;
 /// Interrupt mask set (`I210` 8.8.11, `82576` 8.8.9).
-pub const IMS: usize = 0x1508;
+pub const IMS: usize = 0x00d0;
 /// Interrupt mask clear (`I210` 8.8.12, `82576` 8.8.10).
-pub const IMC: usize = 0x150c;
+pub const IMC: usize = 0x00d8;
 /// The link status changed, in `ICR`, `IMS` and `IMC`.
 pub const ICR_LSC: u32 = 1 << 2;
 /// General purpose interrupt enable (`I210` 8.8.17, `82576` 8.8.15).
@@ -212,7 +240,8 @@ pub const TDT0: usize = 0xe018;
 /// Transmit descriptor control (`I210` 8.12.15, `82576` 8.12.13).
 pub const TXDCTL0: usize = 0xe028;
 /// Queue enable, in `RXDCTL` and `TXDCTL`. Reads 0 only once the queue's
-/// memory accesses are done (`I210` 4.5.9.2).
+/// memory accesses are done (`I210` 4.5.9.2); on the 82576 also while the
+/// MAC's receiver or transmitter is off (`82576` 8.10.10 and 8.12.13).
 pub const DCTL_ENABLE: u32 = 1 << 25;
 /// Prefetch 8, host threshold 8, write back each receive descriptor.
 pub const RXDCTL_THRESHOLDS: u32 = 8 | 8 << 8 | 1 << 16;
@@ -225,6 +254,8 @@ pub const TCTL: usize = 0x0400;
 pub const TCTL_EN: u32 = 1 << 1;
 /// Pad short packets to 64 bytes. The frame given must be 17 bytes or more.
 pub const TCTL_PSP: u32 = 1 << 3;
+/// Where the collision threshold and the back-off slot are, bits 21:4.
+pub const TCTL_CT_AND_BST: u32 = 0x3_ffff << 4;
 /// Collision threshold 15 and back-off slot 64, the reset values.
 pub const TCTL_COLLISION: u32 = 0xf << 4 | 0x40 << 12;
 

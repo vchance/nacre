@@ -385,12 +385,13 @@ pub struct Tx {
     owned: Owned,
     /// Where the device finds the transmit pool.
     pool: u64,
+    dropped: u64,
 }
 
 impl Tx {
     /// For a pool of [`BUFFERS`] buffers the device reaches at `pool`.
     pub fn new(pool: u64) -> Self {
-        Tx { owned: Owned::new(), pool }
+        Tx { owned: Owned::new(), pool, dropped: 0 }
     }
 
     /// Buffers the device holds.
@@ -401,6 +402,11 @@ impl Tx {
     /// Whether the device holds buffer `id`.
     pub fn holds(&self, id: u16) -> bool {
         self.owned.holds(id)
+    }
+
+    /// Frames dropped as too short to be sent ([`Sent::Dropped`]).
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
     /// The buffer a post of `length` bytes (the header and the frame) at
@@ -425,7 +431,11 @@ impl Tx {
         }
         let frame = length - HEADER as u32;
         if (frame as usize) < MIN_SENT {
-            return if id < BUFFERS { Ok(Sent::Dropped) } else { Err(Misuse::Offset) };
+            if id >= BUFFERS {
+                return Err(Misuse::Offset);
+            }
+            self.dropped += 1;
+            return Ok(Sent::Dropped);
         }
         let slot = self.owned.give(id)?;
         let address = self.pool + u64::from(id) * BUFFER as u64 + HEADER as u64;

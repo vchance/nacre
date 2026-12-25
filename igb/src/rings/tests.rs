@@ -301,6 +301,7 @@ fn transmit_posts_are_checked_and_short_frames_dropped() {
         assert_eq!(tx.post(&mut fake, 0, 12 + frame), Ok(Sent::Dropped));
     }
     assert!(fake.seen.is_empty() && tx.outstanding() == 0);
+    assert_eq!(tx.dropped(), 3);
     assert_eq!(tx.post(&mut fake, 0, 12 + 17), Ok(Sent::Queued));
     assert_eq!(tx.check(POOL_LEN, 0, 72), Err(Misuse::Held));
     assert_eq!(tx.post(&mut fake, 0, 72), Err(Misuse::Held));
@@ -308,9 +309,66 @@ fn transmit_posts_are_checked_and_short_frames_dropped() {
     assert_eq!(tx.post(&mut fake, 256, 72), Err(Misuse::Offset));
     assert_eq!(tx.post(&mut fake, 256, 12 + 14), Err(Misuse::Offset));
     assert_eq!(tx.post(&mut fake, 1, 12 + 1515), Err(Misuse::Length));
+    assert_eq!(tx.dropped(), 3, "only what was dropped");
     let held = tx.reset(&mut fake);
     assert_eq!(bits(held).collect::<Vec<_>>(), [0]);
     assert!(fake.rings[1].iter().all(|&w| w == 0));
+}
+
+#[test]
+fn a_look_reads_behind_the_head_and_then_the_head_across_the_wrap() {
+    let (mut fake, mut rx) = rx(&[]);
+    let mut sink = Sink::new();
+    // Bring the head to the last slot.
+    for slot in 0..RING - 1 {
+        rx.post(&mut fake, 0).unwrap();
+        fake.complete_rx(slot, 60);
+        rx.wake(&mut fake, &mut sink).unwrap();
+    }
+    for id in 0..3 {
+        rx.post(&mut fake, id).unwrap();
+    }
+    fake.complete_rx(1, 60);
+    fake.seen.clear();
+    assert_eq!(rx.look(&mut fake), Ok(()));
+    let last = (RING - 1) * DESCRIPTOR + 8;
+    let slots = [0, DESCRIPTOR].map(|at| Seen::Load(Ring::Rx, at + 8));
+    assert_eq!(fake.seen, [slots[0], slots[1], Seen::Load(Ring::Rx, last)], "the head last");
+    assert_eq!(rx.look(&mut fake), Err(Violation::Skipped));
+}
+
+#[test]
+fn a_reap_is_bounded() {
+    let (mut fake, mut tx) = tx();
+    for id in 0..256 {
+        tx.post(&mut fake, id, 72).unwrap();
+        fake.complete_tx(usize::from(id));
+    }
+    let mut count = 0;
+    assert_eq!(tx.reap(&mut fake, |_| count += 1), Woke { taken: PER_WAKE, more: true });
+    assert_eq!(count, PER_WAKE);
+}
+
+#[test]
+fn a_reset_forgets_what_was_told_and_seen() {
+    let (mut fake, mut rx) = rx(&[0, 1, 2]);
+    fake.complete_rx(2, 60);
+    assert_eq!(rx.look(&mut fake), Ok(()));
+    let held = rx.reset(&mut fake);
+    fake.seen.clear();
+    rx.repost(&mut fake, held);
+    // The same tail as before the reset is told again.
+    assert!(matches!(fake.seen.last(), Some(Seen::Notify(regs::RDT0, 3))));
+    fake.complete_rx(2, 60);
+    assert_eq!(rx.look(&mut fake), Ok(()), "a first sight again");
+    let (mut fake, mut tx) = self::tx();
+    tx.post(&mut fake, 0, 72).unwrap();
+    tx.publish(&mut fake);
+    tx.reset(&mut fake);
+    tx.post(&mut fake, 0, 72).unwrap();
+    fake.seen.clear();
+    tx.publish(&mut fake);
+    assert_eq!(fake.seen, [Seen::Notify(regs::TDT0, 1)]);
 }
 
 /// A device that writes anything anywhere in both rings, against a driver that
