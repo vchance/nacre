@@ -1,6 +1,6 @@
 # Supervision of `net` and `vnet` in the shell system
 
-Status: **being built** (stage S1 done, 2026-12-24). It follows `docs/restart-n6.md`,
+Status: **being built** (stages S1 and S2 done, 2026-12-24). It follows `docs/restart-n6.md`,
 `docs/design-restart.md` and `docs/design-shell-net.md`. No disk format, kernel
 ABI or security rule changes. Nothing below was run; "read" means read in the
 code, "assumed" is marked.
@@ -141,9 +141,10 @@ right is needed.
 
 **Getting a session.** In the probe loop a first `Gone` is asked again; only a
 second one means given up (the endpoint never closes while `netroot` holds it,
-so after a restart the second call queues). A `Gone` from `OPEN` goes back to
-the probe. Before `ping`, `lookup`, `network` and `fetch`, `NoLease` is asked
-again for up to 10 s, with Ctrl-C.
+so after a restart the second call queues). A `Gone` from `OPEN` is not
+answered with a second `OPEN`: the command ends with "the network service was
+restarted; try again". Before `ping`, `lookup`, `network` and `fetch`,
+`NoLease` is asked again for up to 10 s, with Ctrl-C.
 
 **No silent repeat.** Only `INFO` and the lease query are asked again; neither
 changes anything. `ping`, `lookup` and the HTTP request are never sent twice by

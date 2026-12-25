@@ -30,6 +30,9 @@ const AT: usize = 0x4000_e000_0000;
 const SPAN: usize = 4 << 20;
 const PLACES: usize = 4;
 static TAKEN: AtomicU32 = AtomicU32::new(0);
+/// The longest a full submission ring is waited for, by a session that can be
+/// interrupted ([`Session::stop_on`]).
+const FULL_NS: u64 = 10_000_000_000;
 
 /// Why a call did not do what was asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +331,31 @@ impl Session {
         self.stop = Some(notification);
     }
 
+    /// Whether the instance of the service that has this session is gone: its
+    /// doorbell is a capability to a notification of that instance's own
+    /// budget, which answers `GONE` once the budget is destroyed
+    /// (`docs/teardown.md`). While it lives, the signal is a wake with nothing
+    /// to do, which the ring's protocol allows. A session with
+    /// [`Session::stop_on`] looks by itself and ends a wait with
+    /// [`Error::Restarted`].
+    pub fn is_lost(&self) -> bool {
+        match signal(self.doorbell) {
+            Err(error @ (crate::Error::Gone | crate::Error::NoCapability)) => {
+                #[cfg(feature = "net-crash-test")]
+                crate::println!("net client: TEST BUILD: the doorbell answers {error:?}");
+                #[cfg(not(feature = "net-crash-test"))]
+                let _ = error;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What a ring that does not work means.
+    fn broken(&self) -> Error {
+        if self.stop.is_some() && self.is_lost() { Error::Restarted } else { Error::Ring }
+    }
+
     /// Ends the session: the service closes its sockets.
     pub fn close(self, grant: &Grant) -> Result<(), Error> {
         self.close_by(grant, NEVER)
@@ -360,13 +388,25 @@ impl Session {
             offset: raw.offset,
             inline: raw.inline,
         };
+        let full_until = clock().saturating_add(FULL_NS);
         loop {
             match self.ring.try_submit(&d) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
+                    if let Some(stop) = self.stop {
+                        if self.is_lost() {
+                            return Err(Error::Restarted);
+                        }
+                        if wait_until(stop, 0, 0).is_ok() {
+                            return Err(Error::Interrupted);
+                        }
+                        if clock() >= full_until {
+                            return Err(Error::TimedOut);
+                        }
+                    }
                     wait_until(self.note, 0, clock().saturating_add(1_000_000)).ok();
                 }
-                Err(_) => return Err(Error::Ring),
+                Err(_) => return Err(self.broken()),
             }
         }
     }
@@ -386,7 +426,7 @@ impl Session {
                     continue;
                 }
                 Ok(None) => {}
-                Err(_) => return Err(Error::Ring),
+                Err(_) => return Err(self.broken()),
             }
             // Say we are going to sleep, look once more, then sleep.
             let _ = self.region.store_at(Word::ClientWake.offset(), 1, Relaxed);
@@ -403,7 +443,12 @@ impl Session {
                     continue;
                 }
                 Ok(None) => {}
-                Err(_) => return Err(Error::Ring),
+                Err(_) => return Err(self.broken()),
+            }
+            // Nothing has come, and nothing will if the instance is gone.
+            if self.stop.is_some() && self.is_lost() {
+                let _ = self.region.store_at(Word::ClientWake.offset(), 0, Relaxed);
+                return Err(Error::Restarted);
             }
             let until = match self.stop {
                 Some(_) => deadline.min(clock().saturating_add(100_000_000)),

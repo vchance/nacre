@@ -3138,6 +3138,10 @@ class Web:
         self.listener.close()
 
 
+# How long after a fault of `net` the shell may take to say so: well under any
+# of its deadlines, the shortest of which under a command is 10 s.
+LOST_S = 8
+
 # What only the test build `shell-net-crash` may hold.
 CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
 
@@ -3203,10 +3207,9 @@ def run_shell_restart(machine, name, log, timeout):
 
     def restarted(instance):
         steps = [until(f"root: {who} restarted (instance {instance},", 1)]
-        # A new `net` asks for its address again; a new `vnet` is joined.
-        if who == "net":
-            steps.append(until("net: lease 10.0.2.15", instance + 1))
-        else:
+        # A new `vnet` is joined. For a new `net` nothing is waited for: it asks
+        # for its address again, and the shell's command waits for that.
+        if who == "vnet":
             steps.append(until("root: net rewired", instance))
         return steps
 
@@ -3214,9 +3217,7 @@ def run_shell_restart(machine, name, log, timeout):
         return [([], f"lookup crash-{who}-{seconds}.test\r"), (["there is no such name", "> "], None)]
 
     script = [
-        (["nacre shell; type help", "> "], None),
-        until("net: lease 10.0.2.15", 1),
-        ([], "ping 10.0.2.2\r"),
+        (["nacre shell; type help", "> "], "ping 10.0.2.2\r"),
         (["4 of 4 answered", "> "], f"fetch {at}/old target\r"),
         (["fetched 3000 bytes", "> "], None),
     ]
@@ -3239,20 +3240,47 @@ def run_shell_restart(machine, name, log, timeout):
             ([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], f"fetch {at}/one one\r"),
             (["fetched 5000 bytes", "> "], None),
         ]
+        # Under a ping, which takes some seconds.
+        lost = "the network service was restarted; the command did not finish"
+        at_fault = {}
+
+        def fault(number):
+            """Waits for fault `number`, and notes when it came."""
+            def came():
+                if said(f"{who}: TEST BUILD: faulting now") < number:
+                    return False
+                at_fault.setdefault(number, time.monotonic())
+                return True
+            return ([], ("wait", came))
+
+        def soon(number):
+            """Right after the message: within `LOST_S` of the fault."""
+            def check():
+                took = time.monotonic() - at_fault[number]
+                if took > LOST_S:
+                    problems.append(f"the shell noticed fault {number} only after {took:.1f} s")
+                return True
+            return ([], ("wait", check))
+
+        if case == "net":
+            script += crash(1) + [
+                ([], "ping 10.0.2.2\r"), fault(2), ([lost, "> "], None), soon(2),
+            ] + restarted(2) + [([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], None)]
         # Under a fetch: the fault is asked for first, and comes while the
         # server is still sending.
+        number = 3 if case == "net" else 2
         faults = []
         script += crash(6) + [
             ([], f"fetch {at}/slow target\r"),
             ([], ("wait", lambda: sent[0] >= 2)),
             ([], ("wait", lambda: faults.append(said(f"{who}: TEST BUILD: faulting now")) or True)),
-            until(f"{who}: TEST BUILD: faulting now", 2),
+            fault(number),
         ]
         if case == "net":
-            script += [(["> "], None)]
+            script += [([lost, "> "], None), soon(number)]
         else:
             script += [(["fetched 30000 bytes", "> "], None)]
-        script += restarted(2) + [
+        script += restarted(number) + [
             ([], f"fetch {at}/two two\r"), (["fetched 7000 bytes", "> "], "files\r"),
             (["  one  5000 bytes", "  two  7000 bytes", "> "], None),
         ]
@@ -3270,13 +3298,18 @@ def run_shell_restart(machine, name, log, timeout):
     finally:
         web.close()
     problems += [problem] if problem else []
-    if case != "giveup" and faults != [1]:
+    if case != "giveup" and faults != [2 if case == "net" else 1]:
         problems.append(f"the second fault did not land under the fetch ({faults})")
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     problems += [f"saw '{wrong}'" for wrong in ("WRONG", "  .incoming-", "root: files restarted", "storage driver")
                  if wrong in text]
-    restarts = {"net": 2, "vnet": 2, "giveup": 5}[case]
+    restarts = {"net": 3, "vnet": 2, "giveup": 5}[case]
+    # The doorbell of a session says that its instance is gone.
+    if case == "net" and text.count("net client: TEST BUILD: the doorbell answers Gone") < 2:
+        problems.append("a lost session's doorbell did not answer Gone")
+    if case == "vnet" and "the doorbell answers" in text:
+        problems.append("a session was taken for lost under a restart of `vnet`")
     count = len(re.findall(r"root: (net|vnet) restarted \(instance", text))
     if count != restarts:
         problems.append(f"{count} restarts, not {restarts}")

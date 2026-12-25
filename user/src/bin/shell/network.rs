@@ -27,6 +27,14 @@ const FETCH_NS: u64 = 600_000_000_000;
 /// How long the service may take to be there, and to open or close a session.
 const SERVICE_NS: u64 = 60_000_000_000;
 const SESSION_MS: u64 = 10_000;
+/// How long a command waits for an address: a service that has just started,
+/// or started again, is still asking for one.
+const LEASE_MS: u64 = 10_000;
+/// How long the service is asked whether it is there, after a session is lost.
+const THERE_MS: u64 = 1_000;
+const GONE: &str = "the network is gone";
+const LOST: &str = "the network service was restarted; the command did not finish";
+const AGAIN: &str = "the network service was restarted; try again";
 /// How long a read waits before it is seen whether Ctrl-C was pressed.
 const LOOK_MS: u64 = 100;
 const PINGS: u16 = 4;
@@ -49,8 +57,8 @@ fn said(error: Error) -> Failure {
         },
         Error::TimedOut => "no answer",
         Error::Interrupted => "interrupted",
-        Error::Restarted => "the network is gone",
-        Error::Call(user::Error::Gone) => "the network is gone",
+        Error::Restarted => GONE,
+        Error::Call(user::Error::Gone) => GONE,
         Error::TooLarge => "too long",
         _ => "the network failed",
     })
@@ -82,20 +90,30 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
     // The service may be starting, or being started again. Asking whether it is
     // there changes nothing in it, so that can be given up on at any time.
     let give_up = clock().saturating_add(SERVICE_NS);
+    // An instance that ends while it holds the question answers that it is
+    // gone: asked once more, which waits for the next one. Only a service that
+    // was given up on says so twice.
+    let mut gone = false;
     loop {
         match grant.probe(LOOK_MS) {
             Ok(()) => break,
-            Err(Error::TimedOut) if clock() < give_up => {}
+            Err(Error::TimedOut) if clock() < give_up => gone = false,
             Err(Error::TimedOut) => return Err(Failure::Said("the network does not answer")),
+            Err(Error::Restarted) if !gone => gone = true,
             Err(error) => return Err(said(error)),
         }
         if wait_until(interrupt, 0, 0).is_ok() {
             return Err(Failure::Said("interrupted"));
         }
     }
-    let mut session = grant.open_within(POOL_PAGES, SESSION_MS).map_err(said)?;
+    // Not opened a second time if that fails: only questions that change
+    // nothing are asked again.
+    let mut session = grant.open_within(POOL_PAGES, SESSION_MS).map_err(|error| match error {
+        Error::Call(user::Error::Gone) if there(&grant) => Failure::Said(AGAIN),
+        error => said(error),
+    })?;
     session.stop_on(interrupt);
-    let done = match command {
+    let done = wait_for_address(&mut session, interrupt).and_then(|()| match command {
         NetCommand::Address => address(&mut session, out),
         NetCommand::Lookup(name) => lookup(&mut session, name, out),
         NetCommand::Ping(host) => ping(&mut session, host, interrupt, out),
@@ -103,10 +121,41 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
             Some(files) => fetch(&mut session, url, path, files, interrupt, out),
             None => Err(Failure::Said("there is no file system to put it on")),
         },
-    };
+    });
+    // A session whose service has ended is not closed: there is nothing to
+    // close it at. Whatever the command made of the silence, this is why.
+    if done.is_err() && session.is_lost() {
+        if matches!(done, Err(Failure::Said("interrupted"))) {
+            return done;
+        }
+        return Err(Failure::Said(if there(&grant) { LOST } else { GONE }));
+    }
     // Its sockets go with it.
     let _ = session.close_within(&grant, SESSION_MS);
     done
+}
+
+/// Whether there is, or is to be, a service behind the root grant: `false`
+/// only when it was given up on.
+fn there(grant: &Grant) -> bool {
+    (0..2).any(|_| !matches!(grant.probe(THERE_MS), Err(Error::Restarted)))
+}
+
+/// Waits, for at most `LEASE_MS`, until the service has an address. What else
+/// is wrong with the network is for the command to say.
+fn wait_for_address(session: &mut Session, interrupt: u64) -> Result<(), Failure> {
+    let give_up = clock().saturating_add(LEASE_MS * 1_000_000);
+    loop {
+        match session.lease(BADGE) {
+            Err(Error::Refused(Status::NoLease)) if clock() < give_up => {
+                if wait_until(interrupt, 0, clock() + LOOK_MS * 1_000_000).is_ok() {
+                    return Err(Failure::Said("interrupted"));
+                }
+            }
+            Ok(_) | Err(Error::Refused(_)) => return Ok(()),
+            Err(error) => return Err(said(error)),
+        }
+    }
 }
 
 fn address(session: &mut Session, out: &mut impl Write) -> Result<(), Failure> {
