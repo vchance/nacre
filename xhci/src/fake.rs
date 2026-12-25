@@ -146,6 +146,11 @@ pub struct Fake {
     /// The command that hangs succeeds as the abort comes, which then hits
     /// the one after it (4.6.1.2).
     pub finish_then_abort: bool,
+    /// Stop Endpoints of a running endpoint that are refused, as by a
+    /// controller that has not yet seen its doorbell.
+    pub stop_refused: u32,
+    /// A silent control transfer is stopped in its setup stage.
+    pub stop_at_setup: bool,
 }
 
 impl Fake {
@@ -223,6 +228,8 @@ impl Fake {
             port_events_at_run: false,
             wide: 0,
             finish_then_abort: false,
+            stop_refused: 0,
+            stop_at_setup: false,
         };
         for port in &mut fake.ports {
             port.sc = PORT_PP | 5 << PORT_PLS_SHIFT;

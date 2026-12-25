@@ -45,6 +45,8 @@
 //! | No answer to a command | aborts it; 5 s without the ring stopping is [`Dead::AbortFailed`] |
 //! | A port that does not finish | [`PortEvent::Failed`] after its time limit |
 //! | A transfer event's slot, endpoint, TRB pointer and length | acted on only if they name a transfer that is on a ring; the length is never more than was asked |
+//! | A Stop, Reset or Set TR Dequeue that is refused | goes by the endpoint's state in the output context, at most 3 times, then Disable Slot |
+//! | A transfer error that does not halt, with the endpoint not halted | Disable Slot before anything of the endpoint is answered or given back |
 //! | A port register that reads all ones, or a change bit that stays set | looks again after 10 ms, then [`PortFault::Stuck`] |
 //!
 //! # Slots nobody was told of

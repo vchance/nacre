@@ -27,6 +27,8 @@ const AGAIN_NS: u64 = 10_000_000;
 /// After Address Device, for the device to take its address (USB 2.0 9.2.6.3
 /// asks for 2 ms).
 const SETTLE_NS: u64 = 10_000_000;
+/// How long one try may take, from the port reset to the device's listing.
+const TRY_NS: u64 = 10_000_000_000;
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -60,6 +62,8 @@ struct Current {
     port: u8,
     device: Option<u8>,
     phase: Phase,
+    /// When this try ends.
+    deadline: u64,
     speed: nacre_usb::Speed,
     packet: u16,
     first: [u8; 8],
@@ -92,7 +96,10 @@ impl Enumeration {
 
     pub(super) fn deadline(&self, ports: &[PortState]) -> Option<u64> {
         let current = self.current?;
-        match current.phase {
+        if matches!(current.phase, Phase::Failing(_)) {
+            return None;
+        }
+        let phase = match current.phase {
             Phase::Port {
                 ask,
                 deadline,
@@ -101,7 +108,8 @@ impl Enumeration {
             Phase::Recover => ports.get(usize::from(current.port) - 1).map(|p| p.ready_at),
             Phase::Settle { until } => Some(until),
             _ => None,
-        }
+        };
+        Some(phase.map_or(current.deadline, |at| at.min(current.deadline)))
     }
 }
 
@@ -119,30 +127,39 @@ impl Bus<'_> {
             self.close_sessions(sink);
             self.enumerate(hw, sink);
         }
+        // A turn that came free in the last round.
+        if self.store.work.current.is_none() && self.wanting().is_some() {
+            self.dirty = true;
+        }
         if self.controller.slots_in_doubt() {
             // Refused while an Enable Slot is on the ring: asked again later.
             let _ = self.controller.disable_unknown_slots(hw);
         }
     }
 
-    fn pick(&mut self, hw: &mut impl Hw) {
-        let now = hw.now();
+    /// The port whose turn it is: the first after the last one's.
+    fn wanting(&self) -> Option<usize> {
         let devices = &self.store.devices;
         let free = |port: u8| {
             !devices
                 .iter()
                 .any(|d| d.port == port && !matches!(d.life, Life::Free | Life::Quarantined))
         };
-        let found = self
-            .store
-            .ports
-            .iter()
-            .enumerate()
-            .find(|(at, p)| p.want && p.present && !p.off && free(*at as u8 + 1))
-            .map(|(at, _)| at);
-        let Some(at) = found else {
+        let count = self.store.ports.len();
+        let from = usize::from(self.store.turn);
+        (0..count).map(|k| (from + k) % count).find(|&at| {
+            let p = &self.store.ports[at];
+            p.want && p.present && !p.off && free(at as u8 + 1)
+        })
+    }
+
+    fn pick(&mut self, hw: &mut impl Hw) {
+        let now = hw.now();
+        let Some(at) = self.wanting() else {
             return;
         };
+        // Port `at + 1`, whose follower is at index `at + 1`.
+        self.store.turn = (at as u8 + 1) % crate::ports::MAX_PORTS;
         self.store.ports[at].want = false;
         self.begin(now, at as u8 + 1);
     }
@@ -166,6 +183,7 @@ impl Bus<'_> {
         self.store.work.current = Some(Current {
             port,
             device: None,
+            deadline: now.saturating_add(TRY_NS),
             phase: Phase::Port {
                 ask,
                 deadline: now.saturating_add(PORT_NS),
@@ -205,6 +223,10 @@ impl Bus<'_> {
             let port = current.port;
             let state = self.store.ports[usize::from(port) - 1];
             let device = current.device.map(usize::from);
+            if now >= current.deadline && !matches!(current.phase, Phase::Failing(_)) {
+                self.fail(hw, Failure::Transfer(Status::Timeout), sink);
+                continue;
+            }
             match current.phase {
                 Phase::Port {
                     ask,
@@ -350,6 +372,7 @@ impl Bus<'_> {
                 self.set_context_array(hw, slot, output);
                 let ring = Ring::new(hw, memory, at(device, RING0));
                 self.store.devices[device].ring0 = Some(ring);
+                self.store.devices[device].packet0 = current.packet;
                 input.begin(hw, 0, 3);
                 input.slot(hw, 0, speed_id, port, 1);
                 let words = context::control(current.packet, ring.dequeue(memory));
@@ -363,6 +386,7 @@ impl Bus<'_> {
                 let Some(ring) = self.store.devices[device].ring0 else {
                     return;
                 };
+                self.store.devices[device].packet0 = current.packet;
                 input.begin(hw, 0, 2);
                 let words = context::control(current.packet, ring.dequeue(memory));
                 input.endpoint(hw, 1, words);
@@ -711,26 +735,27 @@ impl Bus<'_> {
         }
     }
 
-    /// Again from a port reset, before any other device is addressed; or give
-    /// the port up.
+    /// Again from a port reset, after the other ports that wait; or give the
+    /// port up. Either way the port is disabled, so that its device does not
+    /// answer at the default address beside the next one (a USB 3 device has
+    /// its own path, and no such address).
     fn retry(&mut self, hw: &mut impl Hw, port: u8, why: Failure, sink: Sink) {
         self.store.work.current = None;
         let state = &mut self.store.ports[usize::from(port) - 1];
         if !state.present || state.off {
             return;
         }
-        if state.attempts < RETRIES {
-            state.attempts += 1;
-            state.reset_needed = true;
-            state.want = false;
-            let now = hw.now();
-            self.begin(now, port);
-        } else {
-            // So that it does not answer beside the next one.
-            self.controller.disable_port(hw, port);
+        let again = state.attempts < RETRIES;
+        state.attempts = state.attempts.saturating_add(1);
+        state.want = again;
+        state.reset_needed = true;
+        state.enabled = false;
+        self.controller.disable_port(hw, port);
+        if !again {
             sink(BusEvent::Failed { port, why });
-            self.failure(hw, port, sink);
         }
+        // Every try counts, so that a device that keeps failing is left.
+        self.failure(hw, port, sink);
     }
 
     /// A device's slot is disabled and its sessions have ended.

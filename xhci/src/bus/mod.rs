@@ -117,7 +117,8 @@ impl Region {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     /// A control transfer, if the filter allows it, its data at `offset`; it
-    /// may take 5 s. `SET_INTERFACE` moves the endpoints with it.
+    /// may take 5 s from when it is put on endpoint 0, which is after those
+    /// asked before it. `SET_INTERFACE` moves the endpoints with it.
     Control {
         /// The setup packet.
         setup: Setup,
@@ -347,6 +348,8 @@ pub struct Store {
     sessions: [Option<SessionState>; MAX_SESSIONS],
     requests: [Option<requests::Slot>; REQUESTS],
     ports: [PortState; MAX_PORTS as usize],
+    /// The port enumerated last: the next one after it has its turn.
+    turn: u8,
     work: Enumeration,
     batch: [Option<Event>; BATCH],
 }
@@ -367,6 +370,7 @@ impl Store {
             sessions: [const { None }; MAX_SESSIONS],
             requests: [const { None }; REQUESTS],
             ports: [PortState::NONE; MAX_PORTS as usize],
+            turn: 0,
             work: Enumeration::IDLE,
             batch: [None; BATCH],
         }
@@ -474,6 +478,11 @@ impl<'s> Bus<'s> {
 
     /// Opens a session on the grant of `interface`. The region comes back if it
     /// is refused.
+    ///
+    /// A grant whose earlier session asked anything opens only after a port
+    /// reset, so that nothing of that session reaches the new one: such a call
+    /// is refused [`Refused::NoSession`] and resets the device, which comes
+    /// back as [`BusEvent::Added`] under a new name.
     pub fn open(
         &mut self,
         id: DeviceId,
@@ -498,6 +507,11 @@ impl<'s> Bus<'s> {
             });
         if held {
             return Err((Refused::Busy, region));
+        }
+        // What an earlier session left in the device is not handed on.
+        if self.store.devices[device].used & 1 << grant != 0 {
+            self.reset_device(id);
+            return Err((Refused::NoSession, region));
         }
         let Some(index) = self.store.sessions.iter().position(Option::is_none) else {
             return Err((Refused::Full, region));
@@ -526,7 +540,10 @@ impl<'s> Bus<'s> {
 
     /// Ends a session: what it asked is answered [`Status::Cancelled`], then
     /// [`BusEvent::Released`] and [`BusEvent::SessionGone`] come, from
-    /// [`Bus::poll`].
+    /// [`Bus::poll`]. With the controller answering commands, both come within
+    /// 30 s, whatever the device does. If the controller will not disable the
+    /// device's slot, only `SessionGone` comes, and the region is kept until
+    /// the controller is halted.
     pub fn close(&mut self, id: SessionId) {
         if let Some(at) = self.session(id)
             && let Some(state) = &mut self.store.sessions[at]
@@ -560,6 +577,8 @@ impl<'s> Bus<'s> {
             state.attempts = 0;
             state.failures = [0; FAILURES];
             state.want = state.present;
+            state.reset_needed = true;
+            state.enabled = false;
             self.dirty = true;
         }
     }
@@ -650,6 +669,7 @@ impl<'s> Bus<'s> {
             }
             PortEvent::Failed { fault, .. } => {
                 state.want = false;
+                state.enabled = false;
                 sink(BusEvent::Failed {
                     port: number,
                     why: Failure::Port(fault),
@@ -673,6 +693,7 @@ impl<'s> Bus<'s> {
         if oldest != 0 && now - oldest < FAILURE_NS {
             state.off = true;
             state.want = false;
+            state.enabled = false;
             self.controller.disable_port(hw, number);
             sink(BusEvent::PortOff(number));
             self.gone(number);

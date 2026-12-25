@@ -85,15 +85,16 @@ So nothing that firmware left in the controller can reach memory. This is the or
   capability says which number is which (4.19.7, 7.2).
 - **USB 3 ports enable themselves. USB 2 ports need a reset** by the driver, and the speed is valid only after
   it (4.3, 4.19.5).
-- **One device at a time** may be in the default state (4.5.3). So enumeration is a queue with one place, and
-  each step has a time limit. A device that does not answer holds the others for three tries of at most 5 s a
-  step, then is given up and its port disabled.
+- **One device at a time** may be in the default state (4.5.3). So enumeration is a queue with one place. One
+  try, from the port reset to the device's listing, has 10 s in all. A try that fails disables the port (USB 2;
+  a USB 3 device has no default address to share) and the port goes behind the others that wait. Each failed
+  try counts towards turning the port off; after three the port is left.
 - **The steps**: 10 ms after a USB 2 port reset; Enable Slot; Address Device; 8 bytes of the device descriptor;
   Evaluate Context if the packet size they give is another; then all 18; each configuration's header, then the
   whole; Configure Endpoint, then `SET_CONFIGURATION` (4.3, 4.6.6).
 - **Address Device is never put on the ring again** (4.6.5): after an abort, its own or another command's, the
   device may or may not have its address. So after it, and after any failed step, the slot is disabled and the
-  port reset before any other device is addressed; two more tries, then the port is left.
+  port disabled, and reset again for the next try.
 - **Behind a hub** the slot context carries the route, and for a slow device behind a high-speed hub also the
   hub's slot and port (4.3.7).
 - **What `xhci` configures** (U3): only the endpoints of the grants (`endpoints_in`), no others a device
@@ -315,8 +316,10 @@ stick can carry it and would be given the report. So a report must not hold secr
 - **A grant is of one reading of one device.** After every reset the device is read again and compared; the
   grants of the old generation end, and the rule is asked again. A device that says something else after a
   reset is marked so in the list.
-- **`SET_INTERFACE`**: `xhci` stops the interface's endpoints, answers what was on them "cancelled" and takes
-  nothing for them ("busy"), configures the new setting's and only then sends the request. The session has the
+- **A new session starts from a reset.** A grant whose session asked anything opens again only after a port
+  reset: the call is refused and starts one, and the device comes back under a new name.
+- **`SET_INTERFACE`**: `xhci` stops the interface's endpoints and takes nothing for them ("busy"), configures
+  the new setting's, answers what was on the old ones "cancelled" and only then sends the request. The session has the
   new setting only after success. If it stalls or times out, the device's setting is not known: the device is
   reset and the session ends.
 - **A value that two configurations have**: if one that was refused has the same `bConfigurationValue` as a
@@ -400,7 +403,14 @@ included, must add up to less; a host test checks the sum, as `wait_order_tests`
 1. The port reports a change, or a transfer fails first. Both lead to the same place. A transfer in flight may
    never be answered: QEMU does not (8.1).
 2. `xhci` disables the slot and waits for the answer. Only then may its rings and the session's pools be reused.
-   If Disable Slot fails, they stay the controller's until it is halted.
+   If Disable Slot fails, they stay the controller's until it is halted, and a device that was to be enumerated
+   again is reported failed.
+
+**Without a removal**, what proves that the controller has done with a transfer's memory is: its own event; a
+halting error (stall, babble, the bus errors), or another error after which the endpoint's output context says
+halted or error; Set TR Dequeue Pointer succeeding after a stop; or Configure Endpoint succeeding, for a ring
+that it drops. A stop or reset that is refused is followed by what the output context says, a few times; then
+the slot is disabled. A closed session ends within 30 s while the controller answers commands.
 3. `xhci` itself answers every request in flight with "gone", then sends `GONE`.
 4. `usbdisk` answers its clients `GONE` and ends. Root releases it and frees the places.
 
