@@ -16,6 +16,7 @@ extern crate alloc;
 mod admit;
 mod call;
 mod regs;
+mod requests;
 mod service;
 mod vector;
 mod virtio;
@@ -28,11 +29,12 @@ pub use regs::{
     bring_up, fail, max_queue, notify_off, offered_features, queue_vector, reset_first, Bar, Queue, Regs,
     ResetStuck, BAR_BYTES,
 };
+pub use requests::{depth_of, Failed, Lane, Request, Requests, Why, DEPTH_WANT, SLOT_DESCRIPTORS};
 pub use service::{Disk, Info, Service, Status};
 pub use vector::{entry, gather, list_bytes, plan, send, Extent, Pack, Plan, EXTENT_BYTES, LIST_BYTES, MAX_EXTENTS};
 pub use virtio::{
     blocks_of, descriptor, device_config, header, notify_at, queue_parts, queue_size, read_chain,
-    request_chain, sector_of, virtqueue, Chain, ReadChain, Virtqueue, ACCESS_PLATFORM, AVAIL_IDX,
+    request_chain, sector_of, virtqueue, Chain, Parts, ReadChain, Virtqueue, ACCESS_PLATFORM, AVAIL_IDX,
     AVAIL_RING, BLK_SIZE, BLK_SIZE_AT, CONFIG_WCE, DESC_NEXT, DESC_WRITE, FLUSH, ID_BYTES,
     LOGICAL_4K, LOGICAL_512, MAX_TRANSFER, QUEUE_WANT, RO, S_IOERR, S_OK, S_UNSUPP, SECTOR, T_FLUSH,
     T_GET_ID, T_IN, T_OUT, USED_IDX, VERSION_1, WRITEBACK_AT,

@@ -2583,9 +2583,9 @@ def run_restart_once(machine, name, log, timeout, seed):
         # construction; at least one must have, whatever the host's speed.
         if not stale and not stuck and driver_kills_mid_request(text) < 1:
             problems.append("no end of the driver landed in the middle of a write or flush")
-        # NVMe takes a batch at once. That the driver asks to be ended with half
+        # A batch goes to the device at once. That the driver asks to be ended with half
         # of one written does not depend on luck; where the ends land does.
-        if nvme and not stale and not stuck and "drv: half" not in text:
+        if not stale and not stuck and "drv: half" not in text:
             problems.append("the driver never held a batch with half of it written")
     if rewire == "on" and not stale:
         problems += check_rewires(text, kills)

@@ -140,9 +140,7 @@ pub trait Device {
     /// block. It returns only when the device is done with all it was given, or
     /// retired. The time is bounded ([`nacre_blk::VECTOR_BUDGET_NS`]): past it no
     /// further extent is begun, so that the client's own wait is always longer.
-    fn many(&mut self, write: bool, parts: &[Part]) -> Batch {
-        one_by_one(self, write, parts)
-    }
+    fn many(&mut self, write: bool, parts: &[Part]) -> Batch;
     /// Flushes and shuts the device down so that power may be removed. A
     /// device with nothing to shut down says [`Outcome::Unsupported`], and
     /// the loop goes on.
@@ -667,26 +665,6 @@ fn vector(
     };
     words[1] = index as u64;
     ((label, words), false)
-}
-
-/// The extents of a vectored call one after the other, none after a failure:
-/// for a device that takes one request at a time.
-fn one_by_one<D: Device + ?Sized>(device: &mut D, write: bool, parts: &[Part]) -> Batch {
-    let began = crate::clock();
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 && crate::clock().saturating_sub(began) > nacre_blk::VECTOR_BUDGET_NS {
-            return Batch::Stopped(index);
-        }
-        let outcome = if write {
-            traced("write", || device.write(part.iova, part.block, part.bytes))
-        } else {
-            device.read(part.iova, part.block, part.bytes)
-        };
-        if outcome != Outcome::Ok {
-            return Batch::Failed(index, outcome);
-        }
-    }
-    Batch::Done
 }
 
 /// Posts a request the loop admitted against the caller's own session, so
