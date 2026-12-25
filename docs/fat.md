@@ -23,6 +23,17 @@ entry. The previous chain of that same name is freed after the entry
 points at the new one. A file this call was not asked to write keeps
 its clusters.
 
+That order holds in the copy of the volume in memory, which is what
+`install` works on. It does not yet hold on the disk: `esp` then writes
+the whole partition from its first block to its last, so the FATs come
+before the data and the directory. If power fails during that, the file
+that was being replaced can be lost, and other files' sectors are
+written again with the bytes they had.
+
+A path that names a directory is refused, and the volume label is not a
+file. A full directory is refused before anything is written: directories
+do not grow yet. The free-cluster count in FSInfo is not updated.
+
 A boot that does not confirm itself uses the other copy. Choosing which
 name is bootable is the caller's, not this library's.
 
