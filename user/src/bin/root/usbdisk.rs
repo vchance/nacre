@@ -19,7 +19,7 @@ use user::rights::{GRANT, RECEIVE, SEND, SIGNAL};
 use user::spawn::DEEP_STACK_PAGES;
 use user::{
     allocate, call, clock, create_endpoint, create_notification, create_reply, delete, derive, destroy, domain_info,
-    map, println, receive, reply, revoke, signal, thread_create, thread_exit, thread_start, thread_stop, wait_until, Error,
+    map, println, receive, reply, signal, thread_create, thread_exit, thread_start, thread_stop, wait_until, Error,
     Message, BUDGET,
 };
 
@@ -722,6 +722,7 @@ fn into(endpoint: u64, pool: u32, offset: u64) -> ring::Descriptor {
 
 /// A session the root task lays out itself, as a class driver would.
 pub(super) struct Raw {
+    #[cfg_attr(not(feature = "usb-crash-test"), allow(dead_code))]
     badge: u64,
     session: u64,
     doorbell: u64,
@@ -856,7 +857,7 @@ pub(super) fn second_session(xhci: &Xhci, badge: u64) -> Result<Option<Raw>, &'s
 /// That class driver is ended in the middle of its transfer: its memory goes,
 /// with no word to `xhci` before.
 pub(super) fn end_in_transfer(xhci: &Xhci, raw: Raw) -> Result<(), &'static str> {
-    revoke(raw.ring).map_err(|_| "could not take the ring back")?;
+    user::revoke(raw.ring).map_err(|_| "could not take the ring back")?;
     sleep(100_000_000);
     unbind(xhci, raw.badge)?;
     raw.free()?;
