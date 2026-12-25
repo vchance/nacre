@@ -39,6 +39,14 @@ fn a_modifier_is_down_before_its_key_and_up_before_the_next() {
 }
 
 #[test]
+fn a_modifier_let_go_is_up_before_another_is_down() {
+    let mut keyboard = Keyboard::new();
+    after(&mut keyboard, 0x02, &[]);
+    // Left shift up and left control down, in one report.
+    assert_eq!(after(&mut keyboard, 0x01, &[]), [0xaa, 0x1d]);
+}
+
+#[test]
 fn every_modifier_and_an_extended_key() {
     let mut k = Keyboard::new();
     assert_eq!(
