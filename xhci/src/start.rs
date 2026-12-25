@@ -3,10 +3,10 @@
 //! whatever state it was left.
 
 use crate::caps::Caps;
-use crate::controller::Controller;
+use crate::controller::{Controller, MAX_SLOTS};
 use crate::regs::*;
 use crate::ring::{CONTEXT_ARRAY, CommandRing, EventRing, SCRATCHPAD_ARRAY};
-use crate::{Hw, MEMORY_ALIGN, MEMORY_BYTES, PAGE_BYTES, pause, wait, write64};
+use crate::{Hw, MEMORY_ALIGN, MEMORY_BYTES, PAGE_BYTES, pause, wait, write_address};
 
 /// How long the firmware is given to let go. The specification says it should
 /// not take more than 1 s (`xHCI` 4.22.1); OpenBSD gives 5.
@@ -30,7 +30,8 @@ pub enum Failed {
     NotHalted,
     /// The reset did not end.
     NotReset,
-    /// It did not leave the halted state.
+    /// It did not leave the halted state. Run/Stop has been cleared again; the
+    /// memory is not free until [`halt`] succeeds.
     NotRunning,
     /// It does not use pages of 4 096 bytes.
     PageSize,
@@ -153,6 +154,10 @@ pub fn reset(hw: &mut impl Hw, caps: &Caps, _halted: Halted) -> Result<Reset, Fa
 /// Lays out the shared memory, at device address `memory`, points the reset
 /// controller at it and sets it running with up to `slots` device slots and
 /// interrupter 0 (`xHCI` 4.2). Bus mastering must be on from here.
+///
+/// From this call on, whether it succeeds or not, the shared memory and the
+/// scratchpads are the controller's: they are not free until a later [`halt`]
+/// succeeds (or the program's DMA space is taken away).
 pub fn start(
     hw: &mut impl Hw,
     caps: &Caps,
@@ -171,7 +176,7 @@ pub fn start(
     if u64::from(hw.read32(caps.operational + PAGESIZE)) & (PAGE_BYTES >> 12) == 0 {
         return Err(Failed::PageSize);
     }
-    let slots = slots.clamp(1, caps.max_slots);
+    let slots = slots.clamp(1, caps.max_slots.min(MAX_SLOTS));
     for at in (CONTEXT_ARRAY.0..CONTEXT_ARRAY.0 + CONTEXT_ARRAY.1).step_by(4) {
         hw.store(at, 0);
     }
@@ -197,24 +202,37 @@ pub fn start(
     let operational = caps.operational;
     let config = hw.read32(operational + CONFIG);
     hw.write32(operational + CONFIG, config & !0xff | u32::from(slots));
-    write64(hw, operational + DCBAAP, memory + CONTEXT_ARRAY.0 as u64);
-    write64(hw, operational + CRCR, commands.start_value());
-    let runtime = caps.runtime;
-    hw.write32(runtime + ERSTSZ, 1);
-    write64(
+    write_address(
         hw,
+        caps,
+        operational + DCBAAP,
+        memory + CONTEXT_ARRAY.0 as u64,
+    );
+    write_address(hw, caps, operational + CRCR, commands.start_value());
+    let runtime = caps.runtime;
+    // Reserved bits are given back as read (5.5.2). `IMOD` has none; its upper
+    // half is the controller's counter.
+    let size = hw.read32(runtime + ERSTSZ);
+    hw.write32(runtime + ERSTSZ, size & !0xffff | 1);
+    write_address(
+        hw,
+        caps,
         runtime + ERDP,
         events.dequeue_address() | u64::from(ERDP_EHB),
     );
     // Writing the table's address starts the ring (4.9.4), so it is last.
-    write64(hw, runtime + ERSTBA, events.table_address());
-    hw.write32(runtime + IMOD, IMOD_INTERVAL);
-    hw.write32(runtime + IMAN, IMAN_IE | IMAN_IP);
+    write_address(hw, caps, runtime + ERSTBA, events.table_address());
+    let moderation = hw.read32(runtime + IMOD);
+    hw.write32(runtime + IMOD, moderation & !0xffff | IMOD_INTERVAL);
+    let interrupter = hw.read32(runtime + IMAN);
+    hw.write32(runtime + IMAN, interrupter | IMAN_IE | IMAN_IP);
     let at = operational + USBCMD;
     let command = hw.read32(at) | CMD_INTE;
     hw.write32(at, command);
     hw.write32(at, command | CMD_RUN);
     if !status(hw, caps, STS_HCH, 0, HALT_NS)? {
+        // Not left to start later, over memory that is taken back.
+        hw.write32(at, command & !(CMD_RUN | CMD_INTE));
         return Err(Failed::NotRunning);
     }
     Ok(Controller::new(

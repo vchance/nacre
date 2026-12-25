@@ -24,9 +24,9 @@ const _: () = assert!(EVENT_RING.0 + EVENT_RING.1 == crate::MEMORY_BYTES);
 pub const TRB_BYTES: usize = 16;
 /// TRBs of the command ring; the last is the link.
 pub const COMMAND_TRBS: usize = 256;
-/// Commands that may be on the ring at once: the link and one free place are
-/// taken off (4.9.2.2).
-pub const MAX_COMMANDS: usize = COMMAND_TRBS - 2;
+/// Commands that may be on the ring at once. Far fewer than the ring holds, so
+/// that the driver's record of them stays small.
+pub const MAX_COMMANDS: usize = 64;
 /// Places of the event ring.
 pub const EVENT_TRBS: usize = 1024;
 
@@ -96,12 +96,18 @@ impl CommandRing {
 
     /// Puts a command on the ring and gives it to the controller. The caller
     /// keeps count: [`MAX_COMMANDS`] at most. Returns where it went.
-    pub(crate) fn push(&mut self, hw: &mut impl Hw, control: u32) -> usize {
+    pub(crate) fn push(
+        &mut self,
+        hw: &mut impl Hw,
+        parameter: u64,
+        status: u32,
+        control: u32,
+    ) -> usize {
         let (index, cycle) = (self.enqueue, self.cycle);
         let at = COMMAND_RING.0 + index * TRB_BYTES;
-        for word in 0..3 {
-            hw.store(at + 4 * word, 0);
-        }
+        hw.store(at, parameter as u32);
+        hw.store(at + 4, (parameter >> 32) as u32);
+        hw.store(at + 8, status);
         hw.release();
         hw.store(at + 12, control | u32::from(cycle));
         self.enqueue += 1;

@@ -21,6 +21,10 @@
 //!    [`Controller::next_deadline`]. The first one looks at every port: a
 //!    device that was there before gives no event on QEMU.
 //!
+//! From [`start`] on, the memory and the scratchpads are the controller's until
+//! a later [`halt`] succeeds: also after a `start` that failed and after a
+//! [`Controller::stop`] that returned an error.
+//!
 //! After [`Dead`], or to start over, the program calls [`Controller::abandon`]
 //! and goes through steps 2 to 5 again: each takes the controller as it is.
 //!
@@ -33,10 +37,35 @@
 //! | Registers that read all ones | the device is gone |
 //! | An event whose cycle bit is not the expected one | stops there |
 //! | A completion for a TRB that holds no command of ours | counts it and does nothing |
-//! | A slot number for Enable Slot outside those enabled | [`Outcome::Nonsense`] |
+//! | A slot number for Enable Slot outside those enabled, or one already held | [`Outcome::Nonsense`] |
 //! | A port number that no Supported Protocol capability names | counts it and does nothing |
-//! | No answer to a command | aborts it; a second without the ring stopping is [`Dead::AbortFailed`] |
+//! | No answer to a command | aborts it; 5 s without the ring stopping is [`Dead::AbortFailed`] |
 //! | A port that does not finish | [`PortEvent::Failed`] after its time limit |
+//! | A port register that reads all ones, or a change bit that stays set | looks again after 10 ms, then [`PortFault::Stuck`] |
+//!
+//! # Slots nobody was told of
+//!
+//! An Enable Slot that timed out, or whose answer made no sense, may have
+//! enabled a slot. [`Controller::slots_in_doubt`] then says so, and the caller
+//! calls [`Controller::disable_unknown_slots`] (which disables every enabled
+//! slot it was not given) or resets the controller.
+//!
+//! # Links that are in error
+//!
+//! A USB 3 port in the Error state or in Compliance, or one with "cold attach
+//! status", reads "not connected" and gets a warm reset, a few times, then
+//! [`PortFault::NotEnabled`]. Entering Compliance sets no change bit and so
+//! gives no event (`xHCI` 4.19.4): the port is seen at the next look for
+//! another reason, or at [`Controller::reset_port`].
+//!
+//! # For the stages above
+//!
+//! - Every address given to the controller is to lie below 4 GiB, whatever
+//!   `AC64` says: the NEC uPD720200, the Renesas uPD720201 and others need it.
+//! - A USB 2 device is given 10 ms of recovery after [`PortEvent::Enabled`]
+//!   before it is addressed (USB 2.0 7.1.7.5).
+//! - Renesas parts without a firmware ROM, which need it loaded at every
+//!   power-on, are not supported.
 //!
 //! Every word the controller writes into memory is read once. Every loop has a
 //! fixed bound and every wait a deadline on [`Hw::now`]. None of this confines
@@ -75,9 +104,9 @@ mod tests;
 
 pub use caps::{Caps, Protocol, Refuse, Usb, probe};
 pub use controller::{
-    Command, Controller, Counts, Dead, Event, Outcome, SubmitError, Ticket, code,
+    Command, Controller, Counts, Dead, Event, MAX_SLOTS, Outcome, SubmitError, Ticket, code,
 };
-pub use ports::{PortEvent, PortFault, PortStatus, Speed};
+pub use ports::{MAX_PORTS, PortEvent, PortFault, PortStatus, Speed};
 pub use start::{Failed, Halted, HandOff, Reset, halt, hand_off, reset, start};
 
 /// The memory the controller and the driver share: one piece, at a device
@@ -96,6 +125,9 @@ pub trait Hw {
     fn read32(&mut self, offset: usize) -> u32;
     /// Writes a register.
     fn write32(&mut self, offset: usize, value: u32);
+    /// Writes a 64-bit register in one access, at a multiple of 8. Only used
+    /// for a controller that takes 64-bit addresses (`xHCI` 5.1).
+    fn write64(&mut self, offset: usize, value: u64);
     /// Writes one byte of a register: the two ownership semaphores are written
     /// so (`xHCI` 7.1.1).
     fn write8(&mut self, offset: usize, value: u8);
@@ -121,24 +153,34 @@ pub trait Hw {
     fn idle(&mut self, deadline: u64, turn: u32);
 }
 
-/// Writes a 64-bit register, the low half first (`xHCI` 5.1).
-fn write64(hw: &mut impl Hw, offset: usize, value: u64) {
-    hw.write32(offset, value as u32);
-    hw.write32(offset + 4, (value >> 32) as u32);
+/// Writes a register that holds a 64-bit address: at once if the controller
+/// takes such, else as two halves, the low one first (`xHCI` 5.1).
+fn write_address(hw: &mut impl Hw, caps: &Caps, offset: usize, value: u64) {
+    if caps.addresses_64 {
+        hw.write64(offset, value);
+    } else {
+        hw.write32(offset, value as u32);
+        hw.write32(offset + 4, (value >> 32) as u32);
+    }
 }
 
-/// Waits for `done`, no longer than until `deadline`.
+/// Waits for `done`, no longer than until `deadline`. There is always one look
+/// after the deadline: a program that was not scheduled for a while does not
+/// give up on what has happened meanwhile.
 fn wait<H: Hw>(hw: &mut H, deadline: u64, mut done: impl FnMut(&mut H) -> bool) -> bool {
     let mut turn = 0;
     loop {
+        let late = hw.now() >= deadline;
         if done(hw) {
             return true;
         }
-        if hw.now() >= deadline {
+        if late {
             return false;
         }
-        hw.idle(deadline, turn);
-        turn = turn.saturating_add(1);
+        if hw.now() < deadline {
+            hw.idle(deadline, turn);
+            turn = turn.saturating_add(1);
+        }
     }
 }
 

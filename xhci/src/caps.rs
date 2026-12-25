@@ -1,8 +1,8 @@
 //! What the controller says of itself, read once and checked against the BAR
 //! before any of it is used.
 
-use crate::Hw;
 use crate::regs::*;
+use crate::{Hw, MAX_PORTS};
 
 /// Extended capabilities walked at most.
 const MAX_CAPABILITIES: usize = 64;
@@ -59,6 +59,9 @@ pub struct Caps {
     pub(crate) legacy: Option<usize>,
     protocols: [Protocol; MAX_PROTOCOLS],
     protocol_count: usize,
+    /// The revision of the specification it says it follows, in BCD: `0x0120`
+    /// is 1.2.
+    pub hci_version: u16,
     /// Device slots the controller has, 1 at least.
     pub max_slots: u8,
     /// The highest port number, 1 at least.
@@ -75,9 +78,10 @@ pub struct Caps {
 
 impl Caps {
     /// The protocol of port `port`. Where two claim it, the first one
-    /// (`xHCI` 7.2 forbids that). `None`: the port is not to be touched.
+    /// (`xHCI` 7.2 forbids that). `None`: the port is not to be touched, and
+    /// so is every port past [`MAX_PORTS`].
     pub fn protocol(&self, port: u8) -> Option<&Protocol> {
-        if port == 0 || port > self.max_ports {
+        if port == 0 || port > self.max_ports || port > MAX_PORTS {
             return None;
         }
         self.protocols[..self.protocol_count]
@@ -100,7 +104,8 @@ impl Caps {
 pub enum Refuse {
     /// A register reads all ones.
     Gone,
-    /// `CAPLENGTH` is under 32 or not a multiple of 4.
+    /// `CAPLENGTH` is under 32 or not a multiple of 8, which the 64-bit
+    /// registers behind it need.
     Length,
     /// Something the registers point to does not lie in the BAR.
     OutOfBar,
@@ -126,7 +131,7 @@ pub fn probe(hw: &mut impl Hw, bar: usize) -> Result<Caps, Refuse> {
         return Err(Refuse::Gone);
     }
     let operational = (first & 0xff) as usize;
-    if operational < CAPABILITY_BYTES || operational % 4 != 0 {
+    if operational < CAPABILITY_BYTES || operational % 8 != 0 {
         return Err(Refuse::Length);
     }
     let structural = hw.read32(HCSPARAMS1);
@@ -161,6 +166,7 @@ pub fn probe(hw: &mut impl Hw, bar: usize) -> Result<Caps, Refuse> {
         legacy: None,
         protocols: [Protocol::NONE; MAX_PROTOCOLS],
         protocol_count: 0,
+        hci_version: (first >> 16) as u16,
         max_slots,
         max_ports,
         scratchpads: ((second >> 21 & 31) << 5 | second >> 27) as u16,

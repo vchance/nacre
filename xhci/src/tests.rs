@@ -4,6 +4,7 @@ extern crate std;
 
 use std::vec::Vec;
 
+use crate::controller::ABORT_NS;
 use crate::fake::*;
 use crate::regs::*;
 use crate::ring::*;
@@ -158,6 +159,7 @@ fn hostile_capabilities_are_refused() {
     refused(&[(CAPLENGTH, 0)], Refuse::Length);
     refused(&[(CAPLENGTH, 0x1c)], Refuse::Length);
     refused(&[(CAPLENGTH, 0x82)], Refuse::Length);
+    refused(&[(CAPLENGTH, 0x84)], Refuse::Length);
     refused(&[(HCSPARAMS1, u32::MAX)], Refuse::Gone);
     refused(&[(HCCPARAMS1, u32::MAX)], Refuse::Gone);
     refused(&[(HCSPARAMS1, 6 << 24)], Refuse::Empty);
@@ -173,7 +175,7 @@ fn hostile_capabilities_are_refused() {
         &[
             (DBOFF, 0x100),
             (RTSOFF, 0x200),
-            (CAPLENGTH, 0xfc),
+            (CAPLENGTH, 0xf8),
             (HCSPARAMS1, 255 << 24 | 1),
             (HCCPARAMS1, 0xffff << 16),
         ],
@@ -518,7 +520,7 @@ fn slots_are_enabled_and_disabled() {
             .unwrap();
         assert_eq!(
             outcomes(&poll(fake, &mut controller).unwrap())[0].1,
-            Outcome::Nonsense
+            Outcome::Nonsense { slot: answer }
         );
     }
     clean(fake);
@@ -531,7 +533,7 @@ fn the_rings_wrap_many_times() {
     let mut answered = 0u64;
     let mut last = None;
     // Batches of every size from 1 to a full ring.
-    for round in 0..2_000u64 {
+    for round in 0..8_000u64 {
         let batch = 1 + (round * 37) % MAX_COMMANDS as u64;
         for _ in 0..batch {
             controller.submit(&mut fake, Command::NoOp).expect("room");
@@ -669,14 +671,14 @@ fn a_commands_clock_starts_when_the_one_before_ends() {
 #[test]
 fn an_abort_that_does_not_work() {
     for set in [(|fake| fake.ignore_abort = true) as fn(&mut Fake), |fake| {
-        fake.abort_takes = 2 * SEC
+        fake.abort_takes = ABORT_NS + SEC
     }] {
         let (mut fake, mut controller) = machine();
         fake.hang.insert(trb::NO_OP);
         set(&mut fake);
         let ticket = controller.submit(&mut fake, Command::NoOp).unwrap();
         assert!(
-            run(&mut fake, &mut controller, 2 * SEC - 20 * MS)
+            run(&mut fake, &mut controller, SEC + ABORT_NS - 20 * MS)
                 .unwrap()
                 .is_empty()
         );
@@ -704,7 +706,7 @@ fn a_doorbell_that_does_nothing() {
     controller.submit(&mut fake, Command::NoOp).unwrap();
     // The ring never ran, so it cannot be aborted: the controller is reset.
     assert_eq!(
-        run(&mut fake, &mut controller, 3 * SEC),
+        run(&mut fake, &mut controller, SEC + ABORT_NS + SEC),
         Err(Dead::AbortFailed)
     );
     clean(&fake);
@@ -738,7 +740,7 @@ fn a_stale_cycle_bit() {
     // The event is not there for the driver, and what follows is behind it.
     assert!(poll(&mut fake, &mut controller).unwrap().is_empty());
     assert_eq!(
-        run(&mut fake, &mut controller, 3 * SEC),
+        run(&mut fake, &mut controller, SEC + ABORT_NS + SEC),
         Err(Dead::AbortFailed)
     );
     controller.abandon(|_| ());
@@ -1098,8 +1100,9 @@ fn devices_that_were_there_give_no_event() {
             ran(&mut fake, &mut controller, 90 * MS).is_empty(),
             "not steady yet"
         );
+        // The USB 3 link comes up later than the first look.
         assert_eq!(
-            ran(&mut fake, &mut controller, 20 * MS),
+            ran(&mut fake, &mut controller, 40 * MS),
             [CONNECTED_2, CONNECTED_5, SUPER_5]
         );
         // A USB 2 port waits to be reset.
@@ -1237,8 +1240,10 @@ fn a_usb_3_link_that_wants_a_warm_reset() {
     let (mut fake, mut controller) = machine();
     fake.ports[4].inactive = true;
     fake.plug(5, 4);
-    assert_eq!(ran(&mut fake, &mut controller, 150 * MS), [CONNECTED_5]);
-    assert_eq!(ran(&mut fake, &mut controller, SEC), [SUPER_5]);
+    assert_eq!(
+        ran(&mut fake, &mut controller, 150 * MS),
+        [CONNECTED_5, SUPER_5]
+    );
     clean(&fake);
 }
 
@@ -1300,21 +1305,6 @@ fn ports_with_power_switches() {
 }
 
 #[test]
-fn change_bits_that_come_back() {
-    let (mut fake, mut controller) = machine();
-    fake.ports[1].sticky_change = true;
-    fake.plug(2, 3);
-    // Every pass ends; the port is never steady.
-    for _ in 0..100 {
-        assert!(poll(&mut fake, &mut controller).unwrap().is_empty());
-        fake.time += 20 * MS;
-    }
-    works(&mut fake, &mut controller);
-    fake.ports[1].sticky_change = false;
-    assert_eq!(ran(&mut fake, &mut controller, 200 * MS), [CONNECTED_2]);
-}
-
-#[test]
 fn speeds_by_the_controllers_own_table() {
     let mut fake = Fake::new();
     let psi = |id: u32, exponent: u32, mantissa: u32| id | exponent << 4 | mantissa << 16;
@@ -1340,7 +1330,9 @@ fn speeds_by_the_controllers_own_table() {
         (1, 7, Speed::Low),
         (2, 8, Speed::High),
         (3, 9, Speed::Full),
-        (4, 3, Speed::Unknown),
+        // Not in the table: the default numbers.
+        (4, 3, Speed::High),
+        (4, 4, Speed::Unknown),
     ];
     for (port, id, speed) in speeds {
         fake.plug(port, id);
@@ -1428,4 +1420,418 @@ fn a_long_random_run() {
         assert_eq!(there[n], port.device.is_some(), "port {}", n + 1);
     }
     clean(&fake);
+}
+
+// Ports that do not read cleanly.
+
+/// Polls whenever the driver asks to for `ns`, and counts.
+fn served(fake: &mut Fake, controller: &mut Controller, ns: u64) -> (u32, Vec<PortEvent>) {
+    let end = fake.time + ns;
+    let (mut polls, mut events) = (0, Vec::new());
+    while fake.time < end && polls < 1_000 {
+        events.extend(poll(fake, controller).unwrap());
+        polls += 1;
+        match controller.next_deadline() {
+            Some(at) => {
+                assert!(at > fake.time, "a deadline that has passed: {at}");
+                fake.time = at.min(end);
+            }
+            None => fake.time = end,
+        }
+    }
+    (polls, ports(&events))
+}
+
+#[test]
+fn a_change_bit_that_comes_back() {
+    let (mut fake, mut controller) = machine();
+    fake.ports[1].sticky_change = true;
+    fake.plug(2, 3);
+    let (polls, events) = served(&mut fake, &mut controller, SEC);
+    assert!(polls < 20, "{polls}");
+    assert_eq!(events, [failed(2, PortFault::Stuck)]);
+    // Said once; the rest goes on working.
+    fake.port_event(2);
+    assert_eq!(served(&mut fake, &mut controller, SEC).1, []);
+    works(&mut fake, &mut controller);
+    assert!(!controller.reset_port(&mut fake, 2));
+    fake.ports[1].sticky_change = false;
+    fake.port_event(2);
+    let events = served(&mut fake, &mut controller, SEC).1;
+    assert_eq!(events, [CONNECTED_2], "{events:?}");
+    clean(&fake);
+}
+
+#[test]
+fn a_change_seen_while_the_port_would_not_read_cleanly() {
+    let (mut fake, mut controller) = machine();
+    fake.plug(2, 3);
+    ran(&mut fake, &mut controller, 150 * MS);
+    // Another device, and for a while the bit does not clear.
+    fake.ports[1].sticky_change = true;
+    fake.unplug(2);
+    fake.plug(2, 3);
+    assert_eq!(ran(&mut fake, &mut controller, 5 * MS), []);
+    fake.ports[1].sticky_change = false;
+    fake.ports[1].sc &= !PORT_CHANGES;
+    assert_eq!(ran(&mut fake, &mut controller, SEC), [gone(2), CONNECTED_2]);
+    clean(&fake);
+}
+
+#[test]
+fn a_usb_2_port_is_never_given_a_warm_reset() {
+    let (mut fake, mut controller) = machine();
+    ran(&mut fake, &mut controller, 10 * MS);
+    fake.ports[1].sc = PORT_PP | PLS_INACTIVE << PORT_PLS_SHIFT | PORT_PLC;
+    fake.port_event(2);
+    assert_eq!(ran(&mut fake, &mut controller, SEC), []);
+    assert!(!controller.reset_port(&mut fake, 2));
+    clean(&fake);
+}
+
+#[test]
+fn a_port_that_reads_all_ones() {
+    let (mut fake, mut controller) = machine();
+    fake.plug(2, 3);
+    ran(&mut fake, &mut controller, 150 * MS);
+    let good = fake.ports[1].sc;
+    fake.ports[1].sc = u32::MAX;
+    fake.port_event(2);
+    let (polls, events) = served(&mut fake, &mut controller, SEC);
+    assert!(polls < 20, "{polls}");
+    assert_eq!(events, [failed(2, PortFault::Stuck)]);
+    fake.ports[1].sc = good;
+    fake.unplug(2);
+    assert_eq!(ran(&mut fake, &mut controller, 100 * MS), [gone(2)]);
+    clean(&fake);
+}
+
+#[test]
+fn a_port_that_reads_all_ones_for_a_moment() {
+    let (mut fake, mut controller) = machine();
+    fake.plug(2, 3);
+    ran(&mut fake, &mut controller, 150 * MS);
+    let good = fake.ports[1].sc;
+    fake.ports[1].sc = u32::MAX;
+    fake.port_event(2);
+    assert_eq!(ran(&mut fake, &mut controller, 30 * MS), []);
+    fake.ports[1].sc = good;
+    assert_eq!(ran(&mut fake, &mut controller, SEC), []);
+    clean(&fake);
+}
+
+// USB 3 links in error (figure 4-27).
+
+#[test]
+fn an_enabled_link_that_fails() {
+    let (mut fake, mut controller) = machine();
+    fake.plug(5, 4);
+    ran(&mut fake, &mut controller, 150 * MS);
+    fake.link_error(5);
+    assert_eq!(
+        ran(&mut fake, &mut controller, SEC),
+        [gone(5), CONNECTED_5, SUPER_5]
+    );
+    clean(&fake);
+}
+
+#[test]
+fn a_link_that_stays_in_error() {
+    let (mut fake, mut controller) = machine();
+    fake.ports[4].inactive = true;
+    fake.ports[4].broken = true;
+    fake.plug(5, 4);
+    let (polls, events) = served(&mut fake, &mut controller, 5 * SEC);
+    assert!(polls < 40, "{polls}");
+    assert_eq!(events, [failed(5, PortFault::NotEnabled)]);
+    // A further event does not start it all over.
+    fake.port_event(5);
+    assert_eq!(served(&mut fake, &mut controller, 5 * SEC).1, []);
+    // Asked for, it is tried again, and says so again.
+    assert!(controller.reset_port(&mut fake, 5));
+    let events = served(&mut fake, &mut controller, 5 * SEC).1;
+    assert_eq!(events, [failed(5, PortFault::NotEnabled)]);
+    // A changed connect status says there is something new, in error too.
+    fake.ports[4].broken = false;
+    fake.ports[4].sc |= PORT_CSC;
+    fake.port_event(5);
+    assert_eq!(ran(&mut fake, &mut controller, SEC), [CONNECTED_5, SUPER_5]);
+    fake.unplug(5);
+    assert_eq!(ran(&mut fake, &mut controller, 100 * MS), [gone(5)]);
+    fake.ports[4].broken = true;
+    fake.ports[4].inactive = true;
+    fake.plug(5, 4);
+    let events = served(&mut fake, &mut controller, 5 * SEC).1;
+    assert_eq!(events, [failed(5, PortFault::NotEnabled)]);
+    // Something else is plugged in.
+    fake.unplug(5);
+    assert_eq!(ran(&mut fake, &mut controller, 100 * MS), []);
+    fake.ports[4].broken = false;
+    fake.ports[4].inactive = false;
+    fake.plug(5, 4);
+    assert_eq!(ran(&mut fake, &mut controller, SEC), [CONNECTED_5, SUPER_5]);
+    clean(&fake);
+}
+
+#[test]
+fn a_warm_reset_that_never_ends() {
+    let (mut fake, mut controller) = machine();
+    fake.ports[4].inactive = true;
+    fake.ports[4].reset_never_ends = true;
+    fake.plug(5, 4);
+    let (polls, events) = served(&mut fake, &mut controller, 5 * SEC);
+    assert!(polls < 40, "{polls}");
+    assert_eq!(events, [failed(5, PortFault::NotEnabled)]);
+    clean(&fake);
+}
+
+#[test]
+fn compliance_gives_no_event() {
+    let (mut fake, mut controller) = machine();
+    ran(&mut fake, &mut controller, 10 * MS);
+    fake.ports[4].compliance = true;
+    fake.plug(5, 4);
+    assert_eq!(ran(&mut fake, &mut controller, SEC), []);
+    assert!(controller.reset_port(&mut fake, 5));
+    assert_eq!(ran(&mut fake, &mut controller, SEC), [CONNECTED_5, SUPER_5]);
+    clean(&fake);
+}
+
+#[test]
+fn a_reset_of_an_announced_port_in_compliance() {
+    let (mut fake, mut controller) = machine();
+    fake.plug(5, 4);
+    ran(&mut fake, &mut controller, 150 * MS);
+    // No event says it.
+    fake.ports[4].sc = PORT_PP | PLS_COMPLIANCE << PORT_PLS_SHIFT;
+    fake.ports[4].compliance = true;
+    assert!(controller.reset_port(&mut fake, 5));
+    assert_eq!(ran(&mut fake, &mut controller, 10 * MS), [gone(5)]);
+    assert_eq!(ran(&mut fake, &mut controller, SEC), [CONNECTED_5, SUPER_5]);
+    clean(&fake);
+}
+
+#[test]
+fn a_device_attached_while_the_port_was_off() {
+    let (mut fake, mut controller) = machine();
+    ran(&mut fake, &mut controller, 10 * MS);
+    fake.ports[4].device = Some(4);
+    fake.ports[4].sc = PORT_PP | PORT_CAS | 5 << PORT_PLS_SHIFT | PORT_CSC;
+    fake.port_event(5);
+    assert_eq!(ran(&mut fake, &mut controller, SEC), [CONNECTED_5, SUPER_5]);
+    clean(&fake);
+}
+
+// Commands.
+
+#[test]
+fn the_abort_hits_the_command_after_the_slow_one() {
+    let (mut fake, mut controller) = machine();
+    fake.hang.insert(trb::ENABLE_SLOT);
+    let slow = controller
+        .submit(&mut fake, Command::EnableSlot { slot_type: 0 })
+        .unwrap();
+    let innocent = controller
+        .submit(&mut fake, Command::DisableSlot { slot: 3 })
+        .unwrap();
+    assert_eq!(
+        run(&mut fake, &mut controller, SEC - 5 * MS),
+        Ok(Vec::new())
+    );
+    fake.finish_then_abort = true;
+    let events = run(&mut fake, &mut controller, 100 * MS).unwrap();
+    assert_eq!(
+        outcomes(&events),
+        [
+            (slow, done(code::SUCCESS, 1)),
+            (innocent, done(code::SLOT_NOT_ENABLED, 3))
+        ]
+    );
+    assert!(!controller.slots_in_doubt());
+    clean(&fake);
+}
+
+#[test]
+fn an_abort_nobody_asked_for() {
+    let (mut fake, mut controller) = machine();
+    fake.hang.insert(trb::NO_OP);
+    controller.submit(&mut fake, Command::NoOp).unwrap();
+    let at = fake.hanging.unwrap();
+    fake.complete(at, 25, 0);
+    assert!(poll(&mut fake, &mut controller).unwrap().is_empty());
+    assert_eq!(controller.counts().spurious_completions, 1);
+}
+
+#[test]
+fn slots_lost_with_their_completions() {
+    let (mut fake, mut controller) = machine();
+    let enable = Command::EnableSlot { slot_type: 0 };
+    let kept = controller.submit(&mut fake, enable).unwrap();
+    let events = poll(&mut fake, &mut controller).unwrap();
+    assert_eq!(outcomes(&events), [(kept, done(code::SUCCESS, 1))]);
+    assert_eq!(controller.disable_unknown_slots(&mut fake), Ok(0));
+    for _ in 0..15 {
+        fake.lose_events = 1;
+        controller.submit(&mut fake, enable).unwrap();
+        run(&mut fake, &mut controller, SEC + 100 * MS).unwrap();
+        assert!(controller.slots_in_doubt());
+    }
+    assert_eq!(fake.slots.len(), 16);
+    fake.hang.insert(trb::ENABLE_SLOT);
+    controller.submit(&mut fake, enable).unwrap();
+    assert_eq!(
+        controller.disable_unknown_slots(&mut fake),
+        Err(SubmitError::Busy)
+    );
+    fake.hang.clear();
+    run(&mut fake, &mut controller, SEC + 100 * MS).unwrap();
+    assert_eq!(controller.disable_unknown_slots(&mut fake), Ok(15));
+    assert!(!controller.slots_in_doubt());
+    let events = run(&mut fake, &mut controller, SEC).unwrap();
+    assert_eq!(outcomes(&events).len(), 15);
+    // All but the one the caller holds.
+    assert_eq!(fake.slots.iter().copied().collect::<Vec<_>>(), [1]);
+    let new = controller.submit(&mut fake, enable).unwrap();
+    let events = poll(&mut fake, &mut controller).unwrap();
+    assert_eq!(outcomes(&events), [(new, done(code::SUCCESS, 2))]);
+    clean(&fake);
+}
+
+#[test]
+fn a_slot_given_twice() {
+    let (mut fake, mut controller) = machine();
+    let enable = Command::EnableSlot { slot_type: 0 };
+    fake.slot_answer = Some(7);
+    for want in [done(code::SUCCESS, 7), Outcome::Nonsense { slot: 7 }] {
+        controller.submit(&mut fake, enable).unwrap();
+        let events = poll(&mut fake, &mut controller).unwrap();
+        assert_eq!(outcomes(&events)[0].1, want);
+    }
+    assert!(controller.slots_in_doubt());
+}
+
+// Time and the order of looking.
+
+/// The program is not scheduled between a look at a register and the next look
+/// at the clock.
+struct Late {
+    fake: Fake,
+    hide: u32,
+    jump: bool,
+}
+
+impl Hw for Late {
+    fn read32(&mut self, offset: usize) -> u32 {
+        let value = self.fake.read32(offset);
+        if offset == OP + USBSTS && self.hide > 0 {
+            self.hide -= 1;
+            self.jump = true;
+            return value & !STS_HCH;
+        }
+        value
+    }
+    fn write32(&mut self, offset: usize, value: u32) {
+        self.fake.write32(offset, value)
+    }
+    fn write64(&mut self, offset: usize, value: u64) {
+        self.fake.write64(offset, value)
+    }
+    fn write8(&mut self, offset: usize, value: u8) {
+        self.fake.write8(offset, value)
+    }
+    fn load(&mut self, at: usize) -> u32 {
+        self.fake.load(at)
+    }
+    fn store(&mut self, at: usize, value: u32) {
+        self.fake.store(at, value)
+    }
+    fn scratchpad(&mut self, page: u16) -> u64 {
+        self.fake.scratchpad(page)
+    }
+    fn release(&mut self) {
+        self.fake.release()
+    }
+    fn acquire(&mut self) {
+        self.fake.acquire()
+    }
+    fn now(&mut self) -> u64 {
+        if core::mem::take(&mut self.jump) {
+            self.fake.time += 150 * MS;
+        }
+        self.fake.now()
+    }
+    fn idle(&mut self, deadline: u64, turn: u32) {
+        self.fake.idle(deadline, turn)
+    }
+}
+
+#[test]
+fn a_look_after_the_deadline() {
+    let mut fake = Fake::new();
+    let caps = probe(&mut fake, BAR).unwrap();
+    let mut late = Late {
+        fake,
+        // The wait for "not ready" looks first, then the one for "halted".
+        hide: 2,
+        jump: false,
+    };
+    assert!(halt(&mut late, &caps).is_ok());
+}
+
+#[test]
+fn a_reset_not_yet_begun() {
+    let (mut fake, mut controller) = machine();
+    fake.plug(2, 3);
+    ran(&mut fake, &mut controller, 150 * MS);
+    assert!(controller.reset_port(&mut fake, 2));
+    ran(&mut fake, &mut controller, 100 * MS);
+    let before = fake.ports[1].sc;
+    assert!(controller.reset_port(&mut fake, 2));
+    // The register still reads as it did: enabled, not in reset.
+    fake.ports[1].sc = before;
+    fake.ports[1].done_at = None;
+    fake.port_event(2);
+    assert_eq!(ran(&mut fake, &mut controller, 10 * MS), []);
+}
+
+#[test]
+fn a_controller_that_will_not_run_is_told_not_to() {
+    let mut fake = Fake::new();
+    fake.never_runs = true;
+    let caps = probe(&mut fake, BAR).unwrap();
+    let halted = halt(&mut fake, &caps).unwrap();
+    let reset_ = reset(&mut fake, &caps, halted).unwrap();
+    assert_eq!(
+        start(&mut fake, &caps, reset_, MEMORY, 16).err(),
+        Some(Failed::NotRunning)
+    );
+    assert_eq!(fake.usbcmd & (CMD_RUN | CMD_INTE), 0);
+}
+
+#[test]
+fn registers_of_64_bits() {
+    let mut fake = Fake::new();
+    let mut caps = probe(&mut fake, BAR).unwrap();
+    assert_eq!(caps.hci_version, 0x0120);
+    let halted = halt(&mut fake, &caps).unwrap();
+    reset(&mut fake, &caps, halted).unwrap();
+    let value = 0x12_3456_7000;
+    for wide in [false, true] {
+        caps.addresses_64 = wide;
+        fake.dcbaap = 0;
+        crate::write_address(&mut fake, &caps, OP + DCBAAP, value);
+        assert_eq!(fake.dcbaap, value);
+        assert_eq!(fake.wide, u64::from(wide));
+    }
+    clean(&fake);
+}
+
+/// The program keeps this on its stack or in a static.
+#[test]
+fn the_size_of_the_driver() {
+    assert!(
+        size_of::<Controller>() <= 5 * 1024,
+        "{}",
+        size_of::<Controller>()
+    );
 }

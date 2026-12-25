@@ -278,6 +278,11 @@ impl Hw for Machine {
         self.writel(BAR + offset as u64, value);
     }
 
+    fn write64(&mut self, offset: usize, value: u64) {
+        assert!(offset < BAR_BYTES && offset % 8 == 0);
+        self.command(&format!("writeq {:#x} {value:#x}", BAR + offset as u64));
+    }
+
     fn write8(&mut self, offset: usize, value: u8) {
         self.command(&format!("writeb {:#x} {value:#x}", BAR + offset as u64));
     }
@@ -322,19 +327,6 @@ fn poll(m: &mut Machine, controller: &mut Controller, events: &mut Vec<Event>) {
         .expect("the controller died")
     {
         m.check_time();
-    }
-}
-
-/// Polls for `ms` milliseconds.
-fn run(m: &mut Machine, controller: &mut Controller, ms: u64) -> Vec<Event> {
-    let until = Instant::now() + Duration::from_millis(ms);
-    let mut events = Vec::new();
-    loop {
-        poll(m, controller, &mut events);
-        if Instant::now() >= until {
-            return events;
-        }
-        sleep(Duration::from_millis(5));
     }
 }
 
@@ -406,7 +398,7 @@ fn bring_up(m: &mut Machine, caps: &Caps) -> Controller {
 /// The first look: the stick is announced and enabled, the keyboard announced
 /// and, once reset, enabled. Returns their two ports.
 fn find(m: &mut Machine, caps: &Caps, controller: &mut Controller) -> (u8, u8) {
-    let events = run(m, controller, 300);
+    let events = collect(m, controller, 3);
     let ports: Vec<PortEvent> = events
         .iter()
         .map(|event| match *event {
@@ -484,7 +476,7 @@ fn against(model: &str, id: u32) {
     m.phase("rings past their ends");
     let count = 2 * EVENT_TRBS + 300;
     assert!(count > 8 * COMMAND_TRBS);
-    no_ops(m, &mut controller, count, 97);
+    no_ops(m, &mut controller, count, 61);
 
     m.phase("a full command ring");
     let tickets: Vec<_> = (0..MAX_COMMANDS)
@@ -517,7 +509,7 @@ fn against(model: &str, id: u32) {
     println!("a 17th slot: {past:?}");
     assert!(matches!(
         past,
-        Outcome::Nonsense
+        Outcome::Nonsense { slot: 17 }
             | Outcome::Done {
                 code: code::NO_SLOTS,
                 ..
@@ -564,7 +556,7 @@ fn against(model: &str, id: u32) {
     };
     assert_eq!(dead, Dead::AbortFailed);
     assert!(
-        began.elapsed() >= Duration::from_millis(1900),
+        began.elapsed() >= Duration::from_millis(5900),
         "{:?}",
         began.elapsed()
     );

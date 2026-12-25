@@ -4,16 +4,18 @@
 use crate::caps::Caps;
 use crate::ports::{PortEvent, PortStatus, Ports};
 use crate::regs::*;
-use crate::ring::{COMMAND_TRBS, CommandRing, EVENT_TRBS, EventRing, MAX_COMMANDS, trb};
+use crate::ring::{CommandRing, EVENT_TRBS, EventRing, MAX_COMMANDS, trb};
 use crate::start::{Failed, Halted, halt};
-use crate::{Hw, write64};
+use crate::{Hw, write_address};
 
 /// How long a command may take (`docs/design-usb.md` 6.3; Address Device,
-/// which waits for the device, will have longer).
+/// which waits for the device, will have longer: each command has its own).
 pub const COMMAND_NS: u64 = 1_000_000_000;
 /// How long the command ring may take to stop after an abort, before the
-/// controller is to be reset (`xHCI` 4.6.1.2 suggests up to 5 s).
-pub const ABORT_NS: u64 = 1_000_000_000;
+/// controller is to be reset (`xHCI` 4.6.1.2 suggests 5 s).
+pub const ABORT_NS: u64 = 5_000_000_000;
+/// The most device slots [`crate::start`] enables.
+pub const MAX_SLOTS: u8 = 32;
 
 /// The completion codes used (`xHCI` 6.4.5).
 pub mod code {
@@ -51,7 +53,15 @@ pub enum Command {
 }
 
 impl Command {
-    /// The TRB's fourth word without the cycle bit (6.4.3).
+    /// How long it may take once it is the oldest on the ring.
+    fn limit_ns(self) -> u64 {
+        match self {
+            Command::NoOp | Command::EnableSlot { .. } | Command::DisableSlot { .. } => COMMAND_NS,
+        }
+    }
+
+    /// The TRB's fourth word without the cycle bit (6.4.3). These commands
+    /// have no parameter and no status word.
     fn control(self) -> u32 {
         let (kind, rest) = match self {
             Command::NoOp => (trb::NO_OP, 0),
@@ -81,8 +91,13 @@ pub enum Outcome {
     /// It was not answered in time and has been aborted. Whether it took
     /// effect is not known.
     TimedOut,
-    /// Enable Slot "succeeded" with a slot that is not one of those enabled.
-    Nonsense,
+    /// Enable Slot "succeeded" with a slot that is not one of those enabled,
+    /// or that is already held.
+    Nonsense {
+        /// What it said. A caller that does not hold this slot may disable
+        /// it: QEMU's model gives out slots past those enabled.
+        slot: u8,
+    },
     /// The driver gave the controller up ([`Controller::abandon`]).
     Lost,
 }
@@ -128,6 +143,9 @@ pub enum Dead {
 pub enum SubmitError {
     /// [`MAX_COMMANDS`] are on the ring.
     Full,
+    /// An Enable Slot is still on the ring, so which slots are unknown cannot
+    /// be told ([`Controller::disable_unknown_slots`]).
+    Busy,
     /// The controller is dead.
     Dead(Dead),
 }
@@ -147,6 +165,10 @@ pub struct Counts {
 struct Pending {
     ticket: Ticket,
     command: Command,
+    /// Where it is on the command ring.
+    place: usize,
+    /// How long it may take.
+    limit: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -169,11 +191,15 @@ pub struct Controller {
     memory: u64,
     commands: CommandRing,
     events: EventRing,
-    /// By place on the command ring; `None` once answered.
-    pending: [Option<Pending>; COMMAND_TRBS - 1],
-    /// The oldest place not yet given back, and how many from there are used.
+    /// The commands on the ring, oldest first from `head`, `used` of them;
+    /// `None` once answered.
+    pending: [Option<Pending>; MAX_COMMANDS],
     head: usize,
     used: usize,
+    /// Bit n: slot n was given out and not given back.
+    held: u64,
+    /// A slot may be enabled that nobody was told of.
+    doubt: bool,
     /// When the oldest command must have been answered. Commands run one after
     /// the other (4.6.1), so only the oldest has a clock.
     head_deadline: u64,
@@ -199,9 +225,11 @@ impl Controller {
             memory,
             commands,
             events,
-            pending: [None; COMMAND_TRBS - 1],
+            pending: [None; MAX_COMMANDS],
             head: 0,
             used: 0,
+            held: 0,
+            doubt: false,
             head_deadline: 0,
             abort: Abort::No,
             next_ticket: 0,
@@ -236,11 +264,16 @@ impl Controller {
         }
         let ticket = Ticket(self.next_ticket);
         self.next_ticket += 1;
-        let place = self.commands.push(hw, command.control());
-        self.pending[place] = Some(Pending { ticket, command });
+        let place = self.commands.push(hw, 0, 0, command.control());
+        let limit = command.limit_ns();
+        self.pending[(self.head + self.used) % MAX_COMMANDS] = Some(Pending {
+            ticket,
+            command,
+            place,
+            limit,
+        });
         if self.used == 0 {
-            self.head = place;
-            self.head_deadline = hw.now().saturating_add(COMMAND_NS);
+            self.head_deadline = hw.now().saturating_add(limit);
         }
         self.used += 1;
         // While the ring is being stopped the doorbell must not ring (4.6.1.2,
@@ -249,6 +282,46 @@ impl Controller {
             self.ring_doorbell(hw);
         }
         Ok(ticket)
+    }
+
+    /// Whether a slot may be enabled that the caller was not told of: an
+    /// Enable Slot timed out or made no sense. The rule: the caller then calls
+    /// [`Controller::disable_unknown_slots`], or resets the controller.
+    pub fn slots_in_doubt(&self) -> bool {
+        self.doubt
+    }
+
+    /// Submits Disable Slot for every enabled slot that the caller does not
+    /// hold, if [`Controller::slots_in_doubt`]; returns how many. Most are
+    /// answered [`code::SLOT_NOT_ENABLED`]. All of them or none are submitted.
+    pub fn disable_unknown_slots(&mut self, hw: &mut impl Hw) -> Result<u8, SubmitError> {
+        if let Some(dead) = self.dead {
+            return Err(SubmitError::Dead(dead));
+        }
+        if !self.doubt {
+            return Ok(0);
+        }
+        // One on the ring would take its slot before these run, and be told
+        // only after they were chosen.
+        let enabling = self
+            .pending
+            .iter()
+            .flatten()
+            .any(|p| matches!(p.command, Command::EnableSlot { .. }));
+        if enabling {
+            return Err(SubmitError::Busy);
+        }
+        let held = self.held;
+        let unknown = (1..=self.slots).filter(|slot| held & 1 << slot == 0);
+        let count = unknown.clone().count();
+        if self.used + count > MAX_COMMANDS {
+            return Err(SubmitError::Full);
+        }
+        self.doubt = false;
+        for slot in unknown {
+            self.submit(hw, Command::DisableSlot { slot })?;
+        }
+        Ok(count as u8)
     }
 
     /// Doorbell 0, target 0: the command ring (5.6).
@@ -298,7 +371,7 @@ impl Controller {
         }
         let interrupter = hw.read32(self.caps.runtime + IMAN);
         if interrupter & IMAN_IP != 0 {
-            hw.write32(self.caps.runtime + IMAN, IMAN_IE | IMAN_IP);
+            hw.write32(self.caps.runtime + IMAN, interrupter | IMAN_IE | IMAN_IP);
         }
         let mut taken = 0;
         while taken < EVENT_TRBS {
@@ -312,7 +385,12 @@ impl Controller {
         // without which no further interrupt comes (4.17.2).
         if taken > 0 || hw.read32(self.caps.runtime + ERDP) & ERDP_EHB != 0 {
             hw.release();
-            write64(hw, self.caps.runtime + ERDP, self.events.done_value());
+            write_address(
+                hw,
+                &self.caps,
+                self.caps.runtime + ERDP,
+                self.events.done_value(),
+            );
         }
         self.time_limits(hw, sink)?;
         self.ports
@@ -368,60 +446,100 @@ impl Controller {
         let Some(place) = self.commands.index(pointer) else {
             return self.spurious();
         };
-        let Some(pending) = self.pending[place] else {
+        let found = (0..self.used)
+            .map(|offset| (self.head + offset) % MAX_COMMANDS)
+            .find_map(|at| {
+                self.pending[at]
+                    .filter(|p| p.place == place)
+                    .map(|p| (at, p))
+            });
+        let Some((at, pending)) = found else {
             return self.spurious();
         };
-        let aborted = code == code::ABORTED
-            && matches!(self.abort, Abort::Asked { ticket, .. } if ticket == pending.ticket);
-        let outcome = if aborted {
-            Outcome::TimedOut
+        let outcome = if code == code::ABORTED {
+            match self.abort {
+                Abort::Asked { ticket, .. } if ticket == pending.ticket => Outcome::TimedOut,
+                // The slow one finished as the abort came, and the next one
+                // was hit (4.6.1.2). The controller has undone it: it stays
+                // and is put on the ring again. (An Address Device may have
+                // reached the device all the same; asking again then fails,
+                // and says so.)
+                Abort::Asked { .. } => return,
+                Abort::No => return self.spurious(),
+            }
         } else {
             match pending.command {
                 Command::EnableSlot { .. } if code == code::SUCCESS => {
-                    if slot >= 1 && slot <= self.slots {
+                    if slot >= 1 && slot <= self.slots && self.held & 1 << slot == 0 {
+                        self.held |= 1 << slot;
                         Outcome::Done { code, slot }
                     } else {
-                        Outcome::Nonsense
+                        Outcome::Nonsense { slot }
                     }
                 }
                 Command::EnableSlot { .. } | Command::NoOp => Outcome::Done { code, slot: 0 },
-                Command::DisableSlot { slot } => Outcome::Done { code, slot },
+                Command::DisableSlot { slot } => {
+                    if slot <= self.slots && matches!(code, code::SUCCESS | code::SLOT_NOT_ENABLED)
+                    {
+                        self.held &= !(1 << slot);
+                    }
+                    Outcome::Done { code, slot }
+                }
             }
         };
-        self.finish(hw, place, outcome, sink);
+        self.finish(hw, at, outcome, sink);
     }
 
     fn spurious(&mut self) {
         self.counts.spurious_completions = self.counts.spurious_completions.saturating_add(1);
     }
 
-    /// Reports the command at `place` and gives back the places at the head.
+    /// Reports the command at `at` of the queue and gives back the places at
+    /// its head.
     fn finish(
         &mut self,
         hw: &mut impl Hw,
-        place: usize,
+        at: usize,
         outcome: Outcome,
         sink: &mut impl FnMut(Event),
     ) {
         let Some(Pending {
             ticket, command, ..
-        }) = self.pending[place].take()
+        }) = self.pending[at].take()
         else {
             return;
         };
+        if matches!(outcome, Outcome::TimedOut | Outcome::Nonsense { .. }) {
+            match command {
+                Command::EnableSlot { .. } => self.doubt = true,
+                Command::DisableSlot { slot }
+                    if slot <= self.slots && self.held & 1 << slot == 0 =>
+                {
+                    self.doubt = true;
+                }
+                _ => {}
+            }
+        }
         sink(Event::Command {
             ticket,
             command,
             outcome,
         });
-        if place != self.head {
+        if at != self.head {
             return;
         }
         while self.used > 0 && self.pending[self.head].is_none() {
-            self.head = (self.head + 1) % self.pending.len();
+            self.head = (self.head + 1) % MAX_COMMANDS;
             self.used -= 1;
         }
-        self.head_deadline = hw.now().saturating_add(COMMAND_NS);
+        self.restart_clock(hw);
+    }
+
+    /// The oldest command's time starts now.
+    fn restart_clock(&mut self, hw: &mut impl Hw) {
+        if let Some(pending) = self.pending[self.head] {
+            self.head_deadline = hw.now().saturating_add(pending.limit);
+        }
     }
 
     /// A command that is not answered is aborted; then the ring goes on with
@@ -443,7 +561,7 @@ impl Controller {
                 // QEMU's models never set "running", so there that is how
                 // every time-out ends.
                 if hw.read32(crcr) & CRCR_CRR != 0 {
-                    write64(hw, crcr, u64::from(CRCR_CA));
+                    write_address(hw, &self.caps, crcr, u64::from(CRCR_CA));
                 }
                 self.abort = Abort::Asked {
                     ticket: pending.ticket,
@@ -479,26 +597,22 @@ impl Controller {
     /// left to what the controller remembers, nor to what writing `CA` may
     /// have done to its pointer.
     fn restart(&mut self, hw: &mut impl Hw) {
-        let waiting = self.pending;
-        self.pending = [None; COMMAND_TRBS - 1];
         self.commands = CommandRing::new(hw, self.memory);
+        // Closed up in place: a command only moves towards the head.
         let mut count = 0;
         for offset in 0..self.used {
-            if let Some(pending) = waiting[(self.head + offset) % waiting.len()] {
-                let place = self.commands.push(hw, pending.command.control());
-                self.pending[place] = Some(pending);
+            if let Some(mut pending) = self.pending[(self.head + offset) % MAX_COMMANDS].take() {
+                pending.place = self.commands.push(hw, 0, 0, pending.command.control());
+                self.pending[(self.head + count) % MAX_COMMANDS] = Some(pending);
                 count += 1;
             }
         }
-        (self.head, self.used) = (0, count);
+        self.used = count;
         hw.release();
-        write64(
-            hw,
-            self.caps.operational + CRCR,
-            self.commands.start_value(),
-        );
+        let crcr = self.caps.operational + CRCR;
+        write_address(hw, &self.caps, crcr, self.commands.start_value());
         if count > 0 {
-            self.head_deadline = hw.now().saturating_add(COMMAND_NS);
+            self.restart_clock(hw);
             self.ring_doorbell(hw);
         }
     }
@@ -509,7 +623,7 @@ impl Controller {
     pub fn abandon(&mut self, mut sink: impl FnMut(Event)) {
         self.dead.get_or_insert(Dead::Halted);
         for offset in 0..self.used {
-            let place = (self.head + offset) % self.pending.len();
+            let place = (self.head + offset) % MAX_COMMANDS;
             if let Some(Pending {
                 ticket, command, ..
             }) = self.pending[place].take()
@@ -525,7 +639,8 @@ impl Controller {
     }
 
     /// Stops the controller for good: [`Controller::abandon`], then
-    /// [`crate::halt`].
+    /// [`crate::halt`]. After an error the memory is not free: it is so once a
+    /// later `halt` succeeds.
     pub fn stop(mut self, hw: &mut impl Hw, sink: impl FnMut(Event)) -> Result<Halted, Failed> {
         self.abandon(sink);
         halt(hw, &self.caps)

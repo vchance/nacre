@@ -148,6 +148,12 @@ impl Hw for Machine<'_> {
         }
     }
 
+    fn write64(&mut self, offset: usize, value: u64) {
+        assert!(offset % 8 == 0);
+        self.write32(offset, value as u32);
+        self.write32(offset + 4, (value >> 32) as u32);
+    }
+
     fn write8(&mut self, offset: usize, _: u8) {
         assert!(offset < BAR);
     }
@@ -186,13 +192,19 @@ impl Hw for Machine<'_> {
 #[derive(Default)]
 struct Seen {
     open: BTreeSet<Ticket>,
+    /// The driver has submitted commands of its own, whose tickets nobody
+    /// was told.
+    unknown: bool,
     there: BTreeSet<u8>,
 }
 
 impl Seen {
     fn event(&mut self, event: Event) {
         match event {
-            Event::Command { ticket, .. } => assert!(self.open.remove(&ticket), "ended twice"),
+            Event::Command { ticket, command, .. } => {
+                let own = self.unknown && matches!(command, Command::DisableSlot { .. });
+                assert!(self.open.remove(&ticket) || own, "ended twice");
+            }
             Event::Port(PortEvent::Connected { port, .. }) => assert!(self.there.insert(port)),
             Event::Port(PortEvent::Disconnected { port }) => assert!(self.there.remove(&port)),
             _ => {}
@@ -233,7 +245,15 @@ fn session(machine: &mut Machine) -> Option<()> {
                 controller.reset_port(machine, port);
                 let _ = controller.port(machine, port);
             }
-            4 => machine.now += u64::from(machine.input.byte()) * 20_000_000,
+            4 => {
+                machine.now += u64::from(machine.input.byte()) * 20_000_000;
+                if controller.slots_in_doubt() {
+                    // Its tickets are not told: they end as the others do.
+                    if controller.disable_unknown_slots(machine).is_ok() {
+                        seen.unknown = true;
+                    }
+                }
+            }
             5 => {
                 // To the next thing due.
                 if let Some(at) = controller.next_deadline() {
@@ -242,10 +262,15 @@ fn session(machine: &mut Machine) -> Option<()> {
             }
             _ => {
                 let mut count = 0;
-                let _ = controller.poll(machine, |event| {
+                let began = machine.now;
+                let polled = controller.poll(machine, |event| {
                     count += 1;
                     seen.event(event);
                 });
+                // Or the program would spin.
+                if let (Ok(_), Some(at)) = (polled, controller.next_deadline()) {
+                    assert!(at > began, "a deadline that has passed: {at} {began}");
+                }
                 // A ring of events, a command ring of time-outs and three for
                 // each port.
                 assert!(count <= EVENT_TRBS + 256 + 3 * 255);

@@ -40,8 +40,14 @@ pub struct Port {
     pub reset_never_ends: bool,
     pub reset_fails: bool,
     pub never_trains: bool,
-    /// A USB 3 link that only a warm reset brings up.
+    /// A USB 3 link that only a warm reset brings up: it goes to Error.
     pub inactive: bool,
+    /// The same, to Compliance, which no change bit reports.
+    pub compliance: bool,
+    /// A link in error that a warm reset does not help.
+    pub broken: bool,
+    /// The reset under way is a warm one.
+    warm: bool,
     /// Sets its change bit again as soon as it is cleared.
     pub sticky_change: bool,
 }
@@ -118,6 +124,11 @@ pub struct Fake {
     /// Port events for devices that were there at Run, as the specification
     /// says. Off, as QEMU does it.
     pub port_events_at_run: bool,
+    /// Writes of 64 bits there were.
+    pub wide: u64,
+    /// The command that hangs succeeds as the abort comes, which then hits
+    /// the one after it (4.6.1.2).
+    pub finish_then_abort: bool,
 }
 
 impl Fake {
@@ -189,6 +200,8 @@ impl Fake {
             stale_events: 0,
             slot_answer: None,
             port_events_at_run: false,
+            wide: 0,
+            finish_then_abort: false,
         };
         for port in &mut fake.ports {
             port.sc = PORT_PP | 5 << PORT_PLS_SHIFT;
@@ -243,16 +256,40 @@ impl Fake {
         if p.sc & PORT_PP == 0 {
             return;
         }
-        let link = if Self::usb3(port) && p.inactive {
-            PLS_INACTIVE
-        } else {
-            7
-        };
-        p.sc = p.sc & !(15 << PORT_PLS_SHIFT) | PORT_CCS | link << PORT_PLS_SHIFT;
-        if Self::usb3(port) && !p.never_trains && !p.inactive {
-            p.done_at = Some(time + 20 * MS);
+        if !Self::usb3(port) {
+            p.sc = p.sc & !(15 << PORT_PLS_SHIFT) | PORT_CCS | 7 << PORT_PLS_SHIFT;
+            return self.change(n, PORT_CSC);
         }
-        self.change(n, PORT_CSC);
+        // USB 3: not "connected" until the link is up (5.4.8, note 81).
+        if p.inactive || p.compliance {
+            let (link, bits) = if p.compliance {
+                (PLS_COMPLIANCE, 0)
+            } else {
+                (PLS_INACTIVE, PORT_PLC | PORT_CEC)
+            };
+            p.sc = p.sc & !(15 << PORT_PLS_SHIFT | PORT_CCS | PORT_PED) | link << PORT_PLS_SHIFT;
+            if bits != 0 {
+                self.change(n, bits);
+            }
+        } else {
+            p.sc = p.sc & !(15 << PORT_PLS_SHIFT) | 7 << PORT_PLS_SHIFT;
+            if p.never_trains {
+                p.sc |= PORT_CCS;
+                self.change(n, PORT_CSC);
+            } else {
+                p.done_at = Some(time + 20 * MS);
+            }
+        }
+    }
+
+    /// An enabled USB 3 link fails: the Error state (figure 4-27).
+    pub fn link_error(&mut self, port: u8) {
+        let n = usize::from(port) - 1;
+        let p = &mut self.ports[n];
+        p.inactive = true;
+        p.done_at = None;
+        p.sc = p.sc & (PORT_PP | PORT_CHANGES) | PLS_INACTIVE << PORT_PLS_SHIFT;
+        self.change(n, PORT_CSC | PORT_PLC);
     }
 
     pub fn unplug(&mut self, port: u8) {
@@ -281,11 +318,15 @@ impl Fake {
         self.change(n, PORT_PEC);
     }
 
-    fn enable(&mut self, n: usize, extra: u32) {
+    fn enable(&mut self, n: usize, mut extra: u32) {
         let Some(speed) = self.ports[n].device else {
             return;
         };
         let p = &mut self.ports[n];
+        if p.sc & PORT_CCS == 0 {
+            p.sc |= PORT_CCS;
+            extra |= PORT_CSC;
+        }
         p.sc = p.sc & !(15 << PORT_PLS_SHIFT | 15 << PORT_SPEED_SHIFT | PORT_PR)
             | PORT_PED
             | speed << PORT_SPEED_SHIFT;
@@ -314,33 +355,52 @@ impl Fake {
             }
         }
         let usb3 = Self::usb3(n as u8 + 1);
+        let takes = self.time + 50 * MS;
+        let port = &mut self.ports[n];
         if value & PORT_WPR != 0 {
             if !usb3 {
-                self.wrong("warm reset of a USB 2 port");
+                return self.wrong("warm reset of a USB 2 port");
             }
-            if self.ports[n].inactive {
-                self.ports[n].inactive = false;
-                self.ports[n].done_at = Some(self.time + 50 * MS);
-                self.ports[n].sc |= PORT_PR;
-            }
-        } else if value & PORT_PR != 0 && self.ports[n].sc & PORT_CCS != 0 {
-            self.ports[n].sc = self.ports[n].sc & !PORT_PED | PORT_PR;
-            self.ports[n].done_at = Some(self.time + 50 * MS);
+            port.warm = true;
+            port.sc = port.sc & !(PORT_PED | PORT_CCS | PORT_CAS) | PORT_PR;
+            port.done_at = Some(takes);
+        } else if value & PORT_PR != 0 && port.sc & PORT_CCS != 0 {
+            port.warm = false;
+            port.sc = port.sc & !PORT_PED | PORT_PR;
+            port.done_at = Some(takes);
         }
     }
 
     fn port_done(&mut self, n: usize) {
         self.ports[n].done_at = None;
-        if self.ports[n].sc & PORT_PR == 0 {
-            // USB 3 training.
-            self.enable(n, 0);
-        } else if self.ports[n].reset_never_ends {
-        } else if self.ports[n].reset_fails {
-            self.ports[n].sc &= !(PORT_PR | PORT_PED);
+        let usb3 = Self::usb3(n as u8 + 1);
+        let port = &mut self.ports[n];
+        if port.sc & PORT_PR == 0 {
+            // USB 3 training. One that never trains is "connected" and no
+            // more, as a lax controller may say it.
+            return self.enable(n, 0);
+        }
+        if port.reset_never_ends {
+            return;
+        }
+        // "Warm reset changed" after a warm one only (5.4.8, `WRC`).
+        let done = if port.warm {
+            PORT_PRC | PORT_WRC
+        } else {
+            PORT_PRC
+        };
+        if port.warm && (port.broken || port.device.is_none()) {
+            let link = if port.broken { PLS_INACTIVE } else { 5 };
+            port.sc = port.sc & !(15 << PORT_PLS_SHIFT | PORT_PR) | link << PORT_PLS_SHIFT;
+            self.change(n, done);
+        } else if port.reset_fails {
+            port.sc &= !(PORT_PR | PORT_PED);
             self.change(n, PORT_PRC);
         } else {
-            let warm = if Self::usb3(n as u8 + 1) { PORT_WRC } else { 0 };
-            self.enable(n, PORT_PRC | warm);
+            if usb3 {
+                (port.inactive, port.compliance) = (false, false);
+            }
+            self.enable(n, done);
         }
     }
 
@@ -461,6 +521,12 @@ impl Fake {
 
     fn abort(&mut self) {
         self.abort_at = None;
+        if self.finish_then_abort {
+            if let Some(at) = self.hanging.take() {
+                self.complete(at, 1, 1);
+                self.hanging = Some(at + 16);
+            }
+        }
         if let Some(at) = self.hanging.take() {
             self.command_at = at + 16;
             if !self.quiet_abort {
@@ -759,6 +825,21 @@ impl Hw for Fake {
             }
         } else {
             self.wrong(&format!("write of register {offset:#x}"));
+        }
+    }
+
+    fn write64(&mut self, offset: usize, value: u64) {
+        assert!(offset % 8 == 0, "a 64-bit write at {offset:#x}");
+        if self.rom[&HCCPARAMS1] & HCC_AC64 == 0 {
+            self.wrong("a 64-bit write of a 32-bit controller");
+        }
+        self.wide += 1;
+        // One access: an abort that stops the ring does not let the high half
+        // through as a pointer.
+        let aborting = offset == OP + CRCR && self.crcr & u64::from(CRCR_CRR) != 0;
+        self.write32(offset, value as u32);
+        if !aborting {
+            self.write32(offset + 4, (value >> 32) as u32);
         }
     }
 

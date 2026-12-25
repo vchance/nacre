@@ -104,6 +104,8 @@ pub const PORT_PRC: u32 = 1 << 21;
 pub const PORT_PLC: u32 = 1 << 22;
 /// Configuration error.
 pub const PORT_CEC: u32 = 1 << 23;
+/// Cold attach status, USB 3 only (4.19.8).
+pub const PORT_CAS: u32 = 1 << 24;
 /// Warm port reset, USB 3 only.
 pub const PORT_WPR: u32 = 1 << 31;
 /// All the change bits, each cleared by writing 1.
@@ -112,7 +114,8 @@ pub const PORT_CHANGES: u32 =
 /// The bits a write must give back as read: power, the indicator and the three
 /// wake enables. Everything else does something when written 1.
 pub const PORT_KEEP: u32 = PORT_PP | 3 << 14 | 7 << 25;
-/// Link states that only a warm reset leaves: Inactive and Compliance.
+/// Link states that only a warm reset leaves: Inactive (the Error state of a
+/// port) and Compliance. The port reads "not connected" in both.
 pub const PLS_INACTIVE: u32 = 6;
 /// See [`PLS_INACTIVE`].
 pub const PLS_COMPLIANCE: u32 = 10;
