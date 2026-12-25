@@ -432,8 +432,9 @@ pub fn verdict(
     let Some(own) = group.member(function.address).filter(|_| group.port == function.parent) else {
         return today;
     };
-    // Row 3: nothing shares it.
-    if group.members().count() == 1 && !group.ari {
+    // Row 3: nothing answers beside it. Behind a port that forwards ARI,
+    // today's rule asks every routing ID of the bus itself.
+    if group.members().count() == 1 {
         return today;
     }
     match shared(function, own, machine, tree, group, state) {

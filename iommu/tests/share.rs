@@ -594,11 +594,13 @@ fn a_card_that_cannot_be_judged_is_refused() {
     let mut s = card(&[NET, XHCI]);
     s.set(at(0, 0x1d, 0), 0x40 + 0x28, 1 << 5);
     assert_eq!(Boot::new(&s, at(1, 0, 0)).answer(), unsafe_(Unsafe::Ari));
-    // Also with one function at 0 to 7 and one above.
+    // With one function at 0 to 7 the answer is today's: alone it is handed
+    // out, and with one above 7 it is not.
     let mut s = card(&[NET]);
     s.set(at(0, 0x1d, 0), 0x40 + 0x28, 1 << 5);
+    assert_eq!(Boot::new(&s, at(1, 0, 0)).answer(), Answer::Alone(CONFINED));
     s.endpoint(at(1, 1, 0), (0x10de, 1), NET, false);
-    assert_eq!(Boot::new(&s, at(1, 0, 0)).answer(), unsafe_(Unsafe::Ari));
+    assert_eq!(Boot::new(&s, at(1, 0, 0)).answer(), today(Reason::SharedGroup));
     // A hot-plug slot, also with the port named.
     let mut s = card(&[NET, XHCI]);
     s.slot(at(0, 0x1d, 0), true);
@@ -1051,14 +1053,17 @@ fn the_option_only_ever_narrows() {
 
 /// A made-up machine: a device at 00:10, a root port 00:1d.0 and what is
 /// behind it.
-fn machine_of(functions: &[(bool, u8, usize, bool)], port: (bool, bool, u32)) -> Space {
+fn machine_of(functions: &[(bool, u8, usize, bool)], port: (bool, bool, u32, bool)) -> Space {
     const CLASSES: [u32; 10] = [NET, XHCI, RAM, SATA, 0x06_0100, 0x06_0400, 0x0c_0500, 0x03_0000, 0x0c_0340, 0];
     let mut s = Space::default();
     s.endpoint(at(0, 0, 0), (0x8086, 1), 0x06_0000, false);
-    let (acs, hot_plug, kind) = port;
+    let (acs, hot_plug, kind, ari) = port;
     s.bridge(at(0, 0x1d, 0), (0x8086, 2), (1, 1), kind, if acs { ACS_ALL } else { 0 }, false);
     if hot_plug && kind != 0 {
         s.slot(at(0, 0x1d, 0), true);
+    }
+    if ari && kind != 0 {
+        s.set(at(0, 0x1d, 0), 0x40 + 0x28, 1 << 5);
     }
     for &(behind, function, class, multi) in functions {
         let at = if behind { at(1, 0, function) } else { f(function) };
@@ -1074,7 +1079,7 @@ proptest! {
     #[test]
     fn todays_rule_is_kept(
         functions in prop::collection::vec((any::<bool>(), 0u8..8, 0usize..10, any::<bool>()), 0..10),
-        port in (any::<bool>(), any::<bool>(), prop::sample::select(vec![0, ROOT_PORT, DOWNSTREAM])),
+        port in (any::<bool>(), any::<bool>(), prop::sample::select(vec![0, ROOT_PORT, DOWNSTREAM]), any::<bool>()),
         text in prop::collection::vec(any::<u8>(), 0..64),
         words in prop::collection::vec(prop::sample::select(vec![
             "trusted-dma=00:10.0", "trusted-dma=01:00.0", "hot-plug-ports=00:1d.0", "shared-groups=on", "#",

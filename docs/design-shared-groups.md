@@ -233,7 +233,7 @@ Read from configuration space at boot, and again at each claim and attach
 | Anywhere else | Not known: refused, as before |
 
 So a group has at most 8 members, besides the port. A port that forwards ARI may
-have functions 8 to 255 behind it: refused. A port that is itself one of several
+have functions 8 to 255 behind it: such a group of more than one is refused. A port that is itself one of several
 functions (`SHARED_PORT`) stays refused; stage G6 has a narrow case for it.
 
 Of each member the kernel keeps its IDs, class and header type, where its MSI,
@@ -254,8 +254,8 @@ decides.**
 | 0 | `shared-groups=off` | **today's rule** |
 | 1 | `f` is not an endpoint, or is a host bridge | today's rule: `NOT_ENDPOINT`, `HOST_BRIDGE` |
 | 2 | `G` is not known | today's rule: `BEHIND_BRIDGE`, `SHARED_PORT` |
-| 3 | `G` is `f` alone (the port not counted), and the port does not forward ARI | **today's rule**, unchanged |
-| 4 | The port forwards ARI | `GROUP_UNSAFE` |
+| 3 | `G` is `f` alone (the port not counted) | **today's rule**, unchanged; behind a port that forwards ARI it asks every routing ID of the bus itself |
+| 4 | The port forwards ARI (and `G` has more than `f`) | `GROUP_UNSAFE` |
 | 5 | A member may never share (5.3) | `GROUP_UNSAFE` |
 | 6 | A member is unreadable, has virtual functions on, or is of a class that may not be held off | `GROUP_UNSAFE` |
 | 7 | The members are not exactly what the walk found and kept, with the same IDs, class and kind of header; or it did not keep every function | `GROUP_UNSAFE` |
