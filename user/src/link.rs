@@ -302,12 +302,122 @@ pub mod usb {
     /// awake, word 2 the DMA faults the kernel has counted for the function,
     /// word 3 the log lines it left out.
     pub const STATS: u32 = 2;
-    // `BIND`, `UNBIND` and `PORT_OFF` come with the pipe session (stage U5) and
-    // with removal (stage U6).
+    /// `BIND`, unbadged (only the root task has that): word 0 is the badge
+    /// the class driver will call with, not 0 and not in use; word 1 the port
+    /// in bits 0 to 7 and the device's generation above bit 32; word 2 the
+    /// interface. `OK` with the session's place `n` in word 0: the root task
+    /// gives the class driver a doorbell that signals [`doorbell_bit`]`(n)`.
+    /// `BAD` for no such grant or a badge in use, `FULL` for no place,
+    /// `GONE` for a device that is not there.
+    pub const BIND: u32 = 3;
+    /// `UNBIND`, unbadged: word 0 is the badge. The session is closed and its
+    /// place freed once the controller is done with its memory. `OK`.
+    pub const UNBIND: u32 = 4;
+    // `PORT_OFF` comes with removal (stage U6).
+
+    /// `ATTACH`, on the badge `BIND` named, after a signal of the doorbell:
+    /// words 0 to 2 are [`RING_PAGES`], [`POOL_PAGES`] and [`POOL_PAGES`],
+    /// and the capabilities are the ring's memory (laid out by the caller with
+    /// `ring::init`, [`SUBMIT`] and [`COMPLETE`]), the pool the device writes,
+    /// the pool it reads, and a signal of the caller's own notification.
+    /// `OK`: word 0 is the interface, the bulk in address, the bulk out
+    /// address and the speed (as in [`Record`]), a byte each; word 1 the two
+    /// packet sizes, 16 bits each. `AGAIN`: the grant was used before (the
+    /// device is being reset and will come under a new generation) or another
+    /// session of the device is open: bind again later. `GONE`: the device
+    /// left. `BAD`: refused.
+    pub const ATTACH: u32 = 5;
 
     pub const OK: u32 = 0;
     pub const END: u32 = 1;
     pub const BAD: u32 = 2;
+    pub const AGAIN: u32 = 3;
+    pub const GONE: u32 = 4;
+    pub const FULL: u32 = 5;
+
+    /// Sessions `xhci` serves at once. The design (6.2) hoped for 4; a program
+    /// has 32 capability places, and a session takes 4 of them.
+    pub const SESSIONS: usize = 3;
+    /// The least limit of a `CLEAR`: one that does not end in its limit resets
+    /// the device, so the last moment of a caller's budget is not its limit.
+    pub const CLEAR_LEAST_NS: u64 = 3_000_000_000;
+    /// The bit of `BELL` that the class driver of place `n` signals: a call
+    /// follows, or its ring has something.
+    pub const fn doorbell_bit(n: usize) -> u64 {
+        1 << (8 + n)
+    }
+    /// The bit of `BELL` for the unmap notice of place `n`'s memory.
+    pub const fn unmapped_bit(n: usize) -> u64 {
+        1 << (16 + n)
+    }
+
+    /// The pipe session's ring (4.2 (1)).
+    pub const SUBMIT: u32 = 32;
+    pub const COMPLETE: u32 = 64;
+    /// Pages of the ring memory: header and both rings, 6 592 bytes.
+    pub const RING_PAGES: usize = 2;
+    /// Pages of each pool: 128 KiB. Pool 0 is written by the device, pool 1
+    /// only read.
+    pub const POOL_PAGES: usize = 32;
+    pub const POOL_BYTES: usize = POOL_PAGES * 4096;
+    /// Requests of one session that may be unanswered.
+    pub const OUTSTANDING: usize = 16;
+    /// The longest time limit a request may have.
+    pub const LIMIT_MOST_NS: u64 = 30_000_000_000;
+
+    /// Ring opcodes. Every request is answered by one `DONE` with its tag,
+    /// the status in `flags` ([`status`]) and the bytes moved in `length`.
+    /// Inline words: `CONTROL`: the setup packet, the time limit in ns; its
+    /// data is at `pool`, `offset` (pool 0 for a request that reads). `IN`,
+    /// `OUT`: the endpoint address, the time limit; `pool` 0 and 1.
+    /// `CANCEL`: the endpoint, 0 for the control transfers. `CLEAR`: the
+    /// endpoint, the time limit. A limit is at least 1 ms and at most
+    /// [`LIMIT_MOST_NS`]. A `CLEAR`, or a cancel of a late `CONTROL`, that
+    /// does not end in time resets the device and ends the session.
+    pub const CONTROL: u32 = 1;
+    pub const IN: u32 = 2;
+    pub const OUT: u32 = 3;
+    pub const CANCEL: u32 = 4;
+    pub const CLEAR: u32 = 5;
+    pub const DONE: u32 = 6;
+    /// The device left or the session ended. Nothing follows.
+    pub const GONE_NOW: u32 = 7;
+
+    /// The `flags` of a `DONE`.
+    pub mod status {
+        pub const OK: u32 = 0;
+        /// An endpoint stays halted until a `CLEAR`.
+        pub const STALL: u32 = 1;
+        pub const BABBLE: u32 = 2;
+        pub const TRANSACTION: u32 = 3;
+        pub const FAILED: u32 = 4;
+        pub const CANCELLED: u32 = 5;
+        /// The limit passed and the controller has stopped the transfer.
+        pub const TIMEOUT: u32 = 6;
+        pub const GONE: u32 = 7;
+        pub const LOST: u32 = 8;
+        /// Not of this grant, not allowed, or outside its pool.
+        pub const REFUSED: u32 = 9;
+        /// Too many unanswered, or the endpoint is being worked on.
+        pub const BUSY: u32 = 10;
+        /// The endpoint is halted: nothing was sent.
+        pub const HALTED: u32 = 11;
+    }
+
+    /// `usbdisk`'s slots, as `root` fills them: the endpoint of its block
+    /// service, `xhci`'s endpoint badged for this session, the doorbell and
+    /// where it reports. The argument is the interface.
+    pub mod disk {
+        pub const BLOCK: u64 = 0;
+        pub const XHCI: u64 = 1;
+        pub const DOORBELL: u64 = 2;
+        pub const REPORT: u64 = 3;
+        /// Its report, one call: `READY` (words: blocks, block size), `AGAIN`
+        /// (bind again later), `FAILED` (word 0: which step).
+        pub const READY: u32 = 1;
+        pub const AGAIN: u32 = 2;
+        pub const FAILED: u32 = 3;
+    }
 
     /// What became of an interface.
     pub mod verdict {

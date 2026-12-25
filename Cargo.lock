@@ -868,6 +868,7 @@ dependencies = [
  "nacre-store",
  "nacre-supervise",
  "nacre-usb",
+ "nacre-usbstor",
  "nacre-virtio",
  "nacre-xhci",
  "ring",

@@ -17,6 +17,8 @@ nacre-igb = { path = "../igb" }
 nacre-net = { path = "../net" }
 nacre-nvme = { path = "../nvme" }
 nacre-usb = { path = "../usb" }
+# Without its `write` feature: `usbdisk` reads only (docs/design-usb.md U5).
+nacre-usbstor = { path = "../usbstor" }
 nacre-xhci = { path = "../xhci" }
 # `own-volume` is for `esp` alone: `kernel/build.rs` sees to it.
 nacre-fat = { path = "../fat", features = ["own-volume"] }
@@ -214,6 +216,11 @@ bench = false
 
 [[bin]]
 name = "netcheck"
+test = false
+bench = false
+
+[[bin]]
+name = "usbdisk"
 test = false
 bench = false
 

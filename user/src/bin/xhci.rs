@@ -13,9 +13,13 @@
 //! the bus's next deadline; only on a machine that does not remap interrupts,
 //! which gives no message, does it look on a timer, and it says so.
 //!
+//! Class drivers get a session to one interface each (`sessions`, stage U5):
+//! the root task names it with `BIND`, the driver brings a ring and two pools
+//! with `ATTACH`.
+//!
 //! What the controller and the devices say reaches the log only as numbers, and
-//! the lines they can cause are limited in number. No class driver, session,
-//! hub or boot option yet: nothing is named, so only sticks are bound.
+//! the lines they can cause are limited in number. No hub or boot option yet:
+//! nothing is named, so of the functions `Bus` knows only sticks are bound.
 #![no_std]
 #![no_main]
 
@@ -28,15 +32,20 @@ use nacre_xhci::{
     BUS_MEMORY_BYTES, MAX_DEVICES, PAGE_BYTES,
 };
 use user::link::usb::{
-    verdict, Record, BAD, BAR, BELL, BIT_CALL, BIT_INTERRUPT, CHANGED, END, FUNCTION, LIST, OK, SERVICE, STATS,
+    doorbell_bit, unmapped_bit, verdict, Record, ATTACH, BAD, BAR, BELL, BIND, BIT_CALL, BIT_INTERRUPT, CHANGED, END,
+    FUNCTION, LIST, OK, SERVICE, SESSIONS, STATS, UNBIND,
 };
 use user::sync::Mutex;
 use user::window::Mapped;
 use user::{
-    allocate, clock, create_notification, create_reply, delete, dma_attach, dma_create, dma_info, dma_map,
+    allocate, clock, create_notification, create_reply, delete, dma_attach, dma_create, dma_info, dma_map, guarded,
     interrupt_ack, interrupt_bind, map, message, println, receive, reply, signal, slots, wait_until, Message, BUDGET,
-    NEVER,
+    NEVER, NO_SLOT,
 };
+
+#[path = "xhci/sessions.rs"]
+mod sessions;
+use sessions::Sessions;
 
 user::program!(main);
 
@@ -60,6 +69,8 @@ const POLL_NS: u64 = 20_000_000;
 /// sleeps 1 ms all the same, so that work or a deadline that never ends takes
 /// part of a core and not all of it.
 const EAGER_MOST: u32 = 64;
+/// A class driver's call that its doorbell announced is looked for this long.
+const OWED_MOST_NS: u64 = 5_000_000_000;
 /// Lines that the controller and the devices can cause, in each [`LOG_NS`].
 const LOG_LINES: u32 = 16;
 const LOG_NS: u64 = 60_000_000_000;
@@ -188,6 +199,8 @@ fn run(pages: usize) -> Result<(), &'static str> {
     // uncached, and not unmapped while this program runs.
     let bar = unsafe { Mapped::new(BAR_AT, bytes) };
     let (quality, _, _) = dma_info(FUNCTION).map_err(|_| "no function")?;
+    // A class driver's memory may go while it is read.
+    guarded::arm().map_err(|_| "this kernel cannot recover a fault")?;
     if quality & abi::dma::quality::CONFINED == 0 || quality & abi::dma::quality::TRUSTED != 0 {
         return Err("the controller is not confined; refused");
     }
@@ -258,7 +271,7 @@ fn run(pages: usize) -> Result<(), &'static str> {
         }
         dma_attach(space, FUNCTION).map_err(|_| "could not attach the DMA space")?;
         let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-        STORE.with(wake, |store| serve(&mut machine, &caps, reset, store))
+        STORE.with(wake, |store| serve(&mut machine, &caps, reset, store, space))
     })();
     // A controller that was given up is halted if it will be; then its bus
     // mastering goes, whether it halted or not.
@@ -316,7 +329,7 @@ struct Stats {
 }
 
 /// Starts the controller and runs the bus until it is given up.
-fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) -> Result<(), &'static str> {
+fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, space: u64) -> Result<(), &'static str> {
     let controller = start(machine, caps, reset, SHARED_IOVA, MAX_DEVICES as u8).map_err(|why| {
         println!("xhci: the start: {why:?}");
         "the controller did not start"
@@ -338,8 +351,13 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
     // crate asks: a call of the root task moves nothing. The first look at
     // the ports is due at once.
     let mut due = true;
-    // A doorbell has rung and its call has not been taken.
-    let mut owed = false;
+    // The doorbells that have rung and whose calls have not been taken: bits
+    // of `BELL`, and when the last of a class driver's rang.
+    let mut owed = 0u64;
+    let mut owed_since = 0;
+    // Calls were left over from the last pass.
+    let mut backlog = false;
+    let mut sessions = Sessions::new(space, BELL);
     loop {
         let more = due && {
             let mut changed = false;
@@ -350,8 +368,9 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
                     log.line(format_args!("port {port}: turned off, five failures or returns in a minute"));
                     changed = true;
                 }
-                // There are no sessions before stage U5.
-                BusEvent::Done { .. } | BusEvent::SessionGone(_) | BusEvent::Released(_) => {}
+                event @ (BusEvent::Done { .. } | BusEvent::SessionGone(_) | BusEvent::Released(_)) => {
+                    sessions.event(event)
+                }
             });
             let again = match again {
                 Ok(again) => again,
@@ -377,8 +396,17 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
             }
             again
         };
+        sessions.settle(&mut bus);
+        sessions.expire(&mut bus, machine, &mut log);
+        let mut took = sessions.serve(&mut bus, machine);
+        if !took {
+            // Asleep soon: say so, then look once more.
+            sessions.arm();
+            took = sessions.serve(&mut bus, machine);
+        }
         let now = clock();
-        let mut deadline = if more { 0 } else { bus.next_deadline().unwrap_or(NEVER) };
+        let mut deadline = if more || took || backlog { 0 } else { bus.next_deadline().unwrap_or(NEVER) };
+        deadline = deadline.min(sessions.next_deadline());
         // Deadlines that stay in the past must not take the whole core.
         eager = if deadline <= now { eager + 1 } else { 0 };
         if eager > EAGER_MOST {
@@ -387,7 +415,7 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
         if interrupt.is_none() {
             deadline = deadline.min(now.saturating_add(POLL_NS));
         }
-        if owed {
+        if owed != 0 {
             deadline = deadline.min(now.saturating_add(OWED_NS));
         }
         let asleep = deadline > now;
@@ -409,9 +437,26 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
             // Before the ring is looked at again.
             let _ = interrupt_ack(interrupt);
         }
-        owed |= bits & BIT_CALL != 0;
-        if owed {
-            owed = !answer_call(&bus, answer, sequence, &stats, log.left_out);
+        owed |= bits & BIT_CALL;
+        for n in 0..SESSIONS {
+            if bits & unmapped_bit(n) != 0 {
+                sessions.unmapped(&mut bus, n);
+            }
+            if bits & doorbell_bit(n) != 0 && sessions.awaits(n) {
+                owed |= doorbell_bit(n);
+                owed_since = clock();
+            }
+        }
+        // A doorbell whose call can no longer come.
+        for n in (0..SESSIONS).filter(|&n| !sessions.awaits(n)) {
+            owed &= !doorbell_bit(n);
+        }
+        if owed != 0 || backlog {
+            backlog = answer_calls(&mut bus, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed);
+            // A class driver that rang and did not call.
+            if clock().saturating_sub(owed_since) > OWED_MOST_NS {
+                owed &= BIT_CALL;
+            }
         }
         // Without a message the timer is the interrupt.
         due = more
@@ -421,26 +466,68 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
     }
 }
 
-/// Takes the root task's call, which its doorbell announced, if it has come,
-/// and answers it.
-fn answer_call(bus: &Bus<'_>, answer: u64, sequence: u64, stats: &Stats, left_out: u64) -> bool {
-    // A deadline that has passed takes a waiting caller and waits for none.
-    let Ok(got) = receive(SERVICE, answer, 0, clock()) else {
-        return false;
-    };
-    let said = match (got.badge, got.message.label) {
-        (0, LIST) => match record(bus, got.message.words[0], sequence) {
-            Some(record) => Message::new(OK, record.words()),
-            None => Message::new(END, [0, 0, sequence, 0]),
-        },
-        (0, STATS) => {
-            let faults = dma_info(FUNCTION).map_or(u64::MAX, |(_, faults, _)| faults);
-            let busy = stats.busy + clock().saturating_sub(stats.awake);
-            Message::new(OK, [stats.wakes, busy, faults, left_out])
+/// The most calls answered before the bus, the rings and the time limits are
+/// looked at again: a caller that calls without pause holds nothing else up.
+const CALLS_A_PASS: usize = 8;
+
+/// Takes the calls that have come, which doorbells announced, and answers
+/// [`CALLS_A_PASS`] of them, clearing what of `owed` they were. Whether more
+/// may be waiting.
+fn answer_calls(
+    bus: &mut Bus<'_>,
+    sessions: &mut Sessions,
+    answer: u64,
+    sequence: u64,
+    stats: &Stats,
+    left_out: u64,
+    owed: &mut u64,
+) -> bool {
+    for _ in 0..CALLS_A_PASS {
+        // A deadline that has passed takes a waiting caller and waits for none.
+        let Ok(got) = receive(SERVICE, answer, 4, clock()) else {
+            return false;
+        };
+        let m = got.message;
+        let attaching = m.label == ATTACH && got.badge != 0;
+        let said = match (got.badge, m.label) {
+            (0, LIST) => match record(bus, m.words[0], sequence) {
+                Some(record) => Message::new(OK, record.words()),
+                None => Message::new(END, [0, 0, sequence, 0]),
+            },
+            (0, STATS) => {
+                let faults = dma_info(FUNCTION).map_or(u64::MAX, |(_, faults, _)| faults);
+                let busy = stats.busy + clock().saturating_sub(stats.awake);
+                Message::new(OK, [stats.wakes, busy, faults, left_out])
+            }
+            (0, BIND) => sessions.bind(bus, m.words),
+            (0, UNBIND) => sessions.unbind(bus, m.words[0]),
+            (badge, ATTACH) if badge != 0 => match sessions.place_of(badge) {
+                Some(n) => {
+                    *owed &= !doorbell_bit(n);
+                    sessions.attach(bus, n, &m)
+                }
+                None => {
+                    for slot in m.slots.into_iter().filter(|&s| s != NO_SLOT) {
+                        let _ = delete(u64::from(slot));
+                    }
+                    Message::new(BAD, [0; 4])
+                }
+            },
+            _ => Message::new(BAD, [0; 4]),
+        };
+        // Capabilities that nothing takes.
+        if !attaching {
+            for slot in m.slots.into_iter().filter(|&s| s != NO_SLOT) {
+                let _ = delete(u64::from(slot));
+            }
         }
-        _ => Message::new(BAD, [0; 4]),
-    };
-    let _ = reply(answer, &said);
+        if got.badge == 0 {
+            *owed &= !BIT_CALL;
+        }
+        if m.called() {
+            let _ = reply(answer, &said);
+        }
+    }
     true
 }
 

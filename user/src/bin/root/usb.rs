@@ -1,6 +1,7 @@
-//! USB (`docs/design-usb.md` 3.2 and 4.2 (2), stage U4): the root task claims a
-//! controller, starts `xhci` on it and reads the device list. It binds nothing
-//! yet; the class drivers come with stage U5 and a restart with stage U6.
+//! USB (`docs/design-usb.md` 3.2 and 4.2 (2), stages U4 and U5): the root task
+//! claims a controller, starts `xhci` on it and reads the device list. A stick
+//! on the port it names is bound and read (`usbdisk`); nothing on another port
+//! is driven. A restart comes with stage U6.
 
 use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
 use user::link::usb::{
@@ -15,6 +16,9 @@ use user::{
 };
 
 use super::{give, start_on, Boot};
+
+#[path = "usbdisk.rs"]
+mod disk;
 
 /// A serial bus controller for USB with the xHCI programming interface.
 const CLASS: u32 = 0x0c_0330;
@@ -119,22 +123,26 @@ pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     let child = start_on(boot, "xhci", pages as u64, &gives, XHCI_PAGES, DEEP_STACK_PAGES, &mut |_| {})
         .ok_or("xhci did not start")?;
     let _ = delete(tell);
+    let xhci = Xhci { service, doorbell, bell };
     let result = domain_notify(child, changed, BIT_ENDED)
         .map_err(|_| "could not ask to be told of xhci's end")
-        .and_then(|()| LISTS.with(wake, |lists| follow(&Xhci { service, doorbell }, changed, lists)));
+        .and_then(|()| LISTS.with(wake, |lists| follow(boot, &xhci, changed, lists)));
     // Given up: `xhci` does not keep the controller. A restart comes with U6.
     let _ = domain_end(child);
     result
 }
 
 /// Follows the device list; returns only when `xhci` is given up.
-fn follow(xhci: &Xhci, changed: u64, lists: &mut Lists) -> Result<(), &'static str> {
+fn follow(boot: &Boot, xhci: &Xhci, changed: u64, lists: &mut Lists) -> Result<(), &'static str> {
     let mut listed = List { lists, count: 0, since: clock(), lines: 0 };
     let mut deadline = clock().saturating_add(FIRST_NS);
     // Whether the last reading was of one list; and, while the idleness of
     // `xhci` is measured, what it said when the measurement began.
     let mut whole = false;
     let mut before: Option<([u64; 4], u64)> = None;
+    // The stick that is served, and whether one has been.
+    let mut served: Option<disk::Running> = None;
+    let mut tested = false;
     loop {
         let bits = match wait_until(changed, 0, deadline) {
             Ok(bits) => Some(bits),
@@ -165,6 +173,17 @@ fn follow(xhci: &Xhci, changed: u64, lists: &mut Lists) -> Result<(), &'static s
         }
         before = None;
         whole = listed.refresh(xhci)?;
+        if whole {
+            let records = &listed.lists.printed[..listed.count];
+            if let Some(running) = served.take_if(|r| !has(records, r.generation)) {
+                disk::left(xhci, running)?;
+            }
+            let there = records.iter().map(|&w| Record::from_words(w));
+            if !tested && there.into_iter().any(|r| r.port == disk::DISK_PORT && r.verdict == verdict::STORAGE) {
+                tested = true;
+                served = disk::test(boot, xhci)?;
+            }
+        }
         deadline = clock().saturating_add(QUIET_NS);
     }
 }
@@ -173,16 +192,28 @@ fn follow(xhci: &Xhci, changed: u64, lists: &mut Lists) -> Result<(), &'static s
 struct Xhci {
     service: u64,
     doorbell: u64,
+    /// `xhci`'s notification, to make a class driver's doorbell from.
+    bell: u64,
 }
 
 impl Xhci {
     /// `xhci` sleeps on a notification: it is told that a call follows.
     fn call(&self, label: u32, word: u64) -> Result<Message, &'static str> {
+        let answer = self.call3(label, [word, 0, 0])?;
+        if answer.label == OK || (label == LIST && answer.label == END) {
+            Ok(answer)
+        } else {
+            Err("xhci refused a call")
+        }
+    }
+
+    /// A call with up to three words, whatever it is answered with.
+    fn call3(&self, label: u32, words: [u64; 3]) -> Result<Message, &'static str> {
         let ask = || {
             signal(self.doorbell).map_err(|_| "could not ring xhci")?;
             Ok::<_, &'static str>(call(
                 self.service,
-                &Message::new(label, [word, 0, 0, 0]),
+                &Message::new(label, [words[0], words[1], words[2], 0]),
                 0,
                 clock().saturating_add(CALL_NS),
             ))
@@ -193,11 +224,7 @@ impl Xhci {
             answer => answer,
         }
         .map_err(|_| "xhci does not answer")?;
-        if answer.label == OK || (label == LIST && answer.label == END) {
-            Ok(answer)
-        } else {
-            Err("xhci refused a call")
-        }
+        Ok(answer)
     }
 }
 
@@ -280,6 +307,9 @@ impl List<'_> {
             let record = Record::from_words(self.lists.read[n]);
             if !has(&self.lists.printed[..self.count], record.generation) && self.line() {
                 print(&record);
+                if record.verdict == verdict::STORAGE && record.port != disk::DISK_PORT {
+                    println!("root: usb: port {}: a stick on a port that is not named; never driven", record.port);
+                }
             }
         }
         if count == 0 && self.line() {

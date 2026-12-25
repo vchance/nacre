@@ -243,6 +243,27 @@ kernel feature `usb`, and of the device list `LIST` and `STATS` (`user::link::us
 - No strings are read from devices, so none reaches a log.
 - Boot lines `x86-usb-list`, `x86-usb-list-nec` and, with no message interrupt, `x86-usb-list-timer` (daily).
 
+### 4.4 What U5 built
+
+`BIND` and `UNBIND`, the pipe session (`user/src/bin/xhci/sessions.rs`, `user::link::usb`), the program `usbdisk`,
+and the root task's test of one stick (`user/src/bin/root/usbdisk.rs`).
+
+- **The session.** The class driver lays out a ring (32 requests, 64 answers, 2 pages) and two pools of 128 KiB,
+  signals its doorbell and calls `ATTACH`. `xhci` maps the pools for the controller, the second read-only, each
+  in 2 MiB of its own, and checks that each object holds what was claimed. `Bus` checks endpoints and ranges;
+  `xhci` checks that a range is inside its pool.
+- **Time limits.** `IN` and `OUT` are `Bus`'s. A late `CONTROL` is cancelled by `xhci`, and then answered with a
+  time-out; a `CLEAR` (which has 3 s at least), or a cancel that does not end within 1 s, resets the device.
+- **Three sessions, not four**: a program has 32 capability places and a session takes 4.
+- **Only a stick on a named port is served**, which is stricter than 5.2: the root task names the SuperSpeed port
+  of the second connector until the boot options of U9 exist.
+- **A client's request** may be `MAX_TRANSFER`: `usbdisk` reads it in pieces of 64 KiB, all within one call's
+  40 s. A call that uses that up gives the disk up, as the block session's `TIMEOUT` says.
+- **Two copies.** A stick's data goes from the pool to `usbdisk`'s buffer and from there to the client's.
+- **Not covered:** a class driver that takes its pool away while a transfer is on it makes the controller's write
+  fault. On QEMU that is a recorded fault; on a real controller it may be a host system error.
+- Boot lines `x86-usb-read`, `x86-usb-read-nec` and `x86-usb-pull` (daily).
+
 ## 5. Security
 
 ### 5.1 A hostile device

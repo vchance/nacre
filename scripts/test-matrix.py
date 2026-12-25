@@ -2175,6 +2175,167 @@ USB_LISTED = [
 ]
 
 
+# The disk of the stick lines (stage U5): 8 MiB and a few sectors, so that its
+# end is not at a multiple of a request.
+USB_SECTORS = 16389
+# What the unnamed stick's traffic may not have, and the named one's may only:
+# TEST UNIT READY, REQUEST SENSE, INQUIRY, MODE SENSE (6), START STOP UNIT,
+# READ CAPACITY (10), READ (10), READ (16) and SERVICE ACTION IN (16). No write.
+USB_COMMANDS = {0x00, 0x03, 0x12, 0x1a, 0x1b, 0x25, 0x28, 0x88, 0x9e}
+
+
+def usb_sector(sector):
+    """A sector of the stick's image, as `root/usbdisk.rs` expects it."""
+    base = sector * 0x9e3779b1
+    return struct.pack("<128I", *(((base ^ (k * 0x01000193 + (sector >> 7))) & 0xffffffff) for k in range(128)))
+
+
+def usb_commands(capture):
+    """The SCSI commands of a `pcap=` file of a QEMU USB device: the first byte
+    of each command block wrapper sent to it."""
+    with open(capture, "rb") as f:
+        data = f.read()
+    order = "<" if data[:4] in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    found, at = [], 24
+    while at + 16 <= len(data):
+        length = struct.unpack(order + "I", data[at + 8:at + 12])[0]
+        record = data[at + 16:at + 16 + length]
+        at += 16 + length
+        # The 64 bytes of the usbmon header, then what was sent.
+        if len(record) == 64 + 31 and record[64:68] == b"USBC":
+            found.append(record[64 + 15])
+    return found
+
+
+def usb_disk_machine(name, model, note, pull=False):
+    """docs/design-usb.md stage U5: `usbdisk` reads a stick. The controller of
+    `model` at 00:03.0 has the stick on its second connector, which the root
+    task names, and on its first one a stick that no one may drive; the boot
+    stick is on the other controller. With `pull` the named stick is large and
+    reads as zeros, and is pulled while it is read."""
+    command = [
+        "qemu-system-x86_64", "-machine", "q35", "-smp", "4", "-m", "256M",
+        "-nographic", "-net", "none", "-no-reboot",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={firmware()}",
+        "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
+        "-device", "intel-iommu,intremap=on",
+        "-device", f"{model},id=usb,addr=3",
+        "-device", "qemu-xhci,id=boot,addr=4",
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={usb_file(STICK)}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-blockdev", "driver=null-co,node-name=other,size=1048576,read-zeroes=on",
+    ]
+    return dict(name=name, command=command, cores=4, ram=256, supported=True, note=note,
+                usb=True, runner=run_usb_disk, variants=False, clock=2, pull=pull)
+
+
+def run_usb_disk(machine, name, log, timeout):
+    """Boots, follows what the root task prints and checks it, pulls the stick
+    through the monitor, then looks at the image and the two captures."""
+    problems = []
+    pull = machine["pull"]
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    image = os.path.join(OUT, f"usb-disk-{name}.img")
+    named, unnamed = (os.path.join(OUT, f"usb-{n}-{name}.pcap") for n in ("named", "unnamed"))
+    command = list(machine["command"])
+    checksum = None
+    if pull:
+        command += ["-blockdev", f"driver=null-co,node-name=disk,size={1 << 30},read-zeroes=on"]
+    else:
+        content = b"".join(usb_sector(n) for n in range(USB_SECTORS))
+        with open(image, "wb") as f:
+            f.write(content)
+        checksum = binascii.crc32(content)
+        command += ["-blockdev", f"driver=file,node-name=disk,filename={image}"]
+    command += [
+        "-device", f"usb-storage,id=o1,drive=other,bus=usb.0,port=1,pcap={unnamed}",
+        "-device", f"usb-storage,id=s1,drive=disk,bus=usb.0,port=2,pcap={named}",
+    ]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def until(pattern, count=1):
+                while True:
+                    text = log_text(log)
+                    # Whole lines only: `$` also matches in the middle of one
+                    # that is still being printed.
+                    found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
+                    if len(found) >= count:
+                        return found
+                    stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk): WRONG.*$", text, re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no '{pattern}' ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            monitor = Monitor(path, process)
+            gone = r"^root: usb: port 2 device (\d+): gone$"
+            listed = r"^root: usb: port 2 device (\d+): .*: storage, bound"
+            if pull:
+                until(r"^root: usbdisk: at block \d+$")
+                monitor.command("device_del s1")
+                until(r"^root: usbdisk: the stick left at block \d+: two clients were told GONE, \d+ ms apart$")
+                until(r"^root: usbdisk: ended with the stick gone$")
+                until(gone)
+                # The controller's program goes on: the stick is listed anew.
+                before = len(until(listed))
+                monitor.command("device_add usb-storage,id=s2,drive=disk,bus=usb.0,port=2")
+                until(listed, before + 1)
+                until(r"xhci idle: .* 0 DMA faults", 1)
+            else:
+                until(r"^root: usbdisk: done$")
+                monitor.command("device_del s1")
+                until(r"^usbdisk: the stick is gone$")
+                until(r"^root: usbdisk: ended with the stick gone$")
+                until(gone)
+            until(r"xhci idle: .*$")
+            text = log_text(log)
+            faults = re.findall(r"xhci idle: .* (\d+) DMA faults", text)
+            if not pull:
+                # The stick and its driver are gone: nothing is left to do.
+                wakes = re.findall(r"xhci idle: woke (\d+) times", text)
+                if not wakes or int(wakes[-1]) > 3:
+                    problems.append(f"xhci not idle at the end: woke {wakes} times")
+            if not faults or any(int(n) for n in faults):
+                problems.append(f"DMA faults: {faults}")
+            expected = ["root: usb: port 1: a stick on a port that is not named; never driven",
+                        "root: usbdisk: a session that does wrong is refused"]
+            if not pull:
+                expected += [
+                    f"root: usbdisk: read {USB_SECTORS} blocks, crc32 {checksum:08x};",
+                    "root: usbdisk: reads of 2 MiB in one request are the file's",
+                    "root: usbdisk: reads of odd sizes, at the end and vectored are the file's",
+                    "root: usbdisk: reads past the end are refused",
+                    "root: usbdisk: writes are refused",
+                    "root: usbdisk: two clients each read their own",
+                    "root: usbdisk: a second driver was told to ask again",
+                ]
+            problems += expect_lines(text, expected)
+            speed = re.search(r"^root: usbdisk: speed, one client: (.*)$", text, re.MULTILINE)
+            if speed:
+                machine["bench_note"] = "EMULATION (QEMU, TCG): " + speed.group(1)
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    if not pull:
+        with open(image, "rb") as f:
+            if binascii.crc32(f.read()) != checksum:
+                problems.append("the image was written")
+    try:
+        sent, others = usb_commands(named), usb_commands(unnamed)
+        if 0x28 not in sent or set(sent) - USB_COMMANDS:
+            problems.append(f"commands to the stick: {sorted(set(sent))}")
+        if others:
+            problems.append(f"the stick on the unnamed port was driven: {sorted(set(others))}")
+    except OSError as error:
+        problems.append(f"no capture: {error}")
+    return log_text(log), problems
+
+
 def usb_machine(name, model, note, remap=True):
     """docs/design-usb.md stage U4: the kernel that embeds `xhci` alone, on a
     PC with two controllers. The one of `model` at 00:03.0, the lower address,
@@ -2217,7 +2378,9 @@ def run_usb(machine, name, log, timeout):
                 """The matches of `pattern`, once there are `count` of them."""
                 while True:
                     text = log_text(log)
-                    found = re.findall(pattern, text, re.MULTILINE)
+                    # Whole lines only: `$` also matches in the middle of one
+                    # that is still being printed.
+                    found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
                     if len(found) >= count:
                         return found
                     stop = PANIC.search(text) or re.search(r"^root: WRONG.*$|^xhci: WRONG.*$", text, re.MULTILINE)
@@ -5381,7 +5544,10 @@ def main():
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
                   usb_machine("x86-usb-list-nec", "nec-usb-xhci", "the same on QEMU's NEC controller"),
-                  usb_machine("x86-usb-list-timer", "qemu-xhci", "the same with no message interrupt", remap=False)]
+                  usb_machine("x86-usb-list-timer", "qemu-xhci", "the same with no message interrupt", remap=False),
+                  usb_disk_machine("x86-usb-read", "qemu-xhci", "a USB stick read whole and at its end; another never driven"),
+                  usb_disk_machine("x86-usb-read-nec", "nec-usb-xhci", "the same on QEMU's NEC controller"),
+                  usb_disk_machine("x86-usb-pull", "qemu-xhci", "a stick pulled in the middle of a read", pull=True)]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

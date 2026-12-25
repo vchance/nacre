@@ -110,6 +110,9 @@ pub enum Outcome {
     Gone,
 }
 
+/// The shortest [`CopyDevice::poll_ns`].
+pub const POLL_LEAST_NS: u64 = 10_000_000;
+
 /// Why [`serve_copying`] returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ended {
@@ -117,6 +120,11 @@ pub enum Ended {
     ShutDown,
     /// The device left ([`Outcome::Gone`], [`CopyDevice::departed`]). No
     /// session is left.
+    ///
+    /// A caller that is queued is answered `GONE` by the kernel only when the
+    /// last capability with `RECEIVE` on the endpoint goes. So the driver ends
+    /// after this, and whoever started it keeps no such capability (or deletes
+    /// it when the driver ends): else clients wait out their own deadlines.
     Gone,
 }
 
@@ -186,6 +194,8 @@ pub trait CopyDevice {
     }
     /// How often to ask [`CopyDevice::departed`] while no client calls; `None`,
     /// never. A driver whose device can leave says how long it may go unnoticed.
+    /// Less than [`POLL_LEAST_NS`], 0 too, is taken as that: the loop does not
+    /// spin.
     fn poll_ns(&self) -> Option<u64> {
         None
     }
@@ -581,7 +591,8 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
             }
             return Ok(Ended::Gone);
         }
-        let deadline = backing.poll_ns().map_or(NEVER, |ns| crate::clock().saturating_add(ns));
+        let deadline =
+            backing.poll_ns().map_or(NEVER, |ns| crate::clock().saturating_add(ns.max(POLL_LEAST_NS)));
         let incoming = match receive(clients, answer_slot, 1, deadline) {
             Ok(incoming) => incoming,
             Err(Error::TimedOut) => continue,

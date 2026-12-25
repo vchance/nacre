@@ -294,10 +294,17 @@ impl<P: Pipe> Disk<P> {
     }
 
     fn times(&mut self) -> Times {
+        self.times_within(CALL_BUDGET_NS)
+    }
+
+    /// The limits of a call that may take `budget`, [`CALL_BUDGET_NS`] at
+    /// most: no command is sent once less than the recovery's reserve is left.
+    fn times_within(&mut self, budget: u64) -> Times {
         let now = self.pipe.now_ns();
+        let budget = budget.min(CALL_BUDGET_NS);
         Times {
-            command: now.saturating_add(CALL_BUDGET_NS - RECOVERY_RESERVE_NS),
-            end: now.saturating_add(CALL_BUDGET_NS),
+            command: now.saturating_add(budget.saturating_sub(RECOVERY_RESERVE_NS)),
+            end: now.saturating_add(budget),
         }
     }
 
@@ -809,18 +816,26 @@ impl<P: Pipe> Disk<P> {
 
     /// Reads whole blocks from `block`. On an error the buffer holds zeros.
     pub fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), Error> {
-        let result = self.read_into(block, buffer);
+        self.read_within(block, buffer, CALL_BUDGET_NS)
+    }
+
+    /// As [`Disk::read`], as part of a call that has `budget_ns` left: a
+    /// caller that moves more than one buffer for one client shares one budget
+    /// between them. With no more than [`RECOVERY_RESERVE_NS`] left nothing is
+    /// sent, and the answer is [`Error::TimedOut`].
+    pub fn read_within(&mut self, block: u64, buffer: &mut [u8], budget_ns: u64) -> Result<(), Error> {
+        let result = self.read_into(block, buffer, budget_ns);
         if result.is_err() {
             buffer.fill(0);
         }
         result
     }
 
-    fn read_into(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), Error> {
+    fn read_into(&mut self, block: u64, buffer: &mut [u8], budget: u64) -> Result<(), Error> {
         let info = self.running()?;
         let (_, chunk) = self.span(info, block, buffer.len())?;
         let size = info.block_size as usize;
-        let times = self.times();
+        let times = self.times_within(budget);
         let mut at = block;
         for part in buffer.chunks_mut(chunk) {
             let count = (part.len() / size) as u32;
