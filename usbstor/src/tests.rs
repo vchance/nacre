@@ -17,6 +17,20 @@ fn disk() -> Disk<Fake> {
     started(Fake::one(512, 64))
 }
 
+#[test]
+fn a_read_with_part_of_a_budget_ends_in_it_and_sends_nothing_without_one() {
+    let mut d = disk();
+    let mut block = [0; 512];
+    let sent = d.pipe().clock;
+    for budget in [0, RECOVERY_RESERVE_NS] {
+        assert_eq!(d.read_within(0, &mut block, budget), Err(Error::TimedOut), "{budget}");
+        assert_eq!(d.pipe().clock, sent, "a command was sent with no time for it");
+    }
+    d.read_within(0, &mut block, RECOVERY_RESERVE_NS + 1_000_000_000).unwrap();
+    // More than a call's budget is that budget.
+    d.read_within(1, &mut block, u64::MAX).unwrap();
+}
+
 /// Reads `blocks` blocks from `block` and compares them with the medium.
 fn reads(disk: &mut Disk<Fake>, block: u64, blocks: usize) {
     let size = disk.info().unwrap().block_size as usize;
