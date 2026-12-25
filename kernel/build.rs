@@ -147,6 +147,10 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     ] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
     }
+    // What else decides what the programs are built from, and with.
+    for file in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
+        println!("cargo:rerun-if-changed={}", root.join(file).display());
+    }
 }
 
 /// `nacre-fat`'s feature `own-volume` lets a program replace a file, and

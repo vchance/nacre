@@ -2369,6 +2369,8 @@ USB_WRITES = [(300, 8, 1), (0, 1, 2), (USB_SECTORS // 2, 1, 3), (USB_SECTORS - 1
 # The disk of the line that pulls the stick, and what it writes over and over.
 USB_PULL_SECTORS = 16393
 USB_PULL_FIRST, USB_PULL_COUNT = 8192, 4096
+# The sector without which the test writes nothing (`root/usbwrite.rs`).
+USB_SIGNATURE_SECTOR, USB_SIGNATURE = 12600, b"NACRE usbwrite: this test stick may be overwritten"
 
 
 def build_usbwrite():
@@ -2408,7 +2410,11 @@ def run_usb_write(machine, name, log, timeout):
         with contextlib.suppress(FileNotFoundError):
             os.remove(capture)
     sectors = USB_PULL_SECTORS if what == "pull" else USB_SECTORS
-    content = b"".join(usb_sector(n) for n in range(sectors))
+    content = bytearray(b"".join(usb_sector(n) for n in range(sectors)))
+    if what != "unsigned":
+        at = USB_SIGNATURE_SECTOR * SECTOR
+        content[at:at + SECTOR] = USB_SIGNATURE.ljust(SECTOR, b"\0")
+    content = bytes(content)
     with open(image, "wb") as f:
         f.write(content)
     disk = f"driver=file,filename={image}"
@@ -2450,7 +2456,14 @@ def run_usb_write(machine, name, log, timeout):
             monitor = Monitor(path, process)
             if what == "pull":
                 until(r"^root: usbwrite: round 3 flushed$")
-                time.sleep(0.5)
+                # The next round's first sector is in the image: the write
+                # that carries it is under way.
+                at, begun = USB_PULL_FIRST * SECTOR, usb_written(USB_PULL_FIRST, 104)
+                with open(image, "rb", buffering=0) as f:
+                    while os.pread(f.fileno(), SECTOR, at) != begun:
+                        if process.poll() is not None or time.monotonic() > deadline:
+                            raise OSError("round 4 did not reach the image")
+                        time.sleep(0.01)
                 monitor.command("device_del s1")
             until(r"^root: usbdisk: done$")
             if what == "flush":
@@ -2480,6 +2493,7 @@ def run_usb_write(machine, name, log, timeout):
                 "protect": ["usbdisk: 16389 blocks of 512 bytes, write protected",
                             "root: usbdisk: writes are refused",
                             "root: usbwrite: the stick is write protected: every write and flush is refused"],
+                "unsigned": ["root: usbwrite: the stick has no test signature: nothing is written"],
                 "flush": ["root: usbwrite: a flush the stick failed was answered",
                           "usbdisk: writes may be lost; the disk is given up"],
                 "pull": ["root: usbwrite: the stick left in round "],
@@ -2497,7 +2511,7 @@ def run_usb_write(machine, name, log, timeout):
         for n in range(first, first + count):
             expected[n * SECTOR:(n + 1) * SECTOR] = usb_written(n, tag)
 
-    for first, count, tag in {"write": USB_WRITES, "protect": [], "flush": USB_WRITES[:1],
+    for first, count, tag in {"write": USB_WRITES, "protect": [], "unsigned": [], "flush": USB_WRITES[:1],
                               "pull": USB_WRITES[:1]}[what]:
         put(first, count, tag)
     # Rounds whose flush was answered: their data is on the stick. In the round
@@ -2524,7 +2538,7 @@ def run_usb_write(machine, name, log, timeout):
             problems.append(f"the image differs in {len(wrong)} sectors, first {wrong[:5]}")
     try:
         sent, others = usb_commands(named), usb_commands(unnamed)
-        allowed = USB_COMMANDS if what == "protect" else USB_COMMANDS | {USB_WRITE_COMMAND, USB_SYNC_COMMAND}
+        allowed = USB_COMMANDS if what in ("protect", "unsigned") else USB_COMMANDS | {USB_WRITE_COMMAND, USB_SYNC_COMMAND}
         if 0x28 not in sent or set(sent) - allowed:
             problems.append(f"commands to the stick: {sorted(set(sent))}")
         if others:
@@ -2533,7 +2547,7 @@ def run_usb_write(machine, name, log, timeout):
         writes, syncs = sent.count(USB_WRITE_COMMAND), sent.count(USB_SYNC_COMMAND)
         pieces = sum(-(-count // 128) for _, count, _ in USB_WRITES)
         # The one `SYNCHRONIZE CACHE` before the first write, and each `FLUSH`.
-        wanted = {"write": (pieces, 4), "protect": (0, 0), "flush": (1, 2)}
+        wanted = {"write": (pieces, 4), "protect": (0, 0), "unsigned": (0, 0), "flush": (1, 2)}
         if what in wanted and (writes, syncs) != wanted[what]:
             problems.append(f"{writes} writes and {syncs} flushes sent, not {wanted[what]}")
         if what == "pull" and not 1 + 32 * flushed < writes <= 1 + 32 * (flushed + 1):
@@ -5912,6 +5926,8 @@ def main():
                   usb_restart_machine("off", "a stick whose driver keeps ending turns its port off"),
                   usb_write_machine("x86-usb-write", "write", "one client writes a stick, another may not; the image compared"),
                   usb_write_machine("x86-usb-write-protect", "protect", "a write-protected stick"),
+                  usb_write_machine("x86-usb-write-unsigned", "unsigned",
+                                    "a stick without the test's signature is not written"),
                   usb_write_machine("x86-usb-write-flush", "flush", "a stick whose flush fails is never answered OK"),
                   usb_write_machine("x86-usb-write-pull", "pull", "a stick pulled in the middle of a write")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.

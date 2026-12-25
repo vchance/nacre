@@ -612,6 +612,13 @@ build has the program: `scripts/test-matrix.py` refuses any other kernel that ho
   cut: the host keeps what was written and not flushed. The loss of unflushed writes is what
   `fat/tests/power.rs` covers.
 
+**Rules for the join**, from how `usbdisk` serves a call (7.6):
+
+- After a call that timed out, a client does not touch its buffer until a new `OPEN` has succeeded: the driver
+  may still be copying from it or into it.
+- The 45 s a client waits for an answer also cover the time the call waits behind other clients' calls, and the
+  40 s of `usbdisk` do not. So `usbfat` is to be the only client of a stick that may be written.
+
 To join with `usbdisk`:
 
 - Serve the same block session, with flush answered only when `SYNCHRONIZE CACHE` is done. **Done** (7.6).
@@ -650,8 +657,9 @@ was still waking (`usbstor`, "What common sticks do wrong").
 **`FLUSH`** is `OK` only after `SYNCHRONIZE CACHE` passed. A stick without it answers `UNSUPPORTED`; its `INFO`
 still has the flush flag, which says that the call is taken. `usbfat` flushes before it writes anything, and so
 refuses such a stick. **A write-protected stick** says so in `INFO` to every client. **Writes that may be lost**
-(a flush that failed with writes waiting, a command whose end is not known) end `usbdisk` after the call that
-found it: the clients get `GONE`, the next instance resets the stick, and the supervisor counts it (6.5).
+(a flush that failed with writes waiting, a command whose end is not known), whether a write, a flush or a read
+found it, and **a transport fault under a `WRITE`**, in its command, data or status, end `usbdisk` after the call
+in hand. A read that finds such a loss is answered `GONE`, not with what may be old data. Then the clients get `GONE`, the next instance resets the stick, and the supervisor counts it (6.5).
 
 **What is on the stick.** Nothing is durable before a `FLUSH` that answered `OK`.
 
@@ -665,7 +673,8 @@ found it: the clients get `GONE`, the next instance resets the stick, and the su
 | `AGAIN` for a vectored write | The extents before the one named; it and those after it were not begun |
 | `usbdisk` or `xhci` started again | Nothing is written again |
 
-Boot lines (daily): `x86-usb-write` (the image compared byte for byte), `-protect`, `-flush` (QEMU's `blkdebug`
+Boot lines (daily): `x86-usb-write` (the image compared byte for byte), `-protect`, `-unsigned` (the root task's
+test overwrites the stick, so it writes nothing unless sector 12600 says that it may), `-flush` (QEMU's `blkdebug`
 fails the flush) and `-pull` (in the middle of a 2 MiB write, held to 2 MiB/s).
 
 ## 8. Tests

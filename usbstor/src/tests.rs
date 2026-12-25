@@ -1632,3 +1632,104 @@ mod writes {
         assert!(d.pipe().clock - before <= CALL_BUDGET_NS);
     }
 }
+
+/// From the review of the write path: large blocks, and fake sticks with faults
+/// taken at random.
+#[cfg(feature = "write")]
+mod review {
+    use super::*;
+    use crate::{Flushed, FromError, Outcome, WriteError};
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn a_transport_fault_under_a_write_is_told() {
+        for (fault, broke) in [(Fault::CbwStall, true), (Fault::DataHang, true), (Fault::CswTag, true), (Fault::Sense(3, 0xc, 0), false)] {
+            let mut d = started(Fake::one(512, 64));
+            d.write(0, &[1; 512]).unwrap();
+            assert!(!d.write_broke());
+            d.pipe().fault(opcode::WRITE_10, fault);
+            assert!(d.write(1, &[2; 512]).is_err());
+            assert_eq!(d.write_broke(), broke);
+            d.start().unwrap();
+            assert!(!d.write_broke());
+        }
+    }
+
+    #[test]
+    fn rv_4096_pieces() {
+        let mut fake = Fake::one(4096, 64);
+        fake.max = 65536;
+        let mut d = started(fake);
+        let data: Vec<u8> = (0..40 * 4096usize).map(|i| (i * 7 % 253) as u8).collect();
+        let mut bounce = vec![0xee; 65536];
+        let by = d.pipe().clock + CALL_BUDGET_NS;
+        let before = d.pipe().view(0).to_vec();
+        d.write_from(24, data.len(), &mut bounce, by, |at, p| { p.copy_from_slice(&data[at..at + p.len()]); true }).unwrap();
+        let after = d.pipe().view(0).to_vec();
+        assert!(after[24 * 4096..] == data[..] && after[..24 * 4096] == before[..24 * 4096]);
+        assert_eq!(count(&mut d, opcode::WRITE_10), 3);
+        let r = d.write_from(63, 8192, &mut bounce, by, |_, _| true);
+        assert!(matches!(r, Err(FromError::Write(WriteError { outcome: Outcome::NotDone, .. }))));
+    }
+
+    #[test]
+    fn rv_random() {
+        let mut s = 0x1234_5678_9abc_def1u64;
+        let mut rnd = move |n: u64| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s >> 11) % n };
+        let (mut done, mut oks) = (0u32, 0u32);
+        for _ in 0..60_000 {
+            let size = if rnd(2) == 0 { 512usize } else { 4096 };
+            let mut fake = Fake::one(size as u32, 48);
+            fake.max = 4 * 4096;
+            fake.reset_stalls = rnd(4) == 0;
+            fake.reset_attention = rnd(3) == 0;
+            fake.synchronize = rnd(8) != 0;
+            let mut d = started(fake);
+            let mut model = d.pipe().view(0).to_vec();
+            let mut sure = [true; 48];
+            let mut bounce = vec![0; 2 * 4096];
+            for step in 0..12u8 {
+                if rnd(4) == 0 {
+                    let op = [opcode::WRITE_10, opcode::READ_10, opcode::SYNCHRONIZE_CACHE_10, opcode::REQUEST_SENSE][rnd(4) as usize];
+                    let n = size * rnd(3) as usize + rnd(2) as usize * 100;
+                    let f = [Fault::CbwStall, Fault::CbwHang, Fault::Short(n), Fault::DataStall(n), Fault::DataStallNoResidue(n),
+                        Fault::Residue(size as u32), Fault::ShortNoResidue(n), Fault::DataHang, Fault::CswHang, Fault::CswStall(1), Fault::CswStall(2),
+                        Fault::CswEmpty(1), Fault::CswTag, Fault::CswStatus(2), Fault::Sense(3, 0xc, 0), Fault::Sense(2, 4, 1), Fault::Sense(5, 0x20, 0),
+                        Fault::Sense(6, 0x28, 0), Fault::Sense(6, 0x29, 0), Fault::Sense(0, 0, 0), Fault::Asleep(n), Fault::Partial(n, 3, 0xc),
+                        Fault::GoneAtData, Fault::GoneAtStatus, Fault::Deferred(3, 0xc), Fault::Late][rnd(26) as usize];
+                    d.pipe().fault(op, f);
+                }
+                let first = rnd(48) as usize;
+                let blocks = 1 + rnd((48 - first).min(9) as u64) as usize;
+                match rnd(5) {
+                    0 | 1 => {
+                        let data = vec![step ^ 0x80 | 1; blocks * size];
+                        let by = d.pipe().clock + CALL_BUDGET_NS;
+                        let r = d.write_from(first as u64, data.len(), &mut bounce, by, |at, p| { p.copy_from_slice(&data[at..at + p.len()]); true });
+                        match r {
+                            Ok(()) => {
+                                oks += 1;
+                                model[first * size..(first + blocks) * size].copy_from_slice(&data);
+                                sure[first..first + blocks].fill(true);
+                            }
+                            Err(_) => sure[first..first + blocks].fill(false),
+                        }
+                    }
+                    2 | 3 => { let mut b = vec![0; blocks * size]; let _ = d.read(first as u64, &mut b); }
+                    _ => if d.flush() == Ok(Flushed::Done) {
+                        done += 1;
+                        let m = d.pipe().medium(0).to_vec();
+                        for b in 0..48 { if sure[b] {
+                            assert!(m[b * size..(b + 1) * size] == model[b * size..(b + 1) * size], "block {b} is not what was answered OK");
+                        } }
+                    }
+                }
+                // A disk that ended takes nothing more.
+                if d.info().is_none() { break; }
+            }
+        }
+        // The faults leave enough to have looked at.
+        assert!(done > 1000 && oks > 1000, "{done} flushes, {oks} writes");
+    }
+}

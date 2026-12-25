@@ -21,6 +21,10 @@ const PULL_BLOCKS: u64 = 16393;
 const PULL_FIRST: u64 = 8192;
 const PULL_COUNT: u64 = 4096;
 const ROUNDS: u64 = 200;
+/// The sector where the script says that a stick may be overwritten, and what
+/// it says there. Nothing else reads or writes the sector.
+const SIGNATURE_SECTOR: u64 = 12600;
+const SIGNATURE: &[u8] = b"NACRE usbwrite: this test stick may be overwritten";
 /// A buffer that is taken away under a write.
 const LOST_AT: usize = 0x4000_e800_0000;
 
@@ -225,6 +229,19 @@ pub(super) fn run(running: &Running, big: u64) -> Result<(), &'static str> {
     expect(WRITER_BADGE != nacre_blk::CLIENT_BADGE, "the writer's badge")?;
     let both = Both { running, writer, other, size };
     expect(open(writer, LARGE_PAGES as u64, big) == answer::OK, "OPEN of the client that may write")?;
+    // Before anything is sent that could write: this overwrites the stick.
+    expect(
+        ask(writer, op::READ, [SIGNATURE_SECTOR / (size / 512), 1, 0, 0]) == answer::OK,
+        "the test signature could not be read",
+    )?;
+    let signed = SIGNATURE.iter().enumerate().all(|(i, &byte)| {
+        // SAFETY: the block just read into this program's own buffer.
+        unsafe { ((LARGE_AT + i) as *const u8).read_volatile() == byte }
+    });
+    if !signed {
+        println!("root: usbwrite: the stick has no test signature: nothing is written");
+        return Ok(());
+    }
     if flags(writer)? & REFUSED == REFUSED {
         refused(writer, LARGE_AT, 300, size)?;
         refused(other, FIRST_AT, 300, size)?;

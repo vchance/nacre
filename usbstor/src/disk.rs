@@ -254,6 +254,9 @@ pub struct Disk<P> {
     /// Writes were lost, and the caller has not taken the mark.
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     lost: bool,
+    /// The transport failed under a `WRITE` since the last start.
+    #[cfg(feature = "write")]
+    write_broke: bool,
     /// Writes were lost since the last start.
     #[cfg_attr(not(feature = "write"), allow(dead_code))]
     tainted: bool,
@@ -285,6 +288,8 @@ impl<P: Pipe> Disk<P> {
             reset: false,
             dirty: false,
             lost: false,
+            #[cfg(feature = "write")]
+            write_broke: false,
             tainted: false,
             wrong_residue: false,
             residue: 0,
@@ -356,6 +361,15 @@ impl<P: Pipe> Disk<P> {
     #[cfg(feature = "write")]
     pub fn lost_writes(&self) -> bool {
         self.lost
+    }
+
+    /// Whether the transport failed under a `WRITE` since the last start:
+    /// under its command, its data or its status, whether or not anything can
+    /// have reached the medium. A caller that has told its client that the
+    /// write failed should not go on with the same session.
+    #[cfg(feature = "write")]
+    pub fn write_broke(&self) -> bool {
+        self.write_broke
     }
 
     /// Takes the mark, which no start clears. Flushes say
@@ -524,6 +538,10 @@ impl<P: Pipe> Disk<P> {
     /// Writes that were waiting for a flush are marked lost: nothing says the
     /// stick still has them. See [`Disk::take_lost_writes`].
     pub fn start(&mut self) -> Result<Info, Error> {
+        #[cfg(feature = "write")]
+        {
+            self.write_broke = false;
+        }
         if self.dirty {
             self.lost = true;
         }
@@ -1021,6 +1039,7 @@ impl<P: Pipe> Disk<P> {
                     // covers this write too.
                     let marked = self.tainted && matches!(f, Fail::Command(s) if s.deferred);
                     self.dirty |= outcome == Outcome::Unknown && !marked;
+                    self.write_broke |= matches!(f, Fail::Transport { .. });
                     if outcome == Outcome::Unknown && !matches!(f, Fail::Command(_)) {
                         self.lose();
                     }

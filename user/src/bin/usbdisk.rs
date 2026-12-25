@@ -329,7 +329,14 @@ impl Stick {
             // mapped for its whole life and borrowed only here.
             let bounce = unsafe { core::slice::from_raw_parts_mut(BOUNCE_AT as *mut u8, length) };
             let left = deadline.saturating_sub(clock());
-            if let Err(error) = self.disk.read_within(block, bounce, left) {
+            let read = self.disk.read_within(block, bounce, left);
+            // A reset that a read needed can lose writes that no flush has
+            // confirmed. What the read brought may then be the old data.
+            #[cfg(feature = "usb-write")]
+            if self.note_lost() {
+                return Outcome::Gone;
+            }
+            if let Err(error) = read {
                 // The call's budget is used up: `TIMEOUT`, after which, as the
                 // block session has it, the disk is gone.
                 if error == DiskError::TimedOut && deadline.saturating_sub(clock()) <= RECOVERY_RESERVE_NS {
@@ -381,14 +388,24 @@ impl Stick {
         }
     }
 
-    /// Writes that were answered `OK`, or whose end is not known, may not be
-    /// on the stick. This driver serves it no further: the call in hand is
-    /// answered, and then every session ends.
-    fn note_lost(&mut self) {
-        if self.disk.lost_writes() && !self.given_up {
-            println!("usbdisk: writes may be lost; the disk is given up");
-            self.given_up = true;
+    /// Whether this is when the disk is given up for its writes: ones that
+    /// were answered `OK`, or whose end is not known, may not be on the
+    /// stick, or the transport failed under a `WRITE`. This driver serves the
+    /// stick no further: the call in hand is answered, and then every session
+    /// ends.
+    fn note_lost(&mut self) -> bool {
+        if self.given_up {
+            return false;
         }
+        if self.disk.lost_writes() {
+            println!("usbdisk: writes may be lost; the disk is given up");
+        } else if self.disk.write_broke() {
+            println!("usbdisk: the transport failed under a write; the disk is given up");
+        } else {
+            return false;
+        }
+        self.given_up = true;
+        true
     }
 }
 

@@ -94,8 +94,8 @@ pub const FIRST_START_BADGES: [u64; 3] = [CLIENT_BADGE, FIRST_FILES_BADGE, PROBE
 
 /// The badge of the one client of `usbdisk` that may write
 /// (`docs/design-usb.md` 7.6): the report saver's, `usbfat`'s. Only the root
-/// task can make a capability that carries it, and every instance of the
-/// report saver has the same, released between two of them.
+/// task can make a capability that carries it, and gives it to one client at
+/// a time.
 pub const WRITER_BADGE: u64 = client_badge(0x7fff_fffd);
 
 /// Whether a call uses the session's buffer, and so only the client that
