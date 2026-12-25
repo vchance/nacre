@@ -16,11 +16,19 @@ struct Stick {
     lies: bool,
     wrote: bool,
     switched_off: bool,
+    no_flush: bool,
+    /// The answer of the next narrowing is lost.
+    lose_narrow: bool,
+    reads: usize,
+    /// The read of this number fails.
+    fail_read: Option<usize>,
+    /// From the read of this number on, after a write, zeros come back.
+    garble: Option<usize>,
 }
 
 impl Stick {
     fn new(image: Vec<u8>) -> Stick {
-        Stick { mem: Mem::new(image, 512), narrowed: Vec::new(), wide: true, lies: false, wrote: false, switched_off: false }
+        Stick { mem: Mem::new(image, 512), narrowed: Vec::new(), wide: true, lies: false, wrote: false, switched_off: false, no_flush: false, lose_narrow: false, reads: 0, fail_read: None, garble: None }
     }
     fn writes(&self) -> usize {
         self.mem.log.iter().filter(|op| matches!(op, Op::Write(..))).count()
@@ -35,7 +43,15 @@ impl Device for Stick {
         self.mem.blocks()
     }
     fn read(&mut self, block: u64, into: &mut [u8]) -> Result<(), Fault> {
+        let number = self.reads;
+        self.reads += 1;
+        if self.fail_read == Some(number) {
+            return Err(Fault);
+        }
         self.mem.read(block, into)?;
+        if self.wrote && self.garble.is_some_and(|from| number >= from) {
+            into.fill(0);
+        }
         if self.lies && self.wrote && into.starts_with(b"figures") {
             into[0] ^= 1;
         }
@@ -46,6 +62,9 @@ impl Device for Stick {
         self.mem.write(block, from)
     }
     fn flush(&mut self) -> Result<(), Fault> {
+        if self.no_flush {
+            return Err(Fault);
+        }
         self.mem.flush()
     }
 }
@@ -56,6 +75,9 @@ impl Disk for Stick {
         self.wide = false;
         self.narrowed.push((start, blocks));
         self.mem.window = start..start + blocks;
+        if std::mem::take(&mut self.lose_narrow) {
+            return Err(Fault);
+        }
         Ok(())
     }
     fn widen(&mut self) -> Result<(), Fault> {
@@ -65,6 +87,9 @@ impl Disk for Stick {
     }
     fn read_only(&self) -> bool {
         self.switched_off
+    }
+    fn refresh(&mut self) -> Result<(), Fault> {
+        Ok(())
     }
 }
 
@@ -158,8 +183,8 @@ fn a_report_is_a_new_file_and_nothing_else_changes() {
 #[test]
 fn an_empty_report_is_an_empty_file() {
     let mut stick = Stick::new(volume(true));
-    Run::new().send(&mut stick, 2, "E", b"").unwrap();
-    assert_eq!(sound(&stick.mem.bytes).files[&path("E")], b"");
+    Run::new().send(&mut stick, 2, "E.TXT", b"").unwrap();
+    assert_eq!(sound(&stick.mem.bytes).files[&path("E.TXT")], b"");
 }
 
 #[test]
@@ -186,13 +211,35 @@ fn a_taken_name_gets_the_next_and_keeps_the_old() {
 #[test]
 fn numbered_names_stay_names() {
     let name = |t: &str| Name::new(t.as_bytes()).unwrap();
-    assert_eq!(name("a").numbered(0).unwrap().as_str(), "A");
-    assert_eq!(name("ABCDEFGH.IJK").numbered(999).unwrap().as_str(), "ABCDE999.IJK");
+    assert_eq!(name("a.txt").numbered(0).unwrap().as_str(), "A.TXT");
+    assert_eq!(name("ABCDEFGH.TXT").numbered(999).unwrap().as_str(), "ABCDE999.TXT");
     assert_eq!(name("COM.TXT").numbered(1), None);
     assert_eq!(name("COM.TXT").numbered(10).unwrap().as_str(), "COM10.TXT");
-    for bad in ["", ".", "A.", ".TXT", "ABCDEFGHI", "A.TEXT", "A B", "A/B", "A.B.C", "CON", "nul.txt", "COM1", "é"] {
+    for bad in ["", ".", "A", "A.", ".TXT", "ABCDEFGHI.TXT", "A.TEXT", "A B.TXT", "A/B.TXT", "A.B.TXT", "nul.txt", "COM1.TXT", "é.TXT"] {
         assert_eq!(Name::new(bad.as_bytes()), None, "{bad:?}");
     }
+}
+
+#[test]
+fn a_name_a_computer_runs_or_reads_at_start_is_refused() {
+    for bad in ["BOOTX64.EFI", "AUTOEXEC.BAT", "STARTUP.NSH", "A.INF", "A.EXE", "config.txt", "CmdLine.TXT"] {
+        assert_eq!(Name::new(bad.as_bytes()), None, "{bad:?}");
+    }
+    // No number after a name makes it one of the two.
+    for base in ["CONFIG1", "CONFI", "CMDLIN"] {
+        let name = Name::new(format!("{base}.TXT").as_bytes()).unwrap();
+        for n in 0..MAX_NAMES {
+            let Some(next) = name.numbered(n) else { continue };
+            assert!(!["CONFIG.TXT", "CMDLINE.TXT"].contains(&next.as_str()));
+        }
+    }
+    let (why, _) = {
+        let mut stick = Stick::new(volume(true));
+        let why = Run::new().send(&mut stick, 2, "config.txt", b"x").unwrap_err().0;
+        assert_eq!(stick.writes(), 0);
+        (why, ())
+    };
+    assert_eq!(why, Status::BadName);
 }
 
 #[test]
@@ -200,15 +247,15 @@ fn every_name_taken() {
     let shape = common::Shape { clusters: 2000, ..SMALL };
     let mut b = Build::new(shape);
     b.file(2, b"NACRE   RPT", b"");
-    b.entry(2, b"R          ", 0x20, 0, 0);
+    b.entry(2, b"R       TXT", 0x20, 0, 0);
     for n in 1..MAX_NAMES {
-        let mut short = [b' '; 11];
+        let mut short = *b"        TXT";
         let text = format!("R{n}");
         short[..text.len()].copy_from_slice(text.as_bytes());
         b.entry(2, &short, 0x20, 0, 0);
     }
     let mut stick = Stick::new(b.finish());
-    assert_eq!(Run::new().send(&mut stick, 2, "R", b"x"), Err(Refused(Status::NoName)));
+    assert_eq!(Run::new().send(&mut stick, 2, "R.TXT", b"x"), Err(Refused(Status::NoName)));
     assert_eq!(stick.writes(), 0);
 }
 
@@ -234,7 +281,6 @@ fn no_marker_no_write() {
 
 #[test]
 fn an_efi_system_partition_is_skipped() {
-    assert_eq!(refused(disk(&[(0xEF, volume(true))]), b"x").0, Status::NoStick);
     let before = disk(&[(0xEF, volume(true)), (0x0C, volume(false)), (0x0C, volume(true))]);
     let mut stick = Stick::new(before.clone());
     Run::new().send(&mut stick, 2, "BENCH.TXT", b"x").unwrap();
@@ -302,6 +348,8 @@ fn a_stick_that_fails_is_never_said_to_have_it() {
                 assert_eq!(sound(&stick.mem.bytes).files[&path("BENCH.TXT")], body);
                 break;
             }
+            // The flush before anything is written says its own.
+            Err(Refused(Status::NoFlush)) => assert_eq!(stick.writes(), 0),
             Err(Refused(status)) => assert_eq!(status, Status::Failed, "operation {fail}"),
         }
     }
@@ -329,21 +377,21 @@ fn a_sender_that_stops_half_way_leaves_no_file() {
     let before = volume(true);
     let mut stick = Stick::new(before.clone());
     let mut run = Run::new();
-    assert_eq!(run.call(&mut stick, 2, op::OPEN, words(4, b"DEAD")).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("DEAD.TXT")).0, Status::Ok);
     assert_eq!(run.call(&mut stick, 2, op::APPEND, words(4, b"half")).0, Status::Ok);
     assert_eq!(stick.writes(), 0);
     // Another waits, and cannot add to, finish or drop it.
-    assert_eq!(run.send(&mut stick, 3, "B", b"x"), Err(Refused(Status::Busy)));
+    assert_eq!(run.send(&mut stick, 3, "B.TXT", b"x"), Err(Refused(Status::Busy)));
     assert_eq!(run.call(&mut stick, 3, op::APPEND, words(1, b"x")).0, Status::NotOpen);
     assert_eq!(run.call(&mut stick, 3, op::FINISH, [0; 4]).0, Status::NotOpen);
     assert_eq!(run.call(&mut stick, 3, op::DROP, [2, 0, 0, 0]).0, Status::Invalid);
-    assert_eq!(run.send(&mut stick, 3, "B", b"x"), Err(Refused(Status::Busy)));
+    assert_eq!(run.send(&mut stick, 3, "B.TXT", b"x"), Err(Refused(Status::Busy)));
     // The supervisor says it ended.
     assert_eq!(run.call(&mut stick, SUPERVISOR_BADGE, op::DROP, [2, 0, 0, 0]).0, Status::Ok);
     assert_eq!(run.call(&mut stick, 2, op::FINISH, [0; 4]).0, Status::NotOpen);
-    run.send(&mut stick, 3, "B", b"x").unwrap();
+    run.send(&mut stick, 3, "B.TXT", b"x").unwrap();
     let after = sound(&stick.mem.bytes).files;
-    assert!(!after.contains_key(&path("DEAD")));
+    assert!(!after.contains_key(&path("DEAD.TXT")));
     assert_eq!(after.len(), files(&before).len() + 1);
 }
 
@@ -351,13 +399,13 @@ fn a_sender_that_stops_half_way_leaves_no_file() {
 fn an_idle_report_gives_way() {
     let mut stick = Stick::new(volume(true));
     let mut run = Run::new();
-    run.call(&mut stick, 2, op::OPEN, words(1, b"A"));
+    run.call(&mut stick, 2, op::OPEN, open_words("A.TXT"));
     run.now = 7;
     run.call(&mut stick, 2, op::APPEND, words(1, b"x"));
     run.now = 7 + IDLE_NS - 1;
-    assert_eq!(run.call(&mut stick, 3, op::OPEN, words(1, b"B")).0, Status::Busy);
+    assert_eq!(run.call(&mut stick, 3, op::OPEN, open_words("B.TXT")).0, Status::Busy);
     run.now = 7 + IDLE_NS;
-    assert_eq!(run.call(&mut stick, 3, op::OPEN, words(1, b"B")).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, 3, op::OPEN, open_words("B.TXT")).0, Status::Ok);
     assert_eq!(run.call(&mut stick, 2, op::APPEND, words(1, b"x")).0, Status::NotOpen);
 }
 
@@ -366,18 +414,18 @@ fn text_is_bounded_and_plain() {
     let mut stick = Stick::new(volume(true));
     let mut run = Run::new();
     for byte in (0..=255u8).filter(|&b| !(b' '..=b'~').contains(&b) && !b"\n\r\t".contains(&b)) {
-        assert_eq!(run.send(&mut stick, 2, "A", &[b'a', byte]), Err(Refused(Status::BadText)), "{byte}");
+        assert_eq!(run.send(&mut stick, 2, "A.TXT", &[b'a', byte]), Err(Refused(Status::BadText)), "{byte}");
         assert_eq!(run.call(&mut stick, 2, op::FINISH, [0; 4]).0, Status::NotOpen);
     }
-    assert_eq!(run.send(&mut stick, 2, "A", &text(MAX_REPORT + 1)), Err(Refused(Status::TooLong)));
+    assert_eq!(run.send(&mut stick, 2, "A.TXT", &text(MAX_REPORT + 1)), Err(Refused(Status::TooLong)));
     assert_eq!(run.call(&mut stick, 2, op::FINISH, [0; 4]).0, Status::NotOpen);
     assert_eq!(stick.writes(), 0);
     let shape = common::Shape { clusters: 2000, ..SMALL };
     let mut b = Build::new(shape);
     b.file(2, b"NACRE   RPT", b"");
     let mut stick = Stick::new(b.finish());
-    run.send(&mut stick, 2, "A", &text(MAX_REPORT)).unwrap();
-    assert_eq!(sound(&stick.mem.bytes).files[&path("A")].len(), MAX_REPORT);
+    run.send(&mut stick, 2, "A.TXT", &text(MAX_REPORT)).unwrap();
+    assert_eq!(sound(&stick.mem.bytes).files[&path("A.TXT")].len(), MAX_REPORT);
 }
 
 #[test]
@@ -387,7 +435,7 @@ fn hostile_words() {
     for n in [0, 13, 16, 17, u64::MAX] {
         assert_eq!(run.call(&mut stick, 2, op::OPEN, [n, u64::MAX, u64::MAX, 0]).0, Status::BadName);
     }
-    assert_eq!(run.call(&mut stick, 2, op::OPEN, words(1, b"A")).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("A.TXT")).0, Status::Ok);
     for n in [0, CHUNK as u64 + 1, u64::MAX] {
         assert_eq!(run.call(&mut stick, 2, op::APPEND, [n, 0, 0, 0]).0, Status::Invalid);
     }
@@ -406,10 +454,10 @@ fn a_reserved_or_bad_name_is_refused_at_open() {
 
 #[test]
 fn every_status_has_words() {
-    for code in 0..15 {
+    for code in 0..19 {
         assert!(!Status::of(code).unwrap().say().is_empty());
     }
-    assert_eq!(Status::of(15), None);
+    assert_eq!(Status::of(19), None);
     let mut stick = Stick::new(volume(true));
     let _ = Volume::open(&mut stick.mem).unwrap();
 }
@@ -418,6 +466,170 @@ fn every_status_has_words() {
 fn a_driver_that_takes_no_writes_is_said() {
     let mut stick = Stick::new(volume(true));
     stick.switched_off = true;
-    assert_eq!(Run::new().send(&mut stick, 2, "A", b"x"), Err(Refused(Status::ReadOnly)));
+    assert_eq!(Run::new().send(&mut stick, 2, "A.TXT", b"x"), Err(Refused(Status::ReadOnly)));
     assert_eq!(stick.writes(), 0);
+}
+
+const SECOND: u64 = 1_000_000_000;
+
+/// The words of an `OPEN`.
+fn open_words(name: &str) -> [u64; 4] {
+    let mut text = [0; 16];
+    text[..name.len()].copy_from_slice(name.as_bytes());
+    let word = |at: usize| u64::from_le_bytes(text[at..at + 8].try_into().unwrap());
+    [name.len() as u64, word(0), word(8), 0]
+}
+
+#[test]
+fn a_stick_that_cannot_flush_is_left_alone() {
+    let before = volume(true);
+    let mut stick = Stick::new(before.clone());
+    stick.no_flush = true;
+    let mut run = Run::new();
+    for _ in 0..2 {
+        assert_eq!(run.send(&mut stick, 2, "BENCH.TXT", b"x"), Err(Refused(Status::NoFlush)));
+    }
+    assert_eq!(stick.writes(), 0);
+    assert!(stick.mem.bytes == before);
+    // Nor if it stops flushing between the opening and the end.
+    stick.no_flush = false;
+    assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("A.TXT")).0, Status::Ok);
+    stick.no_flush = true;
+    assert_eq!(run.call(&mut stick, 2, op::FINISH, [0; 4]).0, Status::NoFlush);
+    assert_eq!(stick.writes(), 0);
+}
+
+#[test]
+fn a_read_back_that_fails_after_the_write_is_never_no_stick() {
+    // Every place a read can fail, or give what is not a volume.
+    let before = volume(true);
+    for garble in [false, true] {
+        for fail in 0.. {
+            let mut stick = Stick::new(before.clone());
+            stick.garble = garble.then_some(fail);
+            stick.fail_read = (!garble).then_some(fail);
+            let mut run = Run::new();
+            let got = run.call(&mut stick, 2, op::OPEN, open_words("A.TXT")).0;
+            if got != Status::Ok {
+                continue;
+            }
+            let got = run.call(&mut stick, 2, op::FINISH, [0; 4]).0;
+            if stick.wrote && got != Status::Ok {
+                assert!(matches!(got, Status::Failed | Status::Mismatch), "{garble} {fail}: {got:?}");
+            }
+            if stick.reads < fail {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lost_narrowing_is_widened() {
+    let mut stick = Stick::new(volume(true));
+    stick.lose_narrow = true;
+    assert_eq!(Run::new().send(&mut stick, 2, "A.TXT", b"x"), Err(Refused(Status::Failed)));
+    assert!(stick.wide);
+    assert_eq!(stick.writes(), 0);
+}
+
+#[test]
+fn opening_again_does_not_start_the_time_again() {
+    let mut stick = Stick::new(volume(true));
+    let mut run = Run::new();
+    let words = open_words("A.TXT");
+    let piece = [1, u64::from(b'x'), 0, 0];
+    assert_eq!(run.call(&mut stick, 2, op::OPEN, words).0, Status::Ok);
+    while run.now < TOTAL_NS - 10 * SECOND {
+        run.now += 10 * SECOND;
+        assert_eq!(run.call(&mut stick, 2, op::OPEN, words).0, Status::Ok);
+        assert_eq!(run.call(&mut stick, 3, op::OPEN, words).0, Status::Busy);
+    }
+    run.now = TOTAL_NS;
+    assert_eq!(run.call(&mut stick, 2, op::APPEND, piece).0, Status::TooSlow);
+    assert_eq!(run.call(&mut stick, 2, op::OPEN, words).0, Status::TooSlow);
+    assert_eq!(run.call(&mut stick, 3, op::OPEN, words).0, Status::Ok);
+    // Nor after it was given up for being idle.
+    run.now += TOTAL_NS;
+    assert_eq!(run.call(&mut stick, 3, op::FINISH, [0; 4]).0, Status::TooSlow);
+    assert_eq!(run.call(&mut stick, 4, op::OPEN, words).0, Status::Ok);
+    assert_eq!(stick.writes(), 0);
+}
+
+#[test]
+fn the_reports_of_one_boot_are_counted() {
+    let mut stick = Stick::new(volume(true));
+    let mut run = Run::new();
+    for _ in 0..MAX_REPORTS {
+        run.send(&mut stick, 2, "A.TXT", b"x").unwrap();
+        run.now += TOTAL_NS;
+    }
+    assert_eq!(run.send(&mut stick, 2, "A.TXT", b"x"), Err(Refused(Status::TooMany)));
+    assert_eq!(run.send(&mut stick, 3, "A.TXT", b"x"), Err(Refused(Status::TooMany)));
+}
+
+#[test]
+fn badge_zero_is_nobody() {
+    let mut stick = Stick::new(volume(true));
+    let mut run = Run::new();
+    assert_eq!(run.send(&mut stick, 0, "A.TXT", b"x"), Err(Refused(Status::Invalid)));
+    assert_eq!(run.call(&mut stick, 0, op::DROP, [0; 4]).0, Status::Invalid);
+    assert_eq!(stick.writes(), 0);
+}
+
+#[test]
+fn a_marker_on_a_boot_partition_has_its_own_words() {
+    assert_eq!(refused(disk(&[(0xEF, volume(true))]), b"x").0, Status::BootStick);
+    assert_eq!(refused(disk(&[(0xEF, volume(true)), (0x0C, volume(false))]), b"x").0, Status::BootStick);
+}
+
+#[test]
+fn a_gpt_with_more_entries_than_usual_is_not_read() {
+    for entries in [MAX_PARTITIONS, MAX_PARTITIONS + 1, 8192] {
+        let mut stick = Stick::new(gpt(entries));
+        assert_eq!(choose(&mut stick).unwrap_err().status, Status::NoStick);
+        // Over the cap: refused from the headers, with no array and no
+        // partition read.
+        if entries > MAX_PARTITIONS {
+            assert!(stick.reads <= 4, "{entries}: {}", stick.reads);
+        } else {
+            assert!(stick.reads > MAX_PARTITIONS, "{entries}: {}", stick.reads);
+        }
+    }
+}
+
+#[test]
+fn a_thousand_taken_names_are_one_look() {
+    let shape = common::Shape { clusters: 2000, ..SMALL };
+    let mut b = Build::new(shape);
+    b.file(2, b"NACRE   RPT", b"");
+    b.entry(2, b"R       TXT", 0x20, 0, 0);
+    for n in 1..900 {
+        let mut short = *b"        TXT";
+        let text = format!("R{n}");
+        short[..text.len()].copy_from_slice(text.as_bytes());
+        b.entry(2, &short, 0x20, 0, 0);
+    }
+    let mut stick = Stick::new(b.finish());
+    assert_eq!(Run::new().send(&mut stick, 2, "R.TXT", b"x").unwrap().as_str(), "R900.TXT");
+    assert!(stick.reads < 1000, "{}", stick.reads);
+}
+
+/// A disk with a protective MBR and a GPT of `entries` slots, all used.
+fn gpt(entries: usize) -> Vec<u8> {
+    fn crc(b: &[u8]) -> u32 { let mut c = !0u32; for &x in b { c ^= x as u32; for _ in 0..8 { c = if c & 1 != 0 { c >> 1 ^ 0xEDB88320 } else { c >> 1 } } } !c }
+    let arr = entries * 128; let span = arr.div_ceil(512) as u64;
+    let total = 2 * span + 3 + entries as u64 + 10;
+    let mut d = vec![0u8; total as usize * 512];
+    d[446 + 4] = 0xEE; d[446 + 8] = 1; d[446 + 12..446 + 16].copy_from_slice(&((total - 1) as u32).to_le_bytes()); d[510] = 0x55; d[511] = 0xAA;
+    let first = 2 + span; let last = total - 2 - span;
+    let mut a = vec![0u8; arr];
+    for i in 0..entries { let e = &mut a[i * 128..(i + 1) * 128]; e[0] = 1; e[16..24].copy_from_slice(&(i as u64 + 1).to_le_bytes()); let s = first + i as u64; e[32..40].copy_from_slice(&s.to_le_bytes()); e[40..48].copy_from_slice(&s.to_le_bytes()); for k in 0..36 { e[56 + 2 * k..58 + 2 * k].copy_from_slice(&0x4e2du16.to_le_bytes()); } }
+    let h = |mine: u64, other: u64, lba: u64| { let mut h = vec![0u8; 512]; h[..8].copy_from_slice(b"EFI PART"); h[8..12].copy_from_slice(&0x10000u32.to_le_bytes()); h[12] = 92;
+        for (at, v) in [(24, mine), (32, other), (40, first), (48, last), (72, lba)] { h[at..at + 8].copy_from_slice(&v.to_le_bytes()); }
+        h[56] = 9; h[80..84].copy_from_slice(&(entries as u32).to_le_bytes()); h[84] = 128; h[88..92].copy_from_slice(&crc(&a).to_le_bytes()); let c = crc(&h[..92]); h[16..20].copy_from_slice(&c.to_le_bytes()); h };
+    d[512..1024].copy_from_slice(&h(1, total - 1, 2)); d[1024..1024 + arr].copy_from_slice(&a);
+    let back = (total - 1 - span) as usize * 512; d[back..back + arr].copy_from_slice(&a);
+    let l = (total as usize - 1) * 512; d[l..].copy_from_slice(&h(total - 1, 1, total - 1 - span));
+    d
 }

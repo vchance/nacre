@@ -199,4 +199,30 @@ impl<D: Device> Volume<D> {
         scan.others.sort_unstable();
         Ok(scan)
     }
+
+    /// The short names of the files and directories in the root, as their
+    /// entries hold them, sorted. One look, for a caller that would else ask
+    /// for one name after another.
+    pub fn root_names(&mut self) -> Result<Vec<[u8; 11]>, Error> {
+        let clusters = self.chain(self.layout.root, self.directory_limit())?;
+        let mut names = Vec::new();
+        let mut sector = vec![0; self.layout.sector];
+        'all: for &cluster in &clusters {
+            let first = self.layout.sector_of(cluster)?;
+            for n in 0..u64::from(self.layout.per_cluster) {
+                self.read_sectors(first + n, &mut sector)?;
+                for bytes in sector.chunks_exact(ENTRY) {
+                    match bytes[0] {
+                        0x00 => break 'all,
+                        0xE5 => {}
+                        // A long name's part has the label bit too.
+                        _ if bytes[11] & LABEL != 0 => {}
+                        _ => names.extend(<[u8; 11]>::try_from(&bytes[..11])),
+                    }
+                }
+            }
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
 }

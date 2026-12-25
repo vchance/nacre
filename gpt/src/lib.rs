@@ -113,6 +113,17 @@ pub fn partitions(disk: &[u8], block: usize) -> Result<Vec<Partition>, Error> {
 /// table needs it: the first block, the two headers and their entry arrays,
 /// and nothing else.
 pub fn partitions_from(blocks: u64, block: usize, read: &mut Reader<'_>) -> Result<Vec<Partition>, Error> {
+    partitions_capped(blocks, block, usize::MAX, read)
+}
+
+/// [`partitions_from`] that refuses, before reading it, a table with more
+/// than `most` entry slots: what a program with a small budget allows.
+pub fn partitions_capped(
+    blocks: u64,
+    block: usize,
+    most: usize,
+    read: &mut Reader<'_>,
+) -> Result<Vec<Partition>, Error> {
     if block != 512 && block != 4096 {
         return Err(Error::Block);
     }
@@ -134,6 +145,9 @@ pub fn partitions_from(blocks: u64, block: usize, read: &mut Reader<'_>) -> Resu
         || backup.entries_crc != primary.entries_crc
     {
         return Err(Error::Backup);
+    }
+    if primary.entries > most {
+        return Err(Error::Entries);
     }
     let primary_array = array(read, block, blocks, &primary)?;
     let backup_array = array(read, block, blocks, &backup)?;

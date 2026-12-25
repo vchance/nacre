@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::save::{choose, save, Disk, Why};
-use crate::{op, Name, Status, CHUNK, IDLE_NS, MAX_REPORT, SUPERVISOR_BADGE};
+use crate::{op, Name, Status, CHUNK, IDLE_NS, MAX_REPORT, MAX_REPORTS, MAX_WAITING, SUPERVISOR_BADGE, TOTAL_NS};
 
 struct Open {
     badge: u64,
@@ -11,12 +11,22 @@ struct Open {
     text: Vec<u8>,
     /// When its sender last said anything.
     at: u64,
+    /// When its sender first opened a report it has not finished.
+    since: u64,
 }
 
 /// The report being sent, at most one.
 #[derive(Default)]
 pub struct Inbox {
     open: Option<Open>,
+    /// Each badge that opened and has not finished, with when it first did.
+    since: Vec<(u64, u64)>,
+    /// How many reports were finished.
+    finished: u32,
+}
+
+fn late(since: u64, now: u64) -> bool {
+    now.saturating_sub(since) >= TOTAL_NS
 }
 
 fn plain(byte: u8) -> bool {
@@ -26,21 +36,46 @@ fn plain(byte: u8) -> bool {
 impl Inbox {
     /// Nothing open.
     pub const fn new() -> Self {
-        Inbox { open: None }
+        Inbox { open: None, since: Vec::new(), finished: 0 }
+    }
+
+    fn first_opened(&self, badge: u64) -> Option<u64> {
+        self.since.iter().find(|(of, _)| *of == badge).map(|&(_, at)| at)
     }
 
     /// Whether `badge` could open a report now. A sender's own earlier report
-    /// is replaced; another's only once it has been idle for [`IDLE_NS`].
-    pub fn free_for(&self, badge: u64, now: u64) -> bool {
-        self.open.as_ref().is_none_or(|open| open.badge == badge || now.saturating_sub(open.at) >= IDLE_NS)
+    /// is replaced; another's only once it has been idle for [`IDLE_NS`] or
+    /// its time is over.
+    pub fn free_for(&self, badge: u64, now: u64) -> Status {
+        match self.first_opened(badge) {
+            Some(since) if late(since, now) => return Status::TooSlow,
+            None if self.since.len() >= MAX_WAITING => return Status::Busy,
+            _ => {}
+        }
+        if self.finished >= MAX_REPORTS {
+            return Status::TooMany;
+        }
+        let held = self.open.as_ref().is_some_and(|open| {
+            open.badge != badge && now.saturating_sub(open.at) < IDLE_NS && !late(open.since, now)
+        });
+        if held {
+            Status::Busy
+        } else {
+            Status::Ok
+        }
     }
 
     /// Begins `badge`'s report.
     pub fn open(&mut self, badge: u64, name: Name, now: u64) -> Status {
-        if !self.free_for(badge, now) {
-            return Status::Busy;
+        let free = self.free_for(badge, now);
+        if free != Status::Ok {
+            return free;
         }
-        self.open = Some(Open { badge, name, text: Vec::new(), at: now });
+        let since = self.first_opened(badge).unwrap_or_else(|| {
+            self.since.push((badge, now));
+            now
+        });
+        self.open = Some(Open { badge, name, text: Vec::new(), at: now, since });
         Status::Ok
     }
 
@@ -50,7 +85,9 @@ impl Inbox {
         let Some(open) = self.open.as_mut().filter(|open| open.badge == badge) else {
             return Status::NotOpen;
         };
-        let status = if piece.len() > MAX_REPORT - open.text.len() {
+        let status = if late(open.since, now) {
+            Status::TooSlow
+        } else if piece.len() > MAX_REPORT - open.text.len() {
             Status::TooLong
         } else if !piece.iter().all(|&byte| plain(byte)) {
             Status::BadText
@@ -63,10 +100,16 @@ impl Inbox {
         status
     }
 
-    /// `badge`'s finished report, which is then no longer open.
-    pub fn take(&mut self, badge: u64) -> Option<(Name, Vec<u8>)> {
-        let open = self.open.take_if(|open| open.badge == badge)?;
-        Some((open.name, open.text))
+    /// `badge`'s finished report, which is then no longer open and counts as
+    /// one of [`MAX_REPORTS`].
+    pub fn take(&mut self, badge: u64, now: u64) -> Result<(Name, Vec<u8>), Status> {
+        let open = self.open.take_if(|open| open.badge == badge).ok_or(Status::NotOpen)?;
+        if late(open.since, now) {
+            return Err(Status::TooSlow);
+        }
+        self.since.retain(|(of, _)| *of != badge);
+        self.finished += 1;
+        Ok((open.name, open.text))
     }
 
     /// Gives up `badge`'s report, if it has one open.
@@ -108,6 +151,11 @@ impl Server {
         said: &mut dyn FnMut(core::fmt::Arguments),
     ) -> (Status, [u64; 4]) {
         const NONE: [u64; 4] = [0; 4];
+        // No capability to send here has no badge: one that does is a mistake
+        // of whoever handed it out.
+        if badge == 0 {
+            return (Status::Invalid, NONE);
+        }
         match label {
             op::OPEN => {
                 let text = bytes(&words[1..3]);
@@ -115,8 +163,9 @@ impl Server {
                 let Some(name) = name else {
                     return (Status::BadName, NONE);
                 };
-                if !self.inbox.free_for(badge, now) {
-                    return (Status::Busy, NONE);
+                let free = self.inbox.free_for(badge, now);
+                if free != Status::Ok {
+                    return (free, NONE);
                 }
                 // A stick that cannot take it is said now, not after the work.
                 if let Err(why) = choose(disk) {
@@ -137,8 +186,9 @@ impl Server {
                 (status, NONE)
             }
             op::FINISH => {
-                let Some((name, text)) = self.inbox.take(badge) else {
-                    return (Status::NotOpen, NONE);
+                let (name, text) = match self.inbox.take(badge, now) {
+                    Ok(report) => report,
+                    Err(status) => return (status, NONE),
                 };
                 said(format_args!("writing {}, {} bytes", name.as_str(), text.len()));
                 match save(disk, name, &text) {

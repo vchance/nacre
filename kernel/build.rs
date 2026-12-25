@@ -149,13 +149,17 @@ fn only_esp_replaces_files(dir: &std::path::Path, esp: &std::path::Path) {
             only_esp_replaces_files(&path, esp);
         } else if path != esp && path.extension().is_some_and(|x| x == "rs") {
             let text = std::fs::read_to_string(&path).expect("could not read a program's source");
-            for call in ["install_on_dirty", ".install(", "Volume::install"] {
-                assert!(
-                    !text.contains(call),
-                    "{}: `{call}` is for esp alone (docs/fat.md)",
-                    path.display()
-                );
-            }
+            // The name itself, however the call is spelled: `Volume::<_>::install`
+            // or a name bound to it passed a search for the call.
+            let word = text
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .find(|&word| word == "install" || word == "install_on_dirty");
+            assert!(
+                word.is_none(),
+                "{}: `{}` is for esp alone, even as a word in a comment (docs/fat.md)",
+                path.display(),
+                word.unwrap_or_default()
+            );
         }
     }
 }

@@ -13,9 +13,9 @@ extern crate alloc;
 
 use core::sync::atomic::{fence, Ordering};
 
-use nacre_blk::{answer, info_flag, op};
-use nacre_fat::{Device, Fault, MAX_TRANSFER};
-use nacre_report::{Disk, Server};
+use nacre_blk::{answer, op};
+use nacre_fat::MAX_TRANSFER;
+use nacre_report::{Server, Session, Wire};
 use user::{allocate, call, clock, create_reply, map, println, receive, reply, Message, BUDGET, NEVER};
 
 const DRIVER: u64 = 0;
@@ -36,102 +36,49 @@ fn main(_argument: usize) {
     }
 }
 
-/// The block session on the disk.
-struct Session {
-    blocks: u64,
-    block: usize,
-    /// The driver answers every write with "read only".
-    read_only: bool,
+/// The calls of the session, and its buffer at `AT`.
+struct Driver {
     /// The buffer's capability, kept to open the session again.
     buffer: u16,
 }
 
-impl Session {
-    /// Opens the session, or opens it again, which widens it to the whole disk.
-    fn open(&self) -> Result<(), Fault> {
+impl Wire for Driver {
+    fn open(&mut self) -> bool {
         let open = Message::new(op::OPEN, [PAGES as u64, 0, 0, 0]).with_capabilities(&[self.buffer], false);
-        ask(&open).map(drop)
+        ask(&open).is_some()
+    }
+
+    fn call(&mut self, label: u32, words: [u64; 4]) -> Option<[u64; 4]> {
+        ask(&Message::new(label, words)).map(|answered| answered.words)
+    }
+
+    fn copy_in(&mut self, into: &mut [u8]) {
+        fence(Ordering::Acquire);
+        let len = into.len().min(MAX_TRANSFER);
+        // SAFETY: the buffer is `MAX_TRANSFER` bytes mapped at `AT`, which
+        // `len` is no more than; the driver answered, so the device writes it
+        // no more.
+        unsafe { core::ptr::copy_nonoverlapping(AT as *const u8, into.as_mut_ptr(), len) };
+    }
+
+    fn copy_out(&mut self, from: &[u8]) {
+        let len = from.len().min(MAX_TRANSFER);
+        // SAFETY: as in `copy_in`; no request of this session is in flight.
+        unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), AT as *mut u8, len) };
+        fence(Ordering::Release);
     }
 }
 
-impl Device for Session {
-    fn block_bytes(&self) -> usize {
-        self.block
-    }
-
-    fn blocks(&self) -> u64 {
-        self.blocks
-    }
-
-    fn read(&mut self, block: u64, into: &mut [u8]) -> Result<(), Fault> {
-        let mut at = block;
-        for part in into.chunks_mut(MAX_TRANSFER) {
-            let count = (part.len() / self.block) as u64;
-            ask(&Message::new(op::READ, [at, count, 0, 0]))?;
-            fence(Ordering::Acquire);
-            // SAFETY: the buffer is `MAX_TRANSFER` bytes mapped at `AT`, which
-            // `part` is no longer than; the driver answered, so the device
-            // writes it no more.
-            unsafe { core::ptr::copy_nonoverlapping(AT as *const u8, part.as_mut_ptr(), part.len()) };
-            at += count;
-        }
-        Ok(())
-    }
-
-    fn write(&mut self, block: u64, from: &[u8]) -> Result<(), Fault> {
-        let mut at = block;
-        for part in from.chunks(MAX_TRANSFER) {
-            let count = (part.len() / self.block) as u64;
-            // SAFETY: as in `read`; no request of this session is in flight.
-            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), AT as *mut u8, part.len()) };
-            fence(Ordering::Release);
-            ask(&Message::new(op::WRITE, [at, count, 0, 0]))?;
-            at += count;
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), Fault> {
-        ask(&Message::new(op::FLUSH, [0; 4])).map(drop)
-    }
-}
-
-impl Disk for Session {
-    fn narrow(&mut self, start: u64, blocks: u64) -> Result<(), Fault> {
-        ask(&Message::new(op::DERIVE, [start, blocks, 1, 0])).map(drop)
-    }
-
-    fn widen(&mut self) -> Result<(), Fault> {
-        self.open()
-    }
-
-    fn read_only(&self) -> bool {
-        self.read_only
-    }
-}
-
-fn ask(message: &Message) -> Result<Message, Fault> {
-    match call(DRIVER, message, 0, clock().saturating_add(PATIENCE_NS)) {
-        Ok(answered) if answered.label == answer::OK => Ok(answered),
-        _ => Err(Fault),
-    }
+fn ask(message: &Message) -> Option<Message> {
+    let answered = call(DRIVER, message, 0, clock().saturating_add(PATIENCE_NS)).ok()?;
+    (answered.label == answer::OK).then_some(answered)
 }
 
 fn run() -> Result<(), &'static str> {
-    let info = ask(&Message::new(op::INFO, [0; 4])).map_err(|_| "the disk did not answer")?;
-    // `nacre_blk::info_words`: the block sizes, the blocks, the largest
-    // transfer and the flags.
-    let block = (info.words[0] & u64::from(u32::MAX)) as usize;
-    let blocks = info.words[1];
-    let read_only = info.words[3] & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0;
-    if !matches!(block, 512 | 1024 | 2048 | 4096) {
-        return Err("the disk's blocks are not ones this program takes");
-    }
     let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
     map(buffer, AT).map_err(|_| "could not map the buffer")?;
     let buffer = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
-    let mut session = Session { blocks, block, read_only, buffer };
-    session.open().map_err(|_| "the disk session did not open")?;
+    let mut session = Session::new(Driver { buffer })?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     println!("usbfat: ready");
     let mut server = Server::new();
@@ -151,5 +98,8 @@ fn run() -> Result<(), &'static str> {
         );
         // A sender that has ended is not there to hear it.
         let _ = reply(answer_slot, &Message::new(status as u32, words));
+        if session.changed() {
+            return Err("the disk is not the one the session began on");
+        }
     }
 }

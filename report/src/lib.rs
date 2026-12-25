@@ -31,11 +31,13 @@ mod client;
 mod inbox;
 mod name;
 mod save;
+mod session;
 
 pub use client::{send, Refused};
 pub use inbox::{Inbox, Server};
 pub use name::{Name, MAX_NAME};
-pub use save::{choose, save, Disk, Why, MARKER, MAX_NAMES};
+pub use save::{choose, save, Disk, Why, MARKER, MAX_NAMES, MAX_PARTITIONS};
+pub use session::{Session, Wire};
 
 /// The most bytes of one report.
 pub const MAX_REPORT: usize = 256 * 1024;
@@ -44,6 +46,13 @@ pub const CHUNK: usize = 24;
 /// A report nobody has added to for this long is given up when another sender
 /// asks to open one.
 pub const IDLE_NS: u64 = 60_000_000_000;
+/// The longest a report may take, from the first `OPEN` of its badge. Opening
+/// again does not start the time again; only a `FINISH` does.
+pub const TOTAL_NS: u64 = 180_000_000_000;
+/// The most reports that are finished between two starts of the computer.
+pub const MAX_REPORTS: u32 = 16;
+/// The most badges whose unfinished report is timed.
+pub const MAX_WAITING: usize = 32;
 /// The badge of the root task's capability, which alone may [`op::DROP`].
 pub const SUPERVISOR_BADGE: u64 = 1;
 
@@ -96,7 +105,7 @@ statuses! {
     /// Nothing is open under this badge.
     NotOpen = 3, "no report is open: start it again";
     /// The name is not one a new file can have.
-    BadName = 4, "the name must be 8 letters or digits at most, with 3 more after a dot";
+    BadName = 4, "the name must be 8 letters or digits at most and end in .TXT, and not be CONFIG.TXT or CMDLINE.TXT";
     /// The report is over [`MAX_REPORT`]; it is given up.
     TooLong = 5, "the report is longer than 256 KiB and was given up";
     /// The text holds a byte that is not allowed; it is given up.
@@ -112,9 +121,17 @@ statuses! {
     /// The volume takes no writes.
     ReadOnly = 11, "the stick takes no writes: is it write-protected?";
     /// The stick did not read, write or flush.
-    Failed = 12, "the stick failed: the report may not be on it";
+    Failed = 12, "the stick failed: the report may not be on it, and it now needs a check on another computer";
     /// What was read back differs.
     Mismatch = 13, "what the stick gave back is not what was written: do not trust this stick";
     /// Every name tried is taken.
     NoName = 14, "every name for this report is taken: move old reports off the stick";
+    /// The stick cannot be made to store what it was given.
+    NoFlush = 15, "this stick cannot confirm that data is stored: use another";
+    /// [`MARKER`] is on an EFI system partition only.
+    BootStick = 16, "this is a boot stick: use another";
+    /// Over [`TOTAL_NS`] since its first `OPEN`.
+    TooSlow = 17, "the report took too long and was given up: no more from this program until the next start";
+    /// [`MAX_REPORTS`] have been finished.
+    TooMany = 18, "no more reports are taken until the next start";
 }

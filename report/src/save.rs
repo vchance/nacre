@@ -1,6 +1,6 @@
 //! Choosing the stick's volume and writing one report to it.
 
-use nacre_fat::{find, Device, Error, Fault, Place, Volume};
+use nacre_fat::{find_capped, Device, Error, Fault, Place, Volume};
 
 use crate::{Name, Status, MAX_REPORT};
 
@@ -8,6 +8,8 @@ use crate::{Name, Status, MAX_REPORT};
 pub const MARKER: &str = "NACRE.RPT";
 /// The most names tried for one report.
 pub const MAX_NAMES: u32 = 1000;
+/// The most entry slots of a GPT this program takes: the usual table has 128.
+pub const MAX_PARTITIONS: usize = 128;
 
 /// A disk as `usbfat` holds it: a device whose writes the driver can be asked
 /// to keep inside one partition.
@@ -20,6 +22,9 @@ pub trait Disk: Device {
     /// Whether the driver takes no writes at all, as for a stick whose
     /// switch is set.
     fn read_only(&self) -> bool;
+    /// Asks the driver again what the disk is. An error if it did not answer
+    /// or the disk is no longer the one the session began on.
+    fn refresh(&mut self) -> Result<(), Fault>;
 }
 
 /// Why a report is not on the stick.
@@ -53,16 +58,22 @@ impl From<Error> for Why {
 }
 
 /// The one volume that is not an EFI system partition and has [`MARKER`] in
-/// its root, if it may be written now. Nothing is written.
+/// its root, if it may be written now. Nothing is written, but the disk is
+/// asked to flush: one that cannot is refused here, before a write would leave
+/// it marked as dirty.
 pub fn choose(disk: &mut impl Disk) -> Result<Place, Why> {
+    disk.refresh().map_err(|_| Why::from(Error::Device))?;
     let mut chosen = None;
     let mut refused = None;
-    for place in find(disk)? {
+    let mut boot = false;
+    for place in find_capped(disk, MAX_PARTITIONS)? {
+        let marker = Volume::open_at(&mut *disk, place).and_then(|mut volume| volume.size(&[MARKER]));
         // A computer boots from it: never a report's place.
         if place.kind.is_efi_system() {
+            boot |= marker.is_ok();
             continue;
         }
-        match Volume::open_at(&mut *disk, place).and_then(|mut volume| volume.size(&[MARKER])) {
+        match marker {
             Ok(_) if chosen.is_some() => return Err(Status::Several.into()),
             Ok(_) => chosen = Some(place),
             Err(Error::Device) => return Err(Error::Device.into()),
@@ -71,7 +82,8 @@ pub fn choose(disk: &mut impl Disk) -> Result<Place, Why> {
         }
     }
     let Some(place) = chosen else {
-        return Err(refused.unwrap_or_else(|| Status::NoStick.into()));
+        let none = if boot { Status::BootStick } else { Status::NoStick };
+        return Err(refused.unwrap_or_else(|| none.into()));
     };
     let refused_by_driver = disk.read_only();
     let mut volume = Volume::open_at(&mut *disk, place)?;
@@ -81,7 +93,9 @@ pub fn choose(disk: &mut impl Disk) -> Result<Place, Why> {
     if volume.dirty()? {
         return Err(Error::Dirty.into());
     }
-    Ok(volume.place())
+    let place = volume.place();
+    disk.flush().map_err(|_| Why::from(Status::NoFlush))?;
+    Ok(place)
 }
 
 /// Writes `text` as a new file named `name`, or the next free name after it,
@@ -90,20 +104,27 @@ pub fn save(disk: &mut impl Disk, name: Name, text: &[u8]) -> Result<Name, Why> 
     let place = choose(disk)?;
     // The driver then refuses a write outside the partition, whatever a
     // fault here or in the FAT code asked for.
-    disk.narrow(place.start, place.blocks).map_err(|_| Why::from(Error::Device))?;
+    if disk.narrow(place.start, place.blocks).is_err() {
+        // The answer may be what was lost, and the session narrow.
+        let _ = disk.widen();
+        return Err(Error::Device.into());
+    }
     let saved = write(disk, place, name, text);
-    let widened = disk.widen().map_err(|_| Why::from(Error::Device));
-    let saved = saved?;
-    // The file is on the medium whether or not the session opened again.
-    let _ = widened;
-    Ok(saved)
+    // The file is on the medium whether or not the session opens again.
+    let _ = disk.widen();
+    saved
 }
 
 fn write(disk: &mut impl Disk, place: Place, name: Name, text: &[u8]) -> Result<Name, Why> {
     let mut volume = Volume::open_at(&mut *disk, place)?;
+    // One look at the directory, not one for each name that is taken.
+    let taken = volume.root_names()?;
     let mut saved = None;
     for n in 0..MAX_NAMES {
         let Some(next) = name.numbered(n) else { continue };
+        if taken.binary_search(&next.short()).is_ok() {
+            continue;
+        }
         // `create` and nothing else: it replaces no file, and writes no
         // volume that is not clean. It returns after its last flush.
         match volume.create(&[next.as_str()], text) {
@@ -111,16 +132,19 @@ fn write(disk: &mut impl Disk, place: Place, name: Name, text: &[u8]) -> Result<
                 saved = Some(next);
                 break;
             }
+            // Another file has it as its long name.
             Err(Error::Exists) => {}
             Err(error) => return Err(error.into()),
         }
     }
     let saved = saved.ok_or(Why::from(Status::NoName))?;
     // Opened again: what is compared comes from the disk, not from memory.
-    let mut volume = Volume::open_at(disk, place)?;
-    match volume.read(&[saved.as_str()], MAX_REPORT) {
+    // From here the file is written: whatever is wrong is said of it.
+    let back = Volume::open_at(disk, place).and_then(|mut volume| volume.read(&[saved.as_str()], MAX_REPORT));
+    match back {
         Ok(back) if back == text => Ok(saved),
-        Ok(_) | Err(Error::TooLarge) => Err(Status::Mismatch.into()),
-        Err(error) => Err(error.into()),
+        Ok(_) => Err(Status::Mismatch.into()),
+        Err(error @ Error::Device) => Err(error.into()),
+        Err(error) => Err(Why { status: Status::Mismatch, volume: Some(error) }),
     }
 }
