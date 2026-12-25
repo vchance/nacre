@@ -396,7 +396,8 @@ The model of section 4, with these choices:
   the root complex, which remaps. Anything behind a bridge, and any
   multi-function device, waits for ACS support. (Since ABI 4.1 an endpoint
   alone behind a root port alone in its device is handed out too:
-  `docs/design-nvme.md` section 12.) ATS stays off (context
+  `docs/design-nvme.md` section 12. How "no other function" is found out:
+  section 12.2.) ATS stays off (context
   entries have translation type 00, which blocks translated requests, [19]
   9.3).
 - **The IOMMU path, the rule**: the function is under exactly one unit the
@@ -591,6 +592,34 @@ PCI on AArch64; the asynchronous wait.
 - **Bus mastering** is off from the hand-out until `DMA_ATTACH` (a trusted
   function: on at the hand-out), and off again before the detach's
   invalidations and when the capability goes.
+- **"No other function" is asked of the other functions** (since 2026-12-25;
+  before, only of those behind a root port and of the port). The scan looks for
+  functions 1 to 7 only if function 0's header says there are some, so a device
+  that does not say so looked alone. Now the ID register of each of the other
+  seven is read (`rule::siblings`), and any answer but all ones counts as a
+  function, "not ready yet" and an invalid vendor too. The function itself is
+  read last: if it is silent as well, nothing is shown and it is refused. The
+  reason is `MULTI_FUNCTION`, with the boot option `trusted-dma=` too. It is
+  asked at boot and at the claim; a function on a root bus found to have a
+  sibling at the claim stays refused for the boot. Behind a root port it is
+  asked at the attach too, and the port is then what is refused
+  (`PORT_REFUSED`). On a root bus it is not: nothing is plugged in there, and
+  an attachment that is refused stops the kernel. The scan still does not list such a sibling: the
+  boot log and the hardware report say of the one it lists that "another
+  function of its device answers and is not listed". The cost is eight reads
+  of configuration space for a function, each time.
+  **Newly refused though alone**: a device of conventional PCI that answers
+  alike at all eight numbers, which its standard allows.
+  **Not found by this:**
+  - a function that does not answer, because firmware or the vendor hid it, or
+    because it is off. Its silence is that of an empty place;
+  - an SR-IOV virtual function, whose ID register reads as all ones by the
+    standard. The kernel turns none on and no program can write the register
+    that does; what firmware left on is not looked at;
+  - a function that appears after the claim, or behind a root port after the
+    attach: nothing asks again;
+  - function numbers above 7 (ARI) on a root bus. Behind a root port they are
+    asked for when the port forwards them (`rule::hidden`).
 - **A function is handed out once a boot** (`quality::SPENT` afterwards):
   nothing resets a device, so what its last holder left in it would reach
   the next.
@@ -661,7 +690,12 @@ The test is part of the driver test program (`user/src/bin/serial.rs`,
 `mod dma`), which already holds the device control; the kernel's image table
 is full (17). `edu` raises no interrupt in it: the program polls.
 
-What QEMU cannot show: its unit passes compatibility-format interrupts even
+What QEMU cannot show: a function that function 0 does not announce, since it
+refuses to build such a device, and one with functions but no function 0 is
+not listed at all. The rule's answer to it is tested on a configuration space
+made up in `iommu/tests/rule.rs`, from the scan to the verdict and the question
+at the claim; the kernel's call of that question is not in a test. Also: its
+unit passes compatibility-format interrupts even
 with remapping on, so a forged interrupt being *blocked* is not tested; it
 does not check an I/O APIC's source ID; it completes an invalidation at
 once, so the wait and its limit are tested only against the model; its

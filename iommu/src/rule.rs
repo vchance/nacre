@@ -8,13 +8,17 @@
 //! * an endpoint on a root bus, function 0 of a device with no other
 //!   function: its group is itself;
 //! * an endpoint behind a **root port** that is itself on a root bus, where
-//!   the port is function 0 of a device with no other function (functions
-//!   1 to 7 are asked whatever function 0 says), the port's
+//!   the port is function 0 of a device with no other function, the port's
 //!   secondary bus is its only bus (nothing deeper), and the endpoint is the
 //!   only function found on it. Its group is the port and the endpoint. The
 //!   port is never handed out (it is not an endpoint), so the group holds at
 //!   most one function that can be, and the once-a-boot rule
 //!   (`quality::SPENT`) makes that once a boot.
+//!
+//! That a device has no other function is asked of functions 1 to 7
+//! themselves, whatever function 0 says ([`siblings`]): at boot and at the
+//! claim, and behind a root port at the attach too. A function that answers
+//! nothing cannot be found.
 //!
 //! Anything else, a switch, a bridge with other functions, a second function
 //! behind the port, a port whose kind or buses the kernel cannot read, or a
@@ -112,7 +116,8 @@ pub struct Acs {
     pub word: u32,
 }
 
-/// What the kernel read of a bridge at boot, and what became of it.
+/// What the kernel read of a function at boot, and what became of it. All but
+/// `siblings` is of a bridge only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Port {
     /// Its PCI Express capability says it is a root port.
@@ -120,7 +125,7 @@ pub struct Port {
     /// A function other than device 0 function 0 answers on its secondary
     /// bus, listed by the walk or not ([`hidden`]).
     pub hidden: bool,
-    /// A function 1 to 7 of its own device answers, whether or not
+    /// Another function of its own device answers, whether or not
     /// function 0 says it has others ([`siblings`]).
     pub siblings: bool,
     /// Its PCI Express capability says it has a slot, and the slot is
@@ -136,11 +141,12 @@ pub struct Port {
     pub refused: bool,
 }
 
-/// Reads what the rule needs of the bridge `bridge`, at boot. Of anything
-/// else, nothing is read.
+/// Reads what the rule needs of the function `bridge`, at boot. Of anything
+/// but a bridge, that is only whether it has siblings.
 pub fn port(config: &impl ConfigRead, bridge: &Function) -> Port {
+    let siblings = siblings(config, bridge);
     if !matches!(bridge.header, Header::Bridge { .. }) {
-        return Port::default();
+        return Port { siblings, ..Port::default() };
     }
     let at = bridge.address;
     let express = capabilities(config, bridge).find_map(|cap| express(config, bridge, cap));
@@ -160,7 +166,7 @@ pub fn port(config: &impl ConfigRead, bridge: &Function) -> Port {
     Port {
         root: express.is_some_and(|e| e.port == PortType::RootPort),
         hidden: hidden(config, bridge),
-        siblings: siblings(config, bridge),
+        siblings,
         hot_plug,
         acs,
         isolated: false,
@@ -205,20 +211,36 @@ pub fn unchanged(config: &impl ConfigRead, port: &Function, endpoint: &Function,
         && (!snapshot.isolated || config.read(port.address, 4) & 6 == 6)
 }
 
-/// Whether a function 1 to 7 of the device of the bridge `bridge` answers.
-/// The walk looks for them only if function 0's header says it has others
-/// (`pci::enumerate`); a port that does not say so may still share its
-/// device with another port, and what is behind that one with what is behind
-/// it. Asked of bridges only: an endpoint's device is the walk's to list.
-pub fn siblings(config: &impl ConfigRead, bridge: &Function) -> bool {
-    if !matches!(bridge.header, Header::Bridge { .. }) {
-        return false;
-    }
-    let at = bridge.address;
-    (0..8).filter(|&f| f != at.function()).any(|f| {
-        Address::new(at.segment(), at.bus(), at.device(), f)
-            .is_some_and(|other| !matches!(config.read(other, 0) as u16, 0 | 0xffff))
-    })
+/// Whether nothing is at `at`: its ID register reads as all ones. Any other
+/// answer is a function, also one the walk does not list (vendor 0, or 1 for
+/// "not ready yet").
+fn absent(config: &impl ConfigRead, at: Address) -> bool {
+    config.read(at, 0) == u32::MAX
+}
+
+/// Whether another function of the device of `function` answers. The walk
+/// looks for them only if function 0's header says it has others
+/// (`pci::enumerate`); an endpoint that does not say so may still have one
+/// that reaches it past the IOMMU, and a port may share its device with
+/// another port, and what is behind that one with what is behind it.
+///
+/// `function` itself is asked last: if it is silent too, the silence of the
+/// others shows nothing, and that counts as `true`. So does a device that
+/// answers alike at every function number, as one of conventional PCI may.
+pub fn siblings(config: &impl ConfigRead, function: &Function) -> bool {
+    let at = function.address;
+    let other = |f| Address::new(at.segment(), at.bus(), at.device(), f);
+    (0..8).filter(|&f| f != at.function()).any(|f| other(f).is_none_or(|other| !absent(config, other)))
+        || absent(config, at)
+}
+
+/// Asks again, at the claim, whether `function` has siblings: one may have
+/// appeared since the boot walk. `false` if it has, and `facts`, what is known
+/// of it, says so from then on. For a function on a root bus; behind a root
+/// port [`unchanged`] asks this and more.
+pub fn still_alone(config: &impl ConfigRead, function: &Function, facts: &mut Port) -> bool {
+    facts.siblings |= siblings(config, function);
+    !facts.siblings
 }
 
 /// Whether a function other than device 0 function 0 answers behind the
@@ -235,8 +257,7 @@ pub fn hidden(config: &impl ConfigRead, port: &Function) -> bool {
     };
     let segment = port.address.segment();
     let present = |devfn: u8| {
-        Address::new(segment, secondary, devfn >> 3, devfn & 7)
-            .is_some_and(|at| !matches!(config.read(at, 0) as u16, 0 | 0xffff))
+        Address::new(segment, secondary, devfn >> 3, devfn & 7).is_none_or(|at| !absent(config, at))
     };
     // Device Control 2, bit 5: ARI Forwarding Enable (PCIe 6.0, 7.5.3.16).
     let ari = match capabilities(config, port).find_map(|cap| express(config, port, cap)) {
@@ -303,7 +324,7 @@ pub trait Tree {
     fn functions(&self) -> impl Iterator<Item = Function> + '_;
     /// Every function found was kept: none is missing from `functions`.
     fn complete(&self) -> bool;
-    /// What is known of the bridge at `at`.
+    /// What is known of the function at `at` ([`port`]).
     fn port(&self, at: Address) -> Port;
 }
 
@@ -312,13 +333,25 @@ fn find(tree: &impl Tree, at: Address) -> Option<Function> {
     tree.functions().find(|f| f.address == at)
 }
 
-/// The function at `at` is function 0 of a device with no other function.
-pub fn alone(tree: &impl Tree, at: Address) -> bool {
+/// The function at `at` is the only one of its device the walk listed.
+fn listed_alone(tree: &impl Tree, at: Address) -> bool {
     let same = |f: &Function| {
         let a = f.address;
         (a.segment(), a.bus(), a.device()) == (at.segment(), at.bus(), at.device())
     };
-    at.function() == 0 && tree.functions().filter(same).count() == 1
+    tree.functions().filter(same).count() == 1
+}
+
+/// The function at `at` is function 0 of a device with no other function:
+/// the walk listed none, and none answered.
+pub fn alone(tree: &impl Tree, at: Address) -> bool {
+    at.function() == 0 && listed_alone(tree, at) && !tree.port(at).siblings
+}
+
+/// The function at `at` looks alone in the walk's list and is not: another
+/// function of its device answered.
+pub fn unlisted(tree: &impl Tree, at: Address) -> bool {
+    listed_alone(tree, at) && tree.port(at).siblings
 }
 
 /// The secondary and subordinate bus of the bridge at `at`.
@@ -347,7 +380,7 @@ fn behind_root_port(function: &Function, parent: Address, config: &Config, tree:
     {
         return Err(Reason::BehindBridge);
     }
-    if !alone(tree, parent) || facts.siblings {
+    if !alone(tree, parent) {
         return Err(Reason::SharedPort);
     }
     let segment = function.address.segment();

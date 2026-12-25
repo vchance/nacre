@@ -173,7 +173,7 @@ impl ConfigWrite for Space {
 #[derive(Clone, Copy)]
 struct Found {
     function: pci::Function,
-    /// For a bridge: what the rule read of it at boot (`rule::port`), and
+    /// What the rule read of it at boot (`rule::port`), and, for a bridge,
     /// whether `prepare_port` set it up or it refused.
     port: Port,
     /// Memory BARs: physical base and pages, measured when it is handed out.
@@ -359,6 +359,17 @@ impl State {
         self.check_port(port, |space, found, facts| {
             facts.isolated && rule::unchanged(space, &found.function, endpoint, facts)
         })
+    }
+
+    /// Before the function at `index`, on a root bus, is handed out: no
+    /// other function of its device answers now either
+    /// (`rule::still_alone`). Else it is marked, and not handed out this boot.
+    /// Not asked at the attach, where a refusal stops the kernel.
+    fn still_alone(&mut self, index: usize) -> bool {
+        let (Some(space), Some(found)) = (self.ecam, self.functions[index].as_mut()) else {
+            return false;
+        };
+        rule::still_alone(&space, &found.function, &mut found.port)
     }
 
     /// Runs `check` on the port at `port` and what is known of it, unless it
@@ -796,6 +807,10 @@ pub fn init() {
     state.apics = apics;
     // What the rule says of each function, for the log, without the lock.
     let mut marks = [(0u32, 0u64, false); FUNCTIONS];
+    let mut unlisted = [None; FUNCTIONS];
+    for (slot, found) in unlisted.iter_mut().zip(state.functions.iter().flatten()) {
+        *slot = rule::unlisted(&*state, found.function.address).then_some(encode(found.function.address));
+    }
     for (mark, found) in marks.iter_mut().zip(state.functions.iter().flatten()) {
         let endpoint = matches!(found.function.header, Header::Endpoint { .. });
         *mark = (encode(found.function.address), state.mark(found), endpoint && found.function.parent.is_some());
@@ -823,6 +838,17 @@ pub fn init() {
         } else {
             writeln!(Console, "not handed out (reason {})", mark >> quality::REASON_SHIFT)
         };
+    }
+    // A function the list above shows alone in its device, and that is not.
+    for address in unlisted.into_iter().flatten() {
+        let _ = writeln!(
+            Console,
+            "pci {:04x}:{:02x}:{:02x}.{}: another function of its device answers and is not listed",
+            address >> 16,
+            address >> 8 & 0xff,
+            address >> 3 & 0x1f,
+            address & 7
+        );
     }
     for &(address, ..) in marks[..count].iter().filter(|(_, mark, _)| mark & quality::TRUSTED != 0) {
         let _ = writeln!(
@@ -1216,8 +1242,12 @@ impl DmaHost for Hw {
             return false;
         }
         // The rule let it out from behind a root port: the port isolates it
-        // and forwards for it before it is handed out, or it is not.
-        found.function.parent.is_none_or(|port| state.prepare_port(port, &found.function))
+        // and forwards for it before it is handed out, or it is not. On a
+        // root bus, its device is asked again.
+        match found.function.parent {
+            Some(port) => state.prepare_port(port, &found.function),
+            None => state.still_alone(index),
+        }
     }
 
     fn pci_claimed(address: u32) {
