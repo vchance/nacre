@@ -250,7 +250,7 @@ A USB device cannot do DMA. It answers, late, wrongly or not at all.
 |---|---|
 | A wrong packet size, interval or companion | That alternate setting is not used; the rest of the device is |
 | Interface numbers with gaps or not from 0; a wrong `bNumInterfaces` | The real numbers are kept; the count is of those there are |
-| A high-speed interrupt interval of 0 or over 16 | Brought into range |
+| A high-speed interrupt interval of 0 or over 16 | 8 ms are used: the longest allowed is 4 s, too slow for a keyboard |
 | A high-speed bulk endpoint of 64 bytes | 512 is used |
 | A SuperSpeed endpoint without its companion | It does not burst |
 | More endpoints than the interface says | The first ones are used |

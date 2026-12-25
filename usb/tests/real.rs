@@ -6,7 +6,7 @@ mod sets;
 
 use nacre_usb::Speed;
 use nacre_usb::bind::{Kind, Named, Outcome, PortPath, Why, bind, function};
-use nacre_usb::descriptor::{Configuration, Error, Note};
+use nacre_usb::descriptor::{Cdc, Configuration, Error, Note};
 use sets::hex;
 
 const KEYBOARD: &str = "090400000103010100 0705810308000a";
@@ -40,7 +40,7 @@ fn read(bytes: &[u8], speed: Speed) -> Read {
 
 #[test]
 fn interface_numbers_with_gaps_and_a_false_count() {
-    // A wireless keyboard's receiver: interfaces 0 and 2.
+    // Interfaces 0 and 2, as a lighting controller has them.
     let two = format!("{KEYBOARD} 090402000103000000 0705820308000a");
     let (_, notes, served) = read(&config(2, &two), Speed::Full);
     assert_eq!(notes, []);
@@ -126,11 +126,12 @@ fn addresses_and_lengths_still_refuse_the_configuration() {
 
 #[test]
 fn intervals_and_bulk_sizes_at_high_speed() {
-    for (said, used) in [(0u8, 1u8), (17, 16), (32, 16), (255, 16)] {
+    for (said, used) in [(0u8, 7u8), (1, 1), (16, 16), (17, 7), (32, 7), (255, 7)] {
         let parts = format!("090400000103010100 070581030800{said:02x}");
         let (parsed, notes, served) = read(&config(1, &parts), Speed::High);
         assert_eq!(parsed.endpoints(&parsed.settings()[0])[0].interval, used);
-        assert_eq!(notes, [Note::Interval]);
+        assert_eq!(notes.is_empty(), said == used);
+        assert!(notes.iter().all(|note| *note == Note::Interval));
         assert_eq!(served, [(0, Some(Kind::Keyboard))]);
     }
     let parts = format!("{DISK} 07058102400000 07050202400000");
@@ -143,6 +144,19 @@ fn intervals_and_bulk_sizes_at_high_speed() {
         .map(|e| e.packet_size)
         .collect();
     assert_eq!(sizes, [512, 512]);
+}
+
+#[test]
+fn an_adapter_before_a_lower_interface() {
+    // ECM at 5 and 6, then interface 0: the union stays with its own.
+    let parts = "090405000102060005 0524060506 0d240f0300000000ea05000000 07058103100020 \
+                 09040600000a000000 09040601020a000004 07058202400000 07050202400000 \
+                 090400000003000000";
+    let (parsed, _, _) = read(&config(3, parts), Speed::Full);
+    let grant = function(&sets::net_ecm().device(), &parsed, 5).unwrap();
+    assert_eq!(parsed.numbers(), [0, 5, 6]);
+    assert_eq!((grant.data(), grant.mac_string()), (Some((6, 1)), 3));
+    assert_eq!(parsed.cdc(0), Cdc::default());
 }
 
 #[test]
@@ -233,7 +247,7 @@ fn the_endpoints_of_another_configuration_are_none() {
 
 #[test]
 fn many_settings_fit() {
-    // A webcam: 26 descriptors of interfaces and 23 of endpoints.
+    // A USB audio chip: 26 descriptors of interfaces and 23 of endpoints.
     let mut parts = String::from("090400000208065000 07058102000200 07050202000200 ");
     for alternate in 0..25u8 {
         if alternate < 21 {

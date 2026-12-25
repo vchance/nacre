@@ -22,8 +22,8 @@ nacre-net = { path = "../net" }
 nacre-virtio = { path = "../virtio" }
 nacre-blk = { path = "../blk" }
 nacre-igb = { path = "../igb" }
-nacre-xhci = { path = "../xhci" }
 nacre-usb = { path = "../usb" }
+nacre-xhci = { path = "../xhci" }
 
 [[bin]]
 name = "blk_vector"
