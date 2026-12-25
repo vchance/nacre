@@ -747,7 +747,17 @@ impl Served for Driver<'_> {
         let more = self.completions(now)?;
         self.check(now)?;
         if core::mem::take(&mut self.link_cause) && device::link_changed(&mut self.card) {
+            let was_up = self.up;
             self.look_at_link();
+            // The card would keep what it holds and send it when the link is
+            // back, however old, and maybe on another network.
+            if was_up && !self.up && self.tx.outstanding() > 0 {
+                println!("igb: the link went down with {} frames unsent; restarting the card", self.tx.outstanding());
+                self.restart(false)?;
+                // This link was not lost by the restart: it is told at once.
+                self.grace = 0;
+                self.backlog.link();
+            }
         }
         self.tell(now);
         self.flush()?;
