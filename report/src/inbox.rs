@@ -3,7 +3,10 @@
 use alloc::vec::Vec;
 
 use crate::save::{choose, save, Disk, Why};
-use crate::{op, Name, Status, CHUNK, IDLE_NS, MAX_REPORT, MAX_REPORTS, MAX_WAITING, SUPERVISOR_BADGE, TOTAL_NS};
+use crate::{
+    op, Name, Status, CHUNK, IDLE_NS, MAX_ALL_REPORTS, MAX_REPORT, MAX_REPORTS, MAX_WAITING, SENDER_PREFIX,
+    SUPERVISOR_BADGE, TOTAL_NS,
+};
 
 struct Open {
     badge: u64,
@@ -19,14 +22,15 @@ struct Open {
 #[derive(Default)]
 pub struct Inbox {
     open: Option<Open>,
-    /// Each badge that opened and has not finished, with when it first did.
+    /// Each badge whose report has not ended, with when it first opened it.
     since: Vec<(u64, u64)>,
-    /// How many reports were finished.
-    finished: u32,
+    /// The reports each badge but root's has had counted.
+    counts: Vec<(u64, u32)>,
 }
 
-fn late(since: u64, now: u64) -> bool {
-    now.saturating_sub(since) >= TOTAL_NS
+/// Whether `badge`'s time is over. Root's never is.
+fn late(badge: u64, since: u64, now: u64) -> bool {
+    badge != SUPERVISOR_BADGE && now.saturating_sub(since) >= TOTAL_NS
 }
 
 fn plain(byte: u8) -> bool {
@@ -36,27 +40,50 @@ fn plain(byte: u8) -> bool {
 impl Inbox {
     /// Nothing open.
     pub const fn new() -> Self {
-        Inbox { open: None, since: Vec::new(), finished: 0 }
+        Inbox { open: None, since: Vec::new(), counts: Vec::new() }
     }
 
     fn first_opened(&self, badge: u64) -> Option<u64> {
         self.since.iter().find(|(of, _)| *of == badge).map(|&(_, at)| at)
     }
 
+    /// Counts one report against `badge`'s [`MAX_REPORTS`] and everyone's
+    /// [`MAX_ALL_REPORTS`]: one that was saved, or refused for its own text.
+    pub fn count(&mut self, badge: u64) {
+        if badge == SUPERVISOR_BADGE {
+            return;
+        }
+        match self.counts.iter_mut().find(|(of, _)| *of == badge) {
+            Some((_, count)) => *count += 1,
+            None => self.counts.push((badge, 1)),
+        }
+    }
+
+    fn used_up(&self, badge: u64) -> bool {
+        let own = self.counts.iter().find(|(of, _)| *of == badge).map_or(0, |&(_, count)| count);
+        let all: u32 = self.counts.iter().map(|&(_, count)| count).sum();
+        badge != SUPERVISOR_BADGE && (own >= MAX_REPORTS || all >= MAX_ALL_REPORTS)
+    }
+
+    /// Forgets when `badge`'s report began: it has ended.
+    fn ended(&mut self, badge: u64) {
+        self.since.retain(|(of, _)| *of != badge);
+    }
+
     /// Whether `badge` could open a report now. A sender's own earlier report
     /// is replaced; another's only once it has been idle for [`IDLE_NS`] or
-    /// its time is over.
+    /// its time is over. Root has no time and no count.
     pub fn free_for(&self, badge: u64, now: u64) -> Status {
         match self.first_opened(badge) {
-            Some(since) if late(since, now) => return Status::TooSlow,
-            None if self.since.len() >= MAX_WAITING => return Status::Busy,
+            Some(since) if late(badge, since, now) => return Status::TooSlow,
+            None if badge != SUPERVISOR_BADGE && self.since.len() >= MAX_WAITING => return Status::Busy,
             _ => {}
         }
-        if self.finished >= MAX_REPORTS {
+        if self.used_up(badge) {
             return Status::TooMany;
         }
         let held = self.open.as_ref().is_some_and(|open| {
-            open.badge != badge && now.saturating_sub(open.at) < IDLE_NS && !late(open.since, now)
+            open.badge != badge && now.saturating_sub(open.at) < IDLE_NS && !late(open.badge, open.since, now)
         });
         if held {
             Status::Busy
@@ -72,7 +99,9 @@ impl Inbox {
             return free;
         }
         let since = self.first_opened(badge).unwrap_or_else(|| {
-            self.since.push((badge, now));
+            if badge != SUPERVISOR_BADGE {
+                self.since.push((badge, now));
+            }
             now
         });
         self.open = Some(Open { badge, name, text: Vec::new(), at: now, since });
@@ -85,7 +114,7 @@ impl Inbox {
         let Some(open) = self.open.as_mut().filter(|open| open.badge == badge) else {
             return Status::NotOpen;
         };
-        let status = if late(open.since, now) {
+        let status = if late(badge, open.since, now) {
             Status::TooSlow
         } else if piece.len() > MAX_REPORT - open.text.len() {
             Status::TooLong
@@ -97,23 +126,29 @@ impl Inbox {
             return Status::Ok;
         };
         self.open = None;
+        // Refused for what it sent: that report has ended, and counts.
+        if status != Status::TooSlow {
+            self.ended(badge);
+            self.count(badge);
+        }
         status
     }
 
-    /// `badge`'s finished report, which is then no longer open and counts as
-    /// one of [`MAX_REPORTS`].
+    /// `badge`'s finished report, which is then no longer open. It is counted
+    /// only once it is saved ([`Inbox::count`]).
     pub fn take(&mut self, badge: u64, now: u64) -> Result<(Name, Vec<u8>), Status> {
         let open = self.open.take_if(|open| open.badge == badge).ok_or(Status::NotOpen)?;
-        if late(open.since, now) {
+        if late(badge, open.since, now) {
             return Err(Status::TooSlow);
         }
-        self.since.retain(|(of, _)| *of != badge);
-        self.finished += 1;
+        self.ended(badge);
         Ok((open.name, open.text))
     }
 
-    /// Gives up `badge`'s report, if it has one open.
+    /// Gives up `badge`'s report and forgets its time, whether or not one is
+    /// open. Whether one was.
     pub fn drop_of(&mut self, badge: u64) -> bool {
+        self.ended(badge);
         self.open.take_if(|open| open.badge == badge).is_some()
     }
 }
@@ -160,7 +195,8 @@ impl Server {
             op::OPEN => {
                 let text = bytes(&words[1..3]);
                 let name = usize::try_from(words[0]).ok().filter(|&n| n <= 16).and_then(|n| Name::new(&text[..n]));
-                let Some(name) = name else {
+                let Some(name) = name.filter(|name| badge == SUPERVISOR_BADGE || name.as_str().starts_with(SENDER_PREFIX))
+                else {
                     return (Status::BadName, NONE);
                 };
                 let free = self.inbox.free_for(badge, now);
@@ -193,6 +229,7 @@ impl Server {
                 said(format_args!("writing {}, {} bytes", name.as_str(), text.len()));
                 match save(disk, name, &text) {
                     Ok(saved) => {
+                        self.inbox.count(badge);
                         said(format_args!("saved {}, {} bytes, read back and the same", saved.as_str(), text.len()));
                         let mut out = [0; 16];
                         out[..saved.as_str().len()].copy_from_slice(saved.as_str().as_bytes());

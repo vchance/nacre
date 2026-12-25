@@ -52,6 +52,8 @@ pub struct Session<W> {
     wire: W,
     facts: Facts,
     changed: bool,
+    /// The session may still be narrow: `OPEN` is to be sent again.
+    narrow: bool,
 }
 
 impl<W: Wire> Session<W> {
@@ -61,7 +63,7 @@ impl<W: Wire> Session<W> {
         if !wire.open() {
             return Err("the disk session did not open");
         }
-        Ok(Session { wire, facts, changed: false })
+        Ok(Session { wire, facts, changed: false, narrow: false })
     }
 
     /// Whether the disk is no longer the one the session began on.
@@ -119,9 +121,7 @@ impl<W: Wire> Disk for Session<W> {
     }
 
     fn widen(&mut self) -> Result<(), Fault> {
-        if !self.wire.open() {
-            return Err(Fault);
-        }
+        self.narrow = true;
         self.refresh()
     }
 
@@ -130,6 +130,13 @@ impl<W: Wire> Disk for Session<W> {
     }
 
     fn refresh(&mut self) -> Result<(), Fault> {
+        // Widened first: `INFO` of a narrow session is of the partition.
+        if self.narrow {
+            if !self.wire.open() {
+                return Err(Fault);
+            }
+            self.narrow = false;
+        }
         let now = Facts::ask(&mut self.wire).map_err(|_| Fault)?;
         self.changed |= now.block != self.facts.block || now.blocks != self.facts.blocks;
         if self.changed {

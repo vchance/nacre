@@ -3,9 +3,6 @@
 /// The most bytes of a name: 8, a dot and 3.
 pub const MAX_NAME: usize = 12;
 
-/// Bases a computer's firmware reads as its settings when it starts.
-const STARTUP: [&str; 2] = ["CONFIG", "CMDLINE"];
-
 /// An 8.3 name that a new file can have, in capitals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Name {
@@ -14,13 +11,12 @@ pub struct Name {
 }
 
 impl Name {
-    /// `text` as a name, or `None`: an 8.3 name ending in `.TXT` that is not
-    /// `CONFIG.TXT` or `CMDLINE.TXT`.
+    /// `text` as a name, or `None`: an 8.3 name ending in `.TXT`.
     pub fn new(text: &[u8]) -> Option<Name> {
         let text = core::str::from_utf8(text).ok()?;
-        let (base, extension) = text.split_once('.')?;
-        // Only a text file that no computer runs or reads when it starts.
-        if !extension.eq_ignore_ascii_case("TXT") || STARTUP.iter().any(|name| base.eq_ignore_ascii_case(name)) {
+        let (_, extension) = text.split_once('.')?;
+        // Only a text file: no computer runs one.
+        if !extension.eq_ignore_ascii_case("TXT") {
             return None;
         }
         if text.len() > MAX_NAME || !nacre_fat::new_name_ok(text) {

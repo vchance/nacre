@@ -28,8 +28,8 @@ fn ask(endpoint: u64, label: u32, words: [u64; 4]) -> Option<(u32, [u64; 4])> {
 
 /// The copy: a report opened and added to, and then this program ends.
 pub fn sender() {
-    let (first, rest) = (u64::from_le_bytes(*b"DEAD.TXT"), u64::from_le_bytes(*b"half of "));
-    let opened = ask(0, op::OPEN, [8, first, 0, 0]);
+    let (first, rest) = (u64::from_le_bytes(*b"NRD.TXT\0"), u64::from_le_bytes(*b"half of "));
+    let opened = ask(0, op::OPEN, [7, first, 0, 0]);
     let added = ask(0, op::APPEND, [8, rest, 0, 0]);
     match (opened, added) {
         (Some((0, _)), Some((0, _))) => println!("sender: ending half way through a report"),

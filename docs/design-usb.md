@@ -531,20 +531,27 @@ build has the program: `scripts/test-matrix.py` refuses any other kernel that ho
   whole report up. None of it is logged.
 - **One report at a time.** Another sender is told "busy" until the first finishes, root drops it, it has been
   idle for 60 s, or 180 s have passed since its sender first opened it. Opening again does not start that time
-  again, and a sender whose report ran out of it is refused until the next start. 16 reports are taken between
-  two starts. The report is held in memory until `FINISH`, so a dead sender leaves no file.
-- **The name** is 8.3 and ends in `.TXT`, and is not `CONFIG.TXT` or `CMDLINE.TXT`: a sender cannot make a file
-  that a computer runs or reads when it starts. It is never one that is taken: `BENCH.TXT`, then `BENCH1.TXT`,
-  to `BENCH999.TXT`, the taken ones found with one look at the root directory.
-- **The volume** is looked for at each `OPEN` and `FINISH`. A GPT with more than 128 entry slots is not read.
-  `NACRE.RPT` on an EFI system partition alone is answered "this is a boot stick". Before anything is written
-  the disk is asked to flush, and one that cannot is refused: a write would leave it marked dirty. Then the
-  session is narrowed to the partition (`DERIVE`), so the driver refuses a write outside it.
-- **The session** takes transfers no larger than `INFO` says, asks `INFO` again at each look for the volume and
-  each time it is opened again, and ends the program if the size or the block size is another.
-- **"Saved"** means written, flushed and read back equal. The read-back may be answered from the stick's own
-  cache, so it does not prove what is on its medium. Once the file is written, a read-back that fails is never
-  told as "no stick".
+  again, and a sender whose report ran out of it is refused until the next start or until root drops it. The time
+  ends with the report: when it is finished, refused for a byte or its length, or dropped. The report is held in
+  memory until `FINISH`, so a dead sender leaves no file.
+- **Counts.** 16 reports of one badge between two starts, and 64 of all of them together: those saved and those
+  refused for their own text, not those the stick failed. Root's badge has neither a count nor the 180 s.
+- **The name** is 8.3 and ends in `.TXT`, so a sender cannot make a file that a computer runs. Root chooses any
+  such name; every other badge's must begin with `NR`. A list of forbidden names cannot be complete: systems
+  read many text files of a stick or a boot medium when they start (`CONFIG.TXT`, `SSH.TXT`, `USERCONF.TXT`,
+  `AUTOBOOT.TXT` among them), so a program gets a space of names that none of them reads. A name is never one
+  that is taken: `NR.TXT`, then `NR1.TXT`, to `NR999.TXT`, the taken ones found with one look at the root
+  directory.
+- **The volume** is looked for at each `OPEN` and `FINISH`. A GPT with more than 128 entry slots, or more than 16
+  KiB of entries, is not read. `NACRE.RPT` on an EFI system partition alone is answered "this is a boot stick".
+  Before anything is written the disk is asked to flush, and one that cannot is refused: a write would leave it
+  marked dirty. Then the session is narrowed to the partition (`DERIVE`), so the driver refuses a write outside it.
+- **The session** takes transfers no larger than `INFO` says, sends `OPEN` again before the next look if it could
+  not be widened, asks `INFO` again at each look for the volume and each time it is opened again, and ends the
+  program if the size or the block size is another.
+- **"Saved"** means written, flushed and read back equal. The read-back may be answered from the stick's own cache,
+  so it does not prove what is on its medium. Once the file is written, a read-back that fails is never told as "no
+  stick". Only a failure after something was written says that the stick needs a check on another computer.
 - **A power cut** can leave the volume dirty. The next report is then refused until another computer has checked
   the stick, also when the file is not on it at all. The `x86-usbfat-cut` line kills QEMU, which is not a power
   cut: the host keeps what was written and not flushed. The loss of unflushed writes is what
@@ -556,7 +563,8 @@ To join with `usbdisk`:
 - Writes must be allowed **for one badge**, `usbfat`'s. `blockserve`'s `writes_refused` and `roots.write` are
   today the same for all clients, so this is a change there.
 - A new endpoint for each stick: `usbfat` holds one session on one disk for its life, so a new stick takes a new
-  instance, and ends both when the stick goes.
+  instance, and ends both when the stick goes. This is a condition of the join: a stick exchanged for one of
+  the same size and block size is not noticed by `INFO`.
 - `usbdisk`'s own waits for a call must add up to under 45 s, which is how long `usbfat` waits for an answer
   (`DRIVER_CALL_WAIT_NS`).
 - `usbstor`'s `write` feature turned on by `usb-write`.

@@ -117,7 +117,8 @@ pub fn partitions_from(blocks: u64, block: usize, read: &mut Reader<'_>) -> Resu
 }
 
 /// [`partitions_from`] that refuses, before reading it, a table with more
-/// than `most` entry slots: what a program with a small budget allows.
+/// than `most` entry slots, or more bytes than `most` slots of 128: what a
+/// program with a small budget allows.
 pub fn partitions_capped(
     blocks: u64,
     block: usize,
@@ -146,7 +147,7 @@ pub fn partitions_capped(
     {
         return Err(Error::Backup);
     }
-    if primary.entries > most {
+    if primary.entries > most || primary.entries.saturating_mul(primary.entry_bytes) > most.saturating_mul(128) {
         return Err(Error::Entries);
     }
     let primary_array = array(read, block, blocks, &primary)?;

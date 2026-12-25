@@ -168,7 +168,7 @@ fn a_report_is_a_new_file_and_nothing_else_changes() {
     let mut stick = Stick::new(before.clone());
     let mut run = Run::new();
     let body = text(3000);
-    let name = run.send(&mut stick, 2, "bench.txt", &body).unwrap();
+    let name = run.send(&mut stick, SUPERVISOR_BADGE, "bench.txt", &body).unwrap();
     assert_eq!(name.as_str(), "BENCH.TXT");
     let after = sound(&stick.mem.bytes).files;
     let mut expected = files(&before);
@@ -183,7 +183,7 @@ fn a_report_is_a_new_file_and_nothing_else_changes() {
 #[test]
 fn an_empty_report_is_an_empty_file() {
     let mut stick = Stick::new(volume(true));
-    Run::new().send(&mut stick, 2, "E.TXT", b"").unwrap();
+    Run::new().send(&mut stick, SUPERVISOR_BADGE, "E.TXT", b"").unwrap();
     assert_eq!(sound(&stick.mem.bytes).files[&path("E.TXT")], b"");
 }
 
@@ -198,8 +198,8 @@ fn a_taken_name_gets_the_next_and_keeps_the_old() {
     let before = b.finish();
     let mut stick = Stick::new(before.clone());
     let mut run = Run::new();
-    assert_eq!(run.send(&mut stick, 2, "BENCH.TXT", b"new").unwrap().as_str(), "BENCH3.TXT");
-    assert_eq!(run.send(&mut stick, 2, "LONGNAME.TXT", b"y").unwrap().as_str(), "LONGNAM1.TXT");
+    assert_eq!(run.send(&mut stick, SUPERVISOR_BADGE, "BENCH.TXT", b"new").unwrap().as_str(), "BENCH3.TXT");
+    assert_eq!(run.send(&mut stick, SUPERVISOR_BADGE, "LONGNAME.TXT", b"y").unwrap().as_str(), "LONGNAM1.TXT");
     let after = sound(&stick.mem.bytes).files;
     assert_eq!(after[&path("BENCH3.TXT")], b"new");
     assert_eq!(after[&path("LONGNAM1.TXT")], b"y");
@@ -221,25 +221,28 @@ fn numbered_names_stay_names() {
 }
 
 #[test]
-fn a_name_a_computer_runs_or_reads_at_start_is_refused() {
-    for bad in ["BOOTX64.EFI", "AUTOEXEC.BAT", "STARTUP.NSH", "A.INF", "A.EXE", "config.txt", "CmdLine.TXT"] {
+fn a_program_chooses_only_a_name_of_its_own() {
+    for bad in ["BOOTX64.EFI", "AUTOEXEC.BAT", "STARTUP.NSH", "A.INF", "A.EXE"] {
         assert_eq!(Name::new(bad.as_bytes()), None, "{bad:?}");
     }
-    // No number after a name makes it one of the two.
-    for base in ["CONFIG1", "CONFI", "CMDLIN"] {
+    let mut stick = Stick::new(volume(true));
+    let mut run = Run::new();
+    for name in ["CONFIG.TXT", "SSH.TXT", "USERCONF.TXT", "AUTOBOOT.TXT", "N.TXT", "RN.TXT"] {
+        assert_eq!(run.send(&mut stick, 2, name, b"x"), Err(Refused(Status::BadName)), "{name}");
+    }
+    assert_eq!(stick.writes(), 0);
+    assert!(Status::BadName.say().contains("NR"));
+    // Root may choose any.
+    run.send(&mut stick, SUPERVISOR_BADGE, "CONFIG.TXT", b"x").unwrap();
+    // No number after a name takes the beginning from it.
+    for base in ["NR", "NRA", "NRABCDEF"] {
         let name = Name::new(format!("{base}.TXT").as_bytes()).unwrap();
         for n in 0..MAX_NAMES {
-            let Some(next) = name.numbered(n) else { continue };
-            assert!(!["CONFIG.TXT", "CMDLINE.TXT"].contains(&next.as_str()));
+            assert!(name.numbered(n).unwrap().as_str().starts_with(SENDER_PREFIX));
         }
     }
-    let (why, _) = {
-        let mut stick = Stick::new(volume(true));
-        let why = Run::new().send(&mut stick, 2, "config.txt", b"x").unwrap_err().0;
-        assert_eq!(stick.writes(), 0);
-        (why, ())
-    };
-    assert_eq!(why, Status::BadName);
+    assert_eq!(run.send(&mut stick, 2, "nr.txt", b"x").unwrap().as_str(), "NR.TXT");
+    assert_eq!(run.send(&mut stick, 2, "nr.txt", b"y").unwrap().as_str(), "NR1.TXT");
 }
 
 #[test]
@@ -255,7 +258,7 @@ fn every_name_taken() {
         b.entry(2, &short, 0x20, 0, 0);
     }
     let mut stick = Stick::new(b.finish());
-    assert_eq!(Run::new().send(&mut stick, 2, "R.TXT", b"x"), Err(Refused(Status::NoName)));
+    assert_eq!(Run::new().send(&mut stick, SUPERVISOR_BADGE, "R.TXT", b"x"), Err(Refused(Status::NoName)));
     assert_eq!(stick.writes(), 0);
 }
 
@@ -263,7 +266,7 @@ fn every_name_taken() {
 fn refused(image: Vec<u8>, body: &[u8]) -> (Status, Vec<String>) {
     let mut stick = Stick::new(image.clone());
     let mut run = Run::new();
-    let why = run.send(&mut stick, 2, "BENCH.TXT", body).unwrap_err().0;
+    let why = run.send(&mut stick, SUPERVISOR_BADGE, "BENCH.TXT", body).unwrap_err().0;
     assert_eq!(stick.writes(), 0, "{why:?}");
     assert!(stick.mem.bytes == image);
     (why, run.log)
@@ -283,7 +286,7 @@ fn no_marker_no_write() {
 fn an_efi_system_partition_is_skipped() {
     let before = disk(&[(0xEF, volume(true)), (0x0C, volume(false)), (0x0C, volume(true))]);
     let mut stick = Stick::new(before.clone());
-    Run::new().send(&mut stick, 2, "BENCH.TXT", b"x").unwrap();
+    Run::new().send(&mut stick, SUPERVISOR_BADGE, "BENCH.TXT", b"x").unwrap();
     assert_eq!(part(&stick.mem.bytes, 0), part(&before, 0));
     assert_eq!(part(&stick.mem.bytes, 1), part(&before, 1));
     assert_eq!(sound(&part(&stick.mem.bytes, 2)).files[&path("BENCH.TXT")], b"x");
@@ -329,7 +332,7 @@ fn another_volume_kind_is_named_in_the_log() {
 fn what_comes_back_different_is_not_saved() {
     let mut stick = Stick::new(volume(true));
     stick.lies = true;
-    assert_eq!(Run::new().send(&mut stick, 2, "BENCH.TXT", &text(100)), Err(Refused(Status::Mismatch)));
+    assert_eq!(Run::new().send(&mut stick, SUPERVISOR_BADGE, "BENCH.TXT", &text(100)), Err(Refused(Status::Mismatch)));
     assert!(stick.wide);
 }
 
@@ -340,7 +343,7 @@ fn a_stick_that_fails_is_never_said_to_have_it() {
     for fail in 0.. {
         let mut stick = Stick::new(before.clone());
         stick.mem.fail_after = Some(fail);
-        let got = Run::new().send(&mut stick, 2, "BENCH.TXT", &body);
+        let got = Run::new().send(&mut stick, SUPERVISOR_BADGE, "BENCH.TXT", &body);
         assert!(stick.wide);
         match got {
             Ok(_) => {
@@ -350,7 +353,7 @@ fn a_stick_that_fails_is_never_said_to_have_it() {
             }
             // The flush before anything is written says its own.
             Err(Refused(Status::NoFlush)) => assert_eq!(stick.writes(), 0),
-            Err(Refused(status)) => assert_eq!(status, Status::Failed, "operation {fail}"),
+            Err(Refused(status)) => assert!(matches!(status, Status::Failed | Status::Broken), "operation {fail}: {status:?}"),
         }
     }
 }
@@ -358,7 +361,7 @@ fn a_stick_that_fails_is_never_said_to_have_it() {
 #[test]
 fn saved_means_flushed() {
     let mut stick = Stick::new(volume(true));
-    Run::new().send(&mut stick, 2, "BENCH.TXT", &text(700)).unwrap();
+    Run::new().send(&mut stick, SUPERVISOR_BADGE, "BENCH.TXT", &text(700)).unwrap();
     assert!(matches!(stick.mem.log.last(), Some(Op::Flush)));
 }
 
@@ -377,21 +380,21 @@ fn a_sender_that_stops_half_way_leaves_no_file() {
     let before = volume(true);
     let mut stick = Stick::new(before.clone());
     let mut run = Run::new();
-    assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("DEAD.TXT")).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("NRDEAD.TXT")).0, Status::Ok);
     assert_eq!(run.call(&mut stick, 2, op::APPEND, words(4, b"half")).0, Status::Ok);
     assert_eq!(stick.writes(), 0);
     // Another waits, and cannot add to, finish or drop it.
-    assert_eq!(run.send(&mut stick, 3, "B.TXT", b"x"), Err(Refused(Status::Busy)));
+    assert_eq!(run.send(&mut stick, 3, "NRB.TXT", b"x"), Err(Refused(Status::Busy)));
     assert_eq!(run.call(&mut stick, 3, op::APPEND, words(1, b"x")).0, Status::NotOpen);
     assert_eq!(run.call(&mut stick, 3, op::FINISH, [0; 4]).0, Status::NotOpen);
     assert_eq!(run.call(&mut stick, 3, op::DROP, [2, 0, 0, 0]).0, Status::Invalid);
-    assert_eq!(run.send(&mut stick, 3, "B.TXT", b"x"), Err(Refused(Status::Busy)));
+    assert_eq!(run.send(&mut stick, 3, "NRB.TXT", b"x"), Err(Refused(Status::Busy)));
     // The supervisor says it ended.
     assert_eq!(run.call(&mut stick, SUPERVISOR_BADGE, op::DROP, [2, 0, 0, 0]).0, Status::Ok);
     assert_eq!(run.call(&mut stick, 2, op::FINISH, [0; 4]).0, Status::NotOpen);
-    run.send(&mut stick, 3, "B.TXT", b"x").unwrap();
+    run.send(&mut stick, 3, "NRB.TXT", b"x").unwrap();
     let after = sound(&stick.mem.bytes).files;
-    assert!(!after.contains_key(&path("DEAD.TXT")));
+    assert!(!after.contains_key(&path("NRDEAD.TXT")));
     assert_eq!(after.len(), files(&before).len() + 1);
 }
 
@@ -399,13 +402,13 @@ fn a_sender_that_stops_half_way_leaves_no_file() {
 fn an_idle_report_gives_way() {
     let mut stick = Stick::new(volume(true));
     let mut run = Run::new();
-    run.call(&mut stick, 2, op::OPEN, open_words("A.TXT"));
+    run.call(&mut stick, 2, op::OPEN, open_words("NRA.TXT"));
     run.now = 7;
     run.call(&mut stick, 2, op::APPEND, words(1, b"x"));
     run.now = 7 + IDLE_NS - 1;
-    assert_eq!(run.call(&mut stick, 3, op::OPEN, open_words("B.TXT")).0, Status::Busy);
+    assert_eq!(run.call(&mut stick, 3, op::OPEN, open_words("NRB.TXT")).0, Status::Busy);
     run.now = 7 + IDLE_NS;
-    assert_eq!(run.call(&mut stick, 3, op::OPEN, open_words("B.TXT")).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, 3, op::OPEN, open_words("NRB.TXT")).0, Status::Ok);
     assert_eq!(run.call(&mut stick, 2, op::APPEND, words(1, b"x")).0, Status::NotOpen);
 }
 
@@ -414,17 +417,17 @@ fn text_is_bounded_and_plain() {
     let mut stick = Stick::new(volume(true));
     let mut run = Run::new();
     for byte in (0..=255u8).filter(|&b| !(b' '..=b'~').contains(&b) && !b"\n\r\t".contains(&b)) {
-        assert_eq!(run.send(&mut stick, 2, "A.TXT", &[b'a', byte]), Err(Refused(Status::BadText)), "{byte}");
+        assert_eq!(run.send(&mut stick, SUPERVISOR_BADGE, "A.TXT", &[b'a', byte]), Err(Refused(Status::BadText)), "{byte}");
         assert_eq!(run.call(&mut stick, 2, op::FINISH, [0; 4]).0, Status::NotOpen);
     }
-    assert_eq!(run.send(&mut stick, 2, "A.TXT", &text(MAX_REPORT + 1)), Err(Refused(Status::TooLong)));
+    assert_eq!(run.send(&mut stick, SUPERVISOR_BADGE, "A.TXT", &text(MAX_REPORT + 1)), Err(Refused(Status::TooLong)));
     assert_eq!(run.call(&mut stick, 2, op::FINISH, [0; 4]).0, Status::NotOpen);
     assert_eq!(stick.writes(), 0);
     let shape = common::Shape { clusters: 2000, ..SMALL };
     let mut b = Build::new(shape);
     b.file(2, b"NACRE   RPT", b"");
     let mut stick = Stick::new(b.finish());
-    run.send(&mut stick, 2, "A.TXT", &text(MAX_REPORT)).unwrap();
+    run.send(&mut stick, SUPERVISOR_BADGE, "A.TXT", &text(MAX_REPORT)).unwrap();
     assert_eq!(sound(&stick.mem.bytes).files[&path("A.TXT")].len(), MAX_REPORT);
 }
 
@@ -435,7 +438,7 @@ fn hostile_words() {
     for n in [0, 13, 16, 17, u64::MAX] {
         assert_eq!(run.call(&mut stick, 2, op::OPEN, [n, u64::MAX, u64::MAX, 0]).0, Status::BadName);
     }
-    assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("A.TXT")).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("NRA.TXT")).0, Status::Ok);
     for n in [0, CHUNK as u64 + 1, u64::MAX] {
         assert_eq!(run.call(&mut stick, 2, op::APPEND, [n, 0, 0, 0]).0, Status::Invalid);
     }
@@ -447,17 +450,17 @@ fn hostile_words() {
 fn a_reserved_or_bad_name_is_refused_at_open() {
     let mut run = Run::new();
     let mut stick = Stick::new(volume(true));
-    assert_eq!(run.send(&mut stick, 2, "CON.TXT", b"x"), Err(Refused(Status::BadName)));
-    assert_eq!(run.send(&mut stick, 2, "a name", b"x"), Err(Refused(Status::BadName)));
-    assert_eq!(run.send(&mut stick, 2, "ABCDEFGHIJKLMNOPQ", b"x"), Err(Refused(Status::BadName)));
+    assert_eq!(run.send(&mut stick, SUPERVISOR_BADGE, "CON.TXT", b"x"), Err(Refused(Status::BadName)));
+    assert_eq!(run.send(&mut stick, SUPERVISOR_BADGE, "a name", b"x"), Err(Refused(Status::BadName)));
+    assert_eq!(run.send(&mut stick, SUPERVISOR_BADGE, "ABCDEFGHIJKLMNOPQ", b"x"), Err(Refused(Status::BadName)));
 }
 
 #[test]
 fn every_status_has_words() {
-    for code in 0..19 {
+    for code in 0..20 {
         assert!(!Status::of(code).unwrap().say().is_empty());
     }
-    assert_eq!(Status::of(19), None);
+    assert_eq!(Status::of(20), None);
     let mut stick = Stick::new(volume(true));
     let _ = Volume::open(&mut stick.mem).unwrap();
 }
@@ -466,7 +469,7 @@ fn every_status_has_words() {
 fn a_driver_that_takes_no_writes_is_said() {
     let mut stick = Stick::new(volume(true));
     stick.switched_off = true;
-    assert_eq!(Run::new().send(&mut stick, 2, "A.TXT", b"x"), Err(Refused(Status::ReadOnly)));
+    assert_eq!(Run::new().send(&mut stick, SUPERVISOR_BADGE, "A.TXT", b"x"), Err(Refused(Status::ReadOnly)));
     assert_eq!(stick.writes(), 0);
 }
 
@@ -487,13 +490,13 @@ fn a_stick_that_cannot_flush_is_left_alone() {
     stick.no_flush = true;
     let mut run = Run::new();
     for _ in 0..2 {
-        assert_eq!(run.send(&mut stick, 2, "BENCH.TXT", b"x"), Err(Refused(Status::NoFlush)));
+        assert_eq!(run.send(&mut stick, SUPERVISOR_BADGE, "BENCH.TXT", b"x"), Err(Refused(Status::NoFlush)));
     }
     assert_eq!(stick.writes(), 0);
     assert!(stick.mem.bytes == before);
     // Nor if it stops flushing between the opening and the end.
     stick.no_flush = false;
-    assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("A.TXT")).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("NRA.TXT")).0, Status::Ok);
     stick.no_flush = true;
     assert_eq!(run.call(&mut stick, 2, op::FINISH, [0; 4]).0, Status::NoFlush);
     assert_eq!(stick.writes(), 0);
@@ -509,7 +512,7 @@ fn a_read_back_that_fails_after_the_write_is_never_no_stick() {
             stick.garble = garble.then_some(fail);
             stick.fail_read = (!garble).then_some(fail);
             let mut run = Run::new();
-            let got = run.call(&mut stick, 2, op::OPEN, open_words("A.TXT")).0;
+            let got = run.call(&mut stick, 2, op::OPEN, open_words("NRA.TXT")).0;
             if got != Status::Ok {
                 continue;
             }
@@ -517,7 +520,7 @@ fn a_read_back_that_fails_after_the_write_is_never_no_stick() {
             if stick.wrote && got != Status::Ok {
                 // A read that failed is the stick's failure; one that gave
                 // other bytes, a stick not to be trusted.
-                let said = if garble { Status::Mismatch } else { Status::Failed };
+                let said = if garble { Status::Mismatch } else if stick.wrote { Status::Broken } else { Status::Failed };
                 assert_eq!(got, said, "{garble} {fail}");
             }
             if stick.reads < fail {
@@ -531,7 +534,7 @@ fn a_read_back_that_fails_after_the_write_is_never_no_stick() {
 fn a_lost_narrowing_is_widened() {
     let mut stick = Stick::new(volume(true));
     stick.lose_narrow = true;
-    assert_eq!(Run::new().send(&mut stick, 2, "A.TXT", b"x"), Err(Refused(Status::Failed)));
+    assert_eq!(Run::new().send(&mut stick, SUPERVISOR_BADGE, "A.TXT", b"x"), Err(Refused(Status::Failed)));
     assert!(stick.wide);
     assert_eq!(stick.writes(), 0);
 }
@@ -540,7 +543,7 @@ fn a_lost_narrowing_is_widened() {
 fn opening_again_does_not_start_the_time_again() {
     let mut stick = Stick::new(volume(true));
     let mut run = Run::new();
-    let words = open_words("A.TXT");
+    let words = open_words("NRA.TXT");
     let piece = [1, u64::from(b'x'), 0, 0];
     assert_eq!(run.call(&mut stick, 2, op::OPEN, words).0, Status::Ok);
     while run.now < TOTAL_NS - 10 * SECOND {
@@ -560,15 +563,86 @@ fn opening_again_does_not_start_the_time_again() {
 }
 
 #[test]
-fn the_reports_of_one_boot_are_counted() {
+fn each_badge_has_its_own_count_and_root_has_none() {
     let mut stick = Stick::new(volume(true));
     let mut run = Run::new();
-    for _ in 0..MAX_REPORTS {
-        run.send(&mut stick, 2, "A.TXT", b"x").unwrap();
+    for n in 0..MAX_REPORTS {
+        // A saved report and a refused one count alike.
+        if n % 2 == 0 {
+            run.send(&mut stick, 2, "NRA.TXT", b"x").unwrap();
+        } else {
+            assert_eq!(run.send(&mut stick, 2, "NRA.TXT", b"\x1b"), Err(Refused(Status::BadText)));
+        }
         run.now += TOTAL_NS;
     }
-    assert_eq!(run.send(&mut stick, 2, "A.TXT", b"x"), Err(Refused(Status::TooMany)));
-    assert_eq!(run.send(&mut stick, 3, "A.TXT", b"x"), Err(Refused(Status::TooMany)));
+    assert_eq!(run.send(&mut stick, 2, "NRA.TXT", b"x"), Err(Refused(Status::TooMany)));
+    run.send(&mut stick, 3, "NRA.TXT", b"x").unwrap();
+    for _ in 0..MAX_ALL_REPORTS {
+        run.send(&mut stick, SUPERVISOR_BADGE, "A.TXT", b"x").unwrap();
+    }
+    // All programs together have a limit, which is not root's.
+    for badge in 4..4 + u64::from(MAX_ALL_REPORTS) {
+        if run.send(&mut stick, badge, "NRB.TXT", b"x").is_err() {
+            break;
+        }
+    }
+    assert_eq!(run.send(&mut stick, 99, "NRA.TXT", b"x"), Err(Refused(Status::TooMany)));
+    run.send(&mut stick, SUPERVISOR_BADGE, "A.TXT", b"x").unwrap();
+}
+
+#[test]
+fn a_save_that_failed_for_the_stick_is_not_counted() {
+    let mut stick = Stick::new(volume(true));
+    let mut run = Run::new();
+    for _ in 0..2 * MAX_REPORTS {
+        assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("NRA.TXT")).0, Status::Ok);
+        stick.no_flush = true;
+        assert_eq!(run.call(&mut stick, 2, op::FINISH, [0; 4]).0, Status::NoFlush);
+        stick.no_flush = false;
+    }
+    run.send(&mut stick, 2, "NRA.TXT", b"x").unwrap();
+}
+
+#[test]
+fn a_report_that_has_ended_has_no_clock() {
+    let words = open_words("NRA.TXT");
+    let mut stick = Stick::new(volume(true));
+    let mut run = Run::new();
+    // Refused for a byte, and for its length.
+    assert_eq!(run.send(&mut stick, 2, "NRA.TXT", b"\x1b"), Err(Refused(Status::BadText)));
+    assert_eq!(run.send(&mut stick, 3, "NRA.TXT", &text(MAX_REPORT + 1)), Err(Refused(Status::TooLong)));
+    // Given up, open or not.
+    assert_eq!(run.call(&mut stick, 4, op::OPEN, words).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, SUPERVISOR_BADGE, op::DROP, [4, 0, 0, 0]).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, 5, op::OPEN, words).0, Status::Ok);
+    run.now = IDLE_NS;
+    assert_eq!(run.call(&mut stick, 6, op::OPEN, words).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, SUPERVISOR_BADGE, op::DROP, [5, 0, 0, 0]).0, Status::Ok);
+    run.now = 100 * TOTAL_NS;
+    for badge in [2, 3, 4, 5] {
+        assert_eq!(run.call(&mut stick, badge, op::OPEN, words).0, Status::Ok, "{badge}");
+        run.call(&mut stick, SUPERVISOR_BADGE, op::DROP, [badge, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn root_has_no_time_and_waits_for_no_place() {
+    let mut stick = Stick::new(volume(true));
+    let mut run = Run::new();
+    let words = open_words("A.TXT");
+    assert_eq!(run.call(&mut stick, SUPERVISOR_BADGE, op::OPEN, words).0, Status::Ok);
+    run.now = 2 * TOTAL_NS;
+    assert_eq!(run.call(&mut stick, SUPERVISOR_BADGE, op::APPEND, [1, u64::from(b'x'), 0, 0]).0, Status::Ok);
+    assert_eq!(run.call(&mut stick, 2, op::OPEN, open_words("NRA.TXT")).0, Status::Busy);
+    assert_eq!(run.call(&mut stick, SUPERVISOR_BADGE, op::FINISH, [0; 4]).0, Status::Ok);
+    // Senders that were left unfinished fill every place.
+    for badge in 2..2 + MAX_WAITING as u64 {
+        run.now += IDLE_NS;
+        assert_eq!(run.call(&mut stick, badge, op::OPEN, open_words("NRA.TXT")).0, Status::Ok);
+    }
+    run.now += IDLE_NS;
+    assert_eq!(run.call(&mut stick, 99, op::OPEN, open_words("NRA.TXT")).0, Status::Busy);
+    assert_eq!(run.call(&mut stick, SUPERVISOR_BADGE, op::OPEN, words).0, Status::Ok);
 }
 
 #[test]
@@ -614,7 +688,7 @@ fn a_thousand_taken_names_are_one_look() {
         b.entry(2, &short, 0x20, 0, 0);
     }
     let mut stick = Stick::new(b.finish());
-    assert_eq!(Run::new().send(&mut stick, 2, "R.TXT", b"x").unwrap().as_str(), "R900.TXT");
+    assert_eq!(Run::new().send(&mut stick, SUPERVISOR_BADGE, "R.TXT", b"x").unwrap().as_str(), "R900.TXT");
     assert!(stick.reads < 1000, "{}", stick.reads);
 }
 
@@ -635,4 +709,31 @@ fn gpt(entries: usize) -> Vec<u8> {
     let back = (total - 1 - span) as usize * 512; d[back..back + arr].copy_from_slice(&a);
     let l = (total as usize - 1) * 512; d[l..].copy_from_slice(&h(total - 1, 1, total - 1 - span));
     d
+}
+
+#[test]
+fn a_check_is_asked_for_only_once_something_was_written() {
+    let before = volume(true);
+    let body = text(1500);
+    let mut seen = [false; 2];
+    for fail in 0.. {
+        let mut stick = Stick::new(before.clone());
+        stick.mem.fail_after = Some(fail);
+        let got = Run::new().send(&mut stick, SUPERVISOR_BADGE, "A.TXT", &body);
+        let changed = stick.mem.bytes != before;
+        match got {
+            Ok(_) => break,
+            Err(Refused(Status::Failed)) => {
+                assert!(!changed, "{fail}");
+                seen[0] = true;
+            }
+            Err(Refused(Status::Broken)) => {
+                assert!(stick.writes() > 0, "{fail}");
+                seen[1] = true;
+            }
+            Err(Refused(Status::NoFlush)) => {}
+            Err(other) => panic!("{fail}: {other:?}"),
+        }
+    }
+    assert_eq!(seen, [true; 2]);
 }

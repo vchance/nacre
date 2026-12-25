@@ -109,13 +109,48 @@ pub fn save(disk: &mut impl Disk, name: Name, text: &[u8]) -> Result<Name, Why> 
         let _ = disk.widen();
         return Err(Error::Device.into());
     }
-    let saved = write(disk, place, name, text);
+    let mut watched = Watched { disk: &mut *disk, wrote: false };
+    let saved = write(&mut watched, place, name, text);
+    let wrote = watched.wrote;
     // The file is on the medium whether or not the session opens again.
     let _ = disk.widen();
-    saved
+    saved.map_err(|why| match why.status {
+        Status::Failed if wrote => Why { status: Status::Broken, ..why },
+        _ => why,
+    })
 }
 
-fn write(disk: &mut impl Disk, place: Place, name: Name, text: &[u8]) -> Result<Name, Why> {
+/// A disk that notes whether a write to it was done.
+struct Watched<'a, D> {
+    disk: &'a mut D,
+    wrote: bool,
+}
+
+impl<D: Device> Device for Watched<'_, D> {
+    fn block_bytes(&self) -> usize {
+        self.disk.block_bytes()
+    }
+
+    fn blocks(&self) -> u64 {
+        self.disk.blocks()
+    }
+
+    fn read(&mut self, block: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.disk.read(block, into)
+    }
+
+    fn write(&mut self, block: u64, from: &[u8]) -> Result<(), Fault> {
+        self.disk.write(block, from)?;
+        self.wrote = true;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Fault> {
+        self.disk.flush()
+    }
+}
+
+fn write(disk: &mut impl Device, place: Place, name: Name, text: &[u8]) -> Result<Name, Why> {
     let mut volume = Volume::open_at(&mut *disk, place)?;
     // One look at the directory, not one for each name that is taken.
     let taken = volume.root_names()?;

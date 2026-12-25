@@ -49,8 +49,14 @@ pub const IDLE_NS: u64 = 60_000_000_000;
 /// The longest a report may take, from the first `OPEN` of its badge. Opening
 /// again does not start the time again; only a `FINISH` does.
 pub const TOTAL_NS: u64 = 180_000_000_000;
-/// The most reports that are finished between two starts of the computer.
+/// The most reports of one badge between two starts of the computer. Root's
+/// are not counted.
 pub const MAX_REPORTS: u32 = 16;
+/// The most of all badges together, root's aside.
+pub const MAX_ALL_REPORTS: u32 = 64;
+/// What the name of a report must begin with, unless it is root's: a space of
+/// names that no system reads as its settings when it starts.
+pub const SENDER_PREFIX: &str = "NR";
 /// The most badges whose unfinished report is timed.
 pub const MAX_WAITING: usize = 32;
 /// The badge of the root task's capability, which alone may [`op::DROP`].
@@ -105,7 +111,7 @@ statuses! {
     /// Nothing is open under this badge.
     NotOpen = 3, "no report is open: start it again";
     /// The name is not one a new file can have.
-    BadName = 4, "the name must be 8 letters or digits at most and end in .TXT, and not be CONFIG.TXT or CMDLINE.TXT";
+    BadName = 4, "the name must be 8 letters or digits at most and end in .TXT, and a program's must begin with NR";
     /// The report is over [`MAX_REPORT`]; it is given up.
     TooLong = 5, "the report is longer than 256 KiB and was given up";
     /// The text holds a byte that is not allowed; it is given up.
@@ -121,7 +127,7 @@ statuses! {
     /// The volume takes no writes.
     ReadOnly = 11, "the stick takes no writes: is it write-protected?";
     /// The stick did not read, write or flush.
-    Failed = 12, "the stick failed: the report may not be on it, and it now needs a check on another computer";
+    Failed = 12, "the stick failed: the report is not on it";
     /// What was read back differs.
     Mismatch = 13, "what the stick gave back is not what was written: do not trust this stick";
     /// Every name tried is taken.
@@ -134,4 +140,6 @@ statuses! {
     TooSlow = 17, "the report took too long and was given up: no more from this program until the next start";
     /// [`MAX_REPORTS`] have been finished.
     TooMany = 18, "no more reports are taken until the next start";
+    /// The stick failed after something was written to it.
+    Broken = 19, "the stick failed while being written: the report may not be on it, and it now needs a check on another computer";
 }
