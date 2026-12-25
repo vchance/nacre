@@ -180,9 +180,10 @@ fuzzed. **Hubs stay in `xhci`** for the same reason: a hub's port numbers go str
   handling stay in one place.
 - **`ring/`**, as in the network: descriptors of 64 bytes, two pools, a peer that is not trusted.
 
-One change in shared code: `blockserve` maps a client's buffer straight into the driver's DMA space
-(`user/src/blockserve.rs:560`). `usbdisk` has none. `Buffers::space` (`:193`) becomes optional; without it the
-driver copies between the client's buffer and the USB pool. `block` and `nvme` keep their path.
+One change in shared code: `serve` maps a client's buffer straight into the driver's DMA space
+(`user/src/blockserve.rs:535`, `Buffers` at `:507`), and `usbdisk` has none. It has a second way in,
+`serve_copying` (`:555`), for a `CopyDevice`: the buffer is mapped in the driver alone, which copies between it
+and the USB pool. `block` and `nvme` keep their path.
 
 ### 4.2 New
 

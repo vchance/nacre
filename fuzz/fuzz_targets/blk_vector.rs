@@ -40,6 +40,7 @@ fuzz_target!(|data: &[u8]| {
         logical,
         blocks: 1 + word(data, 1) % 5000,
         window: (1 + word(data, 9) % 130) * 4096,
+        max_transfer: nacre_blk::MAX_TRANSFER,
         writes_refused: knobs & 4 != 0,
         flush: true,
         open: knobs & 8 == 0,

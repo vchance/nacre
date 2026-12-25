@@ -10,6 +10,17 @@ use super::*;
 /// As in `block/ramdisk.rs`.
 const RAM: u64 = 1 << 62;
 const READ_ONLY: u64 = 1;
+const MORTAL: u64 = 2;
+const PAUSE_BLOCK: u64 = 96;
+const MOST_BLOCKS: u64 = 32;
+const PAUSED_SLOT: u64 = 2;
+const GO_SLOT: u64 = 3;
+/// A window of the copying session, in pages.
+const WINDOW_PAGES: usize = 512;
+/// Where this program maps a buffer larger than a window.
+const BIG_AT: usize = 0x4000_e000_0000;
+/// Long enough for the RAM disk, idle, to take a call.
+const PAUSE_CALL_NS: u64 = 1_000_000_000;
 
 /// The slot `block` receives on.
 const SERVICE: u64 = 1;
@@ -65,6 +76,9 @@ struct Server {
     client: u64,
     other: u64,
     supervisor: u64,
+    /// The RAM disk says a write is half copied, and is told to go on.
+    paused: u64,
+    go: u64,
     /// As many more clients as there are places beside the first's.
     more: [u64; nacre_blk::MAX_SESSIONS - 1],
 }
@@ -79,16 +93,28 @@ fn start(boot: &Boot, argument: u64) -> Result<Server, &'static str> {
     for (i, slot) in more.iter_mut().enumerate() {
         *slot = badged(nacre_blk::client_badge(1 + i as u32))?;
     }
-    let gives = [give(endpoint, SERVICE, RECEIVE, 0)];
+    let paused = create_notification(BUDGET).map_err(|_| "no notification")?;
+    let go = create_notification(BUDGET).map_err(|_| "no notification")?;
+    let gives = [
+        give(endpoint, SERVICE, RECEIVE, 0),
+        give(paused, PAUSED_SLOT, SIGNAL, 1),
+        give(go, GO_SLOT, WAIT, 0),
+    ];
     let (domain, budget) = start_kept(boot, "block", "block", argument, &gives, PAGES)?;
     delete(endpoint).map_err(|_| "could not delete")?;
-    Ok(Server { domain, budget, client, other, supervisor, more })
+    Ok(Server { domain, budget, client, other, supervisor, paused, go, more })
 }
 
 fn stop(server: Server) -> Result<(), &'static str> {
     expect(ask(server.supervisor, op::SHUTDOWN, [0; 4]) == answer::OK, "the RAM disk did not shut down")?;
+    reap(server)
+}
+
+/// A RAM disk that has ended, or is about to.
+fn reap(server: Server) -> Result<(), &'static str> {
     wait_ended(server.domain, "the RAM disk did not end")?;
-    for slot in [server.client, server.other, server.supervisor, server.domain].into_iter().chain(server.more) {
+    let own = [server.client, server.other, server.supervisor, server.paused, server.go, server.domain];
+    for slot in own.into_iter().chain(server.more) {
         delete(slot).map_err(|_| "could not delete")?;
     }
     destroy(server.budget).map_err(|_| "could not destroy the RAM disk's budget")?;
@@ -105,12 +131,133 @@ pub(super) fn run(boot: &Boot) -> Result<(), &'static str> {
     let first = buffer(BUDGET, BUFFER_PAGES, FIRST_AT)?;
     let server = start(boot, RAM)?;
     writable(&server, first)?;
+    most(&server, first)?;
     gone(&server)?;
     expect(ask(server.client, op::READ, [8, 8, 0, 0]) == answer::OK, "the other session ended too")?;
     stop(server)?;
+    let server = start(boot, RAM)?;
+    too_large(&server, first)?;
+    stop(server)?;
+    let server = start(boot, RAM)?;
+    half_copied(&server, first)?;
+    stop(server)?;
+    leaving(boot, first)?;
     let server = start(boot, RAM | READ_ONLY)?;
     read_only(&server, first)?;
     stop(server)
+}
+
+/// No more in one request than the disk says it takes.
+fn most(server: &Server, first: u64) -> Result<(), &'static str> {
+    let to = server.other;
+    let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
+    let mine = buffer(budget, 6, OTHER_AT)?;
+    expect(open(to, 6, mine) == answer::OK, "OPEN was refused")?;
+    // The place before a live neighbour's opens again.
+    expect(open(server.client, BUFFER_PAGES as u64, first) == answer::OK, "a neighbour's session refused an OPEN")?;
+    expect(ask(to, op::READ, [0, MOST_BLOCKS, 0, 0]) == answer::OK, "the most a request moves was refused")?;
+    expect(ask(to, op::READ, [0, MOST_BLOCKS + 1, 0, 0]) == answer::INVALID, "a READ past the most")?;
+    expect(ask(to, op::WRITE, [0, MOST_BLOCKS + 1, 0, 0]) == answer::INVALID, "a WRITE past the most")?;
+    put(OTHER_AT, &nacre_blk::entry(4096, 0, MOST_BLOCKS + 1));
+    expect(ask(to, op::READV, [1, 0, 0, 0]) == answer::BAD_LIST, "an extent past the most")?;
+    expect(ask(server.supervisor, op::RELEASE, [OTHER, 0, 0, 0]) == answer::OK, "RELEASE failed")?;
+    destroy(budget).map_err(|_| "could not destroy")?;
+    delete(budget).map_err(|_| "could not delete")?;
+    delete(mine).map_err(|_| "could not delete")
+}
+
+/// An object larger than a window lies over what follows it, whatever the
+/// client claims of it: refused, with a neighbour's place free, live or with
+/// its buffer gone.
+fn too_large(server: &Server, first: u64) -> Result<(), &'static str> {
+    let (a, b) = (server.client, server.other);
+    // The neighbour's session is there and its buffer is not: the one case in
+    // which the kernel lets the object lie over its window.
+    expect(open(a, BUFFER_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
+    let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
+    let mine = buffer(budget, 2, OTHER_AT)?;
+    expect(open(b, 2, mine) == answer::OK, "OPEN was refused")?;
+    revoke(mine).map_err(|_| "could not revoke")?;
+    let big = buffer(BUDGET, 2 * WINDOW_PAGES, BIG_AT)?;
+    let past = BIG_AT + WINDOW_PAGES * 4096;
+    fill(past, 4096, 77);
+    expect(open(a, 1, big) == answer::INVALID, "an object over two windows was taken")?;
+    expect(ask(b, op::WRITE, [48, 8, 0, 0]) == answer::GONE, "a gone buffer read another's memory")?;
+    expect(holds(past, 4096, 77), "another's memory was written")?;
+    delete(big).map_err(|_| "could not delete")?;
+    delete(mine).map_err(|_| "could not delete")?;
+    destroy(budget).map_err(|_| "could not destroy")?;
+    delete(budget).map_err(|_| "could not delete")?;
+    // A window exactly is taken; a page more is not, nor is more than the
+    // window and its guard. The others have their places either way.
+    for (pages, taken) in [(WINDOW_PAGES, true), (WINDOW_PAGES + 1, false), (2 * WINDOW_PAGES + 1, false), (4 * WINDOW_PAGES, false)] {
+        let big = user::allocate(pages).map_err(|_| "no big buffer")?;
+        let answered = open(b, 1, big);
+        expect((answered == answer::OK) == taken, "a large object got the wrong answer")?;
+        expect(taken || answered == answer::INVALID, "a large object was not INVALID")?;
+        for &another in &server.more[..2] {
+            expect(open(another, BUFFER_PAGES as u64, first) == answer::OK, "a large object took a neighbour's place")?;
+        }
+        for badge in [OTHER, nacre_blk::client_badge(1), nacre_blk::client_badge(2)] {
+            expect(ask(server.supervisor, op::RELEASE, [badge, 0, 0, 0]) == answer::OK, "RELEASE failed")?;
+        }
+        delete(big).map_err(|_| "could not delete")?;
+    }
+    Ok(())
+}
+
+/// A buffer that goes when half of a write has been copied: nothing of it is
+/// on the disk, for `WRITE` and for `WRITEV`.
+fn half_copied(server: &Server, first: u64) -> Result<(), &'static str> {
+    let (to, other) = (server.client, server.other);
+    expect(open(to, BUFFER_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
+    for vectored in [false, true] {
+        let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
+        let mine = buffer(budget, 2, OTHER_AT)?;
+        expect(open(other, 2, mine) == answer::OK, "OPEN was refused")?;
+        fill(OTHER_AT + 4096, 4096, 21);
+        put(OTHER_AT, &nacre_blk::entry(4096, PAUSE_BLOCK, 8));
+        let message = if vectored {
+            Message::new(op::WRITEV, [1, 0, 0, 0])
+        } else {
+            fill(OTHER_AT, 4096, 21);
+            Message::new(op::WRITE, [PAUSE_BLOCK, 8, 0, 0])
+        };
+        // Given up on while the disk holds it half way.
+        let answered = call(other, &message, 0, clock().saturating_add(PAUSE_CALL_NS));
+        expect(answered.is_err(), "the write did not pause")?;
+        wait_until(server.paused, 0, clock().saturating_add(WAIT_NS)).map_err(|_| "the disk did not say it paused")?;
+        revoke(mine).map_err(|_| "could not revoke")?;
+        signal(server.go).map_err(|_| "could not signal")?;
+        expect(ask(other, op::READ, [0, 1, 0, 0]) == answer::INVALID, "the session outlived its buffer")?;
+        fill(FIRST_AT, 4096, 9);
+        expect(ask(to, op::READ, [PAUSE_BLOCK, 8, 0, 0]) == answer::OK, "READ failed")?;
+        // SAFETY: as in `holds`: the disk was never written there.
+        let zero = (0..4096).all(|i| unsafe { ((FIRST_AT + i) as *const u8).read_volatile() } == 0);
+        expect(zero, "half a write reached the disk")?;
+        delete(mine).map_err(|_| "could not delete")?;
+        destroy(budget).map_err(|_| "could not destroy")?;
+        delete(budget).map_err(|_| "could not delete")?;
+    }
+    Ok(())
+}
+
+/// A disk that leaves: noticed while nobody calls, and told by the call that
+/// found it out, `READ` or `READV`.
+fn leaving(boot: &Boot, first: u64) -> Result<(), &'static str> {
+    let server = start(boot, RAM | MORTAL)?;
+    expect(open(server.client, BUFFER_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
+    expect(ask(server.client, op::FLUSH, [0; 4]) == answer::OK, "FLUSH failed")?;
+    reap(server)?;
+    for vectored in [false, true] {
+        let server = start(boot, RAM | MORTAL)?;
+        expect(open(server.client, BUFFER_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
+        put(FIRST_AT, &nacre_blk::entry(4096, BLOCKS - 1, 1));
+        let (label, words) = if vectored { (op::READV, [1, 0, 0, 0]) } else { (op::READ, [BLOCKS - 1, 1, 0, 0]) };
+        expect(ask(server.client, label, words) == answer::GONE, "a disk that left was not GONE")?;
+        reap(server)?;
+    }
+    Ok(())
 }
 
 fn writable(server: &Server, first: u64) -> Result<(), &'static str> {

@@ -7,7 +7,7 @@
 
 use nacre_blk::{
     admit, answer, info_record, info_words, op, reply_of, supervisor_only, window_offset, Action, Info, Limits, Sessions,
-    Status, MAX_SESSIONS, STRIDE,
+    Status, MAX_SESSIONS, MAX_TRANSFER, STRIDE,
 };
 
 use crate::{
@@ -105,6 +105,19 @@ pub enum Outcome {
     Invalid,
     /// It did not finish. The device is retired.
     Dead,
+    /// The device is not there any more: the call is answered `GONE` and the
+    /// loop returns ([`Ended::Gone`]).
+    Gone,
+}
+
+/// Why [`serve_copying`] returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The supervisor asked, and the device took it.
+    ShutDown,
+    /// The device left ([`Outcome::Gone`], [`CopyDevice::departed`]). No
+    /// session is left.
+    Gone,
 }
 
 /// One extent of a vectored call: where the device reaches its data, its first
@@ -170,6 +183,16 @@ pub trait CopyDevice {
     /// As [`Device::shutdown`].
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
+    }
+    /// How often to ask [`CopyDevice::departed`] while no client calls; `None`,
+    /// never. A driver whose device can leave says how long it may go unnoticed.
+    fn poll_ns(&self) -> Option<u64> {
+        None
+    }
+    /// Whether the device has left since the loop last looked: asked before
+    /// each receive, so after every call and every [`CopyDevice::poll_ns`].
+    fn departed(&mut self) -> bool {
+        false
     }
 }
 
@@ -268,6 +291,18 @@ struct Window {
 /// What differs between the two kinds of driver: how the data of a call gets
 /// to the client's buffer.
 trait Backing {
+    /// One extent, as this kind's device takes it.
+    type Part: Copy;
+    /// From the start of one place's window to the start of the next.
+    fn stride(&self) -> usize {
+        STRIDE
+    }
+    /// The most bytes one transfer may move.
+    fn largest(&self, _info: &Info) -> u64 {
+        MAX_TRANSFER
+    }
+    /// The extent at `offset` of the buffer in `window`.
+    fn part(&self, window: Window, offset: u64, block: u64, bytes: u32) -> Self::Part;
     /// What the kind adds to a buffer just mapped at `at`, `bytes` long,
     /// whose last byte reads `last`. `false`: it cannot be used.
     fn attach(&mut self, slot: u64, place: usize, at: usize, bytes: u64, last: u8) -> bool;
@@ -276,10 +311,16 @@ trait Backing {
     fn read(&mut self, window: Window, block: u64, bytes: u32) -> Outcome;
     fn write(&mut self, window: Window, block: u64, bytes: u32) -> Outcome;
     fn flush(&mut self) -> Outcome;
-    fn many(&mut self, window: Window, write: bool, extents: &[Extent]) -> Batch;
+    fn many(&mut self, window: Window, write: bool, parts: &[Self::Part]) -> Batch;
     fn shutdown(&mut self) -> Outcome;
     /// Whether the buffer was found gone since this was last asked.
     fn lost(&mut self) -> bool {
+        false
+    }
+    fn poll_ns(&self) -> Option<u64> {
+        None
+    }
+    fn departed(&mut self) -> bool {
         false
     }
 }
@@ -299,6 +340,12 @@ impl<D> Mapped<'_, D> {
 }
 
 impl<D: Device> Backing for Mapped<'_, D> {
+    type Part = Part;
+
+    fn part(&self, window: Window, offset: u64, block: u64, bytes: u32) -> Part {
+        Part { iova: self.at_device(window.place) + offset, block, bytes }
+    }
+
     fn attach(&mut self, slot: u64, place: usize, _at: usize, _bytes: u64, _last: u8) -> bool {
         dma_map(self.space, slot, self.at_device(place), true).is_ok()
     }
@@ -321,13 +368,8 @@ impl<D: Device> Backing for Mapped<'_, D> {
         self.device.flush()
     }
 
-    fn many(&mut self, window: Window, write: bool, extents: &[Extent]) -> Batch {
-        let iova = self.at_device(window.place);
-        let mut parts = [Part::default(); nacre_blk::MAX_EXTENTS];
-        for (part, extent) in parts.iter_mut().zip(extents) {
-            *part = Part { iova: iova + extent.offset, block: extent.block, bytes: extent.bytes };
-        }
-        self.device.many(write, &parts[..extents.len()])
+    fn many(&mut self, _window: Window, write: bool, parts: &[Part]) -> Batch {
+        self.device.many(write, parts)
     }
 
     fn shutdown(&mut self) -> Outcome {
@@ -351,10 +393,44 @@ impl<D: CopyDevice> Copied<'_, D> {
 }
 
 impl<D: CopyDevice> Backing for Copied<'_, D> {
+    type Part = Extent;
+
+    /// A window, and after it as much that is never used: what an object
+    /// larger than a window would lie over (`attach`).
+    fn stride(&self) -> usize {
+        2 * STRIDE
+    }
+
+    fn largest(&self, info: &Info) -> u64 {
+        info.max_transfer.min(MAX_TRANSFER)
+    }
+
+    fn part(&self, _window: Window, offset: u64, block: u64, bytes: u32) -> Extent {
+        Extent { offset, block, bytes }
+    }
+
+    fn poll_ns(&self) -> Option<u64> {
+        self.device.poll_ns()
+    }
+
+    fn departed(&mut self) -> bool {
+        self.device.departed()
+    }
+
     /// A buffer handed over without the right to write is refused at `OPEN`,
     /// as the DMA space refuses it for the other kind, not at the first read:
     /// the last byte is written back as it was.
+    ///
+    /// The kernel maps the whole object, whatever was claimed, and tells no
+    /// program its size. One larger than a window reaches past it: its byte at
+    /// `at + STRIDE` reads, and it is refused, as the DMA space refuses it.
     fn attach(&mut self, _slot: u64, _place: usize, at: usize, bytes: u64, last: u8) -> bool {
+        let mut past = [0u8; 1];
+        // SAFETY: the first byte after this place's window, where nothing is
+        // mapped but the rest of this object, if it has one; guarded.
+        if unsafe { guarded::copy_in((at + STRIDE) as *const u8, &mut past) }.is_ok() {
+            return false;
+        }
         // SAFETY: the byte just read of the client's mapping, which is the
         // client's to change anyway; the copy is the guarded one.
         unsafe { guarded::copy_out(&[last], (at + bytes as usize - 1) as *mut u8) }.is_ok()
@@ -375,8 +451,8 @@ impl<D: CopyDevice> Backing for Copied<'_, D> {
         self.device.flush()
     }
 
-    fn many(&mut self, window: Window, write: bool, extents: &[Extent]) -> Batch {
-        self.with(window, |device, buffer| device.many(buffer, write, extents))
+    fn many(&mut self, window: Window, write: bool, parts: &[Extent]) -> Batch {
+        self.with(window, |device, buffer| device.many(buffer, write, parts))
     }
 
     fn shutdown(&mut self) -> Outcome {
@@ -464,22 +540,29 @@ pub fn serve(
     roots: Roots,
 ) -> Result<(), &'static str> {
     let backing = Mapped { device, space: buffers.space, iova: buffers.iova };
-    run(backing, clients, buffers.at, info, roots)
+    run(backing, clients, buffers.at, info, roots).map(drop)
 }
 
 /// As [`serve`], for a driver with no DMA space: session `n`'s buffer is mapped
-/// in this program alone, at `at + n * STRIDE`.
+/// in this program alone, at `at + n * 2 * STRIDE`. The program keeps
+/// `MAX_SESSIONS * 2 * STRIDE` bytes (16 MiB) from `at` for this and maps
+/// nothing else there.
+///
+/// A client whose capability is for device memory is not told apart from one
+/// that brings RAM (no call a program without a DMA space can make says which):
+/// the copies then reach the registers that client could already reach itself.
+/// Only programs given device control hold such a capability.
 pub fn serve_copying(
     device: &mut impl CopyDevice,
     clients: u64,
     at: usize,
     info: Info,
     roots: Roots,
-) -> Result<(), &'static str> {
+) -> Result<Ended, &'static str> {
     run(Copied { device, lost: false }, clients, at, info, roots)
 }
 
-fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Roots) -> Result<(), &'static str> {
+fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Roots) -> Result<Ended, &'static str> {
     // A fault in the client's buffer is recovered. Without that, `INFO`
     // still answers in the four words and does not write the record.
     let guarded_copy = guarded::arm().is_ok();
@@ -488,9 +571,20 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
     // Who holds which place: the one authority, changed with `sessions`.
     let mut table = Sessions::new();
     let mut gone = false;
+    // The device has left: nothing more is served.
+    let mut left = false;
     loop {
-        let incoming = match receive(clients, answer_slot, 1, NEVER) {
+        if left || backing.departed() {
+            for (place, session) in sessions.iter_mut().enumerate() {
+                close_session(&mut backing, session);
+                table.clear(place);
+            }
+            return Ok(Ended::Gone);
+        }
+        let deadline = backing.poll_ns().map_or(NEVER, |ns| crate::clock().saturating_add(ns));
+        let incoming = match receive(clients, answer_slot, 1, deadline) {
             Ok(incoming) => incoming,
+            Err(Error::TimedOut) => continue,
             Err(_) => return Err("the client endpoint is gone"),
         };
         let brought = incoming.message.slots[0];
@@ -564,11 +658,15 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
             let (label, words) = match outcome {
                 Outcome::Ok => reply_of(Status::Ok),
                 Outcome::Unsupported => reply_of(Status::Unsupported),
+                Outcome::Gone => {
+                    left = true;
+                    reply_of(Status::Gone)
+                }
                 _ => (answer::TIMEOUT, [0; 4]),
             };
             finish(answer_slot, label, words, None);
             if outcome == Outcome::Ok {
-                return Ok(());
+                return Ok(Ended::ShutDown);
             }
             continue;
         }
@@ -601,6 +699,7 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
             logical: info.logical,
             blocks: info.blocks,
             window: mine.and_then(|n| sessions[n].as_ref()).map(|s| s.bytes).unwrap_or(0),
+            max_transfer: backing.largest(&info),
             writes_refused: info.writes_refused,
             flush: info.flush,
             open: mine.is_some(),
@@ -678,7 +777,7 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
                     finish(answer_slot, answer::INVALID, [0; 4], None);
                     continue;
                 };
-                transfer(&mut gone, block, || backing.read(window, absolute, bytes))
+                transfer(&mut gone, &mut left, block, || backing.read(window, absolute, bytes))
             }
             Ok(Action::Write { block, bytes, .. }) => {
                 let Some(absolute) = placed(&shift, block) else {
@@ -698,7 +797,7 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
                     finish(answer_slot, answer::INVALID, [0; 4], None);
                     continue;
                 };
-                transfer(&mut gone, block, || traced("write", || backing.write(client, absolute, bytes)))
+                transfer(&mut gone, &mut left, block, || traced("write", || backing.write(client, absolute, bytes)))
             }
             Ok(Action::Narrow { start, blocks, write }) => {
                 drop_slot(brought);
@@ -712,11 +811,11 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
                     None => reply_of(Status::Invalid),
                 }
             }
-            Ok(Action::Flush) => transfer(&mut gone, 0, || traced("flush", || backing.flush())),
+            Ok(Action::Flush) => transfer(&mut gone, &mut left, 0, || traced("flush", || backing.flush())),
             Ok(Action::Vector { write, count }) => {
                 let own = mine.and_then(|n| sessions[n].as_ref());
                 let (answered, close) =
-                    vector(&mut backing, &mut gone, own, &limits, &roots, &shift, write, count, guarded_copy);
+                    vector(&mut backing, &mut gone, &mut left, own, &limits, &roots, &shift, write, count, guarded_copy);
                 if close && let Some(n) = mine {
                     close_session(&mut backing, &mut sessions[n]);
                     table.clear(n);
@@ -818,7 +917,7 @@ fn open_session(
         return reply_of(Status::Invalid);
     }
     // This session's own window, which no other session's reaches.
-    let at = base + window_offset(place);
+    let at = base + place * backing.stride();
     if map(slot, at).is_err() {
         let _ = delete(slot);
         return reply_of(Status::Invalid);
@@ -876,6 +975,7 @@ fn info_answer(session: Option<&Session>, info: &Info, guarded_copy: bool) -> ((
 fn vector(
     backing: &mut impl Backing,
     gone: &mut bool,
+    left: &mut bool,
     session: Option<&Session>,
     limits: &Limits,
     roots: &Roots,
@@ -920,11 +1020,11 @@ fn vector(
     if *gone {
         return (reply_of(Status::Gone), false);
     }
-    let mut parts = [Extent::default(); nacre_blk::MAX_EXTENTS];
-    for ((part, extent), block) in parts.iter_mut().zip(plan.list()).zip(absolute) {
-        *part = Extent { offset: extent.offset, block, bytes: extent.bytes };
-    }
     let window = Window { place: session.place, at: session.at, bytes: session.bytes };
+    let mut parts = [backing.part(window, 0, 0, 0); nacre_blk::MAX_EXTENTS];
+    for ((part, extent), block) in parts.iter_mut().zip(plan.list()).zip(absolute) {
+        *part = backing.part(window, extent.offset, block, extent.bytes);
+    }
     let (index, (label, mut words)) = match backing.many(window, write, &parts[..plan.len]) {
         Batch::Done => return (reply_of(Status::Ok), false),
         // `AGAIN`, not `TIMEOUT`: the device is fine, the client sends the rest.
@@ -938,6 +1038,10 @@ fn vector(
                 *gone = true;
                 (answer::TIMEOUT, [0; 4])
             }
+            Outcome::Gone => {
+                *left = true;
+                reply_of(Status::Gone)
+            }
         }),
     };
     words[1] = index as u64;
@@ -946,7 +1050,7 @@ fn vector(
 
 /// Posts a request the loop admitted against the caller's own session, so
 /// `bytes` is within its window.
-fn transfer(gone: &mut bool, block: u64, post: impl FnOnce() -> Outcome) -> (u32, [u64; 4]) {
+fn transfer(gone: &mut bool, left: &mut bool, block: u64, post: impl FnOnce() -> Outcome) -> (u32, [u64; 4]) {
     if *gone {
         return reply_of(Status::Gone);
     }
@@ -959,6 +1063,10 @@ fn transfer(gone: &mut bool, block: u64, post: impl FnOnce() -> Outcome) -> (u32
         Outcome::Dead => {
             *gone = true;
             (answer::TIMEOUT, [0; 4])
+        }
+        Outcome::Gone => {
+            *left = true;
+            reply_of(Status::Gone)
         }
     }
 }
