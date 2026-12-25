@@ -354,6 +354,9 @@ def cases(certificates, images):
     no_keys = store()
     file = OPTIONS + "\n"
     comment = "# no options\n"
+    other = signed_hash(images["signed-options"])
+    if other == signed_hash(images["signed"]):
+        sys.exit("the two kernels are the same image")
     from_file = FROM_FILE.format(len(file))
 
     def booted(*wanted, **how):
@@ -374,8 +377,9 @@ def cases(certificates, images):
         ("stranger", (images["stranger"], keys), check_refused),
         ("forbidden", (images["signed"], enrolled(certificates, signed_hash(images["signed"]))), check_refused),
         # The same kind of store, with another image's hash: it is the hash that
-        # refuses, not a `dbx` the firmware cannot read.
-        ("other-forbidden", (images["signed"], enrolled(certificates, signed_hash(images["stranger"]))), booted(ON)),
+        # refuses, not a `dbx` the firmware cannot read. Not `stranger`'s: that
+        # is the same kernel, and the hash leaves the signature out.
+        ("other-forbidden", (images["signed"], enrolled(certificates, other)), booted(ON)),
         # The refused images' own bytes, where nothing is checked.
         ("no-keys-unsigned", (images["plain"], no_keys), booted(OFF, without=("options:",))),
         ("no-keys-altered", (images["altered"], no_keys), booted(OFF, prompt=ALTERED)),
