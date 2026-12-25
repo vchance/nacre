@@ -395,9 +395,9 @@ fn start_root(scheduler: &Scheduler) {
     use nacre_core::object::Service;
     // With the shell, the root task also gets the device tree, if the machine
     // has one, as if it were an image: it finds the serial port in it.
-    #[cfg(any(feature = "shell", feature = "restart-test", feature = "net-restart-test"))]
+    #[cfg(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test"))]
     const COUNT: usize = programs::IMAGES.len() + 1;
-    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test")))]
+    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test")))]
     const COUNT: usize = programs::IMAGES.len();
     #[cfg(feature = "shell")]
     let images = {
@@ -408,13 +408,13 @@ fn start_root(scheduler: &Scheduler) {
     };
     // The boot options file's text as one more image, last: the root task of
     // this test kernel reads its `kill-seed` there. No file, no entry.
-    #[cfg(all(any(feature = "restart-test", feature = "net-restart-test"), not(feature = "shell")))]
+    #[cfg(all(any(feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test"), not(feature = "shell")))]
     let images = {
         let mut images: [(&str, &[u8]); COUNT] = [("options", arch::boot_options()); COUNT];
         images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
         images
     };
-    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test")))]
+    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test")))]
     let images = programs::IMAGES;
     // A machine without a tree has one entry fewer.
     let count = images.iter().filter(|(_, image)| !image.is_empty()).count();

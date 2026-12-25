@@ -2,8 +2,9 @@
 //! `nacre-usbstor` over a pipe session to `xhci`, served with the block
 //! session's copying way in (`blockserve::serve_copying`).
 //!
-//! It holds no device and no DMA space: a ring and two pools of its own, lent
-//! to `xhci` with `ATTACH`, the endpoint of its service and a doorbell
+//! It holds no device and no DMA space: a ring of its own, lent to `xhci`
+//! with `ATTACH`, two pools that `xhci` lends back, the endpoint of its service
+//! and a doorbell
 //! (`user::link::usb::disk`). **It reads only**: the crate is built without its
 //! `write` feature, so no write command exists in it, and the service refuses
 //! every write.
@@ -25,7 +26,7 @@ use nacre_usbstor::{
 use ring::{Bell, Client, Descriptor, Region, Word};
 use user::blockserve::{serve_copying, Batch, ClientBuffer, CopyDevice, Ended, Extent, Outcome, Root, Roots};
 use user::link::usb::{
-    self as link, disk::{BLOCK, DOORBELL, REPORT, XHCI}, status, ATTACH, CLEAR, COMPLETE, CONTROL, DONE, GONE_NOW, IN,
+    self as link, disk::{ALIVE, BLOCK, DOORBELL, HANG_LATER, REPORT, XHCI}, status, ATTACH, CLEAR, COMPLETE, CONTROL, DONE, GONE_NOW, IN,
     OUT, POOL_BYTES, POOL_PAGES, RING_PAGES, SUBMIT,
 };
 use user::rights::SIGNAL;
@@ -55,6 +56,17 @@ const _: () = assert!(CONTROL_AT + 4096 <= POOL_BYTES);
 /// transfer at the limit. Within what `usbstor` allows a pipe to be late.
 const WAIT_MORE_NS: u64 = 900_000_000;
 const _: () = assert!(WAIT_MORE_NS < OVERRUN_NS);
+/// The longest wait without a word that this program is alive.
+const BEAT_NS: u64 = 1_000_000_000;
+/// Reads a driver that is to hang (`usb-restart-test`) serves first.
+#[cfg(feature = "usb-crash-test")]
+const HANG_AFTER: u32 = 20;
+
+/// Says that this program is alive (`link::disk::ALIVE`).
+fn alive() {
+    let _ = signal(ALIVE);
+}
+
 /// How often an idle driver looks whether the stick is there.
 const POLL_NS: u64 = 200_000_000;
 // All the waits for one client's call share one budget, however many pieces it
@@ -140,7 +152,8 @@ impl Session {
                 self.gone = true;
                 return Err(PipeError::Gone);
             }
-            let _ = wait_until(self.note, u64::MAX, deadline);
+            alive();
+            let _ = wait_until(self.note, u64::MAX, deadline.min(clock().saturating_add(BEAT_NS)));
         };
         let moved = (done.length as usize).min(d.length as usize);
         match done.flags {
@@ -248,7 +261,11 @@ impl Pipe for Session {
     }
 
     fn sleep_ns(&mut self, ns: u64) {
-        let _ = wait_until(self.never, u64::MAX, clock().saturating_add(ns));
+        let until = clock().saturating_add(ns);
+        while clock() < until {
+            alive();
+            let _ = wait_until(self.never, u64::MAX, until.min(clock().saturating_add(BEAT_NS)));
+        }
     }
 }
 
@@ -256,6 +273,12 @@ impl Pipe for Session {
 struct Stick {
     disk: Disk<Session>,
     block_size: u32,
+    /// A call used up its time and the disk was given up: this program ends,
+    /// so that another starts from a reset.
+    given_up: bool,
+    /// Reads until this driver hangs, for the test; `None`: never.
+    #[cfg(feature = "usb-crash-test")]
+    hang_in: Option<u32>,
 }
 
 fn outcome(error: DiskError) -> Outcome {
@@ -272,8 +295,19 @@ impl Stick {
     /// Blocks `block` on into the client's buffer at `offset`, for a call that
     /// must be answered by `deadline`.
     fn copy(&mut self, buffer: &mut ClientBuffer, offset: u64, mut block: u64, bytes: u32, deadline: u64) -> Outcome {
+        #[cfg(feature = "usb-crash-test")]
+        if let Some(left) = &mut self.hang_in {
+            if *left == 0 {
+                println!("usbdisk: hanging, as the test asks");
+                loop {
+                    let _ = wait_until(self.disk.pipe().never, u64::MAX, u64::MAX);
+                }
+            }
+            *left -= 1;
+        }
         let mut done = 0;
         while done < bytes as usize {
+            alive();
             let length = (bytes as usize - done).min(MOST);
             // SAFETY: `BOUNCE_AT` is `MOST` bytes of this program's own memory,
             // mapped for its whole life and borrowed only here.
@@ -284,6 +318,7 @@ impl Stick {
                 // block session has it, the disk is gone.
                 if error == DiskError::TimedOut && deadline.saturating_sub(clock()) <= RECOVERY_RESERVE_NS {
                     println!("usbdisk: a client's call used up its time; the disk is given up");
+                    self.given_up = true;
                     return Outcome::Dead;
                 }
                 return outcome(error);
@@ -335,15 +370,16 @@ impl CopyDevice for Stick {
     }
 
     fn departed(&mut self) -> bool {
-        self.disk.pipe().departed() || self.disk.info().is_none()
+        alive();
+        self.given_up || self.disk.pipe().departed() || self.disk.info().is_none()
     }
 }
 
-fn main(interface: usize) {
-    for slot in [BLOCK, XHCI, DOORBELL, REPORT] {
+fn main(argument: usize) {
+    for slot in [BLOCK, XHCI, DOORBELL, REPORT, ALIVE] {
         slots::reserve(slot);
     }
-    match run(interface as u8) {
+    match run(argument as u8, argument as u64 & HANG_LATER != 0) {
         Ok(Ended::Gone) => println!("usbdisk: the stick is gone"),
         Ok(Ended::ShutDown) => println!("usbdisk: stopped"),
         Err(Stop::Again) => {
@@ -375,8 +411,6 @@ fn memory(pages: usize, at: usize) -> Result<u64, Stop> {
 /// Lays the ring out and attaches it: the session.
 fn attach() -> Result<Session, Stop> {
     let ring = memory(RING_PAGES, RING_AT)?;
-    let pool_in = memory(POOL_PAGES, IN_AT)?;
-    let pool_out = memory(POOL_PAGES, OUT_AT)?;
     let note = create_notification(BUDGET).map_err(|_| Stop::Failed("no notification"))?;
     let never = create_notification(BUDGET).map_err(|_| Stop::Failed("no notification"))?;
     let wake = derive(note, SIGNAL, 1).map_err(|_| Stop::Failed("no signal"))?;
@@ -385,14 +419,18 @@ fn attach() -> Result<Session, Stop> {
     let region = unsafe { Region::new(RING_AT as *mut u8, RING_PAGES * PAGE) }.map_err(|_| Stop::Failed("no ring"))?;
     ring::init(region, SUBMIT, COMPLETE).map_err(|_| Stop::Failed("the ring could not be laid out"))?;
     let message = Message::new(ATTACH, [RING_PAGES as u64, POOL_PAGES as u64, POOL_PAGES as u64, 0])
-        .with_capabilities(&[ring as u16, pool_in as u16, pool_out as u16, wake as u16], false);
+        .with_capabilities(&[ring as u16, wake as u16], false);
     signal(DOORBELL).map_err(|_| Stop::Failed("could not ring xhci"))?;
-    let answer = call(XHCI, &message, 0, clock().saturating_add(ATTACH_NS))
+    let answer = call(XHCI, &message, 2, clock().saturating_add(ATTACH_NS))
         .map_err(|_| Stop::Failed("xhci does not answer"))?;
     match answer.label {
         link::OK => {}
         link::AGAIN => return Err(Stop::Again),
         _ => return Err(Stop::Failed("xhci refused the session")),
+    }
+    // The pools are `xhci`'s memory, lent with the answer.
+    for (slot, at) in answer.slots.into_iter().zip([IN_AT, OUT_AT]) {
+        map(u64::from(slot), at).map_err(|_| Stop::Failed("could not map a pool"))?;
     }
     let what = answer.words[0];
     let client = Client::attach(region, Doorbell, 0).map_err(|_| Stop::Failed("the ring is not a ring"))?;
@@ -408,7 +446,7 @@ fn attach() -> Result<Session, Stop> {
     })
 }
 
-fn run(interface: u8) -> Result<Ended, Stop> {
+fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
     let session = attach()?;
     memory(MOST / PAGE, BOUNCE_AT)?;
     let mut disk = Disk::new(session, interface);
@@ -435,6 +473,13 @@ fn run(interface: u8) -> Result<Ended, Stop> {
     let roots = Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None };
     println!("usbdisk: {} blocks of {} bytes, read only", info.blocks, info.block_size);
     report(link::disk::READY, [info.blocks, u64::from(info.block_size), 0, 0]);
-    let mut stick = Stick { disk, block_size: info.block_size };
+    let _ = hang;
+    let mut stick = Stick {
+        disk,
+        block_size: info.block_size,
+        given_up: false,
+        #[cfg(feature = "usb-crash-test")]
+        hang_in: hang.then_some(HANG_AFTER),
+    };
     serve_copying(&mut stick, BLOCK, CLIENT_AT, served, roots).map_err(Stop::Failed)
 }

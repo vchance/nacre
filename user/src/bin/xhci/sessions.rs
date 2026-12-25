@@ -7,9 +7,11 @@
 //! pools, endpoints those of its grant (`Bus` checks that), so one class driver
 //! reaches no other's endpoints or memory.
 //!
-//! Everything a class driver lends is its own memory, which it may change or
-//! take away at any time. The ring is read with guarded accesses and each
-//! descriptor copied once; the pools are never read here.
+//! The ring a class driver lends is its own memory, which it may change or take
+//! away at any time: it is read with guarded accesses and each descriptor
+//! copied once. The pools, which the controller reads and writes, are this
+//! program's, lent to the class driver: taking its mapping of them away
+//! changes nothing for a transfer under way. They are never read here.
 
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
@@ -21,15 +23,16 @@ use user::link::usb::{
     POOL_BYTES, POOL_PAGES, RING_PAGES, SESSIONS,
 };
 use user::netserve::NoBell;
-use user::{delete, dma_map, dma_unmap, guarded, map_with_notice, Message, NEVER, NO_SLOT};
+use user::{
+    allocate, delete, derive, dma_map, dma_unmap, guarded, map_with_notice, println, rights, Message, NEVER, NO_SLOT,
+};
 
 use super::{Log, PAGE};
 
-/// Where session `n`'s ring and pools are mapped here, each object in 2 MiB of
-/// its own: a window's worth, which is the most `DMA_MAP` takes, so an object
-/// larger than claimed lies over nothing else.
+/// Where session `n`'s ring is mapped here, in 2 MiB of its own: a window's
+/// worth, which is the most `DMA_MAP` takes, so an object larger than claimed
+/// lies over nothing else.
 const RING_AT: usize = 0x4000_6000_0000;
-const POOLS_AT: usize = 0x4000_6800_0000;
 /// Where the controller sees session `n`'s pools: the one it writes, and 2 MiB
 /// above it the one it reads.
 const IOVA: u64 = 0x3000_0000;
@@ -64,9 +67,12 @@ struct Pending {
 
 struct Open {
     session: SessionId,
+    /// Which pair of the controller's windows its pools are in.
+    window: u32,
     ring: Region,
     server: Server<NoBell>,
-    /// The ring, the pool written, the pool read, the client's signal.
+    /// The client's ring, the pool written, the pool read (both this
+    /// program's), the client's signal.
     caps: [u64; 4],
     /// The last is for this program's own cancel.
     pending: [Option<Pending>; OUTSTANDING + 1],
@@ -95,11 +101,14 @@ pub struct Sessions {
     /// The DMA space, and the notification the unmap notices go to.
     space: u64,
     note: u64,
+    /// Pairs of windows that sessions never released left mapped, a bit each:
+    /// not used again.
+    lost: u32,
 }
 
 impl Sessions {
     pub fn new(space: u64, note: u64) -> Sessions {
-        Sessions { places: [const { None }; SESSIONS], space, note }
+        Sessions { places: [const { None }; SESSIONS], space, note, lost: 0 }
     }
 
     /// The place bound to `badge`.
@@ -138,20 +147,28 @@ impl Sessions {
         answer(link::OK, n as u64)
     }
 
+    /// `OK` once the place of `badge` is free; `AGAIN` while the controller
+    /// may still use its memory.
     pub fn unbind(&mut self, bus: &mut Bus<'_>, badge: u64) -> Message {
-        if let Some(n) = self.place_of(badge)
+        let found = self.places.iter().position(|p| p.as_ref().is_some_and(|p| p.badge == badge));
+        let mut held = false;
+        if let Some(n) = found
             && let Some(place) = &mut self.places[n]
         {
             place.unbound = true;
             match &mut place.open {
-                Some(open) => close(bus, open),
+                Some(open) => {
+                    close(bus, open);
+                    held = true;
+                }
                 None => self.places[n] = None,
             }
         }
-        Message::new(link::OK, [0; 4])
+        Message::new(if held { link::AGAIN } else { link::OK }, [0; 4])
     }
 
-    /// `ATTACH` for place `n`. The capabilities are kept, or deleted.
+    /// `ATTACH` for place `n`. The capabilities are kept, or deleted. An `OK`
+    /// carries the two pools, which are to be moved to the caller.
     pub fn attach(&mut self, bus: &mut Bus<'_>, n: usize, message: &Message) -> Message {
         let answer = |label| Message::new(label, [0; 4]);
         let lent = message.slots.map(u64::from);
@@ -162,9 +179,12 @@ impl Sessions {
                 }
             }
         };
-        let complete = message.slots.iter().all(|&s| s != NO_SLOT);
+        let [ring, bell, ..] = lent;
+        let complete = message.slots[0] != NO_SLOT && message.slots[1] != NO_SLOT;
+        let exact = message.slots[2] == NO_SLOT && message.slots[3] == NO_SLOT;
         let claimed = [RING_PAGES as u64, POOL_PAGES as u64, POOL_PAGES as u64, 0];
-        let Some(place) = self.places[n].as_ref().filter(|p| !p.attached && complete && message.words == claimed)
+        let Some(place) =
+            self.places[n].as_ref().filter(|p| !p.attached && complete && exact && message.words == claimed)
         else {
             drop_lent();
             return answer(link::BAD);
@@ -174,14 +194,35 @@ impl Sessions {
             drop_lent();
             return answer(link::GONE);
         };
-        let [ring, pool_in, pool_out, bell] = lent;
-        let iova = IOVA + (n * APART) as u64;
+        let used = self.places.iter().flatten().filter_map(|p| p.open.as_ref()).fold(self.lost, |m, o| m | 1 << o.window);
+        let window = used.trailing_ones();
+        if window >= u32::BITS {
+            drop_lent();
+            return answer(link::FULL);
+        }
+        // Memory of this program's budget, new for each session: nothing of an
+        // earlier one is in it. A class driver that still holds an earlier
+        // session's keeps that memory from coming back, and no more.
+        let Ok(pool_in) = allocate(POOL_PAGES) else {
+            drop_lent();
+            return answer(link::FULL);
+        };
+        let Ok(pool_out) = allocate(POOL_PAGES) else {
+            let _ = delete(pool_in);
+            drop_lent();
+            return answer(link::FULL);
+        };
+        let iova = IOVA + u64::from(window) * APART as u64;
         let undo = |space| {
             let _ = dma_unmap(space, iova);
             let _ = dma_unmap(space, iova + WINDOW as u64);
             drop_lent();
+            let _ = delete(pool_in);
+            let _ = delete(pool_out);
         };
-        let Some((region, server)) = self.map(n, ring, pool_in, pool_out, bell, iova) else {
+        let pools = dma_map(self.space, pool_in, iova, true)
+            .and_then(|()| dma_map(self.space, pool_out, iova + WINDOW as u64, false));
+        let Some((region, server)) = pools.ok().and_then(|()| self.map(n, ring, bell)) else {
             undo(self.space);
             return answer(link::BAD);
         };
@@ -202,11 +243,19 @@ impl Sessions {
                 });
             }
         };
-        let (Some(bulk_in), Some(bulk_out)) = (grant.bulk_in(), grant.bulk_out()) else {
+        let caps = [ring, pool_in, pool_out, bell];
+        // What the class driver is lent: to read the one, to fill the other.
+        let lend = derive(pool_in, rights::READ, 0).and_then(|read| {
+            derive(pool_out, rights::READ | rights::WRITE, 0).map(|write| [read, write]).inspect_err(|_| {
+                let _ = delete(read);
+            })
+        });
+        let endpoints = grant.bulk_in().zip(grant.bulk_out());
+        let (Some((bulk_in, bulk_out)), Ok(lend)) = (endpoints, lend) else {
             // No class driver of an interface without both yet.
             bus.close(session);
             // Its memory comes back through the events.
-            self.opened(n, session, region, server, lent);
+            self.opened(n, session, window, region, server, caps);
             return answer(link::BAD);
         };
         let speed = match grant.speed() {
@@ -220,15 +269,16 @@ impl Sessions {
             | u64::from(bulk_out.address) << 16
             | speed << 24;
         let sizes = u64::from(bulk_in.packet_size) | u64::from(bulk_out.packet_size) << 16;
-        self.opened(n, session, region, server, lent);
-        Message::new(link::OK, [what, sizes, 0, 0])
+        self.opened(n, session, window, region, server, caps);
+        Message::new(link::OK, [what, sizes, 0, 0]).with_capabilities(&lend.map(|slot| slot as u16), true)
     }
 
-    fn opened(&mut self, n: usize, session: SessionId, ring: Region, server: Server<NoBell>, caps: [u64; 4]) {
+    fn opened(&mut self, n: usize, session: SessionId, window: u32, ring: Region, server: Server<NoBell>, caps: [u64; 4]) {
         if let Some(place) = &mut self.places[n] {
             place.attached = true;
             place.open = Some(Open {
                 session,
+                window,
                 ring,
                 server,
                 caps,
@@ -241,32 +291,23 @@ impl Sessions {
         }
     }
 
-    /// Maps what a class driver lent: the pools for the controller, all three
-    /// here, each checked to hold what was claimed of it (a short pool would
-    /// be a DMA fault of the controller). `None`: refuse it.
-    fn map(&self, n: usize, ring: u64, pool_in: u64, pool_out: u64, bell: u64, iova: u64) -> Option<(Region, Server<NoBell>)> {
+    /// Maps the ring a class driver lent, checked to hold what was claimed of
+    /// it. `None`: refuse it.
+    fn map(&self, n: usize, ring: u64, bell: u64) -> Option<(Region, Server<NoBell>)> {
         // Only memory of a window's size at most passes this.
         dma_map(self.space, ring, PROBE_IOVA, false).ok()?;
         dma_unmap(self.space, PROBE_IOVA).ok()?;
-        dma_map(self.space, pool_in, iova, true).ok()?;
-        dma_map(self.space, pool_out, iova + WINDOW as u64, false).ok()?;
         let ring_at = RING_AT + n * APART;
-        let pools_at = POOLS_AT + n * APART;
-        let notice = unmapped_bit(n);
-        map_with_notice(ring, ring_at, self.note, notice).ok()?;
-        map_with_notice(pool_in, pools_at, self.note, notice).ok()?;
-        map_with_notice(pool_out, pools_at + WINDOW, self.note, notice).ok()?;
+        map_with_notice(ring, ring_at, self.note, unmapped_bit(n)).ok()?;
         let last = RING_PAGES * PAGE - 1;
         let mut byte = [0];
         // SAFETY: each address is inside the 2 MiB kept for one object of this
         // place, which holds nothing else; the accesses are guarded, so a byte
-        // that is not there is an answer. The ring's is written back as read:
+        // that is not there is an answer. The byte is written back as read:
         // the client's memory, which it may change anyway.
         let held = unsafe {
             guarded::copy_in((ring_at + last) as *const u8, &mut byte).is_ok()
                 && guarded::copy_out(&byte, (ring_at + last) as *mut u8).is_ok()
-                && guarded::copy_in((pools_at + POOL_BYTES - 1) as *const u8, &mut byte).is_ok()
-                && guarded::copy_in((pools_at + WINDOW + POOL_BYTES - 1) as *const u8, &mut byte).is_ok()
         };
         if !held {
             return None;
@@ -286,11 +327,8 @@ impl Sessions {
             return;
         };
         let mut byte = [0];
-        let gone = [RING_AT + n * APART, POOLS_AT + n * APART, POOLS_AT + n * APART + WINDOW].iter().any(|&at| {
-            // SAFETY: the first byte of an object this place mapped; guarded.
-            unsafe { guarded::copy_in(at as *const u8, &mut byte) }.is_err()
-        });
-        if gone {
+        // SAFETY: the first byte of the ring this place mapped; guarded.
+        if unsafe { guarded::copy_in((RING_AT + n * APART) as *const u8, &mut byte) }.is_err() {
             open.broken = true;
             close(bus, open);
         }
@@ -401,8 +439,9 @@ impl Sessions {
                 }
             }
             BusEvent::Released(buffer) => {
-                let n = (buffer.base().wrapping_sub(IOVA) / APART as u64) as usize;
-                if let Some(open) = self.places.get_mut(n).and_then(|p| p.as_mut()?.open.as_mut()) {
+                let window = buffer.base().wrapping_sub(IOVA) / APART as u64;
+                let open = self.places.iter_mut().flatten().filter_map(|p| p.open.as_mut());
+                if let Some(open) = open.into_iter().find(|o| u64::from(o.window) == window) {
                     open.released = true;
                 }
             }
@@ -416,7 +455,7 @@ impl Sessions {
 
     /// Closes what broke and frees what has ended. Called after `Bus::poll`.
     pub fn settle(&mut self, bus: &mut Bus<'_>) {
-        for (n, place) in self.places.iter_mut().enumerate() {
+        for place in self.places.iter_mut() {
             let Some(held) = place else {
                 continue;
             };
@@ -424,15 +463,21 @@ impl Sessions {
                 if open.broken {
                     close(bus, open);
                 }
-                // A session of a slot that cannot be disabled is gone and not
-                // released: its memory stays the controller's, and its place
-                // taken.
-                if !(open.gone && open.released) {
+                if !open.gone {
                     continue;
                 }
-                let iova = IOVA + (n * APART) as u64;
-                let _ = dma_unmap(self.space, iova);
-                let _ = dma_unmap(self.space, iova + WINDOW as u64);
+                // `Released` comes before `SessionGone`: without it the slot
+                // could not be disabled and the controller may write the pools
+                // for as long as it runs. Their windows are left as they are
+                // and not used again; the place is.
+                if open.released {
+                    let iova = IOVA + u64::from(open.window) * APART as u64;
+                    let _ = dma_unmap(self.space, iova);
+                    let _ = dma_unmap(self.space, iova + WINDOW as u64);
+                } else {
+                    self.lost |= 1 << open.window;
+                    println!("xhci: the controller kept a session's memory; its place is used again");
+                }
                 for slot in open.caps {
                     let _ = delete(slot);
                 }

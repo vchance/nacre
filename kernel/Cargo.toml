@@ -26,6 +26,10 @@ shell-net-crash = ["shell-net"]
 # only. Not combined with `shell`, `scale`, `block`, `net`, `net-service`,
 # `nvme-report` or `nvme-zero`.
 usb = []
+# The `usb` kernel with the boot options as an image, for the tests that end,
+# hang and halt the USB programs (docs/design-usb.md U6; matrix lines
+# `x86-usb-kill`, `-hang`, `-halt`, `-off`). A test kernel only.
+usb-restart-test = ["usb"]
 # Trigger faults at boot to exercise the handler.
 fault-test = []
 # Overflow the stack at boot to exercise the guard page.

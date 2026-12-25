@@ -19,7 +19,7 @@ use user::rights::{GRANT, RECEIVE, SEND, SIGNAL};
 use user::spawn::DEEP_STACK_PAGES;
 use user::{
     allocate, call, clock, create_endpoint, create_notification, create_reply, delete, derive, destroy, domain_info,
-    map, println, receive, reply, signal, thread_create, thread_exit, thread_start, thread_stop, wait_until, Error,
+    map, println, receive, reply, revoke, signal, thread_create, thread_exit, thread_start, thread_stop, wait_until, Error,
     Message, BUDGET,
 };
 
@@ -32,17 +32,22 @@ pub(super) const DISK_PORT: u8 = 2;
 /// `usbdisk`'s budget: its image, stack, ring, pools and bounce buffer.
 const PAGES: usize = 1024;
 /// A client's buffer: 16 pages, the most one request moves.
-const CLIENT_PAGES: usize = 16;
+pub(super) const CLIENT_PAGES: usize = 16;
 const BUFFER: usize = CLIENT_PAGES * 4096;
 const FIRST_AT: usize = 0x4000_d000_0000;
 const OTHER_AT: usize = 0x4000_d100_0000;
 /// How long a call to the disk may take, and `usbdisk` to start.
-const CALL_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
+pub(super) const CALL_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 const START_NS: u64 = 60_000_000_000;
 const GONE_NS: u64 = 10_000_000_000;
 /// Times a bind that is told to wait is asked again, and the first wait.
 const TRIES: u32 = 6;
 const BACK_OFF_NS: u64 = 100_000_000;
+/// How long a session may take to be released: a closed one ends within 30 s
+/// while the controller answers commands (design 6.4).
+const RELEASE_NS: u64 = 30_000_000_000;
+/// How long a driver is given to end after its stick left.
+const LEFT_NS: u64 = 10_000_000_000;
 /// The two clients' badges.
 const CLIENT: u64 = nacre_blk::CLIENT_BADGE;
 const OTHER: u64 = nacre_blk::PROBE_BADGE;
@@ -65,24 +70,24 @@ const APART_NS: u64 = 10_000_000_000;
 pub(super) struct Running {
     /// The device's generation.
     pub generation: u32,
-    domain: u64,
+    pub domain: u64,
     budget: u64,
     badge: u64,
     /// The first client's endpoint, kept to see that it fails once the disk is
     /// gone.
-    client: u64,
+    pub client: u64,
     other: u64,
     large: u64,
     supervisor: u64,
-    blocks: u64,
-    block_size: u64,
+    pub blocks: u64,
+    pub block_size: u64,
 }
 
 fn expect(ok: bool, what: &'static str) -> Result<(), &'static str> {
     if ok { Ok(()) } else { Err(what) }
 }
 
-fn sleep(ns: u64) {
+pub(super) fn sleep(ns: u64) {
     if let Ok(never) = create_notification(BUDGET) {
         let _ = wait_until(never, u64::MAX, clock().saturating_add(ns));
         let _ = delete(never);
@@ -95,7 +100,7 @@ fn pattern(sector: u64, k: u64) -> u32 {
 }
 
 /// Whether the `bytes` at `at` are the disk from block `block`.
-fn holds(at: usize, block: u64, bytes: usize, block_size: u64) -> bool {
+pub(super) fn holds(at: usize, block: u64, bytes: usize, block_size: u64) -> bool {
     (0..bytes / 4).all(|i| {
         let sector = block * (block_size / 512) + (i / 128) as u64;
         // SAFETY: the caller's own mapping of at least `bytes` bytes at `at`.
@@ -143,43 +148,57 @@ fn ask(to: u64, label: u32, words: [u64; 4]) -> u32 {
     call(to, &Message::new(label, words), 0, deadline).map_or(u32::MAX, |answer| answer.label)
 }
 
-fn open(to: u64, pages: u64, buffer: u64) -> u32 {
+pub(super) fn open(to: u64, pages: u64, buffer: u64) -> u32 {
     let message = Message::new(op::OPEN, [pages, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
     call(to, &message, 0, clock().saturating_add(CALL_NS)).map_or(u32::MAX, |answer| answer.label)
 }
 
 /// The record of the stick on [`DISK_PORT`] that is in the list now.
 fn stick(xhci: &Xhci) -> Result<Option<Record>, &'static str> {
+    storage_on(xhci, |port| port == DISK_PORT)
+}
+
+/// The first stick in the list on a port that `wanted` takes.
+fn storage_on(xhci: &Xhci, wanted: impl Fn(u8) -> bool) -> Result<Option<Record>, &'static str> {
     for n in 0..super::RECORDS as u64 {
         let answered = xhci.call(LIST, n)?;
         if answered.label != OK {
             break;
         }
         let record = Record::from_words(answered.words);
-        if record.port == DISK_PORT && record.verdict == verdict::STORAGE {
+        if wanted(record.port) && record.verdict == verdict::STORAGE {
             return Ok(Some(record));
         }
     }
     Ok(None)
 }
 
-/// What one try to serve the stick came to.
-enum Served {
-    Running(Running),
-    /// `xhci` or `usbdisk` said to bind again later.
+/// A `usbdisk` that was started and has not reported yet.
+pub(super) struct Starting {
+    pub running: Running,
+    report: u64,
+    answer: u64,
+    deadline: u64,
+}
+
+/// What became of one try to start a driver.
+pub(super) enum Begun {
+    Starting(Starting),
+    /// `xhci` said to bind again later.
     Again,
     /// The stick is not there.
     Gone,
 }
 
-/// Binds `record`'s interface, starts `usbdisk` on it and waits for its report.
-fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64) -> Result<Served, &'static str> {
+/// Binds `record`'s interface and starts `usbdisk` on it, with `flags` in its
+/// argument.
+pub(super) fn begin(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64, flags: u64) -> Result<Begun, &'static str> {
     let device = u64::from(record.port) | u64::from(record.generation) << 32;
     let answered = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
     let place = match answered.label {
         OK => answered.words[0] as usize,
-        GONE => return Ok(Served::Gone),
-        FULL | BIND_AGAIN => return Ok(Served::Again),
+        GONE => return Ok(Begun::Gone),
+        FULL | BIND_AGAIN => return Ok(Begun::Again),
         _ => return Err("xhci refused the BIND"),
     };
     let clients = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
@@ -196,18 +215,21 @@ fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64) -> Result<Served
         give(session, disk::XHCI, SEND | GRANT, 0),
         give(doorbell, disk::DOORBELL, SIGNAL, 0),
         give(report, disk::REPORT, SEND, 0),
+        give(xhci.alive, disk::ALIVE, SIGNAL, 1),
     ];
-    let interface = u64::from(record.interface);
-    let started = start_on_kept(boot, "usbdisk", interface, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
+    let argument = u64::from(record.interface) | flags;
+    let started = start_on_kept(boot, "usbdisk", argument, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
     // Nothing but the driver keeps a capability that receives on its endpoint:
     // when it ends, a caller that is queued is told at once.
     for slot in [clients, session, doorbell] {
         delete(slot).map_err(|_| "could not delete")?;
     }
-    let (domain, budget) = started.ok_or("usbdisk did not start")?;
+    let Some((domain, budget)) = started else {
+        unbind(xhci, badge)?;
+        return Err("usbdisk did not start");
+    };
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
-    let got = receive(report, answer, 0, clock().saturating_add(START_NS));
-    let mut running = Running {
+    let running = Running {
         generation: record.generation,
         domain,
         budget,
@@ -219,27 +241,92 @@ fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64) -> Result<Served
         blocks: 0,
         block_size: 0,
     };
-    let said = got.ok().map(|got| (got.message.label, got.message.words));
-    if said.is_some() {
-        let _ = reply(answer, &Message::new(OK, [0; 4]));
+    Ok(Begun::Starting(Starting { running, report, answer, deadline: clock().saturating_add(START_NS) }))
+}
+
+/// Where a start is.
+pub(super) enum Polled {
+    Pending(Starting),
+    Ready(Running),
+    /// It was told to ask again.
+    Again(Running),
+    /// It said it cannot serve this stick.
+    Refused(Running),
+    /// It ended without a word or took too long.
+    Died(Running),
+}
+
+impl Starting {
+    /// Takes the report if it has come. Waits for nothing.
+    pub(super) fn poll(self) -> Result<Polled, &'static str> {
+        // Looked at first: a report that a driver which has ended since sent
+        // is taken all the same.
+        let ended = domain_info(self.running.domain).map_or(true, |i| i.state == abi::domain::state::ENDED);
+        let got = receive(self.report, self.answer, 0, clock()).ok();
+        let said = got.map(|got| (got.message.label, got.message.words));
+        if said.is_none() && !ended && clock() < self.deadline {
+            return Ok(Polled::Pending(self));
+        }
+        if said.is_some() {
+            let _ = reply(self.answer, &Message::new(OK, [0; 4]));
+        }
+        let Starting { mut running, report, answer, .. } = self;
+        for slot in [report, answer] {
+            delete(slot).map_err(|_| "could not delete")?;
+        }
+        Ok(match said {
+            Some((disk::READY, words)) => {
+                [running.blocks, running.block_size] = [words[0], words[1]];
+                if running.blocks > 0 && running.block_size >= 512 {
+                    Polled::Ready(running)
+                } else {
+                    Polled::Refused(running)
+                }
+            }
+            Some((disk::AGAIN, _)) => Polled::Again(running),
+            Some(_) => Polled::Refused(running),
+            None => Polled::Died(running),
+        })
     }
-    for slot in [report, answer] {
-        delete(slot).map_err(|_| "could not delete")?;
+
+    /// Takes back what a start holds, but for the driver itself.
+    pub(super) fn abandon(self) -> Result<Running, &'static str> {
+        for slot in [self.report, self.answer] {
+            delete(slot).map_err(|_| "could not delete")?;
+        }
+        Ok(self.running)
     }
-    match said {
-        Some((disk::READY, words)) => {
-            [running.blocks, running.block_size] = [words[0], words[1]];
-            expect(running.blocks > 0 && running.block_size >= 512, "usbdisk says it has no disk")?;
-            Ok(Served::Running(running))
+}
+
+/// What one try to serve the stick came to.
+enum Served {
+    Running(Running),
+    Again,
+    Gone,
+    Refused,
+}
+
+/// [`begin`], and waits for the report.
+fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64) -> Result<Served, &'static str> {
+    let mut starting = match begin(boot, xhci, record, badge, 0)? {
+        Begun::Starting(starting) => starting,
+        Begun::Again => return Ok(Served::Again),
+        Begun::Gone => return Ok(Served::Gone),
+    };
+    loop {
+        match starting.poll()? {
+            Polled::Pending(still) => starting = still,
+            Polled::Ready(running) => return Ok(Served::Running(running)),
+            Polled::Again(running) => {
+                end(xhci, running)?;
+                return Ok(Served::Again);
+            }
+            Polled::Refused(running) | Polled::Died(running) => {
+                end(xhci, running)?;
+                return Ok(Served::Refused);
+            }
         }
-        Some((disk::AGAIN, _)) => {
-            end(xhci, running)?;
-            Ok(Served::Again)
-        }
-        _ => {
-            end(xhci, running)?;
-            Err("usbdisk could not serve the stick")
-        }
+        sleep(5_000_000);
     }
 }
 
@@ -252,7 +339,7 @@ fn serve_patiently(boot: &Boot, xhci: &Xhci, mut badge: u64) -> Result<(Option<R
         if let Some(record) = stick(xhci)? {
             match serve(boot, xhci, &record, badge)? {
                 Served::Running(running) => return Ok((Some(running), tries)),
-                Served::Gone => return Ok((None, tries)),
+                Served::Gone | Served::Refused => return Ok((None, tries)),
                 Served::Again => {}
             }
         }
@@ -263,26 +350,58 @@ fn serve_patiently(boot: &Boot, xhci: &Xhci, mut badge: u64) -> Result<(Option<R
     Err("the stick could not be bound after several tries")
 }
 
-/// Ends a `usbdisk`, or what is left of one, and unbinds.
+/// Unbinds `badge` and waits until the controller is done with the session.
+fn unbind(xhci: &Xhci, badge: u64) -> Result<(), &'static str> {
+    let give_up = clock().saturating_add(RELEASE_NS);
+    loop {
+        let label = xhci.call3(UNBIND, [badge, 0, 0])?.label;
+        if label == OK {
+            return Ok(());
+        }
+        expect(label == BIND_AGAIN, "xhci refused the UNBIND")?;
+        if clock() >= give_up {
+            println!("root: usb: a session is not released yet; its driver is ended all the same");
+            return Ok(());
+        }
+        sleep(1_000_000);
+    }
+}
+
+/// Unbinds a `usbdisk`, or what is left of one, waits for the controller to be
+/// done with its session, and ends it.
 pub(super) fn end(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
+    let unbound = unbind(xhci, running.badge);
+    reap(running)?;
+    unbound
+}
+
+/// Ends a `usbdisk` whose `xhci` is gone: nothing to unbind.
+pub(super) fn reap(running: Running) -> Result<(), &'static str> {
     destroy(running.budget).map_err(|_| "could not destroy usbdisk's budget")?;
     let Running { domain, budget, client, other, large, supervisor, .. } = running;
     for slot in [domain, budget, client, other, large, supervisor] {
         delete(slot).map_err(|_| "could not delete")?;
     }
-    expect(xhci.call3(UNBIND, [running.badge, 0, 0])?.label == OK, "xhci refused the UNBIND")
+    Ok(())
 }
 
 /// The stick left the list: `usbdisk` ends by itself, its clients are told.
 pub(super) fn left(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
-    let give_up = clock().saturating_add(START_NS);
-    while domain_info(running.domain).map_err(|_| "no information")?.state != abi::domain::state::ENDED {
-        expect(clock() < give_up, "usbdisk did not end after its stick left")?;
+    let give_up = clock().saturating_add(LEFT_NS);
+    let ended = || domain_info(running.domain).map_or(true, |i| i.state == abi::domain::state::ENDED);
+    while !ended() && clock() < give_up {
         sleep(10_000_000);
     }
-    not_served(running.client)?;
-    end(xhci, running)?;
-    println!("root: usbdisk: ended with the stick gone");
+    if ended() {
+        not_served(running.client)?;
+        end(xhci, running)?;
+        println!("root: usbdisk: ended with the stick gone");
+    } else {
+        // It is ended all the same: one driver that does not notice costs no
+        // more than itself.
+        end(xhci, running)?;
+        println!("root: usbdisk: did not end after its stick left, and was ended");
+    }
     Ok(())
 }
 
@@ -298,7 +417,7 @@ const TOLD: u32 = 1 << 16;
 
 /// How a read of the disk ended: the driver's answer, or the kernel's word
 /// that there is no driver.
-fn how(to: u64, words: [u64; 4]) -> u32 {
+pub(super) fn how(to: u64, words: [u64; 4]) -> u32 {
     match call(to, &Message::new(op::READ, words), 0, clock().saturating_add(CALL_NS)) {
         Ok(answer) => answer.label,
         Err(Error::Gone) => TOLD | answer::GONE,
@@ -533,10 +652,15 @@ impl ring::Bell for RawBell {
     }
 }
 
-/// One request on `client`: the status of its `DONE`.
-fn status_of(client: &mut ring::Client<RawBell>, mut d: ring::Descriptor, tag: u64) -> Result<u32, &'static str> {
+/// Submits `d` on `client` with `tag`.
+fn submit(client: &mut ring::Client<RawBell>, mut d: ring::Descriptor, tag: u64) -> Result<(), &'static str> {
     d.tag = tag;
-    expect(matches!(client.try_submit(&d), Ok(true)), "the ring takes no request")?;
+    expect(matches!(client.try_submit(&d), Ok(true)), "the ring takes no request")
+}
+
+/// One request on `client`: the status of its `DONE`.
+fn status_of(client: &mut ring::Client<RawBell>, d: ring::Descriptor, tag: u64) -> Result<u32, &'static str> {
+    submit(client, d, tag)?;
     let give_up = clock().saturating_add(CALL_NS);
     loop {
         match client.try_complete() {
@@ -548,54 +672,104 @@ fn status_of(client: &mut ring::Client<RawBell>, mut d: ring::Descriptor, tag: u
     }
 }
 
-/// What a class driver that does wrong is told: the root task lays out a
-/// session itself, for the interface `usbdisk` gets next. Nothing is moved.
-fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str> {
-    let device = u64::from(record.port) | u64::from(record.generation) << 32;
-    let bind = |badge| xhci.call3(BIND, [badge, device, u64::from(record.interface)]);
-    let bound = bind(badge)?;
-    expect(bound.label == OK, "xhci refused the BIND")?;
-    expect(bind(badge + 1)?.label == BAD, "one interface was bound twice")?;
-    let place = bound.words[0] as usize;
-    let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
-    let doorbell = derive(xhci.bell, SIGNAL, doorbell_bit(place)).map_err(|_| "no doorbell")?;
-    let note = create_notification(BUDGET).map_err(|_| "no notification")?;
-    let wake = derive(note, SIGNAL, 1).map_err(|_| "no signal")?;
-    let memory = |pages| allocate(pages).map_err(|_| "no memory");
-    let ring_memory = memory(RING_PAGES)?;
-    let [pool_in, pool_out] = [memory(POOL_PAGES)?, memory(POOL_PAGES)?];
-    let short = memory(1)?;
-    let large = memory(abi::dma::WINDOW_PAGES + 1)?;
-    map(ring_memory, RAW_AT).map_err(|_| "the ring could not be mapped")?;
-    // SAFETY: the ring's pages, mapped writable above; `xhci` is the other side,
-    // and is trusted no more than the ring crate trusts any.
-    let region = unsafe { ring::Region::new(RAW_AT as *mut u8, RING_PAGES * 4096) }.map_err(|_| "no ring")?;
-    ring::init(region, SUBMIT, COMPLETE).map_err(|_| "the ring could not be laid out")?;
-    // The large object holds a good ring too: only its size is wrong.
-    map(large, RAW_LARGE_AT).map_err(|_| "the large ring could not be mapped")?;
-    // SAFETY: as above.
-    let second = unsafe { ring::Region::new(RAW_LARGE_AT as *mut u8, RING_PAGES * 4096) }.map_err(|_| "no ring")?;
-    ring::init(second, SUBMIT, COMPLETE).map_err(|_| "the ring could not be laid out")?;
-    let claimed = [RING_PAGES as u64, POOL_PAGES as u64, POOL_PAGES as u64, 0];
-    let attach = |ring: u64, pool_in: u64| {
-        let lent = [ring as u16, pool_in as u16, pool_out as u16, wake as u16];
-        let message = Message::new(ATTACH, claimed).with_capabilities(&lent, false);
-        signal(doorbell).map_err(|_| "could not ring xhci")?;
-        let answered = call(session, &message, 0, clock().saturating_add(CALL_NS));
-        answered.map(|a| a.label).map_err(|_| "xhci does not answer")
-    };
-    expect(attach(ring_memory, short)? == BAD, "a pool shorter than claimed was taken")?;
-    expect(attach(large, pool_in)? == BAD, "a ring larger than a window was taken")?;
-    expect(attach(ring_memory, pool_in)? == OK, "xhci refused a good session")?;
-    let mut client = ring::Client::attach(region, RawBell(doorbell), 0).map_err(|_| "the ring is not a ring")?;
-    let into = |endpoint: u64, pool: u32, offset: u64| ring::Descriptor {
+/// A request that reads 512 bytes from `endpoint` into pool `pool`.
+fn into(endpoint: u64, pool: u32, offset: u64) -> ring::Descriptor {
+    ring::Descriptor {
         opcode: IN,
         pool,
         offset,
         length: 512,
-        inline: [endpoint, CALL_NS / 2, 0, 0],
+        inline: [endpoint, 30_000_000_000, 0, 0],
         ..ring::Descriptor::default()
-    };
+    }
+}
+
+/// A session the root task lays out itself, as a class driver would.
+struct Raw {
+    badge: u64,
+    session: u64,
+    doorbell: u64,
+    note: u64,
+    wake: u64,
+    ring: u64,
+    region: ring::Region,
+    /// What `ATTACH` lent.
+    pools: [u64; 2],
+}
+
+const CLAIMED: [u64; 4] = [RING_PAGES as u64, POOL_PAGES as u64, POOL_PAGES as u64, 0];
+
+fn ring_at(memory: u64, at: usize) -> Result<ring::Region, &'static str> {
+    map(memory, at).map_err(|_| "the ring could not be mapped")?;
+    // SAFETY: the ring's pages, mapped writable above; `xhci` is the other side,
+    // and is trusted no more than the ring crate trusts any.
+    let region = unsafe { ring::Region::new(at as *mut u8, RING_PAGES * 4096) }.map_err(|_| "no ring")?;
+    ring::init(region, SUBMIT, COMPLETE).map_err(|_| "the ring could not be laid out")?;
+    Ok(region)
+}
+
+impl Raw {
+    /// `BIND`s `record`'s interface and lays out a ring; nothing is attached.
+    fn bind(xhci: &Xhci, record: &Record, badge: u64) -> Result<(Raw, usize), &'static str> {
+        let device = u64::from(record.port) | u64::from(record.generation) << 32;
+        let bound = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
+        expect(bound.label == OK, "xhci refused the BIND")?;
+        let place = bound.words[0] as usize;
+        let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
+        let doorbell = derive(xhci.bell, SIGNAL, doorbell_bit(place)).map_err(|_| "no doorbell")?;
+        let note = create_notification(BUDGET).map_err(|_| "no notification")?;
+        let wake = derive(note, SIGNAL, 1).map_err(|_| "no signal")?;
+        let ring = allocate(RING_PAGES).map_err(|_| "no memory")?;
+        let region = ring_at(ring, RAW_AT)?;
+        let pools = [u64::from(user::NO_SLOT); 2];
+        Ok((Raw { badge, session, doorbell, note, wake, ring, region, pools }, place))
+    }
+
+    /// `ATTACH` with `ring` and, if `signal`led, the signal: the label.
+    fn attach(&mut self, ring: u64, with_signal: bool) -> Result<u32, &'static str> {
+        let lent = [ring as u16, self.wake as u16];
+        let count = if with_signal { 2 } else { 1 };
+        let message = Message::new(ATTACH, CLAIMED).with_capabilities(&lent[..count], false);
+        signal(self.doorbell).map_err(|_| "could not ring xhci")?;
+        let answered = call(self.session, &message, 2, clock().saturating_add(CALL_NS))
+            .map_err(|_| "xhci does not answer")?;
+        if answered.label == OK {
+            self.pools = [u64::from(answered.slots[0]), u64::from(answered.slots[1])];
+        }
+        Ok(answered.label)
+    }
+
+    fn client(&self) -> Result<ring::Client<RawBell>, &'static str> {
+        ring::Client::attach(self.region, RawBell(self.doorbell), 0).map_err(|_| "the ring is not a ring")
+    }
+
+    /// Frees what this program holds; `UNBIND` is the caller's.
+    fn free(self) -> Result<(), &'static str> {
+        for slot in [self.session, self.doorbell, self.note, self.wake, self.ring, self.pools[0], self.pools[1]] {
+            if slot != u64::from(user::NO_SLOT) {
+                delete(slot).map_err(|_| "could not delete")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a class driver that does wrong is told: the root task lays out a
+/// session itself, for the interface `usbdisk` gets next. Nothing is moved.
+fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str> {
+    let (mut raw, _) = Raw::bind(xhci, record, badge)?;
+    let device = u64::from(record.port) | u64::from(record.generation) << 32;
+    let twice = xhci.call3(BIND, [badge + 1, device, u64::from(record.interface)])?;
+    expect(twice.label == BAD, "one interface was bound twice")?;
+    let large = allocate(abi::dma::WINDOW_PAGES + 1).map_err(|_| "no memory")?;
+    // The large object holds a good ring too: only its size is wrong.
+    ring_at(large, RAW_LARGE_AT)?;
+    let ring = raw.ring;
+    expect(raw.attach(ring, false)? == BAD, "an ATTACH without a signal was taken")?;
+    expect(raw.attach(large, true)? == BAD, "a ring larger than a window was taken")?;
+    expect(raw.attach(ring, true)? == OK, "xhci refused a good session")?;
+    delete(large).map_err(|_| "could not delete")?;
+    let mut client = raw.client()?;
     // Past the pool's end, the pool the controller only reads, an endpoint that
     // is not of the grant, and a request that configures the device.
     let configure = u64::from_le_bytes([0, 9, 0, 0, 0, 0, 0, 0]);
@@ -604,12 +778,77 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
     for (tag, d) in asked.into_iter().enumerate() {
         expect(status_of(&mut client, d, 1 + tag as u64)? == status::REFUSED, "a request that must be refused was not")?;
     }
-    expect(xhci.call3(UNBIND, [badge, 0, 0])?.label == OK, "xhci refused the UNBIND")?;
-    for slot in [session, doorbell, note, wake, ring_memory, pool_in, pool_out, short, large] {
-        delete(slot).map_err(|_| "could not delete")?;
-    }
+    let badge = raw.badge;
+    unbind(xhci, badge)?;
+    raw.free()?;
     println!("root: usbdisk: a session that does wrong is refused");
     Ok(())
+}
+
+/// A second session, on the stick of the port that is not named, with a
+/// transfer under way: a bulk read that nothing was asked of, which pends.
+/// Nothing is sent to that stick.
+fn second_session(xhci: &Xhci, badge: u64) -> Result<Option<Raw>, &'static str> {
+    let Some(record) = storage_on(xhci, |port| port != DISK_PORT)? else {
+        return Ok(None);
+    };
+    let (mut raw, _) = Raw::bind(xhci, &record, badge)?;
+    let ring = raw.ring;
+    expect(raw.attach(ring, true)? == OK, "xhci refused a second session")?;
+    let mut client = raw.client()?;
+    submit(&mut client, into(0x81, 0, 0), 1)?;
+    signal(raw.doorbell).map_err(|_| "could not ring xhci")?;
+    // Its mapping of a pool going takes nothing from the controller.
+    for slot in &mut raw.pools {
+        delete(*slot).map_err(|_| "could not delete")?;
+        *slot = u64::from(user::NO_SLOT);
+    }
+    Ok(Some(raw))
+}
+
+/// That class driver is ended in the middle of its transfer: its memory goes,
+/// with no word to `xhci` before.
+fn end_in_transfer(xhci: &Xhci, raw: Raw) -> Result<(), &'static str> {
+    revoke(raw.ring).map_err(|_| "could not take the ring back")?;
+    sleep(100_000_000);
+    unbind(xhci, raw.badge)?;
+    raw.free()?;
+    println!("root: usbdisk: a second session ran beside the driver, and was ended in the middle of a transfer");
+    Ok(())
+}
+
+/// A few reads of a stick that is served again, whose disk holds the script's
+/// pattern or zeros. A stick that leaves meanwhile is no failure.
+pub(super) fn check(running: &Running, buffer: u64, at: usize) -> Result<(), &'static str> {
+    let &Running { blocks, block_size, client, .. } = running;
+    let per = (CLIENT_PAGES * 4096) as u64 / block_size;
+    let gone = |label: u32| label == u32::MAX || label & !TOLD == answer::GONE;
+    let opened = open(client, CLIENT_PAGES as u64, buffer);
+    if opened != answer::OK {
+        return expect(gone(opened), "OPEN of a stick served again was refused");
+    }
+    let zero = |bytes: u64| {
+        // SAFETY: the caller's own mapping of the buffer, `CLIENT_PAGES` long.
+        (0..bytes as usize / 4).all(|i| unsafe { ((at + 4 * i) as *const u32).read_volatile() } == 0)
+    };
+    let places = [0, 1234, blocks / 2, blocks.saturating_sub(per)];
+    for block in places {
+        let count = per.min(blocks - block);
+        let label = how(client, [block, count, 0, 0]);
+        if gone(label) {
+            return Ok(());
+        }
+        expect(label == answer::OK, "a read of a stick served again")?;
+        let bytes = count * block_size;
+        expect(holds(at, block, bytes as usize, block_size) || zero(bytes), "a stick served again gave wrong data")?;
+    }
+    println!("root: usbdisk: a stick served again was read at {} places", places.len());
+    Ok(())
+}
+
+/// The test's buffers, which its sessions at the driver hold until they end.
+fn free(buffers: &[u64]) -> Result<(), &'static str> {
+    buffers.iter().try_for_each(|&slot| delete(slot).map_err(|_| "could not delete"))
 }
 
 /// The test of the stick on [`DISK_PORT`]: the driver that is left running, if
@@ -627,11 +866,20 @@ pub(super) fn test(boot: &Boot, xhci: &Xhci) -> Result<Option<Running>, &'static
     }
     let (running, _) = serve_patiently(boot, xhci, badge)?;
     let Some(running) = running else {
+        free(&[first, other, big])?;
         return Ok(None);
     };
     expect(open(running.client, CLIENT_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
+    let second = second_session(xhci, badge - 0x200)?;
     if !whole(&running, FIRST_AT, other)? {
+        if let Some(raw) = second {
+            end_in_transfer(xhci, raw)?;
+        }
+        free(&[first, other, big])?;
         return Ok(Some(running));
+    }
+    if let Some(raw) = second {
+        end_in_transfer(xhci, raw)?;
     }
     large(&running, big)?;
     checks(&running, first, other)?;
@@ -651,6 +899,7 @@ pub(super) fn test(boot: &Boot, xhci: &Xhci) -> Result<Option<Running>, &'static
         "the second driver's read",
     )?;
     println!("root: usbdisk: a second driver was told to ask again ({tries} tries), and reads the reset stick");
+    free(&[first, other, big])?;
     println!("root: usbdisk: done");
     Ok(Some(again))
 }

@@ -1,32 +1,30 @@
 //! USB (`docs/design-usb.md` 3.2 and 4.2 (2), stages U4 and U5): the root task
 //! claims a controller, starts `xhci` on it and reads the device list. A stick
 //! on the port it names is bound and read (`usbdisk`); nothing on another port
-//! is driven. A restart comes with stage U6.
+//! is driven. Both programs are supervised (stage U6, `usbsupervise.rs`).
 
 use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
-use user::link::usb::{
-    verdict, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_ENDED, CHANGED, END, FUNCTION, LIST, OK, SERVICE, STATS,
-};
-use user::rights::{CONTROL, READ, RECEIVE, SIGNAL, WAIT, WRITE};
-use user::spawn::DEEP_STACK_PAGES;
+use user::link::usb::{verdict, Record, END, LIST, OK};
 use user::sync::Mutex;
-use user::{
-    call, clock, create_endpoint, create_notification, delete, derive, device_memory, domain_end, domain_notify, println, signal,
-    wait_until, Message, BUDGET, NEVER,
-};
+use user::{call, clock, create_notification, delete, device_memory, println, signal, Message, BUDGET};
 
-use super::{give, start_on, Boot};
+use super::Boot;
 
 #[path = "usbdisk.rs"]
 mod disk;
+#[path = "usbsupervise.rs"]
+mod supervise;
+#[path = "usbtest.rs"]
+mod test;
 
 /// A serial bus controller for USB with the xHCI programming interface.
 const CLASS: u32 = 0x0c_0330;
 /// The most pages of a controller's BAR: 1 MiB.
 const BAR_PAGES_MOST: usize = 256;
 /// `xhci`'s budget: its image, its stack, 672 KiB of rings and contexts, up to
-/// 4 MiB of scratchpads and the tables for all of it.
-const XHCI_PAGES: usize = 2048;
+/// 4 MiB of scratchpads, the sessions' pools (256 KiB each, and those of an
+/// ended one that its class driver still holds) and the tables for all of it.
+const XHCI_PAGES: usize = 2560;
 /// How long a call to `xhci` may take (6.3).
 const CALL_NS: u64 = 2_000_000_000;
 /// The list has settled when it has not changed for this long, and `xhci`'s
@@ -102,90 +100,13 @@ fn claim(control: u64) -> Result<(u64, u64, usize), &'static str> {
     }
 }
 
-/// Starts `xhci` and follows its device list until it ends.
+/// Starts `xhci` and supervises it and `usbdisk`; returns when USB is given up.
 pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     // The function and its BAR stay with the root task for the whole boot
     // (design 3.2).
     let (function, memory, pages) = claim(control)?;
-    let service = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
-    let bell = create_notification(BUDGET).map_err(|_| "no notification")?;
-    let changed = create_notification(BUDGET).map_err(|_| "no notification")?;
-    let doorbell = derive(bell, SIGNAL, BIT_CALL).map_err(|_| "no doorbell")?;
-    let tell = derive(changed, SIGNAL, BIT_CHANGED).map_err(|_| "no signal")?;
-    let gives = [
-        give(function, FUNCTION, CONTROL, 0),
-        give(memory, BAR, READ | WRITE, 0),
-        give(service, SERVICE, RECEIVE, 0),
-        give(bell, BELL, SIGNAL | WAIT, 0),
-        give(tell, CHANGED, SIGNAL, 0),
-    ];
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-    let child = start_on(boot, "xhci", pages as u64, &gives, XHCI_PAGES, DEEP_STACK_PAGES, &mut |_| {})
-        .ok_or("xhci did not start")?;
-    let _ = delete(tell);
-    let xhci = Xhci { service, doorbell, bell };
-    let result = domain_notify(child, changed, BIT_ENDED)
-        .map_err(|_| "could not ask to be told of xhci's end")
-        .and_then(|()| LISTS.with(wake, |lists| follow(boot, &xhci, changed, lists)));
-    // Given up: `xhci` does not keep the controller. A restart comes with U6.
-    let _ = domain_end(child);
-    result
-}
-
-/// Follows the device list; returns only when `xhci` is given up.
-fn follow(boot: &Boot, xhci: &Xhci, changed: u64, lists: &mut Lists) -> Result<(), &'static str> {
-    let mut listed = List { lists, count: 0, since: clock(), lines: 0 };
-    let mut deadline = clock().saturating_add(FIRST_NS);
-    // Whether the last reading was of one list; and, while the idleness of
-    // `xhci` is measured, what it said when the measurement began.
-    let mut whole = false;
-    let mut before: Option<([u64; 4], u64)> = None;
-    // The stick that is served, and whether one has been.
-    let mut served: Option<disk::Running> = None;
-    let mut tested = false;
-    loop {
-        let bits = match wait_until(changed, 0, deadline) {
-            Ok(bits) => Some(bits),
-            Err(user::Error::TimedOut) => None,
-            Err(_) => return Err("could not wait for the list"),
-        };
-        if bits.is_some_and(|bits| bits & BIT_ENDED != 0) {
-            return Err("xhci ended");
-        }
-        if bits.is_none() && whole {
-            // Nothing changed for a while: how idle is `xhci`?
-            let Some((then, from)) = before.take() else {
-                before = Some((xhci.call(STATS, 0)?.words, clock()));
-                deadline = clock().saturating_add(QUIET_NS);
-                continue;
-            };
-            let [wakes, busy, faults, left_out] = xhci.call(STATS, 0)?.words;
-            println!(
-                "root: usb: {} devices; xhci idle: woke {} times, {} us awake in {} ms; {faults} DMA faults, \
-                 {left_out} lines left out",
-                listed.devices(),
-                wakes.wrapping_sub(then[0]),
-                busy.wrapping_sub(then[1]) / 1000,
-                (clock() - from) / 1_000_000
-            );
-            deadline = NEVER;
-            continue;
-        }
-        before = None;
-        whole = listed.refresh(xhci)?;
-        if whole {
-            let records = &listed.lists.printed[..listed.count];
-            if let Some(running) = served.take_if(|r| !has(records, r.generation)) {
-                disk::left(xhci, running)?;
-            }
-            let there = records.iter().map(|&w| Record::from_words(w));
-            if !tested && there.into_iter().any(|r| r.port == disk::DISK_PORT && r.verdict == verdict::STORAGE) {
-                tested = true;
-                served = disk::test(boot, xhci)?;
-            }
-        }
-        deadline = clock().saturating_add(QUIET_NS);
-    }
+    LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists))
 }
 
 /// The calls to `xhci`.
@@ -194,6 +115,8 @@ struct Xhci {
     doorbell: u64,
     /// `xhci`'s notification, to make a class driver's doorbell from.
     bell: u64,
+    /// Where `usbdisk` says that it is alive.
+    alive: u64,
 }
 
 impl Xhci {
@@ -234,6 +157,8 @@ struct List<'a> {
     count: usize,
     since: u64,
     lines: u32,
+    /// The ports that are off, as `xhci` said with the end of the list.
+    off: u64,
 }
 
 /// Whether no record before the `n`-th is of its device.
@@ -282,6 +207,9 @@ impl List<'_> {
                     break false;
                 }
                 if answer.label == END || count == RECORDS {
+                    if answer.label == END {
+                        self.off = answer.words[0];
+                    }
                     break true;
                 }
                 self.lists.read[count] = answer.words;

@@ -38,6 +38,10 @@ nvme-zero = ["nvme-write"]
 # Test only (docs/design-net-supervisor.md section 7): `net` and `vnet` fault
 # when a reserved name is looked up. The kernel's `shell-net-crash` turns it on.
 net-crash-test = ["nacre-supervise/crash-names"]
+# Test only (docs/design-usb.md U6): `xhci` and `usbdisk` hang, or take the
+# controller for one that does not halt, when the root task asks. The kernel's
+# `usb-restart-test` turns it on.
+usb-crash-test = []
 # Test only: `block` can serve a disk out of its own memory, with no device,
 # and root is its client. The kernel's `ramdisk-test` turns it on.
 ramdisk-test = []

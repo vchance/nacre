@@ -1,0 +1,347 @@
+//! USB's restart tests (`docs/design-usb.md` U6), in the kernel
+//! `usb-restart-test` only: the boot options name one (`usb-test=`), with the
+//! seed (`kill-seed=`) and the number of kills (`service-kills=`). A client
+//! thread of the root task reads the stick's disk the whole time, through a
+//! capability to whichever driver serves it now; [`Test::tick`] does the harm.
+//! Without the word nothing here runs.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+
+use nacre_blk::answer;
+use nacre_supervise::kills;
+use nacre_supervise::usbtest::{self, Moment, Target};
+use user::link::usb::disk::HANG_LATER;
+use user::link::usb::{HANG, PRETEND_STUCK};
+use user::rights::{GRANT, SEND};
+use user::{
+    allocate, call, clock, delete, derive, domain_end, map, println, thread_create, thread_start, Message, BUDGET, NEVER,
+};
+
+use super::disk::{self, Running};
+use super::{Boot, Xhci};
+
+/// The client's stack, its buffer, and the controller's registers for
+/// [`usbtest::Test::Halt`].
+const STACK_AT: usize = 0x4000_d800_0000;
+const BUFFER_AT: usize = 0x4000_d900_0000;
+const BAR_AT: usize = 0x4000_da00_0000;
+const STACK_PAGES: usize = 16;
+const PAGES: usize = 16;
+/// How often [`Test::tick`] looks.
+const TICK_NS: u64 = 2_000_000;
+/// Reads of the last driver after which a test is done.
+const DONE_READS: u64 = 20;
+/// How long the client may take to be told that its driver is gone.
+const TOLD_NS: u64 = 5_000_000_000;
+
+/// The client's capability, and the number of the driver it names. `DOWN` is
+/// the number of the last one it was told is gone.
+static CAPABILITY: AtomicU64 = AtomicU64::new(0);
+static EPOCH: AtomicU32 = AtomicU32::new(0);
+static DOWN: AtomicU32 = AtomicU32::new(0);
+static DOWN_AT: AtomicU64 = AtomicU64::new(0);
+/// Reads answered, and when the first of the driver `FIRST` was.
+static GOOD: AtomicU64 = AtomicU64::new(0);
+static FIRST: AtomicU32 = AtomicU32::new(0);
+static FIRST_AT: AtomicU64 = AtomicU64::new(0);
+static WRONG: AtomicU32 = AtomicU32::new(0);
+static BUFFER: AtomicU64 = AtomicU64::new(0);
+
+/// Reads the disk, driver after driver. Only `GONE` ends its use of one.
+extern "C" fn client(_: usize) -> ! {
+    let buffer = BUFFER.load(SeqCst);
+    let mut seen = 0;
+    loop {
+        let epoch = EPOCH.load(SeqCst);
+        if epoch == seen {
+            disk::sleep(500_000);
+            continue;
+        }
+        let to = CAPABILITY.load(SeqCst);
+        let gone = |label: u32| label == u32::MAX || label & 0xffff == answer::GONE;
+        let mut opened = false;
+        let mut round = 0u64;
+        loop {
+            let label = if opened {
+                let block = (round % 64) * 8;
+                let label = disk::how(to, [block, 8, 0, 0]);
+                if label == answer::OK {
+                    if !disk::holds(BUFFER_AT, block, 4096, 512) && !zero() {
+                        WRONG.store(1, SeqCst);
+                    }
+                    GOOD.fetch_add(1, SeqCst);
+                    if FIRST.swap(epoch, SeqCst) != epoch {
+                        FIRST_AT.store(clock(), SeqCst);
+                    }
+                    round += 1;
+                }
+                label
+            } else {
+                let label = disk::open(to, PAGES as u64, buffer);
+                opened = label == answer::OK;
+                label
+            };
+            if gone(label) {
+                break;
+            }
+            if label != answer::OK {
+                disk::sleep(1_000_000);
+            }
+        }
+        seen = epoch;
+        DOWN_AT.store(clock(), SeqCst);
+        DOWN.store(epoch, SeqCst);
+    }
+}
+
+fn zero() -> bool {
+    // SAFETY: the first 4096 bytes of the client's own mapped buffer.
+    (0..1024).all(|i| unsafe { ((BUFFER_AT + 4 * i) as *const u32).read_volatile() } == 0)
+}
+
+/// What the supervisor shows the test.
+pub(super) struct Where<'a> {
+    pub xhci: &'a Xhci,
+    pub xhci_domain: u64,
+    /// The driver that is starting or serving.
+    pub disk: Option<u64>,
+    /// The controller's BAR.
+    pub memory: u64,
+}
+
+pub(super) struct Test {
+    kind: usbtest::Test,
+    seed: u64,
+    kills: u32,
+    /// Kills or steps made.
+    n: u32,
+    /// [`GOOD`] when the driver that serves began to.
+    base: u64,
+    /// When the last harm was done, until it is made good.
+    harmed: Option<u64>,
+    last: u64,
+    /// The client's copy of the serving driver's capability.
+    copy: Option<u64>,
+    flagged: bool,
+    stuck: bool,
+    port_off: bool,
+    done: bool,
+}
+
+impl Test {
+    pub(super) fn from_options(boot: &Boot) -> Result<Option<Test>, &'static str> {
+        let text = boot.image("options");
+        let Some(kind) = usbtest::parse(text)? else {
+            return Ok(None);
+        };
+        let options = kills::parse_options(text)?.ok_or("usb-test needs a kill-seed")?;
+        let buffer = allocate(PAGES).map_err(|_| "no buffer")?;
+        map(buffer, BUFFER_AT).map_err(|_| "the buffer could not be mapped")?;
+        BUFFER.store(buffer, SeqCst);
+        let stack = allocate(STACK_PAGES).map_err(|_| "no stack")?;
+        map(stack, STACK_AT).map_err(|_| "the stack could not be mapped")?;
+        let thread = thread_create(BUDGET).map_err(|_| "no thread")?;
+        thread_start(thread, client, STACK_AT + STACK_PAGES * 4096, 0).map_err(|_| "the thread did not start")?;
+        println!("root: usb: test: {kind:?}, seed {}, {} kills", options.seed, options.kills);
+        Ok(Some(Test {
+            kind,
+            seed: options.seed,
+            kills: options.kills,
+            n: 0,
+            base: 0,
+            harmed: None,
+            last: 0,
+            copy: None,
+            flagged: false,
+            stuck: false,
+            port_off: false,
+            done: false,
+        }))
+    }
+
+    /// What the next `xhci` is started with.
+    pub(super) fn xhci_flags(&mut self) -> u64 {
+        if self.stuck { PRETEND_STUCK } else { 0 }
+    }
+
+    /// What the next `usbdisk` is started with.
+    pub(super) fn disk_flags(&mut self) -> u64 {
+        if self.kind == usbtest::Test::Hang && self.n == 1 {
+            self.n = 2;
+            self.last = clock();
+            self.harmed = Some(self.last);
+            println!("root: usb: test: this usbdisk will hang");
+            return HANG_LATER;
+        }
+        0
+    }
+
+    pub(super) fn port_off(&mut self) {
+        self.port_off = true;
+        println!("root: usb: test: the port is off; the stick is to be taken out and put back");
+    }
+
+    /// A driver serves: the client reads from it.
+    pub(super) fn ready(&mut self, running: &Running) -> Result<(), &'static str> {
+        self.client_told()?;
+        if let Some(copy) = self.copy.take() {
+            delete(copy).map_err(|_| "could not delete")?;
+        }
+        let copy = derive(running.client, SEND | GRANT, 0).map_err(|_| "no capability for the client")?;
+        self.copy = Some(copy);
+        self.base = GOOD.load(SeqCst);
+        CAPABILITY.store(copy, SeqCst);
+        EPOCH.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    /// Waits until the client has been told that the driver it used is gone.
+    fn client_told(&self) -> Result<(), &'static str> {
+        let give_up = clock().saturating_add(TOLD_NS);
+        while DOWN.load(SeqCst) != EPOCH.load(SeqCst) {
+            if clock() >= give_up {
+                println!("root: usb: test: WRONG, the client of a driver that is gone was not told");
+                return Err("a client was not told");
+            }
+            disk::sleep(1_000_000);
+        }
+        Ok(())
+    }
+
+    pub(super) fn deadline(&self) -> u64 {
+        if self.done { NEVER } else { clock().saturating_add(TICK_NS) }
+    }
+
+    pub(super) fn tick(&mut self, at: &Where) -> Result<(), &'static str> {
+        if WRONG.load(SeqCst) != 0 {
+            println!("root: usb: test: WRONG, a read gave wrong data");
+            return Err("wrong data");
+        }
+        if self.done {
+            return Ok(());
+        }
+        let epoch = EPOCH.load(SeqCst);
+        let serving = epoch != DOWN.load(SeqCst);
+        let reads = if serving { GOOD.load(SeqCst) - self.base } else { 0 };
+        if serving
+            && FIRST.load(SeqCst) == epoch
+            && let Some(harmed) = self.harmed
+            && FIRST_AT.load(SeqCst) > harmed
+            && DOWN_AT.load(SeqCst) > harmed
+        {
+            self.harmed = None;
+            println!(
+                "root: usb: test: harm {}: the client was told after {} ms and reads again after {} ms",
+                self.n,
+                (DOWN_AT.load(SeqCst) - harmed) / 1_000_000,
+                (FIRST_AT.load(SeqCst) - harmed) / 1_000_000
+            );
+        }
+        let recovered = self.harmed.is_none();
+        match self.kind {
+            usbtest::Test::Kill => {
+                if self.n >= self.kills {
+                    if recovered && reads >= DONE_READS {
+                        self.finish();
+                    }
+                    return Ok(());
+                }
+                let target = usbtest::target(self.seed, self.n);
+                let domain = match target {
+                    Target::Xhci => Some(at.xhci_domain),
+                    Target::Disk => at.disk,
+                };
+                let due = match usbtest::moment(self.seed, self.n) {
+                    Moment::Reads(count, delay_us) if reads >= count => {
+                        disk::sleep(delay_us * 1000);
+                        true
+                    }
+                    Moment::Reads(..) => false,
+                    Moment::After(ns) => clock() >= self.last.saturating_add(ns),
+                };
+                if due && let Some(domain) = domain {
+                    println!(
+                        "root: usb: test: kill {} ends {target:?}{}",
+                        self.n + 1,
+                        if serving { "" } else { " while it recovers" }
+                    );
+                    self.harm();
+                    let _ = domain_end(domain);
+                }
+            }
+            usbtest::Test::Hang => {
+                if self.n == 0 && reads >= 5 {
+                    println!("root: usb: test: xhci is told to hang");
+                    self.harm();
+                    let _ = call(at.xhci.service, &Message::new(HANG, [0; 4]), 0, clock().saturating_add(TICK_NS));
+                } else if self.n == 2 && recovered && reads >= DONE_READS {
+                    self.finish();
+                }
+            }
+            usbtest::Test::Halt => {
+                if self.n == 0 && reads >= 5 {
+                    println!("root: usb: test: the controller is halted");
+                    self.harm();
+                    halt(at.memory)?;
+                } else if self.n == 1 && recovered && reads >= 5 {
+                    println!("root: usb: test: xhci is ended; the next is told that the controller did not halt");
+                    self.harm();
+                    self.stuck = true;
+                    let _ = domain_end(at.xhci_domain);
+                }
+            }
+            usbtest::Test::Off => {
+                if !self.port_off {
+                    if reads >= 3
+                        && let Some(domain) = at.disk
+                    {
+                        println!("root: usb: test: usbdisk is ended, time {}", self.n + 1);
+                        self.harm();
+                        self.base = u64::MAX / 2;
+                        let _ = domain_end(domain);
+                    }
+                } else if serving && reads >= 5 {
+                    self.finish();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn harm(&mut self) {
+        self.n += 1;
+        self.last = clock();
+        self.harmed = Some(self.last);
+    }
+
+    fn finish(&mut self) {
+        self.done = true;
+        println!("root: usb: test: done, {} reads answered", GOOD.load(SeqCst));
+    }
+
+    /// USB was given up: the halted controller's test wants that, and that the
+    /// client was told.
+    pub(super) fn given_up(&mut self) -> Result<(), &'static str> {
+        if self.kind != usbtest::Test::Halt || !self.stuck {
+            println!("root: usb: test: WRONG, USB was given up");
+            return Err("USB was given up");
+        }
+        self.client_told()?;
+        self.finish();
+        Ok(())
+    }
+}
+
+/// Stops the controller behind `xhci`'s back: `USBCMD`'s run bit, cleared.
+fn halt(memory: u64) -> Result<(), &'static str> {
+    map(memory, BAR_AT).map_err(|_| "the registers could not be mapped")?;
+    // SAFETY: the capability registers begin the BAR, mapped above; their first
+    // byte is the offset of the operational registers, whose first word is
+    // `USBCMD`. Both are read and written whole, as registers are.
+    unsafe {
+        let offset = usize::from((BAR_AT as *const u32).read_volatile() as u8);
+        let command = (BAR_AT + offset) as *mut u32;
+        command.write_volatile(command.read_volatile() & !1);
+    }
+    Ok(())
+}
