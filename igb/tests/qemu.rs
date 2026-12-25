@@ -1,13 +1,16 @@
-//! The crate against QEMU's model of the 82576, with no guest: QEMU runs under
-//! its qtest protocol, this test is the processor, and the other end of the
-//! card's wire is a datagram socket. Not run by `cargo test` alone:
+//! The crate against QEMU's model of the 82576, with no guest: this test reads
+//! and writes the machine through QEMU's qtest socket, the machine's own
+//! processor halts at its first instruction ([`HALT`]), and the other end of
+//! the card's wire is a datagram socket. Time is real: the accelerator that
+//! would let the test set the clock (`-accel qtest`) is not in Ubuntu's QEMU.
+//! Not run by `cargo test` alone:
 //!
 //! ```text
 //! cargo test -p nacre-igb --test qemu -- --ignored --nocapture
 //! ```
 //!
 //! It needs `qemu-system-x86_64` (or `QEMU_SYSTEM_X86_64` naming one), tried
-//! with 11.2; runs in under a second once built; and gives up after [`LIMIT`].
+//! with 11.2; runs in seconds once built; and gives up after [`LIMIT`].
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -39,14 +42,18 @@ const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 /// The card's function: device 3.
 const FUNCTION: u32 = 3 << 3;
 
-/// QEMU, its two sockets and its virtual clock. Dropping it kills it.
+/// What the processor finds at its reset vector, 16 bytes before the end of
+/// the firmware: `cli; hlt; jmp` back to the `hlt`.
+const HALT: [u8; 4] = [0xfa, 0xf4, 0xeb, 0xfd];
+
+/// QEMU, its two sockets and when it was started. Dropping it kills it.
 struct Machine {
     child: Child,
     dir: PathBuf,
     lines: BufReader<UnixStream>,
     commands: UnixStream,
     wire: UnixDatagram,
-    now: u64,
+    began: Instant,
     give_up: Instant,
 }
 
@@ -74,9 +81,15 @@ impl Machine {
         std::fs::create_dir(&dir).expect("a new directory");
         let [control, card, ours] = ["q", "card", "test"].map(|name| dir.join(name));
         let wire = UnixDatagram::bind(&ours).expect("the wire");
+        let firmware = dir.join("halt");
+        let mut image = vec![0xf4; 0x1_0000];
+        image[0xfff0..0xfff4].copy_from_slice(&HALT);
+        std::fs::write(&firmware, image).expect("the firmware");
         let qemu = std::env::var("QEMU_SYSTEM_X86_64").unwrap_or_else(|_| "qemu-system-x86_64".into());
         let child = Command::new(&qemu)
-            .args(["-M", "q35", "-m", "128M", "-accel", "qtest", "-display", "none", "-nodefaults"])
+            .args(["-M", "q35", "-m", "128M", "-accel", "tcg", "-display", "none", "-nodefaults"])
+            .arg("-bios")
+            .arg(&firmware)
             .arg("-qtest")
             .arg(format!("unix:{},server=on,wait=off", control.display()))
             .args(["-qtest-log", "none", "-netdev"])
@@ -107,9 +120,9 @@ impl Machine {
         commands.set_write_timeout(Some(Duration::from_secs(10))).expect("timeout");
         wire.set_nonblocking(true).expect("non-blocking");
         let lines = BufReader::new(commands.try_clone().expect("a second handle"));
-        let mut machine = Machine { child, dir, lines, commands, wire, now: 0, give_up };
+        let mut machine = Machine { child, dir, lines, commands, wire, began: Instant::now(), give_up };
         // QEMU has bound its end by the time it answers.
-        machine.command("clock_step 1");
+        machine.readl(MESSAGE);
         machine.wire.connect(card).expect("the card's end of the wire");
         machine
     }
@@ -152,8 +165,10 @@ impl Machine {
         self.command(&format!("write {address:#x} {:#x} 0x{hex}", data.len()));
     }
 
+    /// Lets time pass.
     fn step(&mut self, ns: u64) {
-        self.now = number(&self.command(&format!("clock_step {ns}")));
+        assert!(Instant::now() < self.give_up, "over {LIMIT:?}");
+        sleep(Duration::from_nanos(ns));
     }
 
     fn config_read(&mut self, register: u32) -> u32 {
@@ -197,9 +212,8 @@ impl Machine {
         value == DATA
     }
 
-    /// Lets QEMU get on: it serves its sockets only between commands.
+    /// Lets QEMU get on.
     fn turn(&mut self) {
-        sleep(Duration::from_millis(1));
         self.step(1_000_000);
     }
 
@@ -258,11 +272,11 @@ impl Hw for Machine {
     }
 
     fn now(&mut self) -> u64 {
-        self.now
+        self.began.elapsed().as_nanos() as u64
     }
 
     fn idle(&mut self, deadline: u64, _turn: u32) {
-        let ns = deadline.saturating_sub(self.now).min(1_000_000);
+        let ns = deadline.saturating_sub(self.now()).min(1_000_000);
         self.step(ns);
     }
 }
@@ -333,7 +347,7 @@ fn wait_for_link(machine: &mut Machine) {
         }
         machine.step(100_000_000);
     }
-    panic!("no link after 10 s of the machine's time");
+    panic!("no link after 10 s");
 }
 
 /// Stop and bring up. With `held`, the software semaphore is taken between the
@@ -341,11 +355,12 @@ fn wait_for_link(machine: &mut Machine) {
 /// on a chip (QEMU's model frees it at a reset).
 fn bring_up(machine: &mut Machine, stale: &mut StaleSemaphore, held: bool) -> Up {
     let chip = Chip::I82576;
-    let began = machine.now;
+    let began = machine.now();
     let stopped = stop(machine, chip).expect("stop");
     assert!(stopped.reset() && !stopped.pending(), "{stopped:?}");
     // No wait of the stop ran out.
-    assert!(machine.now - began < 100_000_000, "stop took {} ns", machine.now - began);
+    let took = machine.now() - began;
+    assert!(took < 100_000_000, "stop took {took} ns");
     if held {
         machine.read32(SWSM);
         assert_ne!(machine.read32(SWSM) & SWSM_SMBI, 0);
