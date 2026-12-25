@@ -60,6 +60,10 @@ mod ramdisk;
 #[path = "root/netsup.rs"]
 mod netsup;
 
+/// The USB controller and its device list (stage U4, `docs/design-usb.md`).
+#[path = "root/usb.rs"]
+mod usb;
+
 const fn give(from: u64, to: u64, rights: u64, badge: u64) -> Give {
     Give {
         from,
@@ -1871,6 +1875,13 @@ fn main(argument: usize) {
     if !boot.image("scale").is_empty() {
         if let Err(what) = scale(&boot) {
             println!("root: WRONG, scale: {what}");
+        }
+        return;
+    }
+    // A kernel built with the `usb` feature carries `xhci` alone.
+    if !boot.image("xhci").is_empty() {
+        if let Err(what) = usb::run(&boot, CONTROL_SLOT as u64) {
+            println!("root: WRONG, usb: {what}");
         }
         return;
     }

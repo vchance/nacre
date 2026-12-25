@@ -1,5 +1,5 @@
 //! A driver's windows: memory or registers that a device shares, reached by
-//! one volatile access at a time. `vnet` and `igb` use it.
+//! one volatile access at a time. `vnet`, `igb` and `xhci` use it.
 
 use crate::{allocate, map};
 
@@ -59,6 +59,11 @@ impl Mapped {
     pub fn write32(&self, offset: usize, value: u32) {
         // SAFETY: `at` is 4 bytes, aligned, inside the window `new` vouched for.
         unsafe { (self.at(offset, 4) as *mut u32).write_volatile(value) }
+    }
+
+    pub fn write64(&self, offset: usize, value: u64) {
+        // SAFETY: `at` is 8 bytes, aligned, inside the window `new` vouched for.
+        unsafe { (self.at(offset, 8) as *mut u64).write_volatile(value) }
     }
 
     pub fn write16(&self, offset: usize, value: u16) {

@@ -16,6 +16,8 @@ nacre-virtio = { path = "../virtio" }
 nacre-igb = { path = "../igb" }
 nacre-net = { path = "../net" }
 nacre-nvme = { path = "../nvme" }
+nacre-usb = { path = "../usb" }
+nacre-xhci = { path = "../xhci" }
 # `own-volume` is for `esp` alone: `kernel/build.rs` sees to it.
 nacre-fat = { path = "../fat", features = ["own-volume"] }
 nacre-store = { path = "../store" }
@@ -205,5 +207,10 @@ bench = false
 
 [[bin]]
 name = "netcheck"
+test = false
+bench = false
+
+[[bin]]
+name = "xhci"
 test = false
 bench = false
