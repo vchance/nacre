@@ -26,7 +26,7 @@ use ring::{Bell, Client, Descriptor, Region, Word};
 use user::blockserve::{serve_copying, Batch, ClientBuffer, CopyDevice, Ended, Extent, Outcome, Root, Roots};
 use user::link::usb::{
     self as link, disk::{BLOCK, DOORBELL, REPORT, XHCI}, status, ATTACH, CLEAR, COMPLETE, CONTROL, DONE, GONE_NOW, IN,
-    OUT, POOL_BYTES, POOL_PAGES, RING_PAGES, SUBMIT,
+    OUT, CLEAR_LEAST_NS, POOL_BYTES, POOL_PAGES, RING_PAGES, SUBMIT,
 };
 use user::rights::SIGNAL;
 use user::{
@@ -59,7 +59,8 @@ const _: () = assert!(WAIT_MORE_NS < OVERRUN_NS);
 const POLL_NS: u64 = 200_000_000;
 // All the waits for one client's call share one budget, however many pieces it
 // is read in, and that is less than the client waits.
-const _: () = assert!(CALL_BUDGET_NS + OVERRUN_NS < nacre_blk::DRIVER_CALL_WAIT_NS);
+// A clear begun at the budget's end has `CLEAR_LEAST_NS` more.
+const _: () = assert!(CALL_BUDGET_NS + CLEAR_LEAST_NS + OVERRUN_NS < nacre_blk::DRIVER_CALL_WAIT_NS);
 /// A further extent of a vectored call is begun only with this much of the
 /// budget left, so that it has a command's time.
 const EXTENT_LEAST_NS: u64 = RECOVERY_RESERVE_NS + COMMAND_PATIENCE_NS;
@@ -235,8 +236,10 @@ impl Pipe for Session {
             Dir::In => self.bulk_in,
             Dir::Out => self.bulk_out,
         };
-        let d = Descriptor { opcode: CLEAR, inline: [u64::from(endpoint), timeout_ns, 0, 0], ..Descriptor::default() };
-        self.run(d, timeout_ns).map(drop)
+        // As long as `xhci` gives it.
+        let limit = timeout_ns.max(CLEAR_LEAST_NS);
+        let d = Descriptor { opcode: CLEAR, inline: [u64::from(endpoint), limit, 0, 0], ..Descriptor::default() };
+        self.run(d, limit).map(drop)
     }
 
     fn max_transfer(&self) -> usize {
@@ -263,7 +266,9 @@ fn outcome(error: DiskError) -> Outcome {
         DiskError::Removed | DiskError::Changed | DiskError::NoMedium | DiskError::Failed | DiskError::NotStarted => {
             Outcome::Gone
         }
-        DiskError::OutOfRange | DiskError::BadBuffer | DiskError::Pipe | DiskError::WriteProtected => Outcome::Invalid,
+        DiskError::BadBuffer | DiskError::Pipe | DiskError::WriteProtected => Outcome::Invalid,
+        // `OutOfRange` too: the request was admitted inside the capacity the
+        // stick gave, so it is the stick that fails it.
         _ => Outcome::Medium,
     }
 }

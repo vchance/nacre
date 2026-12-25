@@ -338,6 +338,9 @@ pub mod usb {
     /// Sessions `xhci` serves at once. The design (6.2) hoped for 4; a program
     /// has 32 capability places, and a session takes 4 of them.
     pub const SESSIONS: usize = 3;
+    /// The least limit of a `CLEAR`: one that does not end in its limit resets
+    /// the device, so the last moment of a caller's budget is not its limit.
+    pub const CLEAR_LEAST_NS: u64 = 3_000_000_000;
     /// The bit of `BELL` that the class driver of place `n` signals: a call
     /// follows, or its ring has something.
     pub const fn doorbell_bit(n: usize) -> u64 {

@@ -12,10 +12,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use nacre_blk::info_flag;
 use nacre_blk::{answer, op, MAX_TRANSFER};
 use user::link::usb::{
-    disk, doorbell_bit, status, verdict, Record, AGAIN as BIND_AGAIN, ATTACH, BAD, BIND, COMPLETE, CONTROL, DONE, FULL,
-    GONE, IN, LIST, OK, POOL_BYTES, POOL_PAGES, RING_PAGES, SUBMIT, UNBIND,
+    disk, doorbell_bit, status, verdict, Record, AGAIN as BIND_AGAIN, ATTACH, BAD, BIND, CLEAR, COMPLETE, CONTROL, DONE, FULL,
+    GONE, IN, LIST, OK, POOL_BYTES, POOL_PAGES, RING_PAGES, SESSIONS, SUBMIT, UNBIND,
 };
-use user::rights::{GRANT, RECEIVE, SEND, SIGNAL};
+use user::rights::{GRANT, READ, RECEIVE, SEND, SIGNAL};
 use user::spawn::DEEP_STACK_PAGES;
 use user::{
     allocate, call, clock, create_endpoint, create_notification, create_reply, delete, derive, destroy, domain_info,
@@ -163,6 +163,11 @@ fn stick(xhci: &Xhci) -> Result<Option<Record>, &'static str> {
     Ok(None)
 }
 
+/// The place `xhci` named, if it is one.
+fn place_of(word: u64) -> Result<usize, &'static str> {
+    usize::try_from(word).ok().filter(|&n| n < SESSIONS).ok_or("xhci named a place there is not")
+}
+
 /// What one try to serve the stick came to.
 enum Served {
     Running(Running),
@@ -177,7 +182,7 @@ fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64) -> Result<Served
     let device = u64::from(record.port) | u64::from(record.generation) << 32;
     let answered = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
     let place = match answered.label {
-        OK => answered.words[0] as usize,
+        OK => place_of(answered.words[0])?,
         GONE => return Ok(Served::Gone),
         FULL | BIND_AGAIN => return Ok(Served::Again),
         _ => return Err("xhci refused the BIND"),
@@ -556,7 +561,7 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
     let bound = bind(badge)?;
     expect(bound.label == OK, "xhci refused the BIND")?;
     expect(bind(badge + 1)?.label == BAD, "one interface was bound twice")?;
-    let place = bound.words[0] as usize;
+    let place = place_of(bound.words[0])?;
     let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
     let doorbell = derive(xhci.bell, SIGNAL, doorbell_bit(place)).map_err(|_| "no doorbell")?;
     let note = create_notification(BUDGET).map_err(|_| "no notification")?;
@@ -565,6 +570,8 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
     let ring_memory = memory(RING_PAGES)?;
     let [pool_in, pool_out] = [memory(POOL_PAGES)?, memory(POOL_PAGES)?];
     let short = memory(1)?;
+    // The pool the controller only reads needs no more than to be read.
+    let read_only = derive(pool_out, READ, 0).map_err(|_| "could not derive")?;
     let large = memory(abi::dma::WINDOW_PAGES + 1)?;
     map(ring_memory, RAW_AT).map_err(|_| "the ring could not be mapped")?;
     // SAFETY: the ring's pages, mapped writable above; `xhci` is the other side,
@@ -578,7 +585,7 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
     ring::init(second, SUBMIT, COMPLETE).map_err(|_| "the ring could not be laid out")?;
     let claimed = [RING_PAGES as u64, POOL_PAGES as u64, POOL_PAGES as u64, 0];
     let attach = |ring: u64, pool_in: u64| {
-        let lent = [ring as u16, pool_in as u16, pool_out as u16, wake as u16];
+        let lent = [ring as u16, pool_in as u16, read_only as u16, wake as u16];
         let message = Message::new(ATTACH, claimed).with_capabilities(&lent, false);
         signal(doorbell).map_err(|_| "could not ring xhci")?;
         let answered = call(session, &message, 0, clock().saturating_add(CALL_NS));
@@ -604,8 +611,11 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
     for (tag, d) in asked.into_iter().enumerate() {
         expect(status_of(&mut client, d, 1 + tag as u64)? == status::REFUSED, "a request that must be refused was not")?;
     }
+    // A `CLEAR` given no time has the least one, and resets no healthy device.
+    let clear = ring::Descriptor { opcode: CLEAR, inline: [0x81, 0, 0, 0], ..Default::default() };
+    expect(status_of(&mut client, clear, 9)? == status::OK, "a CLEAR with no time did not end")?;
     expect(xhci.call3(UNBIND, [badge, 0, 0])?.label == OK, "xhci refused the UNBIND")?;
-    for slot in [session, doorbell, note, wake, ring_memory, pool_in, pool_out, short, large] {
+    for slot in [session, doorbell, note, wake, ring_memory, read_only, pool_in, pool_out, short, large] {
         delete(slot).map_err(|_| "could not delete")?;
     }
     println!("root: usbdisk: a session that does wrong is refused");
