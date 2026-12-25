@@ -2,7 +2,7 @@
 
 Status: **proposal** of 2026-12-25, written against `fca17b6` (`master`). The owner approved stages U0 to U8
 with the recommended decisions of section 13. Of these U1 is built (`usb/`); what building it changed here is in
-sections 4.2, 5, 7.4, 8.1 and 14.
+sections 4.2, 5, 7.4, 8.1 and 14. The first part of U8, `usbfat` on a virtio-blk disk, is in 7.5.
 
 The goal: a USB stack made of user programs, an xHCI controller driver first, built and tested in QEMU, that can
 later serve sticks, keyboards and network adapters on real PCs.
@@ -488,6 +488,30 @@ over and logged; the device is refused if none is left.
 **Keyboard**: HID boot protocol only: 8-byte reports, no report descriptor parser. `usbkbd` compares two
 reports, makes press and release codes, and repeats a held key itself. Keyboards without the boot interface are
 refused. Lamps are set through the control pipe.
+
+### 7.5 `usbfat`, as built (first part of U8)
+
+The program (`user/src/bin/usbfat.rs`), its logic and `REPORT` (`report/`). Until `usbdisk` exists it runs on a
+virtio-blk disk in a test kernel (`usb-write`; boot lines `x86-usbfat-report`, `-refused`, `-cut`). No other
+build has the program: `scripts/test-matrix.py` refuses any other kernel that holds its name.
+
+- **The messages** are one call each, with no capability: `OPEN` (a name, 8.3), `APPEND` (at most 24 bytes, in
+  the message's words), `FINISH`, and `DROP` (a badge), which only root's badge may send, after it saw a sender
+  end. The answer's label says what happened; `Status::say` in `report/` has the words for a person.
+- **The text** may hold printable ASCII, tabs and line ends. Any other byte, or a byte over 256 KiB, gives the
+  whole report up. None of it is logged.
+- **One report at a time.** Another sender is told "busy" until the first finishes, root drops it, or it has
+  been idle for 60 s. The report is held in memory until `FINISH`, so a dead sender leaves no file.
+- **The name** is never one that is taken: `BENCH.TXT`, then `BENCH1.TXT`, to `BENCH999.TXT`.
+- **The volume** is looked for at each `OPEN` and `FINISH`. Before writing, the session is narrowed to its
+  partition (`DERIVE`), so the driver refuses a write outside it.
+- **A power cut** can leave the volume dirty. The next report is then refused until another computer has checked
+  the stick, also when the file is not on it at all.
+
+To join with `usbdisk`: serve the same block session with flush answered only when `SYNCHRONIZE CACHE` is done,
+writes allowed for the one client `usbfat`, `usbstor`'s `write` feature turned on by `usb-write`, and root
+starting `usbfat` beside `usbdisk` and ending both when the stick goes. `usbfat` opens its session once: a
+new stick takes a new instance.
 
 ## 8. Tests
 

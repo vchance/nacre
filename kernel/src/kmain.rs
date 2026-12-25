@@ -36,6 +36,8 @@ compile_error!("restart-test is not for a kernel that writes an NVMe drive: only
 compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options image: not with shell, scale, block, restart-test or net-tcp");
 #[cfg(all(feature = "shell-files", any(not(target_arch = "x86_64"), feature = "block", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("shell-files is an x86-64 kernel of its own: not with block, scale, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
+compile_error!("usb-write is, until usbdisk exists, an x86-64 test kernel of its own: not with shell, scale, block, nvme-report, nvme-zero or net");
 #[cfg(all(feature = "shell-net-crash", any(feature = "nvme-write", feature = "nvme-zero")))]
 compile_error!("shell-net-crash is a test kernel: never with nvme-write or nvme-zero");
 #[cfg(all(feature = "igb", any(not(target_arch = "x86_64"), not(any(feature = "net-service", feature = "shell-net")))))]
@@ -116,8 +118,14 @@ mod programs {
     #[cfg(all(feature = "net-tcp", not(feature = "net-dhcp"), not(any(feature = "shell", feature = "scale"))))]
     pub const IMAGES: [(&str, &[u8]); 4] =
         [DRIVER, ("net", program!("net")), ("netcheck", program!("netcheck")), ("tcp", b"1")];
+    /// The write build's test of `usbfat` on a virtio-blk disk
+    /// (docs/design-usb.md stage U8), with the root task's program again as a
+    /// sender.
+    #[cfg(all(feature = "usb-write", not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service"))))]
+    pub const IMAGES: [(&str, &[u8]); 3] =
+        [("block", program!("block")), ("usbfat", program!("usbfat")), ("sender", program!("root"))];
     /// The tests' programs.
-    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
+    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service", feature = "usb-write")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),

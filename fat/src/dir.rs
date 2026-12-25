@@ -49,6 +49,11 @@ pub(crate) fn reserved(name: &[u8; 11]) -> bool {
         || matches!(base, [b'C', b'O', b'M', n] | [b'L', b'P', b'T', n] if n.is_ascii_digit())
 }
 
+/// Whether `name` is one [`crate::Volume::create`] would give a new file.
+pub fn new_name_ok(name: &str) -> bool {
+    short_name(name).is_ok_and(|short| !reserved(&short))
+}
+
 /// A file's or a directory's entry, as it was read.
 #[derive(Clone, Copy)]
 pub(crate) struct Record(pub [u8; ENTRY]);

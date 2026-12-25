@@ -1,0 +1,120 @@
+//! `REPORT`, the interface of the program `usbfat`, and what is done with a
+//! report (`docs/design-usb.md` 4.2 (4), 5.2, 6.4, 6.5).
+//!
+//! A sender opens a name, appends text and finishes. The text is kept in
+//! memory until it is finished, so a sender that dies in the middle leaves no
+//! file. Only then is it written, as a **new** file in the root of the one
+//! FAT32 volume that has [`MARKER`] in its root, and `usbfat` says it is saved
+//! only after the last flush and after reading it back.
+//!
+//! Everything a sender says is untrusted: lengths are bounded, and the text
+//! may hold printable ASCII, tabs and line ends, nothing else. None of the
+//! text ever goes to a log.
+//!
+//! # The messages
+//!
+//! One `CALL` each. The answer's label is a [`Status`].
+//!
+//! | Label | Words | From |
+//! |---|---|---|
+//! | [`op::OPEN`] | length of the name, the name in words 1 and 2 | anyone |
+//! | [`op::APPEND`] | length (1 to [`CHUNK`]), the bytes in words 1 to 3 | the badge that opened |
+//! | [`op::FINISH`] | none. Saved: length of the name, the name in words 1 and 2, bytes in word 3 | the badge that opened |
+//! | [`op::DROP`] | a badge | [`SUPERVISOR_BADGE`] |
+#![no_std]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+extern crate alloc;
+
+mod client;
+mod inbox;
+mod name;
+mod save;
+
+pub use client::{send, Refused};
+pub use inbox::{Inbox, Server};
+pub use name::{Name, MAX_NAME};
+pub use save::{choose, save, Disk, Why, MARKER, MAX_NAMES};
+
+/// The most bytes of one report.
+pub const MAX_REPORT: usize = 256 * 1024;
+/// The most bytes of text one `APPEND` carries.
+pub const CHUNK: usize = 24;
+/// A report nobody has added to for this long is given up when another sender
+/// asks to open one.
+pub const IDLE_NS: u64 = 60_000_000_000;
+/// The badge of the root task's capability, which alone may [`op::DROP`].
+pub const SUPERVISOR_BADGE: u64 = 1;
+
+/// The labels of the calls.
+pub mod op {
+    /// Begins a report under a name.
+    pub const OPEN: u32 = 1;
+    /// Adds text.
+    pub const APPEND: u32 = 2;
+    /// Writes the report to the stick.
+    pub const FINISH: u32 = 3;
+    /// Gives up the report of a sender that has ended.
+    pub const DROP: u32 = 4;
+}
+
+macro_rules! statuses {
+    ($($(#[$doc:meta])* $name:ident = $code:literal, $text:literal;)*) => {
+        /// What a call is answered with.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Status {
+            $($(#[$doc])* $name = $code,)*
+        }
+
+        impl Status {
+            /// The status of a label.
+            pub fn of(label: u32) -> Option<Status> {
+                match label {
+                    $($code => Some(Status::$name),)*
+                    _ => None,
+                }
+            }
+
+            /// What to tell a person.
+            pub fn say(self) -> &'static str {
+                match self {
+                    $(Status::$name => $text,)*
+                }
+            }
+        }
+    };
+}
+
+statuses! {
+    /// Done; for `FINISH`, the report is on the stick.
+    Ok = 0, "done";
+    /// Not a message of this interface.
+    Invalid = 1, "the request was not understood";
+    /// Another sender's report is open.
+    Busy = 2, "another report is being written: try again shortly";
+    /// Nothing is open under this badge.
+    NotOpen = 3, "no report is open: start it again";
+    /// The name is not one a new file can have.
+    BadName = 4, "the name must be 8 letters or digits at most, with 3 more after a dot";
+    /// The report is over [`MAX_REPORT`]; it is given up.
+    TooLong = 5, "the report is longer than 256 KiB and was given up";
+    /// The text holds a byte that is not allowed; it is given up.
+    BadText = 6, "the report holds characters other than plain text and was given up";
+    /// No volume has [`MARKER`].
+    NoStick = 7, "no stick for reports: make an empty file NACRE.RPT in the root of a FAT32 stick";
+    /// More than one volume has [`MARKER`].
+    Several = 8, "more than one volume has NACRE.RPT: leave only one";
+    /// The volume is dirty or damaged.
+    NeedsCheck = 9, "this stick needs a check on another computer";
+    /// No room.
+    Full = 10, "the stick is full: delete some files on it";
+    /// The volume takes no writes.
+    ReadOnly = 11, "the stick takes no writes: is it write-protected?";
+    /// The stick did not read, write or flush.
+    Failed = 12, "the stick failed: the report may not be on it";
+    /// What was read back differs.
+    Mismatch = 13, "what the stick gave back is not what was written: do not trust this stick";
+    /// Every name tried is taken.
+    NoName = 14, "every name for this report is taken: move old reports off the stick";
+}
