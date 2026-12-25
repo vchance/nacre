@@ -34,6 +34,7 @@ mod reply;
 mod reserve;
 mod revoke;
 mod scheduler;
+mod secureboot;
 mod services;
 mod slots;
 mod shared;

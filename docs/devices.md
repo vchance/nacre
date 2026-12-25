@@ -71,7 +71,8 @@ qualify: its DMA devices wait for IOMMU support.
 
 - **A boot option, off by default.** It names the devices that may be handed
   out; nothing running can turn it on or add to the list. On x86-64 it is
-  the line `trusted-dma=` of `\EFI\BOOT\NACRE.CFG` (docs/iommu.md 12.3).
+  the line `trusted-dma=` of `\EFI\BOOT\NACRE.CFG`, or of the options in the
+  image where Secure Boot is on (docs/iommu.md 12.3).
 - A driver given such a device **can reach all of memory** and is part of the
   trusted base. Its capability is marked so.
 - **Reported:** the kernel prints it at boot, and `VERSION` or domain

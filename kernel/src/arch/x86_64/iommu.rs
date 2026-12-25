@@ -548,6 +548,7 @@ pub(super) const BRIDGES: usize = 32;
 
 /// Core 0, once, with interrupts off and after `ioapic::init`.
 pub fn init() {
+    options::report();
     let config = Config::parse(options::bytes());
     // SAFETY: `init` runs once, on core 0, before any other core or any
     // interrupt handler runs kernel code that could reach this module, and
