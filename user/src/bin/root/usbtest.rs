@@ -244,15 +244,18 @@ impl Test {
             && FIRST.load(SeqCst) == epoch
             && let Some(harmed) = self.harmed
             && FIRST_AT.load(SeqCst) > harmed
-            && DOWN_AT.load(SeqCst) > harmed
         {
             self.harmed = None;
-            println!(
-                "root: usb: test: harm {}: the client was told after {} ms and reads again after {} ms",
-                self.n,
-                (DOWN_AT.load(SeqCst) - harmed) / 1_000_000,
-                (FIRST_AT.load(SeqCst) - harmed) / 1_000_000
-            );
+            let again = (FIRST_AT.load(SeqCst) - harmed) / 1_000_000;
+            // A harm during a recovery finds the client with no driver to lose.
+            match DOWN_AT.load(SeqCst).checked_sub(harmed) {
+                Some(told) => println!(
+                    "root: usb: test: harm {}: the client was told after {} ms and reads again after {again} ms",
+                    self.n,
+                    told / 1_000_000
+                ),
+                None => println!("root: usb: test: harm {}: the client reads again after {again} ms", self.n),
+            }
         }
         let recovered = self.harmed.is_none();
         if self.kind == usbtest::Test::Kill && !self.two && reads >= 1 {
