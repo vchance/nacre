@@ -3,6 +3,7 @@
 //! on the port it names is bound and read (`usbdisk`); nothing on another port
 //! is driven. Both programs are supervised (stage U6, `usbsupervise.rs`).
 
+use abi::boot::{CLOCK_SLOT, ENTROPY_SLOT};
 use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
 use user::link::usb::{verdict, Record, END, LIST, OK};
 use user::sync::Mutex;
@@ -12,11 +13,17 @@ use super::Boot;
 
 #[path = "usbdisk.rs"]
 mod disk;
+#[cfg_attr(all(feature = "usb-write", not(feature = "usb-write-test")), path = "usbsaver.rs")]
+#[cfg_attr(not(all(feature = "usb-write", not(feature = "usb-write-test"))), path = "usbnosaver.rs")]
+mod saver;
 #[path = "usbsupervise.rs"]
 mod supervise;
 #[cfg_attr(feature = "usb-crash-test", path = "usbtest.rs")]
 #[cfg_attr(not(feature = "usb-crash-test"), path = "usbnotest.rs")]
 mod test;
+
+#[cfg(feature = "usb-report-test")]
+pub(super) use saver::{sender, SENDER};
 
 /// A serial bus controller for USB with the xHCI programming interface.
 const CLASS: u32 = 0x0c_0330;
@@ -106,6 +113,11 @@ pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     // The function and its BAR stay with the root task for the whole boot
     // (design 3.2).
     let (function, memory, pages) = claim(control)?;
+    // Nothing here uses these again, and the root task's slots are few (32):
+    // this kernel runs no other program that would be handed them.
+    for slot in [control, ENTROPY_SLOT as u64, CLOCK_SLOT as u64] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
     LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists))
 }

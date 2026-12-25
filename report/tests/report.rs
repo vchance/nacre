@@ -457,10 +457,10 @@ fn a_reserved_or_bad_name_is_refused_at_open() {
 
 #[test]
 fn every_status_has_words() {
-    for code in 0..20 {
+    for code in 0..21 {
         assert!(!Status::of(code).unwrap().say().is_empty());
     }
-    assert_eq!(Status::of(20), None);
+    assert_eq!(Status::of(21), None);
     let mut stick = Stick::new(volume(true));
     let _ = Volume::open(&mut stick.mem).unwrap();
 }
@@ -736,4 +736,12 @@ fn a_check_is_asked_for_only_once_something_was_written() {
         }
     }
     assert_eq!(seen, [true; 2]);
+}
+
+#[test]
+fn a_finish_that_is_not_answered_is_not_said_to_have_failed() {
+    for (lost, want) in [(op::OPEN, Status::Failed), (op::APPEND, Status::Failed), (op::FINISH, Status::Unknown)] {
+        let got = nacre_report::send(&mut |label, _| (label != lost).then_some((0, [0; 4])), "A.TXT", b"x");
+        assert_eq!(got, Err(Refused(want)));
+    }
 }

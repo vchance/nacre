@@ -57,6 +57,9 @@ usb-write = ["dep:nacre-report", "nacre-usbstor/write"]
 # Test only: the root task writes the stick through `usbdisk`. The kernel's
 # `usb-write-test` turns it on.
 usb-write-test = ["usb-write"]
+# Test only: a program sends reports to `usbfat`, and the root task can end
+# `usbfat` or `usbdisk` under one. The kernel's `usb-report-test` turns it on.
+usb-report-test = ["usb-write"]
 
 [lib]
 path = "src/lib.rs"

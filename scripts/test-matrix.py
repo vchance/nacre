@@ -634,11 +634,11 @@ def make_stick(kernel=None, stick=None, options=None):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
-    if writes and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL):
+    if writes and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     # Nor any but the one with `usbdisk` able to write hold code that can send
     # a `WRITE` to a stick.
-    if USB_STOR_WRITE_MARK in data and kernel != USBWRITE_KERNEL:
+    if USB_STOR_WRITE_MARK in data and kernel not in (USBWRITE_KERNEL, *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
     os.makedirs(OUT, exist_ok=True)
     disk = gpt_disk(fat32_volume(data, SECTORS - FIRST_LBA - 33 - 1, options))
@@ -2378,6 +2378,262 @@ USB_SIGNATURE_SECTOR, USB_SIGNATURE = 12600, b"NACRE usbwrite: this test stick m
 def build_usbwrite():
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "usb-write-test", "--target-dir", USBWRITE_TARGET], cwd=ROOT, check=True)
+
+
+# docs/design-usb.md stage U8: `usbfat` beside `usbdisk` on a stick that is an
+# image file. `product` is the kernel as it is (`usb` and `usb-write`), `test`
+# the one with a program that sends two reports, again until each is saved
+# (`user/src/bin/root/usbsender.rs`). Every line begins with a stick without
+# NACRE.RPT, which must stay byte for byte what it was.
+USB_JOIN_FEATURES = {"product": "usb,usb-write", "test": "usb-report-test"}
+USB_JOIN_KERNELS = {kind: os.path.join(ROOT, "target", f"usbjoin-{kind}", "x86_64-unknown-uefi", "debug", "kernel.efi")
+                    for kind in USB_JOIN_FEATURES}
+
+
+def usb_join_report(letter):
+    """What the sender sends as NR`letter`.TXT."""
+    return b"".join(b"line %05d of report NR%c of the test..\r\n" % (n, ord(letter)) for n in range(3000))
+
+
+USB_JOIN_READY = r"^usbfat: ready$"
+USB_JOIN_REPORTS = {"NRA.TXT": usb_join_report("A"), "NRB.TXT": usb_join_report("B")}
+
+
+def build_usbjoin(kind):
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features",
+                    USB_JOIN_FEATURES[kind], "--target-dir", os.path.join(ROOT, "target", f"usbjoin-{kind}")],
+                   cwd=ROOT, check=True)
+
+
+def usb_join_stick(what):
+    """`plain`: no NACRE.RPT anywhere. `full`: no cluster free. Otherwise the
+    stick of `usbfat`'s own lines. All are of one size."""
+    files = usb_files()
+    if what == "plain":
+        del files["NACRE.RPT"]
+        decoy = usb_volume({"BOOT.TXT": b"a computer boots from this\n"})
+        disk = bytearray(usb_disk(usb_volume(files)))
+        at = USB_FIRST * SECTOR
+        disk[at:at + len(decoy)] = decoy
+        return bytes(disk)
+    return usb_disk(usb_volume(files, leave=0 if what == "full" else None))
+
+
+def usb_join_held(before, after, saved, label, pulled=False):
+    """The stick holds each report `saved` names, as sent, and every file it
+    had, as it was. Any other new file is a whole report. A stick that was not
+    `pulled` changed nowhere else and is clean."""
+    old, *_ = usb_read(usb_parts(before)[1])
+    new, dirty, wrong = usb_read(usb_parts(after)[1])
+    problems = []
+    if usb_parts(after)[0] != usb_parts(before)[0]:
+        problems.append(f"{label}: the disk changed outside the data partition")
+    changed = sorted(path for path in old if new.get(path) != old[path])
+    if changed:
+        problems.append(f"{label}: files it had are changed or gone: {changed}")
+    for path in set(new) - set(old):
+        if new[path][1] not in USB_JOIN_REPORTS.values():
+            problems.append(f"{label}: {path} is there and is not a whole report ({len(new[path][1])} bytes)")
+    for path, sent in saved.items():
+        if path not in new or new[path][1] != USB_JOIN_REPORTS[sent]:
+            problems.append(f"{label}: {sent} was said to be saved as {path}, which does not hold it")
+    bad = [w for w in wrong if "two chains" in w or "two entries" in w]
+    if not pulled:
+        bad = wrong + (["the volume is left dirty"] if dirty else [])
+        taken = set().union(*[usb_chain(usb_parts(after)[1], path) for path in set(new) - set(old)])
+        if set(new) != set(old):
+            problems += usb_kept(before, after, taken, label)
+        elif after != before:
+            problems.append(f"{label}: nothing was saved and the stick changed")
+        bad += fsck_volume(usb_parts(after)[1], label)
+    return problems + [f"{label}: {w}" for w in bad]
+
+
+def usb_join_machine(name, what, note):
+    machine = usb_disk_machine(name, "qemu-xhci", note)
+    machine.update(runner=run_usb_join, what=what, usbjoin="product" if what == "product" else "test")
+    return machine
+
+
+def run_usb_join(machine, name, log, timeout):
+    what, kind = machine["what"], machine["usbjoin"]
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    kernel = USB_JOIN_KERNELS[kind]
+    stick = os.path.join(OUT, f"usbjoin-{name}-boot.img")
+    options = f"report-kill={what.removeprefix('kill-')}\n".encode() if what.startswith("kill-") else None
+    make_stick(kernel, stick, options=options)
+    with open(kernel, "rb") as f:
+        image = f.read()
+    problems = [f"the kernel lacks the mark {m}" for m in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK) if m not in image]
+
+    # The sticks of this line, in the order they are first put in; `slow` ones
+    # take about two seconds for a report.
+    sticks = {"report": ["plain", "marked"], "refused": ["plain", "protected", "full", "marked"],
+              "pull": ["plain", "slow1", "slow2", "slow3", "marked"], "kill-usbfat": ["plain", "slow1", "marked"],
+              "kill-usbdisk": ["plain", "slow1", "marked"], "product": ["plain", "marked"]}[what]
+    paths = {k: os.path.join(OUT, f"usbjoin-{name}-{k}.img") for k in sticks}
+    contents = {k: usb_join_stick(k if k in ("plain", "full") else "marked") for k in sticks}
+    command = [a.replace(usb_file(STICK), stick) for a in machine["command"]]
+    for k in sticks:
+        with open(paths[k], "wb") as f:
+            f.write(contents[k])
+        read_only = ",read-only=on" if k == "protected" else ""
+        if k.startswith("slow"):
+            command += ["-object", f"throttle-group,id=group-{k},x-bps-write=65536",
+                        "-blockdev", f"driver=file,filename={paths[k]},node-name=file-{k}",
+                        "-blockdev", f"driver=throttle,node-name={k},throttle-group=group-{k},file=file-{k}"]
+        else:
+            command += ["-blockdev", f"driver=file,filename={paths[k]},node-name={k}{read_only}"]
+    command += ["-device", "usb-storage,id=o1,drive=other,bus=usb.0,port=1",
+                "-device", "usb-storage,id=s1,drive=plain,bus=usb.0,port=2"]
+
+    # For each stick: the reports said to be saved while it was in, as
+    # {name on the stick: name sent}.
+    saved = {k: {} for k in sticks}
+    pulled = set()
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def said():
+                # Whole lines only.
+                text = log_text(log)
+                return text[:text.rfind("\n") + 1]
+
+            def wait(ready, what_for):
+                while True:
+                    got = ready()
+                    if got:
+                        return got
+                    text = said()
+                    stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk|sender): WRONG.*$", text, re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what_for} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.01)
+
+            def until(pattern, after=0):
+                return wait(lambda: re.compile(pattern, re.MULTILINE).search(said(), after), f"'{pattern}'")
+
+            def outcome(after):
+                """The sender's next outcome from `after` on: (why not, or None; where it ends)."""
+                found = until(r"^sender: (NR.\.TXT) (?:not saved: (.*)|saved as (\S+), \d+ bytes)$|"
+                              r"^sender: saved (NR.\.TXT) as (\S+), \d+ bytes$", after)
+                if found.group(4):
+                    saved[into][found.group(5)] = found.group(4)
+                return found.group(2), found.end()
+
+            monitor = Monitor(path, process)
+            count, into = 1, "plain"
+
+            def unplug():
+                nonlocal count
+                monitor.command(f"device_del s{count}")
+                wait(lambda: len(re.findall(r"^root: usb: port 2 device \d+: gone$", said(), re.MULTILINE)) >= count,
+                     "the stick gone")
+
+            def plug(k):
+                nonlocal count, into
+                count, into = count + 1, k
+                mark = len(said())
+                monitor.command(f"device_add usb-storage,id=s{count},drive={k},bus=usb.0,port=2")
+                return mark
+
+            def exchange(k):
+                """Another stick in the port, once its `usbfat` runs."""
+                unplug()
+                mark = plug(k)
+                until(USB_JOIN_READY, mark)
+                return mark
+
+            def differing(k):
+                with open(paths[k], "rb") as f:
+                    held = f.read()
+                return sum(held[n:n + SECTOR] != contents[k][n:n + SECTOR] for n in range(0, len(held), SECTOR))
+
+            first = until(USB_JOIN_READY)
+            if kind == "product":
+                exchange("marked")
+                time.sleep(2)
+            else:
+                # Asked of the `usbfat` that has this stick.
+                until(r"^sender: sending NRA\.TXT\n(?:.*\n)*?sender: NRA\.TXT not saved: no stick for reports",
+                      first.end())
+            if what == "report":
+                exchange("marked")
+                until(r"^sender: done$")
+            elif what == "refused":
+                until(r"^sender: NRA\.TXT not saved: the stick takes no writes", exchange("protected"))
+                until(r"^sender: NRA\.TXT not saved: the stick is full", exchange("full"))
+                exchange("marked")
+                until(r"^sender: done$")
+            elif what == "pull":
+                # Before anything is written, at the first sector that
+                # changes, and in the middle of the report's data.
+                for k, ready in (("slow1", None), ("slow2", 1), ("slow3", 120)):
+                    mark = exchange(k)
+                    if ready is None:
+                        until(r"^sender: sending NR.\.TXT$", mark)
+                    else:
+                        wait(lambda: differing(k) >= ready, f"{ready} sectors written to {k}")
+                    pulled.add(k)
+                    at = len(said())
+                    unplug()
+                    _, at = outcome(at)
+                    # Put back: the report is sent again, and saved or refused.
+                    mark = plug(k)
+                    until(USB_JOIN_READY, mark)
+                    found = until(r"^sender: (saved NR.*|NR.\.TXT not saved: (this stick needs a check.*))$", mark)
+                    outcome(found.start())
+                    if "saved as" not in found.group(0) and ready is None:
+                        problems.append(f"{k}: pulled before anything was written, and then: {found.group(0)}")
+                exchange("marked")
+                until(r"^sender: done$")
+            elif what.startswith("kill-"):
+                mark = exchange("slow1")
+                pulled.add("slow1")
+                until(f"^root: usb: test: ending {what.removeprefix('kill-')}$", mark)
+                why, at = outcome(mark)
+                expected = {"kill-usbfat": ("no answer", ), "kill-usbdisk": ("the stick failed", )}[what]
+                if why is None or not why.startswith(expected):
+                    problems.append(f"the sender of the report that was cut was told: {why}")
+                until(r"^root: usb: port 2: the stick is served", at)
+                why, at = outcome(at)
+                if why is not None and not why.startswith("this stick needs a check"):
+                    problems.append(f"the report sent again was refused: {why}")
+                exchange("marked")
+                until(r"^sender: done$")
+            unplug()
+            # Every saved line, with the stick that was in when it was said.
+            text = said()
+            if re.search(r"(\d+) DMA faults", text) and any(int(n) for n in re.findall(r"(\d+) DMA faults", text)):
+                problems.append("DMA faults")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+
+    # The last reports were saved while the last stick was in.
+    text = log_text(log)
+    for sent, as_name in re.findall(r"^sender: saved (NR.\.TXT) as (\S+), \d+ bytes$", text, re.MULTILINE):
+        if not any(held.get(as_name) == sent for held in saved.values()):
+            saved[sticks[-1]][as_name] = sent
+    for k in sticks:
+        with open(paths[k], "rb") as f:
+            after = f.read()
+        if k in ("plain", "protected", "full") or kind == "product":
+            if after != contents[k]:
+                problems.append(f"{k}: the stick changed")
+        else:
+            problems += usb_join_held(contents[k], after, saved[k], k, pulled=k in pulled)
+    if kind == "test":
+        names = set(re.findall(r"^sender: saved (NR.\.TXT) as", text, re.MULTILINE))
+        if names != set(USB_JOIN_REPORTS):
+            problems.append(f"reports saved: {sorted(names)}")
+    machine["bench_note"] = "; ".join(f"{k}: {sorted(v)}" for k, v in saved.items() if v)
+    return text, problems
 
 
 def usb_written(sector, tag):
@@ -5957,7 +6213,13 @@ def main():
                   usb_write_machine("x86-usb-write-unsigned", "unsigned",
                                     "a stick without the test's signature is not written"),
                   usb_write_machine("x86-usb-write-flush", "flush", "a stick whose flush fails is never answered OK"),
-                  usb_write_machine("x86-usb-write-pull", "pull", "a stick pulled in the middle of a write")]
+                  usb_write_machine("x86-usb-write-pull", "pull", "a stick pulled in the middle of a write"),
+                  usb_join_machine("x86-usb-join-report", "report", "two reports saved to a stick that was put in"),
+                  usb_join_machine("x86-usb-join-refused", "refused", "no NACRE.RPT, write protected, full, then a good stick"),
+                  usb_join_machine("x86-usb-join-pull", "pull", "the stick pulled at three moments and put back"),
+                  usb_join_machine("x86-usb-join-kill-usbfat", "kill-usbfat", "usbfat ended while it writes"),
+                  usb_join_machine("x86-usb-join-kill-usbdisk", "kill-usbdisk", "usbdisk ended while a report is written"),
+                  usb_join_machine("x86-usb-join-product", "product", "the kernel as it is: a stick served and left alone")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
@@ -6001,6 +6263,8 @@ def main():
             build_usbfat()
         if any(m.get("usbwrite") for m in chosen):
             build_usbwrite()
+        for kind in sorted({m["usbjoin"] for m in chosen if m.get("usbjoin")}):
+            build_usbjoin(kind)
         if usb_only:
             build_usb()
         elif others:

@@ -18,15 +18,17 @@ fn words(label_word: u64, bytes: &[u8]) -> [u64; 4] {
 /// Sends one report through `call`, which makes one call of the interface and
 /// gives the answer's label and words. The name it was saved under.
 ///
-/// A call that gets no answer is [`Status::Failed`]: it is not known whether
-/// the report is on the stick.
+/// A `FINISH` that gets no answer is [`Status::Unknown`]: it is not known
+/// whether the report is on the stick. Any other call that gets none is
+/// [`Status::Failed`].
 pub fn send(
     call: &mut dyn FnMut(u32, [u64; 4]) -> Option<(u32, [u64; 4])>,
     name: &str,
     text: &[u8],
 ) -> Result<Name, Refused> {
     let mut ask = |label, words| {
-        let (status, answer) = call(label, words).ok_or(Refused(Status::Failed))?;
+        let lost = if label == op::FINISH { Status::Unknown } else { Status::Failed };
+        let (status, answer) = call(label, words).ok_or(Refused(lost))?;
         match Status::of(status) {
             Some(Status::Ok) => Ok(answer),
             Some(status) => Err(Refused(status)),

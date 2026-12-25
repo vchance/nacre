@@ -24,7 +24,7 @@ use user::{
 };
 
 use super::super::{give, start_on_kept, Boot};
-use super::Xhci;
+use super::{saver, Xhci};
 
 #[cfg(feature = "usb-write-test")]
 #[path = "usbwrite.rs"]
@@ -88,6 +88,23 @@ pub(super) struct Running {
     writer: u64,
     pub blocks: u64,
     pub block_size: u64,
+    /// The `usbfat` that writes this driver's stick, in a kernel that has one.
+    pub saver: Option<saver::Saver>,
+}
+
+impl Running {
+    /// Whether the driver, or what writes through it, has ended.
+    pub(super) fn over(&self) -> bool {
+        domain_info(self.domain).map_or(true, |i| i.state == abi::domain::state::ENDED)
+            || self.saver.as_ref().is_some_and(|s| s.ended())
+    }
+
+    /// The capability of [`Clients::Saver`], for its `usbfat`: the caller's to
+    /// delete.
+    #[allow(dead_code)]
+    pub(super) fn take_writer(&mut self) -> u64 {
+        core::mem::replace(&mut self.client, u64::from(user::NO_SLOT))
+    }
 }
 
 fn expect(ok: bool, what: &'static str) -> Result<(), &'static str> {
@@ -209,7 +226,11 @@ pub(super) enum Begun {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Clients {
     /// The first alone: a supervised driver.
+    #[allow(dead_code)]
     One,
+    /// The one that may write, alone: `usbfat`'s.
+    #[allow(dead_code)]
+    Saver,
     /// With the read test's other clients, which there is no room for beside a
     /// restart test.
     Read,
@@ -242,7 +263,7 @@ pub(super) fn begin(
     let clients = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
     let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
     let badged = |badge| derive(clients, SEND | GRANT, badge).map_err(|_| "could not badge the disk");
-    let client = badged(CLIENT)?;
+    let client = badged(if others == Clients::Saver { saver::BADGE } else { CLIENT })?;
     let none = u64::from(user::NO_SLOT);
     let other_badged = |badge| if others == Clients::Read { badged(badge) } else { Ok(none) };
     let other = other_badged(OTHER)?;
@@ -287,6 +308,7 @@ pub(super) fn begin(
         writer,
         blocks: 0,
         block_size: 0,
+        saver: None,
     };
     Ok(Begun::Starting(Starting { running, report, answer, deadline: clock().saturating_add(START_NS) }))
 }
@@ -434,6 +456,10 @@ pub(super) fn end(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
 /// Ends a `usbdisk` whose `xhci` is gone: nothing to unbind.
 pub(super) fn reap(running: Running) -> Result<(), &'static str> {
     destroy(running.budget).map_err(|_| "could not destroy usbdisk's budget")?;
+    // After its driver, so that a report being written is answered.
+    if let Some(saver) = running.saver {
+        saver.stop()?;
+    }
     #[cfg(feature = "usb-write-test")]
     if running.writer != u64::from(user::NO_SLOT) {
         delete(running.writer).map_err(|_| "could not delete")?;

@@ -47,7 +47,7 @@ pub fn screen_for_programs() -> Option<[u64; 4]> {
 
 /// The text of the boot options file, empty if there is none: for the root
 /// task of the `restart-test` kernel, which reads its own keys from it.
-#[cfg(any(feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test"))]
+#[cfg(any(feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test", feature = "usb-report-test"))]
 pub fn boot_options() -> &'static [u8] {
     options::bytes()
 }

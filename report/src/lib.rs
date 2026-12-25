@@ -142,4 +142,6 @@ statuses! {
     TooMany = 18, "no more reports are taken until the next start";
     /// The stick failed after something was written to it.
     Broken = 19, "the stick failed while being written: the report may not be on it, and it now needs a check on another computer";
+    /// `FINISH` was not answered. Only a sender's own side says this.
+    Unknown = 20, "no answer: the report may or may not be on the stick";
 }

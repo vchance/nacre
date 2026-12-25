@@ -40,6 +40,9 @@ compile_error!("usb is an x86-64 kernel of its own: not with shell, scale, block
 compile_error!("shell-files is an x86-64 kernel of its own: not with block, scale, nvme-report, nvme-zero or net");
 #[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("usb-write is x86-64 only, with usb or alone: not with shell, scale, block, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "usb-write-test", feature = "usb-report-test"))]
+compile_error!("usb-write-test and usb-report-test are two test kernels: build one");
+
 #[cfg(all(feature = "usb-write", feature = "usb-restart-test"))]
 compile_error!("the USB restart test kills and hangs its programs: never in the write build");
 #[cfg(all(feature = "shell-net-crash", any(feature = "nvme-write", feature = "nvme-zero")))]
@@ -130,13 +133,23 @@ mod programs {
         [("block", program!("block")), ("usbfat", program!("usbfat")), ("sender", program!("root"))];
     /// The USB controller's driver (docs/design-usb.md stages U4 and U5) and
     /// the class driver for sticks: the root task claims the controller, lists
-    /// its devices and reads a stick on the port it names.
-    ///
-    /// With `usb-write` (stage U8) `usbdisk` can write, for one client.
-    /// `usbfat`, which is to be that client, is not here until the root task
-    /// starts it: its image would take one of the root task's last slots.
-    #[cfg(all(feature = "usb", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    /// its devices and reads a stick on the port it names. Alone, and in the
+    /// kernel whose root task writes the stick itself (`usb-write-test`).
+    #[cfg(all(feature = "usb", any(not(feature = "usb-write"), feature = "usb-write-test"), not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
     pub const IMAGES: [(&str, &[u8]); 2] = [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk"))];
+    /// With `usb-write` (stage U8): `usbfat` beside each `usbdisk`, which
+    /// writes reports to a stick.
+    #[cfg(all(feature = "usb", feature = "usb-write", not(any(feature = "usb-write-test", feature = "usb-report-test")), not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    pub const IMAGES: [(&str, &[u8]); 3] =
+        [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk")), ("usbfat", program!("usbfat"))];
+    /// The same, with the root task's program again as a sender of reports.
+    #[cfg(all(feature = "usb-report-test", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    pub const IMAGES: [(&str, &[u8]); 4] = [
+        ("xhci", program!("xhci")),
+        ("usbdisk", program!("usbdisk")),
+        ("usbfat", program!("usbfat")),
+        ("sender", program!("root")),
+    ];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service", feature = "usb", feature = "usb-write")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [
@@ -409,9 +422,9 @@ fn start_root(scheduler: &Scheduler) {
     use nacre_core::object::Service;
     // With the shell, the root task also gets the device tree, if the machine
     // has one, as if it were an image: it finds the serial port in it.
-    #[cfg(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test"))]
+    #[cfg(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test", feature = "usb-report-test"))]
     const COUNT: usize = programs::IMAGES.len() + 1;
-    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test")))]
+    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test", feature = "usb-report-test")))]
     const COUNT: usize = programs::IMAGES.len();
     #[cfg(feature = "shell")]
     let images = {
@@ -422,13 +435,13 @@ fn start_root(scheduler: &Scheduler) {
     };
     // The boot options file's text as one more image, last: the root task of
     // this test kernel reads its `kill-seed` there. No file, no entry.
-    #[cfg(all(any(feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test"), not(feature = "shell")))]
+    #[cfg(all(any(feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test", feature = "usb-report-test"), not(feature = "shell")))]
     let images = {
         let mut images: [(&str, &[u8]); COUNT] = [("options", arch::boot_options()); COUNT];
         images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
         images
     };
-    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test")))]
+    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test", feature = "usb-report-test")))]
     let images = programs::IMAGES;
     // A machine without a tree has one entry fewer.
     let count = images.iter().filter(|(_, image)| !image.is_empty()).count();
