@@ -1446,6 +1446,133 @@ fn a_port_that_failed_does_not_answer_beside_the_next() {
     );
 }
 
+#[test]
+fn a_ring_is_zeroed_only_after_set_tr_dequeue_has_succeeded() {
+    let mut rig = rig();
+    let s = rig.session(SS, stick_super(), 0);
+    rig.submit(s, 1, input(0x81, 0, 512)).unwrap();
+    // The output context says stopped of an endpoint that runs. The fake
+    // refuses a drop of an endpoint with work.
+    rig.fake.stop_lies = 1;
+    let clear = Request::Clear { endpoint: 0x81 };
+    rig.submit(s, 2, clear).unwrap();
+    rig.run(100 * MS);
+    assert_eq!(rig.done(), [(1, Status::Cancelled, 0), (2, Status::Ok, 0)]);
+
+    let mut rig = rig_with(Fake::for_bus());
+    let s = rig.session(NET, net(), 0);
+    let select = |alternate| Request::Control {
+        setup: Setup::set_interface(1, alternate),
+        offset: 0,
+    };
+    assert_eq!(rig.ask(s, select(1)), (Status::Ok, 0));
+    rig.submit(s, 1, input(0x82, 0, 512)).unwrap();
+    rig.fake.stop_lies = 1;
+    rig.submit(s, 2, select(0)).unwrap();
+    rig.run(100 * MS);
+    assert_eq!(rig.done(), [(1, Status::Cancelled, 0), (2, Status::Ok, 0)]);
+}
+
+/// Opens, asks something that needs no answer of the device, closes.
+fn use_and_close(rig: &mut Rig, id: DeviceId, interface: u8, n: u32) {
+    let s = rig.bus.open(id, interface, region(n)).expect("open");
+    let cancel = Request::Cancel { endpoint: 0 };
+    rig.submit(s, 1, cancel).unwrap();
+    rig.run(10 * MS);
+    rig.bus.close(s);
+    rig.run(10 * MS);
+}
+
+fn refusal(rig: &mut Rig, id: DeviceId, interface: u8) -> Refused {
+    let refused = rig.bus.open(id, interface, region(3)).unwrap_err().0;
+    rig.run(500 * MS);
+    refused
+}
+
+#[test]
+fn opening_again_does_not_end_another_session_of_the_device() {
+    let mut rig = rig();
+    rig.fake.attach(KBD, two_functions());
+    rig.run(SEC);
+    let id = rig.id(KBD);
+    let b = rig.bus.open(id, 1, region(1)).expect("b");
+    rig.submit(b, 7, input(0x83, 0, 8)).unwrap();
+    use_and_close(&mut rig, id, 0, 0);
+    rig.take();
+    assert_eq!(refusal(&mut rig, id, 0), Refused::Busy);
+    assert_eq!(rig.take(), []);
+    // When that one has ended too, the reset comes.
+    rig.bus.close(b);
+    rig.run(10 * MS);
+    assert_eq!(refusal(&mut rig, id, 0), Refused::NoSession);
+    assert_ne!(rig.id(KBD), id);
+}
+
+#[test]
+fn opening_again_resets_a_port_five_times_a_minute_at_most() {
+    let mut rig = rig();
+    rig.fake.attach(SS, stick_super());
+    rig.run(SEC);
+    for round in 0..7 {
+        let id = rig.id(SS);
+        use_and_close(&mut rig, id, 0, 0);
+        let want = if round < 5 {
+            Refused::NoSession
+        } else {
+            Refused::Busy
+        };
+        assert_eq!(refusal(&mut rig, id, 0), want, "{round}");
+        if round >= 5 {
+            break;
+        }
+    }
+    let id = rig.id(SS);
+    assert!(!rig.events.contains(&BusEvent::PortOff(SS)));
+    // The limit ends by itself, with nothing else to wake the bus.
+    rig.run(61 * SEC);
+    assert_eq!(refusal(&mut rig, id, 0), Refused::NoSession);
+}
+
+#[test]
+fn an_open_with_no_session_place_resets_nothing() {
+    let mut rig = rig();
+    // Seven places are held by slots that could not be disabled.
+    for _ in 0..7 {
+        rig.fake.attach(SS, stick_super());
+        rig.run(SEC);
+        let id = rig.id(SS);
+        rig.bus.open(id, 0, region(0)).expect("open");
+        rig.fake.hang.insert(trb::DISABLE_SLOT);
+        rig.bus.reset_device(id);
+        rig.run(5 * SEC);
+        rig.fake.hang.clear();
+        rig.fake.pull(SS);
+        rig.run(10 * SEC);
+    }
+    rig.fake.attach(SS, stick_super());
+    rig.run(SEC);
+    let id = rig.id(SS);
+    use_and_close(&mut rig, id, 0, 0);
+    rig.fake.attach(HS, stick_high());
+    rig.run(SEC);
+    let other = rig.id(HS);
+    rig.bus.open(other, 0, region(1)).expect("the last place");
+    rig.take();
+    assert_eq!(refusal(&mut rig, id, 0), Refused::Full);
+    assert_eq!(rig.take(), []);
+}
+
+fn two_functions() -> Device {
+    // A disk (interface 0) and a boot keyboard (interface 1).
+    let mut device = stick_high();
+    device.configs[0] = sets::hex(
+        "09023900020100c032 0904000002080650000705810200020007050202000200
+         0904010001030101000921110100012240000705830308000a",
+    );
+    device.configs[0][2] = device.configs[0].len() as u8;
+    device
+}
+
 /// The program keeps the store in a static and the bus on its stack.
 #[test]
 fn the_sizes() {
