@@ -131,6 +131,8 @@ pub(crate) struct Carried {
     pub valid: usize,
     /// The residue as the device said it.
     pub residue: u32,
+    /// Bytes the pipe moved in the data stage.
+    pub moved: usize,
 }
 
 fn broken(error: PipeError) -> Broken {
@@ -224,7 +226,9 @@ pub(crate) fn transport<P: Pipe>(
         return Err(started(Broken::Protocol));
     };
     let loose = match policy {
-        _ if length == 0 => true,
+        // A command that failed is failed whatever its residue says, and
+        // its sense has to be fetched.
+        _ if length == 0 || !passed => true,
         Residue::Strict => false,
         Residue::Arrived => true,
         Residue::IfWhole => passed && moved == length,
@@ -234,7 +238,12 @@ pub(crate) fn transport<P: Pipe>(
         Ok(r) if r <= length => moved.min(length - r),
         _ => return Err(started(Broken::Protocol)),
     };
-    Ok(Carried { passed, valid, residue })
+    Ok(Carried {
+        passed,
+        valid,
+        residue,
+        moved,
+    })
 }
 
 /// Reset recovery (`BOT` 5.3.4): the class reset, then the halt of the bulk in

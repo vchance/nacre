@@ -66,6 +66,8 @@ pub enum Fault {
     CswStatus(u8),
     /// The command fails with this key, code and qualifier.
     Sense(u8, u8, u8),
+    /// Takes this much of the data and then is becoming ready (2/04/01).
+    Asleep(usize),
     /// The command does part of its work and then fails with this.
     Partial(usize, u8, u8),
     /// The device leaves at the data stage.
@@ -174,6 +176,10 @@ pub struct Fake {
     pub reset_stalls: bool,
     /// The unit is stopped until `START STOP UNIT`.
     pub stopped: bool,
+    /// Every failed status says this residue.
+    pub failed_residue: Option<u32>,
+    /// A sleep takes no time.
+    pub frozen_sleep: bool,
     /// Every passed status says this residue.
     pub residue_all: Option<u32>,
     /// Every passed status of a transfer with data says this, at most the
@@ -228,6 +234,8 @@ impl Fake {
             mode_sense: true,
             synchronize: true,
             reset_fails: false,
+            failed_residue: None,
+            frozen_sleep: false,
             reset_stalls: false,
             stopped: false,
             residue_all: None,
@@ -443,10 +451,19 @@ impl Fake {
                 _ => fail = Some((5, 0x20, 0, false)),
             }
         }
+        if let Some(Fault::Asleep(_)) = self.fault {
+            fail = Some((2, 4, 1, false));
+        }
         if let Some(Fault::Partial(_, k, a)) = self.fault {
             fail = Some((k, a, 0, false));
         }
         if let Some(sense) = fail {
+            // A stick that cannot write out its cache, or that was reset or
+            // had its card changed, has not kept it.
+            let (key, code, ..) = sense;
+            if (op == 0x35 && matches!(key, 3 | 4)) || (key == 6 && matches!(code, 0x28 | 0x29)) {
+                self.cache.clear();
+            }
             self.sense = sense;
         }
         assert!(data.is_empty() || to_host);
@@ -463,6 +480,7 @@ impl Fake {
             Some(Fault::DataStallNoResidue(n)) => (moved, stall, residue) = (moved.min(n), true, Some(0)),
             Some(Fault::ShortNoResidue(n)) => (moved, residue) = (moved.min(n), Some(0)),
             Some(Fault::Partial(n, ..)) => (moved, stall) = (length.min(n), false),
+            Some(Fault::Asleep(n)) => (moved, stall) = (length.min(n), true),
             Some(Fault::Residue(r)) => residue = Some(r),
             _ => {}
         }
@@ -476,6 +494,9 @@ impl Fake {
             if length > 0 {
                 residue = self.residue_in.map_or(residue, |r| r.min(length as u32));
             }
+        }
+        if status == 1 {
+            residue = self.failed_residue.unwrap_or(residue);
         }
         self.set_status(tag, residue, status);
         match self.fault {
@@ -735,7 +756,9 @@ impl Pipe for Fake {
     }
 
     fn sleep_ns(&mut self, ns: u64) {
-        self.clock = self.clock.saturating_add(ns);
+        if !self.frozen_sleep {
+            self.clock = self.clock.saturating_add(ns);
+        }
     }
 }
 

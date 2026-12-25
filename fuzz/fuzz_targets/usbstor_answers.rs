@@ -34,6 +34,8 @@ struct Stick<'a> {
     data: bool,
     to_host: bool,
     moved: u32,
+    /// The last command that was not a request for sense.
+    last: u8,
     requests: u64,
     /// Writes said to be done and not synchronised.
     cached: bool,
@@ -161,7 +163,9 @@ impl Pipe for Stick<'_> {
             }
             self.moved = short as u32;
             // Sense that says the writes are gone.
-            if self.op == 0x03 && short >= 3 && (out[0] == 0x71 || (out[0] == 0x70 && out[2] & 0xf == 6)) {
+            let unflushed = self.last == 0x35 && matches!(out.get(2).map(|k| k & 0xf), Some(3 | 4));
+            if self.op == 0x03 && short >= 3 && (out[0] == 0x71 || (out[0] == 0x70 && (out[2] & 0xf == 6 || unflushed)))
+            {
                 self.drop_cache();
             }
             return match stepped {
@@ -220,6 +224,9 @@ impl Pipe for Stick<'_> {
         self.length = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
         assert!(self.length as usize <= nacre_usbstor::COMMAND_MAX);
         self.op = data[15];
+        if self.op != 0x03 {
+            self.last = self.op;
+        }
         self.data = self.length > 0;
         self.moved = 0;
         Ok(match self.byte() {
@@ -260,6 +267,7 @@ fuzz_target!(|input: &[u8]| {
         data: false,
         to_host: false,
         moved: 0,
+        last: 0,
         requests: 0,
         cached: false,
         lost: false,
@@ -325,11 +333,19 @@ fuzz_target!(|input: &[u8]| {
                 end = None;
                 disk.start().err()
             }
-            // Taken after a start, the mark is dealt with.
+            // Taken before or after a start, the mark is dealt with.
             _ => {
                 end = None;
+                let first = block & 1 == 0;
+                // The mark covers all that no flush has: the caller writes it
+                // again.
+                if first && disk.take_lost_writes() {
+                    let stick = disk.pipe();
+                    (stick.lost, stick.cached) = (false, false);
+                }
                 let started = disk.start();
                 if started.is_ok() {
+                    // A start marks what a stick without flush still holds.
                     disk.take_lost_writes();
                     let stick = disk.pipe();
                     (stick.lost, stick.cached) = (false, false);

@@ -54,6 +54,12 @@
 //! ([`Disk::take_lost_writes`]) and, if it was made since the last start, the
 //! disk started again. No start clears it.
 //!
+//! What a caller does after [`Error::WritesLost`] or an ended disk: takes the
+//! mark and starts the disk, in either order, then writes again everything
+//! that no [`Flushed::Done`] has covered. A stick without flush has no `Done`,
+//! so every [`Disk::start`] after a write makes the mark itself: there it is
+//! taken after the start.
+//!
 //! # Writing
 //!
 //! Without the feature `write` there is no write, no `SYNCHRONIZE CACHE` and
@@ -67,12 +73,13 @@
 //! |---|---|---|
 //! | `GET_MAX_LUN` stalls or fails otherwise | one unit | `BOT` 3.2 allows the stall; FreeBSD `umass.c` `NO_GETMAXLUN` |
 //! | `INQUIRY` longer than 36 bytes upsets them | only 36 are ever asked for | FreeBSD `umass.c` `FORCE_SHORT_INQUIRY` |
-//! | The capacity is one block too large | the last block is read at the start; if it is out of range, or cannot be read at any of [`TRIES`] tries, and the one before can, it is dropped | FreeBSD `umass.c` `READ_CAPACITY_OFFBY1` |
+//! | The capacity is one block too large | the last block is read at the start; if it is out of range, or cannot be read at any of [`TRIES`] tries, and the one before can, it is dropped, unless it was a medium error | FreeBSD `umass.c` `READ_CAPACITY_OFFBY1` |
 //! | A residue that is wrong | not looked at for transfers of no bytes, `INQUIRY`, sense, capacity and mode. If all of `READ CAPACITY (10)` arrives with one, reads whose bytes all arrive are whole. A short read and every write stay strict | FreeBSD `umass.c` `IGNORE_RESIDUE` |
 //! | The class reset is stalled | the halts are cleared all the same, and the next command decides | habit |
+//! | Asleep at a write (2/04/01) | if none of the data was taken, nothing was written: waited for and sent | habit |
 //! | The unit has to be started (2/04/02) | `START STOP UNIT`, at the start only | habit |
 //! | No `MODE SENSE` | write protection is [`Protect::Unknown`]; the stick still refuses a write itself | habit |
-//! | No `SYNCHRONIZE CACHE` | asked before the first write; [`Flushed::Unsupported`], never "done" | FreeBSD `umass.c` `NO_SYNCHRONIZE_CACHE`, `scsi_da.c` `DA_Q_NO_SYNC_CACHE` |
+//! | No `SYNCHRONIZE CACHE` | asked before the first write, and a stick that does not answer has none; [`Flushed::Unsupported`], never "done" | FreeBSD `umass.c` `NO_SYNCHRONIZE_CACHE`, `scsi_da.c` `DA_Q_NO_SYNC_CACHE` |
 //! | No `READ CAPACITY (16)` | it is only asked of a disk too large for `READ CAPACITY (10)` | FreeBSD `scsi_da.c` `DA_Q_NO_RC16` |
 //! | A packet of no bytes before the status | one is passed over | the short-packet rule of USB; no source |
 //!

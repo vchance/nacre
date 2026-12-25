@@ -213,6 +213,11 @@ struct Times {
     end: u64,
 }
 
+/// 2/04/01: the unit is becoming ready.
+fn becoming(sense: Sense) -> bool {
+    sense.key == key::NOT_READY && sense.asc == asc::NOT_READY_CAUSE && sense.ascq == 1
+}
+
 /// A stick behind one mass storage interface. See the crate's documentation.
 pub struct Disk<P> {
     pipe: P,
@@ -239,10 +244,12 @@ pub struct Disk<P> {
     residue: u32,
     /// Recoveries with a stalled class reset since a command was carried.
     unreset: u32,
-    /// `SYNCHRONIZE CACHE` probes that broke the transport, and of those the
-    /// ones that were not answered.
-    #[cfg(feature = "write")]
-    probes: (u32, u32),
+    /// The sense of the last command that failed arrived from the device.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    sensed: bool,
+    /// Bytes the data stage of the last command that failed moved.
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    moved: usize,
 }
 
 impl<P: Pipe> Disk<P> {
@@ -263,8 +270,8 @@ impl<P: Pipe> Disk<P> {
             wrong_residue: false,
             residue: 0,
             unreset: 0,
-            #[cfg(feature = "write")]
-            probes: (0, 0),
+            sensed: false,
+            moved: 0,
         }
     }
 
@@ -305,12 +312,14 @@ impl<P: Pipe> Disk<P> {
     fn lose(&mut self) {
         self.lost = true;
         self.tainted = true;
+        // Nothing is waiting any more that the mark does not cover, so that a
+        // start after it has been taken does not make it again.
+        self.dirty = false;
     }
 
     fn die(&mut self, error: Error) -> Error {
         if self.dirty {
             self.lose();
-            self.dirty = false;
         }
         self.state = State::Dead(error);
         error
@@ -417,6 +426,8 @@ impl<P: Pipe> Disk<P> {
             self.residue = carried.residue;
             return Ok(carried.valid);
         }
+        self.sensed = false;
+        self.moved = carried.moved;
         let mut sense = [0; scsi::SENSE_BYTES];
         let got = self.carry(
             lun,
@@ -428,7 +439,9 @@ impl<P: Pipe> Disk<P> {
         match got {
             Ok(c) => {
                 let valid = if c.passed { c.valid } else { 0 };
-                let sense = Sense::parse(sense.get(..valid).unwrap_or(&[]));
+                let sense = sense.get(..valid).unwrap_or(&[]);
+                self.sensed = matches!(sense.first().map(|b| b & 0x7f), Some(0x70..=0x73));
+                let sense = Sense::parse(sense);
                 if sense.deferred && self.dirty {
                     self.lose();
                 }
@@ -449,7 +462,7 @@ impl<P: Pipe> Disk<P> {
             Fail::Dead { error, .. } => Err(error),
             Fail::Command(s) if s.key == key::NO_SENSE => Err(self.die(Error::Changed)),
             Fail::Command(s) if s.key == key::UNIT_ATTENTION => {
-                if s.asc == asc::RESET && self.reset && !self.dirty {
+                if s.asc == asc::RESET && self.reset && !self.dirty && !self.tainted {
                     self.reset = false;
                     Ok(())
                 } else {
@@ -463,15 +476,17 @@ impl<P: Pipe> Disk<P> {
 
     /// For a unit that says it is becoming ready: waits and says to ask again,
     /// for [`READY_PATIENCE_NS`] from the first time, within the call's time.
-    fn becoming_ready(&mut self, sense: Sense, until: &mut Option<u64>, times: Times) -> bool {
-        if sense.key != key::NOT_READY || sense.asc != asc::NOT_READY_CAUSE || sense.ascq != 1 {
+    /// At most [`LOOKS`] times, whatever the clock says.
+    fn becoming_ready(&mut self, sense: Sense, until: &mut Option<(u64, u32)>, times: Times) -> bool {
+        if !becoming(sense) {
             return false;
         }
         let now = self.pipe.now_ns();
-        let until = *until.get_or_insert(now.saturating_add(READY_PATIENCE_NS));
-        if now.saturating_add(READY_PAUSE_NS) >= until.min(times.command) {
+        let (until, waits) = until.get_or_insert((now.saturating_add(READY_PATIENCE_NS), 0));
+        if *waits == LOOKS || now.saturating_add(READY_PAUSE_NS) >= (*until).min(times.command) {
             return false;
         }
+        *waits += 1;
         self.pipe.sleep_ns(READY_PAUSE_NS);
         true
     }
@@ -492,10 +507,6 @@ impl<P: Pipe> Disk<P> {
         self.reset = false;
         self.dirty = false;
         self.tainted = false;
-        #[cfg(feature = "write")]
-        {
-            self.probes = (0, 0);
-        }
         let times = self.times();
         if self.pipe.max_transfer() < BLOCK_MAX {
             return Err(Error::Pipe);
@@ -672,6 +683,8 @@ impl<P: Pipe> Disk<P> {
         let data = block.get_mut(..size).ok_or(Unit::Unsupported)?;
         let mut failures = 0;
         let mut attentions = 0;
+        // A block that the medium has lost is there all the same.
+        let mut bad = false;
         while failures < TRIES {
             // Some sticks never answer for a block they do not have: here
             // that does not end them.
@@ -695,10 +708,13 @@ impl<P: Pipe> Disk<P> {
                     return Ok(Probe::Missing);
                 }
                 Err(Fail::Dead { .. }) => return Err(Unit::Broken),
-                Err(_) => failures += 1,
+                Err(fail) => {
+                    bad |= matches!(fail, Fail::Command(s) if s.key == key::MEDIUM_ERROR && !s.deferred);
+                    failures += 1;
+                }
             }
         }
-        Ok(Probe::Missing)
+        Ok(if bad { Probe::Unsure } else { Probe::Missing })
     }
 
     fn one_too_many(&mut self, lun: u8, blocks: u64, size: usize, times: Times) -> Result<bool, Unit> {
@@ -715,25 +731,24 @@ impl<P: Pipe> Disk<P> {
     }
 
     /// Asks whether the stick takes `SYNCHRONIZE CACHE`, before the first
-    /// write, so that the answer is known before anything relies on it. A
-    /// transport that broke leaves it open; a stick that twice does not
-    /// answer, or breaks it [`TRIES`] times, has none.
+    /// write, so that the answer is known before anything relies on it. Only
+    /// with nothing waiting: it is a real flush, and [`Disk::flush`] says what
+    /// becomes of those. A stick that does not answer has none. A transport
+    /// that broke otherwise, or sense with key 0, leaves it open.
     #[cfg(feature = "write")]
     fn probe_flush(&mut self, lun: u8, times: Times) -> Result<(), Error> {
         let cdb = Cdb::synchronize_cache();
         match self.command(lun, &cdb, Data::None, COMMAND_PATIENCE_NS, times) {
             Ok(_) => self.set_flush(true),
             Err(Fail::Transport { timeout, started }) => {
-                // No time to ask is not an answer.
-                if started {
-                    self.probes.0 += 1;
-                    self.probes.1 += u32::from(timeout);
-                    self.timeouts = 0;
-                    if self.probes.0 >= TRIES || self.probes.1 >= 2 {
-                        self.set_flush(false);
-                    }
+                if timeout && started {
+                    self.set_flush(false);
                 }
+                // The write that follows is not the one to give up on.
+                self.timeouts = 0;
             }
+            // The stick sent sense, and it names nothing.
+            Err(Fail::Command(s)) if s.key == key::NO_SENSE && self.sensed => {}
             Err(fail) => {
                 self.judge(fail)?;
                 if matches!(fail, Fail::Command(s) if s.key == key::ILLEGAL_REQUEST && !s.deferred) {
@@ -865,19 +880,29 @@ impl<P: Pipe> Disk<P> {
         }
         let size = info.block_size as usize;
         let times = self.times();
-        if info.flush.is_none() && !data.is_empty() {
+        if info.flush.is_none() && !self.dirty && !self.tainted && !data.is_empty() {
             self.probe_flush(info.lun, times).map_err(none)?;
         }
         let mut done = 0;
         for part in data.chunks(chunk) {
             let count = (part.len() / size) as u32;
             let fail = |outcome, error| WriteError { done, outcome, error };
-            // A command started with too little time left would end unknown.
-            if self.pipe.now_ns().saturating_add(COMMAND_PATIENCE_NS) > times.command {
-                return Err(fail(Outcome::NotDone, Error::TimedOut));
-            }
             let cdb = Cdb::write(block + done, count);
-            match self.command(info.lun, &cdb, Data::Out(part), COMMAND_PATIENCE_NS, times) {
+            let mut until = None;
+            let result = loop {
+                // A command started with too little time left would end
+                // unknown.
+                if self.pipe.now_ns().saturating_add(COMMAND_PATIENCE_NS) > times.command {
+                    return Err(fail(Outcome::NotDone, Error::TimedOut));
+                }
+                match self.command(info.lun, &cdb, Data::Out(part), COMMAND_PATIENCE_NS, times) {
+                    // Refused with none of the data sent: nothing was written.
+                    Err(Fail::Command(s))
+                        if !s.deferred && self.moved == 0 && self.becoming_ready(s, &mut until, times) => {}
+                    result => break result,
+                }
+            };
+            match result {
                 Ok(n) if n == part.len() => {
                     self.dirty = true;
                     done += u64::from(count);
@@ -889,6 +914,7 @@ impl<P: Pipe> Disk<P> {
                 Err(f) => {
                     let outcome = match f {
                         Fail::Dead { started, .. } | Fail::Transport { started, .. } if !started => Outcome::NotDone,
+                        Fail::Command(s) if !s.deferred && self.moved == 0 && becoming(s) => Outcome::NotDone,
                         Fail::Command(s)
                             if !s.deferred
                                 && matches!(s.key, key::ILLEGAL_REQUEST | key::DATA_PROTECT | key::UNIT_ATTENTION) =>
@@ -898,7 +924,10 @@ impl<P: Pipe> Disk<P> {
                         _ => Outcome::Unknown,
                     };
                     // Before the judgement, which marks what is waiting.
-                    self.dirty |= outcome == Outcome::Unknown;
+                    // A deferred error that has already marked this disk
+                    // covers this write too.
+                    let marked = self.tainted && matches!(f, Fail::Command(s) if s.deferred);
+                    self.dirty |= outcome == Outcome::Unknown && !marked;
                     if outcome == Outcome::Unknown && !matches!(f, Fail::Command(_)) {
                         self.lose();
                     }

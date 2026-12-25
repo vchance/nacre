@@ -738,12 +738,7 @@ fn a_last_block_out_of_range_after_another_failure_is_tried_again() {
 
 #[test]
 fn a_last_block_that_fails_every_time_is_not_there() {
-    for fault in [
-        Fault::CswTag,
-        Fault::DataHang,
-        Fault::Sense(3, 0x11, 0),
-        Fault::Short(100),
-    ] {
+    for fault in [Fault::CswTag, Fault::DataHang, Fault::Short(100)] {
         let mut fake = Fake::one(512, 8);
         for _ in 0..TRIES {
             fake.fault(opcode::READ_10, fault);
@@ -855,6 +850,39 @@ fn unit_attentions_are_not_tries_of_the_start() {
         }
         assert_eq!(Disk::new(fake, INTERFACE).start().is_ok(), ok, "{n}");
     }
+}
+
+/// A failed command has its sense fetched whatever its residue says: here the
+/// one that says the card is another one.
+#[test]
+fn a_failed_status_with_an_impossible_residue_is_a_failure() {
+    let mut d = disk();
+    d.pipe().failed_residue = Some(u32::MAX);
+    d.pipe().attention.push_back(0x28);
+    assert_eq!(fails(&mut d, 0), Error::Changed);
+}
+
+#[test]
+fn a_last_block_the_medium_has_lost_is_kept() {
+    let mut fake = Fake::one(512, 8);
+    for _ in 0..TRIES {
+        fake.fault(opcode::READ_10, Fault::Sense(3, 0x11, 0));
+    }
+    let d = started(fake);
+    assert_eq!(d.info().unwrap().blocks, 8);
+    assert!(!d.info().unwrap().notes.one_too_many);
+}
+
+#[test]
+fn waiting_to_be_ready_is_counted_not_only_timed() {
+    let mut d = disk();
+    clear(&mut d);
+    d.pipe().frozen_sleep = true;
+    for _ in 0..1000 {
+        d.pipe().fault(opcode::READ_10, Fault::Sense(2, 4, 1));
+    }
+    d.read(0, &mut [0; 512]).unwrap_err();
+    assert!(count(&mut d, opcode::READ_10) <= 200 + TRIES as usize);
 }
 
 #[cfg(feature = "write")]
@@ -1044,31 +1072,151 @@ mod writes {
     }
 
     #[test]
-    fn one_bad_probe_does_not_turn_flushing_off() {
-        for fault in [Fault::CswTag, Fault::CswHang, Fault::Sense(3, 0, 0)] {
+    fn a_broken_probe_is_left_to_the_flush() {
+        for fault in [
+            Fault::CswTag,
+            Fault::CswStatus(2),
+            Fault::Sense(3, 0, 0),
+            Fault::Sense(0, 0, 0),
+        ] {
             let mut d = small();
             d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, fault);
             d.write(0, &pattern(1)).unwrap();
             assert_eq!(d.info().unwrap().flush, None, "{fault:?}");
+            // With a write waiting it would be a flush: not asked again.
+            d.write(1, &pattern(1)).unwrap();
+            assert_eq!(count(&mut d, opcode::SYNCHRONIZE_CACHE_10), 1, "{fault:?}");
+            assert_eq!(d.flush(), Ok(Flushed::Done), "{fault:?}");
+            assert!(!d.lost_writes());
+        }
+    }
+
+    /// Sense that never arrived is not sense that names nothing.
+    #[test]
+    fn a_probe_that_fails_without_sense_ends_the_disk() {
+        let mut d = small();
+        d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, Fault::Sense(3, 0, 0));
+        d.pipe().fault(opcode::REQUEST_SENSE, Fault::CswStatus(1));
+        assert_eq!(d.write(0, &pattern(1)).unwrap_err().error, Error::Changed);
+    }
+
+    #[test]
+    fn a_stick_that_does_not_answer_the_probe_has_no_flush() {
+        let mut d = small();
+        d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, Fault::CswHang);
+        d.write(0, &pattern(1)).unwrap();
+        assert_eq!(d.info().unwrap().flush, Some(false));
+        d.write(1, &pattern(1)).unwrap();
+        assert_eq!(d.flush(), Ok(Flushed::Unsupported));
+        assert!(!d.lost_writes());
+        assert_eq!(count(&mut d, opcode::SYNCHRONIZE_CACHE_10), 1);
+    }
+
+    /// The first probe was not answered properly, so the next flush is the
+    /// flush's own, and its failure is marked.
+    #[test]
+    fn a_flush_that_fails_after_a_broken_probe_is_marked() {
+        for key in [3, 4] {
+            let mut d = small();
+            d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, Fault::CswTag);
             d.write(0, &pattern(1)).unwrap();
-            assert_eq!(d.info().unwrap().flush, Some(true));
-            assert_eq!(d.flush(), Ok(Flushed::Done));
+            d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, Fault::Sense(key, 0x0c, 0));
+            d.write(1, &pattern(1)).unwrap();
+            assert!(d.flush().is_err());
+            assert!(!written(&mut d, 0, &pattern(1)), "the fake kept its cache");
+            lost(&mut d);
         }
     }
 
     #[test]
-    fn a_stick_that_never_answers_the_probe_has_no_flush() {
-        for (fault, probes) in [(Fault::CswHang, 2), (Fault::CswTag, 3)] {
-            let mut d = small();
-            for _ in 0..probes {
-                d.pipe().fault(opcode::SYNCHRONIZE_CACHE_10, fault);
-            }
-            for _ in 0..probes {
-                assert_eq!(d.info().unwrap().flush, None, "{fault:?}");
+    fn the_mark_is_taken_before_or_after_the_start() {
+        for fault in [
+            (opcode::SYNCHRONIZE_CACHE_10, Fault::Sense(3, 0x0c, 0)),
+            (opcode::SYNCHRONIZE_CACHE_10, Fault::CswHang),
+            (opcode::WRITE_10, Fault::Deferred(3, 0x0c)),
+            (opcode::WRITE_10, Fault::CswTag),
+            (opcode::READ_10, Fault::CswTag),
+            (opcode::READ_10, Fault::Sense(6, 0x28, 0)),
+        ] {
+            for take_first in [true, false] {
+                let mut d = small();
                 d.write(0, &pattern(1)).unwrap();
+                d.pipe().fault(fault.0, fault.1);
+                match fault.0 {
+                    opcode::WRITE_10 => assert!(d.write(1, &pattern(1)).is_err()),
+                    opcode::READ_10 => drop(d.read(0, &mut [0; 512])),
+                    _ => assert!(d.flush().is_err()),
+                }
+                if take_first {
+                    assert!(d.take_lost_writes(), "{fault:?}");
+                    d.start().unwrap();
+                } else {
+                    d.start().unwrap();
+                    assert!(d.take_lost_writes(), "{fault:?}");
+                }
+                assert!(!d.lost_writes(), "{fault:?} {take_first}");
+                d.write(0, &pattern(1)).unwrap();
+                assert_eq!(d.flush(), Ok(Flushed::Done), "{fault:?} {take_first}");
             }
-            assert_eq!(d.info().unwrap().flush, Some(false), "{fault:?}");
         }
+    }
+
+    /// Nothing says such a stick has kept anything: the start says so, and the
+    /// mark is taken after it.
+    #[test]
+    fn a_stick_without_flush_is_marked_by_every_start_after_a_write() {
+        let mut d = small();
+        d.pipe().synchronize = false;
+        d.write(0, &pattern(1)).unwrap();
+        assert!(!d.take_lost_writes());
+        d.start().unwrap();
+        assert!(d.take_lost_writes());
+        assert_eq!(d.flush(), Ok(Flushed::Unsupported));
+        // A loss: either order.
+        for take_first in [true, false] {
+            d.write(0, &pattern(1)).unwrap();
+            d.pipe().fault(opcode::READ_10, Fault::CswTag);
+            d.read(0, &mut [0; 512]).unwrap();
+            if take_first {
+                assert!(d.take_lost_writes());
+                d.start().unwrap();
+            } else {
+                d.start().unwrap();
+                assert!(d.take_lost_writes());
+            }
+            assert!(!d.lost_writes());
+        }
+    }
+
+    #[test]
+    fn a_write_to_a_sleeping_disk_is_sent_when_it_wakes() {
+        let mut d = small();
+        for _ in 0..3 {
+            d.pipe().fault(opcode::WRITE_10, Fault::Sense(2, 4, 1));
+        }
+        d.write(0, &pattern(1)).unwrap();
+        assert_eq!(count(&mut d, opcode::WRITE_10), 4);
+        assert_eq!(d.flush(), Ok(Flushed::Done));
+        assert!(durable(&mut d, 0, &pattern(1)));
+        // One that does not wake: nothing was written, and nothing is marked.
+        let mut d = small();
+        for _ in 0..1000 {
+            d.pipe().fault(opcode::WRITE_10, Fault::Sense(2, 4, 1));
+        }
+        let e = d.write(0, &pattern(1)).unwrap_err();
+        assert_eq!(e.outcome, Outcome::NotDone);
+        d.start().unwrap();
+        assert!(!d.lost_writes());
+    }
+
+    /// Once data has been taken, it is not known what became of it.
+    #[test]
+    fn a_write_that_took_data_is_not_sent_again_to_a_sleeping_disk() {
+        let mut d = small();
+        d.pipe().fault(opcode::WRITE_10, Fault::Asleep(512));
+        let e = d.write(0, &pattern(2)).unwrap_err();
+        assert_eq!(e.outcome, Outcome::Unknown);
+        assert_eq!(count(&mut d, opcode::WRITE_10), 1);
     }
 
     /// The mark, then: no `Done` until it is taken and the disk started again.
