@@ -51,6 +51,11 @@ user::program!(main);
 #[path = "root/supervise_storage.rs"]
 mod supervise_storage;
 
+/// The test of the copying block session on a RAM disk.
+#[cfg(feature = "ramdisk-test")]
+#[path = "root/ramdisk.rs"]
+mod ramdisk;
+
 /// The supervision of `net` and `vnet` (stage N6, `docs/restart-n6.md`).
 #[path = "root/netsup.rs"]
 mod netsup;
@@ -1901,7 +1906,16 @@ fn main(argument: usize) {
         }
         return;
     }
+    #[cfg(feature = "ramdisk-test")]
+    {
+        match ramdisk::run(&boot) {
+            Ok(()) => println!("root: the RAM disk's copying session behaved"),
+            Err(what) => println!("root: WRONG, {what}"),
+        }
+        return;
+    }
     // A kernel built with the `block` feature carries that image alone.
+    #[cfg_attr(feature = "ramdisk-test", allow(unreachable_code))]
     if !boot.image("block").is_empty() {
         if let Err(what) = virtio(&boot, &Cell::new(None)) {
             println!("root: WRONG, {what}");

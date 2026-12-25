@@ -958,14 +958,11 @@ impl Bus<'_> {
                     self.answer(usize::from(request), Status::Ok, 0, sink);
                 }
             }
+            // Set TR Dequeue goes first here too, though Configure Endpoint
+            // brings a new ring: its success is what proves that the endpoint
+            // is stopped before a ring page is zeroed. A refused Stop and the
+            // output context do not.
             Job::Clear { request, .. } => {
-                // A new ring comes with Configure Endpoint: no need to move
-                // the old one's.
-                let step = if step == Step::Dequeue {
-                    Step::Configure
-                } else {
-                    step
-                };
                 dev.job = Some(Job::Clear {
                     pipe,
                     request,
@@ -979,7 +976,7 @@ impl Bus<'_> {
                 alternate,
                 ..
             } => {
-                let (step, next) = if step == Step::Dequeue {
+                let (step, next) = if step == Step::Configure {
                     dev.tries = 0;
                     match dev.next_pipe(interface, usize::from(pipe) + 1) {
                         Some(after) => (Step::Stop, after),

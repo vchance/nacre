@@ -302,6 +302,7 @@ impl Service {
             logical: self.disk.logical,
             blocks: self.disk.blocks(),
             window: self.window.unwrap_or(MAX_TRANSFER),
+            max_transfer: MAX_TRANSFER,
             writes_refused: self.disk.negotiated.writes_refused(),
             flush: self.disk.negotiated.flush,
             open: self.open,

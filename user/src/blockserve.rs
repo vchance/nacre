@@ -1,11 +1,13 @@
 //! The session loop of a block driver (`docs/virtio-blk.md` section 5,
 //! `docs/design-nvme.md` section 4.1): one protocol, one copy, for `block` and
-//! `nvme`. The driver is a [`Device`]; ranges, the client's buffer and the
-//! admission of each call are here.
+//! `nvme`. The driver is a [`Device`], whose device reaches the client's
+//! buffer itself ([`serve`]), or a [`CopyDevice`], which has no DMA space and
+//! copies ([`serve_copying`], `docs/design-usb.md` 4.1). Ranges, the client's
+//! buffer and the admission of each call are here, the same for both.
 
 use nacre_blk::{
     admit, answer, info_record, info_words, op, reply_of, supervisor_only, window_offset, Action, Info, Limits, Sessions,
-    Status, MAX_SESSIONS, STRIDE,
+    Status, MAX_SESSIONS, MAX_TRANSFER, STRIDE,
 };
 
 use crate::{
@@ -103,6 +105,19 @@ pub enum Outcome {
     Invalid,
     /// It did not finish. The device is retired.
     Dead,
+    /// The device is not there any more: the call is answered `GONE` and the
+    /// loop returns ([`Ended::Gone`]).
+    Gone,
+}
+
+/// Why [`serve_copying`] returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The supervisor asked, and the device took it.
+    ShutDown,
+    /// The device left ([`Outcome::Gone`], [`CopyDevice::departed`]). No
+    /// session is left.
+    Gone,
 }
 
 /// One extent of a vectored call: where the device reaches its data, its first
@@ -146,6 +161,306 @@ pub trait Device {
     /// the loop goes on.
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
+    }
+}
+
+/// A block device that cannot reach a client's buffer itself: it gets its
+/// data some other way (`usbdisk`, through a pipe session) and copies it, once,
+/// through the [`ClientBuffer`] of the call. A transfer is between the device
+/// and the start of that buffer. The loop has admitted each request before it
+/// calls.
+///
+/// A copy that answers [`CopyError::Lost`] has ended the session: whatever the
+/// method then returns, the client is answered `GONE` (only [`Outcome::Dead`]
+/// still retires the device). A write must not put on the medium what a failed
+/// copy left behind.
+pub trait CopyDevice {
+    fn read(&mut self, buffer: &mut ClientBuffer, block: u64, bytes: u32) -> Outcome;
+    fn write(&mut self, buffer: &mut ClientBuffer, block: u64, bytes: u32) -> Outcome;
+    fn flush(&mut self) -> Outcome;
+    /// As [`Device::many`].
+    fn many(&mut self, buffer: &mut ClientBuffer, write: bool, extents: &[Extent]) -> Batch;
+    /// As [`Device::shutdown`].
+    fn shutdown(&mut self) -> Outcome {
+        Outcome::Unsupported
+    }
+    /// How often to ask [`CopyDevice::departed`] while no client calls; `None`,
+    /// never. A driver whose device can leave says how long it may go unnoticed.
+    fn poll_ns(&self) -> Option<u64> {
+        None
+    }
+    /// Whether the device has left since the loop last looked: asked before
+    /// each receive, so after every call and every [`CopyDevice::poll_ns`].
+    fn departed(&mut self) -> bool {
+        false
+    }
+}
+
+/// One extent of a vectored call of a [`CopyDevice`]: where its data is in the
+/// client's buffer, its first block on the device, and its bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Extent {
+    pub offset: u64,
+    pub block: u64,
+    pub bytes: u32,
+}
+
+/// Why a copy to or from a client's buffer was not done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyError {
+    /// It would leave the buffer: the driver's mistake. Nothing was copied.
+    Range,
+    /// The buffer is gone (its client's budget was destroyed, or the client
+    /// revoked it), or may no longer be written. A part may have been copied.
+    Lost,
+}
+
+/// The client's buffer for one call of a [`CopyDevice`]. It is the client's
+/// memory: the client may change it, or take it away, at any moment. So it is
+/// only ever copied, never borrowed, and a driver copies each byte once and
+/// judges its own copy. It lives no longer than the call it came with.
+pub struct ClientBuffer {
+    at: usize,
+    bytes: u64,
+    lost: bool,
+}
+
+impl ClientBuffer {
+    /// The bytes the client's `OPEN` claimed.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Copies `length` bytes at `offset` of the client's buffer to `to`.
+    ///
+    /// # Safety
+    /// `to` is `length` bytes the caller may write, mapped for the whole call,
+    /// and no part of a client's buffer.
+    pub unsafe fn copy_in(&mut self, offset: u64, to: *mut u8, length: usize) -> Result<(), CopyError> {
+        let from = self.span(offset, length)? as *const u8;
+        // SAFETY: `from` is `length` bytes of this session's mapping (`span`),
+        // which may go at any moment: the copy is the guarded one. `to` is the
+        // caller's promise.
+        let done = unsafe { guarded::copy(to, from, length) };
+        self.done(done)
+    }
+
+    /// Copies `length` bytes from `from` to `offset` of the client's buffer.
+    ///
+    /// # Safety
+    /// `from` is `length` bytes the caller may read, mapped for the whole call,
+    /// and no part of a client's buffer.
+    pub unsafe fn copy_out(&mut self, offset: u64, from: *const u8, length: usize) -> Result<(), CopyError> {
+        let to = self.span(offset, length)? as *mut u8;
+        // SAFETY: as in `copy_in`, the other way round.
+        let done = unsafe { guarded::copy(to, from, length) };
+        self.done(done)
+    }
+
+    /// The address of `length` bytes at `offset`, when the buffer has them.
+    fn span(&self, offset: u64, length: usize) -> Result<usize, CopyError> {
+        if self.lost {
+            return Err(CopyError::Lost);
+        }
+        if !nacre_blk::in_buffer(self.bytes, offset, length as u64) {
+            return Err(CopyError::Range);
+        }
+        Ok(self.at + offset as usize)
+    }
+
+    fn done(&mut self, copied: Result<(), guarded::Lost>) -> Result<(), CopyError> {
+        let Err(lost) = copied else {
+            return Ok(());
+        };
+        // A fault outside the client's buffer is this program's own mistake,
+        // which the recovery must not hide (`guarded`, rule 1).
+        assert!(lost.within(self.at, self.bytes as usize), "a copy faulted outside the client's buffer");
+        self.lost = true;
+        Err(CopyError::Lost)
+    }
+}
+
+/// The part of one session's buffer a call is about.
+#[derive(Clone, Copy)]
+struct Window {
+    place: usize,
+    at: usize,
+    bytes: u64,
+}
+
+/// What differs between the two kinds of driver: how the data of a call gets
+/// to the client's buffer.
+trait Backing {
+    /// One extent, as this kind's device takes it.
+    type Part: Copy;
+    /// From the start of one place's window to the start of the next.
+    fn stride(&self) -> usize {
+        STRIDE
+    }
+    /// The most bytes one transfer may move.
+    fn largest(&self, _info: &Info) -> u64 {
+        MAX_TRANSFER
+    }
+    /// The extent at `offset` of the buffer in `window`.
+    fn part(&self, window: Window, offset: u64, block: u64, bytes: u32) -> Self::Part;
+    /// What the kind adds to a buffer just mapped at `at`, `bytes` long,
+    /// whose last byte reads `last`. `false`: it cannot be used.
+    fn attach(&mut self, slot: u64, place: usize, at: usize, bytes: u64, last: u8) -> bool;
+    /// Undoes `attach`, before the capability is deleted.
+    fn detach(&mut self, place: usize);
+    fn read(&mut self, window: Window, block: u64, bytes: u32) -> Outcome;
+    fn write(&mut self, window: Window, block: u64, bytes: u32) -> Outcome;
+    fn flush(&mut self) -> Outcome;
+    fn many(&mut self, window: Window, write: bool, parts: &[Self::Part]) -> Batch;
+    fn shutdown(&mut self) -> Outcome;
+    /// Whether the buffer was found gone since this was last asked.
+    fn lost(&mut self) -> bool {
+        false
+    }
+    fn poll_ns(&self) -> Option<u64> {
+        None
+    }
+    fn departed(&mut self) -> bool {
+        false
+    }
+}
+
+/// The buffer is mapped into the device's DMA space: session `n`'s at `iova +
+/// n * STRIDE`.
+struct Mapped<'a, D> {
+    device: &'a mut D,
+    space: u64,
+    iova: u64,
+}
+
+impl<D> Mapped<'_, D> {
+    fn at_device(&self, place: usize) -> u64 {
+        self.iova + window_offset(place) as u64
+    }
+}
+
+impl<D: Device> Backing for Mapped<'_, D> {
+    type Part = Part;
+
+    fn part(&self, window: Window, offset: u64, block: u64, bytes: u32) -> Part {
+        Part { iova: self.at_device(window.place) + offset, block, bytes }
+    }
+
+    fn attach(&mut self, slot: u64, place: usize, _at: usize, _bytes: u64, _last: u8) -> bool {
+        dma_map(self.space, slot, self.at_device(place), true).is_ok()
+    }
+
+    fn detach(&mut self, place: usize) {
+        let _ = dma_unmap(self.space, self.at_device(place));
+    }
+
+    fn read(&mut self, window: Window, block: u64, bytes: u32) -> Outcome {
+        let iova = self.at_device(window.place);
+        self.device.read(iova, block, bytes)
+    }
+
+    fn write(&mut self, window: Window, block: u64, bytes: u32) -> Outcome {
+        let iova = self.at_device(window.place);
+        self.device.write(iova, block, bytes)
+    }
+
+    fn flush(&mut self) -> Outcome {
+        self.device.flush()
+    }
+
+    fn many(&mut self, _window: Window, write: bool, parts: &[Part]) -> Batch {
+        self.device.many(write, parts)
+    }
+
+    fn shutdown(&mut self) -> Outcome {
+        self.device.shutdown()
+    }
+}
+
+/// The buffer is mapped in this program alone, and the driver copies.
+struct Copied<'a, D> {
+    device: &'a mut D,
+    lost: bool,
+}
+
+impl<D: CopyDevice> Copied<'_, D> {
+    fn with<T>(&mut self, window: Window, call: impl FnOnce(&mut D, &mut ClientBuffer) -> T) -> T {
+        let mut buffer = ClientBuffer { at: window.at, bytes: window.bytes, lost: false };
+        let done = call(self.device, &mut buffer);
+        self.lost |= buffer.lost;
+        done
+    }
+}
+
+impl<D: CopyDevice> Backing for Copied<'_, D> {
+    type Part = Extent;
+
+    /// A window, and after it as much that is never used: what an object
+    /// larger than a window would lie over (`attach`).
+    fn stride(&self) -> usize {
+        2 * STRIDE
+    }
+
+    fn largest(&self, info: &Info) -> u64 {
+        info.max_transfer.min(MAX_TRANSFER)
+    }
+
+    fn part(&self, _window: Window, offset: u64, block: u64, bytes: u32) -> Extent {
+        Extent { offset, block, bytes }
+    }
+
+    fn poll_ns(&self) -> Option<u64> {
+        self.device.poll_ns()
+    }
+
+    fn departed(&mut self) -> bool {
+        self.device.departed()
+    }
+
+    /// A buffer handed over without the right to write is refused at `OPEN`,
+    /// as the DMA space refuses it for the other kind, not at the first read:
+    /// the last byte is written back as it was.
+    ///
+    /// The kernel maps the whole object, whatever was claimed, and tells no
+    /// program its size. One larger than a window reaches past it: its byte at
+    /// `at + STRIDE` reads, and it is refused, as the DMA space refuses it.
+    fn attach(&mut self, _slot: u64, _place: usize, at: usize, bytes: u64, last: u8) -> bool {
+        let mut past = [0u8; 1];
+        // SAFETY: the first byte after this place's window, where nothing is
+        // mapped but the rest of this object, if it has one; guarded.
+        if unsafe { guarded::copy_in((at + STRIDE) as *const u8, &mut past) }.is_ok() {
+            return false;
+        }
+        // SAFETY: the byte just read of the client's mapping, which is the
+        // client's to change anyway; the copy is the guarded one.
+        unsafe { guarded::copy_out(&[last], (at + bytes as usize - 1) as *mut u8) }.is_ok()
+    }
+
+    /// Deleting the capability removes the one mapping.
+    fn detach(&mut self, _place: usize) {}
+
+    fn read(&mut self, window: Window, block: u64, bytes: u32) -> Outcome {
+        self.with(window, |device, buffer| device.read(buffer, block, bytes))
+    }
+
+    fn write(&mut self, window: Window, block: u64, bytes: u32) -> Outcome {
+        self.with(window, |device, buffer| device.write(buffer, block, bytes))
+    }
+
+    fn flush(&mut self) -> Outcome {
+        self.device.flush()
+    }
+
+    fn many(&mut self, window: Window, write: bool, parts: &[Extent]) -> Batch {
+        self.with(window, |device, buffer| device.many(buffer, write, parts))
+    }
+
+    fn shutdown(&mut self) -> Outcome {
+        self.device.shutdown()
+    }
+
+    fn lost(&mut self) -> bool {
+        core::mem::take(&mut self.lost)
     }
 }
 
@@ -199,8 +514,8 @@ pub struct Buffers {
 struct Session {
     bytes: u64,
     at: usize,
-    /// Where the device reaches this session's buffer.
-    iova: u64,
+    /// Which of the windows is its own.
+    place: usize,
     /// The buffer capability. A later open of the same badge drops it.
     slot: u64,
     /// The badge of the call that opened it: the only one that may use it, so
@@ -224,6 +539,30 @@ pub fn serve(
     info: Info,
     roots: Roots,
 ) -> Result<(), &'static str> {
+    let backing = Mapped { device, space: buffers.space, iova: buffers.iova };
+    run(backing, clients, buffers.at, info, roots).map(drop)
+}
+
+/// As [`serve`], for a driver with no DMA space: session `n`'s buffer is mapped
+/// in this program alone, at `at + n * 2 * STRIDE`. The program keeps
+/// `MAX_SESSIONS * 2 * STRIDE` bytes (16 MiB) from `at` for this and maps
+/// nothing else there.
+///
+/// A client whose capability is for device memory is not told apart from one
+/// that brings RAM (no call a program without a DMA space can make says which):
+/// the copies then reach the registers that client could already reach itself.
+/// Only programs given device control hold such a capability.
+pub fn serve_copying(
+    device: &mut impl CopyDevice,
+    clients: u64,
+    at: usize,
+    info: Info,
+    roots: Roots,
+) -> Result<Ended, &'static str> {
+    run(Copied { device, lost: false }, clients, at, info, roots)
+}
+
+fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Roots) -> Result<Ended, &'static str> {
     // A fault in the client's buffer is recovered. Without that, `INFO`
     // still answers in the four words and does not write the record.
     let guarded_copy = guarded::arm().is_ok();
@@ -232,9 +571,20 @@ pub fn serve(
     // Who holds which place: the one authority, changed with `sessions`.
     let mut table = Sessions::new();
     let mut gone = false;
+    // The device has left: nothing more is served.
+    let mut left = false;
     loop {
-        let incoming = match receive(clients, answer_slot, 1, NEVER) {
+        if left || backing.departed() {
+            for (place, session) in sessions.iter_mut().enumerate() {
+                close_session(&mut backing, session);
+                table.clear(place);
+            }
+            return Ok(Ended::Gone);
+        }
+        let deadline = backing.poll_ns().map_or(NEVER, |ns| crate::clock().saturating_add(ns));
+        let incoming = match receive(clients, answer_slot, 1, deadline) {
             Ok(incoming) => incoming,
+            Err(Error::TimedOut) => continue,
             Err(_) => return Err("the client endpoint is gone"),
         };
         let brought = incoming.message.slots[0];
@@ -266,7 +616,7 @@ pub fn serve(
                     continue;
                 }
                 Some(place) => {
-                    close_session(buffers, &mut sessions[place]);
+                    close_session(&mut backing, &mut sessions[place]);
                     table.clear(place);
                 }
             }
@@ -292,7 +642,7 @@ pub fn serve(
             // Between two requests: the driver serves one at a time, so none
             // of the dead client's is in flight when this runs.
             if let Some(place) = table.release(incoming.message.words[0]) {
-                close_session(buffers, &mut sessions[place]);
+                close_session(&mut backing, &mut sessions[place]);
             }
             finish(answer_slot, answer::OK, [0; 4], None);
             continue;
@@ -304,15 +654,19 @@ pub fn serve(
                 finish(answer_slot, answer::INVALID, [0; 4], None);
                 continue;
             }
-            let outcome = device.shutdown();
+            let outcome = backing.shutdown();
             let (label, words) = match outcome {
                 Outcome::Ok => reply_of(Status::Ok),
                 Outcome::Unsupported => reply_of(Status::Unsupported),
+                Outcome::Gone => {
+                    left = true;
+                    reply_of(Status::Gone)
+                }
                 _ => (answer::TIMEOUT, [0; 4]),
             };
             finish(answer_slot, label, words, None);
             if outcome == Outcome::Ok {
-                return Ok(());
+                return Ok(Ended::ShutDown);
             }
             continue;
         }
@@ -345,6 +699,7 @@ pub fn serve(
             logical: info.logical,
             blocks: info.blocks,
             window: mine.and_then(|n| sessions[n].as_ref()).map(|s| s.bytes).unwrap_or(0),
+            max_transfer: backing.largest(&info),
             writes_refused: info.writes_refused,
             flush: info.flush,
             open: mine.is_some(),
@@ -359,8 +714,11 @@ pub fn serve(
             limits.range_blocks = view.blocks;
             limits.range_write = view.write;
         }
-        let iova = mine.and_then(|n| sessions[n].as_ref()).map_or(0, |s| s.iova);
-        let (label, words) = match admit(&limits, asked, incoming.message.words) {
+        // Every admitted data call has one (`limits.open`).
+        let own_window = mine
+            .and_then(|n| sessions[n].as_ref())
+            .map(|s| Window { place: s.place, at: s.at, bytes: s.bytes });
+        let (mut label, mut words) = match admit(&limits, asked, incoming.message.words) {
             Err(status) => {
                 if !dropped {
                     drop_slot(brought);
@@ -372,7 +730,8 @@ pub fn serve(
                 match table.place_for_open(incoming.badge) {
                     Some(place) => {
                         let reply = open_session(
-                            buffers,
+                            &mut backing,
+                            at,
                             &mut sessions[place],
                             place,
                             brought,
@@ -404,7 +763,7 @@ pub fn serve(
                 let own = mine.and_then(|n| sessions[n].as_ref());
                 let (answered, close) = info_answer(own, &info, guarded_copy);
                 if close && let Some(n) = mine {
-                    close_session(buffers, &mut sessions[n]);
+                    close_session(&mut backing, &mut sessions[n]);
                     table.clear(n);
                 }
                 answered
@@ -414,7 +773,11 @@ pub fn serve(
                     finish(answer_slot, answer::INVALID, [0; 4], None);
                     continue;
                 };
-                transfer(&mut gone, block, || device.read(iova, absolute, bytes))
+                let Some(window) = own_window else {
+                    finish(answer_slot, answer::INVALID, [0; 4], None);
+                    continue;
+                };
+                transfer(&mut gone, &mut left, block, || backing.read(window, absolute, bytes))
             }
             Ok(Action::Write { block, bytes, .. }) => {
                 let Some(absolute) = placed(&shift, block) else {
@@ -430,7 +793,11 @@ pub fn serve(
                     finish(answer_slot, label, words, None);
                     continue;
                 }
-                transfer(&mut gone, block, || traced("write", || device.write(iova, absolute, bytes)))
+                let Some(client) = own_window else {
+                    finish(answer_slot, answer::INVALID, [0; 4], None);
+                    continue;
+                };
+                transfer(&mut gone, &mut left, block, || traced("write", || backing.write(client, absolute, bytes)))
             }
             Ok(Action::Narrow { start, blocks, write }) => {
                 drop_slot(brought);
@@ -444,18 +811,26 @@ pub fn serve(
                     None => reply_of(Status::Invalid),
                 }
             }
-            Ok(Action::Flush) => transfer(&mut gone, 0, || traced("flush", || device.flush())),
+            Ok(Action::Flush) => transfer(&mut gone, &mut left, 0, || traced("flush", || backing.flush())),
             Ok(Action::Vector { write, count }) => {
                 let own = mine.and_then(|n| sessions[n].as_ref());
                 let (answered, close) =
-                    vector(device, &mut gone, own, &limits, &roots, &shift, iova, write, count, guarded_copy);
+                    vector(&mut backing, &mut gone, &mut left, own, &limits, &roots, &shift, write, count, guarded_copy);
                 if close && let Some(n) = mine {
-                    close_session(buffers, &mut sessions[n]);
+                    close_session(&mut backing, &mut sessions[n]);
                     table.clear(n);
                 }
                 answered
             }
         };
+        // The buffer went under a copy: that session ends and nothing else.
+        if backing.lost()
+            && let Some(n) = mine
+        {
+            close_session(&mut backing, &mut sessions[n]);
+            table.clear(n);
+            (label, words) = (answer::GONE, [0; 4]);
+        }
         finish(answer_slot, label, words, None);
     }
 }
@@ -514,17 +889,18 @@ fn finish(answer_slot: u64, label: u32, words: [u64; 4], grant: Option<u16>) {
     }
 }
 
-fn close_session(buffers: Buffers, session: &mut Option<Session>) {
+fn close_session(backing: &mut impl Backing, session: &mut Option<Session>) {
     let Some(old) = session.take() else {
         return;
     };
-    let _ = dma_unmap(buffers.space, old.iova);
+    backing.detach(old.place);
     let _ = delete(old.slot);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn open_session(
-    buffers: Buffers,
+    backing: &mut impl Backing,
+    base: usize,
     session: &mut Option<Session>,
     place: usize,
     brought: u16,
@@ -541,15 +917,15 @@ fn open_session(
         return reply_of(Status::Invalid);
     }
     // This session's own window, which no other session's reaches.
-    let at = buffers.at + window_offset(place);
-    let iova = buffers.iova + window_offset(place) as u64;
+    let at = base + place * backing.stride();
     if map(slot, at).is_err() {
         let _ = delete(slot);
         return reply_of(Status::Invalid);
     }
     // The object must hold the pages the client claims: a transfer past its end
     // would be a DMA the window does not cover, and a device fault that retires
-    // the driver for every client. The mapping is the object's pages and nothing
+    // the driver for every client (a copying driver would lose the session in
+    // the middle of a transfer). The mapping is the object's pages and nothing
     // after them, so the last claimed byte is there or it faults, guarded.
     let mut last = [0u8; 1];
     // SAFETY: `at + bytes - 1` is in the stride of this place, which nothing
@@ -557,11 +933,11 @@ fn open_session(
     // (a fault is the answer, not an end of this program). `bytes` is at least
     // one page (`admit`).
     let held = guarded_copy && unsafe { guarded::copy_in((at + bytes as usize - 1) as *const u8, &mut last) }.is_ok();
-    if !held || dma_map(buffers.space, slot, iova, true).is_err() {
+    if !held || !backing.attach(slot, place, at, bytes, last[0]) {
         let _ = delete(slot);
         return reply_of(Status::Invalid);
     }
-    *session = Some(Session { bytes, at, iova, slot, badge, range_start: 0, range_blocks: blocks, range_write: write });
+    *session = Some(Session { bytes, at, place, slot, badge, range_start: 0, range_blocks: blocks, range_write: write });
     reply_of(Status::Ok)
 }
 
@@ -597,13 +973,13 @@ fn info_answer(session: Option<&Session>, info: &Info, guarded_copy: bool) -> ((
 /// The second value is whether to close the caller's session.
 #[allow(clippy::too_many_arguments)]
 fn vector(
-    device: &mut impl Device,
+    backing: &mut impl Backing,
     gone: &mut bool,
+    left: &mut bool,
     session: Option<&Session>,
     limits: &Limits,
     roots: &Roots,
     shift: &Option<Presented>,
-    iova: u64,
     write: bool,
     count: u64,
     guarded_copy: bool,
@@ -644,11 +1020,12 @@ fn vector(
     if *gone {
         return (reply_of(Status::Gone), false);
     }
-    let mut parts = [Part::default(); nacre_blk::MAX_EXTENTS];
+    let window = Window { place: session.place, at: session.at, bytes: session.bytes };
+    let mut parts = [backing.part(window, 0, 0, 0); nacre_blk::MAX_EXTENTS];
     for ((part, extent), block) in parts.iter_mut().zip(plan.list()).zip(absolute) {
-        *part = Part { iova: iova + extent.offset, block, bytes: extent.bytes };
+        *part = backing.part(window, extent.offset, block, extent.bytes);
     }
-    let (index, (label, mut words)) = match device.many(write, &parts[..plan.len]) {
+    let (index, (label, mut words)) = match backing.many(window, write, &parts[..plan.len]) {
         Batch::Done => return (reply_of(Status::Ok), false),
         // `AGAIN`, not `TIMEOUT`: the device is fine, the client sends the rest.
         Batch::Stopped(index) => (index, (answer::AGAIN, [0; 4])),
@@ -661,6 +1038,10 @@ fn vector(
                 *gone = true;
                 (answer::TIMEOUT, [0; 4])
             }
+            Outcome::Gone => {
+                *left = true;
+                reply_of(Status::Gone)
+            }
         }),
     };
     words[1] = index as u64;
@@ -669,7 +1050,7 @@ fn vector(
 
 /// Posts a request the loop admitted against the caller's own session, so
 /// `bytes` is within its window.
-fn transfer(gone: &mut bool, block: u64, post: impl FnOnce() -> Outcome) -> (u32, [u64; 4]) {
+fn transfer(gone: &mut bool, left: &mut bool, block: u64, post: impl FnOnce() -> Outcome) -> (u32, [u64; 4]) {
     if *gone {
         return reply_of(Status::Gone);
     }
@@ -682,6 +1063,10 @@ fn transfer(gone: &mut bool, block: u64, post: impl FnOnce() -> Outcome) -> (u32
         Outcome::Dead => {
             *gone = true;
             (answer::TIMEOUT, [0; 4])
+        }
+        Outcome::Gone => {
+            *left = true;
+            reply_of(Status::Gone)
         }
     }
 }

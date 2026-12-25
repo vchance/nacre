@@ -192,6 +192,9 @@ ZERO_WINDOW = (LAPTOP_NACRE[0], 65536)
 # The revision the bench kernels name in the report file they write.
 BENCH_REV = "matrix"
 NVME_KERNELS = {
+    # Not an NVMe kernel: the `block` kernel whose root task tests the block
+    # session of a driver with no DMA space on a RAM disk (`x86-ramdisk`).
+    "ramdisk": ("ramdisk-test", {}),
     "write": ("nvme-write", NVME_GATE),
     "laptop": ("nvme-write", dict(NVME_GATE, NACRE_NVME_FIRST=str(LAPTOP_NACRE[0]), NACRE_NVME_COUNT=str(LAPTOP_NACRE[1]))),
     "zero": ("nvme-zero", dict(NVME_GATE, NACRE_NVME_FIRST=str(ZERO_WINDOW[0]), NACRE_NVME_COUNT=str(ZERO_WINDOW[1]))),
@@ -901,6 +904,16 @@ def block_machine():
             command += ["-drive", f"if=none,id=disk,format=raw,snapshot=on,file={DISK}"]
         command.append(arg)
     return dict(machine, command=command, variants=False, block=True)
+
+
+def ramdisk_machine():
+    """`q35` with no disk: the `ramdisk-test` kernel, where the root task is the
+    client of a RAM disk served by `blockserve::serve_copying`."""
+    machine = x86("x86-ramdisk", 1, note="the copying block session on a RAM disk")
+    command = [a.replace(STICK, nvme_file(STICK, "ramdisk")) for a in machine["command"]]
+    assert command != machine["command"]
+    return dict(machine, command=command, variants=False, block=True, kernel="ramdisk",
+                expect=("root: the RAM disk's copying session behaved",))
 
 
 def restart_machine(stale=False):
@@ -4813,6 +4826,8 @@ def run(machine, attempt, timeout):
         problems = check_shell(text, problem, machine)
     elif machine.get("scale"):
         problems = check_scale(text, machine["cores"])
+    elif machine.get("kernel") == "ramdisk":
+        problems = expect_lines(text, machine["expect"])
     elif machine.get("block"):
         problems = check_block(text, 1, machine.get("nvme", False), machine.get("layout", SMALL))
         problems += expect_lines(text, machine.get("expect", ()))
@@ -4858,7 +4873,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
                   usb_machine("x86-usb-list-nec", "nec-usb-xhci", "the same on QEMU's NEC controller"),
