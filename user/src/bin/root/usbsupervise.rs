@@ -486,9 +486,10 @@ impl Held<'_> {
                 self.connection = stick.connection;
                 self.drove = true;
                 if self.test.is_none() && !self.tested {
+                    // Once, whatever it comes to.
+                    self.tested = true;
                     match disk::test(self.boot, xhci)? {
                         Some(running) => {
-                            self.tested = true;
                             domain_notify(running.domain, note, BIT_DISK)
                                 .map_err(|_| "could not ask to be told of usbdisk's end")?;
                             *disk = Disk::Running(running);

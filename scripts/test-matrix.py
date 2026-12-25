@@ -2273,7 +2273,8 @@ def run_usb_disk(machine, name, log, timeout):
                     found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
                     if len(found) >= count:
                         return found
-                    stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk): WRONG.*$", text, re.MULTILINE)
+                    stop = PANIC.search(text) or re.search(
+                        r"^((root|xhci|usbdisk): WRONG|root: usbdisk: CHECK FAILED).*$", text, re.MULTILINE)
                     if stop or process.poll() is not None or time.monotonic() > deadline:
                         raise OSError(f"no '{pattern}' ({stop.group(0) if stop else 'ended or out of time'})")
                     time.sleep(0.05)
@@ -2355,8 +2356,9 @@ USB_SERVED = r"^root: usb: port 2: the stick is served, \d+ blocks, (\d+) ms aft
 
 
 def usb_restart_machine(what, note):
-    """`usb_disk_machine` with `what` done to it: `cycle` and `empty` with the
-    ordinary kernel, `kill`, `hang`, `halt` and `off` with the restart test's."""
+    """`usb_disk_machine` with `what` done to it: `cycle`, `empty` and `error`
+    with the ordinary kernel, `kill`, `hang`, `halt` and `off` with the restart
+    test's."""
     machine = usb_disk_machine(f"x86-usb-{what}", "qemu-xhci", note, pull=what == "cycle")
     machine.update(runner=run_usb_restart, what=what)
     return machine
@@ -2384,6 +2386,12 @@ def run_usb_restart(machine, name, log, timeout):
     with open(image, "wb") as f:
         f.write(content)
     command += ["-blockdev", f"driver=file,node-name=disk,filename={image}"]
+    if what == "error":
+        # A copy of the disk, one sector of which cannot be read.
+        shutil.copyfile(image, image + ".bad")
+        command += ["-blockdev", f"driver=blkdebug,node-name=bad,image.driver=file,image.filename={image}.bad,"
+                                 "inject-error.0.event=none,inject-error.0.iotype=read,inject-error.0.sector=1234,"
+                                 "inject-error.0.errno=5"]
     if what == "cycle":
         command += ["-blockdev", f"driver=null-co,node-name=large,size={1 << 30},read-zeroes=on"]
     command += ["-device", f"usb-storage,id=o1,drive=other,bus=usb.0,port=1,pcap={unnamed}"]
@@ -2404,8 +2412,11 @@ def run_usb_restart(machine, name, log, timeout):
                     found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
                     if len(found) >= count:
                         return found
-                    stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk): (usb: test: )?WRONG.*$", text,
-                                                           re.MULTILINE)
+                    wrong = r"^(root|xhci|usbdisk): (usb: test: )?WRONG"
+                    # The line with a bad sector wants the check to fail.
+                    if what != "error":
+                        wrong += r"|^root: usbdisk: CHECK FAILED"
+                    stop = PANIC.search(text) or re.search(f"({wrong}).*$", text, re.MULTILINE)
                     if stop or process.poll() is not None or time.monotonic() > deadline:
                         raise OSError(f"no '{pattern}' ({stop.group(0) if stop else 'ended or out of time'})")
                     time.sleep(0.05)
@@ -2421,7 +2432,7 @@ def run_usb_restart(machine, name, log, timeout):
                 until(r"^root: usbdisk: ended with the stick gone$")
                 until(USB_GONE)
                 served = 0
-                for n in range(2, 12):
+                for n in range(2, 22):
                     before = len(until(USB_LISTED_STICK))
                     plug(n, "large")
                     until(USB_LISTED_STICK, before + 1)
@@ -2434,7 +2445,7 @@ def run_usb_restart(machine, name, log, timeout):
                     monitor.command(f"device_del s{n}")
                     until(USB_GONE, n)
                     time.sleep(0.3)
-                plug(12, "large")
+                plug(22, "large")
                 until(USB_SERVED, served + 1)
                 until(r"^root: usbdisk: a stick served again was read at 4 places$", served + 1)
                 until(r"xhci idle: .*$")
@@ -2444,9 +2455,23 @@ def run_usb_restart(machine, name, log, timeout):
                 until(USB_GONE)
                 time.sleep(0.5)
                 plug(2, "disk")
+                until(r"^root: usbdisk: a stick served again was read at 4 places$")
+            elif what == "error":
                 until(r"^root: usbdisk: done$")
+                monitor.command("device_del s1")
+                until(r"^root: usbdisk: ended with the stick gone$")
+                until(USB_GONE)
+                plug(2, "bad")
+                until(r"^root: usbdisk: CHECK FAILED: a read of a stick served again$")
+                monitor.command("device_del s2")
+                until(USB_GONE, 2)
+                # USB goes on: the next stick is served and read.
+                plug(3, "disk")
+                until(r"^root: usbdisk: a stick served again was read at 4 places$")
             elif what == "off":
                 until(r"^root: usb: port 2: turned off: .*$")
+                # A new `xhci` is told of it, with the stick still in.
+                until(r"^root: usb: test: a new xhci has the port off$")
                 monitor.command("device_del s1")
                 # An off port is taken up again after it was empty three seconds.
                 time.sleep(4)
@@ -5708,8 +5733,9 @@ def main():
                   usb_disk_machine("x86-usb-read", "qemu-xhci", "a USB stick read whole and at its end; another never driven"),
                   usb_disk_machine("x86-usb-read-nec", "nec-usb-xhci", "the same on QEMU's NEC controller"),
                   usb_disk_machine("x86-usb-pull", "qemu-xhci", "a stick pulled in the middle of a read", pull=True),
-                  usb_restart_machine("cycle", "a stick pulled and put back ten times"),
+                  usb_restart_machine("cycle", "a stick pulled and put back twenty times"),
                   usb_restart_machine("empty", "a drive with no disc costs only itself"),
+                  usb_restart_machine("error", "a stick with a sector that cannot be read costs only its check"),
                   usb_restart_machine("kill", "xhci and usbdisk ended by the seed"),
                   usb_restart_machine("hang", "xhci and usbdisk hang, and are started again"),
                   usb_restart_machine("halt", "a halted controller, and one that does not halt"),

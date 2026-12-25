@@ -267,21 +267,31 @@ and the root task's test of one stick (`user/src/bin/root/usbdisk.rs`).
 The root task supervises `xhci` and `usbdisk` (`user/src/bin/root/usbsupervise.rs`), with the policy of
 `nacre_supervise`: started again at once, then after 100 ms doubling to 10 s, five times in ten minutes.
 
-- **`xhci` ends or does not answer** `STATS` (asked every 3 s; it also looks at the controller's status then): it is
-  reaped, its budget and with it its DMA space destroyed, then `usbdisk`, which is not counted against its own
-  limit unless the controller ended with new DMA faults. After the limit USB is off until the next boot. A
-  controller that did not halt within 100 ms is not given to another instance.
-- **`usbdisk` ends or says nothing** for two looks: unbound (`UNBIND` now answers `AGAIN` until the session is
-  released), ended, started again. After the limit the port is turned off (`PORT_OFF`), until the stick is taken
-  out, the port has been empty for 3 s, and one is put in.
-- **A stick that cannot be served** (an empty drive) is left alone until it is listed anew.
+- **`xhci` ends or does not answer** `STATS` (asked every 3 s, the first time after its first sign of life or
+  10 s; it also looks at the controller's status then): it is reaped, its budget and with it its DMA space
+  destroyed, then `usbdisk`, which is not counted against its own limit unless the controller ended with new DMA
+  faults. After the limit USB is off until the next boot. A controller that did not halt within 100 ms is not given
+  to another instance. A slot the controller will not disable ends `xhci`, so that the next instance resets it.
+- **`usbdisk` ends, says nothing for two looks, does not start or cannot serve**: unbound (`UNBIND` answers `AGAIN`
+  until the session is released), ended, started again. After the limit the port is turned off (`PORT_OFF`), until
+  the stick is taken out, the port has been empty for 3 s, and one is put in.
+- **What a failure is counted against** (`supervise/src/usbstick.rs`): the port's connection, which the list names.
+  A device reset gets a new generation on the same connection, and keeps its record; a new connection starts clean.
+- **DMA faults**: the third time in 10 minutes that `xhci` ends with new ones while a stick was driven, the port is
+  turned off, before the limit of `xhci` is reached.
+- **Only the root task's own calls end USB.** A check of a stick that fails (a sector that cannot be read,
+  contents that are not the test's) is printed as `CHECK FAILED` and the root task goes on.
 - **The pools are `xhci`'s.** A class driver can drop its own mapping and nothing else, so no transfer is left
   writing to memory that is gone. `xhci` pays for them: 256 KiB a session, and an ended session's until the class
   driver's capabilities are gone.
 - **A port's failures** (five in 60 s, 5.1): a device that was listed for 2 s and left is not one, or ten pulls
   would turn the port off.
-- Boot lines (daily): `x86-usb-cycle`, `-empty`, `-kill`, `-hang`, `-halt`, `-off`; the last four in the kernel
+- Boot lines (daily): `x86-usb-cycle`, `-empty`, `-kill`, `-hang`, `-halt`, `-off`, `-error`; `kill`, `hang`, `halt` and `off` in the kernel
   `usb-restart-test`, whose boot options name the test (`usb-test=`, `kill-seed=`, `service-kills=`).
+
+**For later, before USB shares a kernel with the shell:** USB's supervision blocks its thread of the root task,
+so it needs a thread of its own there; and the test of the first stick (`user/src/bin/root/usbdisk.rs`, a test
+kernel's) must leave the supervisor's path.
 
 ## 5. Security
 
@@ -296,7 +306,7 @@ A USB device cannot do DMA. It answers, late, wrongly or not at all.
 | More data than asked | The controller stops at the buffer's end and reports babble (4.10.2.4) |
 | Less data than asked | `DONE` gives the bytes moved. The rest of the buffer is never passed on as data |
 | Silence | Every transfer has a time limit (6.3) |
-| Leaves and returns without end | Five failures or returns in 60 s turn the port off until the next boot, or until the owner says so. It does not restart `xhci` |
+| Leaves and returns without end | The port is turned off, until it has been empty for 3 s and something is connected again. Five failures in 60 s do it: a departure within 2 s of being listed, a failed enumeration, a reset by `xhci`. So do 30 connections listed in 10 minutes, for a device that stays a little longer each time. It does not restart `xhci` |
 | A name with control characters | Strings are printed as plain ASCII, 32 characters at most, and decide nothing |
 | A capacity that changes, or wrong data | The stick is not trusted by its readers. `fat` and `gpt` already take hostile input |
 
