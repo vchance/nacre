@@ -21,6 +21,7 @@ nacre-fs = { path = "../fs" }
 nacre-net = { path = "../net" }
 nacre-virtio = { path = "../virtio" }
 nacre-blk = { path = "../blk" }
+nacre-igb = { path = "../igb" }
 
 [[bin]]
 name = "blk_vector"
@@ -53,6 +54,13 @@ bench = false
 [[bin]]
 name = "fs"
 path = "fuzz_targets/fs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "igb_ring"
+path = "fuzz_targets/igb_ring.rs"
 test = false
 doc = false
 bench = false

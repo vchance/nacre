@@ -183,10 +183,18 @@ dependencies = [
  "nacre-blk",
  "nacre-core",
  "nacre-fs",
+ "nacre-igb",
  "nacre-net",
  "nacre-virtio",
  "pci",
  "ring",
+]
+
+[[package]]
+name = "nacre-igb"
+version = "0.1.0"
+dependencies = [
+ "nacre-virtio",
 ]
 
 [[package]]
