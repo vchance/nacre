@@ -282,6 +282,14 @@ pub mod usb {
     pub const SERVICE: u64 = 2;
     pub const BELL: u64 = 3;
     pub const CHANGED: u64 = 4;
+    /// Signals the same notification as [`CHANGED`], with [`BIT_STUCK`]: the
+    /// controller did not halt.
+    pub const GIVE_UP: u64 = 5;
+
+    /// The argument is the BAR's size in pages, below this bit; this bit, in
+    /// the kernel `usb-restart-test` alone, makes the driver take the
+    /// controller for one that does not halt.
+    pub const PRETEND_STUCK: u64 = 1 << 32;
 
     /// The argument is the BAR's size in pages.
     ///
@@ -292,10 +300,17 @@ pub mod usb {
     /// the driver ended.
     pub const BIT_CHANGED: u64 = 1;
     pub const BIT_ENDED: u64 = 2;
+    /// The controller did not halt within 100 ms: it is not to be given to
+    /// another driver (design 6.3).
+    pub const BIT_STUCK: u64 = 4;
+    /// The root task's own: a `usbdisk` ended, and its test's client says
+    /// something.
+    pub const BIT_DISK: u64 = 8;
 
     /// `LIST`, unbadged: word 0 is the record wanted, from 0. The answer is
     /// `OK` with a [`Record`], or `END` with only the list's sequence number
-    /// (word 2) when there is no such record.
+    /// (word 2) and, in word 0, the ports that are turned off (bit `p - 1`
+    /// for port `p`, the first 64) when there is no such record.
     pub const LIST: u32 = 1;
     /// `STATS`, unbadged: answered `OK` with what `xhci` has done since it
     /// started: word 0 the times it woke, word 1 the nanoseconds it was
@@ -311,21 +326,32 @@ pub mod usb {
     /// `GONE` for a device that is not there.
     pub const BIND: u32 = 3;
     /// `UNBIND`, unbadged: word 0 is the badge. The session is closed and its
-    /// place freed once the controller is done with its memory. `OK`.
+    /// place freed once the controller is done with its memory: `OK` when
+    /// that is so, `AGAIN` until then.
     pub const UNBIND: u32 = 4;
-    // `PORT_OFF` comes with removal (stage U6).
+    /// `PORT_OFF`, unbadged: word 0 is the port. Its device goes, and the
+    /// port stays off until a new connection after it has been empty for a
+    /// few seconds. `OK`, or `BAD` for no such port.
+    pub const PORT_OFF: u32 = 6;
+    /// Only the kernel `usb-restart-test` answers it, by never answering
+    /// anything again: a hang, for the root task to notice.
+    pub const HANG: u32 = 100;
 
     /// `ATTACH`, on the badge `BIND` named, after a signal of the doorbell:
     /// words 0 to 2 are [`RING_PAGES`], [`POOL_PAGES`] and [`POOL_PAGES`],
     /// and the capabilities are the ring's memory (laid out by the caller with
-    /// `ring::init`, [`SUBMIT`] and [`COMPLETE`]), the pool the device writes,
-    /// the pool it reads, and a signal of the caller's own notification.
+    /// `ring::init`, [`SUBMIT`] and [`COMPLETE`]) and a signal of the caller's
+    /// own notification. The pools are `xhci`'s own memory, so that a class
+    /// driver cannot take from under the controller what a transfer is writing:
+    /// the answer lends the one the device writes (to be read) and the one it
+    /// reads, which the caller maps.
     /// `OK`: word 0 is the interface, the bulk in address, the bulk out
     /// address and the speed (as in [`Record`]), a byte each; word 1 the two
-    /// packet sizes, 16 bits each. `AGAIN`: the grant was used before (the
-    /// device is being reset and will come under a new generation) or another
-    /// session of the device is open: bind again later. `GONE`: the device
-    /// left. `BAD`: refused.
+    /// packet sizes, 16 bits each; the capabilities are the two pools.
+    /// `AGAIN`: the grant was used before (the device is being reset and will
+    /// come under a new generation) or another session of the device is open:
+    /// bind again later. `GONE`: the device left. `FULL`: no memory for the
+    /// pools yet. `BAD`: refused.
     pub const ATTACH: u32 = 5;
 
     pub const OK: u32 = 0;
@@ -412,6 +438,13 @@ pub mod usb {
         pub const XHCI: u64 = 1;
         pub const DOORBELL: u64 = 2;
         pub const REPORT: u64 = 3;
+        /// A notification it signals at least once a second while it runs: a
+        /// `usbdisk` that does not is hung.
+        pub const ALIVE: u64 = 4;
+        /// The argument is the interface, below this bit; this bit, in the
+        /// kernel `usb-restart-test` alone, makes the driver hang after it
+        /// has served some reads.
+        pub const HANG_LATER: u64 = 1 << 16;
         /// Its report, one call: `READY` (words: blocks, block size), `AGAIN`
         /// (bind again later), `FAILED` (word 0: which step).
         pub const READY: u32 = 1;
@@ -458,6 +491,10 @@ pub mod usb {
         pub sequence: u64,
         /// Descriptor faults of the device.
         pub faults: u16,
+        /// The port's connections since the controller's driver started: a
+        /// device under a new generation on the same one was reset, not taken
+        /// out.
+        pub connection: u32,
     }
 
     impl Record {
@@ -476,7 +513,7 @@ pub mod usb {
                     | c << 48
                     | u64::from(self.configuration) << 56,
                 self.sequence,
-                u64::from(self.faults),
+                u64::from(self.faults) | u64::from(self.connection) << 16,
             ]
         }
 
@@ -493,6 +530,7 @@ pub mod usb {
                 configuration: (w[1] >> 56) as u8,
                 sequence: w[2],
                 faults: w[3] as u16,
+                connection: (w[3] >> 16) as u32,
             }
         }
     }

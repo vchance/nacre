@@ -28,12 +28,12 @@ use core::sync::atomic::{compiler_fence, Ordering};
 use nacre_usb::bind::{Kind, Named, Outcome, Why};
 use nacre_usb::Speed;
 use nacre_xhci::{
-    halt, hand_off, probe, reset, start, Bus, BusEvent, Caps, DeviceId, DeviceInfo, HandOff, Hw, Reset, Store,
+    halt, hand_off, probe, reset, start, Bus, BusEvent, Caps, DeviceId, DeviceInfo, Failed, HandOff, Hw, Reset, Store,
     BUS_MEMORY_BYTES, MAX_DEVICES, PAGE_BYTES,
 };
 use user::link::usb::{
     doorbell_bit, unmapped_bit, verdict, Record, ATTACH, BAD, BAR, BELL, BIND, BIT_CALL, BIT_INTERRUPT, CHANGED, END,
-    FUNCTION, LIST, OK, SERVICE, SESSIONS, STATS, UNBIND,
+    FUNCTION, GIVE_UP, LIST, OK, PORT_OFF, PRETEND_STUCK, SERVICE, SESSIONS, STATS, UNBIND,
 };
 use user::sync::Mutex;
 use user::window::Mapped;
@@ -79,7 +79,7 @@ const LOG_NS: u64 = 60_000_000_000;
 static STORE: Mutex<Store> = Mutex::new(Store::new());
 
 fn main(argument: usize) {
-    for slot in [FUNCTION, BAR, SERVICE, BELL, CHANGED] {
+    for slot in [FUNCTION, BAR, SERVICE, BELL, CHANGED, GIVE_UP] {
         slots::reserve(slot);
     }
     if let Err(what) = run(argument) {
@@ -191,7 +191,16 @@ impl Hw for Machine {
     }
 }
 
-fn run(pages: usize) -> Result<(), &'static str> {
+/// The controller did not halt: the root task is not to start a driver on it
+/// again.
+fn stuck() {
+    println!("xhci: the controller did not halt within 100 ms; it is not to be used again");
+    let _ = signal(GIVE_UP);
+}
+
+fn run(argument: usize) -> Result<(), &'static str> {
+    let pages = argument & (PRETEND_STUCK as usize - 1);
+    let pretend_stuck = cfg!(feature = "usb-crash-test") && argument as u64 & PRETEND_STUCK != 0;
     let bytes = pages.checked_mul(PAGE).filter(|&n| n != 0 && n <= BAR_MOST).ok_or("the BAR's size is refused")?;
     map(BAR, BAR_AT).map_err(|_| "could not map the BAR")?;
     // SAFETY: `BAR` is the function's whole BAR of `bytes` (the root task takes
@@ -220,7 +229,14 @@ fn run(pages: usize) -> Result<(), &'static str> {
         }
     };
     let hand = hand_off(&mut machine, &caps).map_err(failed("the hand-off"))?;
-    let halted = halt(&mut machine, &caps).map_err(failed("the halt"))?;
+    let halted = match halt(&mut machine, &caps) {
+        Ok(_) if pretend_stuck => Err(Failed::NotHalted),
+        other => other,
+    };
+    if halted == Err(Failed::NotHalted) {
+        stuck();
+    }
+    let halted = halted.map_err(failed("the halt"))?;
     let reset = reset(&mut machine, &caps, halted).map_err(failed("the reset"))?;
     println!(
         "xhci: version {:x}.{:02x}, {} ports, {} slots, {} scratchpads, contexts of {} bytes; {}",
@@ -275,8 +291,8 @@ fn run(pages: usize) -> Result<(), &'static str> {
     })();
     // A controller that was given up is halted if it will be; then its bus
     // mastering goes, whether it halted or not.
-    if result.is_err() {
-        let _ = halt(&mut machine, &caps);
+    if result.is_err() && halt(&mut machine, &caps) == Err(Failed::NotHalted) {
+        stuck();
     }
     if delete(space).is_err() {
         println!("xhci: WRONG, could not delete the DMA space");
@@ -358,6 +374,8 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
     // Calls were left over from the last pass.
     let mut backlog = false;
     let mut sessions = Sessions::new(space, BELL);
+    // The first sign of life: the root task asks nothing before it.
+    let _ = signal(CHANGED);
     loop {
         let more = due && {
             let mut changed = false;
@@ -365,20 +383,40 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
                 BusEvent::Added(_) | BusEvent::Removed(_) => changed = true,
                 BusEvent::Failed { port, why } => log.line(format_args!("port {port}: no device listed: {why:?}")),
                 BusEvent::PortOff(port) => {
-                    log.line(format_args!("port {port}: turned off, five failures or returns in a minute"));
+                    log.line(format_args!(
+                        "port {port}: turned off after too many failures or returns; take the device out, \
+                         wait a few seconds and put it back to try again"
+                    ));
+                    changed = true;
+                }
+                BusEvent::PortOn(port) => {
+                    log.line(format_args!("port {port}: connected again; the port is on"));
                     changed = true;
                 }
                 event @ (BusEvent::Done { .. } | BusEvent::SessionGone(_) | BusEvent::Released(_)) => {
                     sessions.event(event)
                 }
             });
+            // A slot the controller will not disable keeps its memory until the
+            // controller is reset, which is the next instance's start.
+            let again = match again {
+                Ok(again) if !bus.quarantined() => Ok(again),
+                Ok(_) => Err(None),
+                Err(dead) => Err(Some(dead)),
+            };
             let again = match again {
                 Ok(again) => again,
                 Err(dead) => {
-                    println!("xhci: the controller is given up: {dead:?}");
-                    let stopped = bus.abandon(|_| {});
-                    if let Ok(halted) = halt(machine, caps) {
-                        stopped.release(&halted, |_| {});
+                    match dead {
+                        Some(dead) => println!("xhci: the controller is given up: {dead:?}"),
+                        None => println!("xhci: a slot could not be disabled; ending, to have the controller reset"),
+                    }
+                    // Its class drivers are told, with what they asked.
+                    let stopped = bus.abandon(|event| sessions.event(event));
+                    match halt(machine, caps) {
+                        Ok(halted) => stopped.release(&halted, |_| {}),
+                        Err(Failed::NotHalted) => stuck(),
+                        Err(_) => {}
                     }
                     return Err("ending");
                 }
@@ -451,15 +489,25 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
         for n in (0..SESSIONS).filter(|&n| !sessions.awaits(n)) {
             owed &= !doorbell_bit(n);
         }
+        let mut asked = Asked::default();
         if owed != 0 || backlog {
-            backlog = answer_calls(&mut bus, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed);
+            backlog =
+                answer_calls(&mut bus, machine, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed, &mut asked);
+            if let Some(port) = asked.off {
+                log.line(format_args!("port {port}: turned off by the system; it is on again after a new connection"));
+                sequence += 1;
+                let _ = signal(CHANGED);
+            }
             // A class driver that rang and did not call.
             if clock().saturating_sub(owed_since) > OWED_MOST_NS {
                 owed &= BIT_CALL;
             }
         }
         // Without a message the timer is the interrupt.
+        // A `STATS` looks at the controller's status too: one that has stopped
+        // sends nothing.
         due = more
+            || asked.status
             || bits & BIT_INTERRUPT != 0
             || interrupt.is_none()
             || bus.next_deadline().is_some_and(|at| at <= clock());
@@ -470,17 +518,27 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
 /// looked at again: a caller that calls without pause holds nothing else up.
 const CALLS_A_PASS: usize = 8;
 
+/// What the calls asked beyond their answers.
+#[derive(Default)]
+struct Asked {
+    status: bool,
+    off: Option<u8>,
+}
+
 /// Takes the calls that have come, which doorbells announced, and answers
 /// [`CALLS_A_PASS`] of them, clearing what of `owed` they were. Whether more
 /// may be waiting.
+#[allow(clippy::too_many_arguments)]
 fn answer_calls(
     bus: &mut Bus<'_>,
+    machine: &mut Machine,
     sessions: &mut Sessions,
     answer: u64,
     sequence: u64,
     stats: &Stats,
     left_out: u64,
     owed: &mut u64,
+    asked: &mut Asked,
 ) -> bool {
     for _ in 0..CALLS_A_PASS {
         // A deadline that has passed takes a waiting caller and waits for none.
@@ -489,16 +547,34 @@ fn answer_calls(
         };
         let m = got.message;
         let attaching = m.label == ATTACH && got.badge != 0;
+        #[cfg(feature = "usb-crash-test")]
+        if got.badge == 0 && m.label == user::link::usb::HANG {
+            println!("xhci: hanging, as the test asks");
+            loop {
+                machine.idle(u64::MAX, u32::MAX);
+            }
+        }
         let said = match (got.badge, m.label) {
             (0, LIST) => match record(bus, m.words[0], sequence) {
                 Some(record) => Message::new(OK, record.words()),
-                None => Message::new(END, [0, 0, sequence, 0]),
+                None => {
+                    let off = (1..=64u8).filter(|&p| bus.port_is_off(p)).fold(0u64, |m, p| m | 1 << (p - 1));
+                    Message::new(END, [off, 0, sequence, 0])
+                }
             },
             (0, STATS) => {
+                asked.status = true;
                 let faults = dma_info(FUNCTION).map_or(u64::MAX, |(_, faults, _)| faults);
                 let busy = stats.busy + clock().saturating_sub(stats.awake);
                 Message::new(OK, [stats.wakes, busy, faults, left_out])
             }
+            (0, PORT_OFF) => match u8::try_from(m.words[0]) {
+                Ok(port) if bus.port_off(machine, port) => {
+                    asked.off = Some(port);
+                    Message::new(OK, [0; 4])
+                }
+                _ => Message::new(BAD, [0; 4]),
+            },
             (0, BIND) => sessions.bind(bus, m.words),
             (0, UNBIND) => sessions.unbind(bus, m.words[0]),
             (badge, ATTACH) if badge != 0 => match sessions.place_of(badge) {
@@ -524,8 +600,11 @@ fn answer_calls(
         if got.badge == 0 {
             *owed &= !BIT_CALL;
         }
-        if m.called() {
-            let _ = reply(answer, &said);
+        // An answer that the caller did not get leaves what it lends here.
+        if !m.called() || reply(answer, &said).is_err() {
+            for slot in said.slots.into_iter().filter(|&s| s != NO_SLOT) {
+                let _ = delete(u64::from(slot));
+            }
         }
     }
     true
@@ -562,6 +641,7 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
             configuration: info.configuration,
             sequence,
             faults: info.faults,
+            connection: bus.connections(id.port),
             verdict: verdict::NONE,
             interface: 0,
         };

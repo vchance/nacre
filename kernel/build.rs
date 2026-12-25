@@ -79,6 +79,10 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if env::var_os("CARGO_FEATURE_SHELL_NET_CRASH").is_some() {
         features.extend(["--features", "net-crash-test"]);
     }
+    // The test kernel whose USB programs hang when asked: in no other build.
+    if env::var_os("CARGO_FEATURE_USB_RESTART_TEST").is_some() {
+        features.extend(["--features", "usb-crash-test"]);
+    }
     // The write build of the USB stack: `usbfat` is built in no other
     // (docs/design-usb.md stage U8).
     let usb_write = env::var_os("CARGO_FEATURE_USB_WRITE").is_some();
@@ -137,6 +141,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         "gpt",
         "store",
         "report",
+        "usb",
+        "usbstor",
+        "xhci",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
     }
