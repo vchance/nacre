@@ -51,12 +51,14 @@ const SHARED_IOVA: u64 = 0x1000_0000;
 const SCRATCH_IOVA: u64 = 0x2000_0000;
 /// The most of a BAR that is taken: real controllers have 64 KiB or less.
 const BAR_MOST: usize = 1 << 20;
-/// How long a call of the root task may take to arrive after its doorbell: it
-/// makes the call next, but may not be running.
-const CALL_NS: u64 = 1_000_000_000;
+/// While the call that a doorbell announced has not come, it is looked for this
+/// often: the root task makes it next, but may not be running.
+const OWED_NS: u64 = 10_000_000;
 /// Without a message interrupt the event ring is looked at this often.
 const POLL_NS: u64 = 20_000_000;
-/// Passes in a row that asked not to sleep before one is made to.
+/// After this many passes in a row with nothing to sleep for, each further one
+/// sleeps 1 ms all the same, so that work or a deadline that never ends takes
+/// part of a core and not all of it.
 const EAGER_MOST: u32 = 64;
 /// Lines that the controller and the devices can cause, in each [`LOG_NS`].
 const LOG_LINES: u32 = 16;
@@ -336,6 +338,8 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
     // crate asks: a call of the root task moves nothing. The first look at
     // the ports is due at once.
     let mut due = true;
+    // A doorbell has rung and its call has not been taken.
+    let mut owed = false;
     loop {
         let more = due && {
             let mut changed = false;
@@ -383,11 +387,18 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
         if interrupt.is_none() {
             deadline = deadline.min(now.saturating_add(POLL_NS));
         }
+        if owed {
+            deadline = deadline.min(now.saturating_add(OWED_NS));
+        }
         let asleep = deadline > now;
         if asleep {
             stats.busy += now.saturating_sub(stats.awake);
         }
-        let bits = wait_until(BELL, 0, deadline).unwrap_or(0);
+        let bits = match wait_until(BELL, 0, deadline) {
+            Ok(bits) => bits,
+            Err(user::Error::TimedOut) => 0,
+            Err(_) => return Err("could not wait for the interrupt"),
+        };
         if asleep {
             stats.awake = clock();
             stats.wakes += 1;
@@ -398,8 +409,9 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
             // Before the ring is looked at again.
             let _ = interrupt_ack(interrupt);
         }
-        if bits & BIT_CALL != 0 {
-            answer_call(&bus, answer, sequence, &stats, log.left_out);
+        owed |= bits & BIT_CALL != 0;
+        if owed {
+            owed = !answer_call(&bus, answer, sequence, &stats, log.left_out);
         }
         // Without a message the timer is the interrupt.
         due = more
@@ -409,10 +421,12 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
     }
 }
 
-/// Takes the root task's call, which its doorbell announced, and answers it.
-fn answer_call(bus: &Bus<'_>, answer: u64, sequence: u64, stats: &Stats, left_out: u64) {
-    let Ok(got) = receive(SERVICE, answer, 0, clock().saturating_add(CALL_NS)) else {
-        return;
+/// Takes the root task's call, which its doorbell announced, if it has come,
+/// and answers it.
+fn answer_call(bus: &Bus<'_>, answer: u64, sequence: u64, stats: &Stats, left_out: u64) -> bool {
+    // A deadline that has passed takes a waiting caller and waits for none.
+    let Ok(got) = receive(SERVICE, answer, 0, clock()) else {
+        return false;
     };
     let said = match (got.badge, got.message.label) {
         (0, LIST) => match record(bus, got.message.words[0], sequence) {
@@ -427,6 +441,7 @@ fn answer_call(bus: &Bus<'_>, answer: u64, sequence: u64, stats: &Stats, left_ou
         _ => Message::new(BAD, [0; 4]),
     };
     let _ = reply(answer, &said);
+    true
 }
 
 /// The `wanted`-th record of the list: one for each interface of each device,
