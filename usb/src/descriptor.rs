@@ -111,7 +111,7 @@ pub enum Note {
     ShortRead,
     /// Bytes or zeros after the last descriptor.
     TrailingBytes,
-    /// A high-speed interrupt interval of 0 or over 16, brought into range.
+    /// A high-speed interrupt interval of 0 or over 16; 8 ms are used.
     Interval,
     /// A high-speed bulk endpoint that says 64 bytes; 512 is used.
     BulkPacketSize,
@@ -262,8 +262,8 @@ pub struct Endpoint {
     pub packet_size: u16,
     /// Extra transactions in a microframe: high speed, periodic.
     pub additional: u8,
-    /// `bInterval`, as sent; brought into range for a high-speed interrupt
-    /// endpoint.
+    /// `bInterval`, as sent; 7 (8 ms) in place of one out of range for a
+    /// high-speed interrupt endpoint.
     pub interval: u8,
     /// Packets of a burst less one; SuperSpeed.
     pub max_burst: u8,
@@ -347,7 +347,9 @@ impl Endpoint {
         if transfer == Transfer::Interrupt {
             match speed {
                 Speed::High if !(1..=16).contains(&interval) => {
-                    interval = interval.clamp(1, 16);
+                    // The units are 2^(n-1) x 125 us, and 16 is 4 s. A device
+                    // that sends more most likely means milliseconds.
+                    interval = 7;
                     notes.add(Note::Interval);
                 }
                 Speed::Super if !(1..=16).contains(&interval) => fault = Some(Error::Interval),
