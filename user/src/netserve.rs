@@ -153,6 +153,17 @@ pub fn wait_attach(name: &str, note: u64, attaches: &mut Attaches) -> Result<Opt
     }
 }
 
+/// Turns down an `ATTACH` whose memory or ring cannot be used, which is the
+/// stack's doing: answers it and deletes what it lent. The device must not
+/// reach any of it.
+pub fn turn_down(name: &str, why: &str, answer: u64, lent: &[u64]) {
+    println!("{name}: refused an ATTACH: {why}");
+    let _ = reply(answer, &Message::new(BAD, [0; 4]));
+    for &slot in lent {
+        let _ = delete(slot);
+    }
+}
+
 /// Answers an `ATTACH` with the driver's doorbell, the MAC and the link.
 pub fn answer_attach(name: &str, answer: u64, note: u64, mac: [u8; 6], link_up: bool) -> Result<(), &'static str> {
     let doorbell = derive(note, SIGNAL, BIT_DOORBELL).map_err(|_| "no doorbell")?;

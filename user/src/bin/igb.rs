@@ -38,7 +38,7 @@ use user::link::vnet::{
     SERVICE, TX as OP_TX,
 };
 use user::netserve::{
-    answer_attach, flush, serve_stack, wait_attach, NoBell, Served, Stop, RING_AT, RING_BROKE, RX_POOL_AT,
+    answer_attach, flush, serve_stack, turn_down, wait_attach, NoBell, Served, Stop, RING_AT, RING_BROKE, RX_POOL_AT,
     STACK_BROKE, TX_POOL_AT,
 };
 use user::window::{queue_memory, Mapped};
@@ -292,9 +292,37 @@ fn cycle(fixed: &mut Fixed, attaches: &mut Attaches) -> Result<Next, &'static st
         let _ = delete(note);
         return Ok(Next::Done);
     };
-    dma_map(space, rx_pool, RX_POOL_IOVA, true).map_err(|_| "could not map the RX pool for the card")?;
+    // What can be wrong with what the stack lent is looked for before the card
+    // is started on it. It costs the driver nothing: it waits for the next.
+    let refuse = |why: &str| {
+        let _ = dma_unmap(space, RX_POOL_IOVA);
+        let _ = dma_unmap(space, TX_POOL_IOVA);
+        turn_down("igb", why, answer, &[ring_memory, rx_pool, tx_pool, bell, answer, note]);
+    };
     // The card only reads what is sent.
-    dma_map(space, tx_pool, TX_POOL_IOVA, false).map_err(|_| "could not map the TX pool for the card")?;
+    if dma_map(space, rx_pool, RX_POOL_IOVA, true).is_err() || dma_map(space, tx_pool, TX_POOL_IOVA, false).is_err() {
+        refuse("its pools could not be mapped for the card");
+        return Ok(Next::Again);
+    }
+    // SAFETY: each address is a memory object the stack lent, mapped by
+    // `wait_attach` with that many pages, and kept mapped until the end of this
+    // round, or until the stack's memory goes, which `guarded::arm` (in `run`)
+    // turns into an error, not a fault. The ring is shared with the stack; the
+    // RX pool is also written by the card through its DMA window and the TX
+    // pool is also read by it, which is why the ring crate copies each byte out
+    // once and treats everything in them as hostile.
+    let (region, rx_region, tx_region) = unsafe {
+        (
+            Region::new(RING_AT as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
+            Region::new(RX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
+            Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
+        )
+    };
+    // The stack laid the ring out; `attach` checks its header like any peer's.
+    let Ok(server) = Server::attach(region, NoBell(Some(bell)), 0) else {
+        refuse("its ring is not a ring");
+        return Ok(Next::Again);
+    };
 
     let stopped = fixed.stopped.take().ok_or("the card was not stopped")?;
     let rings = Rings { rx: RXR_IOVA, tx: TXR_IOVA };
@@ -322,22 +350,6 @@ fn cycle(fixed: &mut Fixed, attaches: &mut Attaches) -> Result<Next, &'static st
     }
     let link = wait_for_link(&mut card);
 
-    // SAFETY: each address is a memory object the stack lent, mapped by
-    // `wait_attach` with that many pages, and kept mapped until the end of this
-    // round, or until the stack's memory goes, which `guarded::arm` (in `run`)
-    // turns into an error, not a fault. The ring is shared with the stack; the
-    // RX pool is also written by the card through its DMA window and the TX
-    // pool is also read by it, which is why the ring crate copies each byte out
-    // once and treats everything in them as hostile.
-    let (region, rx_region, tx_region) = unsafe {
-        (
-            Region::new(RING_AT as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
-            Region::new(RX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
-            Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
-        )
-    };
-    // The stack laid the ring out; `attach` checks its header like any peer's.
-    let server = Server::attach(region, NoBell(Some(bell)), 0).map_err(|_| "the stack's ring is not a ring")?;
     let mut driver = Driver {
         fixed,
         card,
@@ -367,9 +379,16 @@ fn cycle(fixed: &mut Fixed, attaches: &mut Attaches) -> Result<Next, &'static st
     };
     driver.arm(true);
     driver.backlog.link();
-    driver.flush().map_err(|_| "the ring broke")?;
-    let doorbell_answer = answer_attach("igb", answer, note, driver.mac, driver.told);
-    let outcome = doorbell_answer.and_then(|()| serve_stack(&mut driver));
+    // The stack's memory may have gone while the link was waited for: the card
+    // is then stopped below, as at the end of any round.
+    let outcome = match driver.flush() {
+        Ok(()) => answer_attach("igb", answer, note, driver.mac, driver.told).and_then(|()| serve_stack(&mut driver)),
+        Err(_) => {
+            println!("igb: the ring broke before the ATTACH was answered");
+            let _ = reply(answer, &Message::new(BAD, [0; 4]));
+            Err(RING_BROKE)
+        }
+    };
 
     // Stop the card before the stack's memory, or this program's, goes.
     let stopped = if driver.fixed.stuck { None } else { device::stop(&mut card, chip).ok() };
