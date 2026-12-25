@@ -483,8 +483,31 @@ impl Net {
         for n in 0..SESSIONS {
             self.kill(n, "the service is stopping");
         }
+        self.report_tx_buffers();
         for memory in self.memories {
             let _ = revoke(memory);
+        }
+    }
+
+    /// Says how many of the transmit buffers are back, after a moment for
+    /// those on their way. Every one given to the driver comes back; a driver
+    /// that keeps some starves the stack only after all of them, which no
+    /// test would see.
+    fn report_tx_buffers(&mut self) {
+        if self.vnet_lost || self.gone {
+            return;
+        }
+        let give_up = clock().saturating_add(1_000_000_000);
+        loop {
+            if self.driver(clock() / 1_000_000).is_err() {
+                return;
+            }
+            let free: u32 = self.tx_free.iter().map(|word| word.count_ones()).sum();
+            if free as usize == BUFFERS || clock() > give_up {
+                println!("net: {free} of {BUFFERS} transmit buffers free at the end");
+                return;
+            }
+            let _ = wait_until(self.note, BIT_DRIVER, clock().saturating_add(1_000_000));
         }
     }
 

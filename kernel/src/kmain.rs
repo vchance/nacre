@@ -40,6 +40,8 @@ compile_error!("shell-files is an x86-64 kernel of its own: not with block, scal
 compile_error!("shell-net-crash is a test kernel: never with nvme-write or nvme-zero");
 #[cfg(all(feature = "igb", any(not(target_arch = "x86_64"), not(any(feature = "net-service", feature = "shell-net")))))]
 compile_error!("igb is x86-64 only, in place of vnet beside the network service: with net-service (or net-dhcp, net-tcp, net-restart-test) or shell-net");
+#[cfg(all(feature = "igb", any(feature = "scale", feature = "block", feature = "restart-test", feature = "nvme-report", feature = "nvme-zero")))]
+compile_error!("igb is for the network kernels and shell-net: not with scale, block, restart-test, nvme-report or nvme-zero");
 #[cfg(all(feature = "storage-bench", any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("the storage bench is a kernel of its own: only with block and nvme-write");
 

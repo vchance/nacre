@@ -257,6 +257,10 @@ NET_MAC = "52:54:00:12:34:56"
 SLIRP_MAC = "52:55:0a:00:02:02"
 NET_PORT = 40815
 NET_GUEST_PORT = 40816
+# Every machine with a NIC listens on the same ports of the host's loopback,
+# which the guest's grants and programs name: they boot one at a time,
+# whatever `--jobs` says.
+NET_PORTS = threading.Lock()
 NET_PAYLOAD = b"nacre vnet N2"
 # Where the machine's packet capture goes; `run_net` puts the log's name in.
 PCAP = "@PCAP@"
@@ -1070,7 +1074,9 @@ def igb_machine(kind):
         boots = [boot("cascade", service="restart", vnet=True),
                  boot("rewire", service="restart", vnet=True, rewire=True),
                  boot("race", service="restart", vnet=True, rewire="race")]
-        note = "igb ended and restarted under a client: the cascade, the rewire under traffic, an end during bring-up"
+        note = ("igb ended and restarted under a client: the cascade, the rewire under traffic, and a second end "
+                "just after a restart, before net is told (the driver stopping its card or waiting for ATTACH; "
+                "not inside device::start)")
     first = boots[0][1]
     return dict(first, name=f"x86-igb-{kind}", boots=boots, note=note,
                 kernels=tuple(dict.fromkeys(k for _, m in boots for k in m["kernels"])))
@@ -1081,6 +1087,12 @@ def igb_accounts(text, problems):
     with the card, and nothing faulted."""
     rounds = re.findall(r"^igb: transmit: (\d+) asked, (\d+) completed, (\d+) with the card, (\d+) dropped",
                         text, re.MULTILINE)
+    # No boot of these lines gives the driver a cause to reset its card.
+    resets = re.findall(r"^igb: .* frames received, .* (\d+) resets, ", text, re.MULTILINE)
+    if any(int(n) for n in resets):
+        problems.append(f"igb counted resets: {resets}")
+    if "restarting it" in text:
+        problems.append("igb restarted its card for a fault")
     if not rounds:
         problems.append("no 'igb: transmit' count")
     for asked, completed, held, _ in rounds:
@@ -1528,6 +1540,7 @@ def finish_service(machine, text, got, pcap):
     ) if tcp else ()) + (
         "netcheck: done",
         "root: netcheck ended",
+        "net: 256 of 256 transmit buffers free at the end",
         "root: net ended",
         f"{d}: the stack's memory is gone; device reset",
         f"root: {d} ended",
@@ -1705,6 +1718,7 @@ def finish_restart(machine, text, got, pcap):
         f"netcheck: restart churn done: {kills} restarts, ",
         "netcheck: done",
         "root: netcheck ended",
+        "net: 256 of 256 transmit buffers free at the end",
         "root: net ended",
         f"{d}: stopped",
         f"root: {d} ended",
@@ -1805,6 +1819,7 @@ def finish_rewire(machine, text, got, pcap):
         f"netcheck: rewire churn done: {kills} ends of vnet, ",
         "netcheck: done",
         "root: netcheck ended",
+        "net: 256 of 256 transmit buffers free at the end",
         "root: net ended",
         f"{d}: stopped",
         f"root: {d} ended",
@@ -1907,6 +1922,7 @@ def finish_race(machine, text, got, pcap):
         f"netcheck: restart churn done: {kills} restarts, ",
         "netcheck: done",
         "root: netcheck ended",
+        "net: 256 of 256 transmit buffers free at the end",
         "root: net ended",
         f"{d}: stopped",
         f"root: {d} ended",
@@ -4603,10 +4619,13 @@ def run(machine, attempt, timeout):
     problem = None
     driven = machine.get("monitor", False)
     if machine.get("net"):
-        text, problems, notes = run_net(machine, name, log, timeout)
+        with NET_PORTS:
+            # The wait for the ports is not the machine's time.
+            start = time.monotonic()
+            text, problems, notes = run_net(machine, name, log, timeout)
+            seconds = time.monotonic() - start
         if text and machine["supported"]:
             problems += check_memory(text, machine["ram"])
-        seconds = time.monotonic() - start
         if seconds >= timeout * len(machine.get("boots", (None,))):
             problems.insert(0, f"timed out after {timeout} s")
         result = dict(name=name, machine=machine, problems=problems, seconds=seconds, log=log)
