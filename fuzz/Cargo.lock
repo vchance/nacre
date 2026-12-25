@@ -168,6 +168,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacre-fat"
+version = "0.1.0"
+dependencies = [
+ "nacre-gpt",
+]
+
+[[package]]
 name = "nacre-fs"
 version = "0.1.0"
 
@@ -182,6 +189,7 @@ dependencies = [
  "loader",
  "nacre-blk",
  "nacre-core",
+ "nacre-fat",
  "nacre-fs",
  "nacre-igb",
  "nacre-net",
@@ -190,6 +198,10 @@ dependencies = [
  "pci",
  "ring",
 ]
+
+[[package]]
+name = "nacre-gpt"
+version = "0.1.0"
 
 [[package]]
 name = "nacre-igb"

@@ -23,6 +23,7 @@ nacre-virtio = { path = "../virtio" }
 nacre-blk = { path = "../blk" }
 nacre-igb = { path = "../igb" }
 nacre-xhci = { path = "../xhci" }
+nacre-fat = { path = "../fat" }
 
 [[bin]]
 name = "blk_vector"
@@ -48,6 +49,13 @@ bench = false
 [[bin]]
 name = "elf"
 path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fat_volume"
+path = "fuzz_targets/fat_volume.rs"
 test = false
 doc = false
 bench = false

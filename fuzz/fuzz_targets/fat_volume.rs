@@ -1,0 +1,110 @@
+//! A FAT volume from anywhere (`fat/`, `docs/fat.md`): patches to a small
+//! volume, on the whole disk or in an MBR partition, then reads and writes
+//! over the block interface. Nothing may panic, run long or write outside
+//! the partition, and what a write said it wrote is there.
+#![no_main]
+
+// The volume builder and the device of the crate's own tests.
+#[path = "../../fat/tests/common/mod.rs"]
+mod common;
+
+use common::{Build, Mem, Shape, SMALL};
+use libfuzzer_sys::fuzz_target;
+use nacre_fat::{find, Volume};
+
+const PATHS: [&[&str]; 8] = [
+    &["A.BIN"],
+    &["DIR", "B.BIN"],
+    &["DIR", "NEW.BIN"],
+    &["DIR", "SUB", "C.BIN"],
+    &["NEW.BIN"],
+    &["DIR"],
+    &["DIR", "SUB", "D.BIN"],
+    &["NACRE.RPT"],
+];
+/// Blocks before the partition, and after it.
+const BEFORE: usize = 8;
+const AFTER: usize = 8;
+
+fn base(shape: Shape) -> Vec<u8> {
+    let mut b = Build::new(shape);
+    let dir = b.dir(2, b"DIR        ");
+    let sub = b.dir(dir, b"SUB        ");
+    b.file(2, b"A       BIN", &[1; 1500]);
+    b.file(dir, b"B       BIN", &[2; 3000]);
+    b.file(sub, b"C       BIN", &[3; 10]);
+    b.file(2, b"NACRE   RPT", b"");
+    b.fill(sub, shape.cluster_bytes() / 32);
+    b.finish()
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some((&mode, mut rest)) = data.split_first() else {
+        return;
+    };
+    let shape = match mode & 3 {
+        0 => SMALL,
+        1 => Shape { per_cluster: 4, ..SMALL },
+        2 => Shape { fats: 1, info: false, ..SMALL },
+        _ => Shape { sector: 4096, clusters: 60, ..SMALL },
+    };
+    let volume = base(shape);
+    let length = volume.len();
+    let block = if mode & 4 != 0 && shape.sector == 4096 { 4096 } else { 512 };
+    let (start, mut disk) = if mode & 8 == 0 {
+        (0, volume)
+    } else {
+        let start = BEFORE * block;
+        let mut disk = vec![0u8; start + length + AFTER * block];
+        disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+        disk[446 + 4] = 0x0C;
+        disk[446 + 8..446 + 12].copy_from_slice(&(BEFORE as u32).to_le_bytes());
+        disk[446 + 12..446 + 16].copy_from_slice(&((length / block) as u32).to_le_bytes());
+        disk[start..start + length].copy_from_slice(&volume);
+        (start, disk)
+    };
+    // Patches: a kind of place, an offset there, and up to eight bytes.
+    let patches = usize::from(mode >> 4);
+    for _ in 0..patches {
+        let [place, low, high, count, tail @ ..] = rest else { break };
+        let count = usize::from(*count % 8 + 1).min(tail.len());
+        let (bytes, tail) = tail.split_at(count);
+        rest = tail;
+        let offset = usize::from(*low) | usize::from(*high) << 8;
+        let (from, span) = match place % 6 {
+            // The disk's first sector, the boot sector, FSInfo.
+            0 => (0, 512),
+            1 => (start, 512),
+            2 => (start + shape.sector, 512),
+            // The FATs, and the directories.
+            3 => (start + shape.entry_at(0, 0), 64),
+            4 => (start + shape.cluster_at(2), 8 * shape.cluster_bytes()),
+            _ => (0, disk.len()),
+        };
+        let at = from + offset % span;
+        let n = bytes.len().min(disk.len() - at);
+        disk[at..at + n].copy_from_slice(&bytes[..n]);
+    }
+    let mut device = Mem::new(disk, block);
+    let Ok(places) = find(&mut device) else {
+        assert!(device.log.is_empty());
+        return;
+    };
+    let place = places[0];
+    device.window = place.start..place.start + place.blocks;
+    let Ok(mut volume) = Volume::open_at(&mut device, place) else {
+        return;
+    };
+    let _ = volume.dirty();
+    for op in rest.chunks_exact(3).take(8) {
+        let path = PATHS[usize::from(op[0] % 8)];
+        let size = usize::from(op[1]) * if op[0] & 8 == 0 { 37 } else { 1 };
+        let content: Vec<u8> = (0..size).map(|i| i as u8 ^ op[2]).collect();
+        if op[0] & 16 != 0 {
+            let _ = volume.size(path);
+            let _ = volume.read(path, 1 << 20);
+        } else if volume.install(path, &content).is_ok() {
+            assert_eq!(volume.read(path, content.len()).as_deref(), Ok(content.as_slice()));
+        }
+    }
+});
