@@ -5,7 +5,7 @@
 //! capability to whichever driver serves it now; [`Test::tick`] does the harm.
 //! Without the word nothing here runs.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 
 use nacre_blk::answer;
 use nacre_supervise::kills;
@@ -25,6 +25,11 @@ use super::{Boot, Xhci};
 const BUFFER_AT: usize = 0x4000_d900_0000;
 const BAR_AT: usize = 0x4000_da00_0000;
 const PAGES: usize = 16;
+/// How long the reads under way are given to end, before the controller is
+/// halted with nothing to do.
+const IDLE_NS: u64 = 100_000_000;
+/// How long `xhci` is given to take a call.
+const TAKEN_NS: u64 = 500_000_000;
 /// How often [`Test::tick`] looks.
 const TICK_NS: u64 = 2_000_000;
 /// Reads of the last driver after which a test is done.
@@ -43,6 +48,8 @@ static GOOD: AtomicU64 = AtomicU64::new(0);
 static FIRST: AtomicU32 = AtomicU32::new(0);
 static FIRST_AT: AtomicU64 = AtomicU64::new(0);
 static WRONG: AtomicU32 = AtomicU32::new(0);
+/// The client reads nothing: the controller is to be idle.
+static PAUSE: AtomicBool = AtomicBool::new(false);
 static BUFFER: AtomicU64 = AtomicU64::new(0);
 
 /// The client's stack: in the image, so that it takes no slot.
@@ -65,6 +72,10 @@ extern "C" fn client(_: usize) -> ! {
         let mut opened = false;
         let mut round = 0u64;
         loop {
+            if PAUSE.load(SeqCst) {
+                disk::sleep(1_000_000);
+                continue;
+            }
             let label = if opened {
                 let block = (round % 64) * 8;
                 let label = disk::how(to, [block, 8, 0, 0]);
@@ -200,6 +211,7 @@ impl Test {
 
     /// A driver serves: the client reads from it.
     pub(super) fn ready(&mut self, running: &Running) -> Result<(), &'static str> {
+        PAUSE.store(false, SeqCst);
         self.client_told()?;
         if let Some(copy) = self.copy.take() {
             delete(copy).map_err(|_| "could not delete")?;
@@ -240,7 +252,11 @@ impl Test {
         let epoch = EPOCH.load(SeqCst);
         let serving = epoch != DOWN.load(SeqCst);
         let reads = if serving { GOOD.load(SeqCst) - self.base } else { 0 };
+        // A hung `usbdisk` does so some reads after it is served: what makes
+        // that good is the driver after it.
+        let early = self.kind == usbtest::Test::Hang && self.n == 2 && epoch < 3;
         if serving
+            && !early
             && FIRST.load(SeqCst) == epoch
             && let Some(harmed) = self.harmed
             && FIRST_AT.load(SeqCst) > harmed
@@ -298,7 +314,8 @@ impl Test {
                     println!("root: usb: test: xhci is told to hang");
                     self.harm();
                     let _ = signal(at.xhci.doorbell);
-                    let _ = call(at.xhci.service, &Message::new(HANG, [0; 4]), 0, clock().saturating_add(TICK_NS));
+                    // Never answered: the wait is only for `xhci` to take it.
+                    let _ = call(at.xhci.service, &Message::new(HANG, [0; 4]), 0, clock().saturating_add(TAKEN_NS));
                 } else if self.n == 2 && recovered && reads >= DONE_READS {
                     self.finish();
                 }
@@ -307,6 +324,10 @@ impl Test {
                 if self.n == 0 && reads >= 5 {
                     println!("root: usb: test: the controller is halted");
                     self.harm();
+                    // With nothing asked of it, only a look at its status
+                    // finds a controller that stopped.
+                    PAUSE.store(true, SeqCst);
+                    disk::sleep(IDLE_NS);
                     halt(at.memory)?;
                 } else if self.n == 1 && recovered && reads >= 5 {
                     println!("root: usb: test: xhci is ended; the next is told that the controller did not halt");
