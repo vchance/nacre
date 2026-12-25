@@ -2406,7 +2406,7 @@ def build_usbjoin(kind):
 
 
 def usb_join_stick(what):
-    """`plain`: no NACRE.RPT anywhere. `full`: no cluster free. Otherwise the
+    """`plain`: no NACRE.RPT anywhere. `full`: too few clusters free for a report. Otherwise the
     stick of `usbfat`'s own lines. All are of one size."""
     files = usb_files()
     if what == "plain":
@@ -2416,7 +2416,7 @@ def usb_join_stick(what):
         at = USB_FIRST * SECTOR
         disk[at:at + len(decoy)] = decoy
         return bytes(disk)
-    return usb_disk(usb_volume(files, leave=0 if what == "full" else None))
+    return usb_disk(usb_volume(files, leave=100 if what == "full" else None))
 
 
 def usb_join_held(before, after, saved, label, pulled=False):
@@ -2543,6 +2543,9 @@ def run_usb_join(machine, name, log, timeout):
             def exchange(k):
                 """Another stick in the port, once its `usbfat` runs."""
                 unplug()
+                # With no stick in, a report is answered all the same.
+                if kind == "test" and "sender: done" not in said():
+                    until(r"^sender: NR.\.TXT not saved: no stick for reports", len(said()))
                 mark = plug(k)
                 until(USB_JOIN_READY, mark)
                 return mark
@@ -2586,7 +2589,7 @@ def run_usb_join(machine, name, log, timeout):
                     until(USB_JOIN_READY, mark)
                     found = until(r"^sender: (saved NR.*|NR.\.TXT not saved: (this stick needs a check.*))$", mark)
                     outcome(found.start())
-                    if "saved as" not in found.group(0) and ready is None:
+                    if found.group(2) is not None and ready is None:
                         problems.append(f"{k}: pulled before anything was written, and then: {found.group(0)}")
                 exchange("marked")
                 until(r"^sender: done$")
