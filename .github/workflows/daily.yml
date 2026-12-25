@@ -163,6 +163,9 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -qy qemu-system-x86 qemu-system-data ovmf
           qemu-system-x86_64 --version | head -1
+      # docs/design-laptop-network.md stage L2, with no guest.
+      - name: igb against QEMU's model
+        run: timeout 300 cargo test -p nacre-igb --test qemu -- --ignored --nocapture
       - name: boot, write, kill, boot again
         run: python3 scripts/test-matrix.py --only x86-virtio-blk --kills 3 --timeout 600
       # docs/design-nvme.md section 6: the same on an NVMe drive, and a

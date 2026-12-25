@@ -1,0 +1,14 @@
+[package]
+name = "nacre-igb"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The logic of the driver for Intel's I210 and 82576 (docs/design-laptop-network.md stage L2): registers, the two descriptor rings and the checks on what the device writes. No unsafe, no system calls, no_std, so it runs under cargo test."
+
+[lib]
+bench = false
+
+[dependencies]
+# The limits and the pieces `vnet` and `igb` share: buffer sizes, the reset,
+# attach and stall limits, the storm rule and the completions owed.
+nacre-virtio = { path = "../virtio" }

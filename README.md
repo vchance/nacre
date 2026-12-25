@@ -202,6 +202,11 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            split virtqueue layout (docs/design-network.md, stage
                            N0); no `unsafe`, so all of it runs on the host.
                            `nacre-blk` builds on it
+    igb/                   `nacre-igb`: the logic of the driver for Intel's I210
+                           and 82576 (docs/design-laptop-network.md, stage L2):
+                           registers, descriptor rings and the checks on what
+                           the device writes; no `unsafe`, so all of it runs on
+                           the host. No program uses it yet
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring
