@@ -2,7 +2,8 @@
 
 Status: **proposal** of 2026-12-25, written against `fca17b6` (`master`). The owner approved stages U0 to U8
 with the recommended decisions of section 13. Of these U1 is built (`usb/`); what building it changed here is in
-sections 4.2, 5, 7.4, 8.1 and 14. U4, the program, is in section 4.3.
+sections 4.2, 5, 7.4, 8.1 and 14. U4, the program, is in section 4.3. The first part of U8, `usbfat` on a
+virtio-blk disk, is in 7.5.
 
 The goal: a USB stack made of user programs, an xHCI controller driver first, built and tested in QEMU, that can
 later serve sticks, keyboards and network adapters on real PCs.
@@ -530,6 +531,58 @@ over and logged; the device is refused if none is left.
 **Keyboard**: HID boot protocol only: 8-byte reports, no report descriptor parser. `usbkbd` compares two
 reports, makes press and release codes, and repeats a held key itself. Keyboards without the boot interface are
 refused. Lamps are set through the control pipe.
+
+### 7.5 `usbfat`, as built (first part of U8)
+
+The program (`user/src/bin/usbfat.rs`), its logic and `REPORT` (`report/`). Until `usbdisk` exists it runs on a
+virtio-blk disk in a test kernel (`usb-write`; boot lines `x86-usbfat-report`, `-refused`, `-cut`). No other
+build has the program: `scripts/test-matrix.py` refuses any other kernel that holds its name.
+
+- **The messages** are one call each, with no capability: `OPEN` (a name), `APPEND` (at most 24 bytes, in the
+  message's words), `FINISH`, and `DROP` (a badge), which only root's badge may send, after it saw a sender end.
+  Badge 0 is refused. The answer's label says what happened; `Status::say` in `report/` has the words for a
+  person.
+- **The text** may hold printable ASCII, tabs and line ends. Any other byte, or a byte over 256 KiB, gives the
+  whole report up. None of it is logged.
+- **One report at a time.** Another sender is told "busy" until the first finishes, root drops it, it has been
+  idle for 60 s, or 180 s have passed since its sender first opened it. Opening again does not start that time
+  again, and a sender whose report ran out of it is refused until the next start or until root drops it. The time
+  ends with the report: when it is finished, refused for a byte or its length, or dropped. The report is held in
+  memory until `FINISH`, so a dead sender leaves no file.
+- **Counts.** 16 reports of one badge between two starts, and 64 of all of them together: those saved and those
+  refused for their own text, not those the stick failed. Root's badge has neither a count nor the 180 s.
+- **The name** is 8.3 and ends in `.TXT`, so a sender cannot make a file that a computer runs. Root chooses any
+  such name; every other badge's must begin with `NR`. A list of forbidden names cannot be complete: systems
+  read many text files of a stick or a boot medium when they start (`CONFIG.TXT`, `SSH.TXT`, `USERCONF.TXT`,
+  `AUTOBOOT.TXT` among them), so a program gets a space of names that none of them reads. A name is never one
+  that is taken: `NR.TXT`, then `NR1.TXT`, to `NR999.TXT`, the taken ones found with one look at the root
+  directory.
+- **The volume** is looked for at each `OPEN` and `FINISH`. A GPT with more than 128 entry slots, or more than 16
+  KiB of entries, is not read. `NACRE.RPT` on an EFI system partition alone is answered "this is a boot stick".
+  Before anything is written the disk is asked to flush, and one that cannot is refused: a write would leave it
+  marked dirty. Then the session is narrowed to the partition (`DERIVE`), so the driver refuses a write outside it.
+- **The session** takes transfers no larger than `INFO` says, sends `OPEN` again before the next look if it could
+  not be widened, asks `INFO` again at each look for the volume and each time it is opened again, and ends the
+  program if the size or the block size is another.
+- **"Saved"** means written, flushed and read back equal. The read-back may be answered from the stick's own cache,
+  so it does not prove what is on its medium. Once the file is written, a read-back that fails is never told as "no
+  stick". Only a failure after something was written says that the stick needs a check on another computer.
+- **A power cut** can leave the volume dirty. The next report is then refused until another computer has checked
+  the stick, also when the file is not on it at all. The `x86-usbfat-cut` line kills QEMU, which is not a power
+  cut: the host keeps what was written and not flushed. The loss of unflushed writes is what
+  `fat/tests/power.rs` covers.
+
+To join with `usbdisk`:
+
+- Serve the same block session, with flush answered only when `SYNCHRONIZE CACHE` is done.
+- Writes must be allowed **for one badge**, `usbfat`'s. `blockserve`'s `writes_refused` and `roots.write` are
+  today the same for all clients, so this is a change there.
+- A new endpoint for each stick: `usbfat` holds one session on one disk for its life, so a new stick takes a new
+  instance, and ends both when the stick goes. This is a condition of the join: a stick exchanged for one of
+  the same size and block size is not noticed by `INFO`.
+- `usbdisk`'s own waits for a call must add up to under 45 s, which is how long `usbfat` waits for an answer
+  (`DRIVER_CALL_WAIT_NS`).
+- `usbstor`'s `write` feature turned on by `usb-write`.
 
 ## 8. Tests
 

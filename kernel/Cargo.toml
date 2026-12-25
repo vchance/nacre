@@ -86,6 +86,14 @@ storage-bench = ["block"]
 # (docs/design-nvme.md section 7). It claims no device and boots no further.
 hw-report = []
 
+# The write build of the USB stack (docs/design-usb.md stage U8): the program
+# `usbfat`, which writes reports to a FAT32 volume that has NACRE.RPT in its
+# root. Off by default, and no other build has it. Until `usbdisk` exists this
+# is a test kernel of its own on a virtio-blk disk (matrix lines
+# `x86-usbfat-*`): `block`, `usbfat`, and the root program again as a sender.
+# x86-64 only.
+usb-write = []
+
 # The `block` kernel with a seventh image, `options`: the text of the boot
 # options file, which the root task reads for `kill-seed=N`,
 # `service-kills=N` and `restart-test=stale`, and with them supervises the

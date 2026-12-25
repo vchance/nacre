@@ -22,6 +22,8 @@ nacre-xhci = { path = "../xhci" }
 nacre-fat = { path = "../fat", features = ["own-volume"] }
 nacre-store = { path = "../store" }
 nacre-gpt = { path = "../gpt" }
+# The write build only: `usbfat` and what sends to it.
+nacre-report = { path = "../report", optional = true }
 nacre-supervise = { path = "../supervise" }
 nacre-fs = { path = "../fs", default-features = false }
 ring = { path = "../ring" }
@@ -39,6 +41,11 @@ net-crash-test = ["nacre-supervise/crash-names"]
 # Test only: `block` can serve a disk out of its own memory, with no device,
 # and root is its client. The kernel's `ramdisk-test` turns it on.
 ramdisk-test = []
+
+# The write build of the USB stack (docs/design-usb.md stage U8): `usbfat`,
+# which writes reports to a stick. The kernel's `usb-write` turns it on; no
+# other build has the program or anything that sends to it.
+usb-write = ["dep:nacre-report"]
 
 [lib]
 path = "src/lib.rs"
@@ -209,6 +216,12 @@ bench = false
 name = "netcheck"
 test = false
 bench = false
+
+[[bin]]
+name = "usbfat"
+test = false
+bench = false
+required-features = ["usb-write"]
 
 [[bin]]
 name = "xhci"

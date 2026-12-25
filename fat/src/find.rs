@@ -51,6 +51,12 @@ pub struct Place {
 ///
 /// Logical partitions of an extended MBR partition are not looked at.
 pub fn find<D: Device>(device: &mut D) -> Result<Vec<Place>, Error> {
+    find_capped(device, usize::MAX)
+}
+
+/// [`find`] that takes no GPT with more than `entries` entry slots, so that
+/// the memory a hostile table takes is bounded by it.
+pub fn find_capped<D: Device>(device: &mut D, entries: usize) -> Result<Vec<Place>, Error> {
     let block = device.block_bytes();
     if !matches!(block, 512 | 1024 | 2048 | 4096) {
         return Err(Error::Sector);
@@ -70,7 +76,7 @@ pub fn find<D: Device>(device: &mut D) -> Result<Vec<Place>, Error> {
         return probe(device, whole).map(|(place, _)| vec![place]);
     }
     let candidates = if (0..4).any(|i| first[446 + i * 16 + 4] == 0xEE) {
-        gpt(device)?
+        gpt(device, entries)?
     } else {
         mbr(&first, all)?
     };
@@ -175,14 +181,14 @@ fn mbr(first: &[u8], all: u64) -> Result<Vec<Place>, Error> {
 }
 
 /// The partitions of a GPT, as `nacre-gpt` accepts one.
-fn gpt<D: Device>(device: &mut D) -> Result<Vec<Place>, Error> {
+fn gpt<D: Device>(device: &mut D, entries: usize) -> Result<Vec<Place>, Error> {
     let block = device.block_bytes();
     if block != 512 && block != 4096 {
         return Err(Error::Table);
     }
     let all = device.blocks();
     let mut failed = false;
-    let parts = nacre_gpt::partitions_from(all, block, &mut |lba, into| {
+    let parts = nacre_gpt::partitions_capped(all, block, entries, &mut |lba, into| {
         for (n, chunk) in into.chunks_mut(MAX_TRANSFER).enumerate() {
             let at = lba + (n * (MAX_TRANSFER / block)) as u64;
             device.read(at, chunk).map_err(|_| {

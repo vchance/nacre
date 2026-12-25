@@ -133,6 +133,11 @@ jobs:
         run: cargo build -p kernel --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       - name: Build with the shell
         run: cargo build -p kernel --features shell --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
+      # docs/design-usb.md stage U8: the one build with a program that writes
+      # a stick. Its boots are the daily run's.
+      - name: Build the USB write build
+        if: matrix.target == 'x86_64-unknown-uefi'
+        run: cargo build -p kernel --features usb-write --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/design-usb.md stage U4: an x86-64 kernel of its own.
       - name: Build with the USB driver
         if: matrix.target == 'x86_64-unknown-uefi'
@@ -191,7 +196,7 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         run: python3 scripts/unsafe-lines.py --max 10.0
       - name: Host crates
-        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-usb -p nacre-xhci -p nacre-usbstor --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-usb -p nacre-xhci -p nacre-usbstor -p nacre-report --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets
         run: |
           for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do
@@ -201,6 +206,9 @@ jobs:
           for feature in block ramdisk-test shell-files shell-net shell-net-crash restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb shell-net,igb bench hw-report nvme-report usb; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
+          # The write build of the USB stack (docs/design-usb.md stage U8).
+          cargo clippy -p kernel --features usb-write --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+          cargo clippy -p user --bins --features usb-write --target x86_64-unknown-none -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           # The test kernel that ends its NVMe driver: its build wants QEMU's test drive's gate.
           NACRE_NVME_SERIAL=NACRE-QEMU-0001 NACRE_NVME_NSID=1 NACRE_NVME_BLOCK=512 NACRE_NVME_FIRST=2048 NACRE_NVME_COUNT=65536 \
             cargo clippy -p kernel --features nvme-restart-test --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
