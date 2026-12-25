@@ -1013,7 +1013,8 @@ fn restart_from_every_state() {
         assert!(
             ports.contains(&PortEvent::Connected {
                 port: 2,
-                usb: Usb::Two
+                usb: Usb::Two,
+                again: false
             }),
             "state {k}: {ports:?}"
         );
@@ -1059,10 +1060,18 @@ fn stop_halts_and_ends_every_command() {
 const CONNECTED_2: PortEvent = PortEvent::Connected {
     port: 2,
     usb: Usb::Two,
+    again: false,
 };
 const CONNECTED_5: PortEvent = PortEvent::Connected {
     port: 5,
     usb: Usb::Three,
+    again: false,
+};
+/// The device that was there, back through a warm reset.
+const AGAIN_5: PortEvent = PortEvent::Connected {
+    port: 5,
+    usb: Usb::Three,
+    again: true,
 };
 const HIGH_2: PortEvent = PortEvent::Enabled {
     port: 2,
@@ -1530,7 +1539,7 @@ fn an_enabled_link_that_fails() {
     fake.link_error(5);
     assert_eq!(
         ran(&mut fake, &mut controller, SEC),
-        [gone(5), CONNECTED_5, SUPER_5]
+        [gone(5), AGAIN_5, SUPER_5]
     );
     clean(&fake);
 }
@@ -1607,7 +1616,7 @@ fn a_reset_of_an_announced_port_in_compliance() {
     fake.ports[4].compliance = true;
     assert!(controller.reset_port(&mut fake, 5));
     assert_eq!(ran(&mut fake, &mut controller, 10 * MS), [gone(5)]);
-    assert_eq!(ran(&mut fake, &mut controller, SEC), [CONNECTED_5, SUPER_5]);
+    assert_eq!(ran(&mut fake, &mut controller, SEC), [AGAIN_5, SUPER_5]);
     clean(&fake);
 }
 

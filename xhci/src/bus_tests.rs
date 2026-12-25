@@ -1004,7 +1004,7 @@ fn a_slot_that_cannot_be_disabled_keeps_its_memory() {
     rig.fake.pull(SS);
     rig.run(3 * SEC);
     // The program ends itself on this, and the controller is reset.
-    assert!(rig.bus.quarantined());
+    assert_eq!(rig.bus.quarantined(), 1 << (SS - 1));
     assert_eq!(rig.done(), [(1, Status::Gone, 0)]);
     assert_eq!(
         rig.take(),
@@ -1709,8 +1709,54 @@ fn a_device_that_stays_two_seconds_does_not_go_on_for_ever() {
 fn a_long_empty_port_turned_off_takes_a_stick_put_in_soon() {
     let mut rig = rig();
     assert!(rig.bus.port_off(&mut rig.fake, SS));
-    rig.run(2 * SEC);
+    rig.run(4 * SEC);
     rig.fake.attach(SS, stick_super());
     rig.run(5 * SEC);
     assert_eq!(rig.bus.devices().count(), 1);
+}
+
+#[test]
+fn a_stick_that_connects_late_after_a_start_does_not_turn_an_off_port_on() {
+    // What a new instance finds: told that the port is off before anything on
+    // it was seen, and its device there only after warm resets.
+    let mut rig = rig();
+    assert!(rig.bus.port_off(&mut rig.fake, SS));
+    rig.run(2 * SEC);
+    rig.fake.attach(SS, stick_super());
+    rig.run(5 * SEC);
+    assert_eq!(rig.bus.devices().count(), 0, "{:?}", rig.events);
+    assert!(rig.bus.port_is_off(SS));
+}
+
+#[test]
+fn a_link_that_is_warm_reset_keeps_its_connection() {
+    let mut rig = rig();
+    rig.fake.attach(SS, stick_super());
+    rig.run(3 * SEC);
+    let (first, connections) = (rig.id(SS), rig.bus.connections(SS));
+    rig.fake.link_error(SS);
+    rig.run(3 * SEC);
+    assert_ne!(rig.id(SS), first, "{:?}", rig.events);
+    assert_eq!(rig.bus.connections(SS), connections);
+    // Taken out and put back is another one.
+    rig.fake.pull(SS);
+    rig.run(SEC);
+    rig.fake.attach(SS, stick_super());
+    rig.run(3 * SEC);
+    assert_eq!(rig.bus.connections(SS), connections + 1);
+}
+
+#[test]
+fn a_link_that_never_holds_is_bounded() {
+    let mut rig = rig();
+    rig.fake.attach(SS, stick_super());
+    for _ in 0..40 {
+        rig.run(3 * SEC);
+        if rig.bus.port_is_off(SS) {
+            break;
+        }
+        rig.fake.link_error(SS);
+    }
+    assert!(rig.bus.port_is_off(SS), "{:?}", rig.events);
+    assert_eq!(rig.bus.connections(SS), 1);
 }

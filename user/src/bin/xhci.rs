@@ -400,7 +400,7 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
             // A slot the controller will not disable keeps its memory until the
             // controller is reset, which is the next instance's start.
             let again = match again {
-                Ok(again) if !bus.quarantined() => Ok(again),
+                Ok(again) if bus.quarantined() == 0 => Ok(again),
                 Ok(_) => Err(None),
                 Err(dead) => Err(Some(dead)),
             };

@@ -74,11 +74,9 @@ const FAILURE_NS: u64 = 60_000_000_000;
 const HELD_NS: u64 = 2_000_000_000;
 /// A port that is off and was empty for this long is taken up again by the
 /// next connection. A device that drops off and returns by itself is back
-/// sooner.
+/// sooner, and so is one that was there all along on a port turned off just
+/// after the bus started, after up to three warm resets.
 const EMPTY_NS: u64 = 3_000_000_000;
-/// The same for a port that has had nothing connected since the bus started:
-/// what is there then is connected at once.
-const SETTLE_NS: u64 = 1_000_000_000;
 /// A device that stays long enough to be no failure may still come and go for
 /// ever: one port lists this many connections in this time, and no more.
 const LISTINGS: u8 = 30;
@@ -655,10 +653,12 @@ impl<'s> Bus<'s> {
             .map_or(0, |p| p.connections)
     }
 
-    /// Whether the controller would not disable a slot: that device's memory is
-    /// its until it is halted, so end the program and have it reset.
-    pub fn quarantined(&self) -> bool {
-        self.store.devices.iter().any(|d| d.life == device::Life::Quarantined)
+    /// The ports of the devices whose slot the controller would not disable,
+    /// port 1 in bit 0. Such a device's memory is the controller's until it is
+    /// halted, so end the program and have it reset.
+    pub fn quarantined(&self) -> u64 {
+        let held = self.store.devices.iter().filter(|d| d.life == device::Life::Quarantined);
+        held.filter(|d| (1..=64).contains(&d.port)).fold(0, |ports, d| ports | 1 << (d.port - 1))
     }
 
     /// Takes up a port that was turned off.
@@ -787,11 +787,16 @@ impl<'s> Bus<'s> {
             return;
         };
         match event {
-            PortEvent::Connected { .. } => {
+            PortEvent::Connected { again, .. } => {
                 let now = hw.now();
-                let empty = if state.connections == 0 { SETTLE_NS } else { EMPTY_NS };
-                state.connections = state.connections.wrapping_add(1);
-                if state.off && state.empty_since != 0 && now.saturating_sub(state.empty_since) >= empty {
+                if again && state.connections != 0 {
+                    // The same connection, listed once more: the listing is
+                    // counted, so that a link that never holds is bounded.
+                    state.listed = 0;
+                } else {
+                    state.connections = state.connections.wrapping_add(1);
+                }
+                if !again && state.off && state.empty_since != 0 && now.saturating_sub(state.empty_since) >= EMPTY_NS {
                     state.off = false;
                     state.failures = [0; FAILURES];
                     state.listings = 0;
