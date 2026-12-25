@@ -1091,7 +1091,7 @@ def igb_accounts(text, problems):
     resets = re.findall(r"^igb: .* frames received, .* (\d+) resets, ", text, re.MULTILINE)
     if any(int(n) for n in resets):
         problems.append(f"igb counted resets: {resets}")
-    if "restarting it" in text:
+    if "igb: the card broke a ring rule" in text:
         problems.append("igb restarted its card for a fault")
     if not rounds:
         problems.append("no 'igb: transmit' count")
