@@ -564,6 +564,12 @@ pub fn inside(first: u64, blocks: u64, start: u64, count: u64) -> bool {
     count != 0 && start >= first && end <= window_end
 }
 
+/// Whether the `length` bytes at `offset` lie inside a buffer of `window`
+/// bytes: the bound of a copy to or from a client's buffer.
+pub fn in_buffer(window: u64, offset: u64, length: u64) -> bool {
+    offset.checked_add(length).is_some_and(|end| end <= window)
+}
+
 pub(crate) fn transfer(limits: &Limits, block: u64, count: u64) -> Result<(u64, u32), Status> {
     if !limits.open {
         return Err(Status::Invalid);
@@ -648,7 +654,20 @@ fn mark_bits(mark: crate::Mark) -> u64 {
 
 #[cfg(test)]
 mod window_tests {
-    use super::inside;
+    use super::{in_buffer, inside};
+
+    #[test]
+    fn a_copy_stays_inside_the_buffer() {
+        assert!(in_buffer(4096, 0, 4096));
+        assert!(in_buffer(4096, 4095, 1));
+        assert!(in_buffer(4096, 4096, 0));
+        assert!(!in_buffer(4096, 0, 4097));
+        assert!(!in_buffer(4096, 4095, 2));
+        assert!(!in_buffer(4096, 4097, 0));
+        assert!(!in_buffer(4096, u64::MAX, 2));
+        assert!(!in_buffer(4096, 1, u64::MAX));
+        assert!(!in_buffer(0, 0, 1));
+    }
 
     #[test]
     fn a_write_stays_in_its_window() {
