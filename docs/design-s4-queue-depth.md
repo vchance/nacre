@@ -1,7 +1,8 @@
 # Storage stage S4: queue depth above 1, and its write-safety review
 
-Status: **S4a is built** (section 15 says what differs from this design);
-S4d is built (`docs/design-storage-perf.md` section 10); S4b and S4c are not. Stage S4 of
+Status: **S4a is built** (section 15 says what differs from this design),
+and so are S4b (section 16), S4c (section 17) and S4d (`docs/design-storage-perf.md`
+section 10). Stage S4 of
 `docs/design-storage-perf.md` (section 4.4, table in section 5). Written
 against `da676ba` (master after rewire W2/W3); file and line references are
 to that commit. S3 (`READV`/`WRITEV`) was **not built** at `da676ba`; S5 (group
@@ -301,6 +302,8 @@ command at all.
 
 ## 5. virtio-blk at depth N
 
+(Section 17 says what was built otherwise.)
+
 - **Descriptors.** Today's queue is 8 entries (`QUEUE_WANT`,
   `blk/src/virtio.rs:98`) and a data chain takes 3: two chains at most. Either
   ask for 64 entries (21 chains of 3) or negotiate indirect descriptors.
@@ -582,8 +585,8 @@ reads were all zero, which a drive may answer without reading its flash.
 
 `Controller::write_many` (write build only) and `Device::many` in
 `user/src/blockserve.rs`, which NVMe answers with `write_many` and `read_many` at
-the depth `INFO` now says (16, or one less than the queue's entries). A device that
-takes one request at a time, virtio-blk, keeps the loop it had as the default.
+the depth `INFO` now says (16, or one less than the queue's entries). Virtio-blk kept
+its loop until S4c (section 17).
 
 - **The barrier is the answer** (3.4): `transfer` returns only with the table empty
   or the controller retired, `FLUSH` is a call of its own, and `flush` retires a
@@ -617,3 +620,36 @@ takes one request at a time, virtio-blk, keeps the loop it had as the default.
 
 What it gains on the drive is not measured: that takes the `--nvme-bench` stick, which
 writes, and so the owner's go.
+
+## 17. S4c as built
+
+`nacre_blk::Requests` (`blk/src/requests.rs`) holds the requests in flight and all
+decisions about them, over a small trait for the queue's memory and the notify, so
+that the host tests run it against a device that reorders, loses, repeats and lies.
+`user/src/bin/block.rs` is that trait and `Device::many`.
+
+- **Sizes** as in section 5: 64 entries asked for, `min(size / 3, 16)` requests, no
+  indirect descriptors. A device that offers 8 entries gets two. One that offers 1 or
+  2 is refused: a request has three descriptors, and before this the third was
+  written past the table.
+- **A request's 2 s start again with each completion**, unlike section 5, which gave
+  every request 2 s from its post. A request waits behind up to 15 others, and a host
+  that was fast enough for one at a time must be for 16. The whole call stays bounded
+  (`docs/storage-waits.md`): 5 + 16 x 2 + 1 = 38 s.
+- **What retires the device**: nothing completed in time, a used element that names no
+  request in flight, more elements than requests, an index that moved and moved back,
+  for a read a length larger than what the device may write, and an element whose status byte still holds the `0xff` of the post.
+  The last was an `INVALID` answer before, with the buffer given back.
+- **A successful read that says it wrote less than was asked** is a medium error, since
+  a driver may not rely on bytes past that length. A device that always reports 1, as
+  bhyve's does, cannot be read with this driver.
+- **The barrier is the answer**, as for NVMe: `run` returns with nothing in flight or
+  the device reset, and a flush is a `run` of its own.
+- **`INFO`** says the depth, not the queue's size.
+- **The restart tests** trace and hold batches of virtio-blk as those of NVMe
+  (section 16), so `one_by_one` is gone from `blockserve`. Every hold is at a point
+  where the device has nothing: before a batch, after it or between its halves. An end
+  with requests in the device's hands is met by luck only; the kernel's teardown (bus
+  mastering off before the memory goes) does not depend on how many there are.
+
+QEMU only: what it gains is the host's affair, and its figures are emulation.

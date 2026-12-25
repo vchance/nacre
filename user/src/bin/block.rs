@@ -6,24 +6,25 @@
 //! common, notify or device region is refused without spending the function.
 //! The claim then maps the common and device BARs, reads the device
 //! configuration, and brings up queue 0. It serves one session on the
-//! endpoint in slot 1: `INFO`, `READ`, `WRITE` and `FLUSH`, one call each.
+//! endpoint in slot 1: `INFO`, `READ`, `WRITE` and `FLUSH`, one call each, and
+//! the vectored calls, whose extents are in flight together (`nacre_blk::Requests`).
 //! Where the machine remaps interrupts, queue 0 raises one message and the
-//! driver waits for it. A request that is not done in two seconds still
-//! retires the device.
+//! driver waits for it. A device that completes nothing for two seconds is
+//! retired.
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::AtomicU64;
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+use core::sync::atomic::{fence, AtomicU64};
 
 use nacre_blk::{
     blocks_of, bring_up, decide, device_config, fail, features_of, max_queue, notify_at, notify_off,
-    offered_features, queue_parts, queue_size, queue_vector, request_chain, reset_first, sector_of, virtqueue,
-    Info, Mark, Offer, Queue, Refuse, Regs, AVAIL_IDX, AVAIL_RING, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT,
-    CONFIG_WCE, ID_BYTES, MAX_TRANSFER, S_IOERR, S_OK, S_UNSUPP, T_FLUSH, T_GET_ID, T_IN, T_OUT,
-    USED_IDX, WRITEBACK_AT, BeforeClaim,
+    offered_features, queue_parts, queue_size, queue_vector, reset_first, sector_of, virtqueue, Failed,
+    Info, Lane, Mark, Offer, Queue, Refuse, Regs, Request, Requests, Why, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT,
+    CONFIG_WCE, ID_BYTES, MAX_EXTENTS, MAX_TRANSFER, S_IOERR, S_UNSUPP, T_FLUSH, T_GET_ID, T_IN, T_OUT,
+    WRITEBACK_AT, BeforeClaim,
 };
-use user::blockserve::{serve, Buffers, Device, Outcome, Root, Roots};
+use user::blockserve::{serve, stuck_now, traced_batch, Batch, Buffers, Device, Outcome, Part, Root, Roots};
 use user::{
     allocate, clock, create_notification, device_memory, dma_attach, dma_create, dma_info, dma_map,
     interrupt_ack, interrupt_bind, map, message, pci_claim, pci_info, pci_virtio, println,
@@ -59,8 +60,6 @@ const PAGE: usize = 4096;
 const RESET_PATIENCE_NS: u64 = 100_000_000;
 /// How long the reset that retires a device with a request in doubt may take.
 const RETIRE_PATIENCE_NS: u64 = nacre_blk::VIRTIO_RETIRE_PATIENCE_NS;
-/// How long one read may take. The note leaves the number to the driver.
-const PATIENCE_NS: u64 = nacre_blk::VIRTIO_PATIENCE_NS;
 // A device may sample the old vector before publishing the used entry.
 // Bound the delay of a missing notification independently of device failure.
 const RECHECK_NS: u64 = 1_000_000;
@@ -209,12 +208,16 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         fail(&mut regs);
         return Err("virtio-blk queue is not a size this driver can use");
     };
-    let Some((_, status_at)) = queue_parts(layout) else {
+    let Some(mut requests) = Requests::new(layout, size, QUEUE_IOVA) else {
         fail(&mut regs);
         return Err("virtio-blk queue is not a size this driver can use");
     };
-    // The identity sits after the status byte. Both are in this one page.
-    let id_at = status_at + 1;
+    let Some(parts) = queue_parts(layout, requests.depth()) else {
+        fail(&mut regs);
+        return Err("virtio-blk queue is not a size this driver can use");
+    };
+    // The identity sits after the status bytes, in the same one page.
+    let id_at = parts.end;
     if device.length < 8 {
         fail(&mut regs);
         return Err("virtio-blk device configuration does not cover its capacity");
@@ -291,34 +294,26 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         ISR.store(at as u64 + 1, Relaxed);
     }
     arm_queue(&mut regs, function);
-    let mut posted = 0u16;
-    let id_addr = QUEUE_IOVA + id_at as u64;
+    let mut lane = Bar { regs, notify: notify_regs };
     let mut identity = [0u8; ID_BYTES];
-    match kick(
-        &mut regs,
-        notify_regs,
-        layout,
-        size,
-        &mut posted,
-        T_GET_ID,
-        0,
-        Some((id_addr, ID_BYTES as u32)),
-        true,
-    ) {
-        Ok(S_OK) => {
+    let id_addr = QUEUE_IOVA + id_at as u64;
+    let ask = Request { kind: T_GET_ID, sector: 0, data: Some((id_addr, ID_BYTES as u32)), device_writes: true };
+    match requests.run(&mut lane, &[ask]).map_err(|failed| failed.why) {
+        // A device may write only as much as its name is long.
+        Ok(_) | Err(Why::Short) => {
             for (i, byte) in identity.iter_mut().enumerate() {
                 *byte = read8(QUEUE_AT + id_at + i);
             }
         }
-        Ok(_) => {}
-        Err(()) => return Err("virtio-blk request timed out"),
+        Err(Why::Gone) => return Err("virtio-blk request timed out"),
+        Err(_) => {}
     }
     let info = Info {
         logical: negotiated.logical,
         physical: negotiated.physical,
         blocks,
         max_transfer: MAX_TRANSFER,
-        depth: size,
+        depth: requests.depth() as u16,
         volatile_cache: negotiated.volatile_cache,
         flush: negotiated.flush,
         fua: negotiated.fua,
@@ -335,54 +330,138 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         let _ = user::signal(SERVING);
     }
     let logical = info.logical;
-    let mut device = Virtio { regs, notify: notify_regs, layout, size, posted, logical };
+    let mut device = Virtio { lane, requests, logical };
     let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
     serve(&mut device, CLIENTS, buffers, info, Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None })
 }
 
 /// The one queue of the function, as the session loop drives it.
 struct Virtio {
-    regs: Mmio,
-    notify: usize,
-    layout: nacre_blk::Virtqueue,
-    size: u16,
-    posted: u16,
+    lane: Bar,
+    requests: Requests,
     logical: u32,
 }
 
 impl Virtio {
-    fn run(&mut self, iova: u64, kind: u32, block: u64, bytes: u32, device_writes: bool) -> Outcome {
-        let Some(sector) = sector_of(block, self.logical) else {
-            return Outcome::Invalid;
+    fn request(&self, kind: u32, part: &Part) -> Option<Request> {
+        let sector = sector_of(part.block, self.logical)?;
+        Some(Request { kind, sector, data: Some((part.iova, part.bytes)), device_writes: kind == T_IN })
+    }
+
+    /// The extents of a call at once, answered when none is in flight.
+    fn post(&mut self, write: bool, parts: &[Part]) -> Batch {
+        let mut requests = [FLUSH; MAX_EXTENTS];
+        let Some(requests) = requests.get_mut(..parts.len()) else {
+            return Batch::Failed(0, Outcome::Invalid);
         };
-        let data = if bytes == 0 { None } else { Some((iova, bytes)) };
-        match kick(&mut self.regs, self.notify, self.layout, self.size, &mut self.posted, kind, sector, data, device_writes) {
-            Ok(S_OK) => Outcome::Ok,
-            Ok(S_IOERR) => Outcome::Medium,
-            Ok(S_UNSUPP) => Outcome::Unsupported,
-            Ok(_) => Outcome::Invalid,
-            Err(()) => Outcome::Dead,
+        for (index, (request, part)) in requests.iter_mut().zip(parts).enumerate() {
+            match self.request(if write { T_OUT } else { T_IN }, part) {
+                Some(asked) => *request = asked,
+                None => return Batch::Failed(index, Outcome::Invalid),
+            }
         }
+        match self.requests.run(&mut self.lane, requests) {
+            Ok(done) if done < parts.len() => Batch::Stopped(done),
+            Ok(_) => Batch::Done,
+            Err(failed) => Batch::Failed(failed.index, outcome(failed)),
+        }
+    }
+
+    fn one(&mut self, request: Option<Request>) -> Outcome {
+        match request {
+            Some(request) => self.requests.run(&mut self.lane, &[request]).map_or_else(outcome, |_| Outcome::Ok),
+            None => Outcome::Invalid,
+        }
+    }
+}
+
+const FLUSH: Request = Request { kind: T_FLUSH, sector: 0, data: None, device_writes: false };
+
+fn outcome(failed: Failed) -> Outcome {
+    match failed.why {
+        Why::Gone => Outcome::Dead,
+        Why::Status(S_IOERR) | Why::Short => Outcome::Medium,
+        Why::Status(S_UNSUPP) => Outcome::Unsupported,
+        Why::Status(_) | Why::Invalid => Outcome::Invalid,
     }
 }
 
 impl Device for Virtio {
     fn read(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome {
-        self.run(iova, T_IN, block, bytes, true)
+        self.one(self.request(T_IN, &Part { iova, block, bytes }))
     }
 
     fn write(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome {
-        if user::blockserve::stuck_now() {
+        if stuck_now() {
             end_stuck();
         }
-        self.run(iova, T_OUT, block, bytes, false)
+        self.one(self.request(T_OUT, &Part { iova, block, bytes }))
+    }
+
+    fn many(&mut self, write: bool, parts: &[Part]) -> Batch {
+        if !write {
+            return self.post(false, parts);
+        }
+        // One count for each extent; those before the one asked for are written.
+        if let Some(at) = parts.iter().position(|_| stuck_now()) {
+            let _ = self.post(true, &parts[..at]);
+            end_stuck();
+        }
+        traced_batch(parts, |parts| self.post(true, parts))
     }
 
     fn flush(&mut self) -> Outcome {
-        if user::blockserve::stuck_now() {
+        if stuck_now() {
             end_stuck();
         }
-        self.run(0, T_FLUSH, 0, 0, false)
+        self.one(Some(FLUSH))
+    }
+}
+
+/// The queue's memory at `QUEUE_AT`, and the function's registers.
+struct Bar {
+    regs: Mmio,
+    notify: usize,
+}
+
+impl Lane for Bar {
+    fn write(&mut self, at: usize, bytes: &[u8]) {
+        write_at(QUEUE_AT + at, bytes);
+    }
+
+    fn read8(&mut self, at: usize) -> u8 {
+        read8(QUEUE_AT + at)
+    }
+
+    fn read16(&mut self, at: usize) -> u16 {
+        let value = read16_ram(QUEUE_AT + at);
+        // An index is read before the elements it covers.
+        fence(Acquire);
+        value
+    }
+
+    fn read32(&mut self, at: usize) -> u32 {
+        read32(QUEUE_AT + at)
+    }
+
+    fn publish(&mut self, at: usize, index: u16) {
+        fence(Release);
+        write16_ram(QUEUE_AT + at, index);
+        // The index before the notify, which is a store to device memory.
+        fence(SeqCst);
+        write16(self.notify, 0);
+    }
+
+    fn wait(&mut self, at: usize, seen: u16, deadline: u64) -> bool {
+        wait_used(&mut self.regs, QUEUE_AT + at, seen, deadline)
+    }
+
+    fn now(&mut self) -> u64 {
+        clock()
+    }
+
+    fn retire(&mut self) {
+        retire(&mut self.regs);
     }
 }
 
@@ -416,39 +495,6 @@ fn end_stuck() -> ! {
         let _ = user::delete(space - 1);
     }
     user::exit()
-}
-
-fn kick(
-    regs: &mut Mmio,
-    notify: usize,
-    layout: nacre_blk::Virtqueue,
-    size: u16,
-    posted: &mut u16,
-    kind: u32,
-    sector: u64,
-    data: Option<(u64, u32)>,
-    device_writes: bool,
-) -> Result<u8, ()> {
-    let Some(chain) = request_chain(layout, QUEUE_IOVA, kind, sector, data, device_writes) else {
-        fail(regs);
-        return Err(());
-    };
-    write_at(QUEUE_AT, &chain.descriptors[..chain.descriptor_bytes]);
-    write_at(QUEUE_AT + chain.header_at, &chain.header);
-    write8(QUEUE_AT + chain.status_at, 0xff);
-    let avail = QUEUE_AT + layout.driver as usize;
-    let index = usize::from(*posted % size);
-    write16_ram(avail + AVAIL_RING + index * 2, 0);
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-    *posted = posted.wrapping_add(1);
-    write16_ram(avail + AVAIL_IDX, *posted);
-    write16(notify, 0);
-    let used = QUEUE_AT + layout.device as usize + USED_IDX;
-    if !wait_used(regs, used, *posted) {
-        retire(regs);
-        return Err(());
-    }
-    Ok(read8(QUEUE_AT + chain.status_at))
 }
 
 /// The message interrupt and the notification it signals, plus one. Zero
@@ -495,19 +541,18 @@ fn arm_queue(regs: &mut Mmio, function: u64) {
     println!("block: the queue interrupt is the device's message");
 }
 
-fn wait_used(regs: &mut Mmio, at: usize, want: u16) -> bool {
+fn wait_used(regs: &mut Mmio, at: usize, seen: u16, deadline: u64) -> bool {
     let start = clock();
-    let deadline = start.saturating_add(PATIENCE_NS);
     let note = NOTIFY.load(Relaxed);
-    if read16_ram(at) == want {
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    if read16_ram(at) != seen {
+        fence(Acquire);
         return true;
     }
     // Recheck the index after the vector write has been read back. The
     // device may have completed between the fast path and that write.
     let armed = note != 0 && queue_vector(regs, 0) == 0;
     let done = nacre_blk::wait_for_used(
-        || read16_ram(at) == want,
+        || read16_ram(at) != seen,
         || {
             let now = clock();
             now >= deadline || now < start
@@ -529,7 +574,7 @@ fn wait_used(regs: &mut Mmio, at: usize, want: u16) -> bool {
         quiet();
     }
     if done {
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        fence(Acquire);
     }
     done
 }
@@ -639,8 +684,8 @@ impl Regs for Mmio {
 }
 
 fn read32(at: usize) -> u32 {
-    // SAFETY: a 4-byte field of the device configuration, mapped uncached
-    // at `at`, which is 4-byte aligned.
+    // SAFETY: a 4-byte field of the device configuration, mapped uncached at
+    // `at`, or of the used ring in this program's queue. Both are 4-byte aligned.
     unsafe { (at as *const u32).read_volatile() }
 }
 
@@ -648,12 +693,6 @@ fn write_at(at: usize, bytes: &[u8]) {
     // SAFETY: `bytes` are copied into this program's queue, mapped at `at`,
     // before the device is told the buffer is available.
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) }
-}
-
-fn write8(at: usize, value: u8) {
-    // SAFETY: one byte of this program's queue, mapped at `at`, before the
-    // device is told the buffer is available.
-    unsafe { (at as *mut u8).write_volatile(value) }
 }
 
 fn write16_ram(at: usize, value: u16) {
@@ -676,7 +715,8 @@ fn write16(at: usize, value: u16) {
 }
 
 fn read8(at: usize) -> u8 {
-    // SAFETY: one byte of the device configuration, mapped uncached at `at`.
+    // SAFETY: one byte of the device configuration, mapped uncached at `at`, or of
+    // this program's queue.
     unsafe { (at as *const u8).read_volatile() }
 }
 

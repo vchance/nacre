@@ -358,8 +358,8 @@ impl Service {
 
     /// A vectored call: `buf` is the session's buffer, whose first page is the
     /// list. The list is copied out and admitted whole before any extent is
-    /// performed, and the extents are then performed one after the other, as the
-    /// driver does at depth 1. A failing extent ends the call, and its index is
+    /// performed, and the extents are then performed one after the other (the
+    /// drivers have several in flight; what is answered is the same). A failing extent ends the call, and its index is
     /// in word 1 of the answer.
     fn vector(&mut self, write: bool, count: u64, buf: &mut [u8]) -> (u32, [u64; 4]) {
         let Some(needed) = crate::vector::list_bytes(count) else {

@@ -230,7 +230,7 @@ calls answer `GONE`.
 | Event | What the client sees |
 |---|---|
 | The device completes a request with an I/O error | A medium error, and the block the request named. The driver does not retry it |
-| The device does not complete within the driver's deadline | A timeout. The request is not reused until the device has been reset, and this driver cannot reset it (section 1), so the device is then gone |
+| The device completes nothing within the driver's deadline, or its used ring names what it was not given | A timeout. The driver resets the device and waits until it has stopped before it answers, and does not use it again: later requests answer gone |
 | The function's capability is revoked, or the DMA space breaks because an invalidation was not confirmed | The device is gone. Later requests answer gone. The kernel has already spent the function |
 | The client's buffer capability is deleted or the client ends | The kernel unmaps the window and waits for the IOMMU before the frames are reused (`docs/iommu.md` 11.4). The driver treats an in-flight request on that window as gone |
 | The driver ends | Callers are told `GONE`. The function is spent until the next boot. A pool that was using it stops as `docs/filesystem.md` describes a device that disappears |

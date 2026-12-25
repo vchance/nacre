@@ -290,15 +290,15 @@ the file service rewired (not restarted) and the pool intact.
 A `WRITEV` is several writes inside one call, and the driver may be ended at
 any of them. What the rules above need of it:
 
-* **The stuck count is per extent**, and so are the traces of virtio-blk. NVMe
-  takes a batch at once (S4b), and there `drv: begin write N` / `drv: done N`
-  surround the whole batch. `driver-stuck=N` counts extents (and flushes) in
-  both; those before the one named are written. A kill is aimed at every 7th
+* **The stuck count is per extent, the traces per batch.** Both drivers take a
+  batch at once (S4b, S4c), and `drv: begin write N` / `drv: done N` surround the
+  whole of it. `driver-stuck=N` counts extents (and flushes); those before the one named are written. A kill is aimed at every 7th
   traced request, which is held 40 ms: 7 so that each of the four requests of a
   checkpoint gets its turn. It is held before the device is asked, after it has
-  answered or, for a batch of NVMe, with half of it written (`drv: half N`), so a
-  kill lands inside a batch: the extents before it are in the drive's cache, the one in flight and the
-  rest of the batch are unknown, and nothing has been answered. The engine's rule
+  answered or, for a batch, with half of it written (`drv: half N`), so a
+  kill lands inside a batch: the first half is in the drive's cache, the second was
+  not sent, and nothing has been answered. (An unaimed kill may find up to 16 in
+  flight, each of them unknown.) The engine's rule
   is the one it already had: everything not covered by a completed `FLUSH` is
   unknown (`docs/design-restart.md` 5.4), and the pool is reopened in place on
   the new driver, flushed first, and a durable commit is answered by head versus

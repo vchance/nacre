@@ -1,6 +1,8 @@
 //! Numbers from virtio 1.2. Feature and request-type values are the
 //! specification's; this file does not copy its tables.
 
+use crate::requests::{Request, SLOT_DESCRIPTORS};
+
 /// Bytes in the sector the request header names. Always 512, whatever the
 /// device's logical block is (virtio 1.2, section 5.2).
 pub const SECTOR: u64 = 512;
@@ -94,9 +96,9 @@ pub const BLK_SIZE_AT: usize = 20;
 pub const WRITEBACK_AT: usize = 32;
 
 /// Entries this driver asks for when the device offers at least this many.
-pub const QUEUE_WANT: u16 = 8;
+pub const QUEUE_WANT: u16 = 64;
 
-/// The queue size to ask for: `min(max, 8)`, when that is a non-zero power
+/// The queue size to ask for: `min(max, 64)`, when that is a non-zero power
 /// of two. `None` when the device offers nothing this driver can program.
 pub fn queue_size(max: u16) -> Option<u16> {
     nacre_virtio::queue_size(max, QUEUE_WANT)
@@ -129,22 +131,35 @@ pub struct ReadChain {
     pub header: [u8; HEADER_BYTES],
 }
 
-/// Header and status offsets in the queue object, just after the rings.
-/// The header is 16-byte aligned. `None` if the offsets overflow.
-pub fn queue_parts(rings: Virtqueue) -> Option<(usize, usize)> {
-    let header_at = (rings.bytes + 15) & !15;
-    let status_at = header_at.checked_add(HEADER_BYTES)?;
-    Some((header_at, status_at))
+/// Where the headers and status bytes of a queue's requests are, from the
+/// start of the queue object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parts {
+    /// The headers, one after the other, 16-byte aligned.
+    pub header_at: usize,
+    /// The status bytes, one after the other.
+    pub status_at: usize,
+    /// The first byte after them.
+    pub end: usize,
+}
+
+/// The headers and status bytes of `depth` requests, just after the rings.
+/// `None` if the offsets overflow.
+pub fn queue_parts(rings: Virtqueue, depth: usize) -> Option<Parts> {
+    let header_at = rings.bytes.checked_add(15)? & !15;
+    let status_at = header_at.checked_add(HEADER_BYTES.checked_mul(depth)?)?;
+    Some(Parts { header_at, status_at, end: status_at.checked_add(depth)? })
 }
 
 /// One request whose payload, if it has one, lives at a separate device
-/// address. The header and the status byte sit in the queue object.
-///
-/// `data` is that address and its length. `None` is a flush: header then
-/// status. `device_writes` is set for a read and for `GET_ID`. `None` when
-/// an address overflows, or a transfer has no bytes.
+/// address. The descriptors, the header and the status byte sit in the queue
+/// object, at the places of the request's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chain {
+    /// The first descriptor's number: what the rings call the request.
+    pub head: u16,
+    /// Offset of the descriptors in the queue object.
+    pub descriptors_at: usize,
     /// Offset of the header in the queue object.
     pub header_at: usize,
     /// Offset of the status byte in the queue object.
@@ -157,41 +172,44 @@ pub struct Chain {
     pub header: [u8; HEADER_BYTES],
 }
 
-/// The descriptors for one request. Addresses in them are device addresses.
+/// The descriptors for one request in the first of `(slot, depth)`. Addresses in
+/// them are device addresses. `None` when there is no such slot, an address
+/// overflows, or a transfer has no bytes.
 pub fn request_chain(
     rings: Virtqueue,
     queue_iova: u64,
-    kind: u32,
-    sector: u64,
-    data: Option<(u64, u32)>,
-    device_writes: bool,
+    (slot, depth): (usize, usize),
+    request: &Request,
 ) -> Option<Chain> {
-    let (header_at, status_at) = queue_parts(rings)?;
+    if slot >= depth {
+        return None;
+    }
+    let parts = queue_parts(rings, depth)?;
+    let header_at = parts.header_at + slot * HEADER_BYTES;
+    let status_at = parts.status_at + slot;
+    let descriptors_at = rings.desc as usize + slot * SLOT_DESCRIPTORS * 16;
+    if descriptors_at + SLOT_DESCRIPTORS * 16 > rings.driver as usize {
+        return None;
+    }
+    let head = u16::try_from(slot * SLOT_DESCRIPTORS).ok()?;
     let header_addr = queue_iova.checked_add(header_at as u64)?;
     let status_addr = queue_iova.checked_add(status_at as u64)?;
-    let header = header(kind, sector);
     let mut descriptors = [0u8; 48];
-    let descriptor_bytes = if let Some((addr, len)) = data {
-        if len == 0 {
+    descriptors[..16].copy_from_slice(&descriptor(header_addr, HEADER_BYTES as u32, DESC_NEXT, head + 1));
+    let descriptor_bytes = if let Some((addr, len)) = request.data {
+        if len == 0 || addr.checked_add(u64::from(len)).is_none() {
             return None;
         }
-        let flags = DESC_NEXT | if device_writes { DESC_WRITE } else { 0 };
-        descriptors[..16].copy_from_slice(&descriptor(header_addr, HEADER_BYTES as u32, DESC_NEXT, 1));
-        descriptors[16..32].copy_from_slice(&descriptor(addr, len, flags, 2));
+        let flags = DESC_NEXT | if request.device_writes { DESC_WRITE } else { 0 };
+        descriptors[16..32].copy_from_slice(&descriptor(addr, len, flags, head + 2));
         descriptors[32..48].copy_from_slice(&descriptor(status_addr, 1, DESC_WRITE, 0));
         48
     } else {
-        descriptors[..16].copy_from_slice(&descriptor(header_addr, HEADER_BYTES as u32, DESC_NEXT, 1));
         descriptors[16..32].copy_from_slice(&descriptor(status_addr, 1, DESC_WRITE, 0));
         32
     };
-    Some(Chain {
-        header_at,
-        status_at,
-        descriptors,
-        descriptor_bytes,
-        header,
-    })
+    let header = header(request.kind, request.sector);
+    Some(Chain { head, descriptors_at, header_at, status_at, descriptors, descriptor_bytes, header })
 }
 
 /// Where a one-block read sits, and the bytes that name it.

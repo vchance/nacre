@@ -324,14 +324,16 @@ pub const NVME_RETIRE_PATIENCE_NS: u64 = 3_000_000_000;
 /// The longest the driver spends on the extents of one vectored call before it
 /// starts the next: past it the call is answered [`answer::AGAIN`] with the
 /// index of the extent not started, and nothing is in flight (the device is
-/// not retired for it). A batch is then at most this plus one extent's own
-/// worst, which ends in a retire at the latest, so the sums of
+/// not retired for it). A batch is then at most this plus the
+/// worst of what is in flight (NVMe: its transfer budget; virtio-blk:
+/// [`crate::DEPTH_WANT`] completions, each just in time) and a retire, so the sums of
 /// [`DRIVER_CALL_WAIT_NS`] hold for it too (`wait_order_tests`).
 pub const VECTOR_BUDGET_NS: u64 = 5_000_000_000;
 /// How many times a client sends the rest of a vectored call after
 /// [`answer::AGAIN`] before it gives the call up as timed out.
 pub const VECTOR_RESUMES: usize = 16;
-/// The longest the virtio-blk driver waits for one request.
+/// The longest the virtio-blk driver waits for the next request to complete, with
+/// up to [`crate::DEPTH_WANT`] of them in flight.
 pub const VIRTIO_PATIENCE_NS: u64 = 2_000_000_000;
 /// The longest the virtio-blk driver waits for the reset that retires the
 /// device after a request that did not finish.
@@ -843,7 +845,10 @@ mod wait_order_tests {
         // A vectored call starts no extent after its budget, and the one it
         // started may take its own worst, retire included.
         assert!(DRIVER_CALL_WAIT_NS > VECTOR_BUDGET_NS + NVME_TRANSFER_BUDGET_NS + NVME_COMMAND_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
-        assert!(DRIVER_CALL_WAIT_NS > VECTOR_BUDGET_NS + VIRTIO_PATIENCE_NS + VIRTIO_RETIRE_PATIENCE_NS);
+        // Virtio: those in flight when the budget ends complete one by one, each
+        // just in time.
+        let drain = crate::DEPTH_WANT as u64 * VIRTIO_PATIENCE_NS;
+        assert!(DRIVER_CALL_WAIT_NS > VECTOR_BUDGET_NS + drain + VIRTIO_RETIRE_PATIENCE_NS);
         // Every caller of those waits more than the driver does: `files`
         // (`STORE_CALL_WAIT_NS`) and `esp` outwait the whole of it.
         assert!(STORE_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);

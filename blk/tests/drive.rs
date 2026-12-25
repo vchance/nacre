@@ -3,7 +3,7 @@
 use nacre_blk::{
     answer, blocks_of, bring_up, decide, descriptor, device_config, fail, features_of, header,
     info_flag, max_queue, notify_at, notify_off, offered_features, op, queue_parts, queue_size,
-    read_chain, request_chain, sector_of, virtqueue, Bar, BeforeClaim, Mark, Offer, Queue, Refuse,
+    read_chain, request_chain, sector_of, virtqueue, Bar, BeforeClaim, Mark, Offer, Queue, Refuse, Request,
     Regs, Service, Status, ACCESS_PLATFORM, BLK_SIZE, CONFIG_WCE, DESC_NEXT, DESC_WRITE, FLUSH,
     INFO_BYTES, LOGICAL_4K, LOGICAL_512, MAX_TRANSFER, RO, T_FLUSH, T_IN, T_OUT, VERSION_1,
 };
@@ -181,7 +181,9 @@ fn a_queue_layout_matches_the_split_virtqueue_and_the_config_fields() {
     assert!(virtqueue(0).is_none());
     assert!(virtqueue(3).is_none());
     assert!(virtqueue(1).is_some());
-    assert_eq!(queue_size(64), Some(8));
+    assert_eq!(queue_size(1024), Some(64));
+    assert_eq!(queue_size(64), Some(64));
+    assert_eq!(queue_size(8), Some(8));
     assert_eq!(queue_size(4), Some(4));
     assert_eq!(queue_size(1), Some(1));
     assert_eq!(queue_size(6), None);
@@ -311,25 +313,30 @@ fn a_caller_can_info_read_write_and_flush() {
 #[test]
 fn a_request_names_the_client_buffer_and_a_flush_has_none() {
     let layout = virtqueue(8).unwrap();
-    let (header_at, status_at) = queue_parts(layout).unwrap();
-    assert_eq!(header_at, 224);
-    assert_eq!(status_at, 240);
+    let parts = queue_parts(layout, 2).unwrap();
+    assert_eq!((parts.header_at, parts.status_at, parts.end), (224, 256, 258));
     let queue = 0x1000_0000u64;
     let client = 0x2000_0000u64;
-    let read = request_chain(layout, queue, T_IN, 0, Some((client, 512)), true).unwrap();
-    assert_eq!(read.descriptor_bytes, 48);
+    let request = |kind, sector, data, device_writes| Request { kind, sector, data, device_writes };
+    let read = request_chain(layout, queue, (0, 2), &request(T_IN, 0, Some((client, 512)), true)).unwrap();
+    assert_eq!((read.head, read.descriptors_at, read.descriptor_bytes), (0, 0, 48));
     assert_eq!(read.header, header(T_IN, 0));
     assert_eq!(read.descriptors[..16], descriptor(queue + 224, 16, DESC_NEXT, 1));
     assert_eq!(read.descriptors[16..32], descriptor(client, 512, DESC_NEXT | DESC_WRITE, 2));
-    assert_eq!(read.descriptors[32..48], descriptor(queue + 240, 1, DESC_WRITE, 0));
-    let write = request_chain(layout, queue, T_OUT, 8, Some((client, 4096)), false).unwrap();
+    assert_eq!(read.descriptors[32..48], descriptor(queue + 256, 1, DESC_WRITE, 0));
+    // The second slot shares nothing with the first.
+    let write = request_chain(layout, queue, (1, 2), &request(T_OUT, 8, Some((client, 4096)), false)).unwrap();
+    assert_eq!((write.head, write.descriptors_at, write.header_at, write.status_at), (3, 48, 240, 257));
     assert_eq!(write.header, header(T_OUT, 8));
-    assert_eq!(write.descriptors[16..32], descriptor(client, 4096, DESC_NEXT, 2));
-    let flush = request_chain(layout, queue, T_FLUSH, 0, None, false).unwrap();
+    assert_eq!(write.descriptors[..16], descriptor(queue + 240, 16, DESC_NEXT, 4));
+    assert_eq!(write.descriptors[16..32], descriptor(client, 4096, DESC_NEXT, 5));
+    assert_eq!(write.descriptors[32..48], descriptor(queue + 257, 1, DESC_WRITE, 0));
+    let flush = request_chain(layout, queue, (0, 2), &request(T_FLUSH, 0, None, false)).unwrap();
     assert_eq!(flush.descriptor_bytes, 32);
-    assert_eq!(flush.descriptors[..16], descriptor(queue + 224, 16, DESC_NEXT, 1));
-    assert_eq!(flush.descriptors[16..32], descriptor(queue + 240, 1, DESC_WRITE, 0));
-    assert!(request_chain(layout, queue, T_IN, 0, Some((client, 0)), true).is_none());
+    assert_eq!(flush.descriptors[16..32], descriptor(queue + 256, 1, DESC_WRITE, 0));
+    for (slot, data) in [((0, 2), (client, 0)), ((0, 2), (u64::MAX - 3, 512)), ((2, 2), (client, 512)), ((2, 3), (client, 512))] {
+        assert!(request_chain(layout, queue, slot, &request(T_IN, 0, Some(data), true)).is_none());
+    }
     assert_eq!(blocks_of(16, LOGICAL_512), Some(16));
     assert_eq!(blocks_of(16, LOGICAL_4K), Some(2));
     assert_eq!(blocks_of(7, LOGICAL_4K), Some(0));
