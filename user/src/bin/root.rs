@@ -60,6 +60,10 @@ mod ramdisk;
 #[path = "root/netsup.rs"]
 mod netsup;
 
+/// The write build's test of `usbfat` (`docs/design-usb.md` stage U8).
+#[cfg(feature = "usb-write")]
+#[path = "root/usbreport.rs"]
+mod usbreport;
 /// The USB controller and its device list (stage U4, `docs/design-usb.md`).
 #[path = "root/usb.rs"]
 mod usb;
@@ -1846,6 +1850,13 @@ fn wait_ended_for(domain: u64, what: &'static str, patience: u64) -> Result<(), 
 }
 
 fn main(argument: usize) {
+    // A copy of this program that sends half a report and ends: it has no
+    // boot information to read.
+    #[cfg(feature = "usb-write")]
+    if argument == usbreport::SENDER {
+        usbreport::sender();
+        return;
+    }
     let boot = match Boot::read() {
         Ok(boot) => boot,
         Err(error) => {
@@ -1902,6 +1913,14 @@ fn main(argument: usize) {
     // A kernel built with the `net` feature carries `vnet` alone.
     if !boot.image(network_driver(&boot)).is_empty() {
         if let Err(what) = network(&boot, None) {
+            println!("root: WRONG, {what}");
+        }
+        return;
+    }
+    // The `usb-write` test kernel carries `block` beside `usbfat`.
+    #[cfg(feature = "usb-write")]
+    if !boot.image("usbfat").is_empty() {
+        if let Err(what) = usbreport::run(&boot) {
             println!("root: WRONG, {what}");
         }
         return;

@@ -2,9 +2,10 @@
 
 Status: **accepted**, 2026-12-18, for the EFI system partition; reading block
 by block, partition tables and the order of writes are stage U7 of the USB
-design (`docs/design-usb.md` 7.2), built 2026-12-25. The program `esp` is the
-crate's one client so far. It is embedded only in the kernel built with the
-`block` feature.
+design (`docs/design-usb.md` 7.2), built 2026-12-25. The program `esp` is
+embedded only in the kernel built with the `block` feature; `usbfat`
+(`docs/design-usb.md` 7.5), which only ever uses `create`, only in the
+`usb-write` build.
 
 `docs/filesystem.md` 17.1: firmware boots from a FAT partition, and so
 does the Pi, so that partition stays FAT. It holds the loader, the
