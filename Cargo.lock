@@ -867,7 +867,9 @@ dependencies = [
  "nacre-report",
  "nacre-store",
  "nacre-supervise",
+ "nacre-usb",
  "nacre-virtio",
+ "nacre-xhci",
  "ring",
 ]
 

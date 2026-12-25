@@ -33,6 +33,11 @@ use user::{
 
 user::program!(main);
 
+/// Test only: this program as a RAM disk instead (`block/ramdisk.rs`).
+#[cfg(feature = "ramdisk-test")]
+#[path = "block/ramdisk.rs"]
+mod ramdisk;
+
 /// The device control, the slot root lends.
 const CONTROL: u64 = 0;
 /// The endpoint a client calls. Root lends it.
@@ -72,6 +77,10 @@ fn main(argument: usize) {
     const _: () = assert!(abi::dma::quality::CONFINED == 1);
     const _: () = assert!(abi::dma::quality::WEAKER == 2);
     const _: () = assert!(abi::dma::quality::TRUSTED == 4);
+    #[cfg(feature = "ramdisk-test")]
+    if argument & ramdisk::RAM != 0 {
+        return ramdisk::run(argument, CLIENTS);
+    }
     slots::reserve(CONTROL);
     slots::reserve(CLIENTS);
     let asked = nacre_blk::driver::parse(argument as u64);

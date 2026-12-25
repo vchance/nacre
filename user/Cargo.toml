@@ -16,6 +16,8 @@ nacre-virtio = { path = "../virtio" }
 nacre-igb = { path = "../igb" }
 nacre-net = { path = "../net" }
 nacre-nvme = { path = "../nvme" }
+nacre-usb = { path = "../usb" }
+nacre-xhci = { path = "../xhci" }
 # `own-volume` is for `esp` alone: `kernel/build.rs` sees to it.
 nacre-fat = { path = "../fat", features = ["own-volume"] }
 nacre-store = { path = "../store" }
@@ -36,6 +38,9 @@ nvme-zero = ["nvme-write"]
 # Test only (docs/design-net-supervisor.md section 7): `net` and `vnet` fault
 # when a reserved name is looked up. The kernel's `shell-net-crash` turns it on.
 net-crash-test = ["nacre-supervise/crash-names"]
+# Test only: `block` can serve a disk out of its own memory, with no device,
+# and root is its client. The kernel's `ramdisk-test` turns it on.
+ramdisk-test = []
 
 # The write build of the USB stack (docs/design-usb.md stage U8): `usbfat`,
 # which writes reports to a stick. The kernel's `usb-write` turns it on; no
@@ -217,3 +222,8 @@ name = "usbfat"
 test = false
 bench = false
 required-features = ["usb-write"]
+
+[[bin]]
+name = "xhci"
+test = false
+bench = false

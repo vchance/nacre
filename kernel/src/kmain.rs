@@ -34,10 +34,12 @@ compile_error!("restart-test is the x86-64 block kernel with the options image: 
 compile_error!("restart-test is not for a kernel that writes an NVMe drive: only as nvme-restart-test, on the test drive");
 #[cfg(all(feature = "net-restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "restart-test", feature = "net-tcp")))]
 compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options image: not with shell, scale, block, restart-test or net-tcp");
+#[cfg(all(feature = "usb", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero")))]
+compile_error!("usb is an x86-64 kernel of its own: not with shell, scale, block, net, nvme-report or nvme-zero");
 #[cfg(all(feature = "shell-files", any(not(target_arch = "x86_64"), feature = "block", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("shell-files is an x86-64 kernel of its own: not with block, scale, nvme-report, nvme-zero or net");
-#[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
-compile_error!("usb-write is, until usbdisk exists, an x86-64 test kernel of its own: not with shell, scale, block, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "usb", feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
+compile_error!("usb-write is, until usbdisk exists, an x86-64 test kernel of its own: not with usb, shell, scale, block, nvme-report, nvme-zero or net");
 #[cfg(all(feature = "shell-net-crash", any(feature = "nvme-write", feature = "nvme-zero")))]
 compile_error!("shell-net-crash is a test kernel: never with nvme-write or nvme-zero");
 #[cfg(all(feature = "igb", any(not(target_arch = "x86_64"), not(any(feature = "net-service", feature = "shell-net")))))]
@@ -124,8 +126,12 @@ mod programs {
     #[cfg(all(feature = "usb-write", not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service"))))]
     pub const IMAGES: [(&str, &[u8]); 3] =
         [("block", program!("block")), ("usbfat", program!("usbfat")), ("sender", program!("root"))];
+    /// The USB controller's driver alone (docs/design-usb.md stage U4): the
+    /// root task claims the controller and lists its devices.
+    #[cfg(all(feature = "usb", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    pub const IMAGES: [(&str, &[u8]); 1] = [("xhci", program!("xhci"))];
     /// The tests' programs.
-    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service", feature = "usb-write")))]
+    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service", feature = "usb", feature = "usb-write")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),

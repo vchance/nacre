@@ -2,7 +2,8 @@
 
 Status: **proposal** of 2026-12-25, written against `fca17b6` (`master`). The owner approved stages U0 to U8
 with the recommended decisions of section 13. Of these U1 is built (`usb/`); what building it changed here is in
-sections 4.2, 5, 7.4, 8.1 and 14. The first part of U8, `usbfat` on a virtio-blk disk, is in 7.5.
+sections 4.2, 5, 7.4, 8.1 and 14. U4, the program, is in section 4.3. The first part of U8, `usbfat` on a
+virtio-blk disk, is in 7.5.
 
 The goal: a USB stack made of user programs, an xHCI controller driver first, built and tested in QEMU, that can
 later serve sticks, keyboards and network adapters on real PCs.
@@ -185,9 +186,10 @@ fuzzed. **Hubs stay in `xhci`** for the same reason: a hub's port numbers go str
   handling stay in one place.
 - **`ring/`**, as in the network: descriptors of 64 bytes, two pools, a peer that is not trusted.
 
-One change in shared code: `blockserve` maps a client's buffer straight into the driver's DMA space
-(`user/src/blockserve.rs:560`). `usbdisk` has none. `Buffers::space` (`:193`) becomes optional; without it the
-driver copies between the client's buffer and the USB pool. `block` and `nvme` keep their path.
+One change in shared code: `serve` maps a client's buffer straight into the driver's DMA space
+(`user/src/blockserve.rs:535`, `Buffers` at `:507`), and `usbdisk` has none. It has a second way in,
+`serve_copying` (`:555`), for a `CopyDevice`: the buffer is mapped in the driver alone, which copies between it
+and the USB pool. `block` and `nvme` keep their path.
 
 ### 4.2 New
 
@@ -227,6 +229,19 @@ Secure Boot on they are compiled in (`docs/design-signed-boot.md` 2.4).
 **No kernel ABI change.** `PCI_INFO` already gives the class, so root finds `0c0330` before the claim. The
 kernel needs only a `usb` feature with its list of images, as `nvme` and `net` have (`kernel/src/kmain.rs:103`).
 The usual kernel's list is full: 17 of 17 (`kernel/src/kmain.rs:121`, `abi/src/lib.rs:1210`).
+
+### 4.3 What U4 built
+
+The program `xhci` (`user/src/bin/xhci.rs`), the root task's claim and listing (`user/src/bin/root/usb.rs`), the
+kernel feature `usb`, and of the device list `LIST` and `STATS` (`user::link::usb`). `STATS` says how often
+`xhci` woke and how long it was awake, by its own clock. `BIND` and `UNBIND` come with U5, `PORT_OFF` with U6.
+
+- `xhci` sleeps on one notification and cannot receive while it does, so root signals it and then calls. Until
+  the call has come `xhci` looks for it between its other work, and root asks once more after a time-out.
+- A `LIST` record gives the **device's** class triple: the crate `xhci` does not keep the interfaces'. Its
+  configuration is 0 for a device with nothing bound, which is left unconfigured.
+- No strings are read from devices, so none reaches a log.
+- Boot lines `x86-usb-list`, `x86-usb-list-nec` and, with no message interrupt, `x86-usb-list-timer` (daily).
 
 ## 5. Security
 
@@ -706,6 +721,8 @@ program 820.
 - U1, U2 and U7 do not depend on each other. U9 is two pull requests if hubs grow.
 - **The laptop** is a stage of its own (10.2), after U8 and after G0 to G3 of the other note: about 200 + 100
   lines, and the owner's time at the machine.
+- Left by U4 for later: a slow status check of an idle controller, which now sends nothing when it stops (U6);
+  and only the first confined controller is taken (the laptop's stage).
 
 ## 13. Decisions for the owner
 

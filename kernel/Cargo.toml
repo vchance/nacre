@@ -21,6 +21,11 @@ shell-net = ["shell-files"]
 # and `vnet` fault when a reserved name is looked up. Never with a build that
 # writes a drive.
 shell-net-crash = ["shell-net"]
+# Embed `xhci` alone and let the root task claim a USB controller and list its
+# devices (docs/design-usb.md stage U4; matrix lines `x86-usb-list*`). x86-64
+# only. Not combined with `shell`, `scale`, `block`, `net`, `net-service`,
+# `nvme-report` or `nvme-zero`.
+usb = []
 # Trigger faults at boot to exercise the handler.
 fault-test = []
 # Overflow the stack at boot to exercise the guard page.
@@ -41,6 +46,9 @@ bench = ["scale"]
 # Embed `block` alone and let the root task test one virtio-blk disk
 # (docs/virtio-blk.md). Not combined with `shell` or `scale`.
 block = []
+# The `block` kernel whose root task tests the block session of a driver with
+# no DMA space on a RAM disk, and claims no device (docs/design-usb.md 4.1).
+ramdisk-test = ["block"]
 # Embed `vnet` alone and let the root task hand it one virtio-net function
 # (docs/design-network.md stage N2). Not combined with `shell`, `scale`,
 # `block` or `nvme-report`.
