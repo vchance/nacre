@@ -48,7 +48,8 @@ per-core rate against one core's (1.00 is perfect). One run of each image.
   shootdown: the median rises by 0.96, 1.47 and 2.49 µs at 2, 4 and 8 cores,
   and the wait measured in the same report grows by the same amount (about 260
   ns for each core interrupted). The cost is the send and the wait, which stage
-  5 can reduce (`design-shootdown-send.md`, if built).
+  5 has since reduced (`design-shootdown-send.md` section 7: 2578 to 1073 ns at 8
+  cores).
 - **Null system calls are unexplained.** On one core they went from 779k to
   1.04M a second (+34%), on 4 and 8 cores down 13 to 14% (7.9M to 6.9M).
   A null call takes no lock the fault work changed, and the pure spin case, which
@@ -57,6 +58,9 @@ per-core rate against one core's (1.00 is perfect). One run of each image.
   in what a call touches that is shared between cores; this has not been looked
   for. One run each cannot say whether it is noise. Repeating the runs and
   comparing the commits between the two kernels is the next step.
+  **2026-12-25:** the drop is not in the kernel of `BENCH-ce5b2a5.TXT`: 993k on
+  one core and 8.05M on 8 (1.01 of eight times one core), the same with either
+  way of sending a shootdown. Why `646108a` showed it is still not known.
 
 ## Earlier figures
 
