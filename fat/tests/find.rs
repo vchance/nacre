@@ -1,0 +1,309 @@
+//! Where volumes are: the whole disk, an MBR, a GPT; and what is refused.
+
+mod common;
+
+use common::*;
+use nacre_fat::{find, Error, Kind, Place, Volume, MAX_FILE};
+
+const FILE: &[&str] = &["HELLO.TXT"];
+
+fn small() -> Vec<u8> {
+    let mut b = Build::new(SMALL);
+    b.file(2, b"HELLO   TXT", b"hello");
+    b.finish()
+}
+
+fn put32(v: &mut [u8], at: usize, value: u32) {
+    v[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+fn put64(v: &mut [u8], at: usize, value: u64) {
+    v[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// A disk with an MBR; each part is `(type, first block, blocks, contents)`.
+fn mbr(blocks: usize, parts: &[(u8, usize, usize, &[u8])]) -> Vec<u8> {
+    let mut disk = vec![0u8; blocks * 512];
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+    for (i, &(kind, start, length, contents)) in parts.iter().enumerate() {
+        let at = 446 + i * 16;
+        disk[at + 4] = kind;
+        put32(&mut disk, at + 8, start as u32);
+        put32(&mut disk, at + 12, length as u32);
+        if let Some(room) = disk.get_mut(start * 512..start * 512 + contents.len()) {
+            room.copy_from_slice(contents);
+        }
+    }
+    disk
+}
+
+/// A disk with a GPT of one partition at block 40.
+fn gpt(contents: &[u8], attributes: u64) -> Vec<u8> {
+    let count = contents.len() / 512;
+    let blocks = 40 + count + 40;
+    let mut disk = mbr(blocks, &[(0xEE, 1, blocks - 1, &[])]);
+    disk[40 * 512..(40 + count) * 512].copy_from_slice(contents);
+    let mut table = vec![0u8; 128 * 128];
+    table[..16].fill(7);
+    table[16..32].fill(8);
+    put64(&mut table, 32, 40);
+    put64(&mut table, 40, 40 + count as u64 - 1);
+    put64(&mut table, 48, attributes);
+    for (mine, other, entries) in [(1, blocks - 1, 2), (blocks - 1, 1, blocks - 33)] {
+        let mut header = vec![0u8; 512];
+        header[..8].copy_from_slice(b"EFI PART");
+        put32(&mut header, 8, 0x0001_0000);
+        put32(&mut header, 12, 92);
+        put64(&mut header, 24, mine as u64);
+        put64(&mut header, 32, other as u64);
+        put64(&mut header, 40, 34);
+        put64(&mut header, 48, blocks as u64 - 34);
+        put64(&mut header, 72, entries as u64);
+        put32(&mut header, 80, 128);
+        put32(&mut header, 84, 128);
+        put32(&mut header, 88, nacre_gpt::crc32(&table));
+        let crc = nacre_gpt::crc32(&header[..92]);
+        put32(&mut header, 16, crc);
+        disk[mine * 512..(mine + 1) * 512].copy_from_slice(&header);
+        disk[entries * 512..entries * 512 + table.len()].copy_from_slice(&table);
+    }
+    disk
+}
+
+/// Finds, reads, writes, and sees that only the partition changed.
+fn works(disk: Vec<u8>, place: Place) {
+    // An EFI system partition is opened only when it is named.
+    let mut device = Mem::new(disk.clone(), 512);
+    assert_eq!(find(&mut device), Ok(vec![place]));
+    assert!(device.log.is_empty());
+    device.window = place.start..place.start + place.blocks;
+    if place.kind.is_efi_system() {
+        assert_eq!(Volume::open(&mut device).err(), Some(Error::SystemPartition));
+    }
+    let mut volume = Volume::open_at(&mut device, place).unwrap();
+    assert_eq!(volume.read(FILE, MAX_FILE).unwrap(), b"hello");
+    volume.install(FILE, &pattern(1, 3000)).unwrap();
+    assert_eq!(volume.read(FILE, MAX_FILE).unwrap(), pattern(1, 3000));
+    let from = place.start as usize * 512;
+    let to = from + place.blocks as usize * 512;
+    assert_eq!(device.bytes[..from], disk[..from]);
+    assert_eq!(device.bytes[to..], disk[to..]);
+    sound(&device.bytes[from..to]);
+}
+
+#[test]
+fn the_whole_disk() {
+    let v = small();
+    let blocks = v.len() as u64 / 512;
+    works(v, Place { start: 0, blocks, read_only: false, kind: Kind::Whole });
+}
+
+#[test]
+fn a_partition_of_an_mbr() {
+    let v = small();
+    let n = v.len() / 512;
+    for kind in [0x0B, 0x0C, 0xEF, 0x83] {
+        let disk = mbr(64 + n + 10, &[(kind, 64, n, &v)]);
+        works(disk, Place { start: 64, blocks: n as u64, read_only: false, kind: Kind::Mbr(kind) });
+    }
+}
+
+#[test]
+fn a_partition_of_a_gpt() {
+    let v = small();
+    let n = v.len() as u64 / 512;
+    works(gpt(&v, 0), Place { start: 40, blocks: n, read_only: false, kind: Kind::Gpt([7; 16]) });
+    let mut device = Mem::new(gpt(&v, 1 << 60), 512);
+    let mut volume = Volume::open(&mut device).unwrap();
+    assert_eq!(volume.read(FILE, MAX_FILE).unwrap(), b"hello");
+    assert_eq!(volume.install(FILE, b"no"), Err(Error::ReadOnly));
+    assert!(device.log.is_empty());
+    let mut bad = gpt(&v, 0);
+    bad[512 + 40] ^= 1;
+    assert_eq!(find(&mut Mem::new(bad, 512)), Err(Error::Table));
+}
+
+#[test]
+fn every_fat32_partition_is_listed_in_order() {
+    let v = small();
+    let n = v.len() / 512;
+    let disk = mbr(64 + 3 * n, &[(7, 64, 8, b""), (0x0C, 64 + n, n, &v), (0x0C, 64 + 2 * n, n, &v)]);
+    let found = find(&mut Mem::new(disk.clone(), 512)).unwrap();
+    assert_eq!(found.iter().map(|p| p.start).collect::<Vec<_>>(), [64 + n as u64, 64 + 2 * n as u64]);
+    // Which one is the caller's to say.
+    assert_eq!(Volume::open(Mem::new(disk.clone(), 512)).err(), Some(Error::Several));
+    let mut volume = Volume::open_at(Mem::new(disk, 512), found[1]).unwrap();
+    assert_eq!(volume.read(FILE, MAX_FILE).unwrap(), b"hello");
+}
+
+fn refused(disk: Vec<u8>, why: Error) {
+    let mut device = Mem::new(disk, 512);
+    assert_eq!(find(&mut device), Err(why));
+    assert_eq!(Volume::open(&mut device).err(), Some(why));
+    assert!(device.log.is_empty());
+}
+
+fn boot_sector(change: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+    let mut v = small();
+    change(&mut v);
+    v
+}
+
+#[test]
+fn other_volumes_are_refused_by_name() {
+    let exfat = boot_sector(|v| v[3..11].copy_from_slice(b"EXFAT   "));
+    let ntfs = boot_sector(|v| v[3..11].copy_from_slice(b"NTFS    "));
+    // The older layout: a root of fixed size and a 16-bit FAT length.
+    let older = |clusters: u32| {
+        boot_sector(move |v| {
+            v[17..19].copy_from_slice(&512u16.to_le_bytes());
+            v[22..24].copy_from_slice(&64u16.to_le_bytes());
+            put32(v, 32, 32 + 128 + 32 + clusters);
+        })
+    };
+    for (v, why) in [(exfat, Error::ExFat), (ntfs, Error::Ntfs), (older(5000), Error::Fat16), (older(100), Error::Fat12)] {
+        let n = v.len() / 512;
+        refused(v.clone(), why);
+        refused(mbr(64 + n, &[(7, 64, n, &v)]), why);
+    }
+    refused(vec![0; 4096], Error::NoVolume);
+    refused(mbr(100, &[]), Error::NoVolume);
+    refused(mbr(100, &[(5, 10, 20, b"")]), Error::NoVolume);
+}
+
+#[test]
+fn a_bad_table_is_refused() {
+    let v = small();
+    let n = v.len() / 512;
+    let all = 64 + n;
+    // Past the end, over the table, and two that overlap.
+    refused(mbr(all, &[(0x0C, 64, n + 1, &v)]), Error::Table);
+    refused(mbr(all, &[(0x0C, 0, n, b"")]), Error::Table);
+    refused(mbr(all, &[(0x0C, 64, n, &v), (0x0C, 100, 8, b"")]), Error::Table);
+    refused(mbr(all, &[(0x0C, 0xFFFF_FFFF, 0xFFFF_FFFF, b"")]), Error::Table);
+    let mut not_a_table = mbr(all, &[(0x0C, 64, n, &v)]);
+    not_a_table[446] = 0x12;
+    refused(not_a_table, Error::NoVolume);
+}
+
+#[test]
+fn a_boot_sector_that_does_not_hold_together() {
+    for (at, value) in [(32, u32::MAX), (36, 0), (36, u32::MAX), (44, 0), (44, 1), (44, 100_000), (42, 1)] {
+        refused(boot_sector(|v| put32(v, at, value)), Error::Volume);
+    }
+    // A volume longer than its partition.
+    let v = small();
+    let n = v.len() / 512;
+    refused(mbr(64 + n + 8, &[(0x0C, 64, n - 1, &v)]), Error::Volume);
+    // Sectors smaller than the device's blocks.
+    let mut device = Mem::new([small(), vec![0; 4096]].concat()[..25 * 4096].to_vec(), 4096);
+    assert_eq!(find(&mut device), Err(Error::Sector));
+}
+
+#[test]
+fn the_backup_boot_sector_reads_and_never_writes() {
+    let mut v = small();
+    let n = v.len() as u64 / 512;
+    v[..512].fill(0);
+    let mut device = Mem::new(v.clone(), 512);
+    assert_eq!(find(&mut device), Ok(vec![Place { start: 0, blocks: n, read_only: true, kind: Kind::Whole }]));
+    let mut volume = Volume::open(&mut device).unwrap();
+    assert_eq!(volume.read(FILE, MAX_FILE).unwrap(), b"hello");
+    assert_eq!(volume.install(FILE, b"no"), Err(Error::ReadOnly));
+    // Another kind of volume, formatted over it, hides the old backup.
+    v = small();
+    v[3..11].copy_from_slice(b"EXFAT   ");
+    refused(v, Error::ExFat);
+    // A backup that does not say it is one is not used.
+    let mut v = small();
+    v[..512].fill(0);
+    v[6 * 512 + 50] = 0;
+    refused(v, Error::NoVolume);
+}
+
+#[test]
+fn the_dirty_marks() {
+    let dirty = |v: Vec<u8>| Volume::open(Mem::new(v, 512)).unwrap().dirty().unwrap();
+    assert!(!dirty(small()));
+    assert!(dirty(boot_sector(|v| v[65] = 1)));
+    for value in [0x07FF_FFFF, 0x0BFF_FFFF] {
+        assert!(dirty(boot_sector(|v| put32(v, SMALL.entry_at(0, 1), value))));
+    }
+}
+
+#[test]
+fn an_efi_system_partition_is_marked() {
+    let v = small();
+    let n = v.len() / 512;
+    let found = find(&mut Mem::new(mbr(64 + n, &[(0xEF, 64, n, &v)]), 512)).unwrap();
+    assert!(found[0].kind.is_efi_system());
+    assert!(Kind::Gpt(nacre_gpt::ESP).is_efi_system());
+    for kind in [Kind::Whole, Kind::Mbr(0x0C), Kind::Gpt([7; 16])] {
+        assert!(!kind.is_efi_system());
+    }
+}
+
+/// A stick that was formatted whole and partitioned later keeps the old boot
+/// sector around the new table. Which is meant cannot be told.
+#[test]
+fn a_boot_sector_that_is_also_a_table_is_refused() {
+    let v = small();
+    let n = v.len() / 512;
+    for kind in [0x0C, 0x07, 0xEE] {
+        let mut disk = mbr(64 + n, &[(kind, 64, n, &v)]);
+        disk[..440].copy_from_slice(&v[..440]);
+        refused(disk, Error::Ambiguous);
+    }
+    let mut exfat = boot_sector(|v| v[3..11].copy_from_slice(b"EXFAT   "));
+    exfat[446 + 4] = 7;
+    exfat[446 + 12] = 1;
+    refused(exfat, Error::Ambiguous);
+    // Boot code and messages where a table would be are not one.
+    for change in [
+        (|s: &mut [u8]| s.copy_from_slice(&b"Remove disks or other media.\xFFDisk error. Press any key to go on now"[..64])) as fn(&mut [u8]),
+        |s| s.fill(0x90),
+        |s| (s[4], s[0]) = (0x0C, 0x80),
+        |s| (s[12], s[16]) = (1, 0x80),
+    ] {
+        let v = boot_sector(|v| change(&mut v[446..510]));
+        let mut volume = Volume::open(Mem::new(v, 512)).unwrap();
+        assert_eq!(volume.read(FILE, MAX_FILE).unwrap(), b"hello");
+    }
+}
+
+#[test]
+fn bitlocker_is_refused_by_name() {
+    let to_go = boot_sector(|v| {
+        v[3..11].copy_from_slice(b"MSWIN4.1");
+        v[424..440].copy_from_slice(&[0x3b, 0xd6, 0x67, 0x49, 0x29, 0x2e, 0xd8, 0x4a, 0x83, 0x99, 0xf6, 0xa3, 0x39, 0xe3, 0xd0, 0x01]);
+    });
+    let fixed = boot_sector(|v| v[3..11].copy_from_slice(b"-FVE-FS-"));
+    for v in [to_go, fixed] {
+        let n = v.len() / 512;
+        refused(v.clone(), Error::BitLocker);
+        refused(mbr(64 + n, &[(0x0C, 64, n, &v)]), Error::BitLocker);
+    }
+}
+
+/// An old volume on the whole disk with a GPT written after it, block 0 left
+/// as it was.
+#[test]
+fn a_volume_with_a_gpt_header_behind_it_is_refused() {
+    let mut v = small();
+    v[512..520].copy_from_slice(b"EFI PART");
+    refused(v.clone(), Error::Ambiguous);
+    // And one found only by its backup.
+    v[..512].fill(0);
+    refused(v, Error::Ambiguous);
+}
+
+#[test]
+fn open_leaves_an_efi_system_partition_alone() {
+    let v = small();
+    let n = v.len() / 512;
+    let mut device = Mem::new(mbr(64 + n, &[(0xEF, 64, n, &v)]), 512);
+    assert_eq!(Volume::open(&mut device).err(), Some(Error::SystemPartition));
+    let place = find(&mut device).unwrap()[0];
+    assert!(Volume::open_at(&mut device, place).is_ok());
+    assert!(device.log.is_empty());
+}

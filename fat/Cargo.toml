@@ -3,7 +3,20 @@ name = "nacre-fat"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "FAT32 for the EFI system partition (docs/fat.md). No unsafe, no system calls, no_std with alloc."
+description = "FAT32 over a block device (docs/fat.md). No unsafe, no system calls, no_std with alloc."
+
+[features]
+# Replacing a file (`Volume::install`, `Volume::install_on_dirty`): for the
+# system's own partition, which `esp` updates. `kernel/build.rs` refuses a
+# build in which another program calls either.
+own-volume = []
+
+[dev-dependencies]
+# The tests are of the whole crate.
+nacre-fat = { path = ".", features = ["own-volume"] }
+
+[dependencies]
+nacre-gpt = { path = "../gpt" }
 
 [lib]
 bench = false

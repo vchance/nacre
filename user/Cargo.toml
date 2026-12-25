@@ -18,7 +18,8 @@ nacre-net = { path = "../net" }
 nacre-nvme = { path = "../nvme" }
 nacre-usb = { path = "../usb" }
 nacre-xhci = { path = "../xhci" }
-nacre-fat = { path = "../fat" }
+# `own-volume` is for `esp` alone: `kernel/build.rs` sees to it.
+nacre-fat = { path = "../fat", features = ["own-volume"] }
 nacre-store = { path = "../store" }
 nacre-gpt = { path = "../gpt" }
 nacre-supervise = { path = "../supervise" }
