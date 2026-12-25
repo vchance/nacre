@@ -334,7 +334,7 @@ impl Bus<'_> {
                                 .filter_map(|(at, g)| Some((at, g.as_ref()?.grant())))
                                 .find(|(_, g)| g.alternate() != 0);
                             let Some((at, grant)) = next else {
-                                self.ready(device, current, sink);
+                                self.ready(hw, device, current, sink);
                                 return;
                             };
                             let setup = Setup::set_interface(grant.interface(), grant.alternate());
@@ -615,7 +615,7 @@ impl Bus<'_> {
             }
         };
         let Some(chosen) = chosen else {
-            self.ready(device, current, sink);
+            self.ready(hw, device, current, sink);
             return;
         };
         let config = chosen.configuration;
@@ -674,7 +674,7 @@ impl Bus<'_> {
             grants += 1;
         }
         if grants == 0 {
-            self.ready(device, current, sink);
+            self.ready(hw, device, current, sink);
             return;
         }
         current.value = config.value;
@@ -686,13 +686,14 @@ impl Bus<'_> {
         self.store.work.current = Some(current);
     }
 
-    fn ready(&mut self, device: usize, current: Current, sink: Sink) {
+    fn ready(&mut self, hw: &mut impl Hw, device: usize, current: Current, sink: Sink) {
         let Some(descriptor) = current.descriptor else {
             return;
         };
         let state = &mut self.store.ports[usize::from(current.port) - 1];
         let changed = state.described != 0 && state.described != current.digest;
         state.described = current.digest;
+        state.listed_at = hw.now().max(1);
         self.store.devices[device].info = Some(DeviceInfo {
             speed: current.speed,
             descriptor,
@@ -804,6 +805,9 @@ impl Bus<'_> {
 
     /// What was at a port has left it.
     pub(super) fn gone(&mut self, port: u8) {
+        if let Some(state) = port.checked_sub(1).and_then(|at| self.store.ports.get_mut(usize::from(at))) {
+            state.listed_at = 0;
+        }
         for device in &mut self.store.devices {
             if device.port == port {
                 device.remove(false);

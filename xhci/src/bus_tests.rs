@@ -1599,3 +1599,54 @@ fn the_sizes() {
     assert!(bus <= 5 * 1024, "{bus}");
     assert!(store <= 64 * 1024, "{store}");
 }
+
+#[test]
+fn a_device_taken_out_after_a_while_is_no_failure() {
+    let mut rig = rig();
+    for _ in 0..10 {
+        rig.fake.attach(HS, stick_high());
+        rig.run(3 * SEC);
+        assert_eq!(rig.bus.devices().count(), 1);
+        rig.fake.pull(HS);
+        rig.run(500 * MS);
+    }
+    assert!(!rig.events.contains(&BusEvent::PortOff(HS)), "{:?}", rig.events);
+}
+
+#[test]
+fn a_port_that_is_off_is_taken_up_by_a_connection_after_it_was_empty() {
+    for port in [HS, SS] {
+        let device = || if port == HS { stick_high() } else { stick_super() };
+        let mut rig = rig();
+        rig.fake.attach(port, device());
+        rig.run(SEC);
+        assert!(rig.bus.port_off(&mut rig.fake, port));
+        rig.run(SEC);
+        assert_eq!(rig.bus.devices().count(), 0, "{:?}", rig.events);
+        assert!(rig.bus.port_is_off(port));
+        // Back at once: as a device that drops off by itself would be.
+        rig.fake.pull(port);
+        rig.run(500 * MS);
+        rig.fake.attach(port, device());
+        rig.run(SEC);
+        assert_eq!(rig.bus.devices().count(), 0);
+        assert!(!rig.events.contains(&BusEvent::PortOn(port)));
+        rig.fake.pull(port);
+        rig.run(4 * SEC);
+        rig.fake.attach(port, device());
+        rig.run(SEC);
+        assert!(rig.events.contains(&BusEvent::PortOn(port)), "{:?}", rig.events);
+        assert_eq!(rig.bus.devices().count(), 1, "{:?}", rig.events);
+    }
+}
+
+#[test]
+fn a_port_turned_off_before_its_device_was_seen_stays_off() {
+    let mut rig = rig();
+    rig.fake.attach(SS, stick_super());
+    assert!(rig.bus.port_off(&mut rig.fake, SS));
+    rig.run(10 * SEC);
+    assert_eq!(rig.bus.devices().count(), 0, "{:?}", rig.events);
+    assert!(rig.bus.port_is_off(SS));
+    assert!(!rig.bus.port_off(&mut rig.fake, 0));
+}

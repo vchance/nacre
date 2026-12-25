@@ -69,6 +69,13 @@ const BATCH: usize = BATCH_RING + crate::ring::MAX_COMMANDS + 2 * MAX_PORTS as u
 /// (6.3).
 const FAILURES: usize = 5;
 const FAILURE_NS: u64 = 60_000_000_000;
+/// A device that was listed for this long and then left was taken out, not
+/// failing: that departure is not counted.
+const HELD_NS: u64 = 2_000_000_000;
+/// A port that is off and was empty for this long is taken up again by the
+/// next connection. A device that drops off and returns by itself is back
+/// sooner.
+const EMPTY_NS: u64 = 3_000_000_000;
 /// Resets that [`Bus::open`] starts at one port, at most, and the time in
 /// which.
 const REOPENS: usize = 5;
@@ -240,8 +247,11 @@ pub enum BusEvent {
         why: Failure,
     },
     /// Five failures or returns in 60 s: the port is left alone until
-    /// [`Bus::allow_port`].
+    /// [`Bus::allow_port`], or until it has been empty for 3 s and something
+    /// is connected again.
     PortOff(u8),
+    /// A port that was off has a new connection and is taken up again.
+    PortOn(u8),
     /// A request's one answer.
     Done {
         /// Whose.
@@ -322,6 +332,11 @@ struct PortState {
     attempts: u8,
     off: bool,
     failures: [u64; FAILURES],
+    /// When the port's device was listed; 0: none is.
+    listed_at: u64,
+    /// Since when a port that is off has had nothing connected; 0: not seen
+    /// empty.
+    empty_since: u64,
     /// When [`Bus::open`] reset the port's device, the latest last.
     reopens: [u64; REOPENS],
     /// One whose time the next poll is to note.
@@ -345,6 +360,8 @@ impl PortState {
         attempts: 0,
         off: false,
         failures: [0; FAILURES],
+        listed_at: 0,
+        empty_since: 0,
         reopens: [0; REOPENS],
         reopened: false,
         limited: false,
@@ -609,6 +626,7 @@ impl<'s> Bus<'s> {
             return;
         };
         if state.off {
+            state.empty_since = 0;
             state.off = false;
             state.attempts = 0;
             state.failures = [0; FAILURES];
@@ -617,6 +635,34 @@ impl<'s> Bus<'s> {
             state.enabled = false;
             self.dirty = true;
         }
+    }
+
+    /// Turns a port off: its device goes and nothing at it is enumerated until
+    /// [`Bus::allow_port`], or a new connection after the port has been empty.
+    /// `false`: there is no such port.
+    pub fn port_off(&mut self, hw: &mut impl Hw, port: u8) -> bool {
+        let now = hw.now();
+        let Some(state) = port
+            .checked_sub(1)
+            .and_then(|at| self.store.ports.get_mut(usize::from(at)))
+        else {
+            return false;
+        };
+        state.off = true;
+        state.want = false;
+        state.enabled = false;
+        state.empty_since = if state.present { 0 } else { now.max(1) };
+        self.controller.disable_port(hw, port);
+        self.gone(port);
+        self.dirty = true;
+        true
+    }
+
+    /// Whether a port is off, from 1.
+    pub fn port_is_off(&self, port: u8) -> bool {
+        port.checked_sub(1)
+            .and_then(|at| self.store.ports.get(usize::from(at)))
+            .is_some_and(|p| p.off)
     }
 
     /// Takes the controller's events, keeps the time limits and moves on what
@@ -691,6 +737,14 @@ impl<'s> Bus<'s> {
         };
         match event {
             PortEvent::Connected { .. } => {
+                let now = hw.now();
+                if state.off && state.empty_since != 0 && now.saturating_sub(state.empty_since) >= EMPTY_NS {
+                    state.off = false;
+                    state.failures = [0; FAILURES];
+                    state.reset_needed = false;
+                    sink(BusEvent::PortOn(number));
+                }
+                state.empty_since = 0;
                 state.present = true;
                 state.enabled = false;
                 state.attempts = 0;
@@ -713,12 +767,19 @@ impl<'s> Bus<'s> {
                 self.enabled(number);
             }
             PortEvent::Disconnected { .. } => {
+                let now = hw.now();
+                let held = state.listed_at != 0 && now.saturating_sub(state.listed_at) >= HELD_NS;
+                if state.off {
+                    state.empty_since = now.max(1);
+                }
                 state.present = false;
                 state.enabled = false;
                 state.want = false;
                 state.described = 0;
                 self.gone(number);
-                self.failure(hw, number, sink);
+                if !held {
+                    self.failure(hw, number, sink);
+                }
             }
             PortEvent::Failed { fault, .. } => {
                 state.want = false;
