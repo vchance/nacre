@@ -332,40 +332,47 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
     let mut counts = bus.controller().counts();
     let mut sequence = 1;
     let mut eager = 0;
+    // The bus is polled after an interrupt and at its deadlines only, as its
+    // crate asks: a call of the root task moves nothing. The first look at
+    // the ports is due at once.
+    let mut due = true;
     loop {
-        let mut changed = false;
-        let more = bus.poll(machine, |event| match event {
-            BusEvent::Added(_) | BusEvent::Removed(_) => changed = true,
-            BusEvent::Failed { port, why } => log.line(format_args!("port {port}: no device listed: {why:?}")),
-            BusEvent::PortOff(port) => {
-                log.line(format_args!("port {port}: turned off, five failures or returns in a minute"));
-                changed = true;
-            }
-            // There are no sessions before stage U5.
-            BusEvent::Done { .. } | BusEvent::SessionGone(_) | BusEvent::Released(_) => {}
-        });
-        let more = match more {
-            Ok(more) => more,
-            Err(dead) => {
-                println!("xhci: the controller is given up: {dead:?}");
-                let stopped = bus.abandon(|_| {});
-                if let Ok(halted) = halt(machine, caps) {
-                    stopped.release(&halted, |_| {});
+        let more = due && {
+            let mut changed = false;
+            let again = bus.poll(machine, |event| match event {
+                BusEvent::Added(_) | BusEvent::Removed(_) => changed = true,
+                BusEvent::Failed { port, why } => log.line(format_args!("port {port}: no device listed: {why:?}")),
+                BusEvent::PortOff(port) => {
+                    log.line(format_args!("port {port}: turned off, five failures or returns in a minute"));
+                    changed = true;
                 }
-                return Err("ending");
+                // There are no sessions before stage U5.
+                BusEvent::Done { .. } | BusEvent::SessionGone(_) | BusEvent::Released(_) => {}
+            });
+            let again = match again {
+                Ok(again) => again,
+                Err(dead) => {
+                    println!("xhci: the controller is given up: {dead:?}");
+                    let stopped = bus.abandon(|_| {});
+                    if let Ok(halted) = halt(machine, caps) {
+                        stopped.release(&halted, |_| {});
+                    }
+                    return Err("ending");
+                }
+            };
+            if changed {
+                sequence += 1;
+                let _ = signal(CHANGED);
             }
+            if bus.controller().counts() != counts {
+                counts = bus.controller().counts();
+                log.line(format_args!(
+                    "ignored so far: {} completions, {} port events, {} other events",
+                    counts.spurious_completions, counts.bad_ports, counts.other_events
+                ));
+            }
+            again
         };
-        if changed {
-            sequence += 1;
-            let _ = signal(CHANGED);
-        }
-        if bus.controller().counts() != counts {
-            counts = bus.controller().counts();
-            log.line(format_args!(
-                "ignored so far: {} completions, {} port events, {} other events",
-                counts.spurious_completions, counts.bad_ports, counts.other_events
-            ));
-        }
         let now = clock();
         let mut deadline = if more { 0 } else { bus.next_deadline().unwrap_or(NEVER) };
         // Deadlines that stay in the past must not take the whole core.
@@ -394,6 +401,11 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store) ->
         if bits & BIT_CALL != 0 {
             answer_call(&bus, answer, sequence, &stats, log.left_out);
         }
+        // Without a message the timer is the interrupt.
+        due = more
+            || bits & BIT_INTERRUPT != 0
+            || interrupt.is_none()
+            || bus.next_deadline().is_some_and(|at| at <= clock());
     }
 }
 
