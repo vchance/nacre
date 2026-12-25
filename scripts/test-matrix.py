@@ -3225,9 +3225,12 @@ def run_shell_restart(machine, name, log, timeout):
     if case == "giveup":
         for instance in range(1, 6):
             script += crash(1) + restarted(instance)
-        script += crash(1) + [
+        # The last one comes under a ping: its session is lost, and there is
+        # no next instance to say so of.
+        script += crash(2) + [
+            ([], "ping 10.0.2.2\r"),
             until("root: net given up after 5 restarts", 1),
-            ([], "ping 10.0.2.2\r"), (["the network is gone", "> "], f"fetch {at}/one one\r"),
+            (["the network is gone", "> "], "ping 10.0.2.2\r"), (["the network is gone", "> "], f"fetch {at}/one one\r"),
             (["the network is gone", "> "], "write note still here\r"),
             (["> "], "show note\r"),
             (["still here", "> "], "files\r"),
@@ -3304,6 +3307,11 @@ def run_shell_restart(machine, name, log, timeout):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     problems += [f"saw '{wrong}'" for wrong in ("WRONG", "  .incoming-", "root: files restarted", "storage driver")
                  if wrong in text]
+    # Never the other message. Looked for as it is written: `find` also takes
+    # a string with others in the middle, and one message holds the other so.
+    other = "the network service was restarted" if case == "giveup" else "the network is gone"
+    if other in text:
+        problems.append(f"saw '{other}'")
     restarts = {"net": 3, "vnet": 2, "giveup": 5}[case]
     # The doorbell of a session says that its instance is gone.
     if case == "net" and text.count("net client: TEST BUILD: the doorbell answers Gone") < 2:

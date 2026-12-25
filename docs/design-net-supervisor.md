@@ -1,9 +1,10 @@
 # Supervision of `net` and `vnet` in the shell system
 
-Status: **being built** (stages S1 and S2 done, 2026-12-24). It follows `docs/restart-n6.md`,
+Status: **built** (2026-12-24). It follows `docs/restart-n6.md`,
 `docs/design-restart.md` and `docs/design-shell-net.md`. No disk format, kernel
-ABI or security rule changes. Nothing below was run; "read" means read in the
-code, "assumed" is marked.
+ABI or security rule changes. "Read" means read in
+the code, "assumed" is marked. Sections 1 and 2 say how things stood before
+the work; line numbers are of that time.
 
 ## 1. Where things stand
 
@@ -25,7 +26,7 @@ What is missing:
 So this track is a test hook, matrix lines and a change in the shell and its
 client library. The supervisor itself should need little or nothing.
 
-## 2. What happens today when a service ends
+## 2. What happened when a service ended, before
 
 Read in the code, then run with stage S1's lines, the shell unchanged.
 
@@ -189,25 +190,28 @@ new instance. A normal build has none of it; the matrix checks that the normal
 kernel's image does not contain `crash-net-`. The existing `net-kill=` hook is
 not used: its asker is `netcheck`, which the shell is not.
 
-**Matrix lines** (local, not in the pull-request set), on `run_shell_net`, with
-the host's server trickling a file:
+**Matrix lines**, run by the daily workflow with the whole matrix
+(`.github/workflows/daily.yml`), not by the pull request checks. They use the
+host's HTTP server, one path of which sends a file in pieces over 15 s:
 
 | Line | Shows |
 |---|---|
-| `x86-shell-net-restart` | crash `net` at an idle prompt, then `ping` and `fetch` work; crash it under a fetch: the message, the old file unchanged, no `.incoming-`, the next fetch is byte-correct |
-| `x86-shell-vnet-restart` | the same for `vnet`; under a fetch the file arrives whole (rewire) |
-| `x86-shell-net-giveup` | six crashes: `given up`; `ping` says the network is gone; `files`, `show`, `write` work |
+| `x86-shell-net-restart` | `net` faults at an idle prompt, then `ping` and `fetch` work; under a `ping` and under a fetch: the message, within 8 s of the fault, the old file unchanged, the next command works; the doorbell answered `Gone` |
+| `x86-shell-vnet-restart` | the same two places for `vnet`; under a fetch the file arrives whole (rewire), and no session is taken for lost |
+| `x86-shell-net-giveup` | five restarts, the sixth fault under a `ping`: given up, the network is gone; `files`, `write`, `show` work |
 
-Every line also wants: the `restarted` line with its instance number, no line
-about a storage restart, the host's reading of the disk unchanged apart from the
-fetched files, the request count at the server (no repeat), and the memory
-check. The free slots and pages of `netroot` after each restart should be equal;
-the test build prints them.
+Each also wants: as many restarts as asked for, the same free slots in
+`netroot` after each, nothing restarted in storage, no `.incoming-` file, the
+host's reading of the disk, each path asked of the server once, and the memory
+check. `x86-virtio-blk-shell-net` wants a kernel without the marks of the test
+build (`crash-net-`, `crash-vnet-`, `TEST BUILD`), and the three lines above
+want a test kernel with all of them, so that the check cannot be empty.
 
-**Host tests.** The parser of the test names; `supervise/tests/policy.rs` gets
-the case of five restarts of `net` then `vnet`'s end (if it lacks it). The
-shell's messages are in a program crate with no host tests; the matrix covers
-them.
+**Host tests.** The parser of the test names (`supervise/src/netcrash.rs`) and,
+in `supervise/tests/policy.rs`, `net` at its limit and an end of `vnet`. The
+shell's messages and the client library are in crates without host tests; the
+matrix covers them. No line makes a submission ring full: the bound was tried
+by hand, with a kernel changed to believe the ring full.
 
 ## 8. Stages and size
 
@@ -217,18 +221,16 @@ them.
 | S2 | doorbell check, the shell's messages, probe and lease wait; the lines check them | 110 Rust, 60 Python |
 | S3 | notes: `restart-n6.md` item 8, `design-shell-net.md`, this note's status | 30 |
 
-The riskiest part is S1: a restart under `netroot` has never run, with its own
-slot layout, budget and images handed down by `root`. Nothing read says it will
-fail.
+S1 was the risk, a restart under `netroot` never having run; it ran as read.
 
-## 9. Open questions
+## 9. Decisions and known limits
 
-1. After giving up, only a reboot brings the network back. A peer that can crash
-   `net` six times in 10 minutes turns it off. *Recommended:* keep the policy;
-   no `network restart` command.
-2. Should the shell repeat `ping` or `lookup` itself after a restart?
-   *Recommended:* no.
-3. Test code in `net` and `vnet` behind a cargo feature. *Recommended:* yes,
-   with the image check.
-4. `netroot` itself is not supervised, and a death in the first start is not
-   retried. *Recommended:* leave both; neither has been seen.
+Decided 2026-12-24, each keeping the behaviour of before:
+
+- **Known limit: after giving up, only a reboot brings the network back.** A
+  peer that can crash `net` six times in 10 minutes turns it off. There is no
+  `network restart` command.
+- **The shell repeats nothing** that may have had an effect.
+- **The test code stays behind a cargo feature**, with the check of the images.
+- **Known limit: `netroot` is not supervised, and a death in the first start is
+  not retried.** Neither has been seen.
