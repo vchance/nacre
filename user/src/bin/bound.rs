@@ -13,7 +13,7 @@
 use nacre_blk::{answer, op};
 use user::rights::SEND;
 use user::{
-    allocate, call, clock, derive, map, println, range_create, range_info, signal, wait_until, BUDGET, Message, NO_SLOT,
+    allocate, call, clock, delete, derive, map, println, range_create, range_info, signal, wait_until, BUDGET, Message, NO_SLOT,
 };
 
 const STORE: u64 = 0;
@@ -63,6 +63,7 @@ fn run(probe: bool, expect_data: bool) -> Result<(), &'static str> {
     if expect_data && data.is_none() {
         return Err("the storage manager gave no range of the data partition, and the root task has one");
     }
+    store_buffers()?;
     signal(READY).map_err(|_| "could not say the range is here")?;
     wait_until(GO, 0, deadline()).map_err(|_| "the storage manager was not ended")?;
 
@@ -90,11 +91,27 @@ fn run(probe: bool, expect_data: bool) -> Result<(), &'static str> {
         return Err("a range from elsewhere was not refused");
     }
     println!(
-        "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere"
+        "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere; store had refused a buffer larger than a session's"
     );
     two_sessions(range, data)?;
     if probe {
         refused_writes(range)?;
+    }
+    Ok(())
+}
+
+/// The storage manager, while it is still there, takes a buffer of as many
+/// pages as a session's may be, and refuses one of a page more, whatever is
+/// claimed of it.
+fn store_buffers() -> Result<(), &'static str> {
+    let most = nacre_blk::SESSION_PAGES as usize;
+    for (pages, wanted) in [(most, answer::OK), (most + 1, answer::INVALID)] {
+        let buffer = allocate(pages).map_err(|_| "could not allocate a buffer for the storage manager")?;
+        let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
+        if call(STORE, &open, 0, deadline()).map_err(|_| "storage manager open failed")?.label != wanted {
+            return Err("the storage manager's answer to a buffer's size was wrong");
+        }
+        delete(buffer).map_err(|_| "could not delete")?;
     }
     Ok(())
 }
@@ -104,7 +121,7 @@ fn run(probe: bool, expect_data: bool) -> Result<(), &'static str> {
 fn read_only(slot: u64) -> Result<u64, &'static str> {
     let info = range_info(slot).map_err(|_| "could not look at a range")?;
     let narrow = user::range_derive(slot, info.start, info.blocks, 0).map_err(|_| "could not derive a read-only range")?;
-    let _ = user::delete(slot);
+    let _ = delete(slot);
     match range_info(narrow) {
         Ok(now) if !now.write && now.start == info.start && now.blocks == info.blocks => Ok(narrow),
         _ => Err("the read-only range is not read-only"),

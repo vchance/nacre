@@ -431,14 +431,12 @@ impl<D: CopyDevice> Backing for Copied<'_, D> {
     /// as the DMA space refuses it for the other kind, not at the first read:
     /// the last byte is written back as it was.
     ///
-    /// The kernel maps the whole object, whatever was claimed, and tells no
-    /// program its size. One larger than a window reaches past it: its byte at
-    /// `at + STRIDE` reads, and it is refused, as the DMA space refuses it.
+    /// An object larger than a window is refused, as the DMA space refuses it
+    /// (`guarded::reaches_past`).
     fn attach(&mut self, _slot: u64, _place: usize, at: usize, bytes: u64, last: u8) -> bool {
-        let mut past = [0u8; 1];
-        // SAFETY: the first byte after this place's window, where nothing is
-        // mapped but the rest of this object, if it has one; guarded.
-        if unsafe { guarded::copy_in((at + STRIDE) as *const u8, &mut past) }.is_ok() {
+        // SAFETY: after this place's window nothing is mapped but the rest of
+        // this object, if it has one.
+        if unsafe { guarded::reaches_past(at, STRIDE) } {
             return false;
         }
         // SAFETY: the byte just read of the client's mapping, which is the
