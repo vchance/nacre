@@ -52,6 +52,9 @@ impl Config {
                 // Said twice: the later one stands.
                 if let Some(Some(trusted)) = word.strip_prefix(b"trusted-dma=").map(list) {
                     config.trusted = trusted;
+                } else if word == b"usb=off" || word.starts_with(b"usb-keyboard=") {
+                    // The root task's (docs/design-usb.md U9), which says what
+                    // is wrong with one.
                 } else if let Some(Some(ports)) = word.strip_prefix(b"hot-plug-ports=").map(list) {
                     config.hot_plug = ports;
                 } else {

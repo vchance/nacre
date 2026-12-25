@@ -2,6 +2,10 @@
 //! claims a controller, starts `xhci` on it and reads the device list. A stick
 //! on the port it names is bound and read (`usbdisk`); nothing on another port
 //! is driven. Both programs are supervised (stage U6, `usbsupervise.rs`).
+//!
+//! In the `shell-usb` kernel (stage U9) there is no `usbdisk`; a keyboard on
+//! the port the boot options name (`usb-keyboard=`) is bound to `usbkbd`,
+//! which types into the console (`usbkbd.rs`).
 
 use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
 use user::link::usb::{verdict, Record, END, LIST, OK};
@@ -12,6 +16,8 @@ use super::Boot;
 
 #[path = "usbdisk.rs"]
 mod disk;
+#[path = "usbkbd.rs"]
+mod kbd;
 #[path = "usbsupervise.rs"]
 mod supervise;
 #[path = "usbtest.rs"]
@@ -100,13 +106,29 @@ fn claim(control: u64) -> Result<(u64, u64, usize), &'static str> {
     }
 }
 
-/// Starts `xhci` and supervises it and `usbdisk`; returns when USB is given up.
-pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
+/// Starts `xhci` and supervises it and the class drivers; returns when USB is
+/// given up. `console`: the console's endpoint with the badge that may send
+/// `KEYS`, if there is a console to type into.
+pub fn run(boot: &Boot, control: u64, console: Option<u64>) -> Result<(), &'static str> {
+    let options = nacre_usb::options::parse(boot.image("options"));
+    if options.off {
+        println!("root: usb: off, as the boot options say");
+        return Ok(());
+    }
+    let keyboard = match (options.keyboard, console) {
+        (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port, console)?),
+        (Err(refused), _) => {
+            println!("root: usb: {}", refused.sentence());
+            None
+        }
+        _ => None,
+    };
     // The function and its BAR stay with the root task for the whole boot
     // (design 3.2).
     let (function, memory, pages) = claim(control)?;
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-    LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists))
+    let typing = console.is_some();
+    LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists, keyboard, typing))
 }
 
 /// The calls to `xhci`.
@@ -159,6 +181,10 @@ struct List<'a> {
     lines: u32,
     /// The ports that are off, as `xhci` said with the end of the list.
     off: u64,
+    /// There is a console: a keyboard that types nothing is said.
+    typing: bool,
+    /// The kernel carries `usbdisk`.
+    disks: bool,
 }
 
 /// Whether no record before the `n`-th is of its device.
@@ -235,8 +261,17 @@ impl List<'_> {
             let record = Record::from_words(self.lists.read[n]);
             if !has(&self.lists.printed[..self.count], record.generation) && self.line() {
                 print(&record);
-                if record.verdict == verdict::STORAGE && record.port != disk::DISK_PORT {
+                if record.verdict == verdict::STORAGE && !self.disks {
+                    println!("root: usb: port {}: a stick; this kernel serves none", record.port);
+                } else if record.verdict == verdict::STORAGE && record.port != disk::DISK_PORT {
                     println!("root: usb: port {}: a stick on a port that is not named; never driven", record.port);
+                }
+                if record.verdict == verdict::PORT_NOT_NAMED && self.typing {
+                    println!(
+                        "root: usb: port {0}: a keyboard or adapter on a port that is not named; it types nothing \
+                         (usb-keyboard={0} in the boot options names a keyboard's port)",
+                        record.port
+                    );
                 }
             }
         }

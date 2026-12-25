@@ -222,6 +222,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "usbkbd"
+test = false
+bench = false
+
+[[bin]]
 name = "xhci"
 test = false
 bench = false

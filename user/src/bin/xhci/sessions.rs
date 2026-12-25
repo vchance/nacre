@@ -251,9 +251,14 @@ impl Sessions {
                 let _ = delete(read);
             })
         });
-        let endpoints = grant.bulk_in().zip(grant.bulk_out());
-        let (Some((bulk_in, bulk_out)), Ok(lend)) = (endpoints, lend) else {
-            // No class driver of an interface without both yet.
+        // What a class driver is told of: a stick's two bulk endpoints, or a
+        // keyboard's interrupt endpoint and no other.
+        let endpoints = match grant.kind() {
+            nacre_usb::bind::Kind::Keyboard => grant.interrupt_in().map(|e| (e.address, e.packet_size, 0, 0)),
+            _ => grant.bulk_in().zip(grant.bulk_out()).map(|(i, o)| (i.address, i.packet_size, o.address, o.packet_size)),
+        };
+        let (Some((bulk_in, in_size, bulk_out, out_size)), Ok(lend)) = (endpoints, lend) else {
+            // No class driver of an interface without them.
             bus.close(session);
             // Its memory comes back through the events.
             self.opened(n, session, window, region, server, caps);
@@ -266,10 +271,10 @@ impl Sessions {
             nacre_usb::Speed::Super => 4,
         };
         let what = u64::from(interface)
-            | u64::from(bulk_in.address) << 8
-            | u64::from(bulk_out.address) << 16
+            | u64::from(bulk_in) << 8
+            | u64::from(bulk_out) << 16
             | speed << 24;
-        let sizes = u64::from(bulk_in.packet_size) | u64::from(bulk_out.packet_size) << 16;
+        let sizes = u64::from(in_size) | u64::from(out_size) << 16;
         self.opened(n, session, window, region, server, caps);
         Message::new(link::OK, [what, sizes, 0, 0]).with_capabilities(&lend.map(|slot| slot as u16), true)
     }
