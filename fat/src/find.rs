@@ -104,8 +104,19 @@ pub(crate) fn probe<D: Device>(device: &mut D, mut place: Place) -> Result<(Plac
     let mut sector = vec![0; block];
     device.read(place.start, &mut sector).map_err(|_| Error::Device)?;
     // Partitions do not start at block 0: this is the disk's first sector.
-    if place.start == 0 && boot::is_boot_sector(&sector) && boot::holds_table(&sector) {
-        return Err(Error::Ambiguous);
+    if place.start == 0 {
+        if boot::is_boot_sector(&sector) && boot::holds_table(&sector) {
+            return Err(Error::Ambiguous);
+        }
+        // Nor is it known whether a GPT's header in the next block is left
+        // from before this volume, or this volume from before the GPT.
+        if place.blocks > 1 {
+            let mut next = vec![0; block];
+            device.read(1, &mut next).map_err(|_| Error::Device)?;
+            if next.starts_with(b"EFI PART") {
+                return Err(Error::Ambiguous);
+            }
+        }
     }
     if boot::signed(&sector) {
         return boot::parse(&sector, block, room).map(|layout| (place, layout));

@@ -208,30 +208,34 @@ impl<D: Device> Volume<D> {
             return Ok(());
         }
         changes.sort_unstable_by_key(|change| change.0);
+        // Before the first write, not on the way through them.
+        if changes.last().is_some_and(|last| u64::from(last.0) >= u64::from(self.layout.clusters) + 2) {
+            return Err(Error::Chain);
+        }
         let size = self.layout.sector;
         let per_sector = (size / 4) as u32;
-        // The sectors as they will be, built from the copy that is read.
-        let mut sectors = Vec::new();
-        let mut rest = changes.as_slice();
-        while let Some(&(first, _)) = rest.first() {
-            if u64::from(first) >= u64::from(self.layout.clusters) + 2 {
-                return Err(Error::Chain);
-            }
-            let sector = u64::from(first / per_sector);
-            let here = rest.iter().take_while(|change| change.0 / per_sector == first / per_sector).count();
-            let mut buffer = self.fat_sector(self.layout.read_copy, sector, WINDOW)?.to_vec();
-            for &(cluster, value) in &rest[..here] {
-                let at = (cluster % per_sector) as usize * 4;
-                let new = (u32_at(&buffer, at) & !MASK) | (value & MASK);
-                buffer[at..at + 4].copy_from_slice(&new.to_le_bytes());
-            }
-            sectors.push((sector, buffer));
-            rest = &rest[here..];
-        }
+        // One sector at a time: the changes of a large file are in many, and
+        // they are not all held at once.
+        let mut buffer = vec![0; size];
+        let read = u64::from(self.layout.read_copy);
         for copy in self.layout.first_copy..self.layout.end_copy {
             let fat = self.layout.fat_start + u64::from(copy) * self.layout.fat_sectors;
-            for (sector, buffer) in &sectors {
-                self.write_sectors(fat + sector, buffer)?;
+            let from = self.layout.fat_start + read * self.layout.fat_sectors;
+            let mut rest = changes.as_slice();
+            while let Some(&(first, _)) = rest.first() {
+                let sector = u64::from(first / per_sector);
+                let here = rest.iter().take_while(|change| change.0 / per_sector == first / per_sector).count();
+                // The copy that is read is written first, so what the later
+                // ones read from it has the changes already; putting them in
+                // again changes nothing.
+                self.read_sectors(from + sector, &mut buffer)?;
+                for &(cluster, value) in &rest[..here] {
+                    let at = (cluster % per_sector) as usize * 4;
+                    let new = (u32_at(&buffer, at) & !MASK) | (value & MASK);
+                    buffer[at..at + 4].copy_from_slice(&new.to_le_bytes());
+                }
+                self.write_sectors(fat + sector, &buffer)?;
+                rest = &rest[here..];
             }
             self.flush()?;
         }

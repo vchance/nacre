@@ -39,9 +39,12 @@ pub(crate) struct Parent {
 
 impl<D: Device> Volume<D> {
     /// The FAT32 volume of `device`, which must hold exactly one: with more,
-    /// [`find`] and [`Volume::open_at`] choose. Nothing is written.
+    /// [`find`] and [`Volume::open_at`] choose. An EFI system partition is
+    /// refused even when it is the only one: it is a computer's, not a
+    /// stick's. Nothing is written.
     pub fn open(mut device: D) -> Result<Self, Error> {
         match find(&mut device)?[..] {
+            [place] if place.kind.is_efi_system() => Err(Error::SystemPartition),
             [place] => Self::open_at(device, place),
             _ => Err(Error::Several),
         }
@@ -105,9 +108,9 @@ impl<D: Device> Volume<D> {
 
     fn file(&mut self, path: &[&str]) -> Result<Record, Error> {
         let (name, parent) = path.split_last().ok_or(Error::Name)?;
-        let name = short_name(name)?;
+        let short = short_name(name)?;
         let parent = self.parent(parent)?;
-        match self.scan(&parent.clusters, &name)?.found {
+        match self.scan(&parent.clusters, &short, name)?.found {
             Some((_, record)) if !record.is_directory() => Ok(record),
             _ => Err(Error::NotFound),
         }
@@ -123,7 +126,7 @@ impl<D: Device> Volume<D> {
         let mut on_the_way = clusters.clone();
         for component in path {
             let name = short_name(component)?;
-            let record = match self.scan(&clusters, &name)?.found {
+            let record = match self.scan(&clusters, &name, component)?.found {
                 Some((_, record)) if record.is_directory() => record,
                 _ => return Err(Error::NotFound),
             };

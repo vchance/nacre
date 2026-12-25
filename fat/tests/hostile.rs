@@ -437,3 +437,87 @@ fn every_fat_sector_a_change_writes_is_compared() {
     v[shape.entry_at(1, 600)] ^= 1;
     Volume::open(Mem::new(v, 512)).unwrap().install(&["A.BIN"], b"new").unwrap();
 }
+
+/// A long name entry as another system writes it, for the short name `short`.
+fn long_entry(b: &mut Build, dir: u32, name: &str, short: &[u8; 11]) {
+    let mut entry = [0xFF; 32];
+    (entry[0], entry[11], entry[12], entry[26], entry[27]) = (0x41, 0x0F, 0, 0, 0);
+    entry[13] = short.iter().fold(0u8, |sum, &c| sum.rotate_right(1).wrapping_add(c));
+    let units: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    for (at, unit) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].into_iter().zip(units) {
+        entry[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    b.entry(dir, b"Al.o.n.g.n.", 0x0F, 0, 0);
+    let per = 512 / 32;
+    let mut at = 0;
+    for index in 0..per * 2 {
+        at = b.slot(dir, index);
+        if b.v[at..at + 11] == *b"Al.o.n.g.n." {
+            break;
+        }
+    }
+    b.v[at..at + 32].copy_from_slice(&entry);
+}
+
+#[test]
+fn a_long_name_is_a_name_that_is_taken() {
+    for name in ["report.txt", "REPORT.TXT", "Report.Txt", "abcdefgh.txt", "plain"] {
+        let mut b = base();
+        long_entry(&mut b, 3, name, b"REPORT~1TXT");
+        b.file(3, b"REPORT~1TXT", b"theirs");
+        let mut device = Mem::new(b.finish(), 512);
+        let mut volume = Volume::open(&mut device).unwrap();
+        for ours in [name, &name.to_ascii_uppercase()] {
+            assert_eq!(volume.create(&["DIR", ours], b"ours"), Err(Error::Exists), "{name}");
+            assert_eq!(volume.install(&["DIR", ours], b"ours"), Err(Error::Exists), "{name}");
+        }
+        assert!(device.log.is_empty());
+        // Nearly the name is not the name.
+        let mut volume = Volume::open(&mut device).unwrap();
+        volume.create(&["DIR", "REPOR.TXT"], b"ours").unwrap();
+        volume.create(&["DIR", "REPORT.TX"], b"ours").unwrap();
+    }
+    // A long name that lost its file, whose checksum is another's, names
+    // nothing.
+    let mut b = base();
+    long_entry(&mut b, 3, "report.txt", b"GONE~1  TXT");
+    b.file(3, b"REPORT~1TXT", b"theirs");
+    Volume::open(Mem::new(b.finish(), 512)).unwrap().create(&["DIR", "REPORT.TXT"], b"ours").unwrap();
+}
+
+/// The new file's last cluster, and a directory's new one, hold nothing of
+/// what was there before.
+#[test]
+fn what_a_new_cluster_held_is_gone() {
+    let mut b = base();
+    b.fill(3, 16);
+    let mut v = b.finish();
+    let shape = SMALL;
+    for cluster in 9..40 {
+        v[shape.cluster_at(cluster)..][..512].fill(0xEE);
+    }
+    let mut device = Mem::new(v, 512);
+    Volume::open(&mut device).unwrap().create(&["DIR", "NEW.BIN"], &pattern(5, 700)).unwrap();
+    // Clusters 9 and 10 take the file, and 11 the directory.
+    assert_eq!(device.bytes[shape.cluster_at(9)..][..700], pattern(5, 700));
+    assert!(device.bytes[shape.cluster_at(9) + 700..shape.cluster_at(11)].iter().all(|&byte| byte == 0));
+    assert!(device.bytes[shape.cluster_at(11) + 32..][..480].iter().all(|&byte| byte == 0));
+}
+
+/// A directory's new cluster is compared too, in a FAT sector of its own.
+#[test]
+fn the_sector_of_a_directorys_new_cluster_is_compared() {
+    let shape = Shape { clusters: 400, ..SMALL };
+    for sector in [0, 2] {
+        let mut b = Build::new(shape);
+        b.fill(2, 16);
+        let mut v = b.finish();
+        v[512 + 492..512 + 496].copy_from_slice(&300u32.to_le_bytes());
+        v[shape.entry_at(1, sector * 128 + 100)] ^= 1;
+        let mut device = Mem::new(v, 512);
+        // An empty file: nothing but the directory takes a cluster.
+        let mut volume = Volume::open(&mut device).unwrap();
+        assert_eq!(volume.create(&["NEW.TXT"], b""), Err(Error::FatsDiffer), "sector {sector}");
+        assert!(device.log.is_empty());
+    }
+}

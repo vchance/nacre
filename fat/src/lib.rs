@@ -5,9 +5,9 @@
 //! hostile input: every number in it is checked before it is used, every
 //! walk is bounded, and nothing is written outside the partition.
 //!
-//! [`Volume::create`] and [`Volume::install`] change one file and order their
-//! writes so that a power cut leaves the old file or the new one
-//! (`install.rs`).
+//! [`Volume::create`] makes a new file, and orders its writes so that a power
+//! cut leaves it there whole or not at all (`install.rs`). Replacing a file is
+//! behind the feature `own-volume`, which is for the system's own partition.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -41,12 +41,15 @@ pub enum Error {
     /// The volume was not put away cleanly, and is not written until another
     /// computer has checked it.
     Dirty,
-    /// The disk's first sector starts a volume and holds a partition table:
-    /// one of the two is left over, and writing through it would destroy the
+    /// The disk's first sector starts a volume and holds a partition table,
+    /// or a GPT's header follows it: one of the two is left over, and writing through it would destroy the
     /// other.
     Ambiguous,
     /// More than one FAT32 volume: the caller has to say which.
     Several,
+    /// [`Volume::open`] found an EFI system partition, which a computer boots
+    /// from. Only [`Volume::open_at`] opens one.
+    SystemPartition,
     /// A BitLocker volume, which is not read.
     BitLocker,
     /// The partition table was refused: bad, overlapping, or out of the disk.
@@ -94,6 +97,7 @@ impl core::fmt::Display for Error {
             Error::Dirty => "the volume was not put away cleanly: check it on another computer",
             Error::Ambiguous => "the first sector is both a volume and a partition table",
             Error::Several => "there is more than one FAT32 volume",
+            Error::SystemPartition => "it is an EFI system partition, which a computer boots from",
             Error::BitLocker => "the volume is BitLocker's, which is not read",
             Error::Table => "the partition table was refused",
             Error::NoVolume => "there is no FAT32 volume",

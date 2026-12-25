@@ -24,7 +24,7 @@ nacre-blk = { path = "../blk" }
 nacre-igb = { path = "../igb" }
 nacre-usb = { path = "../usb" }
 nacre-xhci = { path = "../xhci" }
-nacre-fat = { path = "../fat" }
+nacre-fat = { path = "../fat", features = ["own-volume"] }
 
 [[bin]]
 name = "blk_vector"

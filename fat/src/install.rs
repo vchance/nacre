@@ -51,6 +51,7 @@ struct Info {
 }
 
 /// Which of the ways to write a file was asked for.
+#[cfg_attr(not(feature = "own-volume"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Create,
@@ -76,7 +77,7 @@ struct Plan {
 
 impl<D: Device> Volume<D> {
     /// Writes `data` as a new file at `path`. A file or directory of that
-    /// name is [`Error::Exists`]. When it returns `Ok` the file is on the
+    /// name, its short name or its long one, is [`Error::Exists`]. When it returns `Ok` the file is on the
     /// medium.
     ///
     /// The parent directory must exist. A volume that is not clean is
@@ -95,6 +96,7 @@ impl<D: Device> Volume<D> {
     /// A replacement needs free clusters for all of `data`: the old file is
     /// kept until the new one is in place. After [`Error::Device`] the new
     /// file may be in place.
+    #[cfg(feature = "own-volume")]
     pub fn install(&mut self, path: &[&str], data: &[u8]) -> Result<(), Error> {
         self.change(path, data, Mode::Install)
     }
@@ -102,7 +104,10 @@ impl<D: Device> Volume<D> {
     /// [`Volume::install`] that also writes a dirty volume, and leaves it
     /// dirty. For the system's own partition alone (`esp`): no other computer
     /// will check it, and a power cut during one update must not stop the
-    /// next. Never for a stick.
+    /// next. Never for a stick. One cut still does: between the two copies of
+    /// a FAT sector it leaves them different, and this then returns
+    /// [`Error::FatsDiffer`] until the volume is repaired.
+    #[cfg(feature = "own-volume")]
     pub fn install_on_dirty(&mut self, path: &[&str], data: &[u8]) -> Result<(), Error> {
         self.change(path, data, Mode::OnDirty)
     }
@@ -128,12 +133,12 @@ impl<D: Device> Volume<D> {
 
     fn plan(&mut self, path: &[&str], bytes: usize, mode: Mode) -> Result<Plan, Error> {
         let (name, parent) = path.split_last().ok_or(Error::Name)?;
-        let name = short_name(name)?;
+        let short = short_name(name)?;
         if bytes > MAX_FILE {
             return Err(Error::TooLarge);
         }
         let parent = self.parent(parent)?;
-        let scan = self.scan(&parent.clusters, &name)?;
+        let scan = self.scan(&parent.clusters, &short, name)?;
         let (record, old) = match scan.found {
             Some(_) if mode == Mode::Create => return Err(Error::Exists),
             Some((_, record)) => {
@@ -156,8 +161,10 @@ impl<D: Device> Volume<D> {
                 }
                 (record, old)
             }
-            None if reserved(&name) => return Err(Error::Name),
-            None => (Record::new(&name), Vec::new()),
+            None if reserved(&short) => return Err(Error::Name),
+            // Another system would show two files of one name.
+            None if scan.long_name => return Err(Error::Exists),
+            None => (Record::new(&short), Vec::new()),
         };
         let index = scan.found.map(|(index, _)| index).or(scan.free);
         if index.is_none() && !self.may_grow(parent.clusters.len()) {

@@ -72,11 +72,15 @@ fn gpt(contents: &[u8], attributes: u64) -> Vec<u8> {
 
 /// Finds, reads, writes, and sees that only the partition changed.
 fn works(disk: Vec<u8>, place: Place) {
+    // An EFI system partition is opened only when it is named.
     let mut device = Mem::new(disk.clone(), 512);
     assert_eq!(find(&mut device), Ok(vec![place]));
     assert!(device.log.is_empty());
     device.window = place.start..place.start + place.blocks;
-    let mut volume = Volume::open(&mut device).unwrap();
+    if place.kind.is_efi_system() {
+        assert_eq!(Volume::open(&mut device).err(), Some(Error::SystemPartition));
+    }
+    let mut volume = Volume::open_at(&mut device, place).unwrap();
     assert_eq!(volume.read(FILE, MAX_FILE).unwrap(), b"hello");
     volume.install(FILE, &pattern(1, 3000)).unwrap();
     assert_eq!(volume.read(FILE, MAX_FILE).unwrap(), pattern(1, 3000));
@@ -279,4 +283,27 @@ fn bitlocker_is_refused_by_name() {
         refused(v.clone(), Error::BitLocker);
         refused(mbr(64 + n, &[(0x0C, 64, n, &v)]), Error::BitLocker);
     }
+}
+
+/// An old volume on the whole disk with a GPT written after it, block 0 left
+/// as it was.
+#[test]
+fn a_volume_with_a_gpt_header_behind_it_is_refused() {
+    let mut v = small();
+    v[512..520].copy_from_slice(b"EFI PART");
+    refused(v.clone(), Error::Ambiguous);
+    // And one found only by its backup.
+    v[..512].fill(0);
+    refused(v, Error::Ambiguous);
+}
+
+#[test]
+fn open_leaves_an_efi_system_partition_alone() {
+    let v = small();
+    let n = v.len() / 512;
+    let mut device = Mem::new(mbr(64 + n, &[(0xEF, 64, n, &v)]), 512);
+    assert_eq!(Volume::open(&mut device).err(), Some(Error::SystemPartition));
+    let place = find(&mut device).unwrap()[0];
+    assert!(Volume::open_at(&mut device, place).is_ok());
+    assert!(device.log.is_empty());
 }

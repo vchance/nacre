@@ -16,9 +16,12 @@ not FAT.
 `nacre-fat` works over a trait: read blocks, write blocks, flush. Blocks are
 512 to 4096 bytes, and one call moves at most 64 KiB. A write may stay in a
 cache, and be written in any order, until the flush returns. The volume is
-never held in memory: the crate keeps 4 KiB of the FAT, and while it works
-on a file, lists of cluster numbers, a sector of a directory and one
-transfer's bytes.
+never held in memory. The crate keeps 4 KiB of each FAT copy (64 KiB while it
+looks for free space). While it changes a file it also holds lists of cluster
+numbers, at most 4 bytes for each cluster of the old file and of the new one
+and 8 for each FAT entry written, one sector, and one transfer's bytes: under
+3 MiB at the largest file of the smallest clusters. `read` returns the whole
+file.
 
 ## What is read
 
@@ -31,9 +34,12 @@ transfer's bytes.
   partition table (status bytes 0 or 0x80, an entry with a type and a length)
   is refused as ambiguous. A stick formatted whole and partitioned later can
   look so, and writing through the old volume would destroy the new one.
+  So is a volume at block 0 whose next block starts `EFI PART`, a GPT's
+  header.
 - **Which.** `find` gives every FAT32 volume with what its table calls it, and
   marks an EFI system partition. `Volume::open` opens a disk's volume only if
-  there is one; with more, the caller chooses.
+  there is one and it is not an EFI system partition; otherwise the caller
+  chooses, with `open_at`.
 - **What.** FAT32 with sectors of 512 to 4096 bytes (no smaller than the
   device's block), any cluster size, one or two FATs, mirrored or with one in
   use. FAT12, FAT16, exFAT, NTFS and BitLocker (BitLocker To Go calls itself
@@ -46,18 +52,28 @@ transfer's bytes.
 
 ## Writing a file
 
-`Volume::create` writes a new file and refuses a name that is taken.
-`Volume::install` also replaces a file, and marks it with the archive bit; one
-marked read-only, hidden or system is not replaced. Names Windows keeps for
-devices (`CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to `LPT9`, with
-any extension) are not given to new files. The parent directory must exist:
-**no directories are made**, so a stick's reports go in its root. A full
-directory grows by a cluster, up to the 65536 entries FAT allows.
+`Volume::create` writes a new file and refuses a name that is taken, by a
+short name or by another file's long one (`REPORT.TXT` beside somebody's
+`report.txt`). Names Windows keeps for devices (`CON`, `PRN`, `AUX`, `NUL`,
+`COM0` to `COM9`, `LPT0` to `LPT9`, with any extension) are not given to new
+files. The parent directory must exist: **no directories are made**, so a
+stick's reports go in its root. A full directory grows by a cluster, up to the
+65536 entries FAT allows.
 
-**Neither writes a volume that is not clean** (the FAT's flags, or the boot
-sector's mark): it stays refused until another computer has checked it, after
-our own power cut too. `install_on_dirty` is for the system's own partition
-alone, which no other computer will check.
+**Replacing is for the system's own partition.** `Volume::install` also
+replaces a file, and marks it with the archive bit; there is no clock, so **the
+file keeps its old dates**. One marked read-only, hidden or system is not
+replaced.
+
+**Neither `create` nor `install` writes a volume that is not clean** (the FAT's
+flags, or the boot sector's mark): it stays refused until another computer has
+checked it, after our own power cut too. `install_on_dirty` does write one, for
+the partition no other computer will check.
+
+`install` and `install_on_dirty` are behind the cargo feature `own-volume`.
+The user programs are one crate, so cargo gives it to all of them once `esp`
+asks for it; `kernel/build.rs` fails the build if the source of any other
+program calls either.
 
 Everything is looked up and checked before the first write: among that, that
 the FAT copies in use agree in every sector the change will write (but for the

@@ -368,6 +368,7 @@ dependencies = [
 name = "nacre-fat"
 version = "0.1.0"
 dependencies = [
+ "nacre-fat",
  "nacre-gpt",
 ]
 

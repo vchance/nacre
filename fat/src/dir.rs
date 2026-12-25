@@ -90,6 +90,28 @@ impl Record {
     }
 }
 
+/// The checksum of a short name that the parts of its long name carry.
+fn checksum(short: &[u8]) -> u8 {
+    short.iter().fold(0, |sum: u8, &byte| sum.rotate_right(1).wrapping_add(byte))
+}
+
+/// Whether `part`, the long name entry right before `short`, is all of that
+/// entry's long name and says `name`, in either case. A name this crate takes
+/// is at most 12 characters, and one entry holds 13.
+fn long_named(part: &[u8; ENTRY], short: &[u8], name: &str) -> bool {
+    const AT: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    // The first part and the last.
+    if part[0] != 0x41 || part[13] != checksum(&short[..11]) {
+        return false;
+    }
+    let mut units = AT.iter().map(|&at| u16_at(part, at));
+    let same = name
+        .trim_end_matches('.')
+        .bytes()
+        .all(|byte| units.next().is_some_and(|unit| u8::try_from(unit).is_ok_and(|c| c.eq_ignore_ascii_case(&byte))));
+    same && units.next().is_none_or(|unit| unit == 0)
+}
+
 /// What one look through a directory found, for one name.
 pub(crate) struct Scan {
     /// The entry of the name, and where it is.
@@ -100,6 +122,8 @@ pub(crate) struct Scan {
     pub end: Option<usize>,
     /// The first cluster of every other file and directory in it, sorted.
     pub others: Vec<u32>,
+    /// Whether one of them has the name as its long name.
+    pub long_name: bool,
 }
 
 impl<D: Device> Volume<D> {
@@ -126,8 +150,11 @@ impl<D: Device> Volume<D> {
 
     /// Looks through the directory in `clusters` for `name`, up to its end.
     /// Deleted entries, long name entries and the volume label are not it.
-    pub(crate) fn scan(&mut self, clusters: &[u32], name: &[u8; 11]) -> Result<Scan, Error> {
-        let mut scan = Scan { found: None, free: None, end: None, others: Vec::new() };
+    /// `long` is the name as it was asked for, to be compared with the long
+    /// names of the others.
+    pub(crate) fn scan(&mut self, clusters: &[u32], name: &[u8; 11], long: &str) -> Result<Scan, Error> {
+        let mut scan = Scan { found: None, free: None, end: None, others: Vec::new(), long_name: false };
+        let mut part: Option<[u8; ENTRY]> = None;
         let mut sector = vec![0; self.layout.sector];
         let mut index = 0;
         'all: for &cluster in clusters {
@@ -137,6 +164,14 @@ impl<D: Device> Volume<D> {
                 for bytes in sector.chunks_exact(ENTRY) {
                     let mut record = Record([0; ENTRY]);
                     record.0.copy_from_slice(bytes);
+                    let before = part.take();
+                    if bytes[0] != 0 && bytes[0] != 0xE5 {
+                        if record.attributes() & 0x3F == 0x0F {
+                            part = Some(record.0);
+                        } else if &bytes[..11] != name && before.is_some_and(|part| long_named(&part, bytes, long)) {
+                            scan.long_name = true;
+                        }
+                    }
                     match bytes[0] {
                         0x00 => {
                             scan.end = Some(index);
