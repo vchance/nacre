@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use iommu::config::Config;
 use iommu::dmar::Dmar;
 use iommu::rule::{self, Machine, Port, Tree, Verdict};
-use iommu::share::{self, Answer, Claim, Group, State};
+use iommu::share::{self, Answer, Claim, Group, Refusal, State};
 use libfuzzer_sys::fuzz_target;
 use pci::{Address, ConfigRead, ConfigWrite, Ecam, Function};
 
@@ -288,6 +288,7 @@ fuzz_target!(|data: &[u8]| {
     let members: Vec<Function> = tree.functions.iter().filter(|f| first.member(f.address).is_some()).copied().collect();
     let mut facts = behind.then(|| tree.port(port_at()));
     let port = behind.then(|| *tree.functions.iter().find(|f| f.address == port_at()).unwrap());
+    let first_at = members[0].address;
     let mut state = State::Free;
     let mut owner = None;
     let mut marked = false;
@@ -343,8 +344,21 @@ fuzz_target!(|data: &[u8]| {
         } else {
             assert!(owner.is_none() || state == State::Marked, "a claim was forgotten");
         }
-        marked |= state == State::Marked;
+        // A group said to have changed is never handed out again.
+        marked |= state == State::Marked || done == Err(Refusal::Changed);
         assert!(!marked || state == State::Marked);
+        // The table agrees: no other member of a claimed group, none of a
+        // marked one.
+        for (function, group) in tree.functions.iter().zip(&groups) {
+            if group.as_ref().and_then(|g| g.member(first_at)).is_none() {
+                continue;
+            }
+            let answer = share::verdict(function, machine, &config, &tree, group.as_ref(), state);
+            if matches!(answer, Answer::Shared { .. }) {
+                assert!(!marked, "shared after the group was marked");
+                assert!(owner.is_none_or(|owner| owner == function.address), "two members");
+            }
+        }
     }
 });
 
