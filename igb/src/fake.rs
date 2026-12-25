@@ -47,7 +47,7 @@ pub struct Fake {
     /// The firmware keeps `SWESMBI` from being set.
     pub firmware_has_swsm: bool,
     master_blocked_at: Option<u64>,
-    reset_at: Option<u64>,
+    pub reset_at: Option<u64>,
     /// Registers touched while a reset was settling.
     pub early: usize,
 }

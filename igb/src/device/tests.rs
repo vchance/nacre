@@ -55,7 +55,11 @@ fn a_stop_turns_queues_off_blocks_master_requests_and_resets() {
         assert!(masked < receiver && receiver < queue && queue < block && block < reset);
         // And again after the reset, which cleared it.
         assert!(writes[reset + 1..].iter().any(|&(r, v)| r == CTRL && v & CTRL_GIO_MASTER_DISABLE != 0));
-        assert!(fake.time >= DRAIN_NS + RESET_SETTLE_NS);
+        // The frames under way get their wait before the reset.
+        let mut fake = Fake::new(chip);
+        let began = fake.time;
+        stop(&mut fake, chip).unwrap();
+        assert!(fake.reset_at.unwrap() - began >= DRAIN_NS);
     }
 }
 
