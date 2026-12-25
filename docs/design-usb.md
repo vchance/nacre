@@ -523,23 +523,43 @@ The program (`user/src/bin/usbfat.rs`), its logic and `REPORT` (`report/`). Unti
 virtio-blk disk in a test kernel (`usb-write`; boot lines `x86-usbfat-report`, `-refused`, `-cut`). No other
 build has the program: `scripts/test-matrix.py` refuses any other kernel that holds its name.
 
-- **The messages** are one call each, with no capability: `OPEN` (a name, 8.3), `APPEND` (at most 24 bytes, in
-  the message's words), `FINISH`, and `DROP` (a badge), which only root's badge may send, after it saw a sender
-  end. The answer's label says what happened; `Status::say` in `report/` has the words for a person.
+- **The messages** are one call each, with no capability: `OPEN` (a name), `APPEND` (at most 24 bytes, in the
+  message's words), `FINISH`, and `DROP` (a badge), which only root's badge may send, after it saw a sender end.
+  Badge 0 is refused. The answer's label says what happened; `Status::say` in `report/` has the words for a
+  person.
 - **The text** may hold printable ASCII, tabs and line ends. Any other byte, or a byte over 256 KiB, gives the
   whole report up. None of it is logged.
-- **One report at a time.** Another sender is told "busy" until the first finishes, root drops it, or it has
-  been idle for 60 s. The report is held in memory until `FINISH`, so a dead sender leaves no file.
-- **The name** is never one that is taken: `BENCH.TXT`, then `BENCH1.TXT`, to `BENCH999.TXT`.
-- **The volume** is looked for at each `OPEN` and `FINISH`. Before writing, the session is narrowed to its
-  partition (`DERIVE`), so the driver refuses a write outside it.
+- **One report at a time.** Another sender is told "busy" until the first finishes, root drops it, it has been
+  idle for 60 s, or 180 s have passed since its sender first opened it. Opening again does not start that time
+  again, and a sender whose report ran out of it is refused until the next start. 16 reports are taken between
+  two starts. The report is held in memory until `FINISH`, so a dead sender leaves no file.
+- **The name** is 8.3 and ends in `.TXT`, and is not `CONFIG.TXT` or `CMDLINE.TXT`: a sender cannot make a file
+  that a computer runs or reads when it starts. It is never one that is taken: `BENCH.TXT`, then `BENCH1.TXT`,
+  to `BENCH999.TXT`, the taken ones found with one look at the root directory.
+- **The volume** is looked for at each `OPEN` and `FINISH`. A GPT with more than 128 entry slots is not read.
+  `NACRE.RPT` on an EFI system partition alone is answered "this is a boot stick". Before anything is written
+  the disk is asked to flush, and one that cannot is refused: a write would leave it marked dirty. Then the
+  session is narrowed to the partition (`DERIVE`), so the driver refuses a write outside it.
+- **The session** takes transfers no larger than `INFO` says, asks `INFO` again at each look for the volume and
+  each time it is opened again, and ends the program if the size or the block size is another.
+- **"Saved"** means written, flushed and read back equal. The read-back may be answered from the stick's own
+  cache, so it does not prove what is on its medium. Once the file is written, a read-back that fails is never
+  told as "no stick".
 - **A power cut** can leave the volume dirty. The next report is then refused until another computer has checked
-  the stick, also when the file is not on it at all.
+  the stick, also when the file is not on it at all. The `x86-usbfat-cut` line kills QEMU, which is not a power
+  cut: the host keeps what was written and not flushed. The loss of unflushed writes is what
+  `fat/tests/power.rs` covers.
 
-To join with `usbdisk`: serve the same block session with flush answered only when `SYNCHRONIZE CACHE` is done,
-writes allowed for the one client `usbfat`, `usbstor`'s `write` feature turned on by `usb-write`, and root
-starting `usbfat` beside `usbdisk` and ending both when the stick goes. `usbfat` opens its session once: a
-new stick takes a new instance.
+To join with `usbdisk`:
+
+- Serve the same block session, with flush answered only when `SYNCHRONIZE CACHE` is done.
+- Writes must be allowed **for one badge**, `usbfat`'s. `blockserve`'s `writes_refused` and `roots.write` are
+  today the same for all clients, so this is a change there.
+- A new endpoint for each stick: `usbfat` holds one session on one disk for its life, so a new stick takes a new
+  instance, and ends both when the stick goes.
+- `usbdisk`'s own waits for a call must add up to under 45 s, which is how long `usbfat` waits for an answer
+  (`DRIVER_CALL_WAIT_NS`).
+- `usbstor`'s `write` feature turned on by `usb-write`.
 
 ## 8. Tests
 

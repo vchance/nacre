@@ -515,7 +515,10 @@ fn a_read_back_that_fails_after_the_write_is_never_no_stick() {
             }
             let got = run.call(&mut stick, 2, op::FINISH, [0; 4]).0;
             if stick.wrote && got != Status::Ok {
-                assert!(matches!(got, Status::Failed | Status::Mismatch), "{garble} {fail}: {got:?}");
+                // A read that failed is the stick's failure; one that gave
+                // other bytes, a stick not to be trusted.
+                let said = if garble { Status::Mismatch } else { Status::Failed };
+                assert_eq!(got, said, "{garble} {fail}");
             }
             if stick.reads < fail {
                 break;
