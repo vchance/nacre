@@ -1,6 +1,7 @@
 # Design: one interrupt-controller write a group of cores (review R6, stage 5)
 
-Status: design, 2026-12-20, before code. Follows `docs/design-shootdown.md`
+Status: built and merged (PR #26); met its threshold on the laptop on
+2026-12-25 (section 7). Written 2026-12-20, before code. Follows `docs/design-shootdown.md`
 (the threshold table of its section 5) and the laptop results of PR #7
 (`docs/laptop-results.md` on `docs-laptop-results`, report
 `BENCH-646108a.TXT`).
@@ -227,7 +228,28 @@ down from 73 to 28 ms a run, with one-core rates themselves half of a quiet
 host's. To be repeated on a quiet host: `scripts/bench-kernel.py --build` of
 `d3aa268` and of the head, then `--runs 5` of both.
 
-**Laptop:** not run. What it must show is section 5's first item, with the
-`send ns` column and the `x2APIC mode` probe line of the new report: boot
-images of `d3aa268` (before, same instrumentation) and of this branch's head,
-and compare unmap-1 and delete-16 at 2, 4 and 8 cores.
+**Laptop (2026-12-25): the threshold is met.** i9-11950H, 8 cores, xAPIC mode,
+one boot. The image is a diagnostic build of 4bd5f3c (this change) that can also
+send as `d3aa268` did, one interrupt a core. It switches between the two over 20
+rounds in the order old, new, new, old, so that both had the same machine state.
+Medians of 10 rounds each, in ns; report `docs/measurements/BENCH-ce5b2a5.TXT`:
+
+| case | cores | old: wait / send / p50 | new: wait / send / p50 |
+|---|---|---|---|
+| unmap-1 | 1 | 59 / 0 / 2888 | 87 / 49 / 2917 |
+| unmap-1 | 2 | 1037 / 434 / 3850 | 1013 / 409 / 3829 |
+| unmap-1 | 4 | 1613 / 993 / 4430 | 1029 / 416 / 3844 |
+| unmap-1 | 8 | 2578 / 1971 / 5377 | 1073 / 443 / 3884 |
+| delete-16 | 1 | 61 / 0 / 6529 | 88 / 48 / 6547 |
+| delete-16 | 8 | 2584 / 1993 / 9142 | 1076 / 438 / 7840 |
+
+- **At 8 cores** (unmap-1): send down 78% (at least half was asked), wait down
+  58% (30%), p50 down 28%. Sending was three quarters of the wait.
+- **At 1 core** the worst case is 1.0% slower (3% allowed): about 29 ns, for
+  gathering no target. With the old way "send" is 0 there, since no interrupt
+  is sent.
+- **The wait is now nearly flat**: 1013 ns at 2 cores, 1073 at 8.
+- Least and most of the p50 of unmap-1 are within 0.2% of the median.
+
+Not covered: more than 8 cores in xAPIC mode, where the cores past the eighth
+are still sent one each, and x2APIC mode on real hardware.

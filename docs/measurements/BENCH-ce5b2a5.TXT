@@ -1,0 +1,67 @@
+report: begin rev=ce5b2a5
+cpu: 11th Gen Intel(R) Core(TM) i9-11950H @ 2.60GHz
+family 6 model 0x8d stepping 1; TSC 2628 MHz; HWP off
+cores used 8 of 16 logical processors (2 threads a core; one used, the rest halted)
+firmware variable storage: 245 KiB, 82 KiB free
+complete. Median [least..most] over the rounds; old: one interrupt a core, new: one a group.
+
+case       c way n  p50 ns           range wait ns           range send ns     ops/s  MHz
+null-own   1 old 10      0       0..0            0       0..0            0    992741 2526
+null-own   8 old 10      0       0..0           57      57..75           0   8051919 2526
+unmap-1    1 old 10   2888    2887..2888        59      59..59           0    147714 2526
+unmap-16   1 old 10   2918    2917..2921        59      59..59           0    144246 2526
+unmap-512  1 old 10   3506    3417..3510        59      59..59           0     93047 2526
+delete-16  1 old 10   6529    6522..6532        61      61..61           0     25305 2526
+unmap-1    2 old 10   3850    3849..3852      1037    1027..1038       434    128339 2526
+unmap-16   2 old 10   3883    3881..3885      1036    1026..1047       432    125689 2526
+unmap-512  2 old 10   4471    4394..4475      1038    1033..1042       431     84812 2526
+delete-16  2 old 10   7495    7489..7502       998     993..1002       392     24661 2526
+unmap-1    4 old 10   4430    4424..4433      1613    1594..1618       993    119022 2526
+unmap-16   4 old 10   4462    4458..4464      1615    1603..1620       994    116767 2526
+unmap-512  4 old 10   5035    4975..5057      1616    1603..1620       994     80610 2526
+delete-16  4 old 10   8175    8168..8177      1665    1653..1671      1044     24229 2526
+unmap-1    8 old 10   5377    5375..5380      2578    2572..2584      1971    106524 2526
+unmap-16   8 old 10   5409    5405..5411      2577    2570..2584      1966    104700 2526
+unmap-512  8 old 10   5990    5925..6000      2581    2576..2590      1974     74716 2526
+delete-16  8 old 10   9142    9130..9149      2584    2577..2592      1993     23657 2526
+null-own   1 new 10      0       0..0            0       0..0            0    992776 2526
+null-own   8 new 10      0       0..0          100     100..125         50   8052730 2526
+unmap-1    1 new 10   2917    2915..2918        87      87..87          49    147023 2526
+unmap-16   1 new 10   2947    2946..2948        87      87..87          49    143594 2526
+unmap-512  1 new 10   3534    3450..3542        87      87..87          49     92650 2526
+delete-16  1 new 10   6547    6543..6551        88      87..88          48     25302 2526
+unmap-1    2 new 10   3829    3828..3830      1013    1000..1020       409    128746 2526
+unmap-16   2 new 10   3862    3859..3863      1013    1002..1023       409    126075 2526
+unmap-512  2 new 10   4376    4367..4454      1016    1005..1020       411     85027 2526
+delete-16  2 new 10   7443    7432..7448       949     944..955        345     24706 2526
+unmap-1    4 new 10   3844    3841..3846      1029    1020..1034       416    128476 2526
+unmap-16   4 new 10   3876    3871..3879      1024    1012..1031       410    125807 2526
+unmap-512  4 new 10   4448    4392..4465      1025    1019..1031       411     84921 2526
+delete-16  4 new 10   7534    7512..7539       979     974..983        361     24619 2526
+unmap-1    8 new 10   3884    3883..3885      1073    1064..1079       443    127590 2526
+unmap-16   8 new 10   3918    3914..3920      1072    1065..1078       443    124884 2526
+unmap-512  8 new 10   4489    4471..4505      1079    1073..1087       447     84438 2526
+delete-16  8 new 10   7840    7825..7846      1076    1071..1084       438     24386 2526
+
+probe: core 0; cycles of the TSC; memory types: 0 uncached, 6 write-back
+CR0                                    2147549203 0x80010013
+PAT low                                    459014 0x00070106
+MTRR default                                 3078 0x00000c06
+MTRR type of the image                          6 0x00000006
+MTRR type of a frame                            6 0x00000006
+perf status (ratio << 8)                     6400 0x00001900
+clock modulation                                0 0x00000000
+thermal status                         2286288896 0x88460000
+SMIs before the cases                        4016 0x00000fb0
+SMIs after the cases                         4016 0x00000fb0
+kernel: cycles of 1000 additions             1292 0x0000050c
+kernel: cycles a line, image, 64 KiB            3 0x00000003
+program: cycles of 1000 additions            1158 0x00000486
+program: cycles of a VERSION call            2796 0x00000aec
+program: cycles of a CLOCK call              2856 0x00000b28
+program: cycles a line, 64 KiB                  3 0x00000003
+calls timed in the kernel                     205 0x000000cd
+of them, cycles in the kernel each           1935 0x0000078f
+program: probe finished                         1 0x00000001
+x2APIC mode (1) or xAPIC (0)                    0 0x00000000
+report: end

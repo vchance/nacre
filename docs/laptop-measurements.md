@@ -4,8 +4,8 @@ One USB stick measures one revision of the kernel on a real PC: the cases of
 `docs/measurements-2026-12-19.md` (M1 to M3 of `docs/design-shootdown.md`, and
 the page-in cases of `docs/design-fault-locking.md`), and M4, `invlpg` against a
 CR3 reload. Written for the Lenovo 21A9 (i9-11950H, 8 cores). Secure Boot off,
-a PS/2 keyboard, no serial port. **Not yet run on real hardware**: everything
-below has been tried only under QEMU with OVMF.
+a PS/2 keyboard, no serial port. It has run there since 2026-12-20
+(`docs/laptop-results.md`).
 
 ## Build (on the Mac)
 
@@ -45,6 +45,9 @@ times (before, after, before, after): a second run on a stick makes
 
 - **`NOT SAVED (...)`** on the report pages: the firmware's variables could not
   be used. Photograph every page (any key stops the turning; Space goes on).
+  Seen on 2026-12-25 as `too little free variable storage`: that laptop had 82 of
+  245 KiB free, which a report of every round no longer fitted with the 64 KiB
+  that are always left.
 - **`NOT written: ...`** at the second boot: the reason is given. It measures
   again after 30 s. Check that the stick is FAT32 and not write-protected.
 - Restarted into Windows after Enter: nothing is lost. Restart and pick the
