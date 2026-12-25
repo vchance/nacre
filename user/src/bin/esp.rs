@@ -96,7 +96,9 @@ fn run() -> Result<(), &'static str> {
     let mut partition = Partition { blocks, block };
     let mut volume = Volume::open(&mut partition).map_err(|_| "the partition holds no FAT32 volume")?;
     let original = volume.read(BOOT, BOOT_LIMIT).map_err(|_| "the boot file is not on the partition")?;
-    volume.install(OTHER, b"boot-b").map_err(|_| "could not install the other copy")?;
+    // A power cut during the last boot's update leaves the volume dirty, and
+    // nothing else will ever clean it: this update must still go in.
+    volume.install_on_dirty(OTHER, b"boot-b").map_err(|_| "could not install the other copy")?;
     // Opened again: what is read now comes from the disk.
     let mut stored = Volume::open(&mut partition).map_err(|_| "the volume did not survive the update")?;
     if stored.read(BOOT, BOOT_LIMIT).ok().as_deref() != Some(original.as_slice()) {

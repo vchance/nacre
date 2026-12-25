@@ -5,7 +5,7 @@ mod common;
 use std::collections::HashMap;
 
 use common::*;
-use nacre_fat::{Device, Error, Fault, Volume, MAX_FILE};
+use nacre_fat::{Device, Error, Fault, Volume, MAX_FILE, MAX_SEARCH, MAX_TRANSFER};
 
 const A: &[&str] = &["DIR", "A.BIN"];
 const EOC: u32 = 0x0FFF_FFFF;
@@ -131,7 +131,7 @@ fn a_full_volume_and_a_read_only_file() {
     let mut locked = base.clone();
     locked[shape.cluster_at(2) + 11] = 0x21;
     let mut volume = Volume::open(Mem::new(locked, 512)).unwrap();
-    assert_eq!(volume.install(&["A.BIN"], b"x"), Err(Error::ReadOnly));
+    assert_eq!(volume.install(&["A.BIN"], b"x"), Err(Error::Protected));
 }
 
 /// With mirroring off, one copy is the FAT and the others are not looked at
@@ -180,6 +180,7 @@ struct Sparse {
     blocks: u64,
     kept: HashMap<u64, [u8; 512]>,
     read: u64,
+    longest: usize,
 }
 
 impl Device for Sparse {
@@ -190,6 +191,7 @@ impl Device for Sparse {
         self.blocks
     }
     fn read(&mut self, block: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.longest = self.longest.max(into.len());
         for (n, part) in into.chunks_mut(512).enumerate() {
             self.read += 1;
             part.copy_from_slice(self.kept.get(&(block + n as u64)).unwrap_or(&[0; 512]));
@@ -212,7 +214,11 @@ impl Sparse {
     /// A 64 GB stick of 32 KiB clusters whose first `used` clusters are taken,
     /// FSInfo's hint being `next`.
     fn stick(used: u32, next: u32) -> Sparse {
-        let shape = Shape { per_cluster: 64, clusters: 1_953_000, ..SMALL };
+        Sparse::of(1_953_000, used, next)
+    }
+
+    fn of(clusters: usize, used: u32, next: u32) -> Sparse {
+        let shape = Shape { per_cluster: 64, clusters, ..SMALL };
         let small = mkfs(Shape { clusters: 100, ..shape });
         let mut boot: [u8; 512] = small[..512].try_into().unwrap();
         boot[32..36].copy_from_slice(&(shape.sectors() as u32).to_le_bytes());
@@ -220,7 +226,7 @@ impl Sparse {
         let mut info: [u8; 512] = small[512..1024].try_into().unwrap();
         info[488..492].copy_from_slice(&(shape.clusters as u32 - used).to_le_bytes());
         info[492..496].copy_from_slice(&next.to_le_bytes());
-        let mut disk = Sparse { blocks: shape.sectors() as u64, kept: HashMap::from([(0, boot), (1, info)]), read: 0 };
+        let mut disk = Sparse { blocks: shape.sectors() as u64, kept: HashMap::from([(0, boot), (1, info)]), read: 0, longest: 0 };
         // Clusters 2 to `used + 1`: the root, and then files' worth of ends.
         for sector in 0..(used + 2).div_ceil(128) {
             let mut fat = [0u8; 512];
@@ -251,6 +257,7 @@ fn free_space_is_found_without_reading_the_whole_fat() {
         disk.read
     };
     let good = reads(used + 1);
+    // A window of each copy, and little else.
     assert!(good < 600, "{good} blocks read");
     // A hint that is nonsense, or behind, costs a search and nothing else.
     for bad in [0, 1, u32::MAX, 5_000_000] {
@@ -260,4 +267,173 @@ fn free_space_is_found_without_reading_the_whole_fat() {
     // One past the last free cluster goes round to the start.
     let mut disk = Sparse::stick(used, 1_953_001);
     Volume::open(&mut disk).unwrap().install(&["A.TXT"], &pattern(1, 100_000)).unwrap();
+}
+
+/// Free space is looked for in windows as large as one command, and in no
+/// more of the FAT than the cap.
+#[test]
+fn the_search_for_free_space_has_an_end() {
+    let clusters = MAX_SEARCH + 100_000;
+    // The only free clusters are further from the hint than is searched.
+    let mut disk = Sparse::of(clusters as usize, MAX_SEARCH + 10, 2);
+    assert_eq!(Volume::open(&mut disk).unwrap().install(&["A.TXT"], b"x"), Err(Error::Searched));
+    let fat = u64::from(MAX_SEARCH) / 128;
+    assert!((fat..fat + 1000).contains(&disk.read), "{} blocks read", disk.read);
+    assert_eq!(disk.longest, MAX_TRANSFER);
+    // With a hint near them they are found.
+    let mut disk = Sparse::of(clusters as usize, MAX_SEARCH + 10, MAX_SEARCH);
+    Volume::open(&mut disk).unwrap().install(&["A.TXT"], b"x").unwrap();
+}
+
+#[test]
+fn create_takes_only_a_new_name() {
+    let mut b = base();
+    b.entry(3, b"LABEL   BIN", 0x08, 0, 0);
+    let mut device = Mem::new(b.finish(), 512);
+    let mut volume = Volume::open(&mut device).unwrap();
+    assert_eq!(volume.create(A, b"x"), Err(Error::Exists));
+    assert_eq!(volume.create(&["DIR"], b"x"), Err(Error::Exists));
+    assert!(device.log.is_empty());
+    let mut volume = Volume::open(&mut device).unwrap();
+    volume.create(&["DIR", "LABEL.BIN"], b"x").unwrap();
+    assert_eq!(volume.create(&["DIR", "label.bin"], b"y"), Err(Error::Exists));
+    assert_eq!(volume.read(&["DIR", "LABEL.BIN"], 10).unwrap(), b"x");
+}
+
+#[test]
+fn windows_device_names_are_not_made() {
+    let mut device = Mem::new(base().finish(), 512);
+    let mut volume = Volume::open(&mut device).unwrap();
+    for name in ["CON", "prn.txt", "AUX.BIN", "NUL", "COM0", "com9.a", "LPT1", "LPT5.TXT"] {
+        assert_eq!(volume.create(&["DIR", name], b"x"), Err(Error::Name), "{name}");
+        assert_eq!(volume.install(&["DIR", name], b"x"), Err(Error::Name), "{name}");
+    }
+    assert!(device.log.is_empty());
+    let mut volume = Volume::open(&mut device).unwrap();
+    for name in ["CONS", "COM", "COM10", "LPTA", "NULL.TXT", "A.CON"] {
+        volume.create(&["DIR", name], b"x").unwrap();
+    }
+    // One that is there already is replaced.
+    let mut b = base();
+    b.file(3, b"NUL        ", b"old");
+    let mut volume = Volume::open(Mem::new(b.finish(), 512)).unwrap();
+    volume.install(&["DIR", "NUL"], b"new").unwrap();
+}
+
+#[test]
+fn hidden_system_and_read_only_files_are_not_replaced() {
+    for attributes in [0x01, 0x02, 0x04, 0x22, 0x24] {
+        let mut b = base();
+        let at = b.slot(3, 2);
+        b.v[at + 11] = attributes;
+        refused(b, A, Error::Protected);
+    }
+    // A replaced file is marked as changed, and keeps the rest.
+    let mut b = base();
+    let at = b.slot(3, 2);
+    b.v[at + 11] = 0;
+    let before = b.finish();
+    let mut device = Mem::new(before.clone(), 512);
+    Volume::open(&mut device).unwrap().install(A, b"new").unwrap();
+    assert_eq!(device.bytes[at + 11], 0x20);
+    strict(&before, &device.bytes, A, "replaced");
+}
+
+#[test]
+fn a_dirty_volume_is_not_written() {
+    for value in [0x07FF_FFFF, 0x0BFF_FFFF] {
+        let mut b = base();
+        b.set_fat(1, value);
+        let mut device = Mem::new(b.finish(), 512);
+        let mut volume = Volume::open(&mut device).unwrap();
+        assert_eq!(volume.create(&["NEW.BIN"], b"x"), Err(Error::Dirty));
+        assert_eq!(volume.install(A, b"x"), Err(Error::Dirty));
+        assert_eq!(volume.read(A, MAX_FILE).unwrap(), pattern(1, 1500));
+        assert!(device.log.is_empty());
+        Volume::open(&mut device).unwrap().install_on_dirty(A, b"x").unwrap();
+        // The marks are as they were.
+        let at = SMALL.entry_at(0, 1);
+        assert_eq!(device.bytes[at..at + 4], value.to_le_bytes());
+    }
+}
+
+/// The first copy is damaged and the second is not: a change that would copy
+/// the damage over the good one is refused.
+#[test]
+fn copies_that_differ_where_a_change_writes_are_refused() {
+    // Entries of A lost, of B lost, and top bits alone.
+    for (cluster, value) in [(5, 0), (6, 0), (8, 0), (9, EOC), (100, 0x1000_0000), (0, 0), (1, 0x0BFF_FFFF)] {
+        let mut b = base();
+        b.set_fat(3, EOC);
+        let mut v = b.finish();
+        let at = SMALL.entry_at(1, cluster);
+        v[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+        for path in [A, &["DIR", "NEW.BIN"]] {
+            let mut device = Mem::new(v.clone(), 512);
+            let mut volume = Volume::open(&mut device).unwrap();
+            assert_eq!(volume.install(path, b"new"), Err(Error::FatsDiffer), "entry {cluster}");
+            assert!(device.log.is_empty());
+        }
+    }
+    // The clean flag alone is what a cut leaves, and elsewhere is not ours.
+    let shape = Shape { clusters: 600, ..SMALL };
+    for cluster in [1, 400] {
+        let b = Build::new(shape);
+        let mut v = b.finish();
+        v[shape.entry_at(1, cluster) + 3] &= !0x08;
+        v[shape.entry_at(1, 400) + 1] ^= u8::from(cluster == 400);
+        let mut volume = Volume::open(Mem::new(v, 512)).unwrap();
+        volume.install(&["NEW.BIN"], b"new").unwrap();
+    }
+}
+
+/// A cluster one copy calls used is not free, whichever copy it is.
+#[test]
+fn a_cluster_used_in_either_copy_is_not_taken() {
+    let shape = Shape { clusters: 600, ..SMALL };
+    let mut v = Build::new(shape).finish();
+    // FSInfo points into the second FAT sector, which the second copy fills.
+    v[512 + 492..512 + 496].copy_from_slice(&128u32.to_le_bytes());
+    for cluster in 128..256 {
+        v[shape.entry_at(1, cluster) + 2] = 1;
+    }
+    let mut device = Mem::new(v.clone(), 512);
+    Volume::open(&mut device).unwrap().install(&["NEW.BIN"], b"new").unwrap();
+    let sector = shape.entry_at(1, 128)..shape.entry_at(1, 256);
+    assert_eq!(device.bytes[sector.clone()], v[sector]);
+}
+
+/// Each sector a change writes is compared: the clean flag's, the old file's,
+/// the new file's and that of a directory's last cluster, here each a sector of
+/// its own.
+#[test]
+fn every_fat_sector_a_change_writes_is_compared() {
+    let shape = Shape { clusters: 800, ..SMALL };
+    let mut b = Build::new(shape);
+    // The directory is cluster 130, full; A is at 260; free space from 390.
+    for c in 3..130 {
+        b.set_fat(c, 0x0FFF_FFF7);
+    }
+    let dir = b.dir(2, b"DIR        ");
+    assert_eq!(dir, 130);
+    for c in 131..260 {
+        b.set_fat(c, 0x0FFF_FFF7);
+    }
+    assert_eq!(b.file(2, b"A       BIN", &pattern(1, 1500)), 260);
+    b.fill(dir, 16);
+    let mut base = b.finish();
+    base[512 + 492..512 + 496].copy_from_slice(&390u32.to_le_bytes());
+    let cases: [(&[&str], u32); 4] = [(&["A.BIN"], 50), (&["A.BIN"], 300), (&["A.BIN"], 450), (&["DIR", "NEW.BIN"], 135)];
+    for (path, cluster) in cases {
+        let mut v = base.clone();
+        v[shape.entry_at(1, cluster)] ^= 1;
+        let mut device = Mem::new(v, 512);
+        let mut volume = Volume::open(&mut device).unwrap();
+        assert_eq!(volume.install(path, b"new"), Err(Error::FatsDiffer), "entry {cluster}");
+        assert!(device.log.is_empty());
+    }
+    // And one that none of them writes.
+    let mut v = base.clone();
+    v[shape.entry_at(1, 600)] ^= 1;
+    Volume::open(Mem::new(v, 512)).unwrap().install(&["A.BIN"], b"new").unwrap();
 }

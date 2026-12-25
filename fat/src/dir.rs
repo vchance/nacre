@@ -13,7 +13,11 @@ pub(crate) const ENTRY: usize = 32;
 /// The most entries the specification allows a directory.
 const MAX_ENTRIES: usize = 65536;
 /// Attribute bits.
-pub(crate) const READ_ONLY: u8 = 0x01;
+const READ_ONLY: u8 = 0x01;
+const HIDDEN: u8 = 0x02;
+const SYSTEM: u8 = 0x04;
+/// A file with one of these is not replaced.
+pub(crate) const PROTECTED: u8 = READ_ONLY | HIDDEN | SYSTEM;
 const LABEL: u8 = 0x08;
 const DIRECTORY: u8 = 0x10;
 pub(crate) const ARCHIVE: u8 = 0x20;
@@ -35,6 +39,14 @@ pub(crate) fn short_name(component: &str) -> Result<[u8; 11], Error> {
         out[8 + i] = byte.to_ascii_uppercase();
     }
     Ok(out)
+}
+
+/// Whether Windows keeps `name` for a device, whatever its extension. A file
+/// of that name could not be opened or deleted there.
+pub(crate) fn reserved(name: &[u8; 11]) -> bool {
+    let base = name[..8].trim_ascii_end();
+    matches!(base, b"CON" | b"PRN" | b"AUX" | b"NUL")
+        || matches!(base, [b'C', b'O', b'M', n] | [b'L', b'P', b'T', n] if n.is_ascii_digit())
 }
 
 /// A file's or a directory's entry, as it was read.

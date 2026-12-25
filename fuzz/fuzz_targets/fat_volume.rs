@@ -1,16 +1,18 @@
 //! A FAT volume from anywhere (`fat/`, `docs/fat.md`): patches to a small
 //! volume, on the whole disk or in an MBR partition, then reads and writes
 //! over the block interface. Nothing may panic, run long or write outside
-//! the partition, and what a write said it wrote is there.
+//! the partition, and what a write said it wrote is there. A refusal writes
+//! nothing; and a change of a sound volume leaves every byte that belongs to
+//! something else as it was.
 #![no_main]
 
 // The volume builder and the device of the crate's own tests.
 #[path = "../../fat/tests/common/mod.rs"]
 mod common;
 
-use common::{Build, Mem, Shape, SMALL};
+use common::{check, strict, Build, Mem, Shape, SMALL};
 use libfuzzer_sys::fuzz_target;
-use nacre_fat::{find, Volume};
+use nacre_fat::{find, Error, Volume};
 
 const PATHS: [&[&str]; 8] = [
     &["A.BIN"],
@@ -29,6 +31,9 @@ const AFTER: usize = 8;
 fn base(shape: Shape) -> Vec<u8> {
     let mut b = Build::new(shape);
     let dir = b.dir(2, b"DIR        ");
+    b.set_fat(40, 0x0FFF_FFF7);
+    b.long_name(2);
+    b.long_name(dir);
     let sub = b.dir(dir, b"SUB        ");
     b.file(2, b"A       BIN", &[1; 1500]);
     b.file(dir, b"B       BIN", &[2; 3000]);
@@ -49,6 +54,7 @@ fuzz_target!(|data: &[u8]| {
         _ => Shape { sector: 4096, clusters: 60, ..SMALL },
     };
     let volume = base(shape);
+    let volume_boot = volume[..512].to_vec();
     let length = volume.len();
     let block = if mode & 4 != 0 && shape.sector == 4096 { 4096 } else { 512 };
     let (start, mut disk) = if mode & 8 == 0 {
@@ -96,6 +102,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let _ = volume.dirty();
+    let (from, to) = (place.start as usize * block, (place.start + place.blocks) as usize * block);
     for op in rest.chunks_exact(3).take(8) {
         let path = PATHS[usize::from(op[0] % 8)];
         let size = usize::from(op[1]) * if op[0] & 8 == 0 { 37 } else { 1 };
@@ -103,8 +110,35 @@ fuzz_target!(|data: &[u8]| {
         if op[0] & 16 != 0 {
             let _ = volume.size(path);
             let _ = volume.read(path, 1 << 20);
-        } else if volume.install(path, &content).is_ok() {
-            assert_eq!(volume.read(path, content.len()).as_deref(), Ok(content.as_slice()));
+            continue;
         }
+        drop(volume);
+        let before = device.bytes.clone();
+        device.log.clear();
+        let Ok(mut opened) = Volume::open_at(&mut device, place) else {
+            return;
+        };
+        let result = match op[0] >> 5 & 3 {
+            0 => opened.create(path, &content),
+            1 => opened.install_on_dirty(path, &content),
+            _ => opened.install(path, &content),
+        };
+        if result.is_ok() {
+            assert_eq!(opened.read(path, content.len()).as_deref(), Ok(content.as_slice()));
+        }
+        drop(opened);
+        if let Err(error) = result {
+            assert!(error == Error::Device || device.log.is_empty(), "{error:?} after writing");
+        } else {
+            // The checker reads the boot sector as the builder wrote it.
+            let was = &before[from..to];
+            if was[..512] == volume_boot && check(was).is_ok() {
+                strict(was, &device.bytes[from..to], path, "fuzz");
+            }
+        }
+        let Ok(again) = Volume::open_at(&mut device, place) else {
+            return;
+        };
+        volume = again;
     }
 });

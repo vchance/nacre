@@ -1,22 +1,30 @@
 //! Writing one file, in an order a power cut cannot spoil.
 //!
 //! Everything is looked up and checked first, and nothing is written if
-//! anything is refused. Then, with a flush after each of the steps 1 to 5:
+//! anything is refused: a volume that is dirty, FAT copies that differ where
+//! the change would write, a chain that is broken. Then, in this order:
 //!
-//! 0. The volume is marked dirty, and FSInfo's free count unknown.
-//! 1. The data, into clusters that are free. So too what a directory needs
-//!    that nothing shows yet: a new cluster for it, and the end mark after the
-//!    place a new entry takes.
-//! 2. The FAT entries of those clusters, in every copy in use.
-//! 3. The commit, one of: the directory sector with the file's entry; or, if
-//!    the directory had no room, the FAT entry that links its new cluster.
+//! 0. The volume is marked dirty.
+//! 1. FSInfo's free count is made unknown, and the data goes into clusters
+//!    that are free. So too what a directory needs that nothing shows yet: a
+//!    new cluster for it, and the end mark after the place a new entry takes.
+//!    Flush.
+//! 2. The FAT entries of those clusters.
+//! 3. The commit, one of: the directory sector with the file's entry, and a
+//!    flush; or, if the directory had no room, the FAT entry that links its
+//!    new cluster.
 //! 4. The old file's clusters are freed.
-//! 5. FSInfo is updated and the volume marked clean again.
+//! 5. FSInfo is written, flushed, and the volume marked clean again.
+//!
+//! Every change of the FAT (the marks of steps 0 and 5 too) is written one
+//! copy at a time, with a flush after each.
 //!
 //! Up to step 3 the volume shows the old file; from it on, the new one. A cut
 //! can leave clusters that are marked used and belong to nothing, FAT copies
-//! that differ in those, and the dirty mark, which tells the next system to
-//! look. A volume that says it is clean has none of that.
+//! that differ in the entries being written, an unknown free count, and the
+//! dirty mark, which tells the next system to look. A volume whose first FAT
+//! says it is clean has none of that, except that the second copy's mark may
+//! still say dirty.
 //!
 //! What this cannot promise: a sector that is torn in half, and a device that
 //! answers a flush before the data is on its medium (`docs/fat.md`).
@@ -26,7 +34,7 @@ use alloc::vec::Vec;
 
 use crate::boot::u32_at;
 use crate::device::{Device, MAX_TRANSFER};
-use crate::dir::{short_name, Record, ENTRY, READ_ONLY};
+use crate::dir::{reserved, short_name, Record, ARCHIVE, ENTRY, PROTECTED};
 use crate::table::{EOC, MASK};
 use crate::volume::{Volume, CLEAN, MAX_FILE};
 use crate::Error;
@@ -40,6 +48,14 @@ struct Info {
     sector: u64,
     free: u32,
     next: u32,
+}
+
+/// Which of the ways to write a file was asked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Create,
+    Install,
+    OnDirty,
 }
 
 /// Everything a change will write, decided before it writes anything.
@@ -59,28 +75,58 @@ struct Plan {
 }
 
 impl<D: Device> Volume<D> {
-    /// Writes `data` as the file at `path`, in place of one that is there. When
-    /// it returns `Ok` the file is on the medium.
+    /// Writes `data` as a new file at `path`. A file or directory of that
+    /// name is [`Error::Exists`]. When it returns `Ok` the file is on the
+    /// medium.
     ///
-    /// The parent directory must exist, and `path` must not name a directory.
-    /// A new file needs free clusters for all of `data`, even if it replaces
-    /// one as large: the old one is kept until the new one is in place.
+    /// The parent directory must exist. A volume that is not clean is
+    /// [`Error::Dirty`]: nothing on it can be trusted to be what it says.
     ///
-    /// After an error from the device the volume takes no more writes: open it
-    /// again.
+    /// After [`Error::Device`] the file may or may not be in place, and the
+    /// volume takes no more writes: open it again and look.
+    pub fn create(&mut self, path: &[&str], data: &[u8]) -> Result<(), Error> {
+        self.change(path, data, Mode::Create)
+    }
+
+    /// Writes `data` as the file at `path`, in place of one that is there or
+    /// as a new one. As [`Volume::create`] otherwise. A file marked read-only,
+    /// hidden or system is not replaced.
+    ///
+    /// A replacement needs free clusters for all of `data`: the old file is
+    /// kept until the new one is in place. After [`Error::Device`] the new
+    /// file may be in place.
     pub fn install(&mut self, path: &[&str], data: &[u8]) -> Result<(), Error> {
+        self.change(path, data, Mode::Install)
+    }
+
+    /// [`Volume::install`] that also writes a dirty volume, and leaves it
+    /// dirty. For the system's own partition alone (`esp`): no other computer
+    /// will check it, and a power cut during one update must not stop the
+    /// next. Never for a stick.
+    pub fn install_on_dirty(&mut self, path: &[&str], data: &[u8]) -> Result<(), Error> {
+        self.change(path, data, Mode::OnDirty)
+    }
+
+    fn change(&mut self, path: &[&str], data: &[u8], mode: Mode) -> Result<(), Error> {
         if self.place.read_only || self.broken {
             return Err(Error::ReadOnly);
         }
-        let plan = self.plan(path, data.len())?;
         let clean = !self.dirty()?;
+        if !clean && mode != Mode::OnDirty {
+            return Err(Error::Dirty);
+        }
+        let plan = self.plan(path, data.len(), mode)?;
+        // Entry 1 holds the clean flag, and the tail links a directory's new
+        // cluster.
+        let tail = plan.grow.and(plan.directory.last().copied());
+        self.copies_agree(plan.old.iter().chain(&plan.new).chain(&plan.grow).chain(&tail).copied().chain([1]))?;
         self.broken = true;
         self.apply(&plan, data, clean)?;
         self.broken = false;
         Ok(())
     }
 
-    fn plan(&mut self, path: &[&str], bytes: usize) -> Result<Plan, Error> {
+    fn plan(&mut self, path: &[&str], bytes: usize, mode: Mode) -> Result<Plan, Error> {
         let (name, parent) = path.split_last().ok_or(Error::Name)?;
         let name = short_name(name)?;
         if bytes > MAX_FILE {
@@ -89,12 +135,13 @@ impl<D: Device> Volume<D> {
         let parent = self.parent(parent)?;
         let scan = self.scan(&parent.clusters, &name)?;
         let (record, old) = match scan.found {
+            Some(_) if mode == Mode::Create => return Err(Error::Exists),
             Some((_, record)) => {
                 if record.is_directory() {
                     return Err(Error::NotFound);
                 }
-                if record.attributes() & READ_ONLY != 0 {
-                    return Err(Error::ReadOnly);
+                if record.attributes() & PROTECTED != 0 {
+                    return Err(Error::Protected);
                 }
                 if record.size() as usize > MAX_FILE {
                     return Err(Error::TooLarge);
@@ -109,6 +156,7 @@ impl<D: Device> Volume<D> {
                 }
                 (record, old)
             }
+            None if reserved(&name) => return Err(Error::Name),
             None => (Record::new(&name), Vec::new()),
         };
         let index = scan.found.map(|(index, _)| index).or(scan.free);
@@ -127,23 +175,24 @@ impl<D: Device> Volume<D> {
             _ => None,
         };
         let mut record = record;
+        record.0[11] |= ARCHIVE;
         record.set_data(new.first().copied().unwrap_or(0), bytes as u32);
         Ok(Plan { directory: parent.clusters, grow, index: index.unwrap_or(0), end, record, old, new, info })
     }
 
     fn apply(&mut self, plan: &Plan, data: &[u8], clean: bool) -> Result<(), Error> {
-        // 0. A volume that was dirty already is not this change's to mark, but
-        // its free count will be wrong for a while all the same.
-        if let Some(info) = plan.info {
-            self.write_info(info.sector, UNKNOWN, info.next)?;
-        }
+        // 0. Each copy of the mark is on the medium before anything else is
+        // written.
         if clean {
             let flags = self.entry(1)?;
             self.set_entries(vec![(1, flags & !CLEAN)])?;
         }
 
-        // 1. Nothing on the volume shows any of this yet, so it may reach the
-        // medium with the mark or without it. Both are there before step 2.
+        // 1. The free count is about to be wrong. Nothing on the volume shows
+        // any of the rest yet.
+        if let Some(info) = plan.info {
+            self.write_info(info.sector, UNKNOWN, info.next)?;
+        }
         self.write_data(&plan.new, data)?;
         if let Some(cluster) = plan.grow {
             self.write_directory_cluster(cluster, &plan.record)?;
@@ -163,7 +212,6 @@ impl<D: Device> Volume<D> {
         }
         links.extend(plan.grow.map(|cluster| (cluster, EOC)));
         self.set_entries(links)?;
-        self.flush()?;
 
         // 3. The commit.
         match plan.grow {
@@ -171,13 +219,14 @@ impl<D: Device> Volume<D> {
                 let tail = *plan.directory.last().ok_or(Error::Chain)?;
                 self.set_entries(vec![(tail, cluster)])?;
             }
-            None => self.write_entry(plan)?,
+            None => {
+                self.write_entry(plan)?;
+                self.flush()?;
+            }
         }
-        self.flush()?;
 
         // 4.
         self.set_entries(plan.old.iter().map(|&cluster| (cluster, 0)).collect())?;
-        self.flush()?;
 
         // 5.
         if clean {
@@ -190,10 +239,10 @@ impl<D: Device> Volume<D> {
                     .map_or(UNKNOWN, |free| free as u32);
                 let last = plan.grow.or(plan.new.last().copied()).unwrap_or(info.next);
                 self.write_info(info.sector, free, last)?;
+                self.flush()?;
             }
             let flags = self.entry(1)?;
             self.set_entries(vec![(1, (flags | CLEAN) & MASK)])?;
-            self.flush()?;
         }
         Ok(())
     }

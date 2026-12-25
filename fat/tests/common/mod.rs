@@ -239,9 +239,20 @@ impl Build {
         let at = self.slot(start, index);
         self.v[at..at + 11].copy_from_slice(name);
         self.v[at + 11] = attr;
+        if name[0] != b'.' {
+            // Case flags, times and dates, as another system leaves them.
+            for i in (12..20).chain(22..26) {
+                self.v[at + i] = 0x40 + i as u8;
+            }
+        }
         put16(&mut self.v, at + 20, (first >> 16) as u16);
         put16(&mut self.v, at + 26, first as u16);
         put32(&mut self.v, at + 28, size);
+    }
+
+    /// Part of a long name, before the entry it belongs to.
+    pub fn long_name(&mut self, start: u32) {
+        self.entry(start, b"Al.o.n.g.n.", 0x0F, 0, u32::MAX);
     }
 
     pub fn dir(&mut self, parent: u32, name: &[u8; 11]) -> u32 {
@@ -265,6 +276,8 @@ impl Build {
             }
             last = cluster;
             let at = self.shape.cluster_at(cluster);
+            // What an earlier file left after the end of this one.
+            self.v[at..at + self.shape.cluster_bytes()].fill(0xA5);
             self.v[at..at + part.len()].copy_from_slice(part);
         }
         self.entry(parent, name, 0x20, first, data.len() as u32);
@@ -293,8 +306,15 @@ impl Build {
         }
     }
 
-    /// Makes FSInfo say what the FAT says.
+    /// Makes FSInfo say what the FAT says, and sets the four bits of each
+    /// entry that nobody may change.
     pub fn finish(mut self) -> Vec<u8> {
+        for copy in 0..self.shape.fats {
+            for cluster in 2..self.shape.clusters as u32 + 2 {
+                let at = self.shape.entry_at(copy, cluster) + 3;
+                self.v[at] |= (cluster as u8).wrapping_mul(37) & 0xF0;
+            }
+        }
         if self.shape.info {
             let free = (2..self.shape.clusters as u32 + 2).filter(|&c| self.read_fat(c) == 0).count();
             let at = self.shape.sector + 488;
@@ -382,7 +402,7 @@ pub fn check(v: &[u8]) -> Result<Report, String> {
             }
         }
     }
-    let lost = (2..clusters + 2).filter(|&c| fat(used, c) != 0 && !claimed.contains(&c)).count();
+    let lost = (2..clusters + 2).filter(|&c| !matches!(fat(used, c), 0 | 0x0FFF_FFF7) && !claimed.contains(&c)).count();
     let free = (2..clusters + 2).filter(|&c| fat(used, c) == 0).count() as u32;
     let copies_differ = flags & 0x80 == 0
         && (1..fats).any(|copy| (2..clusters + 2).any(|c| fat(copy, c) != fat(0, c)));
@@ -417,5 +437,119 @@ impl Random {
     }
     pub fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
+    }
+}
+
+const CLEAN_BIT: u32 = 0x0800_0000;
+
+fn short(component: &str) -> [u8; 11] {
+    let (base, ext) = component.split_once('.').unwrap_or((component, ""));
+    let mut out = [b' '; 11];
+    out[..base.len()].copy_from_slice(base.to_ascii_uppercase().as_bytes());
+    out[8..8 + ext.len()].copy_from_slice(ext.to_ascii_uppercase().as_bytes());
+    out
+}
+
+/// Holds `now` to `base`, a sound volume, after a change of the file at
+/// `path` or part of one: every byte that belongs to something else is as it
+/// was. That is the reserved area but FSInfo's two words; the four high bits
+/// of every FAT entry; every entry that was in use, bad clusters among them,
+/// but those of the old file and the link from a directory's last cluster; the
+/// data of every such cluster, to its end; and every slot of every directory,
+/// long names among them, but the file's own, which keeps all but its cluster,
+/// size and archive bit.
+pub fn strict(base: &[u8], now: &[u8], path: &[&str], what: &str) {
+    let sector = get16(base, 11) as usize;
+    let per = base[13] as usize;
+    let reserved = get16(base, 14) as usize;
+    let fats = base[16] as usize;
+    let fat_sectors = get32(base, 36) as usize;
+    let flags = get16(base, 40);
+    let used = if flags & 0x80 != 0 { (flags & 15) as usize } else { 0 };
+    let info = get16(base, 48) as usize;
+    let data = reserved + fats * fat_sectors;
+    let clusters = ((get32(base, 32) as usize - data) / per) as u32;
+    let word = |v: &[u8], copy: usize, c: u32| get32(v, (reserved + copy * fat_sectors) * sector + c as usize * 4);
+    let next = |c: u32| word(base, used, c) & EOC;
+    let at = |c: u32| (data + (c as usize - 2) * per) * sector;
+    let chain = |mut c: u32| {
+        let mut out = Vec::new();
+        while c >= 2 && c < clusters + 2 {
+            out.push(c);
+            c = next(c);
+        }
+        out
+    };
+
+    let mut head = [base[..reserved * sector].to_vec(), now[..reserved * sector].to_vec()];
+    if info != 0 {
+        for head in &mut head {
+            head[info * sector + 488..info * sector + 496].fill(0);
+        }
+    }
+    assert!(head[0] == head[1], "{what}: the reserved area");
+
+    // The directory the file is in, and the clusters of the file as it was.
+    let mut parent = get32(base, 44);
+    let slots = |dir: u32| -> Vec<usize> {
+        chain(dir).iter().flat_map(|&c| (0..per * sector / 32).map(move |i| (c, i))).map(|(c, i)| at(c) + i * 32).collect()
+    };
+    let file = |p: usize, name: &[u8; 11]| base[p] != 0xE5 && base[p + 11] & 0x08 == 0 && &base[p..p + 11] == name;
+    for component in &path[..path.len() - 1] {
+        let name = short(component);
+        let p = slots(parent).into_iter().take_while(|&p| base[p] != 0).find(|&p| file(p, &name)).unwrap();
+        parent = u32::from(get16(base, p + 20)) << 16 | u32::from(get16(base, p + 26));
+    }
+    let name = short(path[path.len() - 1]);
+    let target = slots(parent).into_iter().take_while(|&p| base[p] != 0).find(|&p| file(p, &name));
+    let old = target.map_or(Vec::new(), |p| chain(u32::from(get16(base, p + 20)) << 16 | u32::from(get16(base, p + 26))));
+    let directory = chain(parent);
+
+    for copy in 0..fats {
+        let in_use = flags & 0x80 == 0 || copy == used;
+        for c in 0..clusters + 2 {
+            let (was, is) = (word(base, copy, c), word(now, copy, c));
+            if !in_use {
+                assert_eq!(was, is, "{what}: entry {c} of copy {copy}, which is not in use");
+                continue;
+            }
+            assert_eq!(was >> 28, is >> 28, "{what}: the high bits of entry {c} in copy {copy}");
+            if c == 1 {
+                assert_eq!((was ^ is) & !CLEAN_BIT, 0, "{what}: entry 1");
+                continue;
+            }
+            let links = Some(&c) == directory.last() && is & EOC < 0x0FFF_FFF8 && is & EOC >= 2;
+            if was & EOC != 0 && !old.contains(&c) && !links {
+                assert_eq!(was, is, "{what}: entry {c} of copy {copy}");
+            }
+        }
+    }
+    for c in 2..clusters + 2 {
+        if next(c) != 0 && !old.contains(&c) && !directory.contains(&c) {
+            assert!(base[at(c)..at(c) + per * sector] == now[at(c)..at(c) + per * sector], "{what}: cluster {c}");
+        }
+    }
+
+    let mut dirs = vec![get32(base, 44)];
+    while let Some(dir) = dirs.pop() {
+        for p in slots(dir) {
+            let was = &base[p..p + 32];
+            if was[0] == 0 {
+                break;
+            }
+            if was[0] == 0xE5 {
+                continue;
+            }
+            let is = &now[p..p + 32];
+            if Some(p) == target {
+                assert_eq!(is[11], was[11] | 0x20, "{what}: the file's attributes");
+                assert!(is[..11] == was[..11] && is[12..20] == was[12..20] && is[22..26] == was[22..26], "{what}: the file's entry");
+                continue;
+            }
+            assert_eq!(was, is, "{what}: a slot of another");
+            if was[11] & 0x08 == 0 && was[11] & 0x10 != 0 && was[0] != b'.' {
+                dirs.push(u32::from(get16(base, p + 20)) << 16 | u32::from(get16(base, p + 26)));
+            }
+        }
     }
 }

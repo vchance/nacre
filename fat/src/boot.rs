@@ -4,6 +4,10 @@ use crate::Error;
 
 /// The last cluster number a FAT32 volume may use.
 const MAX_CLUSTER: u64 = 0x0FFF_FFF6;
+/// What BitLocker To Go puts at byte 424 of a FAT32 boot sector,
+/// `4967d63b-2e29-4ad8-8399-f6a339e3d001` as it lies on disk.
+const BITLOCKER: [u8; 16] =
+    [0x3b, 0xd6, 0x67, 0x49, 0x29, 0x2e, 0xd8, 0x4a, 0x83, 0x99, 0xf6, 0xa3, 0x39, 0xe3, 0xd0, 0x01];
 
 /// Where the parts of a FAT32 volume are, in its own sectors.
 #[derive(Clone, Copy, Debug)]
@@ -68,12 +72,22 @@ pub(crate) fn signed(sector: &[u8]) -> bool {
     sector.len() >= 512 && sector[510] == 0x55 && sector[511] == 0xaa
 }
 
+/// Whether `sector` also holds an MBR's partition table that could be meant:
+/// every status byte is one a table has, and one entry has a type and a
+/// length. A volume's boot code and messages in the same place do not look so.
+pub(crate) fn holds_table(sector: &[u8]) -> bool {
+    let entries = || sector[446..510].chunks_exact(16);
+    signed(sector)
+        && entries().all(|entry| entry[0] == 0 || entry[0] == 0x80)
+        && entries().any(|entry| entry[4] != 0 && u32_at(entry, 12) != 0)
+}
+
 /// Whether `sector` starts a file system, of any kind, rather than a disk.
 pub(crate) fn is_boot_sector(sector: &[u8]) -> bool {
     if !signed(sector) || !(sector[0] == 0xE9 || (sector[0] == 0xEB && sector[2] == 0x90)) {
         return false;
     }
-    if &sector[3..11] == b"EXFAT   " || &sector[3..11] == b"NTFS    " {
+    if matches!(&sector[3..11], b"EXFAT   " | b"NTFS    " | b"-FVE-FS-") {
         return true;
     }
     let bytes = u16_at(sector, 11);
@@ -88,6 +102,10 @@ pub(crate) fn is_boot_sector(sector: &[u8]) -> bool {
 /// bytes on a device with blocks of `block` bytes. Another kind of volume is
 /// refused by its name.
 pub(crate) fn parse(sector: &[u8], block: usize, room: u128) -> Result<Layout, Error> {
+    // Its volumes say they are FAT32, and writing to one would ruin it.
+    if signed(sector) && (&sector[3..11] == b"-FVE-FS-" || sector[424..440] == BITLOCKER) {
+        return Err(Error::BitLocker);
+    }
     if signed(sector) && &sector[3..11] == b"EXFAT   " {
         return Err(Error::ExFat);
     }

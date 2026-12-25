@@ -24,9 +24,8 @@ pub struct Volume<D: Device> {
     pub(crate) device: D,
     pub(crate) place: Place,
     pub(crate) layout: Layout,
-    /// Part of the FAT, from sector `window_at` of it; empty when not read.
-    pub(crate) window: Vec<u8>,
-    pub(crate) window_at: u64,
+    /// A part of each FAT copy: the sector it starts at, and its bytes.
+    pub(crate) windows: [(u64, Vec<u8>); 2],
     /// A change stopped part way: what is on the device is not known.
     pub(crate) broken: bool,
 }
@@ -39,17 +38,20 @@ pub(crate) struct Parent {
 }
 
 impl<D: Device> Volume<D> {
-    /// The first FAT32 volume of `device`. Nothing is written.
+    /// The FAT32 volume of `device`, which must hold exactly one: with more,
+    /// [`find`] and [`Volume::open_at`] choose. Nothing is written.
     pub fn open(mut device: D) -> Result<Self, Error> {
-        let place = *find(&mut device)?.first().ok_or(Error::NoVolume)?;
-        Self::open_at(device, place)
+        match find(&mut device)?[..] {
+            [place] => Self::open_at(device, place),
+            _ => Err(Error::Several),
+        }
     }
 
     /// The volume at `place`, one of those [`find`] gave.
     pub fn open_at(mut device: D, place: Place) -> Result<Self, Error> {
         let (found, layout) = probe(&mut device, place)?;
         let place = Place { read_only: place.read_only || found.read_only, ..found };
-        Ok(Volume { device, place, layout, window: Vec::new(), window_at: 0, broken: false })
+        Ok(Volume { device, place, layout, windows: Default::default(), broken: false })
     }
 
     /// Where the volume is.

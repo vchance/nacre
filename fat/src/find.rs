@@ -14,6 +14,24 @@ const BACKUP: u64 = 6;
 /// The GPT attribute that asks for no writes.
 const GPT_READ_ONLY: u64 = 1 << 60;
 
+/// What a partition table calls the place a volume is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// No table: the volume is the whole device.
+    Whole,
+    /// An MBR partition, with its type byte.
+    Mbr(u8),
+    /// A GPT partition, with its type GUID in on-disk order.
+    Gpt([u8; 16]),
+}
+
+impl Kind {
+    /// Whether this is an EFI system partition, which a computer boots from.
+    pub fn is_efi_system(&self) -> bool {
+        matches!(self, Kind::Mbr(0xEF)) || *self == Kind::Gpt(nacre_gpt::ESP)
+    }
+}
+
 /// Where a volume is on a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place {
@@ -24,6 +42,8 @@ pub struct Place {
     /// Nothing may be written: the table says so, or the volume was found by
     /// its backup boot sector.
     pub read_only: bool,
+    /// What the table says it is.
+    pub kind: Kind,
 }
 
 /// The FAT32 volumes of `device`, in the table's order (a GPT's by where they
@@ -41,7 +61,7 @@ pub fn find<D: Device>(device: &mut D) -> Result<Vec<Place>, Error> {
     }
     let mut first = vec![0; block];
     device.read(0, &mut first).map_err(|_| Error::Device)?;
-    let whole = Place { start: 0, blocks: all, read_only: false };
+    let whole = Place { start: 0, blocks: all, read_only: false, kind: Kind::Whole };
     if boot::is_boot_sector(&first) {
         return probe(device, whole).map(|(place, _)| vec![place]);
     }
@@ -83,6 +103,10 @@ pub(crate) fn probe<D: Device>(device: &mut D, mut place: Place) -> Result<(Plac
     let room = u128::from(place.blocks) * block as u128;
     let mut sector = vec![0; block];
     device.read(place.start, &mut sector).map_err(|_| Error::Device)?;
+    // Partitions do not start at block 0: this is the disk's first sector.
+    if place.start == 0 && boot::is_boot_sector(&sector) && boot::holds_table(&sector) {
+        return Err(Error::Ambiguous);
+    }
     if boot::signed(&sector) {
         return boot::parse(&sector, block, room).map(|layout| (place, layout));
     }
@@ -126,7 +150,7 @@ fn mbr(first: &[u8], all: u64) -> Result<Vec<Place>, Error> {
         if start == 0 || start + blocks > all {
             return Err(Error::Table);
         }
-        used.push((kind, Place { start, blocks, read_only: false }));
+        used.push((kind, Place { start, blocks, read_only: false, kind: Kind::Mbr(kind) }));
     }
     for (i, (_, a)) in used.iter().enumerate() {
         for (_, b) in &used[i + 1..] {
@@ -161,7 +185,8 @@ fn gpt<D: Device>(device: &mut D) -> Result<Vec<Place>, Error> {
     let mut places = Vec::new();
     for part in parts {
         let blocks = part.blocks().ok_or(Error::Table)?;
-        places.push(Place { start: part.start, blocks, read_only: part.attributes & GPT_READ_ONLY != 0 });
+        let read_only = part.attributes & GPT_READ_ONLY != 0;
+        places.push(Place { start: part.start, blocks, read_only, kind: Kind::Gpt(part.type_guid) });
     }
     Ok(places)
 }

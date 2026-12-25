@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use nacre_fat::Volume;
+use nacre_fat::{Error, Volume};
 
 /// Up to this many writes between two flushes, every subset is tried.
 const EVERY: usize = 14;
@@ -74,7 +74,10 @@ fn survives(name: &str, base: Vec<u8>, path: &[&str], data: &[u8]) {
 fn survives_on(name: &str, base: Vec<u8>, block: usize, path: &[&str], data: &[u8]) {
     let before = check(&base).unwrap();
     let mut device = Mem::new(base.clone(), block);
-    Volume::open(&mut device).unwrap().install(path, data).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let mut volume = Volume::open(&mut device).unwrap();
+    let dirty = !before.clean;
+    let result = if dirty { volume.install_on_dirty(path, data) } else { volume.install(path, data) };
+    result.unwrap_or_else(|e| panic!("{name}: {e}"));
     let after = check(&device.bytes).unwrap();
     assert!(after.files != before.files || path.is_empty(), "{name}: nothing changed");
     assert_eq!(after.clean, before.clean, "{name}: the dirty mark");
@@ -85,9 +88,25 @@ fn survives_on(name: &str, base: Vec<u8>, block: usize, path: &[&str], data: &[u
     let flushed = device.log.iter().rposition(|op| matches!(op, Op::Flush)).unwrap();
     assert_eq!(flushed, device.log.len() - 1, "{name}: writes after the last flush");
 
+    // Where the FAT copies are, to see that none runs ahead of the one before.
+    let word = |v: &[u8], at: usize| u32::from_le_bytes(v[at..at + 4].try_into().unwrap());
+    let bytes = usize::from(u16::from_le_bytes([base[11], base[12]]));
+    let length = word(&base, 36) as usize * bytes;
+    let start = usize::from(u16::from_le_bytes([base[14], base[15]])) * bytes;
+    let fats = if base[40] & 0x80 != 0 { 1 } else { usize::from(base[16]) };
+
     let mut states = 0;
     cuts(&base, block, &device.log, |image| {
         states += 1;
+        strict(&base, image, path, name);
+        for copy in 1..fats {
+            for c in 2..length / 4 {
+                let at = start + copy * length + c * 4;
+                if word(image, at) != word(&base, at) {
+                    assert_eq!(word(image, at - length), word(image, at), "{name}: copy {copy} is ahead at entry {c}");
+                }
+            }
+        }
         let report = check(image).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(
             report.files == before.files || report.files == after.files,
@@ -98,6 +117,9 @@ fn survives_on(name: &str, base: Vec<u8>, block: usize, path: &[&str], data: &[u
             assert!(free == u32::MAX || free == report.free, "{name}: FSInfo says {free}, {} are free", report.free);
         }
         if report.clean && before.clean {
+            if let Some(free) = report.info_free {
+                assert_eq!(free, report.free, "{name}: no free count on a volume that says it is clean");
+            }
             assert_eq!(report.lost, 0, "{name}: lost clusters on a volume that says it is clean");
             assert!(!report.copies_differ, "{name}: the copies differ on a volume that says it is clean");
         }
@@ -110,7 +132,10 @@ fn tree(shape: Shape, old: usize) -> (Build, u32) {
     let mut b = Build::new(shape);
     let efi = b.dir(2, b"EFI        ");
     let boot = b.dir(efi, b"BOOT       ");
+    b.set_fat(120, 0x0FFF_FFF7);
+    b.long_name(boot);
     b.file(boot, b"BOOTX64 EFI", &pattern(1, 700));
+    b.long_name(boot);
     b.file(boot, b"BOOTB   EFI", &pattern(2, old));
     b.file(2, b"OTHER   TXT", &pattern(3, 1300));
     (b, boot)
@@ -132,10 +157,26 @@ fn a_new_file() {
     let (b, _) = tree(SMALL, 10);
     survives("at the end", b.finish(), NEW, &pattern(9, 1200));
     let (mut b, boot) = tree(SMALL, 10);
-    b.delete(boot, 2);
+    b.delete(boot, 3);
     let v = b.finish();
     sound(&v);
     survives("in a deleted entry's place", v, NEW, &pattern(9, 1200));
+}
+
+#[test]
+fn create() {
+    let (b, _) = tree(SMALL, 10);
+    let base = b.finish();
+    let mut device = Mem::new(base.clone(), 512);
+    Volume::open(&mut device).unwrap().create(NEW, &pattern(9, 1200)).unwrap();
+    sound(&device.bytes);
+    let before = check(&base).unwrap().files;
+    let after = check(&device.bytes).unwrap().files;
+    cuts(&base, 512, &device.log, |image| {
+        strict(&base, image, NEW, "create");
+        let files = check(image).unwrap().files;
+        assert!(files == before || files == after);
+    });
 }
 
 /// The end mark is the last entry of a sector: what follows it in the next
@@ -161,6 +202,7 @@ fn a_new_file_where_stale_entries_follow() {
         let v = b.finish();
         sound(&v);
         survives(&format!("end at {end}"), v.clone(), NEW, &pattern(9, 900));
+        survives(&format!("empty, end at {end}"), v.clone(), NEW, b"");
         if shape.sector == 4096 {
             // One sector is eight blocks of the device.
             survives_on(&format!("small blocks, end at {end}"), v, 512, NEW, &pattern(9, 900));
@@ -193,18 +235,7 @@ fn a_long_and_scattered_chain() {
         b.set_fat(c, 0x0FFF_FFF7);
     }
     b.file(2, b"BIG     BIN", &pattern(4, 150 * 512));
-    let mut v = b.finish();
-    // Bad clusters are held by nothing: give them back for the checker.
-    for c in (3..300u32).step_by(7) {
-        for copy in 0..2 {
-            let at = shape.entry_at(copy, c);
-            if v[at..at + 4] == 0x0FFF_FFF7u32.to_le_bytes() {
-                v[at..at + 4].fill(0);
-            }
-        }
-    }
-    let free = check(&v).unwrap().free;
-    v[512 + 488..512 + 492].copy_from_slice(&free.to_le_bytes());
+    let v = b.finish();
     sound(&v);
     survives("scattered", v, &["BIG.BIN"], &pattern(5, 140 * 512));
 }
@@ -233,24 +264,40 @@ fn a_dirty_volume_stays_dirty() {
     survives("dirty", b.finish(), OTHER, &pattern(9, 1500));
 }
 
-/// A second change on a volume a cut left behind, at each of its states.
+/// A second change on a volume a cut left behind, at each of its states. A
+/// dirty one is refused; the system's own partition is still written unless
+/// the FAT copies differ there.
 #[test]
-fn a_cut_volume_can_be_changed_again() {
+fn a_cut_volume_can_be_changed_again_or_is_refused() {
     let (b, _) = tree(SMALL, 1000);
     let base = b.finish();
     let mut device = Mem::new(base.clone(), 512);
     Volume::open(&mut device).unwrap().install(OTHER, &pattern(9, 1500)).unwrap();
-    let mut n = 0;
+    let (mut clean, mut dirty, mut differ) = (0, 0, 0);
     cuts(&base, 512, &device.log, |image| {
-        n += 1;
-        if n % 3 != 0 {
-            return;
-        }
         let mut device = Mem::new(image.to_vec(), 512);
-        Volume::open(&mut device).unwrap().install(OTHER, b"again").unwrap();
+        let mut volume = Volume::open(&mut device).unwrap();
+        if volume.dirty().unwrap() {
+            dirty += 1;
+            assert_eq!(volume.install(OTHER, b"again"), Err(Error::Dirty));
+            assert_eq!(volume.create(NEW, b"again"), Err(Error::Dirty));
+            match volume.install_on_dirty(OTHER, b"again") {
+                Ok(()) => {}
+                Err(Error::FatsDiffer) => {
+                    differ += 1;
+                    assert!(device.log.is_empty());
+                    return;
+                }
+                other => panic!("{other:?}"),
+            }
+        } else {
+            clean += 1;
+            volume.install(OTHER, b"again").unwrap();
+        }
         let report = check(&device.bytes).unwrap();
         assert_eq!(report.files["/EFI        /BOOT       /BOOTB   EFI"], b"again");
     });
+    assert!(clean > 0 && dirty > 0 && differ > 0, "{clean} {dirty} {differ}");
 }
 
 /// The device fails part way: the error is reported and nothing more is
@@ -267,7 +314,7 @@ fn a_device_that_fails_ends_the_change() {
             Ok(()) => break,
             Err(error) => {
                 assert_eq!(error, nacre_fat::Error::Device);
-                assert_eq!(volume.install(OTHER, b"no"), Err(nacre_fat::Error::ReadOnly));
+                assert_eq!(volume.install(OTHER, b"no"), Err(Error::ReadOnly));
                 check(&device.bytes).unwrap();
             }
         }

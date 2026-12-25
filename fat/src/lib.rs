@@ -5,8 +5,9 @@
 //! hostile input: every number in it is checked before it is used, every
 //! walk is bounded, and nothing is written outside the partition.
 //!
-//! [`Volume::install`] changes one file and orders its writes so that a
-//! power cut leaves the old file or the new one (`install.rs`).
+//! [`Volume::create`] and [`Volume::install`] change one file and order their
+//! writes so that a power cut leaves the old file or the new one
+//! (`install.rs`).
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -22,7 +23,8 @@ mod table;
 mod volume;
 
 pub use device::{Device, Fault, MAX_TRANSFER};
-pub use find::{find, Place};
+pub use find::{find, Kind, Place};
+pub use table::MAX_SEARCH;
 pub use volume::{Volume, MAX_DEPTH, MAX_FILE};
 
 /// Why a disk, a volume, a path or a change was refused.
@@ -30,8 +32,23 @@ pub use volume::{Volume, MAX_DEPTH, MAX_FILE};
 pub enum Error {
     /// The device did not read, write or flush.
     Device,
-    /// The volume, the device or the file takes no writes.
+    /// The volume or the device takes no writes.
     ReadOnly,
+    /// The file is marked read-only, hidden or system, and is not replaced.
+    Protected,
+    /// There is something of that name already.
+    Exists,
+    /// The volume was not put away cleanly, and is not written until another
+    /// computer has checked it.
+    Dirty,
+    /// The disk's first sector starts a volume and holds a partition table:
+    /// one of the two is left over, and writing through it would destroy the
+    /// other.
+    Ambiguous,
+    /// More than one FAT32 volume: the caller has to say which.
+    Several,
+    /// A BitLocker volume, which is not read.
+    BitLocker,
     /// The partition table was refused: bad, overlapping, or out of the disk.
     Table,
     /// No FAT32 volume was found, on the disk or in a primary partition.
@@ -54,12 +71,17 @@ pub enum Error {
     NotFound,
     /// The volume or the directory has no room.
     Full,
+    /// Not enough free clusters in as much of the FAT as is searched
+    /// ([`MAX_SEARCH`]). There may be room further on.
+    Searched,
     /// A file is larger than [`MAX_FILE`], or than the caller's limit.
     TooLarge,
     /// A cluster chain loops, leaves the volume, or does not match the size.
     Chain,
     /// Two files or directories claim the same cluster.
     CrossLinked,
+    /// The FAT copies differ where a change would write.
+    FatsDiffer,
 }
 
 impl core::fmt::Display for Error {
@@ -67,6 +89,12 @@ impl core::fmt::Display for Error {
         f.write_str(match self {
             Error::Device => "the device failed",
             Error::ReadOnly => "it takes no writes",
+            Error::Protected => "the file is read-only, hidden or system",
+            Error::Exists => "the name is taken",
+            Error::Dirty => "the volume was not put away cleanly: check it on another computer",
+            Error::Ambiguous => "the first sector is both a volume and a partition table",
+            Error::Several => "there is more than one FAT32 volume",
+            Error::BitLocker => "the volume is BitLocker's, which is not read",
             Error::Table => "the partition table was refused",
             Error::NoVolume => "there is no FAT32 volume",
             Error::ExFat => "the volume is exFAT, which is not read",
@@ -78,9 +106,11 @@ impl core::fmt::Display for Error {
             Error::Name => "not an 8.3 path",
             Error::NotFound => "not found",
             Error::Full => "there is no room",
+            Error::Searched => "no free space in the part of the volume that is searched",
             Error::TooLarge => "the file is too large",
             Error::Chain => "a cluster chain is broken",
             Error::CrossLinked => "two files claim one cluster",
+            Error::FatsDiffer => "the FAT copies differ: check the volume on another computer",
         })
     }
 }
