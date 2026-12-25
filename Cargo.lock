@@ -388,6 +388,13 @@ name = "nacre-gpt"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-igb"
+version = "0.1.0"
+dependencies = [
+ "nacre-virtio",
+]
+
+[[package]]
 name = "nacre-net"
 version = "0.1.0"
 dependencies = [
