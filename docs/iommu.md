@@ -599,17 +599,30 @@ PCI on AArch64; the asynchronous wait.
   seven is read (`rule::siblings`), and any answer but all ones counts as a
   function, "not ready yet" and an invalid vendor too. The function itself is
   read last: if it is silent as well, nothing is shown and it is refused. The
-  reason is `MULTI_FUNCTION`, with the boot option `trusted-dma=` too. It is
-  asked at boot and at the claim; a function on a root bus found to have a
-  sibling at the claim stays refused for the boot. Behind a root port it is
-  asked at the attach too, and the port is then what is refused
-  (`PORT_REFUSED`). On a root bus it is not: nothing is plugged in there, and
-  an attachment that is refused stops the kernel. The scan still does not list such a sibling: the
-  boot log and the hardware report say of the one it lists that "another
-  function of its device answers and is not listed". The cost is eight reads
-  of configuration space for a function, each time.
+  reason is `MULTI_FUNCTION` on a root bus, with the boot option `trusted-dma=`
+  too; behind a root port it is `SHARED_GROUP`, or `SHARED_PORT` for the port's
+  own device. It is asked at boot and at the claim (`rule::prepare`), and the
+  kernel prints why a claim is refused there. On a root bus, a sibling found at
+  the claim keeps the function refused for the boot; a function that is only
+  silent itself is refused that claim, and the next one asks again (silent at
+  boot, right after the scan read it, it stays refused). Behind a root port it
+  is asked at the attach too, and whatever differs, silence too, refuses the
+  port for the boot (`PORT_REFUSED`). On a root bus it is not asked there:
+  nothing is plugged in, and an attachment that is refused stops the kernel.
+  The scan still does not list such a sibling: the boot log and the hardware
+  report say of the one it lists that "another function of its device answers
+  and is not listed". The cost, each time, is eight reads of configuration
+  space for a function, and for a root port 7 more on the bus behind it, or 255
+  if it forwards ARI requests.
   **Newly refused though alone**: a device of conventional PCI that answers
-  alike at all eight numbers, which its standard allows.
+  alike at all eight numbers, which its standard allows; and any function where
+  the chipset answers 0, or all ones in one half only, for an empty place.
+  **Newly handed out, all the same**: the rule is stricter for each function,
+  not for the machine. A unit has 8 context tables (`vtd::CONTEXTS`), one for
+  bus 0 and the others for the first buses `rule::context_buses` names. If the
+  endpoint of one of those is now refused, its table is free, and a later bus
+  that had none gets it: its endpoint, which passes the whole rule and was held
+  back only by the lack of a table (`NOT_DRIVEN`), is then handed out.
   **Not found by this:**
   - a function that does not answer, because firmware or the vendor hid it, or
     because it is off. Its silence is that of an empty place;
@@ -693,13 +706,15 @@ is full (17). `edu` raises no interrupt in it: the program polls.
 What QEMU cannot show: a function that function 0 does not announce, since it
 refuses to build such a device, and one with functions but no function 0 is
 not listed at all. The rule's answer to it is tested on a configuration space
-made up in `iommu/tests/rule.rs`, from the scan to the verdict and the question
-at the claim; the kernel's call of that question is not in a test. Also: its
-unit passes compatibility-format interrupts even
-with remapping on, so a forged interrupt being *blocked* is not tested; it
-does not check an I/O APIC's source ID; it completes an invalidation at
-once, so the wait and its limit are tested only against the model; its
-`DMAR` has no `RMRR`. None of this has run on hardware.
+made up in `iommu/tests/rule.rs`, from the scan to the verdict and the claim
+(`rule::prepare`, on a root bus and behind a root port). That a refusal there
+ends the claim and is logged is tested in `nacre-core` against the fake IOMMU.
+Not in a test: the kernel's one call between the two (`pci_prepare`). Also:
+its unit passes compatibility-format interrupts even with remapping on, so a
+forged interrupt being *blocked* is not tested; it does not check an I/O
+APIC's source ID; it completes an invalidation at once, so the wait and its
+limit are tested only against the model; its `DMAR` has no `RMRR`. None of
+this has run on hardware.
 
 ### 12.6 Specification
 

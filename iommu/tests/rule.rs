@@ -3,13 +3,13 @@
 //! hardware report shows it (`HWREPORT-b17d50e.TXT`), and trees the rule must
 //! refuse.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use iommu::config::Config;
 use iommu::dmar::{Dmar, UNITS};
 use iommu::report::{self, Input};
-use iommu::rule::{self, ACS_ISOLATE, Machine, Port, Reason, Tree, Verdict, verdict};
+use iommu::rule::{self, ACS_ISOLATE, Machine, Port, Reason, Tree, Unprepared, Verdict, verdict};
 use iommu::vtd::Caps;
 use pci::{Address, ConfigRead, ConfigWrite, Ecam, Function};
 
@@ -776,32 +776,118 @@ fn behind_a_root_port_any_answer_is_a_function() {
     }
 }
 
+/// A claim of `function` as the kernel prepares it, `holder` its root port or
+/// itself.
+fn claim(s: &mut Space, tree: &mut Found, holder: Address, function: Address) -> Result<(), Unprepared> {
+    let of = |at| *tree.functions.iter().find(|f| f.address == at).expect("found");
+    let (holder, function) = (of(holder), of(function));
+    rule::prepare(s, &holder, &function, tree.ports.get_mut(&holder.address).unwrap())
+}
+
 #[test]
 fn a_sibling_that_comes_after_the_walk_is_found_at_the_claim() {
     let dmar = catch_all(None);
     let edu = at(0, 0x10, 0);
+    let refused = Verdict::Refused(Reason::MultiFunction);
     for function in 1..8 {
         let mut s = on_the_root_bus(false);
         let mut tree = walk(&s, 255);
-        let f = *tree.functions.iter().find(|f| f.address == edu).unwrap();
-        assert!(rule::still_alone(&s, &f, tree.ports.get_mut(&edu).unwrap()));
+        assert_eq!(claim(&mut s, &mut tree, edu, edu), Ok(()));
         assert_eq!(rule_of(&tree, &dmar, edu), CONFINED);
         s.endpoint(at(0, 0x10, function), (0x1234, 0x11e8), 0x00_ff00, false);
         // The rule judges the boot walk, until the device is asked again.
         assert_eq!(rule_of(&tree, &dmar, edu), CONFINED);
-        assert!(!rule::still_alone(&s, &f, tree.ports.get_mut(&edu).unwrap()), "00:10.{function}");
-        assert_eq!(rule_of(&tree, &dmar, edu), Verdict::Refused(Reason::MultiFunction));
-        // It stays so when the sibling hides again.
-        let s = on_the_root_bus(false);
-        assert!(!rule::still_alone(&s, &f, tree.ports.get_mut(&edu).unwrap()), "00:10.{function}");
+        assert_eq!(claim(&mut s, &mut tree, edu, edu), Err(Unprepared::Sibling), "00:10.{function}");
+        assert_eq!(rule_of(&tree, &dmar, edu), refused);
+        // It stays so when the sibling hides again, and when nothing of the
+        // device answers.
+        for mut s in [on_the_root_bus(false), one_port(ACS_ALL)] {
+            assert_eq!(claim(&mut s, &mut tree, edu, edu), Err(Unprepared::Sibling), "00:10.{function}");
+            assert_eq!(rule_of(&tree, &dmar, edu), refused);
+        }
+        // A sibling answers while the function itself does not.
+        let mut tree = walk(&on_the_root_bus(false), 255);
+        let mut s = one_port(ACS_ALL);
+        s.endpoint(at(0, 0x10, function), (0x1234, 0x11e8), 0x00_ff00, false);
+        assert_eq!(claim(&mut s, &mut tree, edu, edu), Err(Unprepared::Sibling), "00:10.{function}");
+        assert_eq!(rule_of(&tree, &dmar, edu), refused);
     }
-    // The function itself no longer answers: that the others are silent too
-    // shows nothing.
-    let s = on_the_root_bus(false);
+}
+
+#[test]
+fn a_function_silent_at_the_claim_is_asked_again_at_the_next() {
+    let dmar = catch_all(None);
+    let edu = at(0, 0x10, 0);
+    let mut s = on_the_root_bus(false);
     let mut tree = walk(&s, 255);
-    let f = *tree.functions.iter().find(|f| f.address == edu).unwrap();
-    assert!(!rule::still_alone(&one_port(ACS_ALL), &f, tree.ports.get_mut(&edu).unwrap()));
-    assert_eq!(rule_of(&tree, &dmar, edu), Verdict::Refused(Reason::MultiFunction));
+    for _ in 0..2 {
+        // Nothing of the device answers.
+        assert_eq!(claim(&mut one_port(ACS_ALL), &mut tree, edu, edu), Err(Unprepared::Silent));
+        assert_eq!(rule_of(&tree, &dmar, edu), CONFINED);
+        assert_eq!(claim(&mut s, &mut tree, edu, edu), Ok(()));
+    }
+}
+
+#[test]
+fn behind_a_root_port_the_claim_isolates_the_port() {
+    let dmar = catch_all(None);
+    let (port, endpoint, edu) = (at(0, 0x1d, 0), at(1, 0, 0), at(0, 0x10, 0));
+    let isolated = |s: &Space| s.read(port, 0x104) >> 16 == u32::from(ACS_ALL) && s.read(port, 4) & 6 == 6;
+    let mut s = on_the_root_bus(false);
+    let mut tree = walk(&s, 255);
+    // A claim on the root bus leaves the port alone.
+    assert_eq!(claim(&mut s, &mut tree, edu, edu), Ok(()));
+    assert!(!isolated(&s));
+    // Rested on anything but its own port, a claim is refused; so is one on
+    // the root bus that is rested on a port. Nothing is written or marked.
+    for (holder, function) in [(endpoint, endpoint), (edu, endpoint), (port, edu)] {
+        assert_eq!(claim(&mut s, &mut tree, holder, function), Err(Unprepared::Port));
+    }
+    assert!(!isolated(&s) && tree.ports.values().all(|facts| !facts.refused));
+    assert_eq!(rule_of(&tree, &dmar, endpoint), CONFINED);
+    for _ in 0..2 {
+        assert_eq!(claim(&mut s, &mut tree, port, endpoint), Ok(()));
+        assert!(isolated(&s) && tree.port(port).isolated);
+    }
+    // The endpoint is silent, or another function answers: refused for the
+    // boot, also when all is as before.
+    for change in [
+        (|s| s.registers.get_mut().retain(|&(a, _), _| a != at(1, 0, 0))) as fn(&mut Space),
+        |s| s.set(at(1, 0, 3), 0, 0),
+    ] {
+        let mut s = one_port(ACS_ALL);
+        let mut tree = walk(&s, 255);
+        change(&mut s);
+        for mut s in [s, one_port(ACS_ALL)] {
+            assert_eq!(claim(&mut s, &mut tree, port, endpoint), Err(Unprepared::Port));
+            assert!(!isolated(&s));
+            assert_eq!(rule_of(&tree, &dmar, endpoint), Verdict::Refused(Reason::PortRefused));
+        }
+    }
+}
+
+/// A configuration space that goes silent after some reads.
+struct Fading(Space, Cell<usize>);
+
+impl ConfigRead for Fading {
+    fn read(&self, at: Address, offset: u16) -> u32 {
+        let left = self.1.get();
+        self.1.set(left.saturating_sub(1));
+        if left == 0 { u32::MAX } else { self.0.read(at, offset) }
+    }
+}
+
+#[test]
+fn the_function_itself_is_asked_last() {
+    // Seven reads find the others silent, and the eighth that the function
+    // still answers. Had it gone silent at any read before, the others may
+    // have been silent for the same reason.
+    let tree = walk(&on_the_root_bus(false), 255);
+    let f = tree.functions.iter().find(|f| f.address == at(0, 0x10, 0)).unwrap();
+    for reads in 0..=8 {
+        let space = Fading(on_the_root_bus(false), Cell::new(reads));
+        assert_eq!(rule::siblings(&space, f), reads < 8, "silent after {reads} reads");
+    }
 }
 
 #[test]

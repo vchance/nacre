@@ -42,7 +42,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8};
 
 use iommu::config::Config;
 use iommu::dmar::{Cover, Dmar, UNITS};
-use iommu::rule::{self, Machine, Port, Tree, Verdict};
+use iommu::rule::{self, Machine, Port, Tree, Unprepared, Verdict};
 use iommu::vtd::{self, CONTEXTS, Caps, Contexts, Interrupt, Memory, Registers};
 use nacre_core::arch::Arch;
 use nacre_core::dma::{Counts, DmaHost, Function, SPACES, quality};
@@ -163,7 +163,7 @@ impl ConfigWrite for Space {
         if let Some(register) = self.register(at, offset) {
             // SAFETY: as in `read`. Only a function being handed out or
             // taken back, and the root port above one being handed out, are
-            // written (`claimed`, `set_command`, `prepare_port`).
+            // written (`claimed`, `set_command`, `prepare`).
             unsafe { (register as *mut u32).write_volatile(value) };
         }
     }
@@ -174,7 +174,7 @@ impl ConfigWrite for Space {
 struct Found {
     function: pci::Function,
     /// What the rule read of it at boot (`rule::port`), and, for a bridge,
-    /// whether `prepare_port` set it up or it refused.
+    /// whether `prepare` set it up or it refused.
     port: Port,
     /// Memory BARs: physical base and pages, measured when it is handed out.
     bars: [(u64, u64); 6],
@@ -342,56 +342,31 @@ impl State {
         }
     }
 
-    /// Before `endpoint`, behind the root port at `port`, is handed out: the
-    /// port and the endpoint checked against what the boot walk read, then
-    /// ACS isolation and forwarding on in the port (`rule::isolate`), at
-    /// every claim. A port that changed or does not take the settings is
-    /// marked, and nothing behind it is handed out this boot.
-    fn prepare_port(&mut self, port: Address, endpoint: &pci::Function) -> bool {
-        self.check_port(port, |space, found, facts| rule::isolate(space, &found.function, endpoint, facts))
+    /// Before `function` is handed out: what the claim rests on, the root port
+    /// above it or on a root bus the function itself, is checked and set up
+    /// (`rule::prepare`), and marked if that refuses it for the boot.
+    fn prepare(&mut self, function: &pci::Function) -> Result<(), Unprepared> {
+        let holder = function.parent.unwrap_or(function.address);
+        let found = self.functions.iter_mut().flatten().find(|found| found.function.address == holder);
+        let (Some(mut space), Some(found)) = (self.ecam, found) else {
+            return Err(Unprepared::Port);
+        };
+        rule::prepare(&mut space, &found.function, function, &mut found.port)
     }
 
     /// Before `endpoint`, behind the root port at `port`, is attached: the
-    /// port was set up (`prepare_port`), and it and the endpoint still read
-    /// as then (`rule::unchanged`). Else the port is marked as in
-    /// `prepare_port`.
+    /// port was set up (`prepare`), and it and the endpoint still read as then
+    /// (`rule::unchanged`). Else the port is marked, and nothing behind it is
+    /// handed out this boot. On a root bus nothing is asked at the attach: a
+    /// refusal there stops the kernel.
     fn port_unchanged(&mut self, port: Address, endpoint: &pci::Function) -> bool {
-        self.check_port(port, |space, found, facts| {
-            facts.isolated && rule::unchanged(space, &found.function, endpoint, facts)
-        })
-    }
-
-    /// Before the function at `index`, on a root bus, is handed out: no
-    /// other function of its device answers now either
-    /// (`rule::still_alone`). Else it is marked, and not handed out this boot.
-    /// Not asked at the attach, where a refusal stops the kernel.
-    fn still_alone(&mut self, index: usize) -> bool {
-        let (Some(space), Some(found)) = (self.ecam, self.functions[index].as_mut()) else {
+        let found = self.functions.iter_mut().flatten().find(|found| found.function.address == port);
+        let (Some(space), Some(found)) = (self.ecam, found) else {
             return false;
         };
-        rule::still_alone(&space, &found.function, &mut found.port)
-    }
-
-    /// Runs `check` on the port at `port` and what is known of it, unless it
-    /// is marked refused; marks it refused if `check` says `false`.
-    fn check_port(&mut self, port: Address, check: impl FnOnce(&mut Space, &Found, &mut Port) -> bool) -> bool {
-        let Some(index) = self.functions.iter().position(|f| f.is_some_and(|f| f.function.address == port)) else {
-            return false;
-        };
-        let found = self.functions[index].expect("found");
-        if found.port.refused {
-            return false;
-        }
-        let Some(mut space) = self.ecam else {
-            return false;
-        };
-        let mut facts = found.port;
-        let took = check(&mut space, &found, &mut facts);
-        facts.refused = !took;
-        if let Some(found) = self.functions[index].as_mut() {
-            found.port = facts;
-        }
-        took
+        let facts = &mut found.port;
+        facts.refused |= !facts.isolated || !rule::unchanged(&space, &found.function, endpoint, facts);
+        !facts.refused
     }
 
     /// The `quality` bits of a function, with why it is not handed out.
@@ -1232,22 +1207,19 @@ impl DmaHost for Hw {
         Ok(mark & (quality::CONFINED | quality::WEAKER | quality::TRUSTED))
     }
 
-    fn pci_prepare(address: u32) -> bool {
+    fn pci_prepare(address: u32) -> Result<(), &'static str> {
+        const CHANGED: &str = "it is no longer handed out";
         let mut state = STATE.lock();
-        let Some(index) = state.index(address) else {
-            return false;
-        };
+        let index = state.index(address).ok_or(CHANGED)?;
         let found = state.functions[index].expect("found");
         if found.spent || state.mark(&found) & (quality::CONFINED | quality::TRUSTED) == 0 {
-            return false;
+            return Err(CHANGED);
         }
-        // The rule let it out from behind a root port: the port isolates it
-        // and forwards for it before it is handed out, or it is not. On a
-        // root bus, its device is asked again.
-        match found.function.parent {
-            Some(port) => state.prepare_port(port, &found.function),
-            None => state.still_alone(index),
-        }
+        state.prepare(&found.function).map_err(|why| match why {
+            Unprepared::Sibling => "another function of its device answers now",
+            Unprepared::Silent => "it does not answer",
+            Unprepared::Port => "its root port changed or did not take its settings",
+        })
     }
 
     fn pci_claimed(address: u32) {

@@ -224,23 +224,60 @@ fn absent(config: &impl ConfigRead, at: Address) -> bool {
 /// that reaches it past the IOMMU, and a port may share its device with
 /// another port, and what is behind that one with what is behind it.
 ///
-/// `function` itself is asked last: if it is silent too, the silence of the
-/// others shows nothing, and that counts as `true`. So does a device that
-/// answers alike at every function number, as one of conventional PCI may.
+/// If `function` itself is silent, that the others are shows nothing, and it
+/// counts as `true`. So does a device that answers alike at every function
+/// number, as one of conventional PCI may.
 pub fn siblings(config: &impl ConfigRead, function: &Function) -> bool {
-    let at = function.address;
-    let other = |f| Address::new(at.segment(), at.bus(), at.device(), f);
-    (0..8).filter(|&f| f != at.function()).any(|f| other(f).is_none_or(|other| !absent(config, other)))
-        || absent(config, at)
+    ask(config, function).is_err()
 }
 
-/// Asks again, at the claim, whether `function` has siblings: one may have
-/// appeared since the boot walk. `false` if it has, and `facts`, what is known
-/// of it, says so from then on. For a function on a root bus; behind a root
-/// port [`unchanged`] asks this and more.
-pub fn still_alone(config: &impl ConfigRead, function: &Function, facts: &mut Port) -> bool {
-    facts.siblings |= siblings(config, function);
-    !facts.siblings
+/// Asks the other functions of the device of `function`, as [`siblings`]
+/// says: [`Unprepared::Sibling`] if one answers, [`Unprepared::Silent`] if
+/// none does and `function` does not either. It is asked last, so that it
+/// answered after the others were silent.
+fn ask(config: &impl ConfigRead, function: &Function) -> Result<(), Unprepared> {
+    let at = function.address;
+    let other = |f| Address::new(at.segment(), at.bus(), at.device(), f);
+    if (0..8).filter(|&f| f != at.function()).any(|f| other(f).is_none_or(|other| !absent(config, other))) {
+        return Err(Unprepared::Sibling);
+    }
+    if absent(config, at) {
+        return Err(Unprepared::Silent);
+    }
+    Ok(())
+}
+
+/// Why a function the rule lets out is not handed out at a claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unprepared {
+    /// Another function of its device answered. For the rest of the boot.
+    Sibling,
+    /// It did not answer itself. A later claim asks again.
+    Silent,
+    /// Its root port, or what is behind that, is not as it was at boot, or
+    /// the port did not take its settings. For the rest of the boot.
+    Port,
+}
+
+/// Before `function`, which the rule lets out, is handed out, at every claim.
+/// `holder` is what the claim rests on and `facts` what is known of that: the
+/// root port above `function`, which is checked and set up ([`isolate`]), or,
+/// on a root bus, `function` itself, whose device is asked again for a sibling
+/// that appeared since the boot walk. What refuses it for the boot is kept in
+/// `facts`, where the rule sees it. Any other `holder` is refused.
+pub fn prepare(config: &mut impl ConfigWrite, holder: &Function, function: &Function, facts: &mut Port) -> Result<(), Unprepared> {
+    match function.parent {
+        None if holder.address == function.address => {
+            let asked = ask(config, function);
+            facts.siblings |= asked == Err(Unprepared::Sibling);
+            if facts.siblings { Err(Unprepared::Sibling) } else { asked }
+        }
+        Some(port) if holder.address == port && !facts.refused => {
+            facts.refused = !isolate(config, holder, function, facts);
+            if facts.refused { Err(Unprepared::Port) } else { Ok(()) }
+        }
+        _ => Err(Unprepared::Port),
+    }
 }
 
 /// Whether a function other than device 0 function 0 answers behind the

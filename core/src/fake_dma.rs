@@ -216,10 +216,10 @@ impl DmaHost for Fake {
         })
     }
 
-    fn pci_prepare(address: u32) -> bool {
+    fn pci_prepare(address: u32) -> Result<(), &'static str> {
         with(|iommu| {
             iommu.events.push(Event::Prepared(address));
-            !iommu.unprepared.contains(&address)
+            if iommu.unprepared.contains(&address) { Err("unprepared") } else { Ok(()) }
         })
     }
 
