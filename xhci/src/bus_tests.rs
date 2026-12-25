@@ -936,6 +936,24 @@ fn a_network_adapter_selects_its_data_interface() {
 }
 
 #[test]
+fn a_selection_stops_an_endpoint_a_failed_clear_left_halted() {
+    let mut rig = rig();
+    let s = rig.session(NET, net(), 0);
+    let select = |alternate| Request::Control {
+        setup: Setup::set_interface(1, alternate),
+        offset: 0,
+    };
+    assert_eq!(rig.ask(s, select(1)), (Status::Ok, 0));
+    // Configure Endpoint of the clear makes the endpoint run; then the device
+    // stalls CLEAR_FEATURE, and the pipe is kept as halted.
+    rig.fake.dev(NET).stall.insert((2, 1));
+    assert_eq!(rig.ask(s, Request::Clear { endpoint: 0x82 }), (Status::Stall, 0));
+    // The fake records a drop of an endpoint that runs as a wrong.
+    assert_eq!(rig.ask(s, select(0)), (Status::Ok, 0));
+    assert!(rig.fake.wrongs.is_empty(), "{:?}", rig.fake.wrongs);
+}
+
+#[test]
 fn a_selection_that_stalls_ends_the_session() {
     let mut rig = rig();
     let s = rig.session(NET, net(), 0);

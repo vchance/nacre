@@ -1120,14 +1120,12 @@ impl Bus<'_> {
 }
 
 impl Device {
-    /// The first pipe of `interface` from index `from` on that is to be
-    /// stopped.
+    /// The first pipe of `interface` from index `from` on: each is to be
+    /// stopped, one marked halted too, since Configure Endpoint may have made
+    /// it run before the device refused to clear its side.
     pub(super) fn next_pipe(&self, interface: u8, from: usize) -> Option<u8> {
         (from..PIPES)
-            .find(|&n| {
-                self.pipes[n]
-                    .is_some_and(|p| p.interface == interface && p.state != PipeState::Halted)
-            })
+            .find(|&n| self.pipes[n].is_some_and(|p| p.interface == interface))
             .map(|n| n as u8)
     }
 }
