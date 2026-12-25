@@ -79,11 +79,20 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if env::var_os("CARGO_FEATURE_SHELL_NET_CRASH").is_some() {
         features.extend(["--features", "net-crash-test"]);
     }
+    // The write build of the USB stack: `usbfat` is built in no other
+    // (docs/design-usb.md stage U8).
+    let usb_write = env::var_os("CARGO_FEATURE_USB_WRITE").is_some();
+    if usb_write {
+        features.extend(["--features", "usb-write"]);
+    }
+    // `report` is built with `user`'s features, so it is looked at too.
+    for sources in ["user/src", "report/src"] {
+        only_esp_replaces_files(&root.join(sources), &root.join("user/src/bin/esp.rs"));
+    }
     // The test kernel of the copying block session: in no other build.
     if env::var_os("CARGO_FEATURE_RAMDISK_TEST").is_some() {
         features.extend(["--features", "ramdisk-test"]);
     }
-    only_esp_replaces_files(&root.join("user/src"), &root.join("user/src/bin/esp.rs"));
     let status = Command::new(env::var("CARGO").unwrap())
         .current_dir(root)
         .args(["build"])
@@ -103,7 +112,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         .status()
         .expect("could not run cargo");
     assert!(status.success(), "building the user programs failed");
-    for name in PROGRAMS {
+    for name in PROGRAMS.into_iter().chain(usb_write.then_some("usbfat")) {
         let built = target_dir.join(target).join("release").join(name);
         std::fs::copy(&built, out.join(name)).expect("missing user program");
     }
@@ -127,6 +136,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         "fat",
         "gpt",
         "store",
+        "report",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
     }
@@ -143,13 +153,17 @@ fn only_esp_replaces_files(dir: &std::path::Path, esp: &std::path::Path) {
             only_esp_replaces_files(&path, esp);
         } else if path != esp && path.extension().is_some_and(|x| x == "rs") {
             let text = std::fs::read_to_string(&path).expect("could not read a program's source");
-            for call in ["install_on_dirty", ".install(", "Volume::install"] {
-                assert!(
-                    !text.contains(call),
-                    "{}: `{call}` is for esp alone (docs/fat.md)",
-                    path.display()
-                );
-            }
+            // The name itself, however the call is spelled: `Volume::<_>::install`
+            // or a name bound to it passed a search for the call.
+            let word = text
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .find(|&word| word == "install" || word == "install_on_dirty");
+            assert!(
+                word.is_none(),
+                "{}: `{}` is for esp alone, even as a word in a comment (docs/fat.md)",
+                path.display(),
+                word.unwrap_or_default()
+            );
         }
     }
 }
