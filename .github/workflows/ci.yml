@@ -47,7 +47,7 @@ jobs:
           echo "placed on $PLACEMENT"
 
   host-tests:
-    name: Host tests (core, fs, ring, loader, console, fdt, pci, iommu, net, igb)
+    name: Host tests (core, fs, ring, loader, console, fdt, pci, iommu, net, igb, xhci)
     needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     steps:
@@ -76,6 +76,8 @@ jobs:
         run: cargo test -p nacre-virtio
       - name: igb register and ring tests (a fake chip and a hostile one)
         run: cargo test -p nacre-igb
+      - name: xhci register, ring and port tests (a fake controller and a hostile one)
+        run: cargo test -p nacre-xhci
       - name: loader tests (builds the programs for both targets)
         run: cargo test -p loader
       - name: console unit and property tests
@@ -181,7 +183,7 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         run: python3 scripts/unsafe-lines.py --max 10.0
       - name: Host crates
-        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-usb --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-usb -p nacre-xhci --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets
         run: |
           for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do
@@ -269,6 +271,10 @@ jobs:
       # QEMU's model of the 82576, with no guest. Seconds, once built.
       - name: igb against QEMU's model
         run: timeout 300 cargo test -p nacre-igb --test qemu -- --ignored --nocapture
+      # docs/design-usb.md stage U2: the same for the USB controller, against
+      # QEMU's two xHCI models. Seconds, once built.
+      - name: xhci against QEMU's models
+        run: timeout 300 cargo test -p nacre-xhci --test qemu -- --ignored --nocapture
       - name: build the report stick
         run: python3 scripts/laptop-stick.py --hardware-report HEAD
       - name: boot it, from USB and not

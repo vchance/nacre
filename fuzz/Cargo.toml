@@ -23,6 +23,7 @@ nacre-virtio = { path = "../virtio" }
 nacre-blk = { path = "../blk" }
 nacre-igb = { path = "../igb" }
 nacre-usb = { path = "../usb" }
+nacre-xhci = { path = "../xhci" }
 
 [[bin]]
 name = "blk_vector"
@@ -153,6 +154,13 @@ bench = false
 [[bin]]
 name = "vnet_used"
 path = "fuzz_targets/vnet_used.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xhci_events"
+path = "fuzz_targets/xhci_events.rs"
 test = false
 doc = false
 bench = false

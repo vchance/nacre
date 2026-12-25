@@ -1,0 +1,9 @@
+[package]
+name = "nacre-xhci"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The logic of the driver for xHCI USB controllers (docs/design-usb.md stage U2): registers, the hand-off from the firmware, reset, the command and event rings and the ports, with the checks on what the controller writes. No unsafe, no system calls, no_std, so it runs under cargo test."
+
+[lib]
+bench = false
