@@ -76,6 +76,8 @@ const _: () = assert!(CALL_BUDGET_NS + CLEAR_LEAST_NS + OVERRUN_NS < nacre_blk::
 /// A further extent of a vectored call is begun only with this much of the
 /// budget left, so that it has a command's time.
 const EXTENT_LEAST_NS: u64 = RECOVERY_RESERVE_NS + COMMAND_PATIENCE_NS;
+/// How often a drive with no medium is asked again.
+const EMPTY_NS: u64 = 2_000_000_000;
 const ATTACH_NS: u64 = 10_000_000_000;
 const REPORT_NS: u64 = 10_000_000_000;
 
@@ -456,10 +458,29 @@ fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
     let session = attach()?;
     memory(MOST / PAGE, BOUNCE_AT)?;
     let mut disk = Disk::new(session, interface);
-    let info = disk.start().map_err(|error| {
-        println!("usbdisk: the stick did not start: {error:?}");
-        Stop::Failed("no disk")
-    })?;
+    let mut empty = false;
+    let info = loop {
+        match disk.start() {
+            Ok(info) => break info,
+            // An empty drive is not a fault: this driver stays and asks again,
+            // so that a card put in is seen.
+            Err(DiskError::NoMedium) => {
+                if !empty {
+                    empty = true;
+                    println!("usbdisk: no medium; asking again every {} s", EMPTY_NS / 1_000_000_000);
+                    report(link::disk::EMPTY, [0; 4]);
+                }
+                disk.pipe().sleep_ns(EMPTY_NS);
+                if disk.pipe().departed() {
+                    return Ok(Ended::Gone);
+                }
+            }
+            Err(error) => {
+                println!("usbdisk: the stick did not start: {error:?}");
+                return Err(Stop::Failed("no disk"));
+            }
+        }
+    };
     let root = range_create(BUDGET, 0, info.blocks, 0).map_err(|_| Stop::Failed("no range"))?;
     let origin = range_info(root).map_err(|_| Stop::Failed("the range could not be read"))?.origin;
     let served = Info {

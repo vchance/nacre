@@ -21,7 +21,7 @@
 //! it, so a client of one that is gone is told at once.
 
 use abi::dma::quality::ATTACHED;
-use nacre_supervise::usbstick::{Next, Signals, Stick};
+use nacre_supervise::usbstick::{LostSlots, Next, Signals, Stick};
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
     verdict, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
@@ -49,6 +49,8 @@ const AGAIN_NS: u64 = 100_000_000;
 const AGAIN_MOST_NS: u64 = 5_000_000_000;
 /// While a driver starts, its report is looked for this often.
 const STARTING_NS: u64 = 10_000_000;
+/// The same while it waits for a medium.
+const EMPTY_LOOK_NS: u64 = 500_000_000;
 /// How long a driver that ended is given for the list to say that its stick
 /// left, which is no failure of the driver's.
 const LEFT_NS: u64 = 500_000_000;
@@ -68,9 +70,15 @@ fn ended(domain: u64) -> bool {
 
 fn cannot_be_served() {
     println!(
-        "root: usb: port {}: this stick cannot be served (an empty drive, or a disk that cannot be read)",
+        "root: usb: port {}: this stick cannot be served (no disk, or a disk that cannot be read)",
         disk::DISK_PORT
     );
+}
+
+/// A driver ended or gave up while it started, and its stick is no longer the
+/// one it was started on: that is not the stick's failure.
+fn left_while_starting() {
+    println!("root: usb: port {}: the stick was taken out while its driver started", disk::DISK_PORT);
 }
 
 /// The stick that may be driven, among the records read.
@@ -118,6 +126,8 @@ struct Held<'a> {
     drove: bool,
     /// Ports that are off, to be turned off again in a new instance.
     off: u64,
+    /// Slots that could not be disabled, by port.
+    lost: LostSlots,
     badge: u64,
     /// The first stick has been tested.
     tested: bool,
@@ -147,6 +157,7 @@ pub(super) fn run(
         connection: 0,
         drove: false,
         off: 0,
+        lost: LostSlots::default(),
         badge: 0x5544_0000,
         tested: false,
         test: Test::from_options(boot)?,
@@ -307,6 +318,22 @@ impl Held<'_> {
         Ok(clock())
     }
 
+    /// `xhci` is about to end because slots of these ports' devices could not
+    /// be disabled: counted against each port, which after the limit the next
+    /// instance is told to keep off.
+    fn count_lost(&mut self, ports: u64) {
+        for port in (1..=64u8).filter(|&p| ports & 1 << (p - 1) != 0) {
+            println!("root: usb: port {port}: xhci could not disable its device's slot");
+            if self.lost.lost(port, clock()) {
+                println!(
+                    "root: usb: port {port}: turned off: its device's slot could not be disabled too often; take \
+                     the device out, wait a few seconds and put it back to try again"
+                );
+                self.off |= 1 << (port - 1);
+            }
+        }
+    }
+
     /// Follows one instance until it is to be ended. An `Err` is a test that
     /// failed, or a system call.
     fn follow(&mut self, instance: &mut Instance, lists: &mut Lists, disk: &mut Disk) -> Result<Why, &'static str> {
@@ -336,7 +363,9 @@ impl Held<'_> {
                 xhci.call(PORT_OFF, u64::from(port))?;
             }
         }
-        let mut listed = List { lists, count: 0, since: clock(), lines: 0, off: self.off };
+        let mut listed = List { lists, count: 0, since: clock(), lines: 0, off: self.off, lost: 0 };
+        // Whether this instance's lost slots have been counted.
+        let mut counted_lost = false;
         // When the list is next read without a signal.
         let mut quiet_at = clock().saturating_add(FIRST_NS);
         // Whether the last reading was of one list; and, while the idleness of
@@ -364,7 +393,10 @@ impl Held<'_> {
             let mut deadline = quiet_at.min(beat_at);
             match disk {
                 Disk::None if stick.is_some() => deadline = deadline.min(bind_at),
-                Disk::Starting(_) => deadline = deadline.min(clock().saturating_add(STARTING_NS)),
+                Disk::Starting(starting) => {
+                    let look = if starting.empty { EMPTY_LOOK_NS } else { STARTING_NS };
+                    deadline = deadline.min(clock().saturating_add(look));
+                }
                 _ => {}
             }
             if let Some(test) = &self.test {
@@ -408,6 +440,11 @@ impl Held<'_> {
                 }
                 if whole {
                     self.off = listed.off;
+                    if listed.lost != 0 && !counted_lost {
+                        counted_lost = true;
+                        self.count_lost(listed.lost);
+                        listed.off = self.off;
+                    }
                     let records = &listed.lists.printed[..listed.count];
                     let generation = match disk {
                         Disk::Running(running) => Some(running.generation),
@@ -463,16 +500,18 @@ impl Held<'_> {
                     xhci.call(STATS, 0)?;
                 }
                 let spoke = wait_until(self.alive, 0, clock()).is_ok_and(|bits| bits != 0);
-                missed = match disk {
-                    Disk::Running(_) if !spoke => missed + 1,
-                    _ => 0,
+                let watched = match disk {
+                    Disk::Running(running) => Some(running.domain),
+                    Disk::Starting(starting) if starting.empty => Some(starting.running.domain),
+                    _ => None,
                 };
+                missed = if watched.is_some() && !spoke { missed + 1 } else { 0 };
                 if missed >= MISSED
-                    && let Disk::Running(running) = disk
+                    && let Some(domain) = watched
                 {
                     println!("root: usb: port {}: the stick's driver stopped answering", disk::DISK_PORT);
                     self.failed_at.get_or_insert(clock());
-                    let _ = domain_end(running.domain);
+                    let _ = domain_end(domain);
                     missed = 0;
                 }
             }
@@ -494,6 +533,9 @@ impl Held<'_> {
                                 .map_err(|_| "could not ask to be told of usbdisk's end")?;
                             *disk = Disk::Running(running);
                         }
+                        // An empty drive: nothing to count. It is served
+                        // as any other from here, which waits for its medium.
+                        None if disk::was_empty() => {}
                         // It could not be served, or left: counted as any
                         // other failure of its stick.
                         None => bind_at = self.disk_failed(xhci)?,
@@ -524,8 +566,37 @@ impl Held<'_> {
             if matches!(disk, Disk::Starting(_))
                 && let Disk::Starting(starting) = core::mem::replace(disk, Disk::None)
             {
-                match starting.poll()? {
+                // Whether the drive it was started on is in the list still.
+                let records = &listed.lists.printed[..listed.count];
+                let listed_still = stick_of(records).is_some_and(|s| s.connection == self.connection);
+                let polled = starting.poll()?;
+                let ended = matches!(polled, disk::Polled::Refused(_) | disk::Polled::Died(_));
+                // A driver that gave up may be quicker than the list: `xhci`
+                // is given a moment to see that the stick left, and asked.
+                if ended && !signals.has(BIT_CHANGED) {
+                    signals.take(wait_until(note, 0, clock().saturating_add(LEFT_NS)).unwrap_or(0));
+                    if signals.has(BIT_STUCK | BIT_ENDED) {
+                        return Ok(Why::Ended);
+                    }
+                }
+                let there = !ended || disk::stick(xhci)?.is_some_and(|s| s.connection == self.connection);
+                match polled {
+                    disk::Polled::Pending(starting) if starting.empty && !listed_still => {
+                        let running = starting.abandon()?;
+                        disk::end(xhci, running)?;
+                        println!("root: usb: port {}: the empty drive was taken out", disk::DISK_PORT);
+                    }
                     disk::Polled::Pending(starting) => *disk = Disk::Starting(starting),
+                    disk::Polled::Empty(starting) => {
+                        println!(
+                            "root: usb: port {}: an empty drive; its driver waits for a medium",
+                            disk::DISK_PORT
+                        );
+                        missed = 0;
+                        let _ = wait_until(self.alive, 0, clock());
+                        beat_at = clock().saturating_add(BEAT_NS);
+                        *disk = Disk::Starting(starting);
+                    }
                     disk::Polled::Ready(running) => {
                         again = AGAIN_NS;
                         missed = 0;
@@ -539,6 +610,10 @@ impl Held<'_> {
                         disk::end(xhci, running)?;
                         bind_at = clock().saturating_add(again);
                         again = (again * 2).min(AGAIN_MOST_NS);
+                    }
+                    disk::Polled::Refused(running) | disk::Polled::Died(running) if !there => {
+                        left_while_starting();
+                        disk::end(xhci, running)?;
                     }
                     disk::Polled::Refused(running) => {
                         if told != Some(self.connection) {

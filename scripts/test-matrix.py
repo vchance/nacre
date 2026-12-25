@@ -2357,9 +2357,9 @@ USB_SERVED = r"^root: usb: port 2: the stick is served, \d+ blocks, (\d+) ms aft
 
 
 def usb_restart_machine(what, note):
-    """`usb_disk_machine` with `what` done to it: `cycle`, `empty` and `error`
-    with the ordinary kernel, `kill`, `hang`, `halt` and `off` with the restart
-    test's."""
+    """`usb_disk_machine` with `what` done to it: `cycle`, `empty`, `card` and
+    `error` with the ordinary kernel, `kill`, `hang`, `halt`, `off`, `slot` and
+    `fault` with the restart test's."""
     machine = usb_disk_machine(f"x86-usb-{what}", "qemu-xhci", note, pull=what == "cycle")
     machine.update(runner=run_usb_restart, what=what)
     return machine
@@ -2368,7 +2368,7 @@ def usb_restart_machine(what, note):
 def run_usb_restart(machine, name, log, timeout):
     problems = []
     what = machine["what"]
-    tested = what in ("kill", "hang", "halt", "off")
+    tested = what in ("kill", "hang", "halt", "off", "slot", "fault")
     deadline = time.monotonic() + timeout
     os.makedirs(OUT, exist_ok=True)
     image = os.path.join(OUT, f"usb-disk-{name}.img")
@@ -2396,7 +2396,11 @@ def run_usb_restart(machine, name, log, timeout):
     if what == "cycle":
         command += ["-blockdev", f"driver=null-co,node-name=large,size={1 << 30},read-zeroes=on"]
     command += ["-device", f"usb-storage,id=o1,drive=other,bus=usb.0,port=1,pcap={unnamed}"]
-    if what == "empty":
+    if what == "card":
+        # A card reader with no card: a removable drive with no medium.
+        command += ["-drive", "if=none,id=card", "-device", f"usb-bot,id=s1,bus=usb.0,port=2,pcap={named}",
+                    "-device", "scsi-hd,bus=s1.0,drive=card,removable=on"]
+    elif what == "empty":
         # A CD drive with no disc.
         command += ["-device", "usb-bot,id=s1,bus=usb.0,port=2", "-device", "scsi-cd,bus=s1.0"]
     else:
@@ -2450,6 +2454,52 @@ def run_usb_restart(machine, name, log, timeout):
                 until(USB_SERVED, served + 1)
                 until(r"^root: usbdisk: a stick served again was read at 4 places$", served + 1)
                 until(r"xhci idle: .*$")
+            elif what == "card":
+                waits = r"^root: usb: port 2: an empty drive; its driver waits for a medium$"
+                served = r"^root: usbdisk: a stick served again was read at 4 places$"
+                until(waits)
+                starts = log_text(log).count("usbdisk: no medium")
+                # Longer than several drivers would have taken to fail.
+                time.sleep(12)
+                text = log_text(log)
+                # One driver for the test of the first stick, and the one that
+                # waits.
+                if starts > 2 or text.count("usbdisk: no medium") != starts or "turned off" in text \
+                        or "cannot be served" in text:
+                    problems.append(f"an empty drive was not left alone: {starts} drivers, then "
+                                    f"{text.count('usbdisk: no medium')}")
+                monitor.command(f"change card {image} raw")
+                until(served)
+                # The reader taken out with its card, put back empty, and
+                # taken out again while its driver waits.
+                monitor.command("device_del s1")
+                until(USB_GONE)
+                # The reader took its drive with it.
+                monitor.command("drive_add 0 if=none,id=none")
+                monitor.command("device_add usb-storage,id=s2,drive=none,removable=on,bus=usb.0,port=2")
+                until(waits, 2)
+                monitor.command("device_del s2")
+                until(r"^root: usb: port 2: the empty drive was taken out$")
+                plug(3, "disk")
+                until(served, 2)
+                if "turned off" in log_text(log):
+                    problems.append("the port went off")
+            elif what == "slot":
+                lost = r"^root: usb: port 2: xhci could not disable its device's slot$"
+                for n in range(1, 4):
+                    until(USB_SERVED, n)
+                    monitor.command(f"device_del s{n}")
+                    until(lost, n)
+                    if n < 3:
+                        plug(n + 1, "disk")
+                until(r"^root: usb: port 2: turned off: its device's slot could not be disabled too often.*$")
+                # The next `xhci` is told of it; the port is taken up after it
+                # was empty.
+                until(r"^xhci: port 2: turned off by the system.*$")
+                time.sleep(4)
+                plug(4, "disk")
+                until(r"^xhci: port 2: connected again; the port is on$")
+                until(USB_SERVED, 4)
             elif what == "empty":
                 until(r"^root: usb: port 2: this stick cannot be served .*$")
                 monitor.command("device_del s1")
@@ -2483,7 +2533,10 @@ def run_usb_restart(machine, name, log, timeout):
                 until(r"^root: usb: test: done, \d+ reads answered$")
             text = log_text(log)
             faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
-            if any(faults):
+            if what == "fault":
+                if not any(faults):
+                    problems.append("no DMA fault was made")
+            elif any(faults):
                 problems.append(f"DMA faults: {faults}")
             expected = {
                 "kill": ["ends Xhci", "ends Disk",
@@ -2491,9 +2544,13 @@ def run_usb_restart(machine, name, log, timeout):
                 "hang": ["root: usb: xhci stopped answering; starting it again", "usbdisk: hanging, as the test asks",
                          "root: usb: port 2: the stick's driver stopped answering"],
                 "halt": ["root: usb: xhci ended; starting it again",
+                         "xhci: port 8: turned off by the system",
                          "xhci: the controller did not halt within 100 ms; it is not to be used again",
                          "root: usb: the controller did not stop; USB is off until the next boot"],
                 "off": ["root: usb: test: usbdisk is ended, time 6"],
+                "slot": ["xhci: a slot could not be disabled; ending, to have the controller reset"],
+                "fault": ["root: usb: test: xhci is told to fault, time 3",
+                          "root: usb: port 2: turned off: the stick's driver failed too often"],
             }.get(what, [])
             missing = [line for line in expected if line not in text]
             problems += [f"no line '{line}'" for line in missing]
@@ -5740,7 +5797,10 @@ def main():
                   usb_restart_machine("kill", "xhci and usbdisk ended by the seed"),
                   usb_restart_machine("hang", "xhci and usbdisk hang, and are started again"),
                   usb_restart_machine("halt", "a halted controller, and one that does not halt"),
-                  usb_restart_machine("off", "a stick whose driver keeps ending turns its port off")]
+                  usb_restart_machine("off", "a stick whose driver keeps ending turns its port off"),
+                  usb_restart_machine("card", "a card put into an empty reader is seen; an empty drive costs nothing"),
+                  usb_restart_machine("slot", "a slot that cannot be disabled turns the port off, not USB"),
+                  usb_restart_machine("fault", "DMA faults turn the stick's port off before USB")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

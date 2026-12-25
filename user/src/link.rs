@@ -290,6 +290,9 @@ pub mod usb {
     /// the kernel `usb-restart-test` alone, makes the driver take the
     /// controller for one that does not halt.
     pub const PRETEND_STUCK: u64 = 1 << 32;
+    /// In that kernel alone too: the driver spoils every Disable Slot command,
+    /// so that the controller refuses it.
+    pub const PRETEND_REFUSE: u64 = 1 << 33;
 
     /// The argument is the BAR's size in pages.
     ///
@@ -310,7 +313,9 @@ pub mod usb {
     /// `LIST`, unbadged: word 0 is the record wanted, from 0. The answer is
     /// `OK` with a [`Record`], or `END` with only the list's sequence number
     /// (word 2) and, in word 0, the ports that are turned off (bit `p - 1`
-    /// for port `p`, the first 64) when there is no such record.
+    /// for port `p`, the first 64) when there is no such record. An `xhci`
+    /// that is about to end because slots could not be disabled says those
+    /// devices' ports in word 1, in the same way.
     pub const LIST: u32 = 1;
     /// `STATS`, unbadged: answered `OK` with what `xhci` has done since it
     /// started: word 0 the times it woke, word 1 the nanoseconds it was
@@ -336,6 +341,9 @@ pub mod usb {
     /// Only the kernel `usb-restart-test` answers it, by never answering
     /// anything again: a hang, for the root task to notice.
     pub const HANG: u32 = 100;
+    /// Only that kernel answers it, `OK`: `xhci` takes its rings away from the
+    /// controller, whose next look at them is a DMA fault, and ends.
+    pub const FAULT: u32 = 101;
 
     /// `ATTACH`, on the badge `BIND` named, after a signal of the doorbell:
     /// words 0 to 2 are [`RING_PAGES`], [`POOL_PAGES`] and [`POOL_PAGES`],
@@ -446,10 +454,13 @@ pub mod usb {
         /// has served some reads.
         pub const HANG_LATER: u64 = 1 << 16;
         /// Its report, one call: `READY` (words: blocks, block size), `AGAIN`
-        /// (bind again later), `FAILED` (word 0: which step).
+        /// (bind again later), `FAILED` (word 0: which step), `EMPTY` (no
+        /// medium: the driver stays, asks the drive now and then, and reports
+        /// again when there is one).
         pub const READY: u32 = 1;
         pub const AGAIN: u32 = 2;
         pub const FAILED: u32 = 3;
+        pub const EMPTY: u32 = 4;
     }
 
     /// What became of an interface.

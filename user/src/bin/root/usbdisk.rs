@@ -20,7 +20,7 @@ use user::spawn::DEEP_STACK_PAGES;
 use user::{
     allocate, call, clock, create_endpoint, create_notification, create_reply, delete, derive, destroy, domain_info,
     map, println, receive, reply, signal, thread_create, thread_exit, thread_start, thread_stop, wait_until, Error,
-    Message, BUDGET,
+    Message, BUDGET, NEVER,
 };
 
 use super::super::{give, start_on_kept, Boot};
@@ -65,6 +65,13 @@ const STACK_BYTES: usize = 4 * 4096;
 const OTHER_BLOCKS: u64 = 64;
 /// How far apart two clients may learn that the disk is gone.
 const APART_NS: u64 = 10_000_000_000;
+
+/// The last [`test`] found a drive with no medium, which is no failure.
+static EMPTY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn was_empty() -> bool {
+    EMPTY.swap(false, SeqCst)
+}
 
 /// A `usbdisk` that runs.
 pub(super) struct Running {
@@ -154,7 +161,7 @@ pub(super) fn open(to: u64, pages: u64, buffer: u64) -> u32 {
 }
 
 /// The record of the stick on [`DISK_PORT`] that is in the list now.
-fn stick(xhci: &Xhci) -> Result<Option<Record>, &'static str> {
+pub(super) fn stick(xhci: &Xhci) -> Result<Option<Record>, &'static str> {
     storage_on(xhci, |port| port == DISK_PORT)
 }
 
@@ -184,6 +191,8 @@ pub(super) struct Starting {
     report: u64,
     answer: u64,
     deadline: u64,
+    /// Its drive had no medium when it last said.
+    pub empty: bool,
 }
 
 /// What became of one try to start a driver.
@@ -264,7 +273,7 @@ pub(super) fn begin(
         blocks: 0,
         block_size: 0,
     };
-    Ok(Begun::Starting(Starting { running, report, answer, deadline: clock().saturating_add(START_NS) }))
+    Ok(Begun::Starting(Starting { running, report, answer, deadline: clock().saturating_add(START_NS), empty: false }))
 }
 
 /// Where a start is.
@@ -273,6 +282,9 @@ pub(super) enum Polled {
     Ready(Running),
     /// It was told to ask again.
     Again(Running),
+    /// It said its drive has no medium. It goes on, and reports again when
+    /// there is one.
+    Empty(Starting),
     /// It said it cannot serve this stick.
     Refused(Running),
     /// It ended without a word or took too long.
@@ -292,6 +304,9 @@ impl Starting {
         }
         if said.is_some() {
             let _ = reply(self.answer, &Message::new(OK, [0; 4]));
+        }
+        if matches!(said, Some((disk::EMPTY, _))) {
+            return Ok(Polled::Empty(Starting { deadline: NEVER, empty: true, ..self }));
         }
         let Starting { mut running, report, answer, .. } = self;
         for slot in [report, answer] {
@@ -327,6 +342,7 @@ enum Served {
     Again,
     Gone,
     Refused,
+    Empty,
 }
 
 /// [`begin`], and waits for the report.
@@ -340,6 +356,13 @@ fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64) -> Result<Served
     loop {
         match starting.poll()? {
             Polled::Pending(still) => starting = still,
+            // The first stick is an empty drive: ended here, and served by the
+            // supervisor, which waits for its medium.
+            Polled::Empty(starting) => {
+                let running = starting.abandon()?;
+                end(xhci, running)?;
+                return Ok(Served::Empty);
+            }
             Polled::Ready(running) => return Ok(Served::Running(running)),
             Polled::Again(running) => {
                 end(xhci, running)?;
@@ -364,6 +387,10 @@ fn serve_patiently(boot: &Boot, xhci: &Xhci, mut badge: u64) -> Result<(Option<R
             match serve(boot, xhci, &record, badge)? {
                 Served::Running(running) => return Ok((Some(running), tries)),
                 Served::Gone | Served::Refused => return Ok((None, tries)),
+                Served::Empty => {
+                    EMPTY.store(true, SeqCst);
+                    return Ok((None, tries));
+                }
                 Served::Again => {}
             }
         }

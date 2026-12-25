@@ -160,6 +160,9 @@ struct List<'a> {
     lines: u32,
     /// The ports that are off, as `xhci` said with the end of the list.
     off: u64,
+    /// The ports whose slot could not be disabled, said with the end of the
+    /// list by an `xhci` that is about to end.
+    lost: u64,
 }
 
 /// Whether no record before the `n`-th is of its device.
@@ -210,6 +213,7 @@ impl List<'_> {
                 if answer.label == END || count == RECORDS {
                     if answer.label == END {
                         self.off = answer.words[0];
+                        self.lost = answer.words[1];
                     }
                     break true;
                 }
