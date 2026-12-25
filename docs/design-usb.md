@@ -508,6 +508,14 @@ the slot is disabled. A closed session ends within 30 s while the controller ans
 - **If the controller does not stop**, `xhci` deletes its DMA space before it exits (`docs/restart-r5.md`, "A
   driver that ends itself").
 
+**Known gaps, before real hardware:**
+
+- A card put into an empty card reader whose port is already off is seen only once the reader is taken out and put back.
+- `xhci` ends itself when a device's slot cannot be disabled. That counts against `xhci` and not against the stick's port, so six in ten minutes turn USB off. `xhci` should report the port with its end.
+- A USB 3 link that needs a warm reset looks like a new connection, so the stick's record starts anew. The limit of 30 listings in 10 minutes still holds.
+- After `xhci` was started again, an off port whose stick takes more than a second to connect comes on again.
+- No boot test covers the limit for DMA faults, a signal that comes while another is handled, or a slot that cannot be disabled. The second is to be tested before sticks are written.
+
 ## 7. Features, in order
 
 ### 7.1 The order and why

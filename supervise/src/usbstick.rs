@@ -81,6 +81,9 @@ impl Stick {
 
     /// The driver ended, did not start or could not serve.
     pub fn failed(&mut self, now: u64) -> Next {
+        // `xhci` can end before the driver that follows a failure was started:
+        // that is one more failure, not the limit.
+        self.policy.started(0);
         if let Action::Restart { not_before_ns, .. } = self.policy.died(0, now)[0] {
             return Next::Retry(not_before_ns);
         }
@@ -194,6 +197,29 @@ mod tests {
                 break;
             }
             xhci.started(0);
+        }
+    }
+
+    #[test]
+    fn a_failure_and_a_fault_before_the_next_driver_are_two_failures() {
+        let mut stick = Stick::new().unwrap();
+        stick.listed(1);
+        stick.started();
+        stick.ready(1);
+        assert!(!off(stick.failed(5_000 * MS)));
+        // `xhci` ends before another driver was started.
+        assert!(!off(stick.faulted(5_050 * MS)));
+    }
+
+    #[test]
+    fn faults_are_counted_across_the_controllers_drivers() {
+        let mut stick = Stick::new().unwrap();
+        for death in 1..=FAULTS as u64 {
+            stick.new_instance();
+            assert!(!stick.listed(1));
+            stick.started();
+            stick.ready(death * 5_000 * MS);
+            assert_eq!(off(stick.faulted((death * 5_000 + 2_000) * MS)), death == FAULTS as u64);
         }
     }
 

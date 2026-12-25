@@ -384,7 +384,7 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
                 BusEvent::Failed { port, why } => log.line(format_args!("port {port}: no device listed: {why:?}")),
                 BusEvent::PortOff(port) => {
                     log.line(format_args!(
-                        "port {port}: turned off after five failures or returns in a minute; take the device out, \
+                        "port {port}: turned off after too many failures or returns; take the device out, \
                          wait a few seconds and put it back to try again"
                     ));
                     changed = true;
