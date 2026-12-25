@@ -14,18 +14,16 @@ use user::link::usb::disk::HANG_LATER;
 use user::link::usb::{HANG, PRETEND_STUCK};
 use user::rights::{GRANT, SEND};
 use user::{
-    allocate, call, clock, delete, derive, domain_end, map, println, thread_create, thread_start, Message, BUDGET, NEVER,
+    allocate, call, clock, delete, derive, domain_end, map, println, signal, thread_create, thread_start, Message, BUDGET, NEVER,
 };
 
 use super::disk::{self, Running};
 use super::{Boot, Xhci};
 
-/// The client's stack, its buffer, and the controller's registers for
+/// The client's buffer, and the controller's registers for
 /// [`usbtest::Test::Halt`].
-const STACK_AT: usize = 0x4000_d800_0000;
 const BUFFER_AT: usize = 0x4000_d900_0000;
 const BAR_AT: usize = 0x4000_da00_0000;
-const STACK_PAGES: usize = 16;
 const PAGES: usize = 16;
 /// How often [`Test::tick`] looks.
 const TICK_NS: u64 = 2_000_000;
@@ -46,6 +44,11 @@ static FIRST: AtomicU32 = AtomicU32::new(0);
 static FIRST_AT: AtomicU64 = AtomicU64::new(0);
 static WRONG: AtomicU32 = AtomicU32::new(0);
 static BUFFER: AtomicU64 = AtomicU64::new(0);
+
+/// The client's stack: in the image, so that it takes no slot.
+#[repr(C, align(16))]
+struct Stack([u8; 0x10000]);
+static mut STACK: Stack = Stack([0; 0x10000]);
 
 /// Reads the disk, driver after driver. Only `GONE` ends its use of one.
 extern "C" fn client(_: usize) -> ! {
@@ -69,10 +72,12 @@ extern "C" fn client(_: usize) -> ! {
                     if !disk::holds(BUFFER_AT, block, 4096, 512) && !zero() {
                         WRONG.store(1, SeqCst);
                     }
-                    GOOD.fetch_add(1, SeqCst);
-                    if FIRST.swap(epoch, SeqCst) != epoch {
+                    // The time first: a reader of `GOOD` finds it.
+                    if FIRST.load(SeqCst) != epoch {
                         FIRST_AT.store(clock(), SeqCst);
+                        FIRST.store(epoch, SeqCst);
                     }
+                    GOOD.fetch_add(1, SeqCst);
                     round += 1;
                 }
                 label
@@ -139,10 +144,11 @@ impl Test {
         let buffer = allocate(PAGES).map_err(|_| "no buffer")?;
         map(buffer, BUFFER_AT).map_err(|_| "the buffer could not be mapped")?;
         BUFFER.store(buffer, SeqCst);
-        let stack = allocate(STACK_PAGES).map_err(|_| "no stack")?;
-        map(stack, STACK_AT).map_err(|_| "the stack could not be mapped")?;
         let thread = thread_create(BUDGET).map_err(|_| "no thread")?;
-        thread_start(thread, client, STACK_AT + STACK_PAGES * 4096, 0).map_err(|_| "the thread did not start")?;
+        let top = (&raw mut STACK) as usize + size_of::<Stack>();
+        thread_start(thread, client, top, 0).map_err(|_| "the thread did not start")?;
+        // The thread runs on; the root task's slots are few.
+        delete(thread).map_err(|_| "could not delete")?;
         println!("root: usb: test: {kind:?}, seed {}, {} kills", options.seed, options.kills);
         Ok(Some(Test {
             kind,
@@ -168,6 +174,16 @@ impl Test {
     /// What the next `usbdisk` is started with.
     pub(super) fn disk_flags(&mut self) -> u64 {
         if self.kind == usbtest::Test::Hang && self.n == 1 {
+            // `xhci`'s, measured here: this start makes a new one of its own.
+            if let Some(harmed) = self.harmed
+                && DOWN_AT.load(SeqCst) > harmed
+            {
+                println!(
+                    "root: usb: test: harm 1: the client was told after {} ms; a new usbdisk starts after {} ms",
+                    (DOWN_AT.load(SeqCst) - harmed) / 1_000_000,
+                    (clock() - harmed) / 1_000_000
+                );
+            }
             self.n = 2;
             self.last = clock();
             self.harmed = Some(self.last);
@@ -278,6 +294,7 @@ impl Test {
                 if self.n == 0 && reads >= 5 {
                     println!("root: usb: test: xhci is told to hang");
                     self.harm();
+                    let _ = signal(at.xhci.doorbell);
                     let _ = call(at.xhci.service, &Message::new(HANG, [0; 4]), 0, clock().saturating_add(TICK_NS));
                 } else if self.n == 2 && recovered && reads >= DONE_READS {
                     self.finish();

@@ -196,8 +196,16 @@ pub(super) enum Begun {
 }
 
 /// Binds `record`'s interface and starts `usbdisk` on it, with `flags` in its
-/// argument.
-pub(super) fn begin(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64, flags: u64) -> Result<Begun, &'static str> {
+/// argument. `others`: with the capabilities of the test's other clients, which
+/// the root task's few slots have no room for beside a restart test.
+pub(super) fn begin(
+    boot: &Boot,
+    xhci: &Xhci,
+    record: &Record,
+    badge: u64,
+    flags: u64,
+    others: bool,
+) -> Result<Begun, &'static str> {
     let device = u64::from(record.port) | u64::from(record.generation) << 32;
     let answered = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
     let place = match answered.label {
@@ -210,9 +218,11 @@ pub(super) fn begin(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64, flags
     let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
     let badged = |badge| derive(clients, SEND | GRANT, badge).map_err(|_| "could not badge the disk");
     let client = badged(CLIENT)?;
-    let other = badged(OTHER)?;
-    let large = badged(LARGE)?;
-    let supervisor = badged(nacre_blk::SHUTDOWN_BADGE)?;
+    let none = u64::from(user::NO_SLOT);
+    let other_badged = |badge| if others { badged(badge) } else { Ok(none) };
+    let other = other_badged(OTHER)?;
+    let large = other_badged(LARGE)?;
+    let supervisor = other_badged(nacre_blk::SHUTDOWN_BADGE)?;
     let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
     let doorbell = derive(xhci.bell, SIGNAL, doorbell_bit(place)).map_err(|_| "no doorbell")?;
     let gives = [
@@ -313,7 +323,7 @@ enum Served {
 
 /// [`begin`], and waits for the report.
 fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64) -> Result<Served, &'static str> {
-    let mut starting = match begin(boot, xhci, record, badge, 0)? {
+    let mut starting = match begin(boot, xhci, record, badge, 0, true)? {
         Begun::Starting(starting) => starting,
         Begun::Again => return Ok(Served::Again),
         Begun::Gone => return Ok(Served::Gone),
@@ -384,7 +394,8 @@ pub(super) fn end(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
 pub(super) fn reap(running: Running) -> Result<(), &'static str> {
     destroy(running.budget).map_err(|_| "could not destroy usbdisk's budget")?;
     let Running { domain, budget, client, other, large, supervisor, .. } = running;
-    for slot in [domain, budget, client, other, large, supervisor] {
+    let made = [domain, budget, client, other, large, supervisor];
+    for slot in made.into_iter().filter(|&slot| slot != u64::from(user::NO_SLOT)) {
         delete(slot).map_err(|_| "could not delete")?;
     }
     Ok(())

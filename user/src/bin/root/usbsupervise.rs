@@ -69,6 +69,26 @@ fn cannot_be_served() {
     );
 }
 
+/// After a driver could not serve: the stick that is still on the port, which
+/// is left alone and said so. One that was taken out is given the time the list
+/// takes to say it.
+fn left_on_the_port(listed: &mut List, xhci: &Xhci, changed: u64) -> Result<Option<u32>, &'static str> {
+    // What it says beside a change is looked at again by the caller's wait.
+    let said = wait_until(changed, 0, clock().saturating_add(LEFT_NS)).unwrap_or(0);
+    if said & BIT_STUCK != 0 {
+        return Ok(None);
+    }
+    listed.refresh(xhci)?;
+    let stick = listed.lists.printed[..listed.count]
+        .iter()
+        .map(|&w| Record::from_words(w))
+        .find(|r| r.port == disk::DISK_PORT && r.verdict == verdict::STORAGE);
+    if stick.is_some() {
+        cannot_be_served();
+    }
+    Ok(stick.map(|r| r.generation))
+}
+
 /// One running `xhci`, and what the root task made for it.
 struct Instance {
     xhci: Xhci,
@@ -435,14 +455,10 @@ impl Held<'_> {
                                 .map_err(|_| "could not ask to be told of usbdisk's end")?;
                             *disk = Disk::Running(running);
                         }
-                        None => {
-                            listed.refresh(xhci)?;
-                            let still = |&w: &[u64; 4]| Record::from_words(w).generation == stick.generation;
-                            if listed.lists.printed[..listed.count].iter().any(still) {
-                                cannot_be_served();
-                                refused = Some(stick.generation);
-                            }
-                        }
+                        // The test binds more than once, and a stick that is
+                        // bound again is reset and listed anew: the one that is
+                        // there now is the one that could not be served.
+                        None => refused = left_on_the_port(&mut listed, xhci, instance.changed)?,
                     }
                     self.badge += 0x1000;
                     // What the test did was not watched.
@@ -452,7 +468,7 @@ impl Held<'_> {
                     self.badge += 1;
                     let flags = self.test.as_mut().map_or(0, Test::disk_flags);
                     self.disk_policy.started(0);
-                    match disk::begin(self.boot, xhci, &stick, self.badge, flags)? {
+                    match disk::begin(self.boot, xhci, &stick, self.badge, flags, false)? {
                         disk::Begun::Starting(starting) => {
                             domain_notify(starting.running.domain, instance.changed, BIT_DISK)
                                 .map_err(|_| "could not ask to be told of usbdisk's end")?;
@@ -486,10 +502,12 @@ impl Held<'_> {
                         again = (again * 2).min(AGAIN_MOST_NS);
                     }
                     disk::Polled::Refused(running) => {
-                        cannot_be_served();
-                        refused = Some(running.generation);
-                        self.failed_at = None;
                         disk::end(xhci, running)?;
+                        // Because its stick left?
+                        refused = left_on_the_port(&mut listed, xhci, instance.changed)?;
+                        self.failed_at = None;
+                        quiet_at = clock();
+                        whole = false;
                     }
                     disk::Polled::Died(running) => {
                         println!("root: usb: port {}: the stick's driver ended as it started", disk::DISK_PORT);
