@@ -41,6 +41,26 @@ pub mod trb {
     pub const ENABLE_SLOT: u32 = 9;
     /// Disable Slot command.
     pub const DISABLE_SLOT: u32 = 10;
+    /// Normal transfer.
+    pub const NORMAL: u32 = 1;
+    /// Setup stage.
+    pub const SETUP: u32 = 2;
+    /// Data stage.
+    pub const DATA: u32 = 3;
+    /// Status stage.
+    pub const STATUS: u32 = 4;
+    /// Address Device command.
+    pub const ADDRESS_DEVICE: u32 = 11;
+    /// Configure Endpoint command.
+    pub const CONFIGURE_ENDPOINT: u32 = 12;
+    /// Evaluate Context command.
+    pub const EVALUATE_CONTEXT: u32 = 13;
+    /// Reset Endpoint command.
+    pub const RESET_ENDPOINT: u32 = 14;
+    /// Stop Endpoint command.
+    pub const STOP_ENDPOINT: u32 = 15;
+    /// Set TR Dequeue Pointer command.
+    pub const SET_TR_DEQUEUE: u32 = 16;
     /// No Op command.
     pub const NO_OP: u32 = 23;
     /// Transfer event.

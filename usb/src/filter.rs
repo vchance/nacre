@@ -46,7 +46,9 @@ const STRING_BYTES: u16 = 255;
 
 /// A grant in use: the grant, and which setting an adapter's data interface
 /// is in. `xhci` holds it, and ends it when the device is reset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Not `Copy`: a stale copy would keep an old setting.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     grant: Grant,
     /// The data interface's setting: 0 after `SET_CONFIGURATION`.
