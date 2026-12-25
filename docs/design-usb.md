@@ -197,10 +197,10 @@ sizes, speed.
 
 | Ring opcode | Direction | Meaning |
 |---|---|---|
-| `CONTROL` | to `xhci` | A setup packet and a pool range. Filtered (5.3) |
+| `CONTROL` | to `xhci` | A setup packet, a pool range, time limit. Filtered (5.3) |
 | `IN`, `OUT` | to `xhci` | Endpoint number, pool range, time limit |
 | `CANCEL` | to `xhci` | Stop an endpoint; everything queued on it is answered |
-| `CLEAR` | to `xhci` | Clear a halt: the controller's side and the device's |
+| `CLEAR` | to `xhci` | Clear a halt: the controller's side and the device's; time limit |
 | `DONE` | to the class driver | Tag, status, bytes moved |
 | `GONE` | to the class driver | The device left or the port was turned off. Nothing follows |
 
@@ -465,8 +465,8 @@ new call, and belongs to the laptop's stage.
 | Recovery | One known sequence | Task management; known for quirks |
 
 **BOT only.** A command block of 31 bytes, data, a status of 13. Commands: `INQUIRY`, `TEST UNIT READY`,
-`REQUEST SENSE`, `READ CAPACITY` (10 and 16), `MODE SENSE` for write protection, `READ(10)`, and in the write
-build `WRITE(10)` and `SYNCHRONIZE CACHE`. OpenBSD keeps a table of sticks with wrong status signatures and tags
+`REQUEST SENSE`, `READ CAPACITY` (10 and 16), `MODE SENSE` for write protection, `START STOP UNIT` (1Bh) for a
+unit that asks to be started, `READ(10)`, and in the write build `WRITE(10)` and `SYNCHRONIZE CACHE`. OpenBSD keeps a table of sticks with wrong status signatures and tags
 [5]. We start without one: a stick that breaks the rules is refused. A disk that offers both gets its BOT
 setting. One that offers UAS only is refused.
 
@@ -531,7 +531,7 @@ two models behaved alike; only their ids and the NEC's extra MSI capability diff
 
 Eight boots or so of about 30 s: 4 to 6 minutes a day more **(estimate)**. A pull request that touches USB runs
 its own lines by hand, as is the habit. The `pcap=` property of QEMU's USB devices records the traffic; a check
-reads it to prove that a read-only build sent no write command.
+reads it to prove that a read-only build sent no write command (`START STOP UNIT`, 1Bh, is one of its own).
 
 **Only real hardware shows** the firmware hand-off and SMIs, scratchpads in use, real times, power, link errors,
 sticks that break the rules, NCM, MSI without MSI-X, and a hub's transaction translator.

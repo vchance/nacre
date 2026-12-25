@@ -137,7 +137,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [blk_vector, console, dmar, elf, fat_volume, fs, igb_device, igb_ring, loader, net_dhcp, net_dns, net_frame, net_proto, net_tcp, pci, ring, syscall, usb_control_filter, usb_descriptors, vnet_used, xhci_events]
+        target: [blk_vector, console, dmar, elf, fat_volume, fs, igb_device, igb_ring, loader, net_dhcp, net_dns, net_frame, net_proto, net_tcp, pci, ring, syscall, usb_control_filter, usb_descriptors, usbstor_answers, vnet_used, xhci_events]
     env:
       FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
       # These three run on nacre-core's fake machine, which leaks each
