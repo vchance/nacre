@@ -21,7 +21,8 @@
 //! nothing cannot be found.
 //!
 //! Handing out one function of a shared group, with the others held off, is
-//! [`crate::share`], which the kernel does not use yet.
+//! [`crate::share`]; handing out behind a root port that shares its device is
+//! [`crate::ports`]. The kernel uses neither yet.
 //!
 //! Anything else, a switch, a bridge with other functions, a second function
 //! behind the port, a port whose kind or buses the kernel cannot read, or a
@@ -406,21 +407,10 @@ pub fn isolate(config: &mut impl ConfigWrite, port: &Function, endpoint: &Functi
     let mut took = true;
     if let Some(acs) = &mut snapshot.acs {
         // As read just now by `unchanged`.
-        let word = acs.word;
-        if word == u32::MAX {
+        if acs.word == u32::MAX {
             return false;
         }
-        let want = word as u16 & ACS_ISOLATE;
-        // The control register is written whole: what firmware set beyond
-        // `want` goes. In the standard layout the low half of its word, the
-        // capability register, is read-only and written as it reads.
-        let wanted = word & 0xffff | u32::from(want) << 16;
-        match acs.layout {
-            Layout::Standard => config.write(at, acs.offset + 4, wanted),
-            Layout::IntelPch => config.write(at, acs.offset + 8, u32::from(want)),
-        }
-        acs.word = acs_word(config, at, acs.offset, acs.layout);
-        took &= acs.word == wanted;
+        took &= write_acs(config, at, acs);
     }
     // The high half is the status register, whose bits are cleared by writing
     // ones: zeros leave it alone.
@@ -432,6 +422,23 @@ pub fn isolate(config: &mut impl ConfigWrite, port: &Function, endpoint: &Functi
     took &= config.read(at, 4) & 6 == 6;
     snapshot.isolated = took;
     took
+}
+
+/// Writes the ACS control of the port at `at` to the bits of [`ACS_ISOLATE`]
+/// that `acs.word`, just read and not all ones, says it has, and reads it
+/// back into `acs.word`. `false` if it did not take.
+pub(crate) fn write_acs(config: &mut impl ConfigWrite, at: Address, acs: &mut Acs) -> bool {
+    let want = acs.word as u16 & ACS_ISOLATE;
+    // The control register is written whole: what firmware set beyond `want`
+    // goes. In the standard layout the low half of its word, the capability
+    // register, is read-only and written as it reads.
+    let wanted = acs.word & 0xffff | u32::from(want) << 16;
+    match acs.layout {
+        Layout::Standard => config.write(at, acs.offset + 4, wanted),
+        Layout::IntelPch => config.write(at, acs.offset + 8, u32::from(want)),
+    }
+    acs.word = acs_word(config, at, acs.offset, acs.layout);
+    acs.word == wanted
 }
 
 /// The functions the kernel found at boot, as the rule needs them.
@@ -480,7 +487,9 @@ pub fn bridge(tree: &impl Tree, at: Address) -> Option<(u8, u8)> {
 
 /// For an endpoint behind the bridge at `parent`: `Ok` if its group is
 /// proved to be that bridge, a root port, and itself.
-fn behind_root_port(function: &Function, parent: Address, config: &Config, tree: &impl Tree) -> Result<(), Reason> {
+/// With `beside`, a port that shares its device is not refused for that: the
+/// caller judges the others ([`crate::ports`]).
+fn behind_root_port(function: &Function, parent: Address, config: &Config, tree: &impl Tree, beside: bool) -> Result<(), Reason> {
     let port = find(tree, parent).ok_or(Reason::BehindBridge)?;
     let Header::Bridge { secondary, subordinate } = port.header else {
         return Err(Reason::BehindBridge);
@@ -496,7 +505,7 @@ fn behind_root_port(function: &Function, parent: Address, config: &Config, tree:
     {
         return Err(Reason::BehindBridge);
     }
-    if !alone(tree, parent) {
+    if !beside && !alone(tree, parent) {
         return Err(Reason::SharedPort);
     }
     let segment = function.address.segment();
@@ -523,6 +532,11 @@ fn behind_root_port(function: &Function, parent: Address, config: &Config, tree:
 
 /// The rule.
 pub fn verdict(function: &Function, machine: Machine, config: &Config, tree: &impl Tree) -> Verdict {
+    judge(function, machine, config, tree, false)
+}
+
+/// The rule, with `beside` as [`behind_root_port`] takes it.
+pub(crate) fn judge(function: &Function, machine: Machine, config: &Config, tree: &impl Tree, beside: bool) -> Verdict {
     if !matches!(function.header, Header::Endpoint { .. }) {
         return Verdict::Refused(Reason::NotEndpoint);
     }
@@ -531,7 +545,7 @@ pub fn verdict(function: &Function, machine: Machine, config: &Config, tree: &im
         return Verdict::Refused(Reason::HostBridge);
     }
     if let Some(parent) = function.parent
-        && let Err(reason) = behind_root_port(function, parent, config, tree)
+        && let Err(reason) = behind_root_port(function, parent, config, tree, beside)
     {
         return Verdict::Refused(reason);
     }
