@@ -62,11 +62,23 @@ pub fn init(cores: usize) {
 
 /// Runs `f` with the sandbox frame `physical` mapped in this core's slot.
 pub fn with<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
-    assert!(slot < SLOTS && physical % PAGE == 0);
     debug_assert!(
         !KERNEL.contains(physical),
         "the window is for sandbox frames: {physical:#x}"
     );
+    mapped(slot, physical, paging::window_entry(physical), f)
+}
+
+/// Runs `f` with the page of device registers at `physical` mapped, uncached,
+/// in this core's slot: for registers wherever firmware put them, above what
+/// the kernel maps too.
+#[cfg(target_arch = "x86_64")]
+pub fn with_registers<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
+    mapped(slot, physical, paging::window_device_entry(physical), f)
+}
+
+fn mapped<R>(slot: usize, physical: usize, value: u64, f: impl FnOnce(*mut u8) -> R) -> R {
+    assert!(slot < SLOTS && physical % PAGE == 0);
     let saved = paging::mask_interrupts();
     let index = arch::core_id() * SLOTS + slot;
     let table = match index / ENTRIES {
@@ -76,7 +88,7 @@ pub fn with<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R 
     let entry = &table.0[index % ENTRIES];
     let at = BASE + index * PAGE;
     debug_assert!(entry.load(Relaxed) == 0, "window slot used twice");
-    entry.store(paging::window_entry(physical), Relaxed);
+    entry.store(value, Relaxed);
     paging::window_published();
     let result = f(at as *mut u8);
     entry.store(0, Relaxed);

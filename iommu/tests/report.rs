@@ -83,12 +83,16 @@ fn dmar(reserved: bool) -> Dmar {
 const CAPS: Caps = Caps { version: 0x10, capability: 3 << 54 | 2 << 8 | 6, extended: 2 | 8 };
 
 fn report(dmar: Result<&Dmar, bool>) -> String {
+    report_of(&laptop(), dmar)
+}
+
+fn report_of(machine: &Fake, dmar: Result<&Dmar, bool>) -> String {
     let ecam = Ecam::new(0xe000_0000, 0, 0, 255).unwrap();
     let mut units = [None; UNITS];
     units[0] = Some(CAPS);
     let mut out = String::new();
     let input = Input {
-        config: &laptop(),
+        config: machine,
         ecam: Some(&ecam),
         dmar,
         units,
@@ -140,4 +144,22 @@ fn without_the_region_the_unit_would_be_driven() {
 #[test]
 fn no_table() {
     has(&report(Err(false)), &["VT-d: no readable DMAR table", "VT-d is off in firmware"]);
+}
+
+#[test]
+fn functions_that_share_a_group_are_listed_with_what_the_rule_says() {
+    // The USB controller says it has others, and RAM answers beside it.
+    let mut machine = laptop();
+    machine.0.insert((at(0, 0x14, 0), 0x0c), 0x0080_0000);
+    machine.0.insert((at(0, 0x14, 2), 0x00), 0xa0ef_8086);
+    machine.0.insert((at(0, 0x14, 2), 0x08), 0x0500_0000);
+    let text = report_of(&machine, Ok(&dmar(false)));
+    has(&text, &[
+        "== groups ==",
+        "functions 00:14.0 and others share a group",
+        "  00:14.0 class 0c0330, command 0x0000: may be handed out alone, the others held off (unit 0)",
+        "  00:14.2 class 050000, command 0x0000: not handed out: another function of it was claimed, or this one is only ever switched off",
+    ]);
+    // No group, no section.
+    assert!(!report(Ok(&dmar(false))).contains("== groups =="));
 }

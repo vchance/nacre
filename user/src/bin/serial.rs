@@ -415,10 +415,173 @@ mod dma {
     }
 }
 
+/// A shared group (`docs/iommu.md` 11.10), claimed by a program that tries
+/// everything out of order: without saying it takes a `SHARED` function, a
+/// sibling after the first claim, a window on the function's own registers
+/// before and after the attach, and an attach after the group changed. It runs
+/// only where QEMU's `edu` device is, which no real machine has: it switches
+/// devices off.
+#[cfg(target_arch = "x86_64")]
+mod shared {
+    use abi::dma::{quality, reason};
+    use user::{
+        BUDGET, Error, PciFunction, allocate, clock, create_notification, delete, dma_attach, dma_create,
+        dma_info, dma_map, dma_unmap, pci_claim, pci_claim_shared, pci_group, pci_info, println, wait_until,
+    };
+
+    /// Where device addresses end (`docs/iommu.md` 11.4).
+    const WINDOWS_END: u64 = 1 << 39;
+    /// An address no BAR of the test machines is at.
+    const ELSEWHERE: u64 = 0x10_0000;
+    /// How long it is given to the test to switch a sibling on again.
+    const WATCH_NS: u64 = 6_000_000_000;
+
+    fn name(address: u32) -> (u32, u32, u32) {
+        (address >> 8 & 0xff, address >> 3 & 31, address & 7)
+    }
+
+    /// The function at `address` and its index.
+    fn at(control: u64, address: u32) -> Result<(usize, PciFunction), Error> {
+        let mut index = 0;
+        while let Some(function) = pci_info(control, index, 0)? {
+            if function.address == address {
+                return Ok((index, function));
+            }
+            index += 1;
+        }
+        Err(Error::Invalid)
+    }
+
+    pub fn run(control: u64) -> Result<(), Error> {
+        let (mut test_machine, mut first) = (false, None);
+        let mut index = 0;
+        while let Some(function) = pci_info(control, index, 0)? {
+            test_machine |= (function.vendor, function.device) == (0x1234, 0x11e8);
+            if function.quality & quality::SHARED != 0 && first.is_none() {
+                first = Some(function.address);
+            }
+            index += 1;
+        }
+        let (true, Some(first)) = (test_machine, first) else {
+            return Ok(());
+        };
+        let (bus, device, function) = name(first);
+        let number = |address: u32| 1u64 << (address & 7);
+        if pci_claim(control, first) != Err(Error::NotPermitted) {
+            println!("shared: WRONG, a program that does not take SHARED was given one");
+        }
+        let (own, info) = at(control, first)?;
+        let before = pci_group(control, own)?.ok_or(Error::Invalid)?;
+        if before.held_off != 0 || before.claimed != 0 || info.bar != (0, 0) {
+            println!("shared: WRONG, something of the group was touched before a claim");
+        }
+        let (held, mark) = pci_claim_shared(control, first)?;
+        if mark != quality::CONFINED | quality::SHARED {
+            println!("shared: WRONG, the mark is {mark:#x}");
+        }
+        let group = pci_group(control, own)?.ok_or(Error::Invalid)?;
+        // Every other function of the device is refused, whatever it is.
+        let mut others = 0;
+        let mut sibling = None;
+        for n in 0..8 {
+            let other = first & !7 | n;
+            let Ok((_, info)) = at(control, other) else { continue };
+            if other == first {
+                continue;
+            }
+            others |= number(other);
+            sibling = sibling.or(Some(other));
+            if pci_claim_shared(control, other) != Err(Error::NotPermitted)
+                || info.reason != reason::HELD_OFF
+                || at(control, other)?.1.bar != (0, 0)
+            {
+                println!("shared: WRONG, a sibling was not refused as held off: reason {}", info.reason);
+            }
+        }
+        let Some(sibling) = sibling else {
+            println!("shared: WRONG, a group with no other function");
+            return Ok(());
+        };
+        if group.held_off != others || group.claimed != number(first) || group.members != 1 + u64::from(others.count_ones()) {
+            println!("shared: WRONG, the group: {} functions, {:#x} held off", group.members, group.held_off);
+        }
+        println!("shared: {bus:02x}:{device:02x}.{function} claimed, the {} others of its group refused", others.count_ones());
+
+        // No window on its own registers: mapped before the attach and after.
+        let (base, _) = at(control, first)?.1.bar;
+        let base = base as u64;
+        let memory = allocate(1)?;
+        let space = dma_create(BUDGET)?;
+        // Registers past the device addresses there are cannot be shadowed.
+        if base < WINDOWS_END {
+            dma_map(space, memory, base, true)?;
+            if base == 0 || dma_attach(space, held) != Err(Error::Invalid) {
+                println!("shared: WRONG, attached with a window on the registers at {base:#x}");
+            }
+            dma_unmap(space, base)?;
+            dma_attach(space, held)?;
+            if dma_map(space, memory, base, true) != Err(Error::Invalid) {
+                println!("shared: WRONG, a window on the registers at {base:#x} of an attached function");
+            }
+            println!("shared: no window on its registers, mapped before the attach or after");
+        } else {
+            dma_attach(space, held)?;
+            println!("shared: its registers are past every device address");
+        }
+        dma_map(space, memory, ELSEWHERE, true)?;
+
+        // The test may now switch a sibling on again, behind the kernel's
+        // back: the next claim of it sees that.
+        println!("shared: attached; watching {sibling}");
+        let never = create_notification(BUDGET)?;
+        let give_up = clock() + WATCH_NS;
+        let changed = loop {
+            if pci_claim_shared(control, sibling) != Err(Error::NotPermitted) {
+                println!("shared: WRONG, a sibling was handed out");
+            }
+            if at(control, sibling)?.1.reason == reason::GROUP_CHANGED {
+                break true;
+            }
+            if clock() > give_up {
+                break false;
+            }
+            let _ = wait_until(never, u64::MAX, clock() + 100_000_000);
+        };
+        if changed {
+            // What was switched off is still said to be, though marked.
+            let held_off = pci_group(control, own)?.ok_or(Error::Invalid)?.held_off;
+            if held_off != others {
+                println!("shared: WRONG, {held_off:#x} held off once the group changed");
+            }
+            let attached = dma_info(held)?.0 & quality::ATTACHED != 0;
+            if attached || dma_attach(space, held) != Err(Error::NotPermitted) || at(control, first)?.1.reason != reason::GROUP_CHANGED {
+                println!("shared: WRONG, the driver was not cut off");
+            } else {
+                println!("shared: the group changed: the driver is cut off, and may not attach again");
+            }
+        } else {
+            println!("shared: nothing was switched on again");
+        }
+        delete(held)?;
+        delete(space)?;
+        for n in [first, sibling] {
+            if pci_claim_shared(control, n) != Err(Error::NotPermitted) {
+                println!("shared: WRONG, handed out after the claim was given up");
+            }
+        }
+        println!("shared: given up; nothing of the group is handed out again");
+        Ok(())
+    }
+}
+
 fn main(_: usize) {
     #[cfg(target_arch = "x86_64")]
     if let Err(error) = dma::run(CONTROL) {
         println!("dma: WRONG, {error:?}");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Err(error) = shared::run(CONTROL) {
+        println!("shared: WRONG, {error:?}");
     }
     if let Err(error) = run() {
         println!("serial: WRONG, {error:?}");

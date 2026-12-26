@@ -75,6 +75,11 @@ pub fn window_entry(physical: usize) -> u64 {
     leaf_entry(physical, Kind::Data, false) | GLOBAL
 }
 
+/// The entry for a window page of device registers.
+pub fn window_device_entry(physical: usize) -> u64 {
+    leaf_entry(physical, Kind::Device, false) | GLOBAL
+}
+
 /// After writing page-table entries of a program's space: nothing, as x86-64
 /// walkers see writes in the order they were made.
 pub fn publish_tables() {}

@@ -84,6 +84,12 @@ EDU_ADDRESS = "0000:00:10.0"
 EDU_BEHIND_PORT = ("pcie-root-port,id=rp,chassis=1,addr=0x1c.0,hotplug=off", "edu,bus=rp")
 EDU_BEHIND_PORT_ADDRESS = "0000:01:00.0"
 TRUSTED_OPTIONS = f"# the test device, on a machine with no IOMMU\ntrusted-dma={EDU_ADDRESS}\n".encode()
+# The same kernel beside an options file that turns shared groups off, and one
+# too long to be read whole, which turns them off too.
+STICK_UNSHARED = os.path.join(OUT, "stick-unshared.img")
+UNSHARED_OPTIONS = b"shared-groups=off\n"
+STICK_CUT = os.path.join(OUT, "stick-cut.img")
+CUT_OPTIONS = b"# a file longer than the kernel reads\n" * 40
 # The kernels built with the shell, in a target directory of their own, and
 # what is made from them.
 SHELL_TARGET = os.path.join(ROOT, "target", "shell")
@@ -666,7 +672,7 @@ GPT_ENTRY_SECTORS = 32
 def fat32_volume(kernel, sectors, options=None):
     """A FAT32 volume of `sectors` sectors, one sector to a cluster (so that
     firmware sees enough clusters to call it FAT32), holding \\EFI\\BOOT\\BOOTX64.EFI
-    and, if there are `options`, \\EFI\\BOOT\\NACRE.CFG, of one cluster."""
+    and, if there are `options`, \\EFI\\BOOT\\NACRE.CFG."""
     reserved = 32
     fat_sectors = 1
     while True:
@@ -677,7 +683,8 @@ def fat32_volume(kernel, sectors, options=None):
     assert clusters >= 65525, "too few clusters for FAT32"
     file_clusters = -(-len(kernel) // SECTOR)
     assert file_clusters + 5 <= clusters, "the kernel does not fit"
-    assert options is None or 0 < len(options) <= SECTOR, "the options are one cluster"
+    assert options is None or options, "no empty options file"
+    option_clusters = -(-len(options or b"") // SECTOR)
     options_cluster = 5 + file_clusters
     # Clusters 2, 3 and 4 are the root, EFI and BOOT directories; the file follows.
     fat = [0] * (fat_sectors * SECTOR // 4)
@@ -686,8 +693,8 @@ def fat32_volume(kernel, sectors, options=None):
         fat[c] = 0x0FFFFFFF
     for i in range(file_clusters):
         fat[5 + i] = 5 + i + 1 if i + 1 < file_clusters else 0x0FFFFFFF
-    if options is not None:
-        fat[options_cluster] = 0x0FFFFFFF
+    for i in range(option_clusters):
+        fat[options_cluster + i] = options_cluster + i + 1 if i + 1 < option_clusters else 0x0FFFFFFF
     fat = struct.pack(f"<{len(fat)}I", *fat)
 
     boot = bytearray(SECTOR)
@@ -703,7 +710,7 @@ def fat32_volume(kernel, sectors, options=None):
     boot[510:512] = b"\x55\xaa"
     info = bytearray(SECTOR)
     struct.pack_into("<I", info, 0, 0x41615252)
-    used = 3 + file_clusters + (options is not None)
+    used = 3 + file_clusters + option_clusters
     struct.pack_into("<III", info, 484, 0x61417272, clusters - used, 2 + used)
     info[510:512] = b"\x55\xaa"
 
@@ -2230,7 +2237,7 @@ def usb_commands(capture):
     return found
 
 
-def usb_disk_machine(name, model, note, pull=False):
+def usb_disk_machine(name, model, note, pull=False, shared=False):
     """docs/design-usb.md stage U5: `usbdisk` reads a stick. The controller of
     `model` at 00:03.0 has the stick on its second connector, which the root
     task names, and on its first one a stick that no one may drive; the boot
@@ -2242,14 +2249,15 @@ def usb_disk_machine(name, model, note, pull=False):
         "-drive", f"if=pflash,format=raw,readonly=on,file={firmware()}",
         "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
         "-device", "intel-iommu,intremap=on",
-        "-device", f"{model},id=usb,addr=3",
+        "-device", f"{model},id=usb,addr=3" + (",multifunction=on" if shared else ""),
+        *(("-device", "e1000e,addr=3.1,romfile=") if shared else ()),
         "-device", "qemu-xhci,id=boot,addr=4",
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={usb_file(STICK)}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
         "-blockdev", "driver=null-co,node-name=other,size=1048576,read-zeroes=on",
     ]
     return dict(name=name, command=command, cores=4, ram=256, supported=True, note=note,
-                usb=True, runner=run_usb_disk, variants=False, clock=2, pull=pull)
+                usb=True, runner=run_usb_disk, variants=False, clock=2, pull=pull, shared=shared)
 
 
 def run_usb_disk(machine, name, log, timeout):
@@ -2876,11 +2884,12 @@ USB_LISTED_STICK = r"^root: usb: port 2 device (\d+): .*: storage, bound"
 USB_SERVED = r"^root: usb: port 2: the stick is served, \d+ blocks, (\d+) ms after it was listed$"
 
 
-def usb_restart_machine(what, note):
+def usb_restart_machine(what, note, shared=False):
     """`usb_disk_machine` with `what` done to it: `cycle`, `empty`, `card` and
     `error` with the ordinary kernel, `kill`, `hang`, `halt`, `off`, `slot` and
     `fault` with the restart test's."""
-    machine = usb_disk_machine(f"x86-usb-{what}", "qemu-xhci", note, pull=what == "cycle")
+    name = f"x86-usb-shared-{what}" if shared else f"x86-usb-{what}"
+    machine = usb_disk_machine(name, "qemu-xhci", note, pull=what == "cycle", shared=shared)
     machine.update(runner=run_usb_restart, what=what)
     return machine
 
@@ -3051,6 +3060,10 @@ def run_usb_restart(machine, name, log, timeout):
                 until(r"^root: usb: test: done, \d+ reads answered$")
             else:
                 until(r"^root: usb: test: done, \d+ reads answered$")
+            if machine["shared"]:
+                # The siblings of a controller whose driver was ended and
+                # started again are still off.
+                problems += check_switches(monitor, [(0, 3, 1)], [(0, 3, 0)])
             text = log_text(log)
             faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
             if what == "fault":
@@ -3627,7 +3640,7 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
     typed(r"j+\.")
 
 
-def usb_machine(name, model, note, remap=True):
+def usb_machine(name, model, note, remap=True, shared=False):
     """docs/design-usb.md stage U4: the kernel that embeds `xhci` alone, on a
     PC with two controllers. The one of `model` at 00:03.0, the lower address,
     is the one the root task takes, with a stick, a keyboard and a network
@@ -3641,7 +3654,8 @@ def usb_machine(name, model, note, remap=True):
         # The kernel arms no message in a table above 4 GiB.
         "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
         "-device", f"intel-iommu,intremap={'on' if remap else 'off'}",
-        "-device", f"{model},id=usb,addr=3",
+        "-device", f"{model},id=usb,addr=3" + (",multifunction=on" if shared else ""),
+        *(("-device", "e1000e,addr=3.1,romfile=") if shared else ()),
         "-device", "qemu-xhci,id=boot,addr=4",
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={usb_file(STICK)}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
@@ -3652,7 +3666,7 @@ def usb_machine(name, model, note, remap=True):
         "-device", "usb-net,id=n1,netdev=u0,bus=usb.0,port=3",
     ]
     return dict(name=name, command=command, cores=4, ram=256, supported=True, note=note,
-                usb=True, runner=run_usb, variants=False, clock=2, message=remap)
+                usb=True, runner=run_usb, variants=False, clock=2, message=remap, shared=shared)
 
 
 def run_usb(machine, name, log, timeout):
@@ -3721,6 +3735,12 @@ def run_usb(machine, name, log, timeout):
                                     f"{faults} DMA faults, {left_out} lines left out")
             if [int(s[0]) for s in settled][0] != 3 or int(settled[-1][0]) != 3:
                 problems.append(f"device counts: {[s[0] for s in settled]}")
+            if machine["shared"]:
+                problems += check_switches(monitor, [(0, 3, 1)], [(0, 3, 0)])
+                problems += expect_lines(log_text(log), (
+                    "pci 0000:00:03.0: SHARED GROUP: confined by unit 0",
+                    "[kernel] pci 0000:00:03.0: handed out, confined, SHARED: held off for this boot: 0000:00:03.1",
+                ))
             problems += expect_lines(log_text(log), (
                 "root: usb: controller 00:03.0 ",
                 "xhci: the interrupt is the controller's message" if machine["message"]
@@ -3815,8 +3835,8 @@ NVME_ROOTPORT = (
     "edu,bus=rp5",
 )
 NVME_ROOTPORT_LINES = (
-    "pci 0000:01:00.0: behind a bridge: not handed out (reason 10)",
-    "pci 0000:01:00.1: behind a bridge: not handed out (reason 10)",
+    "pci 0000:01:00.0: behind a bridge: not handed out (reason 13)",
+    "pci 0000:01:00.1: behind a bridge: not handed out (reason 13)",
     "pci 0000:03:00.0: behind a bridge: not handed out (reason 9)",
     "pci 0000:04:00.0: behind a bridge: may be handed out",
     "pci 0000:05:00.0: behind a bridge: not handed out (reason 12)",
@@ -5918,10 +5938,28 @@ class Monitor:
             if not got:
                 break
             text += got
+        return text.decode("utf-8", "replace")
 
     def command(self, line):
         self.socket.sendall(line.encode() + b"\n")
-        self.answer()
+        return self.answer()
+
+    def config(self, at, offset):
+        """A register of the configuration space of the function at `at`
+        (bus, device, function), read from outside the guest through the
+        ports 0xcf8 and 0xcfc. The guest uses the memory window."""
+        bus, device, function = at
+        self.command(f"o /w 0xcf8 {0x80000000 | bus << 16 | device << 11 | function << 8 | offset:#x}")
+        answer = self.command("i /w 0xcfc")
+        found = re.search(r"= (0x[0-9a-f]+)", answer)
+        if not found:
+            raise OSError(f"the monitor gave no register: {answer!r}")
+        return int(found.group(1), 16)
+
+    def configure(self, at, offset, value):
+        bus, device, function = at
+        self.command(f"o /w 0xcf8 {0x80000000 | bus << 16 | device << 11 | function << 8 | offset:#x}")
+        self.command(f"o /w 0xcfc {value:#x}")
 
     def type(self, text):
         for character in text:
@@ -6473,7 +6511,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 4.2 features 0xffff",
+        "version: 4.3 features 0xffff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -6715,6 +6753,172 @@ def boot_once(command, log, timeout):
     return text
 
 
+def switches(monitor, at):
+    """The switches of the function at `at` that holding off turns off: its
+    command register, and whether its MSI and MSI-X are on."""
+    command = monitor.config(at, 4) & 0xffff
+    on = []
+    if monitor.config(at, 4) >> 16 & 0x10:
+        offset, seen = monitor.config(at, 0x34) & 0xfc, 0
+        while offset and seen < 48:
+            word = monitor.config(at, offset)
+            if word & 0xff == 0x05 and word & 1 << 16:
+                on.append("MSI")
+            if word & 0xff == 0x11 and word & 1 << 31:
+                on.append("MSI-X")
+            offset, seen = word >> 8 & 0xfc, seen + 1
+    return command, on
+
+
+def check_switches(monitor, off, claimed, decoding=2):
+    """Read from outside the guest: each function of `off` decodes nothing,
+    masters no bus, raises no line and no message, and each of `claimed` has
+    the command bits `decoding` of memory decoding and bus mastering."""
+    problems = []
+    for at in off:
+        command, on = switches(monitor, at)
+        if command & 0x407 != 0x400 or on:
+            problems.append(f"{at} is not switched off: command {command:#06x}, {on}")
+    for at in claimed:
+        command, _ = switches(monitor, at)
+        if command & 2 != decoding:
+            problems.append(f"{at}: command {command:#06x}, memory decoding should be {bool(decoding)}")
+    return problems
+
+
+def shared_machine(name, note, devices, iommu="intel-iommu,intremap=on", stick=None, expect=(), absent=(),
+                   claimed=None, off=(), untouched=(), disturb=False):
+    """The test kernel on a PC with devices that share an isolation group
+    (docs/iommu.md 11.10). `claimed` is the function the test program takes and
+    `off` those then held off, both as (bus, device, function) and read from
+    outside the guest; `untouched` are functions that must still decode."""
+    machine = x86(name, 1, devices=((iommu,) if iommu else ()) + (EDU,) + devices, note=note)
+    if stick:
+        machine["command"] = [a.replace(f"file={STICK}", f"file={stick}") for a in machine["command"]]
+    return dict(machine, runner=run_shared, variants=False, expect=expect, absent=absent, claimed=claimed,
+                off=off, untouched=untouched, disturb=disturb)
+
+
+def run_shared(machine, name, log, timeout):
+    problems = []
+    deadline = time.monotonic() + timeout
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(machine["command"] + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def until(pattern):
+                while True:
+                    text = log_text(log)
+                    whole = text[:text.rfind("\n") + 1]
+                    found = re.search(pattern, whole, re.MULTILINE)
+                    if found:
+                        return found
+                    stop = PANIC.search(text) or re.search(r"WRONG.*$|^all programs done.*$", whole, re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no '{pattern}' ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            monitor = Monitor(path, process)
+            claimed, off = machine["claimed"], machine["off"]
+            if claimed:
+                until(r"^shared: attached; watching \d+$")
+                problems += check_switches(monitor, off, [claimed])
+                if machine["disturb"]:
+                    # A sibling switched on again behind the kernel's back.
+                    monitor.configure(off[0], 4, 0x6)
+                    until(r"^shared: the group changed: the driver is cut off, and may not attach again$")
+                else:
+                    until(r"^shared: nothing was switched on again$")
+                until(r"^shared: given up; nothing of the group is handed out again$")
+                until(r"all programs done")
+                # Given up, the claimed function decodes nothing either.
+                problems += check_switches(monitor, off[1:] if machine["disturb"] else off, [claimed], decoding=0)
+            else:
+                until(r"all programs done")
+                for at in machine["untouched"]:
+                    command, _ = switches(monitor, at)
+                    if command & 2 != 2:
+                        problems.append(f"{at} was switched off: command {command:#06x}")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems += expect_lines(text, machine["expect"])
+    problems += [f"saw '{line}'" for line in machine["absent"] if line in text]
+    return text, problems
+
+
+def shared_machines():
+    """docs/design-shared-groups.md 8.2. One device with a USB controller and a
+    network function, `e1000e`, on the root bus at 00:05 or behind a root
+    port; `edu` is only what the test program knows a test machine by, and is
+    of no listed class."""
+    def pair(first, second, at="addr=0x5", bus=""):
+        names = {"usb": "qemu-xhci", "net": "e1000e,romfile="}
+        place = f"{bus},addr=0x0" if bus else at
+        return (f"{names[first]},{place}.0,multifunction=on", f"{names[second]},{place}.1")
+
+    def shared_line(where):
+        return f"pci 0000:{where}: SHARED GROUP: confined by unit 0, but functions of one device may reach each other"
+
+    def handed(at, held):
+        return f"[kernel] pci 0000:{at}: handed out, confined, SHARED: held off for this boot: 0000:{held}"
+
+    port = "pcie-root-port,id=rp,chassis=1,addr=0x1c.0,hotplug=off"
+    hot = "pcie-root-port,id=hp,chassis=2,addr=0x1d.0"
+    off = "pci: shared groups are off (shared-groups=off)"
+    pair_off = dict(absent=("SHARED GROUP", "SHARED:"), untouched=[(0, 5, 0), (0, 5, 1)])
+
+    def one(name, note, order, **kind):
+        # The controller's switches are read, claimed or to be held off.
+        usb = "00:05.0" if order[0] == "usb" else "00:05.1"
+        return shared_machine(name, note, pair(*order), claimed=(0, 5, 0), off=[(0, 5, 1)],
+                              expect=(shared_line("00:05.0"), handed("00:05.0", "00:05.1"),
+                                      f"pci 0000:00:05.0: reading the firmware's switches of 0000:{usb}",
+                                      f"pci 0000:{usb}: no legacy support capability",
+                                      "pci 0000:00:05.0: switching off the other functions of its group",
+                                      "pci 0000:00:05.0: measuring its registers",
+                                      "dma: 1 of them SHARED"), **kind)
+
+    return [
+        one("x86-shared-net", "a network function claimed; the USB controller of its device is held off",
+            ("net", "usb")),
+        one("x86-shared-usb", "a USB controller claimed; the network function of its device is held off",
+            ("usb", "net")),
+        one("x86-shared-changed", "a function held off is switched on again from outside: the claim is cut off",
+            ("net", "usb"), disturb=True),
+        shared_machine("x86-shared-rootport", "the same device behind a root port",
+                       (port,) + pair("net", "usb", bus="bus=rp"), claimed=(1, 0, 0), off=[(1, 0, 1)],
+                       expect=(shared_line("01:00.0"), handed("01:00.0", "01:00.1"))),
+        shared_machine("x86-shared-off", "shared-groups=off: the old rule, nothing switched off",
+                       pair("net", "usb"), stick=STICK_UNSHARED, expect=(off,), **pair_off),
+        shared_machine("x86-shared-cut", "an options file cut short turns sharing off",
+                       pair("net", "usb"), stick=STICK_CUT,
+                       expect=("options: NACRE.CFG is longer than that and was cut: shared groups are off", off),
+                       **pair_off),
+        shared_machine(
+            "x86-shared-refused", "groups that are not shared: an unlisted class, a hot-plug port, a chipset",
+            ("e1000e,romfile=,addr=0x5.0,multifunction=on", "virtio-rng-pci,addr=0x5.1", hot)
+            + pair("net", "usb", bus="bus=hp"),
+            expect=("pci 0000:00:05.0: group not shared: 00:05.1 is of a kind that is not on the list of those "
+                    "that may be switched off (reason 13)",
+                    "pci 0000:01:00.0: group not shared: the root port's slot can be plugged while running (reason 12)",
+                    "group not shared: 00:1f.0 is the bridge to the firmware's buses (reason 13)"),
+            absent=("SHARED GROUP",), untouched=[(0, 5, 0), (0, 5, 1), (1, 0, 0), (1, 0, 1)]),
+        shared_machine("x86-shared-noiommu", "no IOMMU: nothing is shared", pair("net", "usb"), iommu=None,
+                       expect=("pci 0000:00:05.0: group not shared: there is no IOMMU in its path (reason 5)",),
+                       **pair_off),
+        shared_machine("x86-shared-weaker", "no interrupt remapping: nothing is shared", pair("net", "usb"),
+                       iommu="intel-iommu,intremap=off",
+                       expect=("pci 0000:00:05.0: group not shared: interrupts are not remapped, so one could raise "
+                               "another's (reason 13)",),
+                       **pair_off),
+    ]
+
+
 def run(machine, attempt, timeout):
     name = machine["name"] + (f"-{attempt}" if attempt else "")
     log = os.path.join(OUT, name + ".log")
@@ -6830,7 +7034,10 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+    everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
+        usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
+        usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
+        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -6963,6 +7170,8 @@ def make_files(block_only=False, net_only=False, net_services=ALL_NET_KERNELS, k
     make_stick()
     make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
     make_stick(stick=STICK_TRUSTED, options=TRUSTED_OPTIONS)
+    make_stick(stick=STICK_UNSHARED, options=UNSHARED_OPTIONS)
+    make_stick(stick=STICK_CUT, options=CUT_OPTIONS)
     for kernel, stick in ((X86_KERNEL, STICK), (X86_KERNEL_RELEASE, STICK_RELEASE)):
         make_stick(in_shell_target(kernel), shell_file(stick))
     make_stick(in_scale_target(X86_KERNEL), scale_file(STICK))
