@@ -2957,8 +2957,12 @@ class UsbLives:
     def missing(self):
         """What is wrong: the last `xhci` must have listed both sticks, and so
         must any that ran more than twice as long as the slowest listing seen,
-        and two seconds."""
+        and two seconds. Fewer than two seen is a problem of its own: the
+        test ends `xhci` at least once, and a line that changed its words
+        would otherwise leave nothing to check."""
         problems = []
+        if len(self.lives) < 2:
+            problems.append(f"{len(self.lives)} starts of xhci seen, not the two or more the test makes")
         for path in USB_KILL_STICKS:
             took = [life["listed"][path] - life["from"] for life in self.lives if path in life["listed"]]
             enough = 2 * max(took, default=0) + 2
@@ -2969,6 +2973,31 @@ class UsbLives:
                     problems.append(f"the stick at {path} was not listed by xhci {n} of {len(self.lives)}, "
                                     f"which ran {ran:.1f} s" + (" and is the last" if last else ""))
         return problems
+
+
+def self_test():
+    """Checks of this script's own checks, with no machine. Raises."""
+    def missing(*steps):
+        lives, text, start = UsbLives(), "", time.monotonic() - 1000
+        for at, add in steps:
+            text += add
+            lives.see(text, start + at)
+        if lives.lives and lives.lives[-1]["to"] is None:
+            lives.lives[-1]["to"] = lives.lives[-1]["from"] + 40
+        return lives.missing()
+
+    version, ended = "xhci: version 1.00, 8 ports\n", "[kernel] xhci ended by another\n"
+    line = "root: usb: port {} device 3: full speed, 46f4:0001 class 00/00/00 configuration 1 interface 0: storage, bound\n"
+    both = line.format("7.1") + line.format("7.2.4")
+    assert missing((0, version), (10, both), (20, ended), (21, version), (31, both)) == []
+    # One that was ended early need not have come to them.
+    assert missing((0, version), (10, both), (20, ended), (21, version), (25, ended), (26, version), (36, both)) == []
+    # One that ran long enough must, and so must the last.
+    assert len(missing((0, version), (10, both), (20, ended), (21, version), (60, ended), (61, version), (71, both))) == 2
+    assert len(missing((0, version), (10, both), (20, ended), (21, version), (22, line.format("7.1")))) == 1
+    # No start or one, as when the version's line is reworded: not a pass.
+    assert missing() != []
+    assert missing((0, version), (10, both)) != []
 
 
 def usb_restart_machine(what, note, shared=False, hubs=False):
@@ -8059,8 +8088,13 @@ def main():
                              "(more emulated cores than the host has, or 6 GiB or more of RAM) run and are reported, "
                              "but do not fail the matrix")
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
+    parser.add_argument("--self-test", action="store_true", help="only check this script's own checks")
     parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        print("test-matrix: self-test passed")
+        return 0
     if args.make_disk:
         # Never over a file that is there.
         with open(args.make_disk, "xb") as f:

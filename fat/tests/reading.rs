@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Build, Mem, Shape, SMALL};
-use nacre_fat::{Error, Volume, MAX_FILE, MAX_TRANSFER};
+use nacre_fat::{Device, Error, Fault, Volume, MAX_FILE, MAX_TRANSFER};
 
 fn open(bytes: Vec<u8>) -> Volume<Mem> {
     Volume::open(Mem::new(bytes, 512)).unwrap()
@@ -203,6 +203,60 @@ fn one_list_reads_a_bounded_part_of_a_folder() {
             }
             assert_eq!(all.iter().map(|e| e.name().to_vec()).collect::<Vec<_>>(), [b"LAST.BIN"]);
         }
+    }
+}
+
+/// A disk on which no read that takes in the block `bad` succeeds.
+struct Bad {
+    disk: Mem,
+    bad: u64,
+    failed: u32,
+}
+
+impl Device for Bad {
+    fn block_bytes(&self) -> usize {
+        self.disk.block_bytes()
+    }
+    fn blocks(&self) -> u64 {
+        self.disk.blocks()
+    }
+    fn read(&mut self, block: u64, into: &mut [u8]) -> Result<(), Fault> {
+        if (block..block + (into.len() / 512) as u64).contains(&self.bad) {
+            self.failed += 1;
+            return Err(Fault);
+        }
+        self.disk.read(block, into)
+    }
+    fn write(&mut self, block: u64, from: &[u8]) -> Result<(), Fault> {
+        self.disk.write(block, from)
+    }
+    fn flush(&mut self) -> Result<(), Fault> {
+        self.disk.flush()
+    }
+}
+
+#[test]
+fn a_bad_sector_after_the_end_of_a_folder_loses_nothing() {
+    // A folder of eight clusters that lie together: `full` sectors of
+    // entries, then the end mark.
+    for (full, bad, fine) in [(0, 3, true), (2, 3, true), (2, 7, true), (3, 3, false), (2, 0, false)] {
+        let mut b = Build::new(SMALL);
+        let dir = b.dir(2, b"DIR        ");
+        for i in 1..8 {
+            b.set_fat(dir + i - 1, dir + i);
+        }
+        b.set_fat(dir + 7, 0x0FFF_FFFF);
+        // With `.` and `..`, three entries past `full` sectors.
+        for n in 0..full * 16 + 1 {
+            let name = format!("F{n:<7}BIN");
+            b.entry(dir, name.as_bytes().try_into().unwrap(), 0x20, 0, 0);
+        }
+        let shape = b.shape;
+        let block = (shape.cluster_at(dir) / 512) as u64 + bad;
+        let mut volume = Volume::open(Bad { disk: Mem::new(b.finish(), 512), bad: block, failed: 0 }).unwrap();
+        let listed = volume.list(&["DIR"], 0, 1000).map(|piece| (piece.entries.len(), piece.next));
+        let want = if fine { Ok((full * 16 + 1, None)) } else { Err(Error::Device) };
+        assert_eq!(listed, want, "{full} {bad}");
     }
 }
 

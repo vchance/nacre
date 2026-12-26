@@ -71,6 +71,10 @@ pub struct Hub {
     pub restless: bool,
     /// A port reset does not end.
     pub reset_never_ends: bool,
+    /// A USB 3 port reset leaves the link inactive.
+    pub inactive_on_reset: bool,
+    /// A warm reset only begins: the test ends it.
+    pub warm_waits: bool,
     pub depth: Option<u8>,
     /// The hub's own status and change.
     pub status: u16,
@@ -204,6 +208,7 @@ impl Hub {
             },
             (0x23, 3) => {
                 let never = self.reset_never_ends;
+                let (fails, waits) = (self.inactive_on_reset, self.warm_waits);
                 let Some(port) = self.port(index) else {
                     return Some(Answer::Stall);
                 };
@@ -212,6 +217,7 @@ impl Hub {
                         port.status |= power(super_speed);
                         Self::look(super_speed, port);
                     }
+                    28 if waits => port.status |= RESETTING,
                     // A warm reset: the only way out of an inactive link.
                     28 if super_speed && port.status & CONNECTED != 0 => {
                         port.status = port.status & !(0xf << 5) | ENABLED;
@@ -220,6 +226,10 @@ impl Hub {
                             device.reset();
                             device.fresh = true;
                         }
+                    }
+                    4 if fails && port.status & CONNECTED != 0 => {
+                        port.status = port.status & !(0xf << 5) & !ENABLED | 6 << 5;
+                        port.change |= 1 << 6;
                     }
                     4 if port.status & CONNECTED != 0 => {
                         if never {
