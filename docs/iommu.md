@@ -489,14 +489,12 @@ A second option, `hot-plug-ports=00:1d.0`, a list of the same form, names
 root ports with a hot-plug slot behind which an endpoint found at boot may
 still be handed out (`docs/design-nvme.md` section 12, decision 7).
 
-A third, `shared-groups=off`, is read by the parser and **changes nothing
-yet**: it turns off the sharing of isolation groups, one function handed out
-and the others held off, which is built in the `iommu` crate
-(`iommu/src/share.rs`) and which the kernel does not use
-(`docs/design-shared-groups.md`). It is read so that a mistake narrows: any
-word not understood that has `share` or `group` in it, in any case, or any byte
-that is not ASCII (a UTF-8 byte order mark at the start is skipped), counts as
-`off`, and once off no later word turns it on.
+A third, `shared-groups=off`, turns off the sharing of isolation groups
+(11.10). It is read so that a mistake narrows: any word not understood that has
+`share` or `group` in it, in any case, or any byte that is not ASCII (a UTF-8
+byte order mark at the start is skipped), counts as `off`, and once off no
+later word turns it on. So does a file that is cut short or cannot be read, and
+`off` compiled into the image stands whatever the file says.
 
 ### 11.6 Faults
 
@@ -557,6 +555,47 @@ PCI on AArch64; the asynchronous wait.
   then aims the device outside it, and at it again after the unmap, and
   checks that its memory is unchanged and the fault count rose each time.
   (As built: section 12.5.)
+
+### 11.10 A shared group (built 2026-12-25, ABI 4.3)
+
+`docs/design-shared-groups.md` has the reasons and the table of what may be
+shared. As built:
+
+- **Read at boot** (`share::read`): each group of more than one function, on a
+  root bus or behind a root port; at most 32 are kept. The function whose BAR
+  holds the screen counts as the kernel's own. One line of the log says for each
+  group whether one function of it may be claimed, or why not.
+- **Claim.** A function marked `dma::quality::SHARED` is given only to a
+  `PCI_CLAIM` whose fourth argument has `accept::SHARED`. Its claim switches the
+  others off and reads that back (`share::claim`), before the function is
+  measured or switched on. From then on the others answer `HELD_OFF` until the
+  next boot, also after the claim is released: a released function is spent, and
+  `root` keeps a claim over its driver's restarts.
+- **Read again** at each claim of a member and at each attach. A group that
+  changed, a sibling on again among it, is marked `GROUP_CHANGED` for the boot,
+  and a claimed function is detached (its DMA refused) and its driver's attach
+  answers `NOT_PERMITTED`. Nothing watches between two such calls.
+- **A USB controller is held off only if the firmware has let it go**
+  (`share::usb_let_go`): an xHCI whose registers, read through its BAR below
+  4 GiB, show no firmware owner and no interrupt to the firmware enabled. Any
+  other USB controller, or one whose registers cannot be read so, refuses the
+  claim of its neighbour. A firmware with such an interrupt on the command
+  register would be raised by switching it off.
+- **No window on registers.** `DMA_MAP` and `DMA_ATTACH` refuse (`INVALID`) a
+  window over a memory BAR of the claimed function.
+- **Never measured, never attached** while held off: no BAR of another member
+  is sized, and none has an entry at the IOMMU.
+- **`PCI_INFO` with `which` 5** gives the group: its number, how many functions,
+  and by function number those held off and those claimed.
+- **`root`** takes such a function for `xhci` (`usbdisk` behind it: it reads and
+  writes reports, and is never a pool) and for `igb`. Its storage drivers ask
+  without `accept::SHARED` and are refused. No image claims both a USB
+  controller and a network function; where one does, USB is to be claimed first.
+
+`usbdisk` needs no exception in the kernel: a kernel with USB carries `xhci` and
+`usbdisk` alone, `usbdisk` holds no device and no DMA space, and the only write
+it can be built with is to the volume holding the report
+(`docs/design-usb.md` 10.2).
 
 ## 12. Stage 1 as built (2026-12-15)
 

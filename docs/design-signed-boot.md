@@ -77,7 +77,7 @@ the firmware refused the image.
 
 | Input | Read at | Covered | What someone who can write it gets |
 |---|---|---|---|
-| `NACRE.CFG` | `options.rs:91`, used at `iommu.rs:551` | **no**; closed by 2.4 | `trusted-dma=`: on a machine with no DMAR table, or for a device that no remapping unit of the table covers (`iommu/src/rule.rs:423`), the device is handed out with nothing confining its DMA. `hot-plug-ports=`: an endpoint behind a hot-plug slot is handed out. In the two restart-test kernels, also when services are killed (`kmain.rs:394`) |
+| `NACRE.CFG` | `options.rs:91`, used at `iommu.rs:551` | **no**; closed by 2.4 | `trusted-dma=`: on a machine with no DMAR table, or for a device that no remapping unit of the table covers (`iommu/src/rule.rs:423`), the device is handed out with nothing confining its DMA. `hot-plug-ports=`: an endpoint behind a hot-plug slot is handed out. In the two restart-test kernels, also when services are killed (`kmain.rs:394`). `shared-groups=off` only narrows, and compiled in it stands whatever a file says |
 | `BENCH-RUN.MRK` | `benchreport.rs:389` | no | Bench stick only. Planted: the bench does not run. Removed: it runs again, inside its window |
 | Saved reports in firmware variables | `varstore.rs:221` | no | Report and bench sticks only. A CRC, not a signature: a false report is written to the stick (below) |
 | Names of report files already there | `usbfile.rs`, `write_file` | no | Report sticks only: which number a new file gets, or that none is written |
@@ -152,7 +152,9 @@ was removed since the start) counts as on.
 
 **The options in the image** are the text of `NACRE_BOOT_OPTIONS` at build time,
 at most 1,024 bytes, read by the same parser. Where the file may be read and is
-there, it stands in place of them, even if it is empty.
+there, it stands in place of them, even if it is empty. One word is the
+exception: `shared-groups=off` compiled in stays in force whatever the file
+says (`docs/design-shared-groups.md` 6.5), since it only narrows.
 `scripts/laptop-stick.py` drops that variable, so that nothing left in a shell
 gets into a stick.
 

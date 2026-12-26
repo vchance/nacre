@@ -1,8 +1,8 @@
 # Handing out devices that share an isolation group
 
-Status: **G1 built**, 2026-12-25: the rule, the setting and the fuzz target are
-in the `iommu` crate (`iommu/src/share.rs`, `iommu/tests/share.rs`). The kernel
-does not use them: what it hands out has not changed. The owner's decisions of
+Status: **G1 and G2 built**, 2026-12-25: the rule in the `iommu` crate
+(`iommu/src/share.rs`) and the kernel that uses it (`docs/iommu.md` 11.10), in
+QEMU; nothing has run on hardware. The owner's decisions of
 the same day are in section 10, and sections 1, 4 to 6, 9 and 10 follow them.
 Written against `8097ae0` (`master`).
 
@@ -484,14 +484,13 @@ image is made by compiling the setting in and signing what comes out:
       cargo build --release -p kernel --target x86_64-unknown-uefi
 
 with the features the image needs, then signed as `docs/design-signed-boot.md`
-3 says. Two limits. `scripts/laptop-stick.py` drops `NACRE_BOOT_OPTIONS`, so it
-does not make a strict image as it stands. And with Secure Boot **off** a
-`NACRE.CFG` that lacks the word turns sharing back on; whoever writes that file
-can replace the kernel anyway.
+3 says. One limit: `scripts/laptop-stick.py` drops `NACRE_BOOT_OPTIONS`, so it
+does not make a strict image as it stands. **Compiled in, `off` stands** even
+where a `NACRE.CFG` without the word is read: the word only narrows. An options
+file that is cut short, or opened and not read, counts as `off` too.
 
-Whoever can write the file can now only narrow this rule, not widen it. G2 adds
-the line to the table of `docs/design-signed-boot.md` 2.3 and a case to
-`scripts/test-secure-boot.py`.
+Whoever can write the file can only narrow this rule, not widen it.
+`scripts/test-secure-boot.py` asks for both.
 
 ## 7. Where it helps
 
@@ -606,13 +605,18 @@ Sizes are code + tests, in lines.
 |---|---|---|---|
 | G0 | The repair of 4.5 (built). The hardware report prints each group, its members' switches and capabilities, and the row of 5.2 that applies (not built) | 180 + 160 | One read-only boot of the laptop answers several questions of 7.1 |
 | G1 | **Built.** The rule, the setting and the fuzz target in the `iommu` crate | 450 + 900 | The table can be reviewed and attacked before it decides anything |
-| G2 | The kernel: 9.1; `root`'s policy; the QEMU lines of 8.2 | 300 + 350 | Model (b) works, in QEMU |
+| G2 | **Built.** The kernel: 9.1; `root`'s policy; the QEMU lines of 8.2 | 300 + 350 | Model (b) works, in QEMU |
 | G3 | A laptop stick that claims `00:14.0`, holds the siblings off, reads the controller's fixed registers and lets go. No DMA | 150 + 60 | Shows that real siblings take the switches |
 | G4 | The experiment of 8.3 with the USB driver running | small | Evidence on the main assumption |
 | G5 | Model (c): two members, two programs. Not decided to build | 120 + 200 | USB and Wi-Fi together, once there is Wi-Fi |
 | G6 | No holding off where ACS does it: every function of a card has the capability, and its redirects are on or declared absent, behind a port with ACS. And a port that shares its device with *empty* ports, which are held off: the card reader | 150 + 250 | Narrower than sharing; helps server cards |
 
-### 9.1 What G2 needs
+### 9.1 What G2 needed
+
+Built, with three things added: the claim is refused where a USB controller to
+be held off may still be the firmware's (`docs/iommu.md` 11.10); a function
+that changed since its claim is refused at the attach instead of stopping the
+kernel; a released function stays spent, so its siblings stay off.
 
 **ABI**, checked against `abi/src/lib.rs` on 2026-12-25 (version 4.2):
 
