@@ -371,6 +371,8 @@ fn leave(number: u8, port: &mut Port, sink: &mut impl FnMut(PortEvent)) {
 
 fn fail(number: u8, port: &mut Port, fault: PortFault, sink: &mut impl FnMut(PortEvent)) {
     port.phase = Phase::Failed;
+    // A port given up keeps no connection for later: what comes back is new.
+    port.kept = false;
     sink(PortEvent::Failed {
         port: number,
         fault,
@@ -505,6 +507,11 @@ fn look(
             port.phase = Phase::Recovering(now.saturating_add(RESET_NS), 1);
         }
         return;
+    }
+    // Nothing there and nothing wrong: what is connected later is another
+    // device, whatever a warm reset had kept.
+    if !connected {
+        port.kept = false;
     }
     // Left, or left and came back between two looks: another device.
     if (!connected || changes & PORT_CSC != 0)

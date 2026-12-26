@@ -1760,3 +1760,68 @@ fn a_link_that_never_holds_is_bounded() {
     assert!(rig.bus.port_is_off(SS), "{:?}", rig.events);
     assert_eq!(rig.bus.connections(SS), 1);
 }
+
+#[test]
+fn a_stick_after_a_link_that_died_is_another_connection() {
+    let mut rig = rig();
+    rig.fake.attach(SS, stick_super());
+    rig.run(3 * SEC);
+    let at = usize::from(SS) - 1;
+    let connections = rig.bus.connections(SS);
+    // Every warm reset fails, and then the stick is taken out.
+    rig.fake.ports[at].broken = true;
+    rig.fake.link_error(SS);
+    rig.run(5 * SEC);
+    rig.fake.pull(SS);
+    rig.run(10 * SEC);
+    rig.fake.ports[at].broken = false;
+    rig.fake.ports[at].inactive = false;
+    rig.fake.attach(SS, stick_super());
+    rig.run(3 * SEC);
+    assert_eq!(rig.bus.connections(SS), connections + 1);
+}
+
+#[test]
+fn a_new_stick_turns_on_a_port_that_was_off_over_a_dead_link() {
+    let mut rig = rig();
+    rig.fake.attach(SS, stick_super());
+    rig.run(3 * SEC);
+    let at = usize::from(SS) - 1;
+    rig.fake.ports[at].broken = true;
+    rig.fake.link_error(SS);
+    rig.run(5 * SEC);
+    assert!(rig.bus.port_off(&mut rig.fake, SS));
+    rig.fake.pull(SS);
+    rig.run(10 * SEC);
+    rig.fake.ports[at].broken = false;
+    rig.fake.ports[at].inactive = false;
+    rig.fake.attach(SS, stick_super());
+    rig.run(5 * SEC);
+    assert!(!rig.bus.port_is_off(SS), "{:?}", rig.events);
+    assert_eq!(rig.bus.devices().count(), 1);
+}
+
+/// What the report waits for: a device that answers nothing holds up the
+/// others, and the bus says where it is.
+#[test]
+fn a_mute_device_is_said_to_be_listed_while_another_waits() {
+    let mut rig = rig();
+    let mut mute = stick_high();
+    mute.silent.insert((0x80, 6));
+    rig.fake.attach(HS, mute);
+    rig.fake.attach(SS, stick_super());
+    let mut waited = false;
+    for _ in 0..600 {
+        rig.run(100 * MS);
+        let listed = rig.bus.devices().any(|(id, _)| id.port == SS);
+        if !listed && rig.bus.listing_port().is_some() {
+            waited = true;
+        }
+        if listed && waited {
+            break;
+        }
+    }
+    assert!(waited && rig.bus.devices().any(|(id, _)| id.port == SS), "{:?}", rig.events);
+    rig.run(60 * SEC);
+    assert_eq!(rig.bus.listing_port(), None, "{:?}", rig.events);
+}

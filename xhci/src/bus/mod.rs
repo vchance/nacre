@@ -703,6 +703,13 @@ impl<'s> Bus<'s> {
         true
     }
 
+    /// The port whose device is being listed, or the next that waits to be;
+    /// `None` when nothing is left to list.
+    pub fn listing_port(&self) -> Option<u8> {
+        let current = self.store.work.current_port();
+        current.or_else(|| self.wanting().map(|at| at as u8 + 1))
+    }
+
     /// Whether a port is off, from 1.
     pub fn port_is_off(&self, port: u8) -> bool {
         port.checked_sub(1)
