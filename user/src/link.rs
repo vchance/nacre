@@ -315,7 +315,8 @@ pub mod usb {
     /// (word 2) and, in word 0, the ports that are turned off (bit `p - 1`
     /// for port `p`, the first 64) when there is no such record. An `xhci`
     /// that is about to end because slots could not be disabled says those
-    /// devices' ports in word 1, in the same way.
+    /// devices' ports in word 1, in the same way. Word 3 is the port whose
+    /// device is being listed or waits to be, or 0.
     pub const LIST: u32 = 1;
     /// `STATS`, unbadged: answered `OK` with what `xhci` has done since it
     /// started: word 0 the times it woke, word 1 the nanoseconds it was

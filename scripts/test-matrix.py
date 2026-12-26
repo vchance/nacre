@@ -153,6 +153,9 @@ def build_usb():
                     "--features", "usb-restart-test", "--target-dir", USB_RESTART_TARGET], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "usb-report", "--target-dir", USB_LOOK_TARGET], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                    "--features", "usb-report", "--target-dir", USB_SHORT_TARGET], cwd=ROOT, check=True,
+                   env=dict(os.environ, NACRE_TEST_USB_REPORT_SHORT="1"))
 
 
 # The same with the restart test's hooks and the boot options as an image
@@ -642,6 +645,8 @@ def make_stick(kernel=None, stick=None, options=None):
     # a `WRITE` to a stick.
     if USB_STOR_WRITE_MARK in data and kernel != USBWRITE_KERNEL:
         raise SystemExit(f"{kernel} can write a USB stick")
+    if USB_STOR_WRITE_MARK not in data and kernel == USBWRITE_KERNEL:
+        raise SystemExit(f"{kernel} lacks the mark of the code that writes: its absence elsewhere proves nothing")
     os.makedirs(OUT, exist_ok=True)
     disk = gpt_disk(fat32_volume(data, SECTORS - FIRST_LBA - 33 - 1, options))
     with open(stick, "wb") as f:
@@ -2810,20 +2815,33 @@ def laptop_stick_test():
     return module
 
 
+# The report kernel whose whole report is taken not to fit the firmware's
+# variables.
+USB_SHORT_TARGET = os.path.join(ROOT, "target", "usb-report-short")
+USB_SHORT_KERNEL = os.path.join(USB_SHORT_TARGET, "x86_64-unknown-uefi", "debug", "kernel.efi")
+# The lines whose report is written to the boot stick, at a second boot.
+USB_LOOK_WRITTEN = ("file", "short")
+
+
 def usb_look_machine(what, note, model="qemu-xhci"):
     """A boot of the `usb-report` kernel with an ordinary image, a file, on the
     second connector of the controller of `model` at 00:03.0; the boot stick is
     on the other controller."""
     machine = usb_disk_machine(f"x86-usb-report-{what}", model, note)
     machine["command"] = [a.replace("snapshot=on,file=" + usb_file(STICK), "file=" + usb_file(STICK))
-                          if what == "file" else a for a in machine["command"]]
+                          if what in USB_LOOK_WRITTEN else a for a in machine["command"]]
+    if what == "refused":
+        # The controller at 00:03.0 is one function of two, as the one of a
+        # laptop's chipset is: the kernel refuses it.
+        machine["command"] = [a.replace(f"{model},id=usb,addr=3", f"{model},id=usb,addr=3.0,multifunction=on")
+                              for a in machine["command"]] + ["-device", "e1000,addr=3.1"]
     machine.update(runner=run_usb_look, what=what)
     return machine
 
 
 def usb_look_image(what, path):
     """The stick of a line, written to `path`."""
-    if what in ("gpt", "nec", "bad", "file", "hub"):
+    if what in ("gpt", "nec", "bad", "file", "hub", "refused", "short", "odd"):
         disk = gpt_disk(fat32_volume(b"nacre" * 100, SECTORS - FIRST_LBA - GPT_ENTRY_SECTORS - 2))
     elif what == "floppy":
         disk = usb_volume({"SECRET.TXT": b"a name that no report has\n"})
@@ -2846,13 +2864,14 @@ def run_usb_look(machine, name, log, timeout):
     for old in (capture, image, image + ".bad"):
         with contextlib.suppress(FileNotFoundError):
             os.remove(old)
-    make_stick(USB_LOOK_KERNEL, boot)
-    with open(USB_LOOK_KERNEL, "rb") as f:
+    built = USB_SHORT_KERNEL if what == "short" else USB_LOOK_KERNEL
+    make_stick(built, boot)
+    with open(built, "rb") as f:
         kernel = f.read()
     problems += [f"the report kernel holds {mark!r}" for mark in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK)
                  if mark in kernel]
     command = [a.replace(usb_file(STICK), boot) for a in machine["command"]]
-    if what == "file":
+    if what in USB_LOOK_WRITTEN:
         # The report is written at the second boot: the machine may restart,
         # and keeps the firmware's variables.
         command.remove("-no-reboot")
@@ -2874,6 +2893,12 @@ def run_usb_look(machine, name, log, timeout):
     device = f"usb-storage,id=s1,drive=disk,bus=usb.0,pcap={capture}"
     if what == "empty":
         device += ",logical_block_size=4096,physical_block_size=4096"
+    if what == "odd":
+        device += ",logical_block_size=2048,physical_block_size=2048"
+    if what == "floppy":
+        # A second stick, on the first connector.
+        command += ["-blockdev", "driver=null-co,node-name=second,size=1048576,read-zeroes=on",
+                    "-device", "usb-storage,id=s2,drive=second,bus=usb.0,port=1"]
     if what == "hub":
         command += ["-device", "usb-hub,id=h1,bus=usb.0,port=2", "-device", device + ",port=2.1"]
     elif what != "none":
@@ -2899,11 +2924,13 @@ def run_usb_look(machine, name, log, timeout):
                 time.sleep(1)
                 monitor.command("device_del s1")
             until(r"^==== usb report ends ====$")
-            if what == "file":
+            if what in USB_LOOK_WRITTEN:
                 until(r"written: USBREPORT-")
             text = log_text(log)
             report = text[text.find("==== usb report begins ===="):text.find("==== usb report ends ====")]
-            wanted = ["nacre USB report", "xHCI 1.00", "no Legacy Support", "report: end", "\ndone"]
+            # Both controllers are looked at, the boot stick's too.
+            wanted = ["nacre USB report", "xHCI 1.00", "no Legacy Support", "report: end", "\ndone",
+                      "controller 00:04.0: claimed", "0 DMA faults counted"]
             if what != "nec":
                 wanted.append("id 1b36:000d")
             blocks = f"a disk of {USB_LOOK_BYTES // 512} blocks of 512 bytes (64 MiB)"
@@ -2912,20 +2939,32 @@ def run_usb_look(machine, name, log, timeout):
                         "KiB of the first 65536 KiB", "0 errors", "read twice are the same"],
                 "nec": [blocks, "id 1033:0194", "partition table: GPT, 1 partitions", "read twice are the same"],
                 "floppy": ["a disk of", "FAT32 volume: the whole disk, without a partition table",
-                           "read twice are the same"],
+                           "read twice are the same", "port 1: a disk of 2048 blocks of 512 bytes"],
                 "empty": [f"a disk of {USB_LOOK_BYTES // 4096} blocks of 4096 bytes (64 MiB)",
                           "partition table: none", "FAT32 volume: none found", "read twice are the same"],
-                "none": ["no stick and no other device is connected"],
-                "hub": ["a hub: hubs are not supported", "no stick (no mass storage device) is connected"],
+                "none": ["no stick and no other device is connected to this controller"],
+                "hub": ["a hub: hubs are not supported",
+                        "no stick (no mass storage device) is connected to this controller"],
+                "refused": ["USB controller 00:03.0 id 1b36:000d: REFUSED by the kernel: it is one function of "
+                            "several in its device, which may reach each other (reason 4)",
+                            "USB controller 00:04.0 id 1b36:000d: handed out, confined"],
+                "odd": ["the stick did not start", "no stick with a disk that can be read on this controller"],
                 "bad": [blocks, "reading failed: the stick reported an error in blocks", "1 errors",
                         "read twice are the same"],
                 "pull": ["a disk of 2097152 blocks", "the timed read stopped: the disk is gone",
                          "the second reading was not compared: the disk is gone"],
                 "file": [blocks, "read twice are the same"],
+                "short": ["controller 00:03.0: claimed", "port 2: a disk of",
+                          "FAT32 volume: a GPT partition"],
             }[what]
+            if what == "short":
+                wanted = [w for w in wanted if w not in ("xHCI 1.00", "no Legacy Support", "0 DMA faults counted",
+                                                         "id 1b36:000d")]
             problems += [f"no '{w}' in the report" for w in wanted if w not in report]
             if re.search(r"SECRET|serial number [0-9]", report):
                 problems.append("the report names a file or a serial number")
+            if what == "short" and "usb report: SHORTENED to" not in text:
+                problems.append("the report was not shortened")
             if "NOT SAVED" in text:
                 problems.append("the report was not saved")
             # The read goes on past the bad sector, at 2.5 MiB of the stick.
@@ -2942,16 +2981,20 @@ def run_usb_look(machine, name, log, timeout):
         finally:
             process.kill()
             process.wait()
-    if what == "file":
+    if what in USB_LOOK_WRITTEN:
         files = {n: c for n, c in laptop_stick_test().files_in_root(boot).items() if n.startswith("USBREPORT-")}
         if len(files) != 1 or b"report: end" not in next(iter(files.values()), b""):
             problems.append(f"no one report on the boot stick: {list(files)}")
-    if what not in ("none",):
+        elif what == "short":
+            content = next(iter(files.values()))
+            if len(content) > 2048 or b"SHORTENED" not in content or b"\ndone" not in content:
+                problems.append(f"the report on the stick is not the short one: {len(content)} bytes")
+    if what not in ("none", "refused"):
         try:
             sent = set(usb_commands(capture))
             if sent - USB_COMMANDS:
                 problems.append(f"commands to the stick: {sorted(sent)}")
-            if what != "hub" and 0x28 not in sent:
+            if what not in ("hub", "odd") and 0x28 not in sent:
                 problems.append("nothing was read")
         except OSError as error:
             problems.append(f"no capture: {error}")
@@ -6189,6 +6232,9 @@ def main():
                   usb_look_machine("bad", "a stick with a sector that cannot be read"),
                   usb_look_machine("pull", "a stick pulled while it is read"),
                   usb_look_machine("file", "the report written to the boot stick at the next boot"),
+                  usb_look_machine("refused", "a controller the kernel refuses, said with its reason"),
+                  usb_look_machine("odd", "a stick that cannot be served, said in the report"),
+                  usb_look_machine("short", "a short report where the whole one does not fit"),
                   usb_write_machine("x86-usb-write", "write", "one client writes a stick, another may not; the image compared"),
                   usb_write_machine("x86-usb-write-protect", "protect", "a write-protected stick"),
                   usb_write_machine("x86-usb-write-unsigned", "unsigned",

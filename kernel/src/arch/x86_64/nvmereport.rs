@@ -175,6 +175,56 @@ fn text_of(bytes: &[u8]) -> &str {
 static FILE: RawCell<[u8; FILE_MOST]> = RawCell::new([0; FILE_MOST]);
 static BACK: RawCell<[u8; FILE_MOST]> = RawCell::new([0; FILE_MOST]);
 
+/// The most of a USB report that is saved where the whole one does not fit.
+const SHORT_MOST: usize = 2048;
+/// A test's build: the whole USB report is taken not to fit.
+const FORCE_SHORT: bool = option_env!("NACRE_TEST_USB_REPORT_SHORT").is_some();
+static SHORT: RawCell<[u8; SHORT_MOST]> = RawCell::new([0; SHORT_MOST]);
+
+/// How much a line of the USB report matters, 0 the most; `None`: the short
+/// report does without it.
+fn rank(line: &str) -> Option<usize> {
+    let has = |words: &[&str]| words.iter().any(|w| line.contains(w));
+    let starts = |words: &[&str]| words.iter().any(|w| line.starts_with(w));
+    if has(&["controller", "REFUSED", "stopped", "gave up", "did not start", "done"]) {
+        Some(0)
+    } else if starts(&["port ", "no ", "not looked", "still ", "more than"]) {
+        Some(1)
+    } else if starts(&["FAT32", "partition table", "read ", "the first ", "THE FIRST"]) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// The lines of `text`'s USB part that matter most, in their order, as many as
+/// fit in [`SHORT_MOST`] bytes.
+fn shorten<'a>(text: &str, why: &str, into: &'a mut [u8]) -> &'a [u8] {
+    const END: &str = "report: end\n";
+    let lines = || text.lines().skip_while(|l| *l != "== USB ==").skip(1).take(256);
+    let mut out = Text { bytes: into, length: 0, cut: false };
+    let _ = writeln!(out, "nacre USB report, revision {REV}, SHORTENED: the whole one could not be saved ({why}).");
+    let mut kept = [false; 256];
+    // With the line ends, which are two bytes in the file.
+    let mut used = out.length + END.len() + 1;
+    for class in 0..3 {
+        for (n, line) in lines().enumerate() {
+            if rank(line) == Some(class) && used + line.len() + 2 <= SHORT_MOST {
+                used += line.len() + 2;
+                kept[n] = true;
+            }
+        }
+    }
+    for (n, line) in lines().enumerate() {
+        if kept[n] {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    let _ = out.write_str(END);
+    let length = out.length;
+    &into[..length]
+}
+
 /// Shows `text` a screenful at a time, each page for `PAGE_NS` through `wait`,
 /// once. The last page stays up until `wait` returns for it too.
 fn show(text: &str, banner: fmt::Arguments<'_>, wait: &mut dyn FnMut(u64)) {
@@ -254,7 +304,7 @@ pub fn finish() {
     let _ = writeln!(Console, "==== {name} report ends ====");
     if USB && !FROM_USB.load(Acquire) {
         loop {
-            show(text, format_args!("NOT WRITTEN: this was not loaded from a USB device. Photograph every page; they repeat."), &mut spin);
+            show(text, format_args!("NOT WRITTEN: this was not loaded from a USB device, so there is nowhere to write it."), &mut spin);
         }
     }
     if !touched {
@@ -270,8 +320,26 @@ pub fn finish() {
     }
     // SAFETY: one core; only here.
     let back = unsafe { &mut *BACK.get() };
-    match varstore::save(KIND.prefix, KIND.magic, file, CHUNKS, back) {
-        Ok(()) if !cut => {
+    let mut saved = varstore::save(KIND.prefix, KIND.magic, file, CHUNKS, back);
+    let mut lost = cut;
+    // The USB report is saved in short rather than not at all.
+    if USB {
+        if FORCE_SHORT {
+            saved = Err("too little free variable storage, a test's");
+        }
+        if lost || saved.is_err() {
+            let why = saved.err().unwrap_or("the report was cut short");
+            // SAFETY: one core; only here.
+            let short = shorten(text, why, unsafe { &mut *SHORT.get() });
+            saved = varstore::save(KIND.prefix, KIND.magic, short, CHUNKS, back);
+            if saved.is_ok() {
+                lost = false;
+                let _ = writeln!(Console, "{name} report: SHORTENED to {} bytes ({why})", short.len());
+            }
+        }
+    }
+    match saved {
+        Ok(()) if !lost => {
             let _ = writeln!(Console, "{name} report: SAVED in firmware memory; restarting after the pages");
             show(
                 text,
@@ -284,7 +352,11 @@ pub fn finish() {
             let why = saved.err().unwrap_or("the report was cut short");
             let _ = writeln!(Console, "{name} report: NOT SAVED ({why})");
             loop {
-                show(text, format_args!("NOT SAVED: photograph every page; they repeat. Hold the power button to stop."), &mut spin);
+                if USB {
+                    show(text, format_args!("NOT SAVED ({why}): the report is only on this screen; the pages repeat. Hold the power button to stop."), &mut spin);
+                } else {
+                    show(text, format_args!("NOT SAVED: photograph every page; they repeat. Hold the power button to stop."), &mut spin);
+                }
             }
         }
     }

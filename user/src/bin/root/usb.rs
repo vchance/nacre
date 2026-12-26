@@ -62,22 +62,48 @@ struct Lists {
     read: [[u64; 4]; RECORDS],
 }
 
+/// Whether a controller with this mark is one to drive: confined, and not
+/// trusted in place of that.
+fn confined(quality: u64) -> bool {
+    quality & TRUSTED == 0 && quality & CONFINED != 0
+}
+
+/// A controller this task has claimed.
+struct Claimed {
+    function: u64,
+    memory: u64,
+    pages: usize,
+    #[cfg_attr(not(feature = "usb-report"), allow(dead_code))]
+    address: u32,
+}
+
 /// The first controller that the rule hands out, confined.
+#[cfg(not(feature = "usb-report"))]
 fn claim(control: u64) -> Result<(u64, u64, usize), &'static str> {
-    let mut index = 0;
+    let c = claim_next(control, &mut 0)?.ok_or("no USB controller that may be handed out")?;
+    Ok((c.function, c.memory, c.pages))
+}
+
+/// The next controller to claim at or after the `from`-th function, and
+/// `from` moved past it; `None` if there is none.
+fn claim_next(control: u64, from: &mut usize) -> Result<Option<Claimed>, &'static str> {
     loop {
-        let function = user::pci_info(control, index, 0)
-            .map_err(|_| "no device control")?
-            .ok_or("no USB controller that may be handed out")?;
-        let at = index;
-        index += 1;
+        let at = *from;
+        let Some(function) = user::pci_info(control, at, 0).map_err(|_| "no device control")? else {
+            return Ok(None);
+        };
+        *from += 1;
         if function.class != CLASS {
             continue;
         }
         let a = function.address;
         let (bus, device, number) = (a >> 8 & 0xff, a >> 3 & 31, a & 7);
         let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
-        if mark & TRUSTED != 0 || mark & CONFINED == 0 {
+        if function.reason != 0 {
+            println!("root: usb: controller {bus:02x}:{device:02x}.{number} is refused by the kernel; left alone");
+            continue;
+        }
+        if !confined(mark) {
             println!("root: usb: controller {bus:02x}:{device:02x}.{number} is not confined; left alone");
             continue;
         }
@@ -104,12 +130,12 @@ fn claim(control: u64) -> Result<(u64, u64, usize), &'static str> {
                 function.device,
                 pages * 4
             );
-            Ok((function_cap, memory, pages))
+            Ok(Claimed { function: function_cap, memory, pages, address: a })
         })();
         if handed.is_err() {
             let _ = delete(function_cap);
         }
-        return handed;
+        return handed.map(Some);
     }
 }
 

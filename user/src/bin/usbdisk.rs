@@ -47,6 +47,16 @@ use user::{
 
 user::program!(main);
 
+/// A line for the report of the kernel `usb-report`, which keeps those that
+/// begin with `usbr: `; nothing in any other kernel.
+macro_rules! report {
+    ($($text:tt)*) => {
+        if cfg!(feature = "usb-report") {
+            println!("usbr: {}", format_args!($($text)*));
+        }
+    };
+}
+
 const PAGE: usize = 4096;
 /// Where the ring, the two pools, the bounce buffer and the clients' buffers
 /// are mapped.
@@ -496,6 +506,7 @@ fn main(argument: usize) {
         }
         Err(Stop::Failed(what)) => {
             println!("usbdisk: {what}");
+            report!("the stick's driver gave up: {what}");
             report(link::disk::FAILED, [0; 4]);
         }
     }
@@ -579,6 +590,7 @@ fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
             }
             Err(error) => {
                 println!("usbdisk: the stick did not start: {error:?}");
+                report!("the stick did not start: {error:?}");
                 return Err(Stop::Failed("no disk"));
             }
         }

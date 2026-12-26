@@ -321,7 +321,9 @@ impl Held<'_> {
     /// `xhci` is about to end because slots of these ports' devices could not
     /// be disabled: counted against each port, which after the limit the next
     /// instance is told to keep off.
-    fn count_lost(&mut self, ports: u64) {
+    /// Counts a lost slot against each of `ports`; returns those turned off.
+    fn count_lost(&mut self, ports: u64) -> u64 {
+        let mut turned_off = 0;
         for port in (1..=64u8).filter(|&p| ports & 1 << (p - 1) != 0) {
             println!("root: usb: port {port}: xhci could not disable its device's slot");
             if self.lost.lost(port, clock()) {
@@ -329,9 +331,10 @@ impl Held<'_> {
                     "root: usb: port {port}: turned off: its device's slot could not be disabled too often; take \
                      the device out, wait a few seconds and put it back to try again"
                 );
-                self.off |= 1 << (port - 1);
+                turned_off |= 1 << (port - 1);
             }
         }
+        turned_off
     }
 
     /// Follows one instance until it is to be ended. An `Err` is a test that
@@ -366,6 +369,7 @@ impl Held<'_> {
         let mut listed = List { lists, count: 0, since: clock(), lines: 0, off: self.off, lost: 0 };
         // Whether this instance's lost slots have been counted.
         let mut counted_lost = false;
+        let mut turned_off = 0;
         // When the list is next read without a signal.
         let mut quiet_at = clock().saturating_add(FIRST_NS);
         // Whether the last reading was of one list; and, while the idleness of
@@ -439,12 +443,14 @@ impl Held<'_> {
                     self.xhci_policy.ready(0, clock());
                 }
                 if whole {
-                    self.off = listed.off;
                     if listed.lost != 0 && !counted_lost {
                         counted_lost = true;
-                        self.count_lost(listed.lost);
-                        listed.off = self.off;
+                        turned_off = self.count_lost(listed.lost);
                     }
+                    // What this program turned off for this instance stays,
+                    // whatever `xhci` says of it.
+                    listed.off |= turned_off;
+                    self.off = listed.off;
                     let records = &listed.lists.printed[..listed.count];
                     let generation = match disk {
                         Disk::Running(running) => Some(running.generation),

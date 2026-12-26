@@ -94,6 +94,7 @@ fn main(argument: usize) {
     }
     if let Err(what) = run(argument) {
         println!("xhci: {what}");
+        report!("the controller's driver gave up: {what}");
     }
 }
 
@@ -432,6 +433,7 @@ struct Stats {
 fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, space: u64) -> Result<(), &'static str> {
     let controller = start(machine, caps, reset, SHARED_IOVA, MAX_DEVICES as u8).map_err(|why| {
         println!("xhci: the start: {why:?}");
+        report!("the controller did not start: {why:?}");
         "the controller did not start"
     })?;
     let mut bus = Bus::new(controller, store, Named::default()).map_err(|_| "the memory is not below 4 GiB")?;
@@ -492,6 +494,7 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
                 Ok(again) => again,
                 Err(dead) => {
                     println!("xhci: the controller is given up: {dead:?}");
+                    report!("the controller is given up: {dead:?}");
                     return give_up(bus, machine, caps, &mut sessions);
                 }
             };
@@ -500,6 +503,7 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
             // task is told the port, to count it, and then this program ends.
             if ending.is_none() && bus.quarantined() != 0 {
                 println!("xhci: a slot could not be disabled; ending, to have the controller reset");
+                report!("the controller's driver ends: a slot could not be disabled");
                 ending = Some(clock().saturating_add(LOST_NS));
                 changed = true;
             }
@@ -690,7 +694,8 @@ fn answer_calls(
                 None => {
                     let off = (1..=64u8).filter(|&p| bus.port_is_off(p)).fold(0u64, |m, p| m | 1 << (p - 1));
                     asked.lost_told = bus.quarantined() != 0;
-                    Message::new(END, [off, bus.quarantined(), sequence, 0])
+                    let busy = bus.listing_port().map_or(0, u64::from);
+                    Message::new(END, [off, bus.quarantined(), sequence, busy])
                 }
             },
             (0, STATS) => {
