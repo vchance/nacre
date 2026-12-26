@@ -26,6 +26,10 @@ use user::{
 use super::super::{give, start_on_kept, Boot};
 use super::Xhci;
 
+#[cfg(feature = "usb-write-test")]
+#[path = "usbwrite.rs"]
+mod write;
+
 /// The controller's port whose stick is bound: the SuperSpeed port of the
 /// second connector. A stick on any other port is listed and never driven.
 pub(super) const DISK_PORT: u8 = 2;
@@ -86,6 +90,9 @@ pub(super) struct Running {
     other: u64,
     large: u64,
     supervisor: u64,
+    /// The write build's: the client that may write.
+    #[cfg(feature = "usb-write-test")]
+    writer: u64,
     pub blocks: u64,
     pub block_size: u64,
 }
@@ -206,16 +213,29 @@ pub(super) enum Begun {
     Failed,
 }
 
+/// The clients of a driver whose capabilities are made, beside the first. The
+/// root task's slots are few (32), so a driver gets only those it is used with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Clients {
+    /// The first alone: a supervised driver.
+    One,
+    /// With the read test's other clients, which there is no room for beside a
+    /// restart test.
+    Read,
+    /// With the one that may write.
+    #[cfg(feature = "usb-write-test")]
+    Writer,
+}
+
 /// Binds `record`'s interface and starts `usbdisk` on it, with `flags` in its
-/// argument. `others`: with the capabilities of the test's other clients, which
-/// the root task's few slots have no room for beside a restart test.
+/// argument.
 pub(super) fn begin(
     boot: &Boot,
     xhci: &Xhci,
     record: &Record,
     badge: u64,
     flags: u64,
-    others: bool,
+    others: Clients,
 ) -> Result<Begun, &'static str> {
     let device = u64::from(record.port) | u64::from(record.generation) << 32;
     let answered = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
@@ -233,10 +253,12 @@ pub(super) fn begin(
     let badged = |badge| derive(clients, SEND | GRANT, badge).map_err(|_| "could not badge the disk");
     let client = badged(CLIENT)?;
     let none = u64::from(user::NO_SLOT);
-    let other_badged = |badge| if others { badged(badge) } else { Ok(none) };
+    let other_badged = |badge| if others == Clients::Read { badged(badge) } else { Ok(none) };
     let other = other_badged(OTHER)?;
     let large = other_badged(LARGE)?;
     let supervisor = other_badged(nacre_blk::SHUTDOWN_BADGE)?;
+    #[cfg(feature = "usb-write-test")]
+    let writer = if others == Clients::Writer { badged(nacre_blk::WRITER_BADGE)? } else { none };
     let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
     let doorbell = derive(xhci.bell, SIGNAL, doorbell_bit(place)).map_err(|_| "no doorbell")?;
     let gives = [
@@ -270,6 +292,8 @@ pub(super) fn begin(
         other,
         large,
         supervisor,
+        #[cfg(feature = "usb-write-test")]
+        writer,
         blocks: 0,
         block_size: 0,
     };
@@ -346,8 +370,8 @@ enum Served {
 }
 
 /// [`begin`], and waits for the report.
-fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64) -> Result<Served, &'static str> {
-    let mut starting = match begin(boot, xhci, record, badge, 0, true)? {
+fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64, clients: Clients) -> Result<Served, &'static str> {
+    let mut starting = match begin(boot, xhci, record, badge, 0, clients)? {
         Begun::Starting(starting) => starting,
         Begun::Again => return Ok(Served::Again),
         Begun::Gone => return Ok(Served::Gone),
@@ -379,12 +403,17 @@ fn serve(boot: &Boot, xhci: &Xhci, record: &Record, badge: u64) -> Result<Served
 
 /// [`serve`], asking again with back-off while told to. Also says how often it
 /// asked.
-fn serve_patiently(boot: &Boot, xhci: &Xhci, mut badge: u64) -> Result<(Option<Running>, u32), &'static str> {
+fn serve_patiently(
+    boot: &Boot,
+    xhci: &Xhci,
+    mut badge: u64,
+    clients: Clients,
+) -> Result<(Option<Running>, u32), &'static str> {
     let mut wait = BACK_OFF_NS;
     for tries in 1..=TRIES {
         // The list again: a device that was reset has a new generation.
         if let Some(record) = stick(xhci)? {
-            match serve(boot, xhci, &record, badge)? {
+            match serve(boot, xhci, &record, badge, clients)? {
                 Served::Running(running) => return Ok((Some(running), tries)),
                 Served::Gone | Served::Refused => return Ok((None, tries)),
                 Served::Empty => {
@@ -432,6 +461,10 @@ pub(super) fn end(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
 /// Ends a `usbdisk` whose `xhci` is gone: nothing to unbind.
 pub(super) fn reap(running: Running) -> Result<(), &'static str> {
     destroy(running.budget).map_err(|_| "could not destroy usbdisk's budget")?;
+    #[cfg(feature = "usb-write-test")]
+    if running.writer != u64::from(user::NO_SLOT) {
+        delete(running.writer).map_err(|_| "could not delete")?;
+    }
     let Running { domain, budget, client, other, large, supervisor, .. } = running;
     let made = [domain, budget, client, other, large, supervisor];
     for slot in made.into_iter().filter(|&slot| slot != u64::from(user::NO_SLOT)) {
@@ -952,7 +985,7 @@ fn tests(boot: &Boot, xhci: &Xhci, buffers: [u64; 3], left: &mut Option<Running>
     if let Some(record) = stick(xhci)? {
         refusals(xhci, &record, badge - 0x100)?;
     }
-    let (served, _) = serve_patiently(boot, xhci, badge)?;
+    let (served, _) = serve_patiently(boot, xhci, badge, Clients::Read)?;
     let Some(served) = served else {
         return Ok(());
     };
@@ -971,7 +1004,12 @@ fn tests(boot: &Boot, xhci: &Xhci, buffers: [u64; 3], left: &mut Option<Running>
     if let Some(running) = left.take() {
         end(xhci, running)?;
     }
-    let (again, tries) = serve_patiently(boot, xhci, badge + 0x100)?;
+    // In the write test the second driver is the one that is written to.
+    #[cfg(not(feature = "usb-write-test"))]
+    let clients = Clients::Read;
+    #[cfg(feature = "usb-write-test")]
+    let clients = Clients::Writer;
+    let (again, tries) = serve_patiently(boot, xhci, badge + 0x100, clients)?;
     let Some(again) = again else {
         return Err("the stick was not there for a second driver");
     };
@@ -983,6 +1021,10 @@ fn tests(boot: &Boot, xhci: &Xhci, buffers: [u64; 3], left: &mut Option<Running>
         "the second driver's read",
     )?;
     println!("root: usbdisk: a second driver was told to ask again ({tries} tries), and reads the reset stick");
+    // After every read check: one that failed has returned, and nothing is
+    // written.
+    #[cfg(feature = "usb-write-test")]
+    write::run(again, big)?;
     println!("root: usbdisk: done");
     Ok(())
 }

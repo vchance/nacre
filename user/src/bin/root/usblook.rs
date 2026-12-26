@@ -246,7 +246,7 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, mut badge: u64, deadline: u6
     let mut record = *record;
     for _ in 0..TRIES {
         badge += 1;
-        let mut starting = match disk::begin(boot, xhci, &record, badge, 0, false)? {
+        let mut starting = match disk::begin(boot, xhci, &record, badge, 0, disk::Clients::One)? {
             Begun::Starting(starting) => starting,
             Begun::Again => {
                 disk::sleep(1_000_000_000);

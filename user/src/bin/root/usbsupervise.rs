@@ -548,7 +548,7 @@ impl Held<'_> {
                     self.badge += 1;
                     let flags = self.test.as_mut().map_or(0, Test::disk_flags);
                     self.stick.started();
-                    match disk::begin(self.boot, xhci, &stick, self.badge, flags, false)? {
+                    match disk::begin(self.boot, xhci, &stick, self.badge, flags, disk::Clients::One)? {
                         disk::Begun::Starting(starting) => {
                             domain_notify(starting.running.domain, note, BIT_DISK)
                                 .map_err(|_| "could not ask to be told of usbdisk's end")?;

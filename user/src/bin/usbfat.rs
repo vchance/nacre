@@ -5,6 +5,11 @@
 //! block session. Slot 1 receives `REPORT` (`nacre_report`): root and programs
 //! send a report, and it becomes a new file on the one FAT32 volume that has
 //! `NACRE.RPT` in its root. It holds no device and no DMA space.
+//!
+//! On a USB stick (stage U8's join): after a call that timed out, the buffer of the
+//! session is not touched until a new `OPEN` succeeded, for the driver may still be
+//! copying; and the 45 s a call is waited for cover the calls queued before it, so
+//! this program is to be the only client of a stick that may be written.
 
 #![no_std]
 #![no_main]
