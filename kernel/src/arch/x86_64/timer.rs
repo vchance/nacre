@@ -439,13 +439,18 @@ pub fn stop_others() {
         return;
     }
     let me = core_id();
+    // A core that cannot be stopped yet stops nobody: in x2APIC mode its own
+    // APIC is not switched over (`start_core`), and the send would fault.
+    if !local::of(me).stoppable.load(SeqCst) {
+        return;
+    }
     let others = || (0..local::count()).filter(move |&core| core != me && local::of(core).stoppable.load(SeqCst));
     // SAFETY: a barrier only: the x2APIC's MSR write does not wait for stores.
     unsafe { asm!("mfence", options(nostack)) };
     for core in others() {
         send_nmi(apic_id_of(core));
     }
-    // A hundredth of a second at most: a core in system management mode takes
+    // About a hundredth of a second at most: a core in system management mode takes
     // its NMI when it leaves.
     for _ in 0..10_000 {
         if others().all(|core| local::of(core).stopped.load(SeqCst)) {
