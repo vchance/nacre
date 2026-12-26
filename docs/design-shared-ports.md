@@ -178,11 +178,14 @@ since `rule::isolate` is what the kernel calls.
 |---|---|
 | 100 and C230 series | `a110` to `a11f`, `a167` to `a16a` |
 | 200 series | `a290` to `a29f`, `a2e7` to `a2ee` |
-| Mobile parts (Sunrise Point-LP) | `9d10` to `9d1a` |
+| Mobile parts (Sunrise Point-LP) | `9d10` to `9d1b` |
 
-The IDs are those the PCI ID database (<https://pci-ids.ucw.cz/>, version 2023.09.22)
-names as root ports of these series, inside the ranges of Linux's quirk [5] **as
-remembered**: the file was not read again, and Intel's datasheets were not read.
+The IDs were confirmed from Intel's documents [9] in the review of this branch, `9d1b`
+(port 12, `00:1d.3`) among them, which the PCI ID database does not list. The layout is
+Intel's erratum (23 of the 100 series, 22 of the 7th generation) and Linux's quirk [5].
+**Not found:** the specification update of the 200 series, and volume 2 of the 6th
+generation mobile datasheet, so the layout of those is inferred. The 300 series stays
+out: Linux added it to the quirk and took it out again.
 
 Before anything is written at offset 8, the registers must look the part: room for
 both, no other capability starting in them, nothing in the high half of the dword at 4,
@@ -540,3 +543,7 @@ Read 2026-12-25.
    <https://edc.intel.com/content/www/us/en/design/publications/12th-generation-core-processor-datasheet-volume-2-of-2/>.
 8. Groups of an X670E board, by a user:
    <https://forum.level1techs.com/t/gigabyte-x670e-aorus-master-iommu-groups-last-update-f34/193681>.
+9. Read in the review of this branch, for the 100 and 200 series: Intel documents 332690
+   and 332691 (100 series, erratum 23), the 200 series datasheet volume 1 and 335193
+   (volume 2), 332995 (6th generation), 334658, 334659 and 334660-009 (7th generation,
+   erratum 22); and Linux `drivers/pci/quirks.c`.

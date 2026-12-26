@@ -692,7 +692,7 @@ fn claim_pch(s: &mut Space) -> (bool, Port, Vec<u16>) {
 }
 
 /// Every ID of the list, and the neighbours of each range.
-const PCH: &[(u16, u16)] = &[(0x9d10, 0x9d1a), (0xa110, 0xa11f), (0xa167, 0xa16a), (0xa290, 0xa29f), (0xa2e7, 0xa2ee)];
+const PCH: &[(u16, u16)] = &[(0x9d10, 0x9d1b), (0xa110, 0xa11f), (0xa167, 0xa16a), (0xa290, 0xa29f), (0xa2e7, 0xa2ee)];
 
 #[test]
 fn a_port_of_the_100_series_takes_its_settings_at_8() {

@@ -146,7 +146,7 @@ pub(crate) fn intel_pch(vendor: u16, device: u16) -> bool {
             // 200 series, root ports 1 to 16 and 17 to 24.
             | 0xa290..=0xa29f | 0xa2e7..=0xa2ee
             // The mobile parts of that time (Sunrise Point-LP).
-            | 0x9d10..=0x9d1a
+            | 0x9d10..=0x9d1b
         )
 }
 
