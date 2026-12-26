@@ -41,6 +41,29 @@ pub(crate) fn short_name(component: &str) -> Result<[u8; 11], Error> {
     Ok(out)
 }
 
+/// The name to look for, when a file or a directory is only to be read: any
+/// 8.3 name FAT allows, which is more than a new file is given (`short_name`).
+/// Only ASCII: what the other bytes mean depends on a code page nobody knows.
+pub(crate) fn find_name(component: &str) -> Result<[u8; 11], Error> {
+    let (base, ext) = component.split_once('.').unwrap_or((component, ""));
+    if base.is_empty() || base.len() > 8 || ext.len() > 3 {
+        return Err(Error::Name);
+    }
+    let ok = |byte: u8| matches!(byte, 0x20..=0x7E) && !br#""*+,./:;<=>?[\]|"#.contains(&byte);
+    // A space at an end is the padding of the entry, not part of a name.
+    if !base.bytes().all(ok) || !ext.bytes().all(ok) || base.starts_with(' ') || base.ends_with(' ') || ext.ends_with(' ') {
+        return Err(Error::Name);
+    }
+    let mut out = [b' '; 11];
+    for (i, byte) in base.bytes().enumerate() {
+        out[i] = byte.to_ascii_uppercase();
+    }
+    for (i, byte) in ext.bytes().enumerate() {
+        out[8 + i] = byte.to_ascii_uppercase();
+    }
+    Ok(out)
+}
+
 /// Whether Windows keeps `name` for a device, whatever its extension. A file
 /// of that name could not be opened or deleted there.
 pub(crate) fn reserved(name: &[u8; 11]) -> bool {
@@ -93,6 +116,56 @@ impl Record {
         }
         Record(bytes)
     }
+}
+
+/// One file or folder of a directory, as [`crate::Volume::list`] gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The first `length` bytes are the name.
+    bytes: [u8; 12],
+    length: u8,
+    /// The bytes of a file, as its entry says; nothing has checked the chain.
+    pub size: u32,
+    /// Whether it is a folder.
+    pub folder: bool,
+}
+
+impl Entry {
+    /// `BASE.EXT`, or `BASE`, as the volume holds it: any bytes at all, so a
+    /// caller that prints it escapes them.
+    pub fn name(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.length)]
+    }
+
+    fn of(record: &Record) -> Entry {
+        let mut short = [0; 11];
+        short.copy_from_slice(&record.0[..11]);
+        // A first byte of 0xE5 would say deleted, so it is kept as 0x05.
+        if short[0] == 0x05 {
+            short[0] = 0xE5;
+        }
+        let trimmed = |part: &[u8]| part.iter().rposition(|&byte| byte != b' ').map_or(0, |at| at + 1);
+        let (base, ext) = (trimmed(&short[..8]), trimmed(&short[8..]));
+        let mut bytes = [0; 12];
+        bytes[..base].copy_from_slice(&short[..base]);
+        let mut length = base;
+        if ext != 0 {
+            bytes[length] = b'.';
+            bytes[length + 1..length + 1 + ext].copy_from_slice(&short[8..8 + ext]);
+            length += 1 + ext;
+        }
+        let folder = record.is_directory();
+        Entry { bytes, length: length as u8, size: if folder { 0 } else { record.size() }, folder }
+    }
+}
+
+/// A piece of a directory.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Listing {
+    /// Its files and folders, in the order of their entries.
+    pub entries: Vec<Entry>,
+    /// Where to go on, if there is more.
+    pub next: Option<u32>,
 }
 
 /// The checksum of a short name that the parts of its long name carry.
@@ -198,6 +271,44 @@ impl<D: Device> Volume<D> {
         }
         scan.others.sort_unstable();
         Ok(scan)
+    }
+
+    /// At most `most` files and folders (at least one) of the folder at `path`,
+    /// from the place `from` on: 0, or the `next` of the piece before. The root
+    /// is the empty path.
+    ///
+    /// A place is the number of a 32-byte entry, so a folder that changed in
+    /// between may give a name twice or leave one out.
+    pub fn list(&mut self, path: &[&str], from: u32, most: usize) -> Result<Listing, Error> {
+        let clusters = self.walk(path, find_name)?.clusters;
+        let per_sector = self.layout.sector / ENTRY;
+        let per_cluster = per_sector * self.layout.per_cluster as usize;
+        let slots = (clusters.len() * per_cluster).min(MAX_ENTRIES);
+        let mut listing = Listing { entries: Vec::new(), next: None };
+        let mut sector = vec![0; self.layout.sector];
+        let mut held = None;
+        for index in (from as usize).min(slots)..slots {
+            let (at, byte) = self.entry_at(&clusters, index)?;
+            if held != Some(at) {
+                self.read_sectors(at, &mut sector)?;
+                held = Some(at);
+            }
+            let mut record = Record([0; ENTRY]);
+            record.0.copy_from_slice(&sector[byte..byte + ENTRY]);
+            match record.0[0] {
+                0x00 => break,
+                // Deleted; `.` and `..`; the label and the parts of long names,
+                // which have its bit.
+                0xE5 | b'.' => {}
+                _ if record.attributes() & LABEL != 0 => {}
+                _ if listing.entries.len() >= most.max(1) => {
+                    listing.next = Some(index as u32);
+                    break;
+                }
+                _ => listing.entries.push(Entry::of(&record)),
+            }
+        }
+        Ok(listing)
     }
 
     /// The short names of the files and directories in the root, as their

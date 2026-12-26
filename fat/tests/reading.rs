@@ -1,0 +1,188 @@
+//! Reading a volume from anywhere (`docs/design-one-kernel.md` 3.4): folders a
+//! piece at a time, a file at an offset, and every name FAT allows.
+
+mod common;
+
+use common::{Build, Mem, Shape, SMALL};
+use nacre_fat::{Error, Volume, MAX_FILE, MAX_TRANSFER};
+
+fn open(bytes: Vec<u8>) -> Volume<Mem> {
+    Volume::open(Mem::new(bytes, 512)).unwrap()
+}
+
+/// Every name of the folder, asked for `most` at a time.
+fn names(volume: &mut Volume<Mem>, path: &[&str], most: usize) -> Vec<(String, u32, bool)> {
+    let (mut all, mut from) = (Vec::new(), 0);
+    loop {
+        let piece = volume.list(path, from, most).unwrap();
+        assert!(piece.entries.len() <= most.max(1));
+        all.extend(piece.entries.iter().map(|e| (String::from_utf8_lossy(e.name()).into_owned(), e.size, e.folder)));
+        let Some(next) = piece.next else { return all };
+        assert!(next > from && !piece.entries.is_empty(), "a piece that does not go on");
+        from = next;
+    }
+}
+
+fn content(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 7 + i / 512) as u8).collect()
+}
+
+#[test]
+fn a_folder_is_listed_a_piece_at_a_time() {
+    let mut b = Build::new(SMALL);
+    b.entry(2, b"STICK      ", 0x08, 0, 0);
+    let dir = b.dir(2, b"DIR        ");
+    b.long_name(dir);
+    b.file(dir, b"A       TXT", b"abc");
+    b.file(dir, b"GONE    TXT", b"x");
+    let sub = b.dir(dir, b"SUB        ");
+    // Enough to take the folder over several clusters.
+    for n in 0..40 {
+        let name = format!("F{n:<7}BIN");
+        b.entry(dir, name.as_bytes().try_into().unwrap(), 0x20, 0, 0);
+    }
+    b.file(sub, b"DEEP    DAT", &[1; 5]);
+    // Last: the builder does not clear a freed cluster a folder then takes.
+    b.delete(dir, 4);
+    let mut volume = open(b.finish());
+
+    assert_eq!(names(&mut volume, &[], 10), [("DIR".into(), 0, true)]);
+    let mut want: Vec<(String, u32, bool)> = vec![("A.TXT".into(), 3, false), ("SUB".into(), 0, true)];
+    want.extend((0..40).map(|n| (format!("F{n}.BIN"), 0, false)));
+    for most in [0, 1, 3, 16, 41, 42, 1000] {
+        assert_eq!(names(&mut volume, &["dir"], most), want, "{most}");
+    }
+    assert_eq!(names(&mut volume, &["DIR", "SUB"], 8), [("DEEP.DAT".into(), 5, false)]);
+    // Past the end, and far past it.
+    for from in [1000, u32::MAX] {
+        let piece = volume.list(&["DIR"], from, 8).unwrap();
+        assert!(piece.entries.is_empty() && piece.next.is_none());
+    }
+    assert_eq!(volume.list(&["NOPE"], 0, 8), Err(Error::NotFound));
+    assert_eq!(volume.list(&["DIR", "A.TXT"], 0, 8), Err(Error::NotFound));
+    assert_eq!(volume.list(&["D"; 16], 0, 8), Err(Error::Name));
+}
+
+#[test]
+fn odd_short_names_are_listed_and_found_but_not_made() {
+    let mut b = Build::new(SMALL);
+    let dir = b.dir(2, b"MY_DIR~1   ");
+    b.file(dir, b"MEETIN~1TXT", b"notes");
+    b.file(dir, b"A B$%'- @{ ", b"odd");
+    b.file(dir, b"\x05\x80      BIN", b"not ascii");
+    let mut volume = open(b.finish());
+    assert_eq!(volume.read(&["my_dir~1", "meetin~1.txt"], 100).unwrap(), b"notes");
+    assert_eq!(volume.read(&["MY_DIR~1", "A B$%'-.@{"], 100).unwrap(), b"odd");
+    assert_eq!(volume.size(&["MY_DIR~1", "MEETIN~1.TXT"]), Ok(5));
+    let listed = volume.list(&["MY_DIR~1"], 0, 10).unwrap().entries;
+    assert_eq!(listed[1].name(), b"A B$%'-.@{");
+    assert_eq!(listed[2].name(), b"\xE5\x80.BIN");
+    // Not names to ask for.
+    for name in ["a*b", "a?b", "a b ", " a", "a:b", "a|b", "a\\b", "a/b", "a\"b", "a.b.c", "a\u{7f}", "é", "ninechars", "a.four", ""] {
+        assert_eq!(volume.size(&[name]), Err(Error::Name), "{name:?}");
+    }
+    // New files, and the folders on the way to one, keep the strict rule.
+    assert_eq!(volume.create(&["A_B.TXT"], b"x"), Err(Error::Name));
+    assert_eq!(volume.create(&["MY_DIR~1", "NEW.TXT"], b"x"), Err(Error::Name));
+    assert_eq!(volume.install(&["MY_DIR~1", "NEW.TXT"], b"x"), Err(Error::Name));
+    assert!(!nacre_fat::new_name_ok("A_B.TXT"));
+}
+
+/// The whole file, `piece` bytes asked at a time from `from` on.
+fn read_from(volume: &mut Volume<Mem>, path: &[&str], from: u32, piece: usize) -> Vec<u8> {
+    let file = volume.open_file(path).unwrap();
+    let (mut out, mut at) = (Vec::new(), from);
+    let mut buffer = vec![0; piece];
+    loop {
+        let n = volume.read_at(&file, at, &mut buffer).unwrap();
+        if n == 0 {
+            assert!(at >= file.size());
+            return out;
+        }
+        out.extend_from_slice(&buffer[..n]);
+        at += n as u32;
+    }
+}
+
+#[test]
+fn a_file_is_read_at_an_offset_in_pieces() {
+    for shape in [SMALL, Shape { per_cluster: 4, ..SMALL }, Shape { sector: 4096, clusters: 60, ..SMALL }] {
+        let data = content(shape.cluster_bytes() * 9 + 77);
+        let mut b = Build::new(shape);
+        // The file's clusters lie in two runs, the second before the first.
+        b.file(2, b"HOLE    BIN", &vec![0; shape.cluster_bytes() * 3]);
+        b.file(2, b"A       BIN", &data[..shape.cluster_bytes() * 4]);
+        b.delete(2, 0);
+        let first = b.file(2, b"EMPTY   BIN", b"");
+        assert_eq!(first, 0);
+        let mut chain = b.chain(5 + 1);
+        chain.truncate(4);
+        let tail = b.file(2, b"T       BIN", &data[shape.cluster_bytes() * 4..]);
+        b.set_fat(*b.chain(chain[0]).last().unwrap(), tail);
+        let at = b.slot(2, 1) + 28;
+        b.v[at..at + 4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        let block = shape.sector;
+        let mut volume = Volume::open(Mem::new(b.finish(), block)).unwrap();
+        for from in [0, 1, 511, 512, 513, shape.cluster_bytes() as u32 * 4 - 1, data.len() as u32 - 1, data.len() as u32] {
+            for piece in [1, 100, 512, 4096, MAX_TRANSFER, MAX_TRANSFER + 4096] {
+                if piece == 1 && from < data.len() as u32 - 1 {
+                    continue;
+                }
+                assert_eq!(read_from(&mut volume, &["A.BIN"], from, piece), data[from as usize..], "{from} {piece}");
+            }
+        }
+        assert_eq!(read_from(&mut volume, &["EMPTY.BIN"], 0, 512), b"");
+        let file = volume.open_file(&["A.BIN"]).unwrap();
+        assert_eq!(volume.read_at(&file, u32::MAX, &mut [0; 8]), Ok(0));
+        assert_eq!(volume.read_at(&file, 0, &mut []), Ok(0));
+    }
+}
+
+#[test]
+fn a_read_at_an_offset_asks_the_device_once() {
+    let mut b = Build::new(Shape { clusters: 400, ..SMALL });
+    let data = content(MAX_TRANSFER + 3000);
+    b.file(2, b"A       BIN", &data);
+    let bytes = b.finish();
+    let file = open(bytes.clone()).open_file(&["A.BIN"]).unwrap();
+    for (offset, asked, got, blocks) in
+        [(0, MAX_TRANSFER, MAX_TRANSFER, 128), (1, MAX_TRANSFER, MAX_TRANSFER - 1, 128), (512, 4096, 4096, 8), (700, 10, 10, 1)]
+    {
+        let mut device = Mem::new(bytes.clone(), 512);
+        let mut volume = Volume::open(&mut device).unwrap();
+        // Opening reads too: only what `read_at` asks for is counted.
+        let mut buffer = vec![0; asked];
+        volume.read_at(&file, offset, &mut []).unwrap();
+        drop(volume);
+        let opening = (device.reads, device.blocks_read);
+        let mut volume = Volume::open(&mut device).unwrap();
+        assert_eq!(volume.read_at(&file, offset, &mut buffer), Ok(got));
+        drop(volume);
+        let cost = (device.reads - 2 * opening.0, device.blocks_read - 2 * opening.1);
+        assert_eq!(cost, (1, blocks), "{offset} {asked}");
+        assert_eq!(buffer[..got], data[offset as usize..offset as usize + got]);
+    }
+}
+
+#[test]
+fn a_broken_file_is_refused_when_it_is_opened() {
+    let cluster = SMALL.cluster_bytes();
+    let base = |size: u32, fat: &dyn Fn(&mut Build, u32)| {
+        let mut b = Build::new(SMALL);
+        let first = b.file(2, b"A       BIN", &content(cluster * 3));
+        let at = b.slot(2, 0) + 28;
+        b.v[at..at + 4].copy_from_slice(&size.to_le_bytes());
+        fat(&mut b, first);
+        open(b.finish()).open_file(&["A.BIN"]).map(|file| file.size())
+    };
+    let three = cluster as u32 * 3;
+    assert_eq!(base(three, &|_, _| {}), Ok(three));
+    // Too short, too long, a loop, a free cluster, out of the volume.
+    assert_eq!(base(three + 1, &|_, _| {}), Err(Error::Chain));
+    assert_eq!(base(three - cluster as u32, &|_, _| {}), Err(Error::Chain));
+    assert_eq!(base(three, &|b, first| b.set_fat(first + 1, first)), Err(Error::Chain));
+    assert_eq!(base(three, &|b, first| b.set_fat(first + 1, 0)), Err(Error::Chain));
+    assert_eq!(base(three, &|b, first| b.set_fat(first + 1, 5000)), Err(Error::Chain));
+    assert_eq!(base(MAX_FILE as u32 + 1, &|_, _| {}), Err(Error::TooLarge));
+    assert_eq!(base(u32::MAX, &|_, _| {}), Err(Error::TooLarge));
+}
