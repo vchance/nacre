@@ -1881,6 +1881,10 @@ fn network_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
     let hello = receive(service, answer, 0, clock().saturating_add(NET_PATIENCE)).map_err(|_| "nothing was handed over")?;
     reply(answer, &Message::new(user::link::vnet::OK, [0; 4])).map_err(|_| "could not answer")?;
     delete(answer).map_err(|_| "could not delete")?;
+    if argument & wire::SUPERVISOR_ADAPTER != 0 {
+        let port = hello.message.words[0];
+        return netsup::netadapter::run(boot, wire::SUPERVISOR_LINK, service, net_ep, port);
+    }
     let hardware = netsup::Hardware {
         function: wire::SUPERVISOR_FUNCTION,
         memory: wire::SUPERVISOR_BAR,

@@ -724,6 +724,17 @@ pub mod net {
     /// the device is retired. Root asks after it starts a service, before it
     /// counts it ready.
     pub const ATTACHED: u32 = 10;
+    /// Tells the service, through the `REATTACH_BADGE` capability, that its
+    /// driver's adapter is gone: it is detached and its link is down until a
+    /// `REATTACH`.
+    pub const DETACHED: u32 = 11;
+
+    /// In the supervisor's argument: the network is a USB adapter
+    /// (`docs/design-one-kernel.md` 10). There is no function and no BAR, and
+    /// word 0 of the hand-over is the path of the adapter's port.
+    pub const SUPERVISOR_ADAPTER: u64 = 1 << 63;
+    /// The link to `usbroot`, in that case, where the function would be.
+    pub const SUPERVISOR_LINK: u64 = SUPERVISOR_FUNCTION;
 
     /// A session's ring: 64 descriptors each way, three pages. The pool
     /// follows it in the same memory object.
