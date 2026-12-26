@@ -574,6 +574,94 @@ mod shared {
     }
 }
 
+/// Two devices behind root ports that are functions of one device
+/// (`docs/design-shared-ports.md`), on the machines of the matrix that have
+/// them: a `virtio-rng-pci` behind each of two ports, which nothing drives.
+/// Both are claimed and attached. Between the two claims the test may change a
+/// port from outside, and then the first is cut off.
+#[cfg(target_arch = "x86_64")]
+mod ports {
+    use abi::dma::{quality, reason};
+    use user::{
+        BUDGET, Error, PciFunction, allocate, clock, create_notification, dma_attach, dma_create, dma_info,
+        dma_map, pci_claim, pci_info, println, wait_until,
+    };
+
+    /// A device address no BAR of the test machines is at.
+    const ELSEWHERE: u64 = 0x10_0000;
+    /// How long the test is given to change a port.
+    const WATCH_NS: u64 = 4_000_000_000;
+
+    /// The function at `address`.
+    fn at(control: u64, address: u32) -> Result<PciFunction, Error> {
+        let mut index = 0;
+        while let Some(function) = pci_info(control, index, 0)? {
+            if function.address == address {
+                return Ok(function);
+            }
+            index += 1;
+        }
+        Err(Error::Invalid)
+    }
+
+    pub fn run(control: u64) -> Result<(), Error> {
+        let (mut test_machine, mut behind, mut found) = (false, [0; 2], 0);
+        let mut index = 0;
+        while let Some(function) = pci_info(control, index, 0)? {
+            test_machine |= (function.vendor, function.device) == (0x1234, 0x11e8);
+            let rng = (function.vendor, function.device) == (0x1af4, 0x1044);
+            if rng && function.address >> 8 & 0xff != 0 && function.quality & quality::CONFINED != 0 && found < 2 {
+                behind[found] = function.address;
+                found += 1;
+            }
+            index += 1;
+        }
+        if !test_machine || found < 2 {
+            return Ok(());
+        }
+        let [first, second] = behind;
+        let (held, mark) = pci_claim(control, first)?;
+        if mark & quality::SHARED != 0 {
+            println!("ports: WRONG, the mark is {mark:#x}");
+        }
+        let memory = allocate(1)?;
+        let space = dma_create(BUDGET)?;
+        dma_map(space, memory, ELSEWHERE, true)?;
+        dma_attach(space, held)?;
+        println!("ports: attached; watching");
+        let never = create_notification(BUDGET)?;
+        let _ = wait_until(never, u64::MAX, clock() + WATCH_NS);
+        match pci_claim(control, second) {
+            Ok((other, _)) => {
+                let space = dma_create(BUDGET)?;
+                dma_map(space, memory, ELSEWHERE, true)?;
+                dma_attach(space, other)?;
+                let both = [held, other].map(|device| dma_info(device).map(|info| info.0 & quality::ATTACHED != 0));
+                if both != [Ok(true), Ok(true)] {
+                    println!("ports: WRONG, one claim took the other's attachment");
+                }
+                println!("ports: both claimed and attached, each behind its own port");
+            }
+            Err(Error::NotPermitted) => {
+                let attached = dma_info(held)?.0 & quality::ATTACHED != 0;
+                if attached
+                    || dma_attach(space, held) != Err(Error::NotPermitted)
+                    || at(control, first)?.reason != reason::GROUP_CHANGED
+                    || at(control, second)?.reason != reason::GROUP_CHANGED
+                {
+                    println!("ports: WRONG, the driver was not cut off");
+                } else {
+                    println!("ports: a port changed: the driver is cut off, and nothing behind its device is handed out");
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        // Both are held to the end: a released function is spent, and no port
+        // is opened again.
+        Ok(())
+    }
+}
+
 fn main(_: usize) {
     #[cfg(target_arch = "x86_64")]
     if let Err(error) = dma::run(CONTROL) {
@@ -582,6 +670,10 @@ fn main(_: usize) {
     #[cfg(target_arch = "x86_64")]
     if let Err(error) = shared::run(CONTROL) {
         println!("shared: WRONG, {error:?}");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Err(error) = ports::run(CONTROL) {
+        println!("ports: WRONG, {error:?}");
     }
     if let Err(error) = run() {
         println!("serial: WRONG, {error:?}");

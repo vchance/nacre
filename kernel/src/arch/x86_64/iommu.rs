@@ -846,6 +846,8 @@ pub fn init() {
             state.screen = screen_function(&space, &state.functions);
             if state.config.shared_groups() {
                 read_groups(&space, &mut state);
+                #[cfg(feature = "qemu-port-bars-test")]
+                drop_qemu_port_bars(&space, &state);
                 read_ports(&space, &mut state);
             }
         }
@@ -1217,6 +1219,21 @@ fn read_groups(space: &Space, state: &mut State) {
         state.groups[count] = Some(Grouped { group, state: share::State::Free, off: 0, cut: None });
         count += 1;
     }
+}
+
+/// A test build's only: QEMU's root ports have a BAR, for their own message
+/// interrupts, which the rule of ports that share a device refuses and no
+/// option of QEMU takes away. It is cleared, so that the rest of the rule can
+/// be run there. Only QEMU's port is written (`1b36:000c`).
+#[cfg(feature = "qemu-port-bars-test")]
+fn drop_qemu_port_bars(space: &Space, state: &State) {
+    let mut space = *space;
+    for found in state.functions.iter().flatten() {
+        if (found.function.vendor, found.function.device) == (0x1b36, 0x000c) {
+            space.write(found.function.address, 0x10, 0);
+        }
+    }
+    let _ = writeln!(Console, "pci: PORTS TEST: the BARs of QEMU's root ports are cleared");
 }
 
 /// Reads the device of each root port that shares one and has an endpoint

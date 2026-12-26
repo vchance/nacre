@@ -89,6 +89,7 @@ TRUSTED_OPTIONS = f"# the test device, on a machine with no IOMMU\ntrusted-dma={
 STICK_UNSHARED = os.path.join(OUT, "stick-unshared.img")
 UNSHARED_OPTIONS = b"shared-groups=off\n"
 STICK_CUT = os.path.join(OUT, "stick-cut.img")
+STICK_PORTS_OFF = os.path.join(OUT, "stick-ports-off.img")
 CUT_OPTIONS = b"# a file longer than the kernel reads\n" * 40
 # The kernels built with the shell, in a target directory of their own, and
 # what is made from them.
@@ -231,6 +232,12 @@ NVME_KERNELS = {
     # The same whose `net` and `vnet` fault when asked
     # (docs/design-net-supervisor.md section 7).
     "shellcrash": ("shell-net-crash", {}),
+    # The test programs and three of the above where QEMU's root ports have
+    # their BARs cleared (docs/design-shared-ports.md 7.3; `x86-ports*`).
+    "portstest": ("qemu-port-bars-test", {}),
+    "portsnet": ("shell-net,qemu-port-bars-test", {}),
+    "portscrash": ("shell-net-crash,qemu-port-bars-test", {}),
+    "portsnvme": ("nvme-write,qemu-port-bars-test", NVME_GATE),
 }
 
 
@@ -639,8 +646,12 @@ def make_stick(kernel=None, stick=None, options=None):
     # Every x86 kernel that is booted passes here, and the laptop stick's: only
     # the test build may hold its hooks.
     marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
-    if marks and kernel != in_nvme_target(X86_KERNEL, "shellcrash"):
+    if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("shellcrash", "portscrash")):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
+    # Nor any but the ports' test builds clear the BARs of QEMU's root ports.
+    ports = ("portstest", "portsnet", "portscrash", "portsnvme")
+    if PORTS_MARK.encode() in data and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ports):
+        raise SystemExit(f"{kernel} is a test build of the ports'")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
     if writes and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, *USB_JOIN_KERNELS.values()):
@@ -4682,6 +4693,8 @@ NO_WAIT_S = 5
 
 # What only the test build `shell-net-crash` may hold.
 CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
+# What the `qemu-port-bars-test` build says, and no other.
+PORTS_MARK = "pci: PORTS TEST: the BARs of QEMU's root ports are cleared"
 
 
 def crash_marks(kind):
@@ -6638,6 +6651,171 @@ def shared_machines():
     ]
 
 
+# Root ports that are functions of the device 00:1c
+# (docs/design-shared-ports.md 7.3). QEMU's ports take and keep the ACS bits
+# and do nothing with them, so these show what the kernel sets and reads, not
+# that the ports isolate. `ioh3420` is a root port without ACS.
+def shared_port(n, more="", model="pcie-root-port"):
+    first = ",multifunction=on" if n == 0 else ""
+    return f"{model},id=p{n},chassis={n + 1},addr=0x1c.{n}{first}{more}"
+
+
+def ports_lines(isolate, closed=""):
+    head = f"pci 0000:00:1c: root ports of one device: isolate {isolate}"
+    if closed:
+        head += f"; closed upwards once a device behind another is claimed: {closed}"
+    return (head, PORTS_MARK)
+
+
+def behind_ports(machine, name, note, kernel):
+    """`machine`, a shell's, with its disk and its card each behind a port of
+    the device 00:1c, one more port empty and able to take a device, and one
+    without ACS."""
+    command = []
+    for arg in machine["command"]:
+        arg = arg.replace("addr=0x11", "bus=p0").replace("addr=0x12", "bus=p1")
+        command.append(arg.replace(nvme_file(STICK, machine["kernel"]), nvme_file(STICK, kernel)))
+    # The ports before anything that names one, and not between the card and
+    # its network, which the boot without a card takes out together.
+    first = command.index("-netdev")
+    ports = (shared_port(0, ",hotplug=off"), shared_port(1, ",hotplug=off"), shared_port(2),
+             shared_port(3, model="ioh3420"))
+    command[first:first] = [word for port in ports for word in ("-device", port)]
+    expect = ports_lines("00:1c.0, 00:1c.1, 00:1c.2", "00:1c.3 (no ACS)") + (
+        "pci 0000:00:1c: ",
+        "pci 0000:01:00.0: root ports set; closed upwards: 00:1c.3",
+        "pci 0000:02:00.0: root ports set; closed upwards: 00:1c.3",
+    )
+    inner = machine["runner"]
+
+    def both(machine, name, log, timeout):
+        text, problems = inner(machine, name, log, timeout)
+        return text, problems + expect_lines(text, machine["expect"])
+
+    return dict(machine, name=name, note=note, kernel=kernel, command=command, expect=expect, runner=both)
+
+
+def check_ports(monitor, redirect, closed):
+    """Read from outside the guest, through its memory window: each port
+    `00:1c.n` of `redirect` has SV, TB, RR, CR and UF on and forwards, and each
+    of `closed` does not forward its requests."""
+    problems = []
+    window = monitor.config((0, 0, 0), 0x60) & ~0xfff_ffff
+    for n in redirect:
+        answer = monitor.command(f"xp /1wx {window + (0x1c << 15 | n << 12) + 0x14c:#x}")
+        found = re.findall(r": (0x[0-9a-f]{8})", answer)
+        if not found or int(found[0], 16) >> 16 != 0x1f:
+            problems.append(f"00:1c.{n}: ACS control not set: {found}")
+    for n in closed:
+        command = monitor.config((0, 0x1c, n), 4) & 0xffff
+        if command & 4:
+            problems.append(f"00:1c.{n} still masters the bus: command {command:#06x}")
+    return problems
+
+
+def ports_machine(name, note, devices, expect, absent=(), stick=None, watch=False, disturb=False):
+    """The test programs on a PC with devices behind root ports of one
+    device."""
+    machine = x86(name, 1, devices=("intel-iommu,intremap=on", EDU) + devices, note=note)
+    stick = stick or nvme_file(STICK, "portstest")
+    machine["command"] = [a.replace(f"file={STICK}", f"file={stick}") for a in machine["command"]]
+    return dict(machine, runner=run_ports, variants=False, kernel="portstest", expect=expect, absent=absent,
+                watch=watch, disturb=disturb)
+
+
+def run_ports(machine, name, log, timeout):
+    problems = []
+    deadline = time.monotonic() + timeout
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(machine["command"] + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def until(pattern):
+                while True:
+                    text = log_text(log)
+                    whole = text[:text.rfind("\n") + 1]
+                    if re.search(pattern, whole, re.MULTILINE):
+                        return
+                    stop = PANIC.search(text) or re.search(r"WRONG.*$|^all programs done.*$", whole, re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no '{pattern}' ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            monitor = Monitor(path, process)
+            if machine["watch"]:
+                until(r"^ports: attached; watching$")
+                problems += check_ports(monitor, (0, 1, 2), (3,))
+                if machine["disturb"]:
+                    # The empty port is given other bus numbers behind the
+                    # kernel's back.
+                    monitor.configure((0, 0x1c, 2), 0x18, 0x00090900)
+            until(r"all programs done")
+            if machine["watch"]:
+                problems += check_ports(monitor, (0, 1, 2), (3,))
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems += expect_lines(text, machine["expect"])
+    problems += [f"saw '{line}'" for line in machine["absent"] if line in text]
+    return text, problems
+
+
+def port_machines():
+    rng = "virtio-rng-pci,disable-legacy=on"
+
+    def behind(address, answer):
+        return f"pci 0000:{address}: behind a bridge: {answer}"
+
+    out = "may be handed out"
+
+    def not_out(reason):
+        return f"not handed out (reason {reason})"
+
+    pair = (shared_port(0, ",hotplug=off"), f"{rng},bus=p0", shared_port(1, ",hotplug=off"), f"{rng},bus=p1",
+            shared_port(2), shared_port(3, model="ioh3420"))
+    pair_lines = ports_lines("00:1c.0, 00:1c.1, 00:1c.2", "00:1c.3 (no ACS)") + (
+        behind("01:00.0", out), behind("02:00.0", out),
+        "pci 0000:01:00.0: setting the root ports of its port's device",
+        "pci 0000:01:00.0: root ports set; closed upwards: 00:1c.3",
+    )
+    refused = (shared_port(0, ",hotplug=off"), f"{rng},bus=p0,addr=0x0.0,multifunction=on",
+               f"{rng},bus=p0,addr=0x0.1", shared_port(1), f"{rng},bus=p1", shared_port(2, ",hotplug=off"),
+               f"{rng},bus=p2", shared_port(3, ",hotplug=off", "ioh3420"), f"{rng},bus=p3")
+    return [
+        ports_machine("x86-ports", "two devices behind root ports of one device, claimed and attached", pair,
+                      pair_lines + ("ports: both claimed and attached, each behind its own port",), watch=True),
+        ports_machine("x86-ports-changed", "a port beside is changed from outside: the claim is cut off", pair,
+                      pair_lines + (
+                          "pci 0000:02:00.0: claim refused: a root port of its port's device changed since they were set",
+                          "pci 0000:01:00.0: a root port of its port's device changed: its DMA is cut off",
+                          "ports: a port changed: the driver is cut off",
+                      ), watch=True, disturb=True),
+        ports_machine(
+            "x86-ports-refused", "behind ports of one device: two functions, hot-plug, a port without ACS", refused,
+            ports_lines("00:1c.0, 00:1c.1, 00:1c.2", "00:1c.3 (no ACS)") + (
+                behind("01:00.0", not_out(9)), behind("02:00.0", not_out(12)), behind("03:00.0", out),
+                behind("04:00.0", not_out(9)),
+            ), absent=("ports: ",)),
+        ports_machine("x86-ports-off", "shared-groups=off: today's rule, no port written", pair,
+                      ("pci: shared groups are off (shared-groups=off)", behind("01:00.0", not_out(9)),
+                       behind("02:00.0", not_out(9))),
+                      absent=("root ports of one device", "root ports set", "ports: "), stick=STICK_PORTS_OFF),
+        behind_ports(shell_net_machine(), "x86-ports-shell-net",
+                     "the shell's disk and card behind root ports of one device, both in use", "portsnet"),
+        behind_ports(shell_restart_machine("vnet"), "x86-ports-restart",
+                     "the same, `vnet` ended and started again while the disk works", "portscrash"),
+        nvme_machine("x86-ports-nvme", "the NVMe drive behind a root port of a shared device, written",
+                     low=False, kernel="portsnvme",
+                     behind=(shared_port(0, ",hotplug=off"), f"nvme,serial={NVME_SERIAL},drive=disk,bus=p0",
+                             shared_port(1, ",hotplug=off"), "edu,bus=p1"),
+                     expect=ports_lines("00:1c.0, 00:1c.1") + (behind("01:00.0", out),)),
+    ]
+
+
 def run(machine, attempt, timeout):
     name = machine["name"] + (f"-{attempt}" if attempt else "")
     log = os.path.join(OUT, name + ".log")
@@ -6756,7 +6934,7 @@ def main():
     everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + port_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -6881,6 +7059,7 @@ def make_files(block_only=False, net_only=False, net_services=ALL_NET_KERNELS, k
     make_stick(in_block_target(X86_KERNEL), block_file(STICK))
     for kind in NVME_KERNELS:
         make_stick(in_nvme_target(X86_KERNEL, kind), nvme_file(STICK, kind))
+    make_stick(in_nvme_target(X86_KERNEL, "portstest"), STICK_PORTS_OFF, UNSHARED_OPTIONS)
     for service in ALL_NET_KERNELS:
         make_stick(in_net_target(X86_KERNEL, service), net_file(STICK, service))
     make_virtio_disk()
