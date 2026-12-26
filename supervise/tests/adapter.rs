@@ -210,18 +210,24 @@ fn a_report_is_sent_until_it_is_answered() {
 
 #[test]
 fn starts_of_usbnet_are_a_second_apart() {
-    let (mut a, mut root) = up();
-    // It ends as soon as it is started, time and again.
-    let mut starts = Vec::new();
+    // A `usbroot` that offers without end, a new session with every answer.
+    let mut a = Adapter::new();
+    let (mut session, mut starts) = (0, Vec::new());
     for tick in 0..100u64 {
-        let now = 10 * S + tick * 100 * MS;
-        if a.serving() {
-            a.ended(false, true, now);
-        }
-        if run(&mut a, &mut root, now).contains(&Do::Start) {
-            starts.push(now);
-            a.ready(now);
-            a.ended(false, true, now);
+        let now = tick * 100 * MS;
+        for _ in 0..4 {
+            match a.next(now) {
+                Some(Do::Call(say, _)) => {
+                    session += 1;
+                    a.answered(say, Reply::Answer(Answer::Here(session)), now);
+                }
+                Some(Do::Start) => {
+                    starts.push(now);
+                    // It is ready at once, which is reported at once.
+                    a.ready(now);
+                }
+                _ => {}
+            }
         }
     }
     assert!(starts.len() >= 4, "{starts:?}");
