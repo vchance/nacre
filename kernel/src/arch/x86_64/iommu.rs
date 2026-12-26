@@ -44,7 +44,9 @@ use core::sync::atomic::{AtomicBool, AtomicU8};
 
 use iommu::config::Config;
 use iommu::dmar::{Cover, Dmar, UNITS};
+use iommu::ports::{self, Device};
 use iommu::rule::{self, Machine, Port, Tree, Unprepared, Verdict};
+use iommu::ports::Decision;
 use iommu::share::{self, Answer, Refusal, Unread};
 use iommu::vtd::{self, CONTEXTS, Caps, Contexts, Interrupt, Memory, Registers};
 use nacre_core::arch::Arch;
@@ -202,6 +204,10 @@ struct Found {
     /// bytes of each of its memory BARs, on which no window may lie.
     shared: bool,
     shadow: [(u64, u64); 6],
+    /// Claimed behind a root port that shares its device (`iommu::ports`).
+    ported: bool,
+    /// Said to be cut off, its port device having changed (`pci_cut`).
+    cut: bool,
     faults: u64,
     /// Its faults are no longer recorded.
     quiet: bool,
@@ -257,6 +263,9 @@ struct State {
     /// Functions found beyond `FUNCTIONS`.
     more: usize,
     groups: [Option<Grouped>; GROUPS],
+    /// The devices of root ports that share one, each with an endpoint behind
+    /// one of its ports: the only one to write these ports.
+    ports: [Option<Device>; ports::DEVICES],
     /// The function whose BAR holds the screen: never switched off.
     screen: Option<Address>,
     ecam: Option<Space>,
@@ -305,6 +314,7 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     functions: [None; FUNCTIONS],
     more: 0,
     groups: [None; GROUPS],
+    ports: [None; ports::DEVICES],
     screen: None,
     ecam: None,
     config: Config::NONE,
@@ -358,13 +368,19 @@ impl State {
             .position(|found| found.is_some_and(|f| encode(f.function.address) == address))
     }
 
-    /// What the rule says of `found`, alone or as a member of its group.
-    fn answer(&self, found: &Found) -> Answer {
+    /// The units the kernel drives and that have not failed.
+    fn driven(&self) -> [bool; UNITS] {
         let mut driven = [false; UNITS];
         for (flag, unit) in driven.iter_mut().zip(&self.units) {
             *flag = unit.as_ref().is_some_and(|unit| !unit.unit.failed());
         }
-        let machine = match &self.dmar {
+        driven
+    }
+
+    /// The machine's IOMMU as the rules take it, `driven` being
+    /// [`State::driven`].
+    fn machine<'a>(&'a self, driven: &'a [bool; UNITS]) -> Machine<'a> {
+        match &self.dmar {
             Some(dmar) => Machine::Units {
                 dmar,
                 driven: &driven[..dmar.units().len()],
@@ -372,30 +388,87 @@ impl State {
             },
             None if self.unreadable => Machine::Unreadable,
             None => Machine::None,
-        };
+        }
+    }
+
+    /// The port device of the root port above `function`, if it has one.
+    fn device_of(&self, function: &pci::Function) -> Option<usize> {
+        let port = function.parent?;
+        self.ports.iter().position(|device| device.is_some_and(|device| device.holds(port)))
+    }
+
+    /// What the rules say of `found`: which of them it is under, and its
+    /// answer (`ports::decide`).
+    fn answer(&self, found: &Found) -> Decision {
+        let driven = self.driven();
         let grouped = found.group.and_then(|group| self.groups[usize::from(group)].as_ref());
-        let answer = share::verdict(
+        let decision = ports::decide(
             &found.function,
-            machine,
+            self.machine(&driven),
             &self.config,
             self,
             grouped.map(|grouped| &grouped.group),
             grouped.map_or(share::State::Free, |grouped| grouped.state),
+            self.device_of(&found.function).and_then(|at| self.ports[at].as_ref()),
         );
         // A bus with no context table at the unit: its requests are refused
-        // whatever is attached, so it is not handed out.
+        // whatever is attached, so it is not handed out, and no port is
+        // written for it.
         let tableless = |unit: usize| {
             self.units[unit]
                 .as_ref()
                 .is_none_or(|driven| driven.contexts.of(found.function.address.bus()).is_none())
         };
-        match answer {
-            Answer::Alone(Verdict::Confined { unit, .. }) if tableless(unit) => {
-                Answer::Alone(Verdict::Refused(rule::Reason::NotDriven))
+        let not_driven = Refusal::Rule(rule::Reason::NotDriven);
+        match decision {
+            Decision::Group(Answer::Alone(Verdict::Confined { unit, .. })) if tableless(unit) => {
+                Decision::Group(Answer::Alone(Verdict::Refused(rule::Reason::NotDriven)))
             }
-            Answer::Shared { unit } if tableless(unit) => Answer::Refused(Refusal::Rule(rule::Reason::NotDriven)),
-            answer => answer,
+            Decision::Group(Answer::Shared { unit }) if tableless(unit) => {
+                Decision::Group(Answer::Refused(not_driven))
+            }
+            Decision::Port(ports::Answer::Out { unit, .. }) if tableless(unit) => {
+                Decision::Port(ports::Answer::Refused(ports::Refusal::Rule(rule::Reason::NotDriven)))
+            }
+            decision => decision,
         }
+    }
+
+    /// Claims `functions[index]`, which [`State::answer`] puts out behind a
+    /// port that shares its device: the other ports are made safe and its own
+    /// set up, and all of it read back (`ports::claim`).
+    fn claim_port(&mut self, index: usize) -> Result<(), ports::Refusal> {
+        const UNKNOWN: ports::Refusal = ports::Refusal::Changed;
+        let found = self.functions[index].ok_or(UNKNOWN)?;
+        let at = self.device_of(&found.function).ok_or(UNKNOWN)?;
+        let mut device = self.ports[at].ok_or(UNKNOWN)?;
+        let mut space = self.ecam.ok_or(UNKNOWN)?;
+        let driven = self.driven();
+        let result = ports::claim(
+            &mut space,
+            &found.function,
+            self.machine(&driven),
+            &self.config,
+            &*self,
+            &mut device,
+        );
+        self.ports[at] = Some(device);
+        result
+    }
+
+    /// Before `function`, claimed behind a port that shares its device, is
+    /// attached: the ports are as the claim left them, and it and its port as
+    /// at boot (`ports::attach`).
+    fn port_attach(&mut self, function: &pci::Function) -> bool {
+        let (Some(space), Some(at)) = (self.ecam, self.device_of(function)) else {
+            return false;
+        };
+        let Some(mut device) = self.ports[at] else {
+            return false;
+        };
+        let result = ports::attach(&space, function, &*self, &mut device);
+        self.ports[at] = Some(device);
+        result.is_ok()
     }
 
     /// Runs `f` on the claim of `functions[index]`, a member of a group:
@@ -545,15 +618,19 @@ impl State {
 
     /// The `quality` bits of a function, with why it is not handed out.
     fn mark(&self, found: &Found) -> u64 {
+        let refused = |code: u64| code << quality::REASON_SHIFT;
+        let confined = |weaker| quality::CONFINED | if weaker { quality::WEAKER } else { 0 };
         let rule = match self.answer(found) {
-            Answer::Alone(Verdict::Confined { weaker, .. }) => {
-                quality::CONFINED | if weaker { quality::WEAKER } else { 0 }
-            }
+            Decision::Group(Answer::Alone(Verdict::Confined { weaker, .. })) => confined(weaker),
+            Decision::Port(ports::Answer::Out { weaker, .. }) => confined(weaker),
             // A shared group is refused without interrupt remapping.
-            Answer::Shared { .. } => quality::CONFINED | quality::SHARED,
-            Answer::Alone(Verdict::Trusted) => quality::TRUSTED,
-            Answer::Alone(Verdict::Refused(reason)) => (reason as u64) << quality::REASON_SHIFT,
-            Answer::Refused(refusal) => refusal.code() << quality::REASON_SHIFT,
+            Decision::Group(Answer::Shared { .. }) => quality::CONFINED | quality::SHARED,
+            Decision::Group(Answer::Alone(Verdict::Trusted)) => quality::TRUSTED,
+            Decision::Group(Answer::Alone(Verdict::Refused(reason))) => refused(reason as u64),
+            Decision::Group(Answer::Refused(refusal)) => refused(refusal.code()),
+            Decision::Port(ports::Answer::Refused(refusal)) => refused(refusal.code()),
+            // `decide` never gives it: today's answers are the group's.
+            Decision::Port(ports::Answer::Alone(_)) => refused(rule::Reason::SharedPort as u64),
         };
         rule | if found.spent { quality::SPENT } else { 0 }
             | if found.quiet { quality::FAULTS_OFF } else { 0 }
@@ -750,6 +827,8 @@ pub fn init() {
                         probe: [(0, 0); 6],
                         claimed: false,
                         spent: false,
+                        ported: false,
+                        cut: false,
                         group: None,
                         shared: false,
                         shadow: [(0, 0); 6],
@@ -767,6 +846,7 @@ pub fn init() {
             state.screen = screen_function(&space, &state.functions);
             if state.config.shared_groups() {
                 read_groups(&space, &mut state);
+                read_ports(&space, &mut state);
             }
         }
         let found = state.functions.iter().flatten().filter_map(|found| match found.function.header {
@@ -822,7 +902,10 @@ pub fn init() {
                     let found = &state.functions[state.index(encode(function.address))?]?;
                     state.groups[usize::from(found.group?)].as_ref().map(|grouped| &grouped.group)
                 };
-                share::context_buses(dmar, &config, &*state, group, n, |bus| {
+                let device = |function: &pci::Function| state.ports[state.device_of(function)?].as_ref();
+                // Today's buses, then the shared cards', then those behind
+                // ports that share a device.
+                ports::context_buses(dmar, &config, &*state, group, device, n, |bus| {
                     if let Some(slot) = list.get_mut(*used) {
                         *slot = bus;
                     }
@@ -981,7 +1064,8 @@ pub fn init() {
     // that is not a root port alone in its device, is forgotten.
     for n in 0..GROUPS {
         let says = state.functions.iter().flatten().any(|found| {
-            found.group == Some(n as u8) && !matches!(state.answer(found), Answer::Alone(_))
+            found.group == Some(n as u8)
+                && matches!(state.answer(found), Decision::Group(Answer::Shared { .. } | Answer::Refused(_)))
         });
         if !says {
             state.groups[n] = None;
@@ -1019,13 +1103,18 @@ pub fn init() {
                 let member = members()
                     .find(|found| share::may_hand_out(found.function.class))
                     .or_else(|| members().next());
-                member.map(|found| (grouped.group, state.answer(found)))
+                member.map(|found| match state.answer(found) {
+                    Decision::Group(answer) => (grouped.group, answer),
+                    // A group behind such a port was forgotten above.
+                    Decision::Port(_) => (grouped.group, Answer::Alone(Verdict::Refused(rule::Reason::SharedPort))),
+                })
             })
         };
         if let Some((group, answer)) = said {
             report_group(&group, answer);
         }
     }
+    report_ports();
     let handed = |mark: u64| mark & (quality::CONFINED | quality::TRUSTED) != 0;
     let _ = writeln!(
         Console,
@@ -1127,6 +1216,75 @@ fn read_groups(space: &Space, state: &mut State) {
         }
         state.groups[count] = Some(Grouped { group, state: share::State::Free, off: 0, cut: None });
         count += 1;
+    }
+}
+
+/// Reads the device of each root port that shares one and has an endpoint
+/// behind it (`Device::read`). No register is written.
+fn read_ports(space: &Space, state: &mut State) {
+    let mut count = 0;
+    for index in 0..FUNCTIONS {
+        let Some(found) = state.functions[index] else { continue };
+        let Some(port) = ports::shared_port(&found.function, &*state) else { continue };
+        if count == ports::DEVICES || state.ports.iter().flatten().any(|device| device.holds(port)) {
+            continue;
+        }
+        if let Some(device) = Device::read(space, &*state, port) {
+            state.ports[count] = Some(device);
+            count += 1;
+        }
+    }
+}
+
+/// One line for each device of root ports with an endpoint behind it, and one
+/// for each endpoint behind a lone root port without ACS
+/// (docs/design-shared-ports.md 6.4). The lock is not held while printing.
+fn report_ports() {
+    for n in 0..ports::DEVICES {
+        let said = {
+            let state = STATE.lock();
+            state.ports[n].map(|device| {
+                let out = state.functions.iter().flatten().any(|found| {
+                    matches!(state.answer(found), Decision::Port(ports::Answer::Out { .. }))
+                        && state.device_of(&found.function) == Some(n)
+                });
+                (device, out)
+            })
+        };
+        let Some((device, out)) = said else { continue };
+        let Some(at) = device.address() else { continue };
+        let _ = writeln!(
+            Console,
+            "pci {:04x}:{:02x}:{:02x}: {}{device}",
+            at.segment(),
+            at.bus(),
+            at.device(),
+            if out { "" } else { "not separated, nothing behind them is handed out: " }
+        );
+    }
+    for index in 0..FUNCTIONS {
+        let said = {
+            let state = STATE.lock();
+            state.functions[index].and_then(|found| {
+                let port = found.function.parent?;
+                let facts = state.port(port);
+                (matches!(found.function.header, Header::Endpoint { .. })
+                    && rule::alone(&*state, port)
+                    && facts.root
+                    && facts.acs.is_none())
+                .then_some((port, found.function.address))
+            })
+        };
+        if let Some((port, function)) = said {
+            let _ = writeln!(
+                Console,
+                "pci {}: no ACS: nothing shows that {:02x}:{:02x}.{} cannot reach devices behind other root ports",
+                Bdf(encode(port)),
+                function.bus(),
+                function.device(),
+                function.function()
+            );
+        }
     }
 }
 
@@ -1545,7 +1703,7 @@ impl DmaHost for Hw {
             if found.function.class >> 8 == 0x0c03 {
                 return None;
             }
-            if taken || found.group.is_some() && !matches!(state.answer(&found), Answer::Alone(_)) {
+            if taken || found.group.is_some() && !matches!(state.answer(&found), Decision::Group(Answer::Alone(_))) {
                 return None;
             }
             let (bars, _) = measure_bars(&mut state, &found);
@@ -1604,7 +1762,7 @@ impl DmaHost for Hw {
                 return Err(CHANGED);
             }
             let grouped = found.group.and_then(|group| state.groups[usize::from(group)].as_ref());
-            let shared = matches!(state.answer(&found), Answer::Shared { .. });
+            let shared = matches!(state.answer(&found), Decision::Group(Answer::Shared { .. }));
             let ask = share::usb_to_ask(
                 &found.function,
                 grouped.filter(|_| shared).map(|grouped| &grouped.group),
@@ -1642,14 +1800,18 @@ impl DmaHost for Hw {
                 return Err("a USB controller it would write to may still be the firmware's (docs/iommu.md 11.10)");
             }
         }
-        let shared = {
+        let kind = {
             let state = STATE.lock();
             let index = state.index(address).ok_or(CHANGED)?;
             let found = state.functions[index].expect("found");
-            matches!(state.answer(&found), Answer::Shared { .. })
+            state.answer(&found)
         };
-        if shared {
-            log(format_args!("pci {claim}: switching off the other functions of its group"));
+        match kind {
+            Decision::Group(Answer::Shared { .. }) => {
+                log(format_args!("pci {claim}: switching off the other functions of its group"));
+            }
+            Decision::Port(_) => log(format_args!("pci {claim}: setting the root ports of its port's device")),
+            Decision::Group(_) => {}
         }
         let mut state = STATE.lock();
         let index = state.index(address).ok_or(CHANGED)?;
@@ -1657,13 +1819,32 @@ impl DmaHost for Hw {
         if found.spent || state.mark(&found) & (quality::CONFINED | quality::TRUSTED) == 0 {
             return Err(CHANGED);
         }
-        // One function of a shared group: its siblings are switched off and
-        // its port set up, and all of it read back (`share::claim`).
-        if matches!(state.answer(&found), Answer::Shared { .. }) {
-            return state
-                .with_claim(index, |space, claim, group, used| share::claim(space, claim, group, used))
-                .map_err(|_| GROUP_REFUSED);
+        match state.answer(&found) {
+            // One function of a shared group: its siblings are switched off
+            // and its port set up, and all of it read back (`share::claim`).
+            Decision::Group(Answer::Shared { .. }) => {
+                return state
+                    .with_claim(index, |space, claim, group, used| share::claim(space, claim, group, used))
+                    .map_err(|_| GROUP_REFUSED);
+            }
+            // Behind a port that shares its device: under this one hold, the
+            // verdict, the other ports, its own, all read back.
+            Decision::Port(_) => {
+                let claimed = state.claim_port(index);
+                let closed = state.device_of(&found.function).and_then(|at| state.ports[at]);
+                drop(state);
+                claimed.map_err(|refusal| match refusal {
+                    ports::Refusal::Changed => "a root port of its port's device changed since they were set",
+                    ports::Refusal::Rule(_) => "a root port of its port's device changed or did not take its settings",
+                })?;
+                if let Some(device) = closed {
+                    log(format_args!("pci {claim}: root ports set; closed upwards: {}", device.closed()));
+                }
+                return Ok(());
+            }
+            Decision::Group(_) => {}
         }
+        // `rule::prepare` is never run for a port of such a device.
         state.prepare(&found.function).map_err(|why| match why {
             Unprepared::Sibling => "another function of its device answers now",
             Unprepared::Silent => "it does not answer",
@@ -1676,7 +1857,11 @@ impl DmaHost for Hw {
         let Some(found) = state.index(address).and_then(|index| state.functions[index]) else {
             return true;
         };
-        // Behind a root port: the port and the function are still as the
+        // Behind a port that shares its device: every port of it.
+        if found.ported {
+            return state.port_attach(&found.function);
+        }
+        // Behind a lone root port: the port and the function are still as the
         // rule judged them, and the port as the claim set it up.
         found.function.parent.is_none_or(|port| state.port_unchanged(port, &found.function))
     }
@@ -1688,7 +1873,8 @@ impl DmaHost for Hw {
             let state = STATE.lock();
             let found = state.index(address).and_then(|index| state.functions[index]);
             found.is_some_and(|found| {
-                found.function.class == share::XHCI || matches!(state.answer(&found), Answer::Shared { .. })
+                found.function.class == share::XHCI
+                    || matches!(state.answer(&found), Decision::Group(Answer::Shared { .. }) | Decision::Port(_))
             })
         };
         if said {
@@ -1701,7 +1887,7 @@ impl DmaHost for Hw {
         let found = state.functions[index].expect("found");
         let at = found.function.address;
         let answer = state.answer(&found);
-        let trusted = answer == Answer::Alone(Verdict::Trusted);
+        let trusted = answer == Decision::Group(Answer::Alone(Verdict::Trusted));
         // A confined function masters the bus only once it is attached.
         state.set_command(at, 0, 4);
         let (bars, all) = measure_bars(&mut state, &found);
@@ -1711,7 +1897,8 @@ impl DmaHost for Hw {
         if let Some(found) = state.functions[index].as_mut() {
             found.claimed = true;
             found.bars = bars;
-            found.shared = matches!(answer, Answer::Shared { .. });
+            found.shared = matches!(answer, Decision::Group(Answer::Shared { .. }));
+            found.ported = matches!(answer, Decision::Port(_));
             found.shadow = all;
         }
     }
@@ -1740,7 +1927,26 @@ impl DmaHost for Hw {
     }
 
     fn pci_cut() -> Option<(u32, &'static str)> {
-        STATE.lock().groups.iter_mut().flatten().find_map(|grouped| grouped.cut.take())
+        let mut state = STATE.lock();
+        if let Some(cut) = state.groups.iter_mut().flatten().find_map(|grouped| grouped.cut.take()) {
+            return Some(cut);
+        }
+        // Every function claimed behind a port of a device marked, each once.
+        let State { functions, ports, .. } = &mut *state;
+        let marked = |function: &pci::Function| {
+            function.parent.is_some_and(|port| {
+                ports
+                    .iter()
+                    .flatten()
+                    .any(|device| device.holds(port) && device.state() == ports::State::Marked)
+            })
+        };
+        let found = functions
+            .iter_mut()
+            .flatten()
+            .find(|found| found.claimed && found.ported && !found.cut && marked(&found.function))?;
+        found.cut = true;
+        Some((encode(found.function.address), "a root port of its port's device changed"))
     }
 
     fn dma_shadowed(function: u32, address: u64, pages: usize) -> bool {
@@ -1819,7 +2025,9 @@ impl DmaHost for Hw {
         };
         let found = state.functions[index].expect("found");
         let at = found.function.address;
-        let (Answer::Alone(Verdict::Confined { unit, .. }) | Answer::Shared { unit }) = state.answer(&found) else {
+        let (Decision::Group(Answer::Alone(Verdict::Confined { unit, .. }) | Answer::Shared { unit })
+        | Decision::Port(ports::Answer::Out { unit, .. })) = state.answer(&found)
+        else {
             return false;
         };
         if usize::from(domain) > SPACES {
