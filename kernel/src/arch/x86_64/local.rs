@@ -2,7 +2,7 @@
 //! static, as it is used from the first moment; the others' are made at boot,
 //! before they start (`smp`).
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 
 use nacre_core::cores::BootCell;
 
@@ -26,6 +26,10 @@ pub struct Local {
     pub fpu: AtomicU64,
     /// The I/O port ranges its bitmap permits (`devices`).
     pub ports: [AtomicU32; RANGES],
+    /// An NMI can be sent to it (`stop`).
+    pub stoppable: AtomicBool,
+    /// It halted for a crash.
+    pub stopped: AtomicBool,
 }
 
 impl Local {
@@ -38,6 +42,8 @@ impl Local {
             kernel_rsp: AtomicU64::new(0),
             fpu: AtomicU64::new(u64::MAX),
             ports: [const { AtomicU32::new(0) }; RANGES],
+            stoppable: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         }
     }
 }

@@ -44,6 +44,8 @@ shell-usb = ["shell"]
 # Test only: `shell-usb` whose `usbkbd` ends on F12 and hangs on F11. Never in
 # a kernel that is used.
 shell-usb-crash = ["shell-usb"]
+# Panic on core 1 while core 0 runs programs, to see that the panic stays.
+ap-panic-test = []
 # Trigger faults at boot to exercise the handler.
 fault-test = []
 # Overflow the stack at boot to exercise the guard page.

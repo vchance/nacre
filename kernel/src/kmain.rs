@@ -424,6 +424,15 @@ pub fn secondary(core: usize) -> ! {
     while !STARTED.load(Acquire) {
         core::hint::spin_loop();
     }
+    #[cfg(all(feature = "ap-panic-test", target_arch = "x86_64"))]
+    if core == 1 {
+        // Long enough for core 0 to be among the programs.
+        let at = arch::now_ns() + 200_000_000;
+        while arch::now_ns() < at {
+            core::hint::spin_loop();
+        }
+        panic!("ap-panic-test: core 1 panics on purpose");
+    }
     process::run_core(&SCHEDULER, core);
     FINISHED.fetch_add(1, Release);
     arch::halt()
