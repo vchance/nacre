@@ -863,13 +863,21 @@ lines are saved instead, at most 2 KiB, and the file says that it was shortened.
 the report on the screen only. **The device rule refuses the laptop's controller** (10.1), so today this report
 would say that, with the reason, and look at no stick.
 
+With `usb=off` in the boot options no controller is taken, and the report says that.
+
+**When the result is only on the screen, or lost.** The file is written only if the report gets from this boot to the
+next. After these it does not: `SetVariable` or the read-back fails (the store is full or the firmware refuses), there
+are no runtime services, the kernel was not loaded from USB, a panic, or a freeze. Saving may also use up variable
+storage that a restart does not give back: about 9 KB a run in QEMU's firmware. The report prints the free bytes it
+found. On the laptop: **one run, then look at that number before another**.
+
 The short report does not help where the store has less than its 64 KiB reserve free. The shootdown measurement's
 way out for that (branch `diag/shootdown-both`, `ce5b2a5`: the report kept in reserved low memory over a warm
 restart) would be worth taking over only if the laptop says `NOT SAVED (too little free variable storage)`: it
 rests on the firmware leaving memory alone, which no test here can show, and it is not built.
 
 Boot lines (daily): `x86-usb-report-gpt`, `-nec`, `-floppy` (two sticks), `-empty` (4096-byte blocks), `-none`,
-`-hub`, `-bad`, `-pull`, `-file`, `-refused`, `-odd` (a stick that cannot be served), `-short`. CI also builds the
+`-hub`, `-bad`, `-pull`, `-file`, `-refused`, `-odd` (a stick that cannot be served), `-short`, `-off`. CI also builds the
 stick and boots it (`scripts/test-laptop-stick.py --usb-report`).
 
 ## 11. Borrowed code

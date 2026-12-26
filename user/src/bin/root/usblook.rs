@@ -71,7 +71,9 @@ macro_rules! say {
 pub(super) fn run(boot: &Boot, control: u64) {
     let deadline = clock().saturating_add(WHOLE_NS);
     say!("a look at the USB controllers and their sticks; nothing is written to any USB device");
-    if let Err(what) = look(boot, control, deadline) {
+    if nacre_usb::options::parse(boot.image("options")).off {
+        say!("usb=off: no controller is taken");
+    } else if let Err(what) = look(boot, control, deadline) {
         say!("stopped: {what}");
     }
     say!("done");
@@ -174,8 +176,22 @@ fn start(boot: &Boot, function: u64, memory: u64, pages: usize) -> Result<Contro
     for slot in [endpoint, tell, stuck] {
         delete(slot).map_err(|_| "could not delete")?;
     }
-    let (domain, budget) = started.ok_or("the controller's driver did not start")?;
-    domain_notify(domain, changed, BIT_ENDED).map_err(|_| "could not ask to be told of xhci's end")?;
+    let give_back = || {
+        for slot in [bell, changed, alive, doorbell, service] {
+            let _ = delete(slot);
+        }
+    };
+    let Some((domain, budget)) = started else {
+        give_back();
+        return Err("the controller's driver did not start");
+    };
+    if domain_notify(domain, changed, BIT_ENDED).is_err() {
+        let _ = domain_end(domain);
+        let _ = destroy(budget);
+        let _ = (delete(domain), delete(budget));
+        give_back();
+        return Err("could not ask to be told of xhci's end");
+    }
     Ok(Controller { xhci: Xhci { service, doorbell, bell, alive }, domain, budget, changed })
 }
 
@@ -212,9 +228,10 @@ fn look(boot: &Boot, control: u64, deadline: u64) -> Result<(), &'static str> {
                 one(boot, controller, &mut look);
             }
             Ok(None) => break,
+            // `claim_next` has named a controller it could not take.
             Err(what) => {
-                say!("a controller could not be looked at: {what}");
                 if from == before {
+                    say!("the controllers could not be read: {what}");
                     break;
                 }
             }
@@ -235,6 +252,7 @@ fn one(boot: &Boot, controller: Claimed, look: &mut Look) {
         Ok(running) => running,
         Err(what) => {
             say!("controller {at}: {what}");
+            let _ = (delete(function), delete(memory));
             return;
         }
     };
@@ -364,7 +382,7 @@ fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'s
     if listed.more {
         say!("more than {LISTED} interfaces: the rest are not listed, and no stick among them is looked at");
     }
-    let (mut sticks, mut seen, mut read) = (0, 0u64, false);
+    let (mut sticks, mut seen, mut read, mut stopped) = (0, 0u64, false, None);
     for record in records.filter(|r| r.verdict == verdict::STORAGE) {
         // Once a device, whatever its interfaces.
         if seen & 1 << (record.port & 63) != 0 {
@@ -372,11 +390,24 @@ fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'s
         }
         seen |= 1 << (record.port & 63);
         sticks += 1;
+        if stopped.is_some() {
+            say!("not looked at: the stick on port {} (the look at this controller stopped)", record.port);
+            continue;
+        }
         if clock().saturating_add(STICK_LEAST_NS) >= look.deadline {
             say!("not looked at: the stick on port {} (no time left)", record.port);
             continue;
         }
-        read |= stick(boot, &running.xhci, &record, look)?;
+        match stick(boot, &running.xhci, &record, look) {
+            Ok(looked) => read |= looked,
+            Err(what) => {
+                say!("port {}: the look at this stick stopped: {what}", record.port);
+                stopped = Some(what);
+            }
+        }
+    }
+    if let Some(what) = stopped {
+        return Err(what);
     }
     if sticks == 0 {
         say!("no stick (no mass storage device) {here} this controller");
@@ -397,13 +428,13 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
             Begun::Starting(starting) => starting,
             Begun::Again => {
                 disk::sleep(1_000_000_000);
-                record = same_port(xhci, port)?.ok_or("the stick was taken out")?;
+                let Some(again) = same_port(xhci, port)? else {
+                    return Ok(left(port));
+                };
+                record = again;
                 continue;
             }
-            Begun::Gone => {
-                say!("port {port}: the stick was taken out");
-                return Ok(false);
-            }
+            Begun::Gone => return Ok(left(port)),
             Begun::Failed => {
                 say!("port {port}: no driver could be started for the stick");
                 return Ok(false);
@@ -427,7 +458,10 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
                 Polled::Again(running) => {
                     disk::end(xhci, running)?;
                     disk::sleep(1_000_000_000);
-                    record = same_port(xhci, port)?.ok_or("the stick was taken out")?;
+                    let Some(again) = same_port(xhci, port)? else {
+                        return Ok(left(port));
+                    };
+                    record = again;
                     break;
                 }
                 Polled::Empty(still) => {
@@ -446,6 +480,12 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
     }
     say!("port {port}: the stick could not be bound after several tries");
     Ok(false)
+}
+
+/// Says that the stick on `port` left, and that nothing was looked at.
+fn left(port: u8) -> bool {
+    say!("port {port}: the stick was taken out");
+    false
 }
 
 fn same_port(xhci: &Xhci, port: u8) -> Result<Option<Record>, &'static str> {
@@ -478,6 +518,8 @@ enum Unread {
 /// The stick as blocks, through its block service: the one call in flight
 /// ends by `deadline`.
 struct Blocks {
+    /// The stick's, for every line about it.
+    port: u8,
     client: u64,
     blocks: u64,
     block: usize,
@@ -559,16 +601,16 @@ fn contents(port: u8, running: &Running, look: &Look) -> Result<(), &'static str
         running.blocks.saturating_mul(running.block_size) >> 20
     );
     if !matches!(block, 512 | 4096) {
-        say!("its block size is not one that is read");
+        say!("port {port}: its block size is not one that is read");
         return Ok(());
     }
     let until = deadline.min(clock().saturating_add(CALL_MOST_NS));
     let message = Message::new(op::OPEN, [PAGES as u64, 0, 0, 0]).with_capabilities(&[look.buffer as u16], false);
     if call(running.client, &message, 0, until).map_or(u32::MAX, |a| a.label) != answer::OK {
-        say!("the disk could not be opened: it may have been taken out");
+        say!("port {port}: the disk could not be opened: it may have been taken out");
         return Ok(());
     }
-    let mut disk = Blocks { client: running.client, blocks: running.blocks, block, deadline, gone: false };
+    let mut disk = Blocks { port, client: running.client, blocks: running.blocks, block, deadline, gone: false };
     table(&mut disk);
     timed(&mut disk);
     twice(&mut disk);
@@ -578,7 +620,7 @@ fn contents(port: u8, running: &Running, look: &Look) -> Result<(), &'static str
 /// What the first blocks say the disk holds. No name or label is printed.
 fn table(disk: &mut Blocks) {
     if let Err(why) = disk.fill(0, 1) {
-        say!("the first block could not be read: {}", say_why(why));
+        say!("port {}: the first block could not be read: {}", disk.port, say_why(why));
         return;
     }
     let first = buffer(512);
@@ -590,8 +632,8 @@ fn table(disk: &mut Blocks) {
         match nacre_gpt::partitions_capped(disk.blocks, disk.block, 256, &mut |lba, into| {
             disk.read(lba, into).map_err(|_| nacre_gpt::Error::Read)
         }) {
-            Ok(found) => say!("partition table: GPT, {} partitions", found.len()),
-            Err(why) => say!("partition table: a GPT that is refused: {why:?}"),
+            Ok(found) => say!("port {}: partition table: GPT, {} partitions", disk.port, found.len()),
+            Err(why) => say!("port {}: partition table: a GPT that is refused: {why:?}", disk.port),
         }
     }
     match nacre_fat::find_capped(disk, 256) {
@@ -603,10 +645,10 @@ fn table(disk: &mut Blocks) {
                     Kind::Gpt(_) => "a GPT partition",
                 };
                 if !gpt && !matches!(place.kind, Kind::Whole) {
-                    say!("partition table: MBR");
+                    say!("port {}: partition table: MBR", disk.port);
                 }
                 say!(
-                    "FAT32 volume: {kind}, {} MiB{}",
+                    "port {}: FAT32 volume: {kind}, {} MiB{}", disk.port,
                     place.blocks.saturating_mul(disk.block as u64) >> 20,
                     if place.kind.is_efi_system() { " (an EFI system partition)" } else { "" }
                 );
@@ -614,9 +656,10 @@ fn table(disk: &mut Blocks) {
         }
         Err(why) => {
             if !gpt {
-                say!("partition table: {}", if signed { "MBR, or a volume's boot sector" } else { "none" });
+                let table = if signed { "MBR, or a volume's boot sector" } else { "none" };
+                say!("port {}: partition table: {table}", disk.port);
             }
-            say!("FAT32 volume: {}", say_fat(why));
+            say!("port {}: FAT32 volume: {}", disk.port, say_fat(why));
         }
     }
 }
@@ -659,7 +702,8 @@ fn timed(disk: &mut Blocks) {
             Ok(()) => read += count * disk.block as u64,
             Err(Unread::Failed) => {
                 errors += 1;
-                say!("reading failed: the stick reported an error in blocks {at} to {}", at + count - 1);
+                let last = at + count - 1;
+                say!("port {}: reading failed: the stick reported an error in blocks {at} to {last}", disk.port);
                 if errors == ERRORS {
                     stopped = Some(Unread::Failed);
                     break;
@@ -675,14 +719,14 @@ fn timed(disk: &mut Blocks) {
     let ms = (clock().saturating_sub(from) / 1_000_000).max(1);
     let rate = read / ms;
     say!(
-        "read {} KiB of the first {} KiB in {ms} ms: {}.{} MB/s, {errors} errors",
+        "port {}: read {} KiB of the first {} KiB in {ms} ms: {}.{} MB/s, {errors} errors", disk.port,
         read >> 10,
         (total * disk.block as u64) >> 10,
         rate / 1000,
         rate % 1000 / 100
     );
     if let Some(why) = stopped {
-        say!("the timed read stopped: {}", say_why(why));
+        say!("port {}: the timed read stopped: {}", disk.port, say_why(why));
     }
 }
 
@@ -697,7 +741,7 @@ fn twice(disk: &mut Blocks) {
         while at < total {
             let count = per.min(total - at);
             if let Err(why) = disk.fill(at, count) {
-                say!("the second reading was not compared: {}", say_why(why));
+                say!("port {}: the second reading was not compared: {}", disk.port, say_why(why));
                 return;
             }
             let crc = nacre_gpt::crc32(buffer(count as usize * disk.block));
@@ -708,8 +752,9 @@ fn twice(disk: &mut Blocks) {
     }
     let kib = (total * disk.block as u64) >> 10;
     if sums[0] == sums[1] {
-        say!("the first {kib} KiB read twice are the same, checksum {:08x}", nacre_gpt::crc32(&sums[0]));
+        let sum = nacre_gpt::crc32(&sums[0]);
+        say!("port {}: the first {kib} KiB read twice are the same, checksum {sum:08x}", disk.port);
     } else {
-        say!("THE FIRST {kib} KiB READ TWICE DIFFER: the stick or the way to it gives wrong data");
+        say!("port {}: THE FIRST {kib} KiB READ TWICE DIFFER: the stick or the way to it gives wrong data", disk.port);
     }
 }

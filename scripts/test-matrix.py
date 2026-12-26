@@ -3122,7 +3122,7 @@ def laptop_stick_test():
 USB_SHORT_TARGET = os.path.join(ROOT, "target", "usb-report-short")
 USB_SHORT_KERNEL = os.path.join(USB_SHORT_TARGET, "x86_64-unknown-uefi", "debug", "kernel.efi")
 # The lines whose report is written to the boot stick, at a second boot.
-USB_LOOK_WRITTEN = ("file", "short")
+USB_LOOK_WRITTEN = ("file", "short", "off")
 
 
 def usb_look_machine(what, note, model="qemu-xhci"):
@@ -3143,7 +3143,7 @@ def usb_look_machine(what, note, model="qemu-xhci"):
 
 def usb_look_image(what, path):
     """The stick of a line, written to `path`."""
-    if what in ("gpt", "nec", "bad", "file", "hub", "refused", "short", "odd"):
+    if what in ("gpt", "nec", "bad", "file", "hub", "refused", "short", "odd", "off"):
         disk = gpt_disk(fat32_volume(b"nacre" * 100, SECTORS - FIRST_LBA - GPT_ENTRY_SECTORS - 2))
     elif what == "floppy":
         disk = usb_volume({"SECRET.TXT": b"a name that no report has\n"})
@@ -3167,7 +3167,7 @@ def run_usb_look(machine, name, log, timeout):
         with contextlib.suppress(FileNotFoundError):
             os.remove(old)
     built = USB_SHORT_KERNEL if what == "short" else USB_LOOK_KERNEL
-    make_stick(built, boot)
+    make_stick(built, boot, options=b"usb=off\n" if what == "off" else None)
     with open(built, "rb") as f:
         kernel = f.read()
     problems += [f"the report kernel holds {mark!r}" for mark in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK)
@@ -3237,8 +3237,9 @@ def run_usb_look(machine, name, log, timeout):
                 wanted.append("id 1b36:000d")
             blocks = f"a disk of {USB_LOOK_BYTES // 512} blocks of 512 bytes (64 MiB)"
             wanted += {
-                "gpt": [blocks, "partition table: GPT, 1 partitions", "FAT32 volume: a GPT partition",
-                        "KiB of the first 65536 KiB", "0 errors", "read twice are the same"],
+                "gpt": [blocks, "port 2: partition table: GPT, 1 partitions",
+                        "port 2: FAT32 volume: a GPT partition", "port 2: read ", "KiB of the first 65536 KiB",
+                        "0 errors", "read twice are the same", "firmware variable storage: ", " bytes free"],
                 "nec": [blocks, "id 1033:0194", "partition table: GPT, 1 partitions", "read twice are the same"],
                 "floppy": ["a disk of", "FAT32 volume: the whole disk, without a partition table",
                            "read twice are the same", "port 1: a disk of 2048 blocks of 512 bytes"],
@@ -3257,11 +3258,18 @@ def run_usb_look(machine, name, log, timeout):
                          "the second reading was not compared: the disk is gone"],
                 "file": [blocks, "read twice are the same"],
                 "short": ["controller 00:03.0: claimed", "port 2: a disk of",
-                          "FAT32 volume: a GPT partition"],
+                          "port 2: FAT32 volume: a GPT partition",
+                          "firmware variable storage: "],
+                "off": ["usb=off: no controller is taken"],
             }[what]
             if what == "short":
                 wanted = [w for w in wanted if w not in ("xHCI 1.00", "no Legacy Support", "0 DMA faults counted",
                                                          "id 1b36:000d")]
+            if what == "off":
+                wanted = [w for w in wanted if w in ("nacre USB report", "report: end", "\ndone",
+                                                     "usb=off: no controller is taken")]
+                if re.search(r"claimed|a disk of", report):
+                    problems.append("a controller was taken with usb=off")
             problems += [f"no '{w}' in the report" for w in wanted if w not in report]
             if re.search(r"SECRET|serial number [0-9]", report):
                 problems.append("the report names a file or a serial number")
@@ -3270,12 +3278,12 @@ def run_usb_look(machine, name, log, timeout):
             if "NOT SAVED" in text:
                 problems.append("the report was not saved")
             # The read goes on past the bad sector, at 2.5 MiB of the stick.
-            read = re.search(r"^read (\d+) KiB of", report, re.MULTILINE)
+            read = re.search(r"^port \d+: read (\d+) KiB of", report, re.MULTILINE)
             if what == "bad" and (not read or int(read.group(1)) < 4096):
                 problems.append("the timed read did not go on past the bad sector")
             if what == "pull" and "reading failed" in report:
                 problems.append("a stick taken out was reported as one with errors")
-            speed = re.search(r"^usbr: read (.*)$", text, re.MULTILINE)
+            speed = re.search(r"^usbr: port \d+: read (.*)$", text, re.MULTILINE)
             if speed:
                 machine["bench_note"] = "EMULATION (QEMU, TCG): read " + speed.group(1)
         except OSError as error:
@@ -3291,7 +3299,12 @@ def run_usb_look(machine, name, log, timeout):
             content = next(iter(files.values()))
             if len(content) > 2048 or b"SHORTENED" not in content or b"\ndone" not in content:
                 problems.append(f"the report on the stick is not the short one: {len(content)} bytes")
-    if what not in ("none", "refused"):
+            for w in (b"port 2: FAT32 volume: a GPT partition", b"firmware variable storage: "):
+                if w not in content:
+                    problems.append(f"the short report lacks {w}")
+            if not re.search(rb"\n\d+ lines left out\r\nreport: end", content):
+                problems.append("the short report does not say how many lines it left out")
+    if what not in ("none", "refused", "off"):
         try:
             sent = set(usb_commands(capture))
             if sent - USB_COMMANDS:
@@ -6848,6 +6861,7 @@ def main():
                   usb_look_machine("refused", "a controller the kernel refuses, said with its reason"),
                   usb_look_machine("odd", "a stick that cannot be served, said in the report"),
                   usb_look_machine("short", "a short report where the whole one does not fit"),
+                  usb_look_machine("off", "usb=off in the boot options: no controller is taken"),
                   usb_keyboard_machine("x86-usb-kbd", "shell-usb",
                                        "a USB keyboard types at the shell; unnamed ones do not; pulled and put back"),
                   usb_keyboard_machine("x86-usb-kbd-kill", "shell-usb-crash",

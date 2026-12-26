@@ -186,11 +186,16 @@ static SHORT: RawCell<[u8; SHORT_MOST]> = RawCell::new([0; SHORT_MOST]);
 fn rank(line: &str) -> Option<usize> {
     let has = |words: &[&str]| words.iter().any(|w| line.contains(w));
     let starts = |words: &[&str]| words.iter().any(|w| line.starts_with(w));
-    if has(&["controller", "REFUSED", "stopped", "gave up", "did not start", "done"]) {
+    // What a line about a stick says, past its port.
+    let said = line.strip_prefix("port ").and_then(|r| r.split_once(": ")).map_or(line, |(_, said)| said);
+    let about = |words: &[&str]| words.iter().any(|w| said.starts_with(w));
+    if has(&["controller", "REFUSED", "stopped", "gave up", "did not start", "done", "CUT SHORT", "variable storage"]) {
         Some(0)
-    } else if starts(&["port ", "no ", "not looked", "still ", "more than"]) {
+    } else if has(&["could not be opened", "could not be read", "reading failed", "block size", "READ TWICE DIFFER"]) {
         Some(1)
-    } else if starts(&["FAT32", "partition table", "read ", "the first ", "THE FIRST"]) {
+    } else if about(&["FAT32", "partition table", "read ", "the first "]) {
+        Some(3)
+    } else if starts(&["port ", "no ", "not looked", "still ", "more than"]) {
         Some(2)
     } else {
         None
@@ -198,27 +203,37 @@ fn rank(line: &str) -> Option<usize> {
 }
 
 /// The lines of `text`'s USB part that matter most, in their order, as many as
-/// fit in [`SHORT_MOST`] bytes.
+/// fit in [`SHORT_MOST`] bytes, and how many were left out. A kind of line
+/// ends at its first that does not fit.
 fn shorten<'a>(text: &str, why: &str, into: &'a mut [u8]) -> &'a [u8] {
     const END: &str = "report: end\n";
-    let lines = || text.lines().skip_while(|l| *l != "== USB ==").skip(1).take(256);
+    let part = || {
+        let lines = text.lines().skip_while(|l| *l != "== USB ==").skip(1);
+        lines.filter(|l| !l.is_empty() && *l != "report: end")
+    };
+    let lines = || part().take(256);
     let mut out = Text { bytes: into, length: 0, cut: false };
     let _ = writeln!(out, "nacre USB report, revision {REV}, SHORTENED: the whole one could not be saved ({why}).");
     let mut kept = [false; 256];
     // With the line ends, which are two bytes in the file.
-    let mut used = out.length + END.len() + 1;
-    for class in 0..3 {
-        for (n, line) in lines().enumerate() {
-            if rank(line) == Some(class) && used + line.len() + 2 <= SHORT_MOST {
-                used += line.len() + 2;
-                kept[n] = true;
+    let mut used = out.length + END.len() + 1 + "99999 lines left out\r\n".len();
+    for class in 0..4 {
+        for (n, line) in lines().enumerate().filter(|(_, line)| rank(line) == Some(class)) {
+            if used + line.len() + 2 > SHORT_MOST {
+                break;
             }
+            used += line.len() + 2;
+            kept[n] = true;
         }
     }
     for (n, line) in lines().enumerate() {
         if kept[n] {
             let _ = writeln!(out, "{line}");
         }
+    }
+    let left = part().count() - kept.iter().filter(|&&k| k).count();
+    if left != 0 {
+        let _ = writeln!(out, "{left} lines left out");
     }
     let _ = out.write_str(END);
     let length = out.length;
@@ -271,6 +286,13 @@ fn compose(out: &mut Text<'_>) -> Result<bool, fmt::Error> {
     writeln!(out, "== the kernel's lines about PCI functions and the IOMMU ==")?;
     out.write_str(verdict)?;
     writeln!(out, "\n== {} ==", if USB { "USB" } else { "the drive" })?;
+    // Each run may use some of it up: the number to look at before another.
+    if USB {
+        match varstore::space() {
+            Some((free, _)) => writeln!(out, "firmware variable storage: {free} bytes free before this report was saved")?,
+            None => writeln!(out, "firmware variable storage: the firmware does not say how much is free")?,
+        }
+    }
     out.write_str(drive)?;
     if kept.cut {
         writeln!(out, "(CUT SHORT: some lines were more than the report holds)")?;
@@ -329,12 +351,21 @@ pub fn finish() {
         }
         if lost || saved.is_err() {
             let why = saved.err().unwrap_or("the report was cut short");
+            // A cut report that was saved: the short one takes its variables,
+            // so it is saved again where the short one is not.
+            let cut_saved = lost && saved.is_ok();
             // SAFETY: one core; only here.
             let short = shorten(text, why, unsafe { &mut *SHORT.get() });
             saved = varstore::save(KIND.prefix, KIND.magic, short, CHUNKS, back);
             if saved.is_ok() {
                 lost = false;
                 let _ = writeln!(Console, "{name} report: SHORTENED to {} bytes ({why})", short.len());
+            } else if cut_saved {
+                saved = varstore::save(KIND.prefix, KIND.magic, file, CHUNKS, back);
+                if saved.is_ok() {
+                    lost = false;
+                    let _ = writeln!(Console, "{name} report: the whole one is saved CUT SHORT, the short one is not");
+                }
             }
         }
     }

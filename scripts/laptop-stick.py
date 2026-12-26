@@ -74,7 +74,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.environ.get("NACRE_LAPTOP_OUT") or os.path.join(ROOT, "target", "laptop")
+OUT = os.path.abspath(os.environ.get("NACRE_LAPTOP_OUT") or os.path.join(ROOT, "target", "laptop"))
 TARGET = "x86_64-unknown-uefi"
 MARK = "^Bench-Overlay: laptop$"
 

@@ -247,20 +247,9 @@ pub fn save(prefix: &[u8], magic: u32, data: &[u8], chunks: usize, scratch: &mut
         return Err("the report does not fit the variables it may use");
     }
     forget(prefix, chunks);
-    // SAFETY: as in `set`.
-    let scratch_info = unsafe { &mut *SCRATCH.get() };
-    let status = runtime(|table| {
-        // SAFETY: the firmware's table and three words of the image.
-        unsafe {
-            let info = physical(&scratch_info.info) as *mut u64;
-            ((*table).query_variable_info)(ATTRIBUTES, info, info.wrapping_add(1), info.wrapping_add(2))
-        }
-    });
-    // SAFETY: the firmware wrote it through another address.
-    let [_, remaining, largest] = unsafe { core::ptr::read_volatile(&scratch_info.info) };
-    if status != 0 {
+    let Some((remaining, largest)) = space() else {
         return Err("the firmware does not say how much variable storage is free");
-    }
+    };
     if remaining < data.len() as u64 * 2 + SPARE || largest < CHUNK as u64 {
         return Err("too little free variable storage");
     }
@@ -279,6 +268,26 @@ pub fn save(prefix: &[u8], magic: u32, data: &[u8], chunks: usize, scratch: &mut
         return Err("the variables did not read back");
     }
     Ok(())
+}
+
+/// The variable storage's free bytes and the largest variable there is room
+/// for, as the firmware says; `None` if it does not.
+pub fn space() -> Option<(u64, u64)> {
+    if RUNTIME.load(Relaxed) == 0 || !efi::runtime_below(1 << 32) {
+        return None;
+    }
+    // SAFETY: as in `set`.
+    let scratch_info = unsafe { &mut *SCRATCH.get() };
+    let status = runtime(|table| {
+        // SAFETY: the firmware's table and three words of the image.
+        unsafe {
+            let info = physical(&scratch_info.info) as *mut u64;
+            ((*table).query_variable_info)(ATTRIBUTES, info, info.wrapping_add(1), info.wrapping_add(2))
+        }
+    });
+    // SAFETY: the firmware wrote it through another address.
+    let [_, remaining, largest] = unsafe { core::ptr::read_volatile(&scratch_info.info) };
+    (status == 0).then_some((remaining, largest))
 }
 
 /// A cold reset through the firmware.

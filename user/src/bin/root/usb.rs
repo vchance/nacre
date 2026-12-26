@@ -113,6 +113,8 @@ fn claim_next(control: u64, from: &mut usize) -> Result<Option<Claimed>, &'stati
         let a = function.address;
         let (bus, device, number) = (a >> 8 & 0xff, a >> 3 & 31, a & 7);
         let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
+        // The report keeps the lines that start `usbr:`.
+        let lead = if cfg!(feature = "usb-report") { "usbr:" } else { "root: usb:" };
         if function.reason != 0 {
             println!("root: usb: controller {bus:02x}:{device:02x}.{number} is refused by the kernel; left alone");
             continue;
@@ -122,7 +124,7 @@ fn claim_next(control: u64, from: &mut usize) -> Result<Option<Claimed>, &'stati
             continue;
         }
         let Ok((function_cap, claimed)) = user::pci_claim(control, a) else {
-            println!("root: usb: controller {bus:02x}:{device:02x}.{number} could not be claimed");
+            println!("{lead} controller {bus:02x}:{device:02x}.{number} could not be claimed");
             continue;
         };
         // From here the function is spent if anything fails: say so and stop.
@@ -146,7 +148,10 @@ fn claim_next(control: u64, from: &mut usize) -> Result<Option<Claimed>, &'stati
             );
             Ok(Claimed { function: function_cap, memory, pages, address: a })
         })();
-        if handed.is_err() {
+        if let Err(what) = &handed {
+            if cfg!(feature = "usb-report") {
+                println!("{lead} controller {bus:02x}:{device:02x}.{number} could not be looked at: {what}");
+            }
             let _ = delete(function_cap);
         }
         return handed.map(Some);
