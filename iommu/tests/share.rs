@@ -1050,7 +1050,7 @@ fn the_option_only_ever_narrows() {
         "shared-groups=off,", "shared-groups=onn", "Shared-Groups=off", "SHARED-GROUPS=OFF", "shared_groups=off",
         "sharedgroups=off", "share-groups=off", "\"shared-groups=off\"", "-shared-groups=off", "no-shared-groups",
         "trusted-dma=00:03.0,shared-groups=off", "trusted-dma=00:03.0;shared-groups=off", "\x0bshared-groups=off",
-        "shared-group=on",
+        "shared-group=on", "iommu-groups=off", "share=off",
     ] {
         assert_eq!(parse(wrong), (false, 1), "{wrong}");
     }
