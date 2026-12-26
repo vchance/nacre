@@ -604,6 +604,22 @@ mod ports {
         Err(Error::Invalid)
     }
 
+    /// Claims a USB controller behind a root port, if there is one: the claim
+    /// reads its firmware's switches before the ports are written. It is held
+    /// until this program ends.
+    fn controller(control: u64) -> Result<(), Error> {
+        let mut index = 0;
+        while let Some(function) = pci_info(control, index, 0)? {
+            let behind = function.address >> 8 & 0xff != 0 && function.quality & quality::CONFINED != 0;
+            if behind && function.class == 0x0c_0330 {
+                pci_claim(control, function.address)?;
+                println!("ports: a USB controller behind a port claimed");
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
     pub fn run(control: u64) -> Result<(), Error> {
         let (mut test_machine, mut behind, mut found) = (false, [0; 2], 0);
         // A virtio-rng on the root bus says which of the two orders is tried.
@@ -618,6 +634,9 @@ mod ports {
             }
             claim_both |= rng && function.address >> 8 & 0xff == 0;
             index += 1;
+        }
+        if test_machine {
+            controller(control)?;
         }
         if !test_machine || found < 2 {
             return Ok(());

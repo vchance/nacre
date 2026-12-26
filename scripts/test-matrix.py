@@ -7248,6 +7248,9 @@ def run_ports(machine, name, log, timeout):
     text = log_text(log)
     problems += expect_lines(text, machine["expect"])
     problems += [f"saw '{line}'" for line in machine["absent"] if line in text]
+    said = [text.find(line) for line in machine.get("order", ())]
+    if said != sorted(said):
+        problems.append(f"the claim's lines are out of order: {said}")
     if machine["sweep"]:
         # Asking for virtio regions measures virtio functions and no other.
         swept = re.search(r"^ports: sweep begins$(.*?)^ports: sweep ends", text, re.MULTILINE | re.DOTALL)
@@ -7278,6 +7281,13 @@ def port_machines():
         "pci 0000:01:00.0: setting the root ports of its port's device",
         "pci 0000:01:00.0: root ports set; closed upwards: 00:1c.3",
     )
+    usb_claim = (
+        "pci usb-switches 0000:02:00.0: reading, for the claim of 0000:02:00.0",
+        "pci usb-switches 0000:02:00.0: no legacy support capability",
+        "pci 0000:02:00.0: setting the root ports of its port's device",
+        "pci 0000:02:00.0: setting up its path",
+        "pci 0000:02:00.0: root ports set; closed upwards: 00:1c.3",
+    )
     refused = (shared_port(0, ",hotplug=off"), f"{rng},bus=p0,addr=0x0.0,multifunction=on",
                f"{rng},bus=p0,addr=0x0.1", shared_port(1), f"{rng},bus=p1", shared_port(2, ",hotplug=off"),
                f"{rng},bus=p2", shared_port(3, ",hotplug=off", "ioh3420"), f"{rng},bus=p3")
@@ -7305,6 +7315,12 @@ def port_machines():
                 behind("01:00.0", not_out(9)), behind("02:00.0", not_out(12)), behind("03:00.0", out),
                 behind("04:00.0", not_out(9)),
             ), absent=("ports: ",)),
+        dict(ports_machine(
+            "x86-ports-usb", "a USB controller behind a port of one device: read, then the ports set",
+            (shared_port(0, ",hotplug=off"), f"{rng},bus=p0", shared_port(1, ",hotplug=off"), "qemu-xhci,id=behind,bus=p1",
+             shared_port(2, ",hotplug=off"), shared_port(3, model="ioh3420")),
+            ports_lines("00:1c.0, 00:1c.1, 00:1c.2", "00:1c.3 (no ACS)") + usb_claim
+            + ("ports: a USB controller behind a port claimed",)), order=usb_claim),
         ports_machine("x86-ports-off", "shared-groups=off: today's rule, no port written", pair,
                       ("pci: shared groups are off (shared-groups=off)", behind("01:00.0", not_out(9)),
                        behind("02:00.0", not_out(9))),

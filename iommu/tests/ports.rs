@@ -927,3 +927,31 @@ fn the_line_says_which_ports_isolate_and_which_are_closed_and_why() {
     assert_eq!(boot.claim(&mut s, e(0)), Ok(()));
     assert_eq!(boot.device.closed().to_string(), "00:1c.1, 00:1c.2, 00:1c.3, 00:1c.4");
 }
+
+#[test]
+fn a_claim_whose_second_reading_refuses_writes_no_port() {
+    // As the kernel claims a USB controller behind such a port: the writes of
+    // `ports::claim` under the hold of `share::after_reading`'s second reading.
+    for (second, wrote) in [(true, true), (false, false)] {
+        let mut s = pair(ACS_ALL, ACS_ALL);
+        let mut boot = Boot::new(&s);
+        let state = std::cell::RefCell::new((&mut s, &mut boot));
+        let mut readings = 0;
+        let done = share::after_reading(
+            &[Some((e(0), 0x30))],
+            || state.borrow_mut(),
+            |_, _, _| {
+                readings += 1;
+                readings == 1 || second
+            },
+            |&let_go| let_go,
+            |_| {},
+            |state| {
+                let (s, boot) = &mut **state;
+                boot.claim(s, e(0))
+            },
+        );
+        assert_eq!(done, wrote.then_some(Ok(())));
+        assert_eq!(!s.writes.is_empty(), wrote);
+    }
+}
