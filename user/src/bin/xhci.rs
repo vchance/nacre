@@ -18,14 +18,15 @@
 //! with `ATTACH`.
 //!
 //! What the controller and the devices say reaches the log only as numbers, and
-//! the lines they can cause are limited in number. No hub or boot option yet:
-//! nothing is named, so of the functions `Bus` knows only sticks are bound.
+//! the lines they can cause are limited in number. No hub yet. Of the functions
+//! `Bus` knows, sticks are bound, and a keyboard only on the port the root task
+//! says the owner named (`usb-keyboard=`).
 #![no_std]
 #![no_main]
 
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use nacre_usb::bind::{Kind, Named, Outcome, Why};
+use nacre_usb::bind::{Kind, Named, Outcome, PortPath, Why};
 use nacre_usb::Speed;
 use nacre_xhci::{
     halt, hand_off, probe, reset, start, Bus, BusEvent, Caps, DeviceId, DeviceInfo, Failed, HandOff, Hw, Reset, Store,
@@ -33,7 +34,7 @@ use nacre_xhci::{
 };
 use user::link::usb::{
     doorbell_bit, unmapped_bit, verdict, Record, ATTACH, BAD, BAR, BELL, BIND, BIT_CALL, BIT_INTERRUPT, CHANGED, END,
-    FUNCTION, GIVE_UP, LIST, OK, PORT_OFF, PRETEND_STUCK, SERVICE, SESSIONS, STATS, UNBIND,
+    FUNCTION, GIVE_UP, KEYBOARD_PORT_SHIFT, LIST, OK, PORT_OFF, PRETEND_STUCK, SERVICE, SESSIONS, STATS, UNBIND,
 };
 use user::sync::Mutex;
 use user::window::Mapped;
@@ -227,6 +228,7 @@ fn stuck() {
 
 fn run(argument: usize) -> Result<(), &'static str> {
     let pages = argument & (PRETEND_STUCK as usize - 1);
+    let named = Named { keyboard: PortPath::root((argument as u64 >> KEYBOARD_PORT_SHIFT) as u8), net: None };
     let pretend_stuck = cfg!(feature = "usb-crash-test") && argument as u64 & PRETEND_STUCK != 0;
     #[cfg(feature = "usb-crash-test")]
     let refuse = argument as u64 & user::link::usb::PRETEND_REFUSE != 0;
@@ -345,7 +347,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
         }
         dma_attach(space, FUNCTION).map_err(|_| "could not attach the DMA space")?;
         let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-        STORE.with(wake, |store| serve(&mut machine, &caps, reset, store, space))
+        STORE.with(wake, |store| serve(&mut machine, &caps, reset, store, space, named))
     })();
     // A controller that was given up is halted if it will be; then its bus
     // mastering goes, whether it halted or not.
@@ -430,13 +432,20 @@ struct Stats {
 }
 
 /// Starts the controller and runs the bus until it is given up.
-fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, space: u64) -> Result<(), &'static str> {
+fn serve(
+    machine: &mut Machine,
+    caps: &Caps,
+    reset: Reset,
+    store: &mut Store,
+    space: u64,
+    named: Named,
+) -> Result<(), &'static str> {
     let controller = start(machine, caps, reset, SHARED_IOVA, MAX_DEVICES as u8).map_err(|why| {
         println!("xhci: the start: {why:?}");
         report!("the controller did not start: {why:?}");
         "the controller did not start"
     })?;
-    let mut bus = Bus::new(controller, store, Named::default()).map_err(|_| "the memory is not below 4 GiB")?;
+    let mut bus = Bus::new(controller, store, named).map_err(|_| "the memory is not below 4 GiB")?;
 
     let interrupt = message(FUNCTION).ok().filter(|&i| interrupt_bind(i, BELL, BIT_INTERRUPT).is_ok());
     match interrupt {
@@ -526,6 +535,13 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
         sessions.settle(&mut bus);
         sessions.expire(&mut bus, machine, &mut log);
         let mut took = sessions.serve(&mut bus, machine);
+        #[cfg(feature = "usb-crash-test")]
+        if sessions.hang {
+            println!("xhci: hanging, as the test asks");
+            loop {
+                machine.idle(u64::MAX, u32::MAX);
+            }
+        }
         if !took {
             // Asleep soon: say so, then look once more.
             sessions.arm();

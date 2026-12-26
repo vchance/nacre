@@ -20,6 +20,9 @@
 //! claim, and behind a root port at the attach too. A function that answers
 //! nothing cannot be found.
 //!
+//! Handing out one function of a shared group, with the others held off, is
+//! [`crate::share`], which the kernel does not use yet.
+//!
 //! Anything else, a switch, a bridge with other functions, a second function
 //! behind the port, a port whose kind or buses the kernel cannot read, or a
 //! machine with more functions than the kernel keeps, stays not handed out:
@@ -214,7 +217,7 @@ pub fn unchanged(config: &impl ConfigRead, port: &Function, endpoint: &Function,
 /// Whether nothing is at `at`: its ID register reads as all ones. Any other
 /// answer is a function, also one the walk does not list (vendor 0, or 1 for
 /// "not ready yet").
-fn absent(config: &impl ConfigRead, at: Address) -> bool {
+pub(crate) fn absent(config: &impl ConfigRead, at: Address) -> bool {
     config.read(at, 0) == u32::MAX
 }
 
@@ -296,16 +299,21 @@ pub fn hidden(config: &impl ConfigRead, port: &Function) -> bool {
     let present = |devfn: u8| {
         Address::new(segment, secondary, devfn >> 3, devfn & 7).is_none_or(|at| !absent(config, at))
     };
-    // Device Control 2, bit 5: ARI Forwarding Enable (PCIe 6.0, 7.5.3.16).
-    let ari = match capabilities(config, port).find_map(|cap| express(config, port, cap)) {
+    let last = if ari_forwarding(config, port) { 255 } else { 7 };
+    (1..=last).any(present)
+}
+
+/// Whether the port forwards ARI requests: Device Control 2, bit 5, ARI
+/// Forwarding Enable (PCIe 6.0, 7.5.3.16). A Device Control 2 that reads as
+/// all ones counts as forwarding.
+pub(crate) fn ari_forwarding(config: &impl ConfigRead, port: &Function) -> bool {
+    match capabilities(config, port).find_map(|cap| express(config, port, cap)) {
         Some(e) if e.version >= 2 => {
             let control = config.read(port.address, u16::from(e.offset) + 0x28);
             control == u32::MAX || control & 1 << 5 != 0
         }
         _ => false,
-    };
-    let last = if ari { 255 } else { 7 };
-    (1..=last).any(present)
+    }
 }
 
 /// Sets the root port `port` up for an endpoint behind it, before that

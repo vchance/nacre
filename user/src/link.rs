@@ -293,6 +293,9 @@ pub mod usb {
     /// In that kernel alone too: the driver spoils every Disable Slot command,
     /// so that the controller refuses it.
     pub const PRETEND_REFUSE: u64 = 1 << 33;
+    /// The argument's eight bits from here: the port whose keyboard the owner
+    /// named (`usb-keyboard=`), 0 for none.
+    pub const KEYBOARD_PORT_SHIFT: u32 = 40;
 
     /// The argument is the BAR's size in pages.
     ///
@@ -355,7 +358,7 @@ pub mod usb {
     /// the answer lends the one the device writes (to be read) and the one it
     /// reads, which the caller maps.
     /// `OK`: word 0 is the interface, the bulk in address, the bulk out
-    /// address and the speed (as in [`Record`]), a byte each; word 1 the two
+    /// address (for a keyboard: its interrupt endpoint's and 0) and the speed (as in [`Record`]), a byte each; word 1 the two
     /// packet sizes, 16 bits each; the capabilities are the two pools.
     /// `AGAIN`: the grant was used before (the device is being reset and will
     /// come under a new generation) or another session of the device is open:
@@ -415,6 +418,12 @@ pub mod usb {
     pub const CANCEL: u32 = 4;
     pub const CLEAR: u32 = 5;
     pub const DONE: u32 = 6;
+    /// Not a request: `xhci` answers an opcode it does not know at once, with
+    /// `REFUSED` and without touching the device. A class driver asks it to
+    /// learn that `xhci` still serves its ring.
+    pub const PING: u32 = 8;
+    /// Restart test, built with `usb-crash-test`: `xhci` does nothing more.
+    pub const HANG_NOW: u32 = 9;
     /// The device left or the session ended. Nothing follows.
     pub const GONE_NOW: u32 = 7;
 
@@ -462,6 +471,19 @@ pub mod usb {
         pub const AGAIN: u32 = 2;
         pub const FAILED: u32 = 3;
         pub const EMPTY: u32 = 4;
+    }
+
+    /// `usbkbd`'s slots, as `root` fills them: the console, through the one
+    /// badge that may send it `KEYS` and may ask nothing else, `xhci`'s
+    /// endpoint badged for this session, the doorbell, where it reports and
+    /// where it says that it is alive. The argument is the interface. Its
+    /// report is [`disk::READY`], [`disk::AGAIN`] or [`disk::FAILED`].
+    pub mod keyboard {
+        pub const CONSOLE: u64 = 0;
+        pub const XHCI: u64 = 1;
+        pub const DOORBELL: u64 = 2;
+        pub const REPORT: u64 = 3;
+        pub const ALIVE: u64 = 4;
     }
 
     /// What became of an interface.

@@ -25,7 +25,7 @@ use nacre_supervise::usbstick::{LostSlots, Next, Signals, Stick};
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
     verdict, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
-    PORT_OFF, SERVICE, STATS,
+    KEYBOARD_PORT_SHIFT, PORT_OFF, SERVICE, STATS,
 };
 use user::rights::{CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT, WRITE};
 use user::spawn::DEEP_STACK_PAGES;
@@ -35,6 +35,7 @@ use user::{
 };
 
 use super::disk::{self, Running, Starting};
+use super::kbd::KeyboardPort;
 use super::test::{Test, Where};
 use super::{has, Boot, List, Lists, Xhci, FIRST_NS, QUIET_NS, XHCI_PAGES};
 use super::super::{give, start_on_kept};
@@ -59,6 +60,9 @@ const LEFT_NS: u64 = 500_000_000;
 const FIRST_SIGN_NS: u64 = 10_000_000_000;
 /// The clients' buffer for the check of a stick that is served again.
 const CHECK_AT: usize = 0x4000_d700_0000;
+/// The bit of an instance's notification that `usbkbd`'s end sets, beside the
+/// bits of `link::usb`.
+const BIT_KEYBOARD: u64 = 16;
 
 fn policy() -> Result<Supervisor<1>, &'static str> {
     Supervisor::new([Spec { max_instance: 0xfffe, depends_on: 0 }]).ok_or("no policy")
@@ -137,6 +141,10 @@ struct Held<'a> {
     /// DMA faults the kernel has counted for the function so far.
     faults: u64,
     check: Option<u64>,
+    /// The named keyboard's port (stage U9).
+    keyboard: Option<KeyboardPort>,
+    /// There is a console, so a keyboard that types nothing is said.
+    typing: bool,
 }
 
 pub(super) fn run(
@@ -145,6 +153,8 @@ pub(super) fn run(
     memory: u64,
     pages: usize,
     lists: &mut Lists,
+    keyboard: Option<KeyboardPort>,
+    typing: bool,
 ) -> Result<(), &'static str> {
     let mut held = Held {
         boot,
@@ -164,7 +174,14 @@ pub(super) fn run(
         failed_at: None,
         faults: 0,
         check: None,
+        keyboard,
+        typing,
     };
+    // Whoever reads the boot options has: the image's place in this program's
+    // table is wanted for what a write build makes.
+    for (_, slot) in boot.entries().filter(|(name, _)| *name == "options") {
+        delete(slot).map_err(|_| "could not delete an image")?;
+    }
     loop {
         let flags = held.test.as_mut().map_or(0, Test::xhci_flags);
         let why = match held.start(flags) {
@@ -223,7 +240,8 @@ impl Held<'_> {
             give(tell, CHANGED, SIGNAL, 0),
             give(stuck, GIVE_UP, SIGNAL, 0),
         ];
-        let argument = self.pages as u64 | flags;
+        let port = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
+        let argument = self.pages as u64 | flags | u64::from(port) << KEYBOARD_PORT_SHIFT;
         let started =
             start_on_kept(self.boot, "xhci", argument, &gives, XHCI_PAGES, DEEP_STACK_PAGES, &mut |_| {});
         for slot in [endpoint, tell, stuck] {
@@ -246,6 +264,9 @@ impl Held<'_> {
         let xhci = Xhci { service, doorbell, bell, alive: self.alive };
         self.stick.new_instance();
         self.drove = false;
+        if let Some(keyboard) = &mut self.keyboard {
+            keyboard.new_instance();
+        }
         Ok(Instance { xhci, domain, budget, changed, signals: Signals::default() })
     }
 
@@ -269,6 +290,13 @@ impl Held<'_> {
             "root: usb: xhci reaped: the function is {}, {windows} windows, {faults} DMA faults on it",
             if mark & ATTACHED != 0 { "STILL ATTACHED" } else { "detached" }
         );
+        if let Some(keyboard) = &mut self.keyboard {
+            keyboard.reap()?;
+            // As the stick's, below: faults while it typed count against it.
+            if faults > self.faults && keyboard.faulted() {
+                self.off |= 1 << (keyboard.port() - 1);
+            }
+        }
         let running = match disk {
             Disk::None => None,
             Disk::Starting(starting) => Some(starting.abandon()?),
@@ -366,7 +394,8 @@ impl Held<'_> {
                 xhci.call(PORT_OFF, u64::from(port))?;
             }
         }
-        let mut listed = List { lists, count: 0, since: clock(), lines: 0, off: self.off, lost: 0 };
+        let disks = !self.boot.image("usbdisk").is_empty();
+        let mut listed = List { lists, count: 0, since: clock(), lines: 0, off: self.off, lost: 0, typing: self.typing, disks };
         // Whether this instance's lost slots have been counted.
         let mut counted_lost = false;
         let mut turned_off = 0;
@@ -388,7 +417,7 @@ impl Held<'_> {
         // served.
         let mut told = None;
         loop {
-            let stick = stick_of(&listed.lists.printed[..listed.count]);
+            let stick = stick_of(&listed.lists.printed[..listed.count]).filter(|_| disks);
             if let Some(stick) = stick
                 && self.stick.listed(stick.connection)
             {
@@ -405,6 +434,9 @@ impl Held<'_> {
             }
             if let Some(test) = &self.test {
                 deadline = deadline.min(test.deadline());
+            }
+            if let Some(keyboard) = &self.keyboard {
+                deadline = deadline.min(keyboard.deadline(&listed.lists.printed[..listed.count]));
             }
             if signals.has(BIT_CHANGED) {
                 deadline = 0;
@@ -425,7 +457,7 @@ impl Held<'_> {
             let over = match disk {
                 Disk::Running(running) => ended(running.domain),
                 _ => false,
-            };
+            } || self.keyboard.as_ref().is_some_and(KeyboardPort::ended);
             if over && !changed {
                 signals.take(wait_until(note, 0, clock().saturating_add(LEFT_NS)).unwrap_or(0));
                 if signals.has(BIT_STUCK | BIT_ENDED) {
@@ -474,6 +506,11 @@ impl Held<'_> {
                         if !taken {
                             bind_at = self.disk_failed(xhci)?;
                         }
+                    }
+                    if let Some(keyboard) = &mut self.keyboard
+                        && keyboard.listed(xhci, records)?
+                    {
+                        self.off |= 1 << (keyboard.port() - 1);
                     }
                 }
                 continue;
@@ -634,6 +671,12 @@ impl Held<'_> {
                         disk::end(xhci, running)?;
                         bind_at = self.disk_failed(xhci)?;
                     }
+                }
+            }
+            if let Some(keyboard) = &mut self.keyboard {
+                let records = &listed.lists.printed[..listed.count];
+                if keyboard.tick(self.boot, xhci, records, note, BIT_KEYBOARD)? {
+                    self.off |= 1 << (keyboard.port() - 1);
                 }
             }
             if let Some(test) = &mut self.test {

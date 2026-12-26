@@ -2,14 +2,15 @@
 //! kernel, or from the device tree's `bootargs`.
 //!
 //! Words are separated by spaces, tabs or line ends; `#` begins a comment that
-//! runs to the end of its line. Two words are understood:
+//! runs to the end of its line. Three words are understood:
 //!
 //! ```text
 //! trusted-dma=0000:00:03.0,01:00.0
 //! hot-plug-ports=00:1d.0
+//! shared-groups=off
 //! ```
 //!
-//! each a list of PCI functions as `segment:bus:device.function` in
+//! the first two each a list of PCI functions as `segment:bus:device.function` in
 //! hexadecimal, the segment optional (0). A list with anything wrong in it
 //! names nothing: half a list of devices allowed to write all of memory is
 //! not a thing to guess at.
@@ -17,6 +18,15 @@
 //! `hot-plug-ports` names root ports whose slot is Hot-Plug Capable behind
 //! which an endpoint found at boot may still be handed out (the owner's
 //! decision, `docs/design-nvme.md` section 12); without it, it is not.
+//!
+//! `shared-groups=off` gives back the rule that hands out no function of a
+//! shared isolation group (`docs/design-shared-groups.md`; the owner's
+//! decision of 2026-12-25 is that without it one may be). It only narrows,
+//! so it is read the other way from the lists: what could have been meant to
+//! say it turns sharing off. That is any word not understood that has `share`
+//! or `group` in it, in any case, and any byte that is not ASCII, which a text
+//! saved in another encoding has, after a UTF-8 byte order mark at the start.
+//! Once off it stays off: no later word turns it on again.
 
 use pci::Address;
 
@@ -28,8 +38,12 @@ pub const TRUSTED: usize = 8;
 pub struct Config {
     trusted: [Option<Address>; TRUSTED],
     hot_plug: [Option<Address>; TRUSTED],
+    shared: bool,
     /// Words that were not understood, or were wrong: reported at boot.
     pub ignored: usize,
+    /// USB's words, which the root task of a USB kernel reads and checks: any
+    /// other kernel reports them with `ignored`.
+    pub usb_words: usize,
 }
 
 impl Config {
@@ -37,25 +51,46 @@ impl Config {
     pub const NONE: Config = Config {
         trusted: [None; TRUSTED],
         hot_plug: [None; TRUSTED],
+        shared: true,
         ignored: 0,
+        usb_words: 0,
     };
 
     /// Reads `text`. It never fails: what it does not understand it counts.
     pub fn parse(text: &[u8]) -> Config {
         let mut config = Config::NONE;
+        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+        // NULs at the end close a string; one inside is UTF-16, or unknown.
+        let end = text.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
+        if text[..end].iter().any(|&b| b == 0 || !b.is_ascii()) {
+            config.shared = false;
+        }
         for line in text.split(|&b| b == b'\n' || b == b'\r') {
             let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
             for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
                 if word.is_empty() {
                     continue;
                 }
-                // Said twice: the later one stands.
-                if let Some(Some(trusted)) = word.strip_prefix(b"trusted-dma=").map(list) {
+                // Of the lists, said twice, the later one stands.
+                if word == b"shared-groups=off" {
+                    config.shared = false;
+                } else if word == b"shared-groups=on" {
+                    // The default, and no word takes `off` back.
+                } else if let Some(Some(trusted)) = word.strip_prefix(b"trusted-dma=").map(list) {
                     config.trusted = trusted;
+                } else if word == b"usb=off" || word.starts_with(b"usb-keyboard=") {
+                    // The root task's (docs/design-usb.md U9).
+                    config.usb_words += 1;
+                    if holds(word, b"share") || holds(word, b"group") {
+                        config.shared = false;
+                    }
                 } else if let Some(Some(ports)) = word.strip_prefix(b"hot-plug-ports=").map(list) {
                     config.hot_plug = ports;
                 } else {
                     config.ignored += 1;
+                    if holds(word, b"share") || holds(word, b"group") {
+                        config.shared = false;
+                    }
                 }
             }
         }
@@ -72,10 +107,21 @@ impl Config {
         self.trusted().any(|named| named == function)
     }
 
+    /// Whether one function of a shared group may be handed out
+    /// ([`crate::share`]). True without an option.
+    pub fn shared_groups(&self) -> bool {
+        self.shared
+    }
+
     /// Whether the root port `port` is named in `hot-plug-ports`.
     pub fn allows_hot_plug(&self, port: Address) -> bool {
         self.hot_plug.iter().flatten().any(|&named| named == port)
     }
+}
+
+/// Whether `part` is in `word`, whatever the case of its letters.
+fn holds(word: &[u8], part: &[u8]) -> bool {
+    word.windows(part.len()).any(|at| at.eq_ignore_ascii_case(part))
 }
 
 fn list(text: &[u8]) -> Option<[Option<Address>; TRUSTED]> {

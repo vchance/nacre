@@ -13,6 +13,11 @@
 //! | 4 size | | 0 | rows, columns |
 //! | 5 watch | interrupt bits, size bits | 0 or 1 | |
 //! | 6 reset | | 0 | |
+//! | 7 keys | length, 24 bytes of scan codes | 0 | caps lock on |
+//!
+//! `keys` is not a client's: only the USB keyboard's driver sends it, through
+//! the capability badged [`KEYS_BADGE`], and that badge may ask nothing else
+//! ([`crate::gate`]).
 //!
 //! Bytes are packed little-endian into words 1 to 3. Encoding is canonical:
 //! every word, byte and bit not used is zero, and decoding refuses a message
@@ -29,6 +34,13 @@ const REPLY: u64 = 0x80;
 /// Read reply flags, in the top half of word 0.
 const END: u64 = 1;
 const INTERRUPTED: u64 = 2;
+
+/// The badge of the capability the root task gives the USB keyboard's driver,
+/// and the only one that may send [`Request::Keys`]. A badge is set once, so
+/// no capability that is lent to a program (badged already) can be made into
+/// one; only who holds a capability with no badge could, and that is the root
+/// task and the shell, which are what is typed to.
+pub const KEYS_BADGE: u64 = 2;
 
 /// A message as it is sent or received.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +61,7 @@ pub enum Op {
     Size = 4,
     Watch = 5,
     Reset = 6,
+    Keys = 7,
 }
 
 impl Op {
@@ -60,6 +73,7 @@ impl Op {
             Op::Size,
             Op::Watch,
             Op::Reset,
+            Op::Keys,
         ]
         .into_iter()
         .find(|&op| op as u64 == byte)
@@ -228,6 +242,8 @@ pub enum Request {
     /// Return every setting to its default: sent by a lender once it has
     /// revoked what it lent.
     Reset,
+    /// Scan codes of set 1 from a keyboard that is not the console's own.
+    Keys(Chunk),
 }
 
 /// What the console answers.
@@ -248,6 +264,11 @@ pub enum Reply {
     Size(Size),
     Watching,
     Reset,
+    /// The keys were taken; `caps_lock` is the lock's state after them, for
+    /// the keyboard's lamp.
+    Keys {
+        caps_lock: bool,
+    },
     /// `op` is `None` if the request's operation was not known.
     Failed {
         op: Option<Op>,
@@ -285,6 +306,7 @@ impl Request {
             Request::Size => Op::Size,
             Request::Watch { .. } => Op::Watch,
             Request::Reset => Op::Reset,
+            Request::Keys(_) => Op::Keys,
         }
     }
 
@@ -294,7 +316,7 @@ impl Request {
         let mut words = [0; MESSAGE_WORDS];
         let mut caps = 0;
         match *self {
-            Request::Write(data) => {
+            Request::Write(data) | Request::Keys(data) => {
                 words[0] = data.len() as u64;
                 data.encode(&mut words);
             }
@@ -328,6 +350,7 @@ impl Request {
         }
         Ok(match op {
             Op::Write => Request::Write(Chunk::decode(w[0], w)?),
+            Op::Keys => Request::Keys(Chunk::decode(w[0], w)?),
             Op::Read => {
                 zero(&w[1..])?;
                 if !(1..=DATA as u64).contains(&w[0]) {
@@ -395,6 +418,10 @@ impl Reply {
             }
             Reply::Watching => Some(Op::Watch),
             Reply::Reset => Some(Op::Reset),
+            Reply::Keys { caps_lock } => {
+                words[0] = u64::from(caps_lock);
+                Some(Op::Keys)
+            }
             Reply::Failed { op, error: e } => {
                 error = e as u64;
                 op
@@ -468,6 +495,13 @@ impl Reply {
             Op::Reset => {
                 zero(w)?;
                 Reply::Reset
+            }
+            Op::Keys => {
+                zero(&w[1..])?;
+                if w[0] > 1 {
+                    return Err(DecodeError::Value);
+                }
+                Reply::Keys { caps_lock: w[0] == 1 }
             }
         })
     }

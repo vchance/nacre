@@ -2,6 +2,10 @@
 //! the serial port and, on a PC, the screen and the PS/2 keyboard. It is one
 //! console: what either input gives goes in, and output goes to both.
 //!
+//! A USB keyboard's scan codes come as `KEYS` messages from its driver,
+//! through the one badge that may send them (`console::gate`), into a decoder
+//! of their own, so that neither keyboard's modifiers are the other's.
+//!
 //! One program of two threads. The first serves the console protocol to
 //! whoever calls; the second waits for the devices' interrupts. The kernel has
 //! no way to wait for both in one thread, so the two share the console behind a
@@ -16,8 +20,9 @@
 
 use console::protocol::{Message as Protocol, Reply, Request, Size};
 use console::terminal::{Scroll, Terminal};
+use console::keyboard::Keyboard;
 use console::uart::{Cause, Uart};
-use console::{Console, Handled, Ring, Signal};
+use console::{Console, Gate, Handled, Ring, Signal, gate};
 use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
 use user::rights::SIGNAL;
 use user::sync::Mutex;
@@ -272,6 +277,8 @@ struct State {
     uart: Option<port::Port>,
     screen: Option<Screen>,
     keyboard: Option<keyboard::Ps2>,
+    /// The decoder of the USB keyboard's codes.
+    usb_keys: Keyboard,
     console: Console<u64>,
     output: Ring<u8, OUTPUT>,
     /// The reply object of the read that waits.
@@ -354,6 +361,20 @@ impl State {
         }
     }
 
+    /// Codes from the USB keyboard's driver, one `KEYS` message: whether caps
+    /// lock is on after them.
+    fn keys(&mut self, codes: &[u8]) -> bool {
+        for &code in codes {
+            let keys = self.usb_keys.code(code);
+            match keys.scroll() {
+                Some(way) => self.scroll(way),
+                None => keys.as_bytes().iter().for_each(|&b| self.typed(b)),
+            }
+        }
+        self.flush();
+        self.usb_keys.caps_lock()
+    }
+
     /// Everything the devices have to say.
     fn service(&mut self) {
         for _ in 0..CAUSES {
@@ -388,6 +409,19 @@ impl State {
     /// Returns whether `from` is now held for a read that waits.
     fn message(&mut self, message: &Message, badge: u64, cap: Option<u64>, from: u64) -> bool {
         let (protocol, _) = from_message(message);
+        let answer = match gate(badge, &protocol) {
+            Gate::Client => None,
+            Gate::Keys(codes) if cap.is_none() => Some(Reply::Keys { caps_lock: self.keys(codes.as_bytes()) }),
+            Gate::Keys(_) => Some(Reply::Failed { op: None, error: console::protocol::Error::Malformed }),
+            Gate::Refused(reply) => Some(reply),
+        };
+        if let Some(answer) = answer {
+            if let Some(slot) = cap {
+                let _ = delete(slot);
+            }
+            let _ = reply(from, &to_message(&answer.encode(), None));
+            return false;
+        }
         if badge == 0 && message.label == STATS && cap.is_none() {
             let c = self.console.counters();
             let words = if message.words[0] == INTERRUPTS {
@@ -512,6 +546,7 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             uart,
             screen,
             keyboard,
+            usb_keys: Keyboard::new(),
             console: Console::new(size),
             output: Ring::new_with(0),
             waiting: None,

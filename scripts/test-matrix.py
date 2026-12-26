@@ -156,6 +156,9 @@ def build_usb():
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "usb-report", "--target-dir", USB_SHORT_TARGET], cwd=ROOT, check=True,
                    env=dict(os.environ, NACRE_TEST_USB_REPORT_SHORT="1"))
+    for feature in ("shell-usb", "shell-usb-crash"):
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features", feature,
+                        "--target-dir", os.path.join(ROOT, "target", feature)], cwd=ROOT, check=True)
 
 
 # The same with the restart test's hooks and the boot options as an image
@@ -2999,6 +3002,317 @@ def run_usb_look(machine, name, log, timeout):
         except OSError as error:
             problems.append(f"no capture: {error}")
     return log_text(log), problems
+
+
+# The lines of stage U9 (docs/design-usb.md): a USB keyboard types into the
+# shell of the `shell-usb` kernel. The keys are QEMU's monitor's `sendkey`,
+# which the USB keyboard added last takes; the machine has no PS/2 keyboard,
+# and the capture of the USB keyboard's traffic shows the reports. Only the US
+# layout exists.
+TYPED_KEYS = {" ": "spc", "\n": "ret", ",": "comma", ".": "dot", "!": "shift-1", "-": "minus"}
+KBD_TYPES = r"root: usb: port 6: the keyboard types$"
+KBD_LEFT = r"root: usb: port 6: the keyboard left$"
+KBD_NOT_NAMED = r"root: usb: port {}: a keyboard or adapter on a port that is not named; it types nothing"
+
+
+def usb_keyboard_machine(name, feature, note):
+    """A PC with the shell and two controllers: the first holds the keyboard on
+    the port the options name (port 6 is the second connector at high speed)
+    and, without the restart test, another on a port that is not named; the
+    second holds the boot stick."""
+    command = [
+        # No PS/2 keyboard: `sendkey` falls back to it when no USB one is
+        # left, and whatever reaches the shell is to have come over USB.
+        "qemu-system-x86_64", "-machine", "q35,i8042=off", "-smp", "4", "-m", "256M", "-display", "none",
+        "-serial", "stdio", "-net", "none", "-no-reboot",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={firmware()}",
+        "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
+        "-device", "intel-iommu,intremap=on",
+        "-device", "qemu-xhci,id=usb,addr=3",
+        "-device", "qemu-xhci,id=boot,addr=4",
+    ]
+    return dict(name=name, command=command, cores=4, ram=256, supported=True, note=note, usb=True,
+                runner=run_usb_keyboard, variants=False, clock=2, feature=feature)
+
+
+def usb_reports(capture):
+    """Of a `pcap=` file of a QEMU USB keyboard: the reports its interrupt
+    endpoint sent, and the bytes of each `SET_REPORT` of its lamps."""
+    with open(capture, "rb") as f:
+        data = f.read()
+    order = "<" if data[:4] in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    reports, lamps, at = [], [], 24
+    while at + 16 <= len(data):
+        length = struct.unpack(order + "I", data[at + 8:at + 12])[0]
+        record = data[at + 16:at + 16 + length]
+        at += 16 + length
+        if len(record) == 64 + 8 and record[8:10] == b"C\x01":
+            reports.append(record[64:])
+        if len(record) == 64 + 1 and record[9] == 2 and record[40:44] == b"\x21\x09\x00\x02":
+            lamps.append(record[64])
+    return reports, lamps
+
+
+def run_usb_keyboard(machine, name, log, timeout):
+    problems = []
+    feature = machine["feature"]
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    stick = os.path.join(OUT, f"usb-stick-{name}.img")
+    kernel = os.path.join(ROOT, "target", feature, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target")))
+    make_stick(kernel, stick, b"usb-keyboard=6\n")
+    capture = os.path.join(OUT, f"usb-kbd-{name}.pcap")
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(capture)
+    command = machine["command"] + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+    ]
+    crash = feature == "shell-usb-crash"
+    # `sendkey` goes to the keyboard added last: the unnamed one first.
+    if not crash:
+        command += ["-device", "usb-kbd,id=k2,bus=usb.0,port=3"]
+    command += ["-device", f"usb-kbd,id=k1,bus=usb.0,port=2,pcap={capture}"]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                text = output()
+                return text[:text.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|console): WRONG.*$", whole(),
+                                                               re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                """`count` whole lines that match."""
+                def ready():
+                    found = re.findall(pattern, whole(), re.MULTILINE)
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def seen(text, count=1):
+                """A prompt or an echo, which ends no line."""
+                wait(lambda: output().count(text) >= count, f"'{text}' times {count}")
+
+            monitor = Monitor(path, process)
+
+            def type_text(text):
+                for c in text:
+                    key = TYPED_KEYS.get(c) or (f"shift-{c.lower()}" if c.isupper() else c)
+                    monitor.command(f"sendkey {key} 20")
+                    # Its release is another report: the keyboard of QEMU keeps
+                    # few, and a slow machine takes them one at a time.
+                    time.sleep(0.12)
+
+            demos = 0
+
+            def demo():
+                """Starts the program that reads one line and repeats it."""
+                nonlocal demos
+                demos += 1
+                type_text("run demo\n")
+                seen("demo: type a line: ", demos)
+
+            def typed(line):
+                # The kernel's line that the program exited may begin before
+                # the program's own line has ended.
+                return until(rf"demo: you typed: {line}(?=\[|$)")
+
+            until(KBD_TYPES)
+            if not crash:
+                until(KBD_NOT_NAMED.format(7))
+            # What the root task says of the idle controller comes after this:
+            # nothing of the kernel's is printed while the shell is typed at.
+            until(r"xhci idle: .*$")
+            demo()
+            type_text("Hello, World!\n")
+            typed("Hello, World!")
+            if crash:
+                usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
+            else:
+                # A held key repeats, and stops when it is up.
+                demo()
+                monitor.command("sendkey x 1500")
+                time.sleep(2.5)
+                type_text(".\n")
+                repeated = typed(r"(x+)\.")[0]
+                if not 4 <= len(repeated) <= 60:
+                    problems.append(f"a key held 1.5 s typed {len(repeated)} characters")
+                # Caps Lock shifts the letters, and lights the lamp.
+                demo()
+                monitor.command("sendkey caps_lock 20")
+                time.sleep(0.2)
+                type_text("abc")
+                monitor.command("sendkey caps_lock 20")
+                time.sleep(0.2)
+                type_text("d\n")
+                typed("ABCd")
+                # A scroll and Ctrl-] are the console's, as from any keyboard.
+                type_text("run hog\n")
+                seen("hog: I will not let go")
+                monitor.command("sendkey ctrl-bracket_right 20")
+                seen("console taken back: ")
+                # Longer than a transfer may wait: it times out and is asked
+                # again.
+                time.sleep(32)
+                demo()
+                type_text("still\n")
+                typed("still")
+                # A keyboard on a port that is not named, added now, takes
+                # what is typed: the shell hears nothing, though the named one
+                # is there.
+                monitor.command("device_add usb-kbd,id=k3,bus=usb.0,port=4")
+                until(KBD_NOT_NAMED.format(8))
+                mark = len(output())
+                type_text("run demo\nqqq\n")
+                time.sleep(2)
+                if "q" in output()[mark:] or "demo" in output()[mark:]:
+                    problems.append("a keyboard plugged into a port that is not named typed")
+                monitor.command("device_del k3")
+                until(r"root: usb: port 8 device \d+: gone$")
+                # Pulled with a key and shift down.
+                demo()
+                # QEMU waits the hold time after each press and each release:
+                # y goes down after 5 s, and what is sent next waits 20 s.
+                released_at = time.monotonic() + 21
+                monitor.command("sendkey shift-y 5000")
+                seen("YYY")
+                monitor.command("device_del k1")
+                until(KBD_LEFT)
+                time.sleep(1)
+                stopped = output().count("Y")
+                time.sleep(1.5)
+                if output().count("Y") != stopped:
+                    problems.append("a key repeated after its keyboard left")
+                # The only keyboard now is the one that was there from the start
+                # on a port that was not named.
+                time.sleep(max(0, released_at - time.monotonic()))
+                mark = len(output())
+                type_text("zzz\n")
+                time.sleep(2)
+                if "z" in output()[mark:] or "demo: you typed: Y" in output():
+                    problems.append("a keyboard on a port that is not named typed")
+                monitor.command("device_del k2")
+                until(r"root: usb: port 7 device \d+: gone$")
+                # Put back on the named port: shift and the key are up.
+                monitor.command(f"device_add usb-kbd,id=k4,bus=usb.0,port=2,pcap={capture}4")
+                until(KBD_TYPES, 2)
+                type_text(".abc\n")
+                typed(r"Y+\.abc")
+                reports, lamps = usb_reports(capture)
+                if len(reports) < 40 or b"\x00\x00\x04\x00\x00\x00\x00\x00" not in reports:
+                    problems.append(f"the keys did not go through the USB keyboard: {len(reports)} reports")
+                # (The firmware's own settings come before.)
+                if lamps[-2:] != [3, 1]:
+                    problems.append(f"the lamps were set to {lamps}")
+                # A keyboard put in while caps lock is on is lit as it starts.
+                monitor.command("sendkey caps_lock 20")
+                time.sleep(0.5)
+                monitor.command("device_del k4")
+                until(KBD_LEFT, 2)
+                monitor.command(f"device_add usb-kbd,id=k6,bus=usb.0,port=2,pcap={capture}6")
+                until(KBD_TYPES, 3)
+                time.sleep(1)
+                # Its capture is written out as it goes.
+                monitor.command("device_del k6")
+                until(KBD_LEFT, 3)
+                lamps = usb_reports(f"{capture}6")[1]
+                if lamps != [3]:
+                    problems.append(f"a keyboard put in under caps lock had its lamps set to {lamps}")
+                time.sleep(1.5)
+            text = whole()
+            faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
+            if not faults or any(faults):
+                problems.append(f"DMA faults: {faults}")
+            if not crash:
+                problems += expect_lines(text, ["root: usb: port 6: the keyboard left"])
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    return log_text(log), problems
+
+
+def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems):
+    """`usbkbd` ended, hung and ended until its port is turned off, then a
+    release lost and `xhci` hung with a key down, in the kernel where keys ask
+    for each (`usbkbd`'s test hooks)."""
+    again = r"root: usb: typing again \d+ ms after the failure was noticed$"
+    # Ended with shift down: what follows is not shifted.
+    demo()
+    monitor.command("sendkey shift-f12 500")
+    until(r"usbkbd: ending, as the test asks$")
+    until(r"root: usb: port 6: the keyboard's driver ended$")
+    until(KBD_TYPES, 2)
+    until(again)
+    type_text("bc\n")
+    typed("bc")
+    demo()
+    monitor.command("sendkey f11 100")
+    until(r"usbkbd: hanging, as the test asks$")
+    until(r"root: usb: port 6: the keyboard's driver stopped answering$")
+    until(KBD_TYPES, 3)
+    type_text("de\n")
+    typed("de")
+    # Two failures so far; the sixth in ten minutes turns the port off.
+    types = 3
+    for n in range(2, 6):
+        monitor.command("sendkey f12 100")
+        until(r"usbkbd: ending, as the test asks$", n)
+        if n < 5:
+            types += 1
+            until(KBD_TYPES, types)
+    until(r"root: usb: port 6: turned off: the keyboard's driver failed too often.*$")
+    monitor.command("device_del k1")
+    until(r"root: usb: port 6 device \d+: gone$")
+    # An off port is taken up again after it was empty three seconds.
+    time.sleep(4)
+    monitor.command("device_add usb-kbd,id=k5,bus=usb.0,port=2")
+    until(KBD_TYPES, types + 1)
+    demo()
+    type_text("ok\n")
+    typed("ok")
+    # The report that releases j is lost: j types no more, and the next report
+    # says that it is up.
+    demo()
+    monitor.command("sendkey f8 20")
+    monitor.command("sendkey j 1500")
+    until(r"usbkbd: a report is lost, as the test asks$")
+    time.sleep(0.5)
+    before = output().count("j")
+    time.sleep(1.5)
+    if not before or output().count("j") != before:
+        problems.append("a key whose release was lost went on repeating")
+    type_text(".\n")
+    typed(r"j+\.")
+    # `xhci` hangs with j down and repeating. No report can say that it is up,
+    # so it repeats no more, long before the root task notices.
+    demo()
+    released_at = time.monotonic() + 13
+    monitor.command("sendkey f7-j 3000")
+    until(r"xhci: hanging, as the test asks$")
+    until(r"root: usb: xhci stopped answering; starting it again$")
+    since = output().split("xhci: hanging, as the test asks")[1].split("xhci stopped answering")[0]
+    if since.count("j") > 3:
+        problems.append(f"a key repeated {since.count('j')} times while xhci hung")
+    until(KBD_TYPES, types + 2)
+    time.sleep(max(0, released_at - time.monotonic()))
+    type_text(".\n")
+    typed(r"j+\.")
 
 
 def usb_machine(name, model, note, remap=True):
@@ -6235,6 +6549,10 @@ def main():
                   usb_look_machine("refused", "a controller the kernel refuses, said with its reason"),
                   usb_look_machine("odd", "a stick that cannot be served, said in the report"),
                   usb_look_machine("short", "a short report where the whole one does not fit"),
+                  usb_keyboard_machine("x86-usb-kbd", "shell-usb",
+                                       "a USB keyboard types at the shell; unnamed ones do not; pulled and put back"),
+                  usb_keyboard_machine("x86-usb-kbd-kill", "shell-usb-crash",
+                                       "usbkbd ended, hung and ended until its port is off"),
                   usb_write_machine("x86-usb-write", "write", "one client writes a stick, another may not; the image compared"),
                   usb_write_machine("x86-usb-write-protect", "protect", "a write-protected stick"),
                   usb_write_machine("x86-usb-write-unsigned", "unsigned",

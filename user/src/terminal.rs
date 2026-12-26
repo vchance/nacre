@@ -9,6 +9,7 @@ use crate::{Error, Message, NEVER, NO_SLOT, call};
 /// console takes a `Watch` through a capability with no badge as the lender's
 /// own, which the interrupt key always signals (docs/terminal.md).
 pub const LENT: u64 = 1;
+const _: () = assert!(LENT != protocol::KEYS_BADGE);
 /// The lender's request for the console's counters, outside the protocol: the
 /// answer has the same label and the words bytes in, bytes out, input dropped
 /// and resets.
