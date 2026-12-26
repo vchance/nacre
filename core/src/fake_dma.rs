@@ -75,6 +75,10 @@ pub struct Iommu {
     /// Functions whose path no longer reads as their claim left it, as a
     /// device that resets itself behind its root port: an attach is refused.
     pub changed: BTreeSet<u32>,
+    /// Functions whose claim rests on what `changed` ones rest on: once a
+    /// change is seen, they are to be cut off too.
+    pub with_changed: Vec<u32>,
+    cuts: Vec<u32>,
     pub groups: Vec<Group>,
     /// Functions a program holds.
     pub claimed: BTreeSet<u32>,
@@ -140,6 +144,8 @@ impl Iommu {
             regions: Vec::new(),
             unprepared: BTreeSet::new(),
             changed: BTreeSet::new(),
+            with_changed: Vec::new(),
+            cuts: Vec::new(),
             groups: Vec::new(),
             claimed: BTreeSet::new(),
             looks: 0,
@@ -333,7 +339,14 @@ impl DmaHost for Fake {
     }
 
     fn pci_unchanged(address: u32) -> bool {
-        with(|iommu| !iommu.changed.contains(&address))
+        with(|iommu| {
+            let changed = iommu.changed.contains(&address);
+            if changed {
+                let others = std::mem::take(&mut iommu.with_changed);
+                iommu.cuts.extend(others);
+            }
+            !changed
+        })
     }
 
     fn pci_group(address: u32) -> Option<[u64; 4]> {
@@ -355,6 +368,9 @@ impl DmaHost for Fake {
 
     fn pci_cut() -> Option<(u32, &'static str)> {
         with(|iommu| {
+            if let Some(address) = iommu.cuts.pop() {
+                return Some((address, "what its claim rests on changed"));
+            }
             let group = iommu.groups.iter_mut().find(|g| g.cut)?;
             group.cut = false;
             Some((group.owner?, "a function held off did not stay off"))

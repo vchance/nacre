@@ -44,6 +44,10 @@ shell-usb = ["shell"]
 # Test only: `shell-usb` whose `usbkbd` ends on F12 and hangs on F11. Never in
 # a kernel that is used.
 shell-usb-crash = ["shell-usb"]
+# Test only: clears the BAR of QEMU's root ports (`1b36:000c`), which the rule
+# of ports that share a device refuses (docs/design-shared-ports.md 7.3; matrix
+# lines `x86-ports*`). Nothing else is written, and no real port has those IDs.
+qemu-port-bars-test = []
 # Panic on cores 1 and 2 at once, to see that one report is made and stays.
 ap-panic-test = []
 # Trigger faults at boot to exercise the handler.
