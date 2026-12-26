@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use crate::boot::Layout;
 use crate::device::{Device, MAX_TRANSFER};
-use crate::dir::{short_name, Record};
+use crate::dir::{find_name, short_name, Record};
 use crate::find::{find, probe, Place};
 use crate::Error;
 
@@ -28,6 +28,21 @@ pub struct Volume<D: Device> {
     pub(crate) windows: [(u64, Vec<u8>); 2],
     /// A change stopped part way: what is on the device is not known.
     pub(crate) broken: bool,
+}
+
+/// A file that was found and whose chain was checked, for
+/// [`Volume::read_at`]. It is of the volume that gave it, and valid only until
+/// that volume is changed: after a change its clusters may hold another file.
+pub struct File {
+    size: u32,
+    chain: Vec<u32>,
+}
+
+impl File {
+    /// The bytes it holds.
+    pub fn size(&self) -> u32 {
+        self.size
+    }
 }
 
 /// A path's parent directory: its clusters, and those of every directory on
@@ -106,18 +121,71 @@ impl<D: Device> Volume<D> {
         Ok(out)
     }
 
+    /// The file at `path`, its chain followed once and checked against its
+    /// size. One over [`MAX_FILE`] is refused: its chain is not held.
+    pub fn open_file(&mut self, path: &[&str]) -> Result<File, Error> {
+        let record = self.file(path)?;
+        let size = record.size();
+        if size as usize > MAX_FILE {
+            return Err(Error::TooLarge);
+        }
+        // As `read`: an empty file's first cluster is not looked at.
+        let chain = if size == 0 { Vec::new() } else { self.file_chain(record.first_cluster(), size)? };
+        Ok(File { size, chain })
+    }
+
+    /// Reads `file` from `offset` on into `into`, and says how many bytes: none
+    /// at or past its end. One call reads from the device once, so it stops
+    /// where the file's clusters stop lying together, and at [`MAX_TRANSFER`];
+    /// the caller goes on from there.
+    pub fn read_at(&mut self, file: &File, offset: u32, into: &mut [u8]) -> Result<usize, Error> {
+        if offset >= file.size || into.is_empty() {
+            return Ok(0);
+        }
+        let step = self.layout.sector;
+        let cluster = self.layout.cluster_bytes();
+        let (index, within) = (offset as usize / cluster, offset as usize % cluster);
+        // The bytes of the first sector that come before the offset.
+        let skip = within % step;
+        let wanted = into.len().min((file.size - offset) as usize).min(MAX_TRANSFER - skip);
+        let start = *file.chain.get(index).ok_or(Error::Chain)?;
+        let mut run = 1;
+        while run * cluster - within < wanted && file.chain.get(index + run) == start.checked_add(run as u32).as_ref() {
+            run += 1;
+        }
+        let count = wanted.min(run * cluster - within);
+        let sector = self.layout.sector_of(start)? + (within / step) as u64;
+        let bytes = (skip + count).next_multiple_of(step);
+        if skip == 0 && bytes == count {
+            self.read_sectors(sector, &mut into[..count])?;
+        } else {
+            let mut whole = vec![0; bytes];
+            self.read_sectors(sector, &mut whole)?;
+            into[..count].copy_from_slice(&whole[skip..skip + count]);
+        }
+        Ok(count)
+    }
+
+    /// Finds a file to read it: by any name `find_name` takes, in any folders.
     fn file(&mut self, path: &[&str]) -> Result<Record, Error> {
         let (name, parent) = path.split_last().ok_or(Error::Name)?;
-        let short = short_name(name)?;
-        let parent = self.parent(parent)?;
+        let short = find_name(name)?;
+        let parent = self.walk(parent, find_name)?;
         match self.scan(&parent.clusters, &short, name)?.found {
             Some((_, record)) if !record.is_directory() => Ok(record),
             _ => Err(Error::NotFound),
         }
     }
 
-    /// Walks the directories of `path`, all of which must be there.
+    /// The directory a change is made in: `path`, by the names a new file may
+    /// have.
     pub(crate) fn parent(&mut self, path: &[&str]) -> Result<Parent, Error> {
+        self.walk(path, short_name)
+    }
+
+    /// Walks the directories of `path`, all of which must be there, their
+    /// names taken by `name_of`.
+    pub(crate) fn walk(&mut self, path: &[&str], name_of: fn(&str) -> Result<[u8; 11], Error>) -> Result<Parent, Error> {
         if path.len() >= MAX_DEPTH {
             return Err(Error::Name);
         }
@@ -125,7 +193,7 @@ impl<D: Device> Volume<D> {
         let mut clusters = self.chain(self.layout.root, limit)?;
         let mut on_the_way = clusters.clone();
         for component in path {
-            let name = short_name(component)?;
+            let name = name_of(component)?;
             let record = match self.scan(&clusters, &name, component)?.found {
                 Some((_, record)) if record.is_directory() => record,
                 _ => return Err(Error::NotFound),
