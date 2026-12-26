@@ -1103,7 +1103,9 @@ pub fn pci_group(control: u64, index: usize) -> Result<Option<PciGroup>, Error> 
 
 /// Where a virtio structure sits in a BAR. `which` is 1 common, 2 notify,
 /// 3 ISR or 4 device. `None` past the last function. A length of zero means
-/// the function has no such structure. This does not claim the function.
+/// the function has no such structure, or is not one asked about before a
+/// claim (not a virtio endpoint, or not one that may be handed out). This does
+/// not claim the function.
 pub struct VirtioRegion {
     /// The BAR number the capability names.
     pub bar: u8,
