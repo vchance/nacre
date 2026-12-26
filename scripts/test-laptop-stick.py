@@ -120,6 +120,18 @@ def self_test():
                 refused = True
             assert refused == (mark is not None), mark
     print("ok: a USB report stick is refused with a write mark or the test's stop in it, and only then")
+    with tempfile.TemporaryDirectory() as work:
+        kernel, stick = os.path.join(work, "kernel.efi"), os.path.join(work, "stick.img")
+        for mark in (None, matrix.USB_HOOKS_MARK, matrix.CRASH_MARKS[0]):
+            with open(kernel, "wb") as f:
+                f.write(b"MZ" + bytes(100) + (mark or b"a kernel that is used") + bytes(100))
+            try:
+                matrix.make_stick(kernel, stick)
+                refused = False
+            except SystemExit:
+                refused = True
+            assert refused == (mark is not None), mark
+    print("ok: no stick is made of a kernel with a test build's hooks")
     saves = b"".join((*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, laptop.USB_SAVE_MARK))
     with tempfile.TemporaryDirectory() as work:
         kernel = os.path.join(work, "kernel.efi")

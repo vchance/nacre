@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::shell::{EndError, Failure as Refusal, FileCommand, NetCommand, RunError, Shell, System};
 use user::boot::Boot;
-use user::link::shell::{CONSOLE, FILES, LENT_CONSOLE, NETWORK, WITH_FILES, WITH_NETWORK};
+use user::link::shell::{CONSOLE, FILES, LENT_CONSOLE, NETWORK, WITH_FILES, WITH_NETWORK, WITH_USB};
 use user::rights::{GRANT, SEND, SPEND};
 use user::spawn::{Failure, Give, Program, spawn_then};
 use user::terminal::{Client, Input, LENT};
@@ -29,6 +29,9 @@ mod network;
 const PAGES: usize = 512;
 /// The most programs running at once.
 const RUNNING: usize = 8;
+/// The most in a kernel with the USB programs, which leave that many of the
+/// kernel's domains (`docs/design-one-kernel.md` 4.3).
+const RUNNING_WITH_USB: usize = 2;
 /// How often the shell looks whether its foreground program has ended: there
 /// is no way to wait for that and for the attention key at once.
 const LOOK_NS: u64 = 20_000_000;
@@ -135,6 +138,8 @@ struct Jobs {
     /// Signalled by the console when the attention key is pressed.
     interrupt: u64,
     jobs: [Option<Job>; RUNNING],
+    /// How many of `jobs` are used.
+    running_most: usize,
     /// The last number given.
     number: u32,
     /// Where the faults of what the shell runs go.
@@ -342,7 +347,7 @@ impl System for Jobs {
         else {
             return Err(RunError::NoSuchProgram);
         };
-        let Some(free) = self.jobs.iter().position(Option::is_none) else {
+        let Some(free) = self.jobs[..self.running_most].iter().position(Option::is_none) else {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
@@ -488,6 +493,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         boot,
         interrupt,
         jobs: [None; RUNNING],
+        running_most: if argument & WITH_USB != 0 { RUNNING_WITH_USB } else { RUNNING },
         number: 0,
         faults,
         lent: None,

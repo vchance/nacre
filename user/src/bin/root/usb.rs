@@ -3,9 +3,13 @@
 //! on the port it names is bound and read (`usbdisk`); nothing on another port
 //! is driven. Both programs are supervised (stage U6, `usbsupervise.rs`).
 //!
-//! In the `shell-usb` kernel (stage U9) there is no `usbdisk`; a keyboard on
-//! the port the boot options name (`usb-keyboard=`) is bound to `usbkbd`,
-//! which types into the console (`usbkbd.rs`).
+//! A keyboard on the port the boot options name (`usb-keyboard=`, stage U9)
+//! is bound to `usbkbd`, which types into the console (`usbkbd.rs`).
+//!
+//! The claim and the supervision are apart: in the USB kernels one root task
+//! does both ([`run`]); in the kernel `full` the root task claims ([`claim`])
+//! and a second copy of its program supervises ([`serve`]), so that the root
+//! task is free for the disk (`docs/design-one-kernel.md` 2).
 
 // The `usb-report` kernel has the claim and the calls, and not the list that
 // the supervision prints.
@@ -93,7 +97,7 @@ struct Claimed {
 
 /// The first controller that the rule hands out, confined.
 #[cfg(not(feature = "usb-report"))]
-fn claim(control: u64) -> Result<(u64, u64, usize), &'static str> {
+pub fn claim(control: u64) -> Result<(u64, u64, usize), &'static str> {
     let c = claim_next(control, &mut 0)?.ok_or("no USB controller that may be handed out")?;
     Ok((c.function, c.memory, c.pages))
 }
@@ -115,6 +119,15 @@ fn claim_next(control: u64, from: &mut usize) -> Result<Option<Claimed>, &'stati
         let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
         // The report keeps the lines that start `usbr:`.
         let lead = if cfg!(feature = "usb-report") { "usbr:" } else { "root: usb:" };
+        if function.reason == abi::dma::reason::HELD_OFF {
+            // In `full` the network's card is claimed first
+            // (`docs/design-shared-groups.md` 5.5).
+            println!(
+                "root: usb: controller {bus:02x}:{device:02x}.{number} is switched off: it shares its group with a \
+                 function claimed before, as the network's card is; left alone"
+            );
+            continue;
+        }
         if function.reason != 0 {
             println!("root: usb: controller {bus:02x}:{device:02x}.{number} is refused by the kernel; left alone");
             continue;
@@ -173,22 +186,57 @@ fn ended(domain: u64) -> bool {
 
 /// Looks at the controller and the first stick, and says what it saw.
 #[cfg(feature = "usb-report")]
-pub fn run(boot: &Boot, control: u64, _console: Option<u64>) -> Result<(), &'static str> {
+pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     report::run(boot, control);
     Ok(())
 }
 
-/// Starts `xhci` and supervises it and the class drivers; returns when USB is
-/// given up. `console`: the console's endpoint with the badge that may send
-/// `KEYS`, if there is a console to type into.
+/// Whether the boot options leave the controller alone, and says so: then
+/// nothing is claimed.
 #[cfg(not(feature = "usb-report"))]
-pub fn run(boot: &Boot, control: u64, console: Option<u64>) -> Result<(), &'static str> {
-    let options = nacre_usb::options::parse(boot.image("options"));
-    if options.off {
+pub fn off(boot: &Boot) -> bool {
+    let off = nacre_usb::options::parse(boot.image("options")).off;
+    if off {
         println!("root: usb: off, as the boot options say");
+    }
+    off
+}
+
+/// Whether the boot options name a keyboard's port.
+#[cfg(not(feature = "usb-report"))]
+pub fn keyboard_named(boot: &Boot) -> bool {
+    matches!(nacre_usb::options::parse(boot.image("options")).keyboard, Ok(Some(_)))
+}
+
+/// Claims a controller and supervises it, with no console to type into;
+/// returns when USB is given up.
+#[cfg(not(feature = "usb-report"))]
+pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
+    if off(boot) {
         return Ok(());
     }
-    let keyboard = match (options.keyboard, console) {
+    // The function and its BAR stay with the root task for the whole boot
+    // (design 3.2).
+    let (function, memory, pages) = claim(control)?;
+    // Nothing here uses these again, and the root task's slots are few (32):
+    // a kernel with a `usbfat` needs the places.
+    #[cfg(all(feature = "usb-write", not(feature = "usb-write-test")))]
+    for slot in [control, abi::boot::ENTROPY_SLOT as u64, abi::boot::CLOCK_SLOT as u64] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    serve(boot, function, memory, pages, None, false)
+}
+
+/// Starts `xhci` on a controller that was claimed and supervises it and the
+/// class drivers; returns when USB is given up. `console`: the console's
+/// endpoint with the badge that may send `KEYS`, if a keyboard may type.
+/// `typing`: there is a shell to type into, so that a keyboard which types
+/// nothing is said.
+#[cfg(not(feature = "usb-report"))]
+pub fn serve(boot: &Boot, function: u64, memory: u64, pages: usize, console: Option<u64>, typing: bool) -> Result<(), &'static str> {
+    let options = nacre_usb::options::parse(boot.image("options"));
+    #[cfg_attr(not(feature = "usb-crash-test"), allow(unused_mut))]
+    let mut keyboard = match (options.keyboard, console) {
         (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port.word(), console)?),
         (Err(refused), _) => {
             println!("root: usb: {}", refused.sentence());
@@ -200,17 +248,14 @@ pub fn run(boot: &Boot, control: u64, console: Option<u64>) -> Result<(), &'stat
         }
         _ => None,
     };
-    // The function and its BAR stay with the root task for the whole boot
-    // (design 3.2).
-    let (function, memory, pages) = claim(control)?;
-    // Nothing here uses these again, and the root task's slots are few (32):
-    // a kernel with a `usbfat` needs the places.
-    #[cfg(all(feature = "usb-write", not(feature = "usb-write-test")))]
-    for slot in [control, abi::boot::ENTROPY_SLOT as u64, abi::boot::CLOCK_SLOT as u64] {
-        delete(slot).map_err(|_| "could not delete")?;
+    // Test only: this program ends once the keyboard types, and what it
+    // started is to run on.
+    #[cfg(feature = "usb-crash-test")]
+    if let Some(keyboard) = &mut keyboard {
+        keyboard.ends_when_typing =
+            boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"usbroot-ends");
     }
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-    let typing = console.is_some();
     LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists, keyboard, typing))
 }
 
@@ -220,7 +265,7 @@ struct Xhci {
     doorbell: u64,
     /// `xhci`'s notification, to make a class driver's doorbell from.
     bell: u64,
-    /// Where `usbdisk` says that it is alive.
+    /// Where `usbdisk` and `usbkbd` say that they are alive, a bit each.
     alive: u64,
 }
 

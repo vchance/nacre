@@ -384,7 +384,10 @@ memory; the kernel takes no PME and no error interrupt. **(from memory)**
 first, the others are gone. If the Wi-Fi of the laptop's `00:14` is claimed
 first, its USB is lost until the next boot, and with it a stick or a keyboard on
 that controller; a card with two network ports gives one. So `root` claims in a
-fixed order, USB before network.
+fixed order, the network before USB (`docs/design-one-kernel.md` 2.2). The consequence:
+where an Intel card and the xHCI controller are in one group, claiming the card switches
+the controller off, and there is no USB keyboard for that boot. The log says so. (A
+virtio-net in a shared group is not claimed, and switches nothing off.)
 
 The state of a group over a boot is free, claimed by one, or marked
 (`share::State`). It never becomes free again.

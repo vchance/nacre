@@ -36,14 +36,16 @@ usb-restart-test = ["usb"]
 # `USBREPORT-<rev>.TXT` at the next boot, as `nvme-report` does. Never with
 # `usb-write` or `usb-restart-test`. x86-64 only.
 usb-report = ["usb"]
-# The shell with a USB keyboard (docs/design-usb.md U9): `xhci` and `usbkbd`
-# beside the console, with the boot options as an image. `usb-keyboard=N` in
-# them names the one port whose keyboard may type; `usb=off` leaves the
-# controller alone. x86-64 only; no stick is served and no disk or network.
-shell-usb = ["shell"]
-# Test only: `shell-usb` whose `usbkbd` ends on F12 and hangs on F11. Never in
-# a kernel that is used.
-shell-usb-crash = ["shell-usb"]
+# One kernel for the shell, the files, the network and a USB keyboard
+# (docs/design-one-kernel.md): `shell-net` with both network drivers, `xhci`,
+# `usbkbd` and a second supervisor for them, and the boot options as an image,
+# of which `usb=off` and `usb-keyboard=N` alone are read. x86-64 only. No
+# stick is served yet. It carries no NVMe driver and nothing that writes a
+# stick.
+full = ["shell-net"]
+# Test only: `full` whose `net` and `vnet` fault as in `shell-net-crash` and
+# whose USB programs fault when keys ask. Never in a kernel that is used.
+full-crash = ["full", "shell-net-crash"]
 # Test only: clears the BAR of QEMU's root ports (`1b36:000c`), which the rule
 # of ports that share a device refuses (docs/design-shared-ports.md 7.3; matrix
 # lines `x86-ports*`). Nothing else is written, and no real port has those IDs.
