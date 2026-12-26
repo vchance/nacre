@@ -31,7 +31,8 @@ pub struct Volume<D: Device> {
 }
 
 /// A file that was found and whose chain was checked, for
-/// [`Volume::read_at`]. It is of the volume that gave it.
+/// [`Volume::read_at`]. It is of the volume that gave it, and valid only until
+/// that volume is changed: after a change its clusters may hold another file.
 pub struct File {
     size: u32,
     chain: Vec<u32>,

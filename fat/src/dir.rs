@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::boot::{u16_at, u32_at};
-use crate::device::Device;
+use crate::device::{Device, MAX_TRANSFER};
 use crate::volume::Volume;
 use crate::Error;
 
@@ -12,6 +12,8 @@ use crate::Error;
 pub(crate) const ENTRY: usize = 32;
 /// The most entries the specification allows a directory.
 const MAX_ENTRIES: usize = 65536;
+/// The most sectors of a folder one [`crate::Volume::list`] reads.
+const LIST_SECTORS: usize = 256;
 /// Attribute bits.
 const READ_ONLY: u8 = 0x01;
 const HIDDEN: u8 = 0x02;
@@ -128,6 +130,12 @@ pub struct Entry {
     pub size: u32,
     /// Whether it is a folder.
     pub folder: bool,
+    /// Whether `name` asks for this entry: whether it is a name a file is
+    /// found by and gives exactly the entry's 11 bytes. It is not for a name
+    /// with a dot or a slash inside its base, lower case or bytes outside
+    /// ASCII in the entry, or an empty base. Of two entries with the same 11
+    /// bytes the first is the one opened.
+    pub findable: bool,
 }
 
 impl Entry {
@@ -155,7 +163,11 @@ impl Entry {
             length += 1 + ext;
         }
         let folder = record.is_directory();
-        Entry { bytes, length: length as u8, size: if folder { 0 } else { record.size() }, folder }
+        let findable = core::str::from_utf8(&bytes[..length])
+            .ok()
+            .and_then(|name| find_name(name).ok())
+            .is_some_and(|found| found == record.0[..11]);
+        Entry { bytes, length: length as u8, size: if folder { 0 } else { record.size() }, folder, findable }
     }
 }
 
@@ -277,24 +289,50 @@ impl<D: Device> Volume<D> {
     /// from the place `from` on: 0, or the `next` of the piece before. The root
     /// is the empty path.
     ///
+    /// One call reads at most 256 sectors of the folder (the walk to it comes
+    /// on top), so a piece may hold fewer than `most`, or nothing, and still
+    /// have a `next`. Only `next` being `None` says the folder has ended.
+    ///
     /// A place is the number of a 32-byte entry, so a folder that changed in
-    /// between may give a name twice or leave one out.
+    /// between may give a name twice or leave one out. The end of a folder is
+    /// marked by an entry, which is not seen from a place past it: such a
+    /// `from`, which only a changed folder or a wrong caller gives, may list
+    /// old entries.
     pub fn list(&mut self, path: &[&str], from: u32, most: usize) -> Result<Listing, Error> {
         let clusters = self.walk(path, find_name)?.clusters;
         let per_sector = self.layout.sector / ENTRY;
-        let per_cluster = per_sector * self.layout.per_cluster as usize;
+        let per_cluster_sectors = self.layout.per_cluster as usize;
+        let per_cluster = per_sector * per_cluster_sectors;
         let slots = (clusters.len() * per_cluster).min(MAX_ENTRIES);
         let mut listing = Listing { entries: Vec::new(), next: None };
-        let mut sector = vec![0; self.layout.sector];
-        let mut held = None;
+        let mut buffer = vec![0; MAX_TRANSFER];
+        // The first entry the buffer holds, and the one after its last.
+        let mut held = 0..0;
+        let mut sectors_left = LIST_SECTORS;
         for index in (from as usize).min(slots)..slots {
-            let (at, byte) = self.entry_at(&clusters, index)?;
-            if held != Some(at) {
-                self.read_sectors(at, &mut sector)?;
-                held = Some(at);
+            if !held.contains(&index) {
+                if sectors_left == 0 {
+                    listing.next = Some(index as u32);
+                    break;
+                }
+                let (at, _) = self.entry_at(&clusters, index)?;
+                let first = index - index % per_sector;
+                let wanted = (slots - first).div_ceil(per_sector).min(MAX_TRANSFER / self.layout.sector).min(sectors_left);
+                // As far as the folder's clusters lie together.
+                let mut cluster = index / per_cluster;
+                let mut run = per_cluster_sectors - (index % per_cluster) / per_sector;
+                while run < wanted && clusters.get(cluster + 1) == clusters[cluster].checked_add(1).as_ref() {
+                    cluster += 1;
+                    run += per_cluster_sectors;
+                }
+                let sectors = run.min(wanted);
+                self.read_sectors(at, &mut buffer[..sectors * self.layout.sector])?;
+                sectors_left -= sectors;
+                held = first..first + sectors * per_sector;
             }
+            let byte = (index - held.start) * ENTRY;
             let mut record = Record([0; ENTRY]);
-            record.0.copy_from_slice(&sector[byte..byte + ENTRY]);
+            record.0.copy_from_slice(&buffer[byte..byte + ENTRY]);
             match record.0[0] {
                 0x00 => break,
                 // Deleted; `.` and `..`; the label and the parts of long names,

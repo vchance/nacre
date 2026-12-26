@@ -18,7 +18,7 @@ fn names(volume: &mut Volume<Mem>, path: &[&str], most: usize) -> Vec<(String, u
         assert!(piece.entries.len() <= most.max(1));
         all.extend(piece.entries.iter().map(|e| (String::from_utf8_lossy(e.name()).into_owned(), e.size, e.folder)));
         let Some(next) = piece.next else { return all };
-        assert!(next > from && !piece.entries.is_empty(), "a piece that does not go on");
+        assert!(next > from, "a piece that does not go on");
         from = next;
     }
 }
@@ -86,6 +86,124 @@ fn odd_short_names_are_listed_and_found_but_not_made() {
     assert_eq!(volume.create(&["MY_DIR~1", "NEW.TXT"], b"x"), Err(Error::Name));
     assert_eq!(volume.install(&["MY_DIR~1", "NEW.TXT"], b"x"), Err(Error::Name));
     assert!(!nacre_fat::new_name_ok("A_B.TXT"));
+}
+
+#[test]
+fn an_entry_says_whether_its_name_finds_it() {
+    let mut b = Build::new(SMALL);
+    let names: [(&[u8; 11], &[u8], bool); 14] = [
+        (b"PLAIN   TXT", b"PLAIN.TXT", true),
+        (b"MY_A~1     ", b"MY_A~1", true),
+        (b"A B     C D", b"A B.C D", true),
+        (b"A.B        ", b"A.B", false),
+        (b"A.B     TXT", b"A.B.TXT", false),
+        (b"A       .B ", b"A..B", false),
+        (b"A/B        ", b"A/B", false),
+        (b"lower   txt", b"lower.txt", false),
+        (b"UPPER   tXT", b"UPPER.tXT", false),
+        (b"        TXT", b".TXT", false),
+        (b"           ", b"", false),
+        (b" LEAD      ", b" LEAD", false),
+        (b"\x05BC        ", b"\xE5BC", false),
+        (b"CAF\x82       ", b"CAF\x82", false),
+    ];
+    for (i, (raw, _, _)) in names.iter().enumerate() {
+        b.file(2, raw, &vec![b'x'; i + 1]);
+    }
+    let mut volume = open(b.finish());
+    let listed = volume.list(&[], 0, 100).unwrap().entries;
+    assert_eq!(listed.len(), names.len());
+    for (i, (entry, (_, name, findable))) in listed.iter().zip(names).enumerate() {
+        assert_eq!((entry.name(), entry.findable), (name, findable), "{i}");
+        let asked = core::str::from_utf8(name).map(|name| volume.open_file(&[name]).map(|file| file.size()));
+        if findable {
+            assert_eq!(asked, Ok(Ok(entry.size)), "{i}");
+        } else {
+            // Nothing else here has the name, so it opens nothing.
+            assert!(!matches!(asked, Ok(Ok(_))), "{i}");
+        }
+    }
+}
+
+#[test]
+fn of_two_equal_entries_the_first_is_opened() {
+    let mut b = Build::new(SMALL);
+    b.file(2, b"A       BIN", b"first");
+    b.file(2, b"A       BIN", b"the second");
+    let mut volume = open(b.finish());
+    let listed = volume.list(&[], 0, 10).unwrap().entries;
+    assert!(listed.iter().all(|entry| entry.findable && entry.name() == b"A.BIN"));
+    assert_eq!(volume.read(&["A.BIN"], 100).unwrap(), b"first");
+    assert_eq!(volume.open_file(&["A.BIN"]).unwrap().size(), 5);
+}
+
+/// A folder of `clusters` one-sector clusters: deleted entries, then one file
+/// in the last cluster, after which the chain ends. `apart` leaves a cluster
+/// between each two of the folder's.
+fn long_folder(clusters: usize, apart: bool) -> Vec<u8> {
+    let shape = Shape { clusters: 1300, ..SMALL };
+    let mut b = Build::new(shape);
+    let dir = b.dir(2, b"DIR        ");
+    let step = if apart { 2 } else { 1 };
+    let chain: Vec<u32> = (0..clusters as u32).map(|i| if i == 0 { dir } else { dir + i * step }).collect();
+    for pair in chain.windows(2) {
+        b.set_fat(pair[0], pair[1]);
+    }
+    b.set_fat(*chain.last().unwrap(), 0x0FFF_FFFF);
+    for (n, &cluster) in chain.iter().enumerate() {
+        let at = shape.cluster_at(cluster);
+        // `.` and `..` stay.
+        for slot in (if n == 0 { 2 } else { 0 })..16 {
+            b.v[at + slot * 32] = 0xE5;
+        }
+    }
+    let last = shape.cluster_at(*chain.last().unwrap()) + 15 * 32;
+    b.v[last..last + 11].copy_from_slice(b"LAST    BIN");
+    b.v[last + 11] = 0x20;
+    b.finish()
+}
+
+#[test]
+fn one_list_reads_a_bounded_part_of_a_folder() {
+    for apart in [false, true] {
+        // Exactly the bound, one sector over it, and several pieces.
+        for (clusters, pieces) in [(256, 1), (257, 2), (600, 3)] {
+            let bytes = long_folder(clusters, apart);
+            let mut device = Mem::new(bytes, 512);
+            let mut volume = Volume::open(&mut device).unwrap();
+            volume.list(&["DIR"], u32::MAX, 8).unwrap();
+            drop(volume);
+            let mut from = 0;
+            let mut all = Vec::new();
+            for piece in 1..=pieces {
+                // What opening and the walk cost, without the folder itself.
+                let walk = {
+                    let before = (device.reads, device.blocks_read);
+                    let mut volume = Volume::open(&mut device).unwrap();
+                    volume.list(&["DIR"], u32::MAX, 8).unwrap();
+                    drop(volume);
+                    (device.reads - before.0, device.blocks_read - before.1)
+                };
+                let before = (device.reads, device.blocks_read);
+                let mut volume = Volume::open(&mut device).unwrap();
+                let listing = volume.list(&["DIR"], from, 8).unwrap();
+                drop(volume);
+                let cost = (device.reads - before.0 - walk.0, device.blocks_read - before.1 - walk.1);
+                let sectors = (clusters - (piece - 1) * 256).min(256) as u64;
+                let reads = if apart { sectors } else { sectors.div_ceil(128) };
+                assert_eq!(cost, (reads, sectors), "{apart} {clusters} {piece}");
+                all.extend(listing.entries);
+                if piece < pieces {
+                    assert!(all.is_empty());
+                    assert_eq!(listing.next, Some(piece as u32 * 256 * 16), "{apart} {clusters}");
+                    from = listing.next.unwrap();
+                } else {
+                    assert_eq!(listing.next, None);
+                }
+            }
+            assert_eq!(all.iter().map(|e| e.name().to_vec()).collect::<Vec<_>>(), [b"LAST.BIN"]);
+        }
+    }
 }
 
 /// The whole file, `piece` bytes asked at a time from `from` on.

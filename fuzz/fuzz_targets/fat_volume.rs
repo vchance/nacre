@@ -62,6 +62,9 @@ fn read_all(volume: &mut Volume<&mut Mem>, most: usize, step: u8) {
         at += 1;
         let path: Vec<&str> = folder.iter().map(String::as_str).collect();
         let (mut from, mut files) = (0, 0);
+        // The names met so far: of two equal ones the first is opened.
+        let mut met: Vec<Vec<u8>> = Vec::new();
+        // Bounded as the folder is: a piece reads at least one entry.
         loop {
             let Ok(piece) = volume.list(&path, from, most) else { break };
             assert!(piece.entries.len() <= most.max(1));
@@ -69,6 +72,16 @@ fn read_all(volume: &mut Volume<&mut Mem>, most: usize, step: u8) {
                 let Ok(name) = core::str::from_utf8(entry.name()) else { continue };
                 let mut full = path.clone();
                 full.push(name);
+                let first = !met.iter().any(|name| name == entry.name());
+                if first {
+                    met.push(entry.name().to_vec());
+                }
+                if entry.findable && first && !entry.folder {
+                    match volume.open_file(&full) {
+                        Ok(file) => assert_eq!(file.size(), entry.size),
+                        Err(error) => assert!(!matches!(error, Error::NotFound | Error::Name), "a findable file: {error:?}"),
+                    }
+                }
                 if entry.folder {
                     folders.push(full.iter().map(|&s| s.into()).collect());
                 } else if files < 8 {
@@ -77,7 +90,7 @@ fn read_all(volume: &mut Volume<&mut Mem>, most: usize, step: u8) {
                 }
             }
             let Some(next) = piece.next else { break };
-            assert!(next > from && !piece.entries.is_empty(), "a listing that does not go on");
+            assert!(next > from, "a listing that does not go on");
             from = next;
             if from > 2000 {
                 break;

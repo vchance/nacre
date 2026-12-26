@@ -29,6 +29,10 @@ checks it against the size, and keeps it (at most 512 KiB, for a file of at most
 together and at most one transfer at a time, in one call to the device. `list`
 gives the files and folders of any folder a piece at a time, from a place on:
 the place is an entry's number, and no chain or list is kept between pieces.
+One `list` reads at most 256 sectors of the folder, up to a transfer at a time
+where its clusters lie together, so a piece may be short or empty and still say
+where to go on; only the absence of that place says the folder has ended. A file
+opened is good only until the volume is changed.
 
 ## What is read
 
@@ -60,7 +64,10 @@ the place is an entry's number, and no chain or list is kept between pieces.
   so `MEETIN~1.TXT` and `MY_FILE.TXT` are found; bytes outside ASCII are listed
   as they are and cannot be asked for, since their meaning depends on a code
   page. A **new** file, and every folder on the way to it, is letters and digits
-  only.
+  only. `list` says of each entry whether its name finds it: it does not for a
+  dot or a slash inside the base, lower case or bytes outside ASCII in the
+  entry, or an empty base. Of two entries with the same 11 bytes, which a sound
+  volume never has, the first is the one opened.
 
 ## Writing a file
 
@@ -153,6 +160,14 @@ directory or two, or a chain that runs into the middle of a file elsewhere.
 Finding those takes a walk of the whole volume. Replacing one such file frees
 clusters the other still uses. Such a volume is damaged before we touch it,
 and the damage stays inside it.
+
+Bounded is not quick. `open_file`, and the walk of any path, may take many reads
+of the device on a hostile volume: a folder is up to 65 536 entries at each
+level of a path, and a fragmented chain can want another part of the FAT for
+every cluster. The crate has no clock. A caller's `Device` ends such a call by
+answering a fault once its deadline has passed, and must remember that it did:
+the `Device` error that comes back does not say whether the stick or the
+deadline made it.
 
 Files up to 64 MiB are written or replaced. Free space is looked for from
 FSInfo's hint, which is only a place to start, 64 KiB of the FAT at a time and
