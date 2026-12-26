@@ -887,9 +887,9 @@ removes its records; if its report cannot be saved, they stay, with one more tha
 
 What the file cannot say: a freeze, a panic and the power button look alike in it, but for a panic whose first line
 the kernel could still store. It stores one only of a panic on core 0, on that core's ordinary stack, outside a
-firmware call and a record being stored; **every other panic is only on the screen**. The panic has sent INIT to the
-other cores by then, which starts core 0, the boot processor, at the reset vector: from another core's panic the
-firmware would be starting while it was called. And the stacks of page faults, of traps from programs, and of double
+firmware call and a record being stored; **every other panic is only on the screen**. Core 0 alone because a panic
+once sent INIT, which restarted it; it sends NMI now, and storing from another core has been neither decided nor
+tried. And the stacks of page faults, of traps from programs, and of double
 faults, NMIs and machine checks (16 and 8 KiB) are too small for a call into it. The stage named is the last one
 **stored**: later ones may be missing, and a freeze in the call that stores one is reported as the stage before. That
 call may enter system management mode, where the firmware's USB code also runs. A freeze before the first record (the
