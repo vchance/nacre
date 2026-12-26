@@ -165,6 +165,15 @@ impl Reports {
         Ok(true)
     }
 
+    /// One call of the root task's own on `REPORT`, ended by `deadline` and
+    /// after `most` at the latest.
+    #[cfg(feature = "usb-save")]
+    pub(super) fn call(&self, label: u32, words: [u64; 4], deadline: u64, most: u64) -> Option<(u32, [u64; 4])> {
+        let until = deadline.min(clock().saturating_add(most));
+        let answered = call(self.supervisor, &Message::new(label, words), 0, until).ok()?;
+        Some((answered.label, answered.words))
+    }
+
     /// Answers the senders that are waiting, while no `usbfat` runs.
     pub(super) fn refuse(&mut self) {
         for _ in 0..LOOKS {

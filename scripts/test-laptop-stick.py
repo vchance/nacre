@@ -120,6 +120,21 @@ def self_test():
                 refused = True
             assert refused == (mark is not None), mark
     print("ok: a USB report stick is refused with a write mark or the test's stop in it, and only then")
+    saves = b"".join((*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, laptop.USB_SAVE_MARK))
+    with tempfile.TemporaryDirectory() as work:
+        kernel = os.path.join(work, "kernel.efi")
+        for image, good in [(saves, True), (b"a kernel that reads", False),
+                            (saves.replace(laptop.USB_SAVE_MARK, b""), False),
+                            *[(saves + mark, False) for mark in matrix.USB_TEST_MARKS]]:
+            with open(kernel, "wb") as f:
+                f.write(b"MZ" + bytes(100) + image + bytes(100))
+            try:
+                laptop.check_usb_save(kernel, matrix)
+                refused = False
+            except SystemExit:
+                refused = True
+            assert refused != good, image[-40:]
+    print("ok: a USB save stick is refused without the writer or with a test's part in it, and only then")
     return 0
 
 

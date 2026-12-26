@@ -49,6 +49,9 @@ usb-crash-test = []
 # supervision, lines for the kernel's report. The kernel's `usb-report` turns
 # it on.
 usb-report = []
+# The same look, whose lines are then saved to a stick marked with NACRE.RPT,
+# through `usbfat` (10.7). The kernel's `usb-save` turns it on.
+usb-save = ["usb-report", "usb-write"]
 # Test only: `block` can serve a disk out of its own memory, with no device,
 # and root is its client. The kernel's `ramdisk-test` turns it on.
 ramdisk-test = []

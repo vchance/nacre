@@ -682,7 +682,8 @@ In the kernel with `usb` and `usb-write` the root task starts one `usbfat` for e
 - **Capability places.** The root task has 32. In this kernel it deletes the device control, the entropy and the
   clock capabilities once the controller is claimed, which nothing here uses again, and the boot options' image
   once it is read. Measured with the test's sender, three places are left at the lowest (`x86-usb-join-kill-xhci`).
-- **No program sends yet.** The only sender is the test's (`usb-report-test`, `usbsender.rs`).
+- **One program sends:** the root task of the kernel `usb-save` (10.7), with its own badge on `REPORT` (the
+  supervisor's, which has no count and no time). The other sender is the test's (`usb-report-test`, `usbsender.rs`).
 
 Boot lines (daily): `x86-usb-join-report`, `-refused`, `-pull`, `-kill-usbfat`, `-kill-usbdisk`, `-kill-xhci`, `-hang`, `-product` (which proves only that `usbfat` starts for
 each stick and that nothing is written without a sender). Each
@@ -950,6 +951,64 @@ that may not be switched off.
 **What it does not show.** It is one run, on one machine, with one stick at high speed. Not tried on hardware: USB 3
 speeds, hubs, pulling a stick out, writing, the keyboard, contexts of 64 bytes, a controller that firmware still owns.
 That no DMA fault was counted does not show that functions of one device cannot reach each other.
+
+### 10.7 The report saved to a marked stick
+
+The kernel `usb-save` (`usb` and `usb-write`, no test) looks as `usb-report` does, and then saves what it said with
+Nacre's own drivers: **this kernel writes to a USB stick**. It writes no firmware variable, keeps no trace and does
+not restart. `usb-report` is as before and cannot write one; its image checks hold.
+
+**What is written.** One new file, `USBSAVE.TXT` or the next free number, on the one stick that has `NACRE.RPT` in
+its root (decision 4), through `REPORT` and `usbfat` (7.5): nothing is replaced, "saved" means flushed and read
+back. The look is over, with every controller's driver ended, before anything is written, and it stays read-only:
+each stick is read for the mark like the rest (`nacre_report::marked`). Then the root task starts the driver of the
+marked stick's controller again, `usbdisk` with the client that may write, and `usbfat`, sends, and ends them all.
+
+**More than one marked stick**, on any controllers: nothing is written, and the last line says to leave one.
+`NACRE.RPT` on an EFI system partition alone is never written, and is said.
+
+**A stick that could not be read for the mark** may be a second marked one, so nothing is written and the last line
+says that: a read that failed or ran out of time, a driver that did not start or did not answer, a block size that
+is not read, a disk that could not be opened, no time left for it. An empty drive and a stick that was taken out do
+not count. **Not counted either**, because no stick is seen there: a controller that is refused or had no time, a
+port that was still being looked at, a device past the list's end. **A marked stick put in after its controller was
+looked at does not count and is not written.**
+
+**The same stick.** Between the look and the save the controller's driver is ended, so a stick can be exchanged
+unseen. The look keeps of the marked stick its number of blocks, its block size and a digest of its first block and
+of the marked volume's boot sector (the volume's serial number is in there; it is only compared, never printed).
+The new driver's disk is read again, by the root task with a badge that reads only, deleted before `usbfat` is
+started; different or unreadable, nothing is written. Two sticks that are copies in all of these are not told
+apart. The root task's read session stays in `usbdisk` until it ends; nothing can call on it.
+
+**What the file holds.** The look's own lines, without stage lines, and `report: end`; at most 32 KiB. A line
+that does not fit is left out, which the file says and, after `SAVED`, the last line too; room for `report: end`
+is kept. **The
+kernel's lines and the controller driver's** (the hand-off, the registers' values, the firmware's switches) **are on
+the screen only**: a program cannot read them, and nothing was added to let it. The file says so. It names no serial
+number, label or file of a stick.
+
+**The end.** The last line begins `SAVED` (with the name), `NOT SAVED` or `NOT CONFIRMED SAVED` (the stick may hold
+it: no answer, a stick that failed or was pulled while written, a read-back that differs), with the reason in words;
+without an answer it also says that the stick may need a check on another computer, for its driver may have been
+ended in the middle of a write.
+After it the root task only sleeps, so it stays on the screen; the owner holds the power button. Every wait has a
+limit: the look's (10.5), and 200 s for the saving.
+
+**The stick it was started from.** A FAT32 stick the `EFI` folder was copied onto (an MBR partition of type FAT32)
+is an ordinary volume to `usbfat`: with `NACRE.RPT` it is written, beside `EFI` and whatever it holds. A stick
+written from the image of `laptop-stick.py` has a GPT with an EFI system partition, which is never written: it is
+refused as a boot stick. No rule of `usbfat` was changed.
+
+**Building it.** `scripts/laptop-stick.py --usb-save REVISION`; it refuses an image without the writer, or with a
+test's writer, sender or stop; the kernel does not build with a feature that makes it fault on purpose.
+
+Boot lines (daily): `x86-usb-save-marked`, `-unmarked`, `-protected`, `-full`, `-pull`, `-two`, `-boot` (the MBR
+boot stick, marked), `-boot-esp`, `-shared`, `-refused`, `-two-controllers` (a marked stick on each), `-unread`
+(a second stick whose marked volume cannot be read), `-exchanged` (another marked stick, with another volume serial
+number, in the port after the look), `-again` (a stick that holds `USBSAVE.TXT` and an older report: both stay, the
+new one is `USBSAVE1.TXT`). Each compares every stick and the firmware's variable store
+from the kernel's first line to the end: nothing but the new file changes.
 
 ## 11. Borrowed code
 

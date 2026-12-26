@@ -112,6 +112,12 @@ impl Running {
     pub(super) fn take_writer(&mut self) -> u64 {
         core::mem::replace(&mut self.client, u64::from(user::NO_SLOT))
     }
+
+    /// The reader of [`Clients::Checked`]: the caller's to delete.
+    #[cfg(feature = "usb-save")]
+    pub(super) fn take_reader(&mut self) -> u64 {
+        core::mem::replace(&mut self.other, u64::from(user::NO_SLOT))
+    }
 }
 
 fn expect(ok: bool, what: &'static str) -> Result<(), &'static str> {
@@ -240,6 +246,10 @@ pub(super) enum Clients {
     /// The one that may write, alone: `usbfat`'s.
     #[allow(dead_code)]
     Saver,
+    /// `Saver`, and one that reads, for the root task to see which stick it
+    /// is before `usbfat` has the disk.
+    #[cfg(feature = "usb-save")]
+    Checked,
     /// With the read test's other clients, which there is no room for beside a
     /// restart test.
     Read,
@@ -272,10 +282,15 @@ pub(super) fn begin(
     let clients = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
     let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
     let badged = |badge| derive(clients, SEND | GRANT, badge).map_err(|_| "could not badge the disk");
-    let client = badged(if others == Clients::Saver { saver::BADGE } else { CLIENT })?;
+    #[cfg(feature = "usb-save")]
+    let checked = others == Clients::Checked;
+    #[cfg(not(feature = "usb-save"))]
+    let checked = false;
+    let client = badged(if others == Clients::Saver || checked { saver::BADGE } else { CLIENT })?;
     let none = u64::from(user::NO_SLOT);
     let other_badged = |badge| if others == Clients::Read { badged(badge) } else { Ok(none) };
-    let other = other_badged(OTHER)?;
+    // Any badge but the writer's reads only (`usbdisk`).
+    let other = if checked { badged(CLIENT)? } else { other_badged(OTHER)? };
     let large = other_badged(LARGE)?;
     let supervisor = other_badged(nacre_blk::SHUTDOWN_BADGE)?;
     #[cfg(feature = "usb-write-test")]

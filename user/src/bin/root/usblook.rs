@@ -45,6 +45,9 @@ const SETTLE_MOST_NS: u64 = 40_000_000_000;
 const LOOK_AGAIN_NS: u64 = 500_000_000;
 /// How long `usbdisk` is given to report, and one call to the disk.
 const START_NS: u64 = 25_000_000_000;
+/// The bit that says `usbfat` ended, which its calls say too.
+#[cfg(feature = "usb-save")]
+const BIT_SAVER: u64 = 1 << 8;
 const CALL_MOST_NS: u64 = 20_000_000_000;
 /// Times a stick whose driver is told to ask again is tried.
 const TRIES: u32 = 4;
@@ -63,20 +66,45 @@ const CHUNK: usize = PAGES * 4096;
 
 macro_rules! say {
     ($($text:tt)*) => {
-        println!("usbr: {}", format_args!($($text)*))
+        note(format_args!($($text)*))
     };
+}
+
+/// The kernel `usb-save`: what is said is kept, and saved to a marked stick.
+#[cfg(feature = "usb-save")]
+#[path = "usbsave.rs"]
+mod save;
+
+/// One line of the look.
+pub(super) fn note(line: core::fmt::Arguments<'_>) {
+    println!("usbr: {line}");
+    #[cfg(feature = "usb-save")]
+    save::keep(line);
 }
 
 /// Looks, says `usbr: done`, and returns. Never an error.
 pub(super) fn run(boot: &Boot, control: u64) {
     let deadline = clock().saturating_add(WHOLE_NS);
+    #[cfg(not(feature = "usb-save"))]
     say!("a look at the USB controllers and their sticks; nothing is written to any USB device");
+    #[cfg(feature = "usb-save")]
+    save::begin();
+    #[cfg(feature = "usb-save")]
+    let mut saving = save::Saving::default();
     if nacre_usb::options::parse(boot.image("options")).off {
         say!("usb=off: no controller is taken");
-    } else if let Err(what) = look(boot, control, deadline) {
+    } else if let Err(what) = look(
+        boot,
+        control,
+        deadline,
+        #[cfg(feature = "usb-save")]
+        &mut saving,
+    ) {
         say!("stopped: {what}");
     }
     say!("done");
+    #[cfg(feature = "usb-save")]
+    saving.save(boot, control);
 }
 
 /// A function's place, as `bb:dd.f`.
@@ -200,18 +228,35 @@ fn start(boot: &Boot, function: u64, memory: u64, pages: usize) -> Result<Contro
 }
 
 /// What one look keeps from controller to controller.
-struct Look {
+struct Look<'a> {
+    #[cfg(feature = "usb-save")]
+    saving: &'a mut save::Saving,
+    #[cfg(not(feature = "usb-save"))]
+    none: core::marker::PhantomData<&'a ()>,
     deadline: u64,
     /// The buffer the disks read into, mapped at `BUFFER_AT`.
     buffer: u64,
     badge: u64,
 }
 
-fn look(boot: &Boot, control: u64, deadline: u64) -> Result<(), &'static str> {
+fn look(
+    boot: &Boot,
+    control: u64,
+    deadline: u64,
+    #[cfg(feature = "usb-save")] saving: &mut save::Saving,
+) -> Result<(), &'static str> {
     controllers(control);
     let buffer = allocate(PAGES).map_err(|_| "no buffer")?;
     map(buffer, BUFFER_AT).map_err(|_| "the buffer could not be mapped")?;
-    let mut look = Look { deadline, buffer, badge: 0x5544_0000 };
+    let mut look = Look {
+        #[cfg(feature = "usb-save")]
+        saving,
+        #[cfg(not(feature = "usb-save"))]
+        none: core::marker::PhantomData,
+        deadline,
+        buffer,
+        badge: 0x5544_0000,
+    };
     let mut from = 0;
     let mut claimed = 0;
     loop {
@@ -265,6 +310,27 @@ fn one(boot: &Boot, controller: Claimed, look: &mut Look) {
         say!("controller {at}: stopped: {what}");
     }
     say!("stage: controller {at}: ending the controller's driver");
+    finish(function, &at, running);
+    // The controller of the stick the report goes to is kept.
+    #[cfg(feature = "usb-save")]
+    if look.saving.kept(function, memory, pages, address) {
+        return;
+    }
+    for slot in [function, memory] {
+        let _ = delete(slot);
+    }
+}
+
+/// A stick is there on `port` whose mark is not read: what saves must know.
+fn unread(look: &mut Look, port: u8) {
+    #[cfg(feature = "usb-save")]
+    look.saving.unread(port);
+    #[cfg(not(feature = "usb-save"))]
+    let _ = (look, port);
+}
+
+/// Ends the controller's driver and says its DMA faults.
+fn finish(function: u64, at: &At, running: Controller) {
     // The programs have to end, so that the kernel can save its report.
     let _ = domain_end(running.domain);
     let until = clock().saturating_add(2_000_000_000);
@@ -278,7 +344,7 @@ fn one(boot: &Boot, controller: Claimed, look: &mut Look) {
     let _ = destroy(running.budget);
     let Controller { xhci, domain, budget, changed } = running;
     let Xhci { service, doorbell, bell, alive } = xhci;
-    for slot in [domain, budget, changed, service, doorbell, bell, alive, function, memory] {
+    for slot in [domain, budget, changed, service, doorbell, bell, alive] {
         let _ = delete(slot);
     }
 }
@@ -398,10 +464,12 @@ fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'s
         sticks += 1;
         if stopped.is_some() {
             say!("not looked at: the stick on port {} (the look at this controller stopped)", record.port);
+            unread(look, record.port);
             continue;
         }
         if clock().saturating_add(STICK_LEAST_NS) >= look.deadline {
             say!("not looked at: the stick on port {} (no time left)", record.port);
+            unread(look, record.port);
             continue;
         }
         say!("stage: port {}: looking at the stick", record.port);
@@ -409,6 +477,7 @@ fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'s
             Ok(looked) => read |= looked,
             Err(what) => {
                 say!("port {}: the look at this stick stopped: {what}", record.port);
+                unread(look, record.port);
                 stopped = Some(what);
             }
         }
@@ -444,6 +513,7 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
             Begun::Gone => return Ok(left(port)),
             Begun::Failed => {
                 say!("port {port}: no driver could be started for the stick");
+                unread(look, port);
                 return Ok(false);
             }
         };
@@ -453,6 +523,7 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
                 Polled::Pending(still) if clock() < until => starting = still,
                 Polled::Pending(still) => {
                     say!("port {port}: the stick did not answer in time");
+                    unread(look, port);
                     disk::end(xhci, still.abandon()?)?;
                     return Ok(false);
                 }
@@ -479,6 +550,7 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
                 Polled::Refused(running) | Polled::Died(running) => {
                     disk::end(xhci, running)?;
                     say!("port {port}: this stick cannot be served (no disk, one that cannot be read, or taken out)");
+                    unread(look, port);
                     return Ok(false);
                 }
             }
@@ -486,6 +558,7 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
         }
     }
     say!("port {port}: the stick could not be bound after several tries");
+    unread(look, port);
     Ok(false)
 }
 
@@ -599,7 +672,7 @@ impl Device for Blocks {
     }
 }
 
-fn contents(port: u8, running: &Running, look: &Look) -> Result<(), &'static str> {
+fn contents(port: u8, running: &Running, look: &mut Look) -> Result<(), &'static str> {
     let deadline = look.deadline;
     let block = usize::try_from(running.block_size).map_err(|_| "a block size there is not")?;
     say!(
@@ -609,18 +682,22 @@ fn contents(port: u8, running: &Running, look: &Look) -> Result<(), &'static str
     );
     if !matches!(block, 512 | 4096) {
         say!("port {port}: its block size is not one that is read");
+        unread(look, port);
         return Ok(());
     }
     let until = deadline.min(clock().saturating_add(CALL_MOST_NS));
     let message = Message::new(op::OPEN, [PAGES as u64, 0, 0, 0]).with_capabilities(&[look.buffer as u16], false);
     if call(running.client, &message, 0, until).map_or(u32::MAX, |a| a.label) != answer::OK {
         say!("port {port}: the disk could not be opened: it may have been taken out");
+        unread(look, port);
         return Ok(());
     }
     let mut disk = Blocks { port, client: running.client, blocks: running.blocks, block, deadline, gone: false };
     table(&mut disk);
     timed(&mut disk);
     twice(&mut disk);
+    #[cfg(feature = "usb-save")]
+    look.saving.looked(port, look.buffer, &mut disk);
     Ok(())
 }
 

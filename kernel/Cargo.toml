@@ -119,6 +119,11 @@ hw-report = []
 # `block`, `usbfat`, and the root program again as a sender. x86-64 only; never
 # with `usb-restart-test`.
 usb-write = []
+# The `usb` + `usb-write` kernel that looks at the sticks as `usb-report` does
+# and then saves what it said, through `usbfat`, to the one stick that has
+# NACRE.RPT in its root (docs/design-usb.md 10.7; matrix lines
+# `x86-usb-save-*`). It writes no firmware variable and does not restart.
+usb-save = ["usb", "usb-write"]
 # The `usb` + `usb-write` kernel whose root task writes the stick, for matrix
 # lines `x86-usb-write*`: without it that kernel has no client that may write.
 # A test kernel only; it writes nothing on a stick without the test's

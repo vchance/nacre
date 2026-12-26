@@ -824,3 +824,100 @@ fn a_finish_that_is_not_answered_is_not_said_to_have_failed() {
         assert_eq!(got, Err(Refused(Status::Unknown)), "{answer:?}");
     }
 }
+
+/// What the look of the kernel `usb-save` says of a stick, by the same rules,
+/// with nothing written.
+#[test]
+fn a_look_for_the_mark_writes_nothing_and_agrees() {
+    for (parts, said) in [
+        (vec![(0x0C, volume(true))], "marked"),
+        (vec![(0x0C, volume(false))], "not"),
+        (vec![(0xEF, volume(true))], "boot"),
+        (vec![(0xEF, volume(true)), (0x0C, volume(false))], "boot"),
+        (vec![(0xEF, volume(true)), (0x0C, volume(true))], "marked"),
+        (vec![(0x0C, volume(true)), (0x0C, volume(true))], "marked"),
+    ] {
+        let mut stick = Stick::new(disk(&parts));
+        assert_eq!(kind(marked(&mut stick)), said, "{:?}", parts.iter().map(|p| p.0).collect::<Vec<_>>());
+        assert_eq!(stick.writes(), 0);
+    }
+    assert_eq!(marked(&mut Stick::new(vec![0; 512 * 100])), Marked::No);
+}
+
+fn kind(found: Marked) -> &'static str {
+    match found {
+        Marked::No => "not",
+        Marked::Yes(_) => "marked",
+        Marked::BootOnly => "boot",
+        Marked::Unread => "unread",
+    }
+}
+
+#[test]
+fn a_mark_that_cannot_be_read_is_not_said_to_be_absent() {
+    for parts in [
+        vec![(0x0C, volume(true))],
+        vec![(0xEF, volume(true)), (0x0C, volume(true))],
+        vec![(0x0C, volume(false)), (0x0C, volume(true))],
+    ] {
+        let mut whole = Stick::new(disk(&parts));
+        assert_eq!(kind(marked(&mut whole)), "marked");
+        // Whichever read fails: it may be marked, or is still found to be.
+        let mut unread = 0;
+        for at in 0..whole.reads {
+            let mut stick = Stick::new(disk(&parts));
+            stick.fail_read = Some(at);
+            let said = kind(marked(&mut stick));
+            assert!(said == "unread" || said == "marked", "read {at} of {}: {said}", whole.reads);
+            unread += usize::from(said == "unread");
+        }
+        assert!(unread > 0);
+    }
+}
+
+#[test]
+fn a_stick_is_known_again_by_its_size_first_block_and_boot_sector() {
+    let image = disk(&[(0x0C, volume(true))]);
+    let Marked::Yes(kept) = marked(&mut Stick::new(image.clone())) else {
+        panic!("not marked");
+    };
+    let mut same = Stick::new(image.clone());
+    assert_eq!(kept.check(&mut same), Same::Yes);
+    assert_eq!(same.writes(), 0);
+    // The volume's first block, by the MBR's first entry.
+    let volume_at = u32::from_le_bytes(image[454..458].try_into().unwrap()) as usize * 512;
+    // A byte of the disk's first block, and one of the volume's serial number.
+    for at in [0, volume_at + 67] {
+        let mut other = image.clone();
+        other[at] ^= 1;
+        assert_eq!(kept.check(&mut Stick::new(other)), Same::Other, "byte {at}");
+    }
+    let mut longer = image.clone();
+    longer.extend_from_slice(&[0; 512]);
+    assert_eq!(kept.check(&mut Stick::new(longer)), Same::Other);
+    for read in 0..2 {
+        let mut stick = Stick::new(image.clone());
+        stick.fail_read = Some(read);
+        assert_eq!(kept.check(&mut stick), Same::Unread, "read {read}");
+    }
+}
+
+#[test]
+fn exactly_one_marked_stick_is_chosen() {
+    let yes = marked(&mut Stick::new(disk(&[(0x0C, volume(true))])));
+    assert_eq!(kind(yes), "marked");
+    let mut marks = Marks::default();
+    assert_eq!(marks.chosen(), Err(NotChosen::None));
+    assert!(!marks.take(Marked::No));
+    assert!(!marks.take(Marked::BootOnly));
+    assert_eq!(marks.chosen(), Err(NotChosen::BootOnly));
+    assert!(marks.take(yes));
+    assert_eq!(marks.chosen(), Ok(()));
+    // One that could not be read may be a second marked one.
+    let mut beside = marks;
+    assert!(!beside.take(Marked::Unread));
+    assert_eq!(beside.chosen(), Err(NotChosen::Unread));
+    // A second one is not taken in its place, and nothing is written.
+    assert!(!marks.take(yes));
+    assert_eq!(marks.chosen(), Err(NotChosen::Several));
+}

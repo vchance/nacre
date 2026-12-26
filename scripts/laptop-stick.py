@@ -6,6 +6,7 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --hardware-report REVISION
        scripts/laptop-stick.py --nvme-report REVISION
        scripts/laptop-stick.py --usb-report REVISION
+       scripts/laptop-stick.py --usb-save REVISION
        scripts/laptop-stick.py --nvme-write NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT REVISION
@@ -31,6 +32,12 @@ report file to the stick it was loaded from (docs/design-usb.md 10.5). The
 stick is refused if the image can write to a USB stick: see `check_usb_read_only`.
 It leaves target/laptop/usbreport-<rev>/EFI and
 target/laptop/nacre-usbreport-<rev>.img.
+
+With --usb-save the kernel is REVISION's `usb-save` build (docs/design-usb.md
+10.7). THIS STICK'S KERNEL WRITES TO A USB STICK: it looks as --usb-report does,
+then saves what it saw as a new file on the one stick that has an empty file
+NACRE.RPT in its root. It writes no firmware variable and does not restart. It
+leaves target/laptop/usbsave-<rev>/EFI and target/laptop/nacre-usbsave-<rev>.img.
 
 NACRE_LAPTOP_OUT names another folder than target/laptop for everything made.
 
@@ -292,6 +299,10 @@ Before another run, look at the file, and at the free variable storage that a
 report gives."""
 
 
+# In the program that looks and saves, and in no other.
+USB_SAVE_MARK = b"marked for reports (NACRE.RPT)"
+
+
 def check_usb_read_only(kernel, matrix):
     """Exits if the image holds either mark of code that writes a USB stick:
     the program that writes files (`usbfat`), or the driver's WRITE command."""
@@ -304,16 +315,47 @@ def check_usb_read_only(kernel, matrix):
         sys.exit(f"{kernel}: it is a test's build, which stops on purpose; not a report stick")
 
 
+USB_SAVE_INSTRUCTIONS = """
+THIS KERNEL WRITES TO A USB STICK: a new file, USBSAVE.TXT, on the one stick
+that has an empty file NACRE.RPT in its root. Nothing is replaced, no other
+stick is written, and no firmware variable is.
+
+To have the report on the stick you start from: copy the EFI folder onto an
+ordinary FAT32 stick and make an empty file NACRE.RPT at its top. (A stick
+written from the image has an EFI system partition, which is never written.)
+
+Start the PC, press F12 and choose the stick. Once: it does not restart. Wait
+for the last line, which begins SAVED, NOT SAVED or NOT CONFIRMED SAVED and
+says why; write down or remember it. Then hold the power button and take the
+stick out. If a red panic screen shows, or nothing moves for five minutes,
+hold the power button."""
+
+
+def check_usb_save(kernel, matrix):
+    """Exits unless the image is the one that saves its report to a stick,
+    with no test's writer, sender or stop in it."""
+    with open(kernel, "rb") as f:
+        image = f.read()
+    held = [mark.decode() for mark in matrix.USB_TEST_MARKS if mark in image]
+    if held:
+        sys.exit(f"{kernel}: it is a test's build ({held}); not a stick for the owner")
+    lacks = [mark.decode() for mark in (*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, USB_SAVE_MARK)
+             if mark not in image]
+    if lacks:
+        sys.exit(f"{kernel}: it lacks {lacks}; not the kernel that saves its report to a stick")
+
+
 def main():
     arguments = sys.argv[1:]
     nvme = arguments[:1] == ["--nvme-report"]
     report = arguments[:1] == ["--hardware-report"]
     usb = arguments[:1] == ["--usb-report"]
+    save = arguments[:1] == ["--usb-save"]
     write = arguments[:1] in (["--nvme-write"], ["--nvme-zero"], ["--nvme-bench"])
     zero = arguments[:1] == ["--nvme-zero"]
     bench = arguments[:1] == ["--nvme-bench"]
     window = None
-    if report or nvme or usb or write:
+    if report or nvme or usb or save or write:
         del arguments[0]
     if write:
         if len(arguments) != 2 or arguments[1].startswith("-"):
@@ -334,7 +376,7 @@ def main():
     revision = git("rev-parse", "--verify", arguments[0] + "^{commit}")
     short = revision[:7]
     # The report is not added to a revision that lacks it.
-    overlay = [] if report or nvme or usb or write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
+    overlay = [] if report or nvme or usb or save or write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
                                     "^" + revision).split()
 
     source = os.path.join(OUT, "source-" + short)
@@ -346,14 +388,15 @@ def main():
         applied = subprocess.run(["git", "cherry-pick", "--no-commit", *overlay], cwd=source)
         if applied.returncode:
             sys.exit(f"the measuring code does not apply to {short}: resolve it in {source}")
-    what = "reporting with" if report or nvme or usb else "writing with" if write else "measuring"
+    what = "reporting with" if report or nvme or usb or save else "writing with" if write else "measuring"
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
     kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else \
-        "usbreport" if usb else "hwreport"
-    build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or write) else "build-hwreport" if report else "build")
+        "usbreport" if usb else "usbsave" if save else "hwreport"
+    build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or write) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("usb-report", "NACRE_USB_REPORT_REV") if usb else \
+        ("usb-save", "NACRE_USB_SAVE_REV") if save else \
         ("hw-report", "NACRE_REPORT_REV") if report else ("bench", "NACRE_BENCH_REV")
     environment = dict(os.environ, **{variable: short})
     # Options in the shell are not this stick's.
@@ -361,7 +404,7 @@ def main():
     if nvme:
         feature = ",".join(read_only_features([feature]))
         environment = read_only_environment(environment)
-    if usb:
+    if usb or save:
         # A test's build, which takes the report not to fit.
         environment.pop("NACRE_TEST_USB_REPORT_SHORT", None)
         environment.pop("NACRE_TEST_USB_STOP", None)
@@ -387,17 +430,22 @@ def main():
     matrix = load_matrix()
     if usb:
         check_usb_read_only(kernel, matrix)
-    folder = f"{kind}-{short}" if report or nvme or usb or write else short
+    if save:
+        check_usb_save(kernel, matrix)
+    folder = f"{kind}-{short}" if report or nvme or usb or save or write else short
     boot = os.path.join(OUT, folder, "EFI", "BOOT")
     os.makedirs(boot, exist_ok=True)
-    image = os.path.join(OUT, f"nacre-{kind if report or nvme or usb or write else 'bench'}-{short}.img")
+    image = os.path.join(OUT, f"nacre-{kind if report or nvme or usb or save or write else 'bench'}-{short}.img")
     # First: it refuses a kernel that must not be on this stick, and then none
     # is left to copy to one.
-    matrix.make_stick(kernel, image)
+    # `may_write` only for the one kernel `check_usb_save` has passed.
+    matrix.make_stick(kernel, image, may_write=save)
     shutil.copy(kernel, os.path.join(boot, "BOOTX64.EFI"))
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
     if usb:
         print(USB_INSTRUCTIONS)
+    if save:
+        print(USB_SAVE_INSTRUCTIONS)
 
 
 if __name__ == "__main__":
