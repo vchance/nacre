@@ -112,11 +112,73 @@ const ACS: u16 = 0x0d;
 
 /// A bridge's ACS capability: where it is, and its capability and control
 /// registers as one word (control in the high half), as read at boot or as
-/// [`isolate`] left them.
+/// [`isolate`] left them. `word` is all ones if they could not be read, or do
+/// not look as `layout` says they must: then nothing is written there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Acs {
     pub offset: u16,
     pub word: u32,
+    pub layout: Layout,
+}
+
+/// Where the ACS capability and control registers are, from the capability's
+/// offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    /// As PCIe has it: two halves of the word at 4.
+    #[default]
+    Standard,
+    /// The root ports of Intel's 100 and 200 series chipsets
+    /// ([`intel_pch`]): a word each, capability at 4, control at 8.
+    IntelPch,
+}
+
+/// Whether a root port of these IDs lays ACS out as [`Layout::IntelPch`].
+/// The list is closed: nothing is written at another offset than the
+/// standard's in a device not named here (docs/design-shared-ports.md 3.4).
+pub(crate) fn intel_pch(vendor: u16, device: u16) -> bool {
+    vendor == 0x8086
+        && matches!(
+            device,
+            // 100 series and C230 series, root ports 1 to 16 and 17 to 20.
+            0xa110..=0xa11f | 0xa167..=0xa16a
+            // 200 series, root ports 1 to 16 and 17 to 24.
+            | 0xa290..=0xa29f | 0xa2e7..=0xa2ee
+            // The mobile parts of that time (Sunrise Point-LP).
+            | 0x9d10..=0x9d1a
+        )
+}
+
+/// The capability and control of the ACS capability at `offset` of `at`, as
+/// one word, control in the high half; all ones if they cannot be read.
+///
+/// The [`Layout::IntelPch`] registers are believed only if they look like
+/// that: room for both, no other capability starting in them, nothing in the
+/// high half of the capability word (where the standard has its control
+/// register), no reserved capability bit, no egress vector without egress
+/// control, and no control bit that the capability does not offer. Else all
+/// ones.
+pub(crate) fn acs_word(config: &impl ConfigRead, at: Address, offset: u16, layout: Layout) -> u32 {
+    let last = match layout {
+        Layout::Standard => 0x1000 - 8,
+        Layout::IntelPch => 0x1000 - 12,
+    };
+    if offset > last {
+        return u32::MAX;
+    }
+    if layout == Layout::Standard {
+        return config.read(at, offset + 4);
+    }
+    let header = config.read(at, offset);
+    let next = (header >> 20) as u16 & !3;
+    let capability = config.read(at, offset + 4);
+    let control = config.read(at, offset + 8);
+    let looks = header != u32::MAX
+        && !(offset + 4..offset + 12).contains(&next)
+        && capability & 0xffff_0080 == 0
+        && (capability & 1 << 5 != 0 || capability & 0xff00 == 0)
+        && control & !(capability & 0x7f) == 0;
+    if looks { capability | control << 16 } else { u32::MAX }
 }
 
 /// What the kernel read of a function at boot, and what became of it. All but
@@ -162,12 +224,19 @@ pub fn port(config: &impl ConfigRead, bridge: &Function) -> Port {
             slot == u32::MAX || slot & 1 << 6 != 0
         }
     });
+    let root = express.is_some_and(|e| e.port == PortType::RootPort);
+    let layout = if root && intel_pch(bridge.vendor, bridge.device) {
+        Layout::IntelPch
+    } else {
+        Layout::Standard
+    };
     let acs = extended_capabilities(config, bridge).find(|cap| cap.id == ACS).map(|cap| Acs {
         offset: cap.offset,
-        word: config.read(at, cap.offset + 4),
+        word: acs_word(config, at, cap.offset, layout),
+        layout,
     });
     Port {
-        root: express.is_some_and(|e| e.port == PortType::RootPort),
+        root,
         hidden: hidden(config, bridge),
         siblings,
         hot_plug,
@@ -336,19 +405,21 @@ pub fn isolate(config: &mut impl ConfigWrite, port: &Function, endpoint: &Functi
     let at = port.address;
     let mut took = true;
     if let Some(acs) = &mut snapshot.acs {
-        let register = acs.offset + 4;
         // As read just now by `unchanged`.
         let word = acs.word;
         if word == u32::MAX {
             return false;
         }
         let want = word as u16 & ACS_ISOLATE;
-        // The low half, the capability register, is read-only and written as
-        // it reads. The control half is written whole: what firmware set
-        // beyond `want` goes.
+        // The control register is written whole: what firmware set beyond
+        // `want` goes. In the standard layout the low half of its word, the
+        // capability register, is read-only and written as it reads.
         let wanted = word & 0xffff | u32::from(want) << 16;
-        config.write(at, register, wanted);
-        acs.word = config.read(at, register);
+        match acs.layout {
+            Layout::Standard => config.write(at, acs.offset + 4, wanted),
+            Layout::IntelPch => config.write(at, acs.offset + 8, u32::from(want)),
+        }
+        acs.word = acs_word(config, at, acs.offset, acs.layout);
         took &= acs.word == wanted;
     }
     // The high half is the status register, whose bits are cleared by writing
