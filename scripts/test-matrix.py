@@ -84,6 +84,9 @@ EDU_ADDRESS = "0000:00:10.0"
 EDU_BEHIND_PORT = ("pcie-root-port,id=rp,chassis=1,addr=0x1c.0,hotplug=off", "edu,bus=rp")
 EDU_BEHIND_PORT_ADDRESS = "0000:01:00.0"
 TRUSTED_OPTIONS = f"# the test device, on a machine with no IOMMU\ntrusted-dma={EDU_ADDRESS}\n".encode()
+# And one that hands out a virtio device with it, at 00:12.0.
+STICK_VIRTIO_TRUSTED = os.path.join(OUT, "stick-virtio-trusted.img")
+VIRTIO_TRUSTED_OPTIONS = f"trusted-dma={EDU_ADDRESS},0000:00:12.0\n".encode()
 # The same kernel beside an options file that turns shared groups off, and one
 # too long to be read whole, which turns them off too.
 STICK_UNSHARED = os.path.join(OUT, "stick-unshared.img")
@@ -3426,14 +3429,8 @@ def run_usb_trace(machine, name, log, timeout):
                 "-device", "usb-storage,drive=disk,bus=usb.0,port=2"]
     logs = []
 
-    def restarted(text):
-        """The firmware runs again after the run had begun. Before the run has
-        ended, only the INIT of a crash does that."""
-        return "BdsDxe: starting" in text.partition("progress: record 2 stored")[2]
-
-    def one_boot(until, read_only=False, panics=False, watch=0, restarts=False):
-        """One boot, until `until` is said, or with `restarts` until a crash
-        has started the firmware again: what it said."""
+    def one_boot(until, read_only=False, panics=False, watch=0):
+        """One boot, until `until` is said: what it said."""
         path = os.path.join(OUT, f"usb-trace-{name}-{len(logs)}.log")
         logs.append(path)
         this = [a + ",readonly=on" if read_only and a.endswith("file=" + boot) else a for a in command]
@@ -3442,7 +3439,7 @@ def run_usb_trace(machine, name, log, timeout):
             try:
                 while True:
                     text = log_text(path)
-                    if until in text[:text.rfind("\n") + 1] or restarts and restarted(text):
+                    if until in text[:text.rfind("\n") + 1]:
                         time.sleep(watch)
                         return log_text(path) if watch else text
                     stop = None if panics else PANIC.search(text)
@@ -3467,55 +3464,50 @@ def run_usb_trace(machine, name, log, timeout):
             stored = what == "panic"
             last = {"panic": "progress: the panic is stored", "panic-ap": "a test's panic",
                     "panic-fault": "unrecoverable fault"}.get(what, USB_STOPPED)
-            # After a panic the kernel is silent. A panic on another core
-            # restarts the firmware on core 0, on some hosts before a word of
-            # the panic is out: that is `crash()`'s old fault, not looked at
-            # here. That no firmware call is made is.
+            # After a panic the kernel is silent, and the machine stays.
             another = what == "panic-ap"
-            text = one_boot(last, panics=panics, watch=3 if panics else 0, restarts=another)
-            expect(not panics or "kernel panic: " in text or another and restarted(text), "the panic was not shown")
-            if stored:
+            text = one_boot(last, panics=panics, watch=PANIC_WATCH_S if another else 3 if panics else 0)
+            expect(not panics or "kernel panic: " in text, "the panic was not shown")
+            if stored or another:
                 said = text.split(last, 1)[1]
                 expect(not said.strip(), f"something was printed after the panic: {said.strip()[:200]!r}")
             if panics and not stored:
                 expect("progress: storing the panic" not in text, "the firmware was called for this panic")
             expect("progress: record 2 stored" in text, "no progress was stored")
-            # After a panic on another core the firmware is running again, on
-            # the same stick: there is nothing more to look at.
-            if what != "panic-ap":
-                expect(not reports(), f"a stopped run wrote {list(reports())}")
-                if what == "stick":
-                    # A stick that takes no file: the trace has to stay.
-                    one_boot("NOT written:", read_only=True)
-                    expect(not reports(), "a file on a read-only stick")
-                # The file of a panic's trace says "panicked" as it is shown.
-                text = one_boot("written: USBSTOPPED-", panics=stored)
-                expect("usbr: " not in text, "the boot after a stopped run ran USB again")
-                files = reports()
-                content = next(iter(files.values()), b"").decode("latin1")
-                stage = {"claim": "the claim: the other functions of its group are about to be switched off",
-                         "driver": "controller 00:03.0: starting its driver",
-                         "reset": "halting and resetting the controller",
-                         "start": "starting the controller (it runs and reaches memory from here)",
-                         "panic": "port 2: looking at the stick",
-                         "panic-fault": "port 2: looking at the stick",
-                         "stick": "port 2: looking at the stick"}[what]
-                wanted = ["THE LAST RUN DID NOT FINISH", f"the last stage that was STORED: {stage}", "revision ",
-                          "cannot tell which",
-                          "pci usb-switches 0000:00:03.0: no legacy support capability",
-                          "stage: controller 00:03.0: claiming it", "report: end"]
-                if what == "stick":
-                    wanted.append("capability: no Legacy Support")
-                if stored:
-                    wanted.append("the kernel panicked: panicked at ")
-                elif panics:
-                    expect("the kernel panicked" not in content, "a panic was stored that may not be")
-                expect(len(files) == 1, f"not one file on the stick: {list(files)}")
-                problems.extend(f"no '{w}' in the file" for w in wanted if w not in content)
-                # The third start runs again, from the beginning.
-                text = one_boot(last, panics=panics)
-                expect("usbr: a look at" in text and "progress: record 1 stored" in text,
-                       "the third start did not run again")
+            expect(not reports(), f"a stopped run wrote {list(reports())}")
+            if what == "stick":
+                # A stick that takes no file: the trace has to stay.
+                one_boot("NOT written:", read_only=True)
+                expect(not reports(), "a file on a read-only stick")
+            # The file of a panic's trace says "panicked" as it is shown.
+            text = one_boot("written: USBSTOPPED-", panics=stored)
+            expect("usbr: " not in text, "the boot after a stopped run ran USB again")
+            files = reports()
+            content = next(iter(files.values()), b"").decode("latin1")
+            stage = {"claim": "the claim: the other functions of its group are about to be switched off",
+                     "driver": "controller 00:03.0: starting its driver",
+                     "reset": "halting and resetting the controller",
+                     "start": "starting the controller (it runs and reaches memory from here)",
+                     "panic": "port 2: looking at the stick",
+                     "panic-ap": "port 2: looking at the stick",
+                     "panic-fault": "port 2: looking at the stick",
+                     "stick": "port 2: looking at the stick"}[what]
+            wanted = ["THE LAST RUN DID NOT FINISH", f"the last stage that was STORED: {stage}", "revision ",
+                      "cannot tell which",
+                      "pci usb-switches 0000:00:03.0: no legacy support capability",
+                      "stage: controller 00:03.0: claiming it", "report: end"]
+            if what == "stick":
+                wanted.append("capability: no Legacy Support")
+            if stored:
+                wanted.append("the kernel panicked: panicked at ")
+            elif panics:
+                expect("the kernel panicked" not in content, "a panic was stored that may not be")
+            expect(len(files) == 1, f"not one file on the stick: {list(files)}")
+            problems.extend(f"no '{w}' in the file" for w in wanted if w not in content)
+            # The third start runs again, from the beginning.
+            text = one_boot(last, panics=panics)
+            expect("usbr: a look at" in text and "progress: record 1 stored" in text,
+                   "the third start did not run again")
         else:
             text = one_boot("written: USBREPORT-")
             if what == "full":
@@ -7212,6 +7204,18 @@ def check_ports(monitor, redirect, closed):
     return problems
 
 
+def trusted_virtio_machine():
+    """A PC with no IOMMU whose options hand out `edu` and a virtio device
+    trusted: the virtio region query answers for the second."""
+    machine = x86("x86-virtio-trusted", 1, devices=(EDU, "virtio-rng-pci,addr=0x12,disable-legacy=on"),
+                  note="no IOMMU, a virtio device trusted by the options: its region is answered")
+    command = [a.replace(f"file={STICK}", f"file={STICK_VIRTIO_TRUSTED}") for a in machine["command"]]
+    assert command != machine["command"]
+    return dict(machine, command=command, runner=run_ports, variants=False, watch=False, disturb=False,
+                sweep=False, absent=("virtio: WRONG",),
+                expect=("virtio: a trusted function's common configuration is in BAR ",))
+
+
 def ports_machine(name, note, devices, expect, absent=(), stick=None, watch=False, disturb=False,
                   sweep=False):
     """The test programs on a PC with devices behind root ports of one
@@ -7555,7 +7559,7 @@ def main():
     everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -7699,6 +7703,7 @@ def make_files(block_only=False, net_only=False, net_services=ALL_NET_KERNELS, k
     make_stick()
     make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
     make_stick(stick=STICK_TRUSTED, options=TRUSTED_OPTIONS)
+    make_stick(stick=STICK_VIRTIO_TRUSTED, options=VIRTIO_TRUSTED_OPTIONS)
     make_stick(stick=STICK_UNSHARED, options=UNSHARED_OPTIONS)
     make_stick(stick=STICK_CUT, options=CUT_OPTIONS)
     for kernel, stick in ((X86_KERNEL, STICK), (X86_KERNEL_RELEASE, STICK_RELEASE)):
