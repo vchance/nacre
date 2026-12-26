@@ -290,6 +290,53 @@ fn never(member: &Member, on_root_bus: bool) -> Option<Never> {
     })
 }
 
+/// The registers of an xHCI controller that [`usb_let_go`] may ask for are
+/// all below this many bytes.
+pub const USB_REGISTERS: usize = 0x1_0000;
+
+/// Whether a USB host controller of programming interface `interface` may be
+/// switched off: **only if its registers show that the firmware has no claim
+/// on it.** A firmware that still drives a controller (keyboard emulation)
+/// has a system management interrupt on writes of its command register, and
+/// switching it off would raise what nobody can clear.
+///
+/// Only xHCI is read (`xHCI` 7.1): its Legacy Support capability, if it has
+/// one, must show the firmware not owning it and no interrupt to the firmware
+/// enabled. Any other controller, and registers that do not read, are not
+/// switched off. `read` reads 32 bits of the controller's first memory BAR,
+/// at an offset below [`USB_REGISTERS`].
+pub fn usb_let_go(interface: u8, read: impl Fn(usize) -> u32) -> bool {
+    if interface != 0x30 {
+        return false;
+    }
+    // HCCPARAMS1: the extended capabilities, in dwords from the BAR.
+    let capabilities = read(0x10);
+    if capabilities == u32::MAX {
+        return false;
+    }
+    let mut at = (capabilities >> 16) as usize * 4;
+    for _ in 0..64 {
+        if at == 0 {
+            return true;
+        }
+        if at + 8 > USB_REGISTERS {
+            return false;
+        }
+        let word = read(at);
+        if word == u32::MAX {
+            return false;
+        }
+        if word & 0xff == 1 {
+            // USBLEGSUP bit 16: the firmware owns it. USBLEGCTLSTS bits 0, 4,
+            // 13, 14 and 15 enable interrupts to the firmware.
+            return word & 1 << 16 == 0 && read(at + 4) & 0xe011 == 0;
+        }
+        let next = (word >> 8 & 0xff) as usize * 4;
+        at = if next == 0 { 0 } else { at + next };
+    }
+    false
+}
+
 /// Whether a member of this class (24 bits) may be held off. Each is a device
 /// that does nothing for the machine while it answers nothing, as far as we
 /// know (section 5.3 has the reason for each, and why storage and display are
@@ -313,7 +360,8 @@ pub enum Unsafe {
     /// A member is not among the functions the kernel found and kept, or
     /// differs from what it kept, or not every function was kept.
     NotKept,
-    /// The port forwards ARI: there may be more members than are asked.
+    /// The port forwards ARI, or a member names a function above 7: there may
+    /// be more members than are asked.
     Ari,
     Never(Address, Never),
     Unreadable(Address),
@@ -375,7 +423,7 @@ impl fmt::Display for Refusal {
             }),
             Refusal::Unsafe(why) => match why {
                 Unsafe::NotKept => f.write_str("they are not what was found when the machine was listed"),
-                Unsafe::Ari => f.write_str("the root port forwards ARI, so more functions may be behind it than can be asked"),
+                Unsafe::Ari => f.write_str("ARI: the port forwards it or a function names one above 7, so there may be more than can be asked"),
                 Unsafe::Interrupts => f.write_str("interrupts are not remapped, so one could raise another's"),
                 Unsafe::Unreadable(at) => write!(f, "what {} says of itself cannot be read to the end", Bdf(at)),
                 Unsafe::VirtualFunctions(at) => write!(f, "{} has virtual functions on", Bdf(at)),

@@ -34,6 +34,8 @@ static TEXT: RawCell<[u8; MOST + 1]> = RawCell::new([0; MOST + 1]);
 static LENGTH: AtomicUsize = AtomicUsize::new(0);
 /// The file is longer than `MOST`: what follows was not read.
 static CUT: AtomicBool = AtomicBool::new(false);
+/// The file was opened and could not be read.
+static UNREAD: AtomicBool = AtomicBool::new(false);
 /// Whether there was a file, whose text then stands in place of `BUILT_IN`.
 static FILE_OPENED: AtomicBool = AtomicBool::new(false);
 
@@ -58,7 +60,12 @@ pub fn bytes() -> &'static [u8] {
     unsafe { &(&*TEXT.get())[..length] }
 }
 
-/// Whether the options are a file that was cut short.
+/// The text compiled into the image, whether or not a file stands in its place.
+pub fn built_in() -> &'static [u8] {
+    BUILT_IN.as_bytes()
+}
+
+/// Whether the options are a file that was cut short, or not read.
 pub fn cut() -> bool {
     CUT.load(Relaxed)
 }
@@ -74,7 +81,9 @@ pub fn report() {
     }
     if FILE_OPENED.load(Relaxed) {
         let _ = writeln!(Console, "options: {} bytes from NACRE.CFG", LENGTH.load(Relaxed));
-        if cut() {
+        if UNREAD.load(Relaxed) {
+            let _ = writeln!(Console, "options: NACRE.CFG could not be read: shared groups are off");
+        } else if cut() {
             let _ = writeln!(
                 Console,
                 "options: NACRE.CFG is longer than that and was cut: shared groups are off"
@@ -185,6 +194,7 @@ pub(super) unsafe fn collect(image: *mut c_void, services: *mut BootServices, st
             } else {
                 // Nothing is known of it: as if something were cut off.
                 CUT.store(true, Relaxed);
+                UNREAD.store(true, Relaxed);
             }
             ((*file).close)(file);
         }

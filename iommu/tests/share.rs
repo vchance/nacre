@@ -1200,3 +1200,36 @@ fn a_silent_owner_does_not_mark_the_group_at_anothers_claim() {
     assert_eq!(other.claim(&mut s, &mut state), Err(Refusal::Changed));
     assert_eq!(state, State::Marked);
 }
+
+#[test]
+fn a_usb_controller_is_switched_off_only_if_the_firmware_has_let_it_go() {
+    // HCCPARAMS1 points at 0x500; a protocol capability, then legacy support.
+    let registers = |legacy: u32, control: u32| {
+        move |at: usize| match at {
+            0x10 => 0x0140_0000,
+            0x500 => 0x0000_0402,
+            0x510 => legacy,
+            0x514 => control,
+            _ => 0,
+        }
+    };
+    let os = 1 << 24 | 1;
+    assert!(share::usb_let_go(0x30, registers(os, 0)));
+    assert!(share::usb_let_go(0x30, registers(1, 0xe000_0000 | 0x1fee)));
+    assert!(!share::usb_let_go(0x30, registers(os | 1 << 16, 0)), "the firmware owns it");
+    for enable in [0, 4, 13, 14, 15] {
+        assert!(!share::usb_let_go(0x30, registers(os, 1 << enable)), "interrupt {enable}");
+    }
+    // No capability list, and none with legacy support in it.
+    assert!(share::usb_let_go(0x30, |_| 0));
+    assert!(share::usb_let_go(0x30, |at| if at == 0x10 { 0x0140_0000 } else { 2 }));
+    // Not xHCI, registers that do not read, a list that does not end or
+    // leaves the registers.
+    for interface in [0, 0x10, 0x20, 0x80, 0xfe] {
+        assert!(!share::usb_let_go(interface, |_| 0));
+    }
+    assert!(!share::usb_let_go(0x30, |_| u32::MAX));
+    assert!(!share::usb_let_go(0x30, |at| if at == 0x10 { 0x0140_0000 } else { u32::MAX }));
+    assert!(!share::usb_let_go(0x30, |at| if at == 0x10 { 0x0140_0000 } else { 0x102 }), "no end");
+    assert!(!share::usb_let_go(0x30, |at| if at == 0x10 { 0xffff_0000 } else { 0 }), "outside");
+}

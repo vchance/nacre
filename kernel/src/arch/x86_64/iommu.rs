@@ -432,6 +432,39 @@ impl State {
         result
     }
 
+    /// Whether every USB controller that a claim of `found` would switch off
+    /// is one the firmware has let go (`share::usb_let_go`). Its registers
+    /// are read where it decodes them, below 4 GiB; where they cannot be
+    /// read, the answer is no.
+    fn usb_beside_is_let_go(&self, found: &Found) -> bool {
+        let grouped = found.group.and_then(|group| self.groups[usize::from(group)].as_ref());
+        let (Some(grouped), Some(space)) = (grouped, self.ecam) else {
+            return false;
+        };
+        grouped
+            .group
+            .members()
+            .filter(|member| member.at != found.function.address && member.class() >> 8 == 0x0c03)
+            .all(|member| {
+                let low = space.read(member.at, 0x10);
+                // A memory BAR, of 32 or 64 bits.
+                let wide = low & 6 == 4;
+                let high = if wide { space.read(member.at, 0x14) } else { 0 };
+                let base = u64::from(high) << 32 | u64::from(low & !0xf);
+                let decodes = space.read(member.at, 4) & 2 != 0;
+                if !decodes || low & 1 != 0 || base == 0 || base > FOUR_GIB - share::USB_REGISTERS as u64 {
+                    return false;
+                }
+                share::usb_let_go(member.class() as u8, |offset| {
+                    assert!(offset + 4 <= share::USB_REGISTERS && offset % 4 == 0);
+                    // SAFETY: a memory BAR that its function decodes, below
+                    // 4 GiB: device registers, which the kernel maps at
+                    // `DIRECT` (`paging::init`). Only read.
+                    unsafe { ((DIRECT + base as usize + offset) as *const u32).read_volatile() }
+                })
+            })
+    }
+
     /// Reads the group of `functions[index]` again, once a member of it has
     /// been claimed (`share::attach`).
     fn look(&mut self, index: usize) -> Result<(), Refusal> {
@@ -634,7 +667,9 @@ pub(super) const BRIDGES: usize = 32;
 pub fn init() {
     options::report();
     let mut config = Config::parse(options::bytes());
-    if options::cut() {
+    // `off` compiled in stands whatever a file says: it only narrows. So
+    // does a file that was cut, or opened and not read.
+    if options::cut() || !Config::parse(options::built_in()).shared_groups() {
         config.no_sharing();
     }
     // SAFETY: `init` runs once, on core 0, before any other core or any
@@ -1452,7 +1487,12 @@ impl DmaHost for Hw {
         } else {
             // A member of a shared group is not measured before it is
             // claimed: the claim comes first.
-            if found.group.is_some() && !matches!(state.answer(&found), Answer::Alone(_)) {
+            // Nor is one measured while another member is claimed.
+            let taken = found
+                .group
+                .and_then(|group| state.groups[usize::from(group)])
+                .is_some_and(|grouped| grouped.state != share::State::Free);
+            if taken || found.group.is_some() && !matches!(state.answer(&found), Answer::Alone(_)) {
                 return None;
             }
             let (bars, _) = measure_bars(&mut state, &found);
@@ -1508,6 +1548,9 @@ impl DmaHost for Hw {
         // One function of a shared group: its siblings are switched off and
         // its port set up, and all of it read back (`share::claim`).
         if matches!(state.answer(&found), Answer::Shared { .. }) {
+            if !state.usb_beside_is_let_go(&found) {
+                return Err("a USB controller that would be held off may still be the firmware's (docs/iommu.md 11.7)");
+            }
             return state
                 .with_claim(index, |space, claim, group, used| share::claim(space, claim, group, used))
                 .map_err(|_| GROUP_REFUSED);

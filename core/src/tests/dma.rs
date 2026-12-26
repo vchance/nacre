@@ -1398,6 +1398,11 @@ fn the_claim_of_a_shared_function_holds_the_others_off_for_the_boot() {
     let (device, mark) = w.claim_accepting(SHARED, dma::accept::SHARED).expect("claimed");
     assert_eq!(mark, quality::CONFINED | quality::SHARED);
     assert_eq!(w.info(SIBLING, 5).1, [0, 2, 1 << 2, 1 << 0]);
+    // A held-off member gets no entry at the IOMMU, ever: only what is
+    // attached has one, and a held-off member cannot be claimed to be.
+    let space = w.space();
+    w.ok(call::DMA_ATTACH, [space, device, 0, 0]);
+    assert!(fake_dma::with(|iommu| iommu.attached.contains_key(&SHARED) && !iommu.attached.contains_key(&SIBLING)));
     // A function alone has no group, and nothing past `which` 5 is asked.
     assert_eq!(w.info(EDU, 5).1, [0; 4]);
     assert_eq!(w.state_of(SIBLING), reason::HELD_OFF << quality::REASON_SHIFT);
