@@ -318,6 +318,9 @@ pub struct Engine<'b, P> {
     interrupt_posted: bool,
     /// Transfers of each send slot that are unanswered.
     sending: [u8; SEND_SLOTS],
+    /// The slot's bytes went whole: what may still be out is the packet of no
+    /// bytes that ends them.
+    whole: [bool; SEND_SLOTS],
     /// `net`'s RX buffers, in the order it posted them.
     rx: Fifo<u16, BUFFERS>,
     rx_held: [u64; 4],
@@ -374,6 +377,7 @@ impl<'b, P: Io> Engine<'b, P> {
             ready: Fifo::new(),
             interrupt_posted: false,
             sending: [0; SEND_SLOTS],
+            whole: [false; SEND_SLOTS],
             rx: Fifo::new(),
             rx_held: [0; 4],
             tx: Fifo::new(),
@@ -506,6 +510,11 @@ impl<'b, P: Io> Engine<'b, P> {
         if how == How::Gone {
             return Err(self.removed());
         }
+        // A send that ran out of time part way left the adapter with the start
+        // of a transfer: some of its bytes, or all of them and not the packet
+        // of no bytes that ends them. One that moved nothing is not counted:
+        // there may only be no cable.
+        let mut part_way = false;
         match asked {
             Asked::Receive(slot) => {
                 let bytes = bytes.min(self.info.receive_bytes()).min(SLOT_BYTES);
@@ -533,17 +542,21 @@ impl<'b, P: Io> Engine<'b, P> {
                     }
                 }
             }
-            Asked::Send(slot, _) => self.sending[slot] = self.sending[slot].saturating_sub(1),
+            Asked::Send(slot, length) => {
+                self.sending[slot] = self.sending[slot].saturating_sub(1);
+                if length == 0 {
+                    part_way = how == How::Cut && self.whole[slot];
+                } else {
+                    self.whole[slot] = how == How::Ok || bytes >= length;
+                    part_way = how == How::Cut && bytes > 0 && bytes < length;
+                }
+            }
             Asked::Cancel => {
                 if how == How::Failed {
                     return Err(End::Failed);
                 }
             }
         }
-        // A send that ran out of time part way left the adapter with the start
-        // of a transfer. One that moved nothing is not counted: there may only
-        // be no cable.
-        let part_way = how == How::Cut && matches!(asked, Asked::Send(_, length) if bytes > 0 && bytes < length);
         // A cancel that fails does not start another recovery.
         if (how == How::Failed || part_way) && self.cancelling.is_none() {
             self.cancelling = Some(0);

@@ -748,11 +748,11 @@ off before the first look begins its time as an empty one (6.4) at that look, no
 - An interrupt and two bulk endpoints in one session, and a transfer of no bytes out, work against the fake
   controller, and the bulk transfer of no bytes and the interrupt transfer against QEMU's.
 - Pools are 128 KiB each way, not the 256 KiB of 6.2; the slots above fit. `usbnet` takes one of 3 sessions.
-- A second stack may attach after the first has gone, as to the other network drivers. It gets nothing that came
-  before its `ATTACH`, also what was still in the session's ring. `usbnet` waits 30 s for one, and does not see
-  that the adapter left until the next `ATTACH`.
-- A send that ran out of its time having moved part of its bytes is recovered as a failed one. One that moved
-  none is not counted: there may only be no cable. **Limit:** an adapter that takes no byte of any send, with
+- A second stack may attach after the first has gone, as to the other network drivers. It gets nothing that `usbnet`
+  had received before its `ATTACH`, also what was still in the session's ring. `usbnet` waits 30 s for one, and
+  does not see that the adapter left until the next `ATTACH`.
+- A send that ran out of its time having moved part of its bytes, or all of them and not the packet of no bytes
+  that ends them, is recovered as a failed one. One that moved none is not counted: there may only be no cable. **Limit:** an adapter that takes no byte of any send, with
   its link up, is not recovered; frames to it are lost, 5 s for each.
 
 **To be joined** (none of it is built; `root.rs`, `root/usbsupervise.rs`, `netsup` and `kernel/build.rs`):
