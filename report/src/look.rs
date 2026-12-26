@@ -2,6 +2,7 @@
 //! (`docs/design-usb.md` 10.7): whether a stick is marked, which stick the
 //! report goes to, how the report is put together, and the last line.
 
+use alloc::vec;
 use core::fmt::{self, Write};
 
 use nacre_fat::{find_capped, Device, Error, Volume};
@@ -11,27 +12,87 @@ use crate::{Status, MARKER, MAX_PARTITIONS};
 /// What a stick has of [`MARKER`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Marked {
-    /// On no volume that could be read.
+    /// Read, and it has none.
     No,
     /// On a volume a report may go to, by the rules of [`crate::choose`].
-    Yes,
+    Yes(Identity),
     /// On EFI system partitions alone, which are never written.
     BootOnly,
+    /// A read failed or ran out of time: it may be marked.
+    Unread,
+}
+
+/// What a marked stick is known again by, after its driver was ended: its
+/// size, and a digest of its first block and of the marked volume's boot
+/// sector, which holds the volume's serial number. Two sticks that are copies
+/// in all of these are not told apart. Only compared, never printed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    blocks: u64,
+    block: usize,
+    /// The first block of the marked volume.
+    volume: u64,
+    digest: u64,
+}
+
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Identity")
+    }
+}
+
+/// Whether a stick is the one an [`Identity`] was taken of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Same {
+    Yes,
+    Other,
+    /// It could not be read, so that is not known.
+    Unread,
+}
+
+impl Identity {
+    fn of(disk: &mut impl Device, volume: u64) -> Option<Identity> {
+        let (blocks, block) = (disk.blocks(), disk.block_bytes());
+        let mut bytes = vec![0; block];
+        // FNV-1a, of 64 bits.
+        let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+        for at in [0, volume] {
+            disk.read(at, &mut bytes).ok()?;
+            for &byte in &bytes {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        Some(Identity { blocks, block, volume, digest })
+    }
+
+    /// Reads `disk` again, and writes nothing.
+    pub fn check(&self, disk: &mut impl Device) -> Same {
+        if (disk.blocks(), disk.block_bytes()) != (self.blocks, self.block) {
+            return Same::Other;
+        }
+        match Identity::of(disk, self.volume) {
+            None => Same::Unread,
+            Some(now) if now == *self => Same::Yes,
+            Some(_) => Same::Other,
+        }
+    }
 }
 
 /// Looks, and writes nothing.
 pub fn marked(disk: &mut impl Device) -> Marked {
-    let Ok(places) = find_capped(disk, MAX_PARTITIONS) else {
-        return Marked::No;
+    let places = match find_capped(disk, MAX_PARTITIONS) {
+        Ok(places) => places,
+        Err(Error::Device) => return Marked::Unread,
+        Err(_) => return Marked::No,
     };
     let mut found = Marked::No;
     for place in places {
         let marker = Volume::open_at(&mut *disk, place).and_then(|mut volume| volume.size(&[MARKER]));
         match marker {
-            Err(Error::Device) => return found,
+            Err(Error::Device) => return Marked::Unread,
             Err(_) => {}
             Ok(_) if place.kind.is_efi_system() => found = Marked::BootOnly,
-            Ok(_) => return Marked::Yes,
+            Ok(_) => return Identity::of(disk, place.start).map_or(Marked::Unread, Marked::Yes),
         }
     }
     found
@@ -42,6 +103,7 @@ pub fn marked(disk: &mut impl Device) -> Marked {
 pub struct Marks {
     sticks: u32,
     boot_only: bool,
+    unread: bool,
 }
 
 /// Why no stick is chosen.
@@ -53,26 +115,30 @@ pub enum NotChosen {
     BootOnly,
     /// More than one stick is marked: none of them is written.
     Several,
+    /// A stick could not be read, and it may be a second marked one.
+    Unread,
 }
 
 impl Marks {
     /// Takes what [`marked`] said of one stick. `true`: the first marked one.
     pub fn take(&mut self, stick: Marked) -> bool {
         match stick {
-            Marked::Yes => self.sticks += 1,
+            Marked::Yes(_) => self.sticks += 1,
             Marked::BootOnly => self.boot_only = true,
+            Marked::Unread => self.unread = true,
             Marked::No => {}
         }
-        stick == Marked::Yes && self.sticks == 1
+        matches!(stick, Marked::Yes(_)) && self.sticks == 1
     }
 
     /// Whether there is exactly one stick for the report.
     pub fn chosen(&self) -> Result<(), NotChosen> {
         match self.sticks {
+            2.. => Err(NotChosen::Several),
+            _ if self.unread => Err(NotChosen::Unread),
             1 => Ok(()),
             0 if self.boot_only => Err(NotChosen::BootOnly),
             0 => Err(NotChosen::None),
-            _ => Err(NotChosen::Several),
         }
     }
 }
@@ -87,6 +153,8 @@ impl NotChosen {
                                     from and which is never written: use another stick",
             NotChosen::Several => "NOT SAVED: more than one stick has NACRE.RPT: leave only one of them in, and \
                                    start again",
+            NotChosen::Unread => "NOT SAVED: a stick could not be read for the mark (see above), so it is not known \
+                                  that only one has NACRE.RPT: take that stick out and start again",
         }
     }
 }
@@ -105,10 +173,29 @@ const STAGE: &str = "stage: ";
 /// What stands where lines did not fit.
 pub const CUT: &str = "lines left out: the report was full\n";
 
+/// The report's last line.
+pub const END: &str = "report: end\n";
+
+/// Ends the text, of which `used` bytes of `into` are taken, with [`END`]:
+/// [`keep`] left room for it.
+pub fn end(into: &mut [u8], used: usize) -> usize {
+    let used = used.min(into.len().saturating_sub(END.len()));
+    let Some(last) = into.get_mut(used..used + END.len()) else {
+        return used;
+    };
+    last.copy_from_slice(END.as_bytes());
+    used + END.len()
+}
+
+/// Whether [`keep`] left a line out of `text`.
+pub fn left_out(text: &[u8]) -> bool {
+    text.windows(CUT.len()).any(|at| at == CUT.as_bytes())
+}
+
 /// Adds `line` to the report's text, of which `used` bytes of `into` are
 /// taken: the bytes taken now. Printable ASCII only, as `usbfat` takes it. A
-/// line that does not fit is left out, which is said once: room for that is
-/// kept.
+/// line that does not fit is left out, which is said once: room for that, and
+/// for [`END`], is kept.
 pub fn keep(into: &mut [u8], used: usize, line: fmt::Arguments<'_>) -> usize {
     struct Plain<'a> {
         into: &'a mut [u8],
@@ -124,13 +211,17 @@ pub fn keep(into: &mut [u8], used: usize, line: fmt::Arguments<'_>) -> usize {
             Ok(())
         }
     }
-    let room = into.len().saturating_sub(CUT.len());
+    let room = into.len().saturating_sub(CUT.len() + END.len());
     let used = used.min(into.len());
     let mut out = Plain { into: &mut into[..room.max(used)], at: used };
     let fits = writeln!(out, "{line}").is_ok();
     let at = out.at;
+    // A stage that did not fit is not missed either.
+    if into[used..at].starts_with(STAGE.as_bytes()) {
+        return used;
+    }
     if fits {
-        return if into[used..at].starts_with(STAGE.as_bytes()) { used } else { at };
+        return at;
     }
     if used <= room && !into[..used].ends_with(CUT.as_bytes()) {
         into[used..used + CUT.len()].copy_from_slice(CUT.as_bytes());

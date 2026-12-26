@@ -3426,18 +3426,30 @@ def usb_save_stick(what):
         files = usb_files()
         del files["NACRE.RPT"]
         return usb_disk(usb_volume(files))
+    if what == "again":
+        # The stick of a second run: it holds a saved report and an older one.
+        return usb_disk(usb_volume(dict(usb_files(), **{"USBSAVE.TXT": b"an earlier save\n" * 40,
+                                                        "USBREPORT-1a2b3c4.TXT": b"an older report\n" * 60})))
     return usb_disk(usb_volume(usb_files(), leave=15 if what == "full" else None))
 
 
-def usb_save_new(before, after, label):
+def usb_save_new(before, after, label, name="USBSAVE.TXT"):
     """The problems with the stick `after`, which was `before` and got one
     report, and the report."""
     old, *_ = usb_read(usb_parts(before)[1])
     new, dirty, wrong = usb_read(usb_parts(after)[1])
     added = sorted(set(new) - set(old))
     problems = [f"{label}: files it had are changed or gone" for path in old if new.get(path) != old[path]][:1]
-    if added != ["USBSAVE.TXT"]:
+    if added != [name]:
         return problems + [f"{label}: new files: {added}"], b""
+    # The root directory's old entries, long names too, are where they were.
+    def root_entries(volume):
+        reserved, fat_sectors = struct.unpack_from("<H", volume, 14)[0], struct.unpack_from("<I", volume, 36)[0]
+        held = volume[(reserved + 2 * fat_sectors) * SECTOR:(reserved + 2 * fat_sectors + 1) * SECTOR]
+        return held[:next(at for at in range(0, SECTOR, 32) if not held[at])]
+
+    if not root_entries(usb_parts(after)[1]).startswith(root_entries(usb_parts(before)[1])):
+        problems.append(f"{label}: entries of the root directory changed")
     problems += usb_kept(before, after, usb_chain(usb_parts(after)[1], added[0]), label)
     problems += [f"{label}: {w}" for w in wrong + (["the volume is left dirty"] if dirty else [])]
     return problems + fsck_volume(usb_parts(after)[1], label), new[added[0]][1]
@@ -3465,7 +3477,9 @@ def run_usb_save(machine, name, log, timeout):
     with open(paths["data"], "wb") as f:
         f.write(usb_save_stick("unmarked" if what.startswith("boot") else what))
     with open(paths["other"], "wb") as f:
-        f.write(usb_save_stick("marked"))
+        # Another stick: the same files, another volume serial number.
+        f.write(usb_disk(usb_volume(usb_files(), serial=0x1234ABCD)) if what == "exchanged"
+                else usb_save_stick("marked"))
     command = [a.replace("snapshot=on,file=" + usb_file(STICK), "file=" + paths["boot"]) for a in machine["command"]]
     variables = os.path.join(OUT, f"usbsave-{name}-vars.fd")
     with open(variables, "wb") as f:
@@ -3481,9 +3495,23 @@ def run_usb_save(machine, name, log, timeout):
         read_only = ",read-only=on" if what == "protected" else ""
         command += ["-blockdev", f"driver=file,node-name=disk,filename={paths['data']}{read_only}"]
     command += ["-device", "usb-storage,id=s1,drive=disk,bus=usb.0,port=2"]
+    second = ["-blockdev", f"driver=file,node-name=second,filename={paths['other']}"]
+    plugged = "usb-storage,id=s2,drive=second"
     if what == "two":
-        command += ["-blockdev", f"driver=file,node-name=second,filename={paths['other']}",
-                    "-device", "usb-storage,id=s2,drive=second,bus=usb.0,port=1"]
+        command += second + ["-device", plugged + ",bus=usb.0,port=1"]
+    elif what == "two-controllers":
+        # Beside the boot stick, on the other controller.
+        command += second + ["-device", plugged + ",bus=boot.0,port=2"]
+    elif what == "unread":
+        # The first sector of its data volume cannot be read.
+        with open(paths["other"], "rb") as f:
+            at = struct.unpack_from("<I", f.read(SECTOR), 446 + 16 + 8)[0]
+        command += ["-blockdev", f"driver=blkdebug,node-name=second,image.driver=file,image.filename={paths['other']},"
+                                 "inject-error.0.event=none,inject-error.0.iotype=read,"
+                                 f"inject-error.0.sector={at},inject-error.0.errno=5",
+                    "-device", plugged + ",bus=usb.0,port=1"]
+    elif what == "exchanged":
+        command += second
 
     def disks():
         return {k: usb_read_file(p) for k, p in [*paths.items(), ("vars", variables)]}
@@ -3517,6 +3545,13 @@ def run_usb_save(machine, name, log, timeout):
                 wait(lambda: "usbr: saving the report" in said(), "saving")
                 wait(lambda: usb_read_file(paths["data"]) != before["data"], "write to the stick")
                 monitor.command("device_del s1")
+            elif what == "exchanged":
+                # Looked at, and another marked stick in its port before the
+                # controller is started again for the save.
+                wait(lambda: "usbr: stage: controller 00:03.0: ending" in said(), "end of the look")
+                monitor.command("device_del s1")
+                time.sleep(0.3)
+                monitor.command(f"device_add {plugged},bus=usb.0,port=2")
             last = wait(lambda: re.search(USBSAVE_LAST, said(), re.MULTILINE), "last line")
             # It stays on the screen.
             time.sleep(4)
@@ -3537,10 +3572,14 @@ def run_usb_save(machine, name, log, timeout):
     if after["vars"] != before["vars"]:
         problems.append("a firmware variable changed")
 
-    written = {"marked": "data", "shared": "data", "boot": "boot"}.get(what)
+    written = {"marked": "data", "again": "data", "shared": "data", "boot": "boot"}.get(what)
+    new_name = "USBSAVE1.TXT" if what == "again" else "USBSAVE.TXT"
     expected = {
         "marked": "SAVED as USBSAVE.TXT on the marked stick on port 2",
         "shared": "SAVED as USBSAVE.TXT on the marked stick on port 2",
+        "again": "SAVED as USBSAVE1.TXT on the marked stick on port 2",
+        "exchanged": "NOT SAVED: the stick on port 2 is not the one that was looked at",
+        "unread": "NOT SAVED: a stick could not be read for the mark",
         "boot": "SAVED as USBSAVE.TXT on the marked stick on port ",
         "boot-esp": "NOT SAVED: NACRE.RPT is only on an EFI system partition",
         "unmarked": "NOT SAVED: no marked stick was found",
@@ -3548,13 +3587,17 @@ def run_usb_save(machine, name, log, timeout):
         "protected": "NOT SAVED: the stick takes no writes",
         "full": "NOT SAVED: the stick is full",
         "two": "NOT SAVED: more than one stick has NACRE.RPT",
-        "pull": "NOT ",
+        "two-controllers": "NOT SAVED: more than one stick has NACRE.RPT",
+        # The stick was pulled after its image had changed.
+        "pull": "NOT CONFIRMED SAVED",
     }[what]
     if not line.startswith("usbr: " + expected):
         problems.append(f"the last line is: {line}")
+    if what == "unread" and "usbr: port 1: could not be read for the mark (NACRE.RPT)\n" not in text:
+        problems.append("the unread stick was not named")
     for k in ("boot", "data", "other"):
         if k == written:
-            found, report = usb_save_new(before[k], after[k], k)
+            found, report = usb_save_new(before[k], after[k], k, new_name)
             problems += found
             kept = report.decode("latin1").splitlines()
             shown = {l[6:] for l in text.splitlines() if l.startswith("usbr: ")}
@@ -3566,7 +3609,7 @@ def run_usb_save(machine, name, log, timeout):
             if not kept or kept[-1] != "report: end":
                 problems.append("the report does not end")
             problems += [f"a line of the file was not shown: {l}" for l in kept if l not in shown][:3]
-            if re.search(r"SECRET|KEEP\.TXT|PHOTO|OLDREP|stage: |serial number [0-9]", report.decode("latin1")):
+            if re.search(r"SECRET|KEEP\.TXT|PHOTO|OLDREP|USBREP|stage: |serial number [0-9]", report.decode("latin1")):
                 problems.append("the report names a file, a serial number or a stage")
             if f"({len(report)} bytes)" not in line:
                 problems.append(f"the file has {len(report)} bytes: {line}")
@@ -5800,10 +5843,11 @@ def build_usbfat():
                     "--features", "usb-write", "--target-dir", USBFAT_TARGET], cwd=ROOT, check=True)
 
 
-def usb_volume(files, dirty=False, leave=None):
+def usb_volume(files, dirty=False, leave=None, serial=0):
     """A FAT32 volume of one sector to a cluster holding `files` in its root
     (`name`: bytes, or a dict for a directory of files). `leave`: how many
-    clusters are free, the rest taken by FILL.BIN."""
+    clusters are free, the rest taken by FILL.BIN. `serial`: the volume's
+    serial number. A name that is not 8.3 gets long-name entries."""
     reserved = 32
     fat_sectors = -(-(USB_CLUSTERS + 2) * 4 // SECTOR)
     sectors = reserved + 2 * fat_sectors + USB_CLUSTERS
@@ -5824,8 +5868,20 @@ def usb_volume(files, dirty=False, leave=None):
     def entry(name, attr, cluster, size):
         base, _, ext = name.partition(".") if name.strip(".") else (name, "", "")
         short = base.ljust(8).encode() + ext.ljust(3).encode()
-        return struct.pack("<11sBBBHHHHHHHI", short, attr, 0, 0, 0x6000, 0x5A21, 0x5A21, cluster >> 16,
-                           0x6000, 0x5A21, cluster & 0xFFFF, size)
+        long = b""
+        if len(base) > 8:
+            short = base[:6].encode() + b"~1" + ext.ljust(3).encode()
+            total = 0
+            for byte in short:
+                total = (((total & 1) << 7) + (total >> 1) + byte) & 0xFF
+            units = [*name.encode("utf-16-le"), 0, 0] if len(name) % 13 else [*name.encode("utf-16-le")]
+            units += [0xFF] * (-len(units) % 26)
+            for n in range(len(units) // 26, 0, -1):
+                part = bytes(units[(n - 1) * 26:n * 26])
+                long += struct.pack("<B10sBBB12sH4s", n | (0x40 if n * 26 == len(units) else 0), part[:10], 0x0F,
+                                    0, total, part[10:22], 0, part[22:])
+        return long + struct.pack("<11sBBBHHHHHHHI", short, attr, 0, 0, 0x6000, 0x5A21, 0x5A21, cluster >> 16,
+                                  0x6000, 0x5A21, cluster & 0xFFFF, size)
 
     def directory(here, parent, held):
         out = b"" if here == 2 else entry(".", 0x10, here, 0) + entry("..", 0x10, 0 if parent == 2 else parent, 0)
@@ -5852,6 +5908,7 @@ def usb_volume(files, dirty=False, leave=None):
     struct.pack_into("<HBHBHHBHHHII", boot, 11, SECTOR, 1, reserved, 2, 0, 0, 0xF8, 0, 32, 64, USB_FIRST, sectors)
     struct.pack_into("<IHHIHH", boot, 36, fat_sectors, 0, 0, 2, 1, 6)
     boot[66] = 0x29
+    struct.pack_into("<I", boot, 67, serial)
     boot[71:82] = b"NO NAME    "
     boot[82:90] = b"FAT32   "
     boot[510:512] = b"\x55\xaa"
@@ -7815,6 +7872,10 @@ def main():
                   usb_save_machine("full", "a marked stick with no room"),
                   usb_save_machine("pull", "the marked stick pulled while it is written"),
                   usb_save_machine("two", "two marked sticks: neither is written"),
+                  usb_save_machine("two-controllers", "a marked stick on each of two controllers"),
+                  usb_save_machine("unread", "a second stick whose mark cannot be read: nothing is written"),
+                  usb_save_machine("exchanged", "another marked stick in the port after the look"),
+                  usb_save_machine("again", "a second run: the first report is kept, the new one is beside it"),
                   usb_save_machine("boot", "the boot stick itself, marked: an MBR stick with the EFI folder"),
                   usb_save_machine("boot-esp", "a boot stick marked on an EFI system partition is not written"),
                   usb_save_machine("shared", "a controller that shares its device"),

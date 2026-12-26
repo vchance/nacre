@@ -8,7 +8,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use nacre_report::{marked, not_saved, send, Marks};
+use nacre_report::{marked, not_saved, send, Identity, Marked, Marks, Same};
 
 use super::super::saver;
 use super::*;
@@ -63,37 +63,53 @@ struct Kept {
     pages: usize,
     address: u32,
     port: u8,
+    /// What the marked stick is known again by.
+    identity: Identity,
+    /// The look's buffer, mapped at `BUFFER_AT`.
+    buffer: u64,
 }
 
 /// What the look found for the saving.
 #[derive(Default)]
 pub(super) struct Saving {
     marks: Marks,
-    /// The port of the first marked stick, on the controller being looked at.
-    here: Option<u8>,
+    /// The first marked stick, on the controller being looked at: its port,
+    /// what it is known by, and the look's buffer.
+    here: Option<(u8, Identity, u64)>,
     kept: Option<Kept>,
 }
 
 impl Saving {
     /// A stick has been looked at, and its disk is open.
-    pub(super) fn looked(&mut self, port: u8, disk: &mut Blocks) {
+    pub(super) fn looked(&mut self, port: u8, buffer: u64, disk: &mut Blocks) {
         let found = marked(disk);
         match found {
-            nacre_report::Marked::Yes => say!("port {port}: marked for reports (NACRE.RPT)"),
-            nacre_report::Marked::BootOnly => say!("port {port}: NACRE.RPT on an EFI system partition alone"),
-            nacre_report::Marked::No => say!("port {port}: not marked for reports"),
+            Marked::Yes(identity) => {
+                say!("port {port}: marked for reports (NACRE.RPT)");
+                if self.marks.take(found) {
+                    self.here = Some((port, identity, buffer));
+                }
+                return;
+            }
+            Marked::BootOnly => say!("port {port}: NACRE.RPT on an EFI system partition alone"),
+            Marked::No => say!("port {port}: not marked for reports"),
+            Marked::Unread => return self.unread(port),
         }
-        if self.marks.take(found) {
-            self.here = Some(port);
-        }
+        self.marks.take(found);
+    }
+
+    /// A stick is there whose mark was not read: it may be a marked one.
+    pub(super) fn unread(&mut self, port: u8) {
+        say!("port {port}: could not be read for the mark (NACRE.RPT)");
+        self.marks.take(Marked::Unread);
     }
 
     /// Whether the controller just looked at is the one to keep.
     pub(super) fn kept(&mut self, function: u64, memory: u64, pages: usize, address: u32) -> bool {
-        let Some(port) = self.here.take() else {
+        let Some((port, identity, buffer)) = self.here.take() else {
             return false;
         };
-        self.kept = Some(Kept { function, memory, pages, address, port });
+        self.kept = Some(Kept { function, memory, pages, address, port, identity, buffer });
         true
     }
 
@@ -123,8 +139,16 @@ fn write(boot: &Boot, kept: Kept) {
         say!("NOT SAVED: there was no memory to keep the report in");
         return;
     }
-    say!("report: end");
-    let used = USED.load(Relaxed);
+    // Into the room that was kept for it, and nothing is kept after it: the
+    // text is the file now.
+    let used = nacre_report::end(text(), used);
+    USED.store(usize::MAX, Relaxed);
+    println!("usbr: {}", nacre_report::END.trim_end());
+    let cut = if nacre_report::left_out(&text()[..used]) {
+        "; lines are missing from it, the report was full"
+    } else {
+        ""
+    };
     let deadline = clock().saturating_add(SAVE_NS);
     say!("saving the report to the marked stick on port {port}");
     let at = At(kept.address);
@@ -135,18 +159,25 @@ fn write(boot: &Boot, kept: Kept) {
             return;
         }
     };
-    let sent = session(boot, &running, port, &text()[..used], deadline);
+    let sent = session(boot, &running, &kept, &text()[..used], deadline);
     // The outcome is said after everything else has ended, as the last line.
     finish(kept.function, &at, running);
     match sent {
         Ok(name) => say!(
-            "SAVED as {} on the marked stick on port {port} ({used} bytes). Hold the power button, then take the \
-             stick out.",
+            "SAVED as {} on the marked stick on port {port} ({used} bytes{cut}). Hold the power button, then take \
+             the stick out.",
             name.as_str()
         ),
         Err(Unsaved::Before(what)) => say!("NOT SAVED: {what}. Hold the power button to stop."),
+        Err(Unsaved::Exchanged) => say!(
+            "NOT SAVED: the stick on port {port} is not the one that was looked at. Hold the power button to stop."
+        ),
+        Err(Unsaved::Unread) => say!(
+            "NOT SAVED: the stick on port {port} could not be read, to see that it is the one that was looked at. \
+             Hold the power button to stop."
+        ),
         Err(Unsaved::Told(status)) => {
-            say!("{}: {}. Hold the power button to stop.", not_saved(status), status.say());
+            say!("{}: {}{cut}. Hold the power button to stop.", not_saved(status), status.say());
         }
     }
 }
@@ -154,6 +185,10 @@ fn write(boot: &Boot, kept: Kept) {
 enum Unsaved {
     /// Before anything was sent.
     Before(&'static str),
+    /// The stick there now is not the one that was looked at.
+    Exchanged,
+    /// The stick there now could not be read, to see which it is.
+    Unread,
     /// What `usbfat`, or the lack of its answer, says.
     Told(nacre_report::Status),
 }
@@ -161,10 +196,11 @@ enum Unsaved {
 fn session(
     boot: &Boot,
     controller: &Controller,
-    port: u8,
+    kept: &Kept,
     text: &[u8],
     deadline: u64,
 ) -> Result<nacre_report::Name, Unsaved> {
+    let port = kept.port;
     const GONE: Unsaved = Unsaved::Before("the marked stick is not there any more");
     let before = Unsaved::Before;
     settled(controller, deadline).map_err(before)?;
@@ -173,7 +209,7 @@ fn session(
     for _ in 0..TRIES {
         badge += 1;
         let record = same_port(&controller.xhci, port).map_err(before)?.ok_or(GONE)?;
-        let begun = disk::begin(boot, &controller.xhci, &record, badge, 0, disk::Clients::Saver).map_err(before)?;
+        let begun = disk::begin(boot, &controller.xhci, &record, badge, 0, disk::Clients::Checked).map_err(before)?;
         let mut starting = match begun {
             Begun::Starting(starting) => starting,
             Begun::Again => {
@@ -207,6 +243,15 @@ fn session(
         let Some(mut running) = running.take() else {
             continue;
         };
+        // Before anything that can write has the disk: it may have been
+        // exchanged since the look.
+        let reader = running.take_reader();
+        let same = same_stick(kept, reader, &running, deadline);
+        let deleted = delete(reader);
+        if let Err(unsaved) = same.and_then(|()| deleted.map_err(|_| before("could not delete"))) {
+            let _ = disk::end(&controller.xhci, running);
+            return Err(unsaved);
+        }
         let joined = reports.join(boot, &mut running, controller.xhci.alive, controller.changed, BIT_SAVER);
         let sent = match joined {
             Ok(true) => send(&mut |label, words| reports.call(label, words, deadline, CALL_NS_MOST), NAME, text)
@@ -218,4 +263,30 @@ fn session(
         return sent;
     }
     Err(before("the stick could not be bound"))
+}
+
+/// Whether the disk of `running`, read by `reader`, is the stick that was
+/// looked at.
+fn same_stick(kept: &Kept, reader: u64, running: &Running, deadline: u64) -> Result<(), Unsaved> {
+    // A block size the look does not read is no size it kept.
+    let block = match usize::try_from(running.block_size) {
+        Ok(block @ (512 | 4096)) => block,
+        _ => return Err(Unsaved::Exchanged),
+    };
+    if disk::open(reader, PAGES as u64, kept.buffer) != answer::OK {
+        return Err(Unsaved::Unread);
+    }
+    let mut disk = Blocks {
+        port: kept.port,
+        client: reader,
+        blocks: running.blocks,
+        block,
+        deadline,
+        gone: false,
+    };
+    match kept.identity.check(&mut disk) {
+        Same::Yes => Ok(()),
+        Same::Other => Err(Unsaved::Exchanged),
+        Same::Unread => Err(Unsaved::Unread),
+    }
 }

@@ -321,6 +321,14 @@ fn one(boot: &Boot, controller: Claimed, look: &mut Look) {
     }
 }
 
+/// A stick is there on `port` whose mark is not read: what saves must know.
+fn unread(look: &mut Look, port: u8) {
+    #[cfg(feature = "usb-save")]
+    look.saving.unread(port);
+    #[cfg(not(feature = "usb-save"))]
+    let _ = (look, port);
+}
+
 /// Ends the controller's driver and says its DMA faults.
 fn finish(function: u64, at: &At, running: Controller) {
     // The programs have to end, so that the kernel can save its report.
@@ -456,10 +464,12 @@ fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'s
         sticks += 1;
         if stopped.is_some() {
             say!("not looked at: the stick on port {} (the look at this controller stopped)", record.port);
+            unread(look, record.port);
             continue;
         }
         if clock().saturating_add(STICK_LEAST_NS) >= look.deadline {
             say!("not looked at: the stick on port {} (no time left)", record.port);
+            unread(look, record.port);
             continue;
         }
         say!("stage: port {}: looking at the stick", record.port);
@@ -467,6 +477,7 @@ fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'s
             Ok(looked) => read |= looked,
             Err(what) => {
                 say!("port {}: the look at this stick stopped: {what}", record.port);
+                unread(look, record.port);
                 stopped = Some(what);
             }
         }
@@ -502,6 +513,7 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
             Begun::Gone => return Ok(left(port)),
             Begun::Failed => {
                 say!("port {port}: no driver could be started for the stick");
+                unread(look, port);
                 return Ok(false);
             }
         };
@@ -511,6 +523,7 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
                 Polled::Pending(still) if clock() < until => starting = still,
                 Polled::Pending(still) => {
                     say!("port {port}: the stick did not answer in time");
+                    unread(look, port);
                     disk::end(xhci, still.abandon()?)?;
                     return Ok(false);
                 }
@@ -537,6 +550,7 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
                 Polled::Refused(running) | Polled::Died(running) => {
                     disk::end(xhci, running)?;
                     say!("port {port}: this stick cannot be served (no disk, one that cannot be read, or taken out)");
+                    unread(look, port);
                     return Ok(false);
                 }
             }
@@ -544,6 +558,7 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
         }
     }
     say!("port {port}: the stick could not be bound after several tries");
+    unread(look, port);
     Ok(false)
 }
 
@@ -667,12 +682,14 @@ fn contents(port: u8, running: &Running, look: &mut Look) -> Result<(), &'static
     );
     if !matches!(block, 512 | 4096) {
         say!("port {port}: its block size is not one that is read");
+        unread(look, port);
         return Ok(());
     }
     let until = deadline.min(clock().saturating_add(CALL_MOST_NS));
     let message = Message::new(op::OPEN, [PAGES as u64, 0, 0, 0]).with_capabilities(&[look.buffer as u16], false);
     if call(running.client, &message, 0, until).map_or(u32::MAX, |a| a.label) != answer::OK {
         say!("port {port}: the disk could not be opened: it may have been taken out");
+        unread(look, port);
         return Ok(());
     }
     let mut disk = Blocks { port, client: running.client, blocks: running.blocks, block, deadline, gone: false };
@@ -680,7 +697,7 @@ fn contents(port: u8, running: &Running, look: &mut Look) -> Result<(), &'static
     timed(&mut disk);
     twice(&mut disk);
     #[cfg(feature = "usb-save")]
-    look.saving.looked(port, &mut disk);
+    look.saving.looked(port, look.buffer, &mut disk);
     Ok(())
 }
 

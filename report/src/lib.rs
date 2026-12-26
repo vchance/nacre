@@ -36,7 +36,7 @@ mod session;
 
 pub use client::{send, Refused};
 pub use inbox::{Inbox, Server};
-pub use look::{keep, marked, not_saved, Marked, Marks, NotChosen, CUT};
+pub use look::{end, keep, left_out, marked, not_saved, Identity, Marked, Marks, NotChosen, Same, CUT, END};
 pub use name::{Name, MAX_NAME};
 pub use save::{choose, save, Disk, Why, MARKER, MAX_CLASHES, MAX_NAMES, MAX_PARTITIONS};
 pub use session::{Session, Wire};
@@ -146,5 +146,5 @@ statuses! {
     /// The stick failed after something was written to it.
     Broken = 19, "the stick failed while being written: the report may not be on it, and it now needs a check on another computer";
     /// `FINISH` was not answered. Only a sender's own side says this.
-    Unknown = 20, "no answer: the report may or may not be on the stick";
+    Unknown = 20, "no answer: the report may or may not be on the stick, which may need a check on another computer";
 }
