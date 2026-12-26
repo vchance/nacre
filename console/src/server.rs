@@ -3,7 +3,43 @@
 //! a watch, and moves bytes to and from a UART.
 
 use crate::line::{LineDiscipline, LineEvent, Read};
-use crate::protocol::{Chunk, DecodeError, Error, Message, Mode, Op, Reply, Request, Size};
+use crate::protocol::{Chunk, DecodeError, Error, KEYS_BADGE, Message, Mode, Op, Reply, Request, Size};
+
+/// What is to be done with a message before anything else is, by the badge it
+/// came through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Scan codes from the USB keyboard's driver.
+    Keys(Chunk),
+    /// Answer this and do nothing else.
+    Refused(Reply),
+    /// Not the keyboard's: a client's.
+    Client,
+}
+
+/// The rule of [`Request::Keys`]: the badge [`KEYS_BADGE`] sends it and
+/// nothing else, so reads nothing, and no other badge sends it.
+pub fn gate(badge: u64, message: &Message) -> Gate {
+    let refused = || {
+        let op = match Request::decode(message) {
+            Ok(request) => Some(request.op()),
+            Err(DecodeError::Protocol | DecodeError::Operation) => None,
+            Err(_) => op_of(message),
+        };
+        Gate::Refused(Reply::Failed {
+            op,
+            error: Error::Malformed,
+        })
+    };
+    match Request::decode(message) {
+        Ok(Request::Keys(codes)) if badge == KEYS_BADGE => Gate::Keys(codes),
+        _ if badge == KEYS_BADGE => refused(),
+        // Whatever is wrong with it, it is not another's to send.
+        Err(DecodeError::Protocol) => Gate::Client,
+        _ if op_of(message) == Some(Op::Keys) => refused(),
+        _ => Gate::Client,
+    }
+}
 
 /// Signal `bits` on the notification `to`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +178,11 @@ impl<W: Copy> Console<W> {
             }
         };
         handled.reply = match request {
+            // The program asks `gate` first and never brings one here.
+            Request::Keys(_) => Some(Reply::Failed {
+                op: Some(Op::Keys),
+                error: Error::Malformed,
+            }),
             Request::Write(data) => Some(Reply::Written(self.write(data.as_bytes(), output))),
             Request::Read { max } => {
                 if self.waiting.is_some() {

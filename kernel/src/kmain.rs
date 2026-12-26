@@ -36,6 +36,8 @@ compile_error!("restart-test is not for a kernel that writes an NVMe drive: only
 compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options image: not with shell, scale, block, restart-test or net-tcp");
 #[cfg(all(feature = "usb", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero")))]
 compile_error!("usb is an x86-64 kernel of its own: not with shell, scale, block, net, nvme-report or nvme-zero");
+#[cfg(all(feature = "shell-usb", any(not(target_arch = "x86_64"), feature = "shell-files", feature = "usb", feature = "block", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
+compile_error!("shell-usb is the x86-64 shell with a USB keyboard: not with shell-files, usb, block, scale, nvme-report, nvme-zero or net");
 #[cfg(all(feature = "shell-files", any(not(target_arch = "x86_64"), feature = "block", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("shell-files is an x86-64 kernel of its own: not with block, scale, nvme-report, nvme-zero or net");
 #[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
@@ -189,7 +191,22 @@ mod programs {
     ];
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
-    #[cfg(all(feature = "shell", not(feature = "shell-files")))]
+    /// The shell with the USB controller's driver and the keyboard's
+    /// (docs/design-usb.md U9).
+    #[cfg(feature = "shell-usb")]
+    pub const IMAGES: [(&str, &[u8]); 10] = [
+        ("console", program!("console")),
+        ("shell", program!("shell")),
+        ("demo", program!("demo")),
+        ("hog", program!("hog")),
+        ("clock", program!("clock")),
+        ("heap", program!("heap")),
+        ("spinner", program!("spinner")),
+        ("crash", program!("crash")),
+        ("xhci", program!("xhci")),
+        ("usbkbd", program!("usbkbd")),
+    ];
+    #[cfg(all(feature = "shell", not(feature = "shell-files"), not(feature = "shell-usb")))]
     pub const IMAGES: [(&str, &[u8]); 8] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
@@ -409,26 +426,34 @@ fn start_root(scheduler: &Scheduler) {
     use nacre_core::object::Service;
     // With the shell, the root task also gets the device tree, if the machine
     // has one, as if it were an image: it finds the serial port in it.
-    #[cfg(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test"))]
+    #[cfg(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb"))]
     const COUNT: usize = programs::IMAGES.len() + 1;
-    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test")))]
+    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb")))]
     const COUNT: usize = programs::IMAGES.len();
-    #[cfg(feature = "shell")]
+    // A PC has no device tree: the boot options' text is the one more image.
+    #[cfg(feature = "shell-usb")]
+    let images = {
+        let mut images: [(&str, &[u8]); COUNT] = [("options", arch::boot_options()); COUNT];
+        images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
+        images
+    };
+    #[cfg(all(feature = "shell", not(feature = "shell-usb")))]
     let images = {
         let tree = arch::device_tree();
         let mut images: [(&str, &[u8]); COUNT] = [("devicetree", tree); COUNT];
         images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
         images
     };
-    // The boot options file's text as one more image, last: the root task of
-    // this test kernel reads its `kill-seed` there. No file, no entry.
-    #[cfg(all(any(feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test"), not(feature = "shell")))]
+    // The boot options file's text as one more image, last: the root task of a
+    // test kernel reads its `kill-seed` there, a USB kernel's its `usb=off`. No
+    // file, no entry.
+    #[cfg(all(any(feature = "restart-test", feature = "net-restart-test", feature = "usb"), not(feature = "shell")))]
     let images = {
         let mut images: [(&str, &[u8]); COUNT] = [("options", arch::boot_options()); COUNT];
         images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
         images
     };
-    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test")))]
+    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb")))]
     let images = programs::IMAGES;
     // A machine without a tree has one entry fewer.
     let count = images.iter().filter(|(_, image)| !image.is_empty()).count();
@@ -498,7 +523,10 @@ fn start_root(scheduler: &Scheduler) {
     });
     // After the boot objects, which took their frames from the pool.
     let budget = scheduler.create(nacre_core::scheduler::root_budget(frames::free_count()));
-    if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities, budget.id()) {
+    // A USB kernel's root task has no slot to spare for the page of an options
+    // file that is not there: the empty entry is last, and is not given.
+    let given = if cfg!(feature = "usb") { IMAGE_SLOTS + count } else { capabilities.len() };
+    if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities[..given], budget.id()) {
         let _ = writeln!(arch::Console, "[kernel] could not start root: {error}");
     }
     for handle in handles {
