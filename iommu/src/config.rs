@@ -81,6 +81,9 @@ impl Config {
                 } else if word == b"usb=off" || word.starts_with(b"usb-keyboard=") {
                     // The root task's (docs/design-usb.md U9).
                     config.usb_words += 1;
+                    if holds(word, b"share") || holds(word, b"group") {
+                        config.shared = false;
+                    }
                 } else if let Some(Some(ports)) = word.strip_prefix(b"hot-plug-ports=").map(list) {
                     config.hot_plug = ports;
                 } else {
