@@ -279,14 +279,25 @@ The root task supervises `xhci` and `usbdisk` (`user/src/bin/root/usbsupervise.r
   A device reset gets a new generation on the same connection, and keeps its record; a new connection starts clean.
 - **DMA faults**: the third time in 10 minutes that `xhci` ends with new ones while a stick was driven, the port is
   turned off, before the limit of `xhci` is reached.
+- **A slot that cannot be disabled** ends `xhci`. It first says the device's port with the end of the list, and ends
+  when that was read (1 s at most). The root task counts it against that port, any port, and at the third in 10
+  minutes the port is off before the next `xhci` looks at it.
+- **A warm reset** of a USB 3 link that brings its device back keeps the port's count of connections, so the
+  stick's record stays. It still counts as a listing, so a link that never holds is turned off.
+- **An empty drive** (`usbdisk` says `EMPTY`) is no failure. Its driver stays, asks again every 2 s and says when
+  there is a medium. A card taken out of a drive that is served is noticed at the next read, as before, and costs
+  one failure then.
 - **Only the root task's own calls end USB.** A check of a stick that fails (a sector that cannot be read,
   contents that are not the test's) is printed as `CHECK FAILED` and the root task goes on.
 - **The pools are `xhci`'s.** A class driver can drop its own mapping and nothing else, so no transfer is left
   writing to memory that is gone. `xhci` pays for them: 256 KiB a session, and an ended session's until the class
   driver's capabilities are gone.
+- **An off port** is taken up after it was empty for 3 s, also in an `xhci` just started: a stick that needs warm
+  resets to connect does not turn it on.
 - **A port's failures** (five in 60 s, 5.1): a device that was listed for 2 s and left is not one, or ten pulls
   would turn the port off.
-- Boot lines (daily): `x86-usb-cycle`, `-empty`, `-kill`, `-hang`, `-halt`, `-off`, `-error`; `kill`, `hang`, `halt` and `off` in the kernel
+- Boot lines (daily): `x86-usb-cycle`, `-empty`, `-card`, `-kill`, `-hang`, `-halt`, `-off`, `-slot`, `-fault`,
+  `-error`; `kill`, `hang`, `halt`, `off`, `slot` and `fault` in the kernel
   `usb-restart-test`, whose boot options name the test (`usb-test=`, `kill-seed=`, `service-kills=`).
 
 **For later, before USB shares a kernel with the shell:** USB's supervision blocks its thread of the root task,
@@ -508,13 +519,12 @@ the slot is disabled. A closed session ends within 30 s while the controller ans
 - **If the controller does not stop**, `xhci` deletes its DMA space before it exits (`docs/restart-r5.md`, "A
   driver that ends itself").
 
-**Known gaps, before real hardware:**
+**Known gaps.** The five of 2026-12-25 are closed (4.5). What is left:
 
-- A card put into an empty card reader whose port is already off is seen only once the reader is taken out and put back.
-- `xhci` ends itself when a device's slot cannot be disabled. That counts against `xhci` and not against the stick's port, so six in ten minutes turn USB off. `xhci` should report the port with its end.
-- A USB 3 link that needs a warm reset looks like a new connection, so the stick's record starts anew. The limit of 30 listings in 10 minutes still holds.
-- After `xhci` was started again, an off port whose stick takes more than a second to connect comes on again.
-- No boot test covers the limit for DMA faults, a signal that comes while another is handled, or a slot that cannot be disabled. The second is to be tested before sticks are written.
+- A card taken out of a drive that is being served is noticed only at the next read, since `usbdisk` asks nothing
+  of an idle disk.
+- A stick put into a port that was off and empty, within 3 s of an `xhci` start, is not seen until it is taken out
+  again.
 
 ## 7. Features, in order
 
@@ -739,6 +749,29 @@ The report of 2026-12-25 was lost because the firmware had 82 of 245 KiB free an
 four of the other (G0 to G3) away. That report also came from the kernel, not from a program (7.2). Something
 smaller has to serve until then: a shorter report, or a smaller reserve. That is outside this note. **USB should
 be built for its own sake, not as the quick repair.**
+
+### 10.5 The report of an ordinary stick
+
+The kernel `usb-report` (`usb` with no test) looks at a stick as it comes: any disk, 512 or 4096 bytes a block,
+any size. It prints, in lines that start `usbr:`, the controllers that may be handed out; the values of 2.6 that a
+program can see (version, ports of each bus, slots, scratchpads, context size, address width, Legacy Support,
+whether the firmware let go and after how long, whether there is a message interrupt); every device (ids, class,
+speed, no serial number); and of the first stick with a disk its blocks, the partition table, whether a FAT32
+volume is there (no name or label), a timed read of up to 64 MiB and a checksum of the first MiB read twice. A hub
+is said not to be supported. It writes nothing: it is built without `usbstor`'s `write`, which its boot lines check
+by the mark in the image and by the commands sent. Every wait has a limit, the whole ends in about two minutes,
+and `usbr: done` is the last line.
+
+**Getting it off the laptop.** As the NVMe report does (`docs/laptop-measurements.md`): the kernel keeps the
+`usbr:` lines and its own `pci` and `iommu` lines as they pass the console, saves them in the firmware's variables,
+restarts, and at the next boot, while the firmware still runs the machine, writes `USBREPORT-<rev>.TXT` to the USB
+stick it was loaded from. No system call changed. What is missing for the laptop is a builder for such a stick
+(`scripts/laptop-stick.py` has none for USB), which would also set `NACRE_USB_REPORT_REV`. A kernel not loaded
+from USB shows the report on the screen only. **The device rule refuses the laptop's controller** (10.1), so today
+this report would say that no controller may be handed out, with the kernel's line why.
+
+Boot lines (daily): `x86-usb-report-gpt`, `-nec`, `-floppy`, `-empty` (4096-byte blocks), `-none`, `-hub`, `-bad`,
+`-pull`, `-file`.
 
 ## 11. Borrowed code
 

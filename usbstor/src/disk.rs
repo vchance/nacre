@@ -140,6 +140,11 @@ pub enum Outcome {
     Unknown,
 }
 
+/// In every image that holds code that can send a `WRITE`, and in no other:
+/// what the boot scripts look for to tell the write build apart.
+#[cfg(feature = "write")]
+static WRITE_MARK: &str = "nacre-usbstor: this image can send WRITE(10) to a stick";
+
 /// A write that did not finish.
 #[cfg(feature = "write")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -883,6 +888,7 @@ impl<P: Pipe> Disk<P> {
     /// durable before [`Disk::flush`].
     #[cfg(feature = "write")]
     pub fn write(&mut self, block: u64, data: &[u8]) -> Result<(), WriteError> {
+        core::hint::black_box(WRITE_MARK.as_ptr());
         let none = |error| WriteError {
             done: 0,
             outcome: Outcome::NotDone,

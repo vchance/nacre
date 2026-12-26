@@ -3,6 +3,10 @@
 //! on the port it names is bound and read (`usbdisk`); nothing on another port
 //! is driven. Both programs are supervised (stage U6, `usbsupervise.rs`).
 
+// The `usb-report` kernel has the claim and the calls, and not the list that
+// the supervision prints.
+#![cfg_attr(feature = "usb-report", allow(dead_code, unused_imports))]
+
 use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
 use user::link::usb::{verdict, Record, END, LIST, OK};
 use user::sync::Mutex;
@@ -10,10 +14,18 @@ use user::{call, clock, create_notification, delete, device_memory, println, sig
 
 use super::Boot;
 
+// The `usb-report` kernel looks at an ordinary stick (`usblook.rs`) and has
+// no supervision and no test of the disk.
+#[cfg_attr(feature = "usb-report", allow(dead_code))]
 #[path = "usbdisk.rs"]
 mod disk;
+#[cfg(feature = "usb-report")]
+#[path = "usblook.rs"]
+mod report;
+#[cfg(not(feature = "usb-report"))]
 #[path = "usbsupervise.rs"]
 mod supervise;
+#[cfg(not(feature = "usb-report"))]
 #[cfg_attr(feature = "usb-crash-test", path = "usbtest.rs")]
 #[cfg_attr(not(feature = "usb-crash-test"), path = "usbnotest.rs")]
 mod test;
@@ -101,7 +113,21 @@ fn claim(control: u64) -> Result<(u64, u64, usize), &'static str> {
     }
 }
 
+/// Whether a program has ended.
+#[cfg(feature = "usb-report")]
+fn ended(domain: u64) -> bool {
+    user::domain_info(domain).map_or(true, |i| i.state == abi::domain::state::ENDED)
+}
+
+/// Looks at the controller and the first stick, and says what it saw.
+#[cfg(feature = "usb-report")]
+pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
+    report::run(boot, control);
+    Ok(())
+}
+
 /// Starts `xhci` and supervises it and `usbdisk`; returns when USB is given up.
+#[cfg(not(feature = "usb-report"))]
 pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     // The function and its BAR stay with the root task for the whole boot
     // (design 3.2).

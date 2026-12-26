@@ -151,6 +151,8 @@ def build_usb():
                     "--features", "usb", "--target-dir", USB_TARGET], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "usb-restart-test", "--target-dir", USB_RESTART_TARGET], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                    "--features", "usb-report", "--target-dir", USB_LOOK_TARGET], cwd=ROOT, check=True)
 
 
 # The same with the restart test's hooks and the boot options as an image
@@ -633,7 +635,7 @@ def make_stick(kernel=None, stick=None, options=None):
     if marks and kernel != in_nvme_target(X86_KERNEL, "shellcrash"):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
     # And only the USB write build may hold the program that writes a stick.
-    writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
+    writes = [mark.decode() for mark in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK) if mark in data]
     if writes and kernel != USBFAT_KERNEL:
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     os.makedirs(OUT, exist_ok=True)
@@ -2576,6 +2578,169 @@ def run_usb_restart(machine, name, log, timeout):
                 problems.append(f"commands to the stick: {sorted(set(usb_commands(capture)))}")
     except OSError as error:
         problems.append(f"no capture: {error}")
+    return log_text(log), problems
+
+
+# docs/design-usb.md 10.5: the `usb-report` kernel, which looks at an ordinary
+# stick. It is built from the same sources and must hold no write.
+USB_LOOK_TARGET = os.path.join(ROOT, "target", "usb-report")
+USB_LOOK_KERNEL = os.path.join(USB_LOOK_TARGET, "x86_64-unknown-uefi", "debug", "kernel.efi")
+# In every image that can send a `WRITE` to a stick, and in no other
+# (`usbstor/src/disk.rs`).
+USB_STOR_WRITE_MARK = b"nacre-usbstor: this image can send WRITE(10) to a stick"
+# Bytes of the stick of the lines that are read, and the sector that is bad:
+# past the 1 MiB that is read twice.
+USB_LOOK_BYTES, USB_BAD_SECTOR = 64 * 1024 * 1024, 5000
+
+
+def laptop_stick_test():
+    """`scripts/test-laptop-stick.py`, for the firmware's variables and the
+    files of a boot stick."""
+    spec = importlib.util.spec_from_file_location("laptop_test", os.path.join(ROOT, "scripts", "test-laptop-stick.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def usb_look_machine(what, note, model="qemu-xhci"):
+    """A boot of the `usb-report` kernel with an ordinary image, a file, on the
+    second connector of the controller of `model` at 00:03.0; the boot stick is
+    on the other controller."""
+    machine = usb_disk_machine(f"x86-usb-report-{what}", model, note)
+    machine["command"] = [a.replace("snapshot=on,file=" + usb_file(STICK), "file=" + usb_file(STICK))
+                          if what == "file" else a for a in machine["command"]]
+    machine.update(runner=run_usb_look, what=what)
+    return machine
+
+
+def usb_look_image(what, path):
+    """The stick of a line, written to `path`."""
+    if what in ("gpt", "nec", "bad", "file", "hub"):
+        disk = gpt_disk(fat32_volume(b"nacre" * 100, SECTORS - FIRST_LBA - GPT_ENTRY_SECTORS - 2))
+    elif what == "floppy":
+        disk = usb_volume({"SECRET.TXT": b"a name that no report has\n"})
+    else:
+        disk = b""
+    with open(path, "wb") as f:
+        f.write(disk)
+        f.truncate(max(len(disk), USB_LOOK_BYTES))
+
+
+def run_usb_look(machine, name, log, timeout):
+    """Boots, waits for the report, and looks at what was sent to the stick."""
+    problems = []
+    what = machine["what"]
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    image = os.path.join(OUT, f"usb-disk-{name}.img")
+    capture = os.path.join(OUT, f"usb-named-{name}.pcap")
+    boot = os.path.join(OUT, f"usb-stick-{name}.img")
+    for old in (capture, image, image + ".bad"):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(old)
+    make_stick(USB_LOOK_KERNEL, boot)
+    with open(USB_LOOK_KERNEL, "rb") as f:
+        kernel = f.read()
+    problems += [f"the report kernel holds {mark!r}" for mark in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK)
+                 if mark in kernel]
+    command = [a.replace(usb_file(STICK), boot) for a in machine["command"]]
+    if what == "file":
+        # The report is written at the second boot: the machine may restart,
+        # and keeps the firmware's variables.
+        command.remove("-no-reboot")
+        variables = os.path.join(OUT, f"usb-vars-{name}.fd")
+        with open(variables, "wb") as f:
+            f.write(laptop_stick_test().empty_variables())
+        at = next(i for i, a in enumerate(command) if a.startswith("if=pflash"))
+        command[at + 1:at + 1] = ["-drive", f"if=pflash,format=raw,file={variables}"]
+    usb_look_image(what, image)
+    if what == "pull":
+        # Slow enough to be pulled while it is read.
+        command += ["-blockdev", "driver=null-co,node-name=disk,size=1073741824,read-zeroes=on,latency-ns=20000000"]
+    elif what == "bad":
+        command += ["-blockdev", f"driver=blkdebug,node-name=disk,image.driver=file,image.filename={image},"
+                                 "inject-error.0.event=none,inject-error.0.iotype=read,"
+                                 f"inject-error.0.sector={USB_BAD_SECTOR},inject-error.0.errno=5"]
+    else:
+        command += ["-blockdev", f"driver=file,node-name=disk,filename={image}"]
+    device = f"usb-storage,id=s1,drive=disk,bus=usb.0,pcap={capture}"
+    if what == "empty":
+        device += ",logical_block_size=4096,physical_block_size=4096"
+    if what == "hub":
+        command += ["-device", "usb-hub,id=h1,bus=usb.0,port=2", "-device", device + ",port=2.1"]
+    elif what != "none":
+        command += ["-device", device + ",port=2"]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def until(pattern):
+                while True:
+                    text = log_text(log)
+                    if re.search(pattern, text[:text.rfind("\n") + 1], re.MULTILINE):
+                        return
+                    stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk): WRONG.*$", text, re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no '{pattern}' ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            monitor = Monitor(path, process)
+            if what == "pull":
+                until(r"^usbr: port 2: a disk of ")
+                time.sleep(1)
+                monitor.command("device_del s1")
+            until(r"^==== usb report ends ====$")
+            if what == "file":
+                until(r"written: USBREPORT-")
+            text = log_text(log)
+            report = text[text.find("==== usb report begins ===="):text.find("==== usb report ends ====")]
+            wanted = ["nacre USB report", "xHCI 1.00", "no Legacy Support", "report: end", "\ndone"]
+            if what != "nec":
+                wanted.append("id 1b36:000d")
+            blocks = f"a disk of {USB_LOOK_BYTES // 512} blocks of 512 bytes (64 MiB)"
+            wanted += {
+                "gpt": [blocks, "partition table: GPT, 1 partitions", "FAT32 volume: a GPT partition",
+                        "read 65536 KiB of the first 65536 KiB", "errors", "read twice are the same"],
+                "nec": [blocks, "id 1033:0194", "partition table: GPT, 1 partitions", "read twice are the same"],
+                "floppy": ["a disk of", "FAT32 volume: the whole disk, without a partition table",
+                           "read twice are the same"],
+                "empty": [f"a disk of {USB_LOOK_BYTES // 4096} blocks of 4096 bytes (64 MiB)",
+                          "partition table: none", "FAT32 volume: none found", "read twice are the same"],
+                "none": ["no stick and no other device is connected"],
+                "hub": ["a hub: hubs are not supported", "no stick (no mass storage device) is connected"],
+                "bad": [blocks, "reading failed: the stick reported an error in blocks", "1 errors",
+                        "read 65472 KiB of the first 65536 KiB"],
+                "pull": ["a disk of 2097152 blocks", "the timed read stopped: the disk is gone",
+                         "the second reading was not compared: the disk is gone"],
+                "file": [blocks, "read twice are the same"],
+            }[what]
+            problems += [f"no '{w}' in the report" for w in wanted if w not in report]
+            if re.search(r"SECRET|serial number [0-9]", report):
+                problems.append("the report names a file or a serial number")
+            if "NOT SAVED" in text:
+                problems.append("the report was not saved")
+            speed = re.search(r"^usbr: read (.*)$", text, re.MULTILINE)
+            if speed:
+                machine["bench_note"] = "EMULATION (QEMU, TCG): read " + speed.group(1)
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    if what == "file":
+        files = {n: c for n, c in laptop_stick_test().files_in_root(boot).items() if n.startswith("USBREPORT-")}
+        if len(files) != 1 or b"report: end" not in next(iter(files.values()), b""):
+            problems.append(f"no one report on the boot stick: {list(files)}")
+    if what not in ("none",):
+        try:
+            sent = set(usb_commands(capture))
+            if sent - USB_COMMANDS:
+                problems.append(f"commands to the stick: {sorted(sent)}")
+            if what != "hub" and 0x28 not in sent:
+                problems.append("nothing was read")
+        except OSError as error:
+            problems.append(f"no capture: {error}")
     return log_text(log), problems
 
 
@@ -5800,7 +5965,16 @@ def main():
                   usb_restart_machine("off", "a stick whose driver keeps ending turns its port off"),
                   usb_restart_machine("card", "a card put into an empty reader is seen; an empty drive costs nothing"),
                   usb_restart_machine("slot", "a slot that cannot be disabled turns the port off, not USB"),
-                  usb_restart_machine("fault", "DMA faults turn the stick's port off before USB")]
+                  usb_restart_machine("fault", "DMA faults turn the stick's port off before USB"),
+                  usb_look_machine("gpt", "the report of a stick with a GPT and FAT32"),
+                  usb_look_machine("nec", "the same on QEMU's NEC controller", "nec-usb-xhci"),
+                  usb_look_machine("floppy", "a FAT32 volume without a partition table"),
+                  usb_look_machine("empty", "an empty stick of 4096-byte blocks"),
+                  usb_look_machine("none", "no stick at all"),
+                  usb_look_machine("hub", "a stick behind a hub, which is said"),
+                  usb_look_machine("bad", "a stick with a sector that cannot be read"),
+                  usb_look_machine("pull", "a stick pulled while it is read"),
+                  usb_look_machine("file", "the report written to the boot stick at the next boot")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

@@ -16,6 +16,13 @@
 //! not handed out) is shown on the screen and not saved. Whether it runs in
 //! the read-only driver build is `scripts/laptop-stick.py`'s to check, and the
 //! kernel refuses to be built with the write build.
+//!
+//! **The kernel `usb-report`** (`docs/design-usb.md` 10.5) keeps its report
+//! the same way, with the lines that start with `usbr:` and the constants of
+//! [`Kind`]. It differs in two things: there is no drive that may be untouched,
+//! so every report is saved (a controller that was not handed out is what the
+//! report is for), and a kernel that was not loaded from USB runs all the same
+//! and only shows its report.
 
 use core::ffi::c_void;
 use core::fmt::{self, Write};
@@ -29,13 +36,32 @@ use crate::raw_cell::RawCell;
 #[cfg(any(feature = "nvme-write", feature = "nvme-zero"))]
 compile_error!("the NVMe report stick is the read-only build: not with nvme-write or nvme-zero");
 
-const REV: &str = match option_env!("NACRE_NVME_REPORT_REV") {
+/// What differs between the two reports.
+struct Kind {
+    /// How a program's line that belongs to the report begins.
+    line: &'static [u8],
+    /// The variables' name and the mark in them.
+    prefix: &'static [u8],
+    magic: u32,
+    /// The file's name before the revision.
+    file: &'static [u8],
+    name: &'static str,
+}
+
+#[cfg(not(feature = "usb-report"))]
+const KIND: Kind =
+    Kind { line: b"nvr: ", prefix: b"NacreNvme", magic: 0x5256_4e4e, file: b"NVMEREPORT-", name: "nvme" };
+#[cfg(feature = "usb-report")]
+const KIND: Kind =
+    Kind { line: b"usbr: ", prefix: b"NacreUsb", magic: 0x5242_5355, file: b"USBREPORT-", name: "usb" };
+
+const USB: bool = cfg!(feature = "usb-report");
+
+const REV: &str = match if USB { option_env!("NACRE_USB_REPORT_REV") } else { option_env!("NACRE_NVME_REPORT_REV") } {
     Some(rev) => rev,
     None => "unknown",
 };
 
-const PREFIX: &[u8] = b"NacreNvme";
-const MAGIC: u32 = 0x5256_4e4e;
 /// The most of the drive's lines kept, the most of the kernel's, and a file.
 const DRIVE_MOST: usize = 8 * 1024;
 const VERDICT_MOST: usize = 3 * 1024;
@@ -69,6 +95,8 @@ static KEPT: RawCell<Kept> = RawCell::new(Kept {
     cut: false,
 });
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// The kernel was loaded from a USB device, so the report may be written.
+static FROM_USB: AtomicBool = AtomicBool::new(false);
 
 fn contains(line: &[u8], word: &[u8]) -> bool {
     line.windows(word.len()).any(|w| w == word)
@@ -99,8 +127,8 @@ pub fn tee(byte: u8) {
         b'\r' => {}
         b'\n' => {
             let line = &kept.line[..kept.used];
-            if line.starts_with(b"nvr: ") {
-                keep(&mut kept.drive, &mut kept.drive_length, &line[5..], &mut kept.cut);
+            if let Some(rest) = line.strip_prefix(KIND.line) {
+                keep(&mut kept.drive, &mut kept.drive_length, rest, &mut kept.cut);
             } else if contains(line, b"pci ") || contains(line, b"iommu") {
                 keep(&mut kept.verdict, &mut kept.verdict_length, line, &mut kept.cut);
             }
@@ -178,16 +206,21 @@ fn compose(out: &mut Text<'_>) -> Result<bool, fmt::Error> {
     let kept = unsafe { &*KEPT.get() };
     let drive = text_of(&kept.drive[..kept.drive_length]);
     let verdict = text_of(&kept.verdict[..kept.verdict_length]);
-    let touched = drive.contains("controller reset:");
-    writeln!(out, "nacre NVMe read-only report, revision {REV}")?;
-    writeln!(
-        out,
-        "read-only: Identify, queue creation and Read (LBA 0 to 33, the backup GPT, the blocks on each side of a Nacre partition and its first and last 64 KiB, a recovery partition, and the first 128 MiB of the Nacre partition to time reads) only; no Write, no Flush, no other command was sent to the drive."
-    )?;
+    let touched = USB || drive.contains("controller reset:");
+    if USB {
+        writeln!(out, "nacre USB report, revision {REV}")?;
+        writeln!(out, "no USB device was written to: the sticks are only read, and no serial number, label or file name is here.")?;
+    } else {
+        writeln!(out, "nacre NVMe read-only report, revision {REV}")?;
+        writeln!(
+            out,
+            "read-only: Identify, queue creation and Read (LBA 0 to 33, the backup GPT, the blocks on each side of a Nacre partition and its first and last 64 KiB, a recovery partition, and the first 128 MiB of the Nacre partition to time reads) only; no Write, no Flush, no other command was sent to the drive."
+        )?;
+    }
     writeln!(out, "the one thing written is this file, on the USB stick the kernel was loaded from.\n")?;
     writeln!(out, "== the kernel's lines about PCI functions and the IOMMU ==")?;
     out.write_str(verdict)?;
-    writeln!(out, "\n== the drive ==")?;
+    writeln!(out, "\n== {} ==", if USB { "USB" } else { "the drive" })?;
     out.write_str(drive)?;
     if kept.cut {
         writeln!(out, "(CUT SHORT: some lines were more than the report holds)")?;
@@ -213,11 +246,17 @@ pub fn finish() {
     let file: &[u8] = &file[..length];
     let text = text_of(file);
     // The whole report once on the serial port, for a machine that has one.
-    let _ = writeln!(Console, "\n==== nvme report begins ====");
+    let name = KIND.name;
+    let _ = writeln!(Console, "\n==== {name} report begins ====");
     for line in text.lines() {
         let _ = writeln!(Console, "{line}");
     }
-    let _ = writeln!(Console, "==== nvme report ends ====");
+    let _ = writeln!(Console, "==== {name} report ends ====");
+    if USB && !FROM_USB.load(Acquire) {
+        loop {
+            show(text, format_args!("NOT WRITTEN: this was not loaded from a USB device. Photograph every page; they repeat."), &mut spin);
+        }
+    }
     if !touched {
         // Nothing is saved and nothing is written.
         let why = status_of(text);
@@ -231,9 +270,9 @@ pub fn finish() {
     }
     // SAFETY: one core; only here.
     let back = unsafe { &mut *BACK.get() };
-    match varstore::save(PREFIX, MAGIC, file, CHUNKS, back) {
+    match varstore::save(KIND.prefix, KIND.magic, file, CHUNKS, back) {
         Ok(()) if !cut => {
-            let _ = writeln!(Console, "nvme report: SAVED in firmware memory; restarting after the pages");
+            let _ = writeln!(Console, "{name} report: SAVED in firmware memory; restarting after the pages");
             show(
                 text,
                 format_args!("SAVED in firmware memory. The machine restarts by itself: boot this stick again, and it writes the file."),
@@ -243,7 +282,7 @@ pub fn finish() {
         }
         saved => {
             let why = saved.err().unwrap_or("the report was cut short");
-            let _ = writeln!(Console, "nvme report: NOT SAVED ({why})");
+            let _ = writeln!(Console, "{name} report: NOT SAVED ({why})");
             loop {
                 show(text, format_args!("NOT SAVED: photograph every page; they repeat. Hold the power button to stop."), &mut spin);
             }
@@ -262,6 +301,10 @@ pub fn finish() {
 pub(in crate::arch::x86_64) unsafe fn at_boot<T>(image: *mut c_void, services: *mut BootServices, table: *mut T) {
     // SAFETY: the caller's promise.
     let usb = unsafe { usbfile::usb_device(image, services) };
+    FROM_USB.store(usb.is_ok(), Release);
+    if USB && usb.is_err() {
+        return;
+    }
     if let Err(why) = usb {
         screen::clear();
         loop {
@@ -276,22 +319,22 @@ pub(in crate::arch::x86_64) unsafe fn at_boot<T>(image: *mut c_void, services: *
     varstore::use_runtime(table as usize);
     // SAFETY: one core, and only here.
     let file = unsafe { &mut *FILE.get() };
-    let Some(length) = varstore::load(PREFIX, MAGIC, file, 1) else {
+    let Some(length) = varstore::load(KIND.prefix, KIND.magic, file, 1) else {
         return;
     };
     let text = text_of(&file[..length]);
     screen::clear();
-    let _ = writeln!(Console, "nvme report of revision {REV} is waiting: writing it to this stick");
+    let _ = writeln!(Console, "{} report of revision {REV} is waiting: writing it to this stick", KIND.name);
     let mut path = [0u16; 40];
     // SAFETY: the caller's promise.
-    let written = unsafe { usbfile::write_file(image, services, b"NVMEREPORT-", REV, &file[..length], &mut path) };
+    let written = unsafe { usbfile::write_file(image, services, KIND.file, REV, &file[..length], &mut path) };
     let mut wait = |ns: u64| {
         // SAFETY: boot services are live.
         unsafe { ((*services).stall)((ns / 1000) as usize) };
     };
     match written {
         Ok(()) => {
-            varstore::forget(PREFIX, CHUNKS);
+            varstore::forget(KIND.prefix, CHUNKS);
             loop {
                 show(
                     text,

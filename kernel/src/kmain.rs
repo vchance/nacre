@@ -38,6 +38,8 @@ compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options 
 compile_error!("usb is an x86-64 kernel of its own: not with shell, scale, block, net, nvme-report or nvme-zero");
 #[cfg(all(feature = "shell-files", any(not(target_arch = "x86_64"), feature = "block", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("shell-files is an x86-64 kernel of its own: not with block, scale, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "usb-report", any(feature = "usb-write", feature = "usb-restart-test")))]
+compile_error!("usb-report only reads: not with usb-write, nor with usb-restart-test");
 #[cfg(all(feature = "usb-write", any(not(target_arch = "x86_64"), feature = "usb", feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("usb-write is, until usbdisk exists, an x86-64 test kernel of its own: not with usb, shell, scale, block, nvme-report, nvme-zero or net");
 #[cfg(all(feature = "shell-net-crash", any(feature = "nvme-write", feature = "nvme-zero")))]
@@ -249,7 +251,7 @@ pub fn kmain() -> ! {
     #[cfg(all(feature = "bench", target_arch = "x86_64"))]
     arch::laptop::finish();
     // The NVMe report: saved for the next boot, or shown and not written.
-    #[cfg(all(feature = "nvme-report", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "nvme-report", feature = "usb-report"), target_arch = "x86_64"))]
     arch::nvmereport::finish();
     let metrics = SCHEDULER.metrics();
     if metrics.budgets_destroyed() != 0 {

@@ -49,6 +49,16 @@ use sessions::Sessions;
 
 user::program!(main);
 
+/// A line for the report of the kernel `usb-report`, which keeps those that
+/// begin with `usbr: `; nothing in any other kernel.
+macro_rules! report {
+    ($($text:tt)*) => {
+        if cfg!(feature = "usb-report") {
+            println!("usbr: {}", format_args!($($text)*));
+        }
+    };
+}
+
 const PAGE: usize = PAGE_BYTES as usize;
 /// Where things are mapped in this program.
 const BAR_AT: usize = 0x4000_5000_0000;
@@ -245,15 +255,30 @@ fn run(argument: usize) -> Result<(), &'static str> {
     // firmware left in the controller reaches memory.
     let caps = probe(&mut machine, bytes).map_err(|why| {
         println!("xhci: the registers were refused: {why:?}");
+        report!("the controller's registers were refused: {why:?}");
         "not a controller this driver serves"
     })?;
+    #[cfg(feature = "usb-report")]
+    capabilities(&caps);
     let failed = |step: &'static str| {
         move |why: nacre_xhci::Failed| {
             println!("xhci: {step}: {why:?}");
+            report!("the controller could not be taken over: {step}: {why:?}");
             "the controller could not be taken over"
         }
     };
+    #[cfg(feature = "usb-report")]
+    let asked = clock();
     let hand = hand_off(&mut machine, &caps).map_err(failed("the hand-off"))?;
+    #[cfg(feature = "usb-report")]
+    {
+        let ms = (clock() - asked) / 1_000_000;
+        match hand {
+            HandOff::None => report!("firmware: there is nothing to hand over"),
+            HandOff::Released => report!("firmware: let go of the controller after {ms} ms"),
+            HandOff::Taken => report!("firmware: did NOT let go in {ms} ms; the controller was taken from it"),
+        }
+    }
     // The test's controller that does not halt is found when the root task
     // next speaks: what is said then comes while that call is under way.
     if pretend_stuck {
@@ -332,6 +357,33 @@ fn run(argument: usize) -> Result<(), &'static str> {
     result
 }
 
+/// The values of `docs/design-usb.md` 2.6 that differ between controllers.
+#[cfg(feature = "usb-report")]
+fn capabilities(caps: &Caps) {
+    report!(
+        "capability: xHCI {:x}.{:02x}, {} ports, {} slots, {} scratchpad pages, contexts of {} bytes, {}-bit",
+        caps.hci_version >> 8,
+        caps.hci_version & 0xff,
+        caps.max_ports,
+        caps.max_slots,
+        caps.scratchpads,
+        caps.context_bytes,
+        if caps.addresses_64 { 64 } else { 32 }
+    );
+    for (bus, name) in [(nacre_xhci::Usb::Two, "USB 2"), (nacre_xhci::Usb::Three, "USB 3")] {
+        let of = |p: &u8| caps.protocol(*p).is_some_and(|protocol| protocol.usb == bus);
+        let ports = (1..=caps.max_ports).filter(of);
+        let (first, last) = (ports.clone().next(), ports.clone().last());
+        if let (Some(first), Some(last)) = (first, last) {
+            report!("capability: {name} ports: {}, from {first} to {last}", ports.count());
+        }
+    }
+    match caps.legacy_offset() {
+        Some(at) => report!("capability: Legacy Support at {at:#x}"),
+        None => report!("capability: no Legacy Support"),
+    }
+}
+
 /// `pages` pages of this program's budget, mapped here at `at` and zeroed.
 fn own_memory(pages: usize, at: usize) -> Result<(u64, Mapped), &'static str> {
     let memory = allocate(pages).map_err(|_| "no memory for the controller")?;
@@ -389,6 +441,7 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
         Some(_) => println!("xhci: the interrupt is the controller's message"),
         None => println!("xhci: no message interrupt; looking every {} ms", POLL_NS / 1_000_000),
     }
+    report!("interrupt: {}", if interrupt.is_some() { "a message" } else { "no message; looked for on a timer" });
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
     let mut log = Log { since: clock(), lines: 0, left_out: 0 };
     let mut stats = Stats { awake: clock(), ..Stats::default() };
@@ -415,8 +468,12 @@ fn serve(machine: &mut Machine, caps: &Caps, reset: Reset, store: &mut Store, sp
             let mut changed = false;
             let again = bus.poll(machine, |event| match event {
                 BusEvent::Added(_) | BusEvent::Removed(_) => changed = true,
-                BusEvent::Failed { port, why } => log.line(format_args!("port {port}: no device listed: {why:?}")),
+                BusEvent::Failed { port, why } => {
+                    log.line(format_args!("port {port}: no device listed: {why:?}"));
+                    report!("port {port}: something is connected that could not be listed: {why:?}");
+                }
                 BusEvent::PortOff(port) => {
+                    report!("port {port}: turned off after too many failures");
                     log.line(format_args!(
                         "port {port}: turned off after too many failures or returns; take the device out, \
                          wait a few seconds and put it back to try again"

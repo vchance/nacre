@@ -220,7 +220,7 @@ pub fn free_ram(mut f: impl FnMut(usize, usize)) {
 }
 
 /// Whether every range the firmware's runtime services use lies below `limit`.
-#[cfg(any(feature = "bench", feature = "nvme-report", feature = "storage-bench"))]
+#[cfg(any(feature = "bench", feature = "nvme-report", feature = "storage-bench", feature = "usb-report"))]
 pub fn runtime_below(limit: u64) -> bool {
     const RUNTIME: u64 = 1 << 63;
     map_entries()
@@ -335,7 +335,7 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
         super::laptop::at_boot(image, services, (*table).runtime_services);
         // The same for the NVMe report; and it does not run at all from a
         // disk that is not a USB stick.
-        #[cfg(feature = "nvme-report")]
+        #[cfg(any(feature = "nvme-report", feature = "usb-report"))]
         super::nvmereport::at_boot(image, services, (*table).runtime_services);
         // The storage bench: a report the last run left is put on the stick.
         #[cfg(feature = "storage-bench")]

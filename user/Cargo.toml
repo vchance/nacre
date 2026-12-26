@@ -44,6 +44,10 @@ net-crash-test = ["nacre-supervise/crash-names"]
 # controller for one that does not halt, when the root task asks. The kernel's
 # `usb-restart-test` turns it on.
 usb-crash-test = []
+# The look at an ordinary stick (docs/design-usb.md 10.5): no test, no
+# supervision, lines for the kernel's report. The kernel's `usb-report` turns
+# it on.
+usb-report = []
 # Test only: `block` can serve a disk out of its own memory, with no device,
 # and root is its client. The kernel's `ramdisk-test` turns it on.
 ramdisk-test = []

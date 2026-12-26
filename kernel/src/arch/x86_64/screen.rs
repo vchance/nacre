@@ -263,7 +263,7 @@ fn new_line() {
 }
 
 /// The screen's size in characters.
-#[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report", feature = "storage-bench"))]
+#[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report", feature = "storage-bench", feature = "usb-report"))]
 pub fn cells() -> (usize, usize) {
     (
         WIDTH.load(Relaxed) / cell_width(),
