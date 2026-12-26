@@ -886,10 +886,14 @@ only once the file has read back, and runs nothing. The start after that runs th
 removes its records; if its report cannot be saved, they stay, with one more that says so.
 
 What the file cannot say: a freeze, a panic and the power button look alike in it, but for a panic whose first line
-the kernel could still store (not one inside a firmware call or while a record is stored). The stage named is the
-last one **stored**: later ones may be missing, and a freeze in the call that stores one is reported as the stage
-before. That call may enter system management mode, where the firmware's USB code also runs. A freeze before the
-first record (the kernel's own start) leaves nothing, and the next start simply runs.
+the kernel could still store. It stores one only of a panic on core 0, on that core's ordinary stack, outside a
+firmware call and a record being stored; **every other panic is only on the screen**. The panic has sent INIT to the
+other cores by then, which starts core 0, the boot processor, at the reset vector: from another core's panic the
+firmware would be starting while it was called. And the stacks of page faults, of traps from programs, and of double
+faults, NMIs and machine checks (16 and 8 KiB) are too small for a call into it. The stage named is the last one
+**stored**: later ones may be missing, and a freeze in the call that stores one is reported as the stage before. That
+call may enter system management mode, where the firmware's USB code also runs. A freeze before the first record (the
+kernel's own start) leaves nothing, and the next start simply runs.
 
 **Storage.** A record costs its data and under 100 bytes of the firmware's; a run stores at most 24 records and
 3 KiB of data, so under 6 KiB. The last record is kept for saying that later stages are not stored. None is stored
@@ -910,7 +914,8 @@ rests on the firmware leaving memory alone, which no test here can show, and it 
 Boot lines (daily): `x86-usb-report-gpt`, `-shared` (its device's other function is held off), `-nec`, `-floppy` (two
 sticks), `-empty` (4096-byte blocks), `-none`, `-hub`, `-bad`, `-pull`, `-file`, `-refused`, `-odd` (a stick that
 cannot be served), `-short`, `-off`; and `x86-usb-trace-claim` (a shared device), `-driver`, `-reset`, `-start`,
-`-stick` (stopped on the way), `-panic`, `-done`, `-full` (a nearly full variable store). CI also builds the
+`-stick` (stopped on the way), `-panic`, `-panic-ap`, `-panic-fault`,
+`-done`, `-full` (a nearly full variable store). CI also builds the
 stick and boots it (`scripts/test-laptop-stick.py --usb-report`).
 
 ## 11. Borrowed code

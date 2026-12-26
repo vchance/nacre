@@ -3144,7 +3144,9 @@ USB_SHORT_KERNEL = os.path.join(USB_SHORT_TARGET, "x86_64-unknown-uefi", "debug"
 USB_STOPS = {"claim": "pci 0000:00:03.0: switching off", "driver": "usbr: capability: xHCI",
              "reset": "usbr: the controller is halted and reset", "start": "usbr: interrupt: ",
              # A panic of the kernel's in place of a freeze.
-             "panic": "panic:usbr: port 2: a disk of", "stick": "usbr: port 2: a disk of"}
+             "panic": "panic:usbr: port 2: a disk of",
+             # Where the trace takes no panic: on another core, and in a fault.
+             "panic-ap": "panic-ap:usbr: port 2: a disk of", "panic-fault": "panic-fault:usbr: port 2: a disk of", "stick": "usbr: port 2: a disk of"}
 USB_STOP_TARGETS = {what: os.path.join(ROOT, "target", f"usb-report-stop-{what}") for what in USB_STOPS}
 USB_STOP_KERNELS = {what: os.path.join(target, "x86_64-unknown-uefi", "debug", "kernel.efi")
                     for what, target in USB_STOP_TARGETS.items()}
@@ -3409,7 +3411,7 @@ def run_usb_trace(machine, name, log, timeout):
                 "-device", "usb-storage,drive=disk,bus=usb.0,port=2"]
     logs = []
 
-    def one_boot(until, read_only=False, panics=False):
+    def one_boot(until, read_only=False, panics=False, watch=0):
         """One boot, until `until` is said: what it said."""
         path = os.path.join(OUT, f"usb-trace-{name}-{len(logs)}.log")
         logs.append(path)
@@ -3420,7 +3422,8 @@ def run_usb_trace(machine, name, log, timeout):
                 while True:
                     text = log_text(path)
                     if until in text[:text.rfind("\n") + 1]:
-                        return text
+                        time.sleep(watch)
+                        return log_text(path) if watch else text
                     stop = None if panics else PANIC.search(text)
                     if stop or process.poll() is not None or time.monotonic() > deadline:
                         raise OSError(f"boot {len(logs)}: no '{until}' "
@@ -3439,40 +3442,56 @@ def run_usb_trace(machine, name, log, timeout):
 
     try:
         if stops:
-            panics = what == "panic"
-            text = one_boot("progress: the panic is stored" if panics else USB_STOPPED, panics=panics)
+            panics = what.startswith("panic")
+            stored = what == "panic"
+            last = {"panic": "progress: the panic is stored", "panic-ap": "a test's panic",
+                    "panic-fault": "unrecoverable fault"}.get(what, USB_STOPPED)
+            # After a panic the kernel is silent. A panic on another core
+            # restarts the firmware on core 0, which is not watched for.
+            text = one_boot(last, panics=panics, watch=3 if panics else 0)
             expect(not panics or "kernel panic: " in text, "the panic was not shown")
+            if stored:
+                said = text.split(last, 1)[1]
+                expect(not said.strip(), f"something was printed after the panic: {said.strip()[:200]!r}")
+            if panics and not stored:
+                expect("progress: storing the panic" not in text, "the firmware was called for this panic")
             expect("progress: record 2 stored" in text, "no progress was stored")
-            expect(not reports(), f"a stopped run wrote {list(reports())}")
-            if what == "stick":
-                # A stick that takes no file: the trace has to stay.
-                one_boot("NOT written:", read_only=True)
-                expect(not reports(), "a file on a read-only stick")
-            # The file of a panic's trace says "panicked" as it is shown.
-            text = one_boot("written: USBSTOPPED-", panics=panics)
-            expect("usbr: " not in text, "the boot after a stopped run ran USB again")
-            files = reports()
-            content = next(iter(files.values()), b"").decode("latin1")
-            stage = {"claim": "the claim: the other functions of its group are about to be switched off",
-                     "driver": "controller 00:03.0: starting its driver",
-                     "reset": "halting and resetting the controller",
-                     "start": "starting the controller (it runs and reaches memory from here)",
-                     "panic": "port 2: looking at the stick",
-                     "stick": "port 2: looking at the stick"}[what]
-            wanted = ["THE LAST RUN DID NOT FINISH", f"the last stage that was STORED: {stage}", "revision ",
-                      "cannot tell which",
-                      "pci usb-switches 0000:00:03.0: no legacy support capability",
-                      "stage: controller 00:03.0: claiming it", "report: end"]
-            if what == "stick":
-                wanted.append("capability: no Legacy Support")
-            if panics:
-                wanted.append("the kernel panicked: panicked at ")
-            expect(len(files) == 1, f"not one file on the stick: {list(files)}")
-            problems.extend(f"no '{w}' in the file" for w in wanted if w not in content)
-            # The third start runs again, from the beginning.
-            text = one_boot("progress: the panic is stored" if panics else USB_STOPPED, panics=panics)
-            expect("usbr: a look at" in text and "progress: record 1 stored" in text,
-                   "the third start did not run again")
+            # After a panic on another core the firmware is running again, on
+            # the same stick: there is nothing more to look at.
+            if what != "panic-ap":
+                expect(not reports(), f"a stopped run wrote {list(reports())}")
+                if what == "stick":
+                    # A stick that takes no file: the trace has to stay.
+                    one_boot("NOT written:", read_only=True)
+                    expect(not reports(), "a file on a read-only stick")
+                # The file of a panic's trace says "panicked" as it is shown.
+                text = one_boot("written: USBSTOPPED-", panics=stored)
+                expect("usbr: " not in text, "the boot after a stopped run ran USB again")
+                files = reports()
+                content = next(iter(files.values()), b"").decode("latin1")
+                stage = {"claim": "the claim: the other functions of its group are about to be switched off",
+                         "driver": "controller 00:03.0: starting its driver",
+                         "reset": "halting and resetting the controller",
+                         "start": "starting the controller (it runs and reaches memory from here)",
+                         "panic": "port 2: looking at the stick",
+                         "panic-fault": "port 2: looking at the stick",
+                         "stick": "port 2: looking at the stick"}[what]
+                wanted = ["THE LAST RUN DID NOT FINISH", f"the last stage that was STORED: {stage}", "revision ",
+                          "cannot tell which",
+                          "pci usb-switches 0000:00:03.0: no legacy support capability",
+                          "stage: controller 00:03.0: claiming it", "report: end"]
+                if what == "stick":
+                    wanted.append("capability: no Legacy Support")
+                if stored:
+                    wanted.append("the kernel panicked: panicked at ")
+                elif panics:
+                    expect("the kernel panicked" not in content, "a panic was stored that may not be")
+                expect(len(files) == 1, f"not one file on the stick: {list(files)}")
+                problems.extend(f"no '{w}' in the file" for w in wanted if w not in content)
+                # The third start runs again, from the beginning.
+                text = one_boot(last, panics=panics)
+                expect("usbr: a look at" in text and "progress: record 1 stored" in text,
+                       "the third start did not run again")
         else:
             text = one_boot("written: USBREPORT-")
             if what == "full":
@@ -7250,6 +7269,8 @@ def main():
                   usb_trace_machine("reset", "stopped after a controller's reset, before it is started"),
                   usb_trace_machine("start", "stopped once a controller is started"),
                   usb_trace_machine("panic", "the kernel panics as a stick is read: the trace holds what it said"),
+                  usb_trace_machine("panic-ap", "another core panics: the trace takes nothing, the firmware is not called"),
+                  usb_trace_machine("panic-fault", "a panic in a fault's handler: the screen alone says it"),
                   usb_trace_machine("stick", "stopped as a stick is read, then a stick that takes no file"),
                   usb_trace_machine("done", "a run that ends leaves no trace"),
                   usb_trace_machine("full", "a variable store with room for the short report only"),

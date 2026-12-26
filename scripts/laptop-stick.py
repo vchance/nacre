@@ -271,6 +271,12 @@ To run it, with the stick in: start the PC, press F12 and choose the stick. It
 looks, then restarts by itself: press F12 and choose the stick AGAIN, and it
 writes USBREPORT-<rev>.TXT to the stick.
 
+- When it has printed `written: USBREPORT-...`, hold the power button and
+  take the stick out.
+- If a red panic screen shows, or NOT SAVED, or NOT written: write down or
+  remember its first line, then hold the power button.
+- If the laptop restarts without having shown SAVED, start from the stick again
+  as after a freeze (below).
 - If Windows starts instead, at either start, nothing is lost: restart, F12,
   the stick.
 - If Secure Boot has to be turned off for the stick to start, have the

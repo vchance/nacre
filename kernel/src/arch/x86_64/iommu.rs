@@ -1651,7 +1651,7 @@ impl DmaHost for Hw {
                 };
                 if shared {
                     log(format_args!("pci {claim}: switching off the other functions of its group"));
-                } else {
+                } else if asked.iter().any(Option::is_some) {
                     log(format_args!("pci {claim}: setting up its path"));
                 }
             }

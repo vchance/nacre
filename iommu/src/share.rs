@@ -394,7 +394,8 @@ pub enum Stage<T> {
     Reading(Address),
     /// What was read of them.
     Read(Address, T),
-    /// The last word before anything is written.
+    /// The last word before anything is written, with or without a controller
+    /// to read.
     Writing,
     /// A second reading, just before the writes, no longer let go.
     Changed(Address, T),
@@ -424,9 +425,7 @@ pub fn after_reading<G, T, R>(
             return None;
         }
     }
-    if each().next().is_some() {
-        say(Stage::Writing);
-    }
+    say(Stage::Writing);
     let mut held = hold();
     for (at, interface) in each() {
         let found = read(&mut held, at, interface);

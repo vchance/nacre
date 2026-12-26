@@ -1453,3 +1453,17 @@ fn a_claim_reads_again_after_its_last_word_and_writes_only_then() {
     assert!(!wrote);
     assert_eq!(said, ["reading", "read false"]);
 }
+
+#[test]
+fn a_claim_with_no_controller_to_read_still_says_that_it_writes() {
+    let mut said = Vec::new();
+    let done = share::after_reading(
+        &[None, None],
+        || (),
+        |_, _, _| -> () { unreachable!("nothing to read") },
+        |_| unreachable!("nothing to read"),
+        |stage| said.push(matches!(stage, Stage::Writing)),
+        |_| 7,
+    );
+    assert_eq!((done, said), (Some(7), vec![true]));
+}

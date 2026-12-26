@@ -74,13 +74,66 @@ pub fn line(line: &[u8]) {
     // the line announced.
     if let Some(stop) = STOP
         && ON.load(Relaxed)
-        && line.contains(stop.strip_prefix("panic:").unwrap_or(stop))
+        && line.contains(panic_wanted(stop).map_or(stop, |(_, at)| at))
     {
-        assert!(!stop.starts_with("panic:"), "a test's panic");
+        if panic_wanted(stop).is_some() {
+            ask_for_the_panic();
+            return;
+        }
         let _ = writeln!(Console, "\nNACRE TEST: the machine is stopped here");
         super::crash();
         crate::arch::halt();
     }
+}
+
+/// The panic a test asks for.
+#[derive(Clone, Copy, PartialEq)]
+enum Wanted {
+    /// On core 0, on its ordinary stack.
+    Core0,
+    /// On another core.
+    Other,
+    /// On core 0, in the handler of a page fault, on its own stack.
+    Fault,
+}
+
+/// The kind `stop` asks for, and the line it is asked at.
+fn panic_wanted(stop: &'static str) -> Option<(Wanted, &'static str)> {
+    [("panic:", Wanted::Core0), ("panic-ap:", Wanted::Other), ("panic-fault:", Wanted::Fault)]
+        .into_iter()
+        .find_map(|(prefix, wanted)| Some((wanted, stop.strip_prefix(prefix)?)))
+}
+
+/// A test's panic is asked for and no core has made it yet.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Has the core the test names panic: this one now, or another when it next
+/// wakes, which is given time to.
+fn ask_for_the_panic() {
+    ASKED.store(true, Release);
+    test_panic();
+    for core in 0..super::smp::admitted() {
+        if core != timer::core_id() {
+            timer::interrupt_core(core);
+        }
+    }
+    timer::delay_us(500_000);
+}
+
+/// Panics if a test asked for it of this core. Called where a core wakes, too.
+pub fn test_panic() {
+    let Some((wanted, _)) = STOP.and_then(panic_wanted) else {
+        return;
+    };
+    if (timer::core_id() != 0) != (wanted == Wanted::Other) || !ASKED.swap(false, Acquire) {
+        return;
+    }
+    if wanted == Wanted::Fault {
+        // SAFETY: the guard page is never mapped: the read faults, and the
+        // kernel panics in the handler.
+        unsafe { core::ptr::read_volatile(super::efi::guard_page() as *const u8) };
+    }
+    panic!("a test's panic");
 }
 
 /// Stores the record, if there is room for it; says so if it is not.
@@ -116,12 +169,22 @@ fn no_more(state: &mut State) {
 }
 
 /// The kernel is panicking and has shown it: the trace keeps what it said.
-/// Not from inside a firmware call, or a record being stored; nothing here is
-/// waited for.
+/// Only on core 0 on its ordinary stack: the panic sends INIT to the other
+/// cores, which starts core 0, the boot processor, at the reset vector, so
+/// that the firmware would be starting while it was called; and the stacks of
+/// exceptions and traps are too small for a call into it. Not from inside a
+/// firmware call, or a record being stored; nothing here is waited for.
 pub fn panicked(said: &core::panic::PanicInfo) {
-    if !ON.swap(false, Relaxed) || varstore::in_firmware() || BUSY.swap(true, Acquire) {
+    // The stack first: before it is a kernel's, there is no core number.
+    if !ON.swap(false, Relaxed)
+        || !super::smp::on_core_stack()
+        || timer::core_id() != 0
+        || varstore::in_firmware()
+        || BUSY.swap(true, Acquire)
+    {
         return;
     }
+    let _ = writeln!(Console, "progress: storing the panic");
     let mut text = [0; 256];
     let mut out = reporttext::Text { bytes: &mut text, length: 0, cut: false };
     let _ = write!(out, "{said}");
