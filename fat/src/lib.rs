@@ -23,7 +23,7 @@ mod table;
 mod volume;
 
 pub use device::{Device, Fault, MAX_TRANSFER};
-pub use dir::{new_name_ok, Entry, Listing};
+pub use dir::{new_name_ok, Entry, Listing, MAX_ENTRIES};
 pub use find::{find, Kind, Place, find_capped};
 pub use table::MAX_SEARCH;
 pub use volume::{File, Volume, MAX_DEPTH, MAX_FILE};

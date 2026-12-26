@@ -126,11 +126,15 @@ shell. `usbread` touches it only through `user::guarded`.
 | Call | Says | Answer |
 |---|---|---|
 | `OPEN` | The buffer | A session number, whether the volume was put away cleanly; or why it cannot be read (NTFS, exFAT, several volumes ...) |
-| `LIST` | A folder's path in the buffer, the entry to start at | Entries in the buffer (name, size, folder or not), and where to go on |
+| `LIST` | A folder's path in the buffer, the entry to start at | Entries in the buffer (name, size, folder or not, `findable` or not), and where to go on |
 | `FILE` | A file's path | Its size; it is now the open file |
 | `READ` | An offset | At most 64 KiB in the buffer: one run of clusters, so one call to the disk |
 | `CLOSE` | | The buffer is not touched any more |
 
+- **A piece of a `LIST` may be empty** and still say where to go on: one call reads a
+  bounded part of a folder. Only the absence of that place ends the list.
+- **`findable`** says whether the entry's name asks for it (`docs/fat.md`, names). One
+  that is not can be listed and not copied.
 - Every call but `OPEN` carries the session number, which is new for each `usbread`. So a
   copy can never go on with **another** stick.
 - `usbroot` answers `OPEN` itself when no `usbread` runs: no stick, or it is still being
@@ -152,6 +156,11 @@ shell. `usbread` touches it only through `user::guarded`.
 | `stick [folder]` | The names in a folder of the stick, with sizes |
 | `copy <file on the stick> <file>` | Copies it into Nacre's files. A file of that name is replaced, whole |
 
+The shell splits a command at blanks (`console/src/shell.rs:114`). So a file or folder
+whose name holds a space is listed, and cannot be given to `stick` or `copy` until stage 5
+decides on quotes. The interface itself carries a path as bytes with a length and never
+splits at a space.
+
 **No half file under the final name.** `copy` uses `Incoming`, which `fetch` has
 (`user/src/bin/shell/storage.rs:205-292`): the bytes go to `.incoming-<name>`, 512 KiB
 a transaction, and the last transaction, a durable one, removes the old file and gives
@@ -159,7 +168,7 @@ the new one its name. It is finished only when as many bytes came as `FILE` said
 
 | In the middle of a copy | What is left |
 |---|---|
-| The stick is pulled, or its driver or `usbread` ends | The call ends at once (`GONE`, or the session is not known). `abandon` removes the part; the old file stays |
+| The stick is pulled, or its driver or `usbread` ends | The call ends at once (`GONE`, or the session is not known), or is answered that the stick failed, when the drive went before `usbread` did. `abandon` removes the part; the old file stays |
 | Ctrl-C | The same |
 | A sector cannot be read | The same, and the shell says so |
 | The file service is restarted | "try again"; the part is removed in a new session, as `fetch` does |
@@ -182,7 +191,7 @@ reading only:
 | What | Limit | Where from |
 |---|---|---|
 | File system | One FAT32 volume on the stick, not an EFI system partition | `Volume::open`, `fat/src/volume.rs:45`. Unchanged: a stick made from `laptop-stick.py`'s image is refused |
-| Names | 8.3. Bytes that are not ASCII are shown as `\xNN` and cannot be typed, so such a file cannot be copied | Decision 6 |
+| Names | 8.3. Bytes that are not ASCII are shown as `\xNN` and cannot be typed, so such a file cannot be copied. A name with a space can be listed, and not given to `copy` before stage 5 decides on quotes | Decision 6 |
 | Depth | 16 | `fat/src/volume.rs:16` |
 | Entries of a folder | 65 536; listed a piece at a time | `fat/src/dir.rs:14` |
 | A file | 64 MiB; larger ones are listed and refused by `copy` | `fat/src/volume.rs:14`; bounds the chain's list to 512 KiB |
@@ -363,6 +372,36 @@ of the others.
 | 5 | **`copy`** | 150 + 300 | New: `x86-full-copy`: files of 0 bytes, one cluster, 5 MiB, one too large; the host reads the disk and compares. `x86-full-copy-pull`: pulled in the middle, another stick put in, `usbread`, `usbdisk` and `xhci` ended by the seed: the old file is whole each time, and the next copy works |
 | 6 | **Long names in the list** (question 2, only if wanted) | 150 + 200 | `x86-full-stick` |
 | 7 | **Folding**: `shell-files`, `shell-net` and what is left of the old kernels go; README; a stick of `full` for the laptop | 100, and as much removed | All shell lines on `full`; the check of the stick's image |
+
+**Built in stage 4: `usbread`, its interface and the shell's client.** No kernel carries
+the program yet, so nothing of it has run on Nacre.
+
+- `stick/` (`nacre-stick`): the messages, their encoding and limits, what `usbread` does
+  with a call, its block session, which has no write, and the shell's checks of every
+  answer. Pure, with host tests of both sides over volumes built by hand.
+- `user/src/stick.rs`: the shell's calls and buffer (`user::stick::open`), and the slots.
+- `user/src/bin/usbread.rs`: the program. A call it is not asked for by `CALL` is
+  dropped; a buffer that is not 16 pages of memory is refused.
+
+A name with a `/` in it cannot be in a path: `/` is between names, and no file is found
+by such a name. A disk call that is not answered in 45 s fails that request
+(`the stick failed`); the block buffer is left alone until the block session was opened
+again.
+
+**To be joined**, when stage 3 is in:
+
+| | What |
+|---|---|
+| Kernel | `usbread` among the programs `kernel/build.rs` copies and among the images of `full`; `stick` in its list of libraries to watch |
+| `root/usbreader.rs` | For each `usbdisk` that serves, one `usbread`, both ended together. Gives, as `user::stick::wiring`: slot 0 the block endpoint, send and give, with a badge that reads (`CLIENT_BADGE`); slot 1 the stick endpoint, receive; slot 2 the notification of life, signal, badged with its bit. No argument. Budget 1 024 pages. It needs its own stop: `usbsaver.rs` sends `usbfat` a `DROP` first, and this interface has none; `usbread` is ended with no call |
+| Signal of life | Every second between requests; silent for 150 s, it is ended |
+| While none runs | Every call on the stick endpoint is answered `Status::NoStick`, not `OPEN` alone, so that a call that was queued ends too. `usbroot` receives with accept 1 and deletes what came: else an `OPEN`, which carries a capability, is refused at the sender and the shell never hears `NoStick` |
+| Session numbers | The time the program started: nothing to give it |
+| Shell | A capability to the stick endpoint in slot 4 (`wiring::SHELL`), to send and to give (`GRANT`), for `OPEN` carries the buffer; the commands of 3.3 |
+
+A test program on a virtio-blk disk, as `usbfat` has, would need a change of `kernel/` and
+of `user/src/bin/root.rs`, which stage 3 is changing: no kernel there carries an image
+that could be `usbread`'s. The boot of `x86-full-stick` is the first to run it.
 
 `shell-usb` goes in stage 3, when `full` passes its boots. The first run on the laptop comes after
 stage 4 and is the owner's to start: it reads the stick, touches no drive, and holds the Wi-Fi

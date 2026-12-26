@@ -10,8 +10,9 @@ use crate::Error;
 
 /// Bytes of an entry.
 pub(crate) const ENTRY: usize = 32;
-/// The most entries the specification allows a directory.
-const MAX_ENTRIES: usize = 65536;
+/// The most entries the specification allows a directory: a place
+/// [`crate::Volume::list`] gives is below it.
+pub const MAX_ENTRIES: usize = 65536;
 /// The most sectors of a folder one [`crate::Volume::list`] reads.
 const LIST_SECTORS: usize = 256;
 /// Attribute bits.
@@ -309,6 +310,8 @@ impl<D: Device> Volume<D> {
         // The first entry the buffer holds, and the one after its last.
         let mut held = 0..0;
         let mut sectors_left = LIST_SECTORS;
+        // A read of several failed: the bad sector may be past the end mark.
+        let mut singly = false;
         for index in (from as usize).min(slots)..slots {
             if !held.contains(&index) {
                 if sectors_left == 0 {
@@ -325,8 +328,14 @@ impl<D: Device> Volume<D> {
                     cluster += 1;
                     run += per_cluster_sectors;
                 }
-                let sectors = run.min(wanted);
-                self.read_sectors(at, &mut buffer[..sectors * self.layout.sector])?;
+                let mut sectors = if singly { 1 } else { run.min(wanted) };
+                if let Err(error) = self.read_sectors(at, &mut buffer[..sectors * self.layout.sector]) {
+                    if sectors == 1 {
+                        return Err(error);
+                    }
+                    (singly, sectors) = (true, 1);
+                    self.read_sectors(at, &mut buffer[..self.layout.sector])?;
+                }
                 sectors_left -= sectors;
                 held = first..first + sectors * per_sector;
             }
