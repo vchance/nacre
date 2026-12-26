@@ -600,6 +600,53 @@ the configuration, by one rule in `usb/`: the first in which something is bound 
 with a function we serve, or else the first. It reads them all before it chooses. One that is refused is passed
 over and logged; the device is refused if none is left.
 
+**`usbnic/` as built** (the first half of U10; no program yet). Recognising a function and choosing the
+configuration are `usb/`'s (`bind::function`, `bind::choose`), which `xhci` already uses. The new crate has the
+MAC string, the notifications, ECM framing, NCM blocks and an adapter's start, stop and recovery over a trait for
+control requests. NCM blocks are 16-bit only, which every NCM function has (NCM 1.0 section 3.5), and at most
+16 KiB each way; the MTU is 1500. The link is up until a notification says otherwise, so that an adapter that
+sends none can be used **(unverified: QEMU's `usb-net` in ECM mode is such a one)**. The packet filter is directed
+and broadcast; a device that stalls it goes on. A data interface with one setting is never selected. More than 3
+recoveries in 60 s, or one that fails, ends the adapter.
+
+**`usbnet`, to be written.** It is bound only on the port in `usb-net=` (5.2, unchanged).
+
+- **Start.** Its argument is the interface; the configuration value and the speed come with `ATTACH`.
+  `Adapter::start` reads the descriptors and the MAC string through `CONTROL`, sets NCM's parameters and selects the
+  data interface's setting.
+- **Endpoints.** Bulk IN and bulk OUT of the data interface; interrupt IN of the communications interface, if
+  there is one.
+- **Pool 0** (the device writes it): 7 receive slots of 16 KiB (NCM) or 2 KiB (ECM), 4 KiB for control data,
+  one packet for the interrupt endpoint. Every slot is posted; a slot is posted again when its frames have been
+  copied. A completed transfer is copied into the program's own memory before it is read (5.4).
+- **Pool 1** (the device reads it): 4 send slots of 16 KiB and the control data. `Adapter::send` writes straight
+  into a slot. ECM keeps at most 3 in flight, each with its packet of no bytes where one is needed, so that the
+  session's 16 requests are not passed.
+- **Frame ring to `net`**: `vnet`'s protocol, served as `user/src/netserve.rs` does. `ATTACH` is answered once the
+  adapter has started, with its MAC. A received frame is copied into a buffer `net` posted (`RX_DONE`); with none
+  posted it waits, and its slot is not posted again, so a slow `net` makes the adapter drop. A frame to send is
+  copied out of `net`'s pool once, and answered `TX_DONE` when it is in a slot. `LINK` follows the notifications.
+  The speed is only logged.
+- **Errors.** A stalled, babbled or failed transfer: cancel both bulk endpoints and the interrupt endpoint, then
+  `Adapter::recover`, then post again. A bad NCM block is counted and logged, no more.
+- **Pulled.** `GONE` from the ring: `Adapter::removed`, `LINK` down to `net`, and `usbnet` ends. Frames on the way
+  are lost, as on a wire. Root treats it as `vnet` ending (`docs/restart-n6.md`): `net` is ended too, its clients
+  get `GONE`, and both start again when an adapter is on the named port. It does not count against the restart
+  limit. Sending `GONE` to `net` would retire the device for good, so it is not sent.
+
+**What is still missing under it:**
+
+- Root does not give `xhci` the `usb-net=` port: `xhci`'s argument has the keyboard's port only, so an adapter is
+  listed and not bound.
+- `ATTACH`'s answer must carry the configuration value (two of a device's configurations can each have an adapter
+  on the same interface, and `GET_CONFIGURATION` is not allowed). The rest `usbnet` reads from the descriptors.
+- Choosing a configuration, `SET_INTERFACE` and an interrupt endpoint are there. An interrupt and two bulk
+  endpoints in one session, and a transfer of no bytes out, were never run **(unverified)**.
+- A receive has a time limit of at most 30 s. When one is late, `xhci` stops the endpoint and answers the others
+  posted on it "cancelled", so on a quiet link every 30 s all of them are posted again, and a block arriving just
+  then is lost. No limit for `IN` would be better.
+- Pools are 128 KiB each way, not the 256 KiB of 6.2; the slots above fit. `usbnet` takes one of 3 sessions.
+
 **Keyboard**: HID boot protocol only: 8-byte reports, no report descriptor parser. `usbkbd` compares two
 reports, makes press and release codes, and repeats a held key itself. Keyboards without the boot interface are
 refused. Lamps are set through the control pipe.
