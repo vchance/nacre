@@ -16,6 +16,9 @@ use super::Boot;
 
 #[path = "usbdisk.rs"]
 mod disk;
+#[cfg_attr(all(feature = "usb-write", not(feature = "usb-write-test")), path = "usbsaver.rs")]
+#[cfg_attr(not(all(feature = "usb-write", not(feature = "usb-write-test"))), path = "usbnosaver.rs")]
+mod saver;
 #[path = "usbkbd.rs"]
 mod kbd;
 #[path = "usbsupervise.rs"]
@@ -23,6 +26,9 @@ mod supervise;
 #[cfg_attr(feature = "usb-crash-test", path = "usbtest.rs")]
 #[cfg_attr(not(feature = "usb-crash-test"), path = "usbnotest.rs")]
 mod test;
+
+#[cfg(feature = "usb-report-test")]
+pub(super) use saver::{sender, SENDER};
 
 /// A serial bus controller for USB with the xHCI programming interface.
 const CLASS: u32 = 0x0c_0330;
@@ -131,6 +137,12 @@ pub fn run(boot: &Boot, control: u64, console: Option<u64>) -> Result<(), &'stat
     // The function and its BAR stay with the root task for the whole boot
     // (design 3.2).
     let (function, memory, pages) = claim(control)?;
+    // Nothing here uses these again, and the root task's slots are few (32):
+    // a kernel with a `usbfat` needs the places.
+    #[cfg(all(feature = "usb-write", not(feature = "usb-write-test")))]
+    for slot in [control, abi::boot::ENTROPY_SLOT as u64, abi::boot::CLOCK_SLOT as u64] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
     let typing = console.is_some();
     LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists, keyboard, typing))
