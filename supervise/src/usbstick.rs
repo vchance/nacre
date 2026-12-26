@@ -105,6 +105,39 @@ impl Stick {
     }
 }
 
+/// The ports whose device's slot the controller would not disable, which ends
+/// the controller's driver. They are counted against the port, as DMA faults
+/// are against the stick, and at [`FAULTS`] in ten minutes the port is to be
+/// off: before the driver's own limit, so that one device does not take USB
+/// away.
+pub struct LostSlots {
+    /// The times for each port, from 1 at place 0, the latest last.
+    at: [[u64; FAULTS]; 64],
+}
+
+impl Default for LostSlots {
+    fn default() -> Self {
+        LostSlots { at: [[0; FAULTS]; 64] }
+    }
+}
+
+impl LostSlots {
+    /// The driver ends for a slot of `port`. `true`: turn the port off; its
+    /// record is clean again.
+    pub fn lost(&mut self, port: u8, now: u64) -> bool {
+        let Some(times) = usize::from(port).checked_sub(1).and_then(|at| self.at.get_mut(at)) else {
+            return false;
+        };
+        times.rotate_left(1);
+        times[FAULTS - 1] = now.max(1);
+        let full = times[0] != 0 && now.saturating_sub(times[0]) < FAULTS_NS;
+        if full {
+            *times = [0; FAULTS];
+        }
+        full
+    }
+}
+
 /// The signals of one instance of `xhci` that were taken and not yet acted on.
 /// A wait takes every bit, so what is not looked at at once is kept here.
 #[derive(Default)]
@@ -209,6 +242,30 @@ mod tests {
         assert!(!off(stick.failed(5_000 * MS)));
         // `xhci` ends before another driver was started.
         assert!(!off(stick.faulted(5_050 * MS)));
+    }
+
+    #[test]
+    fn a_port_is_off_at_the_third_slot_lost_before_the_driver_is_given_up() {
+        let (mut xhci, mut lost) = (policy().unwrap(), LostSlots::default());
+        for n in 1..=FAULTS as u64 {
+            let now = n * 5_000 * MS;
+            // Another port's are its own.
+            assert!(!lost.lost(9, now));
+            lost.at[8] = [0; FAULTS];
+            assert_eq!(lost.lost(2, now), n == FAULTS as u64);
+            assert!(matches!(xhci.died(0, now)[0], Action::Restart { .. }));
+            xhci.started(0);
+        }
+        assert!(!lost.lost(2, 20_000 * MS), "clean after it was turned off");
+    }
+
+    #[test]
+    fn slots_lost_long_apart_are_not_added_up_and_no_port_is_none() {
+        let mut lost = LostSlots::default();
+        for n in 0..10 {
+            assert!(!lost.lost(1, n * FAULTS_NS + 1));
+        }
+        assert!(!lost.lost(0, 1) && !lost.lost(65, 1));
     }
 
     #[test]

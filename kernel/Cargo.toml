@@ -30,6 +30,12 @@ usb = []
 # hang and halt the USB programs (docs/design-usb.md U6; matrix lines
 # `x86-usb-kill`, `-hang`, `-halt`, `-off`). A test kernel only.
 usb-restart-test = ["usb"]
+# The `usb` kernel that looks at an ordinary stick and says what it saw
+# (docs/design-usb.md 10.5): no test by pattern, no write. Booted from a USB
+# device it keeps the lines and writes them to that stick as
+# `USBREPORT-<rev>.TXT` at the next boot, as `nvme-report` does. Never with
+# `usb-write` or `usb-restart-test`. x86-64 only.
+usb-report = ["usb"]
 # The shell with a USB keyboard (docs/design-usb.md U9): `xhci` and `usbkbd`
 # beside the console, with the boot options as an image. `usb-keyboard=N` in
 # them names the one port whose keyboard may type; `usb=off` leaves the

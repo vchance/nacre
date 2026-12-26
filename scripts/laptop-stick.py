@@ -5,6 +5,7 @@
 Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --hardware-report REVISION
        scripts/laptop-stick.py --nvme-report REVISION
+       scripts/laptop-stick.py --usb-report REVISION
        scripts/laptop-stick.py --nvme-write NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT REVISION
@@ -23,6 +24,15 @@ report file to the stick it was loaded from; never anything to the drive
 (docs/laptop-measurements.md). The stick is refused unless the driver in it is
 the build with no Write command at all: see `check_read_only`. It leaves
 target/laptop/nvmereport-<rev>/EFI and target/laptop/nacre-nvmereport-<rev>.img.
+
+With --usb-report the kernel is REVISION's `usb-report` build, which looks at
+the PC's USB controllers and the sticks on them, only reads them, and writes one
+report file to the stick it was loaded from (docs/design-usb.md 10.5). The
+stick is refused if the image can write to a USB stick: see `check_usb_read_only`.
+It leaves target/laptop/usbreport-<rev>/EFI and
+target/laptop/nacre-usbreport-<rev>.img.
+
+NACRE_LAPTOP_OUT names another folder than target/laptop for everything made.
 
 With --nvme-write the kernel is REVISION's `nvme-write` build, whose driver may
 write to the drive inside one window and nowhere else; with --nvme-zero it is
@@ -64,7 +74,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(ROOT, "target", "laptop")
+OUT = os.path.abspath(os.environ.get("NACRE_LAPTOP_OUT") or os.path.join(ROOT, "target", "laptop"))
 TARGET = "x86_64-unknown-uefi"
 MARK = "^Bench-Overlay: laptop$"
 
@@ -249,15 +259,33 @@ def check_read_only(kernel):
         sys.exit(f"{kernel}: it holds the write or zeroing build of the NVMe driver; not a stick for the owner's disk")
 
 
+def load_matrix():
+    spec = importlib.util.spec_from_file_location("matrix", os.path.join(ROOT, "scripts", "test-matrix.py"))
+    matrix = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(matrix)
+    return matrix
+
+
+def check_usb_read_only(kernel, matrix):
+    """Exits if the image holds either mark of code that writes a USB stick:
+    the program that writes files (`usbfat`), or the driver's WRITE command."""
+    with open(kernel, "rb") as f:
+        image = f.read()
+    held = [mark.decode() for mark in (*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK) if mark in image]
+    if held:
+        sys.exit(f"{kernel}: it can write to a USB stick ({held}); not a report stick")
+
+
 def main():
     arguments = sys.argv[1:]
     nvme = arguments[:1] == ["--nvme-report"]
     report = arguments[:1] == ["--hardware-report"]
+    usb = arguments[:1] == ["--usb-report"]
     write = arguments[:1] in (["--nvme-write"], ["--nvme-zero"], ["--nvme-bench"])
     zero = arguments[:1] == ["--nvme-zero"]
     bench = arguments[:1] == ["--nvme-bench"]
     window = None
-    if report or nvme or write:
+    if report or nvme or usb or write:
         del arguments[0]
     if write:
         if len(arguments) != 2 or arguments[1].startswith("-"):
@@ -278,7 +306,7 @@ def main():
     revision = git("rev-parse", "--verify", arguments[0] + "^{commit}")
     short = revision[:7]
     # The report is not added to a revision that lacks it.
-    overlay = [] if report or nvme or write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
+    overlay = [] if report or nvme or usb or write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
                                     "^" + revision).split()
 
     source = os.path.join(OUT, "source-" + short)
@@ -290,12 +318,14 @@ def main():
         applied = subprocess.run(["git", "cherry-pick", "--no-commit", *overlay], cwd=source)
         if applied.returncode:
             sys.exit(f"the measuring code does not apply to {short}: resolve it in {source}")
-    what = "reporting with" if report or nvme else "writing with" if write else "measuring"
+    what = "reporting with" if report or nvme or usb else "writing with" if write else "measuring"
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
-    kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else "hwreport"
-    build = os.path.join(OUT, f"build-{kind}" if (nvme or write) else "build-hwreport" if report else "build")
+    kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else \
+        "usbreport" if usb else "hwreport"
+    build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or write) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
+        ("usb-report", "NACRE_USB_REPORT_REV") if usb else \
         ("hw-report", "NACRE_REPORT_REV") if report else ("bench", "NACRE_BENCH_REV")
     environment = dict(os.environ, **{variable: short})
     # Options in the shell are not this stick's.
@@ -303,6 +333,9 @@ def main():
     if nvme:
         feature = ",".join(read_only_features([feature]))
         environment = read_only_environment(environment)
+    if usb:
+        # A test's build, which takes the report not to fit.
+        environment.pop("NACRE_TEST_USB_REPORT_SHORT", None)
     if write:
         feature = ",".join(features)
         environment = write_environment(os.environ, window)
@@ -322,13 +355,13 @@ def main():
             except Refused as why:
                 sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
 
-    folder = f"{kind}-{short}" if report or nvme or write else short
+    matrix = load_matrix()
+    if usb:
+        check_usb_read_only(kernel, matrix)
+    folder = f"{kind}-{short}" if report or nvme or usb or write else short
     boot = os.path.join(OUT, folder, "EFI", "BOOT")
     os.makedirs(boot, exist_ok=True)
-    spec = importlib.util.spec_from_file_location("matrix", os.path.join(ROOT, "scripts", "test-matrix.py"))
-    matrix = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(matrix)
-    image = os.path.join(OUT, f"nacre-{kind if report or nvme or write else 'bench'}-{short}.img")
+    image = os.path.join(OUT, f"nacre-{kind if report or nvme or usb or write else 'bench'}-{short}.img")
     # First: it refuses a kernel that must not be on this stick, and then none
     # is left to copy to one.
     matrix.make_stick(kernel, image)

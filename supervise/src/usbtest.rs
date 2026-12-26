@@ -15,9 +15,13 @@ pub enum Test {
     Halt,
     /// `usbdisk` is ended until its port is turned off.
     Off,
+    /// Every Disable Slot is refused; the script pulls the stick.
+    Slot,
+    /// `xhci` makes DMA faults until the stick's port is turned off.
+    Fault,
 }
 
-/// Reads `usb-test=kill|hang|halt|off`, as the other options are read: words
+/// Reads `usb-test=kill|hang|halt|off|slot|fault`, as the other options are read: words
 /// split by blanks, `#` starts a comment. `Ok(None)`: no word.
 pub fn parse(text: &[u8]) -> Result<Option<Test>, &'static str> {
     let mut test = None;
@@ -30,7 +34,9 @@ pub fn parse(text: &[u8]) -> Result<Option<Test>, &'static str> {
                     b"hang" => Test::Hang,
                     b"halt" => Test::Halt,
                     b"off" => Test::Off,
-                    _ => return Err("usb-test is not kill, hang, halt or off"),
+                    b"slot" => Test::Slot,
+                    b"fault" => Test::Fault,
+                    _ => return Err("usb-test is not kill, hang, halt, off, slot or fault"),
                 });
             }
         }

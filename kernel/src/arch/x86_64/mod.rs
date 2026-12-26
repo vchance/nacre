@@ -13,7 +13,7 @@ mod ioapic;
 mod iommu;
 #[cfg(feature = "bench")]
 pub mod laptop;
-#[cfg(feature = "nvme-report")]
+#[cfg(any(feature = "nvme-report", feature = "usb-report"))]
 pub mod nvmereport;
 #[cfg(feature = "storage-bench")]
 pub mod benchreport;
@@ -27,10 +27,10 @@ mod serial;
 mod services;
 mod smp;
 mod timer;
-#[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report", feature = "storage-bench"))]
+#[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report", feature = "storage-bench", feature = "usb-report"))]
 mod usbfile;
 mod user;
-#[cfg(any(feature = "bench", feature = "nvme-report", feature = "storage-bench"))]
+#[cfg(any(feature = "bench", feature = "nvme-report", feature = "storage-bench", feature = "usb-report"))]
 mod varstore;
 
 use core::arch::asm;
@@ -72,8 +72,8 @@ impl fmt::Write for Console {
         for byte in s.bytes() {
             serial::put(byte);
             screen::put(byte);
-            // The NVMe report stick keeps what it will write to the file.
-            #[cfg(feature = "nvme-report")]
+            // The report sticks keep what they will write to the file.
+            #[cfg(any(feature = "nvme-report", feature = "usb-report"))]
             nvmereport::tee(byte);
             // The storage bench keeps its figures for the report file.
             #[cfg(feature = "storage-bench")]

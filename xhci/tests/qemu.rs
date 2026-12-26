@@ -427,7 +427,7 @@ fn find(m: &mut Machine, caps: &Caps, controller: &mut Controller) -> (u8, u8) {
         ports
             .iter()
             .find_map(|event| match *event {
-                PortEvent::Connected { port, usb: found } if found == usb => Some(port),
+                PortEvent::Connected { port, usb: found, .. } if found == usb => Some(port),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("nothing on {usb:?}: {ports:?}"))
@@ -593,6 +593,7 @@ fn against(model: &str, id: u32) {
     let Event::Port(PortEvent::Connected {
         port: hot,
         usb: Usb::Two,
+        ..
     }) = events[0]
     else {
         panic!("{events:?}");
