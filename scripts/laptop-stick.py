@@ -266,6 +266,32 @@ def load_matrix():
     return matrix
 
 
+USB_INSTRUCTIONS = """
+To run it, with the stick in: start the PC, press F12 and choose the stick. It
+looks, then restarts by itself: press F12 and choose the stick AGAIN, and it
+writes USBREPORT-<rev>.TXT to the stick.
+
+- When it has printed `written: USBREPORT-...`, hold the power button and
+  take the stick out.
+- If a red panic screen shows, or NOT SAVED, or NOT written: write down or
+  remember its first line, then hold the power button.
+- If the laptop restarts without having shown SAVED, start from the stick again
+  as after a freeze (below).
+- If Windows starts instead, at either start, nothing is lost: restart, F12,
+  the stick.
+- If Secure Boot has to be turned off for the stick to start, have the
+  BitLocker recovery key at hand first.
+- A report that says the controller is refused is a likely and useful result.
+- If nothing moves for three minutes: hold the power button until the PC is
+  fully off, F12, the same stick ONCE, then take it out. That start runs
+  nothing: it writes USBSTOPPED-<rev>.TXT, which says where the run stopped.
+- If USB, Bluetooth or Wi-Fi is missing afterwards: shut down, unplug the
+  charger, and hold the power button for some seconds.
+
+Before another run, look at the file, and at the free variable storage that a
+report gives."""
+
+
 def check_usb_read_only(kernel, matrix):
     """Exits if the image holds either mark of code that writes a USB stick:
     the program that writes files (`usbfat`), or the driver's WRITE command."""
@@ -274,6 +300,8 @@ def check_usb_read_only(kernel, matrix):
     held = [mark.decode() for mark in (*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK) if mark in image]
     if held:
         sys.exit(f"{kernel}: it can write to a USB stick ({held}); not a report stick")
+    if b"NACRE TEST: the machine is stopped here" in image:
+        sys.exit(f"{kernel}: it is a test's build, which stops on purpose; not a report stick")
 
 
 def main():
@@ -336,6 +364,7 @@ def main():
     if usb:
         # A test's build, which takes the report not to fit.
         environment.pop("NACRE_TEST_USB_REPORT_SHORT", None)
+        environment.pop("NACRE_TEST_USB_STOP", None)
     if write:
         feature = ",".join(features)
         environment = write_environment(os.environ, window)
@@ -367,6 +396,8 @@ def main():
     matrix.make_stick(kernel, image)
     shutil.copy(kernel, os.path.join(boot, "BOOTX64.EFI"))
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
+    if usb:
+        print(USB_INSTRUCTIONS)
 
 
 if __name__ == "__main__":

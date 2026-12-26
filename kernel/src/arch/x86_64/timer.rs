@@ -336,6 +336,8 @@ pub fn idle() {
     // SAFETY: the handlers for every vector that can arrive are installed and
     // do not touch kernel state; interrupts are masked again on return.
     unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+    #[cfg(feature = "usb-report")]
+    super::progress::test_panic();
 }
 
 /// Takes the interrupts pending now, without sleeping: for work that runs in

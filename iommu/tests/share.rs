@@ -10,7 +10,7 @@ use std::cell::Cell;
 use iommu::config::Config;
 use iommu::dmar::Dmar;
 use iommu::rule::{self, Machine, Port, Reason, Tree, Verdict};
-use iommu::share::{self, Answer, Claim, Group, Never, Refusal, State, Unsafe};
+use iommu::share::{self, Answer, Claim, Group, Never, Refusal, Stage, State, Unsafe};
 use pci::{Address, ConfigRead, ConfigWrite, Function};
 use proptest::prelude::*;
 use space::*;
@@ -1388,4 +1388,82 @@ fn a_controllers_lines_say_what_is_set_or_why_nothing_was_read() {
         assert!(!read.let_go);
         assert_eq!(read.to_string(), words);
     }
+}
+
+/// What a claim's order does where the `n`-th reading of the switches says the
+/// firmware has the controller: what was said, whether it was written, and
+/// that nothing was said while the hold was taken.
+fn after_readings(refusing: usize) -> (Vec<String>, bool) {
+    use std::cell::RefCell;
+    struct Hold<'a>(&'a Cell<bool>);
+    impl Drop for Hold<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    let held = Cell::new(false);
+    let readings = Cell::new(0);
+    let said = RefCell::new(Vec::new());
+    let wrote = Cell::new(false);
+    let asked = [Some((pci::Address::new(0, 0, 20, 0).unwrap(), 0x30)), Some((pci::Address::new(0, 0, 13, 0).unwrap(), 0x30)), None];
+    let done = share::after_reading(
+        &asked,
+        || {
+            assert!(!held.replace(true), "taken twice");
+            Hold(&held)
+        },
+        |_, _, _| {
+            readings.set(readings.get() + 1);
+            readings.get() != refusing
+        },
+        |&let_go| let_go,
+        |step| {
+            assert!(!held.get(), "said with the hold taken");
+            said.borrow_mut().push(match step {
+                Stage::Reading(_) => "reading".to_string(),
+                Stage::Read(_, let_go) => format!("read {let_go}"),
+                Stage::Writing => "writing".to_string(),
+                Stage::Changed(..) => "changed".to_string(),
+            });
+        },
+        |_| {
+            assert!(held.get());
+            said.borrow_mut().push("written".to_string());
+            wrote.set(true);
+        },
+    );
+    assert_eq!(done.is_some(), wrote.get());
+    (said.into_inner(), wrote.get())
+}
+
+#[test]
+fn a_claim_reads_again_after_its_last_word_and_writes_only_then() {
+    let first = ["reading", "read true", "reading", "read true", "writing"];
+    let (said, wrote) = after_readings(0);
+    assert!(wrote);
+    assert_eq!(said, [&first[..], &["written"]].concat());
+    // The second readings, of either controller.
+    for refusing in [3, 4] {
+        let (said, wrote) = after_readings(refusing);
+        assert!(!wrote);
+        assert_eq!(said, [&first[..], &["changed"]].concat());
+    }
+    // A first reading: nothing after it is read, and nothing written.
+    let (said, wrote) = after_readings(1);
+    assert!(!wrote);
+    assert_eq!(said, ["reading", "read false"]);
+}
+
+#[test]
+fn a_claim_with_no_controller_to_read_still_says_that_it_writes() {
+    let mut said = Vec::new();
+    let done = share::after_reading(
+        &[None, None],
+        || (),
+        |_, _, _| -> () { unreachable!("nothing to read") },
+        |_| unreachable!("nothing to read"),
+        |stage| said.push(matches!(stage, Stage::Writing)),
+        |_| 7,
+    );
+    assert_eq!((done, said), (Some(7), vec![true]));
 }

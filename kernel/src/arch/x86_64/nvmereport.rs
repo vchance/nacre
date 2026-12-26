@@ -29,6 +29,9 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering::{Acquire, Release}};
 
 use super::efi::BootServices;
+use super::reporttext::{SHORT_MOST, Text, shorten};
+#[cfg(feature = "usb-report")]
+use super::{progress, reporttext};
 use super::{screen, timer, usbfile, varstore};
 use crate::arch::Console;
 use crate::raw_cell::RawCell;
@@ -57,7 +60,7 @@ const KIND: Kind =
 
 const USB: bool = cfg!(feature = "usb-report");
 
-const REV: &str = match if USB { option_env!("NACRE_USB_REPORT_REV") } else { option_env!("NACRE_NVME_REPORT_REV") } {
+pub(super) const REV: &str = match if USB { option_env!("NACRE_USB_REPORT_REV") } else { option_env!("NACRE_NVME_REPORT_REV") } {
     Some(rev) => rev,
     None => "unknown",
 };
@@ -65,7 +68,10 @@ const REV: &str = match if USB { option_env!("NACRE_USB_REPORT_REV") } else { op
 /// The most of the drive's lines kept, the most of the kernel's, and a file.
 const DRIVE_MOST: usize = 8 * 1024;
 const VERDICT_MOST: usize = 3 * 1024;
-const FILE_MOST: usize = 12 * 1024;
+/// The USB report's lines about the firmware's switches, apart from the other
+/// `pci` lines: they come last, at the claims.
+const SWITCHES_MOST: usize = 2 * 1024;
+const FILE_MOST: usize = 14 * 1024;
 const CHUNKS: usize = FILE_MOST.div_ceil(varstore::CHUNK);
 const LINE_MOST: usize = 240;
 /// How long a page of the report stays on the screen.
@@ -81,6 +87,8 @@ struct Kept {
     drive_length: usize,
     verdict: [u8; VERDICT_MOST],
     verdict_length: usize,
+    switches: [u8; SWITCHES_MOST],
+    switches_length: usize,
     cut: bool,
 }
 
@@ -92,6 +100,8 @@ static KEPT: RawCell<Kept> = RawCell::new(Kept {
     drive_length: 0,
     verdict: [0; VERDICT_MOST],
     verdict_length: 0,
+    switches: [0; SWITCHES_MOST],
+    switches_length: 0,
     cut: false,
 });
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -114,6 +124,22 @@ fn keep(to: &mut [u8], length: &mut usize, line: &[u8], cut: &mut bool) {
     }
 }
 
+/// Whether a line names a stage for the trace (`progress`).
+fn is_stage(_line: &[u8]) -> bool {
+    #[cfg(feature = "usb-report")]
+    return _line.starts_with(reporttext::STAGE.as_bytes());
+    #[cfg(not(feature = "usb-report"))]
+    false
+}
+
+/// Whether a line of the kernel's is of those the USB report keeps apart.
+fn is_switches(_line: &[u8]) -> bool {
+    #[cfg(feature = "usb-report")]
+    return core::str::from_utf8(_line).is_ok_and(reporttext::switches);
+    #[cfg(not(feature = "usb-report"))]
+    false
+}
+
 /// Every byte the console writes, from any core. A byte that arrives while
 /// another core is in here is dropped, which can cost a line of the log and
 /// never blocks a core that is printing a fault.
@@ -123,12 +149,24 @@ pub fn tee(byte: u8) {
     }
     // SAFETY: `BUSY` is held.
     let kept = unsafe { &mut *KEPT.get() };
+    // A whole line, for the trace: taken out, so that the firmware is not
+    // called with the lines held.
+    #[cfg(feature = "usb-report")]
+    let mut ended = None;
     match byte {
         b'\r' => {}
         b'\n' => {
             let line = &kept.line[..kept.used];
-            if let Some(rest) = line.strip_prefix(KIND.line) {
+            #[cfg(feature = "usb-report")]
+            {
+                ended = Some((kept.line, kept.used));
+            }
+            // A stage is the trace's and the screen's, not the report's.
+            if is_stage(line) {
+            } else if let Some(rest) = line.strip_prefix(KIND.line) {
                 keep(&mut kept.drive, &mut kept.drive_length, rest, &mut kept.cut);
+            } else if is_switches(line) {
+                keep(&mut kept.switches, &mut kept.switches_length, line, &mut kept.cut);
             } else if contains(line, b"pci ") || contains(line, b"iommu") {
                 keep(&mut kept.verdict, &mut kept.verdict_length, line, &mut kept.cut);
             }
@@ -142,29 +180,9 @@ pub fn tee(byte: u8) {
         _ => kept.long = true,
     }
     BUSY.store(false, Release);
-}
-
-/// The file's text, with the line ends a Windows editor expects.
-struct Text<'a> {
-    bytes: &'a mut [u8],
-    length: usize,
-    cut: bool,
-}
-
-impl Write for Text<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for b in s.bytes() {
-            let pair = [b'\r', b];
-            let part = if b == b'\n' { &pair[..] } else { &pair[1..] };
-            match self.bytes.get_mut(self.length..self.length + part.len()) {
-                Some(to) if !self.cut => {
-                    to.copy_from_slice(part);
-                    self.length += part.len();
-                }
-                _ => self.cut = true,
-            }
-        }
-        Ok(())
+    #[cfg(feature = "usb-report")]
+    if let Some((line, used)) = ended {
+        progress::line(&line[..used]);
     }
 }
 
@@ -175,70 +193,9 @@ fn text_of(bytes: &[u8]) -> &str {
 static FILE: RawCell<[u8; FILE_MOST]> = RawCell::new([0; FILE_MOST]);
 static BACK: RawCell<[u8; FILE_MOST]> = RawCell::new([0; FILE_MOST]);
 
-/// The most of a USB report that is saved where the whole one does not fit.
-const SHORT_MOST: usize = 2048;
 /// A test's build: the whole USB report is taken not to fit.
 const FORCE_SHORT: bool = option_env!("NACRE_TEST_USB_REPORT_SHORT").is_some();
 static SHORT: RawCell<[u8; SHORT_MOST]> = RawCell::new([0; SHORT_MOST]);
-
-/// How much a line of the USB report matters, 0 the most; `None`: the short
-/// report does without it.
-fn rank(line: &str) -> Option<usize> {
-    let has = |words: &[&str]| words.iter().any(|w| line.contains(w));
-    let starts = |words: &[&str]| words.iter().any(|w| line.starts_with(w));
-    // What a line about a stick says, past its port.
-    let said = line.strip_prefix("port ").and_then(|r| r.split_once(": ")).map_or(line, |(_, said)| said);
-    let about = |words: &[&str]| words.iter().any(|w| said.starts_with(w));
-    if has(&["controller", "REFUSED", "stopped", "gave up", "did not start", "done", "CUT SHORT", "variable storage"]) {
-        Some(0)
-    } else if has(&["could not be opened", "could not be read", "reading failed", "block size", "READ TWICE DIFFER"]) {
-        Some(1)
-    } else if about(&["FAT32", "partition table", "read ", "the first "]) {
-        Some(3)
-    } else if starts(&["port ", "no ", "not looked", "still ", "more than"]) {
-        Some(2)
-    } else {
-        None
-    }
-}
-
-/// The lines of `text`'s USB part that matter most, in their order, as many as
-/// fit in [`SHORT_MOST`] bytes, and how many were left out. A kind of line
-/// ends at its first that does not fit.
-fn shorten<'a>(text: &str, why: &str, into: &'a mut [u8]) -> &'a [u8] {
-    const END: &str = "report: end\n";
-    let part = || {
-        let lines = text.lines().skip_while(|l| *l != "== USB ==").skip(1);
-        lines.filter(|l| !l.is_empty() && *l != "report: end")
-    };
-    let lines = || part().take(256);
-    let mut out = Text { bytes: into, length: 0, cut: false };
-    let _ = writeln!(out, "nacre USB report, revision {REV}, SHORTENED: the whole one could not be saved ({why}).");
-    let mut kept = [false; 256];
-    // With the line ends, which are two bytes in the file.
-    let mut used = out.length + END.len() + 1 + "99999 lines left out\r\n".len();
-    for class in 0..4 {
-        for (n, line) in lines().enumerate().filter(|(_, line)| rank(line) == Some(class)) {
-            if used + line.len() + 2 > SHORT_MOST {
-                break;
-            }
-            used += line.len() + 2;
-            kept[n] = true;
-        }
-    }
-    for (n, line) in lines().enumerate() {
-        if kept[n] {
-            let _ = writeln!(out, "{line}");
-        }
-    }
-    let left = part().count() - kept.iter().filter(|&&k| k).count();
-    if left != 0 {
-        let _ = writeln!(out, "{left} lines left out");
-    }
-    let _ = out.write_str(END);
-    let length = out.length;
-    &into[..length]
-}
 
 /// Shows `text` a screenful at a time, each page for `PAGE_NS` through `wait`,
 /// once. The last page stays up until `wait` returns for it too.
@@ -283,6 +240,11 @@ fn compose(out: &mut Text<'_>) -> Result<bool, fmt::Error> {
         )?;
     }
     writeln!(out, "the one thing written is this file, on the USB stick the kernel was loaded from.\n")?;
+    // First, so that the short report begins with them.
+    if USB {
+        writeln!(out, "== the firmware's switches on the USB controllers, as the claims read them ==")?;
+        out.write_str(text_of(&kept.switches[..kept.switches_length]))?;
+    }
     writeln!(out, "== the kernel's lines about PCI functions and the IOMMU ==")?;
     out.write_str(verdict)?;
     writeln!(out, "\n== {} ==", if USB { "USB" } else { "the drive" })?;
@@ -310,6 +272,11 @@ fn status_of(text: &str) -> &str {
 /// report for the next boot and restarts, or, if the drive was never touched,
 /// shows why and stops. In fact never returns.
 pub fn finish() {
+    #[cfg(feature = "usb-report")]
+    {
+        let _ = writeln!(Console, "{}the look has ended; saving the report", reporttext::STAGE);
+        progress::stop();
+    }
     // SAFETY: one core; no other reference is kept past the statement.
     let file = unsafe { &mut *FILE.get() };
     let mut out = Text { bytes: file, length: 0, cut: false };
@@ -355,7 +322,7 @@ pub fn finish() {
             // so it is saved again where the short one is not.
             let cut_saved = lost && saved.is_ok();
             // SAFETY: one core; only here.
-            let short = shorten(text, why, unsafe { &mut *SHORT.get() });
+            let short = shorten(text, REV, why, unsafe { &mut *SHORT.get() });
             saved = varstore::save(KIND.prefix, KIND.magic, short, CHUNKS, back);
             if saved.is_ok() {
                 lost = false;
@@ -368,6 +335,13 @@ pub fn finish() {
                 }
             }
         }
+    }
+    // The report replaces the trace. Where there is none, the trace stays,
+    // and says so at the next boot.
+    #[cfg(feature = "usb-report")]
+    match saved {
+        Ok(()) if !lost => progress::forget(),
+        _ => progress::not_saved(),
     }
     match saved {
         Ok(()) if !lost => {
@@ -422,26 +396,66 @@ pub(in crate::arch::x86_64) unsafe fn at_boot<T>(image: *mut c_void, services: *
     varstore::use_runtime(table as usize);
     // SAFETY: one core, and only here.
     let file = unsafe { &mut *FILE.get() };
-    let Some(length) = varstore::load(KIND.prefix, KIND.magic, file, 1) else {
+    let report = varstore::load(KIND.prefix, KIND.magic, file, 1);
+    // A run that left a trace and no report stopped on the way: that is what
+    // is written, and nothing is run.
+    #[cfg(feature = "usb-report")]
+    if report.is_none()
+        && let Some(stopped) = progress::left_behind(file)
+    {
+        // SAFETY: the caller's promise.
+        unsafe {
+            write(image, services, b"USBSTOPPED-", stopped, || {
+                progress::forget_all();
+                // And what a save of the report that did not finish left.
+                varstore::forget(KIND.prefix, CHUNKS);
+            })
+        };
+    }
+    let Some(length) = report else {
+        #[cfg(feature = "usb-report")]
+        {
+            // What a run that was stopped while removing them left, or
+            // while saving its report.
+            progress::forget_all();
+            varstore::forget(KIND.prefix, CHUNKS);
+            progress::start();
+        }
         return;
     };
-    let text = text_of(&file[..length]);
+    // SAFETY: the caller's promise.
+    unsafe {
+        write(image, services, KIND.file, &file[..length], || {
+            varstore::forget(KIND.prefix, CHUNKS);
+            #[cfg(feature = "usb-report")]
+            progress::forget_all();
+        })
+    };
+}
+
+/// Writes `bytes` to the stick as `name`, and only once it has read back
+/// `remove`s what it was made from. Shows it, and never returns.
+///
+/// # Safety
+/// As [`at_boot`].
+unsafe fn write(image: *mut c_void, services: *mut BootServices, name: &[u8], bytes: &[u8], remove: impl FnOnce()) -> ! {
+    let text = text_of(bytes);
     screen::clear();
     let _ = writeln!(Console, "{} report of revision {REV} is waiting: writing it to this stick", KIND.name);
     let mut path = [0u16; 40];
     // SAFETY: the caller's promise.
-    let written = unsafe { usbfile::write_file(image, services, KIND.file, REV, &file[..length], &mut path) };
+    let written = unsafe { usbfile::write_file(image, services, name, REV, bytes, &mut path) };
     let mut wait = |ns: u64| {
         // SAFETY: boot services are live.
         unsafe { ((*services).stall)((ns / 1000) as usize) };
     };
     match written {
         Ok(()) => {
-            varstore::forget(KIND.prefix, CHUNKS);
+            remove();
             loop {
                 show(
                     text,
-                    format_args!("written: {} ({length} bytes). Hold the power button, then take the stick out.", Name(&path)),
+                    format_args!("written: {} ({} bytes). Hold the power button, then take the stick out.", Name(&path), bytes.len()),
                     &mut wait,
                 );
             }

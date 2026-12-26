@@ -243,6 +243,14 @@ pub fn free_memory(add: fn(usize, usize)) {
     });
 }
 
+/// Whether `at` is in core 0's stack.
+#[cfg(feature = "usb-report")]
+pub fn on_boot_stack(at: usize) -> bool {
+    // SAFETY: only the address is taken.
+    let memory = unsafe { (&raw const (*STACK.get()).memory) as usize };
+    (memory..=memory + STACK_SIZE).contains(&at)
+}
+
 pub fn guard_page() -> usize {
     // SAFETY: only the address is taken.
     unsafe { (&raw const (*STACK.get()).guard) as usize }

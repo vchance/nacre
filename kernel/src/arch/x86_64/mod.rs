@@ -20,7 +20,11 @@ pub mod benchreport;
 mod local;
 mod options;
 pub mod paging;
+#[cfg(feature = "usb-report")]
+mod progress;
 mod random;
+#[cfg(any(feature = "nvme-report", feature = "usb-report"))]
+mod reporttext;
 mod rtc;
 mod screen;
 mod serial;
@@ -60,6 +64,13 @@ pub fn crash() {
         timer::stop_others();
         screen::take_back();
     }
+}
+
+/// The panic has been shown: what a report build keeps of it for the next
+/// boot.
+pub fn panicked(_said: &core::panic::PanicInfo) {
+    #[cfg(feature = "usb-report")]
+    progress::panicked(_said);
 }
 
 /// Writes to both the first serial port and the screen: QEMU shows the former,
