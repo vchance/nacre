@@ -2925,7 +2925,7 @@ USB_LISTED_STICK = r"^root: usb: port 2 device (\d+): .*: storage, bound"
 USB_SERVED = r"^root: usb: port 2: the stick is served, \d+ blocks, (\d+) ms after it was listed$"
 
 # The sticks behind `x86-usb-hub-kill`'s hubs, which no one drives.
-USB_BEHIND = ("7.1", "7.2.4")
+USB_KILL_STICKS = ("7.1", "7.2.4")
 
 
 def usb_behind(path):
@@ -2949,7 +2949,7 @@ class UsbLives:
             elif line == "[kernel] xhci ended by another" and self.lives:
                 self.lives[-1]["to"] = now
             elif self.lives:
-                for path in USB_BEHIND:
+                for path in USB_KILL_STICKS:
                     if re.match(usb_behind(path), line):
                         self.lives[-1]["listed"].setdefault(path, now)
         self.read = max(self.read, whole)
@@ -2959,7 +2959,7 @@ class UsbLives:
         must any that ran more than twice as long as the slowest listing seen,
         and two seconds."""
         problems = []
-        for path in USB_BEHIND:
+        for path in USB_KILL_STICKS:
             took = [life["listed"][path] - life["from"] for life in self.lives if path in life["listed"]]
             enough = 2 * max(took, default=0) + 2
             for n, life in enumerate(self.lives, 1):
@@ -3165,7 +3165,7 @@ def run_usb_restart(machine, name, log, timeout):
                 walked = time.monotonic() + 30
                 while True:
                     lives.see(log_text(log), time.monotonic())
-                    if lives.lives and all(path in lives.lives[-1]["listed"] for path in USB_BEHIND):
+                    if lives.lives and all(path in lives.lives[-1]["listed"] for path in USB_KILL_STICKS):
                         break
                     if process.poll() is not None or time.monotonic() > min(walked, deadline):
                         break
