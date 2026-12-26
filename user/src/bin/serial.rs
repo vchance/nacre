@@ -716,7 +716,30 @@ mod ports {
     }
 }
 
+/// The virtio region query on a function handed out trusted
+/// (`trusted-dma=`): it is answered before the claim, as for a confined one.
+#[cfg(target_arch = "x86_64")]
+fn trusted_virtio(control: u64) -> Result<(), Error> {
+    let mut index = 0;
+    while let Some(function) = user::pci_info(control, index, 0)? {
+        if function.vendor == 0x1af4 && function.quality & abi::dma::quality::TRUSTED != 0 {
+            match user::pci_virtio(control, index, 1)? {
+                Some(region) if region.length > 0 => {
+                    println!("virtio: a trusted function's common configuration is in BAR {}", region.bar);
+                }
+                _ => println!("virtio: WRONG, no region for a trusted function"),
+            }
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 fn main(_: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if let Err(error) = trusted_virtio(CONTROL) {
+        println!("virtio: WRONG, {error:?}");
+    }
     #[cfg(target_arch = "x86_64")]
     if let Err(error) = dma::run(CONTROL) {
         println!("dma: WRONG, {error:?}");

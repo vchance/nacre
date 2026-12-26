@@ -169,11 +169,12 @@ fn no_more(state: &mut State) {
 }
 
 /// The kernel is panicking and has shown it: the trace keeps what it said.
-/// Only on core 0 on its ordinary stack: the panic sends INIT to the other
-/// cores, which starts core 0, the boot processor, at the reset vector, so
-/// that the firmware would be starting while it was called; and the stacks of
-/// exceptions and traps are too small for a call into it. Not from inside a
-/// firmware call, or a record being stored; nothing here is waited for.
+/// Only on core 0 on its ordinary stack. The stack: those of exceptions and
+/// traps are too small for a call into the firmware. Core 0: the rule dates
+/// from when a panic sent INIT, which restarted it; a panic sends NMI now
+/// (`stop`), and storing one from another core has been neither decided nor
+/// tried. Not from inside a firmware call, or a record being stored; nothing
+/// here is waited for.
 pub fn panicked(said: &core::panic::PanicInfo) {
     // The stack first: before it is a kernel's, there is no core number.
     if !ON.swap(false, Relaxed)
