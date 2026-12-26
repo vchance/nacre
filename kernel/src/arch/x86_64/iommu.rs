@@ -1050,7 +1050,7 @@ pub fn init() {
             "iommu: none (no DMAR table): only devices named trusted-dma are handed out"
         );
     }
-    let usb = cfg!(any(feature = "usb", feature = "shell-usb"));
+    let usb = cfg!(any(feature = "usb", feature = "full"));
     let ignored = config.ignored + if usb { 0 } else { config.usb_words };
     if ignored != 0 {
         let _ = writeln!(Console, "options: {ignored} words not understood");

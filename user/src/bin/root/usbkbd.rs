@@ -43,6 +43,9 @@ const LEFT_NS: u64 = 3_000_000_000;
 const CONSOLE_NS: u64 = 2_000_000_000;
 const AGAIN_NS: u64 = 100_000_000;
 const AGAIN_MOST_NS: u64 = 5_000_000_000;
+/// The keyboard's driver's bit in the notification of signs of life, which it
+/// shares with the stick's (`Xhci::alive`), whose bits are low ones.
+pub(super) const ALIVE_BIT: u64 = 1 << 32;
 
 /// A `usbkbd` that was started.
 struct Running {
@@ -60,7 +63,6 @@ pub(super) struct KeyboardPort {
     port: u8,
     /// The console's endpoint with the badge that may send `KEYS`.
     console: u64,
-    alive: u64,
     /// What counts as a failure and when the record is clean again: the rule
     /// of the stick's port (`nacre_supervise::usbstick`).
     record: Stick,
@@ -79,6 +81,9 @@ pub(super) struct KeyboardPort {
     missed: u32,
     /// A failure that is not yet made good.
     failed_at: Option<u64>,
+    /// The test of a supervisor that ends (`usb.rs`).
+    #[cfg(feature = "usb-crash-test")]
+    pub(super) ends_when_typing: bool,
 }
 
 impl KeyboardPort {
@@ -86,7 +91,6 @@ impl KeyboardPort {
         Ok(KeyboardPort {
             port,
             console,
-            alive: create_notification(BUDGET).map_err(|_| "no notification")?,
             record: Stick::new().ok_or("no policy")?,
             connection: 0,
             typed: false,
@@ -98,6 +102,8 @@ impl KeyboardPort {
             look_at: 0,
             missed: 0,
             failed_at: None,
+            #[cfg(feature = "usb-crash-test")]
+            ends_when_typing: false,
         })
     }
 
@@ -126,6 +132,11 @@ impl KeyboardPort {
         }
     }
 
+    /// Whether a driver has been started and has not reported.
+    pub(super) fn starting(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.starting.is_some())
+    }
+
     pub(super) fn ended(&self) -> bool {
         self.running.as_ref().is_some_and(|r| r.starting.is_none() && ended(r.domain))
     }
@@ -148,12 +159,13 @@ impl KeyboardPort {
             .find(|r| r.port == self.port && r.verdict == verdict::KEYBOARD)
     }
 
-    /// When [`KeyboardPort::tick`] is next to be called.
-    pub(super) fn deadline(&self, records: &[[u64; 4]]) -> u64 {
+    /// When [`KeyboardPort::tick`] is next to be called. `may_start`: no other
+    /// driver is being started.
+    pub(super) fn deadline(&self, records: &[[u64; 4]], may_start: bool) -> u64 {
         match &self.running {
             Some(r) if r.starting.is_some() => clock().saturating_add(STARTING_NS),
             Some(_) => self.look_at,
-            None if self.wanted(records).is_some() => self.bind_at,
+            None if may_start && self.wanted(records).is_some() => self.bind_at,
             None => NEVER,
         }
     }
@@ -167,6 +179,7 @@ impl KeyboardPort {
         records: &[[u64; 4]],
         changed: u64,
         bit: u64,
+        may_start: bool,
     ) -> Result<bool, &'static str> {
         let now = clock();
         if let Some(record) = self.wanted(records)
@@ -176,6 +189,7 @@ impl KeyboardPort {
         }
         if self.running.is_none() {
             if let Some(record) = self.wanted(records)
+                && may_start
                 && now >= self.bind_at
             {
                 return self.start(boot, xhci, &record, changed, bit);
@@ -185,7 +199,7 @@ impl KeyboardPort {
         let Some((report, answer, deadline)) = self.running.as_ref().and_then(|r| r.starting) else {
             if now >= self.look_at {
                 self.look_at = now.saturating_add(BEAT_NS);
-                let spoke = wait_until(self.alive, 0, clock()).is_ok_and(|bits| bits != 0);
+                let spoke = wait_until(xhci.alive, ALIVE_BIT, clock()).is_ok_and(|bits| bits != 0);
                 self.missed = if spoke { 0 } else { self.missed + 1 };
                 if self.missed >= MISSED
                     && let Some(running) = &self.running
@@ -218,12 +232,24 @@ impl KeyboardPort {
             Some(READY) => {
                 self.again = AGAIN_NS;
                 self.missed = 0;
-                let _ = wait_until(self.alive, 0, clock());
+                let _ = wait_until(xhci.alive, ALIVE_BIT, clock());
                 self.look_at = clock().saturating_add(BEAT_NS);
                 self.record.ready(clock());
                 println!("root: usb: port {}: the keyboard types", self.port);
+                // A driver was just started: this program's places at their
+                // fewest so far (`docs/design-one-kernel.md` 4.2).
+                println!(
+                    "root: usb: {} slots are free, {} at the least so far",
+                    user::slots::free(),
+                    user::slots::lowest()
+                );
                 if let Some(at) = self.failed_at.take() {
                     println!("root: usb: typing again {} ms after the failure was noticed", (clock() - at) / 1_000_000);
+                }
+                #[cfg(feature = "usb-crash-test")]
+                if self.ends_when_typing {
+                    println!("root: usb: the supervisor ends, as the boot options ask");
+                    user::exit();
                 }
             }
             Some(AGAIN) => {
@@ -355,7 +381,7 @@ impl KeyboardPort {
             give(session, keyboard::XHCI, SEND | GRANT, 0),
             give(doorbell, keyboard::DOORBELL, SIGNAL, 0),
             give(report, keyboard::REPORT, SEND, 0),
-            give(self.alive, keyboard::ALIVE, SIGNAL, 1),
+            give(xhci.alive, keyboard::ALIVE, SIGNAL, ALIVE_BIT),
         ];
         let argument = u64::from(record.interface);
         let started = start_on_kept(boot, "usbkbd", argument, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});

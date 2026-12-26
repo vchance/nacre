@@ -36,8 +36,8 @@ compile_error!("restart-test is not for a kernel that writes an NVMe drive: only
 compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options image: not with shell, scale, block, restart-test or net-tcp");
 #[cfg(all(feature = "usb", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero")))]
 compile_error!("usb is an x86-64 kernel of its own: not with shell, scale, block, net, nvme-report or nvme-zero");
-#[cfg(all(feature = "shell-usb", any(not(target_arch = "x86_64"), feature = "shell-files", feature = "usb", feature = "block", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
-compile_error!("shell-usb is the x86-64 shell with a USB keyboard: not with shell-files, usb, block, scale, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "full", any(not(target_arch = "x86_64"), feature = "usb", feature = "usb-write", feature = "nvme-write", feature = "nvme-zero", feature = "restart-test", feature = "net-restart-test", feature = "usb-restart-test", feature = "igb")))]
+compile_error!("full is the x86-64 kernel that is used: not with usb, usb-write, nvme-write, nvme-zero or a restart test; it carries igb already");
 #[cfg(all(feature = "shell-files", any(not(target_arch = "x86_64"), feature = "block", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("shell-files is an x86-64 kernel of its own: not with block, scale, nvme-report, nvme-zero or net");
 #[cfg(all(feature = "usb-report", any(feature = "usb-write", feature = "usb-restart-test")))]
@@ -184,7 +184,7 @@ mod programs {
     /// The console, the shell, two programs for it to run, and the disk its
     /// commands on files work on (docs/design-shell-files.md). Few images,
     /// because the root task has a slot for each beside the disk's.
-    #[cfg(feature = "shell-net")]
+    #[cfg(all(feature = "shell-net", not(feature = "full")))]
     pub const IMAGES: [(&str, &[u8]); 10] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
@@ -210,22 +210,27 @@ mod programs {
     ];
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
-    /// The shell with the USB controller's driver and the keyboard's
-    /// (docs/design-usb.md U9).
-    #[cfg(feature = "shell-usb")]
-    pub const IMAGES: [(&str, &[u8]); 10] = [
+    /// The kernel `full` (docs/design-one-kernel.md): `shell-net`'s, both
+    /// network drivers, and the USB keyboard's.
+    #[cfg(feature = "full")]
+    pub const IMAGES: [(&str, &[u8]); 13] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
-        ("hog", program!("hog")),
-        ("clock", program!("clock")),
-        ("heap", program!("heap")),
-        ("spinner", program!("spinner")),
         ("crash", program!("crash")),
+        ("block", program!("block")),
+        ("store", program!("store")),
+        ("files", program!("files")),
+        // Root keeps the one whose card is there.
+        DRIVER,
+        ("igb", program!("igb")),
+        ("net", program!("net")),
+        // The root task's program again: the network's supervisor and USB's.
+        ("netroot", program!("root")),
         ("xhci", program!("xhci")),
         ("usbkbd", program!("usbkbd")),
     ];
-    #[cfg(all(feature = "shell", not(feature = "shell-files"), not(feature = "shell-usb")))]
+    #[cfg(all(feature = "shell", not(feature = "shell-files")))]
     pub const IMAGES: [(&str, &[u8]); 8] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
@@ -460,13 +465,13 @@ fn start_root(scheduler: &Scheduler) {
     #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test", feature = "usb")))]
     const COUNT: usize = programs::IMAGES.len();
     // A PC has no device tree: the boot options' text is the one more image.
-    #[cfg(feature = "shell-usb")]
+    #[cfg(feature = "full")]
     let images = {
         let mut images: [(&str, &[u8]); COUNT] = [("options", arch::boot_options()); COUNT];
         images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
         images
     };
-    #[cfg(all(feature = "shell", not(feature = "shell-usb")))]
+    #[cfg(all(feature = "shell", not(feature = "full")))]
     let images = {
         let tree = arch::device_tree();
         let mut images: [(&str, &[u8]); COUNT] = [("devicetree", tree); COUNT];

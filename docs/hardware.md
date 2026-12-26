@@ -10,7 +10,7 @@ line shows.
 
 An **x86-64 UEFI PC or laptop** can be used with its own screen and built-in
 keyboard, if that keyboard is a PS/2 one (most laptops'). There is a USB
-keyboard driver only in the kernel feature `shell-usb`, for a port named with
+keyboard driver only in the kernel feature `full`, for a port named with
 `usb-keyboard=`, US layout, tried only in QEMU; the ordinary kernel has none.
 A Raspberry Pi needs a serial cable.
 
@@ -63,7 +63,7 @@ keyboard.
 1. Device Manager, Keyboards: there should be a **Standard PS/2 Keyboard**. If
    there are only "HID Keyboard Device" entries, the built-in keyboard is on USB
    or I2C and the ordinary kernel cannot use it, nor an external USB keyboard:
-   it has no USB keyboard driver (only the `shell-usb` feature has one, as
+   it has no USB keyboard driver (only the `full` feature has one, as
    above).
 2. The processor. Intel CPUs that are open to Meltdown and do not say otherwise
    (much of 8th generation and older) are refused at boot with `meltdown: this

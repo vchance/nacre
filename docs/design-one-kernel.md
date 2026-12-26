@@ -30,8 +30,8 @@ answer: it takes the recommendation.
    small stage of their own (stage 6), if the short ones annoy.
 
 **To know:** a system may have 16 programs' domains (`core/src/scheduler.rs:97`).
-This one uses 13, so the shell can run **three programs at once**, not eight
-(section 4.3).
+This one uses 13 and leaves one spare, so the shell can run **two programs at
+once**, not eight (section 4.3).
 
 ## 2. The shape
 
@@ -86,7 +86,7 @@ PS/2 keyboard do.
 
 | Fails | What happens | The others |
 |---|---|---|
-| `usbread` | Ended with its `usbdisk`, both started again. A command in progress fails | Keyboard goes on |
+| `usbread` | Ended with its `usbdisk`, both started again. A command in progress fails: a call it has taken ends at once; one still queued is answered when `usbroot` next refuses callers or a new `usbread` takes it | Keyboard goes on |
 | `usbdisk` | As today: started again, after the limit the port is off | Keyboard goes on |
 | `usbkbd` | As today | The stick goes on |
 | `xhci` | As today: its class drivers end, all start again; after the limit USB is off until the next boot | Disk, network, shell: untouched. Serial and PS/2 still type |
@@ -159,7 +159,7 @@ the new one its name. It is finished only when as many bytes came as `FILE` said
 
 | In the middle of a copy | What is left |
 |---|---|
-| The stick is pulled, or its driver or `usbread` ends | The call ends at once (`GONE`, or the session is not known). `abandon` removes the part; the old file stays |
+| The stick is pulled, or its driver or `usbread` ends | A call `usbread` has taken ends at once (`GONE`); one still queued is answered when `usbroot` next refuses callers or a new `usbread` takes it (the session is not known). `abandon` removes the part; the old file stays |
 | Ctrl-C | The same |
 | A sector cannot be read | The same, and the shell says so |
 | The file service is restarted | "try again"; the part is removed in a new session, as `fetch` does |
@@ -247,6 +247,15 @@ disk-and-shell kernels, the same with `virtio-net` carried or not:
 The boots of `x86-virtio-blk-shell` and `-shell-net` hold these. With no reservations the
 same boots counted 15 and 16.
 
+**Measured in stage 3** (`full`, x86), in place of the counts above where they differ:
+
+| Boot | Free beside the shell | Fewest up to then |
+|---|---|---|
+| A card, a controller and the disk | 12 | 3 |
+| A card and the disk, no keyboard driven | 12 | 4 |
+
+The boots of `x86-usb-kbd`, `-kbd-kill`, `-root-ends` and `x86-full-shell-net*` hold these.
+
 ### 4.2 `usbroot`'s 32 places
 
 | | Places |
@@ -269,15 +278,24 @@ would need 33. So:
 The most is then 31. `usbread` reports by a signal, not by an endpoint of its own. A
 second stick would take four more: that is why there is one.
 
+**Measured in stage 3**, with `xhci` and `usbkbd` alone: 15 places free once the keyboard
+types, 10 at the fewest, while `usbkbd` is started; so 22 held at the most. The keyboard's
+boots hold the 10. Stage 4 adds two images, the stick endpoint and at most four places for
+its two programs: 29, under the estimate above, to be measured then.
+
 ### 4.3 The other limits
+
+Stage 3 has 11 domains and the shell's 2, 13 of 16; `usbroot`'s budget is 4 096 pages until
+stage 4 brings `usbdisk` and `usbread`.
 
 - **Images: 16 of 17** (`abi/src/lib.rs:1262`): console, shell, demo, crash, block, store, files, vnet, igb,
   net, netroot, xhci, usbkbd, usbdisk, usbread, options.
 - **Domains: 13 of 16**: root, console, shell, block, files, netroot, a network driver,
   net, usbroot, xhci, usbkbd, usbdisk, usbread. The shell's limit is 8 programs
-  (`shell.rs:31`). With all of 16 taken, a stick put in could not be served, and that would
-  be counted as the stick's failure until its port is off. So **the shell's limit is 3 in this
-  kernel**. It also keeps the shell's own places enough for a copy.
+  elsewhere (`shell.rs:31`). With all of 16 taken, a stick put in could not be served, and
+  that would be counted as the stick's failure until its port is off. So **the shell's limit
+  is 2 in this kernel**: 3 would make exactly 16, with nothing spare. It also keeps the
+  shell's own places enough for a copy.
 - **Sessions of `xhci`: 2 of 3** (`user/src/link.rs`, `SESSIONS`).
 - **Memory**, budgets in pages of 4 KiB:
 
@@ -300,8 +318,12 @@ second stick would take four more: that is why there is one.
   (`root.rs:1568`). Root now looks which card is there before the console starts and forgets
   the other driver, so that the rest of the code still sees one image
   (`choose_network_driver`; the rule is `nacre_igb::device::driver_for`, with host tests).
-  A virtio-net counts if it is one `vnet` takes: a transitional one does not keep an Intel
-  card out. No kernel carries both yet. `netsup.rs` needs no change.
+  A card that may be handed out (confined, not trusted) decides before one that may not, so
+  that a refused virtio-net does not keep a good Intel card out; where none may, the cards
+  that are there decide, so that the refusal names what is wrong. A virtio-net counts if it
+  is one `vnet` takes: a transitional one does not keep an Intel card out, and `vnet`'s
+  claim passes over it to a later one it takes.
+  `netsup.rs` needs no change.
 - **USB**: the first controller that may be handed out, as today (`root/usb.rs:94`); the
   others are named in the log and left alone. A second one would be two more domains at least,
   and a port number would no longer say which connector is meant. On the laptop
@@ -329,6 +351,12 @@ the image. `user` has a feature `restart-test`, which `kernel/build.rs` turns on
 kernel's, and `supervise_storage::test_options` is the one place the storage code (the
 driver's trace among it) reads them. The network's supervisor is left as it was: it reads
 them as root in the `net-restart-test` kernel, and as `netroot` has none.
+
+**Built in stage 3.** `usbroot` is given the `options` image and reads `usb-keyboard=` from
+it. The root task reads one thing more than the text above says: `usb=off`, before the
+claim, since a claim is not undone and switches off what shares the controller's group. It
+reads it with the same parser, which knows no other word. The boot `x86-usb-kbd` carries the
+test kernels' words in its options file and shows none of them obeyed.
 
 ## 7. The features
 
@@ -371,6 +399,14 @@ function off as the run of 10.6 did.
 **What could go wrong.** The places are tight in both supervisors; stages 1 and 3 print
 the lowest number of free ones, and a boot line holds it. The start of `usbroot`
 moves code that the USB test kernels share, so their lines are run again.
+
+**Built in stage 3.** As the row says, with these differences. The USB supervisor is a
+domain named `usbroot`; its image is the one `netroot` has. The keyboard's two boots of
+`shell-usb` are on `full` and `full-crash`; `x86-usb-root-ends` (the options word
+`usbroot-ends`, in `full-crash` alone) ends the supervisor once the keyboard types, and
+`x86-full-cards` boots with more than one card. The limit of two programs has no boot: of
+the programs `full` carries, none runs on once the console is taken from it. One start at a
+time has none until there are two drivers (stage 4).
 
 ## 9. What it does not do
 

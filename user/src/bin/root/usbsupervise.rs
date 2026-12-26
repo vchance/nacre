@@ -36,7 +36,7 @@ use user::{
 
 use super::disk::{self, Running, Starting};
 use super::saver::{self, Reports};
-use super::kbd::KeyboardPort;
+use super::kbd::{self, KeyboardPort};
 use super::test::{Test, Where};
 use super::{has, Boot, List, Lists, Xhci, FIRST_NS, QUIET_NS, XHCI_PAGES};
 use super::super::{give, start_on_kept};
@@ -114,6 +114,12 @@ enum Disk {
     None,
     Starting(Starting),
     Running(Running),
+}
+
+/// Whether a stick's driver is being started. One that waits for a medium has
+/// said so, and counts as started.
+fn starting(disk: &Disk) -> bool {
+    matches!(disk, Disk::Starting(starting) if !starting.empty)
 }
 
 /// What outlives every instance.
@@ -439,7 +445,7 @@ impl Held<'_> {
                 deadline = deadline.min(reports.wake(fat.is_some()));
             }
             match disk {
-                Disk::None if stick.is_some() => deadline = deadline.min(bind_at),
+                Disk::None if stick.is_some() && !self.keyboard_starting() => deadline = deadline.min(bind_at),
                 Disk::Starting(starting) => {
                     let look = if starting.empty { EMPTY_LOOK_NS } else { STARTING_NS };
                     deadline = deadline.min(clock().saturating_add(look));
@@ -450,7 +456,7 @@ impl Held<'_> {
                 deadline = deadline.min(test.deadline());
             }
             if let Some(keyboard) = &self.keyboard {
-                deadline = deadline.min(keyboard.deadline(&listed.lists.printed[..listed.count]));
+                deadline = deadline.min(keyboard.deadline(&listed.lists.printed[..listed.count], !starting(disk)));
             }
             if signals.has(BIT_CHANGED) {
                 deadline = 0;
@@ -561,7 +567,7 @@ impl Held<'_> {
                 if before.is_none() {
                     xhci.call(STATS, 0)?;
                 }
-                let bits = wait_until(self.alive, 0, clock()).unwrap_or(0);
+                let bits = wait_until(self.alive, !kbd::ALIVE_BIT, clock()).unwrap_or(0);
                 let spoke = bits & 1 != 0;
                 let watched = match disk {
                     Disk::Running(running) => Some(running.domain),
@@ -585,8 +591,11 @@ impl Held<'_> {
                     let _ = domain_end(saver.domain());
                 }
             }
+            // One program is started at a time: two would need more places
+            // than this program has (`docs/design-one-kernel.md` 4.2).
             if let Some(stick) = stick
                 && matches!(disk, Disk::None)
+                && !self.keyboard_starting()
                 && clock() >= bind_at
             {
                 if seen.is_none_or(|(generation, _)| generation != stick.generation) {
@@ -612,7 +621,7 @@ impl Held<'_> {
                     }
                     self.badge += 0x1000;
                     // What the test did was not watched.
-                    let _ = wait_until(self.alive, 0, clock());
+                    let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
                     beat_at = clock().saturating_add(BEAT_NS);
                 } else {
                     self.badge += 1;
@@ -663,7 +672,7 @@ impl Held<'_> {
                             disk::DISK_PORT
                         );
                         missed = 0;
-                        let _ = wait_until(self.alive, 0, clock());
+                        let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
                         beat_at = clock().saturating_add(BEAT_NS);
                         *disk = Disk::Starting(starting);
                     }
@@ -677,7 +686,7 @@ impl Held<'_> {
                         }
                         again = AGAIN_NS;
                         missed = 0;
-                        let _ = wait_until(self.alive, 0, clock());
+                        let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
                         beat_at = clock().saturating_add(BEAT_NS);
                         self.stick.ready(clock());
                         self.served(&running, seen.map_or(clock(), |(_, at)| at))?;
@@ -709,7 +718,7 @@ impl Held<'_> {
             }
             if let Some(keyboard) = &mut self.keyboard {
                 let records = &listed.lists.printed[..listed.count];
-                if keyboard.tick(self.boot, xhci, records, note, BIT_KEYBOARD)? {
+                if keyboard.tick(self.boot, xhci, records, note, BIT_KEYBOARD, !starting(disk))? {
                     self.off |= 1 << (keyboard.port() - 1);
                 }
             }
@@ -722,6 +731,10 @@ impl Held<'_> {
                 test.tick(&Where { xhci, xhci_domain: domain, disk, memory: self.memory })?;
             }
         }
+    }
+
+    fn keyboard_starting(&self) -> bool {
+        self.keyboard.as_ref().is_some_and(KeyboardPort::starting)
     }
 
     /// A stick is served: says so, and uses it.
