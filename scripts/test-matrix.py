@@ -4297,6 +4297,10 @@ def run_crash(machine, name, log, timeout):
 MID_REQUEST = re.compile(r"^files: restart \d+: the session was lost in (?:atomic-)?(?:write|commit) |"
                          r"^files: restart \d+: in flight: landed, unanswered", re.MULTILINE)
 RESTART_SWEEP = 3
+# So many seeds more, one at a time, if no end of the driver has landed in a
+# write yet: where an end lands is chance, and most land in a flush.
+RESTART_SWEEP_MORE = 4
+WRITES = {"a write", "half a batch"}
 
 
 def run_restart(machine, name, log, timeout):
@@ -4307,7 +4311,11 @@ def run_restart(machine, name, log, timeout):
     texts, problems, mid = [], [], 0
     driver_mid, driver_in = 0, []
     stale = machine["stale"]
-    for i in range(1 if stale or machine.get("stuck") else RESTART_SWEEP):
+    # A line that has to reach a write, by its check below.
+    seeks_write = machine.get("driver") and not stale and not machine.get("stuck")
+    for i in range(1 if stale or machine.get("stuck") else RESTART_SWEEP + (RESTART_SWEEP_MORE if seeks_write else 0)):
+        if i >= RESTART_SWEEP and WRITES & set(driver_in):
+            break
         seed = (machine["seed"] + i) & 0xffff_ffff
         text, found = run_restart_once(machine, name, log, timeout, seed)
         texts.append(text)
@@ -4321,7 +4329,7 @@ def run_restart(machine, name, log, timeout):
         # A client that keeps its session capability of the file service
         # across a restart of the driver, and calls through it. (With a rewire
         # the session is kept on purpose: the whole run is that test.)
-        seed = (machine["seed"] + RESTART_SWEEP) & 0xffff_ffff
+        seed = (machine["seed"] + RESTART_SWEEP + RESTART_SWEEP_MORE) & 0xffff_ffff
         text, found = run_restart_once(dict(machine, stale=True), name, log, timeout, seed)
         texts.append(text)
         problems += [f"stale, seed {seed}: {p}" for p in found]
@@ -4337,8 +4345,7 @@ def run_restart(machine, name, log, timeout):
         texts.append(f"===== ends of the driver under a request: {under['request']}, under a checkpoint: {under['checkpoint']} =====\n")
     elif not stale and not problems and mid == 0:
         problems.append("no kill of the sweep landed among a request: the harness does not reach them")
-    if machine.get("driver") and not stale and not machine.get("stuck") and not problems \
-            and not {"a write", "half a batch"} & set(driver_in):
+    if seeks_write and not problems and not WRITES & set(driver_in):
         problems.append(f"no end of the driver of the sweep landed in a write, only in: {', '.join(driver_in)}")
     return "".join(texts) + (f"===== {mid} kills among a request, {driver_mid} of the driver mid write or flush"
                              f" (in: {', '.join(driver_in) or 'none'}) =====\n"), problems
