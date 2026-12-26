@@ -10,6 +10,8 @@
 //! * [`rule`]: whether a PCI function may be handed out, and with what mark.
 //! * [`share`]: the group of a function that shares one, whether one of its
 //!   members may be handed out, and how the others are held off.
+//! * [`ports`]: whether an endpoint behind a root port that is one of several
+//!   functions may be handed out, and how the other ports are kept from it.
 //! * [`report`]: all of the above as text, for a machine nothing is known of
 //!   (docs/design-nvme.md section 7). It only reads.
 //!
@@ -24,6 +26,7 @@
 
 pub mod config;
 pub mod dmar;
+pub mod ports;
 pub mod report;
 pub mod rule;
 pub mod share;

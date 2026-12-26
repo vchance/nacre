@@ -1203,3 +1203,11 @@ fn a_silent_owner_does_not_mark_the_group_at_anothers_claim() {
     assert_eq!(other.claim(&mut s, &mut state), Err(Refusal::Changed));
     assert_eq!(state, State::Marked);
 }
+
+#[test]
+fn a_card_on_a_bus_two_bridges_claim_is_not_shared() {
+    let mut s = card(&[NET, XHCI]);
+    s.root_port(at(0, 0x1e, 0), 2, ACS_ALL, false);
+    s.set(at(0, 0x1e, 0), 0x18, 0x0001_0100);
+    assert_eq!(Boot::new(&s, at(1, 0, 0)).answer(), today(Reason::BehindBridge));
+}

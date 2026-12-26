@@ -240,7 +240,8 @@ Read from configuration space at boot, and again at each claim and attach
 
 So a group has at most 8 members, besides the port. A port that forwards ARI may
 have functions 8 to 255 behind it: such a group of more than one is refused. A port that is itself one of several
-functions (`SHARED_PORT`) stays refused; stage G6 has a narrow case for it.
+functions (`SHARED_PORT`) stays refused; `docs/design-shared-ports.md` proposes
+when it need not.
 
 Of each member the kernel keeps its IDs, class and header type, where its MSI,
 MSI-X and ATS capabilities are, whether it has virtual functions on, and whether
@@ -610,7 +611,7 @@ Sizes are code + tests, in lines.
 | G3 | A laptop stick that claims `00:14.0`, holds the siblings off, reads the controller's fixed registers and lets go. No DMA | 150 + 60 | Shows that real siblings take the switches |
 | G4 | The experiment of 8.3 with the USB driver running | small | Evidence on the main assumption |
 | G5 | Model (c): two members, two programs. Not decided to build | 120 + 200 | USB and Wi-Fi together, once there is Wi-Fi |
-| G6 | No holding off where ACS does it: every function of a card has the capability, and its redirects are on or declared absent, behind a port with ACS. And a port that shares its device with *empty* ports, which are held off: the card reader | 150 + 250 | Narrower than sharing; helps server cards |
+| G6 | No holding off where ACS does it: every function of a card has the capability, and its redirects are on or declared absent, behind a port with ACS. Ports that share a device with other ports, the card reader's among them, have a design of their own: `docs/design-shared-ports.md` | 100 + 150 | Narrower than sharing; helps server cards |
 
 ### 9.1 What G2 needs
 

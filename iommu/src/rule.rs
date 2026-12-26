@@ -21,7 +21,8 @@
 //! nothing cannot be found.
 //!
 //! Handing out one function of a shared group, with the others held off, is
-//! [`crate::share`], which the kernel does not use yet.
+//! [`crate::share`]; handing out behind a root port that shares its device is
+//! [`crate::ports`]. The kernel uses neither yet.
 //!
 //! Anything else, a switch, a bridge with other functions, a second function
 //! behind the port, a port whose kind or buses the kernel cannot read, or a
@@ -112,11 +113,72 @@ const ACS: u16 = 0x0d;
 
 /// A bridge's ACS capability: where it is, and its capability and control
 /// registers as one word (control in the high half), as read at boot or as
-/// [`isolate`] left them.
+/// [`isolate`] left them. `word` is all ones if they could not be read, or do
+/// not look as `layout` says they must: then nothing is written there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Acs {
     pub offset: u16,
     pub word: u32,
+    pub layout: Layout,
+}
+
+/// Where the ACS capability and control registers are, from the capability's
+/// offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    /// As PCIe has it: two halves of the word at 4.
+    #[default]
+    Standard,
+    /// The root ports of Intel's 100 and 200 series chipsets
+    /// ([`intel_pch`]): a word each, capability at 4, control at 8.
+    IntelPch,
+}
+
+/// Whether a root port of these IDs lays ACS out as [`Layout::IntelPch`].
+/// The list is closed: nothing is written at another offset than the
+/// standard's in a device not named here (docs/design-shared-ports.md 3.4).
+pub(crate) fn intel_pch(vendor: u16, device: u16) -> bool {
+    vendor == 0x8086
+        && matches!(
+            device,
+            // 100 series and C230 series, root ports 1 to 16 and 17 to 20.
+            0xa110..=0xa11f | 0xa167..=0xa16a
+            // 200 series, root ports 1 to 16 and 17 to 24.
+            | 0xa290..=0xa29f | 0xa2e7..=0xa2ee
+            // The mobile parts of that time (Sunrise Point-LP).
+            | 0x9d10..=0x9d1b
+        )
+}
+
+/// The capability and control of the ACS capability at `offset` of `at`, as
+/// one word, control in the high half; all ones if they cannot be read.
+///
+/// The [`Layout::IntelPch`] registers are believed only if they look like
+/// that: room for both, no other capability starting in them, nothing in the
+/// high half of the capability word (where the standard has its control
+/// register), no reserved capability bit, no egress vector without egress
+/// control, and no control bit that the capability does not offer. Else all
+/// ones.
+pub(crate) fn acs_word(config: &impl ConfigRead, at: Address, offset: u16, layout: Layout) -> u32 {
+    let last = match layout {
+        Layout::Standard => 0x1000 - 8,
+        Layout::IntelPch => 0x1000 - 12,
+    };
+    if offset > last {
+        return u32::MAX;
+    }
+    if layout == Layout::Standard {
+        return config.read(at, offset + 4);
+    }
+    let header = config.read(at, offset);
+    let next = (header >> 20) as u16 & !3;
+    let capability = config.read(at, offset + 4);
+    let control = config.read(at, offset + 8);
+    let looks = !(offset + 4..offset + 12).contains(&next)
+        && capability & 0xffff_0080 == 0
+        && (capability & 1 << 5 != 0 || capability & 0xff00 == 0)
+        && control & !(capability & 0x7f) == 0;
+    if looks { capability | control << 16 } else { u32::MAX }
 }
 
 /// What the kernel read of a function at boot, and what became of it. All but
@@ -162,12 +224,19 @@ pub fn port(config: &impl ConfigRead, bridge: &Function) -> Port {
             slot == u32::MAX || slot & 1 << 6 != 0
         }
     });
+    let root = express.is_some_and(|e| e.port == PortType::RootPort);
+    let layout = if root && intel_pch(bridge.vendor, bridge.device) {
+        Layout::IntelPch
+    } else {
+        Layout::Standard
+    };
     let acs = extended_capabilities(config, bridge).find(|cap| cap.id == ACS).map(|cap| Acs {
         offset: cap.offset,
-        word: config.read(at, cap.offset + 4),
+        word: acs_word(config, at, cap.offset, layout),
+        layout,
     });
     Port {
-        root: express.is_some_and(|e| e.port == PortType::RootPort),
+        root,
         hidden: hidden(config, bridge),
         siblings,
         hot_plug,
@@ -336,20 +405,11 @@ pub fn isolate(config: &mut impl ConfigWrite, port: &Function, endpoint: &Functi
     let at = port.address;
     let mut took = true;
     if let Some(acs) = &mut snapshot.acs {
-        let register = acs.offset + 4;
         // As read just now by `unchanged`.
-        let word = acs.word;
-        if word == u32::MAX {
+        if acs.word == u32::MAX {
             return false;
         }
-        let want = word as u16 & ACS_ISOLATE;
-        // The low half, the capability register, is read-only and written as
-        // it reads. The control half is written whole: what firmware set
-        // beyond `want` goes.
-        let wanted = word & 0xffff | u32::from(want) << 16;
-        config.write(at, register, wanted);
-        acs.word = config.read(at, register);
-        took &= acs.word == wanted;
+        took &= write_acs(config, at, acs);
     }
     // The high half is the status register, whose bits are cleared by writing
     // ones: zeros leave it alone.
@@ -361,6 +421,23 @@ pub fn isolate(config: &mut impl ConfigWrite, port: &Function, endpoint: &Functi
     took &= config.read(at, 4) & 6 == 6;
     snapshot.isolated = took;
     took
+}
+
+/// Writes the ACS control of the port at `at` to the bits of [`ACS_ISOLATE`]
+/// that `acs.word`, just read and not all ones, says it has, and reads it
+/// back into `acs.word`. `false` if it did not take.
+pub(crate) fn write_acs(config: &mut impl ConfigWrite, at: Address, acs: &mut Acs) -> bool {
+    let want = acs.word as u16 & ACS_ISOLATE;
+    // The control register is written whole: what firmware set beyond `want`
+    // goes. In the standard layout the low half of its word, the capability
+    // register, is read-only and written as it reads.
+    let wanted = acs.word & 0xffff | u32::from(want) << 16;
+    match acs.layout {
+        Layout::Standard => config.write(at, acs.offset + 4, wanted),
+        Layout::IntelPch => config.write(at, acs.offset + 8, u32::from(want)),
+    }
+    acs.word = acs_word(config, at, acs.offset, acs.layout);
+    acs.word == wanted
 }
 
 /// The functions the kernel found at boot, as the rule needs them.
@@ -407,9 +484,23 @@ pub fn bridge(tree: &impl Tree, at: Address) -> Option<(u8, u8)> {
     }
 }
 
+/// Whether `bus` is in the range of a bridge of the segment other than the
+/// root port `port`. The port is on a root bus, so no bridge is above it: the
+/// bus numbers contradict each other, and where a request for that bus goes is
+/// not known.
+pub(crate) fn overlapped(tree: &impl Tree, port: Address, bus: u8) -> bool {
+    tree.functions().any(|f| {
+        f.address != port
+            && f.address.segment() == port.segment()
+            && matches!(f.header, Header::Bridge { secondary, subordinate } if (secondary..=subordinate).contains(&bus))
+    })
+}
+
 /// For an endpoint behind the bridge at `parent`: `Ok` if its group is
 /// proved to be that bridge, a root port, and itself.
-fn behind_root_port(function: &Function, parent: Address, config: &Config, tree: &impl Tree) -> Result<(), Reason> {
+/// With `beside`, a port that shares its device is not refused for that: the
+/// caller judges the others ([`crate::ports`]).
+fn behind_root_port(function: &Function, parent: Address, config: &Config, tree: &impl Tree, beside: bool) -> Result<(), Reason> {
     let port = find(tree, parent).ok_or(Reason::BehindBridge)?;
     let Header::Bridge { secondary, subordinate } = port.header else {
         return Err(Reason::BehindBridge);
@@ -422,10 +513,11 @@ fn behind_root_port(function: &Function, parent: Address, config: &Config, tree:
         || port.address.segment() != function.address.segment()
         || function.address.bus() != secondary
         || subordinate != secondary
+        || overlapped(tree, parent, secondary)
     {
         return Err(Reason::BehindBridge);
     }
-    if !alone(tree, parent) {
+    if !beside && !alone(tree, parent) {
         return Err(Reason::SharedPort);
     }
     let segment = function.address.segment();
@@ -452,6 +544,11 @@ fn behind_root_port(function: &Function, parent: Address, config: &Config, tree:
 
 /// The rule.
 pub fn verdict(function: &Function, machine: Machine, config: &Config, tree: &impl Tree) -> Verdict {
+    judge(function, machine, config, tree, false)
+}
+
+/// The rule, with `beside` as [`behind_root_port`] takes it.
+pub(crate) fn judge(function: &Function, machine: Machine, config: &Config, tree: &impl Tree, beside: bool) -> Verdict {
     if !matches!(function.header, Header::Endpoint { .. }) {
         return Verdict::Refused(Reason::NotEndpoint);
     }
@@ -460,7 +557,7 @@ pub fn verdict(function: &Function, machine: Machine, config: &Config, tree: &im
         return Verdict::Refused(Reason::HostBridge);
     }
     if let Some(parent) = function.parent
-        && let Err(reason) = behind_root_port(function, parent, config, tree)
+        && let Err(reason) = behind_root_port(function, parent, config, tree, beside)
     {
         return Verdict::Refused(reason);
     }

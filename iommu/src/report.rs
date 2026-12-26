@@ -15,7 +15,7 @@ use pci::{
 
 use crate::config::Config;
 use crate::dmar::{Cover, Dmar, Scope, ScopeKind, UNITS};
-use crate::rule::{self, Machine, Port, Tree, Verdict};
+use crate::rule::{self, Layout, Machine, Port, Tree, Verdict};
 use crate::vtd::{Caps, Refusal};
 
 /// The most functions listed.
@@ -107,11 +107,22 @@ fn yes(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
 }
 
-/// ACS capability and control, if the function has them.
-fn acs(config: &impl ConfigRead, function: &Function) -> Option<(u16, u16)> {
+/// ACS capability and control, if the function has them, where the kernel
+/// would read them ([`rule::port`]). `Err` with the two words at 4 and 8 if
+/// they do not look as a port of its IDs has them.
+fn acs(config: &impl ConfigRead, function: &Function) -> Option<Result<(u16, u16), (u32, u32)>> {
     let cap = extended_capabilities(config, function).find(|cap| cap.id == ACS)?;
-    let word = config.read(function.address, cap.offset + 4);
-    Some((word as u16, (word >> 16) as u16))
+    let at = function.address;
+    let layout = match port(config, function) {
+        Some(PortType::RootPort) if rule::intel_pch(function.vendor, function.device) => Layout::IntelPch,
+        _ => Layout::Standard,
+    };
+    let word = rule::acs_word(config, at, cap.offset, layout);
+    Some(if word == u32::MAX && cap.offset <= 0xff4 {
+        Err((config.read(at, cap.offset + 4), config.read(at, cap.offset + 8)))
+    } else {
+        Ok((word as u16, (word >> 16) as u16))
+    })
 }
 
 /// The names of the ACS bits set.
@@ -334,8 +345,12 @@ pub fn write<C: ConfigRead>(out: &mut impl Write, input: &Input<C>) -> fmt::Resu
                 writeln!(out, "    MSI-X: {} vectors, table BAR{} + {:#x}", m.vectors, m.table.0, m.table.1)?;
             }
         }
-        if let Some((capability, control)) = acs(input.config, function) {
-            writeln!(out, "    ACS: capability{}; control{}", Bits(capability), Bits(control))?;
+        match acs(input.config, function) {
+            Some(Ok((capability, control))) => {
+                writeln!(out, "    ACS: capability{}; control{}", Bits(capability), Bits(control))?
+            }
+            Some(Err((four, eight))) => writeln!(out, "    ACS: not as expected: {four:#010x} {eight:#010x}")?,
+            None => {}
         }
         for (n, bar) in read_bars(input.config, function).iter().enumerate() {
             let Some(bar) = bar else { continue };
@@ -433,8 +448,11 @@ fn summary<C: ConfigRead>(
                     writeln!(out, "  which is itself behind a bridge: deeper than a root port")?;
                 }
                 match acs(input.config, p) {
-                    Some((capability, control)) => {
+                    Some(Ok((capability, control))) => {
                         writeln!(out, "  port ACS: capability{}; control{}", Bits(capability), Bits(control))?
+                    }
+                    Some(Err((four, eight))) => {
+                        writeln!(out, "  port ACS: not as expected: {four:#010x} {eight:#010x}")?
                     }
                     None => writeln!(out, "  port ACS: none")?,
                 }
