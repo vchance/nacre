@@ -652,12 +652,18 @@ fn a_change_behind_a_port_refuses_that_port_alone() {
         assert_eq!(boot.attach(&s, e(1)), PORT_REFUSED, "{what}");
         assert_eq!(boot.attach(&s, e(0)), Ok(()), "{what}");
     }
-    // Before the first claim of all, it is the device's.
+    // Before the first claim of all, seen before anything is written: the
+    // same, and another function's claim is the first.
     let mut s = pair(ACS_ALL, ACS_ALL);
     let mut boot = Boot::new(&s);
-    s.set(e(0), 0, 0x0999_1234);
-    assert_eq!(boot.claim(&mut s, e(0)), PORT_REFUSED);
+    s.set(e(1), 0, u32::MAX);
+    assert_eq!(boot.claim(&mut s, e(1)), PORT_REFUSED);
     assert!(s.writes.is_empty());
+    assert_eq!(boot.device.state(), State::Free);
+    assert_eq!(boot.answer(e(1)), refused(Reason::PortRefused));
+    assert_eq!(boot.claim(&mut s, e(0)), Ok(()));
+    assert_eq!(boot.attach(&s, e(0)), Ok(()));
+    assert_eq!(boot.claim(&mut s, e(1)), PORT_REFUSED);
 }
 
 #[test]

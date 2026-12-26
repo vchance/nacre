@@ -392,7 +392,7 @@ marked), `verdict`, `claim`, `attach`, `context_buses`. Where it differs from th
 | 6.1, `rule.rs` | `rule::verdict` answers as before; `ports::verdict` is asked beside it, as `share::verdict` is | the kernel cannot hand out behind a shared port by accident, with siblings unset |
 | 6.1, `share.rs` | unchanged: **a function of a multi-function card behind a shared port stays `SHARED_PORT`** | G1 with sibling ports needs both claims in one. Not built |
 | 6.2, a change after a claim | a change of a **port** (IDs, class, header, buses, BARs, ACS, bus mastering, a function come or gone) marks the device. A change of a **function**, or of whether its own port forwards, refuses that port alone | what is behind a port that isolates cannot hurt the others, which is why it is not compared |
-| 6.2, first claim | any failure refuses the whole device (`PORT_REFUSED`), also one of the function claimed | nothing is in use yet |
+| 6.2, first claim | a changed port, or any failure once something is written, refuses the whole device (`PORT_REFUSED`). A function that does not read as at boot, seen before the first write, refuses its port alone and the device stays free | a dead card claimed first must not take the disk with it |
 | 4.1 row 6 | a closed sibling with a function on its secondary bus that the walk did not list is refused. On deeper buses unlisted functions are not asked | |
 | 6.4, the report | the port devices are **not** in the hardware report | still to do; decision 3 waits for it |
 

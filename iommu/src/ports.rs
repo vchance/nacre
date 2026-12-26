@@ -381,7 +381,9 @@ pub fn verdict(
 /// The first claim of the device: all of it is compared with boot, then every
 /// other port is made safe, then the function's own port is set
 /// ([`rule::isolate`]), and all is read back. So the own port never forwards
-/// beside an open one. A failure refuses the whole device for the boot.
+/// beside an open one. A port that changed, or a failure once anything is
+/// written, refuses the whole device for the boot; a function that does not
+/// read as at boot, seen before that, refuses its port alone.
 ///
 /// A later claim compares, and writes only to the function's own port if no
 /// claim has set it up to forward. A change of the ports marks the device; a
@@ -405,9 +407,16 @@ pub fn claim(
     };
     let refused = Err(Refusal::Rule(Reason::PortRefused));
     if device.state == State::Free {
-        let took = device.intact(config)
-            && device.own_holds(config, tree, function)
-            && device.secure(config, own)
+        if !device.intact(config) {
+            device.state = State::Refused;
+            return refused;
+        }
+        // Nothing is written yet: what is wrong with this function or its
+        // port is theirs alone, and the next claim is the first again.
+        if !device.own_holds(config, tree, function) {
+            return refused;
+        }
+        let took = device.secure(config, own)
             && device.intact(config)
             && device.isolate(config, tree, function)
             && device.intact(config);
