@@ -109,7 +109,8 @@ def self_test():
     laptop, matrix = load("laptop", "laptop-stick.py"), load("matrix", "test-matrix.py")
     with tempfile.TemporaryDirectory() as work:
         kernel = os.path.join(work, "kernel.efi")
-        for mark in (None, *matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK):
+        stop = matrix.USB_STOPPED.encode()
+        for mark in (None, *matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, stop):
             with open(kernel, "wb") as f:
                 f.write(b"MZ" + bytes(100) + (mark or b"a kernel that reads") + bytes(100))
             try:
@@ -118,7 +119,7 @@ def self_test():
             except SystemExit:
                 refused = True
             assert refused == (mark is not None), mark
-    print("ok: a USB report stick is refused with either write mark in it, and only then")
+    print("ok: a USB report stick is refused with a write mark or the test's stop in it, and only then")
     return 0
 
 

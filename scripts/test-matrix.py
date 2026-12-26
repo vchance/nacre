@@ -3300,6 +3300,12 @@ def run_usb_look(machine, name, log, timeout):
                 if re.search(r"claimed|a disk of", report):
                     problems.append("a controller was taken with usb=off")
             problems += [f"no '{w}' in the report" for w in wanted if w not in report]
+            # The switch lines have a part of their own, ahead of the other
+            # `pci` lines, whose room they would otherwise be last for.
+            if what in ("gpt", "short", "shared"):
+                others = report.find("== the kernel's lines about PCI")
+                if not 0 <= report.rfind("pci usb-switches") < others:
+                    problems.append("the switch lines do not stand first, by themselves")
             if re.search(r"SECRET|serial number [0-9]", report):
                 problems.append("the report names a file or a serial number")
             if what == "short" and "usb report: SHORTENED to" not in text:
