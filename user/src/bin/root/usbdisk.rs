@@ -192,18 +192,18 @@ pub(super) fn open(to: u64, pages: u64, buffer: u64) -> u32 {
 
 /// The record of the stick on [`DISK_PORT`] that is in the list now.
 pub(super) fn stick(xhci: &Xhci) -> Result<Option<Record>, &'static str> {
-    storage_on(xhci, |port| port == DISK_PORT)
+    storage_on(xhci, |place| place == u32::from(DISK_PORT))
 }
 
 /// The first stick in the list on a port that `wanted` takes.
-fn storage_on(xhci: &Xhci, wanted: impl Fn(u8) -> bool) -> Result<Option<Record>, &'static str> {
+fn storage_on(xhci: &Xhci, wanted: impl Fn(u32) -> bool) -> Result<Option<Record>, &'static str> {
     for n in 0..super::RECORDS as u64 {
         let answered = xhci.call(LIST, n)?;
         if answered.label != OK {
             break;
         }
         let record = Record::from_words(answered.words);
-        if wanted(record.port) && record.verdict == verdict::STORAGE {
+        if wanted(record.place()) && record.verdict == verdict::STORAGE {
             return Ok(Some(record));
         }
     }
@@ -268,7 +268,7 @@ pub(super) fn begin(
     flags: u64,
     others: Clients,
 ) -> Result<Begun, &'static str> {
-    let device = u64::from(record.port) | u64::from(record.generation) << 32;
+    let device = u64::from(record.place()) | u64::from(record.generation) << 32;
     let answered = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
     let place = match answered.label {
         OK => place_of(answered.words[0])?,
@@ -852,7 +852,7 @@ fn ring_at(memory: u64, at: usize) -> Result<ring::Region, &'static str> {
 impl Raw {
     /// `BIND`s `record`'s interface and lays out a ring; nothing is attached.
     fn bind(xhci: &Xhci, record: &Record, badge: u64) -> Result<(Raw, usize), &'static str> {
-        let device = u64::from(record.port) | u64::from(record.generation) << 32;
+        let device = u64::from(record.place()) | u64::from(record.generation) << 32;
         let bound = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
         expect(bound.label == OK, "xhci refused the BIND")?;
         let place = place_of(bound.words[0])?;
@@ -909,7 +909,7 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
 }
 
 fn wrong(raw: &mut Raw, xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str> {
-    let device = u64::from(record.port) | u64::from(record.generation) << 32;
+    let device = u64::from(record.place()) | u64::from(record.generation) << 32;
     let twice = xhci.call3(BIND, [badge + 1, device, u64::from(record.interface)])?;
     expect(twice.label == BAD, "one interface was bound twice")?;
     let large = allocate(abi::dma::WINDOW_PAGES + 1).map_err(|_| "no memory")?;
@@ -940,7 +940,7 @@ fn wrong(raw: &mut Raw, xhci: &Xhci, record: &Record, badge: u64) -> Result<(), 
 /// transfer under way: a bulk read that nothing was asked of, which pends.
 /// Nothing but that is sent to that stick.
 pub(super) fn second_session(xhci: &Xhci, badge: u64) -> Result<Option<Raw>, &'static str> {
-    let Some(record) = storage_on(xhci, |port| port != DISK_PORT)? else {
+    let Some(record) = storage_on(xhci, |place| place != u32::from(DISK_PORT))? else {
         return Ok(None);
     };
     let (mut raw, _) = Raw::bind(xhci, &record, badge)?;

@@ -237,7 +237,7 @@ pub fn serve(boot: &Boot, function: u64, memory: u64, pages: usize, console: Opt
     let options = nacre_usb::options::parse(boot.image("options"));
     #[cfg_attr(not(feature = "usb-crash-test"), allow(unused_mut))]
     let mut keyboard = match (options.keyboard, console) {
-        (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port, console)?),
+        (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port.word(), console)?),
         (Err(refused), _) => {
             println!("root: usb: {}", refused.sentence());
             None
@@ -386,7 +386,7 @@ impl List<'_> {
         for n in 0..self.count {
             let old = Record::from_words(self.lists.printed[n]);
             if first(&self.lists.printed, n) && !has(&self.lists.read[..count], old.generation) && self.line() {
-                println!("root: usb: port {} device {}: gone", old.port, old.generation);
+                println!("root: usb: port {} device {}: gone", old.path(), old.generation);
             }
         }
         for n in 0..count {
@@ -394,15 +394,15 @@ impl List<'_> {
             if !has(&self.lists.printed[..self.count], record.generation) && self.line() {
                 print(&record);
                 if record.verdict == verdict::STORAGE && !self.disks {
-                    println!("root: usb: port {}: a stick; this kernel serves none", record.port);
-                } else if record.verdict == verdict::STORAGE && record.port != disk::DISK_PORT {
-                    println!("root: usb: port {}: a stick on a port that is not named; never driven", record.port);
+                    println!("root: usb: port {}: a stick; this kernel serves none", record.path());
+                } else if record.verdict == verdict::STORAGE && record.place() != u32::from(disk::DISK_PORT) {
+                    println!("root: usb: port {}: a stick on a port that is not named; never driven", record.path());
                 }
                 if record.verdict == verdict::PORT_NOT_NAMED && self.typing {
                     println!(
                         "root: usb: port {0}: a keyboard or adapter on a port that is not named; it types nothing \
                          (usb-keyboard={0} in the boot options names a keyboard's port)",
-                        record.port
+                        record.path()
                     );
                 }
             }
@@ -442,7 +442,7 @@ fn print(r: &Record) {
     println!(
         "root: usb: port {} device {}: {speed} speed, {:04x}:{:04x} class {:02x}/{:02x}/{:02x} configuration {} \
          interface {}: {what} ({} descriptor faults)",
-        r.port, r.generation, r.vendor, r.product, r.class[0], r.class[1], r.class[2], r.configuration, r.interface,
+        r.path(), r.generation, r.vendor, r.product, r.class[0], r.class[1], r.class[2], r.configuration, r.interface,
         r.faults
     );
 }
