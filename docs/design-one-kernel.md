@@ -467,7 +467,8 @@ security rule made looser.** To be built after stage 4, which is changing `usbsu
 ### 10.1 Who holds what
 
 The root task makes one endpoint for the two supervisors, gives each its half and deletes its own, so that either
-end of it going is seen: `netroot`'s calls are answered "gone" once `usbroot`, the only receiver, has ended.
+end of it going is seen: `netroot`'s calls are answered "gone" once `usbroot`, the only receiver, has ended. A
+`usbroot` that cannot be started after `netroot` runs leaves the link gone at once: no adapter for this boot.
 
 | Program | Gets for this | Rights | Does not get |
 |---|---|---|---|
@@ -486,8 +487,7 @@ end of it going is seen: `netroot`'s calls are answered "gone" once `usbroot`, t
 | `usbnet` | `netroot` reaps it and reports it; `usbroot` unbinds and, after its back-off, offers a new session; at the limit the port is off. `net` stays, detached, and is told `REATTACH` to the next | Untouched |
 | `net` | As now: restarted by `netsup`'s policy, and attaches to the same `usbnet`, which saw the memory go and waits. With no adapter at that moment, it is started when there is one. Given up: `netroot` ends `usbnet`, says `LEAVE`, and ends | Untouched |
 | `xhci` | `usbroot` restarts it and names the port again. Its session and pools go with it, so `usbnet` ends or is ended. `netroot` is answered `NONE`, not counted; `net` stays; then `HERE`, `usbnet`, `REATTACH` | As today: started again |
-| `usbroot` itself | `netroot`'s calls are answered "gone"; it asks no more. `xhci` runs on, so `usbnet` keeps working until it ends by itself; then there is no adapter for this boot, and `net` stays, detached | As today (2.3) |
-| `usbroot` gives USB up | `xhci` is gone and `usbnet` cannot work. Before it ends, `usbroot` answers `NONE` to an `ASK` that comes within 2 s, and `netroot` ends `usbnet`. A `netroot` that was busy just sees "gone": `usbnet` is left with transfers nothing answers, and the network is dead for this boot with its link still said up | As today |
+| `usbroot` itself, or gives USB up | `netroot`'s calls are answered "gone"; it asks no more. While `xhci` lives `usbnet` keeps working until it ends by itself; `netroot` probes `xhci` once a second, and when it is gone ends `usbnet` and has `net` say the link is down (`docs/design-usb.md` 7.4). No adapter for the rest of the boot, and `net` stays, detached | As today (2.3) |
 | `netroot` | `usbnet` and `net` run on and serve while the adapter is there; nothing restarts either. `usbroot` is not told: the session stays bound until the adapter leaves | Untouched |
 
 `net` with no adapter in all these rows serves its clients as after a lost driver.
@@ -498,6 +498,8 @@ end of it going is seen: `netroot`'s calls are answered "gone" once `usbroot`, t
   those `start_shell` leaves out: the shell is given every image that is not named there.
 - **One network, chosen before the console starts**, as between the two card drivers: `usbnet`, `vnet` or `igb`,
   and the other two images are forgotten.
+- **A failed first start** of the network ends it as today. Waiting for an adapter is not one: with no card there
+  is no function and no BAR to hand over, and `netroot` starts `usbnet` and then `net` when one comes.
 - **`usb-net=` wins for that boot.** The owner named a port. The card is not claimed, so it stays as the firmware
   left it and switches off nothing in its group; the log says
   `root: usb-net= names a port: the network card is not used`. No adapter there: no network until one is plugged
@@ -520,14 +522,15 @@ which ends every session.
 | Domains (16) | 15 with two programs of the shell's (13 before the stick's two) | 15: `usbnet` takes the card driver's place |
 | `xhci` sessions (3) | 2 | **3: full** |
 | Root's places (32), fewest free | 1 | 1. The link endpoint is one more only between `netroot`'s start and `usbroot`'s, where the counts are one below the tightest. Of three network images two are forgotten before the console |
-| `usbroot`'s places (32), fewest free | 1 | **0, by count.** The link endpoint is one. The two capabilities of `HERE` are made and moved while no driver is starting, where more than two are free |
+| `usbroot`'s places (32), fewest free | 1 | 1, by count: the link endpoint is one more, and its own doorbell to `xhci` one less. `HERE` needs two free, also with an empty reader waiting: to be measured |
 | `netroot`'s places | Not counted here | No function or BAR; the link, a report endpoint, two for the session. No trouble expected; to be measured |
 | Pages | `netroot` 3 072, `xhci` 2 560 | Unchanged: `usbnet` in the card driver's 1 024, its session among the three `xhci` has pages for |
 
-`usbroot` fits with nothing spare, and the count is an estimate (4.2). It is measured first. If it does not fit,
-the smallest thing that makes room is one line with no change outside `usbroot`: it keeps `xhci`'s notification and
-not also its own doorbell to it, deriving that for the length of each call, none of which it makes while it starts
-a program.
+A create or derive that fails ends USB, the keyboard with it, so no place may be counted on that is not there.
+From the outset `usbroot` keeps `xhci`'s notification and not also a doorbell of its own, deriving one for the
+length of each call, and it answers the link with the reply object its drivers' reports already have. The count
+is an estimate (4.2) and is measured first, also with an empty card reader waiting, when a driver stays
+"starting" for as long as the reader is empty.
 
 ### 10.5 Boots
 
@@ -541,4 +544,9 @@ and its link cannot be taken down there). Each checks the capture of the adapter
 | `x86-full-usbnet-pull` | Nothing plugged at boot: a network command says there is no adapter. Plugged in: it works. Pulled during a fetch: the fetch fails, `net` is not restarted; put back: rewired, a fetch works. Six pulls do not turn the port off. Put back with another MAC: the cascade, said |
 | `x86-full-usbnet-kill` | `full-crash`: `xhci`, `usbnet` and `net` each ended during a fetch, and the next fetch works; `usbnet` ended until the port is off, said, and the keyboard still types |
 | `x86-full-usbnet-hub` | The adapter behind a hub, named by its path, with the keyboard and a stick beside it: fetch, `stick`, typing; the hub pulled and put back |
-| `x86-full-usbnet-ends` | `usbroot` ended: the network goes on. In another boot `netroot` ended: keyboard and stick go on |
+| `x86-full-usbnet-ends` | `usbroot` ended: the network goes on; then `xhci` ended: the link is said down, no adapter. In another boot `netroot` ended: keyboard and stick go on. In another USB given up during a fetch |
+| `x86-full-usbnet-reader` | An empty card reader from the start, with the adapter: the network comes up. Then with keyboard and stick too, where `usbroot` has fewest places |
+| `x86-full-usbnet-lost` | `usbroot` held more than 5 s in the bind: the `HERE` is not received, the session is unbound, the next offer works |
+| `x86-full-usbnet-macs` | More than five changes of MAC in ten minutes: the network still works |
+| `x86-full-usbnet-off` | The port turned off, then a new connection: it works. Another boot with `net` given up: `LEAVE` is sent, keyboard and stick go on |
+| `x86-full-usbnet-said` | `usb-net=` not a path, given twice and differing, or with `usb=off`: the card is used and the log says why |

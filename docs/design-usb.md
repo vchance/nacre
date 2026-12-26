@@ -778,20 +778,27 @@ off before the first look begins its time as an empty one (6.4) at that look, no
 what, what each end does, the choice of network, room and boots are in `docs/design-one-kernel.md` 10. Here is
 what crosses between the two supervisors, and what each owes `xhci` and `usbnet`.
 
-One endpoint, one direction. `netroot` calls, `usbroot` receives and answers at once. Neither waits for the other
-without a limit:
+One endpoint, one direction. `netroot` calls, `usbroot` receives. Neither waits for the other without a limit:
 
 - `netroot` asks every second, and when `usbnet` has ended; its call has a deadline of 5 s.
 - `usbroot` looks at the endpoint with a receive that does not wait, at least every 250 ms, and takes one call a
-  look. It makes no call to `netroot` and holds none of its calls. While one of its own drivers is starting it
-  answers `LATER`.
+  look. It makes no call to `netroot`. It answers with the reply object it has for its drivers' reports, so it
+  answers one call before it takes the next.
+- **The answer is not always at once.** A `HERE` first calls `xhci` (2 s each, repeated once), and reaping a
+  driver can take 10 s, so `netroot`'s 5 s can have passed. If the reply fails (`GONE`, `REFUSED`), `usbroot`
+  deletes both capabilities and does `UNBIND`, and nothing is counted. An `ASK` that names no session, or an
+  older one, while a session is current means the same; it is answered `LATER` until a new `BIND` works.
+- **`LATER` is for a new offer only**, and only while the keyboard driver starts or a disk driver starts that is
+  not waiting on an empty card reader. An empty reader can wait for the whole boot (its deadline is never), and
+  must not hold the network back. An `ASK` that names the current session is answered `SAME`, and reports are
+  taken, during a start too.
 - A report is sent again until it is answered. `usbroot` acts on a session once: a report of a session that is
   not the current one is ignored.
 
 | `netroot` says (`ADAPTER`: a word of what, a word of the session) | |
 |---|---|
 | `ASK` | Nothing to report |
-| `READY` | The session's `usbnet` has started: the back-off starts over |
+| `READY` | The session's `usbnet` has started: `Stick::ready(now)`. The record is clean only after the healthy time (60 s) |
 | `COUNT` | It ended: one failure ("What counts") |
 | `FREE` | It ended and is not counted |
 | `LEAVE` | The network is given up: `UNBIND`, and offer nothing more this boot |
@@ -813,6 +820,9 @@ without a limit:
   its connection, which the next does not inherit), and the session is then not current, so `netroot`'s report
   of it changes nothing. `xhci` keeps the old session's place until its memory is gone: with a keyboard and a
   stick a new `BIND` is answered `FULL` until then, which is "later".
+- **A device that reconnects by itself** is a new connection each time and starts clean: no limit of failures is
+  reached. What bounds it is the rate: `netroot` asks once a second and starts `usbnet` at most once a second,
+  `xhci` settles a connection before it lists it, and `BIND` is `FULL` while old sessions' places are held.
 - **`PORT_OFF`** is `usbroot`'s, at the limit. DMA faults while a session was bound count against the adapter as
   against a stick.
 - **Who is wrong.** A `netroot` that lies can use this one adapter as `usbnet` may, ring `xhci`'s bell, and get
@@ -835,11 +845,24 @@ without a limit:
 - `netroot` ends `usbnet` with no `SHUTDOWN`: it holds no device and no DMA space, and `SHUTDOWN` is taken only
   while it waits for a stack. It ends it when the adapter is `NONE` or `OFF`, since a `usbnet` that waits for a
   stack does not notice.
+- **When the link to `usbroot` is gone**, nobody will say `NONE`. `netroot` keeps its own copy of the badged
+  endpoint while `usbnet` runs, and once a second makes a `CALL` on it with a deadline of 0, which delivers
+  nothing: `TIMED_OUT` says `xhci` lives (it alone holds `RECEIVE`, and a closed endpoint is looked at before the
+  deadline). Anything else: `netroot` ends `usbnet`, tells `net` the link is down, and there is no adapter for
+  this boot. The doorbell says nothing here: `usbroot` made it.
+- **With no card**, `netsup` starts with no function and no BAR (`Hardware` and the hello to `netroot` have both
+  now), and a start that waits for an adapter is not a failed one. While there is no `net` yet, `netroot` answers
+  its clients "no adapter", with the port it waits for, also during its own waits (the 25 s for `READY`). The
+  shell's network command says which port.
+- **Another MAC, or a `REATTACH` refused,** restarts `net` through `nacre_supervise` without counting against it:
+  one can replug adapters for ever.
 
 **`usbroot` and `xhci`.** If `usb-net=` names a path: `NET_FOLLOWS` in the argument, then `NAME_NET` with
 `PortPath::word`, before the `PORT_OFF` calls and the first `LIST`, in every instance. `NAME_NET` answered `BAD`:
 said, and not tried again for this instance; sticks and keyboards go on. A `LIST` during the hold is empty and
-says nothing. An adapter is the record with an `Ecm` or `Ncm` interface on that path, `Bound`.
+says nothing. An adapter is the record with an `Ecm` or `Ncm` interface on that path, `Bound`. On that path no
+storage interface is bound (the port was named for a network adapter), so a configuration with storage that
+comes before the adapter's does not hide it.
 
 **Keyboard**: HID boot protocol only: 8-byte reports, no report descriptor parser. `usbkbd` compares two
 reports, makes press and release codes, and repeats a held key itself. Keyboards without the boot interface are
