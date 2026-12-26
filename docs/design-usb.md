@@ -876,7 +876,7 @@ way out for that (branch `diag/shootdown-both`, `ce5b2a5`: the report kept in re
 restart) would be worth taking over only if the laptop says `NOT SAVED (too little free variable storage)`: it
 rests on the firmware leaving memory alone, which no test here can show, and it is not built.
 
-Boot lines (daily): `x86-usb-report-gpt`, `-nec`, `-floppy` (two sticks), `-empty` (4096-byte blocks), `-none`,
+Boot lines (daily): `x86-usb-report-gpt`, `-shared` (its device's other function is held off), `-nec`, `-floppy` (two sticks), `-empty` (4096-byte blocks), `-none`,
 `-hub`, `-bad`, `-pull`, `-file`, `-refused`, `-odd` (a stick that cannot be served), `-short`, `-off`. CI also builds the
 stick and boots it (`scripts/test-laptop-stick.py --usb-report`).
 

@@ -3145,18 +3145,19 @@ def usb_look_machine(what, note, model="qemu-xhci"):
     machine = usb_disk_machine(f"x86-usb-report-{what}", model, note)
     machine["command"] = [a.replace("snapshot=on,file=" + usb_file(STICK), "file=" + usb_file(STICK))
                           if what in USB_LOOK_WRITTEN else a for a in machine["command"]]
-    if what == "refused":
+    if what in ("refused", "shared"):
         # The controller at 00:03.0 is one function of two, as the one of a
-        # laptop's chipset is: the kernel refuses it.
+        # laptop's chipset is. The other is a network card, which is held off,
+        # or a device of no known kind: then the kernel refuses both.
         machine["command"] = [a.replace(f"{model},id=usb,addr=3", f"{model},id=usb,addr=3.0,multifunction=on")
-                              for a in machine["command"]] + ["-device", "e1000,addr=3.1"]
+                              for a in machine["command"]] + ["-device", "e1000,addr=3.1" if what == "shared" else "edu,addr=3.1"]
     machine.update(runner=run_usb_look, what=what)
     return machine
 
 
 def usb_look_image(what, path):
     """The stick of a line, written to `path`."""
-    if what in ("gpt", "nec", "bad", "file", "hub", "refused", "short", "odd", "off"):
+    if what in ("gpt", "shared", "nec", "bad", "file", "hub", "refused", "short", "odd", "off"):
         disk = gpt_disk(fat32_volume(b"nacre" * 100, SECTORS - FIRST_LBA - GPT_ENTRY_SECTORS - 2))
     elif what == "floppy":
         disk = usb_volume({"SECRET.TXT": b"a name that no report has\n"})
@@ -3253,6 +3254,8 @@ def run_usb_look(machine, name, log, timeout):
                 "gpt": [blocks, "port 2: partition table: GPT, 1 partitions",
                         "port 2: FAT32 volume: a GPT partition", "port 2: read ", "KiB of the first 65536 KiB",
                         "0 errors", "read twice are the same", "firmware variable storage: ", " bytes free"],
+                "shared": [blocks, "USB controller 00:03.0 id 1b36:000d: handed out, confined; what shares its device "
+                                   "is switched off when it is claimed", "read twice are the same"],
                 "nec": [blocks, "id 1033:0194", "partition table: GPT, 1 partitions", "read twice are the same"],
                 "floppy": ["a disk of", "FAT32 volume: the whole disk, without a partition table",
                            "read twice are the same", "port 1: a disk of 2048 blocks of 512 bytes"],
@@ -3261,8 +3264,9 @@ def run_usb_look(machine, name, log, timeout):
                 "none": ["no stick and no other device is connected to this controller"],
                 "hub": ["a hub: hubs are not supported",
                         "no stick (no mass storage device) is connected to this controller"],
-                "refused": ["USB controller 00:03.0 id 1b36:000d: REFUSED by the kernel: it is one function of "
-                            "several in its device, which may reach each other (reason 4)",
+                "refused": ["USB controller 00:03.0 id 1b36:000d: REFUSED by the kernel: it shares its "
+                            "device with something that may not be switched off, or its path to the memory is "
+                            "not known to be safe (reason 13)",
                             "USB controller 00:04.0 id 1b36:000d: handed out, confined"],
                 "odd": ["the stick did not start", "no stick with a disk that can be read on this controller"],
                 "bad": [blocks, "reading failed: the stick reported an error in blocks", "1 errors",
@@ -7065,6 +7069,7 @@ def main():
                   usb_look_machine("bad", "a stick with a sector that cannot be read"),
                   usb_look_machine("pull", "a stick pulled while it is read"),
                   usb_look_machine("file", "the report written to the boot stick at the next boot"),
+                  usb_look_machine("shared", "a controller that shares its device: the other function is held off"),
                   usb_look_machine("refused", "a controller the kernel refuses, said with its reason"),
                   usb_look_machine("odd", "a stick that cannot be served, said in the report"),
                   usb_look_machine("short", "a short report where the whole one does not fit"),
