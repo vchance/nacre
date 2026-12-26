@@ -10,9 +10,13 @@
 //!   all five ACS bits on, and nothing past them;
 //! * never one out while a port beside it that does not redirect can master
 //!   the bus, nor out behind a port that does not redirect;
-//! * never out behind a port with a BAR, without a driven unit, beside a
-//!   function that is no bridge, or where the port beside it, closed, has at
-//!   boot a device behind it with reserved memory;
+//! * never out behind a device of ports one of which has a BAR or an enabled
+//!   ROM, without a driven unit, beside a function that is no bridge, on a
+//!   bus another bridge's range held at boot, or where a closed port beside it
+//!   has at boot a device behind it with reserved memory;
+//! * after a later claim that failed having written, all that is out is
+//!   still so;
+//! * a good set of ports **is** handed out;
 //! * never written: the control at 8 of a port not of that series, and
 //!   anything but the ports of the device;
 //! * never out again once the device is said to have changed;
@@ -23,7 +27,7 @@ use std::collections::HashMap;
 
 use iommu::config::Config;
 use iommu::dmar::Dmar;
-use iommu::ports::{self, Answer, Device, Refusal};
+use iommu::ports::{self, Answer, Device, Refusal, State};
 use iommu::rule::{self, Machine, Port, Tree, Verdict};
 use libfuzzer_sys::fuzz_target;
 use pci::{Address, ConfigRead, ConfigWrite, Ecam, Function};
@@ -100,7 +104,7 @@ fn end_at(n: u8) -> Address {
 }
 
 /// The registers a change may touch.
-const OFFSETS: [u16; 11] = [0, 4, 8, 0x0c, 0x10, 0x14, 0x18, 0x40, 0x100, 0x104, 0x108];
+const OFFSETS: [u16; 12] = [0, 4, 8, 0x0c, 0x10, 0x14, 0x18, 0x38, 0x40, 0x100, 0x104, 0x108];
 
 fn endpoint(space: &mut Space, at: Address, class: u32) {
     space.registers.insert((at, 0), 0x0100_1234);
@@ -108,9 +112,34 @@ fn endpoint(space: &mut Space, at: Address, class: u32) {
     space.registers.insert((at, 0x0c), 0);
 }
 
-/// A root port, its flags saying how it differs from a good one. `pch` if it
-/// lays ACS out as the 100 series does.
-fn root_port(space: &mut Space, n: u8, input: &mut Input) -> bool {
+/// A bridge's registers, without ACS.
+fn bridge(space: &mut Space, at: Address, device: u32, kind: u32, secondary: u32, subordinate: u32) {
+    space.registers.insert((at, 0), device << 16 | 0x8086);
+    space.registers.insert((at, 8), 0x06_0400 << 8);
+    space.registers.insert((at, 0x0c), 1 << 16);
+    space.registers.insert((at, 0x18), subordinate << 16 | secondary << 8 | u32::from(at.bus()));
+    space.registers.insert((at, 4), 0x0010_0003);
+    space.writable.insert((at, 4), 0x407);
+    space.registers.insert((at, 0x34), 0x40);
+    space.registers.insert((at, 0x40), (kind << 4 | 2) << 16 | 0x10);
+}
+
+/// The ACS capability of the port at `at`, with control at 8 if `pch`.
+fn acs_capability(space: &mut Space, at: Address, pch: bool, capability: u32, control: u32, stuck: u32) {
+    space.registers.insert((at, 0x100), 0x0001_000d);
+    if pch {
+        space.registers.insert((at, 0x104), capability);
+        space.registers.insert((at, 0x108), control);
+        space.writable.insert((at, 0x108), capability & !stuck);
+    } else {
+        space.registers.insert((at, 0x104), control << 16 | capability);
+        space.writable.insert((at, 0x104), (capability & !stuck) << 16);
+    }
+}
+
+/// A root port, its flags saying how it differs from a good one: whether it
+/// lays ACS out as the 100 series does, and its secondary bus.
+fn root_port(space: &mut Space, n: u8, input: &mut Input) -> (bool, u8) {
     let at = port_at(n);
     let (flags, more, acs) = (input.byte(), input.byte(), input.byte());
     let pch = flags & 1 != 0;
@@ -121,8 +150,14 @@ fn root_port(space: &mut Space, n: u8, input: &mut Input) -> bool {
     space.registers.insert((at, 0), device << 16 | 0x8086);
     space.registers.insert((at, 8), 0x06_0400 << 8);
     space.registers.insert((at, 0x0c), u32::from(n == 0 && more & 2 == 0 || more & 4 != 0) << 23 | 1 << 16);
-    let bus = if more & 8 != 0 { 0 } else { u32::from(n) + 1 };
-    let top = bus + u32::from(more & 0x10 != 0);
+    let mut bus = if more & 8 != 0 { 0 } else { u32::from(n) + 1 };
+    let mut top = bus + u32::from(more & 0x10 != 0);
+    // Now and then any bus numbers, which may overlap another's.
+    if more & 0x80 != 0 && flags & 0x04 != 0 {
+        let numbers = input.byte();
+        bus = u32::from(numbers & 7);
+        top = bus + u32::from(numbers >> 3 & 7);
+    }
     space.registers.insert((at, 0x18), top << 16 | bus << 8);
     space.registers.insert((at, 4), 0x0010_0000 | if flags & 2 != 0 { 7 } else { 3 });
     space.writable.insert((at, 4), if flags & 4 != 0 && more & 0x20 != 0 { 0x403 } else { 0x407 });
@@ -131,24 +166,18 @@ fn root_port(space: &mut Space, n: u8, input: &mut Input) -> bool {
     space.registers.insert((at, 0x40), (kind << 4 | 2) << 16 | 0x10 | u32::from(flags & 8 != 0) << 24);
     space.registers.insert((at, 0x54), u32::from(flags & 0x10 != 0) << 6);
     if flags & 0x20 != 0 && more & 0x40 != 0 {
-        space.registers.insert((at, [0x10, 0x14][usize::from(more & 1)]), 0xfeb0_0000);
+        space.registers.insert((at, [0x10, 0x14, 0x38][usize::from(more % 3)]), 0xfeb0_0001);
+    } else {
+        space.registers.remove(&(at, 0x38));
     }
     // ACS: mostly all of it.
     if acs & 3 != 0 {
         let capability = if acs & 0x80 != 0 { u32::from(acs >> 2 & 0x1f) } else { 0x1f };
         let control = if flags & 0x40 != 0 { u32::from(acs >> 2) & 0x7f & capability } else { 0 };
         let stuck = if acs & 0x40 != 0 { u32::from(flags >> 3) } else { 0 };
-        space.registers.insert((at, 0x100), 0x0001_000d);
-        if pch {
-            space.registers.insert((at, 0x104), capability);
-            space.registers.insert((at, 0x108), control);
-            space.writable.insert((at, 0x108), capability & !stuck);
-        } else {
-            space.registers.insert((at, 0x104), control << 16 | capability);
-            space.writable.insert((at, 0x104), (capability & !stuck) << 16);
-        }
+        acs_capability(space, at, pch, capability, control, stuck);
     }
-    pch
+    (pch, bus as u8)
 }
 
 /// All five bits, and nothing that undoes them, where the hardware has them.
@@ -161,14 +190,19 @@ fn redirects(space: &Space, n: u8, pch: bool) -> bool {
     control & 0x7f == 0x1f
 }
 
-/// The check, at the moment `function` is handed out, of it and of all out
-/// before it.
-fn isolated(space: &Space, out: &[Address], pch: &[bool; 8]) {
-    for &function in out {
-        let own = function.bus() - 1;
-        let port = port_at(own);
+/// The check, at the moment a function is handed out, of it and of all out
+/// before it, each with the port above it.
+fn isolated(space: &Space, out: &[(Address, Address)], pch: &[bool; 8]) {
+    for &(function, port) in out {
+        let own = port.function();
         assert!(redirects(space, own, pch[usize::from(own)]), "{function:?} out behind a port that does not redirect");
-        assert_eq!(space.read(port, 0x10) | space.read(port, 0x14), 0, "{function:?} out behind a port with a BAR");
+        for n in 0..8 {
+            let other = port_at(n);
+            if space.read(other, 0) != u32::MAX {
+                assert_eq!(space.read(other, 0x10) | space.read(other, 0x14), 0, "{function:?} out beside a BAR");
+                assert_eq!(space.read(other, 0x38) & 1, 0, "{function:?} out beside a ROM");
+            }
+        }
         for n in (0..8).filter(|&n| n != own) {
             let other = port_at(n);
             if space.read(other, 0) == u32::MAX {
@@ -183,21 +217,84 @@ fn isolated(space: &Space, out: &[Address], pch: &[bool; 8]) {
     }
 }
 
+/// Ports with nothing wrong, some without ACS: what is behind one with it is
+/// handed out, and stays so.
+fn good(input: &mut Input) {
+    let (count, without, layouts, order) = (input.byte() % 4 + 1, input.byte() & !1, input.byte(), input.byte());
+    let mut space = Space::default();
+    endpoint(&mut space, Address::new(0, 0, 0, 0).unwrap(), 0x06_0000);
+    let mut pch = [false; 8];
+    for n in 0..count {
+        let at = port_at(n);
+        pch[usize::from(n)] = layouts & 1 << n != 0;
+        let device = if pch[usize::from(n)] { 0xa110 + u32::from(n) } else { 0x43b8 };
+        bridge(&mut space, at, device, 4, u32::from(n) + 1, u32::from(n) + 1);
+        if n == 0 {
+            space.registers.insert((at, 0x0c), 0x0081_0000);
+        }
+        if without & 1 << n == 0 {
+            acs_capability(&mut space, at, pch[usize::from(n)], 0x1f, 0, 0);
+        }
+        endpoint(&mut space, end_at(n), 0x01_0802);
+    }
+    let mut functions = Vec::new();
+    pci::enumerate(&space, &Ecam::new(0, 0, 0, 12).unwrap(), |f| functions.push(f));
+    let ports = functions.iter().map(|f| (f.address, rule::port(&space, f))).collect();
+    let tree = Found { functions, ports, complete: true };
+    let dmar = table(None, None);
+    let machine = Machine::Units { dmar: &dmar, driven: &[true], remapping: true };
+    let mut device = Device::read(&space, &tree, port_at(0)).expect("the port answers");
+    let mut out = Vec::new();
+    for step in 0..count * 2 {
+        let n = step.wrapping_add(order) % count;
+        let function = *tree.functions.iter().find(|f| f.address == end_at(n)).expect("found");
+        let done = ports::claim(&mut space, &function, machine, &Config::NONE, &tree, &mut device);
+        let alone = count == 1;
+        if alone {
+            return;
+        }
+        if without & 1 << n != 0 {
+            assert!(done.is_err(), "out behind a port without ACS");
+            continue;
+        }
+        assert_eq!(done, Ok(()), "a good port {n} was refused");
+        assert_eq!(ports::attach(&space, &function, &tree, &mut device), Ok(()), "a good port {n}");
+        out.push((function.address, port_at(n)));
+        isolated(&space, &out, &pch);
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let mut input = Input(data);
     let (count, which, options) = (input.byte(), input.byte(), input.byte());
+    if count & 0x80 != 0 {
+        return good(&mut input);
+    }
     let count = count % 4 + 1;
     let mut space = Space::default();
     endpoint(&mut space, Address::new(0, 0, 0, 0).unwrap(), 0x06_0000);
     let mut pch = [false; 8];
     for n in 0..count {
-        pch[usize::from(n)] = root_port(&mut space, n, &mut input);
+        let (layout, bus) = root_port(&mut space, n, &mut input);
+        pch[usize::from(n)] = layout;
         let what = input.byte();
-        if what % 5 != 0 {
-            let class = [0x01_0802, 0x02_0000, 0x0c_0330, 0x03_0000][usize::from(what) % 4];
-            endpoint(&mut space, end_at(n), class);
+        if bus == 0 || what % 5 == 0 {
+            continue;
+        }
+        let class = [0x01_0802, 0x02_0000, 0x0c_0330, 0x03_0000][usize::from(what) % 4];
+        let first = Address::new(0, bus, 0, 0).unwrap();
+        if what % 7 == 0 {
+            // A bridge below the port, with a device below that.
+            let numbers = input.byte();
+            let below = if numbers & 0x80 != 0 { numbers & 7 } else { 9 + n };
+            bridge(&mut space, first, 0x1234, 5, u32::from(below), u32::from(below + (numbers >> 3 & 3)));
+            if below != 0 {
+                endpoint(&mut space, Address::new(0, below, 0, 0).unwrap(), class);
+            }
+        } else {
+            endpoint(&mut space, first, class);
             if what & 0x80 != 0 && what & 0x40 != 0 {
-                endpoint(&mut space, Address::new(0, n + 1, 0, 3).unwrap(), class);
+                endpoint(&mut space, Address::new(0, bus, 0, 3).unwrap(), class);
             }
         }
     }
@@ -232,7 +329,21 @@ fuzz_target!(|data: &[u8]| {
         .iter()
         .find(|f| f.address.device() == 0x1c)
         .and_then(|f| Device::read(&space, &tree, f.address));
-    let endpoints: Vec<Function> = tree.functions.iter().filter(|f| f.parent.is_some()).copied().collect();
+    let endpoints: Vec<Function> = tree
+        .functions
+        .iter()
+        .filter(|f| f.parent.is_some() && matches!(f.header, pci::Header::Endpoint { .. }))
+        .copied()
+        .collect();
+    // Every bridge's buses as they were at boot.
+    let ranges: Vec<(Address, u8, u8)> = tree
+        .functions
+        .iter()
+        .filter_map(|f| match f.header {
+            pci::Header::Bridge { secondary, subordinate } => Some((f.address, secondary, subordinate)),
+            _ => None,
+        })
+        .collect();
     for function in &tree.functions {
         let answer = ports::verdict(function, machine, &config, &tree, device.as_ref());
         let was = rule::verdict(function, machine, &config, &tree);
@@ -256,7 +367,7 @@ fuzz_target!(|data: &[u8]| {
         })
         .collect();
 
-    let mut out: Vec<Address> = Vec::new();
+    let mut out: Vec<(Address, Address)> = Vec::new();
     let mut changed = false;
     for _ in 0..16 {
         let step = input.byte();
@@ -266,7 +377,7 @@ fuzz_target!(|data: &[u8]| {
                 0 => space.registers.retain(|&(a, _), _| a != at),
                 1 if at.bus() != 0 => endpoint(&mut space, at, 0x02_0000),
                 1 => {
-                    root_port(&mut space, at.function(), &mut input);
+                    pch[usize::from(at.function())] = root_port(&mut space, at.function(), &mut input).0;
                 }
                 // One switch: bus mastering, or an ACS bit where this port
                 // has its control.
@@ -317,15 +428,32 @@ fuzz_target!(|data: &[u8]| {
             };
             let unit = usize::from(apart == Some(function.address));
             assert!(driven[if apart.is_some() { 1 - unit } else { 0 }], "out under a unit not driven");
-            assert_eq!(space.read(function.parent.unwrap(), 4) & 6, 6, "the port does not forward");
+            let port = function.parent.unwrap();
+            assert_eq!(space.read(port, 4) & 6, 6, "the port does not forward");
+            for &(bridge, secondary, subordinate) in &ranges {
+                let held = (secondary..=subordinate).contains(&function.address.bus());
+                assert!(bridge == port || !held, "{:?} out on a bus {bridge:?} claims too", function.address);
+            }
             if let Some(at) = reserved.filter(|&at| endpoints.iter().any(|f| f.address == at)) {
-                assert!(!closed.contains(&(at.bus() - 1)), "a closed port with firmware's device behind it");
+                let behind = endpoints.iter().find(|f| f.address == at).and_then(|f| f.parent);
+                assert!(
+                    behind.is_none_or(|p| !closed.contains(&p.function())),
+                    "a closed port with firmware's device behind it"
+                );
                 assert_ne!(at, function.address);
             }
-            if !out.contains(&function.address) {
-                out.push(function.address);
+            if !out.contains(&(function.address, port)) {
+                out.push((function.address, port));
             }
             // An attach vouches for its own function and the ports of all.
+            isolated(&space, &out, &pch);
+        } else if step & 1 == 0
+            && done != Err(Refusal::Changed)
+            && device.state() == State::Open
+            && !space.writes.is_empty()
+        {
+            // A later claim that failed having written leaves what is out as
+            // isolated as it was.
             isolated(&space, &out, &pch);
         }
     }
