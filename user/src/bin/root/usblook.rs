@@ -248,6 +248,7 @@ fn one(boot: &Boot, controller: Claimed, look: &mut Look) {
     let Claimed { function, memory, pages, address } = controller;
     let at = At(address);
     say!("controller {at}: claimed, its registers take {} KiB", pages * 4);
+    say!("stage: controller {at}: starting its driver: the hand-off from the firmware, then its reset");
     let running = match start(boot, function, memory, pages) {
         Ok(running) => running,
         Err(what) => {
@@ -398,6 +399,7 @@ fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'s
             say!("not looked at: the stick on port {} (no time left)", record.port);
             continue;
         }
+        say!("stage: port {}: looking at the stick", record.port);
         match stick(boot, &running.xhci, &record, look) {
             Ok(looked) => read |= looked,
             Err(what) => {

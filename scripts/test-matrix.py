@@ -162,6 +162,10 @@ def build_usb():
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "usb-report", "--target-dir", USB_SHORT_TARGET], cwd=ROOT, check=True,
                    env=dict(os.environ, NACRE_TEST_USB_REPORT_SHORT="1"))
+    for what, mark in USB_STOPS.items():
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features",
+                        "usb-report", "--target-dir", USB_STOP_TARGETS[what]], cwd=ROOT, check=True,
+                       env=dict(os.environ, NACRE_TEST_USB_STOP=mark))
     for feature in ("shell-usb", "shell-usb-crash"):
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features", feature,
                         "--target-dir", os.path.join(ROOT, "target", feature)], cwd=ROOT, check=True)
@@ -3134,6 +3138,13 @@ def laptop_stick_test():
 # variables.
 USB_SHORT_TARGET = os.path.join(ROOT, "target", "usb-report-short")
 USB_SHORT_KERNEL = os.path.join(USB_SHORT_TARGET, "x86_64-unknown-uefi", "debug", "kernel.efi")
+# The report kernels that stop, as if frozen, at the first line that holds the
+# mark: while the first controller's driver starts, and while a stick is read.
+USB_STOPS = {"driver": "usbr: capability: xHCI", "stick": "usbr: port 2: a disk of"}
+USB_STOP_TARGETS = {what: os.path.join(ROOT, "target", f"usb-report-stop-{what}") for what in USB_STOPS}
+USB_STOP_KERNELS = {what: os.path.join(target, "x86_64-unknown-uefi", "debug", "kernel.efi")
+                    for what, target in USB_STOP_TARGETS.items()}
+USB_STOPPED = "NACRE TEST: the machine is stopped here"
 # The lines whose report is written to the boot stick, at a second boot.
 USB_LOOK_WRITTEN = ("file", "short", "off")
 
@@ -3312,7 +3323,9 @@ def run_usb_look(machine, name, log, timeout):
             content = next(iter(files.values()))
             if len(content) > 2048 or b"SHORTENED" not in content or b"\ndone" not in content:
                 problems.append(f"the report on the stick is not the short one: {len(content)} bytes")
-            for w in (b"port 2: FAT32 volume: a GPT partition", b"firmware variable storage: "):
+            for w in (b"port 2: FAT32 volume: a GPT partition", b"firmware variable storage: ",
+                      b"pci usb-switches 0000:00:03.0: no legacy support capability",
+                      b"pci usb-switches 0000:00:04.0: reading, for the claim of"):
                 if w not in content:
                     problems.append(f"the short report lacks {w}")
             if not re.search(rb"\n\d+ lines left out\r\nreport: end", content):
@@ -3326,6 +3339,141 @@ def run_usb_look(machine, name, log, timeout):
                 problems.append("nothing was read")
         except OSError as error:
             problems.append(f"no capture: {error}")
+    return log_text(log), problems
+
+
+def usb_trace_machine(what, note):
+    """Boots of the `usb-report` kernel, one after the other with the same boot
+    stick and variable store (docs/design-usb.md 10.5)."""
+    machine = usb_disk_machine(f"x86-usb-trace-{what}", "qemu-xhci", note)
+    machine.update(runner=run_usb_trace, what=what)
+    return machine
+
+
+def filled_variables(free):
+    """An OVMF variable store with about `free` bytes left for the report
+    kernel: variables of a vendor of the test's, which the firmware keeps.
+    Of the 256 KiB store the firmware has 255624 free after its own."""
+    store = bytearray(laptop_stick_test().empty_variables())
+    at, to_fill = 0x64, 255624 - free
+    vendor = bytes(range(16))
+    n = 0
+    while to_fill > 200:
+        name = f"Filler{n}\0".encode("utf-16-le")
+        length = min(4096, to_fill - 60 - len(name))
+        variable = struct.pack("<HBBIQ16sIII16s", 0x55AA, 0x3F, 0, 7, 0, bytes(16), 0, len(name), length, vendor)
+        variable += name + bytes(length)
+        variable += b"\xff" * (-len(variable) % 4)
+        store[at:at + len(variable)] = variable
+        at += len(variable)
+        to_fill -= len(variable)
+        n += 1
+    return bytes(store)
+
+
+def run_usb_trace(machine, name, log, timeout):
+    """Stops a run on the way, or lets it end, and boots the stick again."""
+    problems = []
+    what = machine["what"]
+    stops = what in USB_STOPS
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    image = os.path.join(OUT, f"usb-disk-{name}.img")
+    boot = os.path.join(OUT, f"usb-stick-{name}.img")
+    variables = os.path.join(OUT, f"usb-vars-{name}.fd")
+    built = USB_STOP_KERNELS[what] if stops else USB_LOOK_KERNEL
+    make_stick(built, boot)
+    usb_look_image("gpt", image)
+    with open(variables, "wb") as f:
+        # Room for the short report and not for a record of progress.
+        f.write(filled_variables(69500) if what == "full" else laptop_stick_test().empty_variables())
+    command = [a.replace("snapshot=on,file=" + usb_file(STICK), "file=" + boot) for a in machine["command"]]
+    command.remove("-no-reboot")
+    at = next(i for i, a in enumerate(command) if a.startswith("if=pflash"))
+    command[at + 1:at + 1] = ["-drive", f"if=pflash,format=raw,file={variables}"]
+    command += ["-blockdev", f"driver=file,node-name=disk,filename={image}",
+                "-device", "usb-storage,drive=disk,bus=usb.0,port=2"]
+    logs = []
+
+    def one_boot(until, read_only=False):
+        """One boot, until `until` is said: what it said."""
+        path = os.path.join(OUT, f"usb-trace-{name}-{len(logs)}.log")
+        logs.append(path)
+        this = [a + ",readonly=on" if read_only and a.endswith("file=" + boot) else a for a in command]
+        with open(path, "wb") as out:
+            process = subprocess.Popen(this, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                while True:
+                    text = log_text(path)
+                    if until in text[:text.rfind("\n") + 1]:
+                        return text
+                    stop = PANIC.search(text)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"boot {len(logs)}: no '{until}' "
+                                      f"({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+            finally:
+                process.kill()
+                process.wait()
+
+    def reports():
+        return {n: c for n, c in laptop_stick_test().files_in_root(boot).items() if n.startswith("USB")}
+
+    def expect(ok, said):
+        if not ok:
+            problems.append(said)
+
+    try:
+        if stops:
+            text = one_boot(USB_STOPPED)
+            expect("progress: record 2 stored" in text, "no progress was stored")
+            expect(not reports(), f"a stopped run wrote {list(reports())}")
+            if what == "stick":
+                # A stick that takes no file: the trace has to stay.
+                one_boot("NOT written:", read_only=True)
+                expect(not reports(), "a file on a read-only stick")
+            text = one_boot("written: USBSTOPPED-")
+            expect("usbr: " not in text, "the boot after a stopped run ran USB again")
+            files = reports()
+            content = next(iter(files.values()), b"").decode("latin1")
+            stage = {"driver": "controller 00:03.0: starting its driver",
+                     "stick": "port 2: looking at the stick"}[what]
+            wanted = ["THE LAST RUN DID NOT FINISH", f"this stage: {stage}", "revision ",
+                      "pci usb-switches 0000:00:03.0: no legacy support capability",
+                      "stage: controller 00:03.0: claiming it", "report: end"]
+            if what == "stick":
+                wanted.append("capability: no Legacy Support")
+            expect(len(files) == 1, f"not one file on the stick: {list(files)}")
+            problems.extend(f"no '{w}' in the file" for w in wanted if w not in content)
+            # The third start runs again, from the beginning.
+            text = one_boot(USB_STOPPED)
+            expect("usbr: a look at" in text and "progress: record 1 stored" in text,
+                   "the third start did not run again")
+        else:
+            text = one_boot("written: USBREPORT-")
+            if what == "full":
+                expect("progress is no longer stored: too little variable storage" in text,
+                       "progress was not refused in a full store")
+                expect("progress: record" not in text, "progress was stored in a full store")
+                expect("usb report: SHORTENED to" in text, "the report was not the short one")
+            else:
+                expect("progress: record 6 stored" in text, "no progress was stored")
+                expect("usbr: stage: " in text, "no stage was named")
+                report = next(iter(reports().values()), b"")
+                expect(b"stage: " not in report and b"report: end" in report, "the report holds the stages")
+                # The trace is gone: the next start runs, and writes none.
+                text = one_boot("usbr: done")
+                expect("USBSTOPPED" not in text, "a run that ended left a trace")
+                expect([n[:9] for n in reports()] == ["USBREPORT"], f"files: {list(reports())}")
+        stored = re.findall(r"^progress: record (\d+) stored, \d+ bytes, (\d+) in all, (\d+) ms", text, re.MULTILINE)
+        if stored:
+            machine["bench_note"] = (f"EMULATION (QEMU, TCG): {stored[-1][0]} records, {stored[-1][1]} bytes, "
+                                     f"the slowest stored in {max(int(s[2]) for s in stored)} ms")
+    except OSError as error:
+        problems.append(str(error))
+    with open(log, "w") as out:
+        for n, path in enumerate(logs):
+            out.write(f"===== boot {n + 1} =====\n{log_text(path)}\n")
     return log_text(log), problems
 
 
@@ -7069,6 +7217,10 @@ def main():
                   usb_look_machine("odd", "a stick that cannot be served, said in the report"),
                   usb_look_machine("short", "a short report where the whole one does not fit"),
                   usb_look_machine("off", "usb=off in the boot options: no controller is taken"),
+                  usb_trace_machine("driver", "stopped as a driver starts: the next boot writes where"),
+                  usb_trace_machine("stick", "stopped as a stick is read, then a stick that takes no file"),
+                  usb_trace_machine("done", "a run that ends leaves no trace"),
+                  usb_trace_machine("full", "a variable store with room for the short report only"),
                   usb_keyboard_machine("x86-usb-kbd", "shell-usb",
                                        "a USB keyboard types at the shell; unnamed ones do not; pulled and put back"),
                   usb_keyboard_machine("x86-usb-kbd-kill", "shell-usb-crash",

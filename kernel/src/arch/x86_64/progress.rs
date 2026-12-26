@@ -1,0 +1,150 @@
+//! The trace a `usb-report` run leaves in the firmware's variables as it goes
+//! (`docs/design-usb.md` 10.5): before each stage that could stop the machine,
+//! one variable that names it and what became known since the last. A run that
+//! ends saves its report and removes them. The next boot that finds them
+//! without a report writes them to the stick and runs nothing.
+//!
+//! A line of the console's asks for a record (`reporttext::Trace`), and the
+//! record is stored before [`line`] returns: before the program that printed
+//! the line, or the claim that logged it, goes on. The firmware is called with
+//! interrupts off and the console's lock held by the caller, so the other
+//! cores wait if they print; [`BUSY`] keeps it to one caller. The other users
+//! of `varstore` run before the programs or after them.
+
+use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release}};
+
+use super::reporttext::{self, RECORD_MOST, RECORDS, TRACE_MOST, Trace};
+use super::{timer, varstore};
+use crate::arch::Console;
+use crate::raw_cell::RawCell;
+
+/// The variables, `NacreTraceA` and on.
+const PREFIX: &[u8] = b"NacreTrace";
+/// A test's build: the machine stops at the first line that holds this, as if
+/// what printed it had frozen.
+const STOP: Option<&str> = option_env!("NACRE_TEST_USB_STOP");
+
+struct State {
+    trace: Trace,
+    record: [u8; RECORD_MOST],
+    count: usize,
+    used: usize,
+    /// Nothing more is stored.
+    full: bool,
+}
+
+static STATE: RawCell<State> =
+    RawCell::new(State { trace: Trace::new(), record: [0; RECORD_MOST], count: 0, used: 0, full: false });
+static BUSY: AtomicBool = AtomicBool::new(false);
+/// The run is on: from the entry point to the report.
+static ON: AtomicBool = AtomicBool::new(false);
+/// The trace of a stopped run, and the file made of it.
+static FOUND: RawCell<[u8; 2 * TRACE_MOST]> = RawCell::new([0; 2 * TRACE_MOST]);
+
+/// Records are stored from here on.
+pub fn start() {
+    ON.store(true, Relaxed);
+}
+
+/// No more are: the programs have ended.
+pub fn stop() {
+    ON.store(false, Relaxed);
+}
+
+/// Every whole line the console writes.
+pub fn line(line: &[u8]) {
+    let Ok(line) = core::str::from_utf8(line) else {
+        return;
+    };
+    if let Some(at) = STOP
+        && ON.load(Relaxed)
+        && line.contains(at)
+    {
+        let _ = writeln!(Console, "\nNACRE TEST: the machine is stopped here");
+        super::crash();
+        crate::arch::halt();
+    }
+    if !ON.load(Relaxed) || BUSY.swap(true, Acquire) {
+        return;
+    }
+    // SAFETY: `BUSY` is held.
+    let state = unsafe { &mut *STATE.get() };
+    let first = state.count == 0;
+    if let Some(length) = state.trace.line(line, super::nvmereport::REV, first, &mut state.record)
+        && !state.full
+    {
+        store(state, length);
+    }
+    BUSY.store(false, Release);
+}
+
+/// Stores the record, if there is room for it; says so if it is not.
+fn store(state: &mut State, length: usize) {
+    let began = timer::now_ns();
+    let room = varstore::space()
+        .is_some_and(|(free, _)| reporttext::may_store(free, varstore::SPARE, length, state.used, state.count));
+    if !room {
+        state.full = true;
+        let _ = writeln!(Console, "usbr: progress is no longer stored: too little variable storage may be used");
+        return;
+    }
+    if !varstore::put(PREFIX, state.count, &state.record[..length]) {
+        state.full = true;
+        let _ = writeln!(Console, "usbr: progress is no longer stored: SetVariable failed; the run goes on");
+        return;
+    }
+    state.count += 1;
+    state.used += length;
+    let ms = (timer::now_ns() - began) / 1_000_000;
+    let _ = writeln!(Console, "progress: record {} stored, {length} bytes, {} in all, {ms} ms", state.count, state.used);
+}
+
+/// The run ended and its report could not be saved: one more record says so.
+pub fn not_saved() {
+    // SAFETY: the programs have ended; one core.
+    let state = unsafe { &mut *STATE.get() };
+    let mut trace = Trace::new();
+    let what = "usbr: stage: the run ENDED, but its report could not be saved";
+    if let Some(length) = trace.line(what, super::nvmereport::REV, state.count == 0, &mut state.record)
+        && !state.full
+    {
+        store(state, length);
+    }
+}
+
+/// Removes this run's records.
+pub fn forget() {
+    // SAFETY: as in `not_saved`.
+    let count = unsafe { &*STATE.get() }.count;
+    for n in (0..count).rev() {
+        varstore::put(PREFIX, n, &[]);
+    }
+}
+
+/// Removes every record there may be, the last first: what is left if the
+/// power goes is still a trace from its start.
+pub fn forget_all() {
+    for n in (0..RECORDS).rev() {
+        varstore::put(PREFIX, n, &[]);
+    }
+}
+
+/// The file to write for a stopped run, if an earlier boot left a trace.
+/// `scratch` holds it.
+pub fn left_behind(scratch: &mut [u8]) -> Option<&[u8]> {
+    // SAFETY: before the programs; one core, and only here.
+    let found = unsafe { &mut *FOUND.get() };
+    let mut length = 0;
+    for n in 0..RECORDS {
+        let Some(record) = varstore::get(PREFIX, Some(n), &mut found[length..]) else {
+            break;
+        };
+        length += record;
+    }
+    if length == 0 {
+        return None;
+    }
+    let records = core::str::from_utf8(&found[..length]).unwrap_or("stage: (the trace is not text)\n");
+    Some(reporttext::stopped(records, scratch))
+}

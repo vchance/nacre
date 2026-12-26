@@ -119,6 +119,13 @@ unsafe extern "sysv64" {
     fn leave_user(kernel_rsp: u64) -> !;
 }
 
+/// The kernel had this core's floating-point registers used (a call into the
+/// firmware): no program's state is in them now.
+#[cfg(feature = "usb-report")]
+pub fn forget_fpu() {
+    local::of(super::core_id()).fpu.store(NEXT.fetch_add(1, Relaxed), Relaxed);
+}
+
 /// Runs the program until it traps.
 pub fn run(context: &mut Context) -> Trap {
     let core = super::core_id();

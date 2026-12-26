@@ -440,6 +440,7 @@ fn serve(
     space: u64,
     named: Named,
 ) -> Result<(), &'static str> {
+    report!("stage: resetting the controller, which the firmware has let go of");
     let controller = start(machine, caps, reset, SHARED_IOVA, MAX_DEVICES as u8).map_err(|why| {
         println!("xhci: the start: {why:?}");
         report!("the controller did not start: {why:?}");
@@ -472,6 +473,7 @@ fn serve(
     let mut sessions = Sessions::new(space, BELL);
     // Set once a slot could not be disabled: when this program ends.
     let mut ending: Option<u64> = None;
+    report!("stage: looking at the ports: the first port reset");
     // The first sign of life: the root task asks nothing before it.
     let _ = signal(CHANGED);
     loop {

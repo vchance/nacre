@@ -125,6 +125,9 @@ fn claim_next(control: u64, from: &mut usize) -> Result<Option<Claimed>, &'stati
         }
         // `xhci` may take a controller that shares its group (`SHARED`): the
         // functions that share it are switched off for the boot.
+        if cfg!(feature = "usb-report") {
+            println!("usbr: stage: controller {bus:02x}:{device:02x}.{number}: claiming it");
+        }
         let Ok((function_cap, claimed)) = user::pci_claim_shared(control, a) else {
             println!("{lead} controller {bus:02x}:{device:02x}.{number} could not be claimed");
             continue;

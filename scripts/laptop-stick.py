@@ -266,6 +266,17 @@ def load_matrix():
     return matrix
 
 
+USB_INSTRUCTIONS = """
+To run it: start the PC from the stick, once. It restarts by itself; start it
+from the stick again, and it writes USBREPORT-<rev>.TXT to the stick.
+If it freezes (nothing moves for three minutes): hold the power button until it
+is fully off, wait a few seconds, and start from the same stick again. That
+start runs nothing: it writes USBSTOPPED-<rev>.TXT, which says at which stage
+the last run stopped. Then take the stick out. A further start runs the whole
+look again, and may freeze again: look at the file, and at the free variable
+storage a report gives, before another run."""
+
+
 def check_usb_read_only(kernel, matrix):
     """Exits if the image holds either mark of code that writes a USB stick:
     the program that writes files (`usbfat`), or the driver's WRITE command."""
@@ -274,6 +285,8 @@ def check_usb_read_only(kernel, matrix):
     held = [mark.decode() for mark in (*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK) if mark in image]
     if held:
         sys.exit(f"{kernel}: it can write to a USB stick ({held}); not a report stick")
+    if b"NACRE TEST: the machine is stopped here" in image:
+        sys.exit(f"{kernel}: it is a test's build, which stops on purpose; not a report stick")
 
 
 def main():
@@ -336,6 +349,7 @@ def main():
     if usb:
         # A test's build, which takes the report not to fit.
         environment.pop("NACRE_TEST_USB_REPORT_SHORT", None)
+        environment.pop("NACRE_TEST_USB_STOP", None)
     if write:
         feature = ",".join(features)
         environment = write_environment(os.environ, window)
@@ -367,6 +381,8 @@ def main():
     matrix.make_stick(kernel, image)
     shutil.copy(kernel, os.path.join(boot, "BOOTX64.EFI"))
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
+    if usb:
+        print(USB_INSTRUCTIONS)
 
 
 if __name__ == "__main__":

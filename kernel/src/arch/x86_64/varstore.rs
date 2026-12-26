@@ -46,7 +46,7 @@ const VENDOR: Guid = Guid(0x6a1c_2e5b, 0x3f0d, 0x4b8e, [0x9c, 0x57, 0x1d, 0x2a, 
 pub const CHUNK: usize = 1024;
 /// Kept free in the variable store beyond twice the report: a store filled up
 /// has stopped some machines from booting.
-const SPARE: u64 = 64 * 1024;
+pub const SPARE: u64 = 64 * 1024;
 
 /// What the firmware is given: in the image, so that it has a physical
 /// address.
@@ -82,7 +82,7 @@ fn physical<T>(at: *const T) -> usize {
 }
 
 /// Runs `f` with the runtime services table, where the firmware's code and
-/// data are at their own addresses.
+/// data are at their own addresses. One caller at a time.
 fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
     let table = RUNTIME.load(Relaxed) as *const Runtime;
     let here: usize;
@@ -92,7 +92,7 @@ fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
     if here < DIRECT {
         return f(table);
     }
-    // SAFETY: one core uses these (`finish`), and they are not loaded here.
+    // SAFETY: one caller at a time, and they are not loaded here.
     let tables = unsafe { &mut *IDENTITY.get() };
     let at: [usize; 8] = core::array::from_fn(|n| physical(&tables[n]));
     // SAFETY: the kernel's root, a page the linear layout maps.
@@ -115,6 +115,9 @@ fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
         }
     }
     let old: usize;
+    let flags: usize;
+    // SAFETY: the flags, and interrupts off while the firmware's tables are in.
+    unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags) };
     // SAFETY: the new root maps the kernel as the old one does. The firmware's
     // code may use SIMD registers, which hold nothing wanted: they are made
     // usable and put in their reset state.
@@ -127,6 +130,12 @@ fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
     let result = f(table);
     // SAFETY: as before.
     unsafe { asm!("mov cr3, {}", in(reg) old, options(nostack)) };
+    // SAFETY: the flags as they were: the firmware may have changed IF or DF.
+    unsafe { asm!("push {}", "popfq", in(reg) flags) };
+    // The firmware may have used the floating-point registers, which hold a
+    // program's state between its runs.
+    #[cfg(feature = "usb-report")]
+    super::user::forget_fpu();
     result
 }
 
@@ -167,7 +176,7 @@ fn set(prefix: &[u8], n: Option<usize>, data: &[u8]) -> Status {
 }
 
 /// `GetVariable` into `into`: how many bytes there were, if they fit.
-fn get(prefix: &[u8], n: Option<usize>, into: &mut [u8]) -> Option<usize> {
+pub fn get(prefix: &[u8], n: Option<usize>, into: &mut [u8]) -> Option<usize> {
     // SAFETY: as in `set`.
     let scratch = unsafe { &mut *SCRATCH.get() };
     name(&mut scratch.name, prefix, n);
@@ -191,6 +200,13 @@ fn get(prefix: &[u8], n: Option<usize>, into: &mut [u8]) -> Option<usize> {
     }
     into[..size].copy_from_slice(&scratch.chunk[..size]);
     Some(size)
+}
+
+/// One variable of `prefix`, the `n`-th, set to `data` (empty: removed).
+/// Whether the firmware took it.
+#[cfg(feature = "usb-report")]
+pub fn put(prefix: &[u8], n: usize, data: &[u8]) -> bool {
+    set(prefix, Some(n), data) == 0
 }
 
 pub fn crc32(bytes: &[u8]) -> u32 {

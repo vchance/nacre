@@ -20,7 +20,11 @@ pub mod benchreport;
 mod local;
 mod options;
 pub mod paging;
+#[cfg(feature = "usb-report")]
+mod progress;
 mod random;
+#[cfg(any(feature = "nvme-report", feature = "usb-report"))]
+mod reporttext;
 mod rtc;
 mod screen;
 mod serial;
