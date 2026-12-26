@@ -46,6 +46,8 @@ compile_error!("usb-report only reads: not with usb-write, nor with usb-restart-
 compile_error!("usb-write is x86-64 only, with usb or alone: not with shell, scale, block, nvme-report, nvme-zero or net");
 #[cfg(all(feature = "usb-write-test", feature = "usb-report-test"))]
 compile_error!("usb-write-test and usb-report-test are two test kernels: build one");
+#[cfg(all(feature = "usb-save", any(feature = "usb-write-test", feature = "usb-report-test")))]
+compile_error!("usb-save is not a test kernel: no test's writer is in it");
 
 #[cfg(all(feature = "usb-write", feature = "usb-restart-test"))]
 compile_error!("the USB restart test kills and hangs its programs: never in the write build");

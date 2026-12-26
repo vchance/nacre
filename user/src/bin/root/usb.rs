@@ -129,6 +129,9 @@ fn claim_next(control: u64, from: &mut usize) -> Result<Option<Claimed>, &'stati
             println!("usbr: stage: controller {bus:02x}:{device:02x}.{number}: claiming it");
         }
         let Ok((function_cap, claimed)) = user::pci_claim_shared(control, a) else {
+            #[cfg(feature = "usb-report")]
+            report::note(format_args!("controller {bus:02x}:{device:02x}.{number} could not be claimed"));
+            #[cfg(not(feature = "usb-report"))]
             println!("{lead} controller {bus:02x}:{device:02x}.{number} could not be claimed");
             continue;
         };

@@ -824,3 +824,22 @@ fn a_finish_that_is_not_answered_is_not_said_to_have_failed() {
         assert_eq!(got, Err(Refused(Status::Unknown)), "{answer:?}");
     }
 }
+
+/// What the look of the kernel `usb-save` says of a stick, by the same rules,
+/// with nothing written.
+#[test]
+fn a_look_for_the_mark_writes_nothing_and_agrees() {
+    for (parts, said) in [
+        (vec![(0x0C, volume(true))], Marked::Yes),
+        (vec![(0x0C, volume(false))], Marked::No),
+        (vec![(0xEF, volume(true))], Marked::BootOnly),
+        (vec![(0xEF, volume(true)), (0x0C, volume(false))], Marked::BootOnly),
+        (vec![(0xEF, volume(true)), (0x0C, volume(true))], Marked::Yes),
+        (vec![(0x0C, volume(true)), (0x0C, volume(true))], Marked::Yes),
+    ] {
+        let mut stick = Stick::new(disk(&parts));
+        assert_eq!(marked(&mut stick), said, "{:?}", parts.iter().map(|p| p.0).collect::<Vec<_>>());
+        assert_eq!(stick.writes(), 0);
+    }
+    assert_eq!(marked(&mut Stick::new(vec![0; 512 * 100])), Marked::No);
+}

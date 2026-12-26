@@ -29,12 +29,14 @@ extern crate alloc;
 
 mod client;
 mod inbox;
+mod look;
 mod name;
 mod save;
 mod session;
 
 pub use client::{send, Refused};
 pub use inbox::{Inbox, Server};
+pub use look::{keep, marked, not_saved, Marked, Marks, NotChosen, CUT};
 pub use name::{Name, MAX_NAME};
 pub use save::{choose, save, Disk, Why, MARKER, MAX_CLASHES, MAX_NAMES, MAX_PARTITIONS};
 pub use session::{Session, Wire};

@@ -681,7 +681,8 @@ In the kernel with `usb` and `usb-write` the root task starts one `usbfat` for e
 - **Capability places.** The root task has 32. In this kernel it deletes the device control, the entropy and the
   clock capabilities once the controller is claimed, which nothing here uses again, and the boot options' image
   once it is read. Measured with the test's sender, three places are left at the lowest (`x86-usb-join-kill-xhci`).
-- **No program sends yet.** The only sender is the test's (`usb-report-test`, `usbsender.rs`).
+- **One program sends:** the root task of the kernel `usb-save` (10.6), with its own badge on `REPORT` (the
+  supervisor's, which has no count and no time). The other sender is the test's (`usb-report-test`, `usbsender.rs`).
 
 Boot lines (daily): `x86-usb-join-report`, `-refused`, `-pull`, `-kill-usbfat`, `-kill-usbdisk`, `-kill-xhci`, `-hang`, `-product` (which proves only that `usbfat` starts for
 each stick and that nothing is written without a sender). Each
@@ -917,6 +918,44 @@ cannot be served), `-short`, `-off`; and `x86-usb-trace-claim` (a shared device)
 `-stick` (stopped on the way), `-panic`, `-panic-ap`, `-panic-fault`,
 `-done`, `-full` (a nearly full variable store). CI also builds the
 stick and boots it (`scripts/test-laptop-stick.py --usb-report`).
+
+### 10.6 The report saved to a marked stick
+
+The kernel `usb-save` (`usb` and `usb-write`, no test) looks as `usb-report` does, and then saves what it said with
+Nacre's own drivers: **this kernel writes to a USB stick**. It writes no firmware variable, keeps no trace and does
+not restart. `usb-report` is as before and cannot write one; its image checks hold.
+
+**What is written.** One new file, `USBSAVE.TXT` or the next free number, on the one stick that has `NACRE.RPT` in
+its root (decision 4), through `REPORT` and `usbfat` (7.5): nothing is replaced, "saved" means flushed and read
+back. The look is over, with every controller's driver ended, before anything is written, and it stays read-only:
+each stick is read for the mark like the rest (`nacre_report::marked`). Then the root task starts the driver of the
+marked stick's controller again, `usbdisk` with the client that may write, and `usbfat`, sends, and ends them all.
+
+**More than one marked stick**, on any controllers: nothing is written, and the last line says to leave one. A
+stick that was not looked at (no time, a controller refused) is not written and does not count. `NACRE.RPT` on an
+EFI system partition alone is never written, and is said.
+
+**What the file holds.** The look's own lines, without stage lines, and `report: end`; at most 32 KiB. **The
+kernel's lines and the controller driver's** (the hand-off, the registers' values, the firmware's switches) **are on
+the screen only**: a program cannot read them, and nothing was added to let it. The file says so. It names no serial
+number, label or file of a stick.
+
+**The end.** The last line begins `SAVED` (with the name), `NOT SAVED` or `NOT CONFIRMED SAVED` (the stick may hold
+it: no answer, a stick that failed or was pulled while written, a read-back that differs), with the reason in words.
+After it the root task only sleeps, so it stays on the screen; the owner holds the power button. Every wait has a
+limit: the look's (10.5), and 200 s for the saving.
+
+**The stick it was started from.** A FAT32 stick the `EFI` folder was copied onto (an MBR partition of type FAT32)
+is an ordinary volume to `usbfat`: with `NACRE.RPT` it is written, beside `EFI` and whatever it holds. A stick
+written from the image of `laptop-stick.py` has a GPT with an EFI system partition, which is never written: it is
+refused as a boot stick. No rule of `usbfat` was changed.
+
+**Building it.** `scripts/laptop-stick.py --usb-save REVISION`; it refuses an image without the writer, or with a
+test's writer, sender or stop.
+
+Boot lines (daily): `x86-usb-save-marked`, `-unmarked`, `-protected`, `-full`, `-pull`, `-two`, `-boot` (the MBR
+boot stick, marked), `-boot-esp`, `-shared`, `-refused`. Each compares every stick and the firmware's variable store
+from the kernel's first line to the end: nothing but the new file changes.
 
 ## 11. Borrowed code
 
