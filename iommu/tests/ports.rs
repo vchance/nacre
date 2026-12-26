@@ -10,7 +10,7 @@ use iommu::dmar::Dmar;
 use iommu::ports::{self, Answer, Device, Refusal, State};
 use iommu::rule::{self, ACS_ISOLATE, Machine, Reason, Verdict};
 use iommu::share;
-use pci::{Address, ConfigRead, Function};
+use pci::{Address, ConfigRead, ConfigWrite, Function};
 use proptest::prelude::*;
 use space::*;
 
@@ -227,6 +227,13 @@ fn row_6_a_sibling_without_acs_is_closed_if_nothing_there_is_in_use() {
     let boot = Boot::with(&s, apart, walk(&s, 0x49));
     assert_eq!(boot.driven, [false, true]);
     assert_eq!(boot.answer(e(0)), SHARED_PORT);
+    // Reserved memory refuses for itself, also were its unit driven: for the
+    // function behind, and for the port.
+    for named in [e(1), p(1)] {
+        let mut boot = Boot::with(&s, two_units(None, Some(named)), walk(&s, 0x49));
+        boot.driven = vec![true];
+        assert_eq!(boot.answer(e(0)), SHARED_PORT, "{named:?}");
+    }
     // With both ports' ACS it does not matter.
     let s = pair(ACS_ALL, ACS_ALL);
     let boot = Boot::with(&s, two_units(Some(e(1)), Some(e(1))), walk(&s, 0x49));
@@ -289,6 +296,11 @@ fn row_7_never_trusted() {
     // Without a unit and not named: today's reason.
     let answer = ports::verdict(&function, machine, &Config::NONE, &boot.tree, Some(&boot.device));
     assert_eq!(answer, refused(Reason::NotTrusted));
+    // Named, and the table puts no unit over it or its port.
+    let only_02 = table(&[unit(false, 0xfed9_1000, &[scope(BRIDGE, 0, 0, &[(0x1c, 1)])])]);
+    let mut named = Boot::with(&s, only_02, walk(&s, 0x49));
+    named.options = Config::parse(b"trusted-dma=01:00.0");
+    assert_eq!(named.answer(e(0)), SHARED_PORT);
     // A unit not driven; interrupts not remapped are a weaker mark.
     boot.driven = vec![false];
     assert_eq!(boot.answer(e(0)), refused(Reason::NotDriven));
@@ -545,6 +557,46 @@ fn a_change_of_the_ports_is_seen_at_the_claim_and_at_the_attach() {
             assert!(s.writes.is_empty(), "{what}");
         }
     }
+}
+
+#[test]
+fn a_claim_beside_a_change_writes_nothing() {
+    let mut s = ports_of(&[(ACS_ALL, NVME), (ACS_ALL, NET), (0, NET)]);
+    let mut boot = Boot::new(&s);
+    assert_eq!(boot.claim(&mut s, e(0)), Ok(()));
+    s.set(p(2), 4, 0x0010_0007);
+    s.writes.clear();
+    assert_eq!(boot.claim(&mut s, e(1)), CHANGED);
+    assert!(s.writes.is_empty(), "{:?}", s.writes);
+}
+
+/// A port that loses its redirects when its ACS control is written.
+struct Forgets(Space, Address);
+
+impl ConfigRead for Forgets {
+    fn read(&self, at: Address, offset: u16) -> u32 {
+        self.0.read(at, offset)
+    }
+}
+
+impl ConfigWrite for Forgets {
+    fn write(&mut self, at: Address, offset: u16, value: u32) {
+        let value = if at == self.1 && offset == 0x104 { value & 0xffff } else { value };
+        self.0.write(at, offset, value);
+    }
+}
+
+#[test]
+fn a_redirect_lost_at_a_later_claim_marks_the_device() {
+    let mut s = pair(ACS_ALL, ACS_ALL);
+    let mut boot = Boot::new(&s);
+    assert_eq!(boot.claim(&mut s, e(0)), Ok(()));
+    let mut s = Forgets(s, p(1));
+    let f = boot.function(e(1));
+    let machine = Machine::Units { dmar: &boot.dmar, driven: &boot.driven, remapping: true };
+    let done = ports::claim(&mut s, &f, machine, &boot.options, &boot.tree, &mut boot.device);
+    assert_eq!(done, CHANGED);
+    assert_eq!(boot.attach(&s.0, e(0)), CHANGED);
 }
 
 type Behind = (&'static str, fn(&mut Space));

@@ -337,13 +337,10 @@ pub fn verdict(
     let Machine::Units { dmar, driven, .. } = machine else {
         return refused(Reason::SharedPort);
     };
-    // Rows 3 and 4: each function that answered was kept, and is a root port;
-    // and the walk kept none that did not answer.
-    let ports = device
-        .sides
-        .iter()
-        .flatten()
-        .all(|s| s.below.is_some() && s.header == 1 && s.facts.root);
+    // Rows 3 and 4: each function that answered is a root port, which is only
+    // said of a bridge the walk kept; and the walk kept none that did not
+    // answer.
+    let ports = device.sides.iter().flatten().all(|s| s.facts.root);
     let listed = tree.functions().all(|f| {
         let (a, p) = (f.address, parent);
         (a.segment(), a.bus(), a.device()) != (p.segment(), p.bus(), p.device()) || device.holds(a)

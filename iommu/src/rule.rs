@@ -174,8 +174,7 @@ pub(crate) fn acs_word(config: &impl ConfigRead, at: Address, offset: u16, layou
     let next = (header >> 20) as u16 & !3;
     let capability = config.read(at, offset + 4);
     let control = config.read(at, offset + 8);
-    let looks = header != u32::MAX
-        && !(offset + 4..offset + 12).contains(&next)
+    let looks = !(offset + 4..offset + 12).contains(&next)
         && capability & 0xffff_0080 == 0
         && (capability & 1 << 5 != 0 || capability & 0xff00 == 0)
         && control & !(capability & 0x7f) == 0;
