@@ -32,11 +32,10 @@ Line counts of future code are estimates.
 - **No change of the ABI.** `shared-groups=off` gives today's answers.
 - **On the laptop** one more device may be handed out, the card reader. Nacre has
   no driver for it.
-- **On other PCs** the gain behind shared ports **begins at Intel's 500 series**. The
-  100 to 400 series and the 6th and 7th generation mobile parts do not offer Upstream
-  Forwarding (capability `0x0f`), which row 5 of 4.1 asks for. The 100 and 200 series
-  need a small addition all the same, which *repairs a fault of today's rule* for their
-  lone ports (3.4). **AMD gains nothing yet**: the kernel does not drive AMD's IOMMU, and most
+- **On other PCs** the gain is Intel chipsets of the 100 series and later. The 100 to
+  400 series and the 6th and 7th generation mobile parts do not offer Upstream
+  Forwarding (capability `0x0f`), which is not needed here (4.1). The 100 and 200 series
+  need a small addition, which *also repairs a fault of today's rule* (3.4). **AMD gains nothing yet**: the kernel does not drive AMD's IOMMU, and most
   devices of such boards are behind a switch, which stays refused.
 
 ## 2. The danger
@@ -222,7 +221,7 @@ endpoint A behind P1:
 | 2 | All that today's rule asks of A and P1, except that P1 is alone | today's reason |
 | 3 | The functions that answer are exactly those the walk kept, and it kept all | `SHARED_PORT` |
 | 4 | Each other function is a root port. (P4 adds: or an inert host bridge) | `SHARED_PORT` |
-| 5 | P1 has all of `ACS_ISOLATE`: SV, TB, RR, CR, UF. No port of the device has a BAR set or its expansion ROM enabled | weak case, 4.2; until P3 `SHARED_PORT` |
+| 5 | P1 has SV, TB, RR and CR; UF is turned on where offered (below). No port of the device has a BAR set or its expansion ROM enabled | weak case, 4.2; until P3 `SHARED_PORT` |
 | 6 | Each sibling port can be made **safe**, as below | `SHARED_PORT` |
 | 7 | A's unit is driven. Never `TRUSTED` | today's reason, or `SHARED_PORT` |
 | 8 | The port device is not marked | `GROUP_CHANGED` |
@@ -233,7 +232,7 @@ A sibling port is made safe in one of two ways:
 
 | Sibling | Made safe by | What it costs |
 |---|---|---|
-| Has all five bits, and the walk followed it to a bus of its own | The five on, all other control bits off. Its command register is left alone | nothing. Its device can be claimed later, or stays with firmware |
+| Has SV, TB, RR and CR, and the walk followed it to a bus of its own | Those on, and UF where offered, all other control bits off. Its command register is left alone | nothing. Its device can be claimed later, or stays with firmware |
 | Any other: no ACS, only part of it, or no bus number | **Bus mastering off at the port.** Memory decoding stays | DMA from behind it, for the boot |
 
 The second row needs what is behind that port to be nothing, or to be under a driven
@@ -247,6 +246,16 @@ which is where the chipset's own functions are.
 
 A second endpoint, B behind P2, is judged by the same table. P2 is safe already, and
 P1 too. So **B is handed out while A is in use**, in either order.
+
+**Why Upstream Forwarding is not asked for.** Intel documents it as not supported on the
+100 to 400 series and the 6th and 7th generation mobile parts (capability `0x0f`,
+found in review): asking for it refuses all of them. It concerns only a request whose
+target lies behind the **same** port it came in by. Behind the port of a function handed
+out here there is that one function: a second one, also above function 7, and a switch
+are refused (row 2), at boot, at the claim and at the attach. So there is no such target
+but the function itself. **Wherever more than one function or a switch behind one port
+is ever handed out, the bit has to be asked for again.** Where it is offered it is
+turned on, and checked.
 
 **Bus numbers that overlap** (found in review): the walk follows two ports on a root bus
 whose ranges overlap, and a function on the shared bus was handed out, behind a port that
@@ -274,9 +283,7 @@ anything is out by the strong case, a weak endpoint of that device answers `HELD
 
 "Auto": nobody has to name anything.
 
-"Has ACS" here is all five bits of row 5. Intel documents Upstream Forwarding as not
-supported on the 100 to 400 series and the 6th and 7th generation mobile parts
-(capability `0x0f`), so their shared ports count as without it.
+"Has ACS" here is the four bits of row 5: a port with capability `0x0f` has it.
 
 | Case | Answer | Auto | Lost | Reason seen |
 |---|---|---|---|---|
@@ -333,8 +340,8 @@ From memory unless cited. No such machine was tried.
 
 | Machine | Typical ports | Then |
 |---|---|---|
-| Intel desktop, 500 series and later | Wired port, Wi-Fi, M.2 drives on `1b.x`, `1c.x`, `1d.x` | **Out, together**, unless the slot is hot-plug capable. A wired port *inside* the chipset (`1f.6`) stays refused |
-| Intel desktop, 100 to 400 series | the same | Shared ports **refused**: no Upstream Forwarding. Lone ports of the 100 and 200 series work, after P2 |
+| Intel desktop, 100 series and later | Wired port, Wi-Fi, M.2 drives on `1b.x`, `1c.x`, `1d.x` | **Out, together**, unless the slot is hot-plug capable. A wired port *inside* the chipset (`1f.6`) stays refused |
+| Intel desktop, 100, 200 series | the same | The same, after P2 |
 | Intel desktop, 5 to 9 series | network on `1c.x`; the disk on the chipset's own SATA | P3: one device, if its neighbours may be held off |
 | Intel processor ports `00:01.0` to `.2` | graphics, sometimes a drive; the others often hidden | Hidden ones do not answer: as today. If two are there and lack ACS: refused, since display may not be held off |
 | 12th generation and later | `00:01.0`, `00:06.0`, each its own device | As today |
@@ -517,7 +524,7 @@ Sizes are code + tests, in lines. P1 needs the kernel part of G2 merged.
 
 | Stage | What | Size | Useful by itself because |
 |---|---|---|---|
-| **P1** | The strong case: rule, kernel, fuzz target, QEMU lines, printed lines, the hardware report's port devices (ACS words, the dword after, BARs, slot) | 330 + 600 | The safest, and the largest gain: Intel 500 series and later, several devices at once, no loss. The laptop can show it |
+| **P1** | The strong case: rule, kernel, fuzz target, QEMU lines, printed lines, the hardware report's port devices (ACS words, the dword after, BARs, slot) | 330 + 600 | The safest, and the largest gain: Intel 300 series and later, several devices at once, no loss. The laptop can show it |
 | **P2** | The 100, 200 series layout of ACS, by the device IDs of Intel's datasheets, for lone and shared ports | 50 + 90 | Repairs 3.4 |
 | **P3** | The weak case, W1 and W2 | 160 + 300 | Older Intel machines |
 | **P4** | The inert host bridge as a sibling | 30 + 60 | Only with an AMD IOMMU driver. Not before |
@@ -532,7 +539,7 @@ can enforce the ground for it; critical functions stay protected.
 
 | # | Question | Decided |
 |---|---|---|
-| 1 | May two drivers work behind sibling ports at once, one of them a disk's, on the word of the ports' ACS registers? | **Yes, only if the ports really keep them apart**: full ACS on both, set, read back, and checked at each claim and attach |
+| 1 | May two drivers work behind sibling ports at once, one of them a disk's, on the word of the ports' ACS registers? | **Yes, only if the ports really keep them apart**: full ACS on both, set, read back, and checked at each claim and attach. As built, "full" is SV, TB, RR and CR, and UF where offered (4.1): **the owner is being asked** |
 | 2 | A **lone** port without ACS: allowed today with no word said (2.4) | **Stays allowed, with a printed line** (6.4). It is the one place left where a card might reach a disk |
 | 3 | Hot-plug capable slots | **As today**: refused unless named |
 

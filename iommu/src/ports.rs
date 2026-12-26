@@ -28,6 +28,14 @@ use crate::share::{self, Group};
 /// The functions of a port device.
 const FUNCTIONS: usize = 8;
 
+/// The ACS bits a port must have to count as redirecting: [`ACS_ISOLATE`]
+/// but Upstream Forwarding, which Intel does not offer before the 500 series.
+/// That bit concerns only a request whose target is behind the port it comes
+/// in by. Behind the port of a function handed out here there is that function
+/// alone ([`rule`] refuses a second one and a switch), so there is no such
+/// target but itself. Where the bit is offered it is turned on all the same.
+const NEEDED: u16 = ACS_ISOLATE & !(1 << 4);
+
 /// A function of the port device, as read at boot.
 #[derive(Clone, Copy, Debug)]
 struct Side {
@@ -51,9 +59,9 @@ struct Side {
 }
 
 impl Side {
-    /// All of [`ACS_ISOLATE`] is in its ACS capability.
+    /// All of [`NEEDED`] is in its ACS capability.
     fn has_acs(&self) -> bool {
-        self.facts.acs.is_some_and(|acs| acs.word != u32::MAX && acs.word as u16 & ACS_ISOLATE == ACS_ISOLATE)
+        self.facts.acs.is_some_and(|acs| acs.word != u32::MAX && acs.word as u16 & NEEDED == NEEDED)
     }
 
     /// It is made safe by redirecting; else by bus mastering off.
@@ -142,7 +150,8 @@ impl Device {
 
     /// Every function, its IDs, class, header, bus numbers, BARs and ROM
     /// register are as at boot, and none appeared or vanished. Each port that was set still
-    /// holds: one that redirects has exactly [`ACS_ISOLATE`] on, a closed one
+    /// holds: one that redirects has on exactly the bits of [`ACS_ISOLATE`] it
+    /// offers, a closed one
     /// does not forward. One not yet set has the ACS word of boot. What is
     /// behind the ports is not looked at.
     fn intact(&self, config: &impl ConfigRead) -> bool {
@@ -179,7 +188,8 @@ impl Device {
                     command != u32::MAX && command & 4 == 0
                 }
                 (true, true) => {
-                    acs_now() && side.facts.acs.is_some_and(|acs| (acs.word >> 16) as u16 == ACS_ISOLATE)
+                    acs_now()
+                        && side.facts.acs.is_some_and(|acs| (acs.word >> 16) as u16 == acs.word as u16 & ACS_ISOLATE)
                 }
                 (false, _) => side.facts.acs.is_none() || acs_now(),
             }

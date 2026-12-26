@@ -179,13 +179,15 @@ fn row_4_every_other_function_is_a_root_port() {
 
 #[test]
 fn row_5_the_own_port_has_all_five_bits_and_no_port_a_bar_or_rom() {
-    for bit in [SV, TB, RR, CR, UF] {
+    for bit in [SV, TB, RR, CR] {
         let mut s = pair(ACS_ALL & !bit, ACS_ALL);
         let mut boot = Boot::new(&s);
         assert_eq!(boot.answer(e(0)), SHARED_PORT, "without {bit:#x}");
         assert_eq!(boot.claim(&mut s, e(0)), Err(Refusal::Rule(Reason::SharedPort)));
         assert!(s.writes.is_empty());
     }
+    // Upstream Forwarding is not asked for.
+    assert_eq!(Boot::new(&pair(ACS_ALL & !UF, ACS_ALL)).answer(e(0)), OUT);
     let mapped = [(0x10, 0xfeb0_0000), (0x10, 4), (0x14, 0xfeb0_0000), (0x10, u32::MAX), (0x38, 0xfea0_0001), (0x38, u32::MAX)];
     for (offset, value) in mapped {
         for port in [0, 1] {
@@ -536,6 +538,7 @@ type Change = (&'static str, u16, fn(&mut Space));
 
 const CHANGES: &[Change] = &[
     ("the sibling's redirect off", ACS_ALL, |s| s.set(p(1), 0x104, u32::from(ACS_ALL & !RR) << 16 | 31)),
+    ("upstream forwarding off where offered", ACS_ALL, |s| s.set(p(1), 0x104, u32::from(ACS_ALL & !UF) << 16 | 31)),
     ("egress control on", ACS_ALL, |s| s.set(p(1), 0x104, u32::from(ACS_ALL | EC) << 16 | 31)),
     ("the sibling's capability unreadable", ACS_ALL, |s| s.set(p(1), 0x104, u32::MAX)),
     ("the sibling's capability gone", ACS_ALL, |s| s.set(p(1), 0x100, 0)),
@@ -673,6 +676,66 @@ fn a_sibling_lost_at_either_write_of_the_first_claim_refuses_the_device() {
             assert_eq!(own, when == p(0), "{sibling:#x} {when:?}");
         }
     }
+}
+
+/// Intel before the 500 series offers no Upstream Forwarding (capability
+/// 0x0f), in either layout.
+#[test]
+fn ports_without_upstream_forwarding_hand_out() {
+    let no_uf = ACS_ALL & !UF;
+    let mut s = pair(no_uf, no_uf);
+    let mut pch = Space::default();
+    pch.endpoint(at(0, 0, 0), (0x8086, 1), 0x06_0000, false);
+    pch.pch_port(p(0), 0xa110, 1, no_uf, 0, true);
+    pch.pch_port(p(1), 0xa111, 2, no_uf, 0, false);
+    pch.endpoint(e(0), (0x1234, 1), NVME, false);
+    pch.endpoint(e(1), (0x1234, 2), NET, false);
+    for s in [&mut s, &mut pch] {
+        let mut boot = Boot::new(s);
+        for n in [0, 1] {
+            assert_eq!(boot.claim(s, e(n)), Ok(()));
+        }
+        for n in [0, 1] {
+            assert_eq!(boot.attach(s, e(n)), Ok(()));
+        }
+    }
+    assert_eq!(control(&s, p(0)), 0x0f);
+    assert_eq!(pch.read(p(0), 0x108), 0x0f);
+}
+
+/// Without Upstream Forwarding nothing shows that two things behind one port
+/// cannot reach each other: there must be one.
+#[test]
+fn without_upstream_forwarding_one_function_and_no_switch_is_behind_the_port() {
+    let no_uf = ACS_ALL & !UF;
+    let one = || pair(no_uf, no_uf);
+    // A second function, admitted to or not.
+    for (number, multi) in [(1, true), (3, false)] {
+        let mut s = one();
+        s.endpoint(e(0), (0x1234, 1), NVME, multi);
+        s.endpoint(at(1, 0, number), (0x1234, 9), NET, false);
+        assert_eq!(Boot::new(&s).answer(e(0)), refused(Reason::SharedGroup), "{number}");
+    }
+    // Beyond function 7, with ARI forwarded.
+    let mut s = one();
+    s.set(p(0), 0x40 + 0x28, 1 << 5);
+    s.endpoint(at(1, 4, 2), (0x1234, 9), NET, false);
+    assert_eq!(Boot::new(&s).answer(e(0)), refused(Reason::SharedGroup));
+    // A switch: its upstream port is no endpoint, and what is below it is
+    // behind a bridge.
+    let mut s = ports_of(&[(no_uf, 0), (no_uf, NET)]);
+    s.set(p(0), 0x18, 0x0004_0100);
+    s.bridge(at(1, 0, 0), (0x10b5, 1), (3, 4), UPSTREAM, 0, false);
+    s.endpoint(at(3, 0, 0), (0x1234, 1), NVME, false);
+    let boot = Boot::new(&s);
+    assert_eq!(boot.answer(at(1, 0, 0)), Answer::Alone(Verdict::Refused(Reason::NotEndpoint)));
+    assert!(matches!(boot.answer(at(3, 0, 0)), Answer::Alone(Verdict::Refused(Reason::BehindBridge))));
+    // One that appears after the claim.
+    let mut s = one();
+    let mut boot = Boot::new(&s);
+    assert_eq!(boot.claim(&mut s, e(0)), Ok(()));
+    s.endpoint(at(1, 0, 3), (0x1234, 9), NET, false);
+    assert_eq!(boot.attach(&s, e(0)), PORT_REFUSED);
 }
 
 type Behind = (&'static str, fn(&mut Space));

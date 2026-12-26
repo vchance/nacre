@@ -7,7 +7,8 @@
 //! where the standard puts them:
 //!
 //! * never two devices out behind ports of one device unless both ports have
-//!   all five ACS bits on, and nothing past them;
+//!   SV, TB, RR and CR on, UF where it is offered, and nothing past them;
+//! * never out with a second function behind its port;
 //! * never one out while a port beside it that does not redirect can master
 //!   the bus, nor out behind a port that does not redirect;
 //! * never out behind a device of ports one of which has a BAR or an enabled
@@ -172,7 +173,9 @@ fn root_port(space: &mut Space, n: u8, input: &mut Input) -> (bool, u8) {
     }
     // ACS: mostly all of it.
     if acs & 3 != 0 {
-        let capability = if acs & 0x80 != 0 { u32::from(acs >> 2 & 0x1f) } else { 0x1f };
+        // Whole, without Upstream Forwarding, or anything.
+        let whole = if acs & 0x04 != 0 { 0x0f } else { 0x1f };
+        let capability = if acs & 0x80 != 0 { u32::from(acs >> 2 & 0x1f) } else { whole };
         let control = if flags & 0x40 != 0 { u32::from(acs >> 2) & 0x7f & capability } else { 0 };
         let stuck = if acs & 0x40 != 0 { u32::from(flags >> 3) } else { 0 };
         acs_capability(space, at, pch, capability, control, stuck);
@@ -180,14 +183,15 @@ fn root_port(space: &mut Space, n: u8, input: &mut Input) -> (bool, u8) {
     (pch, bus as u8)
 }
 
-/// All five bits, and nothing that undoes them, where the hardware has them.
+/// The four bits, the fifth where offered, and nothing that undoes them, where
+/// the hardware has them.
 fn redirects(space: &Space, n: u8, pch: bool) -> bool {
     let at = port_at(n);
     if space.read(at, 0x100) & 0xffff != 0x000d {
         return false;
     }
     let control = if pch { space.read(at, 0x108) } else { space.read(at, 0x104) >> 16 };
-    control & 0x7f == 0x1f
+    control & 0x6f == 0x0f && (space.read(at, 0x104) & 0x10 == 0 || control & 0x10 != 0)
 }
 
 /// The check, at the moment a function is handed out, of it and of all out
@@ -233,7 +237,8 @@ fn good(input: &mut Input) {
             space.registers.insert((at, 0x0c), 0x0081_0000);
         }
         if without & 1 << n == 0 {
-            acs_capability(&mut space, at, pch[usize::from(n)], 0x1f, 0, 0);
+            let capability = if layouts & 0x10 << n != 0 { 0x0f } else { 0x1f };
+            acs_capability(&mut space, at, pch[usize::from(n)], capability, 0, 0);
         }
         endpoint(&mut space, end_at(n), 0x01_0802);
     }
@@ -363,7 +368,7 @@ fuzz_target!(|data: &[u8]| {
         .filter(|&n| {
             let at = port_at(n);
             let capability = space.read(at, 0x104) & 0x1f;
-            space.read(at, 0x100) & 0xffff != 0x000d || capability != 0x1f
+            space.read(at, 0x100) & 0xffff != 0x000d || capability & 0x0f != 0x0f
         })
         .collect();
 
@@ -429,6 +434,13 @@ fuzz_target!(|data: &[u8]| {
             let unit = usize::from(apart == Some(function.address));
             assert!(driven[if apart.is_some() { 1 - unit } else { 0 }], "out under a unit not driven");
             let port = function.parent.unwrap();
+            let bus = function.address.bus();
+            let there = (0..=255u8)
+                .filter(|&devfn| {
+                    Address::new(0, bus, devfn >> 3, devfn & 7).is_some_and(|at| space.read(at, 0) != u32::MAX)
+                })
+                .count();
+            assert_eq!(there, 1, "{:?} out with another function behind its port", function.address);
             assert_eq!(space.read(port, 4) & 6, 6, "the port does not forward");
             for &(bridge, secondary, subordinate) in &ranges {
                 let held = (secondary..=subordinate).contains(&function.address.bus());
