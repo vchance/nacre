@@ -489,6 +489,15 @@ A second option, `hot-plug-ports=00:1d.0`, a list of the same form, names
 root ports with a hot-plug slot behind which an endpoint found at boot may
 still be handed out (`docs/design-nvme.md` section 12, decision 7).
 
+A third, `shared-groups=off`, is read by the parser and **changes nothing
+yet**: it turns off the sharing of isolation groups, one function handed out
+and the others held off, which is built in the `iommu` crate
+(`iommu/src/share.rs`) and which the kernel does not use
+(`docs/design-shared-groups.md`). It is read so that a mistake narrows: any
+word not understood that has `share` or `group` in it, in any case, or any byte
+that is not ASCII (a UTF-8 byte order mark at the start is skipped), counts as
+`off`, and once off no later word turns it on.
+
 ### 11.6 Faults
 
 The unit records non-recoverable faults in `FRCD` registers and raises one
