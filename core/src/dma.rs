@@ -39,7 +39,7 @@ pub const LIMIT: u64 = abi::dma::ADDRESS_LIMIT;
 /// tables say, so no window may cover them.
 pub const INTERRUPTS: (u64, u64) = abi::dma::INTERRUPTS;
 
-pub use abi::dma::{access, quality, reason};
+pub use abi::dma::{accept, access, quality, reason};
 
 /// How many PCI functions can be held at once: the device slots.
 pub const FUNCTIONS: usize = if cfg!(loom) { 2 } else { 32 };
@@ -98,6 +98,31 @@ pub trait DmaHost: Arch {
     /// device change.
     fn pci_unchanged(_address: u32) -> bool {
         true
+    }
+    /// The shared group of the function at `address` (`PCI_INFO` with `which`
+    /// 5): its number, how many functions it has, and which are held off and
+    /// which claimed, a bit for each function number. `None` when it is in
+    /// none.
+    fn pci_group(_address: u32) -> Option<[u64; 4]> {
+        None
+    }
+    /// Asked before the claimed function at `address` is attached: whether a
+    /// shared function's group is still as its claim left it. It is read
+    /// again, and marked for the boot if not.
+    fn pci_group_intact(_address: u32) -> bool {
+        true
+    }
+    /// A claimed function whose group was found changed since the last ask,
+    /// and what was found, for the log: it is to be cut off now. Asked after
+    /// each call that reads a group again, until `None`.
+    fn pci_cut() -> Option<(u32, &'static str)> {
+        None
+    }
+    /// Whether a window of `pages` pages at device address `address` would
+    /// lie on registers that transfers of the function at `function` could
+    /// reach instead of memory: a shared function's own memory BARs.
+    fn dma_shadowed(_function: u32, _address: u64, _pages: usize) -> bool {
+        false
     }
     /// The virtio structure `which` names on the function at `address`:
     /// 1 common, 2 notify, 3 ISR, 4 device. The words are its BAR number,
@@ -614,6 +639,9 @@ pub struct Counts {
     pub confined: u64,
     pub weaker: u64,
     pub trusted: u64,
+    /// Of those, how many share an isolation group whose other functions are
+    /// held off.
+    pub shared: u64,
     /// Windows mapped and unmapped, and the pages of each.
     pub mapped: u64,
     pub unmapped: u64,
@@ -645,6 +673,7 @@ impl<H: DmaHost> Dma<H> {
                 confined: 0,
                 weaker: 0,
                 trusted: 0,
+                shared: 0,
                 mapped: 0,
                 unmapped: 0,
                 pages_mapped: 0,

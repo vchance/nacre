@@ -33,6 +33,32 @@ const _: () = assert!(dma::FUNCTIONS == DEVICE_SLOTS);
 /// a table of its own.
 const WINDOW_TABLES: usize = 4;
 
+/// A function's address as it is printed: `segment:bus:device.function`.
+struct Bdf(u32);
+
+impl core::fmt::Display for Bdf {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let a = self.0;
+        write!(f, "{:04x}:{:02x}:{:02x}.{}", a >> 16, (a >> 8) & 0xff, (a >> 3) & 0x1f, a & 7)
+    }
+}
+
+/// The functions of the device of the first that the mask names.
+struct Functions(u32, u64);
+
+impl core::fmt::Display for Functions {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let mut first = true;
+        for number in (0..8).filter(|n| self.1 & 1 << n != 0) {
+            if !core::mem::take(&mut first) {
+                f.write_str(", ")?;
+            }
+            Bdf(self.0 & !7 | number).fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
 fn is_space<H: Host>(object: &Object<H>) -> bool {
     matches!(object, Object::Dma { .. })
 }
@@ -94,6 +120,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 .ok_or(status::INVALID)?;
             let (faults, _) = H::dma_faults(function.address);
             (base, pages, faults, 0)
+        } else if which == 5 {
+            let [number, members, off, claimed] = H::pci_group(function.address).unwrap_or_default();
+            (number, members, off, claimed)
         } else if matches!(which, 1..=4) {
             // A length of zero is "none", including a multiplier of zero on a
             // notify region that does exist: that one comes back with a length.
@@ -118,19 +147,25 @@ impl<H: Host> Locked<'_, '_, H> {
     /// in its path is set up (`DmaHost::pci_prepare`) only once the claim's
     /// own checks have passed: a call that names a taken destination or a
     /// held function touches nothing on the machine.
-    pub(super) fn pci_claim(&mut self, d: usize, control: u64, address: u64, destination: u64) -> Reply {
+    pub(super) fn pci_claim(&mut self, d: usize, control: u64, address: u64, destination: u64, accept: u64) -> Reply {
         self.device_control(d, control)?;
         let address = u32::try_from(address).map_err(|_| status::INVALID)?;
-        let mark = H::pci_quality(address)?;
+        let quality = H::pci_quality(address);
+        // A claim of another function of a claimed group reads the group
+        // again, whatever it is answered.
+        self.cut_marked();
+        let mark = quality?;
+        if mark & quality::SHARED != 0 && accept & dma::accept::SHARED == 0 {
+            self.s.log(format_args!(
+                "pci {}: claim refused: it shares its isolation group, and the program does not take SHARED functions",
+                Bdf(address),
+            ));
+            return Err(status::NOT_PERMITTED);
+        }
         self.claimable(d, Claim::Function(address), destination)?;
         if let Err(why) = H::pci_prepare(address) {
-            self.s.log(format_args!(
-                "pci {:04x}:{:02x}:{:02x}.{}: claim refused: {why}",
-                address >> 16,
-                (address >> 8) & 0xff,
-                (address >> 3) & 0x1f,
-                address & 7,
-            ));
+            self.s.log(format_args!("pci {}: claim refused: {why}", Bdf(address)));
+            self.cut_marked();
             return Err(status::NOT_PERMITTED);
         }
         // Only making the object can fail from here (`NO_MEMORY`); the port
@@ -157,13 +192,22 @@ impl<H: Host> Locked<'_, '_, H> {
         } else {
             counts.confined += 1;
         }
+        if mark & quality::SHARED != 0 {
+            counts.shared += 1;
+        }
         H::pci_claimed(address);
+        if mark & quality::SHARED != 0 {
+            let off = H::pci_group(address).map_or(0, |[_, _, off, _]| off);
+            self.s.log(format_args!(
+                "pci {}: handed out, confined, SHARED: held off for this boot: {}",
+                Bdf(address),
+                Functions(address, off),
+            ));
+            return Ok(Some(short([status::OK, mark, 0, 0])));
+        }
         self.s.log(format_args!(
-            "pci {:04x}:{:02x}:{:02x}.{}: handed out, {}",
-            address >> 16,
-            (address >> 8) & 0xff,
-            (address >> 3) & 0x1f,
-            address & 7,
+            "pci {}: handed out, {}",
+            Bdf(address),
             if mark & quality::TRUSTED != 0 {
                 "TRUSTED (no IOMMU: it reaches all of memory)"
             } else if mark & quality::WEAKER != 0 {
@@ -173,6 +217,23 @@ impl<H: Host> Locked<'_, '_, H> {
             }
         ));
         Ok(Some(short([status::OK, mark, 0, 0])))
+    }
+
+    /// Detaches every function the machine found it must cut off: its group
+    /// changed, or a function of it did not stay switched off. Its holder
+    /// keeps the capability and cannot attach it again.
+    fn cut_marked(&mut self) {
+        while let Some((address, why)) = H::pci_cut() {
+            let space = self.g.dma.held.iter().flatten().find(|h| h.address == address).and_then(|h| h.space);
+            if let Some(space) = space {
+                self.detach_space(space);
+            }
+            self.s.log(format_args!(
+                "pci {}: {why}: {}refused for this boot",
+                Bdf(address),
+                if space.is_some() { "its DMA is cut off, and it is " } else { "" },
+            ));
+        }
     }
 
     /// `MESSAGE`: one interrupt the function in `function` raises by a message.
@@ -269,6 +330,14 @@ impl<H: Host> Locked<'_, '_, H> {
         if held.space.is_some() || state.device.is_some() {
             return Err(status::OCCUPIED);
         }
+        if state.windows().any(|(_, w)| H::dma_shadowed(held.address, w.address, w.pages as usize)) {
+            return Err(status::INVALID);
+        }
+        let intact = H::pci_group_intact(held.address);
+        self.cut_marked();
+        if !intact {
+            return Err(status::NOT_PERMITTED);
+        }
         if !H::pci_unchanged(held.address) {
             let a = held.address;
             self.s.log(format_args!(
@@ -312,6 +381,9 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::INVALID);
         }
         let state = g.dma.spaces[slot].as_mut().expect("a space object has its slot");
+        if state.device.is_some_and(|function| H::dma_shadowed(function, address, pages)) {
+            return Err(status::INVALID);
+        }
         let budget = state.budget;
         // Nothing is added to what a budget being destroyed pays for.
         if g.objects.doomed(budget) {
