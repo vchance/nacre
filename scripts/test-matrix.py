@@ -252,6 +252,8 @@ NVME_KERNELS = {
     "portsnvme": ("nvme-write,qemu-port-bars-test", NVME_GATE),
     # Cores 1 and 2 panic at once while core 0 runs (`x86-panic-ap`).
     "appanic": ("ap-panic-test", {}),
+    # Core 1 overflows its stack before it has started (`x86-panic-ap-early`).
+    "apstack": ("ap-stack-test", {}),
 }
 
 
@@ -668,6 +670,8 @@ def make_stick(kernel=None, stick=None, options=None):
         raise SystemExit(f"{kernel} is a test build of the ports'")
     if AP_PANIC.encode() in data and kernel != in_nvme_target(X86_KERNEL, "appanic"):
         raise SystemExit(f"{kernel} panics on purpose")
+    if AP_STACK.encode() in data and kernel != in_nvme_target(X86_KERNEL, "apstack"):
+        raise SystemExit(f"{kernel} overflows a stack on purpose")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
     if writes and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, *USB_JOIN_KERNELS.values()):
@@ -5186,6 +5190,8 @@ CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
 PORTS_MARK = "pci: PORTS TEST: the BARs of QEMU's root ports are cleared"
 # What the `ap-panic-test` build panics with, and no other.
 AP_PANIC = "ap-panic-test: cores 1 and 2 panic at once, on purpose"
+# What the `ap-stack-test` build says before core 1 overflows, and no other.
+AP_STACK = "ap-stack-test: core 1 overflows its stack, on purpose"
 
 
 def crash_marks(kind):
@@ -7361,18 +7367,20 @@ def port_machines():
 PANIC_WATCH_S = 25
 
 
-def panic_machine(name, note, kernel=None, nmi=False):
-    """A PC with four cores that panics, on its own (`ap-panic-test`, cores 1
-    and 2 at once) or by the monitor's NMI, which core 0 takes. One report is
+def panic_machine(name, note, kernel=None, nmi=False, cpu=None, x2apic=None):
+    """A PC with four cores that panics: on its own (`ap-panic-test`, cores 1
+    and 2 at once; `ap-stack-test`, core 1 before it has started, in the mode
+    `x2apic` says) or by the monitor's NMI, which core 0 takes. One report is
     made and stays: no core is reset (`-d cpu_reset` says so in the same output), no
     firmware starts, nothing more is printed, and every core is halted in the
     kernel."""
-    machine = x86(name, 4, note=note)
+    machine = x86(name, 4, cpu=cpu, note=note)
     if kernel:
         machine["command"] = [a.replace(f"file={STICK}", f"file={nvme_file(STICK, kernel)}")
                               for a in machine["command"]]
     machine["command"] += ["-d", "cpu_reset"]
-    return dict(machine, runner=run_panic, variants=False, nmi=nmi, **({"kernel": kernel} if kernel else {}))
+    return dict(machine, runner=run_panic, variants=False, nmi=nmi, x2apic=x2apic,
+                **({"kernel": kernel} if kernel else {}))
 
 
 def run_panic(machine, name, log, timeout):
@@ -7411,10 +7419,16 @@ def run_panic(machine, name, log, timeout):
             process.kill()
             process.wait()
     text = log_text(log)
+    early = machine.get("kernel") == "apstack"
     if before is None:
         # The test build panics some way into the run: what is after the last line
-        # that says all cores run is what a reset could follow.
-        before = max(text.find("cores running"), 0)
+        # that says all cores run is what a reset could follow. `ap-stack-test`
+        # never gets that far, and says when it starts.
+        before = max(text.find(AP_STACK if early else "cores running"), 0)
+    if early:
+        said = f"{AP_STACK} (x2APIC: kernel {str(machine['x2apic']).lower()}, this core false)"
+        if said not in text.splitlines():
+            problems.append("core 1 did not overflow in the x2APIC mode this line is for")
     after = text[before:]
     if "CPU Reset" in after:
         problems.append("a core was reset after the panic")
@@ -7424,7 +7438,13 @@ def run_panic(machine, name, log, timeout):
         problems.append(f"{text.count('kernel panic: ')} panics reported, not 1")
     else:
         report = text[text.index("kernel panic: "):]
-        if not machine["nmi"]:
+        if early:
+            # The fault, its registers, and nothing after: core 0 does not go on.
+            rest = [line for line in report.splitlines()[1:] if line.strip()]
+            if ("fault: " not in text or rest[:1] != ["unrecoverable fault"] or not re.search(r"vector 14 ", report)
+                    or not all(re.match(r"(rip|vector|r\w+) ", line) for line in rest[1:])):
+                problems.append(f"the report is not the one fault's: {rest[:4]}, ending {rest[-2:]}")
+        elif not machine["nmi"]:
             # The panic's place and its message, and nothing after.
             rest = [line for line in report.splitlines()[1:] if line.strip()]
             if rest != [AP_PANIC]:
@@ -7437,6 +7457,10 @@ def run_panic(machine, name, log, timeout):
 def panic_machines():
     return [
         panic_machine("x86-panic-ap", "cores 1 and 2 panic at once: one report, which stays", kernel="appanic"),
+        panic_machine("x86-panic-ap-early", "a core panics before it has started: core 0 is stopped too",
+                      kernel="apstack", x2apic=False),
+        panic_machine("x86-panic-ap-early-x2apic", "the same in x2APIC mode, which the core has not switched to",
+                      kernel="apstack", cpu="max", x2apic=True),
         panic_machine("x86-panic-nmi", "an NMI with no crash is fatal, and its report stays", nmi=True),
     ]
 

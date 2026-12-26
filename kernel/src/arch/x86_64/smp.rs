@@ -148,7 +148,9 @@ pub fn start_cores() -> usize {
             }
             // An APIC ID that does not fit 8 bits can only be sent to in
             // x2APIC mode.
-            if ids.iter().any(|&id| id >= 0xff) {
+            // `ap-stack-test` takes it wherever the CPU has it, as no firmware
+            // of QEMU's leaves such a machine for the kernel to switch.
+            if cfg!(feature = "ap-stack-test") || ids.iter().any(|&id| id >= 0xff) {
                 timer::enable_x2apic();
             }
             timer::wake(ids, page);
@@ -254,6 +256,15 @@ extern "sysv64" fn ap_entry(core: u32) -> ! {
     exception::init(core as usize);
     #[cfg(feature = "ap-stack-test")]
     if core == 1 {
+        // The line also marks the build (`scripts/test-matrix.py`).
+        use core::fmt::Write;
+        // The mode tells the test which case it got: the kernel's, and this
+        // core's own, which `start_core` has not switched over yet.
+        let (kernel, own) = timer::x2apic_modes();
+        let _ = writeln!(
+            super::Console,
+            "ap-stack-test: core 1 overflows its stack, on purpose (x2APIC: kernel {kernel}, this core {own})"
+        );
         overflow(0);
     }
     super::paging::enable_core_protections();
