@@ -774,7 +774,8 @@ off before the first look begins its time as an empty one (6.4) at that look, no
   that ends them, is recovered as a failed one. One that moved none is not counted: there may only be no cable. **Limit:** an adapter that takes no byte of any send, with
   its link up, is not recovered; frames to it are lost, 5 s for each.
 
-**Joining it** (proposed, not built: `root.rs`, `root/usbsupervise.rs`, `netsup` and `kernel/build.rs`). Who holds
+**Joining it** (proposed. `netroot`'s half is written, `nacre_supervise::adapter` and `root/netadapter.rs`, and
+not reached; `root.rs`'s choice, `usbroot`'s half and `kernel/build.rs` are not). Who holds
 what, what each end does, the choice of network, room and boots are in `docs/design-one-kernel.md` 10. Here is
 what crosses between the two supervisors, and what each owes `xhci` and `usbnet`.
 
