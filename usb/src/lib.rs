@@ -41,10 +41,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod about;
 pub mod bind;
 pub mod descriptor;
 pub mod filter;
 pub mod hid;
+pub mod list;
 pub mod options;
 pub mod request;
 

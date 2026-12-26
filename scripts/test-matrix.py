@@ -3310,7 +3310,8 @@ def run_usb_look(machine, name, log, timeout):
                         "port 2: FAT32 volume: a GPT partition", "port 2: read ", "KiB of the first 65536 KiB",
                         "0 errors", "read twice are the same", "firmware variable storage: ", " bytes free"],
                 "shared": [blocks, "USB controller 00:03.0 id 1b36:000d: handed out, confined; what shares its device "
-                                   "is switched off when it is claimed", "read twice are the same"],
+                                   "is switched off when it is claimed", "read twice are the same",
+                           "00:03.1, which shares its device, is switched off for this boot"],
                 "nec": [blocks, "id 1033:0194", "partition table: GPT, 1 partitions", "read twice are the same"],
                 "floppy": ["a disk of", "FAT32 volume: the whole disk, without a partition table",
                            "read twice are the same", "port 1: a disk of 2048 blocks of 512 bytes"],
@@ -3433,7 +3434,9 @@ def usb_save_machine(what, note):
     if what in ("shared", "refused"):
         machine["command"] = [a.replace("qemu-xhci,id=usb,addr=3", "qemu-xhci,id=usb,addr=3.0,multifunction=on")
                               for a in machine["command"]] + ["-device", "e1000,addr=3.1" if what == "shared" else "edu,addr=3.1"]
-    machine.update(runner=run_usb_save, what=what, usbsave=True)
+    # The kernel's own limits are 110 s for the look and 200 s for the save, and
+    # the firmware comes before them.
+    machine.update(runner=run_usb_save, what=what, usbsave=True, timeout=330)
     return machine
 
 
@@ -3622,9 +3625,14 @@ def run_usb_save(machine, name, log, timeout):
             kept = report.decode("latin1").splitlines()
             shown = {l[6:] for l in text.splitlines() if l.startswith("usbr: ")}
             wanted = ["nacre USB report, revision ", "handed out, confined", "a disk of", "read twice are the same",
-                      "marked for reports", "0 DMA faults counted", "report: end"]
+                      "marked for reports", "0 DMA faults counted", "report: end",
+                      # The driver's details, which the root task asks it for.
+                      "capability: xHCI 1.", "capability: USB 2 ports: ", "capability: USB 3 ports: ",
+                      "capability: no Legacy Support", "firmware: there is nothing to hand over",
+                      "interrupt: a message"]
             if what == "shared":
-                wanted.append("what shares its device is switched off")
+                wanted += ["what shares its device is switched off",
+                           "00:03.1, which shares its device, is switched off for this boot"]
             problems += [f"no '{w}' in the report" for w in wanted if not any(w in l for l in kept)]
             if not kept or kept[-1] != "report: end":
                 problems.append("the report does not end")
@@ -7932,6 +7940,8 @@ def panic_machines():
 def run(machine, attempt, timeout):
     name = machine["name"] + (f"-{attempt}" if attempt else "")
     log = os.path.join(OUT, name + ".log")
+    # A line whose machine needs longer than `--timeout` says how long.
+    timeout = max(timeout, machine.get("timeout", 0))
     start = time.monotonic()
     # The host's wall clock over the run, which the machine's must read within.
     began = time.time()

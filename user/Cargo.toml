@@ -27,6 +27,8 @@ nacre-store = { path = "../store" }
 nacre-gpt = { path = "../gpt" }
 # The write build only: `usbfat` and what sends to it.
 nacre-report = { path = "../report", optional = true }
+# What `usbread` answers and the shell asks (docs/design-one-kernel.md 3.2).
+nacre-stick = { path = "../stick" }
 nacre-supervise = { path = "../supervise" }
 nacre-fs = { path = "../fs", default-features = false }
 ring = { path = "../ring" }
@@ -248,6 +250,11 @@ bench = false
 
 [[bin]]
 name = "usbkbd"
+test = false
+bench = false
+
+[[bin]]
+name = "usbread"
 test = false
 bench = false
 

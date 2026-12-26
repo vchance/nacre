@@ -23,10 +23,10 @@ mod table;
 mod volume;
 
 pub use device::{Device, Fault, MAX_TRANSFER};
-pub use dir::new_name_ok;
+pub use dir::{new_name_ok, Entry, Listing, MAX_ENTRIES};
 pub use find::{find, Kind, Place, find_capped};
 pub use table::MAX_SEARCH;
-pub use volume::{Volume, MAX_DEPTH, MAX_FILE};
+pub use volume::{File, Volume, MAX_DEPTH, MAX_FILE};
 
 /// Why a disk, a volume, a path or a change was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

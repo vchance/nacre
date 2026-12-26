@@ -763,11 +763,15 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
     unit.start(&Mmio(registers), &Frames, root, queue).map_err(Left::Failed)?;
     // Faults interrupt core 0, as a message in the compatibility format,
     // which a unit's own messages keep whatever is remapped (5.1.6).
-    let core = timer::apic_id_of(0) & 0xff;
+    // An ID past 8 bits, which only x2APIC mode has, takes its bits 31:8 in
+    // the Fault Event Upper Address register (044h), and the address register
+    // the low 8: Intel VT-d specification rev. 4.0 (D51397-015), 5.1.6.2 and
+    // 11.4.7.5. Below 256 the upper register is written 0.
+    let core = timer::apic_id_of(0);
     unit.fault_interrupt(
         &Mmio(registers),
-        0xfee0_0000 | core << 12,
-        0,
+        0xfee0_0000 | (core & 0xff) << 12,
+        core & !0xff,
         ioapic::VECTOR as u32 + FAULT_LINE,
     );
     Ok(Driven {

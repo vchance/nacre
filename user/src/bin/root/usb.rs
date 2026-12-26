@@ -161,9 +161,8 @@ fn claim_next(control: u64, from: &mut usize) -> Result<Option<Claimed>, &'stati
             Ok(Claimed { function: function_cap, memory, pages, address: a })
         })();
         if let Err(what) = &handed {
-            if cfg!(feature = "usb-report") {
-                println!("{lead} controller {bus:02x}:{device:02x}.{number} could not be looked at: {what}");
-            }
+            #[cfg(feature = "usb-report")]
+            report::note(format_args!("controller {bus:02x}:{device:02x}.{number} could not be looked at: {what}"));
             let _ = delete(function_cap);
         }
         return handed.map(Some);

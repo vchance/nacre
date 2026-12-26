@@ -1,0 +1,14 @@
+[package]
+name = "nacre-stick"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The calls on a stick (docs/design-one-kernel.md 3.2): what usbread answers and the shell asks. No unsafe, no system calls, no_std with alloc."
+
+[dependencies]
+nacre-blk = { path = "../blk" }
+# Never with `own-volume`, and nothing here writes a volume.
+nacre-fat = { path = "../fat" }
+
+[lib]
+bench = false

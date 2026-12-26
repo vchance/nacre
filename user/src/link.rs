@@ -357,6 +357,10 @@ pub mod usb {
     /// port stays off until a new connection after it has been empty for a
     /// few seconds. `OK`, or `BAD` for no such port.
     pub const PORT_OFF: u32 = 6;
+    /// `ABOUT`, unbadged: answered `OK` with what differs between
+    /// controllers, in the words of `nacre_usb::about::About`, which the root
+    /// task checks. Only the builds that report answer it.
+    pub const ABOUT: u32 = 16;
     /// Only the kernel `usb-restart-test` answers it, by never answering
     /// anything again: a hang, for the root task to notice.
     pub const HANG: u32 = 100;
