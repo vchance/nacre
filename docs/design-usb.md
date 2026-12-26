@@ -676,8 +676,8 @@ run.
 
 - **Who binds and starts it.** `BIND` is an unbadged call, which only the root task's USB supervisor can make;
   `netroot`, the network's supervisor beside the shell, has no capability for it and should get none, since the
-  same capability turns ports off. So the USB supervisor binds, and passes `netsup` the badged endpoint, the
-  doorbell and the port's state through a call that is not built; `netsup` starts `usbnet` with them.
+  same capability turns ports off. So the USB supervisor binds and hands the session to `netroot`, which starts
+  `usbnet` ("Joining it", below).
 - **Start.** Its argument is the interface; the configuration value and the speed come with `ATTACH`.
   `Adapter::start` reads the descriptors and the MAC string through `CONTROL`, sets NCM's parameters and selects the
   data interface's setting. `usbnet` reports ready only after it, within one time limit for the whole start; only
@@ -710,25 +710,44 @@ run.
 **When the adapter is pulled, or `usbnet` fails.** Treating it as `vnet` ending is wrong for the code as it is:
 rewiring is on by default (`docs/restart-w1.md`), so `net` keeps running, detached; every death of the driver is
 counted, and without an adapter the failed starts would use up the limit and end the network for good; and with no
-adapter at boot nothing would try again. So:
+adapter at boot nothing would try again. So, for a USB adapter:
 
-- `netsup` needs a state "no adapter", outside the restart policy: nothing is started and nothing counted while
-  it lasts.
-- **What counts is decided by root**, from `Record.connection` of the named port, as `usbsupervise` does for a
-  stick: every end of `usbnet`, whatever its cause, is one failure of its connection, and only a new connection
-  starts clean. So a pull is never more than one failure. A record that has left the list does not show a pull:
-  `xhci` takes it off when it resets a device too, and an adapter could have that done without end. Neither `GONE`
-  from the ring nor `usbnet`'s word decides it.
-- **At the limit** the port is turned off until there is a new connection, as for a stick, and `netsup` goes to "no
-  adapter". An end of `usbnet` never counts toward `netsup`'s own limit (5 in 10 minutes), which ends the network
-  for good.
-- When the device is gone, `usbnet` calls `Adapter::removed` and ends; root unbinds; `net` stays, detached, and `netsup` tells it
-  the link is down (a call of root's to `net` that is not built). Frames on the way are lost, as on a wire.
+- `netsup` has a state "no adapter", outside the restart policy: nothing is started and nothing counted while
+  it lasts. The policy holds `net` alone; `usbnet`'s limit is `usbroot`'s.
+- **An adapter that is gone when `net` attaches is "no adapter", not a failed rewire.** `net` answers `REATTACH`
+  with `Gone` when its `ATTACH` is not taken. Before the cascade, `netsup` looks whether `usbnet` has ended (and
+  asks `usbroot`, if it has not): if the adapter is gone, `net` is left running, detached, with its sessions, and
+  is told `REATTACH` again when there is an adapter. A `net` in that state is as usable as after a `vnet` that
+  ended: its `reattach` lays the ring out afresh each time, and no failure of it is kept. A first start of `net`
+  that finds the adapter gone is reaped and not counted.
+- When the device is gone, `netsup` ends `usbnet`; `net` stays, and is told the link is down (a call of
+  `netroot`'s to `net`, not built). Frames on the way are lost, as on a wire.
 - An adapter on the named port again: start `usbnet`, and when it is ready send `net` `REATTACH`. With the same
-  MAC it is rewired; with another, `net` answers `Gone` and the cascade runs. The link that was down and comes up
-  starts DHCP again.
-- With no adapter at boot, the state is the same, and `net` is first started when there is one.
+  MAC it is rewired; with another, `net` answers `Gone`, `usbnet` is running, and the cascade runs: sessions are
+  lost. The link that was down and comes up starts DHCP again.
+- With no adapter at boot, `net` is first started when there is one. Until then `netroot` answers what calls
+  `net`'s endpoint: `NoAdapter`, a new status of `net`'s protocol (it accepts and deletes what a call carries).
 - `net` is never sent `GONE`, which would retire the device for good.
+
+**What counts as a failure of the adapter.** `usbroot` counts, against the session it handed out, with the
+stick's policy (`nacre_supervise::usbstick`: the back-off, the limit, and only a new connection starts clean).
+`netroot` says which end it was, from what `netroot` itself did, never from `usbnet`'s word:
+
+| `usbnet` | Counted |
+|---|---|
+| Ended, or said `FAILED`, or said nothing in 25 s, before `READY` | Yes |
+| Said `AGAIN` | No; asked again later |
+| Ended or hung after `READY`, while `netroot` had started `net` on it, or sent `net` `REATTACH` to it, and that `net` had not ended since | Yes |
+| Ended while no stack was asked to attach to it: between `READY` and that step, or after `net` ended and before the next one was started. This is where its own end after 30 s with no `ATTACH` falls | No |
+| Ended by `netroot`: the adapter gone, the network given up | No |
+| Of an `xhci` that has ended (its session is not the current one any more) | No, whatever `netroot` says |
+
+A pull is so at most one failure of the connection that went, which the next does not inherit. A record that
+has left the list does not show a pull by itself (`xhci` takes it off when it resets a device too); `usbroot`
+goes by the connection number, and neither `GONE` from the ring nor `usbnet` decides it. Uncounted ends cannot
+follow each other quickly: `netroot` starts `usbnet` at most once a second. **At the limit** the port is turned
+off until there is a new connection, as for a stick. These ends never count toward `netsup`'s own limit (5 in 10
+minutes), which ends the network for good.
 
 **The port.** `usb-net=` is a port path, as `usb-keyboard=` is, and by the same rule: the whole path, so a port
 of a hub may be named; two words that differ, or one that is no path, name none. An adapter that comes up at the
@@ -755,26 +774,72 @@ off before the first look begins its time as an empty one (6.4) at that look, no
   that ends them, is recovered as a failed one. One that moved none is not counted: there may only be no cable. **Limit:** an adapter that takes no byte of any send, with
   its link up, is not recovered; frames to it are lost, 5 s for each.
 
-**To be joined** (none of it is built; `root.rs`, `root/usbsupervise.rs`, `netsup` and `kernel/build.rs`):
+**Joining it** (proposed, not built: `root.rs`, `root/usbsupervise.rs`, `netsup` and `kernel/build.rs`). Who holds
+what, what each end does, the choice of network, room and boots are in `docs/design-one-kernel.md` 10. Here is
+what crosses between the two supervisors, and what each owes `xhci` and `usbnet`.
 
-| Who | Does |
+One endpoint, one direction. `netroot` calls, `usbroot` receives and answers at once. Neither waits for the other
+without a limit:
+
+- `netroot` asks every second, and when `usbnet` has ended; its call has a deadline of 5 s.
+- `usbroot` looks at the endpoint with a receive that does not wait, at least every 250 ms, and takes one call a
+  look. It makes no call to `netroot` and holds none of its calls. While one of its own drivers is starting it
+  answers `LATER`.
+- A report is sent again until it is answered. `usbroot` acts on a session once: a report of a session that is
+  not the current one is ignored.
+
+| `netroot` says (`ADAPTER`: a word of what, a word of the session) | |
 |---|---|
-| `kernel/build.rs` | Builds and holds `usbnet` in the kernel that has both USB and the network |
-| Root, starting `xhci` | If `usb-net=` names a path (`usb::options::parse(..).net`; a refusal's sentence is printed): sets `NET_FOLLOWS`, then calls `NAME_NET` with `PortPath::word`, before its `PORT_OFF` calls and the first `LIST` |
-| Root, `NAME_NET` answered `BAD` | Says so and goes on: sticks and keyboards do not depend on it. Not tried again for this `xhci`. An adapter is bound only if `LIST` shows `Ecm` or `Ncm` on the path, as ever |
-| Root, `LIST` during the hold | It is empty and says nothing: not taken as settled (no "no adapter", no "no stick") |
-| Root, listing | An `Ecm` or `Ncm` interface on that path, `Bound`: `BIND` it with a badge of its own and `xhci`'s doorbell bit, as for a stick |
-| Root | Passes `netsup` the badged endpoint, the doorbell and the port's state (a call to be made) |
-| `netsup`, starting `usbnet` | Argument: the interface, which `usbnet` does not use (`ATTACH` tells it). Slots (`link::usb::adapter`): `XHCI` 0 the badged endpoint, `DOORBELL` 1, `SERVICE` 2 an endpoint it receives on, `REPORT` 3, `ALIVE` 4. A budget for its image (about 140 KiB of static buffers), a ring of 2 pages and a notification |
-| `netsup`, on `REPORT` | `disk::READY`: then, and only then, starts `net`, or sends it `REATTACH`, with a capability on `SERVICE` badged `VNET_BADGE`. `AGAIN`: asks root again later. `FAILED`, or an end: one failure of the connection (root counts) |
-| `netsup`, waiting for `REPORT` | No `ALIVE` is promised before `READY`: `ATTACH` to `xhci` takes up to 10 s, and the adapter's start up to 10 s more |
-| `netsup` | The "no adapter" state above; watches `ALIVE` (said at least every 0.5 s) only while a stack is attached |
-| `netsup`, ending `usbnet` | `SHUTDOWN` on `SERVICE` is taken only while `usbnet` waits for a stack: the call gets a time limit, after which `netsup` ends the program itself |
-| Root or `netsup`, adapter gone from `LIST` | Ends `usbnet`, which while it waits for a stack does not notice |
-| `netsup`, `usbnet` ends after 30 s with no `ATTACH` | That is not counted against the adapter: no stack asked for it |
-| Root | Port off at the limit; `UNBIND` when `usbnet` ends; a call to `net` that the link is down |
+| `ASK` | Nothing to report |
+| `READY` | The session's `usbnet` has started: the back-off starts over |
+| `COUNT` | It ended: one failure ("What counts") |
+| `FREE` | It ended and is not counted |
+| `LEAVE` | The network is given up: `UNBIND`, and offer nothing more this boot |
 
-With a stick and a keyboard, the adapter takes the last of `xhci`'s 3 sessions.
+| `usbroot` answers | |
+|---|---|
+| `NONE` | No adapter: what `netroot` holds is gone. So does `HERE` say of an older one |
+| `SAME` | The session `netroot` named is still the current one |
+| `HERE` | A new session: its number, and two capabilities |
+| `LATER` | Ask again |
+| `OFF` | The port is off until a new connection |
+
+- **The session** that `HERE` carries is bound for this call: `BIND` with a badge never used before, then the
+  badged endpoint (`SEND` and `GRANT`) and the doorbell bit of the place `BIND` answered (`SIGNAL`), moved in the
+  reply. The number is
+  the badge, so it is new across instances of `xhci`. `usbroot` binds only when asked.
+- **`UNBIND`** is `usbroot`'s: on `COUNT`, `FREE` and `LEAVE`, and when the list no longer shows the adapter the
+  session is of. That last one `usbroot` counts itself, as for a stick (reset or taken out, it is one failure of
+  its connection, which the next does not inherit), and the session is then not current, so `netroot`'s report
+  of it changes nothing. `xhci` keeps the old session's place until its memory is gone: with a keyboard and a
+  stick a new `BIND` is answered `FULL` until then, which is "later".
+- **`PORT_OFF`** is `usbroot`'s, at the limit. DMA faults while a session was bound count against the adapter as
+  against a stick.
+- **Who is wrong.** A `netroot` that lies can use this one adapter as `usbnet` may, ring `xhci`'s bell, and get
+  the port turned off; the badge takes `ATTACH` alone, so it cannot list, bind or turn off a port. A silent one
+  leaves the session bound and costs nothing. A `usbroot` that lies can give `netroot` a capability that is not
+  `xhci`'s, and `usbnet` then lends it its own ring and nothing else; or offer sessions without end, which the
+  once-a-second limit bounds. A silent one costs `netroot` 5 s a call; the network goes on as it was. `netroot`
+  deletes capabilities that come with any answer but `HERE`.
+
+**`netroot` and `usbnet`.**
+
+- Start: argument, the interface (which `usbnet` does not use: `ATTACH` tells it). Slots (`link::usb::adapter`):
+  `XHCI` 0 the badged endpoint, `DOORBELL` 1, `SERVICE` 2 the endpoint `netroot` keeps for the whole boot, as
+  for `vnet`, `REPORT` 3, `ALIVE` 4. A budget of 1 024 pages.
+- `REPORT` is received in slices, with `netroot`'s other events looked at between them. `READY`: then, and only
+  then, `net` is started or sent `REATTACH`. No `ALIVE` is promised before it: `ATTACH` to `xhci` takes up to
+  10 s and the adapter's start up to 10 s more, so the limit for `READY` is 25 s.
+- `ALIVE` (at least every 0.5 s) is watched only while a stack is attached. Two looks, 3 s apart, without it:
+  hung, ended.
+- `netroot` ends `usbnet` with no `SHUTDOWN`: it holds no device and no DMA space, and `SHUTDOWN` is taken only
+  while it waits for a stack. It ends it when the adapter is `NONE` or `OFF`, since a `usbnet` that waits for a
+  stack does not notice.
+
+**`usbroot` and `xhci`.** If `usb-net=` names a path: `NET_FOLLOWS` in the argument, then `NAME_NET` with
+`PortPath::word`, before the `PORT_OFF` calls and the first `LIST`, in every instance. `NAME_NET` answered `BAD`:
+said, and not tried again for this instance; sticks and keyboards go on. A `LIST` during the hold is empty and
+says nothing. An adapter is the record with an `Ecm` or `Ncm` interface on that path, `Bound`.
 
 **Keyboard**: HID boot protocol only: 8-byte reports, no report descriptor parser. `usbkbd` compares two
 reports, makes press and release codes, and repeats a held key itself. Keyboards without the boot interface are
