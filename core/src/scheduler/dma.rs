@@ -166,7 +166,10 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::NOT_PERMITTED);
         }
         self.claimable(d, Claim::Function(address), destination)?;
-        if let Err(why) = H::pci_prepare(address) {
+        let scheduler = self.s;
+        // Under the console lock, one line at a time.
+        let log = |line: core::fmt::Arguments| scheduler.log(line);
+        if let Err(why) = H::pci_prepare(address, &log) {
             self.s.log(format_args!("pci {}: claim refused: {why}", Bdf(address)));
             self.cut_marked();
             return Err(status::NOT_PERMITTED);
@@ -198,7 +201,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if mark & quality::SHARED != 0 {
             counts.shared += 1;
         }
-        H::pci_claimed(address);
+        H::pci_claimed(address, &log);
         if mark & quality::SHARED != 0 {
             let off = H::pci_group(address).map_or(0, |[_, _, off, _]| off);
             self.s.log(format_args!(

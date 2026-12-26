@@ -45,7 +45,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8};
 use iommu::config::Config;
 use iommu::dmar::{Cover, Dmar, UNITS};
 use iommu::rule::{self, Machine, Port, Tree, Unprepared, Verdict};
-use iommu::share::{self, Answer, Refusal};
+use iommu::share::{self, Answer, Refusal, Unread};
 use iommu::vtd::{self, CONTEXTS, Caps, Contexts, Interrupt, Memory, Registers};
 use nacre_core::arch::Arch;
 use nacre_core::dma::{Counts, DmaHost, Function, SPACES, quality};
@@ -467,28 +467,38 @@ impl State {
     }
 
     /// What the registers of the xHCI at `at` say of the firmware
-    /// (`share::usb_check`). They are read where it decodes them, as the
+    /// (`share::usb_check`), with its command register and its first BAR for
+    /// the line that says so. They are read where it decodes them, as the
     /// firmware left it; where they cannot be read, it has not let go.
     /// Nothing is written.
-    fn usb_check(&self, at: Address, interface: u8) -> share::Usb {
-        let unread = share::Usb { let_go: false, legacy: None };
+    fn usb_check(&self, at: Address, interface: u8) -> (share::Usb, u16, u64) {
         let Some(space) = self.ecam else {
-            return unread;
+            return (share::Usb::unread(Unread::NoBar), 0, 0);
         };
+        let command = space.read(at, 4) as u16;
         let low = space.read(at, 0x10);
         // A memory BAR, of 32 or 64 bits.
         let wide = low & 6 == 4;
         let high = if wide { space.read(at, 0x14) } else { 0 };
-        let base = u64::from(high) << 32 | u64::from(low & !0xf);
-        let decodes = space.read(at, 4) & 2 != 0;
+        let bar = u64::from(high) << 32 | u64::from(low);
+        let base = bar & !0xf;
         // The registers are whole pages, inside what the processor can
         // address: an entry past that would fault.
         let width = __cpuid(0x8000_0008).eax & 0xff;
         let past = base.saturating_add(share::USB_REGISTERS as u64) > 1 << width.min(52);
-        if !decodes || low & 1 != 0 || base == 0 || past || base % 4096 != 0 {
-            return unread;
+        let why = if command & 2 == 0 {
+            Some(Unread::NotDecoding)
+        } else if low & 1 != 0 || base == 0 || base % 4096 != 0 {
+            Some(Unread::NoBar)
+        } else if past {
+            Some(Unread::TooHigh)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return (share::Usb::unread(why), command, bar);
         }
-        share::usb_check(interface, |offset| {
+        let read = share::usb_check(interface, |offset| {
             assert!(offset + 4 <= share::USB_REGISTERS && offset % 4 == 0);
             let at = base as usize + offset;
             window::with_registers(0, at & !4095, |page| {
@@ -497,7 +507,8 @@ impl State {
                 // in the page. Only read.
                 unsafe { page.add(at & 4095).cast::<u32>().read_volatile() }
             })
-        })
+        });
+        (read, command, bar)
     }
 
     /// Reads the group of `functions[index]` again, once a member of it has
@@ -1579,7 +1590,7 @@ impl DmaHost for Hw {
         Ok(mark & (quality::CONFINED | quality::WEAKER | quality::TRUSTED | quality::SHARED))
     }
 
-    fn pci_prepare(address: u32) -> Result<(), &'static str> {
+    fn pci_prepare(address: u32, log: &dyn Fn(core::fmt::Arguments)) -> Result<(), &'static str> {
         const CHANGED: &str = "it is no longer handed out";
         // Before anything is written, to the function, its port or its
         // neighbours: what the firmware says of every USB controller a claim
@@ -1603,22 +1614,31 @@ impl DmaHost for Hw {
                 *slot = Some(function);
             }
         }
-        // The lock is not held while printing. Each line is out before the
-        // stage it names, so that the last one says where a machine stopped.
+        // The lock is not held while a line is logged. Each line is out before
+        // the stage it names, so that the last one says where a machine
+        // stopped. A report looks for the lines that begin `pci usb-switches `.
         let claim = Bdf(address);
         for (at, interface) in asked.into_iter().flatten() {
             let of = Bdf(encode(at));
-            let _ = writeln!(Console, "pci {claim}: reading the firmware's switches of {of}");
-            let read = STATE.lock().usb_check(at, interface);
-            let _ = match read.legacy {
-                Some((support, control)) => writeln!(
-                    Console,
-                    "pci {of}: USBLEGSUP {support:#010x} USBLEGCTLSTS {control:#010x}"
-                ),
-                None if read.let_go => writeln!(Console, "pci {of}: no legacy support capability"),
-                None => writeln!(Console, "pci {of}: its registers say nothing that can be relied on"),
-            };
-            if !read.let_go {
+            log(format_args!("pci usb-switches {of}: reading, for the claim of {claim}"));
+            let (read, command, bar) = STATE.lock().usb_check(at, interface);
+            // USBCMD and USBSTS, if they were read.
+            let operational = read.operational;
+            if read.let_go {
+                match operational {
+                    Some(registers) => log(format_args!("pci usb-switches {of}: {read}; {registers}")),
+                    None => log(format_args!("pci usb-switches {of}: {read}")),
+                }
+            } else {
+                log(format_args!("pci usb-switches REFUSED {of}: {read}"));
+                match operational {
+                    Some(registers) => log(format_args!(
+                        "pci usb-switches REFUSED {of}: {registers}; command {command:#06x}, BAR {bar:#018x}"
+                    )),
+                    None => log(format_args!(
+                        "pci usb-switches REFUSED {of}: command {command:#06x}, BAR {bar:#018x}"
+                    )),
+                }
                 return Err("a USB controller it would write to may still be the firmware's (docs/iommu.md 11.10)");
             }
         }
@@ -1629,7 +1649,7 @@ impl DmaHost for Hw {
             matches!(state.answer(&found), Answer::Shared { .. })
         };
         if shared {
-            let _ = writeln!(Console, "pci {claim}: switching off the other functions of its group");
+            log(format_args!("pci {claim}: switching off the other functions of its group"));
         }
         let mut state = STATE.lock();
         let index = state.index(address).ok_or(CHANGED)?;
@@ -1661,7 +1681,7 @@ impl DmaHost for Hw {
         found.function.parent.is_none_or(|port| state.port_unchanged(port, &found.function))
     }
 
-    fn pci_claimed(address: u32) {
+    fn pci_claimed(address: u32, log: &dyn Fn(core::fmt::Arguments)) {
         // Said before the BARs are written, for the functions whose claim has
         // stages of its own.
         let said = {
@@ -1672,7 +1692,7 @@ impl DmaHost for Hw {
             })
         };
         if said {
-            let _ = writeln!(Console, "pci {}: measuring its registers", Bdf(address));
+            log(format_args!("pci {}: measuring its registers", Bdf(address)));
         }
         let mut state = STATE.lock();
         let Some(index) = state.index(address) else {

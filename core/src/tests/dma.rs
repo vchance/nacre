@@ -280,10 +280,15 @@ fn a_claim_that_fails_its_own_checks_sets_nothing_up() {
     );
     assert_eq!(fake_dma::take_events(), [Event::Prepared(WEAK)]);
     let log = w.rig.world.log().join("\n");
-    assert!(log.contains("pci 0000:00:04.0: claim refused: unprepared"), "{log}");
+    // What a stage says goes into the kernel's log, ahead of its outcome.
+    let said = format!("fake: preparing {WEAK:#x}\npci 0000:00:04.0: claim refused: unprepared");
+    assert!(log.contains(&said), "{log}");
     assert!(w.rig.scheduler.capability_of(w.rig.domain(w.p), slot).is_none());
     fake_dma::with(|iommu| iommu.unprepared.remove(&WEAK));
     assert_eq!(w.claim(WEAK).1, quality::CONFINED | quality::WEAKER);
+    let said = format!("fake: preparing {WEAK:#x}\nfake: measuring {WEAK:#x}\npci 0000:00:04.0: handed out");
+    let log = w.rig.world.log().join("\n");
+    assert!(log.contains(&said), "{log}");
     w.rig.check();
 }
 

@@ -582,8 +582,11 @@ shared. As built:
 - **A USB xHCI is written only if the firmware has let it go**
   (`share::usb_check`): the one claimed, alone in its device or not, and each
   one that its claim would hold off. Before anything is written, its Legacy
-  Support registers are read through its BAR as the firmware left it, and both
-  are printed. The firmware must not own it and no interrupt to the firmware
+  Support registers, `USBCMD` and `USBSTS` are read through its BAR as the
+  firmware left it, and logged in lines that begin `pci usb-switches `. A
+  refusal is two lines that begin `pci usb-switches REFUSED `: what is set (the
+  owner and the armed interrupts), or which cause left nothing read, and then
+  the command register and the BAR. The firmware must not own it and no interrupt to the firmware
   may be enabled, since a write of its command register (bit 14) or of a BAR
   (bit 15) would raise one. Registers that cannot be read, that read all ones
   or all zeros, or whose capability list is empty, refuse; so does a controller

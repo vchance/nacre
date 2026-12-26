@@ -1226,7 +1226,7 @@ fn a_usb_controller_is_switched_off_only_if_the_firmware_has_let_it_go() {
     assert!(!share::usb_let_go(0x30, registers(os | 1 << 16, 0)), "the firmware owns it");
     for enable in [0, 4, 13, 14, 15] {
         let read = share::usb_check(0x30, registers(os, 1 << enable));
-        assert_eq!(read, share::Usb { let_go: false, legacy: Some((os, 1 << enable)) }, "interrupt {enable}");
+        assert_eq!((read.let_go, read.legacy), (false, Some((os, 1 << enable))), "interrupt {enable}");
     }
     // A list with no legacy support in it, as QEMU's controller has.
     let without = |first: u32| {
@@ -1237,7 +1237,8 @@ fn a_usb_controller_is_switched_off_only_if_the_firmware_has_let_it_go() {
             _ => 0,
         }
     };
-    assert_eq!(share::usb_check(0x30, without(2)), share::Usb { let_go: true, legacy: None });
+    let read = share::usb_check(0x30, without(2));
+    assert_eq!((read.let_go, read.legacy, read.unread), (true, None, None));
     // Not xHCI; registers that read all zeros or all ones; no list; a list
     // that ends in nothing, does not end or leaves the registers.
     for interface in [0, 0x10, 0x20, 0x40, 0x80, 0xfe] {
@@ -1328,4 +1329,63 @@ fn a_card_on_a_bus_two_bridges_claim_is_not_shared() {
     s.root_port(at(0, 0x1e, 0), 2, ACS_ALL, false);
     s.set(at(0, 0x1e, 0), 0x18, 0x0001_0100);
     assert_eq!(Boot::new(&s, at(1, 0, 0)).answer(), today(Reason::BehindBridge));
+}
+
+
+/// What the lines in the log say: what is set, or which cause left it unread.
+#[test]
+fn a_controllers_lines_say_what_is_set_or_why_nothing_was_read() {
+    // CAPLENGTH 0x80, legacy support first in the list.
+    let registers = |legacy: u32, control: u32, status: u32| {
+        move |at: usize| match at {
+            0 => 0x0110_0080,
+            0x10 => 0x0140_0000,
+            0x80 => 0x0000_0005,
+            0x84 => status,
+            0x500 => legacy,
+            0x504 => control,
+            _ => 0,
+        }
+    };
+    let line = |read: &dyn Fn(usize) -> u32| share::usb_check(0x30, read).to_string();
+    assert_eq!(
+        line(&registers(0x0001_0001, 0x6000, 0)),
+        "USBLEGSUP 0x00010001 USBLEGCTLSTS 0x00006000, firmware owns it; armed: OS ownership (13), \
+         PCI command (14)"
+    );
+    assert_eq!(
+        line(&registers(0x0100_0001, 0x8011, 1)),
+        "USBLEGSUP 0x01000001 USBLEGCTLSTS 0x00008011, firmware does not own it; armed: USB event (0), \
+         host system error (4), BAR (15)"
+    );
+    assert_eq!(
+        line(&registers(0x0100_0001, 0, 1)),
+        "USBLEGSUP 0x01000001 USBLEGCTLSTS 0x00000000, firmware does not own it; armed: none"
+    );
+    // The longest there is fits the NVMe report's lines (240 bytes) behind
+    // the kernel's `[kernel] pci usb-switches REFUSED 0000:00:00.0: `.
+    assert!(line(&registers(0x0101_0001, 0xe011, 0)).len() <= 240 - 48);
+    assert_eq!(line(&registers(2, 0, 1)), "no legacy support capability");
+    assert_eq!(line(&registers(0, 0, 1)), "its capability list is broken");
+    // USBCMD and USBSTS, at CAPLENGTH, whatever the list says.
+    for (status, said) in [(0, "0x00000000 (running)"), (1, "0x00000001 (halted)")] {
+        for legacy in [0, 2, 0x0001_0001] {
+            let read = share::usb_check(0x30, registers(legacy, 0, status));
+            let operational = read.operational.expect("CAPLENGTH 0x80");
+            assert_eq!(operational.to_string(), format!("USBCMD 0x00000005 USBSTS {said}"));
+        }
+    }
+    assert_eq!(line(&|_| 0), "its registers read all zeros");
+    assert_eq!(line(&|_| u32::MAX), "its registers read all ones");
+    assert_eq!(line(&|at| if at == 0 { 0x0110_0000 } else { 0 }), "its capability list is empty");
+    assert_eq!(share::usb_check(0x20, |_| 0).to_string(), "not an xHCI");
+    for (why, words) in [
+        (share::Unread::NotDecoding, "not decoding memory"),
+        (share::Unread::NoBar, "no usable BAR"),
+        (share::Unread::TooHigh, "its BAR is past the processor's addresses"),
+    ] {
+        let read = share::Usb::unread(why);
+        assert!(!read.let_go);
+        assert_eq!(read.to_string(), words);
+    }
 }

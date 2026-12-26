@@ -6877,8 +6877,8 @@ def shared_machines():
         usb = "00:05.0" if order[0] == "usb" else "00:05.1"
         return shared_machine(name, note, pair(*order), claimed=(0, 5, 0), off=[(0, 5, 1)],
                               expect=(shared_line("00:05.0"), handed("00:05.0", "00:05.1"),
-                                      f"pci 0000:00:05.0: reading the firmware's switches of 0000:{usb}",
-                                      f"pci 0000:{usb}: no legacy support capability",
+                                      f"pci usb-switches 0000:{usb}: reading, for the claim of 0000:00:05.0",
+                                      f"pci usb-switches 0000:{usb}: no legacy support capability; USBCMD ",
                                       "pci 0000:00:05.0: switching off the other functions of its group",
                                       "pci 0000:00:05.0: measuring its registers",
                                       "dma: 1 of them SHARED"), **kind)

@@ -79,12 +79,18 @@ pub trait DmaHost: Arch {
     /// is known to succeed but for this. If it could not be, why, for the
     /// log, and the function is not handed out. The default is a machine where
     /// nothing is.
-    fn pci_prepare(_address: u32) -> Result<(), &'static str> {
+    ///
+    /// A stage that could stop the machine says so through `log` first: the
+    /// line is out before the stage begins, so that the last line of a machine
+    /// that stopped names it. The implementation holds no lock of its own
+    /// while it calls `log`.
+    fn pci_prepare(_address: u32, _log: &dyn Fn(core::fmt::Arguments)) -> Result<(), &'static str> {
         Err("this machine hands out none")
     }
     /// A program now holds the function: its memory BARs may be given out.
     /// A trusted one may master the bus from here on.
-    fn pci_claimed(_address: u32) {}
+    /// `log` is as in `pci_prepare`.
+    fn pci_claimed(_address: u32, _log: &dyn Fn(core::fmt::Arguments)) {}
     /// No program holds the function any more: it may not master the bus,
     /// and its BARs are given out no longer.
     fn pci_released(_address: u32) {}
