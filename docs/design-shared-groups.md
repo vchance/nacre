@@ -318,12 +318,12 @@ allowed and not what is forbidden.
 | `02xx` | network | a port or radio that is off is off; nothing of the machine runs through it for the kernel. The management engine's own way to a wired port is not this | **yes** |
 | `0500` | RAM | the laptop's shared SRAM: memory decoding is off after reset [3] (decision 4) | no |
 | `0c0330` | USB host controller, xHCI | the firmware's keyboard emulation ends with it (4.2), and only once the firmware's switches say it has let go (`docs/iommu.md` 11.10) | **yes** |
+| `04xx` | multimedia: audio, video | nothing of the machine waits for it | no |
+| `0dxx` | wireless: Bluetooth, infrared | as network | no: no driver, and none planned |
 
 Every other function of class `0c03` refuses the group: USB4 and Thunderbolt
 (`0c0340`) make new paths on the bus, and an older controller's switches are
 not read.
-| `04xx` | multimedia: audio, video | nothing of the machine waits for it | no |
-| `0dxx` | wireless: Bluetooth, infrared | as network | no: no driver, and none planned |
 
 **Not on the list, with the reason.** *Recommendation: leave both off.*
 
@@ -350,7 +350,9 @@ does not take it back.
 
 It comes from where the other options come from (6.5). The options text is cut at
 1 024 bytes; G2 must treat a cut file as `off`, since the word may be what was
-cut off.
+cut off. The same holds for a file that cannot be read, and for a boot volume that
+cannot be opened. A boot from no file system (the network, or a kernel loaded
+into memory) has no file beside it, and is not one of these.
 
 ### 5.5 Holding off, and what happens later
 
