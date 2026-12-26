@@ -71,21 +71,29 @@ pub fn identify(vendor: u16, device: u16) -> Result<Chip, Refuse> {
     }
 }
 
-/// Which network driver a kernel that carries both is to run, from the
-/// identifiers of the machine's functions: `vnet` if a virtio-net it takes is
-/// there; else `igb` if a card `identify` knows is there, blank ones included,
-/// for its refusal names what is wrong; else `vnet`, whose claim does.
-pub fn driver_for(functions: impl Iterator<Item = (u16, u16)>) -> &'static str {
-    let mut found = "vnet";
-    for (vendor, device) in functions {
-        if nacre_virtio::net::is_net(vendor, device).is_ok() {
-            return "vnet";
+/// Which network driver a kernel that carries both is to run, from each of
+/// the machine's functions: its identifiers, and whether it may be handed to a
+/// driver (confined and not trusted). A card that may be handed out decides
+/// before one that may not, so that a refused card does not keep a good one
+/// out. Where no card of either kind may be, the cards that are there decide,
+/// so that the refusal names what is wrong; with no card at all, `vnet`.
+pub fn driver_for(functions: impl Iterator<Item = (u16, u16, bool)> + Clone) -> &'static str {
+    let among = |all: bool| {
+        let mut found = None;
+        for (vendor, device, may) in functions.clone() {
+            if !may && !all {
+                continue;
+            }
+            if nacre_virtio::net::is_net(vendor, device).is_ok() {
+                return Some("vnet");
+            }
+            if matches!(identify(vendor, device), Ok(_) | Err(Refuse::Blank)) {
+                found = Some("igb");
+            }
         }
-        if matches!(identify(vendor, device), Ok(_) | Err(Refuse::Blank)) {
-            found = "igb";
-        }
-    }
-    found
+        found
+    };
+    among(false).or_else(|| among(true)).unwrap_or("vnet")
 }
 
 impl Chip {

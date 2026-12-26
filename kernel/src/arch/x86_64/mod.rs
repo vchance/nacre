@@ -51,7 +51,7 @@ pub fn screen_for_programs() -> Option<[u64; 4]> {
 
 /// The text of the boot options file, empty if there is none: for the root
 /// task of the `restart-test` kernel, which reads its own keys from it.
-#[cfg(any(feature = "restart-test", feature = "net-restart-test", feature = "usb", feature = "shell-usb"))]
+#[cfg(any(feature = "restart-test", feature = "net-restart-test", feature = "usb", feature = "full"))]
 pub fn boot_options() -> &'static [u8] {
     options::bytes()
 }
@@ -229,7 +229,7 @@ pub fn protect_memory() -> &'static str {
 /// There is none: x86-64 machines describe themselves with ACPI tables, which
 /// the root task is not given (docs/devices.md).
 #[cfg(feature = "shell")]
-#[cfg_attr(feature = "shell-usb", allow(dead_code))]
+#[cfg_attr(feature = "full", allow(dead_code))]
 pub fn device_tree() -> &'static [u8] {
     &[]
 }

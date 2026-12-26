@@ -170,9 +170,6 @@ def build_usb():
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features",
                         "usb-report", "--target-dir", USB_STOP_TARGETS[what]], cwd=ROOT, check=True,
                        env=dict(os.environ, NACRE_TEST_USB_STOP=mark))
-    for feature in ("shell-usb", "shell-usb-crash"):
-        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features", feature,
-                        "--target-dir", os.path.join(ROOT, "target", feature)], cwd=ROOT, check=True)
 
 
 # The same with the restart test's hooks and the boot options as an image
@@ -244,6 +241,10 @@ NVME_KERNELS = {
     # The same whose `net` and `vnet` fault when asked
     # (docs/design-net-supervisor.md section 7).
     "shellcrash": ("shell-net-crash", {}),
+    # The one kernel (docs/design-one-kernel.md), and the same whose network
+    # and USB programs fault when asked.
+    "full": ("full", {}),
+    "fullcrash": ("full-crash", {}),
     # The test programs and three of the above where QEMU's root ports have
     # their BARs cleared (docs/design-shared-ports.md 7.3; `x86-ports*`).
     "portstest": ("qemu-port-bars-test", {}),
@@ -663,8 +664,15 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False):
     # Every x86 kernel that is booted passes here, and the laptop stick's: only
     # the test build may hold its hooks.
     marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
-    if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("shellcrash", "portscrash")):
+    if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("shellcrash", "portscrash", "fullcrash")):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
+    # And the USB programs' hooks only the two test kernels that have them.
+    usb_hooks = (in_nvme_target(X86_KERNEL, "fullcrash"),
+                 os.path.join(USB_RESTART_TARGET, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target"))))
+    if USB_HOOKS_MARK in data and kernel not in usb_hooks:
+        raise SystemExit(f"{kernel} carries the USB test build's hooks")
+    if USB_HOOKS_MARK not in data and kernel in usb_hooks:
+        raise SystemExit(f"{kernel} lacks the mark of the USB test hooks: its absence elsewhere proves nothing")
     # Nor any but the ports' test builds clear the BARs of QEMU's root ports.
     ports = ("portstest", "portsnet", "portscrash", "portsnvme")
     if PORTS_MARK.encode() in data and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ports):
@@ -3935,35 +3943,48 @@ def run_usb_trace(machine, name, log, timeout):
     return log_text(log), problems
 
 
-# The lines of stage U9 (docs/design-usb.md): a USB keyboard types into the
-# shell of the `shell-usb` kernel. The keys are QEMU's monitor's `sendkey`,
-# which the USB keyboard added last takes; the machine has no PS/2 keyboard,
-# and the capture of the USB keyboard's traffic shows the reports. Only the US
-# layout exists.
+# The lines of stage U9 (docs/design-usb.md), on the kernel `full`
+# (docs/design-one-kernel.md): a USB keyboard types into the shell, with a disk
+# and a network beside it. The keys are QEMU's monitor's `sendkey`, which the
+# USB keyboard added last takes; the machine has no PS/2 keyboard, and the
+# capture of the USB keyboard's traffic shows the reports. Only the US layout
+# exists.
 TYPED_KEYS = {" ": "spc", "\n": "ret", ",": "comma", ".": "dot", "!": "shift-1", "-": "minus"}
 KBD_TYPES = r"root: usb: port 6: the keyboard types$"
 KBD_LEFT = r"root: usb: port 6: the keyboard left$"
 KBD_NOT_NAMED = r"root: usb: port {}: a keyboard or adapter on a port that is not named; it types nothing"
+KBD_OPTIONS = b"usb-keyboard=6\n"
+# What the test kernels of the storage, the file service and USB obey. `full`
+# reads `usb=` and `usb-keyboard=` alone, so none of these may show.
+TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 files-rewire=refuse "
+              b"files-group=off net-kill=net usb-test=slot\n")
+# Root's and the USB supervisor's places, at the least.
+FULL_USB_PLACES = 3
+USBROOT_PLACES = 10
 
 
-def usb_keyboard_machine(name, feature, note):
-    """A PC with the shell and two controllers: the first holds the keyboard on
-    the port the options name (port 6 is the second connector at high speed)
-    and, without the restart test, another on a port that is not named; the
-    second holds the boot stick."""
-    command = [
-        # No PS/2 keyboard: `sendkey` falls back to it when no USB one is
-        # left, and whatever reaches the shell is to have come over USB.
-        "qemu-system-x86_64", "-machine", "q35,i8042=off", "-smp", "4", "-m", "256M", "-display", "none",
-        "-serial", "stdio", "-net", "none", "-no-reboot",
-        "-drive", f"if=pflash,format=raw,readonly=on,file={firmware()}",
-        "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
-        "-device", "intel-iommu,intremap=on",
-        "-device", "qemu-xhci,id=usb,addr=3",
-        "-device", "qemu-xhci,id=boot,addr=4",
-    ]
-    return dict(name=name, command=command, cores=4, ram=256, supported=True, note=note, usb=True,
-                runner=run_usb_keyboard, variants=False, clock=2, feature=feature)
+def usb_keyboard_machine(name, kind, note, ends=False):
+    """`shell_net_machine` on the kernel of the NVMe kind `kind`, with two USB
+    controllers: the first holds the keyboard on the port the options name
+    (port 6 is the second connector at high speed) and, without the restart
+    test, another on a port that is not named; the second holds the boot stick.
+    `ends`: the USB supervisor ends once the keyboard types."""
+    machine = shell_net_machine()
+    command = list(machine["command"])
+    # No PS/2 keyboard: `sendkey` falls back to it when no USB one is left,
+    # and whatever reaches the shell is to have come over USB.
+    command[command.index("q35")] = "q35,i8042=off"
+    command[command.index("-smp") + 1] = "4"
+    command[command.index("-nographic"):command.index("-nographic") + 1] = ["-display", "none", "-serial", "stdio"]
+    # In place of the one controller and the stick on it; the stick is made for
+    # each run, with the options.
+    at = command.index("qemu-xhci") - 1
+    del command[at:at + 6]
+    command[at:at] = ["-device", "qemu-xhci,id=usb,addr=3", "-device", "qemu-xhci,id=boot,addr=4"]
+    command[command.index("intel-iommu,intremap=on") - 1:command.index("intel-iommu,intremap=on") + 1] = []
+    command[at:at] = ["-device", "intel-iommu,intremap=on"]
+    return dict(machine, name=name, command=command, cores=4, kernel=kind, runner=run_usb_keyboard, ends=ends,
+                note=note)
 
 
 def usb_reports(capture):
@@ -3986,20 +4007,25 @@ def usb_reports(capture):
 
 def run_usb_keyboard(machine, name, log, timeout):
     problems = []
-    feature = machine["feature"]
+    kind, ends = machine["kernel"], machine["ends"]
+    crash = kind == "fullcrash" and not ends
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
     deadline = time.monotonic() + timeout
     os.makedirs(OUT, exist_ok=True)
     stick = os.path.join(OUT, f"usb-stick-{name}.img")
-    kernel = os.path.join(ROOT, "target", feature, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target")))
-    make_stick(kernel, stick, b"usb-keyboard=6\n")
+    options = KBD_OPTIONS + (TEST_WORDS if kind == "full" else b"usbroot-ends\n" if ends else b"")
+    make_stick(in_nvme_target(X86_KERNEL, kind), stick, options)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
     capture = os.path.join(OUT, f"usb-kbd-{name}.pcap")
     with contextlib.suppress(FileNotFoundError):
         os.remove(capture)
-    command = machine["command"] + [
+    command = on_disk(machine, disk) + [
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
     ]
-    crash = feature == "shell-usb-crash"
     # `sendkey` goes to the keyboard added last: the unnamed one first.
     if not crash:
         command += ["-device", "usb-kbd,id=k2,bus=usb.0,port=3"]
@@ -4007,10 +4033,15 @@ def run_usb_keyboard(machine, name, log, timeout):
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
-                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
             def output():
                 return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def serial(text):
+                """Types on the serial port, which needs no USB."""
+                process.stdin.write(text.encode())
+                process.stdin.flush()
 
             def whole():
                 text = output()
@@ -4062,18 +4093,59 @@ def run_usb_keyboard(machine, name, log, timeout):
                 # the program's own line has ended.
                 return until(rf"demo: you typed: {line}(?=\[|$)")
 
+            def disk_and_network(enter, content):
+                """A file written and shown, and the network pinged, with the
+                lines typed by `enter`."""
+                written = output().count("wrote ")
+                enter(f"write k {content}\n")
+                seen("wrote ", written + 1)
+                enter("show k\n")
+                wait(lambda: re.search(rf"^(> )?{content}$", whole(), re.MULTILINE), f"the file's '{content}'")
+                answered = output().count("4 of 4")
+                enter("ping 10.0.2.2\n")
+                seen("4 of 4", answered + 1)
+
             until(KBD_TYPES)
-            if not crash:
-                until(KBD_NOT_NAMED.format(7))
-            # What the root task says of the idle controller comes after this:
-            # nothing of the kernel's is printed while the shell is typed at.
-            until(r"xhci idle: .*$")
-            demo()
-            type_text("Hello, World!\n")
-            typed("Hello, World!")
+            until(r"files: opened a pool .* sessions at most.*$")
+            if ends:
+                until(r"root: usb: the supervisor ends, as the boot options ask$")
+                # What it started runs on: the keyboard types, though nothing
+                # would start its driver again.
+                time.sleep(3)
+                demo()
+                type_text("Hello, World!\n")
+                typed("Hello, World!")
+                disk_and_network(type_text, "typed")
+                disk_and_network(lambda line: serial(line.replace("\n", "\r")), "serial")
+            else:
+                if not crash:
+                    until(KBD_NOT_NAMED.format(7))
+                # What is said of the idle controller comes after this: nothing
+                # of the kernel's is printed while the shell is typed at.
+                until(r"xhci idle: .*$")
+                # The address comes from DHCP, a moment after the prompt.
+                time.sleep(2)
+                disk_and_network(type_text, "typed")
+                demo()
+                type_text("Hello, World!\n")
+                typed("Hello, World!")
             if crash:
                 usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
-            else:
+                # One hang so far; the sixth failure in ten minutes and USB is
+                # given up.
+                for n in range(2, 7):
+                    types = len(re.findall(KBD_TYPES, whole(), re.MULTILINE))
+                    monitor.command("sendkey f7-j 100")
+                    until(r"xhci: hanging, as the test asks$", n)
+                    if n < 6:
+                        until(KBD_TYPES, types + 1)
+                until(r"root: usb: the controller's driver stopped answering too often; USB is off until the next boot$")
+                until(r"root: no USB from here on$")
+                # Whatever the key left on the line is entered first.
+                serial("\r")
+                time.sleep(1)
+                disk_and_network(lambda line: serial(line.replace("\n", "\r")), "after")
+            elif not ends:
                 # A held key repeats, and stops when it is up.
                 demo()
                 monitor.command("sendkey x 1500")
@@ -4092,8 +4164,7 @@ def run_usb_keyboard(machine, name, log, timeout):
                 type_text("d\n")
                 typed("ABCd")
                 # A scroll and Ctrl-] are the console's, as from any keyboard.
-                type_text("run hog\n")
-                seen("hog: I will not let go")
+                demo()
                 monitor.command("sendkey ctrl-bracket_right 20")
                 seen("console taken back: ")
                 # Longer than a transfer may wait: it times out and is asked
@@ -4166,15 +4237,27 @@ def run_usb_keyboard(machine, name, log, timeout):
                 time.sleep(1.5)
             text = whole()
             faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
-            if not faults or any(faults):
+            if not ends and (not faults or any(faults)):
                 problems.append(f"DMA faults: {faults}")
-            if not crash:
+            # Exact where it is known: what the storage test options would add
+            # takes places of root's.
+            problems += check_places(text, FULL_USB_PLACES, SHELL_FREE)
+            places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
+            if not places or any(int(low) < USBROOT_PLACES for _, low in places):
+                problems.append(f"the USB supervisor's free places: {places}, wanted {USBROOT_PLACES} or more")
+            if kind == "full":
+                problems += [f"a test option had an effect: {m.group(0)}" for m in
+                             re.finditer(r"^(root: (WRONG|ended the |usb: test:|files rewired|driver)|.*as the test asks).*$",
+                                         text, re.MULTILINE)]
+            if not crash and not ends:
                 problems += expect_lines(text, ["root: usb: port 6: the keyboard left"])
         except OSError as error:
             problems.append(str(error))
         finally:
             process.kill()
             process.wait()
+    if not problems:
+        os.remove(disk)
     return log_text(log), problems
 
 
@@ -4249,22 +4332,25 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
 def usb_keyboard_hub_machine(note):
     """`usb_keyboard_machine` with the keyboards behind a hub on port 6, and the
     one that types named by its whole path."""
-    machine = usb_keyboard_machine("x86-usb-kbd-hub", "shell-usb", note)
+    machine = usb_keyboard_machine("x86-usb-kbd-hub", "full", note)
     machine.update(runner=run_usb_keyboard_hub)
     return machine
 
 
 def run_usb_keyboard_hub(machine, name, log, timeout):
     problems = []
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
     deadline = time.monotonic() + timeout
     os.makedirs(OUT, exist_ok=True)
     stick = os.path.join(OUT, f"usb-stick-{name}.img")
-    kernel = os.path.join(ROOT, "target", machine["feature"],
-                          os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target")))
-    make_stick(kernel, stick, b"usb-keyboard=6.1\n")
+    make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), stick, b"usb-keyboard=6.1\n")
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
     # The hub first, then the unnamed keyboard: `sendkey` goes to the one added
     # last.
-    command = machine["command"] + [
+    command = on_disk(machine, disk) + [
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
         "-device", "usb-hub,id=h1,bus=usb.0,port=2",
@@ -4321,7 +4407,10 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
             types, left = r"root: usb: port 6\.1: the keyboard types$", r"root: usb: port 6\.1: the keyboard left$"
             until(types)
             until(KBD_NOT_NAMED.format(r"6\.2"))
+            until(r"files: opened a pool .* sessions at most.*$")
             until(r"xhci idle: .*$")
+            # The address comes from DHCP, a moment after the prompt.
+            time.sleep(2)
             typed("behind a hub")
             # Out of the hub's port and into it again.
             monitor.command("device_del k1")
@@ -5631,6 +5720,118 @@ def shell_net_machine():
                 note="types at the shell: files are fetched from a server on the host, some of them hostile")
 
 
+# Root's places in `full` with no USB keyboard: the fewest are those of
+# `shell-net` with a card, with one or without, since the USB supervisor is
+# started for the controller the boot stick is on.
+FULL_PLACES = ((SHELL_NET_PLACES, SHELL_FREE), (SHELL_NET_PLACES, SHELL_FREE))
+
+
+def full_net_machine(card):
+    """`shell_net_machine` on the kernel `full` (docs/design-one-kernel.md),
+    which carries both drivers, with its own card or an 82576 behind a root
+    port. The controller the boot stick is on is the one root claims."""
+    machine = shell_net_machine()
+    command = [a.replace(nvme_file(STICK, "shellnet"), nvme_file(STICK, "full")) for a in machine["command"]]
+    name = "x86-full-shell-net"
+    if card == "igb":
+        at = command.index("-netdev")
+        command[at + 3] = f"igb,netdev=n0,bus=rp,romfile=,mac={NET_MAC}"
+        command[at:at] = ["-device", "pcie-root-port,id=rp,chassis=1,addr=0x1d.0,hotplug=off"]
+        name += "-igb"
+    return dict(machine, name=name, command=command, kernel="full", places=FULL_PLACES,
+                note=f"the shell-net script on `full`, the card {card}")
+
+
+def full_cards_machine():
+    """`full` with more than one card: which driver root keeps
+    (`choose_network_driver`). Each card alone is `full_net_machine`'s."""
+    machine = full_net_machine("virtio-net")
+    return dict(machine, name="x86-full-cards", runner=run_full_cards,
+                note="more than one card, refused and shared ones among them; a card that shares its group with "
+                     "the USB controller; usb=off")
+
+
+def run_full_cards(machine, name, log, timeout):
+    """A boot for each set of cards: the driver that serves answers a ping."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    at = command.index("-netdev")
+    command[at:at + 4] = []
+    virtio = f"virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}"
+    old = "virtio-net-pci,netdev=n1,disable-legacy=off,disable-modern=off,romfile="
+    port = ["-device", "pcie-root-port,id=rp,chassis=1,addr=0x1d.0,hotplug=off"]
+    igb = port + ["-device", "igb,netdev=n1,bus=rp,romfile="]
+    nets = ["-netdev", "user,id=n0", "-netdev", "user,id=n1"]
+    # `edu` beside a card leaves it not handed out at all; `e1000e`, one that
+    # shares its group.
+    refused = virtio + ",addr=0x12.0,multifunction=on"
+    edu = ["-device", "edu,addr=0x12.1"]
+    off_stick = os.path.join(OUT, name + "-off-stick.img")
+    make_stick(in_nvme_target(X86_KERNEL, "full"), off_stick, b"usb=off\n")
+    # The controller of the other boots, with the boot stick on it, and one
+    # beside the card, in its group, in its place.
+    shared = list(command)
+    controller = shared.index("qemu-xhci")
+    shared[controller] = "qemu-xhci,id=x,addr=0x0a.1"
+    stick_at = next(i for i, a in enumerate(shared) if a.startswith("usb-storage"))
+    shared[stick_at] += ",bus=x.0"
+    # What is served, what must be in the log and what must not.
+    cases = (
+        ("both cards", command, "vnet", nets + ["-device", virtio + ",addr=0x12"] + igb, (), ()),
+        ("a virtio-net that may not be handed out and a good igb", command, "igb",
+         nets + ["-device", refused] + edu + igb, (), ()),
+        ("a virtio-net in a shared group and a good igb", command, "igb",
+         nets + ["-device", refused, "-device", "e1000e,addr=0x12.1,romfile="] + igb, (), ()),
+        ("a virtio-net that may not be handed out before a good one", command, "vnet",
+         nets + ["-device", refused.replace("n0", "n1")] + edu + ["-device", virtio + ",addr=0x13"], (), ()),
+        ("an 82576 that may not be handed out before a good one", command, "igb",
+         # The first behind a port that shares its device, which the rule
+         # refuses; the card's own function cannot be beside another on the
+         # root bus.
+         nets + ["-device", "pcie-root-port,id=shared,chassis=2,addr=0x1c.0,hotplug=off,multifunction=on",
+                 "-device", "pcie-root-port,id=beside,chassis=3,addr=0x1c.1,hotplug=off",
+                 "-device", "igb,netdev=n0,bus=shared,romfile="] + igb, (), ()),
+        ("a transitional virtio-net first", command, "vnet",
+         nets + ["-device", old + ",addr=0x12", "-device", virtio + ",addr=0x13"], (), ()),
+        ("the card and the USB controller in one group", shared, "igb",
+         # (Not at 0x12: an 82576's virtual functions would not fit above it.)
+         ["-netdev", "user,id=n1", "-device", "igb,netdev=n1,addr=0x0a.0,multifunction=on,romfile="],
+         ("is switched off: it shares its group",), (" claimed, BAR",)),
+        ("usb=off", [a.replace(nvme_file(STICK, "full"), off_stick) for a in command], "vnet",
+         ["-netdev", "user,id=n0", "-device", virtio + ",addr=0x12"],
+         ("root: usb: off, as the boot options say",), ("root: usb: controller",)),
+    )
+    texts, problems = [], []
+    for what, base, driver, cards, wanted, unwanted in cases:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        with open(log, "wb") as out:
+            process = subprocess.Popen(base + cards, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=[
+                    (["nacre shell; type help", "> "], None),
+                    ([], "ping 10.0.2.2\r"),
+                    (["4 of 4 answered", "> "], None),
+                ])
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== {what} =====\n{text}")
+        other = "igb" if driver == "vnet" else "vnet"
+        found = [problem] if problem else []
+        if not re.search(rf"^{driver}: ", text, re.MULTILINE) or re.search(rf"^{other}: ", text, re.MULTILINE):
+            found.append(f"the card was not served by {driver} alone")
+        found += [f"saw '{wrong}'" for wrong in ("WRONG", "no network", *unwanted) if wrong in text]
+        found += [f"no '{line}'" for line in wanted if line not in text]
+        problems += [f"{what}: {p}" for p in found + check_memory(text, machine["ram"])]
+    if not problems:
+        os.remove(disk)
+    return "\n".join(texts), problems
+
+
 class Web:
     """An HTTP server on the host's loopback that says what `answers` has for a
     path, byte for byte, and closes; `asked` is every request."""
@@ -5690,6 +5891,9 @@ NO_WAIT_S = 5
 
 # What only the test build `shell-net-crash` may hold.
 CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
+# What the USB programs say of their test hooks: only in the kernels
+# `usb-restart-test` and `full-crash`.
+USB_HOOKS_MARK = b"as the test asks"
 # What the `qemu-port-bars-test` build says, and no other.
 PORTS_MARK = "pci: PORTS TEST: the BARs of QEMU's root ports are cleared"
 # What the `ap-panic-test` build panics with, and no other.
@@ -5704,6 +5908,25 @@ def crash_marks(kind):
     with open(in_nvme_target(X86_KERNEL, kind), "rb") as f:
         image = f.read()
     return [mark.decode() for mark in CRASH_MARKS if mark in image]
+
+
+def full_machines():
+    """The lines of `full` (docs/design-one-kernel.md stage 3)."""
+    return [
+        full_net_machine("virtio-net"),
+        full_net_machine("igb"),
+        full_cards_machine(),
+        usb_keyboard_machine("x86-usb-kbd", "full",
+                             "a USB keyboard types at the shell of `full`, beside disk and network; unnamed ones do "
+                             "not; pulled and put back; test options have no effect"),
+        usb_keyboard_hub_machine("a keyboard behind a hub, named by its path, pulled with and without the hub"),
+        usb_keyboard_machine("x86-usb-kbd-kill", "fullcrash",
+                             "usbkbd ended, hung and ended until its port is off; xhci given up while files and "
+                             "network go on"),
+        usb_keyboard_machine("x86-usb-root-ends", "fullcrash",
+                             "the USB supervisor ends; the keyboard, disk, files, network and serial shell go on",
+                             ends=True),
+    ]
 
 
 def shell_restart_machine(case):
@@ -6045,7 +6268,8 @@ def run_shell_net(machine, name, log, timeout):
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     problems += [f"saw '{wrong}'" for wrong in ("WRONG", "  .incoming-") if wrong in text]
-    problems += check_places(text, SHELL_NET_PLACES, SHELL_FREE)
+    with_card, without = machine.get("places", ((SHELL_NET_PLACES, SHELL_FREE), (SHELL_FILES_PLACES, SHELL_FREE)))
+    problems += check_places(text, *with_card)
     problems += check_memory(text, machine["ram"]) + host_check(disk)
     for path, wanted in (("target", plain), ("large", last), ("empty", b"")):
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, path, wanted)]
@@ -6066,7 +6290,7 @@ def run_shell_net(machine, name, log, timeout):
             process.wait()
     more = log_text(log + ".bare")
     os.remove(log + ".bare")
-    found = check_places(more, SHELL_FILES_PLACES, SHELL_FREE) + check_memory(more, machine["ram"])
+    found = check_places(more, *without) + check_memory(more, machine["ram"])
     problems += [f"without a card: {p}" for p in ([problem] if problem else []) + found]
     os.remove(disk)
     return text + "\n===== without a card =====\n" + more, problems
@@ -8111,7 +8335,7 @@ def main():
     everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -8171,11 +8395,6 @@ def main():
                   usb_save_machine("boot-esp", "a boot stick marked on an EFI system partition is not written"),
                   usb_save_machine("shared", "a controller that shares its device"),
                   usb_save_machine("refused", "a controller the kernel refuses: its marked stick is not written"),
-                  usb_keyboard_machine("x86-usb-kbd", "shell-usb",
-                                       "a USB keyboard types at the shell; unnamed ones do not; pulled and put back"),
-                  usb_keyboard_hub_machine("a keyboard behind a hub, named by its path, pulled with and without the hub"),
-                  usb_keyboard_machine("x86-usb-kbd-kill", "shell-usb-crash",
-                                       "usbkbd ended, hung and ended until its port is off"),
                   usb_write_machine("x86-usb-write", "write", "one client writes a stick, another may not; the image compared"),
                   usb_write_machine("x86-usb-write-protect", "protect", "a write-protected stick"),
                   usb_write_machine("x86-usb-write-unsigned", "unsigned",

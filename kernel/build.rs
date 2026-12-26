@@ -85,7 +85,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         features.extend(["--features", "net-crash-test"]);
     }
     // The test kernel whose USB programs hang when asked: in no other build.
-    if env::var_os("CARGO_FEATURE_USB_RESTART_TEST").is_some() || env::var_os("CARGO_FEATURE_SHELL_USB_CRASH").is_some() {
+    if env::var_os("CARGO_FEATURE_USB_RESTART_TEST").is_some() || env::var_os("CARGO_FEATURE_FULL_CRASH").is_some() {
         features.extend(["--features", "usb-crash-test"]);
     }
     // The look at an ordinary stick (docs/design-usb.md 10.5).
