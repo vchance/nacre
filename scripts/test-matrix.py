@@ -2924,6 +2924,52 @@ USB_GONE = r"^root: usb: port 2 device (\d+): gone$"
 USB_LISTED_STICK = r"^root: usb: port 2 device (\d+): .*: storage, bound"
 USB_SERVED = r"^root: usb: port 2: the stick is served, \d+ blocks, (\d+) ms after it was listed$"
 
+# The sticks behind `x86-usb-hub-kill`'s hubs, which no one drives.
+USB_BEHIND = ("7.1", "7.2.4")
+
+
+def usb_behind(path):
+    return rf"^root: usb: port {re.escape(path)} device \d+: full speed, .*storage, bound"
+
+
+class UsbLives:
+    """When each `xhci` started and ended, and what it had listed behind the
+    hubs, as seen while the log is read: for the sticks there, which an `xhci`
+    that is ended early need not have come to."""
+
+    def __init__(self):
+        self.read = 0
+        self.lives = []
+
+    def see(self, text, now):
+        whole = text.rfind("\n") + 1
+        for line in text[self.read:whole].splitlines():
+            if line.startswith("xhci: version "):
+                self.lives.append({"from": now, "to": None, "listed": {}})
+            elif line == "[kernel] xhci ended by another" and self.lives:
+                self.lives[-1]["to"] = now
+            elif self.lives:
+                for path in USB_BEHIND:
+                    if re.match(usb_behind(path), line):
+                        self.lives[-1]["listed"].setdefault(path, now)
+        self.read = max(self.read, whole)
+
+    def missing(self):
+        """What is wrong: the last `xhci` must have listed both sticks, and so
+        must any that ran more than twice as long as the slowest listing seen,
+        and two seconds."""
+        problems = []
+        for path in USB_BEHIND:
+            took = [life["listed"][path] - life["from"] for life in self.lives if path in life["listed"]]
+            enough = 2 * max(took, default=0) + 2
+            for n, life in enumerate(self.lives, 1):
+                last = n == len(self.lives)
+                ran = (life["to"] or time.monotonic()) - life["from"]
+                if path not in life["listed"] and (last or ran > enough):
+                    problems.append(f"the stick at {path} was not listed by xhci {n} of {len(self.lives)}, "
+                                    f"which ran {ran:.1f} s" + (" and is the last" if last else ""))
+        return problems
+
 
 def usb_restart_machine(what, note, shared=False, hubs=False):
     """`usb_disk_machine` with `what` done to it: `cycle`, `empty`, `card` and
@@ -2990,9 +3036,12 @@ def run_usb_restart(machine, name, log, timeout):
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
         try:
+            lives = UsbLives()
+
             def until(pattern, count=1):
                 while True:
                     text = log_text(log)
+                    lives.see(text, time.monotonic())
                     found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
                     if len(found) >= count:
                         return found
@@ -3110,6 +3159,18 @@ def run_usb_restart(machine, name, log, timeout):
                 until(r"^root: usb: test: done, \d+ reads answered$")
             else:
                 until(r"^root: usb: test: done, \d+ reads answered$")
+            if machine.get("hubs"):
+                # The test is done when the stick in front is read; the last
+                # `xhci` may still be walking the hubs.
+                walked = time.monotonic() + 30
+                while True:
+                    lives.see(log_text(log), time.monotonic())
+                    if lives.lives and all(path in lives.lives[-1]["listed"] for path in USB_BEHIND):
+                        break
+                    if process.poll() is not None or time.monotonic() > min(walked, deadline):
+                        break
+                    time.sleep(0.05)
+                problems += lives.missing()
             if machine["shared"]:
                 # The siblings of a controller whose driver was ended and
                 # started again are still off.
@@ -3137,12 +3198,6 @@ def run_usb_restart(machine, name, log, timeout):
             }.get(what, [])
             missing = [line for line in expected if line not in text]
             problems += [f"no line '{line}'" for line in missing]
-            if machine.get("hubs"):
-                for path in ("7.1", "7.2.4"):
-                    stick_line = rf"^root: usb: port {re.escape(path)} device \d+: full speed, .*storage, bound"
-                    listed_times = len(re.findall(stick_line, text, re.MULTILINE))
-                    if listed_times < 2:
-                        problems.append(f"the stick at {path} was listed {listed_times} times, not by each xhci")
             times = [int(ms) for ms in re.findall(r"working again (\d+) ms after", text)]
             listed = [int(ms) for ms in re.findall(USB_SERVED, text, re.MULTILINE)]
             figures = []

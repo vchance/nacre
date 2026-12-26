@@ -506,3 +506,249 @@ fn hubs_leave_places_for_the_controllers_ports() {
     assert_eq!(behind, BEHIND_HUBS);
     rig.neighbour_lives();
 }
+
+/// The fake records a second device at the default address as a wrong, which
+/// [`Rig::run`] fails on. A disable that is under way counts as one that is to
+/// be done: a device that comes on the controller's own port meanwhile waits.
+#[test]
+fn no_port_is_reset_while_another_is_being_disabled() {
+    for (slow, later) in [(150 * MS, 0), (150 * MS, 100 * MS), (400 * MS, 50 * MS)] {
+        let mut rig = rig();
+        let mut bad = stick_full();
+        bad.address_errors = 100;
+        let mut h = with(hub(1, 4), vec![(1, bad)]);
+        h.slow = slow;
+        rig.fake.attach(HS, h);
+        let enabled = |rig: &mut Rig| {
+            rig.fake
+                .at(1, 0)
+                .and_then(|d| d.hub.as_ref())
+                .is_some_and(|h| h.ports[0].status & 2 != 0)
+        };
+        for _ in 0..(10 * SEC / MS) {
+            if enabled(&mut rig) {
+                break;
+            }
+            rig.run(MS);
+        }
+        assert!(enabled(&mut rig));
+        rig.run(later);
+        rig.fake.attach(KBD, keyboard_slow(1));
+        rig.run(8 * SEC);
+        rig.there("2");
+    }
+}
+
+/// And while a device waits for one, there is still something to list.
+#[test]
+fn a_device_that_waits_is_still_to_be_listed() {
+    let mut rig = rig();
+    let mut bad = stick_full();
+    bad.address_errors = 2;
+    let mut h = with(hub(1, 4), vec![(1, bad), (2, stick_full())]);
+    h.slow = 20 * MS;
+    rig.fake.attach(HS, h);
+    for _ in 0..(5 * SEC / MS) {
+        rig.run(MS);
+        if rig.found("1").is_some() && rig.found("1.2").is_none() {
+            assert!(rig.bus.listing_port().is_some(), "at {}", rig.fake.time / MS);
+        }
+    }
+    rig.there("1.2");
+}
+
+/// A hub that is started again while a device behind it is at the default
+/// address takes its own port's enable with it.
+#[test]
+fn a_hub_started_again_leaves_no_device_at_the_default_address() {
+    for after in 0..80u64 {
+        let mut rig = rig();
+        let inside = vec![(1, stick_full()), (2, stick_full())];
+        rig.fake.attach(HS, with(hub(1, 4), inside));
+        rig.fake.attach(KBD, keyboard_slow(1));
+        rig.run(200 * MS + after * 5 * MS);
+        rig.fake.pull(KBD);
+        rig.fake.attach(KBD, keyboard_slow(1));
+        rig.run(100 * MS);
+        if let Some(d) = rig.fake.at(1, 0) {
+            d.stall.insert((0xa3, 0));
+            d.stall.insert((0x23, 1));
+        }
+        rig.inside("1").change |= 2;
+        rig.run(2 * SEC);
+    }
+}
+
+/// A port given up because its reset took too long is disabled, also when the
+/// reset ends after that.
+#[test]
+fn a_reset_that_ends_late_leaves_no_enabled_port() {
+    let mut rig = rig();
+    let mut h = with(hub(1, 4), vec![(1, stick_full())]);
+    h.hub.as_mut().unwrap().reset_never_ends = true;
+    rig.fake.attach(HS, h);
+    rig.run(20 * SEC);
+    assert!(rig.found("1.1").is_none());
+    // Given up, it is told to be disabled.
+    let disable = nacre_usb::hub::clear_feature(1, nacre_usb::hub::feature::PORT_ENABLE).to_bytes();
+    assert!(rig.fake.at(1, 0).unwrap().log.contains(&disable));
+    let port = &mut rig.inside("1").ports[0];
+    // It ends now.
+    port.status = port.status & !(1 << 4) | 1 << 1;
+    port.change |= 1 << 4;
+    rig.run(SEC);
+    assert_eq!(rig.inside("1").ports[0].status & 1 << 1, 0);
+}
+
+#[test]
+fn a_port_turned_off_waits_for_the_hub_to_call_it_empty() {
+    // Turned off with the device in, and before its hub was there.
+    for before in [false, true] {
+        let mut rig = rig();
+        let h = || with(hub(1, 4), vec![(1, stick_full())]);
+        if before {
+            assert!(rig.bus.port_off(&mut rig.fake, path("1.1").word()));
+        } else {
+            rig.fake.attach(HS, h());
+            rig.run(2 * SEC);
+            assert!(rig.bus.port_off(&mut rig.fake, path("1.1").word()));
+            rig.run(SEC);
+            rig.fake.pull(HS);
+        }
+        rig.run(5 * SEC);
+        rig.fake.attach(HS, h());
+        rig.run(3 * SEC);
+        assert!(rig.bus.port_is_off(path("1.1").word()), "{before}");
+        assert!(rig.found("1.1").is_none());
+        // Taken out of the hub's port, and put back after a while.
+        rig.pull_at("1", 1);
+        rig.run(4 * SEC);
+        rig.inside("1").attach(1, stick_full());
+        rig.run(2 * SEC);
+        rig.there("1.1");
+    }
+}
+
+/// One emptied while its hub was away starts its time when the hub is back.
+#[test]
+fn a_port_emptied_while_its_hub_was_away_takes_a_later_device() {
+    let mut rig = rig();
+    rig.fake.attach(HS, with(hub(1, 4), vec![(1, stick_full())]));
+    rig.run(2 * SEC);
+    assert!(rig.bus.port_off(&mut rig.fake, path("1.1").word()));
+    rig.run(SEC);
+    rig.fake.pull(HS);
+    rig.run(SEC);
+    rig.fake.attach(HS, hub(1, 4));
+    rig.run(5 * SEC);
+    rig.inside("1").attach(1, stick_full());
+    rig.run(2 * SEC);
+    rig.there("1.1");
+}
+
+/// A port that the hub has read as empty when it is turned off.
+#[test]
+fn an_empty_port_turned_off_takes_a_later_device() {
+    let mut rig = rig();
+    rig.fake.attach(HS, hub(1, 4));
+    rig.run(2 * SEC);
+    assert!(rig.bus.port_off(&mut rig.fake, path("1.1").word()));
+    rig.run(4 * SEC);
+    rig.inside("1").attach(1, stick_full());
+    rig.run(2 * SEC);
+    rig.there("1.1");
+}
+
+#[test]
+fn a_hub_that_reports_over_current_without_end_is_turned_off() {
+    let mut rig = rig();
+    rig.fake.attach(HS, hub(1, 4));
+    rig.run(2 * SEC);
+    for _ in 0..50 {
+        if rig.found("1").is_some() {
+            rig.inside("1").change |= 2;
+        }
+        rig.run(100 * MS);
+    }
+    assert!(rig.off("1"), "{:?}", rig.events);
+    let notes = rig.events.iter().filter(|e| {
+        matches!(
+            e,
+            BusEvent::Hub {
+                note: HubNote::OverCurrent,
+                ..
+            }
+        )
+    });
+    assert!(notes.count() <= 5);
+}
+
+#[test]
+fn a_port_that_is_off_is_not_said_to_fail_again() {
+    let mut rig = rig();
+    rig.fake.attach(HS, with(hub(1, 4), vec![(1, stick_full())]));
+    rig.run(2 * SEC);
+    for k in 0..100 {
+        rig.inside("1").over_current(1, k % 2 == 0);
+        rig.run(100 * MS);
+    }
+    assert!(rig.off("1.1"));
+    let failed = rig
+        .events
+        .iter()
+        .filter(|e| matches!(e, BusEvent::Failed { .. }));
+    assert!(failed.count() <= 5, "{:?}", rig.events);
+}
+
+/// 64 places turned off under hubs that are gone do not leave a new hub none;
+/// the keyboard's stays, and so does one whose hub is there.
+#[test]
+fn places_that_are_off_are_given_to_later_hubs_as_a_last_choice() {
+    let named = Named {
+        keyboard: Some(path("2.1")),
+        net: None,
+    };
+    let mut rig = rig_named(Fake::for_bus(), named);
+    assert!(rig.bus.port_off(&mut rig.fake, path("2.1").word()));
+    rig.fake.attach(SS, hub(4, 4));
+    rig.run(2 * SEC);
+    // These have the lowest places after the keyboard's: they would go first.
+    let there = ["5.1", "5.2", "5.3", "5.4"];
+    for at in there {
+        assert!(rig.bus.port_off(&mut rig.fake, path(at).word()));
+    }
+    for k in 0..80 {
+        let at = std::format!("{}.{}", 3 + k / 15, 1 + k % 15);
+        assert!(rig.bus.port_off(&mut rig.fake, path(&at).word()), "{at}");
+    }
+    rig.fake.attach(HS, with(hub(1, 4), vec![(1, stick_full())]));
+    rig.run(2 * SEC);
+    rig.there("1.1");
+    assert!(rig.bus.port_is_off(path("2.1").word()));
+    for at in there {
+        assert!(rig.bus.port_is_off(path(at).word()), "{at}");
+    }
+}
+
+#[test]
+fn a_usb_3_port_with_an_inactive_link_gets_a_warm_reset() {
+    let mut rig = rig();
+    rig.fake.attach(SS, with(hub(4, 4), vec![(1, stick_super())]));
+    rig.run(2 * SEC);
+    rig.there("5.1");
+    let fall = |rig: &mut Rig| {
+        let port = &mut rig.inside("5").ports[0];
+        port.status = port.status & !(1 << 1) | 6 << 5;
+        port.change |= 1 << 6;
+    };
+    let was = rig.there("5.1");
+    fall(&mut rig);
+    rig.run(2 * SEC);
+    assert_ne!(rig.there("5.1"), was);
+    // One that keeps falling is turned off.
+    for _ in 0..10 {
+        fall(&mut rig);
+        rig.run(2 * SEC);
+    }
+    assert!(rig.off("5.1"), "{:?}", rig.events);
+}

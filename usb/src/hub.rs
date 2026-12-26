@@ -47,6 +47,8 @@ pub mod feature {
     pub const C_PORT_RESET: u16 = 20;
     /// USB 3 only.
     pub const C_PORT_LINK_STATE: u16 = 25;
+    /// USB 3 only: a warm reset.
+    pub const BH_PORT_RESET: u16 = 28;
     /// USB 3 only.
     pub const C_PORT_CONFIG_ERROR: u16 = 26;
     /// USB 3 only: a warm reset has ended.
@@ -140,6 +142,11 @@ impl PortStatus {
     /// Too much current now.
     pub fn over_current(self) -> bool {
         self.status & 1 << 3 != 0
+    }
+
+    /// The link of a USB 3 port is SS.Inactive (bits 5 to 8, `USB3` 10.16.2.6).
+    pub fn inactive(self) -> bool {
+        self.super_speed && self.status >> 5 & 0xf == 6
     }
 
     /// Being reset now.

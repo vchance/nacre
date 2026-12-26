@@ -111,16 +111,34 @@ So nothing that firmware left in the controller can reach memory. This is the or
   depth, the ports powered, and after the power-good time (100 ms at least) each port is read. The interrupt
   endpoint then says which ports changed. A port's reset is also looked at every 10 ms.
 - A hub's port is a **place** like a port of the controller: it has its own failures, its own turning off and
-  its own connections, kept by its path when the hub leaves and returns. 64 places for hubs' ports.
+  its own connections, kept by its path when the hub leaves and returns. 64 places for hubs' ports; when all
+  are taken, one that is off and whose hub is not there is used again, never the keyboard's.
+- **Turned off behind a hub.** The three seconds a port has to be empty start when **the hub says** that it is,
+  not when the hub leaves. So after the whole hub was unplugged, the device must also be taken out of the hub's
+  port once before the port takes it again.
+- **One device at the default address**: no port is reset while a hub's port is to be disabled or is being
+  disabled; a hub started again has its own port disabled; a port given up is disabled, also when its reset
+  ends after that.
 - **Translators**: one a hub (alternate setting 0, `MTT` 0), also in a hub that has one for each port.
 - **Limits**: 15 ports of a hub are used; five hubs deep are walked, and a sixth is listed with nothing behind
   it; devices behind hubs are 12 of the 16 at most, so that the computer's ports always have places.
 - **A hostile hub** costs its own port. A request unanswered, or three that fail, restart it, which counts
   against the port it is on; so does a controller that refuses its context, a failing status endpoint, or more
   than 300 reports in 10 s (they are asked 20 ms apart). A change that will not clear after six reads fails
-  that port of the hub and it is not read again.
+  that port of the hub and it is not read again. An over-current of the hub counts against its port, and a port
+  that is off is not said to fail again. A USB 3 port whose link is inactive is given a warm reset, and each
+  counts.
 - **Removal** of a hub takes everything below it, each request answered once, nothing counted against the
   places below.
+
+**Known limits** of the hubs:
+
+- **`CLEAR_TT_BUFFER` is not sent** (`USB2` 11.17.5, 11.24.2.3). After a transfer error on a control or bulk
+  endpoint of a low- or full-speed device behind a high-speed hub, the hub's translator may still hold the
+  failed transaction, and the endpoint may stay stuck until the hub is taken out. Sending it needs the address
+  the controller gave the device and a request of the hub from each of the two recovery paths.
+- **Ports turned off behind hubs, other than the keyboard's, are forgotten when `xhci` is started again**: the
+  root task keeps the controller's ports and the keyboard's place.
 
 ### 2.5 Interrupts
 

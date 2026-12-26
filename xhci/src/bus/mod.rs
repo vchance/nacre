@@ -760,14 +760,17 @@ impl<'s> Bus<'s> {
         state.off = true;
         state.want = false;
         state.enabled = false;
-        state.empty_since = if state.present { 0 } else { now.max(1) };
+        // A hub's port is empty when its hub has said so: not one whose hub is
+        // away or has not read it.
+        let empty = !state.present && (place < ROOT_PLACES || self.seen_empty(place));
+        self.store.ports[place].empty_since = if empty { now.max(1) } else { 0 };
         self.disable_place(hw, place);
         self.gone(place);
         self.dirty = true;
         true
     }
 
-    fn disable_place(&mut self, hw: &mut impl Hw, place: usize) {
+    pub(super) fn disable_place(&mut self, hw: &mut impl Hw, place: usize) {
         if place < ROOT_PLACES {
             self.controller.disable_port(hw, place as u8 + 1);
         } else {
@@ -782,7 +785,8 @@ impl<'s> Bus<'s> {
         if let Some(place) = self.store.work.current_place().or_else(|| self.wanting()) {
             return Some(self.root_of(place));
         }
-        let waiting = self.store.ports.iter().position(|p| p.want && p.present && !p.off && p.not_before > self.store.now);
+        // Also one that waits for a port to be disabled, or for its time.
+        let waiting = self.store.ports.iter().position(|p| p.want && p.present && !p.off);
         if let Some(place) = waiting {
             return Some(self.root_of(place));
         }
@@ -953,10 +957,17 @@ impl<'s> Bus<'s> {
         let state = &mut self.store.ports[place];
         state.want = false;
         state.enabled = false;
-        sink(BusEvent::Failed {
-            port: path,
-            why: Failure::Port(fault),
-        });
+        // One that is off already has been said to be.
+        if !state.off {
+            sink(BusEvent::Failed {
+                port: path,
+                why: Failure::Port(fault),
+            });
+        }
+        // A hub's port that is given up is left disabled.
+        if place >= ROOT_PLACES {
+            self.disable_place(hw, place);
+        }
         self.gone(place);
         self.failure(hw, place, sink);
     }

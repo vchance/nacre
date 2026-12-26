@@ -648,6 +648,9 @@ impl Bus<'_> {
         } else {
             let place = usize::from(dev.place);
             dev.remove(true);
+            // Its port is disabled: a hub that is started again must not leave
+            // one behind it at the default address.
+            self.disable_place(hw, place);
             self.failure(hw, place, sink);
         }
     }

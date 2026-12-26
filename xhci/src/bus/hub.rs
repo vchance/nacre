@@ -126,6 +126,7 @@ enum Op {
     Power(u8),
     Reset(u8),
     Disable(u8),
+    Warm(u8),
     HubStatus,
 }
 
@@ -148,6 +149,8 @@ pub(super) struct HubState {
     unscanned: u16,
     power_wanted: u16,
     reset_wanted: u16,
+    /// USB 3 ports whose link needs a warm reset.
+    warm_wanted: u16,
     pub disable_wanted: u16,
     /// Reset and not yet enabled.
     resetting: u16,
@@ -190,6 +193,7 @@ impl HubState {
             unscanned: 0,
             power_wanted: 0,
             reset_wanted: 0,
+            warm_wanted: 0,
             disable_wanted: 0,
             resetting: 0,
             reset_deadline: 0,
@@ -287,18 +291,17 @@ impl Bus<'_> {
         }
     }
 
-    /// A port of some hub is still to be disabled: a device may be at the
-    /// default address behind it, so no other is reset.
+    /// A port of some hub is still to be disabled, or is being disabled: a
+    /// device may be at the default address behind it, so no other is reset.
     pub(super) fn disable_pending(&self) -> bool {
         let hubs = self.store.devices.iter().filter(|d| d.life == Life::Ready);
         hubs.filter_map(|d| d.hub.as_ref())
-            .any(|h| h.disable_wanted != 0)
+            .any(|h| h.disable_wanted != 0 || matches!(h.op, Some(Op::Disable(_))))
     }
 
     /// Everything below the hub at `path` has left with it. Nothing of that is
     /// counted against its own place.
     pub(super) fn branch_gone(&mut self, path: PortPath) {
-        let now = self.store.now;
         for place in ROOT_PLACES..PLACES {
             if !self.place_path(place).is_some_and(|p| p.is_under(&path)) {
                 continue;
@@ -309,7 +312,9 @@ impl Bus<'_> {
             state.want = false;
             state.listed_at = 0;
             state.described = 0;
-            state.empty_since = if state.off { now.max(1) } else { 0 };
+            // Nobody has taken anything out of this port: only the hub,
+            // when it is back, can say that it is empty.
+            state.empty_since = 0;
             for device in &mut self.store.devices {
                 if usize::from(device.place) == place {
                     device.remove(false);
@@ -322,6 +327,16 @@ impl Bus<'_> {
             }
         }
         self.dirty = true;
+    }
+
+    /// The hub of this place has read the port, and nothing is there.
+    pub(super) fn seen_empty(&self, place: usize) -> bool {
+        let Some((device, port)) = self.upstream(place) else {
+            return false;
+        };
+        self.store.devices[device]
+            .hub
+            .is_some_and(|h| h.stage == Stage::Running && h.unscanned & 1 << port == 0)
     }
 
     /// A place for the port at `path`: its own if it had one, a free one, or
@@ -342,6 +357,18 @@ impl Bus<'_> {
             .find(|&n| ports[n].word == 0)
             .or_else(|| {
                 (ROOT_PLACES..PLACES).find(|&n| !ports[n].present && !ports[n].off && idle(n))
+            })
+            .or_else(|| {
+                // Last: one that is off and whose hub is not there, so that
+                // places turned off do not end by leaving later hubs none.
+                // The keyboard's is never given away.
+                (ROOT_PLACES..PLACES).find(|&n| {
+                    let at = self.place_path(n);
+                    !ports[n].present
+                        && idle(n)
+                        && at != self.named.keyboard
+                        && at.and_then(|p| p.parent()).is_some_and(|hub| self.hub_at(hub).is_none())
+                })
             })?;
         self.store.ports[place] = PortState {
             word,
@@ -520,6 +547,12 @@ impl Bus<'_> {
                 hub::clear_feature(port, feature::PORT_ENABLE),
             ));
         }
+        if let Some(port) = lowest(&mut hub.warm_wanted) {
+            return Some((
+                Op::Warm(port),
+                hub::set_port_feature(port, feature::BH_PORT_RESET),
+            ));
+        }
         if let Some(port) = lowest(&mut hub.power_wanted) {
             return Some((
                 Op::Power(port),
@@ -650,6 +683,7 @@ impl Bus<'_> {
                 }
                 Op::Disable(port) => hub.disable_wanted |= 1 << port,
                 Op::Power(port) => hub.power_wanted |= 1 << port,
+                Op::Warm(port) => hub.warm_wanted |= 1 << port,
                 Op::Reset(port) => hub.reset_wanted |= 1 << port,
                 _ => {}
             }
@@ -666,6 +700,7 @@ impl Bus<'_> {
         let Some(path) = self.place_path(usize::from(self.store.devices[device].place)) else {
             return;
         };
+        let mut over_current = false;
         match op {
             Op::Descriptor => {
                 let Some(found) = Hub::parse(got, hub.super_speed) else {
@@ -704,7 +739,7 @@ impl Bus<'_> {
                     Stage::Settling(now.saturating_add(hub.power_good_ns.max(DEBOUNCE_NS)))
                 };
             }
-            Op::Clear(..) | Op::Power(_) | Op::Disable(_) => {}
+            Op::Clear(..) | Op::Power(_) | Op::Disable(_) | Op::Warm(_) => {}
             Op::Reset(port) => {
                 hub.resetting |= 1 << port;
                 hub.reset_deadline = now.saturating_add(RESET_NS);
@@ -723,6 +758,7 @@ impl Bus<'_> {
                         }
                     }
                     if changed {
+                        over_current = true;
                         sink(BusEvent::Hub {
                             at: path,
                             note: HubNote::OverCurrent,
@@ -780,6 +816,12 @@ impl Bus<'_> {
             }
         }
         self.store.devices[device].hub = Some(hub);
+        if over_current {
+            // It counts against the hub's port, so that a hub that says it
+            // without end is turned off.
+            let place = usize::from(self.store.devices[device].place);
+            self.failure(hw, place, sink);
+        }
     }
 
     /// What a port of a hub says, with what changed, becomes what a port of
@@ -803,6 +845,7 @@ impl Bus<'_> {
             return;
         };
         let state = self.store.ports[place];
+        let hub_super = self.store.devices[device].hub.is_some_and(|h| h.super_speed);
         if status.over_current() || seen & SEEN_OVER_CURRENT != 0 {
             if status.over_current() {
                 if let Some(hub) = &mut self.store.devices[device].hub {
@@ -818,12 +861,32 @@ impl Bus<'_> {
                 hub.power_wanted |= bit;
             }
         }
+        if hub_super && status.inactive() {
+            // Only a warm reset leaves this link state (`USB3` 10.2); what
+            // was there is gone, and comes back as new. Each counts, so that
+            // a link that keeps falling is turned off.
+            if state.present {
+                self.place_disconnected(hw, place, sink);
+            } else {
+                self.failure(hw, place, sink);
+            }
+            if !self.store.ports[place].off
+                && let Some(hub) = &mut self.store.devices[device].hub
+            {
+                hub.warm_wanted |= bit;
+            }
+            return;
+        }
         if !status.connected() {
             if let Some(hub) = &mut self.store.devices[device].hub {
                 hub.resetting &= !bit;
             }
             if state.present {
                 self.place_disconnected(hw, place, sink);
+            } else if state.off && state.empty_since == 0 {
+                // The hub says the port is empty: the time it has to stay so
+                // before the next device turns it on starts here.
+                self.store.ports[place].empty_since = hw.now().max(1);
             }
             return;
         }
@@ -840,6 +903,13 @@ impl Bus<'_> {
         };
         let asked = hub.resetting & bit != 0;
         if status.resetting() || (asked && !status.enabled()) {
+            return;
+        }
+        // A USB 2 port that is enabled without a reset being waited for, and
+        // is not one that was: a reset that ended after it was given up. The
+        // device is at the default address, so the port is disabled again.
+        if !hub.super_speed && status.enabled() && !asked && !self.store.ports[place].enabled {
+            self.hub_disable(place);
             return;
         }
         let speed = match status.speed() {

@@ -79,7 +79,11 @@ const CONNECTED: u16 = 1;
 const ENABLED: u16 = 1 << 1;
 const OVER_CURRENT: u16 = 1 << 3;
 const RESETTING: u16 = 1 << 4;
-const POWER: u16 = 1 << 8;
+/// The port power bit: bit 8 of a USB 2 hub's port, bit 9 of a USB 3 one's,
+/// where bits 5 to 8 are the link's state.
+const fn power(super_speed: bool) -> u16 {
+    if super_speed { 1 << 9 } else { 1 << 8 }
+}
 
 impl Hub {
     pub fn new(ports: u8, super_speed: bool) -> Hub {
@@ -96,7 +100,7 @@ impl Hub {
 
     /// What a port shows once it has power and something is in it.
     fn look(super_speed: bool, port: &mut HubPort) {
-        if port.status & POWER == 0 || port.status & CONNECTED != 0 {
+        if port.status & power(super_speed) == 0 || port.status & CONNECTED != 0 {
             return;
         }
         let Some(device) = &mut port.device else {
@@ -120,12 +124,13 @@ impl Hub {
     }
 
     pub fn pull(&mut self, number: u8) {
+        let power = power(self.super_speed);
         let port = self.port(number.into()).unwrap();
         port.device = None;
         if port.status & CONNECTED != 0 {
             port.change |= 1;
         }
-        port.status &= POWER;
+        port.status &= power;
     }
 
     pub fn over_current(&mut self, number: u8, on: bool) {
@@ -202,8 +207,17 @@ impl Hub {
                 };
                 match value {
                     8 => {
-                        port.status |= POWER;
+                        port.status |= power(super_speed);
                         Self::look(super_speed, port);
+                    }
+                    // A warm reset: the only way out of an inactive link.
+                    28 if super_speed && port.status & CONNECTED != 0 => {
+                        port.status = port.status & !(0xf << 5) | ENABLED;
+                        port.change |= 1 << 5;
+                        if let Some(device) = &mut port.device {
+                            device.reset();
+                            device.fresh = true;
+                        }
                     }
                     4 if port.status & CONNECTED != 0 => {
                         if never {
@@ -212,8 +226,8 @@ impl Hub {
                             device.reset();
                             device.fresh = true;
                             port.status |= ENABLED;
-                            port.status &= !(3 << 9);
                             if !super_speed {
+                                port.status &= !(3 << 9);
                                 port.status |= match device.speed_id {
                                     2 => 1 << 9,
                                     3 => 1 << 10,

@@ -433,7 +433,8 @@ struct Log {
 }
 
 impl Log {
-    fn line(&mut self, text: core::fmt::Arguments<'_>) {
+    /// Whether the line was printed.
+    fn line(&mut self, text: core::fmt::Arguments<'_>) -> bool {
         let now = clock();
         if now.saturating_sub(self.since) >= LOG_NS {
             self.since = now;
@@ -442,8 +443,10 @@ impl Log {
         if self.lines < LOG_LINES {
             self.lines += 1;
             println!("xhci: {text}");
+            true
         } else {
             self.left_out += 1;
+            false
         }
     }
 }
@@ -517,8 +520,9 @@ fn serve(
             let again = bus.poll(machine, |event| match event {
                 BusEvent::Added(_) | BusEvent::Removed(_) => changed = true,
                 BusEvent::Failed { port, why } => {
-                    log.line(format_args!("port {port}: no device listed: {why:?}"));
-                    report!("port {port}: something is connected that could not be listed: {why:?}");
+                    if log.line(format_args!("port {port}: no device listed: {why:?}")) {
+                        report!("port {port}: something is connected that could not be listed: {why:?}");
+                    }
                 }
                 BusEvent::PortOff(port) => {
                     report!("port {port}: turned off after too many failures");
@@ -533,8 +537,9 @@ fn serve(
                     changed = true;
                 }
                 BusEvent::Hub { at, note } => {
-                    report!("port {at}: {note}");
-                    log.line(format_args!("port {at}: {note}"))
+                    if log.line(format_args!("port {at}: {note}")) {
+                        report!("port {at}: {note}");
+                    }
                 }
                 event @ (BusEvent::Done { .. } | BusEvent::SessionGone(_) | BusEvent::Released(_)) => {
                     sessions.event(event)
