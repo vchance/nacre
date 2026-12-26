@@ -35,8 +35,9 @@ estimates.
 - **`shared-groups=off` gives the old rule back exactly** (5.4).
 - **What stays protected.** The IOMMU still confines the function's access to
   memory. A hostile driver does not get at the kernel's memory by way of a
-  sibling either: a sibling that is off issues nothing, and has no entry in the
-  IOMMU's tables.
+  sibling either: a sibling that is off has no bus mastering and no entry in the
+  IOMMU's tables. It is not wholly silent: a function may still send a PME or a
+  PCI Express error message (5.5), which are not transfers to memory.
 - **What is lost.** Today isolation follows from the paths alone. For a shared
   group it rests on two things more: that the siblings obey their "off" switch,
   and that the vendor left no other way between them. If that is wrong, a hostile
@@ -137,6 +138,11 @@ standard.
 **The kernel's memory is not at stake in any model below.** At stake are the other
 drivers of the group, their data, and whatever a neighbour's registers can do
 besides DMA.
+
+**The worst case**, if the siblings' switches do not hold or there is a way
+past them: a hostile driver that reaches a sibling's registers may hang the
+machine, or rewrite that device's own firmware where its registers allow it,
+which stays after a reboot.
 
 ## 4. The models
 
@@ -330,9 +336,12 @@ allowed and not what is forbidden.
 
 gives the old rule back exactly: no function is shared, and every answer is what
 it was before. `shared-groups=on` is the default. Because it only narrows, it is
-read the other way from the lists (`iommu/src/config.rs`): **any word that begins
-with `shared-group` and is not exactly `shared-groups=on` turns sharing off**,
-and is counted as not understood unless it is exactly `off`.
+read the other way from the lists (`iommu/src/config.rs`): **whatever could have
+been meant to say it turns sharing off.** That is any word not understood that
+has `share` or `group` in it, in any case, and any byte that is not ASCII (a
+UTF-8 byte order mark at the start is skipped) or a NUL inside the text, as a
+file saved in UTF-16 has. Once off it stays off: a later `shared-groups=on`
+does not take it back.
 
 It comes from where the other options come from (6.5). The options text is cut at
 1 024 bytes; G2 must treat a cut file as `off`, since the word may be what was
@@ -357,6 +366,18 @@ one the bit may be fixed at 0. No BAR of a sibling is measured, since measuring
 writes it, and no power state is changed. The cost is some tens of configuration
 accesses for each of at most 7 siblings.
 
+The command write also clears Parity Error Response (bit 6) and SERR# Enable
+(bit 8), so a sibling reports no error that way. **Not switched off:** the error
+reporting enables of its PCI Express Device Control, and PME. Their messages go
+to the root complex with the sibling's own identifier and are no transfer to
+memory; the kernel takes no PME and no error interrupt. **(from memory)**
+
+**What is lost with the siblings**, for the boot: whichever member is claimed
+first, the others are gone. If the Wi-Fi of the laptop's `00:14` is claimed
+first, its USB is lost until the next boot, and with it a stick or a keyboard on
+that controller; a card with two network ports gives one. So `root` claims in a
+fixed order, USB before network.
+
 The state of a group over a boot is free, claimed by one, or marked
 (`share::State`). It never becomes free again.
 
@@ -370,6 +391,25 @@ The state of a group over a boot is free, claimed by one, or marked
 
 A claim that finds `f` itself silent marks the group, where the old rule asks
 again at the next claim: for a shared group silence is a change.
+
+### 5.6 Two limits of rows 4 and 12
+
+**ARI.** A function's own ARI capability may name a next function above 7 even
+behind a port that does not forward ARI. Among two or more that is `GROUP_UNSAFE`
+(row 4). **Today's rule has the same gap for a lone function 0** (row 3): it
+asks functions 1 to 7 and reads no ARI capability, so a card whose only function
+below 8 is 0 and which names function 8 is handed out as alone. Closing it in
+the old rule is small, about ten lines in `rule::siblings` and its callers, but
+makes the old rule stricter, so it is only described here.
+
+**`hot-plug-ports=`.** Row 12 refuses a shared group behind a hot-plug slot
+whether or not the option names the port, which a function alone may then use.
+Kept so. **A decision for the owner** (H1 of the review): honour the option here
+too. For it: the option is the owner saying that nothing is plugged into that
+port while the machine runs, the same statement for one function as for two, and
+many ports report a slot as hot-plug capable that no one can reach. Against: a
+card put in later may have more functions than were ever switched off, and the
+kernel sees that only at the next claim or attach.
 
 ## 6. Effects
 
@@ -535,7 +575,7 @@ QEMU even if the kernel switched nothing off. The tests must look at the switche
 | Host, `iommu/tests/share.rs` (built) | The rows of 5.2, and pairs of rows for the order. The laptop's tree: every function against 7.1. `shared-groups=off` against the old rule on made-up machines |
 | Host, the same file (built) | A sibling that ignores a switch, comes back on, changes its identity, appears late, answers ones, or loops its capability list |
 | Host, `core/src/tests/dma.rs` | Claim with and without `accept::SHARED`; the window over a neighbour's BAR; a marked group detaches; the end of one of two holders |
-| Fuzz target `group` (built) | Made-up devices, ports, machines and options, and changes between claims. Checks against its own reading of 5.3: never a shared group with a member that may not be one; never two members; never without every sibling in the plan and off; never without a driven unit and remapped interrupts |
+| Fuzz target `group` (built) | Made-up devices, ports, machines and options, and changes between claims. Checks against its own reading of 5.3 and of the input that made the machine: never a shared group with a member that may not be one, with virtual functions on or naming a function above 7; none where the input put reserved memory or a second unit on a member, a hot-plug slot or ARI forwarding on the port; never two members; never without every sibling in the plan; after a claim, the siblings' decoding, mastering, errors, pin, MSI, MSI-X and ATS off and the port forwarding with the isolating bits its ACS has; never without a driven unit and remapped interrupts; `off` turns sharing off. It does not check the other rows, the order of the writes, or which refusal is answered |
 | QEMU `x86-shared` (G2) | Two functions of one device of listed classes, for example `virtio-net-pci` or `e1000e` with `multifunction=on` and `qemu-xhci`: one claimed and doing DMA; the kernel's line that the other is off; the other refused with reason 15. **`edu` cannot be used**: its class `00ff` is not listed, and its group is refused |
 | QEMU `x86-shared-refused` (G2) | `shared-groups=off`; `00:1f`, which `q35` also has as a shared device; an `edu` beside a network function; `intremap=off`; a hot-plug port |
 | QEMU `x86-shared-rootport`, `-restart` (G2) | The group behind a root port; the driver ended and started again, the other function off throughout |
@@ -647,6 +687,20 @@ net, and starts narrow (5.3). Storage and display are recommended to stay off it
   repository: its content is taken from the tests and notes that cite it.
 - Every estimate of size. Nothing was run on the laptop, and no Nacre kernel was
   run for this note.
+
+## 11.1 Future work
+
+Not built, and none of it needed for what is built:
+
+- A root-bus group does not ask that the kernel kept every function
+  (`Tree::complete`), as a group behind a port does.
+- Intel's 100 and 200 series have a thermal function (device `1180`) beside the
+  USB controller, of a class that refuses the group. It could be listed by vendor
+  and device after reading its datasheet.
+- Ports that share a device with each other (G6).
+- AMD's IOMMU is not driven at all, so none of this applies on an AMD machine.
+- The hardware report could print each member's `0x100` region and Interrupt
+  Disable.
 
 ## 12. Sources
 
