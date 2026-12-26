@@ -375,7 +375,7 @@ impl Held<'_> {
                 if fat.is_none() {
                     reports.refuse();
                 }
-                reports.tick(driver, fat);
+                reports.tick(instance.domain, driver, fat);
                 deadline = deadline.min(reports.wake(fat.is_some()));
             }
             match disk {

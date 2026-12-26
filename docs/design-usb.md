@@ -661,7 +661,7 @@ In the kernel with `usb` and `usb-write` the root task starts one `usbfat` for e
   boot options about two places are left.
 - **No program sends yet.** The only sender is the test's (`usb-report-test`, `usbsender.rs`).
 
-Boot lines (daily): `x86-usb-join-report`, `-refused`, `-pull`, `-kill-usbfat`, `-kill-usbdisk`, `-product`. Each
+Boot lines (daily): `x86-usb-join-report`, `-refused`, `-pull`, `-kill-usbfat`, `-kill-usbdisk`, `-kill-xhci`, `-product`. Each
 begins with a stick without `NACRE.RPT`, which must stay byte for byte what it was.
 
 ### 7.6 `usbdisk` writes, as built (second part of U8)

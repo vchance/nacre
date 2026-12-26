@@ -1,8 +1,8 @@
 //! The test of `usbfat` on a stick (matrix lines `x86-usb-join-*`, kernel
 //! `usb-report-test`): a second copy of the root program sends two reports,
 //! again and again until each is saved, and the root task ends `usbfat` or
-//! `usbdisk` in the middle of one if the boot options say so
-//! (`report-kill=usbfat`, `report-kill=usbdisk`). The script compares the
+//! `usbdisk` or `xhci` in the middle of one if the boot options say so
+//! (`report-kill=usbfat`, `report-kill=usbdisk`, `report-kill=xhci`). The script compares the
 //! stick's image from outside.
 
 use nacre_report::{op, send};
@@ -89,6 +89,7 @@ pub fn sender() {
 enum Whom {
     Driver,
     Saver,
+    Controller,
 }
 
 /// The sender, started, and what the root task is to end under it, once.
@@ -107,6 +108,8 @@ impl Harm {
             Some(Whom::Saver)
         } else if has(b"report-kill=usbdisk") {
             Some(Whom::Driver)
+        } else if has(b"report-kill=xhci") {
+            Some(Whom::Controller)
         } else {
             None
         };
@@ -124,7 +127,7 @@ impl Harm {
         }
     }
 
-    pub(super) fn tick(&mut self, driver: Option<u64>, saver: Option<u64>) {
+    pub(super) fn tick(&mut self, xhci: u64, driver: Option<u64>, saver: Option<u64>) {
         let Some(whom) = self.whom else {
             return;
         };
@@ -137,6 +140,8 @@ impl Harm {
         let (domain, name) = match whom {
             Whom::Driver => (driver, "usbdisk"),
             Whom::Saver => (saver, "usbfat"),
+            // Under a report: only while a stick is served.
+            Whom::Controller => (saver.and(Some(xhci)), "xhci"),
         };
         if let Some(domain) = domain {
             println!("root: usb: test: ending {name}");

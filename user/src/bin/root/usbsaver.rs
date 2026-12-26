@@ -142,10 +142,10 @@ impl Reports {
     }
 
     /// The test's harm, to the driver or `usbfat` that runs.
-    pub(super) fn tick(&mut self, driver: Option<u64>, saver: Option<u64>) {
+    pub(super) fn tick(&mut self, xhci: u64, driver: Option<u64>, saver: Option<u64>) {
         #[cfg(feature = "usb-report-test")]
-        self.harm.tick(driver, saver);
+        self.harm.tick(xhci, driver, saver);
         #[cfg(not(feature = "usb-report-test"))]
-        let _ = (driver, saver);
+        let _ = (xhci, driver, saver);
     }
 }

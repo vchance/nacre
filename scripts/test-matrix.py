@@ -2471,7 +2471,8 @@ def run_usb_join(machine, name, log, timeout):
     # take about two seconds for a report.
     sticks = {"report": ["plain", "marked"], "refused": ["plain", "protected", "full", "marked"],
               "pull": ["plain", "slow1", "slow2", "slow3", "marked"], "kill-usbfat": ["plain", "slow1", "marked"],
-              "kill-usbdisk": ["plain", "slow1", "marked"], "product": ["plain", "marked"]}[what]
+              "kill-usbdisk": ["plain", "slow1", "marked"], "kill-xhci": ["plain", "slow1", "marked"],
+              "product": ["plain", "marked"]}[what]
     paths = {k: os.path.join(OUT, f"usbjoin-{name}-{k}.img") for k in sticks}
     contents = {k: usb_join_stick(k if k in ("plain", "full") else "marked") for k in sticks}
     command = [a.replace(usb_file(STICK), stick) for a in machine["command"]]
@@ -2598,7 +2599,9 @@ def run_usb_join(machine, name, log, timeout):
                 pulled.add("slow1")
                 until(f"^root: usb: test: ending {what.removeprefix('kill-')}$", mark)
                 why, at = outcome(mark)
-                expected = {"kill-usbfat": ("no answer", ), "kill-usbdisk": ("the stick failed", )}[what]
+                # Its driver gone, `usbfat` still answers; itself gone, the
+                # sender's library has to.
+                expected = "no answer" if what == "kill-usbfat" else "the stick failed"
                 if why is None or not why.startswith(expected):
                     problems.append(f"the sender of the report that was cut was told: {why}")
                 until(r"^root: usb: port 2: the stick is served", at)
@@ -6222,6 +6225,7 @@ def main():
                   usb_join_machine("x86-usb-join-pull", "pull", "the stick pulled at three moments and put back"),
                   usb_join_machine("x86-usb-join-kill-usbfat", "kill-usbfat", "usbfat ended while it writes"),
                   usb_join_machine("x86-usb-join-kill-usbdisk", "kill-usbdisk", "usbdisk ended while a report is written"),
+                  usb_join_machine("x86-usb-join-kill-xhci", "kill-xhci", "xhci ended while a report is written"),
                   usb_join_machine("x86-usb-join-product", "product", "the kernel as it is: a stick served and left alone")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]

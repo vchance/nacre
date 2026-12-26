@@ -43,7 +43,7 @@ impl Reports {
         match *self {}
     }
 
-    pub(super) fn tick(&mut self, _: Option<u64>, _: Option<u64>) {
+    pub(super) fn tick(&mut self, _: u64, _: Option<u64>, _: Option<u64>) {
         match *self {}
     }
 }
