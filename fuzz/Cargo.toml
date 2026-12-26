@@ -140,6 +140,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ports"
+path = "fuzz_targets/ports.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ring"
 path = "fuzz_targets/ring.rs"
 test = false
