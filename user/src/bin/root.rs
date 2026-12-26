@@ -883,7 +883,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
         delete(held).map_err(|_| "could not delete")?;
     }
     forget_images(boot, &["shell", "demo", "crash"])?;
-    println!("root: {} slots are free beside the shell", user::slots::free());
+    println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
     Ok(shell)
 }
 
@@ -914,16 +914,38 @@ fn start_network(boot: &Boot) -> Result<u64, &'static str> {
 /// them: beside the shell, this program needs the slots to supervise the disk,
 /// and to start its services anew.
 fn forget_images(boot: &Boot, names: &[&str]) -> Result<(), &'static str> {
-    for (_, slot) in boot.entries().filter(|(name, _)| names.contains(name)) {
-        delete(slot).map_err(|_| "could not delete an image")?;
+    for name in names {
+        boot.forget(name).map_err(|_| "could not delete an image")?;
     }
     Ok(())
+}
+
+/// Where a kernel carries both network drivers, the one whose card is not there
+/// is given up: from here the images say which there is, as in a kernel that
+/// carries one.
+fn choose_network_driver(boot: &Boot) -> Result<(), &'static str> {
+    if boot.image("vnet").is_empty() || boot.image("igb").is_empty() {
+        return Ok(());
+    }
+    let mut index = 0;
+    let functions = core::iter::from_fn(|| {
+        let function = user::pci_info(CONTROL_SLOT as u64, index, 0).ok().flatten()?;
+        index += 1;
+        Some((function.vendor, function.device))
+    });
+    let other = if nacre_igb::device::driver_for(functions) == "vnet" { "igb" } else { "vnet" };
+    forget_images(boot, &[other])
 }
 
 /// The console and the shell; with a `shell-files` kernel the disk, the file
 /// service on it and the shell as its client, for as long as the shell runs. A
 /// disk that cannot be used leaves a shell without files.
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
+    // The kernel gives a page of zeroes in the slot after the last image where
+    // one has nothing to hold (no device tree on a PC): nothing reads it.
+    let _ = delete((abi::boot::IMAGE_SLOTS + boot.entries().count()) as u64);
+    // Before the console starts: that is when this program's slots are fewest.
+    choose_network_driver(boot)?;
     let console = start_console(boot)?;
     forget_images(boot, &["console"])?;
     // A kernel with the USB keyboard's driver: the capability that may send the
@@ -940,6 +962,11 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
             Ok(grant) => network = Some(grant),
             Err(what) => println!("root: no network: {what}"),
         }
+    }
+    // The network's supervisor has its own capability to the generator, and
+    // nothing here reads it or the clock again.
+    for slot in [ENTROPY_SLOT, CLOCK_SLOT] {
+        delete(slot as u64).map_err(|_| "could not delete")?;
     }
     let terminal = Cell::new(Some(Terminal { console, network }));
     if !boot.image("block").is_empty()
@@ -1272,7 +1299,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
         "files",
         if bench {
             wiring::ROLE_BENCH as u64
-        } else if boot.image("options").is_empty() {
+        } else if supervise_storage::test_options(boot).is_empty() {
             wiring::ROLE_NOTE as u64
         } else {
             // A restart or rewire line: its stick has options.
@@ -1889,10 +1916,20 @@ fn main(argument: usize) {
     };
     // The kernel gives the first of these no argument.
     if argument as u64 & 0xff == user::link::net::SUPERVISOR {
+        use user::link::net as wire;
+        // What it was given beside the images, for the library's count.
+        for slot in [ENTROPY_SLOT as u64, wire::SUPERVISOR_FUNCTION, wire::SUPERVISOR_BAR, wire::SUPERVISOR_VNET, wire::SUPERVISOR_NET] {
+            user::slots::reserve(slot);
+        }
         if let Err(what) = network_supervisor(&boot, argument as u64) {
             println!("root: the network stopped: {what}");
         }
         return;
+    }
+    // The kernel filled these, and the library cannot know of it
+    // (`Boot::read` reserves the information's and the images').
+    for slot in [CONTROL_SLOT, ENTROPY_SLOT, CLOCK_SLOT] {
+        user::slots::reserve(slot as u64);
     }
     // The seed is this program's alone: taken and given up before any other
     // program exists.

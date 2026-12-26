@@ -71,6 +71,23 @@ pub fn identify(vendor: u16, device: u16) -> Result<Chip, Refuse> {
     }
 }
 
+/// Which network driver a kernel that carries both is to run, from the
+/// identifiers of the machine's functions: `vnet` if a virtio-net it takes is
+/// there; else `igb` if a card `identify` knows is there, blank ones included,
+/// for its refusal names what is wrong; else `vnet`, whose claim does.
+pub fn driver_for(functions: impl Iterator<Item = (u16, u16)>) -> &'static str {
+    let mut found = "vnet";
+    for (vendor, device) in functions {
+        if nacre_virtio::net::is_net(vendor, device).is_ok() {
+            return "vnet";
+        }
+        if matches!(identify(vendor, device), Ok(_) | Err(Refuse::Blank)) {
+            found = "igb";
+        }
+    }
+    found
+}
+
 impl Chip {
     /// The flash or EEPROM control register (`I210` 8.4.1, `82576` 8.4.1).
     pub fn eec(self) -> usize {

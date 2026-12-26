@@ -21,8 +21,18 @@ never held in memory. The crate keeps 4 KiB of each FAT copy (64 KiB while it
 looks for free space). While it changes a file it also holds lists of cluster
 numbers, at most 4 bytes for each cluster of the old file and of the new one
 and 8 for each FAT entry written, one sector, and one transfer's bytes: under
-3 MiB at the largest file of the smallest clusters. `read` returns the whole
-file.
+3 MiB at the largest file of the smallest clusters.
+
+`read` returns a whole file. `open_file` instead follows the file's chain once,
+checks it against the size, and keeps it (at most 512 KiB, for a file of at most
+64 MiB); `read_at` then reads from an offset, one run of clusters that lie
+together and at most one transfer at a time, in one call to the device. `list`
+gives the files and folders of any folder a piece at a time, from a place on:
+the place is an entry's number, and no chain or list is kept between pieces.
+One `list` reads at most 256 sectors of the folder, up to a transfer at a time
+where its clusters lie together, so a piece may be short or empty and still say
+where to go on; only the absence of that place says the folder has ended. A file
+opened is good only until the volume is changed.
 
 ## What is read
 
@@ -48,8 +58,16 @@ file.
 - **The backup boot sector** (sector 6) is used only when the first has lost
   its signature, and the volume is then read only: a backup left over from
   before another format must not be written through.
-- **Names** are 8.3, letters and digits. Long names are not read; a file that
-  has one is found by its short name.
+- **Names** are 8.3. Long names are not read; a file that has one is found by
+  its short name. To **find** a file or folder (`read`, `size`, `open_file`,
+  `list`) a name may hold any printable ASCII that FAT allows in a short name,
+  so `MEETIN~1.TXT` and `MY_FILE.TXT` are found; bytes outside ASCII are listed
+  as they are and cannot be asked for, since their meaning depends on a code
+  page. A **new** file, and every folder on the way to it, is letters and digits
+  only. `list` says of each entry whether its name finds it: it does not for a
+  dot or a slash inside the base, lower case or bytes outside ASCII in the
+  entry, or an empty base. Of two entries with the same 11 bytes, which a sound
+  volume never has, the first is the one opened.
 
 ## Writing a file
 
@@ -142,6 +160,14 @@ directory or two, or a chain that runs into the middle of a file elsewhere.
 Finding those takes a walk of the whole volume. Replacing one such file frees
 clusters the other still uses. Such a volume is damaged before we touch it,
 and the damage stays inside it.
+
+Bounded is not quick. `open_file`, and the walk of any path, may take many reads
+of the device on a hostile volume: a folder is up to 65 536 entries at each
+level of a path, and a fragmented chain can want another part of the FAT for
+every cluster. The crate has no clock. A caller's `Device` ends such a call by
+answering a fault once its deadline has passed, and must remember that it did:
+the `Device` error that comes back does not say whether the stick or the
+deadline made it.
 
 Files up to 64 MiB are written or replaced. Free space is looked for from
 FSInfo's hint, which is only a place to start, 64 KiB of the FAT at a time and

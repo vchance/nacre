@@ -1,0 +1,383 @@
+# One kernel with everything
+
+Status: **approved**, 2026-12-26, written against `bfa7552`. Stage 1 is built; where the
+code turned out different from the proposal, the section says so. Citations of lines are
+still of `bfa7552`.
+
+Wanted: one x86-64 kernel with the shell, the file service on a disk, the
+supervised network, the USB keyboard and USB sticks, and shell commands that
+list a stick's files and copy one into Nacre's own files. The stick is read only.
+
+Claims about the code cite `file:line` at `bfa7552`. Counts were made by reading;
+none was measured. Line counts of future code are estimates.
+
+## 1. Questions for the owner
+
+**No change of the kernel ABI, the disk format, or a security or durability rule
+is needed.** Two choices are the owner's. The plan below stands without an
+answer: it takes the recommendation.
+
+1. **The laptop has no disk for this kernel.** Files need virtio-blk. The laptop has an
+   NVMe drive, which Nacre may write only in its window. So on the laptop this kernel
+   gives the shell, the USB keyboard and the list of a stick's files, and `copy` says
+   that there is no file system. Should NVMe come in? Recommended: **no, not here.**
+   A kernel that writes the owner's drive is built for one window on one drive
+   (`kernel/Cargo.toml`, `nvme-write`), and that is a decision of its own, as
+   `docs/design-shell-files.md` 3 says.
+2. **Long file names.** `docs/design-usb.md` 13, decision 6, has 8.3 names only. A
+   PC's `Meeting notes.txt` is then listed as `MEETIN~1.TXT`, and is copied by that
+   name. Recommended: **keep it for now**, and add long names to the list later as a
+   small stage of their own (stage 6), if the short ones annoy.
+
+**To know:** a system may have 16 programs' domains (`core/src/scheduler.rs:97`).
+This one uses 13, so the shell can run **three programs at once**, not eight
+(section 4.3).
+
+## 2. The shape
+
+```
+root ── console
+  ├──── netroot (root's program again) ── vnet or igb, net
+  ├──── usbroot (root's program again) ── xhci, usbkbd, usbdisk, usbread
+  ├──── block, files                      (root's own thread, for the whole boot)
+  └──── shell
+```
+
+- **A second supervisor, as the network has.** Root has one thread, and with a disk it
+  never comes back from supervising it: `virtio` returns only when the shell ends
+  (`user/src/bin/root.rs:944-949`, `supervise_storage.rs:572-582`), and USB comes after
+  it (`root.rs:954-962`). `docs/design-usb.md` 4.5 asked for a thread of its own. A
+  **program** of its own is better: root's 32 places do not hold both
+  (section 4.1), and the pattern exists (`hand_over`, `root.rs:1696-1731`). The image is
+  the one `netroot` already is; the argument's low byte says which supervisor it is
+  (`root.rs:1891`).
+- **One new program, `usbread`**, parses FAT. All else exists.
+- **One new feature, `full`**, which implies `shell-net`.
+
+### 2.1 Who holds what
+
+| Program | Gets | Does not get |
+|---|---|---|
+| `root` | As today in `shell-net` | Keeps nothing of USB after the hand-over |
+| `usbroot` | The boot information; the controller's function (`CONTROL`) and BAR; the console capability that may send `KEYS` and nothing else; the stick endpoint, all rights; the images `xhci`, `usbkbd`, `usbdisk`, `usbread`, `options` | Device control: it can claim nothing else. No console output, files, network, entropy or clock |
+| `xhci`, `usbkbd`, `usbdisk` | As today (`docs/design-usb.md` 3.2) | |
+| `usbread` | One block session on its `usbdisk`, with a badge that reads; `RECEIVE` on the stick endpoint; a signal that says it is alive | Any device, the console, files |
+| `shell` | As today, and a capability to call the stick endpoint, in slot 4 (free today: `user/src/link.rs:201-209`) | What it runs gets none of it, as with files and the network |
+
+Root claims the controller itself, with `claim` as it is (`root/usb.rs:96`), and gives
+function and BAR away, as it does for the network. `usb::run` (`root/usb.rs:186`) is cut
+in two there: claim, and supervise. The BAR's size fits in the argument (at most 256
+pages, `root/usb.rs:50`), so no greeting call is needed.
+
+### 2.2 The order of the start
+
+1. The console. The `KEYS` capability is derived before anyone else has the console, as
+   today (`root.rs:929-936`).
+2. The network: claim, `netroot`, and root forgets its images.
+3. USB: claim, `usbroot`, and root forgets its images. Before the disk, since a disk may
+   take 90 s to be given up.
+4. The disk and the file service.
+5. The shell, with up to three grants. Then root supervises the disk, for good.
+
+Keys typed on the USB keyboard before the prompt go to the console's line, as those of the
+PS/2 keyboard do.
+
+### 2.3 When a part fails
+
+| Fails | What happens | The others |
+|---|---|---|
+| `usbread` | Ended with its `usbdisk`, both started again. A command in progress fails | Keyboard goes on |
+| `usbdisk` | As today: started again, after the limit the port is off | Keyboard goes on |
+| `usbkbd` | As today | The stick goes on |
+| `xhci` | As today: its class drivers end, all start again; after the limit USB is off until the next boot | Disk, network, shell: untouched. Serial and PS/2 still type |
+| USB given up, or none | `usbroot` ends and the stick endpoint closes: the shell says that USB is off | Untouched |
+| `usbroot` itself | What it started runs on, and nothing starts it again, as with `netroot` (`docs/design-shell-net.md` 2). An unplugged stick is not followed by the next | Untouched |
+| `block`, `files`, `net`, driver | As today. A copy ends with "the file system was restarted" | USB untouched |
+
+## 3. Reading a stick
+
+### 3.1 The program `usbread`
+
+A stick is hostile input. It is parsed by `usbread` alone, never by the shell, the file
+service or a supervisor. A wrong `usbread` can lie about one stick and nothing more:
+its only capabilities are that stick and the shell's calls.
+
+**It takes the place `usbfat` has in the write build.** The supervisor already has
+the seam: one program for each `usbdisk` that serves, both ended together, one endpoint
+for the whole boot, and an answer from the supervisor while there is no stick
+(`root/usbsaver.rs:107-196`; the empty version for other kernels is
+`root/usbnosaver.rs`). A third file there, `usbreader.rs`, starts `usbread`. With it
+`self.reports` is there, so the supervisor runs neither the pattern test of the first
+stick nor the pattern check of later ones (`usbsupervise.rs:599`, `:744`), which must not
+meet an ordinary stick.
+
+- **A new `usbread` for each stick.** Nothing one stick did to it reaches the next.
+- **It cannot write.** `usbdisk` is built without `write`, so the command is not in the
+  image (`user/src/bin/usbdisk.rs:8-11`); `usbread`'s block device answers every write
+  with a fault; the range it gets reads only. `nacre-report`, which can send `WRITE`, is
+  not used.
+
+### 3.2 The interface
+
+Calls on the stick endpoint; one session, the shell's. The shell brings a buffer of 16
+pages, **its own memory**, so that a `usbread` that dies takes nothing from under the
+shell. `usbread` touches it only through `user::guarded`.
+
+| Call | Says | Answer |
+|---|---|---|
+| `OPEN` | The buffer | A session number, whether the volume was put away cleanly; or why it cannot be read (NTFS, exFAT, several volumes ...) |
+| `LIST` | A folder's path in the buffer, the entry to start at | Entries in the buffer (name, size, folder or not), and where to go on |
+| `FILE` | A file's path | Its size; it is now the open file |
+| `READ` | An offset | At most 64 KiB in the buffer: one run of clusters, so one call to the disk |
+| `CLOSE` | | The buffer is not touched any more |
+
+- Every call but `OPEN` carries the session number, which is new for each `usbread`. So a
+  copy can never go on with **another** stick.
+- `usbroot` answers `OPEN` itself when no `usbread` runs: no stick, or it is still being
+  started.
+- **A volume that cannot be read** does not end `usbread`: it stays, and `OPEN` says
+  why. Nothing is counted against the port.
+- **Time.** A disk call has 45 s. `usbread` begins no further one when a request has
+  taken 45 s, and says that it gave up; the shell waits 100 s for an answer. A good stick
+  comes nowhere near that. Ctrl-C is heard between calls, as with files. A `usbread` that is
+  silent for 150 s is ended, as `usbfat` is (`root/usbsaver.rs:33`).
+- The shell copies each piece out of the buffer once, then looks at it. Names are
+  printed with `print_bytes` (`console/src/shell.rs:174`), so a name cannot drive the
+  terminal.
+
+### 3.3 The commands
+
+| Command | Does |
+|---|---|
+| `stick [folder]` | The names in a folder of the stick, with sizes |
+| `copy <file on the stick> <file>` | Copies it into Nacre's files. A file of that name is replaced, whole |
+
+**No half file under the final name.** `copy` uses `Incoming`, which `fetch` has
+(`user/src/bin/shell/storage.rs:205-292`): the bytes go to `.incoming-<name>`, 512 KiB
+a transaction, and the last transaction, a durable one, removes the old file and gives
+the new one its name. It is finished only when as many bytes came as `FILE` said.
+
+| In the middle of a copy | What is left |
+|---|---|
+| The stick is pulled, or its driver or `usbread` ends | The call ends at once (`GONE`, or the session is not known). `abandon` removes the part; the old file stays |
+| Ctrl-C | The same |
+| A sector cannot be read | The same, and the shell says so |
+| The file service is restarted | "try again"; the part is removed in a new session, as `fetch` does |
+| A power cut | The old file or the new one. `.incoming-<name>` may be left; the next copy to that name replaces it |
+
+### 3.4 What `fat` needs
+
+Today it reads a **whole file** into memory (`fat/src/volume.rs:80`), lists only the
+root's names (`fat/src/dir.rs:206`), and takes only letters and digits in a name
+(`fat/src/dir.rs:30`), so it could not open `MEETIN~1.TXT` or `MY_FILE.TXT`. New, for
+reading only:
+
+- the entries of any folder, from a place on;
+- a file opened as its checked chain and size, and a read at an offset;
+- all characters FAT allows in a short name, **for finding a file**. New files keep the
+  strict rule.
+
+### 3.5 Limits
+
+| What | Limit | Where from |
+|---|---|---|
+| File system | One FAT32 volume on the stick, not an EFI system partition | `Volume::open`, `fat/src/volume.rs:45`. Unchanged: a stick made from `laptop-stick.py`'s image is refused |
+| Names | 8.3. Bytes that are not ASCII are shown as `\xNN` and cannot be typed, so such a file cannot be copied | Decision 6 |
+| Depth | 16 | `fat/src/volume.rs:16` |
+| Entries of a folder | 65 536; listed a piece at a time | `fat/src/dir.rs:14` |
+| A file | 64 MiB; larger ones are listed and refused by `copy` | `fat/src/volume.rs:14`; bounds the chain's list to 512 KiB |
+| Folders in Nacre | Must exist; `copy` makes none | `docs/design-shell-files.md` 1 |
+
+### 3.6 Which stick
+
+Today only a stick on port 2 is driven, a constant of the tests (`root/usbdisk.rs:35`).
+The rule itself binds sticks on any port, read only (`docs/design-usb.md` 5.2). In this
+kernel:
+
+- **Any port but the one `usb-keyboard=` names.** The port becomes a field of the
+  supervisor's state.
+- **One stick at a time**, for want of capability places (4.2). The one listed first is
+  served; another is listed with "waits until the first is taken out".
+- **A stick that cannot be read makes way** for one that waits. Otherwise the stick the
+  computer was started from, with its EFI partition, would keep the others out.
+
+**The keyboard rule does not change.** Only the port in `usb-keyboard=` types, whatever
+is on it. A stick is never a keyboard: a device that shows both gets its keyboard
+interface bound only on the named port, and there its storage is not driven.
+
+## 4. The counts
+
+### 4.1 Root's 32 places
+
+Held before anything starts: information, control, entropy, clock (the seed is
+given up first, `root.rs:1899`), the budget, and 16 images: **21**. Starting a program
+takes four more for a moment (budget, domain, memory twice: `user/src/spawn.rs:115-145`).
+
+| Moment | Held | With a start |
+|---|---|---|
+| Console: 7 of its own (`root.rs:793-828`) | 28 | **32** |
+| The same, the network driver not needed forgotten first | 27 | 31 |
+| `netroot` | 26 | 30 |
+| `usbroot` | 24 | 28 |
+| First `files`, with `store` | 25 | 29 |
+| The shell, beside the supervised disk | 27 | **31** |
+| From then on | 22 | 26 |
+
+- The shell's start takes 31 in `shell-net` today too, by the same count: the stick's
+  grant takes the place of the empty device tree page (`kernel/src/kmain.rs:535-557`).
+- **Two easy gains**: which network card there is, is looked at before the console starts,
+  and the other driver is forgotten; and entropy and clock are deleted after the
+  network's hand-over, as the write build does (`root/usb.rs:209-212`). The shell's start then
+  peaks at 29.
+- The line "N slots are free beside the shell" counted too many: the library did not know
+  of places the kernel filled until it hit them (`user/src/slots.rs:8-13`). Stage 1
+  reserves them at the start, so that the line is true and a test can hold it.
+
+**Built in stage 1.** The library reserves what `Boot::read` mapped, root its control,
+entropy and clock, and `netroot` what it was handed. A PC's empty device tree page is
+not reserved but deleted: it holds nothing and no program reads it. Both easy gains are
+in. The line now also says the fewest places free up to then. Measured on the
+disk-and-shell kernels, the same with `virtio-net` carried or not:
+
+| Kernel, boot | Free beside the shell | Fewest up to then |
+|---|---|---|
+| `shell-net`, a card | 12 | 4 |
+| `shell-net` with no card, `shell-files` | 12 | 5 |
+
+The boots of `x86-virtio-blk-shell` and `-shell-net` hold these. With no reservations the
+same boots counted 15 and 16.
+
+### 4.2 `usbroot`'s 32 places
+
+| | Places |
+|---|---|
+| Information, budget, 4 images (`options` is deleted once read) | 6 |
+| Function, BAR, `KEYS`, stick endpoint | 4 |
+| The list's lock, two notifications for signs of life, a reply object | 4 |
+| `xhci` (`usbsupervise.rs:319`) | 6 |
+| `usbdisk` and `usbread`, two each | 4 |
+| **Running, no keyboard** | **24** |
+| `usbkbd` running: two more | 26 |
+| `usbkbd` being started: 4, and 4 for the start | **32** |
+
+That is full. And a keyboard and a stick that start **together**, the usual case at boot,
+would need 33. So:
+
+- the two notifications for signs of life become one, with a bit each;
+- **one program is started at a time**: no bind while another driver has not reported.
+
+The most is then 31. `usbread` reports by a signal, not by an endpoint of its own. A
+second stick would take four more: that is why there is one.
+
+### 4.3 The other limits
+
+- **Images: 16 of 17** (`abi/src/lib.rs:1262`): console, shell, demo, crash, block, store, files, vnet, igb,
+  net, netroot, xhci, usbkbd, usbdisk, usbread, options.
+- **Domains: 13 of 16**: root, console, shell, block, files, netroot, a network driver,
+  net, usbroot, xhci, usbkbd, usbdisk, usbread. The shell's limit is 8 programs
+  (`shell.rs:31`). With all of 16 taken, a stick put in could not be served, and that would
+  be counted as the stick's failure until its port is off. So **the shell's limit is 3 in this
+  kernel**. It also keeps the shell's own places enough for a copy.
+- **Sessions of `xhci`: 2 of 3** (`user/src/link.rs`, `SESSIONS`).
+- **Memory**, budgets in pages of 4 KiB:
+
+| | Pages |
+|---|---|
+| Console 256, shell 4 096 (`root.rs:732`) | 4 352 |
+| `block` 1 024, `files` 6 144 (`root.rs:968`) | 7 168 |
+| `netroot` and all it starts (`root.rs:1734`) | 3 072 |
+| `usbroot`: itself 1 024, `xhci` 2 560, `usbkbd` 256, `usbdisk` 1 024, `usbread` 1 024, spare 256 | 6 144 |
+| Together | 20 736, **81 MiB** |
+
+  `shell-net` has 57 MiB. The boots have 256 MiB.
+- **CPU.** The shell kernels set no priority and no share; every program is best effort.
+  That stays. `usbroot` sleeps, and wakes every 2 to 3 s for its looks.
+
+## 5. The devices
+
+- **Disk**: virtio-blk alone. No NVMe driver is in the image (question 1).
+- **Network**: both `vnet` and `igb` are carried. Before stage 1 the image chose
+  (`root.rs:1568`). Root now looks which card is there before the console starts and forgets
+  the other driver, so that the rest of the code still sees one image
+  (`choose_network_driver`; the rule is `nacre_igb::device::driver_for`, with host tests).
+  A virtio-net counts if it is one `vnet` takes: a transitional one does not keep an Intel
+  card out. No kernel carries both yet. `netsup.rs` needs no change.
+- **USB**: the first controller that may be handed out, as today (`root/usb.rs:94`); the
+  others are named in the log and left alone. A second one would be two more domains at least,
+  and a port number would no longer say which connector is meant. On the laptop
+  only one can be claimed (`docs/design-usb.md` 10.6).
+
+## 6. A trap: the boot options
+
+This kernel must carry the `options` image, for `usb-keyboard=`. Root's storage code takes
+that image as the sign of a **test kernel**: with it the driver traces its writes, and
+`driver-stuck=`, `files-rewire=`, `files-group=` and `kill-seed=` are obeyed
+(`supervise_storage.rs:144`, `:165`, `:263`, `:525`, `:539`). A line in a file on the boot
+stick could then have the file service killed.
+
+There is a second one. A forgotten image is unmapped, but `Boot::image` still returns
+its old address and length (`user/src/boot.rs:102`). Storage would read `options` after the
+hand-over to `usbroot`, and root would fault.
+
+So, first of all: `Boot` forgets an image when root does, and the storage code reads
+options only in a `restart-test` kernel, by feature. In `full` only `usbroot` reads them, and
+only `usb=off` and `usb-keyboard=`. (`netroot` is not given the image, so it has none.)
+
+**Built in stage 1.** `Boot::forget` deletes the capability; from there `image` has the
+name as empty and `entries` leaves it out, so that a slot used again is never taken for
+the image. `user` has a feature `restart-test`, which `kernel/build.rs` turns on for the
+kernel's, and `supervise_storage::test_options` is the one place the storage code (the
+driver's trace among it) reads them. The network's supervisor is left as it was: it reads
+them as root in the `net-restart-test` kernel, and as `netroot` has none.
+
+## 7. The features
+
+| Feature | Becomes |
+|---|---|
+| `full` | New: this kernel. x86-64 only |
+| `shell-usb`, `shell-usb-crash` | Go away. Their boots run on `full` and `full-crash` |
+| `shell-files`, `shell-net` | Go away as kernels in the last stage; their boots run on `full` |
+| `shell-net-crash` | Becomes `full-crash`: the network's and the keyboard's faults in one test kernel |
+| `igb` | Stays for the network test kernels. `full` has both drivers |
+| `shell` | Stays: AArch64 has it, and it is the smallest |
+| `usb`, `usb-restart-test` | Stay: the tests of the USB programs, with their pattern sticks |
+| `usb-write`, `usb-save`, `usb-report` and their tests | **Stay apart.** Each writes a stick, or is a report of its own |
+| `block`, `nvme-*`, `storage-bench`, `hw-report`, `restart-test`, `net*`, the fault tests | Stay apart |
+
+`full` does not build with `usb`, `usb-write`, `nvme-write`, `nvme-zero` or any restart
+test (`compile_error!`, as at `kmain.rs:37-46`). The script already refuses a kernel that
+carries the marks of the code that writes sticks (`scripts/test-matrix.py:677-685`), and
+that check covers `full` with no change.
+
+## 8. Stages
+
+Each is one pull request that is useful or testable alone, in this order. Stage 2 depends on none
+of the others.
+
+| | Stage | Lines, code + tests | Boots |
+|---|---|---|---|
+| 1 | **Room in root**: `Boot` forgets; options by feature; the true count of places; the network driver by card, where both are carried | 150 + 60 | `x86-virtio-blk-shell`, `-shell-net`, `x86-shell-net-restart`; one storage restart line, one `x86-igb` line, one `x86-net` restart line |
+| 2 | **`fat` reads**: folders, a file at an offset, all short names | 250 + 300 | None: host tests and the fuzz target `fat_volume` |
+| 3 | **`full` with the keyboard**: `usbroot`, the feature, the claim cut from the supervision, one start at a time | 300 + 200 | `x86-usb-kbd` and `-kbd-kill` on `full`, with disk and network; the shell-net script on `full`, once with virtio-net and once with `igb`; new: `xhci` given up while files and network go on. `x86-usb-list` and `-kill`, as the shared code changed |
+| 4 | **`stick`**: `usbread`, its interface and client, `usbreader.rs`, any port, one stick at a time and the one that makes way | 700 + 300 | New: `x86-full-stick`: folders and odd names listed; an NTFS stick and one with an EFI partition, said; a stick on the keyboard's port not driven; the stick's traffic captured, with no write command, and its image unchanged. Again `x86-usb-read`, `-cycle`, `-join-report` |
+| 5 | **`copy`** | 150 + 300 | New: `x86-full-copy`: files of 0 bytes, one cluster, 5 MiB, one too large; the host reads the disk and compares. `x86-full-copy-pull`: pulled in the middle, another stick put in, `usbread`, `usbdisk` and `xhci` ended by the seed: the old file is whole each time, and the next copy works |
+| 6 | **Long names in the list** (question 2, only if wanted) | 150 + 200 | `x86-full-stick` |
+| 7 | **Folding**: `shell-files`, `shell-net` and what is left of the old kernels go; README; a stick of `full` for the laptop | 100, and as much removed | All shell lines on `full`; the check of the stick's image |
+
+`shell-usb` goes in stage 3, when `full` passes its boots. The first run on the laptop comes after
+stage 4 and is the owner's to start: it reads the stick, touches no drive, and holds the Wi-Fi
+function off as the run of 10.6 did.
+
+**What could go wrong.** The places are tight in both supervisors; stages 1 and 3 print
+the lowest number of free ones, and a boot line holds it. The start of `usbroot`
+moves code that the USB test kernels share, so their lines are run again.
+
+## 9. What it does not do
+
+- Write a stick, in any way. Reports stay in their own kernels.
+- NVMe, so no files on the laptop.
+- exFAT, NTFS, FAT12 and FAT16; long names (until stage 6); more than one volume on a stick.
+- Two sticks at once, a second USB controller, hubs, USB network adapters.
+- Show a stick's file without copying it, copy a folder, or copy to a stick.
+- Tell a good file from a bad one: what is copied is whatever the stick said.
+- AArch64: it has no confined devices.

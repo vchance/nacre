@@ -28,6 +28,10 @@
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use nacre_usb::bind::{Kind, Named, Outcome, PortPath, Why};
+#[cfg(feature = "usb-report")]
+use core::sync::atomic::AtomicU64;
+#[cfg(feature = "usb-report")]
+use nacre_usb::about::{About, Firmware, Ports};
 use nacre_usb::Speed;
 use nacre_xhci::{
     halt, hand_off, probe, reset, start, Bus, BusEvent, Caps, DeviceId, DeviceInfo, Failed, HandOff, Hw, Reset, Store,
@@ -263,7 +267,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
         "not a controller this driver serves"
     })?;
     #[cfg(feature = "usb-report")]
-    capabilities(&caps);
+    let mut about = capabilities(&caps);
     let failed = |step: &'static str| {
         move |why: nacre_xhci::Failed| {
             println!("xhci: {step}: {why:?}");
@@ -277,11 +281,14 @@ fn run(argument: usize) -> Result<(), &'static str> {
     #[cfg(feature = "usb-report")]
     {
         let ms = (clock() - asked) / 1_000_000;
-        match hand {
-            HandOff::None => report!("firmware: there is nothing to hand over"),
-            HandOff::Released => report!("firmware: let go of the controller after {ms} ms"),
-            HandOff::Taken => report!("firmware: did NOT let go in {ms} ms; the controller was taken from it"),
-        }
+        about.firmware = match hand {
+            HandOff::None => Firmware::None,
+            HandOff::Released => Firmware::Released,
+            HandOff::Taken => Firmware::Taken,
+        };
+        about.firmware_ms = u32::try_from(ms).unwrap_or(u32::MAX);
+        about.firmware_line(|line| report!("{line}"));
+        keep_details(&about);
     }
     // The test's controller that does not halt is found when the root task
     // next speaks: what is said then comes while that call is under way.
@@ -363,31 +370,47 @@ fn run(argument: usize) -> Result<(), &'static str> {
     result
 }
 
+/// What `ABOUT` answers, in its words, filled as the values become known.
+#[cfg(feature = "usb-report")]
+static DETAILS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "usb-report")]
+fn details() -> [u64; 4] {
+    core::array::from_fn(|n| DETAILS[n].load(Ordering::Relaxed))
+}
+
+#[cfg(feature = "usb-report")]
+fn keep_details(about: &About) {
+    for (kept, word) in DETAILS.iter().zip(about.words()) {
+        kept.store(word, Ordering::Relaxed);
+    }
+}
+
 /// The values of `docs/design-usb.md` 2.6 that differ between controllers.
 #[cfg(feature = "usb-report")]
-fn capabilities(caps: &Caps) {
-    report!(
-        "capability: xHCI {:x}.{:02x}, {} ports, {} slots, {} scratchpad pages, contexts of {} bytes, {}-bit",
-        caps.hci_version >> 8,
-        caps.hci_version & 0xff,
-        caps.max_ports,
-        caps.max_slots,
-        caps.scratchpads,
-        caps.context_bytes,
-        if caps.addresses_64 { 64 } else { 32 }
-    );
-    for (bus, name) in [(nacre_xhci::Usb::Two, "USB 2"), (nacre_xhci::Usb::Three, "USB 3")] {
-        let of = |p: &u8| caps.protocol(*p).is_some_and(|protocol| protocol.usb == bus);
-        let ports = (1..=caps.max_ports).filter(of);
-        let (first, last) = (ports.clone().next(), ports.clone().last());
-        if let (Some(first), Some(last)) = (first, last) {
-            report!("capability: {name} ports: {}, from {first} to {last}", ports.count());
+fn capabilities(caps: &Caps) -> About {
+    let of = |usb| {
+        let ports = (1..=caps.max_ports).filter(|&p| caps.protocol(p).is_some_and(|protocol| protocol.usb == usb));
+        Ports {
+            count: ports.clone().count() as u8,
+            first: ports.clone().next().unwrap_or(0),
+            last: ports.last().unwrap_or(0),
         }
-    }
-    match caps.legacy_offset() {
-        Some(at) => report!("capability: Legacy Support at {at:#x}"),
-        None => report!("capability: no Legacy Support"),
-    }
+    };
+    let about = About {
+        version: caps.hci_version,
+        ports: caps.max_ports,
+        slots: caps.max_slots,
+        scratchpads: caps.scratchpads,
+        context_bytes: caps.context_bytes,
+        addresses_64: caps.addresses_64,
+        usb2: of(nacre_xhci::Usb::Two),
+        usb3: of(nacre_xhci::Usb::Three),
+        legacy: caps.legacy_offset().and_then(|at| u32::try_from(at).ok()),
+        ..About::default()
+    };
+    about.capability_lines(|line| report!("{line}"));
+    about
 }
 
 /// `pages` pages of this program's budget, mapped here at `at` and zeroed.
@@ -456,7 +479,16 @@ fn serve(
         Some(_) => println!("xhci: the interrupt is the controller's message"),
         None => println!("xhci: no message interrupt; looking every {} ms", POLL_NS / 1_000_000),
     }
-    report!("interrupt: {}", if interrupt.is_some() { "a message" } else { "no message; looked for on a timer" });
+    #[cfg(feature = "usb-report")]
+    {
+        let message = interrupt.is_some();
+        // Said whatever the root task will make of the other values.
+        About { message, ..About::default() }.interrupt_line(|line| report!("{line}"));
+        if let Some(mut about) = About::from_words(details(), BAR_MOST) {
+            about.message = message;
+            keep_details(&about);
+        }
+    }
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
     let mut log = Log { since: clock(), lines: 0, left_out: 0 };
     let mut stats = Stats { awake: clock(), ..Stats::default() };
@@ -732,6 +764,8 @@ fn answer_calls(
                 let busy = stats.busy + clock().saturating_sub(stats.awake);
                 Message::new(OK, [stats.wakes, busy, faults, left_out])
             }
+            #[cfg(feature = "usb-report")]
+            (0, user::link::usb::ABOUT) => Message::new(OK, details()),
             (0, PORT_OFF) => match u32::try_from(m.words[0]) {
                 Ok(port) if bus.port_off(machine, port) => {
                     asked.off = Some(port);

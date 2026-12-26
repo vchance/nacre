@@ -855,6 +855,18 @@ def check_memory(text, ram):
     return problems
 
 
+def check_places(text, least, free=None):
+    """What root says of its table's places beside the shell
+    (docs/design-one-kernel.md 4.1): at its fullest so far at least `least` of
+    them were free, and, where the boot's course is known, `free` are now. A
+    count that left out what the kernel filled would say more."""
+    found = [(int(now), int(low)) for now, low in re.findall(
+        r"root: (\d+) slots are free beside the shell, (\d+) at the least", text)]
+    if not found or any(low < least or free not in (None, now) for now, low in found):
+        return [f"root's free places beside the shell, now and at the least: {found}, wanted {free or 'any'} and {least} or more"]
+    return []
+
+
 def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="virt", memory="128M",
         supported=True, note="", el2=False, release=False, entropy=("tree",), clock=3):
     if machine == "virt":
@@ -3326,7 +3338,8 @@ def run_usb_look(machine, name, log, timeout):
                         "port 2: FAT32 volume: a GPT partition", "port 2: read ", "KiB of the first 65536 KiB",
                         "0 errors", "read twice are the same", "firmware variable storage: ", " bytes free"],
                 "shared": [blocks, "USB controller 00:03.0 id 1b36:000d: handed out, confined; what shares its device "
-                                   "is switched off when it is claimed", "read twice are the same"],
+                                   "is switched off when it is claimed", "read twice are the same",
+                           "00:03.1, which shares its device, is switched off for this boot"],
                 "nec": [blocks, "id 1033:0194", "partition table: GPT, 1 partitions", "read twice are the same"],
                 "floppy": ["a disk of", "FAT32 volume: the whole disk, without a partition table",
                            "read twice are the same", "port 1: a disk of 2048 blocks of 512 bytes"],
@@ -3455,7 +3468,9 @@ def usb_save_machine(what, note):
     if what in ("shared", "refused"):
         machine["command"] = [a.replace("qemu-xhci,id=usb,addr=3", "qemu-xhci,id=usb,addr=3.0,multifunction=on")
                               for a in machine["command"]] + ["-device", "e1000,addr=3.1" if what == "shared" else "edu,addr=3.1"]
-    machine.update(runner=run_usb_save, what=what, usbsave=True)
+    # The kernel's own limits are 110 s for the look and 200 s for the save, and
+    # the firmware comes before them.
+    machine.update(runner=run_usb_save, what=what, usbsave=True, timeout=330)
     return machine
 
 
@@ -3644,9 +3659,14 @@ def run_usb_save(machine, name, log, timeout):
             kept = report.decode("latin1").splitlines()
             shown = {l[6:] for l in text.splitlines() if l.startswith("usbr: ")}
             wanted = ["nacre USB report, revision ", "handed out, confined", "a disk of", "read twice are the same",
-                      "marked for reports", "0 DMA faults counted", "report: end"]
+                      "marked for reports", "0 DMA faults counted", "report: end",
+                      # The driver's details, which the root task asks it for.
+                      "capability: xHCI 1.", "capability: USB 2 ports: ", "capability: USB 3 ports: ",
+                      "capability: no Legacy Support", "firmware: there is nothing to hand over",
+                      "interrupt: a message"]
             if what == "shared":
-                wanted.append("what shares its device is switched off")
+                wanted += ["what shares its device is switched off",
+                           "00:03.1, which shares its device, is switched off for this boot"]
             problems += [f"no '{w}' in the report" for w in wanted if not any(w in l for l in kept)]
             if not kept or kept[-1] != "report: end":
                 problems.append("the report does not end")
@@ -5428,6 +5448,14 @@ NO_FILES_SCRIPT = [
 ]
 
 
+# Root's places beside the shell with a disk, of its 32 (`check_places`): free
+# once the shell has files, and the fewest free up to then, without a network
+# card and with one.
+SHELL_FREE = 12
+SHELL_FILES_PLACES = 5
+SHELL_NET_PLACES = 4
+
+
 def shell_files_machine():
     machine = dict(block_machine(), name="x86-virtio-blk-shell", kernel="shellfiles", runner=run_shell_files,
                    note="types at the shell: files are written, and read after QEMU is killed")
@@ -5442,7 +5470,7 @@ def run_shell_files(machine, name, log, timeout):
     command = on_disk(machine, disk)
     texts, problems = [], []
 
-    def boot(step, script, wrong=0):
+    def boot(step, script, wrong=0, free=SHELL_FREE):
         with open(log, "wb") as out:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
             try:
@@ -5457,6 +5485,7 @@ def run_shell_files(machine, name, log, timeout):
             found.append(f"saw '{PANIC.search(text).group(0)}'")
         if text.count("WRONG") != wrong:
             found.append(f"saw 'WRONG' {text.count('WRONG')} times, expected {wrong}")
+        found += check_places(text, SHELL_FILES_PLACES, free)
         problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
         return text
 
@@ -5468,7 +5497,7 @@ def run_shell_files(machine, name, log, timeout):
     problems += [f"on the host: {p}" for p in host_reads(disk, "last", b"before the power went\n")]
     write_pool_partition(disk, fat_esp(b"not ours"))
     before = pool_partition(disk)
-    boot("a partition that is not ours", NO_FILES_SCRIPT)
+    boot("a partition that is not ours", NO_FILES_SCRIPT, free=None)
     if pool_partition(disk) != before:
         problems.append("a partition that is not ours was written")
     # No table at all: the storage manager ends, and the shell does not wait
@@ -5478,7 +5507,7 @@ def run_shell_files(machine, name, log, timeout):
         f.write(blank)
     began = time.monotonic()
     # The storage manager says that there is none.
-    boot("a disk with no table", NO_FILES_SCRIPT, wrong=1)
+    boot("a disk with no table", NO_FILES_SCRIPT, wrong=1, free=None)
     if time.monotonic() - began > 60:
         problems.append("a disk with no table held up the shell")
     with open(disk, "rb") as f:
@@ -5932,6 +5961,7 @@ def run_shell_net(machine, name, log, timeout):
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     problems += [f"saw '{wrong}'" for wrong in ("WRONG", "  .incoming-") if wrong in text]
+    problems += check_places(text, SHELL_NET_PLACES, SHELL_FREE)
     problems += check_memory(text, machine["ram"]) + host_check(disk)
     for path, wanted in (("target", plain), ("large", last), ("empty", b"")):
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, path, wanted)]
@@ -5952,7 +5982,8 @@ def run_shell_net(machine, name, log, timeout):
             process.wait()
     more = log_text(log + ".bare")
     os.remove(log + ".bare")
-    problems += [f"without a card: {p}" for p in ([problem] if problem else []) + check_memory(more, machine["ram"])]
+    found = check_places(more, SHELL_FILES_PLACES, SHELL_FREE) + check_memory(more, machine["ram"])
+    problems += [f"without a card: {p}" for p in ([problem] if problem else []) + found]
     os.remove(disk)
     return text + "\n===== without a card =====\n" + more, problems
 
@@ -7874,6 +7905,8 @@ def panic_machines():
 def run(machine, attempt, timeout):
     name = machine["name"] + (f"-{attempt}" if attempt else "")
     log = os.path.join(OUT, name + ".log")
+    # A line whose machine needs longer than `--timeout` says how long.
+    timeout = max(timeout, machine.get("timeout", 0))
     start = time.monotonic()
     # The host's wall clock over the run, which the machine's must read within.
     began = time.time()
