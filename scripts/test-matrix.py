@@ -2940,8 +2940,8 @@ NVME_ROOTPORT = (
     "edu,bus=rp5",
 )
 NVME_ROOTPORT_LINES = (
-    "pci 0000:01:00.0: behind a bridge: not handed out (reason 10)",
-    "pci 0000:01:00.1: behind a bridge: not handed out (reason 10)",
+    "pci 0000:01:00.0: behind a bridge: not handed out (reason 13)",
+    "pci 0000:01:00.1: behind a bridge: not handed out (reason 13)",
     "pci 0000:03:00.0: behind a bridge: not handed out (reason 9)",
     "pci 0000:04:00.0: behind a bridge: may be handed out",
     "pci 0000:05:00.0: behind a bridge: not handed out (reason 12)",
