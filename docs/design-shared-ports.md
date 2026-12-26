@@ -216,7 +216,7 @@ endpoint A behind P1:
 | 2 | All that today's rule asks of A and P1, except that P1 is alone | today's reason |
 | 3 | The functions that answer are exactly those the walk kept, and it kept all | `SHARED_PORT` |
 | 4 | Each other function is a root port. (P4 adds: or an inert host bridge) | `SHARED_PORT` |
-| 5 | P1 has all of `ACS_ISOLATE`: SV, TB, RR, CR, UF. No BAR of P1 is set | weak case, 4.2; until P3 `SHARED_PORT` |
+| 5 | P1 has all of `ACS_ISOLATE`: SV, TB, RR, CR, UF. No port of the device has a BAR set or its expansion ROM enabled | weak case, 4.2; until P3 `SHARED_PORT` |
 | 6 | Each sibling port can be made **safe**, as below | `SHARED_PORT` |
 | 7 | A's unit is driven. Never `TRUSTED` | today's reason, or `SHARED_PORT` |
 | 8 | The port device is not marked | `GROUP_CHANGED` |

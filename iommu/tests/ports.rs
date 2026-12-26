@@ -178,7 +178,7 @@ fn row_4_every_other_function_is_a_root_port() {
 }
 
 #[test]
-fn row_5_the_own_port_has_all_five_bits_and_no_bar() {
+fn row_5_the_own_port_has_all_five_bits_and_no_port_a_bar_or_rom() {
     for bit in [SV, TB, RR, CR, UF] {
         let mut s = pair(ACS_ALL & !bit, ACS_ALL);
         let mut boot = Boot::new(&s);
@@ -186,14 +186,19 @@ fn row_5_the_own_port_has_all_five_bits_and_no_bar() {
         assert_eq!(boot.claim(&mut s, e(0)), Err(Refusal::Rule(Reason::SharedPort)));
         assert!(s.writes.is_empty());
     }
-    for (offset, value) in [(0x10, 0xfeb0_0000), (0x10, 4), (0x14, 0xfeb0_0000), (0x10, u32::MAX)] {
-        let mut s = pair(ACS_ALL, ACS_ALL);
-        s.set(p(0), offset, value);
-        let boot = Boot::new(&s);
-        assert_eq!(boot.answer(e(0)), SHARED_PORT, "BAR {offset:#x} {value:#x}");
-        // A sibling's BAR is not the function's way.
-        assert_eq!(boot.answer(e(1)), OUT);
+    let mapped = [(0x10, 0xfeb0_0000), (0x10, 4), (0x14, 0xfeb0_0000), (0x10, u32::MAX), (0x38, 0xfea0_0001), (0x38, u32::MAX)];
+    for (offset, value) in mapped {
+        for port in [0, 1] {
+            let mut s = pair(ACS_ALL, ACS_ALL);
+            s.set(p(port), offset, value);
+            let boot = Boot::new(&s);
+            assert_eq!(boot.answer(e(0)), SHARED_PORT, "{offset:#x} {value:#x} port {port}");
+        }
     }
+    // A ROM that is not enabled decodes nothing.
+    let mut s = pair(ACS_ALL, ACS_ALL);
+    s.set(p(1), 0x38, 0xfea0_0000);
+    assert_eq!(Boot::new(&s).answer(e(0)), OUT);
 }
 
 /// One unit for everything but function `apart` (a segment 0 address), which
@@ -546,6 +551,7 @@ const CHANGES: &[Change] = &[
     ("the sibling's header", 0, |s| s.set(p(1), 0x0c, 0)),
     ("a BAR in the sibling", 0, |s| s.set(p(1), 0x10, 0xfeb0_0000)),
     ("a second BAR in the own port", ACS_ALL, |s| s.set(p(0), 0x14, 0xfeb0_0000)),
+    ("a ROM enabled in the sibling", ACS_ALL, |s| s.set(p(1), 0x38, 0xfea0_0001)),
     ("the sibling gone", ACS_ALL, |s| s.registers.get_mut().retain(|&(a, _), _| a != p(1))),
     ("a function appears", ACS_ALL, |s| s.root_port(p(5), 9, ACS_ALL, false)),
     ("a function that only half answers appears", ACS_ALL, |s| s.set(p(6), 0, 0x1234_ffff)),

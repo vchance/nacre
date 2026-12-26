@@ -33,12 +33,14 @@ const FUNCTIONS: usize = 8;
 struct Side {
     at: Address,
     /// Registers 0x00 and 0x08, the header type without the multi-function
-    /// bit, the bus numbers, and the two BARs of a bridge.
+    /// bit, the bus numbers, the two BARs of a bridge and its expansion ROM
+    /// register.
     id: u32,
     class: u32,
     header: u8,
     buses: u32,
     bars: [u32; 2],
+    rom: u32,
     /// What the walk made of it; `None` if it did not keep it as it reads.
     below: Option<Below>,
     /// Something answers on its secondary bus that the walk did not list.
@@ -138,8 +140,8 @@ impl Device {
         self.sides.iter().flatten().find(|s| s.at == port)
     }
 
-    /// Every function, its IDs, class, header, bus numbers and BARs are as at
-    /// boot, and none appeared or vanished. Each port that was set still
+    /// Every function, its IDs, class, header, bus numbers, BARs and ROM
+    /// register are as at boot, and none appeared or vanished. Each port that was set still
     /// holds: one that redirects has exactly [`ACS_ISOLATE`] on, a closed one
     /// does not forward. One not yet set has the ACS word of boot. What is
     /// behind the ports is not looked at.
@@ -160,6 +162,7 @@ impl Device {
                 || (config.read(at, 0x0c) >> 16) as u8 & 0x7f != side.header
                 || config.read(at, 0x18) & 0x00ff_ffff != side.buses
                 || [config.read(at, 0x10), config.read(at, 0x14)] != side.bars
+                || config.read(at, 0x38) != side.rom
             {
                 return false;
             }
@@ -253,6 +256,7 @@ fn read_side(config: &impl ConfigRead, tree: &impl Tree, at: Address) -> Side {
         header,
         buses: config.read(at, 0x18) & 0x00ff_ffff,
         bars: [config.read(at, 0x10), config.read(at, 0x14)],
+        rom: config.read(at, 0x38),
         below: kept.map(|f| f.below),
         unlisted: false,
         facts: kept.map_or_else(Port::default, |_| tree.port(at)),
@@ -348,9 +352,11 @@ pub fn verdict(
     if !ports || !listed {
         return refused(Reason::SharedPort);
     }
-    // Row 5: the function's own port redirects, and has no registers in
-    // memory that a request might reach without being redirected.
-    if !own.redirects() || own.bars != [0, 0] {
+    // Row 5: the function's own port redirects, and no port of the device
+    // has registers or a ROM in memory, which a request might reach without
+    // being redirected (a ROM's enable is bit 0).
+    let mapped = device.sides.iter().flatten().any(|s| s.bars != [0, 0] || s.rom & 1 != 0);
+    if !own.redirects() || mapped {
         return refused(Reason::SharedPort);
     }
     // Row 6.
