@@ -1,0 +1,468 @@
+# Handing out devices behind root ports that share a device
+
+Status: **design, not built**, 2026-12-25. It takes the place of the half of stage
+G6 of `docs/design-shared-groups.md` that is about ports.
+
+The question: Nacre refuses every device behind a PCIe root port that is one of
+several functions of its device (`SHARED_PORT`). Most Intel chipsets and most AMD
+processors build their ports that way (`00:1c.0`, `00:1c.4`, `00:1d.0` ...), so the
+rule refuses much ordinary hardware. When may such a device be handed out?
+
+Claims about the code cite `file:line` at `c9e85f9`. Hardware claims cite a source
+of section 11 as [n]. **(from memory)** and **(unverified)** mean what they say.
+Line counts of future code are estimates.
+
+## 1. Summary
+
+- **The proof is made port by port.** A request is judged at the port it comes in
+  by. If that port sends every request up to the IOMMU, what hangs on the ports
+  beside it does not matter.
+- **The ground on which a device is handed out**: *every port of the port's device
+  either redirects all requests to the root complex (ACS), or passes none up at
+  all.* The kernel sets this, reads it back, and checks it again at each claim and
+  attach.
+- **Then two drivers may work behind two sibling ports at once**, a disk and a
+  network card, each as well confined as behind a port of its own. The mark is
+  plain `CONFINED`. Nothing is lost.
+- **A device whose own port has no ACS** is a weaker case. It gets out only when
+  nothing beside it can be hurt (4.2), and in a later stage.
+- **Storage is never the one that pays.** No network card gets out in a way that
+  could reach a disk behind a sibling port, and no disk is switched off for it.
+- **No change of the ABI.** `shared-groups=off` gives today's answers.
+- **On the laptop** one more device may be handed out, the card reader. Nacre has
+  no driver for it.
+- **On other PCs** the gain is Intel chipsets of the 300 series and later. The 100
+  and 200 series need a small addition, which *also repairs a fault of today's rule*
+  (3.4). **AMD gains nothing yet**: the kernel does not drive AMD's IOMMU, and most
+  devices of such boards are behind a switch, which stays refused.
+
+## 2. The danger
+
+### 2.1 How a request can miss the IOMMU
+
+Device A is behind port P1, B behind P2; P1 and P2 are functions of one device.
+A's driver is hostile. It tells A to write to the address where B's registers are.
+
+| Step | What happens |
+|---|---|
+| 1 | The request comes up the link into P1 |
+| 2 | P1, or the block it shares with P2, compares the address with the windows of the other ports. Without ACS a match is "Route directly to peer-to-peer target" [1] |
+| 3 | The request goes down through P2 to B. **No IOMMU saw it** |
+| 4 | A's driver now works B's registers: it can make B write anything into the memory B's own driver gave it. For a disk: the disk's queues, so its contents |
+
+The kernel's memory is not at stake: B's own requests still pass the IOMMU. At
+stake are B, its data, and its driver.
+
+Two smaller ways:
+
+| Target | Can it be reached? |
+|---|---|
+| Configuration space of P1 or P2 | Not by a memory request: only the root complex makes configuration requests **(from memory)**. The window at which the processor reaches configuration space is behind the IOMMU |
+| Registers of P1 itself in memory | Only if the port has a BAR. Intel's 500 series ports have none: their register list goes from `0Ch` to `18h` [2]. ACS does not clearly cover this case, so a port with a BAR is refused (4.1) |
+
+**This is not special to ports that share a device.** The standard speaks of traffic
+between "Root Ports", whether or not they are functions of one device [1]. Sharing a
+device adds a likely short way; it is not the only one. See 2.4.
+
+### 2.2 What each measure stops
+
+A **hostile driver** can choose addresses. A **hostile device** (bad firmware) can
+also forge the sender's number.
+
+| Measure | Where | Stops | Does not stop |
+|---|---|---|---|
+| IOMMU | above all ports | what reaches it: B's registers are never mapped for A | what was turned round below it |
+| ACS Request Redirect | the port A comes in by | step 2: the request goes up to be judged | requests that come in by *other* ports |
+| ACS Upstream Forwarding | the same | a request to the port's own side of the bus; without it "undefined" [1] | |
+| ACS Source Validation | the same | a sender's bus number that is not behind this port, so A cannot use B's DMA space | a wrong function number on the same bus. Completions |
+| ACS Completion Redirect | the same | answers overtaking redirected requests. It is about order: they are delivered "without incurring additional ACS access control checks" [1] | a forged answer from a hostile *device* |
+| ACS Translation Blocking | the same | addresses that claim to be translated | |
+| ACS P2P Egress Control | the same | optional; Intel's 500 series lacks it [2]. With a clear vector bit it *undoes* the redirect [1] | so the kernel keeps it off |
+| ACS Direct Translated P2P | the same | nothing: it *opens* a way past the redirects [1] | so the kernel keeps it off |
+| Bus Master Enable off **at a port** | the port B comes in by | every memory and I/O request from behind it: "must be handled as Unsupported Requests" [2] | completions, messages. The processor still reaches B |
+| Memory Space Enable off **at a port** | the port in front of B | every access to B's memory from above or beside: "master aborted" [2] | B's own requests |
+| Windows closed | the same | the same as the row above | adds nothing and loses firmware's addresses. **Not used** |
+| Secondary bus reset, link disable | the same | B altogether | throws away B's state, a disk's cache too. **Not used** |
+| Holding off the devices themselves | B | as in G1 | not needed when their port is closed |
+| DMA addresses kept clear of bridge windows | the driver | an honest driver's transfer landing in a peer by accident | a hostile driver |
+
+Two things follow.
+
+1. **ACS on the port of the sender is enough, whatever the target's port has.** It
+   need not be on both, unless both send.
+2. **Bus mastering off at a sibling port costs nothing** for a device under a driven
+   IOMMU that nobody holds: the IOMMU refuses its DMA since boot anyway. A screen
+   behind that port goes on working, since the processor writes to it.
+
+### 2.3 What is left when all of it is on
+
+- **We believe the port.** The kernel can read back that the redirect is on, not
+  that it works.
+- **The root complex decides what it does with a redirected request**; the ACS text
+  leaves that open [1]. For VT-d the answer is given: translate first, and decode
+  peers "only on the translated HPA" [3].
+- A hostile *device* may forge completions, or send vendor messages, to a peer. ACS
+  stops neither [1]. The peer would have to be waiting for that very answer.
+- Shared bandwidth, a hung block that takes all ports with it, timing.
+
+### 2.4 What today's rule asks of a lone port
+
+| Asked | Where |
+|---|---|
+| A root port on a root bus, one bus below, one function on it | `iommu/src/rule.rs:412` |
+| Function 0 of a device with no other function | `:392`, `:429` |
+| No hot-plug slot, unless named | `:445` |
+| **If** it has ACS: the five bits of `ACS_ISOLATE` that it has, all others off, read back | `:109`, `:332` |
+| Port and endpoint as at boot, at claim and attach | `:189` |
+
+**It does not require ACS** (`docs/design-nvme.md`, decision 2). A lone port without
+it is trusted not to talk to *other* root ports, and nothing shows that. Linux does
+the same: it joins what is below a port without ACS to that port, but joins the port
+to others only if they are functions of the same device [4]. So the strong case below
+stands on firmer ground than some of what is handed out today. Decision 2 asks what
+to do about it.
+
+## 3. What real ports have
+
+### 3.1 The standard
+
+A root port with an ACS capability must have Source Validation and Translation
+Blocking. It must have Request Redirect if it supports traffic to other root ports,
+and Completion Redirect with it [1]. A port may lack the capability, and that proves
+nothing.
+
+### 3.2 Intel chipsets
+
+| Series | ACS | From |
+|---|---|---|
+| 5 to 9 (2009 to 2015) | No capability. Registers of its own do the like: a peer-decode register in the chipset's memory block, and a check of the bus number in each port | Linux [5] |
+| 100, 200, and the mobile parts of that time | There, **laid out wrongly**: the control register is at offset 8, not 6 | Linux, citing Intel's errata [5] |
+| 300 and later | As the standard says. Linux lists no exception for them [5]; read by us only for the 500 series [2] | |
+
+In the 500 series the capability's own header is written **by the firmware**: "For
+systems that support ACS ... BIOS should write a 000Dh to this register else it should
+write 0" [2]. That fits the laptop, where `00:1c.7` has ACS and its sibling `00:1c.0`,
+with nothing behind it, has none: firmware seems to have left it out for a port it did
+not use **(our inference)**. So *a sibling without ACS is an ordinary sight on modern
+machines*, and a rule that asked every port for ACS would refuse the laptop's reader.
+
+The same datasheet gives the slot's "Hot Plug Capable" as **on** unless firmware clears
+it [2]. How many boards clear it is **(unverified)**. Where it is left on, a device
+goes from `SHARED_PORT` to `HOT_PLUG` (decision 3).
+
+### 3.3 Processor ports and AMD
+
+- Intel client processors up to about the 10th generation: no ACS on `00:01.x` ("do
+  not support ACS" [6], written in 2014; the end of that range is from memory). The
+  12th generation has it [7].
+- AMD: function 0 of each port device is a "Dummy Host Bridge", the ports are functions
+  1 and up. On one X670E board: `00:01.1`, `00:02.1`, `00:02.2`, `00:08.1`, `00:08.3`.
+  Linux gives each a group of its own, and most of the board's devices are behind the
+  chipset's **switch** [8].
+- Old AMD southbridges are isolated by AMD's word [5]. That is about integrated
+  functions, not ports.
+
+### 3.4 A fault of today's rule, found on the way
+
+On the 100 and 200 series `rule::isolate` writes the control bits where that chipset
+has none, reads them back as zero, and refuses the port. So on those machines
+**every** endpoint behind a chipset port is refused, a lone port's too: `CONFINED` at
+boot, then `PORT_REFUSED` at the claim. Shown with a made-up port in a copy of the
+host tests. Stage P2 repairs it.
+
+## 4. The rule
+
+### 4.1 The strong case
+
+**Port device**: functions 0 to 7 of the device P1 belongs to, each asked directly. For
+endpoint A behind P1:
+
+| # | Condition | Else |
+|---|---|---|
+| 1 | `shared-groups` is on | today's rule |
+| 2 | All that today's rule asks of A and P1, except that P1 is alone | today's reason |
+| 3 | The functions that answer are exactly those the walk kept, and it kept all | `SHARED_PORT` |
+| 4 | Each other function is a root port. (P4 adds: or an inert host bridge) | `SHARED_PORT` |
+| 5 | P1 has all of `ACS_ISOLATE`: SV, TB, RR, CR, UF. No BAR of P1 is set | weak case, 4.2; until P3 `SHARED_PORT` |
+| 6 | Each sibling port can be made **safe**, as below | `SHARED_PORT` |
+| 7 | A's unit is driven. Never `TRUSTED` | today's reason, or `SHARED_PORT` |
+| 8 | The port device is not marked | `GROUP_CHANGED` |
+
+Then A is **`CONFINED`** (`WEAKER` with it if interrupts are not remapped, as today).
+
+A sibling port is made safe in one of two ways:
+
+| Sibling | Made safe by | What it costs |
+|---|---|---|
+| Has all five bits, and the walk followed it to a bus of its own | The five on, all other control bits off. Its command register is left alone | nothing. Its device can be claimed later, or stays with firmware |
+| Any other: no ACS, only part of it, or no bus number | **Bus mastering off at the port.** Memory decoding stays | DMA from behind it, for the boot |
+
+The second row needs what is behind that port to be nothing, or to be under a driven
+unit with no `RMRR`. Else firmware may be using it, and the answer is `SHARED_PORT`. So
+is a sibling whose bus numbers contradict the tree (`Below::Refused`). A port that has
+no bus number counts as empty: nobody can use what is behind it.
+
+**Why a port with no bus number is closed, not redirected**: its bus range reads as 0
+to 0, so Source Validation would let through requests that call themselves bus 0,
+which is where the chipset's own functions are.
+
+A second endpoint, B behind P2, is judged by the same table. P2 is safe already, and
+P1 too. So **B is handed out while A is in use**, in either order.
+
+### 4.2 The weak case: A's own port has no ACS
+
+A can then reach whatever answers behind its siblings. So nothing there may answer,
+and nothing there may be in use. Two shapes, both with **memory decoding, I/O and bus
+mastering off at every sibling port**:
+
+| | Behind the siblings | Answer | Ground |
+|---|---|---|---|
+| W1 | nothing, on any of them | `CONFINED`, any class | The same as a lone port without ACS today |
+| W2 | only functions that `share::may_hold_off` lists (network, USB, multimedia, wireless, RAM), at any depth | `CONFINED` and `SHARED`, for a class `share::may_hand_out` lists. Interrupt remapping required | G1's: the first claim decides, the others are lost for the boot |
+| | anything else: **storage**, display, unknown, the kernel's screen, reserved memory | `GROUP_UNSAFE` | |
+
+Once A is out by W1 or W2, every endpoint behind a sibling answers `HELD_OFF`. Once
+anything is out by the strong case, a weak endpoint of that device answers `HELD_OFF`.
+
+### 4.3 All cases, strongest first
+
+"Auto": nobody has to name anything.
+
+| Case | Answer | Auto | Lost | Reason seen |
+|---|---|---|---|---|
+| Every port has ACS and takes it | **out**, several at once | yes | nothing | |
+| A's port has ACS, a sibling has none and is empty (**the laptop**) | **out** | yes | nothing | |
+| A's port has ACS, a sibling without has a device nobody has claimed | **out** | yes | that device's DMA, which was blocked already | the other: `SHARED_PORT`; with P3 `HELD_OFF` |
+| Two confined drivers behind two ports with ACS | **both out** | yes | nothing | |
+| The same, one of the ports without ACS | the one behind ACS only | yes | the other | as two rows up |
+| The kernel's screen behind a sibling | **out** if A's port has ACS | yes | nothing: the processor still writes | |
+| Firmware uses a device behind a sibling (`RMRR`) | **out** if both ports have ACS and that device has a unit of its own; else refused | yes | nothing | `SHARED_PORT`; under one unit `NOT_DRIVEN`, as today |
+| Intel 100, 200 series | as the first rows, after P2 | yes | nothing | until then `PORT_REFUSED` |
+| Intel 5 to 9 series | the weak case, P3 | yes | W2: the siblings | `HELD_OFF`, `GROUP_UNSAFE` |
+| Sibling is an empty hot-plug slot | **out**; the port is redirected or closed, and stays so when something is plugged in | yes | what is plugged in later | |
+| A is itself behind a hot-plug slot | refused as today | named by `hot-plug-ports=` | | `HOT_PLUG` |
+| A sibling function is AMD's dummy host bridge | **out**, P4: class `0600`, plain header, no BAR, bus mastering off. Nothing is written to it | yes | nothing | until then `SHARED_PORT` |
+| A sibling function is anything else, or cannot be read | refused | | | `SHARED_PORT` |
+| A is behind a switch | refused as today | | | `BEHIND_BRIDGE` |
+
+### 4.4 A disk and a network card
+
+| Disk's port | Card's port | Disk | Card | Why |
+|---|---|---|---|---|
+| ACS | ACS | out | out | Neither reaches the other without the IOMMU. **Sound**, on 2.3 |
+| ACS | none | out | **refused** | The card could reach the disk. The disk may not be held off, so the card never gets out, whoever asks first |
+| none | ACS | **refused** | out | The disk could reach the card |
+| none | none | refused | refused | |
+
+So the answer does not depend on who claims first, and a disk is never endangered or
+taken away by a card *of the same port device*. **One gap is older than this design**:
+a card behind a *lone* port without ACS, and a disk behind any other port (2.4).
+
+## 5. What it gives
+
+### 5.1 The laptop
+
+From its report as `iommu/tests/space/mod.rs` has it. Column "then" was computed with
+a rough version of rows 3 to 5 of 4.1 in a copy of the rule.
+
+| Device | Port | Today | Then |
+|---|---|---|---|
+| `0a:00.0` card reader | `00:1c.7`, ACS. Sibling `00:1c.0`: no ACS, empty | `SHARED_PORT` | **`CONFINED`, unit 2**; bus mastering off at `00:1c.0` |
+| `05:00.0` drive | `00:1d.0`, alone | `CONFINED` | the same |
+| `01:00.0` second graphics chip | `00:01.0`, alone | `CONFINED` | the same |
+| behind `00:07.0`, Thunderbolt | many buses | `BEHIND_BRIDGE` | the same |
+| all on the root bus | | | the same; `docs/design-shared-groups.md` 7.1 |
+
+Two reservations. If the slot of `00:1c.7` says it is hot-plug capable the reader
+answers `HOT_PLUG`; the report does not say. And no driver exists for it: on the
+laptop this is a proof on hardware, not a gain.
+
+### 5.2 Other PCs
+
+From memory unless cited. No such machine was tried.
+
+| Machine | Typical ports | Then |
+|---|---|---|
+| Intel desktop, 300 series and later | Wired port, Wi-Fi, M.2 drives on `1b.x`, `1c.x`, `1d.x` | **Out, together**, unless the slot is hot-plug capable. A wired port *inside* the chipset (`1f.6`) stays refused |
+| Intel desktop, 100, 200 series | the same | The same, after P2 |
+| Intel desktop, 5 to 9 series | network on `1c.x`; the disk on the chipset's own SATA | P3: one device, if its neighbours may be held off |
+| Intel processor ports `00:01.0` to `.2` | graphics, sometimes a drive; the others often hidden | Hidden ones do not answer: as today. If two are there and lack ACS: refused, since display may not be held off |
+| 12th generation and later | `00:01.0`, `00:06.0`, each its own device | As today |
+| AMD | ports beside a dummy host bridge | **Nothing**: with no driven IOMMU all of it is `NOT_TRUSTED` or refused. After an AMD IOMMU driver and P4: the drive and the graphics slot at the processor. What is behind the chipset's switch needs a rule for switches |
+
+## 6. What changes
+
+### 6.1 The rule (`iommu` crate)
+
+| Part | Change |
+|---|---|
+| `iommu/src/ports.rs`, new | `Device`: for each of 8 functions its IDs, class, header, bus numbers, where ACS is and its word, BARs of a port, command. `read`, `verdict`, `secure` (4.1), `intact`. A state: free, open to several, held by one (P3), marked |
+| `rule.rs:429` | Where it says `SHARED_PORT` it first asks `ports::verdict`. The tree gives the `Device`; a tree that has none gets today's answer, as with `shared-groups=off` |
+| `rule::context_buses` (`:516`) | **Today's buses first, then the new ones.** A unit has 8 context tables (`iommu/src/vtd.rs:284`). In one pass, a newly allowed bus could take the table that the disk's bus has today |
+| `share.rs`, `root_port` | A port that passes 4.1 counts as alone. So G1 works for a multi-function card behind a shared port. **Not with the weak case**: two weakenings are not put on top of each other |
+
+### 6.2 The kernel
+
+- Reads the port devices at boot, writes nothing. At most 16: there are at most 32
+  bridges, and a port device here has two or more.
+- **Claim**: compare with boot; make each sibling safe; `rule::isolate` on P1; read
+  everything back. Siblings first, so that P1 never forwards beside an open one. A port
+  already in use is compared and not written.
+- **Attach**: the port and endpoint as today, and every sibling: IDs, class, header,
+  bus numbers, and the ACS word or the command bit. About 6 reads for each, at most 42.
+  *What is behind* a sibling is not compared: the port isolates whatever it is.
+- **If it does not hold**: at the first claim, `PORT_REFUSED` for all of the device.
+  After a claim, the device is marked, all its attached functions are detached (G2's
+  way, now for several), and claims answer `GROUP_CHANGED`. This follows decision 9 of
+  the shared groups. Only firmware can cause it.
+- **Restart**: nothing new. Ports stay as set; the next instance attaches, which checks.
+- **Release**: the function's bus mastering goes off, as today. No port is opened again.
+
+### 6.3 The ABI, the setting, `root`
+
+| | |
+|---|---|
+| ABI | **None.** The strong case and W1 give `CONFINED`; W2 gives `SHARED`, which a program must accept (4.3 of the ABI, built with G2). Reasons 9, 11, 13, 14, 15 exist |
+| `PCI_INFO`, `which` = 5 | Unchanged: it speaks of functions of one device. For W2 the log names what was closed |
+| `shared-groups=off` | Today's answers exactly. No sibling port is written |
+| `root` | Nothing for the strong case. Storage drivers do not accept `SHARED`, so W2 never carries a disk |
+| `DMA_MAP` | W1, W2: no window over any memory window of a root port, by G2's `dma_shadowed`. Without a redirect such a transfer may go astray. The strong case needs none |
+
+### 6.4 What the kernel prints
+
+One entry for each port device with an endpoint behind it:
+
+    pci 0000:00:1c: root ports of one device: 00:1c.7 isolates; 00:1c.0 has no
+      ACS and is closed upwards when a device behind the others is claimed
+    pci 0000:00:1c: not separated: 00:1c.2 has no ACS and 01:00.0 behind 00:1c.0
+      is storage, which is never switched off (reason 13)
+
+And, new, for a **lone** port without ACS that has an endpoint behind it:
+
+    pci 0000:00:1d.0: no ACS: nothing shows that 05:00.0 cannot reach devices
+      behind other root ports
+
+## 7. Tests
+
+### 7.1 On the host
+
+- `iommu/tests/ports.rs`: every row of 4.1 and 4.3, both orders of 4.4, the laptop's
+  table. A sibling that ignores its switch, comes back on, changes its bus numbers,
+  appears late. ACS with one bit missing, each in turn. A port with a BAR.
+- `shared-groups=off` against today's rule on made-up machines. And with it on: where
+  today's rule hands out, the answer is the same.
+- Context tables: nine buses; today's eight keep theirs.
+- Existing tests that say `SharedPort` for two ports with ACS, and for the laptop's
+  reader, change with P1: three in `iommu/tests/rule.rs`, one in `iommu/tests/share.rs`.
+
+### 7.2 Fuzzing
+
+A target `ports`: made-up port devices, changes between claims. The check does not use
+the rule's code. It is a small model of routing that reads the registers as they are:
+
+> for each function handed out, and each other port of its device: could a memory
+> request from behind that port, or from the function, go sideways?
+
+A request goes sideways if the port it enters has bus mastering on and lacks a set
+redirect, and another port decodes memory. For the strong case the answer must be no
+for every port after every claim. For the weak case: from A's port only, with nothing
+decoding. And never a storage function behind a port with memory decoding turned off.
+
+### 7.3 QEMU
+
+Tried 2026-12-25 with QEMU 11.2.0, `q35`, through its test interface, no guest, no
+IOMMU: two `edu` devices behind `pcie-root-port` functions `1c.0` and `1c.1`. A copies a
+word into B's register:
+
+| Set-up | Result |
+|---|---|
+| as it starts | arrives |
+| all five ACS bits on at A's port, and read back as on | **arrives**: ACS does nothing in QEMU |
+| memory decoding off at B's port | does not arrive |
+| bus mastering off at **A's port** | **arrives**: QEMU does not model it |
+| bus mastering off at A | does not arrive |
+
+So QEMU can show that the kernel sets and reads the registers and that both devices
+work. **It cannot show that they isolate**: a test that "the neighbour was not reached"
+would pass because of the IOMMU alone. `pcie-root-port` lists no option to leave ACS
+out, so the weak case and a sibling without ACS are host tests.
+
+| Line | Topology |
+|---|---|
+| `x86-ports` | `pcie-root-port,chassis=1,addr=0x1c.0,multifunction=on,hotplug=off` with `nvme`; `chassis=2,addr=0x1c.1,hotplug=off` with `virtio-net-pci`; `chassis=3,addr=0x1c.2` empty, hot-plug on. Disk and network in use at once; the ports' registers printed after |
+| `x86-ports-restart` | The same; the network driver is ended and started again while the disk works |
+| `x86-ports-refused` | `shared-groups=off`; an `e1000e` as function 3 of the port device; a switch |
+| `x86-nvme-rootport` (there) | Its second port expects `SHARED_PORT`; it now expects `CONFINED` |
+
+### 7.4 Only on hardware
+
+- That ports take and keep the settings. The laptop's reader shows it for one pair.
+- That a closed port stops requests, and that a redirect works. A test: with drivers
+  behind two sibling ports, aim one device's read at the other's register, unmapped. A
+  fault recorded by the IOMMU under the first device's number means the request went up.
+  No fault means that it did not. The laptop has no two devices behind sibling ports, so
+  this needs another PC.
+- What firmware does to a closed port. How common hot-plug capable slots are.
+
+## 8. Stages
+
+Sizes are code + tests, in lines. P1 needs the kernel part of G2 merged.
+
+| Stage | What | Size | Useful by itself because |
+|---|---|---|---|
+| **P1** | The strong case: rule, kernel, fuzz target, QEMU lines, printed lines, the hardware report's port devices (ACS words, the dword after, BARs, slot) | 330 + 600 | The safest, and the largest gain: Intel 300 series and later, several devices at once, no loss. The laptop can show it |
+| **P2** | The 100, 200 series layout of ACS, by the device IDs of Intel's datasheets, for lone and shared ports | 50 + 90 | Repairs 3.4 |
+| **P3** | The weak case, W1 and W2 | 160 + 300 | Older Intel machines |
+| **P4** | The inert host bridge as a sibling | 30 + 60 | Only with an AMD IOMMU driver. Not before |
+| not proposed | The registers of the 5 to 9 series; switches | | The first means writing the chipset's memory block for machines over ten years old. The second is a design of its own, and what AMD boards need |
+
+P2 does not depend on P1, and may come first if a machine of that age turns up.
+
+## 9. Decisions for the owner
+
+| # | Question | Recommendation |
+|---|---|---|
+| 1 | May two drivers work behind sibling ports at once, one of them a disk's, on the word of the ports' ACS registers? | **Yes**, when both ports have all five bits and kept them. It is what the standard has them for, what Linux relies on, and more than today's rule asks of a lone port |
+| 2 | A **lone** port without ACS: allowed today with no word said (2.4) | **Keep it, and print the line of 6.4.** Refusing would take the only network port of some older PCs. It is the one place left where a card might reach a disk, so it should not be silent |
+| 3 | Hot-plug capable slots: refused unless named. Boards may leave the bit on for soldered or M.2 devices, and P1's gain is then lost there | **Decide after P1's report** has been read on a few machines. It belongs with the open question H1 of the shared groups' review |
+
+P3 needs no decision now. When its turn comes: is a machine with such ports at hand?
+
+## 10. What is unverified
+
+- That any real port redirects as it says. The kernel reads switches, not behaviour.
+- That bus mastering off at a port stops requests *before* the peer comparison. The
+  datasheet says how they are handled [2], not in what order.
+- That ports of other makers and years have no registers in memory beyond their BARs.
+- The ACS of the 300, 400, 600 series and later was not read in a datasheet; it is
+  inferred from Linux's having no exception. A summary of one listing with ports
+  `1c.0`, `1c.2`, `1c.4`, `1d.0` in groups of their own was seen, the listing not.
+- Why `00:1c.0` of the laptop lacks ACS; whether `00:1c.7`'s slot is hot-plug capable;
+  whether `00:1c.0` takes "bus mastering off".
+- All of 5.2. Everything marked "from memory". The current PCI Express text was not
+  read, only the change of 2006; later versions add ACS controls, among them for a
+  port's own memory **(from memory)**, which the kernel would write as zero.
+- Every size.
+
+## 11. Sources
+
+Read 2026-12-25.
+
+1. PCI-SIG, engineering change notice *Access Control Services*, 2006, sections 6.11.1
+   to 6.11.5: <https://pdos.csail.mit.edu/~sbw/links/ECN_access_control_061011.pdf>.
+2. Intel, 500 Series Chipset Family datasheet, volume 2, document 636174, chapter 12
+   (root ports: the register list, command register, slot capabilities, 12.1.49 and
+   12.1.50): <https://cdrdv2.intel.com/v1/dl/getContent/636174>.
+3. Intel, VT-d Architecture Specification 4.0, section 3.17:
+   <https://cdrdv2-public.intel.com/671081/vt-directed-io-spec.pdf>.
+4. Linux 6.12, `drivers/iommu/iommu.c:1380-1560`, `drivers/pci/pci.c:3567-3665`, read to
+   learn what it does; nothing is copied.
+5. Linux 6.12, `drivers/pci/quirks.c`: 4641-4690 (AMD), 4766-4827 and 5210-5320 (Intel 5
+   to 9 series), 4873-4954 (100, 200 series). The Intel documents it cites were not read.
+6. A. Williamson, *IOMMU Groups, inside and out*, 2014:
+   <https://vfio.blogspot.com/2014/08/iommu-groups-inside-and-out.html>.
+7. Intel, 12th Generation Core datasheet, volume 2, ACS registers at `224h`, `226h` of a
+   processor port (seen as a search summary):
+   <https://edc.intel.com/content/www/us/en/design/publications/12th-generation-core-processor-datasheet-volume-2-of-2/>.
+8. Groups of an X670E board, by a user:
+   <https://forum.level1techs.com/t/gigabyte-x670e-aorus-master-iommu-groups-last-update-f34/193681>.
