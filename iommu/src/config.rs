@@ -22,8 +22,11 @@
 //! `shared-groups=off` gives back the rule that hands out no function of a
 //! shared isolation group (`docs/design-shared-groups.md`; the owner's
 //! decision of 2026-12-25 is that without it one may be). It only narrows,
-//! so it is read the other way from the lists: any word that begins with
-//! `shared-group` and is not exactly `shared-groups=on` turns sharing off.
+//! so it is read the other way from the lists: what could have been meant to
+//! say it turns sharing off. That is any word not understood that has `share`
+//! or `group` in it, in any case, and any byte that is not ASCII, which a text
+//! saved in another encoding has, after a UTF-8 byte order mark at the start.
+//! Once off it stays off: no later word turns it on again.
 
 use pci::Address;
 
@@ -52,24 +55,32 @@ impl Config {
     /// Reads `text`. It never fails: what it does not understand it counts.
     pub fn parse(text: &[u8]) -> Config {
         let mut config = Config::NONE;
+        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+        // NULs at the end close a string; one inside is UTF-16, or unknown.
+        let end = text.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
+        if text[..end].iter().any(|&b| b == 0 || !b.is_ascii()) {
+            config.shared = false;
+        }
         for line in text.split(|&b| b == b'\n' || b == b'\r') {
             let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
             for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
                 if word.is_empty() {
                     continue;
                 }
-                // Said twice: the later one stands.
-                if word.starts_with(b"shared-group") {
-                    config.shared = word == b"shared-groups=on";
-                    if !config.shared && word != b"shared-groups=off" {
-                        config.ignored += 1;
-                    }
+                // Of the lists, said twice, the later one stands.
+                if word == b"shared-groups=off" {
+                    config.shared = false;
+                } else if word == b"shared-groups=on" {
+                    // The default, and no word takes `off` back.
                 } else if let Some(Some(trusted)) = word.strip_prefix(b"trusted-dma=").map(list) {
                     config.trusted = trusted;
                 } else if let Some(Some(ports)) = word.strip_prefix(b"hot-plug-ports=").map(list) {
                     config.hot_plug = ports;
                 } else {
                     config.ignored += 1;
+                    if holds(word, b"share") || holds(word, b"group") {
+                        config.shared = false;
+                    }
                 }
             }
         }
@@ -96,6 +107,11 @@ impl Config {
     pub fn allows_hot_plug(&self, port: Address) -> bool {
         self.hot_plug.iter().flatten().any(|&named| named == port)
     }
+}
+
+/// Whether `part` is in `word`, whatever the case of its letters.
+fn holds(word: &[u8], part: &[u8]) -> bool {
+    word.windows(part.len()).any(|at| at.eq_ignore_ascii_case(part))
 }
 
 fn list(text: &[u8]) -> Option<[Option<Address>; TRUSTED]> {

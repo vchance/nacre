@@ -34,6 +34,8 @@ const COMMAND: u16 = 0x04;
 const DECODE: u32 = 0x0007;
 /// Interrupt Disable.
 const NO_INTX: u32 = 0x0400;
+/// Parity Error Response and SERR# Enable: what reports errors.
+const ERRORS: u32 = 0x0140;
 
 /// What was read of a member. Two reads of an unchanged function are equal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +56,8 @@ pub struct Member {
     msi: Option<u16>,
     msix: Option<u16>,
     ats: Option<u16>,
+    /// Its own ARI capability names a next function above 7.
+    beyond: bool,
     /// Its SR-IOV capability has virtual functions on, or cannot be read.
     virtual_functions: bool,
     /// The kernel uses it (its BAR holds the screen, or the like).
@@ -120,7 +124,8 @@ pub fn read(
     }
     Some(Group {
         port: function.parent,
-        ari: port.is_some_and(|port| rule::ari_forwarding(config, port)),
+        ari: port.is_some_and(|port| rule::ari_forwarding(config, port))
+            || members.iter().flatten().any(|member: &Member| member.beyond),
         members,
     })
 }
@@ -142,6 +147,7 @@ fn member(config: &impl ConfigRead, at: Address, used: bool) -> Member {
         msi: None,
         msix: None,
         ats: None,
+        beyond: false,
         virtual_functions: false,
         used,
     };
@@ -205,6 +211,19 @@ fn lists(config: &impl ConfigRead, member: &mut Member) -> Option<()> {
         }
         match word as u16 {
             0x0f if member.ats.replace(next).is_some() => return None,
+            // ARI: the Next Function Number is bits 15 to 8 of the word
+            // after the header. Above 7, this is a function of more than the
+            // eight that are asked.
+            0x0e => {
+                if next > 0xff8 {
+                    return None;
+                }
+                let word = config.read(at, next + 4);
+                if word == u32::MAX {
+                    return None;
+                }
+                member.beyond |= (word >> 8) as u8 > 7;
+            }
             // SR-IOV Control is at 8; bit 0 is VF Enable.
             0x10 => {
                 if iov || next > 0xff0 {
@@ -561,8 +580,8 @@ impl Plan {
 }
 
 /// How every member of `group` but `keep` is switched off. For each, in this
-/// order: the command register (no I/O, no memory, no bus mastering,
-/// Interrupt Disable), which stops it at once; then MSI, MSI-X and ATS off.
+/// order: the command register (no I/O, no memory, no bus mastering, no
+/// parity or system errors reported, Interrupt Disable), which stops it at once; then MSI, MSI-X and ATS off.
 /// No BAR is touched, and no power state.
 pub fn plan(group: &Group, keep: Address) -> Plan {
     let mut steps = [None; STEPS];
@@ -574,9 +593,9 @@ pub fn plan(group: &Group, keep: Address) -> Plan {
         let command = Step {
             at,
             offset: COMMAND,
-            keep: 0xffff & !DECODE,
+            keep: 0xffff & !(DECODE | ERRORS),
             set: NO_INTX,
-            check: DECODE | if m.pin { NO_INTX } else { 0 },
+            check: DECODE | ERRORS | if m.pin { NO_INTX } else { 0 },
         };
         // The enable bit of the word a capability begins (MSI, MSI-X) or of
         // the one after its header (ATS).
@@ -696,6 +715,12 @@ pub fn attach(
     // The owner's plan, whichever member the caller asks about: the owner is
     // the one not held off.
     let off = held(config, &plan(claim.group, owner));
+    // A claim of another function while the owner says nothing, as during its
+    // own reset: refused, and nothing is concluded. The owner's next attach
+    // reads all of it.
+    if off && claim.function.address != owner && rule::absent(config, owner) {
+        return Err(Refusal::HeldOff);
+    }
     if !off || !unchanged(config, &claim, &used) {
         *state = State::Marked;
         return Err(Refusal::Changed);

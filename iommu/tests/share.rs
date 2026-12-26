@@ -751,8 +751,8 @@ fn the_plan_and_its_order() {
     assert_eq!(
         steps,
         [
-            (f(0), 4, 0xfff8, 0x400, 7),
-            (f(2), 4, 0xfff8, 0x400, 0x407),
+            (f(0), 4, 0xfeb8, 0x400, 0x147),
+            (f(2), 4, 0xfeb8, 0x400, 0x547),
             (f(2), 0x50, !(1 << 16), 0, 1 << 16),
             (f(2), 0x60, !(1 << 31), 0, 1 << 31),
             (f(2), 0x104, !(1 << 31), 0, 1 << 31),
@@ -1040,12 +1040,33 @@ fn the_option_only_ever_narrows() {
     assert_eq!(parse(""), (true, 0));
     assert_eq!(parse("shared-groups=off"), (false, 0));
     assert_eq!(parse("shared-groups=on"), (true, 0));
-    assert_eq!(parse("shared-groups=off\nshared-groups=on"), (true, 0));
+    // Off stays off.
+    assert_eq!(parse("shared-groups=off\nshared-groups=on"), (false, 0));
     assert_eq!(parse("shared-groups=on shared-groups=off"), (false, 0));
     assert_eq!(parse("# shared-groups=off"), (true, 0));
-    for wrong in ["shared-groups=of", "shared-groups", "shared-groups=", "shared-groups=OFF", "shared-group=off", "shared-groups=off,", "shared-groups=onn"] {
+    // Whatever could have been meant to say it.
+    for wrong in [
+        "shared-groups=of", "shared-groups", "shared-groups=", "shared-groups=OFF", "shared-group=off",
+        "shared-groups=off,", "shared-groups=onn", "Shared-Groups=off", "SHARED-GROUPS=OFF", "shared_groups=off",
+        "sharedgroups=off", "share-groups=off", "\"shared-groups=off\"", "-shared-groups=off", "no-shared-groups",
+        "trusted-dma=00:03.0,shared-groups=off", "trusted-dma=00:03.0;shared-groups=off", "\x0bshared-groups=off",
+        "shared-group=on", "iommu-groups=off", "share=off",
+    ] {
         assert_eq!(parse(wrong), (false, 1), "{wrong}");
     }
+    assert!(!Config::parse(b"shared-groups = off").shared_groups());
+    // A byte order mark is skipped; any other byte that is not ASCII, and a
+    // NUL inside the text, turn sharing off whatever the words are.
+    assert_eq!(parse("\u{feff}shared-groups=off"), (false, 0));
+    assert_eq!(parse("\u{feff}shared-groups=on"), (true, 0));
+    assert_eq!(parse("# caf\u{e9}"), (false, 0));
+    for bytes in [true, false] {
+        let mut utf16: Vec<u8> = if bytes { vec![0xff, 0xfe] } else { vec![] };
+        utf16.extend(b"shared-groups=off\r\n".iter().flat_map(|&b| [b, 0]));
+        assert!(!Config::parse(&utf16).shared_groups());
+    }
+    // NULs that close a C string say nothing.
+    assert_eq!(parse("trusted-dma=00:01.0\0\0"), (true, 0));
     let c = Config::parse(b"trusted-dma=00:01.0 shared-groups=off hot-plug-ports=00:1d.0");
     assert!(!c.shared_groups() && c.trusts(at(0, 1, 0)) && c.allows_hot_plug(at(0, 0x1d, 0)));
     assert_eq!(c.ignored, 0);
@@ -1131,4 +1152,51 @@ proptest! {
             }
         }
     }
+}
+
+/// Two network functions on a card whose port does not forward ARI, each with
+/// an ARI capability naming `next` as the function after it.
+fn announced(next: [u32; 2]) -> Space {
+    let mut s = card(&[NET, NET]);
+    for (n, next) in next.into_iter().enumerate() {
+        let at = at(1, 0, n as u8);
+        s.set(at, 4, 0x0010_0000);
+        s.set(at, 0x34, 0x40);
+        s.set(at, 0x40, 0x0002_0010);
+        s.set(at, 0x100, 0x0001_000e);
+        s.set(at, 0x104, next << 8);
+    }
+    s
+}
+
+#[test]
+fn a_member_that_names_a_function_above_seven_is_ari() {
+    assert_eq!(Boot::new(&announced([1, 0]), at(1, 0, 0)).answer(), SHARED);
+    assert_eq!(Boot::new(&announced([1, 7]), at(1, 0, 0)).answer(), SHARED);
+    for next in [[1, 8], [8, 0], [1, 255]] {
+        assert_eq!(Boot::new(&announced(next), at(1, 0, 0)).answer(), unsafe_(Unsafe::Ari), "{next:?}");
+    }
+    // A capability that reads as ones cannot be read.
+    let mut s = announced([1, 0]);
+    s.set(at(1, 0, 1), 0x104, u32::MAX);
+    assert_eq!(Boot::new(&s, at(1, 0, 0)).answer(), unsafe_(Unsafe::Unreadable(at(1, 0, 1))));
+}
+
+#[test]
+fn a_silent_owner_does_not_mark_the_group_at_anothers_claim() {
+    let mut s = device(&[NET, XHCI]);
+    let (owner, other) = (Boot::new(&s, f(0)), Boot::new(&s, f(1)));
+    let mut state = State::Free;
+    assert_eq!(owner.claim(&mut s, &mut state), Ok(()));
+    let id = s.read(f(0), 0);
+    s.set(f(0), 0, u32::MAX);
+    assert_eq!(other.claim(&mut s, &mut state), Err(Refusal::HeldOff));
+    assert_eq!(state, State::Claimed(f(0)));
+    s.set(f(0), 0, id);
+    assert_eq!(owner.claim(&mut s, &mut state), Ok(()));
+    // A function held off that is on again marks, silent owner or not.
+    s.set(f(0), 0, u32::MAX);
+    s.set(f(1), 4, 0x0010_0407);
+    assert_eq!(other.claim(&mut s, &mut state), Err(Refusal::Changed));
+    assert_eq!(state, State::Marked);
 }
