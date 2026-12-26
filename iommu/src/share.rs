@@ -305,6 +305,87 @@ pub struct Usb {
     /// `USBLEGSUP` and `USBLEGCTLSTS`, if it has the capability and both
     /// were read.
     pub legacy: Option<(u32, u32)>,
+    /// Where the registers say where `USBCMD` and `USBSTS` are.
+    pub operational: Option<Operational>,
+    /// Why nothing that can be relied on was read.
+    pub unread: Option<Unread>,
+}
+
+/// `USBCMD` and `USBSTS`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Operational(pub u32, pub u32);
+
+impl fmt::Display for Operational {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Operational(command, status) = *self;
+        // HCHalted, bit 0 of USBSTS.
+        let halted = if status & 1 != 0 { "halted" } else { "running" };
+        write!(f, "USBCMD {command:#010x} USBSTS {status:#010x} ({halted})")
+    }
+}
+
+/// Why a controller's switches could not be read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unread {
+    /// Not of programming interface `30`: its switches are elsewhere.
+    NotXhci,
+    /// The command register has memory decoding off.
+    NotDecoding,
+    /// The first BAR is not a memory BAR of whole pages.
+    NoBar,
+    /// The BAR lies past what the processor can address.
+    TooHigh,
+    AllOnes,
+    AllZeros,
+    /// No list of capabilities, though every xHCI has one.
+    EmptyList,
+    /// A list with an entry that is none, that does not end or leaves the
+    /// registers.
+    BrokenList,
+}
+
+impl Usb {
+    /// Nothing was read, and why.
+    pub const fn unread(why: Unread) -> Usb {
+        Usb { let_go: false, legacy: None, operational: None, unread: Some(why) }
+    }
+}
+
+/// `USBLEGCTLSTS`'s interrupts to the firmware: the bit and what raises it.
+const ARMS: [(u32, &str); 5] =
+    [(0, "USB event"), (4, "host system error"), (13, "OS ownership"), (14, "PCI command"), (15, "BAR")];
+
+/// What one line says of a controller's switches: what is set, or why nothing
+/// was read. `operational` is said apart, to keep the line short.
+impl fmt::Display for Usb {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let Some(why) = self.unread {
+            f.write_str(match why {
+                Unread::NotXhci => "not an xHCI",
+                Unread::NotDecoding => "not decoding memory",
+                Unread::NoBar => "no usable BAR",
+                Unread::TooHigh => "its BAR is past the processor's addresses",
+                Unread::AllOnes => "its registers read all ones",
+                Unread::AllZeros => "its registers read all zeros",
+                Unread::EmptyList => "its capability list is empty",
+                Unread::BrokenList => "its capability list is broken",
+            })?;
+        } else if let Some((support, control)) = self.legacy {
+            write!(f, "USBLEGSUP {support:#010x} USBLEGCTLSTS {control:#010x}, ")?;
+            f.write_str(if support & 1 << 16 != 0 { "firmware owns it" } else { "firmware does not own it" })?;
+            f.write_str("; armed:")?;
+            let mut armed = ARMS.iter().filter(|(bit, _)| control & 1 << bit != 0).peekable();
+            if armed.peek().is_none() {
+                f.write_str(" none")?;
+            }
+            for (n, (bit, what)) in armed.enumerate() {
+                write!(f, "{} {what} ({bit})", if n == 0 { "" } else { "," })?;
+            }
+        } else {
+            f.write_str("no legacy support capability")?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether a USB host controller of programming interface `interface` may be
@@ -322,46 +403,52 @@ pub struct Usb {
 /// controller's first memory BAR, at an offset below [`USB_REGISTERS`].
 /// Nothing is written.
 pub fn usb_check(interface: u8, read: impl Fn(usize) -> u32) -> Usb {
-    const NO: Usb = Usb { let_go: false, legacy: None };
-    const YES: Usb = Usb { let_go: true, legacy: None };
     if interface != 0x30 {
-        return NO;
+        return Usb::unread(Unread::NotXhci);
     }
     // CAPLENGTH and HCIVERSION, then HCCPARAMS1: the extended capabilities,
     // in dwords from the BAR.
     let (version, capabilities) = (read(0), read(0x10));
-    if version == 0 || version == u32::MAX || capabilities == u32::MAX {
-        return NO;
+    if version == u32::MAX || capabilities == u32::MAX {
+        return Usb::unread(Unread::AllOnes);
     }
+    if version == 0 {
+        return Usb::unread(Unread::AllZeros);
+    }
+    // The operational registers begin CAPLENGTH bytes in: USBCMD, USBSTS.
+    // Read for the line that says what is there; they decide nothing.
+    let start = (version & 0xff) as usize;
+    let operational = (start >= 0x20 && start.is_multiple_of(4) && start + 8 <= USB_REGISTERS)
+        .then(|| Operational(read(start), read(start + 4)));
+    let broken = |why| Usb { operational, ..Usb::unread(why) };
+    let found = |let_go, legacy| Usb { let_go, legacy, operational, unread: None };
     let mut at = (capabilities >> 16) as usize * 4;
     if at == 0 {
-        return NO;
+        return broken(Unread::EmptyList);
     }
     for _ in 0..64 {
         if at + 8 > USB_REGISTERS {
-            return NO;
+            break;
         }
         let word = read(at);
         // Capability ID 0 is reserved.
         if word == u32::MAX || word & 0xff == 0 {
-            return NO;
+            break;
         }
         if word & 0xff == 1 {
             // USBLEGSUP bit 16: the firmware owns it. USBLEGCTLSTS bits 0, 4,
             // 13, 14 and 15 enable interrupts to the firmware.
             let control = read(at + 4);
-            return Usb {
-                let_go: word & 1 << 16 == 0 && control & 0xe011 == 0,
-                legacy: Some((word, control)),
-            };
+            let let_go = word & 1 << 16 == 0 && control & 0xe011 == 0;
+            return found(let_go, Some((word, control)));
         }
         let next = (word >> 8 & 0xff) as usize * 4;
         if next == 0 {
-            return YES;
+            return found(true, None);
         }
         at += next;
     }
-    NO
+    broken(Unread::BrokenList)
 }
 
 /// [`Usb::let_go`] of [`usb_check`].
@@ -403,8 +490,7 @@ pub fn may_hold_off(class: u32) -> bool {
 }
 
 /// Whether a member of this class may be handed out: network functions and
-/// USB host controllers (UHCI, OHCI, EHCI, xHCI). Not USB4 (0c0340), which
-/// makes new paths on the bus.
+/// xHCI. No other function of class 0c03 ([`may_hold_off`]).
 pub fn may_hand_out(class: u32) -> bool {
     class >> 16 == 0x02 || class == XHCI
 }

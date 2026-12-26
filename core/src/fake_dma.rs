@@ -287,7 +287,9 @@ impl DmaHost for Fake {
         })
     }
 
-    fn pci_prepare(address: u32) -> Result<(), &'static str> {
+    fn pci_prepare(address: u32, log: &dyn Fn(core::fmt::Arguments)) -> Result<(), &'static str> {
+        // A stage that says so before it begins, as the kernel's are.
+        log(format_args!("fake: preparing {address:#x}"));
         with(|iommu| {
             iommu.events.push(Event::Prepared(address));
             if iommu.unprepared.contains(&address) {
@@ -305,7 +307,8 @@ impl DmaHost for Fake {
         })
     }
 
-    fn pci_claimed(address: u32) {
+    fn pci_claimed(address: u32, log: &dyn Fn(core::fmt::Arguments)) {
+        log(format_args!("fake: measuring {address:#x}"));
         with(|iommu| {
             iommu.events.push(Event::Claimed(address));
             iommu.claimed.insert(address);
