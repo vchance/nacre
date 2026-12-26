@@ -6318,6 +6318,155 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
     return log_text(log), problems
 
 
+def full_stick_hub_machine(name, note):
+    machine = usb_keyboard_machine(name, "fullcrash", note)
+    return dict(machine, runner=run_full_stick_hub)
+
+
+def run_full_stick_hub(machine, name, log, timeout):
+    """A keyboard and a stick on one hub, on port 6 of the controller. The
+    stick's driver is ended until its hub port is off; that port stays off
+    across a restart of `xhci` while the keyboard beside it types, and is on
+    again for whatever is put there."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    problems = []
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    stick = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(in_nvme_target(X86_KERNEL, "fullcrash"), stick, b"usb-keyboard=6.1\n")
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    image = os.path.join(OUT, f"stick-{name}.img")
+    data = stick_contents("fat")
+    with open(image, "wb") as f:
+        f.write(data)
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-drive", f"if=none,id=first,format=raw,file={image}",
+        "-device", "usb-hub,id=h1,bus=usb.0,port=2", "-device", "usb-kbd,id=k1,bus=usb.0,port=2.1",
+        "-device", "usb-storage,id=first,drive=first,bus=usb.0,port=2.2,removable=on",
+    ]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                text = output()
+                return text[:text.rfind("\n") + 1]
+
+            def count(pattern):
+                return len(re.findall(pattern, whole(), re.MULTILINE))
+
+            def wait(ready, what):
+                while not ready():
+                    stop = PANIC.search(output()) or re.search(
+                        r"(root|xhci|usbkbd|usbread|shell|console): WRONG.*$", whole(), re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, times=1):
+                wait(lambda: count(pattern) >= times, f"'{pattern}' times {times}")
+
+            def serial(line):
+                process.stdin.write((line + "\r").encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+            types = r"root: usb: port 6\.1: the keyboard types$"
+            served = r"root: usb: port 6\.2: the stick is served"
+            off = r"xhci: port 6\.2: turned off by the system"
+            listed = r"root: usb: port 6\.2 device \d+: \w+ speed"
+            demos = 0
+
+            def keyboard_types():
+                nonlocal demos
+                demos += 1
+                for text, ready in (("run demo\n", lambda: output().count("demo: type a line: ") >= demos),
+                                    (f"still {demos}\n",
+                                     lambda: re.search(rf"demo: you typed: still {demos}(?=\[|$)", output(),
+                                                       re.MULTILINE))):
+                    for c in text:
+                        monitor.command(f"sendkey {TYPED_KEYS.get(c, c)} 20")
+                        time.sleep(0.12)
+                    wait(ready, f"the answer to typing {text!r}")
+                time.sleep(1)
+
+            def turn_off():
+                """Ends the stick's driver until its port is off."""
+                before, now = count(off), count(served)
+                for _ in range(8):
+                    time.sleep(3.5)
+                    serial("stick KILL.DSK")
+                    wait(lambda: count(off) > before or count(served) > now, "the stick served again, or off")
+                    if count(off) > before:
+                        return
+                    now = count(served)
+                raise OSError("the port was never turned off")
+
+            def restart_xhci():
+                typed = count(types)
+                monitor.command("sendkey f7-a 1500")
+                until(types, typed + 1)
+                time.sleep(6)
+                # The key that asked was typed into the shell's line too.
+                serial("")
+                time.sleep(2)
+
+            until(types)
+            until(served)
+            time.sleep(3.5)
+            keyboard_types()
+            turn_off()
+            keyboard_types()
+            served_before = count(served)
+            restart_xhci()
+            keyboard_types()
+            if count(served) != served_before:
+                problems.append("the port that was off served a stick after xhci's restart")
+            monitor.command("device_del first")
+            time.sleep(5)
+            # The stick's drive went with it.
+            monitor.command(f"drive_add 0 if=none,id=again,format=raw,file={image}")
+            said = monitor.command("device_add usb-storage,id=f2,drive=again,bus=usb.0,port=2.2,removable=on")
+            if "Error" in said:
+                raise OSError(f"the stick was not put back: {said!r}")
+            until(served, served_before + 1)
+            time.sleep(3.5)
+            restart_xhci()
+            until(served, served_before + 2)
+            turn_off()
+            monitor.command("device_del f2")
+            time.sleep(5)
+            before = count(listed)
+            monitor.command("device_add usb-mouse,id=mouse,bus=usb.0,port=2.2")
+            until(listed, before + 1)
+            time.sleep(3)
+            before = count(listed)
+            restart_xhci()
+            wait(lambda: count(listed) > before, "the mouse listed after another restart of xhci")
+            keyboard_types()
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    with open(image, "rb") as f:
+        if f.read() != data:
+            problems.append("the image of the stick was written")
+    if not problems:
+        os.remove(disk)
+        os.remove(image)
+    return log_text(log), problems
+
+
 def full_machines():
     """The lines of `full` (docs/design-one-kernel.md stages 3 and 4)."""
     return [
@@ -6339,6 +6488,9 @@ def full_machines():
                            "stick that make way, Ctrl-C and a pull in the middle; nothing is written"),
         full_stick_machine("x86-full-stick-kill", "fullcrash",
                            "usbread and usbdisk ended while the shell lists; the next command works"),
+        full_stick_hub_machine("x86-full-stick-hub",
+                               "a hub's port turned off for its stick stays off across a restart of xhci, beside a "
+                               "keyboard on the hub; what is put there later is not turned off"),
     ]
 
 

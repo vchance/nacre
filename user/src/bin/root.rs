@@ -949,8 +949,16 @@ fn start_usb(boot: &Boot, keys: u64) -> Result<Option<u64>, &'static str> {
         return Ok(None);
     }
     let (function, memory, pages) = usb::claim(CONTROL_SLOT as u64)?;
-    let endpoint = create_endpoint(BUDGET).map_err(|_| "no stick endpoint")?;
-    let stick = derive(endpoint, SEND | GRANT, 0).map_err(|_| "no capability to call for the stick")?;
+    // This program has no place to spare: nothing of a start that does not
+    // happen is kept.
+    let endpoint = create_endpoint(BUDGET).ok();
+    let stick = endpoint.and_then(|endpoint| derive(endpoint, SEND | GRANT, 0).ok());
+    let (Some(endpoint), Some(stick)) = (endpoint, stick) else {
+        for held in [Some(function), Some(memory), endpoint].into_iter().flatten() {
+            delete(held).map_err(|_| "could not delete")?;
+        }
+        return Err("no stick endpoint");
+    };
     let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 10];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
     gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);

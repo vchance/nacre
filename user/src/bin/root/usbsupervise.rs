@@ -619,8 +619,9 @@ impl Held<'_> {
                     // Another connection's stick is there: the one that was
                     // bound was taken out, and there is nothing to count.
                     let taken = sticks(records).any(|s| s.place() == self.place && s.connection != self.connection);
-                    for stick in sticks(records) {
-                        self.stick_off.listed(stick.place());
+                    // Whatever is there now: a new connection turned it on.
+                    for &words in records {
+                        self.stick_off.listed(Record::from_words(words).place());
                     }
                     let (list, count) = self.drivable(records);
                     self.choice.listed(&list[..count]);
@@ -760,9 +761,13 @@ impl Held<'_> {
                     self.tested = true;
                     match disk::test(self.boot, xhci)? {
                         Some(running) => {
-                            domain_notify(running.domain, note, BIT_DISK)
-                                .map_err(|_| "could not ask to be told of usbdisk's end")?;
-                            *disk = Disk::Running(running);
+                            if domain_notify(running.domain, note, BIT_DISK).is_ok() {
+                                *disk = Disk::Running(running);
+                            } else {
+                                println!("root: usb: could not ask to be told of usbdisk's end");
+                                disk::end(xhci, running)?;
+                                bind_at = self.disk_failed(xhci)?;
+                            }
                         }
                         // An empty drive: nothing to count. It is served
                         // as any other from here, which waits for its medium.
@@ -780,10 +785,16 @@ impl Held<'_> {
                     let flags = self.test.as_mut().map_or(0, Test::disk_flags);
                     self.stick.started();
                     match disk::begin(self.boot, xhci, &stick, self.badge, flags, saver::CLIENTS)? {
+                        // One whose end this program would not be told of
+                        // does not run on.
                         disk::Begun::Starting(starting) => {
-                            domain_notify(starting.running.domain, note, BIT_DISK)
-                                .map_err(|_| "could not ask to be told of usbdisk's end")?;
-                            *disk = Disk::Starting(starting);
+                            if domain_notify(starting.running.domain, note, BIT_DISK).is_ok() {
+                                *disk = Disk::Starting(starting);
+                            } else {
+                                println!("root: usb: could not ask to be told of usbdisk's end");
+                                disk::end(xhci, starting.abandon()?)?;
+                                bind_at = self.disk_failed(xhci)?;
+                            }
                         }
                         disk::Begun::Again => {
                             bind_at = clock().saturating_add(again);
