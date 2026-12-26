@@ -67,6 +67,8 @@ const RECORD: usize = 6;
 pub const PIECE: usize = BUFFER / (RECORD + NAME_MAX);
 /// The largest file that is read.
 pub const MAX_FILE: u32 = nacre_fat::MAX_FILE as u32;
+/// The most entries of a folder, and so the furthest place to go on from.
+pub const MAX_ENTRIES: u32 = nacre_fat::MAX_ENTRIES as u32;
 /// "There is no more" in the third word of `LIST`'s answer.
 pub const NO_NEXT: u64 = u64::MAX;
 /// `usbread` begins no call to its disk for a request this old.

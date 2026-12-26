@@ -9,11 +9,12 @@ use std::rc::Rc;
 
 use common::{Build, Random, Shape, SMALL};
 use nacre_blk::op as blk;
-use nacre_stick::client::{Client, Error, Failed, Link};
+use nacre_stick::client::{give_back, Client, Error, Failed, Link};
 use nacre_stick::disk::{Disk, Wire};
 use nacre_stick::server::{Buffer, Limit, Server};
 use nacre_stick::{
-    decode_entries, op, split_path, Entry, Status, BUFFER, MAX_FILE, MAX_PATH, NO_NEXT, PIECE, REQUEST_NS, VERSION,
+    decode_entries, op, split_path, Entry, Status, BUFFER, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, PIECE, REQUEST_NS,
+    VERSION,
 };
 
 /// A driver with a disk in memory, and the clock its reads move.
@@ -28,8 +29,15 @@ struct Drive {
     now: Rc<Cell<u64>>,
     /// What one `READ` takes.
     read_ns: u64,
-    /// The next `READ` gets no answer.
+    /// What an `OPEN` and an `INFO` take.
+    other_ns: u64,
+    /// The most bytes of one transfer, if it is less than 64 KiB.
+    transfer: u64,
+    /// The next `READ` gets no answer, after `hang_ns`.
     hang: bool,
+    hang_ns: u64,
+    /// Hang the next `READ` of this many sectors or more.
+    hang_on: Option<u64>,
     late: bool,
 }
 
@@ -38,7 +46,9 @@ struct Cable(Rc<RefCell<Drive>>);
 
 impl Wire for Cable {
     fn open(&mut self) -> bool {
-        self.0.borrow_mut().opens += 1;
+        let mut drive = self.0.borrow_mut();
+        drive.opens += 1;
+        drive.now.set(drive.now.get() + drive.other_ns);
         true
     }
 
@@ -46,10 +56,15 @@ impl Wire for Cable {
         let drive = &mut *self.0.borrow_mut();
         drive.asked.push(label);
         match label {
-            blk::INFO => Some([512, (drive.bytes.len() / 512) as u64, 65536, 0]),
+            blk::INFO => {
+                drive.now.set(drive.now.get() + drive.other_ns);
+                let transfer = if drive.transfer == 0 { 65536 } else { drive.transfer };
+                Some([512, (drive.bytes.len() / 512) as u64, transfer, 0])
+            }
             blk::READ => {
-                if std::mem::take(&mut drive.hang) {
+                if std::mem::take(&mut drive.hang) || drive.hang_on.take_if(|&mut least| words[1] >= least).is_some() {
                     drive.late = true;
+                    drive.now.set(drive.now.get() + drive.hang_ns);
                     return None;
                 }
                 drive.now.set(drive.now.get() + drive.read_ns);
@@ -381,6 +396,126 @@ fn a_disk_call_that_is_not_answered_opens_the_disk_session_again() {
 }
 
 #[test]
+fn no_call_to_the_disk_is_begun_after_the_time() {
+    let (bytes, _) = stick();
+    // What the session's `OPEN` and `INFO` take after a call was not answered:
+    // the calls that are begun, `OPEN` counted apart.
+    for (other_ns, asked) in [(REQUEST_NS, vec![]), (REQUEST_NS / 2, vec![blk::INFO])] {
+        serve(bytes.clone(), |server, drive| {
+            let memory = Memory::new();
+            assert_eq!(open(server, &memory).0, Status::Ok);
+            drive.borrow_mut().hang = true;
+            assert_eq!(named(server, &memory, op::FILE, b"DOCS/BIG.BIN"), Status::Failed);
+            drive.borrow_mut().other_ns = other_ns;
+            let (before, opens) = (drive.borrow().asked.len(), drive.borrow().opens);
+            assert_eq!(named(server, &memory, op::FILE, b"DOCS/BIG.BIN"), Status::GaveUp);
+            assert_eq!(drive.borrow().asked[before..], asked[..]);
+            assert_eq!(drive.borrow().opens, opens + 1);
+            drive.borrow_mut().other_ns = 0;
+            assert_eq!(named(server, &memory, op::FILE, b"DOCS/BIG.BIN"), Status::Ok);
+        });
+    }
+    // A read of several sectors of a folder that is not answered in time, and
+    // is tried again a sector at a time: not even `OPEN` is begun.
+    let mut b = Build::new(SMALL);
+    let dir = b.dir(2, b"DIR        ");
+    b.fill(dir, 40);
+    serve(b.finish(), |server, drive| {
+        let memory = Memory::new();
+        assert_eq!(open(server, &memory).0, Status::Ok);
+        let opens = drive.borrow().opens;
+        {
+            let mut drive = drive.borrow_mut();
+            (drive.hang_ns, drive.hang_on) = (REQUEST_NS, Some(2));
+        }
+        assert_eq!(named(server, &memory, op::LIST, b"DIR"), Status::GaveUp);
+        assert_eq!(drive.borrow().opens, opens);
+    });
+    // One read of the FAT code in several transfers.
+    let data = content(8192);
+    let mut b = Build::new(Shape { per_cluster: 16, ..SMALL });
+    b.file(2, b"A       BIN", &data);
+    let drive = Rc::new(RefCell::new(Drive { bytes: b.finish(), transfer: 512, ..Drive::default() }));
+    let disk = RefCell::new(Disk::new(Cable(drive.clone())).unwrap());
+    let now = drive.borrow().now.clone();
+    let clock = move || now.get();
+    let limit = Limit::new(&clock);
+    let server = RefCell::new(Server::new(&disk, &limit, 77));
+    let memory = Memory::new();
+    assert_eq!(open(&server, &memory).0, Status::Ok);
+    assert_eq!(named(&server, &memory, op::FILE, b"A.BIN"), Status::Ok);
+    drive.borrow_mut().read_ns = REQUEST_NS / 3 + 1;
+    let before = drive.borrow().asked.len();
+    assert_eq!(ask(&server, 5, op::READ, [77, 0, 8192, 0]), Status::GaveUp);
+    assert_eq!(drive.borrow().asked.len(), before + 3);
+}
+
+#[test]
+fn a_call_that_brought_no_answer_finishes_the_session() {
+    for failed in [Failed::TimedOut, Failed::Gone, Failed::Other] {
+        // Which call brings no answer: LIST, FILE or READ.
+        for lost in 0..3 {
+            let mut answers = vec![OPENED, Ok((0, [10, 0, 0, 0])), Err(failed)];
+            if lost == 0 {
+                answers = vec![OPENED, Err(failed)];
+            }
+            // Answers that would be taken, if anything were still asked.
+            answers.extend([Ok((0, [0, 0, NO_NEXT, 0])); 4]);
+            let (calls, puts) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+            let link = Liar { answers, calls: calls.clone(), puts: puts.clone(), ..Liar::default() };
+            let mut client = Client::open(link).unwrap();
+            let gone = Error::Call(failed);
+            match lost {
+                0 => assert_eq!(client.list(b"", 0).map(drop), Err(gone)),
+                1 => {
+                    client.file(b"A").unwrap();
+                    assert_eq!(client.file(b"B"), Err(gone));
+                }
+                _ => {
+                    client.file(b"A").unwrap();
+                    assert_eq!(client.read(0, &mut [0; 8]), Err(gone));
+                }
+            }
+            let (calls_then, puts_then) = (calls.get(), puts.get());
+            assert_eq!(client.list(b"X", 0).map(drop), Err(gone));
+            assert_eq!(client.file(b"SIX.TXT"), Err(gone));
+            assert_eq!(client.file(&[b'A'; MAX_PATH + 1]), Err(gone));
+            assert_eq!(client.read(0, &mut [0; 8]), Err(gone));
+            assert_eq!(client.read(0, &mut []), Err(gone));
+            assert_eq!(client.close(), Err(gone));
+            assert_eq!((calls.get(), puts.get()), (calls_then, puts_then), "asked or written after it");
+        }
+    }
+}
+
+#[test]
+fn a_shared_buffer_is_revoked_before_it_is_deleted() {
+    let order = RefCell::new(Vec::new());
+    give_back(|| order.borrow_mut().push("revoke"), || order.borrow_mut().push("delete"));
+    assert_eq!(*order.borrow(), ["revoke", "delete"]);
+}
+
+#[test]
+fn a_listing_is_no_longer_than_a_folder() {
+    let mut two = Vec::new();
+    for name in [&b"A"[..], b"B"] {
+        Entry::new(name, 0, false, true).unwrap().encode(&mut two);
+    }
+    let n = two.len() as u64;
+    let list = |count, bytes, next: u64, from| lied([count, bytes, next, 0], two.clone()).list(b"", from).map(drop);
+    let most = u64::from(MAX_ENTRIES);
+    assert_eq!(list(0, 0, most, 0), Ok(()));
+    assert_eq!(list(0, 0, most + 1, 0), Err(Error::Answer));
+    assert_eq!(list(0, 0, u64::from(u32::MAX), 0), Err(Error::Answer));
+    // Two entries need two places.
+    assert_eq!(list(2, n, 9, 7), Ok(()));
+    assert_eq!(list(2, n, 8, 7), Err(Error::Answer));
+    assert_eq!(list(2, n, NO_NEXT, MAX_ENTRIES - 2), Ok(()));
+    assert_eq!(list(2, n, NO_NEXT, MAX_ENTRIES - 1), Err(Error::Answer));
+    assert_eq!(list(2, n, NO_NEXT, u32::MAX), Err(Error::Answer));
+}
+
+#[test]
 fn any_request_is_answered() {
     let (bytes, _) = stick();
     serve(bytes, |server, _| {
@@ -417,6 +552,8 @@ struct Liar {
     answers: Vec<Result<(u32, [u64; 4]), Failed>>,
     buffer: Vec<u8>,
     calls: Rc<Cell<usize>>,
+    /// Times the buffer was written.
+    puts: Rc<Cell<usize>>,
 }
 
 impl Link for Liar {
@@ -425,7 +562,9 @@ impl Link for Liar {
         self.answers.remove(0)
     }
 
-    fn put(&mut self, _: &[u8]) {}
+    fn put(&mut self, _: &[u8]) {
+        self.puts.set(self.puts.get() + 1);
+    }
 
     fn take(&mut self, into: &mut [u8]) {
         for (i, byte) in into.iter_mut().enumerate() {

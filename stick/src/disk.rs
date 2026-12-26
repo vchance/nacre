@@ -4,6 +4,8 @@
 use nacre_blk::op;
 use nacre_fat::{Device, Fault, MAX_TRANSFER};
 
+use crate::server::Stepped;
+
 /// What carries the session's calls to the driver.
 pub trait Wire {
     /// `OPEN` with the buffer. Whether the driver answered that it did.
@@ -71,11 +73,14 @@ impl<W: Wire> Disk<W> {
         answer.map(drop).ok_or(Fault)
     }
 
-    fn reopen(&mut self) -> Result<(), Fault> {
+    fn reopen(&mut self, go: &mut dyn FnMut() -> bool) -> Result<(), Fault> {
+        if !go() {
+            return Err(Fault);
+        }
         let opened = self.wire.open();
         // Asked and not told: still waiting.
         let _ = self.wire.unanswered();
-        if !opened {
+        if !opened || !go() {
             return Err(Fault);
         }
         let now = Facts::ask(&mut self.wire);
@@ -90,6 +95,28 @@ impl<W: Wire> Disk<W> {
     }
 }
 
+impl<W: Wire> Stepped for Disk<W> {
+    fn read_while(&mut self, block: u64, into: &mut [u8], go: &mut dyn FnMut() -> bool) -> Result<(), Fault> {
+        if self.waiting {
+            self.reopen(go)?;
+        }
+        if self.changed {
+            return Err(Fault);
+        }
+        let mut at = block;
+        for part in into.chunks_mut(self.facts.chunk) {
+            let count = (part.len() / self.facts.block) as u64;
+            if !go() {
+                return Err(Fault);
+            }
+            self.call(op::READ, [at, count, 0, 0])?;
+            self.wire.copy_in(part);
+            at += count;
+        }
+        Ok(())
+    }
+}
+
 impl<W: Wire> Device for Disk<W> {
     fn block_bytes(&self) -> usize {
         self.facts.block
@@ -100,20 +127,7 @@ impl<W: Wire> Device for Disk<W> {
     }
 
     fn read(&mut self, block: u64, into: &mut [u8]) -> Result<(), Fault> {
-        if self.waiting {
-            self.reopen()?;
-        }
-        if self.changed {
-            return Err(Fault);
-        }
-        let mut at = block;
-        for part in into.chunks_mut(self.facts.chunk) {
-            let count = (part.len() / self.facts.block) as u64;
-            self.call(op::READ, [at, count, 0, 0])?;
-            self.wire.copy_in(part);
-            at += count;
-        }
-        Ok(())
+        self.read_while(block, into, &mut || true)
     }
 
     fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Fault> {

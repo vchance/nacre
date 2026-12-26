@@ -4,7 +4,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{decode_entries, flag, op, Entry, Status, BUFFER, MAX_FILE, MAX_PATH, NO_NEXT, VERSION};
+use crate::{decode_entries, flag, op, Entry, Status, BUFFER, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, VERSION};
 
 /// Why a call brought no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +27,15 @@ pub trait Link {
     fn put(&mut self, from: &[u8]);
     /// The first `into.len()` bytes of the buffer, copied once.
     fn take(&mut self, into: &mut [u8]);
+}
+
+/// Gives a buffer that was shared back: `revoke` takes it from whoever it was
+/// given to, and only then does `delete` give up this side's own. `delete`
+/// alone would leave the other side's copy, and its mapping, to be written
+/// through.
+pub fn give_back(revoke: impl FnOnce(), delete: impl FnOnce()) {
+    revoke();
+    delete();
 }
 
 /// Why something was not done.
@@ -56,7 +65,9 @@ impl Error {
     }
 }
 
-/// An open session.
+/// An open session. A call that brought no answer finishes it: the call may
+/// still be running, and would write the buffer under a later one. Every later
+/// call, and [`Client::close`], then returns that error and asks nothing.
 pub struct Client<L> {
     link: L,
     number: u64,
@@ -64,6 +75,8 @@ pub struct Client<L> {
     clean: bool,
     /// The open file's size.
     size: Option<u32>,
+    /// The call that brought no answer.
+    finished: Option<Failed>,
 }
 
 fn answered<L: Link>(link: &mut L, label: u32, words: [u64; 4], give: bool) -> Result<[u64; 4], Error> {
@@ -88,7 +101,7 @@ impl<L: Link> Client<L> {
         if number == 0 {
             return Err(Error::Answer);
         }
-        Ok(Client { link, number, clean: flags & flag::CLEAN != 0, size: None })
+        Ok(Client { link, number, clean: flags & flag::CLEAN != 0, size: None, finished: None })
     }
 
     /// Whether the volume was put away cleanly.
@@ -96,11 +109,25 @@ impl<L: Link> Client<L> {
         self.clean
     }
 
+    /// Before the buffer is touched or anything asked.
+    fn going(&self) -> Result<(), Error> {
+        match self.finished {
+            Some(failed) => Err(Error::Call(failed)),
+            None => Ok(()),
+        }
+    }
+
     fn ask(&mut self, label: u32, words: [u64; 3]) -> Result<[u64; 4], Error> {
-        answered(&mut self.link, label, [self.number, words[0], words[1], words[2]], false)
+        self.going()?;
+        let answer = answered(&mut self.link, label, [self.number, words[0], words[1], words[2]], false);
+        if let Err(Error::Call(failed)) = answer {
+            self.finished = Some(failed);
+        }
+        answer
     }
 
     fn put_path(&mut self, path: &[u8]) -> Result<u64, Error> {
+        self.going()?;
         if path.len() > MAX_PATH {
             return Err(Error::Path);
         }
@@ -110,7 +137,9 @@ impl<L: Link> Client<L> {
 
     /// A piece of the folder at `path` from the place `from` on (0, or what
     /// the piece before said), and where to go on. The piece may be empty.
-    /// Where to go on is past `from`, so a loop over the pieces ends.
+    /// Where to go on is past `from` and no more than [`MAX_ENTRIES`], and
+    /// the entries are no more than the places passed: so a loop over the
+    /// pieces ends, and gathers no more than a folder holds.
     pub fn list(&mut self, path: &[u8], from: u32) -> Result<(Vec<Entry>, Option<u32>), Error> {
         let length = self.put_path(path)?;
         let [count, bytes, next, _] = self.ask(op::LIST, [length, u64::from(from), 0])?;
@@ -119,8 +148,12 @@ impl<L: Link> Client<L> {
         }
         let next = match next {
             NO_NEXT => None,
-            next => Some(u32::try_from(next).ok().filter(|&next| next > from).ok_or(Error::Answer)?),
+            next => Some(u32::try_from(next).ok().filter(|&next| next > from && next <= MAX_ENTRIES).ok_or(Error::Answer)?),
         };
+        // Each entry has a place of its own.
+        if count > u64::from(next.unwrap_or(MAX_ENTRIES).saturating_sub(from)) {
+            return Err(Error::Answer);
+        }
         let mut held = vec![0; bytes as usize];
         self.link.take(&mut held);
         let entries = decode_entries(&held, count).ok_or(Error::Answer)?;
@@ -141,6 +174,7 @@ impl<L: Link> Client<L> {
     /// only at or past its end or for an empty `into`. It may be fewer than
     /// asked: go on from there.
     pub fn read(&mut self, offset: u32, into: &mut [u8]) -> Result<usize, Error> {
+        self.going()?;
         let size = self.size.ok_or(Error::Status(Status::NoFile))?;
         let wanted = into.len().min(BUFFER).min(size.saturating_sub(offset) as usize);
         if wanted == 0 {

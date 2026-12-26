@@ -9,10 +9,11 @@
 
 use core::sync::atomic::{fence, Ordering};
 
+use nacre_stick::client::give_back;
 pub use nacre_stick::client::{Client, Error, Failed, Link};
 pub use nacre_stick::{op, Entry, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES};
 
-use crate::{allocate, call, clock, delete, map, Message};
+use crate::{allocate, call, clock, delete, map, revoke, Message};
 
 /// Where the root task puts things.
 pub mod wiring {
@@ -23,7 +24,8 @@ pub mod wiring {
     pub const STICK: u64 = 1;
     /// What `usbread` signals between requests to say that it is alive.
     pub const ALIVE: u64 = 2;
-    /// The shell's capability to call the stick endpoint.
+    /// The shell's capability to call the stick endpoint: to send, and to
+    /// give, for `OPEN` carries the buffer's capability.
     pub const SHELL: u64 = 4;
 }
 
@@ -81,7 +83,16 @@ impl Link for Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        // Deleting the capability removes the mapping.
-        let _ = delete(self.memory);
+        // Revoking takes `usbread`'s copy of the memory, and its mapping with
+        // it: a call that is still running writes nothing afterwards. Deleting
+        // alone removes only this program's own.
+        give_back(
+            || {
+                let _ = revoke(self.memory);
+            },
+            || {
+                let _ = delete(self.memory);
+            },
+        );
     }
 }

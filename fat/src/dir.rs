@@ -10,8 +10,9 @@ use crate::Error;
 
 /// Bytes of an entry.
 pub(crate) const ENTRY: usize = 32;
-/// The most entries the specification allows a directory.
-const MAX_ENTRIES: usize = 65536;
+/// The most entries the specification allows a directory: a place
+/// [`crate::Volume::list`] gives is below it.
+pub const MAX_ENTRIES: usize = 65536;
 /// The most sectors of a folder one [`crate::Volume::list`] reads.
 const LIST_SECTORS: usize = 256;
 /// Attribute bits.

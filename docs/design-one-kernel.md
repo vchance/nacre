@@ -168,7 +168,7 @@ the new one its name. It is finished only when as many bytes came as `FILE` said
 
 | In the middle of a copy | What is left |
 |---|---|
-| The stick is pulled, or its driver or `usbread` ends | The call ends at once (`GONE`, or the session is not known). `abandon` removes the part; the old file stays |
+| The stick is pulled, or its driver or `usbread` ends | The call ends at once (`GONE`, or the session is not known), or is answered that the stick failed, when the drive went before `usbread` did. `abandon` removes the part; the old file stays |
 | Ctrl-C | The same |
 | A sector cannot be read | The same, and the shell says so |
 | The file service is restarted | "try again"; the part is removed in a new session, as `fetch` does |
@@ -393,11 +393,11 @@ again.
 | | What |
 |---|---|
 | Kernel | `usbread` among the programs `kernel/build.rs` copies and among the images of `full`; `stick` in its list of libraries to watch |
-| `root/usbreader.rs` | For each `usbdisk` that serves, one `usbread`, both ended together. Gives, as `user::stick::wiring`: slot 0 the block endpoint, send and give, with a badge that reads (`CLIENT_BADGE`); slot 1 the stick endpoint, receive; slot 2 the notification of life, signal, badged with its bit. No argument. Budget 1 024 pages |
+| `root/usbreader.rs` | For each `usbdisk` that serves, one `usbread`, both ended together. Gives, as `user::stick::wiring`: slot 0 the block endpoint, send and give, with a badge that reads (`CLIENT_BADGE`); slot 1 the stick endpoint, receive; slot 2 the notification of life, signal, badged with its bit. No argument. Budget 1 024 pages. It needs its own stop: `usbsaver.rs` sends `usbfat` a `DROP` first, and this interface has none; `usbread` is ended with no call |
 | Signal of life | Every second between requests; silent for 150 s, it is ended |
-| While none runs | Every call on the stick endpoint is answered `Status::NoStick`, not `OPEN` alone, so that a call that was queued ends too |
+| While none runs | Every call on the stick endpoint is answered `Status::NoStick`, not `OPEN` alone, so that a call that was queued ends too. `usbroot` receives with accept 1 and deletes what came: else an `OPEN`, which carries a capability, is refused at the sender and the shell never hears `NoStick` |
 | Session numbers | The time the program started: nothing to give it |
-| Shell | A capability to send to the stick endpoint in slot 4 (`wiring::SHELL`); the commands of 3.3 |
+| Shell | A capability to the stick endpoint in slot 4 (`wiring::SHELL`), to send and to give (`GRANT`), for `OPEN` carries the buffer; the commands of 3.3 |
 
 A test program on a virtio-blk disk, as `usbfat` has, would need a change of `kernel/` and
 of `user/src/bin/root.rs`, which stage 3 is changing: no kernel there carries an image

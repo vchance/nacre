@@ -17,6 +17,13 @@ pub trait Buffer {
     fn copy_out(&mut self, from: &[u8]) -> Result<(), ()>;
 }
 
+/// A disk that may take several calls for one read, and asks `go` before
+/// each: a call it says no to is not begun, and the read is a fault.
+pub trait Stepped: Device {
+    /// As [`Device::read`].
+    fn read_while(&mut self, block: u64, into: &mut [u8], go: &mut dyn FnMut() -> bool) -> Result<(), Fault>;
+}
+
 /// The deadline of the request that is being answered, and whether it was the
 /// reason something failed.
 pub struct Limit<'a> {
@@ -39,14 +46,14 @@ impl<'a> Limit<'a> {
     }
 }
 
-/// The disk as the FAT code sees it: after the deadline every read is a fault,
-/// and why is remembered.
+/// The disk as the FAT code sees it: after the deadline no call to it is
+/// begun, the read is a fault, and why is remembered.
 pub struct Timed<'a, D> {
     disk: &'a RefCell<D>,
     limit: &'a Limit<'a>,
 }
 
-impl<D: Device> Device for Timed<'_, D> {
+impl<D: Stepped> Device for Timed<'_, D> {
     fn block_bytes(&self) -> usize {
         self.disk.borrow().block_bytes()
     }
@@ -56,11 +63,14 @@ impl<D: Device> Device for Timed<'_, D> {
     }
 
     fn read(&mut self, block: u64, into: &mut [u8]) -> Result<(), Fault> {
-        if (self.limit.clock)() >= self.limit.at.get() {
-            self.limit.gave_up.set(true);
-            return Err(Fault);
-        }
-        self.disk.borrow_mut().read(block, into)
+        let limit = self.limit;
+        self.disk.borrow_mut().read_while(block, into, &mut || {
+            let go = (limit.clock)() < limit.at.get();
+            if !go {
+                limit.gave_up.set(true);
+            }
+            go
+        })
     }
 
     // A stick is never written, whatever is asked.
@@ -74,7 +84,7 @@ impl<D: Device> Device for Timed<'_, D> {
 }
 
 /// The one session.
-struct Session<'a, D: Device, B> {
+struct Session<'a, D: Stepped, B> {
     /// The badge that opened it.
     badge: u64,
     buffer: B,
@@ -83,7 +93,7 @@ struct Session<'a, D: Device, B> {
 }
 
 /// One `usbread`.
-pub struct Server<'a, D: Device, B> {
+pub struct Server<'a, D: Stepped, B> {
     disk: &'a RefCell<D>,
     limit: &'a Limit<'a>,
     /// Its session number, new for each start and never 0.
@@ -115,7 +125,7 @@ fn status_of(error: Error, limit: &Limit) -> Status {
     }
 }
 
-impl<'a, D: Device, B: Buffer> Server<'a, D, B> {
+impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     /// `number` is one no other `usbread` of this boot had: the time it
     /// started at is one.
     pub fn new(disk: &'a RefCell<D>, limit: &'a Limit<'a>, number: u64) -> Self {
@@ -190,7 +200,7 @@ fn path<'b, B: Buffer>(buffer: &mut B, bytes: &'b mut [u8], length: u64) -> Resu
     split_path(bytes).ok_or(Status::BadName)
 }
 
-fn list<D: Device, B: Buffer>(
+fn list<D: Stepped, B: Buffer>(
     session: &mut Session<D, B>,
     bytes: &mut [u8],
     length: u64,
@@ -210,7 +220,7 @@ fn list<D: Device, B: Buffer>(
     Ok([piece.entries.len() as u64, out.len() as u64, piece.next.map_or(NO_NEXT, u64::from), 0])
 }
 
-fn file<D: Device, B: Buffer>(
+fn file<D: Stepped, B: Buffer>(
     session: &mut Session<D, B>,
     bytes: &mut [u8],
     length: u64,
@@ -225,7 +235,7 @@ fn file<D: Device, B: Buffer>(
     Ok([u64::from(size), 0, 0, 0])
 }
 
-fn read<D: Device, B: Buffer>(
+fn read<D: Stepped, B: Buffer>(
     session: &mut Session<D, B>,
     bytes: &mut [u8],
     offset: u64,
