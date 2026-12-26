@@ -1,0 +1,193 @@
+//! Reads a stick for the shell (`docs/design-one-kernel.md` 3.1 and 3.2). A
+//! stick is hostile input, and this program alone parses it: its only
+//! capabilities are a block session on that stick and the shell's calls.
+//!
+//! The root task starts one for each `usbdisk` that serves, and ends both
+//! together, so nothing one stick did to it reaches the next. Slots as
+//! `user::stick::wiring` says. It writes nothing: its disk has no write
+//! (`nacre_stick::disk`), and `usbdisk` is built without one.
+//!
+//! The caller's buffer is touched only through `user::guarded`. A disk call
+//! that was not answered leaves the block buffer alone until a new `OPEN` of
+//! the block session was (`nacre_stick::disk`).
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use core::cell::RefCell;
+use core::sync::atomic::{fence, Ordering};
+
+use nacre_blk::{answer, op};
+use nacre_fat::MAX_TRANSFER;
+use nacre_stick::disk::{Disk, Wire};
+use nacre_stick::server::{Buffer, Limit, Server};
+use user::stick::{wiring, BUFFER};
+use user::{
+    allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, signal, Message, BUDGET, NO_SLOT,
+};
+
+/// The block session's buffer.
+const AT: usize = 0x4000_b000_0000;
+/// The caller's buffer.
+const CALLER: usize = 0x4000_b800_0000;
+/// The block session's buffer: one transfer of the FAT code.
+const PAGES: usize = MAX_TRANSFER / 4096;
+const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
+/// The longest wait without a word to the root task.
+const BEAT_NS: u64 = 1_000_000_000;
+
+user::program!(main);
+
+fn main(_argument: usize) {
+    for slot in [wiring::DRIVER, wiring::STICK, wiring::ALIVE] {
+        user::slots::reserve(slot);
+    }
+    if let Err(what) = run() {
+        println!("usbread: WRONG, {what}");
+    }
+}
+
+/// The calls of the block session, and its buffer at `AT`.
+struct Driver {
+    /// The buffer's capability, kept to open the session again.
+    buffer: u16,
+    /// A call since [`Wire::unanswered`] last said so got no answer in time.
+    late: bool,
+}
+
+impl Driver {
+    fn ask(&mut self, message: &Message) -> Option<Message> {
+        match call(wiring::DRIVER, message, 0, clock().saturating_add(PATIENCE_NS)) {
+            Ok(answered) => (answered.label == answer::OK).then_some(answered),
+            Err(error) => {
+                self.late |= error == user::Error::TimedOut;
+                None
+            }
+        }
+    }
+}
+
+impl Wire for Driver {
+    fn open(&mut self) -> bool {
+        let open = Message::new(op::OPEN, [PAGES as u64, 0, 0, 0]).with_capabilities(&[self.buffer], false);
+        self.ask(&open).is_some()
+    }
+
+    fn call(&mut self, label: u32, words: [u64; 4]) -> Option<[u64; 4]> {
+        self.ask(&Message::new(label, words)).map(|answered| answered.words)
+    }
+
+    fn copy_in(&mut self, into: &mut [u8]) {
+        fence(Ordering::Acquire);
+        let len = into.len().min(MAX_TRANSFER);
+        // SAFETY: the buffer is `MAX_TRANSFER` bytes mapped at `AT`, which
+        // `len` is no more than; the driver answered, so it writes it no more.
+        unsafe { core::ptr::copy_nonoverlapping(AT as *const u8, into.as_mut_ptr(), len) };
+    }
+
+    fn unanswered(&mut self) -> bool {
+        core::mem::take(&mut self.late)
+    }
+}
+
+/// The caller's buffer, mapped at `CALLER` while this is there.
+struct Theirs {
+    slot: u64,
+}
+
+/// A copy that found the buffer gone. One that faulted elsewhere is this
+/// program's own fault, which would have ended it.
+fn lost(lost: guarded::Lost) {
+    assert!(lost.within(CALLER, BUFFER), "usbread: a copy went outside the caller's buffer");
+}
+
+impl Theirs {
+    /// Maps the memory in `slot`, if it is 16 pages of memory; else the
+    /// capability is given up.
+    fn map(slot: u64) -> Option<Theirs> {
+        if map(slot, CALLER).is_err() {
+            let _ = delete(slot);
+            return None;
+        }
+        let theirs = Theirs { slot };
+        let mut last = [0];
+        // SAFETY: what is mapped at `CALLER` is the caller's object, and
+        // nothing is past it: the copies are the guarded ones.
+        let whole = unsafe { guarded::copy_in((CALLER + BUFFER - 1) as *const u8, &mut last) }.is_ok();
+        // A longer one would take more of this program's address space.
+        // SAFETY: as above.
+        let longer = unsafe { guarded::reaches_past(CALLER, BUFFER) };
+        (whole && !longer).then_some(())?;
+        Some(theirs)
+    }
+}
+
+impl Buffer for Theirs {
+    fn copy_in(&mut self, into: &mut [u8]) -> Result<(), ()> {
+        let len = into.len().min(BUFFER);
+        // SAFETY: `len` bytes of the caller's buffer at `CALLER`, or gone,
+        // which the copy answers; `into` is this program's own.
+        unsafe { guarded::copy_in(CALLER as *const u8, &mut into[..len]) }.map_err(lost)
+    }
+
+    fn copy_out(&mut self, from: &[u8]) -> Result<(), ()> {
+        let len = from.len().min(BUFFER);
+        // SAFETY: as in `copy_in`, written this time.
+        unsafe { guarded::copy_out(&from[..len], CALLER as *mut u8) }.map_err(lost)
+    }
+}
+
+impl Drop for Theirs {
+    fn drop(&mut self) {
+        // Deleting the capability removes the mapping, if it is there.
+        let _ = delete(self.slot);
+    }
+}
+
+fn run() -> Result<(), &'static str> {
+    guarded::arm().map_err(|_| "could not arm the guarded copies")?;
+    let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
+    map(buffer, AT).map_err(|_| "could not map the buffer")?;
+    let buffer = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
+    let disk = RefCell::new(Disk::new(Driver { buffer, late: false })?);
+    // The time it started at: no earlier one of this boot had it.
+    let number = clock();
+    let limit = Limit::new(&clock);
+    let mut server = Server::new(&disk, &limit, number);
+    let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
+    println!("usbread: ready");
+    loop {
+        // Between requests only: one that does not end is silence, and the
+        // root task ends the program for it.
+        let _ = signal(wiring::ALIVE);
+        let incoming = match receive(wiring::STICK, answer_slot, 1, clock().saturating_add(BEAT_NS)) {
+            Ok(incoming) => incoming,
+            Err(user::Error::TimedOut) => continue,
+            Err(_) => return Err("the stick endpoint is gone"),
+        };
+        let (message, badge) = (incoming.message, incoming.badge);
+        let slot = message.slots[0];
+        let came = (slot != NO_SLOT).then(|| u64::from(slot));
+        if !message.called() || message.label != nacre_stick::op::OPEN {
+            if let Some(slot) = came {
+                let _ = delete(slot);
+            }
+            if !message.called() {
+                continue;
+            }
+        }
+        let brought = came.filter(|_| message.label == nacre_stick::op::OPEN).and_then(|slot| {
+            // The one before is mapped where the new one goes.
+            server.end();
+            Theirs::map(slot)
+        });
+        let (status, words) = server.handle(badge, message.label, message.words, brought);
+        // A caller that has ended is not there to hear it.
+        let _ = reply(answer_slot, &Message::new(status as u32, words));
+        if disk.borrow().changed() {
+            return Err("the disk is not the one the session began on");
+        }
+    }
+}
