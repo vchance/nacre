@@ -1,8 +1,9 @@
 # Handing out devices that share an isolation group
 
 Status: **G1 and G2 built**, 2026-12-25: the rule in the `iommu` crate
-(`iommu/src/share.rs`) and the kernel that uses it (`docs/iommu.md` 11.10), in
-QEMU; nothing has run on hardware. The owner's decisions of
+(`iommu/src/share.rs`) and the kernel that uses it (`docs/iommu.md` 11.10). It
+ran on the laptop once, on 2026-12-26: `00:14.0` was claimed with `00:14.2` and
+`00:14.3` held off, and read a USB stick (`docs/design-usb.md` 10.6). The owner's decisions of
 the same day are in section 10, and sections 1, 4 to 6, 9 and 10 follow them.
 Written against `8097ae0` (`master`).
 
@@ -696,7 +697,7 @@ net, and starts narrow (5.3). Storage and display are recommended to stay off it
   beyond its report were not read, and the report file itself is not in the
   repository: its content is taken from the tests and notes that cite it.
 - Every estimate of size. Nothing was run on the laptop, and no Nacre kernel was
-  run for this note.
+  run, when this note was written.
 
 ## 11.1 Future work
 
