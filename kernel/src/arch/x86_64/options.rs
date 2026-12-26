@@ -29,8 +29,11 @@ use super::efi::{BootServices, Guid, Status};
 /// be cut too, which the parser counts as a word it did not understand.
 const MOST: usize = 1024;
 
-static TEXT: RawCell<[u8; MOST]> = RawCell::new([0; MOST]);
+/// One byte more than is kept, to see that a file goes on.
+static TEXT: RawCell<[u8; MOST + 1]> = RawCell::new([0; MOST + 1]);
 static LENGTH: AtomicUsize = AtomicUsize::new(0);
+/// The file is longer than `MOST`: what follows was not read.
+static CUT: AtomicBool = AtomicBool::new(false);
 /// Whether there was a file, whose text then stands in place of `BUILT_IN`.
 static FILE_OPENED: AtomicBool = AtomicBool::new(false);
 
@@ -55,6 +58,11 @@ pub fn bytes() -> &'static [u8] {
     unsafe { &(&*TEXT.get())[..length] }
 }
 
+/// Whether the options are a file that was cut short.
+pub fn cut() -> bool {
+    CUT.load(Relaxed)
+}
+
 /// Says at boot what Secure Boot is, and where the options came from.
 pub fn report() {
     // SAFETY: written only by `collect`, before boot services ended.
@@ -66,6 +74,12 @@ pub fn report() {
     }
     if FILE_OPENED.load(Relaxed) {
         let _ = writeln!(Console, "options: {} bytes from NACRE.CFG", LENGTH.load(Relaxed));
+        if cut() {
+            let _ = writeln!(
+                Console,
+                "options: NACRE.CFG is longer than that and was cut: shared groups are off"
+            );
+        }
     } else if !BUILT_IN.is_empty() {
         let _ = writeln!(Console, "options: {} bytes from the image", BUILT_IN.len());
     }
@@ -164,9 +178,13 @@ pub(super) unsafe fn collect(image: *mut c_void, services: *mut BootServices, st
         let mut file: *mut File = core::ptr::null_mut();
         if ((*root).open)(root, &mut file, PATH.as_ptr(), READ, 0) == 0 && !file.is_null() {
             FILE_OPENED.store(true, Relaxed);
-            let mut size = MOST;
+            let mut size = MOST + 1;
             if ((*file).read)(file, &mut size, TEXT.get().cast()) == 0 {
+                CUT.store(size > MOST, Relaxed);
                 LENGTH.store(size.min(MOST), Relaxed);
+            } else {
+                // Nothing is known of it: as if something were cut off.
+                CUT.store(true, Relaxed);
             }
             ((*file).close)(file);
         }

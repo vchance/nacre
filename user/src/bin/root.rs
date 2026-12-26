@@ -1583,8 +1583,9 @@ fn claim_igb(control: u64) -> Result<Claimed, &'static str> {
     if mark & TRUSTED != 0 || mark & CONFINED == 0 {
         return Err("the network card is not confined; refused before the claim");
     }
+    // A network driver may take a card that shares its group (`SHARED`).
     let (function_cap, claimed) =
-        user::pci_claim(control, function.address).map_err(|_| "the network card could not be claimed")?;
+        user::pci_claim_shared(control, function.address).map_err(|_| "the network card could not be claimed")?;
     // From here the function is spent if anything fails: say so and stop.
     let handed = (|| {
         if claimed & (CONFINED | WEAKER | TRUSTED) != mark {

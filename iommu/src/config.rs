@@ -103,6 +103,12 @@ impl Config {
         self.shared
     }
 
+    /// Turns sharing off whatever the words said: the options were cut
+    /// short, and what was cut off may have been the word that turns it off.
+    pub fn no_sharing(&mut self) {
+        self.shared = false;
+    }
+
     /// Whether the root port `port` is named in `hot-plug-ports`.
     pub fn allows_hot_plug(&self, port: Address) -> bool {
         self.hot_plug.iter().flatten().any(|&named| named == port)

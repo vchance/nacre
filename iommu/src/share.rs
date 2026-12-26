@@ -16,6 +16,8 @@
 //! way between them (section 3). So both lists here name what is allowed:
 //! a class nobody has thought about refuses the whole group.
 
+use core::fmt;
+
 use pci::{Address, ConfigRead, ConfigWrite, Function, Header};
 
 use crate::config::Config;
@@ -65,6 +67,11 @@ pub struct Member {
 }
 
 impl Member {
+    /// Its vendor and device IDs.
+    pub fn ids(&self) -> (u16, u16) {
+        (self.id as u16, (self.id >> 16) as u16)
+    }
+
     /// Base class, subclass and programming interface.
     pub fn class(&self) -> u32 {
         self.class >> 8
@@ -328,6 +335,64 @@ pub enum Refusal {
     Changed,
     /// This member is only ever held off, or another one was claimed first.
     HeldOff,
+}
+
+impl Refusal {
+    /// The number `PCI_INFO` gives for it (`abi::dma::reason`).
+    pub fn code(self) -> u64 {
+        match self {
+            Refusal::Rule(reason) => reason as u64,
+            Refusal::Unsafe(_) => 13,
+            Refusal::Changed => 14,
+            Refusal::HeldOff => 15,
+        }
+    }
+}
+
+/// `bus:device.function`, as a line prints it.
+struct Bdf(Address);
+
+impl fmt::Display for Bdf {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{:02x}:{:02x}.{}", self.0.bus(), self.0.device(), self.0.function())
+    }
+}
+
+/// Why, in words.
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match *self {
+            Refusal::Changed => f.write_str("the group changed since boot, or a function did not stay switched off"),
+            Refusal::HeldOff => f.write_str("another function of it was claimed, or this one is only ever switched off"),
+            Refusal::Rule(reason) => f.write_str(match reason {
+                Reason::NotTrusted => "there is no IOMMU in its path",
+                Reason::Reserved => "firmware reserved memory for one of them (RMRR)",
+                Reason::NotDriven => "its IOMMU is not driven",
+                Reason::Conflict => "the firmware's tables do not put them all under one IOMMU",
+                Reason::HotPlug => "the root port's slot can be plugged while running",
+                Reason::PortRefused => "the root port did not keep its settings",
+                _ => return write!(f, "{reason:?}"),
+            }),
+            Refusal::Unsafe(why) => match why {
+                Unsafe::NotKept => f.write_str("they are not what was found when the machine was listed"),
+                Unsafe::Ari => f.write_str("the root port forwards ARI, so more functions may be behind it than can be asked"),
+                Unsafe::Interrupts => f.write_str("interrupts are not remapped, so one could raise another's"),
+                Unsafe::Unreadable(at) => write!(f, "what {} says of itself cannot be read to the end", Bdf(at)),
+                Unsafe::VirtualFunctions(at) => write!(f, "{} has virtual functions on", Bdf(at)),
+                Unsafe::NotListed(at) => write!(f, "{} is of a kind that is not on the list of those that may be switched off", Bdf(at)),
+                Unsafe::Never(at, never) => write!(f, "{} {}", Bdf(at), match never {
+                    Never::HostBridge => "is the host bridge",
+                    Never::FirmwareBridge => "is the bridge to the firmware's buses",
+                    Never::Bridge => "is a bridge",
+                    Never::Smbus => "is the SMBus controller",
+                    Never::SerialBus => "is the firmware's own serial bus",
+                    Never::ManagementEngine => "is the management engine",
+                    Never::Unnamed => "does not say what it is",
+                    Never::UsedByKernel => "is in use by the kernel (the screen)",
+                }),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
