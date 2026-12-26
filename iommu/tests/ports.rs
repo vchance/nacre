@@ -630,6 +630,46 @@ fn a_redirect_lost_at_a_later_claim_marks_the_device() {
     assert_eq!(boot.attach(&s.0, e(0)), CHANGED);
 }
 
+/// A sibling stops answering as the port `.1` is written.
+struct Loses(Space, Address, Address);
+
+impl ConfigRead for Loses {
+    fn read(&self, at: Address, offset: u16) -> u32 {
+        self.0.read(at, offset)
+    }
+}
+
+impl ConfigWrite for Loses {
+    fn write(&mut self, at: Address, offset: u16, value: u32) {
+        self.0.write(at, offset, value);
+        if at == self.1 {
+            let lost = self.2;
+            self.0.registers.get_mut().retain(|&(a, _), _| a != lost);
+        }
+    }
+}
+
+#[test]
+fn a_sibling_lost_at_either_write_of_the_first_claim_refuses_the_device() {
+    // Lost as it is itself set (redirected, or closed), and as the function's
+    // own port is.
+    for sibling in [ACS_ALL, 0] {
+        for when in [p(1), p(0)] {
+            let s = ports_of(&[(ACS_ALL, NVME), (sibling, NET), (ACS_ALL, NET)]);
+            let mut boot = Boot::new(&s);
+            let mut s = Loses(s, when, p(1));
+            let f = boot.function(e(0));
+            let machine = Machine::Units { dmar: &boot.dmar, driven: &boot.driven, remapping: true };
+            let done = ports::claim(&mut s, &f, machine, &boot.options, &boot.tree, &mut boot.device);
+            assert_eq!(done, PORT_REFUSED, "{sibling:#x} {when:?}");
+            assert_eq!(boot.device.state(), State::Refused);
+            // Lost beside its own write: the own port is not touched.
+            let own = s.0.writes.iter().any(|w| w.0 == p(0));
+            assert_eq!(own, when == p(0), "{sibling:#x} {when:?}");
+        }
+    }
+}
+
 type Behind = (&'static str, fn(&mut Space));
 
 #[test]
