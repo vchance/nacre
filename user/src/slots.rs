@@ -22,7 +22,7 @@
 //! Slots are handed out from the top down, below the budget's: parents place
 //! what they give from slot 0 up, so the two meet last.
 
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use crate::Error;
 
@@ -31,6 +31,9 @@ const _: () = assert!(abi::SLOTS <= 64, "the bitmap is one word");
 /// Bit `s` is set if slot `s` is believed taken. The program's budget starts
 /// there.
 static TAKEN: AtomicU64 = AtomicU64::new(1 << abi::BUDGET_SLOT);
+
+/// The fewest slots that were free after any `take`.
+static LOWEST: AtomicUsize = AtomicUsize::new(abi::SLOTS);
 
 const MASK: u64 = if abi::SLOTS == 64 { u64::MAX } else { (1 << abi::SLOTS) - 1 };
 
@@ -59,6 +62,12 @@ pub fn free() -> usize {
     (!TAKEN.load(Relaxed) & MASK).count_ones() as usize
 }
 
+/// The fewest free slots this program has had since it started, as `free`
+/// counts them: how near its table came to being full.
+pub fn lowest() -> usize {
+    LOWEST.load(Relaxed)
+}
+
 /// Takes the highest free slot, `Full` if there is none.
 pub fn take() -> Result<u64, Error> {
     take_run(1)
@@ -78,7 +87,10 @@ pub fn take_run(len: u64) -> Result<u64, Error> {
             .find(|&base| taken & (run << base) == 0 && len <= abi::SLOTS as u64)
             .ok_or(Error::Full)?;
         match TAKEN.compare_exchange(taken, taken | run << base, Relaxed, Relaxed) {
-            Ok(_) => return Ok(base),
+            Ok(_) => {
+                LOWEST.fetch_min((!(taken | run << base) & MASK).count_ones() as usize, Relaxed);
+                return Ok(base);
+            }
             Err(now) => taken = now,
         }
     }

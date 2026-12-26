@@ -855,6 +855,18 @@ def check_memory(text, ram):
     return problems
 
 
+def check_places(text, least, free=None):
+    """What root says of its table's places beside the shell
+    (docs/design-one-kernel.md 4.1): at its fullest so far at least `least` of
+    them were free, and, where the boot's course is known, `free` are now. A
+    count that left out what the kernel filled would say more."""
+    found = [(int(now), int(low)) for now, low in re.findall(
+        r"root: (\d+) slots are free beside the shell, (\d+) at the least", text)]
+    if not found or any(low < least or free not in (None, now) for now, low in found):
+        return [f"root's free places beside the shell, now and at the least: {found}, wanted {free or 'any'} and {least} or more"]
+    return []
+
+
 def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="virt", memory="128M",
         supported=True, note="", el2=False, release=False, entropy=("tree",), clock=3):
     if machine == "virt":
@@ -5290,6 +5302,14 @@ NO_FILES_SCRIPT = [
 ]
 
 
+# Root's places beside the shell with a disk, of its 32 (`check_places`): free
+# once the shell has files, and the fewest free up to then, without a network
+# card and with one.
+SHELL_FREE = 12
+SHELL_FILES_PLACES = 5
+SHELL_NET_PLACES = 4
+
+
 def shell_files_machine():
     machine = dict(block_machine(), name="x86-virtio-blk-shell", kernel="shellfiles", runner=run_shell_files,
                    note="types at the shell: files are written, and read after QEMU is killed")
@@ -5304,7 +5324,7 @@ def run_shell_files(machine, name, log, timeout):
     command = on_disk(machine, disk)
     texts, problems = [], []
 
-    def boot(step, script, wrong=0):
+    def boot(step, script, wrong=0, free=SHELL_FREE):
         with open(log, "wb") as out:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
             try:
@@ -5319,6 +5339,7 @@ def run_shell_files(machine, name, log, timeout):
             found.append(f"saw '{PANIC.search(text).group(0)}'")
         if text.count("WRONG") != wrong:
             found.append(f"saw 'WRONG' {text.count('WRONG')} times, expected {wrong}")
+        found += check_places(text, SHELL_FILES_PLACES, free)
         problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
         return text
 
@@ -5330,7 +5351,7 @@ def run_shell_files(machine, name, log, timeout):
     problems += [f"on the host: {p}" for p in host_reads(disk, "last", b"before the power went\n")]
     write_pool_partition(disk, fat_esp(b"not ours"))
     before = pool_partition(disk)
-    boot("a partition that is not ours", NO_FILES_SCRIPT)
+    boot("a partition that is not ours", NO_FILES_SCRIPT, free=None)
     if pool_partition(disk) != before:
         problems.append("a partition that is not ours was written")
     # No table at all: the storage manager ends, and the shell does not wait
@@ -5340,7 +5361,7 @@ def run_shell_files(machine, name, log, timeout):
         f.write(blank)
     began = time.monotonic()
     # The storage manager says that there is none.
-    boot("a disk with no table", NO_FILES_SCRIPT, wrong=1)
+    boot("a disk with no table", NO_FILES_SCRIPT, wrong=1, free=None)
     if time.monotonic() - began > 60:
         problems.append("a disk with no table held up the shell")
     with open(disk, "rb") as f:
@@ -5794,6 +5815,7 @@ def run_shell_net(machine, name, log, timeout):
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     problems += [f"saw '{wrong}'" for wrong in ("WRONG", "  .incoming-") if wrong in text]
+    problems += check_places(text, SHELL_NET_PLACES, SHELL_FREE)
     problems += check_memory(text, machine["ram"]) + host_check(disk)
     for path, wanted in (("target", plain), ("large", last), ("empty", b"")):
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, path, wanted)]
@@ -5814,7 +5836,8 @@ def run_shell_net(machine, name, log, timeout):
             process.wait()
     more = log_text(log + ".bare")
     os.remove(log + ".bare")
-    problems += [f"without a card: {p}" for p in ([problem] if problem else []) + check_memory(more, machine["ram"])]
+    found = check_places(more, SHELL_FILES_PLACES, SHELL_FREE) + check_memory(more, machine["ram"])
+    problems += [f"without a card: {p}" for p in ([problem] if problem else []) + found]
     os.remove(disk)
     return text + "\n===== without a card =====\n" + more, problems
 
