@@ -3547,7 +3547,9 @@ def nvme_machines():
 
 
 # Bus 1: two functions of one device behind a root port alone in its device.
-# Buses 2 and 3: a root port that is one of two functions of its device. Bus 4:
+# Buses 2 and 3: a root port that is one of two functions of its device; QEMU's
+# ports have a BAR, which refuses them all the same
+# (docs/design-shared-ports.md 7.3). Bus 4:
 # the drive, behind a root port alone in its device whose slot is not
 # hot-plug capable. Bus 5: an endpoint behind a port of the drive's shape
 # whose slot is (QEMU's default). Firmware numbers the buses in the order of
@@ -3556,8 +3558,8 @@ NVME_ROOTPORT = (
     "pcie-root-port,id=rp1,chassis=1,addr=0x1b.0",
     "edu,bus=rp1,addr=0x0.0,multifunction=on",
     "edu,bus=rp1,addr=0x0.1",
-    "pcie-root-port,id=rp2,chassis=2,addr=0x1c.0,multifunction=on",
-    "pcie-root-port,id=rp3,chassis=3,addr=0x1c.1",
+    "pcie-root-port,id=rp2,chassis=2,addr=0x1c.0,multifunction=on,hotplug=off",
+    "pcie-root-port,id=rp3,chassis=3,addr=0x1c.1,hotplug=off",
     "edu,bus=rp3",
     "pcie-root-port,id=rp4,chassis=4,addr=0x1d.0,hotplug=off",
     f"nvme,serial={NVME_SERIAL},drive=disk,bus=rp4",
