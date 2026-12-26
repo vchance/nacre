@@ -308,6 +308,11 @@ pub mod usb {
     /// The stick endpoint, to receive on, in a kernel with `usbread`
     /// (`docs/design-one-kernel.md` 3.2).
     pub const SUPERVISOR_STICK: u64 = 4;
+    /// The link to the network's supervisor, to receive on, where the network
+    /// is a USB adapter (`docs/design-one-kernel.md` 10).
+    pub const SUPERVISOR_NET_LINK: u64 = 30;
+    /// In the supervisor's argument: that link is there.
+    pub const SUPERVISOR_NETWORK: u64 = 1 << 62;
 
     /// The argument is the BAR's size in pages, below this bit; this bit, in
     /// the kernel `usb-restart-test` alone, makes the driver take the
@@ -575,6 +580,8 @@ pub mod usb {
         pub const SECOND: u8 = 8;
         /// The data interface of a bound network adapter.
         pub const PART: u8 = 9;
+        /// Listed: storage on the port named for a network adapter.
+        pub const ADAPTERS_PORT: u8 = 10;
     }
 
     /// One interface of one device. The device's class triple is given, not

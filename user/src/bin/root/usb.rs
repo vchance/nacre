@@ -16,9 +16,10 @@
 #![cfg_attr(feature = "usb-report", allow(dead_code, unused_imports))]
 
 use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
-use user::link::usb::{verdict, Record, END, LIST, OK};
+use user::link::usb::{verdict, Record, BIT_CALL, END, LIST, OK};
+use user::rights::SIGNAL;
 use user::sync::Mutex;
-use user::{call, clock, create_notification, delete, device_memory, println, signal, Message, BUDGET};
+use user::{call, clock, create_notification, delete, derive, device_memory, println, signal, Message, BUDGET};
 
 use super::Boot;
 
@@ -37,6 +38,9 @@ mod report;
 mod saver;
 #[path = "usbkbd.rs"]
 mod kbd;
+#[cfg(not(feature = "usb-report"))]
+#[path = "usbnetlink.rs"]
+mod netlink;
 #[cfg(not(feature = "usb-report"))]
 #[path = "usbsupervise.rs"]
 mod supervise;
@@ -202,6 +206,14 @@ pub fn off(boot: &Boot) -> bool {
     off
 }
 
+/// Whether there is a controller that [`claim`] would take.
+#[cfg(not(feature = "usb-report"))]
+pub fn there(control: u64) -> bool {
+    (0..)
+        .map_while(|at| user::pci_info(control, at, 0).ok().flatten())
+        .any(|f| f.class == CLASS && f.reason == 0 && confined(f.quality & (CONFINED | WEAKER | TRUSTED)))
+}
+
 /// Whether the boot options name a keyboard's port.
 #[cfg(not(feature = "usb-report"))]
 pub fn keyboard_named(boot: &Boot) -> bool {
@@ -224,16 +236,25 @@ pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     for slot in [control, abi::boot::ENTROPY_SLOT as u64, abi::boot::CLOCK_SLOT as u64] {
         delete(slot).map_err(|_| "could not delete")?;
     }
-    serve(boot, function, memory, pages, None, false)
+    serve(boot, function, memory, pages, None, false, false)
 }
 
 /// Starts `xhci` on a controller that was claimed and supervises it and the
 /// class drivers; returns when USB is given up. `console`: the console's
 /// endpoint with the badge that may send `KEYS`, if a keyboard may type.
 /// `typing`: there is a shell to type into, so that a keyboard which types
-/// nothing is said.
+/// nothing is said. `network`: the network's supervisor is at the other end of
+/// the link, for the adapter `usb-net=` names.
 #[cfg(not(feature = "usb-report"))]
-pub fn serve(boot: &Boot, function: u64, memory: u64, pages: usize, console: Option<u64>, typing: bool) -> Result<(), &'static str> {
+pub fn serve(
+    boot: &Boot,
+    function: u64,
+    memory: u64,
+    pages: usize,
+    console: Option<u64>,
+    typing: bool,
+    network: bool,
+) -> Result<(), &'static str> {
     let options = nacre_usb::options::parse(boot.image("options"));
     #[cfg_attr(not(feature = "usb-crash-test"), allow(unused_mut))]
     let mut keyboard = match (options.keyboard, console) {
@@ -255,21 +276,34 @@ pub fn serve(boot: &Boot, function: u64, memory: u64, pages: usize, console: Opt
         keyboard.ends_when_typing =
             boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"usbroot-ends");
     }
+    let adapter = match options.net {
+        Ok(Some(port)) if network => netlink::NetLink::new(port.word()),
+        _ => None,
+    };
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-    LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists, keyboard, typing))
+    LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists, keyboard, typing, adapter))
 }
 
 /// The calls to `xhci`.
 struct Xhci {
     service: u64,
-    doorbell: u64,
-    /// `xhci`'s notification, to make a class driver's doorbell from.
+    /// `xhci`'s notification, to make a doorbell from: a class driver's, and
+    /// this program's own for the length of each call, which keeps a place of
+    /// its table free (`docs/design-one-kernel.md` 10.4).
     bell: u64,
     /// Where `usbdisk` and `usbkbd` say that they are alive, a bit each.
     alive: u64,
 }
 
 impl Xhci {
+    /// Rings `xhci` for the unbadged calls.
+    fn ring(&self) -> Result<(), &'static str> {
+        let doorbell = derive(self.bell, SIGNAL, BIT_CALL).map_err(|_| "no doorbell")?;
+        let rung = signal(doorbell).map_err(|_| "could not ring xhci");
+        delete(doorbell).map_err(|_| "could not delete")?;
+        rung
+    }
+
     /// `xhci` sleeps on a notification: it is told that a call follows.
     fn call(&self, label: u32, word: u64) -> Result<Message, &'static str> {
         let answer = self.call3(label, [word, 0, 0])?;
@@ -283,7 +317,7 @@ impl Xhci {
     /// A call with up to three words, whatever it is answered with.
     fn call3(&self, label: u32, words: [u64; 3]) -> Result<Message, &'static str> {
         let ask = || {
-            signal(self.doorbell).map_err(|_| "could not ring xhci")?;
+            self.ring()?;
             Ok::<_, &'static str>(call(
                 self.service,
                 &Message::new(label, [words[0], words[1], words[2], 0]),
@@ -465,6 +499,7 @@ fn print(r: &Record) {
         verdict::PORT_NOT_NAMED => "port not named, listed only",
         verdict::SECOND => "second of its kind, listed only",
         verdict::PART => "part of the adapter",
+        verdict::ADAPTERS_PORT => "kept for a network adapter",
         _ => "unknown verdict",
     };
     println!(

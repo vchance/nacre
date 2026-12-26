@@ -1,7 +1,7 @@
 //! `netroot`'s side of the adapter against a `usbroot` that answers as
 //! `docs/design-usb.md` 7.4 says.
 
-use nacre_supervise::MS;
+use nacre_supervise::{MAX_RESTARTS, MS};
 use nacre_supervise::adapter::*;
 
 const S: u64 = 1_000 * MS;
@@ -323,4 +323,271 @@ fn the_words_of_the_link() {
         assert_eq!(Answer::read(answer.label(), 7), Some(answer));
     }
     assert_eq!((Answer::read(2, 0), Answer::read(5, 1)), (None, None));
+}
+
+/// `netroot`'s side against `usbroot`'s own decisions.
+struct Both {
+    netroot: Adapter,
+    port: Port,
+    seen: Seen,
+    bind: Bind,
+    lose: bool,
+    heard: Vec<(Say, u64)>,
+    turned_off: bool,
+}
+
+impl Both {
+    fn new() -> Both {
+        Both {
+            netroot: Adapter::new(),
+            port: Port::new().unwrap(),
+            seen: Seen {
+                adapter: Some((1, 1)),
+                listed: true,
+                busy: false,
+            },
+            bind: Bind::Ok,
+            lose: false,
+            heard: Vec::new(),
+            turned_off: false,
+        }
+    }
+
+    fn serve(&mut self, say: Say, named: u64, now: u64) -> Reply {
+        self.heard.push((say, named));
+        let mut answer = match self.port.heard(say, named, now, self.seen) {
+            Serve::Answer(answer) => answer,
+            Serve::Bind(_) => self.port.bound(self.bind, now),
+        };
+        if matches!(answer, Answer::Here(_)) && std::mem::take(&mut self.lose) {
+            self.port.lost();
+            return Reply::Silent;
+        }
+        // `UNBIND` is answered at once here.
+        if self.port.unbind().is_some() {
+            self.port.unbound();
+        }
+        self.turned_off |= self.port.take_turn_off();
+        if let Answer::Here(0) = answer {
+            answer = Answer::Later;
+        }
+        Reply::Answer(answer)
+    }
+
+    fn run(&mut self, now: u64) -> Vec<Do> {
+        let mut did = Vec::new();
+        for _ in 0..20 {
+            match self.netroot.next(now) {
+                None => break,
+                Some(Do::Call(say, named)) => {
+                    let reply = self.serve(say, named, now);
+                    self.netroot.answered(say, reply, now);
+                }
+                Some(Do::Over) => {
+                    did.push(Do::Over);
+                    break;
+                }
+                Some(what) => did.push(what),
+            }
+        }
+        did
+    }
+}
+
+#[test]
+fn a_usbnet_that_ends_on_every_attach_turns_the_port_off() {
+    let mut both = Both::new();
+    let mut starts = 0;
+    for second in 0..600u64 {
+        let now = second * S;
+        if both.run(now).contains(&Do::Start) {
+            starts += 1;
+            both.netroot.ready(now);
+            assert_eq!(both.run(now), [Do::Join]);
+            // `net` is asked, and `usbnet` ends before it has attached.
+            both.netroot.asked();
+            both.netroot.ended(false, true, now);
+        }
+    }
+    assert!(both.turned_off);
+    assert_eq!(starts, MAX_RESTARTS + 1);
+    assert_eq!(both.heard.last(), Some(&(Say::Ask, 0)));
+    // Until a new connection.
+    both.seen.adapter = None;
+    both.port.listed(both.seen, 601 * S);
+    both.seen.adapter = Some((2, 9));
+    both.port.listed(both.seen, 602 * S);
+    assert_eq!(both.run(603 * S), [Do::Start]);
+}
+
+/// An adapter whose `usbnet` of session 1 said `READY` at 0.
+fn ready_at_0() -> Adapter {
+    let mut a = Adapter::new();
+    a.answered(Say::Ask, Reply::Answer(Answer::Here(1)), 0);
+    assert_eq!(a.next(0), Some(Do::Start));
+    a.ready(0);
+    a
+}
+
+/// What is said of session 1 when `usbnet` ends at `now`.
+fn said_of_an_end(a: &mut Adapter, now: u64) -> Say {
+    a.ended(false, true, now);
+    for _ in 0..4 {
+        if let Some(Do::Call(say, 1)) = a.next(now) {
+            return say;
+        }
+    }
+    panic!("nothing said")
+}
+
+#[test]
+fn a_net_started_before_the_join_is_taken_is_not_joined_again() {
+    let mut a = ready_at_0();
+    a.joined();
+    assert_eq!(a.next(0), Some(Do::Call(Say::Ready, 1)));
+}
+
+#[test]
+fn a_usbnet_that_ends_as_net_attaches_is_counted() {
+    // Long after `READY`, so that only the asking makes it a failure.
+    let late = EARLY_NS + S;
+    assert_eq!(said_of_an_end(&mut ready_at_0(), late), Say::Free);
+    let mut a = ready_at_0();
+    a.asked();
+    assert_eq!(said_of_an_end(&mut a, late), Say::Count);
+    let mut a = ready_at_0();
+    a.asked();
+    a.net_ended();
+    assert_eq!(said_of_an_end(&mut a, late), Say::Free);
+}
+
+#[test]
+fn an_end_soon_after_ready_is_counted_unless_net_ended() {
+    assert_eq!(said_of_an_end(&mut ready_at_0(), EARLY_NS - 1), Say::Count);
+    assert_eq!(said_of_an_end(&mut ready_at_0(), EARLY_NS), Say::Free);
+    let mut a = ready_at_0();
+    a.net_ended();
+    assert_eq!(said_of_an_end(&mut a, S), Say::Free);
+}
+
+#[test]
+fn later_for_the_session_that_runs_ends_it() {
+    let mut a = ready_at_0();
+    a.joined();
+    a.answered(Say::Ask, Reply::Answer(Answer::Later), S);
+    assert_eq!(a.next(S), Some(Do::Stop));
+    assert_eq!(a.next(S), Some(Do::NetDown));
+    assert!(!a.serving());
+}
+
+#[test]
+fn whose_a_failed_attach_is() {
+    assert_eq!(blame(true, true, true), Blame::Adapter);
+    assert_eq!(blame(false, false, false), Blame::Adapter);
+    assert_eq!(blame(false, true, false), Blame::Hung);
+    assert_eq!(blame(false, true, true), Blame::Net);
+}
+
+#[test]
+fn what_usbroot_answers() {
+    let mut port = Port::new().unwrap();
+    let there = Seen {
+        adapter: Some((1, 1)),
+        listed: true,
+        busy: false,
+    };
+    let busy = Seen { busy: true, ..there };
+    let unread = Seen::default();
+    let none = Seen {
+        adapter: None,
+        ..there
+    };
+    let said = |port: &mut Port, say, named, seen| port.heard(say, named, S, seen);
+    assert_eq!(said(&mut port, Say::Ask, 0, unread), Serve::Answer(Answer::Later));
+    assert_eq!(said(&mut port, Say::Ask, 0, none), Serve::Answer(Answer::None));
+    assert_eq!(said(&mut port, Say::Ask, 0, busy), Serve::Answer(Answer::Later));
+    let Serve::Bind(badge) = said(&mut port, Say::Ask, 0, there) else {
+        panic!()
+    };
+    assert_eq!(port.bound(Bind::Ok, S), Answer::Here(badge));
+    // The current session is SAME also while a driver starts, and a report is
+    // taken then.
+    assert_eq!(said(&mut port, Say::Ask, badge, busy), Serve::Answer(Answer::Same));
+    assert_eq!(said(&mut port, Say::Ready, badge, busy), Serve::Answer(Answer::Same));
+    // A report of another session changes nothing.
+    assert_eq!(said(&mut port, Say::Count, badge - 1, there), Serve::Answer(Answer::Later));
+    assert_eq!(port.unbind(), None);
+    // An ask that names an older one: unbound, and no new one before that is
+    // done.
+    assert_eq!(said(&mut port, Say::Ask, 0, there), Serve::Answer(Answer::Later));
+    assert_eq!(port.unbind(), Some(badge));
+    assert_eq!(said(&mut port, Say::Ask, 0, there), Serve::Answer(Answer::Later));
+    port.unbound();
+    let Serve::Bind(next) = said(&mut port, Say::Ask, 0, there) else {
+        panic!()
+    };
+    assert!(next > badge);
+    assert_eq!(port.bound(Bind::Later, S), Answer::Later);
+    assert_eq!(said(&mut port, Say::Ask, 0, there), Serve::Answer(Answer::Later));
+    assert!(matches!(port.heard(Say::Ask, 0, 2 * S, there), Serve::Bind(_)));
+    assert_eq!(port.bound(Bind::Ok, 2 * S), Answer::Here(next + 1));
+    assert_eq!(said(&mut port, Say::Leave, 0, there), Serve::Answer(Answer::None));
+    assert_eq!(port.unbind(), Some(next + 1));
+    port.unbound();
+    assert_eq!(said(&mut port, Say::Ask, 0, there), Serve::Answer(Answer::None));
+}
+
+#[test]
+fn pulls_and_resets_are_counted_once_a_connection() {
+    let seen = |adapter| Seen {
+        adapter,
+        listed: true,
+        busy: false,
+    };
+    // Ten pulls, one after the other: never off.
+    let mut port = Port::new().unwrap();
+    for n in 1..=10u32 {
+        let now = u64::from(n) * S;
+        port.listed(seen(Some((n, n))), now);
+        assert!(matches!(port.heard(Say::Ask, 0, now, seen(Some((n, n)))), Serve::Bind(_)), "{n}");
+        port.bound(Bind::Ok, now);
+        port.listed(seen(None), now);
+        assert!(port.unbind().is_some());
+        port.unbound();
+        assert!(!port.take_turn_off());
+    }
+    // Reset again and again on one connection: off at the limit.
+    let mut port = Port::new().unwrap();
+    let mut off = 0;
+    for n in 1..=10u32 {
+        let now = u64::from(n) * 20 * S;
+        port.listed(seen(Some((1, n))), now);
+        if let Serve::Bind(_) = port.heard(Say::Ask, 0, now, seen(Some((1, n)))) {
+            port.bound(Bind::Ok, now);
+        }
+        port.listed(seen(Some((1, n + 1))), now);
+        port.unbound();
+        if port.take_turn_off() {
+            off = n;
+            break;
+        }
+    }
+    assert_eq!(off, MAX_RESTARTS as u32 + 1);
+    // A new controller's driver is told again.
+    port.new_instance();
+    assert!(port.take_turn_off());
+    assert_eq!(port.heard(Say::Ask, 0, 500 * S, seen(None)), Serve::Answer(Answer::Off));
+}
+
+#[test]
+fn an_offer_lost_is_nobodys_failure() {
+    let mut both = Both::new();
+    for second in 0..60u64 {
+        both.lose = true;
+        assert_eq!(both.run(second * S), []);
+    }
+    assert!(!both.turned_off);
+    both.lose = false;
+    let did: Vec<Do> = (60..63).flat_map(|second| both.run(second * S)).collect();
+    assert_eq!(did, [Do::Start]);
 }

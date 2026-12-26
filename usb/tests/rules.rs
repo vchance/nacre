@@ -94,7 +94,8 @@ fn what_is_bound() {
     let out = outcomes(&both, port(), &nothing);
     assert_eq!((kind(out[0]), out[1]), (Some(Kind::Storage), unnamed));
     let out = outcomes(&both, port(), &named());
-    assert_eq!((out[0], kind(out[1])), (unnamed, Some(Kind::Keyboard)));
+    let adapters = Outcome::Listed(Why::AdaptersPort);
+    assert_eq!((out[0], kind(out[1])), (adapters, Some(Kind::Keyboard)));
     let keys = Named {
         net: None,
         ..named()
@@ -377,7 +378,7 @@ fn storage_on_the_adapters_port_is_not_bound_and_hides_no_adapter() {
     let disk = sets::stick_high();
     assert_eq!(
         outcomes(&disk, port(), &named())[0],
-        Outcome::Listed(Why::PortNotNamed)
+        Outcome::Listed(Why::AdaptersPort)
     );
     // Named for an adapter elsewhere, or for nothing: a disk as ever.
     for net in [None, PortPath::parse("2.1")] {

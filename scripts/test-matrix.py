@@ -5733,7 +5733,7 @@ def shell_net_machine():
                 note="types at the shell: files are fetched from a server on the host, some of them hostile")
 
 
-# Root's places in `full`, which carries 16 images: the fewest are at its
+# Root's places in `full`, which carries 17 images: the fewest are at its
 # console's start (docs/design-one-kernel.md 4.1), with a USB controller or
 # none.
 FULL_PLACES = ((1, SHELL_FREE), (1, SHELL_FREE))
@@ -6322,12 +6322,160 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
     return log_text(log), problems
 
 
+# The adapter of `full_usbnet_machine`: full speed, on the controller's third
+# connector, which the root task numbers 7.
+USBNET_PORT, USBNET_PATH = 3, 7
+USBNET_MAC = "52:54:00:aa:bb:01"
+USBNET_OPTIONS = KBD_OPTIONS + b"usb-net=%d\n" % USBNET_PATH
+
+
+def usbnet_device(device="n1", netdev="n0", mac=USBNET_MAC, port=USBNET_PORT):
+    return f"usb-net,id={device},netdev={netdev},bus=usb.0,port={port},mac={mac}"
+
+
+def full_usbnet_machine(case, note, kind="full"):
+    """docs/design-one-kernel.md 10.5: `full` with no network card, and a USB
+    network adapter on the port `usb-net=` names, beside the keyboard."""
+    machine = usb_keyboard_machine(f"x86-full-usbnet{'-' + case if case else ''}", kind, note)
+    command = list(machine["command"])
+    at = next(i for i, a in enumerate(command) if a.startswith("virtio-net-pci"))
+    del command[at - 1:at + 1]
+    return dict(machine, command=command, runner=run_full_usbnet, case=case)
+
+
+class UsbnetBoot:
+    """One boot of a `full_usbnet_machine`: what is typed at its serial line,
+    plugged at QEMU's monitor, and waited for."""
+
+    def __init__(self, machine, name, log, timeout, web, options, devices):
+        self.log, self.deadline = log, time.monotonic() + timeout
+        os.makedirs(OUT, exist_ok=True)
+        stick = os.path.join(OUT, f"usb-stick-{name}.img")
+        make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), stick, options)
+        self.disk = os.path.join(OUT, name + "-disk.img")
+        with open(self.disk, "wb") as f:
+            f.write(virtio_gpt())
+        self.command = on_disk(machine, self.disk) + [
+            "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+            "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        ] + devices
+        self.at = f"http://10.0.2.2:{web.port}"
+
+    def __enter__(self):
+        self.out, self.sockets = open(self.log, "wb"), tempfile.TemporaryDirectory()
+        path = os.path.join(self.sockets.name, "monitor")
+        self.process = subprocess.Popen(self.command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                        stdin=subprocess.PIPE, stdout=self.out, stderr=subprocess.STDOUT)
+        self.monitor = Monitor(path, self.process)
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+        self.out.close()
+        self.sockets.cleanup()
+
+    def output(self):
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(self.log))
+
+    def whole(self):
+        text = self.output()
+        return text[:text.rfind("\n") + 1]
+
+    def wait(self, ready, what):
+        while True:
+            found = ready()
+            if found:
+                return found
+            stop = PANIC.search(self.output()) or re.search(
+                r"(root|xhci|usbkbd|usbread|usbnet|net|shell|console): WRONG.*$", self.whole(), re.MULTILINE)
+            if stop or self.process.poll() is not None or time.monotonic() > self.deadline:
+                raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+            time.sleep(0.05)
+
+    def count(self, pattern):
+        return len(re.findall(pattern, self.whole(), re.MULTILINE))
+
+    def until(self, pattern, count=1):
+        self.wait(lambda: self.count(pattern) >= count, f"'{pattern}' times {count}")
+
+    def serial(self, text):
+        self.process.stdin.write(text.encode())
+        self.process.stdin.flush()
+
+    def start(self, line):
+        """Enters `line`; what it prints is looked for by `ends`."""
+        self.mark = len(self.output())
+        self.serial(line + "\r")
+
+    def ends(self, line, expected):
+        self.wait(lambda: "\n> " in self.output()[self.mark:], f"the end of '{line}'")
+        said = self.output()[self.mark:]
+        if missing := [e for e in expected if e not in said]:
+            raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+        return said
+
+    def answered(self, line, expected):
+        self.start(line)
+        return self.ends(line, expected)
+
+    def plug(self, device):
+        said = self.monitor.command("device_add " + device)
+        if "Error" in said:
+            raise OSError(f"{device} was not plugged: {said!r}")
+
+    def up(self):
+        """Up to a shell with a keyboard that types."""
+        self.until(r"files: opened a pool .* sessions at most.*$")
+        self.until(KBD_TYPES)
+
+
+def run_full_usbnet(machine, name, log, timeout):
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    random_bytes = random.Random(12).randbytes
+    bodies = {"one": random_bytes(5_000), "big": random_bytes(200_000)}
+    web = Web({f"/{k}": b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(v) + v for k, v in bodies.items()})
+    problems, text = [], ""
+    try:
+        boot = UsbnetBoot(machine, name, log, timeout, web, USBNET_OPTIONS,
+                          ["-device", "usb-kbd,id=k1,bus=usb.0,port=2", "-device", usbnet_device()])
+        fetched = []
+
+        def fetch(what):
+            boot.answered(f"fetch {boot.at}/{what} {what}", [f"fetched {len(bodies[what])} bytes"])
+            fetched.append(what)
+
+        with boot:
+            try:
+                boot.up()
+                boot.until(r"root: the network is up$")
+                boot.answered("ping 10.0.2.2", ["4 of 4 answered"])
+                fetch("one")
+                fetch("big")
+            except OSError as error:
+                problems.append(str(error))
+        text = log_text(log)
+        problems += [f"saw '{wrong}'" for wrong in ("WRONG", "storage driver") if wrong in text]
+        problems += [f"saw '{m.group(0)}'" for m in [PANIC.search(text)] if m]
+        if not problems:
+            problems += check_memory(text, machine["ram"]) + host_check(boot.disk)
+            for what in fetched:
+                problems += [f"on the host: {p[:200]}" for p in host_reads(boot.disk, what, bodies[what])]
+        if not problems:
+            os.remove(boot.disk)
+    finally:
+        web.close()
+    return text, problems
+
+
 def full_machines():
     """The lines of `full` (docs/design-one-kernel.md stages 3 and 4)."""
     return [
         full_net_machine("virtio-net"),
         full_net_machine("igb"),
         full_cards_machine(),
+        full_usbnet_machine("", "no card: DHCP and fetches over the USB network adapter, compared on the host"),
         usb_keyboard_machine("x86-usb-kbd", "full",
                              "a USB keyboard types at the shell of `full`, beside disk and network; unnamed ones do "
                              "not; pulled and put back; test options have no effect"),

@@ -385,9 +385,10 @@ pub fn function(device: &Device, config: &Configuration, number: u8) -> Option<G
 pub enum Why {
     /// Nothing serves it, or its descriptors lack what serving needs.
     NotServed,
-    /// A keyboard or network adapter on a port the owner did not name, or
-    /// storage on the port named for an adapter.
+    /// A keyboard or network adapter on a port the owner did not name.
     PortNotNamed,
+    /// Storage on the port named for a network adapter.
+    AdaptersPort,
     /// The device already has a bound function of this kind.
     Second,
 }
@@ -443,7 +444,9 @@ pub fn bind(device: &Device, config: &Configuration, port: PortPath, named: &Nam
                     Kind::Keyboard => (2, named.keyboard == Some(port)),
                     Kind::Ecm | Kind::Ncm => (3, named.net == Some(port)),
                 };
-                if !allowed {
+                if !allowed && grant.kind == Kind::Storage {
+                    Outcome::Listed(Why::AdaptersPort)
+                } else if !allowed {
                     Outcome::Listed(Why::PortNotNamed)
                 } else if core::mem::replace(&mut taken[slot], true) {
                     Outcome::Listed(Why::Second)

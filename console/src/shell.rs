@@ -333,7 +333,6 @@ pub fn execute(
     }
 }
 
-/// Says what went wrong, if anything did.
 /// A port path written as `usb-net=` takes it: `3`, `3.1.4`.
 struct Port(u32);
 
@@ -349,6 +348,7 @@ impl core::fmt::Display for Port {
     }
 }
 
+/// Says what went wrong, if anything did.
 fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Result {
     match done {
         Ok(()) => Ok(()),

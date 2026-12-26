@@ -15,7 +15,7 @@ use abi::dma::{quality, reason};
 use nacre_blk::{answer, op};
 use nacre_fat::{Device, Error as FatError, Fault, Kind};
 use user::link::usb::{At as Place, 
-    verdict, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_ENDED, BIT_STUCK, CHANGED, END, FUNCTION, GIVE_UP, LIST,
+    verdict, Record, BAR, BELL, BIT_CHANGED, BIT_ENDED, BIT_STUCK, CHANGED, END, FUNCTION, GIVE_UP, LIST,
     OK, SERVICE,
 };
 use user::rights::{CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT, WRITE};
@@ -200,7 +200,6 @@ fn start(boot: &Boot, function: u64, memory: u64, pages: usize) -> Result<Contro
     let alive = create_notification(BUDGET).map_err(|_| "no notification")?;
     let tell = derive(changed, SIGNAL, BIT_CHANGED).map_err(|_| "no signal")?;
     let stuck = derive(changed, SIGNAL, BIT_STUCK).map_err(|_| "no signal")?;
-    let doorbell = derive(bell, SIGNAL, BIT_CALL).map_err(|_| "no doorbell")?;
     let service = derive(endpoint, SEND | GRANT, 0).map_err(|_| "no capability to call xhci")?;
     let gives = [
         give(function, FUNCTION, CONTROL, 0),
@@ -216,7 +215,7 @@ fn start(boot: &Boot, function: u64, memory: u64, pages: usize) -> Result<Contro
         delete(slot).map_err(|_| "could not delete")?;
     }
     let give_back = || {
-        for slot in [bell, changed, alive, doorbell, service] {
+        for slot in [bell, changed, alive, service] {
             let _ = delete(slot);
         }
     };
@@ -232,7 +231,7 @@ fn start(boot: &Boot, function: u64, memory: u64, pages: usize) -> Result<Contro
         return Err("could not ask to be told of xhci's end");
     }
     Ok(Controller {
-        xhci: Xhci { service, doorbell, bell, alive },
+        xhci: Xhci { service, bell, alive },
         domain,
         budget,
         changed,
@@ -378,8 +377,8 @@ fn finish(function: u64, at: &At, running: Controller) {
     }
     let _ = destroy(running.budget);
     let Controller { xhci, domain, budget, changed, .. } = running;
-    let Xhci { service, doorbell, bell, alive } = xhci;
-    for slot in [domain, budget, changed, service, doorbell, bell, alive] {
+    let Xhci { service, bell, alive } = xhci;
+    for slot in [domain, budget, changed, service, bell, alive] {
         let _ = delete(slot);
     }
 }

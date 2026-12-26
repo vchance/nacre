@@ -11,7 +11,7 @@ use super::*;
 
 use nacre_net::proto::Status;
 use nacre_supervise::MS;
-use nacre_supervise::adapter::{Adapter, Answer, CALL, CALL_NS, Do, Reply, Say};
+use nacre_supervise::adapter::{blame, Adapter, Answer, Blame, CALL, CALL_NS, Do, Reply, Say};
 use user::link::usb::{adapter as slot, disk};
 use user::{Message, NO_SLOT};
 
@@ -24,6 +24,8 @@ const BEAT_NS: u64 = 3_000 * MS;
 const MISSED: u32 = 2;
 /// The bit `usbnet`'s sign of life sets.
 const ALIVE_BIT: u64 = 1;
+/// How long the end of a `usbnet` that `net` did not attach to is waited for.
+const END_NS: u64 = 1_000 * MS;
 /// `usbnet` ended.
 const USBNET_ENDED: u64 = 16;
 
@@ -128,12 +130,14 @@ fn drain(fixed: &Fixed, held: &mut Held, state: &mut State) -> bool {
                 }
             }
             Do::Start => start_usbnet(fixed, held, state),
-            Do::Join => join(held, state),
+            Do::Join => join(fixed, held, state),
             Do::Fail => {
                 println!("root: usbnet did not start in time");
                 end_usbnet(state);
             }
-            Do::Call(say, session) => ask(fixed, state, say, session),
+            Do::Call(say, session) => {
+                ask(fixed, state, say, session);
+            }
             Do::Probe => {
                 let lives = state.session.as_ref().is_some_and(probe);
                 state.adapter.probed(lives);
@@ -224,6 +228,10 @@ fn planned(fixed: &Fixed, held: &mut Held, state: &mut State, action: Action) {
 
 /// Starts instance `instance` of `net` on the serving `usbnet`.
 fn start(fixed: &Fixed, held: &mut Held, state: &mut State, instance: u32) {
+    // From here a `usbnet` that ends is counted against the adapter: that is
+    // what bounds the uncounted restarts below.
+    state.adapter.asked();
+    let _ = wait_until(fixed.alive, 0, 0);
     held.net = start_net(fixed.boot, held, true, instance);
     state.policy.started(NET_ALONE);
     if held.net.is_some() && net_attached(held) {
@@ -236,25 +244,64 @@ fn start(fixed: &Fixed, held: &mut Held, state: &mut State, instance: u32) {
         }
         return;
     }
+    // A `net` that could not be started never asked `usbnet` anything.
+    let whose = if held.net.is_some() { failed_attach(fixed, held, state) } else { Blame::Net };
     if let Some(net) = held.net.take() {
         end_and_reap_net(net);
     }
-    // A start that failed under a driver that has ended is not `net`'s: the
-    // instance that was not heard from is restarted without being counted.
-    let driver_ended = state.usbnet.as_ref().is_none_or(|u| domain_info(u.domain).is_ok_and(|i| i.state == abi::domain::state::ENDED));
-    let plan = if driver_ended { state.policy.restart(NET_ALONE, clock()) } else { state.policy.died(NET_ALONE, clock()) };
+    let plan = match whose {
+        Blame::Net => {
+            state.adapter.net_ended();
+            state.policy.died(NET_ALONE, clock())
+        }
+        Blame::Hung => {
+            println!("root: usbnet stopped answering");
+            end_usbnet(state);
+            state.policy.restart(NET_ALONE, clock())
+        }
+        Blame::Adapter => state.policy.restart(NET_ALONE, clock()),
+    };
     state.pending = None;
     planned(fixed, held, state, plan[NET_ALONE]);
+    // An uncounted restart is at once: not while `usbroot` may be silent.
+    if whose != Blame::Net
+        && let Some((_, not_before)) = &mut state.pending
+    {
+        *not_before = (*not_before).max(clock().saturating_add(END_NS));
+    }
+}
+
+/// `net` did not attach to the running `usbnet`: whose that was. `usbnet` is
+/// given a moment to end, as it does when the adapter is pulled, and `usbroot`
+/// is asked whether the session is still the current one.
+fn failed_attach(fixed: &Fixed, held: &Held, state: &mut State) -> Blame {
+    let until = clock().saturating_add(END_NS);
+    let ended = loop {
+        let Some(usbnet) = &state.usbnet else { break true };
+        if domain_info(usbnet.domain).is_ok_and(|i| i.state == abi::domain::state::ENDED) {
+            break true;
+        }
+        if clock() >= until {
+            break false;
+        }
+        let _ = wait_until(held.events, 0, until.min(clock().saturating_add(50 * MS)));
+    };
+    let session = state.session.as_ref().map_or(0, |s| s.number);
+    let current = !ended && ask(fixed, state, Say::Ask, session) == Reply::Answer(Answer::Same);
+    let spoke = wait_until(fixed.alive, 0, 0).is_ok_and(|bits| bits != 0);
+    blame(ended, current, spoke)
 }
 
 /// A new `usbnet` serves: a running `net` attaches to it. One that cannot
 /// (another adapter has another MAC) is started again, which is no failure of
-/// its own.
-fn join(held: &mut Held, state: &mut State) {
+/// its own. One whose adapter went meanwhile stays, detached.
+fn join(fixed: &Fixed, held: &mut Held, state: &mut State) {
     if held.net.is_none() {
         // `look` starts it.
         return;
     }
+    state.adapter.asked();
+    let _ = wait_until(fixed.alive, 0, 0);
     if rewire_net(held) {
         println!("root: net rewired (usbnet)");
         state.adapter.joined();
@@ -262,19 +309,29 @@ fn join(held: &mut Held, state: &mut State) {
         return;
     }
     // One that had ended on its own is left to `look`: that is its death.
-    if held.net.as_ref().is_some_and(|n| domain_info(n.domain).is_ok_and(|i| i.state != abi::domain::state::ENDED))
-        && let Some(net) = held.net.take()
-    {
-        println!("root: net did not attach to the new usbnet; starting it again");
-        end_and_reap_net(net);
-        if let Action::Restart { instance, not_before_ns, .. } = state.policy.restart(NET_ALONE, clock())[NET_ALONE] {
-            state.pending = Some((instance, not_before_ns));
+    if held.net.as_ref().is_none_or(|n| domain_info(n.domain).is_ok_and(|i| i.state == abi::domain::state::ENDED)) {
+        return;
+    }
+    match failed_attach(fixed, held, state) {
+        Blame::Adapter => {}
+        Blame::Hung => {
+            println!("root: usbnet stopped answering");
+            end_usbnet(state);
+        }
+        Blame::Net => {
+            if let Some(net) = held.net.take() {
+                println!("root: net did not attach to the new usbnet; starting it again");
+                end_and_reap_net(net);
+                state.adapter.net_ended();
+                let plan = state.policy.restart(NET_ALONE, clock());
+                planned(fixed, held, state, plan[NET_ALONE]);
+            }
         }
     }
 }
 
 /// One call to `usbroot`, and what came with its answer.
-fn ask(fixed: &Fixed, state: &mut State, say: Say, session: u64) {
+fn ask(fixed: &Fixed, state: &mut State, say: Say, session: u64) -> Reply {
     let message = Message::new(CALL, [say.word(), session, 0, 0]);
     let mut slots = [NO_SLOT; 4];
     let reply = match call(fixed.link, &message, 2, clock().saturating_add(CALL_NS)) {
@@ -310,6 +367,7 @@ fn ask(fixed: &Fixed, state: &mut State, say: Say, session: u64) {
     if offered.is_some() {
         state.offered = offered;
     }
+    reply
 }
 
 /// `usbnet` on the offered session.
