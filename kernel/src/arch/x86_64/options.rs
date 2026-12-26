@@ -138,6 +138,14 @@ struct File {
 const READ: u64 = 1;
 /// `EFI_NOT_FOUND`: there is no such file.
 const NOT_FOUND: Status = 1 << 63 | 14;
+/// `EFI_UNSUPPORTED`: the handle has no such protocol.
+const UNSUPPORTED: Status = 1 << 63 | 3;
+
+/// There may be a file, and what it says is unknown.
+fn unread() {
+    CUT.store(true, Relaxed);
+    UNREAD.store(true, Relaxed);
+}
 
 /// `\EFI\BOOT\NACRE.CFG`, in UCS-2 with its terminator.
 const PATH: [u16; 21] = {
@@ -171,29 +179,39 @@ pub(super) unsafe fn collect(image: *mut c_void, services: *mut BootServices, st
     unsafe {
         let mut loaded: *mut c_void = core::ptr::null_mut();
         let status = ((*services).handle_protocol)(image, &LOADED_IMAGE, &mut loaded);
+        // The firmware owes every image this protocol: without it, where the
+        // image came from is unknown.
         if status != 0 || loaded.is_null() {
+            unread();
             return;
         }
         let device = (*loaded.cast::<LoadedImage>()).device;
+        // An image that was not loaded from a device, or from one with no
+        // file system (the network, memory as with QEMU's `-kernel`), has no
+        // file beside it: that is a boot, not a failure.
         if device.is_null() {
             return;
         }
         let mut system: *mut c_void = core::ptr::null_mut();
         let status = ((*services).handle_protocol)(device, &SIMPLE_FILE_SYSTEM, &mut system);
+        if status == UNSUPPORTED {
+            return;
+        }
         if status != 0 || system.is_null() {
+            unread();
             return;
         }
         let system = system.cast::<FileSystem>();
         let mut root: *mut File = core::ptr::null_mut();
+        // A volume that is there and does not open may hold the file.
         if ((*system).open_volume)(system, &mut root) != 0 || root.is_null() {
+            unread();
             return;
         }
         let mut file: *mut File = core::ptr::null_mut();
         let status = ((*root).open)(root, &mut file, PATH.as_ptr(), READ, 0);
         if status != 0 && status != NOT_FOUND {
-            // There may be a file, and what it says is unknown.
-            CUT.store(true, Relaxed);
-            UNREAD.store(true, Relaxed);
+            unread();
         }
         if status == 0 && !file.is_null() {
             FILE_OPENED.store(true, Relaxed);
@@ -202,9 +220,7 @@ pub(super) unsafe fn collect(image: *mut c_void, services: *mut BootServices, st
                 CUT.store(size > MOST, Relaxed);
                 LENGTH.store(size.min(MOST), Relaxed);
             } else {
-                // Nothing is known of it: as if something were cut off.
-                CUT.store(true, Relaxed);
-                UNREAD.store(true, Relaxed);
+                unread();
             }
             ((*file).close)(file);
         }
