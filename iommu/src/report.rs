@@ -16,6 +16,7 @@ use pci::{
 use crate::config::Config;
 use crate::dmar::{Cover, Dmar, Scope, ScopeKind, UNITS};
 use crate::rule::{self, Machine, Port, Tree, Verdict};
+use crate::share::{self, Answer};
 use crate::vtd::{Caps, Refusal};
 
 /// The most functions listed.
@@ -363,7 +364,61 @@ pub fn write<C: ConfigRead>(out: &mut impl Write, input: &Input<C>) -> fmt::Resu
             Verdict::Refused(why) => writeln!(out, "not handed out: {why:?}")?,
         }
     }
+    groups(out, input, &found, &machine, &seen)?;
     writeln!(out, "report: end")
+}
+
+/// Each isolation group of more than one function
+/// (`docs/design-shared-groups.md`): what each member says of itself and has
+/// switched on, and what a kernel without options would say of it now. The
+/// screen's function is not known here.
+fn groups<'a, C: ConfigRead>(
+    out: &mut impl Write,
+    input: &Input<C>,
+    found: &[Option<Found>],
+    machine: &impl Fn() -> Machine<'a>,
+    seen: &Seen<C>,
+) -> fmt::Result {
+    let port_of = |f: &Function| {
+        f.parent.and_then(|at| found.iter().flatten().find(|p| p.function.address == at))
+    };
+    let mut any = false;
+    for f in found.iter().flatten() {
+        let port = port_of(&f.function).map(|p| &p.function);
+        let Some(group) = share::read(input.config, &f.function, port, |_| false) else {
+            continue;
+        };
+        // Once for each group: at its lowest member.
+        if group.members().count() < 2 || group.members().next().map(|m| m.at) != Some(f.function.address) {
+            continue;
+        }
+        if !any {
+            writeln!(out, "\n== groups ==")?;
+            any = true;
+        }
+        writeln!(out, "functions {} and others share a group", At(f.function.address))?;
+        for member in group.members() {
+            write!(
+                out,
+                "  {} class {:06x}, command {:#06x}: ",
+                At(member.at),
+                member.class(),
+                input.config.read(member.at, 4) & 0xffff,
+            )?;
+            let Some(own) = found.iter().flatten().find(|o| o.function.address == member.at) else {
+                writeln!(out, "not listed")?;
+                continue;
+            };
+            let state = share::State::Free;
+            match share::verdict(&own.function, machine(), &Config::NONE, seen, Some(&group), state) {
+                Answer::Shared { unit } => writeln!(out, "may be handed out alone, the others held off (unit {unit})")?,
+                Answer::Alone(Verdict::Refused(why)) => writeln!(out, "not handed out: {why:?}")?,
+                Answer::Alone(other) => writeln!(out, "{other:?}")?,
+                Answer::Refused(why) => writeln!(out, "not handed out: {why}")?,
+            }
+        }
+    }
+    Ok(())
 }
 
 fn entry(
