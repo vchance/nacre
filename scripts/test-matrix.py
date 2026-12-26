@@ -6929,8 +6929,9 @@ def shared_machines():
     ]
 
 
-# How long a machine that has panicked is watched for anything more.
-PANIC_WATCH_S = 8
+# How long a machine that has panicked is watched for anything more. QEMU acts
+# on an INIT sent to core 0 about ten seconds later, so less would not see one.
+PANIC_WATCH_S = 25
 
 
 def panic_machine(name, note, kernel=None, nmi=False):
