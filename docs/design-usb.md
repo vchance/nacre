@@ -869,7 +869,8 @@ With `usb=off` in the boot options no controller is taken, and the report says t
 
 **A run that freezes leaves a trace.** The report is saved only at the end, so before each stage that could stop
 the machine one variable (`NacreTraceA`, `B`, ...) is stored: before the claim of each controller, once the kernel
-has read the firmware's switches in that claim (`USBLEGSUP`, `USBLEGCTLSTS`), before its driver starts (the
+has read the firmware's switches in that claim (`USBLEGSUP`, `USBLEGCTLSTS`), before the claim switches off what
+shares the controller's device, before its driver starts (the
 hand-off), before the reset, before the first look at the ports (the first port reset) and before each stick. A
 record holds the stage and what became known since the last one. The programs name a stage in a line that starts
 `usbr: stage: `; the kernel, which already reads every line for the report, stores the record before the print
@@ -899,9 +900,10 @@ way out for that (branch `diag/shootdown-both`, `ce5b2a5`: the report kept in re
 restart) would be worth taking over only if the laptop says `NOT SAVED (too little free variable storage)`: it
 rests on the firmware leaving memory alone, which no test here can show, and it is not built.
 
-Boot lines (daily): `x86-usb-report-gpt`, `-nec`, `-floppy` (two sticks), `-empty` (4096-byte blocks), `-none`,
-`-hub`, `-bad`, `-pull`, `-file`, `-refused`, `-odd` (a stick that cannot be served), `-short`, `-off`; and `x86-usb-trace-driver`, `-stick` (stopped
-on the way), `-done`, `-full` (a nearly full variable store). CI also builds the
+Boot lines (daily): `x86-usb-report-gpt`, `-shared` (its device's other function is held off), `-nec`, `-floppy` (two
+sticks), `-empty` (4096-byte blocks), `-none`, `-hub`, `-bad`, `-pull`, `-file`, `-refused`, `-odd` (a stick that
+cannot be served), `-short`, `-off`; and `x86-usb-trace-claim` (a shared device), `-driver`, `-stick` (stopped on the
+way), `-done`, `-full` (a nearly full variable store). CI also builds the
 stick and boots it (`scripts/test-laptop-stick.py --usb-report`).
 
 ## 11. Borrowed code

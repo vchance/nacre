@@ -104,6 +104,9 @@ fn refusal(why: u64) -> Option<&'static str> {
         reason::SHARED_GROUP => "something else is behind its root port",
         reason::PORT_REFUSED => "its root port did not take the settings that isolate it",
         reason::HOT_PLUG => "its root port's slot is hot-plug capable and no boot option names it",
+        reason::GROUP_UNSAFE => "it shares its device with something that may not be switched off, or its path to the memory is not known to be safe",
+        reason::GROUP_CHANGED => "a function that shares its device changed, or did not stay switched off",
+        reason::HELD_OFF => "it is switched off for this boot, because another function of its device is in use",
         _ => return None,
     })
 }
@@ -131,7 +134,8 @@ fn controllers(control: u64) {
                 ),
             }
         } else if confined(f.quality) {
-            say!("USB controller {at} id {vendor:04x}:{device:04x}: handed out, confined");
+            let shared = if f.quality & quality::SHARED != 0 { "; what shares its device is switched off when it is claimed" } else { "" };
+            say!("USB controller {at} id {vendor:04x}:{device:04x}: handed out, confined{shared}");
         } else {
             let what = if f.quality & quality::TRUSTED != 0 {
                 "trusted by a boot option, with no IOMMU to confine it"

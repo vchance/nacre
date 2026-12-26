@@ -3139,8 +3139,9 @@ def laptop_stick_test():
 USB_SHORT_TARGET = os.path.join(ROOT, "target", "usb-report-short")
 USB_SHORT_KERNEL = os.path.join(USB_SHORT_TARGET, "x86_64-unknown-uefi", "debug", "kernel.efi")
 # The report kernels that stop, as if frozen, at the first line that holds the
-# mark: while the first controller's driver starts, and while a stick is read.
-USB_STOPS = {"driver": "usbr: capability: xHCI", "stick": "usbr: port 2: a disk of"}
+# mark: in a claim, while the first controller's driver starts, and while a stick
+# is read.
+USB_STOPS = {"claim": "pci 0000:00:03.0: switching off", "driver": "usbr: capability: xHCI", "stick": "usbr: port 2: a disk of"}
 USB_STOP_TARGETS = {what: os.path.join(ROOT, "target", f"usb-report-stop-{what}") for what in USB_STOPS}
 USB_STOP_KERNELS = {what: os.path.join(target, "x86_64-unknown-uefi", "debug", "kernel.efi")
                     for what, target in USB_STOP_TARGETS.items()}
@@ -3156,18 +3157,19 @@ def usb_look_machine(what, note, model="qemu-xhci"):
     machine = usb_disk_machine(f"x86-usb-report-{what}", model, note)
     machine["command"] = [a.replace("snapshot=on,file=" + usb_file(STICK), "file=" + usb_file(STICK))
                           if what in USB_LOOK_WRITTEN else a for a in machine["command"]]
-    if what == "refused":
+    if what in ("refused", "shared"):
         # The controller at 00:03.0 is one function of two, as the one of a
-        # laptop's chipset is: the kernel refuses it.
+        # laptop's chipset is. The other is a network card, which is held off,
+        # or a device of no known kind: then the kernel refuses both.
         machine["command"] = [a.replace(f"{model},id=usb,addr=3", f"{model},id=usb,addr=3.0,multifunction=on")
-                              for a in machine["command"]] + ["-device", "e1000,addr=3.1"]
+                              for a in machine["command"]] + ["-device", "e1000,addr=3.1" if what == "shared" else "edu,addr=3.1"]
     machine.update(runner=run_usb_look, what=what)
     return machine
 
 
 def usb_look_image(what, path):
     """The stick of a line, written to `path`."""
-    if what in ("gpt", "nec", "bad", "file", "hub", "refused", "short", "odd", "off"):
+    if what in ("gpt", "shared", "nec", "bad", "file", "hub", "refused", "short", "odd", "off"):
         disk = gpt_disk(fat32_volume(b"nacre" * 100, SECTORS - FIRST_LBA - GPT_ENTRY_SECTORS - 2))
     elif what == "floppy":
         disk = usb_volume({"SECRET.TXT": b"a name that no report has\n"})
@@ -3264,6 +3266,8 @@ def run_usb_look(machine, name, log, timeout):
                 "gpt": [blocks, "port 2: partition table: GPT, 1 partitions",
                         "port 2: FAT32 volume: a GPT partition", "port 2: read ", "KiB of the first 65536 KiB",
                         "0 errors", "read twice are the same", "firmware variable storage: ", " bytes free"],
+                "shared": [blocks, "USB controller 00:03.0 id 1b36:000d: handed out, confined; what shares its device "
+                                   "is switched off when it is claimed", "read twice are the same"],
                 "nec": [blocks, "id 1033:0194", "partition table: GPT, 1 partitions", "read twice are the same"],
                 "floppy": ["a disk of", "FAT32 volume: the whole disk, without a partition table",
                            "read twice are the same", "port 1: a disk of 2048 blocks of 512 bytes"],
@@ -3272,8 +3276,9 @@ def run_usb_look(machine, name, log, timeout):
                 "none": ["no stick and no other device is connected to this controller"],
                 "hub": ["a hub: hubs are not supported",
                         "no stick (no mass storage device) is connected to this controller"],
-                "refused": ["USB controller 00:03.0 id 1b36:000d: REFUSED by the kernel: it is one function of "
-                            "several in its device, which may reach each other (reason 4)",
+                "refused": ["USB controller 00:03.0 id 1b36:000d: REFUSED by the kernel: it shares its "
+                            "device with something that may not be switched off, or its path to the memory is "
+                            "not known to be safe (reason 13)",
                             "USB controller 00:04.0 id 1b36:000d: handed out, confined"],
                 "odd": ["the stick did not start", "no stick with a disk that can be read on this controller"],
                 "bad": [blocks, "reading failed: the stick reported an error in blocks", "1 errors",
@@ -3345,7 +3350,7 @@ def run_usb_look(machine, name, log, timeout):
 def usb_trace_machine(what, note):
     """Boots of the `usb-report` kernel, one after the other with the same boot
     stick and variable store (docs/design-usb.md 10.5)."""
-    machine = usb_disk_machine(f"x86-usb-trace-{what}", "qemu-xhci", note)
+    machine = usb_disk_machine(f"x86-usb-trace-{what}", "qemu-xhci", note, shared=what == "claim")
     machine.update(runner=run_usb_trace, what=what)
     return machine
 
@@ -3436,7 +3441,8 @@ def run_usb_trace(machine, name, log, timeout):
             expect("usbr: " not in text, "the boot after a stopped run ran USB again")
             files = reports()
             content = next(iter(files.values()), b"").decode("latin1")
-            stage = {"driver": "controller 00:03.0: starting its driver",
+            stage = {"claim": "the claim: the other functions of its group are about to be switched off",
+                     "driver": "controller 00:03.0: starting its driver",
                      "stick": "port 2: looking at the stick"}[what]
             wanted = ["THE LAST RUN DID NOT FINISH", f"this stage: {stage}", "revision ",
                       "pci usb-switches 0000:00:03.0: no legacy support capability",
@@ -3462,7 +3468,7 @@ def run_usb_trace(machine, name, log, timeout):
                 report = next(iter(reports().values()), b"")
                 expect(b"stage: " not in report and b"report: end" in report, "the report holds the stages")
                 # The trace is gone: the next start runs, and writes none.
-                text = one_boot("usbr: done")
+                text = one_boot("progress: record 2 stored")
                 expect("USBSTOPPED" not in text, "a run that ended left a trace")
                 expect([n[:9] for n in reports()] == ["USBREPORT"], f"files: {list(reports())}")
         stored = re.findall(r"^progress: record (\d+) stored, \d+ bytes, (\d+) in all, (\d+) ms", text, re.MULTILINE)
@@ -7213,10 +7219,12 @@ def main():
                   usb_look_machine("bad", "a stick with a sector that cannot be read"),
                   usb_look_machine("pull", "a stick pulled while it is read"),
                   usb_look_machine("file", "the report written to the boot stick at the next boot"),
+                  usb_look_machine("shared", "a controller that shares its device: the other function is held off"),
                   usb_look_machine("refused", "a controller the kernel refuses, said with its reason"),
                   usb_look_machine("odd", "a stick that cannot be served, said in the report"),
                   usb_look_machine("short", "a short report where the whole one does not fit"),
                   usb_look_machine("off", "usb=off in the boot options: no controller is taken"),
+                  usb_trace_machine("claim", "stopped in a claim of a shared device, as its other function goes off"),
                   usb_trace_machine("driver", "stopped as a driver starts: the next boot writes where"),
                   usb_trace_machine("stick", "stopped as a stick is read, then a stick that takes no file"),
                   usb_trace_machine("done", "a run that ends leaves no trace"),

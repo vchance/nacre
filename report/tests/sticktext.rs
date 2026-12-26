@@ -99,6 +99,16 @@ fn a_record_is_stored_at_each_stage_and_when_the_switches_are_read() {
 }
 
 #[test]
+fn switching_off_what_shares_a_device_is_a_stage() {
+    let got = records(&[
+        "[kernel] pci usb-switches 00:14.0: no legacy support capability",
+        "[kernel] pci 00:14.0: switching off the other functions of its group",
+    ]);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("about to be switched off") && got[0].contains("no legacy support"), "{got:?}");
+}
+
+#[test]
 fn a_refusal_is_no_stage_and_long_lines_keep_the_stage() {
     let refused = format!("[kernel] pci usb-switches REFUSED 00:14.0: USBLEGSUP 0x00010401 {}", "z".repeat(150));
     let got = records(&[&refused, &refused, &refused, "usbr: stage: port 1: looking"]);

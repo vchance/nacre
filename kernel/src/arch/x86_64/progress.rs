@@ -57,14 +57,6 @@ pub fn line(line: &[u8]) {
     let Ok(line) = core::str::from_utf8(line) else {
         return;
     };
-    if let Some(at) = STOP
-        && ON.load(Relaxed)
-        && line.contains(at)
-    {
-        let _ = writeln!(Console, "\nNACRE TEST: the machine is stopped here");
-        super::crash();
-        crate::arch::halt();
-    }
     if !ON.load(Relaxed) || BUSY.swap(true, Acquire) {
         return;
     }
@@ -77,6 +69,16 @@ pub fn line(line: &[u8]) {
         store(state, length);
     }
     BUSY.store(false, Release);
+    // After the record the line may have asked for: the machine stops in what
+    // the line announced.
+    if let Some(at) = STOP
+        && ON.load(Relaxed)
+        && line.contains(at)
+    {
+        let _ = writeln!(Console, "\nNACRE TEST: the machine is stopped here");
+        super::crash();
+        crate::arch::halt();
+    }
 }
 
 /// Stores the record, if there is room for it; says so if it is not.

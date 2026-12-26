@@ -150,10 +150,13 @@ impl Trace {
                 }
                 // The values are stored as soon as they are read: what the
                 // claim does next is the first that writes to the machine.
-                if !(kernel && line.contains("USBLEGSUP 0x") && !line.contains("REFUSED")) {
+                if line.contains("pci ") && line.contains(": switching off the other functions") {
+                    "the claim: the other functions of its group are about to be switched off"
+                } else if kernel && line.contains("USBLEGSUP 0x") && !line.contains("REFUSED") {
+                    "the claim, after the firmware's switches were read"
+                } else {
                     return None;
                 }
-                "the claim, after the firmware's switches were read"
             }
         };
         let mut out = Text { bytes: into, length: 0, cut: false };
