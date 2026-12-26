@@ -184,6 +184,9 @@ struct Controller {
     domain: u64,
     budget: u64,
     changed: u64,
+    /// The bytes its registers take.
+    #[cfg(feature = "usb-save")]
+    registers: usize,
 }
 
 fn start(boot: &Boot, function: u64, memory: u64, pages: usize) -> Result<Controller, &'static str> {
@@ -224,7 +227,14 @@ fn start(boot: &Boot, function: u64, memory: u64, pages: usize) -> Result<Contro
         give_back();
         return Err("could not ask to be told of xhci's end");
     }
-    Ok(Controller { xhci: Xhci { service, doorbell, bell, alive }, domain, budget, changed })
+    Ok(Controller {
+        xhci: Xhci { service, doorbell, bell, alive },
+        domain,
+        budget,
+        changed,
+        #[cfg(feature = "usb-save")]
+        registers: pages.saturating_mul(4096),
+    })
 }
 
 /// What one look keeps from controller to controller.
@@ -274,7 +284,7 @@ fn look(
         match claim_next(control, &mut from) {
             Ok(Some(controller)) => {
                 claimed += 1;
-                one(boot, controller, &mut look);
+                one(boot, control, controller, &mut look);
             }
             Ok(None) => break,
             // `claim_next` has named a controller it could not take.
@@ -292,11 +302,32 @@ fn look(
     Ok(())
 }
 
+/// Says what is switched off, for this boot, for the controller at `address`
+/// to be used.
+fn held_off(control: u64, address: u32) {
+    let mut index = 0;
+    while let Ok(Some(f)) = user::pci_info(control, index, 0) {
+        if f.address == address {
+            if let Ok(Some(group)) = user::pci_group(control, index)
+                && group.held_off != 0
+            {
+                for n in (0..8).filter(|n| group.held_off & 1 << n != 0) {
+                    let other = At(address & !7 | n);
+                    say!("controller {}: {other}, which shares its device, is switched off for this boot", At(address));
+                }
+            }
+            return;
+        }
+        index += 1;
+    }
+}
+
 /// Starts `xhci` on a controller, looks, and ends it again.
-fn one(boot: &Boot, controller: Claimed, look: &mut Look) {
+fn one(boot: &Boot, control: u64, controller: Claimed, look: &mut Look) {
     let Claimed { function, memory, pages, address } = controller;
     let at = At(address);
     say!("controller {at}: claimed, its registers take {} KiB", pages * 4);
+    held_off(control, address);
     say!("stage: controller {at}: starting its driver: the hand-off from the firmware, then its reset");
     let running = match start(boot, function, memory, pages) {
         Ok(running) => running,
@@ -342,7 +373,7 @@ fn finish(function: u64, at: &At, running: Controller) {
         Err(_) => say!("controller {at}: its DMA faults cannot be read"),
     }
     let _ = destroy(running.budget);
-    let Controller { xhci, domain, budget, changed } = running;
+    let Controller { xhci, domain, budget, changed, .. } = running;
     let Xhci { service, doorbell, bell, alive } = xhci;
     for slot in [domain, budget, changed, service, doorbell, bell, alive] {
         let _ = delete(slot);
@@ -413,7 +444,11 @@ fn settled(running: &Controller, deadline: u64) -> Result<Listed, &'static str> 
 
 /// Says what is on the controller's ports, and looks at each stick.
 fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'static str> {
-    let listed = settled(running, look.deadline)?;
+    let listed = settled(running, look.deadline);
+    // Asked whatever became of the list: they are of use then too.
+    #[cfg(feature = "usb-save")]
+    save::details(&running.xhci, running.registers);
+    let listed = listed?;
     let records = listed.records[..listed.count].iter().map(|&w| Record::from_words(w));
     if listed.busy != 0 {
         say!("still being looked at: port {}; what is on it is not in this report", listed.busy);

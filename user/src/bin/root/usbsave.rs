@@ -10,6 +10,9 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use nacre_report::{marked, not_saved, send, Identity, Marked, Marks, Same};
 
+use nacre_usb::about::About;
+use user::link::usb::{ABOUT, OK};
+
 use super::super::saver;
 use super::*;
 
@@ -45,7 +48,22 @@ pub(super) fn begin() {
     say!("nacre USB report, revision {REVISION}");
     say!("a look at the USB controllers and their sticks; nothing is written until it is over, and then only");
     say!("these lines, as a new file on the one stick that has NACRE.RPT in its root");
-    say!("the kernel's lines and the controller driver's are on the screen only: a program cannot read them");
+    say!("the kernel's lines are on the screen only: a program cannot read them. Of what a controller's driver");
+    say!("says, its details of the controller are here, and the rest (why it gave up, a port) on the screen only");
+}
+
+/// Asks a controller's driver for the controller's details and keeps the
+/// lines of them, which it has printed itself (10.7).
+pub(super) fn details(xhci: &Xhci, registers: usize) {
+    let answered = xhci.call3(ABOUT, [0; 3]);
+    let about = answered.ok().filter(|a| a.label == OK).and_then(|a| About::from_words(a.words, registers));
+    let Some(about) = about else {
+        say!("the controller's details: its driver gave none that can be");
+        return;
+    };
+    about.capability_lines(keep);
+    about.firmware_line(keep);
+    about.interrupt_line(keep);
 }
 
 pub(super) fn keep(line: core::fmt::Arguments<'_>) {

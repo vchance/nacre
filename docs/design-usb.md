@@ -970,8 +970,10 @@ marked stick's controller again, `usbdisk` with the client that may write, and `
 **A stick that could not be read for the mark** may be a second marked one, so nothing is written and the last line
 says that: a read that failed or ran out of time, a driver that did not start or did not answer, a block size that
 is not read, a disk that could not be opened, no time left for it. An empty drive and a stick that was taken out do
-not count. **Not counted either**, because no stick is seen there: a controller that is refused or had no time, a
-port that was still being looked at, a device past the list's end. **A marked stick put in after its controller was
+not count, but one taken out while it is being read does refuse. **Not counted either**, because no stick is seen
+there: a stick behind a hub, a controller that is refused or had no time, one whose driver did not start or ended
+before its list settled, a port that was still being looked at, a device past the list's end, a listed device the
+driver cannot bind. **A marked stick put in after its controller was
 looked at does not count and is not written.**
 
 **The same stick.** Between the look and the save the controller's driver is ended, so a stick can be exchanged
@@ -979,14 +981,17 @@ unseen. The look keeps of the marked stick its number of blocks, its block size 
 of the marked volume's boot sector (the volume's serial number is in there; it is only compared, never printed).
 The new driver's disk is read again, by the root task with a badge that reads only, deleted before `usbfat` is
 started; different or unreadable, nothing is written. Two sticks that are copies in all of these are not told
-apart. The root task's read session stays in `usbdisk` until it ends; nothing can call on it.
+apart; two new sticks of one make may be byte-equal until one is formatted. The root task's read session stays in `usbdisk` until it ends; nothing can call on it.
 
 **What the file holds.** The look's own lines, without stage lines, and `report: end`; at most 32 KiB. A line
 that does not fit is left out, which the file says and, after `SAVED`, the last line too; room for `report: end`
 is kept. **The
-kernel's lines and the controller driver's** (the hand-off, the registers' values, the firmware's switches) **are on
-the screen only**: a program cannot read them, and nothing was added to let it. The file says so. It names no serial
-number, label or file of a stick.
+controller's details** (xHCI version, ports, slots, scratchpads, context size, Legacy Support, the firmware's
+hand-off and its time, message interrupt or timer) are asked of its driver with `ABOUT`, which only the root task's
+badge may send: numbers in one message's four words, checked as input from a driver that is not trusted, and said
+in the driver's own words (`nacre_usb::about`). **The kernel's lines, and what else the driver says** (why it gave
+up, a port it could not list), **are on the screen only**: a program cannot read the kernel's, and nothing was added
+to let it. The file says so. It names no serial number, label or file of a stick.
 
 **The end.** The last line begins `SAVED` (with the name), `NOT SAVED` or `NOT CONFIRMED SAVED` (the stick may hold
 it: no answer, a stick that failed or was pulled while written, a read-back that differs), with the reason in words;

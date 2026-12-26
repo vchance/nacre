@@ -431,6 +431,11 @@ fn follow_x2apic() {
     if X2APIC.load(Relaxed) {
         let apic = read_msr(0x1b);
         if apic & 1 << 10 == 0 {
+            // From a disabled APIC only by way of xAPIC mode (SDM, "x2APIC
+            // State Transitions").
+            if apic & 1 << 11 == 0 {
+                write_msr(0x1b, apic | 1 << 11);
+            }
             write_msr(0x1b, apic | 1 << 11 | 1 << 10);
         }
     }
@@ -488,7 +493,6 @@ pub fn wake_others(page: usize) {
     }
 }
 
-/// The APIC ID of the core this runs on.
 /// Core 0, before it wakes cores whose IDs need more than 8 bits: the APIC
 /// goes into x2APIC mode, if it has one, and every core after does the same
 /// (`start_core`).
@@ -498,7 +502,10 @@ pub fn enable_x2apic() {
         write_msr(0x1b, read_msr(0x1b) | 1 << 11 | 1 << 10);
         X2APIC.store(true, Relaxed);
         // The flat ID set in xAPIC mode is gone: the LDR is now the processor's.
-        set_logical(super::core_id());
+        let core = super::core_id();
+        set_logical(core);
+        // And the ID is all 32 bits, not the 8 that `start_core` read.
+        local::of(core).apic_id.store(apic_id(), Relaxed);
     }
 }
 
@@ -508,6 +515,7 @@ pub fn x2apic_modes() -> (bool, bool) {
     (X2APIC.load(Relaxed), read_msr(0x1b) & 1 << 10 != 0)
 }
 
+/// The APIC ID of the core this runs on.
 pub fn boot_apic_id() -> u32 {
     apic_id()
 }
