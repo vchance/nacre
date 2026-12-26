@@ -1,5 +1,5 @@
 //! What a kernel that looks at sticks and saves what it saw decides
-//! (`docs/design-usb.md` 10.6): whether a stick is marked, which stick the
+//! (`docs/design-usb.md` 10.7): whether a stick is marked, which stick the
 //! report goes to, how the report is put together, and the last line.
 
 use core::fmt::{self, Write};

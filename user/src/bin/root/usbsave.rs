@@ -1,4 +1,4 @@
-//! The kernel `usb-save` (`docs/design-usb.md` 10.6): the look of `usblook.rs`
+//! The kernel `usb-save` (`docs/design-usb.md` 10.7): the look of `usblook.rs`
 //! keeps its lines, and when it is over they are saved, through `usbfat`, as a
 //! new file on the one stick that has `NACRE.RPT` in its root. Nothing is
 //! written before that, no firmware variable at all, and nothing restarts.

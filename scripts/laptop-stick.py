@@ -34,7 +34,7 @@ It leaves target/laptop/usbreport-<rev>/EFI and
 target/laptop/nacre-usbreport-<rev>.img.
 
 With --usb-save the kernel is REVISION's `usb-save` build (docs/design-usb.md
-10.6). THIS STICK'S KERNEL WRITES TO A USB STICK: it looks as --usb-report does,
+10.7). THIS STICK'S KERNEL WRITES TO A USB STICK: it looks as --usb-report does,
 then saves what it saw as a new file on the one stick that has an empty file
 NACRE.RPT in its root. It writes no firmware variable and does not restart. It
 leaves target/laptop/usbsave-<rev>/EFI and target/laptop/nacre-usbsave-<rev>.img.

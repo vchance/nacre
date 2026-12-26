@@ -1,7 +1,7 @@
 # Handing out devices behind root ports that share a device
 
-Status, 2026-12-25: **P2 is built. The pure part of P1 is built** (`iommu::ports`),
-and the kernel does not use it yet (6.5). P3 and P4 are not built. It takes the place of the half of stage
+Status, 2026-12-25: **P1 and P2 are built** (`iommu::ports` and the kernel's part,
+6.5); no real hardware has run P1. P3 and P4 are not built. It takes the place of the half of stage
 G6 of `docs/design-shared-groups.md` that is about ports.
 
 The question: Nacre refuses every device behind a PCIe root port that is one of
@@ -408,7 +408,7 @@ And, new, for a **lone** port without ACS that has an endpoint behind it:
     pci 0000:00:1d.0: no ACS: nothing shows that 05:00.0 cannot reach devices
       behind other root ports
 
-### 6.5 As built, and what the kernel part has to do
+### 6.5 As built
 
 In `iommu/src/ports.rs`: `Device` (a port device and its `State`: free, open, refused,
 marked), `verdict`, `claim`, `attach`, `context_buses`. Where it differs from the above:
@@ -420,9 +420,17 @@ marked), `verdict`, `claim`, `attach`, `context_buses`. Where it differs from th
 | 6.2, a change after a claim | a change of a **port** (IDs, class, header, buses, BARs, ROM, ACS, bus mastering, a function come or gone) marks the device. A change of a **function**, or of whether its own port forwards, refuses that port alone | what is behind a port that isolates cannot hurt the others, which is why it is not compared |
 | 6.2, first claim | a changed port, or any failure once something is written, refuses the whole device (`PORT_REFUSED`). A function that does not read as at boot, seen before the first write, refuses its port alone and the device stays free | a dead card claimed first must not take the disk with it |
 | 4.1 row 6 | a closed sibling with a function on its secondary bus that the walk did not list is refused. On deeper buses unlisted functions are not asked | |
-| 6.4, the report | the port devices are **not** in the hardware report | still to do; decision 3 waits for it |
+| 6.4, the report | the hardware report has a section for each port device: what the rule makes of its ports, each function's command, buses, BARs, ROM, ACS words and slot bit, and what the rule says of each endpoint | |
+| 6.2, the cut | the functions of a marked device are cut off one by one, as G2's are (`pci_cut`): under the lock of the call that saw the change, not of the one hold of `STATE` | the core detaches; the lock over all calls is held throughout |
 
-For the kernel:
+The kernel's part (`kernel/src/arch/x86_64/iommu.rs`): `ports::decide` is the one
+place that says which rule a function is under; it asks `ports` only where today's
+rule answers `SHARED_PORT`, and keeps that answer for a second function behind the
+port or in the device. `PCI_INFO` may measure a function behind such a port before
+it is claimed, as it does behind a lone port; only the function's own registers are
+written.
+
+How it was asked of the kernel:
 
 - **One `Device` for each port device** with an endpoint behind one of its ports, read
   at boot after the walk (`Device::read` writes nothing). At most 16. Beyond that, pass
@@ -509,6 +517,25 @@ So QEMU can show that the kernel sets and reads the registers and that both devi
 work. **It cannot show that they isolate**: a test that "the neighbour was not reached"
 would pass because of the IOMMU alone. `pcie-root-port` lists no option to leave ACS
 out, so the weak case and a sibling without ACS are host tests.
+
+**As built.** QEMU's `pcie-root-port` has a BAR, for its own message interrupts,
+and no option takes it away, so row 5 refuses every device behind one (that is what
+`x86-nvme-rootport`'s second port shows). The lines below run test builds
+(feature `qemu-port-bars-test`) that clear that BAR, of `1b36:000c` only, before
+the port devices are read. `ioh3420` has no BAR and no ACS, and stands for a
+sibling without ACS.
+
+| Line | What |
+|---|---|
+| `x86-ports` | two `virtio-rng` behind two of four sibling ports, one without ACS: both claimed and attached, the registers read from outside |
+| `x86-ports-changed` | the same; a port is changed from outside between the claims: the first is cut off |
+| `x86-ports-refused` | two functions behind a port, a hot-plug slot, a port without ACS |
+| `x86-ports-off` | `shared-groups=off` |
+| `x86-ports-shell-net` | the shell's disk and card behind sibling ports, both in use |
+| `x86-ports-restart` | the same, the network driver ended and started again |
+| `x86-ports-nvme` | the NVMe drive behind a port of a shared device, written |
+
+The lines as planned were:
 
 | Line | Topology |
 |---|---|

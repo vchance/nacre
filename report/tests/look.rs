@@ -1,4 +1,4 @@
-//! What the kernel `usb-save` decides (`docs/design-usb.md` 10.6).
+//! What the kernel `usb-save` decides (`docs/design-usb.md` 10.7).
 
 use nacre_report::{keep, not_saved, Marks, Marked, NotChosen, Status, CUT};
 

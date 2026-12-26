@@ -15,6 +15,7 @@ use pci::{
 
 use crate::config::Config;
 use crate::dmar::{Cover, Dmar, Scope, ScopeKind, UNITS};
+use crate::ports::{self, Decision, Device};
 use crate::rule::{self, Layout, Machine, Port, Tree, Verdict};
 use crate::share::{self, Answer};
 use crate::vtd::{Caps, Refusal};
@@ -213,7 +214,7 @@ pub fn write<C: ConfigRead>(out: &mut impl Write, input: &Input<C>) -> fmt::Resu
         config: input.config,
         complete: count + more <= input.functions_kept,
     };
-    let verdict = |f: &Found| rule::verdict(&f.function, machine(), &Config::NONE, &seen);
+    let verdict = |f: &Found| verdict(input.config, &seen, machine(), &f.function);
 
     summary(out, input, &found, &driven, &left, &verdict, &bridge)?;
 
@@ -380,7 +381,94 @@ pub fn write<C: ConfigRead>(out: &mut impl Write, input: &Input<C>) -> fmt::Resu
         }
     }
     groups(out, input, &found, &machine, &seen)?;
+    port_devices(out, input, &found, &machine, &seen)?;
     writeln!(out, "report: end")
+}
+
+/// What the kernel's rules say of `function` with no options
+/// (`ports::decide`), as a verdict: behind a root port that shares its device
+/// the ports are asked. Shared groups are told apart in [`groups`].
+fn verdict<C: ConfigRead>(config: &C, seen: &Seen<C>, machine: Machine, function: &Function) -> Verdict {
+    let device = ports::shared_port(function, seen).and_then(|port| Device::read(config, seen, port));
+    let free = share::State::Free;
+    match ports::decide(function, machine, &Config::NONE, seen, None, free, device.as_ref()) {
+        Decision::Port(ports::Answer::Out { unit, weaker }) => Verdict::Confined { unit, weaker },
+        Decision::Port(ports::Answer::Refused(ports::Refusal::Rule(why))) => Verdict::Refused(why),
+        _ => rule::verdict(function, machine, &Config::NONE, seen),
+    }
+}
+
+/// Each device of root ports with an endpoint behind it
+/// (`docs/design-shared-ports.md`): what the rule makes of the ports, what each
+/// function of the device holds, and what the rule says of each endpoint.
+fn port_devices<'a, C: ConfigRead>(
+    out: &mut impl Write,
+    input: &Input<C>,
+    found: &[Option<Found>],
+    machine: &impl Fn() -> Machine<'a>,
+    seen: &Seen<C>,
+) -> fmt::Result {
+    let device_of = |at: Address| (at.bus(), at.device());
+    let shared = || {
+        found.iter().flatten().filter_map(|f| Some((f.function, ports::shared_port(&f.function, seen)?)))
+    };
+    let mut any = false;
+    for (n, (_, port)) in shared().enumerate() {
+        // Once for each device: at the first endpoint behind it.
+        if shared().take(n).any(|(_, other)| device_of(other) == device_of(port)) {
+            continue;
+        }
+        let Some(device) = Device::read(input.config, seen, port) else {
+            continue;
+        };
+        if !any {
+            writeln!(out, "\n== root ports of one device ==")?;
+            any = true;
+        }
+        writeln!(out, "{:02x}:{:02x}: {device}", port.bus(), port.device())?;
+        for number in 0..8 {
+            let Some(at) = Address::new(port.segment(), port.bus(), port.device(), number) else {
+                continue;
+            };
+            if input.config.read(at, 0) == u32::MAX {
+                continue;
+            }
+            writeln!(
+                out,
+                "  {} id {:#010x}, command {:#06x}, buses {:#08x}, BARs {:#010x} {:#010x}, ROM {:#010x}",
+                At(at),
+                input.config.read(at, 0),
+                input.config.read(at, 4) & 0xffff,
+                input.config.read(at, 0x18) & 0x00ff_ffff,
+                input.config.read(at, 0x10),
+                input.config.read(at, 0x14),
+                input.config.read(at, 0x38),
+            )?;
+            let Some(listed) = found.iter().flatten().find(|f| f.function.address == at) else {
+                writeln!(out, "    not listed")?;
+                continue;
+            };
+            let function = &listed.function;
+            writeln!(out, "    slot Hot-Plug Capable: {}", yes(rule::port(input.config, function).hot_plug))?;
+            match extended_capabilities(input.config, function).find(|cap| cap.id == ACS) {
+                Some(cap) if cap.offset <= 0xff4 => writeln!(
+                    out,
+                    "    ACS at {:#05x}: words {:#010x} {:#010x}",
+                    cap.offset,
+                    input.config.read(at, cap.offset + 4),
+                    input.config.read(at, cap.offset + 8),
+                )?,
+                _ => writeln!(out, "    ACS: none")?,
+            }
+        }
+        for (function, _) in shared().filter(|(_, other)| device_of(*other) == device_of(port)) {
+            match verdict(input.config, seen, machine(), &function) {
+                Verdict::Refused(why) => writeln!(out, "  {}: not handed out: {why:?}", At(function.address))?,
+                _ => writeln!(out, "  {}: may be handed out", At(function.address))?,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Each isolation group of more than one function

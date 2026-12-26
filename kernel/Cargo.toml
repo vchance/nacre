@@ -44,6 +44,10 @@ shell-usb = ["shell"]
 # Test only: `shell-usb` whose `usbkbd` ends on F12 and hangs on F11. Never in
 # a kernel that is used.
 shell-usb-crash = ["shell-usb"]
+# Test only: clears the BAR of QEMU's root ports (`1b36:000c`), which the rule
+# of ports that share a device refuses (docs/design-shared-ports.md 7.3; matrix
+# lines `x86-ports*`). Nothing else is written, and no real port has those IDs.
+qemu-port-bars-test = []
 # Panic on cores 1 and 2 at once, to see that one report is made and stays.
 ap-panic-test = []
 # Trigger faults at boot to exercise the handler.
@@ -117,7 +121,7 @@ hw-report = []
 usb-write = []
 # The `usb` + `usb-write` kernel that looks at the sticks as `usb-report` does
 # and then saves what it said, through `usbfat`, to the one stick that has
-# NACRE.RPT in its root (docs/design-usb.md 10.6; matrix lines
+# NACRE.RPT in its root (docs/design-usb.md 10.7; matrix lines
 # `x86-usb-save-*`). It writes no firmware variable and does not restart.
 usb-save = ["usb", "usb-write"]
 # The `usb` + `usb-write` kernel whose root task writes the stick, for matrix

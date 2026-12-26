@@ -596,7 +596,9 @@ shared. As built:
   nothing. Of class `0c03` only an xHCI may be held off at all.
 - **Nothing measures a USB controller before its claim**: `PCI_INFO` with a
   `which` other than zero gives nothing for class `0c03`, since measuring
-  writes it.
+  writes it. Before a claim it measures only a virtio endpoint that may be
+  handed out: measuring turns decoding off and writes the BARs, which must not
+  happen to a port with drivers running behind it.
 - **A driver restart claims nothing again** (`root` keeps the capability, and a
   released function is spent), so the registers are asked once, at the one
   claim. A claim that failed after the kernel's part (`NO_MEMORY`) may be made
@@ -621,6 +623,18 @@ shared. As built:
 `usbdisk` alone, `usbdisk` holds no device and no DMA space, and the only write
 it can be built with is to the volume holding the report
 (`docs/design-usb.md` 10.2).
+
+### 11.11 Root ports that share a device (built 2026-12-25)
+
+`docs/design-shared-ports.md` has the rule and the reasons. As built: a
+function behind a root port that is one of several functions of a device is
+handed out, `CONFINED`, if its port redirects (ACS) and every other port of
+the device redirects or can have bus mastering turned off. The claim sets the
+ports and reads them back under one hold of the lock, and each attach reads
+them again; a port that changed after a claim cuts off every function claimed
+behind the device (`GROUP_CHANGED`). `shared-groups=off` gives the old answer
+and writes no port. A card of several functions behind such a port stays
+`SHARED_PORT`.
 
 ## 12. Stage 1 as built (2026-12-15)
 

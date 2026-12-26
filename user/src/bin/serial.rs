@@ -574,6 +574,148 @@ mod shared {
     }
 }
 
+/// Two devices behind root ports that are functions of one device
+/// (`docs/design-shared-ports.md`), on the machines of the matrix that have
+/// them: a `virtio-rng-pci` behind each of two ports, which nothing drives.
+/// Both are claimed and attached. Between the two claims the test may change a
+/// port from outside, and then the first is cut off.
+#[cfg(target_arch = "x86_64")]
+mod ports {
+    use abi::dma::{quality, reason};
+    use user::{
+        BUDGET, Error, PciFunction, allocate, clock, create_notification, dma_attach, dma_create, dma_info,
+        dma_map, pci_claim, pci_info, println, wait_until,
+    };
+
+    /// A device address no BAR of the test machines is at.
+    const ELSEWHERE: u64 = 0x10_0000;
+    /// How long the test is given to change a port.
+    const WATCH_NS: u64 = 4_000_000_000;
+
+    /// The function at `address`.
+    fn at(control: u64, address: u32) -> Result<PciFunction, Error> {
+        let mut index = 0;
+        while let Some(function) = pci_info(control, index, 0)? {
+            if function.address == address {
+                return Ok(function);
+            }
+            index += 1;
+        }
+        Err(Error::Invalid)
+    }
+
+    /// Claims a USB controller behind a root port, if there is one: the claim
+    /// reads its firmware's switches before the ports are written. It is held
+    /// until this program ends.
+    fn controller(control: u64) -> Result<(), Error> {
+        let mut index = 0;
+        while let Some(function) = pci_info(control, index, 0)? {
+            let behind = function.address >> 8 & 0xff != 0 && function.quality & quality::CONFINED != 0;
+            if behind && function.class == 0x0c_0330 {
+                pci_claim(control, function.address)?;
+                println!("ports: a USB controller behind a port claimed");
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    pub fn run(control: u64) -> Result<(), Error> {
+        let (mut test_machine, mut behind, mut found) = (false, [0; 2], 0);
+        // A virtio-rng on the root bus says which of the two orders is tried.
+        let mut claim_both = false;
+        let mut index = 0;
+        while let Some(function) = pci_info(control, index, 0)? {
+            test_machine |= (function.vendor, function.device) == (0x1234, 0x11e8);
+            let rng = (function.vendor, function.device) == (0x1af4, 0x1044);
+            if rng && function.address >> 8 & 0xff != 0 && function.quality & quality::CONFINED != 0 && found < 2 {
+                behind[found] = function.address;
+                found += 1;
+            }
+            claim_both |= rng && function.address >> 8 & 0xff == 0;
+            index += 1;
+        }
+        if test_machine {
+            controller(control)?;
+        }
+        if !test_machine || found < 2 {
+            return Ok(());
+        }
+        let [first, second] = behind;
+        // Asks for the virtio regions of every function there is, as a driver
+        // looking for its own does: the line's trace shows what was written.
+        println!("ports: sweep begins");
+        let mut index = 0;
+        while pci_info(control, index, 0)?.is_some() {
+            user::pci_virtio(control, index, 1)?;
+            index += 1;
+        }
+        println!("ports: sweep ends: {index} functions");
+        let (held, mark) = pci_claim(control, first)?;
+        if mark & quality::SHARED != 0 {
+            println!("ports: WRONG, the mark is {mark:#x}");
+        }
+        let memory = allocate(1)?;
+        let space = dma_create(BUDGET)?;
+        dma_map(space, memory, ELSEWHERE, true)?;
+        dma_attach(space, held)?;
+        let both = match claim_both {
+            false => None,
+            true => {
+                let (other, _) = pci_claim(control, second)?;
+                let space = dma_create(BUDGET)?;
+                dma_map(space, memory, ELSEWHERE, true)?;
+                Some((other, space))
+            }
+        };
+        println!("ports: attached; watching");
+        let never = create_notification(BUDGET)?;
+        let _ = wait_until(never, u64::MAX, clock() + WATCH_NS);
+        if let Some((other, space2)) = both {
+            // Both were claimed before the port changed: the attach finds it.
+            if dma_attach(space2, other) != Err(Error::NotPermitted)
+                || dma_info(held)?.0 & quality::ATTACHED != 0
+                || dma_attach(space, held) != Err(Error::NotPermitted)
+                || at(control, first)?.reason != reason::GROUP_CHANGED
+                || at(control, second)?.reason != reason::GROUP_CHANGED
+            {
+                println!("ports: WRONG, an attach after a port changed did not cut both off");
+            } else {
+                println!("ports: a port changed before the second attach: both are cut off");
+            }
+            return Ok(());
+        }
+        match pci_claim(control, second) {
+            Ok((other, _)) => {
+                let space = dma_create(BUDGET)?;
+                dma_map(space, memory, ELSEWHERE, true)?;
+                dma_attach(space, other)?;
+                let both = [held, other].map(|device| dma_info(device).map(|info| info.0 & quality::ATTACHED != 0));
+                if both != [Ok(true), Ok(true)] {
+                    println!("ports: WRONG, one claim took the other's attachment");
+                }
+                println!("ports: both claimed and attached, each behind its own port");
+            }
+            Err(Error::NotPermitted) => {
+                let attached = dma_info(held)?.0 & quality::ATTACHED != 0;
+                if attached
+                    || dma_attach(space, held) != Err(Error::NotPermitted)
+                    || at(control, first)?.reason != reason::GROUP_CHANGED
+                    || at(control, second)?.reason != reason::GROUP_CHANGED
+                {
+                    println!("ports: WRONG, the driver was not cut off");
+                } else {
+                    println!("ports: a port changed: the driver is cut off, and nothing behind its device is handed out");
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        // Both are held to the end: a released function is spent, and no port
+        // is opened again.
+        Ok(())
+    }
+}
+
 fn main(_: usize) {
     #[cfg(target_arch = "x86_64")]
     if let Err(error) = dma::run(CONTROL) {
@@ -582,6 +724,10 @@ fn main(_: usize) {
     #[cfg(target_arch = "x86_64")]
     if let Err(error) = shared::run(CONTROL) {
         println!("shared: WRONG, {error:?}");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Err(error) = ports::run(CONTROL) {
+        println!("ports: WRONG, {error:?}");
     }
     if let Err(error) = run() {
         println!("serial: WRONG, {error:?}");

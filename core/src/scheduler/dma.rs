@@ -345,6 +345,8 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::NOT_PERMITTED);
         }
         if !H::pci_unchanged(held.address) {
+            // What it rests on may hold others up too.
+            self.cut_marked();
             let a = held.address;
             self.s.log(format_args!(
                 "pci {:04x}:{:02x}:{:02x}.{}: attach refused: it or its root port changed since the claim",

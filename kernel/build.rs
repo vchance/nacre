@@ -87,7 +87,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if env::var_os("CARGO_FEATURE_USB_REPORT").is_some() {
         features.extend(["--features", "usb-report"]);
     }
-    // The same look, saved to a marked stick (10.6).
+    // The same look, saved to a marked stick (10.7).
     println!("cargo:rerun-if-env-changed=NACRE_USB_SAVE_REV");
     if env::var_os("CARGO_FEATURE_USB_SAVE").is_some() {
         features.extend(["--features", "usb-save"]);
