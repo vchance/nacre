@@ -35,7 +35,7 @@ use nacre_usb::about::{About, Firmware, Ports};
 use nacre_usb::Speed;
 use nacre_xhci::{
     halt, hand_off, probe, reset, start, Bus, BusEvent, Caps, DeviceId, DeviceInfo, Failed, HandOff, Hw, Reset, Store,
-    BUS_MEMORY_BYTES, MAX_DEVICES, PAGE_BYTES,
+    BUS_MEMORY_BYTES, EMPTY_NS, MAX_DEVICES, PAGE_BYTES,
 };
 use user::link::usb::{
     doorbell_bit, unmapped_bit, verdict, At, Record, ATTACH, BAD, BAR, BELL, BIND, BIT_CALL, BIT_INTERRUPT, CHANGED, END,
@@ -55,6 +55,10 @@ mod sessions;
 use sessions::Sessions;
 
 user::program!(main);
+
+// Ports turned off before the first look stay so: that look comes before an
+// empty one of them may be taken up again.
+const _: () = assert!(NAME_NET_NS < EMPTY_NS);
 
 /// A line for the report of the kernel `usb-report`, which keeps those that
 /// begin with `usbr: `; nothing in any other kernel.

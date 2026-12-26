@@ -303,7 +303,7 @@ pub mod usb {
     /// that the adapter is not listed before its port is known.
     pub const NET_FOLLOWS: u64 = 1 << 34;
     /// See [`NET_FOLLOWS`].
-    pub const NAME_NET_NS: u64 = 5_000_000_000;
+    pub const NAME_NET_NS: u64 = 2_000_000_000;
     /// `NAME_NET`, unbadged: word 0 is the port path whose network adapter
     /// the owner named (`usb-net=`), as [`PortPath::word`]; 0 for none.
     /// `OK`; `BAD` for no path, and for a call that is not awaited: the

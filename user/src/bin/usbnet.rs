@@ -239,6 +239,21 @@ impl Io for Session {
     fn fill(&mut self, slot: usize, bytes: &[u8]) {
         to_pool(slot * SLOT_BYTES, bytes);
     }
+
+    fn answer(&mut self) -> Option<(u64, How, usize)> {
+        let done = self.next()?;
+        let how = match done.flags {
+            status::OK => How::Ok,
+            status::CANCELLED | status::TIMEOUT => How::Cut,
+            status::GONE | status::LOST => How::Gone,
+            _ => How::Failed,
+        };
+        Some((done.tag, how, done.length as usize))
+    }
+
+    fn gone(&self) -> bool {
+        self.gone
+    }
 }
 
 /// The stack's side of one round.
@@ -292,6 +307,8 @@ struct Driver<'a, 'b> {
     ring_region: Region,
     note: u64,
     alive_at: u64,
+    #[cfg(feature = "net-crash-test")]
+    alarm: user::crashtest::Alarm,
 }
 
 fn over(end: End) -> Stop {
@@ -312,20 +329,9 @@ impl Driver<'_, '_> {
     fn turn(&mut self) -> Result<bool, End> {
         let mut any = false;
         for _ in 0..PER_PASS {
-            let session = &mut self.engine.adapter().pipe().pipe;
-            let Some(done) = session.next() else {
-                if session.gone {
-                    return Err(End::Removed);
-                }
+            if !self.engine.take()? {
                 break;
-            };
-            let how = match done.flags {
-                status::OK => How::Ok,
-                status::CANCELLED | status::TIMEOUT => How::Cut,
-                status::GONE | status::LOST => How::Gone,
-                _ => How::Failed,
-            };
-            self.engine.done(done.tag, how, done.length as usize)?;
+            }
             any = true;
         }
         any |= self.engine.pump(&mut self.peer)?;
@@ -392,6 +398,8 @@ impl Served for Driver<'_, '_> {
                     tx_header(&header).map_err(Stop::Stack)?;
                     self.peer.tx_tag[usize::from(id)] = d.tag;
                 }
+                #[cfg(feature = "net-crash-test")]
+                user::link::vnet::TEST_CRASH => self.alarm.set("usbnet", d.inline[0]),
                 _ => return Err(Stop::Stack(Misuse::Opcode)),
             }
             any = true;
@@ -441,6 +449,11 @@ impl Served for Driver<'_, '_> {
     }
 
     fn interrupted(&mut self) {}
+
+    #[cfg(feature = "net-crash-test")]
+    fn alarm(&mut self) -> &mut user::crashtest::Alarm {
+        &mut self.alarm
+    }
 }
 
 enum Refused {
@@ -526,10 +539,25 @@ fn serve(engine: &mut Engine<'_, Bounded<Session>>, note: u64) -> Result<(), &'s
             turn_down("usbnet", "its ring is not a ring", answer, &lent);
             continue;
         };
-        engine.attach().map_err(|_| "the adapter left")?;
+        if let Err(end) = engine.attach() {
+            let why = match end {
+                End::Removed => "the adapter left",
+                End::Failed => "the adapter is given up",
+            };
+            turn_down("usbnet", why, answer, &lent);
+            return Err(why);
+        }
         let peer =
             Peer { server, pools: Pools::new(Some(rx), Some(tx)), rx_tag: [0; 256], tx_tag: [0; 256], broken: false };
-        let mut driver = Driver { engine: &mut *engine, peer, ring_region: region, note, alive_at: 0 };
+        let mut driver = Driver {
+            engine: &mut *engine,
+            peer,
+            ring_region: region,
+            note,
+            alive_at: 0,
+            #[cfg(feature = "net-crash-test")]
+            alarm: Default::default(),
+        };
         driver.engine.backlog().link();
         let outcome = match driver.flush() {
             Ok(()) => {

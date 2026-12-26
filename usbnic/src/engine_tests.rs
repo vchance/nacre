@@ -4,7 +4,7 @@
 use nacre_usb::request::Setup;
 use nacre_virtio::net::{BUFFER, Event, HEADER, Misuse};
 use std::boxed::Box;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::vec;
 use std::vec::Vec;
 
@@ -21,6 +21,8 @@ struct Session {
     fake: Fake,
     /// Posted and not answered, in order.
     out: Vec<(u64, Post)>,
+    /// Answered in the session's ring and not taken yet.
+    answers: VecDeque<(u64, How, usize)>,
     tag: u64,
     /// What the pool the controller writes holds.
     slots: Vec<Vec<u8>>,
@@ -61,6 +63,12 @@ impl Io for Session {
     fn fill(&mut self, _slot: usize, bytes: &[u8]) {
         self.sent.push(bytes.to_vec());
     }
+    fn answer(&mut self) -> Option<(u64, How, usize)> {
+        self.answers.pop_front()
+    }
+    fn gone(&self) -> bool {
+        self.gone
+    }
 }
 
 #[derive(Default)]
@@ -96,6 +104,7 @@ fn adapter(shape: Shape) -> Adapter<Bounded<Session>> {
     let session = Session {
         fake,
         out: Vec::new(),
+        answers: VecDeque::new(),
         tag: 0,
         slots: vec![vec![0; SLOT_BYTES]; RECEIVE_SLOTS],
         packet: Vec::new(),
@@ -147,6 +156,16 @@ impl Rig {
         let (tag, post) = out.remove(at);
         self.engine.done(tag, how, bytes)?;
         Ok(post)
+    }
+
+    /// The oldest receive's answer, with `bytes`, comes into the ring.
+    fn complete(&mut self, bytes: &[u8]) {
+        let session = self.session();
+        let at = session.out.iter().position(|(_, p)| receives(p)).expect("a receive is posted");
+        let (tag, post) = session.out.remove(at);
+        let Post::Receive { slot, .. } = post else { unreachable!() };
+        session.slots[slot][..bytes.len()].copy_from_slice(bytes);
+        session.answers.push_back((tag, How::Ok, bytes.len()));
     }
 
     /// The oldest receive brings `bytes`.
@@ -466,11 +485,63 @@ fn a_new_stack_gets_nothing_old() {
     rig.rx_post(0);
     rig.engine.detach();
     rig.arrive(&frame(60, 1));
+    // And one whose answer nobody has taken: the program takes none while it
+    // waits for a stack.
+    rig.complete(&frame(60, 2));
     rig.engine.attach().unwrap();
     assert_eq!(rig.count(receives), RECEIVE_SLOTS);
     rig.rx_post(0);
+    while rig.engine.take().unwrap() {}
     rig.pump();
-    assert!(rig.net.got.is_empty());
+    assert!(rig.net.got.is_empty(), "{:?}", rig.net.got);
+}
+
+#[test]
+fn a_session_that_is_gone_ends_the_engine_after_its_answers() {
+    let mut rig = rig(ECM);
+    rig.rx_post(0);
+    rig.complete(&frame(60, 1));
+    rig.session().gone = true;
+    // The answer that had come is taken first, then the end is seen.
+    assert_eq!(rig.engine.take(), Ok(true));
+    assert_eq!(rig.engine.take(), Err(End::Removed));
+    let mut rig = self::rig(ECM);
+    assert_eq!(rig.engine.take(), Ok(false));
+    rig.session().gone = true;
+    assert_eq!(rig.engine.take(), Err(End::Removed));
+}
+
+#[test]
+fn a_send_cut_part_way_is_recovered() {
+    let cancels = |p: &Post| matches!(p, Post::Cancel { .. });
+    // Nothing of it: there may only be no cable. All of it: it was sent.
+    let whole = |rig: &mut Rig| rig.session().out.iter().find_map(|(_, p)| match p {
+        Post::Send { length, .. } => Some(*length),
+        _ => None,
+    });
+    for shape in [ECM, NCM] {
+        for part in [false, true] {
+            let mut rig = rig(shape);
+            rig.send(0, frame(1000, 1));
+            rig.pump();
+            let length = whole(&mut rig).expect("posted");
+            let moved = if part { [1, length - 1] } else { [0, length] };
+            rig.answer(sends, How::Cut, moved[0]).unwrap();
+            rig.send(1, frame(1000, 2));
+            rig.pump();
+            assert_eq!(rig.count(cancels), usize::from(part), "moved {}", moved[0]);
+            if !part {
+                rig.answer(sends, How::Cut, moved[1]).unwrap();
+                assert_eq!(rig.count(cancels), 0, "moved {}", moved[1]);
+                continue;
+            }
+            let mut rig = self::rig(shape);
+            rig.send(0, frame(1000, 1));
+            rig.pump();
+            rig.answer(sends, How::Cut, moved[1]).unwrap();
+            assert_eq!(rig.count(cancels), 1, "moved {}", moved[1]);
+        }
+    }
 }
 
 #[test]

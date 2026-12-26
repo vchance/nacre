@@ -1835,6 +1835,119 @@ fn a_mute_device_is_said_to_be_listed_while_another_waits() {
     assert_eq!(rig.bus.listing_port(), None, "{:?}", rig.events);
 }
 
+#[test]
+fn ports_turned_off_while_the_first_look_is_awaited_stay_off() {
+    // `NAME_NET` holds the first look back; root's `PORT_OFF` comes before it.
+    for wait in [1u64, 2, 4, 5] {
+        let mut fake = Fake::for_bus();
+        fake.attach(HS, stick_high());
+        let mut rig = rig_named(fake, Named::default());
+        assert!(rig.bus.port_off(&mut rig.fake, HS));
+        rig.fake.time += wait * SEC;
+        rig.bus.name_net(None);
+        rig.poll();
+        rig.run(2 * SEC);
+        assert!(rig.bus.port_is_off(HS), "held {wait} s");
+        assert_eq!(rig.bus.devices().count(), 0, "held {wait} s");
+    }
+}
+
+#[test]
+fn an_empty_port_off_before_the_first_look_starts_its_time_at_it() {
+    for (empty, taken) in [(SEC, false), (4 * SEC, true)] {
+        let mut rig = rig_named(Fake::for_bus(), Named::default());
+        assert!(rig.bus.port_off(&mut rig.fake, HS));
+        rig.fake.time += 5 * SEC;
+        rig.poll();
+        rig.run(empty);
+        rig.fake.attach(HS, stick_high());
+        rig.run(2 * SEC);
+        assert_eq!(!rig.bus.port_is_off(HS), taken, "empty for {empty}");
+        assert_eq!(rig.bus.devices().count(), usize::from(taken), "empty for {empty}");
+    }
+}
+
+#[test]
+fn an_adapter_is_recovered_with_all_its_transfers_waiting() {
+    // What `usbnet` does: 7 receives and the interrupt transfer with no limit;
+    // on a failed transfer it cancels each endpoint in turn, clears, selects
+    // the setting again and posts anew.
+    let mut rig = rig();
+    let s = rig.session(NET, net(), 0);
+    let select = |alternate| Request::Control { setup: Setup::set_interface(1, alternate), offset: 0 };
+    assert_eq!(rig.ask(s, select(1)), (Status::Ok, 0));
+    let waiting = |endpoint, offset, length| Request::In { endpoint, offset, length, limit_ns: None };
+    let post = |rig: &mut Rig| {
+        for slot in 0..7 {
+            rig.submit(s, slot, waiting(0x82, slot as u32 * 2048, 2048)).unwrap();
+        }
+        rig.submit(s, 7, waiting(0x81, 0x4000, 16)).unwrap();
+    };
+    for which in [2u8, 0x82, 0x81] {
+        post(&mut rig);
+        rig.fake.dev(NET).inject.insert(which, 6);
+        if which == 2 {
+            rig.submit(s, 8, output(2, 0x5000, 60)).unwrap();
+        } else {
+            rig.fake.dev(NET).inbox.entry(which).or_default().push_back(pattern(8));
+        }
+        rig.run(50 * MS);
+        assert!(!rig.done().is_empty(), "{which:#x} failed");
+        for (tag, endpoint) in [(20, 0x81), (21, 0x82), (22, 2)] {
+            rig.submit(s, tag, Request::Cancel { endpoint }).unwrap();
+            rig.run(50 * MS);
+            let done = rig.done();
+            assert!(done.contains(&(tag, Status::Ok, 0)), "{which:#x}: cancel of {endpoint:#x}: {done:?}");
+        }
+        assert_eq!(rig.ask(s, Request::Clear { endpoint: 0x81 }), (Status::Ok, 0));
+        assert_eq!(rig.ask(s, select(0)), (Status::Ok, 0));
+        assert_eq!(rig.ask(s, select(1)), (Status::Ok, 0));
+        assert_eq!(rig.ask(s, Request::Clear { endpoint: 0x82 }), (Status::Ok, 0));
+        assert_eq!(rig.ask(s, Request::Clear { endpoint: 2 }), (Status::Ok, 0));
+        rig.fake.dev(NET).inbox.clear();
+        post(&mut rig);
+        rig.fake.dev(NET).inbox.entry(0x82).or_default().push_back(pattern(60));
+        rig.run(50 * MS);
+        let done = rig.done();
+        assert!(done.iter().any(|d| (d.1, d.2) == (Status::Ok, 60)), "{which:#x}: {done:?}");
+        rig.submit(s, 23, Request::Cancel { endpoint: 0x82 }).unwrap();
+        rig.submit(s, 24, Request::Cancel { endpoint: 0x81 }).unwrap();
+        rig.run(50 * MS);
+        rig.done();
+    }
+}
+
+#[test]
+fn a_transfer_is_taken_again_at_once_after_a_time_out() {
+    let mut rig = rig();
+    let s = rig.session(NET, net(), 0);
+    let select = Request::Control { setup: Setup::set_interface(1, 1), offset: 0 };
+    assert_eq!(rig.ask(s, select), (Status::Ok, 0));
+    // An endpoint that takes nothing: an IN stands for it, the same code.
+    let one = Request::In { endpoint: 0x82, offset: 0, length: 2048, limit_ns: Some(100 * MS) };
+    rig.submit(s, 1, one).unwrap();
+    let end = rig.fake.time + SEC;
+    while rig.fake.time < end {
+        let raised = rig.fake.iman & crate::regs::IMAN_IP != 0;
+        let due = rig.bus.next_deadline().is_some_and(|d| d <= rig.fake.time);
+        if raised || due {
+            // One look, then the program serves its rings.
+            let events = &mut rig.events;
+            let _ = rig.bus.poll(&mut rig.fake, |e| events.push(e));
+            let done = rig.done();
+            if !done.is_empty() {
+                assert_eq!(done, [(1, Status::Timeout, 0)]);
+                assert_eq!(rig.submit(s, 2, one), Ok(()));
+                return;
+            }
+        } else {
+            rig.fake.time += MS / 4;
+            let _ = crate::Hw::now(&mut rig.fake);
+        }
+    }
+    panic!("no time-out");
+}
+
 #[path = "hub_tests.rs"]
 mod hubs;
 

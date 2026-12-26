@@ -735,9 +735,10 @@ of a hub may be named; two words that differ, or one that is no path, name none.
 other speed is on the connector's other port number: it is only listed, and the log is to say so.
 
 `xhci`'s argument has no room for a second path. So the root task sets `NET_FOLLOWS` in it, and then makes the
-unbadged call `NAME_NET` with the path's word. Until that call, or 5 s, `xhci` looks at no port, so no adapter is
+unbadged call `NAME_NET` with the path's word. Until that call, or 2 s, `xhci` looks at no port, so no adapter is
 listed before its port is known; a call that was not announced, or comes late, is answered `BAD`. A root task
-that starts `xhci` again does the same again.
+that starts `xhci` again does the same again, and calls `NAME_NET` before its `PORT_OFF` calls. A port turned
+off before the first look begins its time as an empty one (6.4) at that look, not at the call.
 
 **What is under it, as built:**
 
@@ -747,21 +748,33 @@ that starts `xhci` again does the same again.
 - An interrupt and two bulk endpoints in one session, and a transfer of no bytes out, work against the fake
   controller, and the bulk transfer of no bytes and the interrupt transfer against QEMU's.
 - Pools are 128 KiB each way, not the 256 KiB of 6.2; the slots above fit. `usbnet` takes one of 3 sessions.
-- A second stack may attach after the first has gone, as to the other network drivers. It waits 30 s for one,
-  and does not see that the adapter left until the next `ATTACH`.
+- A second stack may attach after the first has gone, as to the other network drivers. It gets nothing that came
+  before its `ATTACH`, also what was still in the session's ring. `usbnet` waits 30 s for one, and does not see
+  that the adapter left until the next `ATTACH`.
+- A send that ran out of its time having moved part of its bytes is recovered as a failed one. One that moved
+  none is not counted: there may only be no cable. **Limit:** an adapter that takes no byte of any send, with
+  its link up, is not recovered; frames to it are lost, 5 s for each.
 
 **To be joined** (none of it is built; `root.rs`, `root/usbsupervise.rs`, `netsup` and `kernel/build.rs`):
 
 | Who | Does |
 |---|---|
 | `kernel/build.rs` | Builds and holds `usbnet` in the kernel that has both USB and the network |
-| Root, starting `xhci` | If `usb-net=` names a path (`usb::options::parse(..).net`; a refusal's sentence is printed): sets `NET_FOLLOWS`, then calls `NAME_NET` with `PortPath::word`, before the first `LIST` |
+| Root, starting `xhci` | If `usb-net=` names a path (`usb::options::parse(..).net`; a refusal's sentence is printed): sets `NET_FOLLOWS`, then calls `NAME_NET` with `PortPath::word`, before its `PORT_OFF` calls and the first `LIST` |
+| Root, `NAME_NET` answered `BAD` | Says so and goes on: sticks and keyboards do not depend on it. Not tried again for this `xhci`. An adapter is bound only if `LIST` shows `Ecm` or `Ncm` on the path, as ever |
+| Root, `LIST` during the hold | It is empty and says nothing: not taken as settled (no "no adapter", no "no stick") |
 | Root, listing | An `Ecm` or `Ncm` interface on that path, `Bound`: `BIND` it with a badge of its own and `xhci`'s doorbell bit, as for a stick |
 | Root | Passes `netsup` the badged endpoint, the doorbell and the port's state (a call to be made) |
-| `netsup`, starting `usbnet` | Argument: the interface. Slots (`link::usb::adapter`): `XHCI` 0 the badged endpoint, `DOORBELL` 1, `SERVICE` 2 an endpoint it receives on, `REPORT` 3, `ALIVE` 4. A budget for its image (about 140 KiB of static buffers), a ring of 2 pages and a notification |
+| `netsup`, starting `usbnet` | Argument: the interface, which `usbnet` does not use (`ATTACH` tells it). Slots (`link::usb::adapter`): `XHCI` 0 the badged endpoint, `DOORBELL` 1, `SERVICE` 2 an endpoint it receives on, `REPORT` 3, `ALIVE` 4. A budget for its image (about 140 KiB of static buffers), a ring of 2 pages and a notification |
 | `netsup`, on `REPORT` | `disk::READY`: then, and only then, starts `net`, or sends it `REATTACH`, with a capability on `SERVICE` badged `VNET_BADGE`. `AGAIN`: asks root again later. `FAILED`, or an end: one failure of the connection (root counts) |
-| `netsup` | The "no adapter" state above; watches `ALIVE` (said at least every 0.5 s while a stack is attached, not while it waits for one); `SHUTDOWN` on `SERVICE` before it ends `usbnet` |
+| `netsup`, waiting for `REPORT` | No `ALIVE` is promised before `READY`: `ATTACH` to `xhci` takes up to 10 s, and the adapter's start up to 10 s more |
+| `netsup` | The "no adapter" state above; watches `ALIVE` (said at least every 0.5 s) only while a stack is attached |
+| `netsup`, ending `usbnet` | `SHUTDOWN` on `SERVICE` is taken only while `usbnet` waits for a stack: the call gets a time limit, after which `netsup` ends the program itself |
+| Root or `netsup`, adapter gone from `LIST` | Ends `usbnet`, which while it waits for a stack does not notice |
+| `netsup`, `usbnet` ends after 30 s with no `ATTACH` | That is not counted against the adapter: no stack asked for it |
 | Root | Port off at the limit; `UNBIND` when `usbnet` ends; a call to `net` that the link is down |
+
+With a stick and a keyboard, the adapter takes the last of `xhci`'s 3 sessions.
 
 **Keyboard**: HID boot protocol only: 8-byte reports, no report descriptor parser. `usbkbd` compares two
 reports, makes press and release codes, and repeats a held key itself. Keyboards without the boot interface are

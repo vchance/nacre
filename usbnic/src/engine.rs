@@ -98,6 +98,10 @@ pub trait Io: Pipe {
     fn notified(&mut self, into: &mut [u8]);
     /// Puts `bytes` into send slot `slot`.
     fn fill(&mut self, slot: usize, bytes: &[u8]);
+    /// The next answer that has come: its tag, how, and the bytes moved.
+    fn answer(&mut self) -> Option<(u64, How, usize)>;
+    /// Whether the session is gone.
+    fn gone(&self) -> bool;
 }
 
 /// The side of `net`.
@@ -211,7 +215,8 @@ impl<T: Copy + Default, const N: usize> Fifo<T, N> {
 enum Asked {
     Receive(usize),
     Interrupt,
-    Send(usize),
+    /// The slot and the bytes asked.
+    Send(usize, usize),
     Cancel,
 }
 
@@ -278,6 +283,14 @@ impl<P: Io> Io for Bounded<P> {
 
     fn fill(&mut self, slot: usize, bytes: &[u8]) {
         self.pipe.fill(slot, bytes)
+    }
+
+    fn answer(&mut self) -> Option<(u64, How, usize)> {
+        self.pipe.answer()
+    }
+
+    fn gone(&self) -> bool {
+        self.pipe.gone()
     }
 }
 
@@ -402,6 +415,14 @@ impl<'b, P: Io> Engine<'b, P> {
     /// old.
     pub fn attach(&mut self) -> Result<(), End> {
         self.detach();
+        // Also what is still in the session's ring: no one takes an answer
+        // while there is no stack. No more than this, or a busy network keeps
+        // the stack waiting.
+        for _ in 0..2 * REQUESTS {
+            if !self.take()? {
+                break;
+            }
+        }
         while let Some(slot) = self.ready.pop() {
             self.slots[slot] = Slot::Free;
         }
@@ -462,6 +483,18 @@ impl<'b, P: Io> Engine<'b, P> {
         Ok(())
     }
 
+    /// Takes the session's next answer. Whether there was one.
+    pub fn take(&mut self) -> Result<bool, End> {
+        let Some((tag, how, bytes)) = self.adapter.pipe().answer() else {
+            return match self.adapter.pipe().gone() {
+                true => Err(self.removed()),
+                false => Ok(false),
+            };
+        };
+        self.done(tag, how, bytes)?;
+        Ok(true)
+    }
+
     /// The answer to the request of `tag`, with the bytes it moved.
     pub fn done(&mut self, tag: u64, how: How, bytes: usize) -> Result<(), End> {
         let Some(at) = self.requests.iter().position(|r| r.is_some_and(|r| r.0 == tag)) else {
@@ -500,15 +533,19 @@ impl<'b, P: Io> Engine<'b, P> {
                     }
                 }
             }
-            Asked::Send(slot) => self.sending[slot] = self.sending[slot].saturating_sub(1),
+            Asked::Send(slot, _) => self.sending[slot] = self.sending[slot].saturating_sub(1),
             Asked::Cancel => {
                 if how == How::Failed {
                     return Err(End::Failed);
                 }
             }
         }
+        // A send that ran out of time part way left the adapter with the start
+        // of a transfer. One that moved nothing is not counted: there may only
+        // be no cable.
+        let part_way = how == How::Cut && matches!(asked, Asked::Send(_, length) if bytes > 0 && bytes < length);
         // A cancel that fails does not start another recovery.
-        if how == How::Failed && self.cancelling.is_none() {
+        if (how == How::Failed || part_way) && self.cancelling.is_none() {
             self.cancelling = Some(0);
             self.cancel_next()?;
         } else if asked == Asked::Cancel {
@@ -701,10 +738,10 @@ impl<'b, P: Io> Engine<'b, P> {
                 slot,
                 length,
             };
-            self.ask(Asked::Send(slot), send(transfer.length))?;
+            self.ask(Asked::Send(slot, transfer.length), send(transfer.length))?;
             self.sending[slot] = 1;
             if transfer.zero_packet {
-                self.ask(Asked::Send(slot), send(0))?;
+                self.ask(Asked::Send(slot, 0), send(0))?;
                 self.sending[slot] = 2;
             }
         }
