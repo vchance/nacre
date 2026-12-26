@@ -267,14 +267,23 @@ def load_matrix():
 
 
 USB_INSTRUCTIONS = """
-To run it: start the PC from the stick, once. It restarts by itself; start it
-from the stick again, and it writes USBREPORT-<rev>.TXT to the stick.
-If it freezes (nothing moves for three minutes): hold the power button until it
-is fully off, wait a few seconds, and start from the same stick again. That
-start runs nothing: it writes USBSTOPPED-<rev>.TXT, which says at which stage
-the last run stopped. Then take the stick out. A further start runs the whole
-look again, and may freeze again: look at the file, and at the free variable
-storage a report gives, before another run."""
+To run it, with the stick in: start the PC, press F12 and choose the stick. It
+looks, then restarts by itself: press F12 and choose the stick AGAIN, and it
+writes USBREPORT-<rev>.TXT to the stick.
+
+- If Windows starts instead, at either start, nothing is lost: restart, F12,
+  the stick.
+- If Secure Boot has to be turned off for the stick to start, have the
+  BitLocker recovery key at hand first.
+- A report that says the controller is refused is a likely and useful result.
+- If nothing moves for three minutes: hold the power button until the PC is
+  fully off, F12, the same stick ONCE, then take it out. That start runs
+  nothing: it writes USBSTOPPED-<rev>.TXT, which says where the run stopped.
+- If USB, Bluetooth or Wi-Fi is missing afterwards: shut down, unplug the
+  charger, and hold the power button for some seconds.
+
+Before another run, look at the file, and at the free variable storage that a
+report gives."""
 
 
 def check_usb_read_only(kernel, matrix):

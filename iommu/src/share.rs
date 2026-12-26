@@ -388,6 +388,57 @@ impl fmt::Display for Usb {
     }
 }
 
+/// What [`after_reading`] says as it goes, each before what follows it.
+pub enum Stage<T> {
+    /// The switches of the controller at this address are about to be read.
+    Reading(Address),
+    /// What was read of them.
+    Read(Address, T),
+    /// The last word before anything is written.
+    Writing,
+    /// A second reading, just before the writes, no longer let go.
+    Changed(Address, T),
+}
+
+/// The order of a claim that writes to USB controllers: each of `asked` is
+/// read and what was read is said; then, after the last word, all are read
+/// again, silently, under the hold the writes are made under, so that nothing
+/// (a log line that calls the firmware) comes between a reading and the writes
+/// that rely on it. `None`: one is not let go of, which was said with nothing
+/// held, and nothing was written. `say` is never called with the hold taken.
+pub fn after_reading<G, T, R>(
+    asked: &[Option<(Address, u8)>],
+    mut hold: impl FnMut() -> G,
+    mut read: impl FnMut(&mut G, Address, u8) -> T,
+    let_go: impl Fn(&T) -> bool,
+    mut say: impl FnMut(Stage<T>),
+    write: impl FnOnce(&mut G) -> R,
+) -> Option<R> {
+    let each = || asked.iter().flatten().copied();
+    for (at, interface) in each() {
+        say(Stage::Reading(at));
+        let found = read(&mut hold(), at, interface);
+        let may = let_go(&found);
+        say(Stage::Read(at, found));
+        if !may {
+            return None;
+        }
+    }
+    if each().next().is_some() {
+        say(Stage::Writing);
+    }
+    let mut held = hold();
+    for (at, interface) in each() {
+        let found = read(&mut held, at, interface);
+        if !let_go(&found) {
+            drop(held);
+            say(Stage::Changed(at, found));
+            return None;
+        }
+    }
+    Some(write(&mut held))
+}
+
 /// Whether a USB host controller of programming interface `interface` may be
 /// written to or switched off: **only if its registers show that the firmware
 /// has no claim on it.** A firmware that still drives a controller (keyboard

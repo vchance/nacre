@@ -108,10 +108,14 @@ pub const STAGE: &str = "usbr: stage: ";
 /// The most of one stored record, of a run's records together, and how many
 /// there are.
 pub const RECORD_MOST: usize = 640;
-pub const TRACE_MOST: usize = 2560;
-pub const RECORDS: usize = 16;
+pub const TRACE_MOST: usize = 3072;
+pub const RECORDS: usize = 24;
+/// What is stored in place of the stages there is no room for.
+pub const NO_MORE: &str = "later stages are not stored\r\n";
 /// What the firmware needs beside a record's data: its header and name.
 pub const RECORD_OVERHEAD: u64 = 96;
+/// Kept for [`NO_MORE`].
+const NO_MORE_ROOM: u64 = 128;
 /// Left, beyond what the firmware must keep free, for the report itself.
 pub const REPORT_ROOM: u64 = 2 * SHORT_MOST as u64 + 1024;
 
@@ -119,9 +123,10 @@ pub const REPORT_ROOM: u64 = 2 * SHORT_MOST as u64 + 1024;
 /// variable storage of which `spare` are never touched, after `count` records
 /// of `used` bytes in all.
 pub fn may_store(free: u64, spare: u64, length: usize, used: usize, count: usize) -> bool {
-    count < RECORDS
+    // The last of the records is [`NO_MORE`]'s.
+    count < RECORDS - 1
         && used + length <= TRACE_MOST
-        && free >= spare + REPORT_ROOM + length as u64 + RECORD_OVERHEAD
+        && free >= spare + REPORT_ROOM + length as u64 + RECORD_OVERHEAD + NO_MORE_ROOM
 }
 
 /// What is known and not yet stored.
@@ -148,14 +153,16 @@ impl Trace {
                     let known = line.strip_prefix("usbr: ").unwrap_or(line);
                     self.keep(known);
                 }
-                // The values are stored as soon as they are read: what the
-                // claim does next is the first that writes to the machine.
-                if line.contains("pci ") && line.contains(": switching off the other functions") {
-                    "the claim: the other functions of its group are about to be switched off"
-                } else if kernel && line.contains("USBLEGSUP 0x") && !line.contains("REFUSED") {
-                    "the claim, after the firmware's switches were read"
-                } else {
+                // One record a claim, at its last line before it writes to
+                // the machine; the switches read before it go with it.
+                let writing = [": switching off the other functions", ": setting up its path"];
+                if !(line.contains("pci ") && writing.iter().any(|said| line.contains(said))) {
                     return None;
+                }
+                if line.contains(writing[0]) {
+                    "the claim: the other functions of its group are about to be switched off"
+                } else {
+                    "the claim: its switches are read, and its path is about to be set up"
                 }
             }
         };
@@ -167,6 +174,12 @@ impl Trace {
         let _ = out.write_str(core::str::from_utf8(&self.known[..self.length]).unwrap_or(""));
         self.length = 0;
         Some(out.length)
+    }
+
+    /// The record that says a run ended without its report: it takes what is
+    /// known and not yet stored, a last refusal among it.
+    pub fn not_saved(&mut self, rev: &str, first: bool, into: &mut [u8; RECORD_MOST]) -> Option<usize> {
+        self.line("usbr: stage: the run ENDED, but its report could not be saved", rev, first, into)
     }
 
     /// Keeps a line for the next record; the newest ones where not all fit.
@@ -184,6 +197,21 @@ impl Trace {
     }
 }
 
+/// How a stored panic of the kernel's begins.
+pub const PANIC: &str = "the kernel panicked: ";
+
+/// A record of a kernel panic, `said` as the console had it: on one line, as
+/// much as fits.
+pub fn panicked(said: &str, into: &mut [u8; RECORD_MOST]) -> usize {
+    let mut out = Text { bytes: into, length: 0, cut: false };
+    let _ = out.write_str(PANIC);
+    for c in said.chars().take(200) {
+        let _ = out.write_char(if c == '\n' { ' ' } else { c });
+    }
+    let _ = out.write_str("\n");
+    out.length
+}
+
 /// The file written for a run that left a trace and no report: `records` are
 /// the trace's, `count` of them, each as [`Trace::line`] made it (with the
 /// line ends of the file).
@@ -191,7 +219,12 @@ pub fn stopped<'a>(records: &str, into: &'a mut [u8]) -> &'a [u8] {
     let last = records.lines().filter_map(|l| l.strip_prefix("stage: ")).next_back().unwrap_or("(not said)");
     let mut out = Text { bytes: into, length: 0, cut: false };
     let _ = writeln!(out, "nacre USB report: THE LAST RUN DID NOT FINISH.");
-    let _ = writeln!(out, "it stopped after it began this stage: {last}");
+    let _ = writeln!(out, "a freeze, a panic, or the power button: this file cannot tell which.");
+    let _ = writeln!(out, "the last stage that was STORED: {last}");
+    let _ = writeln!(out, "later ones may be missing.");
+    if let Some(panic) = records.lines().find(|l| l.starts_with(PANIC)) {
+        let _ = writeln!(out, "{panic}");
+    }
     let _ = writeln!(
         out,
         "(or while the next stage was being stored, which is itself a call into the firmware.)\n\n\

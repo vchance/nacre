@@ -22,7 +22,8 @@ use crate::raw_cell::RawCell;
 /// The variables, `NacreTraceA` and on.
 const PREFIX: &[u8] = b"NacreTrace";
 /// A test's build: the machine stops at the first line that holds this, as if
-/// what printed it had frozen.
+/// what printed it had frozen; with `panic:` before it, the kernel panics
+/// there.
 const STOP: Option<&str> = option_env!("NACRE_TEST_USB_STOP");
 
 struct State {
@@ -71,10 +72,11 @@ pub fn line(line: &[u8]) {
     BUSY.store(false, Release);
     // After the record the line may have asked for: the machine stops in what
     // the line announced.
-    if let Some(at) = STOP
+    if let Some(stop) = STOP
         && ON.load(Relaxed)
-        && line.contains(at)
+        && line.contains(stop.strip_prefix("panic:").unwrap_or(stop))
     {
+        assert!(!stop.starts_with("panic:"), "a test's panic");
         let _ = writeln!(Console, "\nNACRE TEST: the machine is stopped here");
         super::crash();
         crate::arch::halt();
@@ -88,6 +90,7 @@ fn store(state: &mut State, length: usize) {
         .is_some_and(|(free, _)| reporttext::may_store(free, varstore::SPARE, length, state.used, state.count));
     if !room {
         state.full = true;
+        no_more(state);
         let _ = writeln!(Console, "usbr: progress is no longer stored: too little variable storage may be used");
         return;
     }
@@ -102,13 +105,49 @@ fn store(state: &mut State, length: usize) {
     let _ = writeln!(Console, "progress: record {} stored, {length} bytes, {} in all, {ms} ms", state.count, state.used);
 }
 
+/// Says in the trace that it ends early, where even that may be stored.
+fn no_more(state: &mut State) {
+    let note = reporttext::NO_MORE.as_bytes();
+    let may = state.count < RECORDS
+        && varstore::space().is_some_and(|(free, _)| free >= varstore::SPARE + reporttext::REPORT_ROOM);
+    if may && varstore::put(PREFIX, state.count, note) {
+        state.count += 1;
+    }
+}
+
+/// The kernel is panicking and has shown it: the trace keeps what it said.
+/// Not from inside a firmware call, or a record being stored; nothing here is
+/// waited for.
+pub fn panicked(said: &core::panic::PanicInfo) {
+    if !ON.swap(false, Relaxed) || varstore::in_firmware() || BUSY.swap(true, Acquire) {
+        return;
+    }
+    let mut text = [0; 256];
+    let mut out = reporttext::Text { bytes: &mut text, length: 0, cut: false };
+    let _ = write!(out, "{said}");
+    let length = out.length;
+    // A cut may split a character.
+    let said = match core::str::from_utf8(&text[..length]) {
+        Ok(said) => said,
+        Err(error) => core::str::from_utf8(&text[..error.valid_up_to()]).unwrap_or(""),
+    };
+    // SAFETY: `BUSY` is held.
+    let state = unsafe { &mut *STATE.get() };
+    let length = reporttext::panicked(said, &mut state.record);
+    let room = varstore::space()
+        .is_some_and(|(free, _)| reporttext::may_store(free, varstore::SPARE, length, state.used, state.count));
+    if room && varstore::put(PREFIX, state.count, &state.record[..length]) {
+        state.count += 1;
+        let _ = writeln!(Console, "progress: the panic is stored");
+    }
+    BUSY.store(false, Release);
+}
+
 /// The run ended and its report could not be saved: one more record says so.
 pub fn not_saved() {
     // SAFETY: the programs have ended; one core.
     let state = unsafe { &mut *STATE.get() };
-    let mut trace = Trace::new();
-    let what = "usbr: stage: the run ENDED, but its report could not be saved";
-    if let Some(length) = trace.line(what, super::nvmereport::REV, state.count == 0, &mut state.record)
+    if let Some(length) = state.trace.not_saved(super::nvmereport::REV, state.count == 0, &mut state.record)
         && !state.full
     {
         store(state, length);

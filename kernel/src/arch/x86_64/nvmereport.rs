@@ -132,6 +132,14 @@ fn is_stage(_line: &[u8]) -> bool {
     false
 }
 
+/// Whether a line of the kernel's is of those the USB report keeps apart.
+fn is_switches(_line: &[u8]) -> bool {
+    #[cfg(feature = "usb-report")]
+    return core::str::from_utf8(_line).is_ok_and(reporttext::switches);
+    #[cfg(not(feature = "usb-report"))]
+    false
+}
+
 /// Every byte the console writes, from any core. A byte that arrives while
 /// another core is in here is dropped, which can cost a line of the log and
 /// never blocks a core that is printing a fault.
@@ -157,7 +165,7 @@ pub fn tee(byte: u8) {
             if is_stage(line) {
             } else if let Some(rest) = line.strip_prefix(KIND.line) {
                 keep(&mut kept.drive, &mut kept.drive_length, rest, &mut kept.cut);
-            } else if USB && contains(line, b"pci usb-switches ") {
+            } else if is_switches(line) {
                 keep(&mut kept.switches, &mut kept.switches_length, line, &mut kept.cut);
             } else if contains(line, b"pci ") || contains(line, b"iommu") {
                 keep(&mut kept.verdict, &mut kept.verdict_length, line, &mut kept.cut);
@@ -265,7 +273,10 @@ fn status_of(text: &str) -> &str {
 /// shows why and stops. In fact never returns.
 pub fn finish() {
     #[cfg(feature = "usb-report")]
-    progress::stop();
+    {
+        let _ = writeln!(Console, "{}the look has ended; saving the report", reporttext::STAGE);
+        progress::stop();
+    }
     // SAFETY: one core; no other reference is kept past the statement.
     let file = unsafe { &mut *FILE.get() };
     let mut out = Text { bytes: file, length: 0, cut: false };
@@ -393,13 +404,21 @@ pub(in crate::arch::x86_64) unsafe fn at_boot<T>(image: *mut c_void, services: *
         && let Some(stopped) = progress::left_behind(file)
     {
         // SAFETY: the caller's promise.
-        unsafe { write(image, services, b"USBSTOPPED-", stopped, progress::forget_all) };
+        unsafe {
+            write(image, services, b"USBSTOPPED-", stopped, || {
+                progress::forget_all();
+                // And what a save of the report that did not finish left.
+                varstore::forget(KIND.prefix, CHUNKS);
+            })
+        };
     }
     let Some(length) = report else {
         #[cfg(feature = "usb-report")]
         {
-            // What a run that was stopped while removing them left.
+            // What a run that was stopped while removing them left, or
+            // while saving its report.
             progress::forget_all();
+            varstore::forget(KIND.prefix, CHUNKS);
             progress::start();
         }
         return;

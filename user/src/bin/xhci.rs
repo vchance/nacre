@@ -289,6 +289,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
         let _ = signal(CHANGED);
         let _ = receive(SERVICE, answer, 4, clock().saturating_add(OWED_MOST_NS));
     }
+    report!("stage: halting and resetting the controller");
     let halted = match halt(&mut machine, &caps) {
         Ok(_) if pretend_stuck => Err(Failed::NotHalted),
         other => other,
@@ -298,6 +299,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
     }
     let halted = halted.map_err(failed("the halt"))?;
     let reset = reset(&mut machine, &caps, halted).map_err(failed("the reset"))?;
+    report!("the controller is halted and reset");
     println!(
         "xhci: version {:x}.{:02x}, {} ports, {} slots, {} scratchpads, contexts of {} bytes; {}",
         caps.hci_version >> 8,
@@ -440,7 +442,7 @@ fn serve(
     space: u64,
     named: Named,
 ) -> Result<(), &'static str> {
-    report!("stage: resetting the controller, which the firmware has let go of");
+    report!("stage: starting the controller (it runs and reaches memory from here)");
     let controller = start(machine, caps, reset, SHARED_IOVA, MAX_DEVICES as u8).map_err(|why| {
         println!("xhci: the start: {why:?}");
         report!("the controller did not start: {why:?}");

@@ -264,6 +264,7 @@ fn one(boot: &Boot, controller: Claimed, look: &mut Look) {
     if let Err(what) = devices(boot, &running, look) {
         say!("controller {at}: stopped: {what}");
     }
+    say!("stage: controller {at}: ending the controller's driver");
     // The programs have to end, so that the kernel can save its report.
     let _ = domain_end(running.domain);
     let until = clock().saturating_add(2_000_000_000);

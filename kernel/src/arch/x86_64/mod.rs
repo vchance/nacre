@@ -67,6 +67,13 @@ pub fn crash() {
     }
 }
 
+/// The panic has been shown: what a report build keeps of it for the next
+/// boot.
+pub fn panicked(_said: &core::panic::PanicInfo) {
+    #[cfg(feature = "usb-report")]
+    progress::panicked(_said);
+}
+
 /// Writes to both the first serial port and the screen: QEMU shows the former,
 /// a PC without a serial port shows the latter.
 pub struct Console;

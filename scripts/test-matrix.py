@@ -3141,7 +3141,10 @@ USB_SHORT_KERNEL = os.path.join(USB_SHORT_TARGET, "x86_64-unknown-uefi", "debug"
 # The report kernels that stop, as if frozen, at the first line that holds the
 # mark: in a claim, while the first controller's driver starts, and while a stick
 # is read.
-USB_STOPS = {"claim": "pci 0000:00:03.0: switching off", "driver": "usbr: capability: xHCI", "stick": "usbr: port 2: a disk of"}
+USB_STOPS = {"claim": "pci 0000:00:03.0: switching off", "driver": "usbr: capability: xHCI",
+             "reset": "usbr: the controller is halted and reset", "start": "usbr: interrupt: ",
+             # A panic of the kernel's in place of a freeze.
+             "panic": "panic:usbr: port 2: a disk of", "stick": "usbr: port 2: a disk of"}
 USB_STOP_TARGETS = {what: os.path.join(ROOT, "target", f"usb-report-stop-{what}") for what in USB_STOPS}
 USB_STOP_KERNELS = {what: os.path.join(target, "x86_64-unknown-uefi", "debug", "kernel.efi")
                     for what, target in USB_STOP_TARGETS.items()}
@@ -3406,7 +3409,7 @@ def run_usb_trace(machine, name, log, timeout):
                 "-device", "usb-storage,drive=disk,bus=usb.0,port=2"]
     logs = []
 
-    def one_boot(until, read_only=False):
+    def one_boot(until, read_only=False, panics=False):
         """One boot, until `until` is said: what it said."""
         path = os.path.join(OUT, f"usb-trace-{name}-{len(logs)}.log")
         logs.append(path)
@@ -3418,7 +3421,7 @@ def run_usb_trace(machine, name, log, timeout):
                     text = log_text(path)
                     if until in text[:text.rfind("\n") + 1]:
                         return text
-                    stop = PANIC.search(text)
+                    stop = None if panics else PANIC.search(text)
                     if stop or process.poll() is not None or time.monotonic() > deadline:
                         raise OSError(f"boot {len(logs)}: no '{until}' "
                                       f"({stop.group(0) if stop else 'ended or out of time'})")
@@ -3436,7 +3439,9 @@ def run_usb_trace(machine, name, log, timeout):
 
     try:
         if stops:
-            text = one_boot(USB_STOPPED)
+            panics = what == "panic"
+            text = one_boot("progress: the panic is stored" if panics else USB_STOPPED, panics=panics)
+            expect(not panics or "kernel panic: " in text, "the panic was not shown")
             expect("progress: record 2 stored" in text, "no progress was stored")
             expect(not reports(), f"a stopped run wrote {list(reports())}")
             if what == "stick":
@@ -3449,16 +3454,22 @@ def run_usb_trace(machine, name, log, timeout):
             content = next(iter(files.values()), b"").decode("latin1")
             stage = {"claim": "the claim: the other functions of its group are about to be switched off",
                      "driver": "controller 00:03.0: starting its driver",
+                     "reset": "halting and resetting the controller",
+                     "start": "starting the controller (it runs and reaches memory from here)",
+                     "panic": "port 2: looking at the stick",
                      "stick": "port 2: looking at the stick"}[what]
-            wanted = ["THE LAST RUN DID NOT FINISH", f"this stage: {stage}", "revision ",
+            wanted = ["THE LAST RUN DID NOT FINISH", f"the last stage that was STORED: {stage}", "revision ",
+                      "cannot tell which",
                       "pci usb-switches 0000:00:03.0: no legacy support capability",
                       "stage: controller 00:03.0: claiming it", "report: end"]
             if what == "stick":
                 wanted.append("capability: no Legacy Support")
+            if panics:
+                wanted.append("the kernel panicked: panicked at ")
             expect(len(files) == 1, f"not one file on the stick: {list(files)}")
             problems.extend(f"no '{w}' in the file" for w in wanted if w not in content)
             # The third start runs again, from the beginning.
-            text = one_boot(USB_STOPPED)
+            text = one_boot("progress: the panic is stored" if panics else USB_STOPPED, panics=panics)
             expect("usbr: a look at" in text and "progress: record 1 stored" in text,
                    "the third start did not run again")
         else:
@@ -3469,7 +3480,10 @@ def run_usb_trace(machine, name, log, timeout):
                 expect("progress: record" not in text, "progress was stored in a full store")
                 expect("usb report: SHORTENED to" in text, "the report was not the short one")
             else:
-                expect("progress: record 6 stored" in text, "no progress was stored")
+                # Two controllers with a stick each, and the look's end: all
+                # there is room for.
+                expect("progress: record 17 stored" in text, "not every stage was stored")
+                expect("progress is no longer stored" not in text, "a stage was left out")
                 expect("usbr: stage: " in text, "no stage was named")
                 report = next(iter(reports().values()), b"")
                 expect(b"stage: " not in report and b"report: end" in report, "the report holds the stages")
@@ -7232,6 +7246,9 @@ def main():
                   usb_look_machine("off", "usb=off in the boot options: no controller is taken"),
                   usb_trace_machine("claim", "stopped in a claim of a shared device, as its other function goes off"),
                   usb_trace_machine("driver", "stopped as a driver starts: the next boot writes where"),
+                  usb_trace_machine("reset", "stopped after a controller's reset, before it is started"),
+                  usb_trace_machine("start", "stopped once a controller is started"),
+                  usb_trace_machine("panic", "the kernel panics as a stick is read: the trace holds what it said"),
                   usb_trace_machine("stick", "stopped as a stick is read, then a stick that takes no file"),
                   usb_trace_machine("done", "a run that ends leaves no trace"),
                   usb_trace_machine("full", "a variable store with room for the short report only"),

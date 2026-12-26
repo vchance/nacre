@@ -26,5 +26,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write;
     arch::crash();
     let _ = writeln!(arch::Console, "kernel panic: {info}");
+    #[cfg(target_arch = "x86_64")]
+    arch::panicked(info);
     arch::halt()
 }

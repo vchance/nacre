@@ -4,7 +4,7 @@
 #[path = "../../kernel/src/arch/x86_64/reporttext.rs"]
 mod reporttext;
 
-use reporttext::{RECORD_MOST, RECORDS, REPORT_ROOM, SHORT_MOST, TRACE_MOST, Trace, may_store, shorten, stopped};
+use reporttext::{NO_MORE, RECORD_MOST, RECORDS, REPORT_ROOM, SHORT_MOST, TRACE_MOST, Trace, may_store, panicked, shorten, stopped};
 
 /// The short report of a whole one whose USB part is `usb` and whose kernel
 /// part is `kernel`, with plain line ends.
@@ -81,21 +81,22 @@ fn records(lines: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn a_record_is_stored_at_each_stage_and_when_the_switches_are_read() {
+fn a_record_is_stored_at_each_stage_and_one_in_a_claim() {
     let values = "[kernel] pci usb-switches 00:14.0: USBLEGSUP 0x00010401 USBLEGCTLSTS 0x0000e011, firmware owns it";
     let got = records(&[
         "usbr: stage: controller 00:0d.0: claiming it",
         "[kernel] pci usb-switches 00:14.0: reading, for the claim of 00:0d.0",
         values,
+        "[kernel] pci 00:0d.0: setting up its path",
         "usbr: firmware: let go of the controller after 3 ms",
         "usbr: interrupt: a message",
-        "usbr: stage: resetting the controller",
+        "usbr: stage: halting and resetting the controller",
     ]);
     assert_eq!(got.len(), 3, "{got:?}");
-    assert!(got[1].contains(": reading,"), "{got:?}");
     assert_eq!(got[0], "revision abc\nstage: controller 00:0d.0: claiming it\n");
-    assert!(got[1].starts_with("stage: the claim, after") && got[1].contains("USBLEGCTLSTS 0x0000e011"), "{got:?}");
-    assert_eq!(got[2], "stage: resetting the controller\nfirmware: let go of the controller after 3 ms\n");
+    assert!(got[1].starts_with("stage: the claim: its switches") && got[1].contains("USBLEGCTLSTS 0x0000e011"), "{got:?}");
+    assert!(got[1].contains(": reading,"), "{got:?}");
+    assert_eq!(got[2], "stage: halting and resetting the controller\nfirmware: let go of the controller after 3 ms\n");
 }
 
 #[test]
@@ -118,13 +119,25 @@ fn a_refusal_is_no_stage_and_long_lines_keep_the_stage() {
 }
 
 #[test]
+fn the_record_of_an_unsaved_report_holds_the_last_refusal() {
+    let mut trace = Trace::new();
+    let mut into = [0; RECORD_MOST];
+    assert!(trace.line("[kernel] pci 00:0d.0: claim refused: it does not answer", "abc", false, &mut into).is_none());
+    let length = trace.not_saved("abc", false, &mut into).unwrap();
+    let record = core::str::from_utf8(&into[..length]).unwrap();
+    assert!(record.contains("could not be saved") && record.contains("claim refused"), "{record}");
+}
+
+#[test]
 fn storage_is_bounded() {
     let spare = 64 << 10;
-    let least = spare + REPORT_ROOM + 100 + 96;
+    let least = spare + REPORT_ROOM + 100 + 96 + 128;
     assert!(may_store(least, spare, 100, 0, 0));
     assert!(!may_store(least - 1, spare, 100, 0, 0));
     assert!(!may_store(1 << 30, spare, 100, TRACE_MOST - 99, 1));
-    assert!(!may_store(1 << 30, spare, 100, 0, RECORDS));
+    // The last record is kept for saying that there are no more.
+    assert!(may_store(1 << 30, spare, 100, 0, RECORDS - 2));
+    assert!(!may_store(1 << 30, spare, 100, 0, RECORDS - 1));
 }
 
 #[test]
@@ -132,6 +145,20 @@ fn a_stopped_run_names_the_last_stage() {
     let records = "revision abc\r\nstage: one\r\nstage: two\r\nfirmware: x\r\n";
     let mut into = [0; 2048];
     let text = String::from_utf8(stopped(records, &mut into).to_vec()).unwrap();
-    assert!(text.contains("DID NOT FINISH") && text.contains("this stage: two\r\n"), "{text}");
+    assert!(text.contains("DID NOT FINISH") && text.contains("was STORED: two\r\n"), "{text}");
+    assert!(text.contains("cannot tell which") && text.contains("later ones may be missing"), "{text}");
     assert!(text.contains("revision abc") && text.contains("firmware: x") && text.ends_with("report: end\r\n"));
+}
+
+#[test]
+fn a_panic_is_one_line_and_is_said_first() {
+    let mut record = [0; RECORD_MOST];
+    let length = panicked(&format!("panicked at a.rs:1:2:\nwhat {}", "é".repeat(400)), &mut record);
+    let record = core::str::from_utf8(&record[..length]).unwrap();
+    assert!(record.starts_with("the kernel panicked: panicked at a.rs:1:2: what é"), "{record}");
+    assert_eq!(record.lines().count(), 1);
+    let mut into = [0; 2048];
+    let text = String::from_utf8(stopped(&format!("stage: one\r\n{record}{NO_MORE}"), &mut into).to_vec()).unwrap();
+    assert!(text.contains("was STORED: one\r\nlater ones may be missing.\r\nthe kernel panicked: "), "{text}");
+    assert!(text.contains(NO_MORE), "{text}");
 }

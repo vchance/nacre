@@ -868,26 +868,33 @@ would say that, with the reason, and look at no stick.
 With `usb=off` in the boot options no controller is taken, and the report says that.
 
 **A run that freezes leaves a trace.** The report is saved only at the end, so before each stage that could stop
-the machine one variable (`NacreTraceA`, `B`, ...) is stored: before the claim of each controller, once the kernel
-has read the firmware's switches in that claim (`USBLEGSUP`, `USBLEGCTLSTS`), before the claim switches off what
-shares the controller's device, before its driver starts (the
-hand-off), before the reset, before the first look at the ports (the first port reset) and before each stick. A
-record holds the stage and what became known since the last one. The programs name a stage in a line that starts
-`usbr: stage: `; the kernel, which already reads every line for the report, stores the record before the print
+the machine one variable (`NacreTraceA`, `B`, ...) is stored: before the claim of each controller; in the claim, at
+its last line before it writes anything (the firmware's switches, `USBLEGSUP` and `USBLEGCTLSTS`, go with it, and it
+says if what shares the device is about to be switched off); before the controller's driver starts (the hand-off);
+before the halt and the reset; before the controller is started, from which on it reaches memory; before the first
+look at the ports (the first port reset); before each stick; before the driver is ended; and before the report is
+saved. A record holds the stage and what became known since the last one. The programs name a stage in a line that
+starts `usbr: stage: `; the kernel, which already reads every line for the report, stores the record before the print
 returns. No system call and no ABI changed.
+
+**The claim reads the switches twice** (every kernel, `share::after_reading`). Storing a record is a call into the
+firmware, which may take the controller back; so after the claim's last line every controller's switches are read
+again, silently and under the lock the writes are made under, and if one is no longer let go nothing is written.
 
 The next start that finds a trace and no report writes `USBSTOPPED-<rev>.TXT` to the stick, removes the variables
 only once the file has read back, and runs nothing. The start after that runs the whole look again. A run that ends
 removes its records; if its report cannot be saved, they stay, with one more that says so.
 
-What the file cannot say: the stage named is the last one **stored**. Storing is itself a call into the firmware,
-which may enter system management mode, where the firmware's USB code also runs: a freeze in that call is reported
-as the stage before. A freeze before the first record (the kernel's own start) leaves nothing, and the next start
-simply runs. What follows a stick on a controller, up to the next claim (ending the driver), counts as that stick's.
+What the file cannot say: a freeze, a panic and the power button look alike in it, but for a panic whose first line
+the kernel could still store (not one inside a firmware call or while a record is stored). The stage named is the
+last one **stored**: later ones may be missing, and a freeze in the call that stores one is reported as the stage
+before. That call may enter system management mode, where the firmware's USB code also runs. A freeze before the
+first record (the kernel's own start) leaves nothing, and the next start simply runs.
 
-**Storage.** A record costs its data and under 100 bytes of the firmware's; a run stores at most
-16 records and 2.5 KiB of data (640 bytes a record at most), so under 4.5 KiB. None is stored once less than 64 KiB (never touched), 5 KiB kept for
-the report and the record itself are free: the run says so and goes on, and so it does if `SetVariable` fails.
+**Storage.** A record costs its data and under 100 bytes of the firmware's; a run stores at most 24 records and
+3 KiB of data, so under 6 KiB. The last record is kept for saying that later stages are not stored. None is stored
+once less than 64 KiB (never touched), 5 KiB kept for the report and the record itself are free: the run says so and
+goes on, and so it does if `SetVariable` fails.
 
 **When the result is only on the screen, or lost.** The file is written only if the report gets from this boot to the
 next. After these it does not: `SetVariable` or the read-back fails (the store is full or the firmware refuses), there
@@ -902,8 +909,8 @@ rests on the firmware leaving memory alone, which no test here can show, and it 
 
 Boot lines (daily): `x86-usb-report-gpt`, `-shared` (its device's other function is held off), `-nec`, `-floppy` (two
 sticks), `-empty` (4096-byte blocks), `-none`, `-hub`, `-bad`, `-pull`, `-file`, `-refused`, `-odd` (a stick that
-cannot be served), `-short`, `-off`; and `x86-usb-trace-claim` (a shared device), `-driver`, `-stick` (stopped on the
-way), `-done`, `-full` (a nearly full variable store). CI also builds the
+cannot be served), `-short`, `-off`; and `x86-usb-trace-claim` (a shared device), `-driver`, `-reset`, `-start`,
+`-stick` (stopped on the way), `-panic`, `-done`, `-full` (a nearly full variable store). CI also builds the
 stick and boots it (`scripts/test-laptop-stick.py --usb-report`).
 
 ## 11. Borrowed code

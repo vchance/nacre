@@ -9,7 +9,7 @@
 //! is above it. `SetVirtualAddressMap` is never called.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use super::efi::{self, Guid, Status, TableHeader};
 use super::{DIRECT, paging};
@@ -81,6 +81,15 @@ fn physical<T>(at: *const T) -> usize {
     if at >= DIRECT { at - DIRECT } else { at }
 }
 
+/// A call into the firmware is under way, past the kernel's move.
+static IN_FIRMWARE: AtomicBool = AtomicBool::new(false);
+
+/// Whether one is: a panic then is the firmware's, and it is not called again.
+#[cfg(feature = "usb-report")]
+pub fn in_firmware() -> bool {
+    IN_FIRMWARE.load(Relaxed)
+}
+
 /// Runs `f` with the runtime services table, where the firmware's code and
 /// data are at their own addresses. One caller at a time.
 fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
@@ -127,7 +136,9 @@ fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
         asm!("mov cr3, {}", in(reg) at[0], options(nostack));
         asm!("clts", "fninit", "ldmxcsr [{}]", in(reg) &MXCSR, options(nostack));
     }
+    IN_FIRMWARE.store(true, Relaxed);
     let result = f(table);
+    IN_FIRMWARE.store(false, Relaxed);
     // SAFETY: as before.
     unsafe { asm!("mov cr3, {}", in(reg) old, options(nostack)) };
     // SAFETY: the flags as they were: the firmware may have changed IF or DF.
