@@ -17,7 +17,8 @@ nacre-igb = { path = "../igb" }
 nacre-net = { path = "../net" }
 nacre-nvme = { path = "../nvme" }
 nacre-usb = { path = "../usb" }
-# Without its `write` feature: `usbdisk` reads only (docs/design-usb.md U5).
+# Without its `write` feature `usbdisk` reads only (docs/design-usb.md U5):
+# only `usb-write` below turns it on.
 nacre-usbstor = { path = "../usbstor" }
 nacre-xhci = { path = "../xhci" }
 # `own-volume` is for `esp` alone: `kernel/build.rs` sees to it.
@@ -49,9 +50,13 @@ usb-crash-test = []
 ramdisk-test = []
 
 # The write build of the USB stack (docs/design-usb.md stage U8): `usbfat`,
-# which writes reports to a stick. The kernel's `usb-write` turns it on; no
+# which writes reports to a stick, and `usbdisk` able to write, for one client
+# alone. The kernel's `usb-write` turns it on; no
 # other build has the program or anything that sends to it.
-usb-write = ["dep:nacre-report"]
+usb-write = ["dep:nacre-report", "nacre-usbstor/write"]
+# Test only: the root task writes the stick through `usbdisk`. The kernel's
+# `usb-write-test` turns it on.
+usb-write-test = ["usb-write"]
 
 [lib]
 path = "src/lib.rs"

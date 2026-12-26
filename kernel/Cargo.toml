@@ -100,11 +100,19 @@ hw-report = []
 
 # The write build of the USB stack (docs/design-usb.md stage U8): the program
 # `usbfat`, which writes reports to a FAT32 volume that has NACRE.RPT in its
-# root. Off by default, and no other build has it. Until `usbdisk` exists this
-# is a test kernel of its own on a virtio-blk disk (matrix lines
-# `x86-usbfat-*`): `block`, `usbfat`, and the root program again as a sender.
-# x86-64 only.
+# root, and `usbdisk` able to write, for one client alone. Off by default, and
+# no other build has either. With `usb` it is the kernel that is to hold
+# `xhci`, `usbdisk` and `usbfat` (matrix lines `x86-usb-write*`); `usbfat`
+# comes into it when the root task starts it. Without, a
+# test kernel of its own on a virtio-blk disk (matrix lines `x86-usbfat-*`):
+# `block`, `usbfat`, and the root program again as a sender. x86-64 only; never
+# with `usb-restart-test`.
 usb-write = []
+# The `usb` + `usb-write` kernel whose root task writes the stick, for matrix
+# lines `x86-usb-write*`: without it that kernel has no client that may write.
+# A test kernel only; it writes nothing on a stick without the test's
+# signature.
+usb-write-test = ["usb", "usb-write"]
 
 # The `block` kernel with a seventh image, `options`: the text of the boot
 # options file, which the root task reads for `kill-seed=N`,
