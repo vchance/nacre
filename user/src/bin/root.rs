@@ -870,7 +870,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "store", "files", "vnet", "igb", "net", "netroot"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "options"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
@@ -926,6 +926,14 @@ fn forget_images(boot: &Boot, names: &[&str]) -> Result<(), &'static str> {
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
     let console = start_console(boot)?;
     forget_images(boot, &["console"])?;
+    // A kernel with the USB keyboard's driver: the capability that may send the
+    // console `KEYS` is made before the shell gets the console.
+    let keys = if boot.image("usbkbd").is_empty() {
+        None
+    } else {
+        let badge = console::protocol::KEYS_BADGE;
+        Some(derive(console, SEND | GRANT, badge).map_err(|_| "no capability for the keyboard's keys")?)
+    };
     let mut network = None;
     if !boot.image("netroot").is_empty() {
         match start_network(boot) {
@@ -942,6 +950,15 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     if let Some(terminal) = terminal.take() {
         println!("root: no file system; the shell starts without one");
         start_shell(boot, terminal, None)?;
+    }
+    // Only a kernel with no disk has it: this program's only work from here.
+    if keys.is_some() {
+        // The shell and its programs have theirs; the slots are needed here.
+        forget_images(boot, &["hog", "clock", "heap", "spinner"])?;
+        if let Err(what) = usb::run(boot, CONTROL_SLOT as u64, keys) {
+            println!("root: WRONG, usb: {what}");
+        }
+        println!("root: no USB keyboard from here on");
     }
     Ok(())
 }
@@ -1896,7 +1913,7 @@ fn main(argument: usize) {
     }
     // A kernel built with the `usb` feature carries `xhci` alone.
     if !boot.image("xhci").is_empty() {
-        if let Err(what) = usb::run(&boot, CONTROL_SLOT as u64) {
+        if let Err(what) = usb::run(&boot, CONTROL_SLOT as u64, None) {
             println!("root: WRONG, usb: {what}");
         }
         return;

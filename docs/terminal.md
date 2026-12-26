@@ -107,8 +107,15 @@ message where one is not is refused.
 | 4 size | | rows, columns |
 | 5 watch | interrupt bits, size bits; the notification's capability unless both are 0 | |
 | 6 reset | | |
+| 7 keys | number of bytes, up to 24; set 1 scan codes | 0 or 1: caps lock |
 
 Errors: 1 malformed, 2 another read is waiting, 3 cancelled by a reset.
+
+Operation 7 is the USB keyboard's (`docs/design-usb.md` 7.4). Only the
+capability with the badge `KEYS_BADGE` may send it, and that capability may
+send nothing else and reads nothing. The root task makes it and gives it, with
+`SEND` alone, to `usbkbd`; programs started by the shell hold a capability
+badged otherwise and cannot badge it again. A byte 0 releases every held key.
 
 **Choices made here.**
 

@@ -44,6 +44,8 @@
 pub mod bind;
 pub mod descriptor;
 pub mod filter;
+pub mod hid;
+pub mod options;
 pub mod request;
 
 /// Bytes of a configuration with all that follows it, at most.

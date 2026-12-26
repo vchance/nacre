@@ -1,7 +1,7 @@
 //! One console's requests, waiting reads, watch and reset.
 
-use console::protocol::{Chunk, Error, Message, Mode, Op, Reply, Request, Size, writes};
-use console::{Console, Handled, Signal};
+use console::protocol::{Chunk, Error, KEYS_BADGE, Message, Mode, Op, Reply, Request, Size, writes};
+use console::{Console, Gate, Handled, Signal, gate};
 
 const SIZE: Size = Size {
     rows: 24,
@@ -287,4 +287,49 @@ fn a_refused_message_changes_nothing_and_releases_its_capability() {
             error: Error::Malformed
         })
     );
+}
+
+/// `KEYS` is the USB keyboard's driver's alone, and all it may ask.
+#[test]
+fn keys_come_through_one_badge_and_that_badge_asks_nothing_else() {
+    let keys = Request::Keys(Chunk::take(&[0x1e, 0x9e])).encode();
+    assert_eq!(gate(KEYS_BADGE, &keys), Gate::Keys(Chunk::take(&[0x1e, 0x9e])));
+    let refused = |badge, message: &console::protocol::Message| {
+        assert!(
+            matches!(gate(badge, message), Gate::Refused(Reply::Failed { error: Error::Malformed, .. })),
+            "badge {badge}"
+        );
+    };
+    // No badge but that one: the lender and the shell (0), a lent program (1).
+    for badge in [0, 1, 3, u64::MAX] {
+        refused(badge, &keys);
+        // Nor a `KEYS` that is badly formed.
+        let mut bad = keys;
+        bad.words[0] = 25;
+        refused(badge, &bad);
+    }
+    let others = [
+        Request::Write(Chunk::take(b"x")),
+        READ,
+        Request::Mode(Mode::RAW),
+        Request::Size,
+        Request::Watch { interrupt: 1, size: 0 },
+        Request::Reset,
+    ];
+    for request in others {
+        refused(KEYS_BADGE, &request.encode());
+        assert_eq!(gate(0, &request.encode()), Gate::Client);
+    }
+    // What is no request of the protocol, such as the root task's counters.
+    let mut other = keys;
+    other.info = 7;
+    refused(KEYS_BADGE, &other);
+    assert_eq!(gate(0, &other), Gate::Client);
+}
+
+#[test]
+fn the_server_itself_takes_no_keys() {
+    let mut t = Test::new();
+    let handled = t.call(Request::Keys(Chunk::take(&[0x1e])));
+    assert_eq!(handled.reply, Some(Reply::Failed { op: Some(Op::Keys), error: Error::Malformed }));
 }
