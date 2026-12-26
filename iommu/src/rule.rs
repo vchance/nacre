@@ -513,6 +513,7 @@ fn behind_root_port(function: &Function, parent: Address, config: &Config, tree:
         || port.address.segment() != function.address.segment()
         || function.address.bus() != secondary
         || subordinate != secondary
+        || overlapped(tree, parent, secondary)
     {
         return Err(Reason::BehindBridge);
     }

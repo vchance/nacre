@@ -270,8 +270,11 @@ fn row_6_a_sibling_without_acs_is_closed_if_nothing_there_is_in_use() {
     assert_eq!(Boot::new(&s).answer(e(0)), OUT);
     // Bus numbers that contradict the tree: the walk did not follow it.
     let mut s = ports_of(&[(ACS_ALL, NET), (0, 0)]);
-    s.set(p(1), 0x18, 0x0001_0100);
+    s.set(p(1), 0x18, 0x0002_0300);
     assert_eq!(Boot::new(&s).answer(e(0)), SHARED_PORT);
+    // The function's own bus among them: the port above it is not believed.
+    s.set(p(1), 0x18, 0x0001_0100);
+    assert_eq!(Boot::new(&s).answer(e(0)), refused(Reason::BehindBridge));
     // No bus number: nobody can use what is behind it, and it is closed,
     // whatever ACS it has.
     for acs in [0, ACS_ALL] {
@@ -293,8 +296,8 @@ fn no_other_bridge_claims_the_functions_bus() {
     s.endpoint(at(4, 0, 0), (0x1234, 1), NET, false);
     let mut boot = Boot::new(&s);
     assert_eq!(boot.tree.functions.iter().filter(|f| f.below == pci::Below::Scanned).count(), 3);
-    assert_eq!(boot.answer(at(4, 0, 0)), SHARED_PORT);
-    assert_eq!(boot.claim(&mut s, at(4, 0, 0)), Err(Refusal::Rule(Reason::SharedPort)));
+    assert_eq!(boot.answer(at(4, 0, 0)), refused(Reason::BehindBridge));
+    assert_eq!(boot.claim(&mut s, at(4, 0, 0)), Err(Refusal::Rule(Reason::BehindBridge)));
     assert!(s.writes.is_empty());
     // The one whose bus no other bridge has.
     assert_eq!(boot.answer(e(0)), OUT);
@@ -302,7 +305,7 @@ fn no_other_bridge_claims_the_functions_bus() {
     let mut s = pair(ACS_ALL, ACS_ALL);
     s.bridge(at(0, 0x1d, 0), (0x8086, 1), (2, 9), ROOT_PORT, ACS_ALL, false);
     let boot = Boot::new(&s);
-    assert_eq!(boot.answer(e(1)), SHARED_PORT);
+    assert_eq!(boot.answer(e(1)), refused(Reason::BehindBridge));
     assert_eq!(boot.answer(e(0)), OUT);
 }
 

@@ -779,3 +779,23 @@ fn a_listed_port_that_does_not_look_the_part_is_not_written() {
     s.writable.insert((port, 0x108), 0);
     assert!(!claim_pch(&mut s).0);
 }
+
+#[test]
+fn a_bus_two_bridges_claim_is_not_handed_out_behind_a_lone_port() {
+    let dmar = catch_all(None);
+    for (secondary, subordinate) in [(1, 1), (1, 4), (0, 9)] {
+        let mut s = one_port(ACS_ALL);
+        s.root_port(at(0, 0x1e, 0), 2, ACS_ALL, false);
+        s.set(at(0, 0x1e, 0), 0x18, subordinate << 16 | secondary << 8);
+        let tree = walk(&s, 255);
+        assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), Verdict::Refused(Reason::BehindBridge), "{secondary}..{subordinate}");
+        assert!(buses(&tree, &dmar, 0).is_empty());
+    }
+    // Ranges apart from it are no matter.
+    let mut s = one_port(ACS_ALL);
+    s.root_port(at(0, 0x1e, 0), 2, ACS_ALL, false);
+    s.endpoint(at(2, 0, 0), (0x1b36, 0x0010), 0x01_0802, false);
+    let tree = walk(&s, 255);
+    assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), CONFINED);
+    assert_eq!(rule_of(&tree, &dmar, at(2, 0, 0)), CONFINED);
+}

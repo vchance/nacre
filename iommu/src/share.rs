@@ -417,6 +417,7 @@ fn root_port(function: &Function, parent: Address, tree: &impl Tree) -> Option<(
         && parent.segment() == function.address.segment()
         && function.address.bus() == secondary
         && subordinate == secondary
+        && !rule::overlapped(tree, parent, secondary)
         && rule::alone(tree, parent))
     .then_some(())
 }

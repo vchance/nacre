@@ -242,6 +242,13 @@ which is where the chipset's own functions are.
 A second endpoint, B behind P2, is judged by the same table. P2 is safe already, and
 P1 too. So **B is handed out while A is in use**, in either order.
 
+**Bus numbers that overlap** (found in review): the walk follows two ports on a root bus
+whose ranges overlap, and a function on the shared bus was handed out, behind a port that
+shares its device and behind a lone one. Both are now refused (`BEHIND_BRIDGE`,
+`rule::overlapped`) if the function's bus is in the range of any bridge of the segment but
+its own port. Only contradictory numbers are refused. The lone port's part takes effect
+with the kernel as it is.
+
 ### 4.2 The weak case: A's own port has no ACS
 
 A can then reach whatever answers behind its siblings. So nothing there may answer,
