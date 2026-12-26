@@ -614,7 +614,7 @@ control requests.
   **(unverified: QEMU's `usb-net` in ECM mode is such a one)**. Only a change of link or speed is reported.
 - The packet filter is directed and broadcast; a device that stalls it goes on. A data interface with one setting
   is never selected.
-- A recovery has 5 s for all its requests. More than 3, each less than 60 s after the end of the one before, or
+- A recovery has 5 s for all its requests (about 8 s with `xhci` as it is, which gives a `CLEAR` at least 3 s). More than 3, each less than 60 s after the end of the one before, or
   one that fails, end the adapter.
 - A received transfer's frames are taken one at a time (`Inbound::next`), so that each can wait for a buffer. A
   receive that was cancelled or timed out part way is told to the adapter (`receive_cut`), which under ECM drops
@@ -642,11 +642,13 @@ control requests.
   adapter has started, with its MAC. When `net` has posted a buffer, the next frame is taken (`Inbound::next`)
   and copied into it (`RX_DONE`); with none posted it waits, and its slot is not posted again, so a slow `net`
   makes the adapter drop. A frame to send is copied out of `net`'s pool once, and answered `TX_DONE` when it is in
-  a slot. `LINK` follows the notifications. The speed is only logged.
+  a slot. `LINK` follows the notifications, at most about once a second and always with the latest
+  state: `net` prints a line and starts DHCP again for each. The speed is only logged.
 - **Log.** What a device can repeat at will is limited: the lines about its link and speed, and about bad blocks
   (which are counted), are at most a few a minute.
-- **Time-outs and cancels** (`TIMEOUT`, `CANCELLED`) are not errors and call no recovery: `receive_cut` is called
-  with the bytes moved, for each in the order they were posted, and the receive is posted again.
+- **`receive_cut`** is called for every receive that did not end `OK`, with the bytes moved, in the order they were
+  posted; else the rest of a cut ECM frame is passed on as a frame. Time-outs and cancels (`TIMEOUT`, `CANCELLED`)
+  are not errors and call no recovery: the receive is posted again.
 - **Errors.** A stalled, babbled or failed transfer: cancel both bulk endpoints and the interrupt endpoint, then
   `Adapter::recover`, then post again. The cancels go one after another, each after the answer to the one before:
   a `CANCEL` is a request too, and 14 of the 16 may be in flight. A bad NCM block is counted, no more.
@@ -658,10 +660,15 @@ adapter at boot nothing would try again. So:
 
 - `netsup` needs a state "no adapter", outside the restart policy: nothing is started and nothing counted while
   it lasts.
-- **Pulled or failed is decided by root**, from `Record.connection` of the named port, as `usbsupervise` does for
-  a stick: the record gone, or another connection, is pulled; the same connection still listed is a failure of
-  `usbnet`, and counted. Neither `GONE` from the ring nor `usbnet`'s word decides it.
-- Pulled: `usbnet` calls `Adapter::removed` and ends; root unbinds; `net` stays, detached, and `netsup` tells it
+- **What counts is decided by root**, from `Record.connection` of the named port, as `usbsupervise` does for a
+  stick: every end of `usbnet`, whatever its cause, is one failure of its connection, and only a new connection
+  starts clean. So a pull is never more than one failure. A record that has left the list does not show a pull:
+  `xhci` takes it off when it resets a device too, and an adapter could have that done without end. Neither `GONE`
+  from the ring nor `usbnet`'s word decides it.
+- **At the limit** the port is turned off until there is a new connection, as for a stick, and `netsup` goes to "no
+  adapter". An end of `usbnet` never counts toward `netsup`'s own limit (5 in 10 minutes), which ends the network
+  for good.
+- When the device is gone, `usbnet` calls `Adapter::removed` and ends; root unbinds; `net` stays, detached, and `netsup` tells it
   the link is down (a call of root's to `net` that is not built). Frames on the way are lost, as on a wire.
 - An adapter on the named port again: start `usbnet`, and when it is ready send `net` `REATTACH`. With the same
   MAC it is rewired; with another, `net` answers `Gone` and the cascade runs. The link that was down and comes up
