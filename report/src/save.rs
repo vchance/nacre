@@ -8,6 +8,10 @@ use crate::{Name, Status, MAX_REPORT};
 pub const MARKER: &str = "NACRE.RPT";
 /// The most names tried for one report.
 pub const MAX_NAMES: u32 = 1000;
+/// The most names tried that only `create` finds taken (another file's long
+/// name): each costs a pass over the directory, which a stick made for it
+/// could ask a thousand of.
+pub const MAX_CLASHES: u32 = 8;
 /// The most entry slots of a GPT this program takes: the usual table has 128.
 pub const MAX_PARTITIONS: usize = 128;
 
@@ -22,6 +26,9 @@ pub trait Disk: Device {
     /// Whether the driver takes no writes at all, as for a stick whose
     /// switch is set.
     fn read_only(&self) -> bool;
+    /// Whether the last flush failed because the disk has none to give: the
+    /// driver said so, not that one failed.
+    fn cannot_flush(&self) -> bool;
     /// Asks the driver again what the disk is. An error if it did not answer
     /// or the disk is no longer the one the session began on.
     fn refresh(&mut self) -> Result<(), Fault>;
@@ -94,7 +101,10 @@ pub fn choose(disk: &mut impl Disk) -> Result<Place, Why> {
         return Err(Error::Dirty.into());
     }
     let place = volume.place();
-    disk.flush().map_err(|_| Why::from(Status::NoFlush))?;
+    if disk.flush().is_err() {
+        let why = if disk.cannot_flush() { Status::NoFlush } else { Status::Failed };
+        return Err(why.into());
+    }
     Ok(place)
 }
 
@@ -120,7 +130,8 @@ pub fn save(disk: &mut impl Disk, name: Name, text: &[u8]) -> Result<Name, Why> 
     })
 }
 
-/// A disk that notes whether a write to it was done.
+/// A disk that notes whether a write to it was asked for: one whose answer is
+/// lost, or that failed, may have changed the stick.
 struct Watched<'a, D> {
     disk: &'a mut D,
     wrote: bool,
@@ -140,9 +151,8 @@ impl<D: Device> Device for Watched<'_, D> {
     }
 
     fn write(&mut self, block: u64, from: &[u8]) -> Result<(), Fault> {
-        self.disk.write(block, from)?;
         self.wrote = true;
-        Ok(())
+        self.disk.write(block, from)
     }
 
     fn flush(&mut self) -> Result<(), Fault> {
@@ -155,6 +165,7 @@ fn write(disk: &mut impl Device, place: Place, name: Name, text: &[u8]) -> Resul
     // One look at the directory, not one for each name that is taken.
     let taken = volume.root_names()?;
     let mut saved = None;
+    let mut clashes = 0;
     for n in 0..MAX_NAMES {
         let Some(next) = name.numbered(n) else { continue };
         if taken.binary_search(&next.short()).is_ok() {
@@ -168,7 +179,12 @@ fn write(disk: &mut impl Device, place: Place, name: Name, text: &[u8]) -> Resul
                 break;
             }
             // Another file has it as its long name.
-            Err(Error::Exists) => {}
+            Err(Error::Exists) => {
+                clashes += 1;
+                if clashes == MAX_CLASHES {
+                    break;
+                }
+            }
             Err(error) => return Err(error.into()),
         }
     }

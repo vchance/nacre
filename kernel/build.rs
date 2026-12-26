@@ -91,6 +91,10 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if env::var_os("CARGO_FEATURE_USB_WRITE_TEST").is_some() {
         features.extend(["--features", "usb-write-test"]);
     }
+    // The test kernel with a sender of reports: in no other build.
+    if env::var_os("CARGO_FEATURE_USB_REPORT_TEST").is_some() {
+        features.extend(["--features", "usb-report-test"]);
+    }
     // The write build of the USB stack: `usbfat` is built in no other
     // (docs/design-usb.md stage U8).
     let usb_write = env::var_os("CARGO_FEATURE_USB_WRITE").is_some();

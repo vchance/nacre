@@ -17,6 +17,11 @@ struct Stick {
     wrote: bool,
     switched_off: bool,
     no_flush: bool,
+    /// Every flush fails, of a disk that has one.
+    flush_fails: bool,
+    /// The write of this number is done, and then said to have failed.
+    done_then_fail: Option<usize>,
+    written: usize,
     /// The answer of the next narrowing is lost.
     lose_narrow: bool,
     reads: usize,
@@ -28,7 +33,7 @@ struct Stick {
 
 impl Stick {
     fn new(image: Vec<u8>) -> Stick {
-        Stick { mem: Mem::new(image, 512), narrowed: Vec::new(), wide: true, lies: false, wrote: false, switched_off: false, no_flush: false, lose_narrow: false, reads: 0, fail_read: None, garble: None }
+        Stick { mem: Mem::new(image, 512), narrowed: Vec::new(), wide: true, lies: false, wrote: false, switched_off: false, no_flush: false, flush_fails: false, done_then_fail: None, written: 0, lose_narrow: false, reads: 0, fail_read: None, garble: None }
     }
     fn writes(&self) -> usize {
         self.mem.log.iter().filter(|op| matches!(op, Op::Write(..))).count()
@@ -59,10 +64,16 @@ impl Device for Stick {
     }
     fn write(&mut self, block: u64, from: &[u8]) -> Result<(), Fault> {
         self.wrote = true;
-        self.mem.write(block, from)
+        let number = self.written;
+        self.written += 1;
+        self.mem.write(block, from)?;
+        if self.done_then_fail == Some(number) {
+            return Err(Fault);
+        }
+        Ok(())
     }
     fn flush(&mut self) -> Result<(), Fault> {
-        if self.no_flush {
+        if self.no_flush || self.flush_fails {
             return Err(Fault);
         }
         self.mem.flush()
@@ -87,6 +98,9 @@ impl Disk for Stick {
     }
     fn read_only(&self) -> bool {
         self.switched_off
+    }
+    fn cannot_flush(&self) -> bool {
+        self.no_flush
     }
     fn refresh(&mut self) -> Result<(), Fault> {
         Ok(())
@@ -457,10 +471,10 @@ fn a_reserved_or_bad_name_is_refused_at_open() {
 
 #[test]
 fn every_status_has_words() {
-    for code in 0..20 {
+    for code in 0..21 {
         assert!(!Status::of(code).unwrap().say().is_empty());
     }
-    assert_eq!(Status::of(20), None);
+    assert_eq!(Status::of(21), None);
     let mut stick = Stick::new(volume(true));
     let _ = Volume::open(&mut stick.mem).unwrap();
 }
@@ -727,8 +741,8 @@ fn a_check_is_asked_for_only_once_something_was_written() {
                 assert!(!changed, "{fail}");
                 seen[0] = true;
             }
+            // A write that was asked for may have been done.
             Err(Refused(Status::Broken)) => {
-                assert!(stick.writes() > 0, "{fail}");
                 seen[1] = true;
             }
             Err(Refused(Status::NoFlush)) => {}
@@ -736,4 +750,77 @@ fn a_check_is_asked_for_only_once_something_was_written() {
         }
     }
     assert_eq!(seen, [true; 2]);
+    // A write that reached the stick though its answer did not: never "not on
+    // it" of a stick that is no longer as it was.
+    for n in 0.. {
+        let mut stick = Stick::new(before.clone());
+        stick.done_then_fail = Some(n);
+        match Run::new().send(&mut stick, SUPERVISOR_BADGE, "A.TXT", &body) {
+            Ok(_) => break,
+            Err(Refused(status)) => {
+                assert_eq!(status, Status::Broken, "write {n}");
+                assert!(stick.mem.bytes != before, "write {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_flush_that_failed_is_not_a_stick_without_one() {
+    let mut stick = Stick::new(volume(true));
+    stick.flush_fails = true;
+    assert_eq!(Run::new().send(&mut stick, SUPERVISOR_BADGE, "A.TXT", b"x"), Err(Refused(Status::Failed)));
+    assert_eq!(stick.writes(), 0);
+}
+
+/// Long names that are the report's and its numbered ones, under other short
+/// names: only `create` finds each taken.
+#[test]
+fn long_names_in_the_way_are_given_up_soon() {
+    let shape = common::Shape { clusters: 8000, per_cluster: 1, ..SMALL };
+    let mut b = Build::new(shape);
+    b.file(2, b"NACRE   RPT", b"");
+    for n in 0..1000u32 {
+        let name = Name::new(b"NRA.TXT").unwrap().numbered(n).unwrap();
+        let short: [u8; 11] = format!("X{n:07}TXT").into_bytes().try_into().unwrap();
+        let sum = short.iter().fold(0u8, |s, &c| s.rotate_right(1).wrapping_add(c));
+        let mut e = [0xffu8; 32];
+        (e[0], e[11], e[12], e[13], e[26], e[27]) = (0x41, 0x0f, 0, sum, 0, 0);
+        let text = name.as_str().as_bytes();
+        for (i, at) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].into_iter().enumerate() {
+            let unit: u16 = match i.cmp(&text.len()) {
+                std::cmp::Ordering::Less => text[i].into(),
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 0xffff,
+            };
+            e[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let at = b.slot(2, 1 + 2 * n as usize);
+        b.v[at..at + 32].copy_from_slice(&e);
+        let at = b.slot(2, 2 + 2 * n as usize);
+        b.v[at..at + 32].fill(0);
+        b.v[at..at + 11].copy_from_slice(&short);
+        b.v[at + 11] = 0x20;
+    }
+    let mut stick = Stick::new(b.finish());
+    assert_eq!(Run::new().send(&mut stick, SUPERVISOR_BADGE, "NRA.TXT", b"x"), Err(Refused(Status::NoName)));
+    assert_eq!(stick.writes(), 0);
+    assert!(stick.reads < 3000, "{}", stick.reads);
+}
+
+#[test]
+fn a_finish_that_is_not_answered_is_not_said_to_have_failed() {
+    for (lost, want) in [(op::OPEN, Status::Failed), (op::APPEND, Status::Failed), (op::FINISH, Status::Unknown)] {
+        let got = nacre_report::send(&mut |label, _| (label != lost).then_some((0, [0; 4])), "A.TXT", b"x");
+        assert_eq!(got, Err(Refused(want)));
+    }
+    // Nor one answered with what is no status, or with no name.
+    for answer in [(99, [0; 4]), (0, [17, 0, 0, 0]), (0, [3, 0, 0, 0])] {
+        let got = nacre_report::send(
+            &mut |label, _| Some(if label == op::FINISH { answer } else { (0, [0; 4]) }),
+            "A.TXT",
+            b"x",
+        );
+        assert_eq!(got, Err(Refused(Status::Unknown)), "{answer:?}");
+    }
 }

@@ -1874,6 +1874,11 @@ fn main(argument: usize) {
         usbreport::sender();
         return;
     }
+    #[cfg(feature = "usb-report-test")]
+    if argument == usb::SENDER {
+        usb::sender();
+        return;
+    }
     let boot = match Boot::read() {
         Ok(boot) => boot,
         Err(error) => {

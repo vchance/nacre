@@ -17,6 +17,15 @@ pub trait Wire {
     fn copy_in(&mut self, into: &mut [u8]);
     /// `from` to the start of the buffer, before a `WRITE`.
     fn copy_out(&mut self, from: &[u8]);
+    /// Whether a call since the last asking got no answer in time: the driver
+    /// may still be at it, with the buffer.
+    fn unanswered(&mut self) -> bool {
+        false
+    }
+    /// Whether the last call was answered that the disk cannot do it.
+    fn unsupported(&self) -> bool {
+        false
+    }
 }
 
 /// What `INFO` says of the disk (`nacre_blk::info_words`).
@@ -54,6 +63,11 @@ pub struct Session<W> {
     changed: bool,
     /// The session may still be narrow: `OPEN` is to be sent again.
     narrow: bool,
+    /// A call was not answered: the buffer is not touched and nothing else is
+    /// asked until another `OPEN` has been answered.
+    waiting: bool,
+    /// The last flush was answered that the disk has none.
+    no_flush: bool,
 }
 
 impl<W: Wire> Session<W> {
@@ -63,7 +77,7 @@ impl<W: Wire> Session<W> {
         if !wire.open() {
             return Err("the disk session did not open");
         }
-        Ok(Session { wire, facts, changed: false, narrow: false })
+        Ok(Session { wire, facts, changed: false, narrow: false, waiting: false, no_flush: false })
     }
 
     /// Whether the disk is no longer the one the session began on.
@@ -72,10 +86,12 @@ impl<W: Wire> Session<W> {
     }
 
     fn call(&mut self, label: u32, words: [u64; 4]) -> Result<(), Fault> {
-        if self.changed {
+        if self.changed || self.waiting {
             return Err(Fault);
         }
-        self.wire.call(label, words).map(drop).ok_or(Fault)
+        let answer = self.wire.call(label, words);
+        self.waiting |= self.wire.unanswered();
+        answer.map(drop).ok_or(Fault)
     }
 }
 
@@ -103,6 +119,9 @@ impl<W: Wire> Device for Session<W> {
         let mut at = block;
         for part in from.chunks(self.facts.chunk) {
             let count = (part.len() / self.facts.block) as u64;
+            if self.waiting {
+                return Err(Fault);
+            }
             self.wire.copy_out(part);
             self.call(op::WRITE, [at, count, 0, 0])?;
             at += count;
@@ -111,7 +130,10 @@ impl<W: Wire> Device for Session<W> {
     }
 
     fn flush(&mut self) -> Result<(), Fault> {
-        self.call(op::FLUSH, [0; 4])
+        let asked = !(self.changed || self.waiting);
+        let flushed = self.call(op::FLUSH, [0; 4]);
+        self.no_flush = asked && flushed.is_err() && self.wire.unsupported();
+        flushed
     }
 }
 
@@ -129,15 +151,24 @@ impl<W: Wire> Disk for Session<W> {
         self.facts.read_only
     }
 
+    fn cannot_flush(&self) -> bool {
+        self.no_flush
+    }
+
     fn refresh(&mut self) -> Result<(), Fault> {
         // Widened first: `INFO` of a narrow session is of the partition.
-        if self.narrow {
-            if !self.wire.open() {
+        if self.narrow || self.waiting {
+            let opened = self.wire.open();
+            // Asked and not told: still waiting.
+            let _ = self.wire.unanswered();
+            if !opened {
                 return Err(Fault);
             }
-            self.narrow = false;
+            (self.narrow, self.waiting) = (false, false);
         }
-        let now = Facts::ask(&mut self.wire).map_err(|_| Fault)?;
+        let now = Facts::ask(&mut self.wire);
+        self.waiting |= self.wire.unanswered();
+        let now = now.map_err(|_| Fault)?;
         self.changed |= now.block != self.facts.block || now.blocks != self.facts.blocks;
         if self.changed {
             return Err(Fault);
