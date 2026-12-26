@@ -472,7 +472,10 @@ impl Held<'_> {
                             disk::left(xhci, running)?;
                         } else {
                             // Ending either ends both: which it was.
-                            let which = if ended(running.domain) { "the stick's driver" } else { "usbfat" };
+                            let which = match &running.saver {
+                                Some(saver) if !ended(running.domain) => saver.name(),
+                                _ => "the stick's driver",
+                            };
                             println!("root: usb: port {}: {which} ended", disk::DISK_PORT);
                             disk::end(xhci, running)?;
                         }
@@ -535,7 +538,6 @@ impl Held<'_> {
                     && let Some(saver) = &mut running.saver
                     && saver.silent(bits)
                 {
-                    println!("root: usb: port {}: usbfat did not finish in time", disk::DISK_PORT);
                     self.failed_at.get_or_insert(clock());
                     let _ = domain_end(saver.domain());
                 }

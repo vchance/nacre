@@ -60,13 +60,23 @@ pub(super) struct Saver {
 }
 
 impl Saver {
+    /// The program's name: in the kernels that have it only, for a script
+    /// refuses any other that holds it.
+    pub(super) fn name(&self) -> &'static str {
+        "usbfat"
+    }
+
     /// Takes what came on the drivers' notification: whether it has now been
-    /// silent too long.
+    /// silent too long, which is said.
     pub(super) fn silent(&mut self, bits: u64) -> bool {
         if bits & BIT_ALIVE != 0 {
             self.heard = clock();
         }
-        clock().saturating_sub(self.heard) > self.limit
+        let silent = clock().saturating_sub(self.heard) > self.limit;
+        if silent {
+            println!("root: usb: usbfat did not finish in time");
+        }
+        silent
     }
 
     pub(super) fn domain(&self) -> u64 {

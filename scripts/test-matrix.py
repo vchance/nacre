@@ -2497,7 +2497,9 @@ def run_usb_join(machine, name, log, timeout):
             f.write(contents[k])
         read_only = ",read-only=on" if k == "protected" else ""
         if k.startswith("slow") or k == "stuck":
-            rate = 4096 if k == "stuck" else 65536
+            # `stuck` takes longer for a report than its line gives `usbfat`,
+            # and less for one command than `usbdisk` gives the stick (10 s).
+            rate = 12288 if k == "stuck" else 65536
             command += ["-object", f"throttle-group,id=group-{k},x-bps-write={rate}",
                         "-blockdev", f"driver=file,filename={paths[k]},node-name=file-{k}",
                         "-blockdev", f"driver=throttle,node-name={k},throttle-group=group-{k},file=file-{k}"]
@@ -2630,7 +2632,7 @@ def run_usb_join(machine, name, log, timeout):
                 mark = exchange(first)
                 pulled.add(first)
                 if what == "hang":
-                    until(r"^root: usb: port 2: usbfat did not finish in time$", mark)
+                    until(r"^root: usb: usbfat did not finish in time$", mark)
                 else:
                     until(f"^root: usb: test: ending {what.removeprefix('kill-')}$", mark)
                 if what != "kill-xhci":
@@ -2642,8 +2644,8 @@ def run_usb_join(machine, name, log, timeout):
                 expected = "no answer" if what in ("kill-usbfat", "hang") else "the stick failed while being written"
                 if why is None or not why.startswith(expected):
                     problems.append(f"the sender of the report that was cut was told: {why}")
-                until(r"^root: usb: port 2: the stick is served", at)
-                why, at = outcome(at)
+                # What is asked while neither runs, the root task answers.
+                why, at = outcome(until(USB_JOIN_READY, at).end())
                 if why is not None and not why.startswith("this stick needs a check"):
                     problems.append(f"the report sent again was refused: {why}")
                 exchange("marked")

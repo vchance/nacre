@@ -666,8 +666,8 @@ In the kernel with `usb` and `usb-write` the root task starts one `usbfat` for e
 - **The stick is not looked at by the root task.** The read test and the reads of a stick served again (U5, U6)
   are for the scripts' pattern and are not in this kernel.
 - **Capability places.** The root task has 32. In this kernel it deletes the device control, the entropy and the
-  clock capabilities once the controller is claimed, which nothing here uses again. With the test's sender and
-  boot options about two places are left.
+  clock capabilities once the controller is claimed, which nothing here uses again, and the boot options' image
+  once it is read. Measured with the test's sender, three places are left at the lowest (`x86-usb-join-kill-xhci`).
 - **No program sends yet.** The only sender is the test's (`usb-report-test`, `usbsender.rs`).
 
 Boot lines (daily): `x86-usb-join-report`, `-refused`, `-pull`, `-kill-usbfat`, `-kill-usbdisk`, `-kill-xhci`, `-hang`, `-product` (which proves only that `usbfat` starts for

@@ -3,7 +3,7 @@
 //! again and again until each is saved, and the root task ends `usbfat` or
 //! `usbdisk` or `xhci` in the middle of one if the boot options say so
 //! (`report-kill=usbfat`, `report-kill=usbdisk`, `report-kill=xhci`), or
-//! gives `usbfat` only ten seconds for a request (`report-deadline=short`). The script compares the
+//! gives `usbfat` only six seconds for a request (`report-deadline=short`). The script compares the
 //! stick's image from outside.
 
 use nacre_report::{op, send};
@@ -125,7 +125,7 @@ impl Harm {
     /// How long `usbfat` may be silent: `usual`, unless the line says.
     pub(super) fn limit(&self, usual: u64) -> u64 {
         if self.short {
-            10_000_000_000
+            6_000_000_000
         } else {
             usual
         }

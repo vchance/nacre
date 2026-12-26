@@ -11,6 +11,10 @@ pub(super) const BADGE: u64 = nacre_blk::CLIENT_BADGE;
 pub(super) enum Saver {}
 
 impl Saver {
+    pub(super) fn name(&self) -> &'static str {
+        match *self {}
+    }
+
     pub(super) fn silent(&mut self, _: u64) -> bool {
         match *self {}
     }
