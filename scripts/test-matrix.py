@@ -3400,7 +3400,7 @@ def run_usb_trace(machine, name, log, timeout):
     usb_look_image("gpt", image)
     with open(variables, "wb") as f:
         # Room for the short report and not for a record of progress.
-        f.write(filled_variables(69500) if what == "full" else laptop_stick_test().empty_variables())
+        f.write(filled_variables(70000) if what == "full" else laptop_stick_test().empty_variables())
     command = [a.replace("snapshot=on,file=" + usb_file(STICK), "file=" + boot) for a in machine["command"]]
     command.remove("-no-reboot")
     at = next(i for i, a in enumerate(command) if a.startswith("if=pflash"))
@@ -3448,7 +3448,8 @@ def run_usb_trace(machine, name, log, timeout):
                 # A stick that takes no file: the trace has to stay.
                 one_boot("NOT written:", read_only=True)
                 expect(not reports(), "a file on a read-only stick")
-            text = one_boot("written: USBSTOPPED-")
+            # The file of a panic's trace says "panicked" as it is shown.
+            text = one_boot("written: USBSTOPPED-", panics=panics)
             expect("usbr: " not in text, "the boot after a stopped run ran USB again")
             files = reports()
             content = next(iter(files.values()), b"").decode("latin1")
