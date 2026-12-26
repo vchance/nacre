@@ -666,6 +666,13 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False):
     marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
     if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("shellcrash", "portscrash", "fullcrash")):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
+    # And the USB programs' hooks only the two test kernels that have them.
+    usb_hooks = (in_nvme_target(X86_KERNEL, "fullcrash"),
+                 os.path.join(USB_RESTART_TARGET, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target"))))
+    if USB_HOOKS_MARK in data and kernel not in usb_hooks:
+        raise SystemExit(f"{kernel} carries the USB test build's hooks")
+    if USB_HOOKS_MARK not in data and kernel in usb_hooks:
+        raise SystemExit(f"{kernel} lacks the mark of the USB test hooks: its absence elsewhere proves nothing")
     # Nor any but the ports' test builds clear the BARs of QEMU's root ports.
     ports = ("portstest", "portsnet", "portscrash", "portsnvme")
     if PORTS_MARK.encode() in data and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ports):
@@ -5512,7 +5519,8 @@ def full_cards_machine():
     (`choose_network_driver`). Each card alone is `full_net_machine`'s."""
     machine = full_net_machine("virtio-net")
     return dict(machine, name="x86-full-cards", runner=run_full_cards,
-                note="both cards; a virtio-net that may not be handed out and a good igb; a transitional one first")
+                note="more than one card, refused and shared ones among them; a card that shares its group with "
+                     "the USB controller; usb=off")
 
 
 def run_full_cards(machine, name, log, timeout):
@@ -5525,22 +5533,54 @@ def run_full_cards(machine, name, log, timeout):
     command[at:at + 4] = []
     virtio = f"virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}"
     old = "virtio-net-pci,netdev=n1,disable-legacy=off,disable-modern=off,romfile="
-    igb = ["-device", "pcie-root-port,id=rp,chassis=1,addr=0x1d.0,hotplug=off",
-           "-device", "igb,netdev=n1,bus=rp,romfile="]
+    port = ["-device", "pcie-root-port,id=rp,chassis=1,addr=0x1d.0,hotplug=off"]
+    igb = port + ["-device", "igb,netdev=n1,bus=rp,romfile="]
     nets = ["-netdev", "user,id=n0", "-netdev", "user,id=n1"]
+    # `edu` beside a card leaves it not handed out at all; `e1000e`, one that
+    # shares its group.
+    refused = virtio + ",addr=0x12.0,multifunction=on"
+    edu = ["-device", "edu,addr=0x12.1"]
+    off_stick = os.path.join(OUT, name + "-off-stick.img")
+    make_stick(in_nvme_target(X86_KERNEL, "full"), off_stick, b"usb=off\n")
+    # The controller of the other boots, with the boot stick on it, and one
+    # beside the card, in its group, in its place.
+    shared = list(command)
+    controller = shared.index("qemu-xhci")
+    shared[controller] = "qemu-xhci,id=x,addr=0x0a.1"
+    stick_at = next(i for i, a in enumerate(shared) if a.startswith("usb-storage"))
+    shared[stick_at] += ",bus=x.0"
+    # What is served, what must be in the log and what must not.
     cases = (
-        ("both cards", "vnet", nets + ["-device", virtio + ",addr=0x12"] + igb),
-        ("a virtio-net in a shared group and a good igb", "igb",
-         nets + ["-device", virtio + ",addr=0x12.0,multifunction=on", "-device", "edu,addr=0x12.1"] + igb),
-        ("a transitional virtio-net first", "vnet",
-         nets + ["-device", old + ",addr=0x12", "-device", virtio + ",addr=0x13"]),
+        ("both cards", command, "vnet", nets + ["-device", virtio + ",addr=0x12"] + igb, (), ()),
+        ("a virtio-net that may not be handed out and a good igb", command, "igb",
+         nets + ["-device", refused] + edu + igb, (), ()),
+        ("a virtio-net in a shared group and a good igb", command, "igb",
+         nets + ["-device", refused, "-device", "e1000e,addr=0x12.1,romfile="] + igb, (), ()),
+        ("a virtio-net that may not be handed out before a good one", command, "vnet",
+         nets + ["-device", refused.replace("n0", "n1")] + edu + ["-device", virtio + ",addr=0x13"], (), ()),
+        ("an 82576 that may not be handed out before a good one", command, "igb",
+         # The first behind a port that shares its device, which the rule
+         # refuses; the card's own function cannot be beside another on the
+         # root bus.
+         nets + ["-device", "pcie-root-port,id=shared,chassis=2,addr=0x1c.0,hotplug=off,multifunction=on",
+                 "-device", "pcie-root-port,id=beside,chassis=3,addr=0x1c.1,hotplug=off",
+                 "-device", "igb,netdev=n0,bus=shared,romfile="] + igb, (), ()),
+        ("a transitional virtio-net first", command, "vnet",
+         nets + ["-device", old + ",addr=0x12", "-device", virtio + ",addr=0x13"], (), ()),
+        ("the card and the USB controller in one group", shared, "igb",
+         # (Not at 0x12: an 82576's virtual functions would not fit above it.)
+         ["-netdev", "user,id=n1", "-device", "igb,netdev=n1,addr=0x0a.0,multifunction=on,romfile="],
+         ("is switched off: it shares its group",), (" claimed, BAR",)),
+        ("usb=off", [a.replace(nvme_file(STICK, "full"), off_stick) for a in command], "vnet",
+         ["-netdev", "user,id=n0", "-device", virtio + ",addr=0x12"],
+         ("root: usb: off, as the boot options say",), ("root: usb: controller",)),
     )
     texts, problems = [], []
-    for what, driver, cards in cases:
+    for what, base, driver, cards, wanted, unwanted in cases:
         with open(disk, "wb") as f:
             f.write(virtio_gpt())
         with open(log, "wb") as out:
-            process = subprocess.Popen(command + cards, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(base + cards, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
             try:
                 problem = type_script(process, log, timeout, script=[
                     (["nacre shell; type help", "> "], None),
@@ -5556,7 +5596,8 @@ def run_full_cards(machine, name, log, timeout):
         found = [problem] if problem else []
         if not re.search(rf"^{driver}: ", text, re.MULTILINE) or re.search(rf"^{other}: ", text, re.MULTILINE):
             found.append(f"the card was not served by {driver} alone")
-        found += [f"saw '{wrong}'" for wrong in ("WRONG", "no network") if wrong in text]
+        found += [f"saw '{wrong}'" for wrong in ("WRONG", "no network", *unwanted) if wrong in text]
+        found += [f"no '{line}'" for line in wanted if line not in text]
         problems += [f"{what}: {p}" for p in found + check_memory(text, machine["ram"])]
     if not problems:
         os.remove(disk)
@@ -5622,6 +5663,9 @@ NO_WAIT_S = 5
 
 # What only the test build `shell-net-crash` may hold.
 CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
+# What the USB programs say of their test hooks: only in the kernels
+# `usb-restart-test` and `full-crash`.
+USB_HOOKS_MARK = b"as the test asks"
 # What the `qemu-port-bars-test` build says, and no other.
 PORTS_MARK = "pci: PORTS TEST: the BARs of QEMU's root ports are cleared"
 # What the `ap-panic-test` build panics with, and no other.

@@ -59,7 +59,7 @@ root ── console
 | Program | Gets | Does not get |
 |---|---|---|
 | `root` | As today in `shell-net` | Keeps nothing of USB after the hand-over |
-| `usbroot` | The boot information; the controller's function (`CONTROL`) and BAR; the console capability that may send `KEYS` and nothing else; the stick endpoint, all rights; the images `xhci`, `usbkbd`, `usbdisk`, `usbread`, `options` | Device control: it can claim nothing else. No console output, files, network, entropy or clock |
+| `usbroot` | The boot information; the controller's function (`CONTROL`) and BAR; the console capability that may send `KEYS` and nothing else, only where `usb-keyboard=` names a port (`KEYS` carries scan codes as a keyboard's: its holder types at whatever has the console, and can read nothing and write nothing else); the stick endpoint, all rights; the images `xhci`, `usbkbd`, `usbdisk`, `usbread`, `options` | Device control: it can claim nothing else. No console output, files, network, entropy or clock |
 | `xhci`, `usbkbd`, `usbdisk` | As today (`docs/design-usb.md` 3.2) | |
 | `usbread` | One block session on its `usbdisk`, with a badge that reads; `RECEIVE` on the stick endpoint; a signal that says it is alive | Any device, the console, files |
 | `shell` | As today, and a capability to call the stick endpoint, in slot 4 (free today: `user/src/link.rs:201-209`) | What it runs gets none of it, as with files and the network |
@@ -330,8 +330,9 @@ stage 4 brings `usbdisk` and `usbread`.
   A card that may be handed out (confined, not trusted) decides before one that may not, so
   that a refused virtio-net does not keep a good Intel card out; where none may, the cards
   that are there decide, so that the refusal names what is wrong. A virtio-net counts if it
-  is one `vnet` takes: a transitional one does not keep an Intel card out, and `vnet`'s
-  claim passes over it to a later one it takes.
+  is one `vnet` takes: a transitional one does not keep an Intel card out, and one that shares
+  its group may not be handed to `vnet`. Both drivers' claims follow the same rule: the first
+  card that may be handed out, and where there is none, the first, for its refusal.
   `netsup.rs` needs no change.
 - **USB**: the first controller that may be handed out, as today (`root/usb.rs:94`); the
   others are named in the log and left alone. A second one would be two more domains at least,
