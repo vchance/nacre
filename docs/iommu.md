@@ -617,7 +617,10 @@ PCI on AArch64; the asynchronous wait.
   boot, right after the scan read it, it stays refused). Behind a root port it
   is asked at the attach too, and whatever differs, silence too, refuses the
   port for the boot (`PORT_REFUSED`). On a root bus it is not asked there:
-  nothing is plugged in, and an attachment that is refused stops the kernel.
+  nothing is plugged in. What an attach finds is asked before it
+  (`DmaHost::pci_unchanged`) and answers `NOT_PERMITTED`: a driver can make its
+  own device reset or change. Only a unit that does not confirm an attachment
+  stops the kernel.
   The scan still does not list such a sibling: the boot log and the hardware
   report say of the one it lists that "another function of its device answers
   and is not listed". The cost, each time, is eight reads of configuration

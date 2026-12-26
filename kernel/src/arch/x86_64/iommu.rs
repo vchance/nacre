@@ -357,8 +357,7 @@ impl State {
     /// Before `endpoint`, behind the root port at `port`, is attached: the
     /// port was set up (`prepare`), and it and the endpoint still read as then
     /// (`rule::unchanged`). Else the port is marked, and nothing behind it is
-    /// handed out this boot. On a root bus nothing is asked at the attach: a
-    /// refusal there stops the kernel.
+    /// handed out this boot.
     fn port_unchanged(&mut self, port: Address, endpoint: &pci::Function) -> bool {
         let found = self.functions.iter_mut().flatten().find(|found| found.function.address == port);
         let (Some(space), Some(found)) = (self.ecam, found) else {
@@ -1222,6 +1221,16 @@ impl DmaHost for Hw {
         })
     }
 
+    fn pci_unchanged(address: u32) -> bool {
+        let mut state = STATE.lock();
+        let Some(found) = state.index(address).and_then(|index| state.functions[index]) else {
+            return true;
+        };
+        // Behind a root port: the port and the function are still as the
+        // rule judged them, and the port as the claim set it up.
+        found.function.parent.is_none_or(|port| state.port_unchanged(port, &found.function))
+    }
+
     fn pci_claimed(address: u32) {
         let mut state = STATE.lock();
         let Some(index) = state.index(address) else {
@@ -1308,13 +1317,6 @@ impl DmaHost for Hw {
             return false;
         };
         if usize::from(domain) > SPACES {
-            return false;
-        }
-        // Behind a root port: the port and the function are still as the
-        // rule judged them, and the port as the claim set it up.
-        if let Some(port) = found.function.parent
-            && !state.port_unchanged(port, &found.function)
-        {
             return false;
         }
         let levels = LEVELS.load(Relaxed);

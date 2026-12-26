@@ -1302,3 +1302,17 @@ proptest! {
         let _ = Fake;
     }
 }
+
+/// The machine can change under a claim, as when a driver resets its device
+/// through the device's own registers: that refuses the attach and no more.
+/// An IOMMU that does not confirm still stops the kernel.
+#[test]
+fn an_attach_of_a_function_that_changed_is_refused() {
+    let mut w = world();
+    let space = w.space();
+    let (device, _) = w.claim(EDU);
+    fake_dma::with(|iommu| iommu.changed.insert(EDU));
+    w.refused(call::DMA_ATTACH, [space, device, 0, 0], status::NOT_PERMITTED);
+    assert!(!fake_dma::with(|iommu| iommu.attached.contains_key(&EDU)));
+    assert_eq!(w.rig.scheduler.global().dma.counts.attached, 0);
+}

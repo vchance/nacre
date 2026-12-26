@@ -72,6 +72,9 @@ pub struct Iommu {
     /// Functions whose path cannot be set up (`pci_prepare`), as a root port
     /// that does not take its settings.
     pub unprepared: BTreeSet<u32>,
+    /// Functions whose path no longer reads as their claim left it, as a
+    /// device that resets itself behind its root port: an attach is refused.
+    pub changed: BTreeSet<u32>,
 }
 
 impl Iommu {
@@ -91,6 +94,7 @@ impl Iommu {
             synced: 0,
             regions: Vec::new(),
             unprepared: BTreeSet::new(),
+            changed: BTreeSet::new(),
         }
     }
 }
@@ -246,6 +250,10 @@ impl DmaHost for Fake {
         })
     }
 
+    fn pci_unchanged(address: u32) -> bool {
+        with(|iommu| !iommu.changed.contains(&address))
+    }
+
     fn pci_quiesce(address: u32) {
         with(|iommu| {
             iommu.mastering.remove(&address);
@@ -272,7 +280,7 @@ impl DmaHost for Fake {
 
     fn dma_attach(address: u32, domain: u16, tables: usize) -> bool {
         with(|iommu| {
-            if iommu.broken {
+            if iommu.broken || iommu.changed.contains(&address) {
                 return false;
             }
             assert!(domain != 0, "domain 0 is not used");

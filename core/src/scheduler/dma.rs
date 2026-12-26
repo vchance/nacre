@@ -269,6 +269,18 @@ impl<H: Host> Locked<'_, '_, H> {
         if held.space.is_some() || state.device.is_some() {
             return Err(status::OCCUPIED);
         }
+        if !H::pci_unchanged(held.address) {
+            let a = held.address;
+            self.s.log(format_args!(
+                "pci {:04x}:{:02x}:{:02x}.{}: attach refused: it or its root port changed since the claim",
+                a >> 16,
+                (a >> 8) & 0xff,
+                (a >> 3) & 0x1f,
+                a & 7,
+            ));
+            return Err(status::NOT_PERMITTED);
+        }
+        let state = self.g.dma.spaces[space].as_mut().expect("a space object has its slot");
         state.attach(held.address);
         self.g.dma.held[slot] = Some(Held {
             space: Some(space),

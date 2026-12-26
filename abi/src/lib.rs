@@ -471,6 +471,9 @@ pub mod call {
     /// One function a space and one space a function, `OCCUPIED` otherwise;
     /// `REFUSED` for a `TRUSTED` function. It is detached when either
     /// capability's object goes.
+    /// `NOT_PERMITTED` also if, behind a root port, the port or the function
+    /// no longer reads as at the claim: nothing behind the port is handed out
+    /// or attached again this boot.
     pub const DMA_ATTACH: u64 = 51;
     /// (space, memory, address, access): makes a window: the whole of the
     /// memory object in `memory` (RAM, of at most `dma::WINDOW_PAGES` pages)

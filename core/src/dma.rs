@@ -91,6 +91,14 @@ pub trait DmaHost: Arch {
     /// The function may master the bus no longer, ahead of `pci_released`:
     /// for a trusted function, which no IOMMU holds back.
     fn pci_quiesce(_address: u32) {}
+    /// Asked before the claimed function at `address` is attached: whether
+    /// what its claim rests on still reads as the claim left it. If not, the
+    /// machine refuses it for the boot. This is asked here and not left to
+    /// `dma_attach`, whose `false` stops the kernel: a driver can make its own
+    /// device change.
+    fn pci_unchanged(_address: u32) -> bool {
+        true
+    }
     /// The virtio structure `which` names on the function at `address`:
     /// 1 common, 2 notify, 3 ISR, 4 device. The words are its BAR number,
     /// its offset, its length, and the notify multiplier (zero otherwise).
