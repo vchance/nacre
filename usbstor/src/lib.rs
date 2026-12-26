@@ -101,7 +101,7 @@ mod tests;
 
 pub use disk::{Disk, Error, Info, Notes, Protect, Unit};
 #[cfg(feature = "write")]
-pub use disk::{Flushed, Outcome, WriteError};
+pub use disk::{Flushed, FromError, Outcome, WriteError};
 pub use pipe::{Dir, Pipe, PipeError};
 pub use scsi::Sense;
 

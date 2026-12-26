@@ -204,6 +204,12 @@ pub trait CopyDevice {
     fn departed(&mut self) -> bool {
         false
     }
+    /// Whether the client of `badge` may write, where the disk takes writes at
+    /// all. One that may not has a read-only disk: the same refusal of
+    /// `WRITE`, `WRITEV` and `FLUSH`, and the same `INFO`.
+    fn may_write(&self, _badge: u64) -> bool {
+        true
+    }
 }
 
 /// One extent of a vectored call of a [`CopyDevice`]: where its data is in the
@@ -333,6 +339,10 @@ trait Backing {
     fn departed(&mut self) -> bool {
         false
     }
+    /// As [`CopyDevice::may_write`].
+    fn may_write(&self, _badge: u64) -> bool {
+        true
+    }
 }
 
 /// The buffer is mapped into the device's DMA space: session `n`'s at `iova +
@@ -425,6 +435,10 @@ impl<D: CopyDevice> Backing for Copied<'_, D> {
 
     fn departed(&mut self) -> bool {
         self.device.departed()
+    }
+
+    fn may_write(&self, badge: u64) -> bool {
+        self.device.may_write(badge)
     }
 
     /// A buffer handed over without the right to write is refused at `OPEN`,
@@ -697,20 +711,22 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
         } else {
             None
         };
+        // The disk as this caller has it.
+        let seen = if backing.may_write(incoming.badge) { info } else { info.without_writes() };
         // A client that presents no range has the whole disk to read, or what
         // it narrowed to. Where writes are allowed on a window only, its
         // writes are checked against the window below, whatever it presents.
         let (range_start, range_blocks, range_write) = match mine.and_then(|n| sessions[n].as_ref()) {
             Some(s) => (s.range_start, s.range_blocks, s.range_write),
-            None => (0, info.blocks, !info.writes_refused),
+            None => (0, seen.blocks, !seen.writes_refused),
         };
         let mut limits = Limits {
             logical: info.logical,
             blocks: info.blocks,
             window: mine.and_then(|n| sessions[n].as_ref()).map(|s| s.bytes).unwrap_or(0),
             max_transfer: backing.largest(&info),
-            writes_refused: info.writes_refused,
-            flush: info.flush,
+            writes_refused: seen.writes_refused,
+            flush: seen.flush,
             open: mine.is_some(),
             gone,
             range_start,
@@ -747,8 +763,8 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
                             incoming.message.slots[1],
                             bytes,
                             incoming.badge,
-                            info.blocks,
-                            !info.writes_refused,
+                            seen.blocks,
+                            !seen.writes_refused,
                             guarded_copy,
                         );
                         if reply.0 == answer::OK {
@@ -770,7 +786,7 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
                 // the old buffer may be gone, and a copy into it must not
                 // retire the device.
                 let own = mine.and_then(|n| sessions[n].as_ref());
-                let (answered, close) = info_answer(own, &info, guarded_copy);
+                let (answered, close) = info_answer(own, &seen, guarded_copy);
                 if close && let Some(n) = mine {
                     close_session(&mut backing, &mut sessions[n]);
                     table.clear(n);

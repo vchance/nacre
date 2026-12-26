@@ -66,6 +66,74 @@ pub struct Info {
     pub identity: [u8; ID_BYTES],
 }
 
+impl Info {
+    /// What `INFO` answers a client that may not write, and what its calls are
+    /// admitted against: exactly a read-only disk, so that `WRITE`, `WRITEV`
+    /// and `FLUSH` are refused as they are there. The rest is the disk's.
+    pub const fn without_writes(mut self) -> Info {
+        self.read_only = true;
+        self.writes_refused = true;
+        self.volatile_cache = false;
+        self.flush = false;
+        self.fua = false;
+        self
+    }
+}
+
+#[cfg(test)]
+mod without_writes_tests {
+    use super::*;
+    use crate::{admit, answer, info_flag, info_words, op, reply_of, Limits, Status};
+
+    fn writable() -> Info {
+        Info {
+            logical: 512,
+            physical: 512,
+            blocks: 100,
+            max_transfer: 4096,
+            depth: 1,
+            volatile_cache: true,
+            flush: true,
+            fua: false,
+            read_only: false,
+            writes_refused: false,
+            mark: Mark::Confined,
+            identity: [0; ID_BYTES],
+        }
+    }
+
+    fn limits(info: &Info) -> Limits {
+        Limits {
+            logical: info.logical,
+            blocks: info.blocks,
+            window: 4096,
+            max_transfer: info.max_transfer,
+            writes_refused: info.writes_refused,
+            flush: info.flush,
+            open: true,
+            gone: false,
+            range_start: 0,
+            range_blocks: info.blocks,
+            range_write: !info.writes_refused,
+        }
+    }
+
+    #[test]
+    fn a_client_without_the_right_is_refused_as_on_a_read_only_disk() {
+        let none = writable().without_writes();
+        let flags = info_words(&none)[3];
+        let refused = info_flag::READ_ONLY | info_flag::WRITES_REFUSED;
+        assert_eq!(flags & (refused | info_flag::FLUSH | info_flag::VOLATILE), refused);
+        assert_eq!(reply_of(Status::ReadOnly).0, answer::READ_ONLY);
+        for (label, words) in [(op::WRITE, [0, 1, 0, 0]), (op::WRITEV, [1, 0, 0, 0]), (op::FLUSH, [0; 4])] {
+            assert_eq!(admit(&limits(&none), label, words), Err(Status::ReadOnly), "{label}");
+            assert!(admit(&limits(&writable()), label, words).is_ok(), "{label}");
+        }
+        assert_eq!(admit(&limits(&none), op::DERIVE, [0, 1, 1, 0]), Err(Status::ReadOnly));
+        assert!(admit(&limits(&none), op::READ, [0, 1, 0, 0]).is_ok());
+    }
+}
+
 /// A block device in memory. Completes one request's descriptor chain.
 pub struct Disk {
     logical: u32,
