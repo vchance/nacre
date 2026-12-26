@@ -119,7 +119,8 @@ fn function(space: &mut Space, at: Address, input: &mut Input, multi: bool) {
     space.registers.insert((at, 0), 0x0100_8086 + (u32::from(at.function()) << 16));
     space.registers.insert((at, 8), class << 8);
     space.registers.insert((at, 0x0c), header << 16);
-    space.registers.insert((at, 4), 0x0010_0007);
+    // With errors reported now and then, which holding off stops.
+    space.registers.insert((at, 4), 0x0010_0007 | u32::from(flags & 0x20 != 0) << 8 | u32::from(flags & 0x10 != 0) << 6);
     if flags & 1 != 0 {
         space.registers.insert((at, 0x34), 0x40);
         space.registers.insert((at, 0x3c), u32::from(flags & 2) << 7);
@@ -404,14 +405,30 @@ fuzz_target!(|data: &[u8]| {
             }
             continue;
         }
+        // The owner falls silent, as in its own reset, while another member
+        // is claimed: where that claim was only held off, it still is, and
+        // the group is not marked.
+        if step & 0x40 != 0
+            && let State::Claimed(at) = state
+            && let Some(other) = members.iter().find(|f| f.address != at)
+        {
+            let mut probe = state;
+            let claim = Claim { function: other, port: port.as_ref().zip(facts.as_mut()), group: &first };
+            if share::attach(&space, claim, &mut probe, used) == Err(Refusal::HeldOff) {
+                let id = space.read(at, 0);
+                space.registers.insert((at, 0), u32::MAX);
+                let claim = Claim { function: other, port: port.as_ref().zip(facts.as_mut()), group: &first };
+                assert_eq!(share::claim(&mut space, claim, &mut state, used), Err(Refusal::HeldOff), "a silent owner");
+                assert_eq!(state, State::Claimed(at));
+                space.registers.insert((at, 0), id);
+            }
+        }
         let function = &members[usize::from(step >> 1) % members.len()];
         let claim = Claim {
             function,
             port: port.as_ref().zip(facts.as_mut()),
             group: &first,
         };
-        let silent = owner.is_some_and(|owner: Address| space.read(owner, 0) == u32::MAX);
-        let before = state;
         let done = if step & 1 != 0 {
             share::attach(&space, claim, &mut state, used)
         } else {
@@ -439,9 +456,6 @@ fuzz_target!(|data: &[u8]| {
             assert!(*owner.get_or_insert(at) == at);
         } else {
             assert!(owner.is_none() || state == State::Marked, "a claim was forgotten");
-        }
-        if silent && owner != Some(function.address) && done == Err(Refusal::HeldOff) {
-            assert_eq!(state, before, "a silent owner marked the group");
         }
         // A group said to have changed is never handed out again.
         marked |= state == State::Marked || done == Err(Refusal::Changed);
