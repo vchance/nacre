@@ -268,10 +268,19 @@ fuzz_target!(|data: &[u8]| {
                 1 => {
                     root_port(&mut space, at.function(), &mut input);
                 }
+                // One switch: bus mastering, or an ACS bit where this port
+                // has its control.
                 2 => {
-                    let command = space.read(at, 4);
-                    if command != u32::MAX {
-                        space.registers.insert((at, 4), command ^ 4);
+                    let (offset, bit) = if step & 0x20 == 0 {
+                        (4, 4)
+                    } else if pch[usize::from(at.function())] {
+                        (0x108, 1 << 2)
+                    } else {
+                        (0x104, 1 << 18)
+                    };
+                    let old = space.read(at, offset);
+                    if space.read(at, 0) != u32::MAX {
+                        space.registers.insert((at, offset), old ^ bit);
                     }
                 }
                 _ => {
