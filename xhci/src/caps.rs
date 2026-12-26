@@ -89,6 +89,11 @@ impl Caps {
             .find(|protocol| protocol.has(port))
     }
 
+    /// Where in the registers the firmware hand-off capability is, to report.
+    pub fn legacy_offset(&self) -> Option<usize> {
+        self.legacy
+    }
+
     /// Whether the firmware hand-off capability is there.
     pub fn has_legacy_support(&self) -> bool {
         self.legacy.is_some()

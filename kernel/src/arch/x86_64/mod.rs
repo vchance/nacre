@@ -13,24 +13,28 @@ mod ioapic;
 mod iommu;
 #[cfg(feature = "bench")]
 pub mod laptop;
-#[cfg(feature = "nvme-report")]
+#[cfg(any(feature = "nvme-report", feature = "usb-report"))]
 pub mod nvmereport;
 #[cfg(feature = "storage-bench")]
 pub mod benchreport;
 mod local;
 mod options;
 pub mod paging;
+#[cfg(feature = "usb-report")]
+mod progress;
 mod random;
+#[cfg(any(feature = "nvme-report", feature = "usb-report"))]
+mod reporttext;
 mod rtc;
 mod screen;
 mod serial;
 mod services;
 mod smp;
 mod timer;
-#[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report", feature = "storage-bench"))]
+#[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report", feature = "storage-bench", feature = "usb-report"))]
 mod usbfile;
 mod user;
-#[cfg(any(feature = "bench", feature = "nvme-report", feature = "storage-bench"))]
+#[cfg(any(feature = "bench", feature = "nvme-report", feature = "storage-bench", feature = "usb-report"))]
 mod varstore;
 
 use core::arch::asm;
@@ -63,6 +67,13 @@ pub fn crash() {
     }
 }
 
+/// The panic has been shown: what a report build keeps of it for the next
+/// boot.
+pub fn panicked(_said: &core::panic::PanicInfo) {
+    #[cfg(feature = "usb-report")]
+    progress::panicked(_said);
+}
+
 /// Writes to both the first serial port and the screen: QEMU shows the former,
 /// a PC without a serial port shows the latter.
 pub struct Console;
@@ -72,8 +83,8 @@ impl fmt::Write for Console {
         for byte in s.bytes() {
             serial::put(byte);
             screen::put(byte);
-            // The NVMe report stick keeps what it will write to the file.
-            #[cfg(feature = "nvme-report")]
+            // The report sticks keep what they will write to the file.
+            #[cfg(any(feature = "nvme-report", feature = "usb-report"))]
             nvmereport::tee(byte);
             // The storage bench keeps its figures for the report file.
             #[cfg(feature = "storage-bench")]

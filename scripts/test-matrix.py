@@ -158,6 +158,15 @@ def build_usb():
                     "--features", "usb", "--target-dir", USB_TARGET], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "usb-restart-test", "--target-dir", USB_RESTART_TARGET], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                    "--features", "usb-report", "--target-dir", USB_LOOK_TARGET], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                    "--features", "usb-report", "--target-dir", USB_SHORT_TARGET], cwd=ROOT, check=True,
+                   env=dict(os.environ, NACRE_TEST_USB_REPORT_SHORT="1"))
+    for what, mark in USB_STOPS.items():
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features",
+                        "usb-report", "--target-dir", USB_STOP_TARGETS[what]], cwd=ROOT, check=True,
+                       env=dict(os.environ, NACRE_TEST_USB_STOP=mark))
     for feature in ("shell-usb", "shell-usb-crash"):
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features", feature,
                         "--target-dir", os.path.join(ROOT, "target", feature)], cwd=ROOT, check=True)
@@ -660,6 +669,8 @@ def make_stick(kernel=None, stick=None, options=None):
     # a `WRITE` to a stick.
     if USB_STOR_WRITE_MARK in data and kernel not in (USBWRITE_KERNEL, *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
+    if USB_STOR_WRITE_MARK not in data and kernel == USBWRITE_KERNEL:
+        raise SystemExit(f"{kernel} lacks the mark of the code that writes: its absence elsewhere proves nothing")
     os.makedirs(OUT, exist_ok=True)
     disk = gpt_disk(fat32_volume(data, SECTORS - FIRST_LBA - 33 - 1, options))
     with open(stick, "wb") as f:
@@ -2889,9 +2900,9 @@ USB_SERVED = r"^root: usb: port 2: the stick is served, \d+ blocks, (\d+) ms aft
 
 
 def usb_restart_machine(what, note, shared=False):
-    """`usb_disk_machine` with `what` done to it: `cycle`, `empty` and `error`
-    with the ordinary kernel, `kill`, `hang`, `halt` and `off` with the restart
-    test's."""
+    """`usb_disk_machine` with `what` done to it: `cycle`, `empty`, `card` and
+    `error` with the ordinary kernel, `kill`, `hang`, `halt`, `off`, `slot` and
+    `fault` with the restart test's."""
     name = f"x86-usb-shared-{what}" if shared else f"x86-usb-{what}"
     machine = usb_disk_machine(name, "qemu-xhci", note, pull=what == "cycle", shared=shared)
     machine.update(runner=run_usb_restart, what=what)
@@ -2901,7 +2912,7 @@ def usb_restart_machine(what, note, shared=False):
 def run_usb_restart(machine, name, log, timeout):
     problems = []
     what = machine["what"]
-    tested = what in ("kill", "hang", "halt", "off")
+    tested = what in ("kill", "hang", "halt", "off", "slot", "fault")
     deadline = time.monotonic() + timeout
     os.makedirs(OUT, exist_ok=True)
     image = os.path.join(OUT, f"usb-disk-{name}.img")
@@ -2929,7 +2940,11 @@ def run_usb_restart(machine, name, log, timeout):
     if what == "cycle":
         command += ["-blockdev", f"driver=null-co,node-name=large,size={1 << 30},read-zeroes=on"]
     command += ["-device", f"usb-storage,id=o1,drive=other,bus=usb.0,port=1,pcap={unnamed}"]
-    if what == "empty":
+    if what == "card":
+        # A card reader with no card: a removable drive with no medium.
+        command += ["-drive", "if=none,id=card", "-device", f"usb-bot,id=s1,bus=usb.0,port=2,pcap={named}",
+                    "-device", "scsi-hd,bus=s1.0,drive=card,removable=on"]
+    elif what == "empty":
         # A CD drive with no disc.
         command += ["-device", "usb-bot,id=s1,bus=usb.0,port=2", "-device", "scsi-cd,bus=s1.0"]
     else:
@@ -2983,6 +2998,52 @@ def run_usb_restart(machine, name, log, timeout):
                 until(USB_SERVED, served + 1)
                 until(r"^root: usbdisk: a stick served again was read at 4 places$", served + 1)
                 until(r"xhci idle: .*$")
+            elif what == "card":
+                waits = r"^root: usb: port 2: an empty drive; its driver waits for a medium$"
+                served = r"^root: usbdisk: a stick served again was read at 4 places$"
+                until(waits)
+                starts = log_text(log).count("usbdisk: no medium")
+                # Longer than several drivers would have taken to fail.
+                time.sleep(12)
+                text = log_text(log)
+                # One driver for the test of the first stick, and the one that
+                # waits.
+                if starts > 2 or text.count("usbdisk: no medium") != starts or "turned off" in text \
+                        or "cannot be served" in text:
+                    problems.append(f"an empty drive was not left alone: {starts} drivers, then "
+                                    f"{text.count('usbdisk: no medium')}")
+                monitor.command(f"change card {image} raw")
+                until(served)
+                # The reader taken out with its card, put back empty, and
+                # taken out again while its driver waits.
+                monitor.command("device_del s1")
+                until(USB_GONE)
+                # The reader took its drive with it.
+                monitor.command("drive_add 0 if=none,id=none")
+                monitor.command("device_add usb-storage,id=s2,drive=none,removable=on,bus=usb.0,port=2")
+                until(waits, 2)
+                monitor.command("device_del s2")
+                until(r"^root: usb: port 2: the empty drive was taken out$")
+                plug(3, "disk")
+                until(served, 2)
+                if "turned off" in log_text(log):
+                    problems.append("the port went off")
+            elif what == "slot":
+                lost = r"^root: usb: port 2: xhci could not disable its device's slot$"
+                for n in range(1, 4):
+                    until(USB_SERVED, n)
+                    monitor.command(f"device_del s{n}")
+                    until(lost, n)
+                    if n < 3:
+                        plug(n + 1, "disk")
+                until(r"^root: usb: port 2: turned off: its device's slot could not be disabled too often.*$")
+                # The next `xhci` is told of it; the port is taken up after it
+                # was empty.
+                until(r"^xhci: port 2: turned off by the system.*$")
+                time.sleep(4)
+                plug(4, "disk")
+                until(r"^xhci: port 2: connected again; the port is on$")
+                until(USB_SERVED, 4)
             elif what == "empty":
                 until(r"^root: usb: port 2: this stick cannot be served .*$")
                 monitor.command("device_del s1")
@@ -3020,7 +3081,10 @@ def run_usb_restart(machine, name, log, timeout):
                 problems += check_switches(monitor, [(0, 3, 1)], [(0, 3, 0)])
             text = log_text(log)
             faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
-            if any(faults):
+            if what == "fault":
+                if not any(faults):
+                    problems.append("no DMA fault was made")
+            elif any(faults):
                 problems.append(f"DMA faults: {faults}")
             expected = {
                 "kill": ["ends Xhci", "ends Disk",
@@ -3028,9 +3092,13 @@ def run_usb_restart(machine, name, log, timeout):
                 "hang": ["root: usb: xhci stopped answering; starting it again", "usbdisk: hanging, as the test asks",
                          "root: usb: port 2: the stick's driver stopped answering"],
                 "halt": ["root: usb: xhci ended; starting it again",
+                         "xhci: port 8: turned off by the system",
                          "xhci: the controller did not halt within 100 ms; it is not to be used again",
                          "root: usb: the controller did not stop; USB is off until the next boot"],
                 "off": ["root: usb: test: usbdisk is ended, time 6"],
+                "slot": ["xhci: a slot could not be disabled; ending, to have the controller reset"],
+                "fault": ["root: usb: test: xhci is told to fault, time 3",
+                          "root: usb: port 2: turned off: the stick's driver failed too often"],
             }.get(what, [])
             missing = [line for line in expected if line not in text]
             problems += [f"no line '{line}'" for line in missing]
@@ -3056,6 +3124,413 @@ def run_usb_restart(machine, name, log, timeout):
                 problems.append(f"commands to the stick: {sorted(set(usb_commands(capture)))}")
     except OSError as error:
         problems.append(f"no capture: {error}")
+    return log_text(log), problems
+
+
+# docs/design-usb.md 10.5: the `usb-report` kernel, which looks at an ordinary
+# stick. It is built from the same sources and must hold no write.
+USB_LOOK_TARGET = os.path.join(ROOT, "target", "usb-report")
+USB_LOOK_KERNEL = os.path.join(USB_LOOK_TARGET, "x86_64-unknown-uefi", "debug", "kernel.efi")
+# Bytes of the stick of the lines that are read, and the sector that is bad:
+# past the 1 MiB that is read twice.
+USB_LOOK_BYTES, USB_BAD_SECTOR = 64 * 1024 * 1024, 5000
+
+
+def laptop_stick_test():
+    """`scripts/test-laptop-stick.py`, for the firmware's variables and the
+    files of a boot stick."""
+    spec = importlib.util.spec_from_file_location("laptop_test", os.path.join(ROOT, "scripts", "test-laptop-stick.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# The report kernel whose whole report is taken not to fit the firmware's
+# variables.
+USB_SHORT_TARGET = os.path.join(ROOT, "target", "usb-report-short")
+USB_SHORT_KERNEL = os.path.join(USB_SHORT_TARGET, "x86_64-unknown-uefi", "debug", "kernel.efi")
+# The report kernels that stop, as if frozen, at the first line that holds the
+# mark: in a claim, while the first controller's driver starts, and while a stick
+# is read.
+USB_STOPS = {"claim": "pci 0000:00:03.0: switching off", "driver": "usbr: capability: xHCI",
+             "reset": "usbr: the controller is halted and reset", "start": "usbr: interrupt: ",
+             # A panic of the kernel's in place of a freeze.
+             "panic": "panic:usbr: port 2: a disk of",
+             # Where the trace takes no panic: on another core, and in a fault.
+             "panic-ap": "panic-ap:usbr: port 2: a disk of", "panic-fault": "panic-fault:usbr: port 2: a disk of", "stick": "usbr: port 2: a disk of"}
+USB_STOP_TARGETS = {what: os.path.join(ROOT, "target", f"usb-report-stop-{what}") for what in USB_STOPS}
+USB_STOP_KERNELS = {what: os.path.join(target, "x86_64-unknown-uefi", "debug", "kernel.efi")
+                    for what, target in USB_STOP_TARGETS.items()}
+USB_STOPPED = "NACRE TEST: the machine is stopped here"
+# The lines whose report is written to the boot stick, at a second boot.
+USB_LOOK_WRITTEN = ("file", "short", "off")
+
+
+def usb_look_machine(what, note, model="qemu-xhci"):
+    """A boot of the `usb-report` kernel with an ordinary image, a file, on the
+    second connector of the controller of `model` at 00:03.0; the boot stick is
+    on the other controller."""
+    machine = usb_disk_machine(f"x86-usb-report-{what}", model, note)
+    machine["command"] = [a.replace("snapshot=on,file=" + usb_file(STICK), "file=" + usb_file(STICK))
+                          if what in USB_LOOK_WRITTEN else a for a in machine["command"]]
+    if what in ("refused", "shared"):
+        # The controller at 00:03.0 is one function of two, as the one of a
+        # laptop's chipset is. The other is a network card, which is held off,
+        # or a device of no known kind: then the kernel refuses both.
+        machine["command"] = [a.replace(f"{model},id=usb,addr=3", f"{model},id=usb,addr=3.0,multifunction=on")
+                              for a in machine["command"]] + ["-device", "e1000,addr=3.1" if what == "shared" else "edu,addr=3.1"]
+    machine.update(runner=run_usb_look, what=what)
+    return machine
+
+
+def usb_look_image(what, path):
+    """The stick of a line, written to `path`."""
+    if what in ("gpt", "shared", "nec", "bad", "file", "hub", "refused", "short", "odd", "off"):
+        disk = gpt_disk(fat32_volume(b"nacre" * 100, SECTORS - FIRST_LBA - GPT_ENTRY_SECTORS - 2))
+    elif what == "floppy":
+        disk = usb_volume({"SECRET.TXT": b"a name that no report has\n"})
+    else:
+        disk = b""
+    with open(path, "wb") as f:
+        f.write(disk)
+        f.truncate(max(len(disk), USB_LOOK_BYTES))
+
+
+def run_usb_look(machine, name, log, timeout):
+    """Boots, waits for the report, and looks at what was sent to the stick."""
+    problems = []
+    what = machine["what"]
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    image = os.path.join(OUT, f"usb-disk-{name}.img")
+    capture = os.path.join(OUT, f"usb-named-{name}.pcap")
+    boot = os.path.join(OUT, f"usb-stick-{name}.img")
+    for old in (capture, image, image + ".bad"):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(old)
+    built = USB_SHORT_KERNEL if what == "short" else USB_LOOK_KERNEL
+    make_stick(built, boot, options=b"usb=off\n" if what == "off" else None)
+    with open(built, "rb") as f:
+        kernel = f.read()
+    problems += [f"the report kernel holds {mark!r}" for mark in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK)
+                 if mark in kernel]
+    command = [a.replace(usb_file(STICK), boot) for a in machine["command"]]
+    if what in USB_LOOK_WRITTEN:
+        # The report is written at the second boot: the machine may restart,
+        # and keeps the firmware's variables.
+        command.remove("-no-reboot")
+        variables = os.path.join(OUT, f"usb-vars-{name}.fd")
+        with open(variables, "wb") as f:
+            f.write(laptop_stick_test().empty_variables())
+        at = next(i for i, a in enumerate(command) if a.startswith("if=pflash"))
+        command[at + 1:at + 1] = ["-drive", f"if=pflash,format=raw,file={variables}"]
+    usb_look_image(what, image)
+    if what == "pull":
+        # Slow enough to be pulled while it is read.
+        command += ["-blockdev", "driver=null-co,node-name=disk,size=1073741824,read-zeroes=on,latency-ns=20000000"]
+    elif what == "bad":
+        command += ["-blockdev", f"driver=blkdebug,node-name=disk,image.driver=file,image.filename={image},"
+                                 "inject-error.0.event=none,inject-error.0.iotype=read,"
+                                 f"inject-error.0.sector={USB_BAD_SECTOR},inject-error.0.errno=5"]
+    else:
+        command += ["-blockdev", f"driver=file,node-name=disk,filename={image}"]
+    device = f"usb-storage,id=s1,drive=disk,bus=usb.0,pcap={capture}"
+    if what == "empty":
+        device += ",logical_block_size=4096,physical_block_size=4096"
+    if what == "odd":
+        device += ",logical_block_size=2048,physical_block_size=2048"
+    if what == "floppy":
+        # A second stick, on the first connector.
+        command += ["-blockdev", "driver=null-co,node-name=second,size=1048576,read-zeroes=on",
+                    "-device", "usb-storage,id=s2,drive=second,bus=usb.0,port=1"]
+    if what == "hub":
+        command += ["-device", "usb-hub,id=h1,bus=usb.0,port=2", "-device", device + ",port=2.1"]
+    elif what != "none":
+        command += ["-device", device + ",port=2"]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def until(pattern):
+                while True:
+                    text = log_text(log)
+                    if re.search(pattern, text[:text.rfind("\n") + 1], re.MULTILINE):
+                        return
+                    stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk): WRONG.*$", text, re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no '{pattern}' ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            monitor = Monitor(path, process)
+            if what == "pull":
+                until(r"^usbr: port 2: a disk of ")
+                time.sleep(1)
+                monitor.command("device_del s1")
+            until(r"^==== usb report ends ====$")
+            if what in USB_LOOK_WRITTEN:
+                until(r"written: USBREPORT-")
+            text = log_text(log)
+            report = text[text.find("==== usb report begins ===="):text.find("==== usb report ends ====")]
+            # Both controllers are looked at, the boot stick's too.
+            wanted = ["nacre USB report", "xHCI 1.00", "no Legacy Support", "report: end", "\ndone",
+                      "controller 00:04.0: claimed", "0 DMA faults counted"]
+            if what != "nec":
+                wanted.append("id 1b36:000d")
+            blocks = f"a disk of {USB_LOOK_BYTES // 512} blocks of 512 bytes (64 MiB)"
+            wanted += {
+                "gpt": [blocks, "port 2: partition table: GPT, 1 partitions",
+                        "port 2: FAT32 volume: a GPT partition", "port 2: read ", "KiB of the first 65536 KiB",
+                        "0 errors", "read twice are the same", "firmware variable storage: ", " bytes free"],
+                "shared": [blocks, "USB controller 00:03.0 id 1b36:000d: handed out, confined; what shares its device "
+                                   "is switched off when it is claimed", "read twice are the same"],
+                "nec": [blocks, "id 1033:0194", "partition table: GPT, 1 partitions", "read twice are the same"],
+                "floppy": ["a disk of", "FAT32 volume: the whole disk, without a partition table",
+                           "read twice are the same", "port 1: a disk of 2048 blocks of 512 bytes"],
+                "empty": [f"a disk of {USB_LOOK_BYTES // 4096} blocks of 4096 bytes (64 MiB)",
+                          "partition table: none", "FAT32 volume: none found", "read twice are the same"],
+                "none": ["no stick and no other device is connected to this controller"],
+                "hub": ["a hub: hubs are not supported",
+                        "no stick (no mass storage device) is connected to this controller"],
+                "refused": ["USB controller 00:03.0 id 1b36:000d: REFUSED by the kernel: it shares its "
+                            "device with something that may not be switched off, or its path to the memory is "
+                            "not known to be safe (reason 13)",
+                            "USB controller 00:04.0 id 1b36:000d: handed out, confined"],
+                "odd": ["the stick did not start", "no stick with a disk that can be read on this controller"],
+                "bad": [blocks, "reading failed: the stick reported an error in blocks", "1 errors",
+                        "read twice are the same"],
+                "pull": ["a disk of 2097152 blocks", "the timed read stopped: the disk is gone",
+                         "the second reading was not compared: the disk is gone"],
+                "file": [blocks, "read twice are the same"],
+                "short": ["controller 00:03.0: claimed", "port 2: a disk of",
+                          "port 2: FAT32 volume: a GPT partition",
+                          "firmware variable storage: "],
+                "off": ["usb=off: no controller is taken"],
+            }[what]
+            if what == "short":
+                wanted = [w for w in wanted if w not in ("xHCI 1.00", "no Legacy Support", "0 DMA faults counted",
+                                                         "id 1b36:000d")]
+            if what == "off":
+                wanted = [w for w in wanted if w in ("nacre USB report", "report: end", "\ndone",
+                                                     "usb=off: no controller is taken")]
+                if re.search(r"claimed|a disk of", report):
+                    problems.append("a controller was taken with usb=off")
+            problems += [f"no '{w}' in the report" for w in wanted if w not in report]
+            # The switch lines have a part of their own, ahead of the other
+            # `pci` lines, whose room they would otherwise be last for.
+            if what in ("gpt", "short", "shared"):
+                others = report.find("== the kernel's lines about PCI")
+                if not 0 <= report.rfind("pci usb-switches") < others:
+                    problems.append("the switch lines do not stand first, by themselves")
+            if re.search(r"SECRET|serial number [0-9]", report):
+                problems.append("the report names a file or a serial number")
+            if what == "short" and "usb report: SHORTENED to" not in text:
+                problems.append("the report was not shortened")
+            if "NOT SAVED" in text:
+                problems.append("the report was not saved")
+            # The read goes on past the bad sector, at 2.5 MiB of the stick.
+            read = re.search(r"^port \d+: read (\d+) KiB of", report, re.MULTILINE)
+            if what == "bad" and (not read or int(read.group(1)) < 4096):
+                problems.append("the timed read did not go on past the bad sector")
+            if what == "pull" and "reading failed" in report:
+                problems.append("a stick taken out was reported as one with errors")
+            speed = re.search(r"^usbr: port \d+: read (.*)$", text, re.MULTILINE)
+            if speed:
+                machine["bench_note"] = "EMULATION (QEMU, TCG): read " + speed.group(1)
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    if what in USB_LOOK_WRITTEN:
+        files = {n: c for n, c in laptop_stick_test().files_in_root(boot).items() if n.startswith("USBREPORT-")}
+        if len(files) != 1 or b"report: end" not in next(iter(files.values()), b""):
+            problems.append(f"no one report on the boot stick: {list(files)}")
+        elif what == "short":
+            content = next(iter(files.values()))
+            if len(content) > 2048 or b"SHORTENED" not in content or b"\ndone" not in content:
+                problems.append(f"the report on the stick is not the short one: {len(content)} bytes")
+            for w in (b"port 2: FAT32 volume: a GPT partition", b"firmware variable storage: ",
+                      b"pci usb-switches 0000:00:03.0: no legacy support capability",
+                      b"pci usb-switches 0000:00:04.0: reading, for the claim of"):
+                if w not in content:
+                    problems.append(f"the short report lacks {w}")
+            if not re.search(rb"\n\d+ lines left out\r\nreport: end", content):
+                problems.append("the short report does not say how many lines it left out")
+    if what not in ("none", "refused", "off"):
+        try:
+            sent = set(usb_commands(capture))
+            if sent - USB_COMMANDS:
+                problems.append(f"commands to the stick: {sorted(sent)}")
+            if what not in ("hub", "odd") and 0x28 not in sent:
+                problems.append("nothing was read")
+        except OSError as error:
+            problems.append(f"no capture: {error}")
+    return log_text(log), problems
+
+
+def usb_trace_machine(what, note):
+    """Boots of the `usb-report` kernel, one after the other with the same boot
+    stick and variable store (docs/design-usb.md 10.5)."""
+    machine = usb_disk_machine(f"x86-usb-trace-{what}", "qemu-xhci", note, shared=what == "claim")
+    machine.update(runner=run_usb_trace, what=what)
+    return machine
+
+
+def filled_variables(free):
+    """An OVMF variable store with about `free` bytes left for the report
+    kernel: variables of a vendor of the test's, which the firmware keeps.
+    Of the 256 KiB store the firmware has 255624 free after its own."""
+    store = bytearray(laptop_stick_test().empty_variables())
+    at, to_fill = 0x64, 255624 - free
+    vendor = bytes(range(16))
+    n = 0
+    while to_fill > 200:
+        name = f"Filler{n}\0".encode("utf-16-le")
+        length = min(4096, to_fill - 60 - len(name))
+        variable = struct.pack("<HBBIQ16sIII16s", 0x55AA, 0x3F, 0, 7, 0, bytes(16), 0, len(name), length, vendor)
+        variable += name + bytes(length)
+        variable += b"\xff" * (-len(variable) % 4)
+        store[at:at + len(variable)] = variable
+        at += len(variable)
+        to_fill -= len(variable)
+        n += 1
+    return bytes(store)
+
+
+def run_usb_trace(machine, name, log, timeout):
+    """Stops a run on the way, or lets it end, and boots the stick again."""
+    problems = []
+    what = machine["what"]
+    stops = what in USB_STOPS
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    image = os.path.join(OUT, f"usb-disk-{name}.img")
+    boot = os.path.join(OUT, f"usb-stick-{name}.img")
+    variables = os.path.join(OUT, f"usb-vars-{name}.fd")
+    built = USB_STOP_KERNELS[what] if stops else USB_LOOK_KERNEL
+    make_stick(built, boot)
+    usb_look_image("gpt", image)
+    with open(variables, "wb") as f:
+        # Room for the short report and not for a record of progress.
+        f.write(filled_variables(70000) if what == "full" else laptop_stick_test().empty_variables())
+    command = [a.replace("snapshot=on,file=" + usb_file(STICK), "file=" + boot) for a in machine["command"]]
+    command.remove("-no-reboot")
+    at = next(i for i, a in enumerate(command) if a.startswith("if=pflash"))
+    command[at + 1:at + 1] = ["-drive", f"if=pflash,format=raw,file={variables}"]
+    command += ["-blockdev", f"driver=file,node-name=disk,filename={image}",
+                "-device", "usb-storage,drive=disk,bus=usb.0,port=2"]
+    logs = []
+
+    def one_boot(until, read_only=False, panics=False, watch=0):
+        """One boot, until `until` is said: what it said."""
+        path = os.path.join(OUT, f"usb-trace-{name}-{len(logs)}.log")
+        logs.append(path)
+        this = [a + ",readonly=on" if read_only and a.endswith("file=" + boot) else a for a in command]
+        with open(path, "wb") as out:
+            process = subprocess.Popen(this, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                while True:
+                    text = log_text(path)
+                    if until in text[:text.rfind("\n") + 1]:
+                        time.sleep(watch)
+                        return log_text(path) if watch else text
+                    stop = None if panics else PANIC.search(text)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"boot {len(logs)}: no '{until}' "
+                                      f"({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+            finally:
+                process.kill()
+                process.wait()
+
+    def reports():
+        return {n: c for n, c in laptop_stick_test().files_in_root(boot).items() if n.startswith("USB")}
+
+    def expect(ok, said):
+        if not ok:
+            problems.append(said)
+
+    try:
+        if stops:
+            panics = what.startswith("panic")
+            stored = what == "panic"
+            last = {"panic": "progress: the panic is stored", "panic-ap": "a test's panic",
+                    "panic-fault": "unrecoverable fault"}.get(what, USB_STOPPED)
+            # After a panic the kernel is silent. A panic on another core
+            # restarts the firmware on core 0, which is not watched for.
+            text = one_boot(last, panics=panics, watch=3 if panics else 0)
+            expect(not panics or "kernel panic: " in text, "the panic was not shown")
+            if stored:
+                said = text.split(last, 1)[1]
+                expect(not said.strip(), f"something was printed after the panic: {said.strip()[:200]!r}")
+            if panics and not stored:
+                expect("progress: storing the panic" not in text, "the firmware was called for this panic")
+            expect("progress: record 2 stored" in text, "no progress was stored")
+            # After a panic on another core the firmware is running again, on
+            # the same stick: there is nothing more to look at.
+            if what != "panic-ap":
+                expect(not reports(), f"a stopped run wrote {list(reports())}")
+                if what == "stick":
+                    # A stick that takes no file: the trace has to stay.
+                    one_boot("NOT written:", read_only=True)
+                    expect(not reports(), "a file on a read-only stick")
+                # The file of a panic's trace says "panicked" as it is shown.
+                text = one_boot("written: USBSTOPPED-", panics=stored)
+                expect("usbr: " not in text, "the boot after a stopped run ran USB again")
+                files = reports()
+                content = next(iter(files.values()), b"").decode("latin1")
+                stage = {"claim": "the claim: the other functions of its group are about to be switched off",
+                         "driver": "controller 00:03.0: starting its driver",
+                         "reset": "halting and resetting the controller",
+                         "start": "starting the controller (it runs and reaches memory from here)",
+                         "panic": "port 2: looking at the stick",
+                         "panic-fault": "port 2: looking at the stick",
+                         "stick": "port 2: looking at the stick"}[what]
+                wanted = ["THE LAST RUN DID NOT FINISH", f"the last stage that was STORED: {stage}", "revision ",
+                          "cannot tell which",
+                          "pci usb-switches 0000:00:03.0: no legacy support capability",
+                          "stage: controller 00:03.0: claiming it", "report: end"]
+                if what == "stick":
+                    wanted.append("capability: no Legacy Support")
+                if stored:
+                    wanted.append("the kernel panicked: panicked at ")
+                elif panics:
+                    expect("the kernel panicked" not in content, "a panic was stored that may not be")
+                expect(len(files) == 1, f"not one file on the stick: {list(files)}")
+                problems.extend(f"no '{w}' in the file" for w in wanted if w not in content)
+                # The third start runs again, from the beginning.
+                text = one_boot(last, panics=panics)
+                expect("usbr: a look at" in text and "progress: record 1 stored" in text,
+                       "the third start did not run again")
+        else:
+            text = one_boot("written: USBREPORT-")
+            if what == "full":
+                expect("progress is no longer stored: too little variable storage" in text,
+                       "progress was not refused in a full store")
+                expect("progress: record" not in text, "progress was stored in a full store")
+                expect("usb report: SHORTENED to" in text, "the report was not the short one")
+            else:
+                # Two controllers with a stick each, and the look's end: all
+                # there is room for.
+                expect("progress: record 17 stored" in text, "not every stage was stored")
+                expect("progress is no longer stored" not in text, "a stage was left out")
+                expect("usbr: stage: " in text, "no stage was named")
+                report = next(iter(reports().values()), b"")
+                expect(b"stage: " not in report and b"report: end" in report, "the report holds the stages")
+                # The trace is gone: the next start runs, and writes none.
+                text = one_boot("progress: record 2 stored")
+                expect("USBSTOPPED" not in text, "a run that ended left a trace")
+                expect([n[:9] for n in reports()] == ["USBREPORT"], f"files: {list(reports())}")
+        stored = re.findall(r"^progress: record (\d+) stored, \d+ bytes, (\d+) in all, (\d+) ms", text, re.MULTILINE)
+        if stored:
+            machine["bench_note"] = (f"EMULATION (QEMU, TCG): {stored[-1][0]} records, {stored[-1][1]} bytes, "
+                                     f"the slowest stored in {max(int(s[2]) for s in stored)} ms")
+    except OSError as error:
+        problems.append(str(error))
+    with open(log, "w") as out:
+        for n, path in enumerate(logs):
+            out.write(f"===== boot {n + 1} =====\n{log_text(path)}\n")
     return log_text(log), problems
 
 
@@ -4025,6 +4500,10 @@ def run_crash(machine, name, log, timeout):
 MID_REQUEST = re.compile(r"^files: restart \d+: the session was lost in (?:atomic-)?(?:write|commit) |"
                          r"^files: restart \d+: in flight: landed, unanswered", re.MULTILINE)
 RESTART_SWEEP = 3
+# So many seeds more, one at a time, if no end of the driver has landed in a
+# write yet: where an end lands is chance, and most land in a flush.
+RESTART_SWEEP_MORE = 4
+WRITES = {"a write", "half a batch"}
 
 
 def run_restart(machine, name, log, timeout):
@@ -4035,7 +4514,11 @@ def run_restart(machine, name, log, timeout):
     texts, problems, mid = [], [], 0
     driver_mid, driver_in = 0, []
     stale = machine["stale"]
-    for i in range(1 if stale or machine.get("stuck") else RESTART_SWEEP):
+    # A line that has to reach a write, by its check below.
+    seeks_write = machine.get("driver") and not stale and not machine.get("stuck")
+    for i in range(1 if stale or machine.get("stuck") else RESTART_SWEEP + (RESTART_SWEEP_MORE if seeks_write else 0)):
+        if i >= RESTART_SWEEP and WRITES & set(driver_in):
+            break
         seed = (machine["seed"] + i) & 0xffff_ffff
         text, found = run_restart_once(machine, name, log, timeout, seed)
         texts.append(text)
@@ -4049,7 +4532,7 @@ def run_restart(machine, name, log, timeout):
         # A client that keeps its session capability of the file service
         # across a restart of the driver, and calls through it. (With a rewire
         # the session is kept on purpose: the whole run is that test.)
-        seed = (machine["seed"] + RESTART_SWEEP) & 0xffff_ffff
+        seed = (machine["seed"] + RESTART_SWEEP + RESTART_SWEEP_MORE) & 0xffff_ffff
         text, found = run_restart_once(dict(machine, stale=True), name, log, timeout, seed)
         texts.append(text)
         problems += [f"stale, seed {seed}: {p}" for p in found]
@@ -4065,8 +4548,7 @@ def run_restart(machine, name, log, timeout):
         texts.append(f"===== ends of the driver under a request: {under['request']}, under a checkpoint: {under['checkpoint']} =====\n")
     elif not stale and not problems and mid == 0:
         problems.append("no kill of the sweep landed among a request: the harness does not reach them")
-    if machine.get("driver") and not stale and not machine.get("stuck") and not problems \
-            and not {"a write", "half a batch"} & set(driver_in):
+    if seeks_write and not problems and not WRITES & set(driver_in):
         problems.append(f"no end of the driver of the sweep landed in a write, only in: {', '.join(driver_in)}")
     return "".join(texts) + (f"===== {mid} kills among a request, {driver_mid} of the driver mid write or flush"
                              f" (in: {', '.join(driver_in) or 'none'}) =====\n"), problems
@@ -6973,6 +7455,33 @@ def main():
                   usb_restart_machine("hang", "xhci and usbdisk hang, and are started again"),
                   usb_restart_machine("halt", "a halted controller, and one that does not halt"),
                   usb_restart_machine("off", "a stick whose driver keeps ending turns its port off"),
+                  usb_restart_machine("card", "a card put into an empty reader is seen; an empty drive costs nothing"),
+                  usb_restart_machine("slot", "a slot that cannot be disabled turns the port off, not USB"),
+                  usb_restart_machine("fault", "DMA faults turn the stick's port off before USB"),
+                  usb_look_machine("gpt", "the report of a stick with a GPT and FAT32"),
+                  usb_look_machine("nec", "the same on QEMU's NEC controller", "nec-usb-xhci"),
+                  usb_look_machine("floppy", "a FAT32 volume without a partition table"),
+                  usb_look_machine("empty", "an empty stick of 4096-byte blocks"),
+                  usb_look_machine("none", "no stick at all"),
+                  usb_look_machine("hub", "a stick behind a hub, which is said"),
+                  usb_look_machine("bad", "a stick with a sector that cannot be read"),
+                  usb_look_machine("pull", "a stick pulled while it is read"),
+                  usb_look_machine("file", "the report written to the boot stick at the next boot"),
+                  usb_look_machine("shared", "a controller that shares its device: the other function is held off"),
+                  usb_look_machine("refused", "a controller the kernel refuses, said with its reason"),
+                  usb_look_machine("odd", "a stick that cannot be served, said in the report"),
+                  usb_look_machine("short", "a short report where the whole one does not fit"),
+                  usb_look_machine("off", "usb=off in the boot options: no controller is taken"),
+                  usb_trace_machine("claim", "stopped in a claim of a shared device, as its other function goes off"),
+                  usb_trace_machine("driver", "stopped as a driver starts: the next boot writes where"),
+                  usb_trace_machine("reset", "stopped after a controller's reset, before it is started"),
+                  usb_trace_machine("start", "stopped once a controller is started"),
+                  usb_trace_machine("panic", "the kernel panics as a stick is read: the trace holds what it said"),
+                  usb_trace_machine("panic-ap", "another core panics: the trace takes nothing, the firmware is not called"),
+                  usb_trace_machine("panic-fault", "a panic in a fault's handler: the screen alone says it"),
+                  usb_trace_machine("stick", "stopped as a stick is read, then a stick that takes no file"),
+                  usb_trace_machine("done", "a run that ends leaves no trace"),
+                  usb_trace_machine("full", "a variable store with room for the short report only"),
                   usb_keyboard_machine("x86-usb-kbd", "shell-usb",
                                        "a USB keyboard types at the shell; unnamed ones do not; pulled and put back"),
                   usb_keyboard_machine("x86-usb-kbd-kill", "shell-usb-crash",

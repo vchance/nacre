@@ -9,7 +9,7 @@
 //! is above it. `SetVirtualAddressMap` is never called.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use super::efi::{self, Guid, Status, TableHeader};
 use super::{DIRECT, paging};
@@ -46,7 +46,7 @@ const VENDOR: Guid = Guid(0x6a1c_2e5b, 0x3f0d, 0x4b8e, [0x9c, 0x57, 0x1d, 0x2a, 
 pub const CHUNK: usize = 1024;
 /// Kept free in the variable store beyond twice the report: a store filled up
 /// has stopped some machines from booting.
-const SPARE: u64 = 64 * 1024;
+pub const SPARE: u64 = 64 * 1024;
 
 /// What the firmware is given: in the image, so that it has a physical
 /// address.
@@ -81,8 +81,17 @@ fn physical<T>(at: *const T) -> usize {
     if at >= DIRECT { at - DIRECT } else { at }
 }
 
+/// A call into the firmware is under way, past the kernel's move.
+static IN_FIRMWARE: AtomicBool = AtomicBool::new(false);
+
+/// Whether one is: a panic then is the firmware's, and it is not called again.
+#[cfg(feature = "usb-report")]
+pub fn in_firmware() -> bool {
+    IN_FIRMWARE.load(Relaxed)
+}
+
 /// Runs `f` with the runtime services table, where the firmware's code and
-/// data are at their own addresses.
+/// data are at their own addresses. One caller at a time.
 fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
     let table = RUNTIME.load(Relaxed) as *const Runtime;
     let here: usize;
@@ -92,7 +101,7 @@ fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
     if here < DIRECT {
         return f(table);
     }
-    // SAFETY: one core uses these (`finish`), and they are not loaded here.
+    // SAFETY: one caller at a time, and they are not loaded here.
     let tables = unsafe { &mut *IDENTITY.get() };
     let at: [usize; 8] = core::array::from_fn(|n| physical(&tables[n]));
     // SAFETY: the kernel's root, a page the linear layout maps.
@@ -115,6 +124,9 @@ fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
         }
     }
     let old: usize;
+    let flags: usize;
+    // SAFETY: the flags, and interrupts off while the firmware's tables are in.
+    unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags) };
     // SAFETY: the new root maps the kernel as the old one does. The firmware's
     // code may use SIMD registers, which hold nothing wanted: they are made
     // usable and put in their reset state.
@@ -124,9 +136,17 @@ fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
         asm!("mov cr3, {}", in(reg) at[0], options(nostack));
         asm!("clts", "fninit", "ldmxcsr [{}]", in(reg) &MXCSR, options(nostack));
     }
+    IN_FIRMWARE.store(true, Relaxed);
     let result = f(table);
+    IN_FIRMWARE.store(false, Relaxed);
     // SAFETY: as before.
     unsafe { asm!("mov cr3, {}", in(reg) old, options(nostack)) };
+    // SAFETY: the flags as they were: the firmware may have changed IF or DF.
+    unsafe { asm!("push {}", "popfq", in(reg) flags) };
+    // The firmware may have used the floating-point registers, which hold a
+    // program's state between its runs.
+    #[cfg(feature = "usb-report")]
+    super::user::forget_fpu();
     result
 }
 
@@ -167,7 +187,7 @@ fn set(prefix: &[u8], n: Option<usize>, data: &[u8]) -> Status {
 }
 
 /// `GetVariable` into `into`: how many bytes there were, if they fit.
-fn get(prefix: &[u8], n: Option<usize>, into: &mut [u8]) -> Option<usize> {
+pub fn get(prefix: &[u8], n: Option<usize>, into: &mut [u8]) -> Option<usize> {
     // SAFETY: as in `set`.
     let scratch = unsafe { &mut *SCRATCH.get() };
     name(&mut scratch.name, prefix, n);
@@ -191,6 +211,13 @@ fn get(prefix: &[u8], n: Option<usize>, into: &mut [u8]) -> Option<usize> {
     }
     into[..size].copy_from_slice(&scratch.chunk[..size]);
     Some(size)
+}
+
+/// One variable of `prefix`, the `n`-th, set to `data` (empty: removed).
+/// Whether the firmware took it.
+#[cfg(feature = "usb-report")]
+pub fn put(prefix: &[u8], n: usize, data: &[u8]) -> bool {
+    set(prefix, Some(n), data) == 0
 }
 
 pub fn crc32(bytes: &[u8]) -> u32 {
@@ -247,20 +274,9 @@ pub fn save(prefix: &[u8], magic: u32, data: &[u8], chunks: usize, scratch: &mut
         return Err("the report does not fit the variables it may use");
     }
     forget(prefix, chunks);
-    // SAFETY: as in `set`.
-    let scratch_info = unsafe { &mut *SCRATCH.get() };
-    let status = runtime(|table| {
-        // SAFETY: the firmware's table and three words of the image.
-        unsafe {
-            let info = physical(&scratch_info.info) as *mut u64;
-            ((*table).query_variable_info)(ATTRIBUTES, info, info.wrapping_add(1), info.wrapping_add(2))
-        }
-    });
-    // SAFETY: the firmware wrote it through another address.
-    let [_, remaining, largest] = unsafe { core::ptr::read_volatile(&scratch_info.info) };
-    if status != 0 {
+    let Some((remaining, largest)) = space() else {
         return Err("the firmware does not say how much variable storage is free");
-    }
+    };
     if remaining < data.len() as u64 * 2 + SPARE || largest < CHUNK as u64 {
         return Err("too little free variable storage");
     }
@@ -279,6 +295,26 @@ pub fn save(prefix: &[u8], magic: u32, data: &[u8], chunks: usize, scratch: &mut
         return Err("the variables did not read back");
     }
     Ok(())
+}
+
+/// The variable storage's free bytes and the largest variable there is room
+/// for, as the firmware says; `None` if it does not.
+pub fn space() -> Option<(u64, u64)> {
+    if RUNTIME.load(Relaxed) == 0 || !efi::runtime_below(1 << 32) {
+        return None;
+    }
+    // SAFETY: as in `set`.
+    let scratch_info = unsafe { &mut *SCRATCH.get() };
+    let status = runtime(|table| {
+        // SAFETY: the firmware's table and three words of the image.
+        unsafe {
+            let info = physical(&scratch_info.info) as *mut u64;
+            ((*table).query_variable_info)(ATTRIBUTES, info, info.wrapping_add(1), info.wrapping_add(2))
+        }
+    });
+    // SAFETY: the firmware wrote it through another address.
+    let [_, remaining, largest] = unsafe { core::ptr::read_volatile(&scratch_info.info) };
+    (status == 0).then_some((remaining, largest))
 }
 
 /// A cold reset through the firmware.

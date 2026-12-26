@@ -50,6 +50,16 @@ use sessions::Sessions;
 
 user::program!(main);
 
+/// A line for the report of the kernel `usb-report`, which keeps those that
+/// begin with `usbr: `; nothing in any other kernel.
+macro_rules! report {
+    ($($text:tt)*) => {
+        if cfg!(feature = "usb-report") {
+            println!("usbr: {}", format_args!($($text)*));
+        }
+    };
+}
+
 const PAGE: usize = PAGE_BYTES as usize;
 /// Where things are mapped in this program.
 const BAR_AT: usize = 0x4000_5000_0000;
@@ -85,6 +95,7 @@ fn main(argument: usize) {
     }
     if let Err(what) = run(argument) {
         println!("xhci: {what}");
+        report!("the controller's driver gave up: {what}");
     }
 }
 
@@ -132,6 +143,9 @@ struct Machine {
     shared: Mapped,
     scratch: Option<Mapped>,
     never: u64,
+    /// The test's: every Disable Slot is spoilt.
+    #[cfg(feature = "usb-crash-test")]
+    refuse: bool,
 }
 
 impl Hw for Machine {
@@ -160,6 +174,19 @@ impl Hw for Machine {
     }
 
     fn store(&mut self, at: usize, value: u32) {
+        // The test's: a Disable Slot command on the command ring is made one
+        // for a slot there is not, which the controller refuses.
+        #[cfg(feature = "usb-crash-test")]
+        let value = {
+            use nacre_xhci::ring::{trb, COMMAND_RING};
+            let ring = COMMAND_RING.0..COMMAND_RING.0 + COMMAND_RING.1;
+            let kind = value >> trb::TYPE_SHIFT & 63;
+            if self.refuse && ring.contains(&at) && at % 16 == 12 && kind == trb::DISABLE_SLOT {
+                value | 0xff << 24
+            } else {
+                value
+            }
+        };
         self.shared.write32(at, value)
     }
 
@@ -203,6 +230,8 @@ fn run(argument: usize) -> Result<(), &'static str> {
     let pages = argument & (PRETEND_STUCK as usize - 1);
     let named = Named { keyboard: PortPath::root((argument as u64 >> KEYBOARD_PORT_SHIFT) as u8), net: None };
     let pretend_stuck = cfg!(feature = "usb-crash-test") && argument as u64 & PRETEND_STUCK != 0;
+    #[cfg(feature = "usb-crash-test")]
+    let refuse = argument as u64 & user::link::usb::PRETEND_REFUSE != 0;
     let bytes = pages.checked_mul(PAGE).filter(|&n| n != 0 && n <= BAR_MOST).ok_or("the BAR's size is refused")?;
     map(BAR, BAR_AT).map_err(|_| "could not map the BAR")?;
     // SAFETY: `BAR` is the function's whole BAR of `bytes` (the root task takes
@@ -216,21 +245,51 @@ fn run(argument: usize) -> Result<(), &'static str> {
         return Err("the controller is not confined; refused");
     }
     let never = create_notification(BUDGET).map_err(|_| "no notification")?;
-    let mut machine = Machine { bar, shared: bar, scratch: None, never };
+    let mut machine = Machine {
+        bar,
+        shared: bar,
+        scratch: None,
+        never,
+        #[cfg(feature = "usb-crash-test")]
+        refuse,
+    };
 
     // Bus mastering is off until the space is attached, below: nothing the
     // firmware left in the controller reaches memory.
     let caps = probe(&mut machine, bytes).map_err(|why| {
         println!("xhci: the registers were refused: {why:?}");
+        report!("the controller's registers were refused: {why:?}");
         "not a controller this driver serves"
     })?;
+    #[cfg(feature = "usb-report")]
+    capabilities(&caps);
     let failed = |step: &'static str| {
         move |why: nacre_xhci::Failed| {
             println!("xhci: {step}: {why:?}");
+            report!("the controller could not be taken over: {step}: {why:?}");
             "the controller could not be taken over"
         }
     };
+    #[cfg(feature = "usb-report")]
+    let asked = clock();
     let hand = hand_off(&mut machine, &caps).map_err(failed("the hand-off"))?;
+    #[cfg(feature = "usb-report")]
+    {
+        let ms = (clock() - asked) / 1_000_000;
+        match hand {
+            HandOff::None => report!("firmware: there is nothing to hand over"),
+            HandOff::Released => report!("firmware: let go of the controller after {ms} ms"),
+            HandOff::Taken => report!("firmware: did NOT let go in {ms} ms; the controller was taken from it"),
+        }
+    }
+    // The test's controller that does not halt is found when the root task
+    // next speaks: what is said then comes while that call is under way.
+    if pretend_stuck {
+        let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+        let _ = signal(CHANGED);
+        let _ = receive(SERVICE, answer, 4, clock().saturating_add(OWED_MOST_NS));
+    }
+    report!("stage: halting and resetting the controller");
     let halted = match halt(&mut machine, &caps) {
         Ok(_) if pretend_stuck => Err(Failed::NotHalted),
         other => other,
@@ -240,6 +299,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
     }
     let halted = halted.map_err(failed("the halt"))?;
     let reset = reset(&mut machine, &caps, halted).map_err(failed("the reset"))?;
+    report!("the controller is halted and reset");
     println!(
         "xhci: version {:x}.{:02x}, {} ports, {} slots, {} scratchpads, contexts of {} bytes; {}",
         caps.hci_version >> 8,
@@ -302,6 +362,33 @@ fn run(argument: usize) -> Result<(), &'static str> {
     result
 }
 
+/// The values of `docs/design-usb.md` 2.6 that differ between controllers.
+#[cfg(feature = "usb-report")]
+fn capabilities(caps: &Caps) {
+    report!(
+        "capability: xHCI {:x}.{:02x}, {} ports, {} slots, {} scratchpad pages, contexts of {} bytes, {}-bit",
+        caps.hci_version >> 8,
+        caps.hci_version & 0xff,
+        caps.max_ports,
+        caps.max_slots,
+        caps.scratchpads,
+        caps.context_bytes,
+        if caps.addresses_64 { 64 } else { 32 }
+    );
+    for (bus, name) in [(nacre_xhci::Usb::Two, "USB 2"), (nacre_xhci::Usb::Three, "USB 3")] {
+        let of = |p: &u8| caps.protocol(*p).is_some_and(|protocol| protocol.usb == bus);
+        let ports = (1..=caps.max_ports).filter(of);
+        let (first, last) = (ports.clone().next(), ports.clone().last());
+        if let (Some(first), Some(last)) = (first, last) {
+            report!("capability: {name} ports: {}, from {first} to {last}", ports.count());
+        }
+    }
+    match caps.legacy_offset() {
+        Some(at) => report!("capability: Legacy Support at {at:#x}"),
+        None => report!("capability: no Legacy Support"),
+    }
+}
+
 /// `pages` pages of this program's budget, mapped here at `at` and zeroed.
 fn own_memory(pages: usize, at: usize) -> Result<(u64, Mapped), &'static str> {
     let memory = allocate(pages).map_err(|_| "no memory for the controller")?;
@@ -355,8 +442,10 @@ fn serve(
     space: u64,
     named: Named,
 ) -> Result<(), &'static str> {
+    report!("stage: starting the controller (it runs and reaches memory from here)");
     let controller = start(machine, caps, reset, SHARED_IOVA, MAX_DEVICES as u8).map_err(|why| {
         println!("xhci: the start: {why:?}");
+        report!("the controller did not start: {why:?}");
         "the controller did not start"
     })?;
     let mut bus = Bus::new(controller, store, named).map_err(|_| "the memory is not below 4 GiB")?;
@@ -366,6 +455,7 @@ fn serve(
         Some(_) => println!("xhci: the interrupt is the controller's message"),
         None => println!("xhci: no message interrupt; looking every {} ms", POLL_NS / 1_000_000),
     }
+    report!("interrupt: {}", if interrupt.is_some() { "a message" } else { "no message; looked for on a timer" });
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
     let mut log = Log { since: clock(), lines: 0, left_out: 0 };
     let mut stats = Stats { awake: clock(), ..Stats::default() };
@@ -383,6 +473,9 @@ fn serve(
     // Calls were left over from the last pass.
     let mut backlog = false;
     let mut sessions = Sessions::new(space, BELL);
+    // Set once a slot could not be disabled: when this program ends.
+    let mut ending: Option<u64> = None;
+    report!("stage: looking at the ports: the first port reset");
     // The first sign of life: the root task asks nothing before it.
     let _ = signal(CHANGED);
     loop {
@@ -390,8 +483,12 @@ fn serve(
             let mut changed = false;
             let again = bus.poll(machine, |event| match event {
                 BusEvent::Added(_) | BusEvent::Removed(_) => changed = true,
-                BusEvent::Failed { port, why } => log.line(format_args!("port {port}: no device listed: {why:?}")),
+                BusEvent::Failed { port, why } => {
+                    log.line(format_args!("port {port}: no device listed: {why:?}"));
+                    report!("port {port}: something is connected that could not be listed: {why:?}");
+                }
                 BusEvent::PortOff(port) => {
+                    report!("port {port}: turned off after too many failures");
                     log.line(format_args!(
                         "port {port}: turned off after too many failures or returns; take the device out, \
                          wait a few seconds and put it back to try again"
@@ -406,30 +503,23 @@ fn serve(
                     sessions.event(event)
                 }
             });
-            // A slot the controller will not disable keeps its memory until the
-            // controller is reset, which is the next instance's start.
-            let again = match again {
-                Ok(again) if !bus.quarantined() => Ok(again),
-                Ok(_) => Err(None),
-                Err(dead) => Err(Some(dead)),
-            };
             let again = match again {
                 Ok(again) => again,
                 Err(dead) => {
-                    match dead {
-                        Some(dead) => println!("xhci: the controller is given up: {dead:?}"),
-                        None => println!("xhci: a slot could not be disabled; ending, to have the controller reset"),
-                    }
-                    // Its class drivers are told, with what they asked.
-                    let stopped = bus.abandon(|event| sessions.event(event));
-                    match halt(machine, caps) {
-                        Ok(halted) => stopped.release(&halted, |_| {}),
-                        Err(Failed::NotHalted) => stuck(),
-                        Err(_) => {}
-                    }
-                    return Err("ending");
+                    println!("xhci: the controller is given up: {dead:?}");
+                    report!("the controller is given up: {dead:?}");
+                    return give_up(bus, machine, caps, &mut sessions);
                 }
             };
+            // A slot the controller will not disable keeps its memory until the
+            // controller is reset, which is the next instance's start. The root
+            // task is told the port, to count it, and then this program ends.
+            if ending.is_none() && bus.quarantined() != 0 {
+                println!("xhci: a slot could not be disabled; ending, to have the controller reset");
+                report!("the controller's driver ends: a slot could not be disabled");
+                ending = Some(clock().saturating_add(LOST_NS));
+                changed = true;
+            }
             if changed {
                 sequence += 1;
                 let _ = signal(CHANGED);
@@ -443,6 +533,9 @@ fn serve(
             }
             again
         };
+        if ending.is_some_and(|at| clock() >= at) {
+            return give_up(bus, machine, caps, &mut sessions);
+        }
         sessions.settle(&mut bus);
         sessions.expire(&mut bus, machine, &mut log);
         let mut took = sessions.serve(&mut bus, machine);
@@ -461,6 +554,7 @@ fn serve(
         let now = clock();
         let mut deadline = if more || took || backlog { 0 } else { bus.next_deadline().unwrap_or(NEVER) };
         deadline = deadline.min(sessions.next_deadline());
+        deadline = deadline.min(ending.unwrap_or(NEVER));
         // Deadlines that stay in the past must not take the whole core.
         eager = if deadline <= now { eager + 1 } else { 0 };
         if eager > EAGER_MOST {
@@ -509,6 +603,16 @@ fn serve(
         if owed != 0 || backlog {
             backlog =
                 answer_calls(&mut bus, machine, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed, &mut asked);
+            if asked.lost_told {
+                let soon = clock().saturating_add(LOST_TOLD_NS);
+                ending = ending.map(|at| at.min(soon));
+            }
+            #[cfg(feature = "usb-crash-test")]
+            if asked.fault {
+                println!("xhci: taking the rings from the controller, as the test asks");
+                let _ = user::dma_unmap(space, SHARED_IOVA);
+                ending = Some(clock().saturating_add(LOST_NS / 2));
+            }
             if let Some(port) = asked.off {
                 log.line(format_args!("port {port}: turned off by the system; it is on again after a new connection"));
                 sequence += 1;
@@ -530,6 +634,23 @@ fn serve(
     }
 }
 
+/// Ends the bus: its class drivers are told, with what they asked, and the
+/// controller is halted if it will be.
+fn give_up(
+    bus: Bus<'_>,
+    machine: &mut Machine,
+    caps: &Caps,
+    sessions: &mut Sessions,
+) -> Result<(), &'static str> {
+    let stopped = bus.abandon(|event| sessions.event(event));
+    match halt(machine, caps) {
+        Ok(halted) => stopped.release(&halted, |_| {}),
+        Err(Failed::NotHalted) => stuck(),
+        Err(_) => {}
+    }
+    Err("ending")
+}
+
 /// The most calls answered before the bus, the rings and the time limits are
 /// looked at again: a caller that calls without pause holds nothing else up.
 const CALLS_A_PASS: usize = 8;
@@ -539,7 +660,18 @@ const CALLS_A_PASS: usize = 8;
 struct Asked {
     status: bool,
     off: Option<u8>,
+    /// The end of the list said which ports' slots could not be disabled.
+    lost_told: bool,
+    /// The test's: the rings are to be taken from the controller.
+    #[cfg(feature = "usb-crash-test")]
+    fault: bool,
 }
+
+/// How long the root task is given to read which port's slot could not be
+/// disabled, before this program ends all the same; and how long it has after
+/// it was answered.
+const LOST_NS: u64 = 1_000_000_000;
+const LOST_TOLD_NS: u64 = 100_000_000;
 
 /// Takes the calls that have come, which doorbells announced, and answers
 /// [`CALLS_A_PASS`] of them, clearing what of `owed` they were. Whether more
@@ -570,12 +702,20 @@ fn answer_calls(
                 machine.idle(u64::MAX, u32::MAX);
             }
         }
+        #[cfg(feature = "usb-crash-test")]
+        if got.badge == 0 && m.label == user::link::usb::FAULT {
+            asked.fault = true;
+        }
         let said = match (got.badge, m.label) {
+            #[cfg(feature = "usb-crash-test")]
+            (0, user::link::usb::FAULT) => Message::new(OK, [0; 4]),
             (0, LIST) => match record(bus, m.words[0], sequence) {
                 Some(record) => Message::new(OK, record.words()),
                 None => {
                     let off = (1..=64u8).filter(|&p| bus.port_is_off(p)).fold(0u64, |m, p| m | 1 << (p - 1));
-                    Message::new(END, [off, 0, sequence, 0])
+                    asked.lost_told = bus.quarantined() != 0;
+                    let busy = bus.listing_port().map_or(0, u64::from);
+                    Message::new(END, [off, bus.quarantined(), sequence, busy])
                 }
             },
             (0, STATS) => {

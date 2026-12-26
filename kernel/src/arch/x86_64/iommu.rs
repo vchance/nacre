@@ -47,7 +47,7 @@ use iommu::dmar::{Cover, Dmar, UNITS};
 use iommu::ports::{self, Device};
 use iommu::rule::{self, Machine, Port, Tree, Unprepared, Verdict};
 use iommu::ports::Decision;
-use iommu::share::{self, Answer, Refusal, Unread};
+use iommu::share::{self, Answer, Refusal, Stage, Unread};
 use iommu::vtd::{self, CONTEXTS, Caps, Contexts, Interrupt, Memory, Registers};
 use nacre_core::arch::Arch;
 use nacre_core::dma::{Counts, DmaHost, Function, SPACES, quality};
@@ -1800,82 +1800,108 @@ impl DmaHost for Hw {
         }
         // The lock is not held while a line is logged. Each line is out before
         // the stage it names, so that the last one says where a machine
-        // stopped. A report looks for the lines that begin `pci usb-switches `.
+        // stopped. A report looks for the lines that begin `pci usb-switches `,
+        // and stores a record at the last line before the writes.
+        const FIRMWARES: &str = "a USB controller it would write to may still be the firmware's (docs/iommu.md 11.10)";
         let claim = Bdf(address);
-        for (at, interface) in asked.into_iter().flatten() {
+        let refused = |at: Address, (read, command, bar): (share::Usb, u16, u64), when: &str| {
             let of = Bdf(encode(at));
-            log(format_args!("pci usb-switches {of}: reading, for the claim of {claim}"));
-            let (read, command, bar) = STATE.lock().usb_check(at, interface);
-            // USBCMD and USBSTS, if they were read.
-            let operational = read.operational;
-            if read.let_go {
-                match operational {
+            log(format_args!("pci usb-switches REFUSED {of}: {read}{when}"));
+            match read.operational {
+                Some(registers) => log(format_args!(
+                    "pci usb-switches REFUSED {of}: {registers}; command {command:#06x}, BAR {bar:#018x}"
+                )),
+                None => log(format_args!("pci usb-switches REFUSED {of}: command {command:#06x}, BAR {bar:#018x}")),
+            }
+        };
+        let say = |stage: Stage<(share::Usb, u16, u64)>| match stage {
+            Stage::Reading(at) => {
+                log(format_args!("pci usb-switches {}: reading, for the claim of {claim}", Bdf(encode(at))));
+            }
+            Stage::Read(at, (read, command, bar)) if !read.let_go => refused(at, (read, command, bar), ""),
+            Stage::Read(at, (read, ..)) => {
+                let of = Bdf(encode(at));
+                // USBCMD and USBSTS, if they were read.
+                match read.operational {
                     Some(registers) => log(format_args!("pci usb-switches {of}: {read}; {registers}")),
                     None => log(format_args!("pci usb-switches {of}: {read}")),
                 }
-            } else {
-                log(format_args!("pci usb-switches REFUSED {of}: {read}"));
-                match operational {
-                    Some(registers) => log(format_args!(
-                        "pci usb-switches REFUSED {of}: {registers}; command {command:#06x}, BAR {bar:#018x}"
-                    )),
-                    None => log(format_args!(
-                        "pci usb-switches REFUSED {of}: command {command:#06x}, BAR {bar:#018x}"
-                    )),
-                }
-                return Err("a USB controller it would write to may still be the firmware's (docs/iommu.md 11.10)");
             }
-        }
-        let kind = {
-            let state = STATE.lock();
+            Stage::Writing => {
+                let kind = {
+                    let state = STATE.lock();
+                    let found = state.index(address).and_then(|index| state.functions[index]);
+                    found.map(|found| state.answer(&found))
+                };
+                match kind {
+                    Some(Decision::Group(Answer::Shared { .. })) => {
+                        log(format_args!("pci {claim}: switching off the other functions of its group"));
+                    }
+                    kind => {
+                        if matches!(kind, Some(Decision::Port(_))) {
+                            log(format_args!("pci {claim}: setting the root ports of its port's device"));
+                        }
+                        // The report's record is stored at this line, so it
+                        // is the last where a controller was read.
+                        if asked.iter().any(Option::is_some) {
+                            log(format_args!("pci {claim}: setting up its path"));
+                        }
+                    }
+                }
+            }
+            Stage::Changed(at, found) => refused(at, found, "; it changed since it was first read"),
+        };
+        // The writes, under the one hold the second reading was made under.
+        // Behind ports of one device, the device as the claim left it comes
+        // back, to be said once the hold is over.
+        let write = |state: &mut State| {
             let index = state.index(address).ok_or(CHANGED)?;
             let found = state.functions[index].expect("found");
-            state.answer(&found)
-        };
-        match kind {
-            Decision::Group(Answer::Shared { .. }) => {
-                log(format_args!("pci {claim}: switching off the other functions of its group"));
+            if found.spent || state.mark(&found) & (quality::CONFINED | quality::TRUSTED) == 0 {
+                return Err(CHANGED);
             }
-            Decision::Port(_) => log(format_args!("pci {claim}: setting the root ports of its port's device")),
-            Decision::Group(_) => {}
-        }
-        let mut state = STATE.lock();
-        let index = state.index(address).ok_or(CHANGED)?;
-        let found = state.functions[index].expect("found");
-        if found.spent || state.mark(&found) & (quality::CONFINED | quality::TRUSTED) == 0 {
-            return Err(CHANGED);
-        }
-        match state.answer(&found) {
-            // One function of a shared group: its siblings are switched off
-            // and its port set up, and all of it read back (`share::claim`).
-            Decision::Group(Answer::Shared { .. }) => {
-                return state
-                    .with_claim(index, |space, claim, group, used| share::claim(space, claim, group, used))
-                    .map_err(|_| GROUP_REFUSED);
-            }
-            // Behind a port that shares its device: under this one hold, the
-            // verdict, the other ports, its own, all read back.
-            Decision::Port(_) => {
-                let claimed = state.claim_port(index);
-                let closed = state.device_of(&found.function).and_then(|at| state.ports[at]);
-                drop(state);
-                claimed.map_err(|refusal| match refusal {
-                    ports::Refusal::Changed => "a root port of its port's device changed since they were set",
-                    ports::Refusal::Rule(_) => "a root port of its port's device changed or did not take its settings",
-                })?;
-                if let Some(device) = closed {
-                    log(format_args!("pci {claim}: root ports set; closed upwards: {}", device.closed()));
+            match state.answer(&found) {
+                // One function of a shared group: its siblings are switched off
+                // and its port set up, and all of it read back (`share::claim`).
+                Decision::Group(Answer::Shared { .. }) => {
+                    return state
+                        .with_claim(index, |space, claim, group, used| share::claim(space, claim, group, used))
+                        .map_err(|_| GROUP_REFUSED)
+                        .map(|()| None);
                 }
-                return Ok(());
+                // Behind a port that shares its device: the verdict, the other
+                // ports, its own, all read back.
+                Decision::Port(_) => {
+                    state.claim_port(index).map_err(|refusal| match refusal {
+                        ports::Refusal::Changed => "a root port of its port's device changed since they were set",
+                        ports::Refusal::Rule(_) => {
+                            "a root port of its port's device changed or did not take its settings"
+                        }
+                    })?;
+                    return Ok(state.device_of(&found.function).and_then(|at| state.ports[at]));
+                }
+                Decision::Group(_) => {}
             }
-            Decision::Group(_) => {}
+            // `rule::prepare` is never run for a port of such a device.
+            state.prepare(&found.function).map(|()| None).map_err(|why| match why {
+                Unprepared::Sibling => "another function of its device answers now",
+                Unprepared::Silent => "it does not answer",
+                Unprepared::Port => "its root port changed or did not take its settings",
+            })
+        };
+        let closed = share::after_reading(
+            &asked,
+            || STATE.lock(),
+            |state, at, interface| state.usb_check(at, interface),
+            |(read, ..)| read.let_go,
+            say,
+            |state| write(state),
+        )
+        .unwrap_or(Err(FIRMWARES))?;
+        if let Some(device) = closed {
+            log(format_args!("pci {claim}: root ports set; closed upwards: {}", device.closed()));
         }
-        // `rule::prepare` is never run for a port of such a device.
-        state.prepare(&found.function).map_err(|why| match why {
-            Unprepared::Sibling => "another function of its device answers now",
-            Unprepared::Silent => "it does not answer",
-            Unprepared::Port => "its root port changed or did not take its settings",
-        })
+        Ok(())
     }
 
     fn pci_unchanged(address: u32) -> bool {

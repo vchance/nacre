@@ -205,6 +205,32 @@ fn admit(cores: usize) {
     }
 }
 
+/// How many cores were let go on, or 1 before that.
+#[cfg(feature = "usb-report")]
+pub fn admitted() -> usize {
+    (GO.load(Acquire) as usize).max(1)
+}
+
+/// Whether this runs on a core's ordinary stack, not on one an exception or a
+/// trap from a program switched to (`exception`), nor on the firmware's.
+#[cfg(feature = "usb-report")]
+pub fn on_core_stack() -> bool {
+    let at: usize;
+    // SAFETY: reads RSP.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) at, options(nomem, nostack)) };
+    if super::efi::on_boot_stack(at) {
+        return true;
+    }
+    let others = admitted() - 1;
+    if others == 0 {
+        return false;
+    }
+    // SAFETY: `admit` made this many tops and stored them before it let the
+    // cores go; they live for ever and are not written again.
+    let tops = unsafe { core::slice::from_raw_parts(STACKS.load(Acquire) as *const usize, others) };
+    tops.iter().any(|&top| (top - STACK_SIZE..=top).contains(&at))
+}
+
 /// Without ACPI nothing says how many cores there are, so start all and wait
 /// for them to stop arriving. The first may take a while; a machine with one
 /// core pays the full second once, at boot.

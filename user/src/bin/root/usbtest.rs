@@ -11,7 +11,7 @@ use nacre_blk::answer;
 use nacre_supervise::kills;
 use nacre_supervise::usbtest::{self, Moment, Target};
 use user::link::usb::disk::HANG_LATER;
-use user::link::usb::{HANG, PRETEND_STUCK};
+use user::link::usb::{FAULT, HANG, PORT_OFF, PRETEND_REFUSE, PRETEND_STUCK};
 use user::rights::{GRANT, SEND};
 use user::{
     allocate, call, clock, delete, derive, domain_end, map, println, signal, thread_create, thread_start, Message, BUDGET, NEVER,
@@ -32,6 +32,10 @@ const IDLE_NS: u64 = 100_000_000;
 const TAKEN_NS: u64 = 500_000_000;
 /// How long a new `xhci` is watched not to serve the port that is off.
 const OFF_NS: u64 = 2_000_000_000;
+/// A port with nothing on it, turned off in [`usbtest::Test::Halt`], and how
+/// long the root task is given to hear of it.
+const EMPTY_PORT: u64 = 8;
+const HEARD_NS: u64 = 500_000_000;
 /// How often [`Test::tick`] looks.
 const TICK_NS: u64 = 2_000_000;
 /// Reads of the last driver after which a test is done.
@@ -189,7 +193,11 @@ impl Test {
     /// What the next `xhci` is started with.
     pub(super) fn xhci_flags(&mut self) -> u64 {
         self.instances += 1;
-        if self.stuck { PRETEND_STUCK } else { 0 }
+        match self.kind {
+            usbtest::Test::Slot => PRETEND_REFUSE,
+            _ if self.stuck => PRETEND_STUCK,
+            _ => 0,
+        }
     }
 
     /// What the next `usbdisk` is started with.
@@ -340,10 +348,37 @@ impl Test {
                     disk::sleep(IDLE_NS);
                     halt(at.memory)?;
                 } else if self.n == 1 && recovered && reads >= 5 {
-                    println!("root: usb: test: xhci is ended; the next is told that the controller did not halt");
+                    // A port that is off gives the next one a call to be
+                    // under way when it says that the controller did not halt.
+                    if self.again == 0 {
+                        println!("root: usb: test: port {EMPTY_PORT}, which is empty, is turned off");
+                        at.xhci.call(PORT_OFF, EMPTY_PORT)?;
+                        self.again = clock();
+                    } else if clock() >= self.again.saturating_add(HEARD_NS) {
+                        println!("root: usb: test: xhci is ended; the next will say that the controller did not halt");
+                        self.harm();
+                        self.stuck = true;
+                        let _ = domain_end(at.xhci_domain);
+                    }
+                }
+            }
+            usbtest::Test::Slot => {}
+            usbtest::Test::Fault => {
+                if self.port_off {
+                    // The next one serves nothing on it.
+                    if at.disk.is_some() {
+                        println!("root: usb: test: WRONG, a port that is off is served");
+                        return Err("the port came on");
+                    }
+                    if self.again == 0 {
+                        self.again = clock();
+                    } else if clock() >= self.again.saturating_add(OFF_NS) {
+                        self.finish();
+                    }
+                } else if serving && recovered && reads >= 3 {
+                    println!("root: usb: test: xhci is told to fault, time {}", self.n + 1);
                     self.harm();
-                    self.stuck = true;
-                    let _ = domain_end(at.xhci_domain);
+                    let _ = at.xhci.call(FAULT, 0);
                 }
             }
             usbtest::Test::Off => {

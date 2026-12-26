@@ -7,6 +7,10 @@
 //! the port the boot options name (`usb-keyboard=`) is bound to `usbkbd`,
 //! which types into the console (`usbkbd.rs`).
 
+// The `usb-report` kernel has the claim and the calls, and not the list that
+// the supervision prints.
+#![cfg_attr(feature = "usb-report", allow(dead_code, unused_imports))]
+
 use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
 use user::link::usb::{verdict, Record, END, LIST, OK};
 use user::sync::Mutex;
@@ -14,15 +18,25 @@ use user::{call, clock, create_notification, delete, device_memory, println, sig
 
 use super::Boot;
 
+// The `usb-report` kernel looks at an ordinary stick (`usblook.rs`) and has
+// no supervision and no test of the disk.
+#[cfg_attr(feature = "usb-report", allow(dead_code))]
 #[path = "usbdisk.rs"]
 mod disk;
+#[cfg(feature = "usb-report")]
+#[path = "usblook.rs"]
+mod report;
+// `usbdisk.rs` names it; the look starts no `usbfat`.
+#[cfg_attr(feature = "usb-report", allow(dead_code))]
 #[cfg_attr(all(feature = "usb-write", not(feature = "usb-write-test")), path = "usbsaver.rs")]
 #[cfg_attr(not(all(feature = "usb-write", not(feature = "usb-write-test"))), path = "usbnosaver.rs")]
 mod saver;
 #[path = "usbkbd.rs"]
 mod kbd;
+#[cfg(not(feature = "usb-report"))]
 #[path = "usbsupervise.rs"]
 mod supervise;
+#[cfg(not(feature = "usb-report"))]
 #[cfg_attr(feature = "usb-crash-test", path = "usbtest.rs")]
 #[cfg_attr(not(feature = "usb-crash-test"), path = "usbnotest.rs")]
 mod test;
@@ -62,29 +76,60 @@ struct Lists {
     read: [[u64; 4]; RECORDS],
 }
 
+/// Whether a controller with this mark is one to drive: confined, and not
+/// trusted in place of that.
+fn confined(quality: u64) -> bool {
+    quality & TRUSTED == 0 && quality & CONFINED != 0
+}
+
+/// A controller this task has claimed.
+struct Claimed {
+    function: u64,
+    memory: u64,
+    pages: usize,
+    #[cfg_attr(not(feature = "usb-report"), allow(dead_code))]
+    address: u32,
+}
+
 /// The first controller that the rule hands out, confined.
+#[cfg(not(feature = "usb-report"))]
 fn claim(control: u64) -> Result<(u64, u64, usize), &'static str> {
-    let mut index = 0;
+    let c = claim_next(control, &mut 0)?.ok_or("no USB controller that may be handed out")?;
+    Ok((c.function, c.memory, c.pages))
+}
+
+/// The next controller to claim at or after the `from`-th function, and
+/// `from` moved past it; `None` if there is none.
+fn claim_next(control: u64, from: &mut usize) -> Result<Option<Claimed>, &'static str> {
     loop {
-        let function = user::pci_info(control, index, 0)
-            .map_err(|_| "no device control")?
-            .ok_or("no USB controller that may be handed out")?;
-        let at = index;
-        index += 1;
+        let at = *from;
+        let Some(function) = user::pci_info(control, at, 0).map_err(|_| "no device control")? else {
+            return Ok(None);
+        };
+        *from += 1;
         if function.class != CLASS {
             continue;
         }
         let a = function.address;
         let (bus, device, number) = (a >> 8 & 0xff, a >> 3 & 31, a & 7);
         let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
-        if mark & TRUSTED != 0 || mark & CONFINED == 0 {
+        // The report keeps the lines that start `usbr:`.
+        let lead = if cfg!(feature = "usb-report") { "usbr:" } else { "root: usb:" };
+        if function.reason != 0 {
+            println!("root: usb: controller {bus:02x}:{device:02x}.{number} is refused by the kernel; left alone");
+            continue;
+        }
+        if !confined(mark) {
             println!("root: usb: controller {bus:02x}:{device:02x}.{number} is not confined; left alone");
             continue;
         }
         // `xhci` may take a controller that shares its group (`SHARED`): the
         // functions that share it are switched off for the boot.
+        if cfg!(feature = "usb-report") {
+            println!("usbr: stage: controller {bus:02x}:{device:02x}.{number}: claiming it");
+        }
         let Ok((function_cap, claimed)) = user::pci_claim_shared(control, a) else {
-            println!("root: usb: controller {bus:02x}:{device:02x}.{number} could not be claimed");
+            println!("{lead} controller {bus:02x}:{device:02x}.{number} could not be claimed");
             continue;
         };
         // From here the function is spent if anything fails: say so and stop.
@@ -106,18 +151,35 @@ fn claim(control: u64) -> Result<(u64, u64, usize), &'static str> {
                 function.device,
                 pages * 4
             );
-            Ok((function_cap, memory, pages))
+            Ok(Claimed { function: function_cap, memory, pages, address: a })
         })();
-        if handed.is_err() {
+        if let Err(what) = &handed {
+            if cfg!(feature = "usb-report") {
+                println!("{lead} controller {bus:02x}:{device:02x}.{number} could not be looked at: {what}");
+            }
             let _ = delete(function_cap);
         }
-        return handed;
+        return handed.map(Some);
     }
+}
+
+/// Whether a program has ended.
+#[cfg(feature = "usb-report")]
+fn ended(domain: u64) -> bool {
+    user::domain_info(domain).map_or(true, |i| i.state == abi::domain::state::ENDED)
+}
+
+/// Looks at the controller and the first stick, and says what it saw.
+#[cfg(feature = "usb-report")]
+pub fn run(boot: &Boot, control: u64, _console: Option<u64>) -> Result<(), &'static str> {
+    report::run(boot, control);
+    Ok(())
 }
 
 /// Starts `xhci` and supervises it and the class drivers; returns when USB is
 /// given up. `console`: the console's endpoint with the badge that may send
 /// `KEYS`, if there is a console to type into.
+#[cfg(not(feature = "usb-report"))]
 pub fn run(boot: &Boot, control: u64, console: Option<u64>) -> Result<(), &'static str> {
     let options = nacre_usb::options::parse(boot.image("options"));
     if options.off {
@@ -200,6 +262,9 @@ struct List<'a> {
     lines: u32,
     /// The ports that are off, as `xhci` said with the end of the list.
     off: u64,
+    /// The ports whose slot could not be disabled, said with the end of the
+    /// list by an `xhci` that is about to end.
+    lost: u64,
     /// There is a console: a keyboard that types nothing is said.
     typing: bool,
     /// The kernel carries `usbdisk`.
@@ -254,6 +319,7 @@ impl List<'_> {
                 if answer.label == END || count == RECORDS {
                     if answer.label == END {
                         self.off = answer.words[0];
+                        self.lost = answer.words[1];
                     }
                     break true;
                 }

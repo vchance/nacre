@@ -279,14 +279,28 @@ The root task supervises `xhci` and `usbdisk` (`user/src/bin/root/usbsupervise.r
   A device reset gets a new generation on the same connection, and keeps its record; a new connection starts clean.
 - **DMA faults**: the third time in 10 minutes that `xhci` ends with new ones while a stick was driven, the port is
   turned off, before the limit of `xhci` is reached.
+- **A slot that cannot be disabled** ends `xhci`. It first says the device's port with the end of the list, and ends
+  when that was read (1 s at most). The root task counts it against that port, any port, and at the third in 10
+  minutes the port is off before the next `xhci` looks at it.
+- **A warm reset** of a USB 3 link that brings its device back keeps the port's count of connections, so the
+  stick's record stays. It still counts as a listing, so a link that never holds is turned off.
+- **An empty drive** (`usbdisk` says `EMPTY`) is no failure. Its driver stays, asks again every 2 s and says when
+  there is a medium.
+  In the write build the same: it has served nobody, so no session can reach the card that comes in. A disk that
+  was served is never started again: a card exchanged under it is told by the unit attention, which ends the disk
+  and its sessions before anything reaches the new card. A card taken out of a drive that is served is noticed at the next read, as before, and costs
+  one failure then.
 - **Only the root task's own calls end USB.** A check of a stick that fails (a sector that cannot be read,
   contents that are not the test's) is printed as `CHECK FAILED` and the root task goes on.
 - **The pools are `xhci`'s.** A class driver can drop its own mapping and nothing else, so no transfer is left
   writing to memory that is gone. `xhci` pays for them: 256 KiB a session, and an ended session's until the class
   driver's capabilities are gone.
+- **An off port** is taken up after it was empty for 3 s, also in an `xhci` just started: a stick that needs warm
+  resets to connect does not turn it on.
 - **A port's failures** (five in 60 s, 5.1): a device that was listed for 2 s and left is not one, or ten pulls
   would turn the port off.
-- Boot lines (daily): `x86-usb-cycle`, `-empty`, `-kill`, `-hang`, `-halt`, `-off`, `-error`; `kill`, `hang`, `halt` and `off` in the kernel
+- Boot lines (daily): `x86-usb-cycle`, `-empty`, `-card`, `-kill`, `-hang`, `-halt`, `-off`, `-slot`, `-fault`,
+  `-error`; `kill`, `hang`, `halt`, `off`, `slot` and `fault` in the kernel
   `usb-restart-test`, whose boot options name the test (`usb-test=`, `kill-seed=`, `service-kills=`).
 
 **For later, before USB shares a kernel with the shell:** USB's supervision blocks its thread of the root task,
@@ -508,13 +522,12 @@ the slot is disabled. A closed session ends within 30 s while the controller ans
 - **If the controller does not stop**, `xhci` deletes its DMA space before it exits (`docs/restart-r5.md`, "A
   driver that ends itself").
 
-**Known gaps, before real hardware:**
+**Known gaps.** The five of 2026-12-25 are closed (4.5). What is left:
 
-- A card put into an empty card reader whose port is already off is seen only once the reader is taken out and put back.
-- `xhci` ends itself when a device's slot cannot be disabled. That counts against `xhci` and not against the stick's port, so six in ten minutes turn USB off. `xhci` should report the port with its end.
-- A USB 3 link that needs a warm reset looks like a new connection, so the stick's record starts anew. The limit of 30 listings in 10 minutes still holds.
-- After `xhci` was started again, an off port whose stick takes more than a second to connect comes on again.
-- No boot test covers the limit for DMA faults, a signal that comes while another is handled, or a slot that cannot be disabled. The second is to be tested before sticks are written.
+- A card taken out of a drive that is being served is noticed only at the next read, since `usbdisk` asks nothing
+  of an idle disk.
+- A stick put into a port that was off and empty, within 3 s of an `xhci` start, is not seen until it is taken out
+  again.
 
 ## 7. Features, in order
 
@@ -819,6 +832,91 @@ The report of 2026-12-25 was lost because the firmware had 82 of 245 KiB free an
 four of the other (G0 to G3) away. That report also came from the kernel, not from a program (7.2). Something
 smaller has to serve until then: a shorter report, or a smaller reserve. That is outside this note. **USB should
 be built for its own sake, not as the quick repair.**
+
+### 10.5 The report of an ordinary stick
+
+The kernel `usb-report` (`usb` with no test) looks at sticks as they come: any disk, 512 or 4096 bytes a block,
+any size. It prints, in lines that start `usbr:`:
+
+- every xHCI controller the kernel lists: handed out and confined, trusted by a boot option, or **refused, with the
+  reason in words** (`PCI_INFO` gives the number; one it has no words for is printed as the number);
+- then, for each controller handed out confined, one after the other: the values of 2.6 that a program can see
+  (version, ports of each bus, slots, scratchpads, context size, address width, Legacy Support, whether the
+  firmware let go and after how long, whether there is a message interrupt), every device (ids, class, speed; no
+  serial number), why anything failed, and the DMA faults counted;
+- for every stick with a disk: its blocks, the partition table, whether a FAT32 volume is there (no name or label),
+  a timed read of up to 64 MiB and a checksum of the first MiB read twice.
+
+The list is taken once `xhci` says that it has nothing left to list (`LIST`'s end, word 3) and has said nothing new
+for 3 s, at most 40 s after its start; else the report says which port was still being looked at. What there is no
+time for is named, a controller or a stick, and no more than 32 interfaces of a controller are listed. A hub is
+said not to be supported. It writes nothing: it is built without `usbstor`'s `write`, which its boot lines check by
+the mark in the image (the writing test kernel is required to hold it) and by the commands sent. Every wait has a
+limit, the whole ends in about two minutes, and `usbr: done` is the last line.
+
+**Getting it off the laptop.** `scripts/laptop-stick.py --usb-report REVISION` builds the stick; it refuses an image
+with either write mark. As with the NVMe report (`docs/laptop-measurements.md`), the kernel keeps the `usbr:` lines
+and its own `pci` and `iommu` lines as they pass the console, saves them in the firmware's variables, restarts, and
+at the next boot, while the firmware still runs the machine, writes `USBREPORT-<rev>.TXT` to the stick it was loaded
+from. No system call changed. Where the whole report does not fit the free variable storage, the most important
+lines are saved instead, at most 2 KiB, and the file says that it was shortened. The kernel's lines about the
+firmware's switches (`pci usb-switches`) have a buffer of their own and stand first, in the whole report and in the
+short one; a trace holds them too. A kernel not loaded from USB shows
+the report on the screen only. **The device rule refuses the laptop's controller** (10.1), so today this report
+would say that, with the reason, and look at no stick.
+
+With `usb=off` in the boot options no controller is taken, and the report says that.
+
+**A run that freezes leaves a trace.** The report is saved only at the end, so before each stage that could stop
+the machine one variable (`NacreTraceA`, `B`, ...) is stored: before the claim of each controller; in the claim, at
+its last line before it writes anything (the firmware's switches, `USBLEGSUP` and `USBLEGCTLSTS`, go with it, and it
+says if what shares the device is about to be switched off); before the controller's driver starts (the hand-off);
+before the halt and the reset; before the controller is started, from which on it reaches memory; before the first
+look at the ports (the first port reset); before each stick; before the driver is ended; and before the report is
+saved. A record holds the stage and what became known since the last one. The programs name a stage in a line that
+starts `usbr: stage: `; the kernel, which already reads every line for the report, stores the record before the print
+returns. No system call and no ABI changed.
+
+**The claim reads the switches twice** (every kernel, `share::after_reading`). Storing a record is a call into the
+firmware, which may take the controller back; so after the claim's last line every controller's switches are read
+again, silently and under the lock the writes are made under, and if one is no longer let go nothing is written.
+
+The next start that finds a trace and no report writes `USBSTOPPED-<rev>.TXT` to the stick, removes the variables
+only once the file has read back, and runs nothing. The start after that runs the whole look again. A run that ends
+removes its records; if its report cannot be saved, they stay, with one more that says so.
+
+What the file cannot say: a freeze, a panic and the power button look alike in it, but for a panic whose first line
+the kernel could still store. It stores one only of a panic on core 0, on that core's ordinary stack, outside a
+firmware call and a record being stored; **every other panic is only on the screen**. The panic has sent INIT to the
+other cores by then, which starts core 0, the boot processor, at the reset vector: from another core's panic the
+firmware would be starting while it was called. And the stacks of page faults, of traps from programs, and of double
+faults, NMIs and machine checks (16 and 8 KiB) are too small for a call into it. The stage named is the last one
+**stored**: later ones may be missing, and a freeze in the call that stores one is reported as the stage before. That
+call may enter system management mode, where the firmware's USB code also runs. A freeze before the first record (the
+kernel's own start) leaves nothing, and the next start simply runs.
+
+**Storage.** A record costs its data and under 100 bytes of the firmware's; a run stores at most 24 records and
+3 KiB of data, so under 6 KiB. The last record is kept for saying that later stages are not stored. None is stored
+once less than 64 KiB (never touched), 5 KiB kept for the report and the record itself are free: the run says so and
+goes on, and so it does if `SetVariable` fails.
+
+**When the result is only on the screen, or lost.** The file is written only if the report gets from this boot to the
+next. After these it does not: `SetVariable` or the read-back fails (the store is full or the firmware refuses), there
+are no runtime services, the kernel was not loaded from USB, a panic, or a freeze. Saving may also use up variable
+storage that a restart does not give back: about 9 KB a run in QEMU's firmware. The report prints the free bytes it
+found. On the laptop: **one run, then look at that number before another**.
+
+The short report does not help where the store has less than its 64 KiB reserve free. The shootdown measurement's
+way out for that (branch `diag/shootdown-both`, `ce5b2a5`: the report kept in reserved low memory over a warm
+restart) would be worth taking over only if the laptop says `NOT SAVED (too little free variable storage)`: it
+rests on the firmware leaving memory alone, which no test here can show, and it is not built.
+
+Boot lines (daily): `x86-usb-report-gpt`, `-shared` (its device's other function is held off), `-nec`, `-floppy` (two
+sticks), `-empty` (4096-byte blocks), `-none`, `-hub`, `-bad`, `-pull`, `-file`, `-refused`, `-odd` (a stick that
+cannot be served), `-short`, `-off`; and `x86-usb-trace-claim` (a shared device), `-driver`, `-reset`, `-start`,
+`-stick` (stopped on the way), `-panic`, `-panic-ap`, `-panic-fault`,
+`-done`, `-full` (a nearly full variable store). CI also builds the
+stick and boots it (`scripts/test-laptop-stick.py --usb-report`).
 
 ## 11. Borrowed code
 

@@ -108,6 +108,9 @@ pub enum PortEvent {
         port: u8,
         /// Its bus.
         usb: Usb,
+        /// It is the device that was announced before: a warm reset of a USB 3
+        /// link brought it back, without its leaving the port empty.
+        again: bool,
     },
     /// The port is enabled: the device is in the default state.
     Enabled {
@@ -189,6 +192,8 @@ struct Port {
     retry_at: u64,
     /// Change bits acknowledged in those looks, still to be acted on.
     seen: u32,
+    /// A warm reset is under way of a port whose device was announced.
+    kept: bool,
 }
 
 impl Port {
@@ -217,6 +222,7 @@ impl Ports {
             bad: 0,
             retry_at: 0,
             seen: 0,
+            kept: false,
         }; MAX_PORTS as usize];
         // Devices that were there before give no event on every controller.
         for (number, port) in (1..=caps.max_ports).zip(ports.iter_mut()) {
@@ -296,6 +302,7 @@ impl Ports {
             }
             warm_reset(hw, at, value);
             port.phase = Phase::Recovering(deadline, 1);
+            port.kept = port.announced;
             // A device that was announced is said to be gone at the next poll.
             port.dirty = true;
             return true;
@@ -364,6 +371,8 @@ fn leave(number: u8, port: &mut Port, sink: &mut impl FnMut(PortEvent)) {
 
 fn fail(number: u8, port: &mut Port, fault: PortFault, sink: &mut impl FnMut(PortEvent)) {
     port.phase = Phase::Failed;
+    // A port given up keeps no connection for later: what comes back is new.
+    port.kept = false;
     sink(PortEvent::Failed {
         port: number,
         fault,
@@ -406,6 +415,7 @@ fn announce(
     sink(PortEvent::Connected {
         port: number,
         usb: protocol.usb,
+        again: core::mem::take(&mut port.kept),
     });
     match protocol.usb {
         Usb::Two => port.phase = Phase::Waiting,
@@ -474,8 +484,10 @@ fn look(
         if connected && value & PORT_PR == 0 {
             announce(protocol, number, value, now, port, sink);
         } else if !error && value & PORT_PR == 0 {
-            // Nothing is there, and nothing is wrong.
+            // Nothing is there, and nothing is wrong: what is connected
+            // later is another device.
             port.phase = Phase::Empty;
+            port.kept = false;
         } else if tries < WARM_TRIES {
             warm_reset(hw, at, value);
             port.phase = Phase::Recovering(now.saturating_add(RESET_NS), tries + 1);
@@ -488,11 +500,18 @@ fn look(
         // A port that has been given up stays so while its link is in error,
         // until something else is attached.
         if port.phase != Phase::Failed || port.announced || changes & PORT_CSC != 0 {
+            let announced = port.announced;
             leave(number, port, sink);
+            port.kept = announced;
             warm_reset(hw, at, value);
             port.phase = Phase::Recovering(now.saturating_add(RESET_NS), 1);
         }
         return;
+    }
+    // Nothing there and nothing wrong: what is connected later is another
+    // device, whatever a warm reset had kept.
+    if !connected {
+        port.kept = false;
     }
     // Left, or left and came back between two looks: another device.
     if (!connected || changes & PORT_CSC != 0)

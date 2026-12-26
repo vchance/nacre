@@ -156,6 +156,7 @@ jobs:
         run: |
           cargo build -p kernel --features usb --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features usb-restart-test --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
+          cargo build -p kernel --features usb-report --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features shell-usb --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features shell-usb-crash --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/entropy-and-time.md section 3: the generator's wipes of key
@@ -219,7 +220,7 @@ jobs:
             cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
-          for feature in block ramdisk-test shell-files shell-net shell-net-crash restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb shell-net,igb bench hw-report nvme-report usb usb-restart-test usb,usb-write usb-write-test usb-report-test shell-usb shell-usb-crash; do
+          for feature in block ramdisk-test shell-files shell-net shell-net-crash restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb shell-net,igb bench hw-report nvme-report usb usb-restart-test usb-report usb,usb-write usb-write-test usb-report-test shell-usb shell-usb-crash; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
           # The write build of the USB stack (docs/design-usb.md stage U8).
@@ -239,6 +240,7 @@ jobs:
             cargo clippy -p user --bins --features net-crash-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features ramdisk-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features usb-crash-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+            cargo clippy -p user --bins --features usb-report --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
 
   # Miri runs nightly, not here: see nightly.yml and scripts/miri.sh.
@@ -350,6 +352,13 @@ jobs:
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --no-iommu
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port --hot-plug-option
+      - name: build the USB report stick
+        run: python3 scripts/laptop-stick.py --usb-report HEAD
+      - name: boot it from USB, and not from USB
+        run: |
+          image=target/laptop/nacre-usbreport-$(git rev-parse --short=7 HEAD).img
+          python3 scripts/test-laptop-stick.py "$image" --usb-report --cores 2 --threads 1 --memory 1G
+          python3 scripts/test-laptop-stick.py "$image" --usb-report --cores 2 --threads 1 --memory 1G --not-usb
 
   # docs/design-signed-boot.md section 6: the firmware refuses what the owner's
   # key did not sign, and the kernel then leaves the unsigned options file

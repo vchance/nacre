@@ -1032,6 +1032,37 @@ mod writes {
     }
 
     #[test]
+    fn a_card_exchanged_under_a_writing_disk_gets_no_write() {
+        // Before the first write, after writes, and after a flush: the card
+        // that comes in is told by the unit attention, and nothing of the
+        // disk that was started on the old one reaches it.
+        for before in 0..3 {
+            let mut d = small();
+            if before >= 1 {
+                d.write(0, &pattern(1)).unwrap();
+            }
+            if before == 2 {
+                assert_eq!(d.flush(), Ok(Flushed::Done));
+            }
+            d.pipe().luns[0] = Lun::disk(512, 64);
+            // The old card left with what it had not stored.
+            d.pipe().cache.clear();
+            d.pipe().attention.push_back(0x28);
+            let new = d.pipe().view(0).to_vec();
+            let e = d.write(5, &pattern(2)).unwrap_err();
+            assert_eq!((e.done, e.outcome, e.error), (0, Outcome::NotDone, Error::Changed), "{before}");
+            assert_eq!(d.lost_writes(), before == 1);
+            clear(&mut d);
+            assert_eq!(d.write(5, &pattern(2)).unwrap_err().error, Error::Changed);
+            assert!(d.flush().is_err());
+            assert!(d.info().is_none(), "the sessions of this disk end");
+            assert!(d.pipe().ran.is_empty(), "sent to the new card");
+            assert_eq!(d.pipe().view(0), &new[..], "{before}");
+            assert_eq!(d.pipe().medium(0), &new[..], "{before}");
+        }
+    }
+
+    #[test]
     fn a_reset_of_the_device_with_writes_waiting_ends_the_disk() {
         let mut d = small();
         d.pipe().reset_attention = true;

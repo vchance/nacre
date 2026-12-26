@@ -94,6 +94,11 @@ impl Enumeration {
         values: [0; CONFIGS],
     };
 
+    /// The port being enumerated.
+    pub(super) fn current_port(&self) -> Option<u8> {
+        self.current.map(|c| c.port)
+    }
+
     pub(super) fn deadline(&self, ports: &[PortState]) -> Option<u64> {
         let current = self.current?;
         if matches!(current.phase, Phase::Failing(_)) {
@@ -138,7 +143,7 @@ impl Bus<'_> {
     }
 
     /// The port whose turn it is: the first after the last one's.
-    fn wanting(&self) -> Option<usize> {
+    pub(super) fn wanting(&self) -> Option<usize> {
         let devices = &self.store.devices;
         let free = |port: u8| {
             !devices

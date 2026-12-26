@@ -8,6 +8,7 @@ Usage: test-laptop-stick.py IMAGE [--cores N] [--threads T] [--not-usb]
                             [--kvm] [--max-call-cycles N]
                             [--hardware-report] [--nvme-report [--no-iommu]]
                             [--hot-plug-port [--hot-plug-option]]
+                            [--usb-report]
 
 --hardware-report takes the stick of `laptop-stick.py --hardware-report`
 instead: one boot, on a machine with an IOMMU and an NVMe drive behind a root
@@ -26,6 +27,14 @@ slot is soldered), as QEMU's `hotplug=off`. With --hot-plug-port it keeps QEMU's
 default, a Hot-Plug Capable slot, which the rule refuses: the report says so and
 the drive is not handed out; with --nvme-report also --hot-plug-option, the
 stick's NACRE.CFG says `hot-plug-ports=00:03.0` and the drive is handed out.
+
+--usb-report takes the stick of `laptop-stick.py --usb-report`: a machine with
+an IOMMU, on whose one USB controller the stick itself is; two boots, and the
+report file on the stick. With --not-usb the stick is booted from a SATA disk:
+the report is only shown and no file is written.
+
+--self-test needs no image: the record layout, and that laptop-stick.py refuses
+an image that can write to a USB stick.
 
 --not-usb boots the image from a SATA disk, where it must write no file.
 The guest has N*T processors, never more than the host has. In a guest the
@@ -97,6 +106,20 @@ def self_test():
     found = re.findall(r"^raw: (\d+) (\S+) (\d+) ([\d ]+)\r?$", text, re.MULTILINE)
     assert found and len(found[0][3].split()) == fields, found
     print(f"ok: a record is {fields + 1} words, {fields} values on a raw line")
+    laptop, matrix = load("laptop", "laptop-stick.py"), load("matrix", "test-matrix.py")
+    with tempfile.TemporaryDirectory() as work:
+        kernel = os.path.join(work, "kernel.efi")
+        stop = matrix.USB_STOPPED.encode()
+        for mark in (None, *matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, stop):
+            with open(kernel, "wb") as f:
+                f.write(b"MZ" + bytes(100) + (mark or b"a kernel that reads") + bytes(100))
+            try:
+                laptop.check_usb_read_only(kernel, matrix)
+                refused = False
+            except SystemExit:
+                refused = True
+            assert refused == (mark is not None), mark
+    print("ok: a USB report stick is refused with a write mark or the test's stop in it, and only then")
     return 0
 
 
@@ -235,6 +258,9 @@ class Machine:
             stick += ",cache.direct=on,aio=native"
         smp = f"{args.cores * args.threads},sockets=1,cores={args.cores},threads={args.threads}"
         machine = "q35"
+        if args.usb_report:
+            machine += ",kernel-irqchip=split" if args.kvm else ""
+            disk += ["-device", "intel-iommu,intremap=on"]
         if args.hardware_report or args.nvme_report or args.nvme_bench:
             # KVM remaps interrupts only with the split irqchip.
             machine += ",kernel-irqchip=split" if args.kvm else ""
@@ -323,6 +349,35 @@ def boot(work, image, args):
         machine.stop()
         print(f"log: {machine.log}")
     return machine.log
+
+
+def usb_report(work, image, args):
+    """The problems with what the USB report stick did, and wrote."""
+    machine = Machine(work, image, args)
+    try:
+        if args.not_usb:
+            machine.wait("NOT WRITTEN: this was not loaded from a USB device", args.timeout)
+        else:
+            machine.wait("usb report: SAVED in firmware memory", args.timeout)
+            machine.wait("written: USBREPORT-", 300)
+        time.sleep(1)
+    finally:
+        machine.stop()
+        print(f"log: {machine.log}")
+    files = {n: c for n, c in files_in_root(image).items() if n.startswith("USBREPORT-")}
+    if args.not_usb:
+        return [f"files written: {list(files)}"] if files else []
+    if len(files) != 1:
+        return [f"expected one report on the stick, found {list(files)}"]
+    (name, content), = files.items()
+    text = content.decode("ascii")
+    print(f"on the stick: {name}, {len(content)} bytes\n{text}")
+    wanted = ("nacre USB report, revision ", "handed out, confined", ": claimed,", ": mass storage",
+              "FAT32 volume: ", "read twice are the same", "done", "report: end")
+    problems = [f"missing {line!r}" for line in wanted if line not in text]
+    if "revision unknown" in text:
+        problems.append("the report does not say its revision")
+    return problems
 
 
 def hardware_report(work, image, args):
@@ -711,6 +766,7 @@ def main():
     parser.add_argument("--max-call-cycles", type=int)
     parser.add_argument("--hardware-report", action="store_true")
     parser.add_argument("--nvme-report", action="store_true")
+    parser.add_argument("--usb-report", action="store_true")
     parser.add_argument("--nvme-bench", action="store_true",
                         help="the matrix's storage bench kernel: runs, saves, restarts, writes BENCH-NVME-matrix.TXT")
     parser.add_argument("--case", choices=["normal", "write-fails", "variables-lost", "stale", "not-usb"],
@@ -730,12 +786,13 @@ def main():
         sys.exit("more guest processors than the host has")
     work = tempfile.mkdtemp(prefix="nacre-stick-")
     image = os.path.join(work, "stick.img")
-    if args.hardware_report or args.nvme_report or args.nvme_bench:
+    if args.hardware_report or args.nvme_report or args.nvme_bench or args.usb_report:
         shutil.copy(args.image, image)
         if args.hot_plug_option:
             with open(image, "wb") as f:
                 f.write(with_options(args.image, b"hot-plug-ports=00:03.0\n"))
-        problems = (nvme_bench if args.nvme_bench else nvme_report if args.nvme_report else hardware_report)(work, image, args)
+        problems = (nvme_bench if args.nvme_bench else nvme_report if args.nvme_report else
+                    usb_report if args.usb_report else hardware_report)(work, image, args)
         for problem in problems:
             print("WRONG:", problem)
         print("ok" if not problems else "failed")
