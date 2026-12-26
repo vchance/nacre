@@ -812,26 +812,42 @@ be built for its own sake, not as the quick repair.**
 
 ### 10.5 The report of an ordinary stick
 
-The kernel `usb-report` (`usb` with no test) looks at a stick as it comes: any disk, 512 or 4096 bytes a block,
-any size. It prints, in lines that start `usbr:`, the controllers that may be handed out; the values of 2.6 that a
-program can see (version, ports of each bus, slots, scratchpads, context size, address width, Legacy Support,
-whether the firmware let go and after how long, whether there is a message interrupt); every device (ids, class,
-speed, no serial number); and of the first stick with a disk its blocks, the partition table, whether a FAT32
-volume is there (no name or label), a timed read of up to 64 MiB and a checksum of the first MiB read twice. A hub
-is said not to be supported. It writes nothing: it is built without `usbstor`'s `write`, which its boot lines check
-by the mark in the image and by the commands sent. Every wait has a limit, the whole ends in about two minutes,
-and `usbr: done` is the last line.
+The kernel `usb-report` (`usb` with no test) looks at sticks as they come: any disk, 512 or 4096 bytes a block,
+any size. It prints, in lines that start `usbr:`:
 
-**Getting it off the laptop.** As the NVMe report does (`docs/laptop-measurements.md`): the kernel keeps the
-`usbr:` lines and its own `pci` and `iommu` lines as they pass the console, saves them in the firmware's variables,
-restarts, and at the next boot, while the firmware still runs the machine, writes `USBREPORT-<rev>.TXT` to the USB
-stick it was loaded from. No system call changed. What is missing for the laptop is a builder for such a stick
-(`scripts/laptop-stick.py` has none for USB), which would also set `NACRE_USB_REPORT_REV`. A kernel not loaded
-from USB shows the report on the screen only. **The device rule refuses the laptop's controller** (10.1), so today
-this report would say that no controller may be handed out, with the kernel's line why.
+- every xHCI controller the kernel lists: handed out and confined, trusted by a boot option, or **refused, with the
+  reason in words** (`PCI_INFO` gives the number; one it has no words for is printed as the number);
+- then, for each controller handed out confined, one after the other: the values of 2.6 that a program can see
+  (version, ports of each bus, slots, scratchpads, context size, address width, Legacy Support, whether the
+  firmware let go and after how long, whether there is a message interrupt), every device (ids, class, speed; no
+  serial number), why anything failed, and the DMA faults counted;
+- for every stick with a disk: its blocks, the partition table, whether a FAT32 volume is there (no name or label),
+  a timed read of up to 64 MiB and a checksum of the first MiB read twice.
 
-Boot lines (daily): `x86-usb-report-gpt`, `-nec`, `-floppy`, `-empty` (4096-byte blocks), `-none`, `-hub`, `-bad`,
-`-pull`, `-file`.
+The list is taken once `xhci` says that it has nothing left to list (`LIST`'s end, word 3) and has said nothing new
+for 3 s, at most 40 s after its start; else the report says which port was still being looked at. What there is no
+time for is named, a controller or a stick, and no more than 32 interfaces of a controller are listed. A hub is
+said not to be supported. It writes nothing: it is built without `usbstor`'s `write`, which its boot lines check by
+the mark in the image (the writing test kernel is required to hold it) and by the commands sent. Every wait has a
+limit, the whole ends in about two minutes, and `usbr: done` is the last line.
+
+**Getting it off the laptop.** `scripts/laptop-stick.py --usb-report REVISION` builds the stick; it refuses an image
+with either write mark. As with the NVMe report (`docs/laptop-measurements.md`), the kernel keeps the `usbr:` lines
+and its own `pci` and `iommu` lines as they pass the console, saves them in the firmware's variables, restarts, and
+at the next boot, while the firmware still runs the machine, writes `USBREPORT-<rev>.TXT` to the stick it was loaded
+from. No system call changed. Where the whole report does not fit the free variable storage, the most important
+lines are saved instead, at most 2 KiB, and the file says that it was shortened. A kernel not loaded from USB shows
+the report on the screen only. **The device rule refuses the laptop's controller** (10.1), so today this report
+would say that, with the reason, and look at no stick.
+
+The short report does not help where the store has less than its 64 KiB reserve free. The shootdown measurement's
+way out for that (branch `diag/shootdown-both`, `ce5b2a5`: the report kept in reserved low memory over a warm
+restart) would be worth taking over only if the laptop says `NOT SAVED (too little free variable storage)`: it
+rests on the firmware leaving memory alone, which no test here can show, and it is not built.
+
+Boot lines (daily): `x86-usb-report-gpt`, `-nec`, `-floppy` (two sticks), `-empty` (4096-byte blocks), `-none`,
+`-hub`, `-bad`, `-pull`, `-file`, `-refused`, `-odd` (a stick that cannot be served), `-short`. CI also builds the
+stick and boots it (`scripts/test-laptop-stick.py --usb-report`).
 
 ## 11. Borrowed code
 

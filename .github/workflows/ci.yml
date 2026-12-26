@@ -342,6 +342,13 @@ jobs:
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --no-iommu
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port --hot-plug-option
+      - name: build the USB report stick
+        run: python3 scripts/laptop-stick.py --usb-report HEAD
+      - name: boot it from USB, and not from USB
+        run: |
+          image=target/laptop/nacre-usbreport-$(git rev-parse --short=7 HEAD).img
+          python3 scripts/test-laptop-stick.py "$image" --usb-report --cores 2 --threads 1 --memory 1G
+          python3 scripts/test-laptop-stick.py "$image" --usb-report --cores 2 --threads 1 --memory 1G --not-usb
 
   # docs/design-signed-boot.md section 6: the firmware refuses what the owner's
   # key did not sign, and the kernel then leaves the unsigned options file
