@@ -236,6 +236,8 @@ NVME_KERNELS = {
     # The same whose `net` and `vnet` fault when asked
     # (docs/design-net-supervisor.md section 7).
     "shellcrash": ("shell-net-crash", {}),
+    # Cores 1 and 2 panic at once while core 0 runs (`x86-panic-ap`).
+    "appanic": ("ap-panic-test", {}),
 }
 
 
@@ -646,6 +648,8 @@ def make_stick(kernel=None, stick=None, options=None):
     marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
     if marks and kernel != in_nvme_target(X86_KERNEL, "shellcrash"):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
+    if AP_PANIC.encode() in data and kernel != in_nvme_target(X86_KERNEL, "appanic"):
+        raise SystemExit(f"{kernel} panics on purpose")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
     if writes and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, *USB_JOIN_KERNELS.values()):
@@ -4974,6 +4978,8 @@ NO_WAIT_S = 5
 
 # What only the test build `shell-net-crash` may hold.
 CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
+# What the `ap-panic-test` build panics with, and no other.
+AP_PANIC = "ap-panic-test: cores 1 and 2 panic at once, on purpose"
 
 
 def crash_marks(kind):
@@ -6930,6 +6936,91 @@ def shared_machines():
     ]
 
 
+# How long a machine that has panicked is watched for anything more. QEMU acts
+# on an INIT sent to core 0 about ten seconds later, so less would not see one.
+PANIC_WATCH_S = 25
+
+
+def panic_machine(name, note, kernel=None, nmi=False):
+    """A PC with four cores that panics, on its own (`ap-panic-test`, cores 1
+    and 2 at once) or by the monitor's NMI, which core 0 takes. One report is
+    made and stays: no core is reset (`-d cpu_reset` says so in the same output), no
+    firmware starts, nothing more is printed, and every core is halted in the
+    kernel."""
+    machine = x86(name, 4, note=note)
+    if kernel:
+        machine["command"] = [a.replace(f"file={STICK}", f"file={nvme_file(STICK, kernel)}")
+                              for a in machine["command"]]
+    machine["command"] += ["-d", "cpu_reset"]
+    return dict(machine, runner=run_panic, variants=False, nmi=nmi, **({"kernel": kernel} if kernel else {}))
+
+
+def run_panic(machine, name, log, timeout):
+    problems = []
+    deadline = time.monotonic() + timeout
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(machine["command"] + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def until(pattern):
+                while not re.search(pattern, log_text(log)):
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no '{pattern}' (ended or out of time)")
+                    time.sleep(0.05)
+
+            monitor = Monitor(path, process)
+            before = None
+            if machine["nmi"]:
+                until(r"all programs done")
+                before = len(log_text(log))
+                monitor.command("nmi")
+            until(r"kernel panic: ")
+            time.sleep(PANIC_WATCH_S)
+            if process.poll() is not None:
+                problems.append("the machine restarted or stopped")
+            else:
+                cores = monitor.command("info registers -a")
+                halted = re.findall(r"HLT=(\d)", cores)
+                at = re.findall(r"RIP=([0-9a-f]{16})", cores)
+                if halted != ["1"] * machine["cores"] or not all(rip.startswith("ffff8") for rip in at):
+                    problems.append(f"not every core is halted in the kernel: HLT {halted}, RIP {at}")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    if before is None:
+        # The test build panics some way into the run: what is after the last line
+        # that says all cores run is what a reset could follow.
+        before = max(text.find("cores running"), 0)
+    after = text[before:]
+    if "CPU Reset" in after:
+        problems.append("a core was reset after the panic")
+    if "BdsDxe" in after:
+        problems.append("the firmware started again")
+    if text.count("kernel panic: ") != 1:
+        problems.append(f"{text.count('kernel panic: ')} panics reported, not 1")
+    else:
+        report = text[text.index("kernel panic: "):]
+        if not machine["nmi"]:
+            # The panic's place and its message, and nothing after.
+            rest = [line for line in report.splitlines()[1:] if line.strip()]
+            if rest != [AP_PANIC]:
+                problems.append(f"the report is followed by {rest[:4]}")
+        elif "fault: " not in text or not re.search(r"vector 2 ", report):
+            problems.append("the NMI was not reported as the fault it is")
+    return text, problems
+
+
+def panic_machines():
+    return [
+        panic_machine("x86-panic-ap", "cores 1 and 2 panic at once: one report, which stays", kernel="appanic"),
+        panic_machine("x86-panic-nmi", "an NMI with no crash is fatal, and its report stays", nmi=True),
+    ]
+
+
 def run(machine, attempt, timeout):
     name = machine["name"] + (f"-{attempt}" if attempt else "")
     log = os.path.join(OUT, name + ".log")
@@ -7048,7 +7139,7 @@ def main():
     everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
