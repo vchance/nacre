@@ -283,7 +283,8 @@ impl Sessions {
         let what = u64::from(interface)
             | u64::from(bulk_in) << 8
             | u64::from(bulk_out) << 16
-            | speed << 24;
+            | speed << 24
+            | u64::from(grant.configuration()) << 32;
         let sizes = u64::from(in_size) | u64::from(out_size) << 16;
         self.opened(n, session, window, region, server, caps);
         Message::new(link::OK, [what, sizes, 0, 0]).with_capabilities(&lend.map(|slot| slot as u16), true)
@@ -557,7 +558,9 @@ fn request(bus: &mut Bus<'_>, hw: &mut impl Hw, open: &mut Open, d: Descriptor) 
             endpoint,
             offset,
             length: d.length,
-            limit_ns: Some(limit),
+            // 0: for as long as it takes; a cancel, a close or a reset of
+            // the device ends it.
+            limit_ns: (d.inline[1] != 0).then_some(limit),
         }),
         OUT => endpoint.zip(inside(&d, 1, d.length)).map(|(endpoint, offset)| Request::Out {
             endpoint,

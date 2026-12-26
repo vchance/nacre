@@ -313,6 +313,17 @@ pub mod usb {
     /// The argument's 28 bits from here: the port path whose keyboard the
     /// owner named (`usb-keyboard=`), as [`PortPath::word`]; 0 for none.
     pub const KEYBOARD_PATH_SHIFT: u32 = 36;
+    /// The argument's bit that says that [`NAME_NET`] follows: `xhci` looks
+    /// at no port until that call has come, or [`NAME_NET_NS`] have passed, so
+    /// that the adapter is not listed before its port is known.
+    pub const NET_FOLLOWS: u64 = 1 << 34;
+    /// See [`NET_FOLLOWS`].
+    pub const NAME_NET_NS: u64 = 2_000_000_000;
+    /// `NAME_NET`, unbadged: word 0 is the port path whose network adapter
+    /// the owner named (`usb-net=`), as [`PortPath::word`]; 0 for none.
+    /// `OK`; `BAD` for no path, and for a call that is not awaited: the
+    /// argument had no [`NET_FOLLOWS`], or the ports are already looked at.
+    pub const NAME_NET: u32 = 7;
 
     /// The argument is the BAR's size in pages.
     ///
@@ -380,7 +391,9 @@ pub mod usb {
     /// the answer lends the one the device writes (to be read) and the one it
     /// reads, which the caller maps.
     /// `OK`: word 0 is the interface, the bulk in address, the bulk out
-    /// address (for a keyboard: its interrupt endpoint's and 0) and the speed (as in [`Record`]), a byte each; word 1 the two
+    /// address (for a keyboard: its interrupt endpoint's and 0) and the speed
+    /// (as in [`Record`]), a byte each, and in bits 32 to 39 the value of the
+    /// configuration that is set; word 1 the two
     /// packet sizes, 16 bits each; the capabilities are the two pools.
     /// `AGAIN`: the grant was used before (the device is being reset and will
     /// come under a new generation) or another session of the device is open:
@@ -432,7 +445,7 @@ pub mod usb {
     /// `OUT`: the endpoint address, the time limit; `pool` 0 and 1.
     /// `CANCEL`: the endpoint, 0 for the control transfers. `CLEAR`: the
     /// endpoint, the time limit. A limit is at least 1 ms and at most
-    /// [`LIMIT_MOST_NS`]. A `CLEAR`, or a cancel of a late `CONTROL`, that
+    /// [`LIMIT_MOST_NS`]; an `IN` with a limit of 0 has none. A `CLEAR`, or a cancel of a late `CONTROL`, that
     /// does not end in time resets the device and ends the session.
     pub const CONTROL: u32 = 1;
     pub const IN: u32 = 2;
@@ -519,6 +532,20 @@ pub mod usb {
                 None => write!(f, "{}", self.0),
             }
         }
+    }
+
+    /// `usbnet`'s slots, as the root task is to fill them: `xhci`'s endpoint
+    /// badged for this session, the doorbell, the endpoint `net`'s `ATTACH`
+    /// (and a `SHUTDOWN`) arrives on, which is where the other network drivers
+    /// have it, where it reports and where it says that it is alive. The
+    /// argument is the interface. Its report is [`disk::READY`],
+    /// [`disk::AGAIN`] or [`disk::FAILED`].
+    pub mod adapter {
+        pub const XHCI: u64 = 0;
+        pub const DOORBELL: u64 = 1;
+        pub const SERVICE: u64 = crate::link::vnet::SERVICE;
+        pub const REPORT: u64 = 3;
+        pub const ALIVE: u64 = 4;
     }
 
     /// What became of an interface.
