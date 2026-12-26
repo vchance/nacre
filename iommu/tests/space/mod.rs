@@ -94,6 +94,16 @@ impl Space {
         self.bridge(at, (0x8086, 0x43b0), (bus, bus), ROOT_PORT, acs, multi);
     }
 
+    /// A root port of `device` that lays ACS out as Intel's 100 series does:
+    /// capability `acs` at 0x104, control `control` at 0x108.
+    pub fn pch_port(&mut self, at: Address, device: u16, bus: u8, acs: u16, control: u16, multi: bool) {
+        self.bridge(at, (0x8086, device), (bus, bus), ROOT_PORT, 0, multi);
+        self.set(at, 0x100, 0x0001_000d);
+        self.set(at, 0x104, u32::from(acs));
+        self.set(at, 0x108, u32::from(control));
+        self.writable.insert((at, 0x108), u32::from(acs));
+    }
+
     /// Gives the bridge at `at`, which has a PCI Express capability, a slot,
     /// Hot-Plug Capable if `hot_plug`.
     pub fn slot(&mut self, at: Address, hot_plug: bool) {

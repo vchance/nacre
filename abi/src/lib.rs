@@ -686,8 +686,9 @@ pub mod dma {
         pub const NOT_ENDPOINT: u64 = 1;
         pub const HOST_BRIDGE: u64 = 2;
         /// Behind a bridge that is not a root port on a root bus with one
-        /// bus below it (a switch, a PCI bridge, a deeper tree): its
-        /// isolation group is not known.
+        /// bus below it (a switch, a PCI bridge, a deeper tree), or on a
+        /// bus that another bridge claims too: its isolation group is not
+        /// known.
         pub const BEHIND_BRIDGE: u64 = 3;
         /// One function of several in a device: they may reach each other.
         pub const MULTI_FUNCTION: u64 = 4;

@@ -665,3 +665,144 @@ fn the_report_names_a_function_that_only_looks_alone() {
     assert!(entry.contains(&format!("    {line}\n    not handed out: MultiFunction\n")), "{out}");
     assert_eq!(out.matches(line).count(), 1);
 }
+
+// ---- Intel's 100 and 200 series (docs/design-shared-ports.md 3.4) ----------
+
+/// One root port 00:1d.0 of `device`, alone, laid out as that series.
+fn pch(device: u16, acs: u16, control: u16) -> Space {
+    let mut s = Space::default();
+    s.endpoint(at(0, 0, 0), (0x8086, 1), 0x06_0000, false);
+    s.pch_port(at(0, 0x1d, 0), device, 1, acs, control, false);
+    s.endpoint(at(1, 0, 0), (0x1b36, 0x0010), 0x01_0802, false);
+    s
+}
+
+/// Claims 01:00.0 as the kernel does, and gives the port's facts and the
+/// offsets of the port that were written.
+fn claim_pch(s: &mut Space) -> (bool, Port, Vec<u16>) {
+    let tree = walk(s, 255);
+    let (port, endpoint) = (tree.functions[1], tree.functions[2]);
+    let mut facts = tree.port(port.address);
+    let took = rule::isolate(s, &port, &endpoint, &mut facts);
+    if took {
+        assert!(rule::unchanged(s, &port, &endpoint, &facts));
+    }
+    let written = s.writes.iter().filter(|w| w.0 == port.address).map(|w| w.1).collect();
+    (took, facts, written)
+}
+
+/// Every ID of the list, and the neighbours of each range.
+const PCH: &[(u16, u16)] = &[(0x9d10, 0x9d1b), (0xa110, 0xa11f), (0xa167, 0xa16a), (0xa290, 0xa29f), (0xa2e7, 0xa2ee)];
+
+#[test]
+fn a_port_of_the_100_series_takes_its_settings_at_8() {
+    for &(first, last) in PCH {
+        for device in first..=last {
+            let mut s = pch(device, ACS_ALL, 0);
+            let (took, facts, written) = claim_pch(&mut s);
+            assert!(took, "{device:#x}");
+            assert_eq!(written, [0x108, 0x04], "{device:#x}");
+            assert_eq!(s.read(at(0, 0x1d, 0), 0x104), u32::from(ACS_ALL));
+            assert_eq!(s.read(at(0, 0x1d, 0), 0x108), u32::from(ACS_ALL));
+            assert_eq!(facts.acs.unwrap().word, u32::from(ACS_ALL) << 16 | u32::from(ACS_ALL));
+        }
+    }
+    // Firmware's extra bits go.
+    let mut s = pch(0xa110, ACS_ALL | EC | DT, ACS_ALL | EC | DT);
+    assert!(claim_pch(&mut s).0);
+    assert_eq!(s.read(at(0, 0x1d, 0), 0x108), u32::from(ACS_ALL));
+    // Turned off later, or replaced by a port that looks otherwise: seen.
+    let tree = walk(&s, 255);
+    let (port, endpoint) = (tree.functions[1], tree.functions[2]);
+    let mut facts = tree.port(port.address);
+    assert!(rule::isolate(&mut s, &port, &endpoint, &mut facts));
+    s.set(port.address, 0x108, u32::from(SV));
+    assert!(!rule::unchanged(&s, &port, &endpoint, &facts));
+}
+
+/// Any other ID, or vendor, is written at 6 and nowhere else, as before: such
+/// a port laid out as the 100 series reads back nothing and is refused.
+#[test]
+fn a_port_not_listed_is_never_written_at_8() {
+    let mut others: Vec<(u16, u16)> = PCH.iter().flat_map(|&(a, b)| [(0x8086, a - 1), (0x8086, b + 1)]).collect();
+    others.extend([(0x1022, 0xa110), (0x8086, 0x43b0)]);
+    for (vendor, device) in others {
+        let mut s = pch(device, ACS_ALL, 0);
+        s.set(at(0, 0x1d, 0), 0x00, u32::from(device) << 16 | u32::from(vendor));
+        let (took, _, written) = claim_pch(&mut s);
+        assert!(!took, "{vendor:#x}:{device:#x}");
+        assert!(!written.contains(&0x108), "{vendor:#x}:{device:#x} {written:x?}");
+    }
+    // Nor is a listed ID on a bridge that is no root port.
+    let mut s = pch(0xa110, ACS_ALL, 0);
+    s.set(at(0, 0x1d, 0), 0x40, (DOWNSTREAM << 4 | 2) << 16 | 0x10);
+    let (took, _, written) = claim_pch(&mut s);
+    assert!(!took && !written.contains(&0x108), "{written:x?}");
+}
+
+/// What the registers must look like before anything is written there.
+#[test]
+fn a_listed_port_that_does_not_look_the_part_is_not_written() {
+    let port = at(0, 0x1d, 0);
+    let odd: &[(&str, fn(&mut Space))] = &[
+        ("capability all ones", |s| s.set(at(0, 0x1d, 0), 0x104, u32::MAX)),
+        ("control all ones", |s| s.set(at(0, 0x1d, 0), 0x108, u32::MAX)),
+        ("something in the capability's high half", |s| s.set(at(0, 0x1d, 0), 0x104, 0x1f_001f)),
+        ("a reserved capability bit", |s| s.set(at(0, 0x1d, 0), 0x104, 0x9f)),
+        ("an egress vector without egress control", |s| s.set(at(0, 0x1d, 0), 0x104, 0x081f)),
+        ("a control bit not offered", |s| s.set(at(0, 0x1d, 0), 0x108, 0x20)),
+        ("a control bit far up", |s| s.set(at(0, 0x1d, 0), 0x108, 1 << 16)),
+        ("a capability begins at 4", |s| s.set(at(0, 0x1d, 0), 0x100, 0x1041_000d)),
+        ("a capability begins at 8", |s| s.set(at(0, 0x1d, 0), 0x100, 0x1081_000d)),
+    ];
+    for (what, change) in odd {
+        let mut s = pch(0xa110, ACS_ALL, 0);
+        change(&mut s);
+        let (took, facts, written) = claim_pch(&mut s);
+        assert!(!took, "{what}");
+        assert!(written.is_empty(), "{what}: {written:x?}");
+        assert_eq!(facts.acs.unwrap().word, u32::MAX, "{what}");
+    }
+    // A capability right after the control register is fine.
+    let mut s = pch(0xa110, ACS_ALL, 0);
+    s.set(port, 0x100, 0x10c1_000d);
+    assert!(claim_pch(&mut s).0);
+    // One so near the end that there is no room for the control.
+    let mut s = pch(0xa110, ACS_ALL, 0);
+    s.set(port, 0x100, 0xff81_0001);
+    s.set(port, 0xff8, 0x0001_000d);
+    s.set(port, 0xffc, u32::from(ACS_ALL));
+    let (took, _, written) = claim_pch(&mut s);
+    assert!(!took && written.is_empty());
+    // A control register that takes nothing.
+    let mut s = pch(0xa110, ACS_ALL, 0);
+    s.writable.insert((port, 0x108), 0);
+    assert!(!claim_pch(&mut s).0);
+}
+
+#[test]
+fn a_bus_two_bridges_claim_is_not_handed_out_behind_a_lone_port() {
+    let dmar = catch_all(None);
+    for (secondary, subordinate) in [(1, 1), (1, 4), (0, 9)] {
+        let mut s = one_port(ACS_ALL);
+        s.root_port(at(0, 0x1e, 0), 2, ACS_ALL, false);
+        s.set(at(0, 0x1e, 0), 0x18, subordinate << 16 | secondary << 8);
+        let tree = walk(&s, 255);
+        assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), Verdict::Refused(Reason::BehindBridge), "{secondary}..{subordinate}");
+        assert!(buses(&tree, &dmar, 0).is_empty());
+    }
+    // Nor if the other bridge is itself below a port.
+    let mut s = one_port(ACS_ALL);
+    s.root_port(at(0, 0x1e, 0), 2, ACS_ALL, false);
+    s.root_port(at(2, 0, 0), 3, ACS_ALL, false);
+    s.set(at(2, 0, 0), 0x18, 4 << 16 | 1 << 8);
+    let tree = walk(&s, 255);
+    assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), Verdict::Refused(Reason::BehindBridge));
+    // Ranges apart from it are no matter.
+    let mut s = one_port(ACS_ALL);
+    s.root_port(at(0, 0x1e, 0), 2, ACS_ALL, false);
+    s.endpoint(at(2, 0, 0), (0x1b36, 0x0010), 0x01_0802, false);
+    let tree = walk(&s, 255);
+    assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), CONFINED);
+    assert_eq!(rule_of(&tree, &dmar, at(2, 0, 0)), CONFINED);
+}

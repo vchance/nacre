@@ -1321,3 +1321,11 @@ fn shared_cards_do_not_take_the_table_of_a_function_handed_out_alone() {
     assert_eq!(new, [8, 1, 2, 3, 4, 5, 6, 7]);
     assert!(new.starts_with(&old));
 }
+
+#[test]
+fn a_card_on_a_bus_two_bridges_claim_is_not_shared() {
+    let mut s = card(&[NET, XHCI]);
+    s.root_port(at(0, 0x1e, 0), 2, ACS_ALL, false);
+    s.set(at(0, 0x1e, 0), 0x18, 0x0001_0100);
+    assert_eq!(Boot::new(&s, at(1, 0, 0)).answer(), today(Reason::BehindBridge));
+}
