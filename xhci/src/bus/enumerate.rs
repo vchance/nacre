@@ -1,7 +1,7 @@
 //! From a device at a port to one in the list (`docs/design-usb.md` 2.4), one
 //! device at a time.
 
-use nacre_usb::bind::{Bindings, PortPath, bind, choose};
+use nacre_usb::bind::{Bindings, Kind, bind, choose};
 use nacre_usb::descriptor::{self, Configuration, Error, kind};
 use nacre_usb::filter::Session;
 use nacre_usb::request::Setup;
@@ -59,6 +59,7 @@ enum Phase {
 
 #[derive(Clone, Copy)]
 struct Current {
+    /// The place.
     port: u8,
     device: Option<u8>,
     phase: Phase,
@@ -94,9 +95,17 @@ impl Enumeration {
         values: [0; CONFIGS],
     };
 
-    /// The port being enumerated.
-    pub(super) fn current_port(&self) -> Option<u8> {
-        self.current.map(|c| c.port)
+    /// The place being enumerated.
+    pub(super) fn current_place(&self) -> Option<usize> {
+        self.current.map(|c| usize::from(c.port))
+    }
+
+    pub(super) fn current_device(&self) -> Option<u8> {
+        self.current.and_then(|c| c.device)
+    }
+
+    pub(super) fn drop_current(&mut self) {
+        self.current = None;
     }
 
     pub(super) fn deadline(&self, ports: &[PortState]) -> Option<u64> {
@@ -110,7 +119,7 @@ impl Enumeration {
                 deadline,
                 again_at,
             } => Some(if ask { again_at } else { deadline }),
-            Phase::Recover => ports.get(usize::from(current.port) - 1).map(|p| p.ready_at),
+            Phase::Recover => ports.get(usize::from(current.port)).map(|p| p.ready_at),
             Phase::Settle { until } => Some(until),
             _ => None,
         };
@@ -142,19 +151,24 @@ impl Bus<'_> {
         }
     }
 
-    /// The port whose turn it is: the first after the last one's.
+    /// The place whose turn it is: the first after the last one's. None while
+    /// a hub has a port to disable, behind which a device may still be at the
+    /// default address.
     pub(super) fn wanting(&self) -> Option<usize> {
+        if self.disable_pending() {
+            return None;
+        }
         let devices = &self.store.devices;
-        let free = |port: u8| {
+        let free = |at: usize| {
             !devices
                 .iter()
-                .any(|d| d.port == port && !matches!(d.life, Life::Free | Life::Quarantined))
+                .any(|d| usize::from(d.place) == at && !matches!(d.life, Life::Free | Life::Quarantined))
         };
         let count = self.store.ports.len();
         let from = usize::from(self.store.turn);
         (0..count).map(|k| (from + k) % count).find(|&at| {
             let p = &self.store.ports[at];
-            p.want && p.present && !p.off && free(at as u8 + 1)
+            p.want && p.present && !p.off && p.not_before <= self.store.now && free(at)
         })
     }
 
@@ -163,19 +177,19 @@ impl Bus<'_> {
         let Some(at) = self.wanting() else {
             return;
         };
-        // Port `at + 1`, whose follower is at index `at + 1`.
-        self.store.turn = (at as u8 + 1) % crate::ports::MAX_PORTS;
+        self.store.turn = ((at + 1) % super::PLACES) as u8;
         self.store.ports[at].want = false;
-        self.begin(now, at as u8 + 1);
+        self.begin(now, at as u8);
     }
 
     fn begin(&mut self, now: u64, port: u8) {
+        let root = self.root_of(usize::from(port));
         let two = self
             .controller
             .caps()
-            .protocol(port)
+            .protocol(root)
             .is_some_and(|p| p.usb == Usb::Two);
-        let state = &mut self.store.ports[usize::from(port) - 1];
+        let state = &mut self.store.ports[usize::from(port)];
         // A USB 3 port enables itself; a USB 2 port, and any port again, is
         // reset.
         let ask = state.reset_needed || (two && !state.enabled);
@@ -226,7 +240,7 @@ impl Bus<'_> {
             };
             let now = hw.now();
             let port = current.port;
-            let state = self.store.ports[usize::from(port) - 1];
+            let state = self.store.ports[usize::from(port)];
             let device = current.device.map(usize::from);
             if now >= current.deadline && !matches!(current.phase, Phase::Failing(_)) {
                 self.fail(hw, Failure::Transfer(Status::Timeout), sink);
@@ -243,7 +257,11 @@ impl Bus<'_> {
                     } else if now >= deadline {
                         self.fail(hw, Failure::Port(crate::PortFault::ResetTimeout), sink);
                     } else if ask && now >= again_at {
-                        let taken = self.controller.reset_port(hw, port);
+                        let taken = if usize::from(port) < super::ROOT_PLACES {
+                            self.controller.reset_port(hw, port + 1)
+                        } else {
+                            self.hub_reset(usize::from(port))
+                        };
                         self.set_phase(Phase::Port {
                             ask: !taken,
                             deadline,
@@ -273,11 +291,23 @@ impl Bus<'_> {
                         self.fail(hw, Failure::NoRoom, sink);
                         continue;
                     };
+                    let Some(path) = self.place_path(usize::from(port)) else {
+                        self.fail(hw, Failure::NoRoom, sink);
+                        continue;
+                    };
+                    // The controller's ports keep places of their own.
+                    let behind = self.store.devices.iter().filter(|d| d.life != Life::Free && d.route != 0);
+                    if path.route() != 0 && behind.count() >= super::BEHIND_HUBS {
+                        self.fail(hw, Failure::NoRoom, sink);
+                        continue;
+                    }
                     let generation = self.store.next_generation();
                     let dev = &mut self.store.devices[free];
                     *dev = Device::FREE;
                     dev.life = Life::Enumerating;
-                    dev.port = port;
+                    dev.port = path.root_port();
+                    dev.route = path.route();
+                    dev.place = port;
                     dev.generation = generation;
                     if let Some(current) = &mut self.store.work.current {
                         current.device = Some(free as u8);
@@ -360,8 +390,7 @@ impl Bus<'_> {
 
     fn enumeration_issue(&mut self, hw: &mut impl Hw, device: usize, current: Current) {
         let memory = self.controller.memory();
-        let port = current.port;
-        let speed_id = self.store.ports[usize::from(port) - 1].speed_id;
+        let port = self.store.devices[device].port;
         let slot = self.store.devices[device].slot;
         let input = self.input(device);
         let command = match current.phase {
@@ -379,7 +408,7 @@ impl Bus<'_> {
                 self.store.devices[device].ring0 = Some(ring);
                 self.store.devices[device].packet0 = current.packet;
                 input.begin(hw, 0, 3);
-                input.slot(hw, 0, speed_id, port, 1);
+                input.slot(hw, self.slot_context(device, 1));
                 let words = context::control(current.packet, ring.dequeue(memory));
                 input.endpoint(hw, 1, words);
                 Command::AddressDevice {
@@ -417,7 +446,7 @@ impl Bus<'_> {
                     }
                 }
                 hw.store(input.at + 4, add);
-                input.slot(hw, 0, speed_id, port, entries);
+                input.slot(hw, self.slot_context(device, entries));
                 Command::ConfigureEndpoint {
                     slot,
                     input: self.input_address(device),
@@ -457,7 +486,7 @@ impl Bus<'_> {
             Command::AddressDevice { .. } => {
                 // The port's device is no longer at the default address.
                 if let Some(current) = self.store.work.current {
-                    self.store.ports[usize::from(current.port) - 1].enabled = false;
+                    self.store.ports[usize::from(current.port)].enabled = false;
                 }
                 self.set_phase(Phase::Settle {
                     until: now.saturating_add(SETTLE_NS),
@@ -594,7 +623,7 @@ impl Bus<'_> {
         let Some(mut current) = self.store.work.current else {
             return;
         };
-        let (Some(found), Some(path)) = (current.descriptor, PortPath::root(current.port)) else {
+        let (Some(found), Some(path)) = (current.descriptor, self.place_path(usize::from(current.port))) else {
             return;
         };
         // A good configuration with the value of a refused one before it is
@@ -675,6 +704,16 @@ impl Bus<'_> {
                     });
                 }
             }
+            if grant.kind() == Kind::Hub
+                && let Some(endpoint) = grant.interrupt_in()
+            {
+                dev.hub = Some(super::hub::HubState::new(
+                    context::dci(endpoint.address),
+                    endpoint.packet_size,
+                    current.speed == nacre_usb::Speed::Super,
+                    current.speed == nacre_usb::Speed::High,
+                ));
+            }
             dev.grants[grants] = Some(Session::new(grant));
             grants += 1;
         }
@@ -695,11 +734,11 @@ impl Bus<'_> {
         let Some(descriptor) = current.descriptor else {
             return;
         };
-        if !self.listing(hw, current.port, sink) {
+        if !self.listing(hw, usize::from(current.port), sink) {
             self.store.work.current = None;
             return;
         }
-        let state = &mut self.store.ports[usize::from(current.port) - 1];
+        let state = &mut self.store.ports[usize::from(current.port)];
         let changed = state.described != 0 && state.described != current.digest;
         state.described = current.digest;
         state.listed_at = hw.now().max(1);
@@ -720,9 +759,10 @@ impl Bus<'_> {
         dev.announced = true;
         let id = DeviceId {
             port: dev.port,
+            route: dev.route,
             generation: dev.generation,
         };
-        self.store.ports[usize::from(id.port) - 1].attempts = 0;
+        self.store.ports[usize::from(dev.place)].attempts = 0;
         self.store.work.current = None;
         sink(BusEvent::Added(id));
     }
@@ -751,7 +791,11 @@ impl Bus<'_> {
     /// its own path, and no such address).
     fn retry(&mut self, hw: &mut impl Hw, port: u8, why: Failure, sink: Sink) {
         self.store.work.current = None;
-        let state = &mut self.store.ports[usize::from(port) - 1];
+        let place = usize::from(port);
+        let Some(path) = self.place_path(place) else {
+            return;
+        };
+        let state = &mut self.store.ports[place];
         if !state.present || state.off {
             return;
         }
@@ -760,19 +804,19 @@ impl Bus<'_> {
         state.want = again;
         state.reset_needed = true;
         state.enabled = false;
-        self.controller.disable_port(hw, port);
+        self.disable_place(hw, place);
         if !again {
-            sink(BusEvent::Failed { port, why });
+            sink(BusEvent::Failed { port: path, why });
         }
         // Every try counts, so that a device that keeps failing is left.
-        self.failure(hw, port, sink);
+        self.failure(hw, place, sink);
     }
 
     /// A device's slot is disabled and its sessions have ended.
     pub(super) fn left(&mut self, hw: &mut impl Hw, device: usize, again: bool, sink: Sink) {
-        let port = self.store.devices[device].port;
+        let port = self.store.devices[device].place;
         if again {
-            let state = &mut self.store.ports[usize::from(port) - 1];
+            let state = &mut self.store.ports[usize::from(port)];
             state.want = state.present && !state.off;
             state.reset_needed = true;
             state.enabled = false;
@@ -787,18 +831,18 @@ impl Bus<'_> {
     }
 
     /// A port was enabled: whoever was there is in the default state.
-    pub(super) fn enabled(&mut self, port: u8) {
+    pub(super) fn enabled(&mut self, place: usize) {
         let waiting = self
             .store
             .work
             .current
-            .is_some_and(|c| c.port == port && matches!(c.phase, Phase::Port { .. }));
+            .is_some_and(|c| usize::from(c.port) == place && matches!(c.phase, Phase::Port { .. }));
         if waiting {
             return;
         }
         for device in 0..super::MAX_DEVICES {
             let dev = &self.store.devices[device];
-            if dev.port != port {
+            if usize::from(dev.place) != place {
                 continue;
             }
             match dev.life {
@@ -812,13 +856,12 @@ impl Bus<'_> {
         }
     }
 
-    /// What was at a port has left it.
-    pub(super) fn gone(&mut self, port: u8) {
-        if let Some(state) = port.checked_sub(1).and_then(|at| self.store.ports.get_mut(usize::from(at))) {
-            state.listed_at = 0;
-        }
+    /// What was at a port has left it. What was behind a hub there follows
+    /// when the hub's device is taken out of service.
+    pub(super) fn gone(&mut self, place: usize) {
+        self.store.ports[place].listed_at = 0;
         for device in &mut self.store.devices {
-            if device.port == port {
+            if usize::from(device.place) == place && device.life != Life::Free {
                 device.remove(false);
             }
         }
@@ -826,7 +869,7 @@ impl Bus<'_> {
             .store
             .work
             .current
-            .is_some_and(|c| c.port == port && c.device.is_none())
+            .is_some_and(|c| usize::from(c.port) == place && c.device.is_none())
         {
             self.store.work.current = None;
         }

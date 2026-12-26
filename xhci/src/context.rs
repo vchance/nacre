@@ -23,6 +23,22 @@ pub(crate) fn dci(address: u8) -> u8 {
     }
 }
 
+/// What a slot context says of its device.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Slot {
+    /// The route string (4.5.2).
+    pub route: u32,
+    pub speed_id: u8,
+    pub root_port: u8,
+    /// The highest device context index.
+    pub entries: u8,
+    /// A hub: its ports and its TT think time code.
+    pub hub: Option<(u8, u8)>,
+    /// A low- or full-speed device below a high-speed hub: that hub's slot
+    /// and its port towards the device.
+    pub translator: Option<(u8, u8)>,
+}
+
 /// An input context being written: a page of the shared memory.
 #[derive(Clone, Copy)]
 pub(crate) struct Input {
@@ -40,19 +56,24 @@ impl Input {
         hw.store(self.at + 4, add);
     }
 
-    /// The slot context (6.2.2): no hub above, interrupter 0.
-    pub(crate) fn slot(
-        self,
-        hw: &mut impl Hw,
-        route: u32,
-        speed_id: u8,
-        root_port: u8,
-        entries: u8,
-    ) {
+    /// The slot context (6.2.2), interrupter 0.
+    pub(crate) fn slot(self, hw: &mut impl Hw, slot: Slot) {
         let at = self.at + self.bytes;
-        let first = route & 0x000f_ffff | u32::from(speed_id & 15) << 20;
-        hw.store(at, first | u32::from(entries & 31) << 27);
-        hw.store(at + 4, u32::from(root_port) << 16);
+        let mut first = slot.route & 0x000f_ffff | u32::from(slot.speed_id & 15) << 20;
+        let mut second = u32::from(slot.root_port) << 16;
+        let mut third = 0;
+        if let Some((ports, think_time)) = slot.hub {
+            // The hub bit; MTT is left 0, as the single translator is used.
+            first |= 1 << 26;
+            second |= u32::from(ports) << 24;
+            third |= u32::from(think_time & 3) << 16;
+        }
+        if let Some((hub_slot, port)) = slot.translator {
+            third |= u32::from(hub_slot) | u32::from(port) << 8;
+        }
+        hw.store(at, first | u32::from(slot.entries & 31) << 27);
+        hw.store(at + 4, second);
+        hw.store(at + 8, third);
     }
 
     /// The context of device context index `index`.

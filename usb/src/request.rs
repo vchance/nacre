@@ -12,6 +12,10 @@ pub mod to {
     pub const ENDPOINT: u8 = 0x02;
     /// Class, host to an interface.
     pub const CLASS_INTERFACE: u8 = 0x21;
+    /// Class, host to the device (a hub).
+    pub const CLASS: u8 = 0x20;
+    /// Class, host to something of the device (a hub's port).
+    pub const CLASS_OTHER: u8 = 0x23;
     /// Set for device to host.
     pub const IN: u8 = 0x80;
 }
@@ -22,6 +26,8 @@ pub mod standard {
     pub const GET_STATUS: u8 = 0;
     /// `CLEAR_FEATURE`.
     pub const CLEAR_FEATURE: u8 = 1;
+    /// `SET_FEATURE`.
+    pub const SET_FEATURE: u8 = 3;
     /// `GET_DESCRIPTOR`.
     pub const GET_DESCRIPTOR: u8 = 6;
     /// `SET_CONFIGURATION`.

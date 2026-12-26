@@ -25,7 +25,7 @@ use nacre_supervise::usbstick::{LostSlots, Next, Signals, Stick};
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
     verdict, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
-    KEYBOARD_PORT_SHIFT, PORT_OFF, SERVICE, STATS,
+    KEYBOARD_PATH_SHIFT, PORT_OFF, SERVICE, STATS,
 };
 use user::rights::{CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT, WRITE};
 use user::spawn::DEEP_STACK_PAGES;
@@ -86,12 +86,21 @@ fn left_while_starting() {
     println!("root: usb: port {}: the stick was taken out while its driver started", disk::DISK_PORT);
 }
 
+/// Keeps the named keyboard's port off for the instances of `xhci` to come: a
+/// controller's port with the others, a hub's by its place.
+fn keyboard_off(off: &mut u64, hub_off: &mut Option<u32>, place: u32) {
+    match place {
+        1..=64 => *off |= 1 << (place - 1),
+        _ => *hub_off = Some(place),
+    }
+}
+
 /// The stick that may be driven, among the records read.
 fn stick_of(records: &[[u64; 4]]) -> Option<Record> {
     records
         .iter()
         .map(|&w| Record::from_words(w))
-        .find(|r| r.port == disk::DISK_PORT && r.verdict == verdict::STORAGE)
+        .find(|r| r.place() == u32::from(disk::DISK_PORT) && r.verdict == verdict::STORAGE)
 }
 
 /// One running `xhci`, and what the root task made for it.
@@ -131,6 +140,9 @@ struct Held<'a> {
     drove: bool,
     /// Ports that are off, to be turned off again in a new instance.
     off: u64,
+    /// The named keyboard's port of a hub, turned off: the same, for a place
+    /// `xhci` does not say with its list.
+    hub_off: Option<u32>,
     /// Slots that could not be disabled, by port.
     lost: LostSlots,
     badge: u64,
@@ -170,6 +182,7 @@ pub(super) fn run(
         connection: 0,
         drove: false,
         off: 0,
+        hub_off: None,
         lost: LostSlots::default(),
         badge: 0x5544_0000,
         tested: false,
@@ -243,7 +256,7 @@ impl Held<'_> {
             give(stuck, GIVE_UP, SIGNAL, 0),
         ];
         let port = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
-        let argument = self.pages as u64 | flags | u64::from(port) << KEYBOARD_PORT_SHIFT;
+        let argument = self.pages as u64 | flags | u64::from(port) << KEYBOARD_PATH_SHIFT;
         let started =
             start_on_kept(self.boot, "xhci", argument, &gives, XHCI_PAGES, DEEP_STACK_PAGES, &mut |_| {});
         for slot in [endpoint, tell, stuck] {
@@ -296,7 +309,7 @@ impl Held<'_> {
             keyboard.reap()?;
             // As the stick's, below: faults while it typed count against it.
             if faults > self.faults && keyboard.faulted() {
-                self.off |= 1 << (keyboard.port() - 1);
+                keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
             }
         }
         let running = match disk {
@@ -395,6 +408,9 @@ impl Held<'_> {
             if self.off & 1 << (port - 1) != 0 {
                 xhci.call(PORT_OFF, u64::from(port))?;
             }
+        }
+        if let Some(place) = self.hub_off {
+            xhci.call(PORT_OFF, u64::from(place))?;
         }
         let disks = !self.boot.image("usbdisk").is_empty();
         let mut listed = List { lists, count: 0, since: clock(), lines: 0, off: self.off, lost: 0, typing: self.typing, disks };
@@ -526,10 +542,15 @@ impl Held<'_> {
                             bind_at = self.disk_failed(xhci)?;
                         }
                     }
+                    // Its keyboard is listed again: `xhci` has turned the port
+                    // on, after a new connection.
+                    if self.keyboard.as_ref().is_some_and(|k| k.wanted(records).is_some()) {
+                        self.hub_off = None;
+                    }
                     if let Some(keyboard) = &mut self.keyboard
                         && keyboard.listed(xhci, records)?
                     {
-                        self.off |= 1 << (keyboard.port() - 1);
+                        keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
                     }
                 }
                 continue;
@@ -710,7 +731,7 @@ impl Held<'_> {
             if let Some(keyboard) = &mut self.keyboard {
                 let records = &listed.lists.printed[..listed.count];
                 if keyboard.tick(self.boot, xhci, records, note, BIT_KEYBOARD)? {
-                    self.off |= 1 << (keyboard.port() - 1);
+                    keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
                 }
             }
             if let Some(test) = &mut self.test {

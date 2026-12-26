@@ -2,6 +2,7 @@
 //! with reports and words that a stranger could write.
 
 use nacre_usb::hid::{CODES_MAX, Keyboard, REPEAT_DELAY_NS, REPEAT_NS};
+use nacre_usb::bind::PortPath;
 use nacre_usb::options::{Options, Refused, parse};
 
 const A: u8 = 0x04;
@@ -207,13 +208,15 @@ fn a_flood_of_nonsense_stays_in_bounds_and_leaves_nothing_down() {
 fn the_port_is_named_only_by_a_word_that_is_understood() {
     let keyboard = |text: &str| parse(text.as_bytes()).keyboard;
     assert_eq!(parse(b""), Options { off: false, keyboard: Ok(None) });
-    assert_eq!(keyboard("usb-keyboard=5"), Ok(Some(5)));
-    assert_eq!(keyboard("trusted-dma=0:1.0 usb-keyboard=12 # usb-keyboard=3\nusb-keyboard=12"), Ok(Some(12)));
+    let at = |text| Ok(PortPath::parse(text));
+    assert_eq!(keyboard("usb-keyboard=5"), at("5"));
+    assert_eq!(keyboard("trusted-dma=0:1.0 usb-keyboard=12 # usb-keyboard=3\nusb-keyboard=12"), at("12"));
     assert_eq!(keyboard("#usb-keyboard=5"), Ok(None));
     assert_eq!(keyboard("usb-keyboard=5\nusb-keyboard=6"), Err(Refused::Twice));
-    assert_eq!(keyboard("usb-keyboard=3.1"), Err(Refused::Hub));
-    assert_eq!(keyboard("usb-keyboard=3.1 usb-keyboard=3"), Err(Refused::Hub));
-    for wrong in ["", "0", "05", "+5", "256", "3.", "3.16", "x", "5,6", "-1"] {
+    // A hub's port is the whole path, and another word is another port.
+    assert_eq!(keyboard("usb-keyboard=3.1.4"), at("3.1.4"));
+    assert_eq!(keyboard("usb-keyboard=3.1 usb-keyboard=3"), Err(Refused::Twice));
+    for wrong in ["", "0", "05", "+5", "256", "3.", "3.16", "3.1.1.1.1.1.1", "x", "5,6", "-1"] {
         assert_eq!(keyboard(&format!("usb-keyboard={wrong}")), Err(Refused::NotAPath), "{wrong:?}");
     }
     assert_eq!(keyboard("usb-keyboard=5 usb-keyboard=x"), Err(Refused::Twice));
