@@ -291,12 +291,20 @@ fn a_volume_that_cannot_be_read_is_said_and_the_next_call_answered() {
     ] {
         serve(bytes, |server, _| {
             let memory = Memory::new();
+            assert_eq!(server.borrow().probe(), status);
             assert_eq!(open(server, &memory), (status, [0; 4]));
             assert_eq!(named(server, &memory, op::LIST, b""), Status::NoSession);
             assert_eq!(open(server, &memory).0, status);
         });
     }
-    serve(partitioned(0x0C), |server, _| assert_eq!(open(server, &Memory::new()), (Status::Ok, [77, 1, 0, 0])));
+    serve(partitioned(0x0C), |server, _| {
+        assert_eq!(server.borrow().probe(), Status::Ok);
+        let memory = Memory::new();
+        assert_eq!(open(server, &memory), (Status::Ok, [77, 1, 0, 0]));
+        // A look at the volume takes nothing from the session.
+        assert_eq!(server.borrow().probe(), Status::Ok);
+        assert_eq!(named(server, &memory, op::LIST, b""), Status::Ok);
+    });
 }
 
 #[test]

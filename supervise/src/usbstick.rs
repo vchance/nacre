@@ -165,6 +165,66 @@ impl Signals {
     }
 }
 
+/// The most sticks that are looked at to choose one: as many as `xhci` lists
+/// devices.
+pub const PLACES: usize = 16;
+
+/// A stick in the list: its port and the port's count of connections, which
+/// together say whether it is the same one.
+pub type Listed = (u8, u32);
+
+/// Which stick is served where any may be, and only one at a time
+/// (`docs/design-one-kernel.md` 3.6): the one listed first, and one that cannot
+/// be read makes way for one that waits. `there` is the sticks that may be
+/// driven, in the list's order.
+#[derive(Default)]
+pub struct Choice {
+    /// The sticks that made way, while they are listed.
+    passed: [Option<Listed>; PLACES],
+}
+
+impl Choice {
+    /// The list was read: a stick that is not there any more starts anew when
+    /// it comes back.
+    pub fn listed(&mut self, there: &[Listed]) {
+        for place in &mut self.passed {
+            if place.is_some_and(|stick| !there.contains(&stick)) {
+                *place = None;
+            }
+        }
+    }
+
+    fn waits(&self, stick: Listed) -> bool {
+        !self.passed.contains(&Some(stick))
+    }
+
+    /// The stick to drive: `current`, the one that was chosen last, while it
+    /// is there and did not make way; else the first that did not; else, as all
+    /// of them did, one is served so that it is said why it cannot be read.
+    pub fn pick(&self, there: &[Listed], current: Option<Listed>) -> Option<Listed> {
+        let current = current.filter(|stick| there.contains(stick));
+        current
+            .filter(|&stick| self.waits(stick))
+            .or_else(|| there.iter().copied().find(|&stick| self.waits(stick)))
+            .or(current)
+            .or_else(|| there.first().copied())
+    }
+
+    /// `current` cannot be read. `true`: another waits that did not make way,
+    /// and `current` now did; its driver is to be ended.
+    pub fn make_way(&mut self, there: &[Listed], current: Listed) -> bool {
+        if !there.iter().any(|&stick| stick != current && self.waits(stick)) {
+            return false;
+        }
+        if self.waits(current)
+            && let Some(place) = self.passed.iter_mut().find(|place| place.is_none())
+        {
+            *place = Some(current);
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +349,55 @@ mod tests {
         signals.take(0b010);
         assert!(signals.has(0b100));
         assert!(signals.has(0b100));
+    }
+
+    #[test]
+    fn the_first_stick_is_served_and_stays() {
+        let choice = Choice::default();
+        assert_eq!(choice.pick(&[], None), None);
+        assert_eq!(choice.pick(&[(2, 1), (1, 1)], None), Some((2, 1)));
+        // One that was chosen stays, though another is listed before it now.
+        assert_eq!(choice.pick(&[(1, 1), (2, 1)], Some((2, 1))), Some((2, 1)));
+        // Taken out, or another on its port: the first of what is there.
+        assert_eq!(choice.pick(&[(1, 1)], Some((2, 1))), Some((1, 1)));
+        assert_eq!(choice.pick(&[(1, 1), (2, 2)], Some((2, 1))), Some((1, 1)));
+    }
+
+    #[test]
+    fn a_stick_that_cannot_be_read_makes_way_for_one_that_waits() {
+        let mut choice = Choice::default();
+        // None waits: it is kept, so that it is said why.
+        assert!(!choice.make_way(&[(1, 1)], (1, 1)));
+        let both = [(1, 1), (2, 1)];
+        assert!(choice.make_way(&both, (1, 1)));
+        assert_eq!(choice.pick(&both, Some((1, 1))), Some((2, 1)));
+        // The other cannot be read either: none is left to make way for.
+        assert!(!choice.make_way(&both, (2, 1)));
+        assert_eq!(choice.pick(&both, Some((2, 1))), Some((2, 1)));
+        // It leaves: the first is served again, and a third would take its place.
+        choice.listed(&[(1, 1)]);
+        assert_eq!(choice.pick(&[(1, 1)], Some((2, 1))), Some((1, 1)));
+        assert!(!choice.make_way(&[(1, 1)], (1, 1)));
+        assert!(choice.make_way(&[(1, 1), (3, 1)], (1, 1)));
+        assert_eq!(choice.pick(&[(1, 1), (3, 1)], Some((1, 1))), Some((3, 1)));
+    }
+
+    #[test]
+    fn a_stick_put_back_starts_anew() {
+        let mut choice = Choice::default();
+        assert!(choice.make_way(&[(1, 1), (2, 1)], (1, 1)));
+        choice.listed(&[(2, 1)]);
+        assert_eq!(choice.pick(&[(1, 1), (2, 1)], None), Some((1, 1)));
+    }
+
+    #[test]
+    fn where_all_made_way_the_one_chosen_last_stays() {
+        let mut choice = Choice::default();
+        let three = [(1, 1), (2, 1), (3, 1)];
+        assert!(choice.make_way(&three, (1, 1)));
+        assert!(choice.make_way(&three, (2, 1)));
+        choice.listed(&three[..2]);
+        assert_eq!(choice.pick(&three[..2], Some((2, 1))), Some((2, 1)));
+        assert_eq!(choice.pick(&three[..2], Some((3, 1))), Some((1, 1)));
     }
 }

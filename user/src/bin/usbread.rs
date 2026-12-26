@@ -23,6 +23,7 @@ use nacre_blk::{answer, op};
 use nacre_fat::MAX_TRANSFER;
 use nacre_stick::disk::{Disk, Wire};
 use nacre_stick::server::{Buffer, Limit, Server};
+use nacre_stick::Status;
 use user::stick::{wiring, BUFFER};
 use user::{
     allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, signal, Message, BUDGET, NO_SLOT,
@@ -41,9 +42,11 @@ const BEAT_NS: u64 = 1_000_000_000;
 user::program!(main);
 
 fn main(_argument: usize) {
-    for slot in [wiring::DRIVER, wiring::STICK, wiring::ALIVE] {
+    for slot in [wiring::DRIVER, wiring::STICK, wiring::ALIVE, wiring::UNREADABLE] {
         user::slots::reserve(slot);
     }
+    #[cfg(feature = "usb-crash-test")]
+    user::slots::reserve(wiring::TEST);
     if let Err(what) = run() {
         println!("usbread: WRONG, {what}");
     }
@@ -146,6 +149,34 @@ impl Drop for Theirs {
     }
 }
 
+/// Test only, in `full-crash`: a `LIST` of a folder of one of these names ends
+/// this program, or has the root task end its `usbdisk`, with the call taken.
+#[cfg(feature = "usb-crash-test")]
+fn harm(length: u64) {
+    let mut path = [0; 16];
+    let length = usize::try_from(length).unwrap_or(0).min(path.len());
+    // SAFETY: the caller's buffer at `CALLER`, or nothing, which the copy
+    // answers.
+    if unsafe { guarded::copy_in(CALLER as *const u8, &mut path[..length]) }.is_err() {
+        return;
+    }
+    match &path[..length] {
+        b"CRASH.ME" => {
+            println!("usbread: ending, as the test asks");
+            user::exit();
+        }
+        b"KILL.DSK" => {
+            println!("usbread: asking for usbdisk to be ended, as the test asks");
+            let _ = signal(wiring::TEST);
+            // The call is not answered: the root task ends this program too.
+            if let Ok(never) = user::create_notification(BUDGET) {
+                let _ = user::wait_until(never, u64::MAX, clock().saturating_add(10 * BEAT_NS));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn run() -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "could not arm the guarded copies")?;
     let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
@@ -158,6 +189,11 @@ fn run() -> Result<(), &'static str> {
     let mut server = Server::new(&disk, &limit, number);
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     println!("usbread: ready");
+    // Before anybody asks: a stick that cannot be read makes way for another.
+    let _ = signal(wiring::ALIVE);
+    if server.probe() != Status::Ok {
+        let _ = signal(wiring::UNREADABLE);
+    }
     loop {
         // Between requests only: one that does not end is silence, and the
         // root task ends the program for it.
@@ -183,6 +219,10 @@ fn run() -> Result<(), &'static str> {
             server.end();
             Theirs::map(slot)
         });
+        #[cfg(feature = "usb-crash-test")]
+        if message.label == nacre_stick::op::LIST {
+            harm(message.words[1]);
+        }
         let (status, words) = server.handle(badge, message.label, message.words, brought);
         // A caller that has ended is not there to hear it.
         let _ = reply(answer_slot, &Message::new(status as u32, words));

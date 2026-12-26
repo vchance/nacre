@@ -105,8 +105,8 @@ its only capabilities are that stick and the shell's calls.
 **It takes the place `usbfat` has in the write build.** The supervisor already has
 the seam: one program for each `usbdisk` that serves, both ended together, one endpoint
 for the whole boot, and an answer from the supervisor while there is no stick
-(`root/usbsaver.rs:107-196`; the empty version for other kernels is
-`root/usbnosaver.rs`). A third file there, `usbreader.rs`, starts `usbread`. With it
+(`root/usbsaver.rs`). A second file there, `usbreader.rs`, starts `usbread`, where the
+kernel carries it, and makes nothing where it does not. With it
 `self.reports` is there, so the supervisor runs neither the pattern test of the first
 stick nor the pattern check of later ones (`usbsupervise.rs:599`, `:744`), which must not
 meet an ordinary stick.
@@ -416,20 +416,36 @@ by such a name. A disk call that is not answered in 45 s fails that request
 (`the stick failed`); the block buffer is left alone until the block session was opened
 again.
 
-**To be joined**, when stage 3 is in:
+**Built in stage 4: joined into `full`.** `usbroot` starts one `usbread` for each `usbdisk`
+that serves (`root/usbreader.rs`), and the shell has `stick [folder]`. As the sections above
+say, with these differences and choices:
 
-| | What |
+- **The endpoint.** Root makes it, gives `usbroot` `RECEIVE` alone and the shell `SEND` and
+  `GRANT`, and keeps nothing.
+- **Which stick.** `nacre_supervise::usbstick::Choice`. That a volume cannot be read is for
+  `usbread` to say: at its start it looks (`Server::probe`) and signals a second bit on a
+  notification of `usbroot`'s, slot 3. A drive with no medium, and a stick whose driver
+  refuses it, make way too. A wrong `usbread` can so set its own stick aside, and no more.
+- **One start at a time.** The keyboard is looked after before a stick is bound, and the
+  report of a stick's driver is not taken while a keyboard starts. `xhci` lists one device
+  after another, so while a named keyboard is not in the list, a stick's driver waits until
+  the list has been still for a second. A keyboard put in while such a driver hangs as it
+  starts still waits for it, a minute at the most.
+- **The command** prints at most 500 names and then says that the list is cut. A command
+  that is refused or interrupted leaves its session without `CLOSE`: the buffer is revoked
+  under `usbread`, and the next `OPEN` takes the session's place.
+- **Test only,** in `full-crash`: a `LIST` of `CRASH.ME` ends `usbread`, and one of
+  `KILL.DSK` has `usbroot` end its `usbdisk` (slot 5).
+
+**Measured**, in the boots of the keyboard, `x86-full-stick` and `-kill`:
+
+| | Fewest places free |
 |---|---|
-| Kernel | `usbread` among the programs `kernel/build.rs` copies and among the images of `full`; `stick` in its list of libraries to watch |
-| `root/usbreader.rs` | For each `usbdisk` that serves, one `usbread`, both ended together. Gives, as `user::stick::wiring`: slot 0 the block endpoint, send and give, with a badge that reads (`CLIENT_BADGE`); slot 1 the stick endpoint, receive; slot 2 the notification of life, signal, badged with its bit. No argument. Budget 1 024 pages. It needs its own stop: `usbsaver.rs` sends `usbfat` a `DROP` first, and this interface has none; `usbread` is ended with no call |
-| Signal of life | Every second between requests; silent for 150 s, it is ended |
-| While none runs | Every call on the stick endpoint is answered `Status::NoStick`, not `OPEN` alone, so that a call that was queued ends too. `usbroot` receives with accept 1 and deletes what came: else an `OPEN`, which carries a capability, is refused at the sender and the shell never hears `NoStick` |
-| Session numbers | The time the program started: nothing to give it |
-| Shell | A capability to the stick endpoint in slot 4 (`wiring::SHELL`), to send and to give (`GRANT`), for `OPEN` carries the buffer; the commands of 3.3 |
+| `usbroot`, the keyboard alone (the keyboard's boots; 10 in stage 3, before the two images) | 6 |
+| `usbroot`, keyboard typing and a stick served, or its driver started again beside the stick's two programs | 2 |
+| Root, `full` (its console's start, with 16 images: 4.1) | 1 |
 
-A test program on a virtio-blk disk, as `usbfat` has, would need a change of `kernel/` and
-of `user/src/bin/root.rs`, which stage 3 is changing: no kernel there carries an image
-that could be `usbread`'s. The boot of `x86-full-stick` is the first to run it.
+So `usbroot` holds 30 at the most. No place is left for a second stick or a third program.
 
 `shell-usb` goes in stage 3, when `full` passes its boots. The first run on the laptop comes after
 stage 4 and is the owner's to start: it reads the stick, touches no drive, and holds the Wi-Fi
@@ -444,8 +460,7 @@ domain named `usbroot`; its image is the one `netroot` has. The keyboard's two b
 `shell-usb` are on `full` and `full-crash`; `x86-usb-root-ends` (the options word
 `usbroot-ends`, in `full-crash` alone) ends the supervisor once the keyboard types, and
 `x86-full-cards` boots with more than one card. The limit of two programs has no boot: of
-the programs `full` carries, none runs on once the console is taken from it. One start at a
-time has none until there are two drivers (stage 4).
+the programs `full` carries, none runs on once the console is taken from it.
 
 ## 9. What it does not do
 

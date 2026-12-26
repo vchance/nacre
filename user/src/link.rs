@@ -210,6 +210,9 @@ pub mod shell {
     /// The kernel carries the USB supervisor, whose programs take domains of
     /// their own: the shell runs fewer.
     pub const WITH_USB: u64 = 4;
+    /// The capability to call the stick endpoint, in slot
+    /// `stick::wiring::SHELL`, when the argument has [`WITH_STICK`].
+    pub const WITH_STICK: u64 = 8;
     /// Where a program the shell runs finds the console it was lent.
     pub const LENT_CONSOLE: u64 = 0;
 }
@@ -300,6 +303,9 @@ pub mod usb {
     pub const SUPERVISOR_FUNCTION: u64 = 1;
     pub const SUPERVISOR_BAR: u64 = 2;
     pub const SUPERVISOR_KEYS: u64 = 3;
+    /// The stick endpoint, to receive on, in a kernel with `usbread`
+    /// (`docs/design-one-kernel.md` 3.2).
+    pub const SUPERVISOR_STICK: u64 = 4;
 
     /// The argument is the BAR's size in pages, below this bit; this bit, in
     /// the kernel `usb-restart-test` alone, makes the driver take the
@@ -327,6 +333,10 @@ pub mod usb {
     /// The root task's own: a `usbdisk` ended, and its test's client says
     /// something.
     pub const BIT_DISK: u64 = 8;
+    /// `usbread` cannot read its volume. (16 is `usbkbd`'s end, `usbsupervise`.)
+    pub const BIT_UNREADABLE: u64 = 32;
+    /// Test only: `usbread` asks for its `usbdisk` to be ended.
+    pub const BIT_TEST: u64 = 64;
 
     /// `LIST`, unbadged: word 0 is the record wanted, from 0. The answer is
     /// `OK` with a [`Record`], or `END` with only the list's sequence number

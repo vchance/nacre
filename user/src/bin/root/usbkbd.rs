@@ -159,6 +159,11 @@ impl KeyboardPort {
             .find(|r| r.port == self.port && r.verdict == verdict::KEYBOARD)
     }
 
+    /// Whether no keyboard is bound and none is in the list to be.
+    pub(super) fn awaited(&self, records: &[[u64; 4]]) -> bool {
+        self.running.is_none() && self.wanted(records).is_none()
+    }
+
     /// When [`KeyboardPort::tick`] is next to be called. `may_start`: no other
     /// driver is being started.
     pub(super) fn deadline(&self, records: &[[u64; 4]], may_start: bool) -> u64 {

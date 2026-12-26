@@ -192,7 +192,12 @@ pub(super) fn open(to: u64, pages: u64, buffer: u64) -> u32 {
 
 /// The record of the stick on [`DISK_PORT`] that is in the list now.
 pub(super) fn stick(xhci: &Xhci) -> Result<Option<Record>, &'static str> {
-    storage_on(xhci, |port| port == DISK_PORT)
+    stick_on(xhci, DISK_PORT)
+}
+
+/// The same on any port.
+pub(super) fn stick_on(xhci: &Xhci, port: u8) -> Result<Option<Record>, &'static str> {
+    storage_on(xhci, |at| at == port)
 }
 
 /// The first stick in the list on a port that `wanted` takes.

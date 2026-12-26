@@ -138,6 +138,18 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
         self.session = None;
     }
 
+    /// Whether the volume can be read, for whoever chooses among sticks
+    /// (`docs/design-one-kernel.md` 3.6): what an `OPEN` now would say. No
+    /// session is made or touched.
+    pub fn probe(&self) -> Status {
+        self.limit.start();
+        let device = Timed { disk: self.disk, limit: self.limit };
+        match Volume::open(device).and_then(|mut volume| volume.dirty()) {
+            Ok(_) => Status::Ok,
+            Err(error) => status_of(error, self.limit),
+        }
+    }
+
     /// Answers one call: the status, and the words. `brought` is the buffer
     /// of the capability that came with it, if one did and it could be mapped;
     /// whatever is not kept is dropped.

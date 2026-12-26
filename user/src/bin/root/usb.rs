@@ -33,7 +33,7 @@ mod report;
 // `usbdisk.rs` names it; the look starts no `usbfat`.
 #[cfg_attr(feature = "usb-report", allow(dead_code))]
 #[cfg_attr(all(feature = "usb-write", not(feature = "usb-write-test")), path = "usbsaver.rs")]
-#[cfg_attr(not(all(feature = "usb-write", not(feature = "usb-write-test"))), path = "usbnosaver.rs")]
+#[cfg_attr(not(all(feature = "usb-write", not(feature = "usb-write-test"))), path = "usbreader.rs")]
 mod saver;
 #[path = "usbkbd.rs"]
 mod kbd;
@@ -301,6 +301,9 @@ struct List<'a> {
     typing: bool,
     /// The kernel carries `usbdisk`.
     disks: bool,
+    /// A stick on any port is served, one at a time, but for this one, the
+    /// keyboard's (0: none is named). `None`: the named port's alone.
+    any: Option<u8>,
 }
 
 /// Whether no record before the `n`-th is of its device.
@@ -380,8 +383,31 @@ impl List<'_> {
                 print(&record);
                 if record.verdict == verdict::STORAGE && !self.disks {
                     println!("root: usb: port {}: a stick; this kernel serves none", record.port);
-                } else if record.verdict == verdict::STORAGE && record.port != disk::DISK_PORT {
-                    println!("root: usb: port {}: a stick on a port that is not named; never driven", record.port);
+                } else if record.verdict == verdict::STORAGE {
+                    match self.any {
+                        None if record.port != disk::DISK_PORT => println!(
+                            "root: usb: port {}: a stick on a port that is not named; never driven",
+                            record.port
+                        ),
+                        Some(keyboard) if record.port == keyboard => {
+                            println!("root: usb: port {}: a stick on the keyboard's port; never driven", record.port)
+                        }
+                        Some(keyboard)
+                            if (self.lists.read[..count].iter().map(|&w| Record::from_words(w)).any(|other| {
+                                other.verdict == verdict::STORAGE
+                                    && other.port != keyboard
+                                    && other.generation != record.generation
+                                    && (has(&self.lists.printed[..self.count], other.generation)
+                                        || other.port < record.port)
+                            })) =>
+                        {
+                            println!(
+                                "root: usb: port {}: a second stick; it waits until the first is taken out",
+                                record.port
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 if record.verdict == verdict::PORT_NOT_NAMED && self.typing {
                     println!(

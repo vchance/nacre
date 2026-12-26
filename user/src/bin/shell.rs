@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::shell::{EndError, Failure as Refusal, FileCommand, NetCommand, RunError, Shell, System};
 use user::boot::Boot;
-use user::link::shell::{CONSOLE, FILES, LENT_CONSOLE, NETWORK, WITH_FILES, WITH_NETWORK, WITH_USB};
+use user::link::shell::{CONSOLE, FILES, LENT_CONSOLE, NETWORK, WITH_FILES, WITH_NETWORK, WITH_STICK, WITH_USB};
 use user::rights::{GRANT, SEND, SPEND};
 use user::spawn::{Failure, Give, Program, spawn_then};
 use user::terminal::{Client, Input, LENT};
@@ -24,6 +24,9 @@ use user::{
 mod storage;
 #[path = "shell/network.rs"]
 mod network;
+#[path = "shell/stick.rs"]
+mod stick;
+use user::stick::wiring::SHELL as STICK;
 
 /// What each program the shell runs may have the kernel use for it: 2 MiB.
 const PAGES: usize = 512;
@@ -154,6 +157,8 @@ struct Jobs {
     files: bool,
     /// Whether `NETWORK` holds one.
     network: bool,
+    /// Whether `STICK` holds a capability.
+    stick: bool,
 }
 
 impl Write for Jobs {
@@ -427,6 +432,18 @@ impl System for Jobs {
         self.attended(|shell| storage::run(command, FILES, interrupt, shell))
     }
 
+    fn has_stick(&self) -> bool {
+        self.stick
+    }
+
+    fn stick(&mut self, folder: &str) -> Result<(), Refusal> {
+        if !self.stick {
+            return Err(Refusal::Said("there is no USB"));
+        }
+        let interrupt = self.interrupt;
+        self.attended(|shell| stick::run(folder, STICK, interrupt, shell))
+    }
+
     fn has_network(&self) -> bool {
         self.network
     }
@@ -474,7 +491,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_NETWORK, NETWORK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
@@ -503,6 +520,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         taken_back: 0,
         files: argument & WITH_FILES != 0,
         network: argument & WITH_NETWORK != 0,
+        stick: argument & WITH_STICK != 0,
     })
 }
 
