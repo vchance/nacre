@@ -236,7 +236,7 @@ NVME_KERNELS = {
     # The same whose `net` and `vnet` fault when asked
     # (docs/design-net-supervisor.md section 7).
     "shellcrash": ("shell-net-crash", {}),
-    # Core 1 panics while core 0 runs programs (`x86-panic-ap`).
+    # Cores 1 and 2 panic at once while core 0 runs (`x86-panic-ap`).
     "appanic": ("ap-panic-test", {}),
 }
 
@@ -4972,7 +4972,7 @@ NO_WAIT_S = 5
 # What only the test build `shell-net-crash` may hold.
 CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
 # What the `ap-panic-test` build panics with, and no other.
-AP_PANIC = "ap-panic-test: core 1 panics on purpose"
+AP_PANIC = "ap-panic-test: cores 1 and 2 panic at once, on purpose"
 
 
 def crash_marks(kind):
@@ -6935,9 +6935,9 @@ PANIC_WATCH_S = 25
 
 
 def panic_machine(name, note, kernel=None, nmi=False):
-    """A PC with four cores that panics, on its own (`ap-panic-test`, core 1)
-    or by the monitor's NMI, which QEMU sends to every core at once. The panic
-    stays: no core is reset (`-d cpu_reset` says so in the same output), no
+    """A PC with four cores that panics, on its own (`ap-panic-test`, cores 1
+    and 2 at once) or by the monitor's NMI, which core 0 takes. One report is
+    made and stays: no core is reset (`-d cpu_reset` says so in the same output), no
     firmware starts, nothing more is printed, and every core is halted in the
     kernel."""
     machine = x86(name, 4, note=note)
@@ -6985,7 +6985,7 @@ def run_panic(machine, name, log, timeout):
             process.wait()
     text = log_text(log)
     if before is None:
-        # Core 1 panics some way into the run: what is after the last line
+        # The test build panics some way into the run: what is after the last line
         # that says all cores run is what a reset could follow.
         before = max(text.find("cores running"), 0)
     after = text[before:]
@@ -7009,8 +7009,8 @@ def run_panic(machine, name, log, timeout):
 
 def panic_machines():
     return [
-        panic_machine("x86-panic-ap", "core 1 panics while core 0 runs programs: the panic stays", kernel="appanic"),
-        panic_machine("x86-panic-nmi", "an NMI to every core is fatal, reported once, and the report stays", nmi=True),
+        panic_machine("x86-panic-ap", "cores 1 and 2 panic at once: one report, which stays", kernel="appanic"),
+        panic_machine("x86-panic-nmi", "an NMI with no crash is fatal, and its report stays", nmi=True),
     ]
 
 
