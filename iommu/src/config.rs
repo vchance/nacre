@@ -30,6 +30,9 @@ pub struct Config {
     hot_plug: [Option<Address>; TRUSTED],
     /// Words that were not understood, or were wrong: reported at boot.
     pub ignored: usize,
+    /// USB's words, which the root task of a USB kernel reads and checks: any
+    /// other kernel reports them with `ignored`.
+    pub usb_words: usize,
 }
 
 impl Config {
@@ -38,6 +41,7 @@ impl Config {
         trusted: [None; TRUSTED],
         hot_plug: [None; TRUSTED],
         ignored: 0,
+        usb_words: 0,
     };
 
     /// Reads `text`. It never fails: what it does not understand it counts.
@@ -53,8 +57,8 @@ impl Config {
                 if let Some(Some(trusted)) = word.strip_prefix(b"trusted-dma=").map(list) {
                     config.trusted = trusted;
                 } else if word == b"usb=off" || word.starts_with(b"usb-keyboard=") {
-                    // The root task's (docs/design-usb.md U9), which says what
-                    // is wrong with one.
+                    // The root task's (docs/design-usb.md U9).
+                    config.usb_words += 1;
                 } else if let Some(Some(ports)) = word.strip_prefix(b"hot-plug-ports=").map(list) {
                     config.hot_plug = ports;
                 } else {

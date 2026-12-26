@@ -446,6 +446,13 @@ fn serve(
         sessions.settle(&mut bus);
         sessions.expire(&mut bus, machine, &mut log);
         let mut took = sessions.serve(&mut bus, machine);
+        #[cfg(feature = "usb-crash-test")]
+        if sessions.hang {
+            println!("xhci: hanging, as the test asks");
+            loop {
+                machine.idle(u64::MAX, u32::MAX);
+            }
+        }
         if !took {
             // Asleep soon: say so, then look once more.
             sessions.arm();

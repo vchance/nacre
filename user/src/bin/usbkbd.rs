@@ -23,7 +23,7 @@ use nacre_usb::request::Setup;
 use ring::{Bell, Client, Descriptor, Region, Word};
 use user::link::usb::{
     self as link, disk::{AGAIN, FAILED, READY}, keyboard::{ALIVE, CONSOLE, DOORBELL, REPORT, XHCI}, status, ATTACH, CLEAR,
-    CLEAR_LEAST_NS, COMPLETE, CONTROL, DONE, GONE_NOW, IN, LIMIT_MOST_NS, POOL_BYTES, POOL_PAGES, RING_PAGES,
+    CLEAR_LEAST_NS, COMPLETE, CONTROL, DONE, GONE_NOW, IN, LIMIT_MOST_NS, PING, POOL_BYTES, POOL_PAGES, RING_PAGES,
     SUBMIT,
 };
 use user::rights::SIGNAL;
@@ -54,12 +54,18 @@ const QUIET_NS: u64 = 30_000_000;
 const BEAT_NS: u64 = 500_000_000;
 const ATTACH_NS: u64 = 10_000_000_000;
 const CONTROL_NS: u64 = 3_000_000_000;
-const CONSOLE_NS: u64 = 5_000_000_000;
+/// Well below the time after which the root task takes a driver that says
+/// nothing for hung.
+const CONSOLE_NS: u64 = 1_800_000_000;
+/// A key repeats only when `xhci` has answered a `PING` this soon: while it
+/// hangs no report arrives, and the key may be up.
+const PONG_NS: u64 = 100_000_000;
 const REPORT_NS: u64 = 10_000_000_000;
 /// Failed transfers in a row after which the keyboard is given up.
 const ERRORS_MOST: u32 = 8;
-/// The lamps of the one-byte output report. They are set when Caps Lock
-/// changes, and then Num Lock is lit: the console takes the keypad for digits.
+/// The lamps of the one-byte output report. They are set as the driver starts
+/// and when Caps Lock changes; Num Lock is lit, as the console takes the keypad
+/// for digits.
 const NUM_LAMP: u8 = 1;
 const CAPS_LAMP: u8 = 2;
 /// A kernel of the restart test: the key with this usage ends the driver, as a
@@ -68,6 +74,18 @@ const CAPS_LAMP: u8 = 2;
 const CRASH_USAGE: u8 = 0x45;
 #[cfg(feature = "usb-crash-test")]
 const HANG_USAGE: u8 = 0x44;
+/// F8: the report that releases the next key pressed is lost, as to a
+/// transaction error. F7 down with another key: `xhci` hangs a second later.
+#[cfg(feature = "usb-crash-test")]
+const LOSE_USAGE: u8 = 0x41;
+#[cfg(feature = "usb-crash-test")]
+const HANG_XHCI_USAGE: u8 = 0x40;
+#[cfg(feature = "usb-crash-test")]
+#[derive(Default)]
+struct Drill {
+    lose: u8,
+    hang_at: Option<u64>,
+}
 
 struct Doorbell;
 
@@ -155,6 +173,7 @@ impl Session {
 fn send(codes: &[u8]) -> Result<Option<bool>, Over> {
     let mut caps = None;
     for part in codes.chunks(DATA) {
+        let _ = signal(ALIVE);
         let request = to_message(&Request::Keys(Chunk::take(part)).encode(), None);
         let answer = call(CONSOLE, &request, 0, clock().saturating_add(CONSOLE_NS)).map_err(|_| Over)?;
         match Reply::decode(&from_message(&answer).0) {
@@ -178,6 +197,8 @@ struct Served {
     lit: bool,
     /// The transfer under way for the lamps.
     lamps: Option<u64>,
+    #[cfg(feature = "usb-crash-test")]
+    drill: Drill,
 }
 
 impl Served {
@@ -217,6 +238,10 @@ impl Served {
         let mut errors = 0;
         let mut asked = 0;
         let mut unchanged = false;
+        // The `PING` under way and when it was asked; `proven`: one has just
+        // been answered in time.
+        let mut ping: Option<(u64, u64)> = None;
+        let mut proven = false;
         loop {
             let now = clock();
             if reading.is_none() && now >= next_read {
@@ -234,17 +259,25 @@ impl Served {
                 Some(_) if !unchanged => at.max(asked.saturating_add(QUIET_NS)),
                 _ => at,
             });
-            let mut until = repeat.unwrap_or(u64::MAX).min(now.saturating_add(BEAT_NS));
+            // While a `PING` is out its answer is what is waited for.
+            let mut until = repeat.filter(|_| ping.is_none()).unwrap_or(u64::MAX).min(now.saturating_add(BEAT_NS));
+            #[cfg(feature = "usb-crash-test")]
+            {
+                until = until.min(self.drill.hang_at.unwrap_or(u64::MAX));
+            }
             if reading.is_none() {
                 until = until.min(next_read);
             }
             if let Some(done) = self.session.next(until)? {
-                if Some(done.tag) == self.lamps {
+                if ping.is_some_and(|(tag, _)| tag == done.tag) {
+                    proven = ping.take().is_some_and(|(_, at)| clock() < at.saturating_add(PONG_NS));
+                } else if Some(done.tag) == self.lamps {
                     self.lamps = None;
                     self.light()?;
                 } else if Some(done.tag) == reading {
                     reading = None;
-                    match done.flags {
+                    let flags = self.test_status(done.flags, (done.length as usize).min(self.session.length as usize));
+                    match flags {
                         status::OK => {
                             errors = 0;
                             let mut report = [0; ASKED_MOST as usize];
@@ -270,6 +303,10 @@ impl Served {
                         status::TIMEOUT => {}
                         status::GONE => return Err(Over),
                         how => {
+                            // A release may be among what was lost, and an idle
+                            // keyboard says nothing again: nothing repeats.
+                            self.keys.stop_repeat();
+                            unchanged = false;
                             errors += 1;
                             if errors > ERRORS_MOST {
                                 println!("usbkbd: the keyboard's transfers keep failing");
@@ -289,17 +326,65 @@ impl Served {
                 }
             }
             let now = clock();
-            if unchanged || (reading.is_some() && now >= asked.saturating_add(QUIET_NS)) {
+            let due = self.keys.next_repeat().is_some_and(|at| at <= now)
+                && (unchanged || (reading.is_some() && now >= asked.saturating_add(QUIET_NS)));
+            if due && proven {
                 let codes = self.keys.tick(now);
                 if !codes.as_bytes().is_empty() {
                     self.type_codes(codes)?;
                 }
+            } else if due && ping.is_none() {
+                let tag = self.session.submit(Descriptor { opcode: PING, ..Descriptor::default() })?;
+                ping = Some((tag, now));
             }
+            proven = false;
+            #[cfg(feature = "usb-crash-test")]
+            self.hang_xhci(now)?;
         }
     }
 
     #[cfg(not(feature = "usb-crash-test"))]
     fn test_hooks(&mut self, _report: &[u8]) {}
+
+    #[cfg(not(feature = "usb-crash-test"))]
+    fn test_status(&mut self, flags: u32, _length: usize) -> u32 {
+        flags
+    }
+
+    /// The status the transfer is taken to have ended with.
+    #[cfg(feature = "usb-crash-test")]
+    fn test_status(&mut self, flags: u32, length: usize) -> u32 {
+        if flags != status::OK || length < REPORT_BYTES {
+            return flags;
+        }
+        let mut report = [0; REPORT_BYTES];
+        // SAFETY: the report's bytes of the pool the controller writes, after
+        // the transfer's `DONE`, to memory of this program's own.
+        unsafe {
+            core::ptr::copy_nonoverlapping((IN_AT + REPORT_AT) as *const u8, report.as_mut_ptr(), REPORT_BYTES)
+        };
+        let other = report[2..].iter().any(|&usage| usage != 0 && usage != LOSE_USAGE);
+        match self.drill.lose {
+            0 if report[2..].contains(&LOSE_USAGE) => self.drill.lose = 1,
+            1 if other => self.drill.lose = 2,
+            2 if report == [0; REPORT_BYTES] => {
+                self.drill.lose = 0;
+                println!("usbkbd: a report is lost, as the test asks");
+                return status::TRANSACTION;
+            }
+            _ => {}
+        }
+        flags
+    }
+
+    #[cfg(feature = "usb-crash-test")]
+    fn hang_xhci(&mut self, now: u64) -> Result<(), Over> {
+        if self.drill.hang_at.is_some_and(|at| at <= now) {
+            self.drill.hang_at = None;
+            self.session.submit(Descriptor { opcode: link::HANG_NOW, ..Descriptor::default() })?;
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "usb-crash-test")]
     fn test_hooks(&mut self, report: &[u8]) {
@@ -309,6 +394,9 @@ impl Served {
         if array.contains(&CRASH_USAGE) {
             println!("usbkbd: ending, as the test asks");
             user::exit();
+        }
+        if array.contains(&HANG_XHCI_USAGE) && array.iter().any(|&u| u != 0 && u != HANG_XHCI_USAGE) {
+            self.drill.hang_at = Some(clock().saturating_add(1_000_000_000));
         }
         if array.contains(&HANG_USAGE) {
             println!("usbkbd: hanging, as the test asks");
@@ -389,8 +477,21 @@ fn run(interface: u8) -> Result<(), Stop> {
     // repeated reports then say nothing new.
     session.control(Setup::set_idle(interface, 0)).map_err(gone)?;
     // What an earlier driver left down in the console is up.
-    send(&[RESET]).map_err(|_| Stop::Failed("the console does not answer"))?;
-    let mut served = Served { session, keys: Keyboard::new(), interface, caps: false, lit: false, lamps: None };
+    let said = send(&[RESET]).map_err(|_| Stop::Failed("the console does not answer"))?;
+    let caps = said.unwrap_or(false);
+    let mut served = Served {
+        session,
+        keys: Keyboard::new(),
+        interface,
+        caps,
+        // Whatever the lamps show, they are set: the lock is the console's and
+        // outlives a keyboard.
+        lit: !caps,
+        lamps: None,
+        #[cfg(feature = "usb-crash-test")]
+        drill: Drill::default(),
+    };
+    served.light().map_err(|_| Stop::Failed("the keyboard left as it was set up"))?;
     report(READY);
     let Err(Over) = served.serve();
     let codes = served.keys.release_all();

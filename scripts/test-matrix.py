@@ -2662,7 +2662,7 @@ def run_usb_keyboard(machine, name, log, timeout):
             type_text("Hello, World!\n")
             typed("Hello, World!")
             if crash:
-                usb_keyboard_crash(monitor, type_text, demo, typed, until, seen)
+                usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
             else:
                 # A held key repeats, and stops when it is up.
                 demo()
@@ -2739,6 +2739,20 @@ def run_usb_keyboard(machine, name, log, timeout):
                 # (The firmware's own settings come before.)
                 if lamps[-2:] != [3, 1]:
                     problems.append(f"the lamps were set to {lamps}")
+                # A keyboard put in while caps lock is on is lit as it starts.
+                monitor.command("sendkey caps_lock 20")
+                time.sleep(0.5)
+                monitor.command("device_del k4")
+                until(KBD_LEFT, 2)
+                monitor.command(f"device_add usb-kbd,id=k6,bus=usb.0,port=2,pcap={capture}6")
+                until(KBD_TYPES, 3)
+                time.sleep(1)
+                # Its capture is written out as it goes.
+                monitor.command("device_del k6")
+                until(KBD_LEFT, 3)
+                lamps = usb_reports(f"{capture}6")[1]
+                if lamps != [3]:
+                    problems.append(f"a keyboard put in under caps lock had its lamps set to {lamps}")
                 time.sleep(1.5)
             text = whole()
             faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
@@ -2754,9 +2768,10 @@ def run_usb_keyboard(machine, name, log, timeout):
     return log_text(log), problems
 
 
-def usb_keyboard_crash(monitor, type_text, demo, typed, until, seen):
-    """`usbkbd` ended, hung and ended until its port is turned off, in the
-    kernel where F12 ends it and F11 hangs it."""
+def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems):
+    """`usbkbd` ended, hung and ended until its port is turned off, then a
+    release lost and `xhci` hung with a key down, in the kernel where keys ask
+    for each (`usbkbd`'s test hooks)."""
     again = r"root: usb: typing again \d+ ms after the failure was noticed$"
     # Ended with shift down: what follows is not shifted.
     demo()
@@ -2792,6 +2807,33 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, seen):
     demo()
     type_text("ok\n")
     typed("ok")
+    # The report that releases j is lost: j types no more, and the next report
+    # says that it is up.
+    demo()
+    monitor.command("sendkey f8 20")
+    monitor.command("sendkey j 1500")
+    until(r"usbkbd: a report is lost, as the test asks$")
+    time.sleep(0.5)
+    before = output().count("j")
+    time.sleep(1.5)
+    if not before or output().count("j") != before:
+        problems.append("a key whose release was lost went on repeating")
+    type_text(".\n")
+    typed(r"j+\.")
+    # `xhci` hangs with j down and repeating. No report can say that it is up,
+    # so it repeats no more, long before the root task notices.
+    demo()
+    released_at = time.monotonic() + 13
+    monitor.command("sendkey f7-j 3000")
+    until(r"xhci: hanging, as the test asks$")
+    until(r"root: usb: xhci stopped answering; starting it again$")
+    since = output().split("xhci: hanging, as the test asks")[1].split("xhci stopped answering")[0]
+    if since.count("j") > 3:
+        problems.append(f"a key repeated {since.count('j')} times while xhci hung")
+    until(KBD_TYPES, types + 2)
+    time.sleep(max(0, released_at - time.monotonic()))
+    type_text(".\n")
+    typed(r"j+\.")
 
 
 def usb_machine(name, model, note, remap=True):

@@ -131,6 +131,18 @@ fn a_held_key_repeats_until_it_is_up() {
 }
 
 #[test]
+fn a_stopped_repeat_keeps_the_key_and_the_next_report_corrects_it() {
+    let mut keyboard = Keyboard::new();
+    after(&mut keyboard, 0, &[A]);
+    keyboard.stop_repeat();
+    assert_eq!(keyboard.next_repeat(), None);
+    assert!(keyboard.tick(u64::MAX).as_bytes().is_empty());
+    // Still held: its release is said, though its own report was lost.
+    assert_eq!(after(&mut keyboard, 0, &[B]), [0x9e, 0x30]);
+    assert!(keyboard.next_repeat().is_some());
+}
+
+#[test]
 fn a_lock_key_and_a_modifier_do_not_repeat() {
     let mut k = Keyboard::new();
     let _ = k.report(&report(0, &[A]), 0);

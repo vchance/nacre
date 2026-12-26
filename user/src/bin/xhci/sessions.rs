@@ -102,11 +102,20 @@ pub struct Sessions {
     /// The DMA space, and the notification the unmap notices go to.
     space: u64,
     note: u64,
+    /// A class driver of the restart test asked for a hang.
+    #[cfg(feature = "usb-crash-test")]
+    pub hang: bool,
 }
 
 impl Sessions {
     pub fn new(space: u64, note: u64) -> Sessions {
-        Sessions { places: [const { None }; SESSIONS], space, note }
+        Sessions {
+            places: [const { None }; SESSIONS],
+            space,
+            note,
+            #[cfg(feature = "usb-crash-test")]
+            hang: false,
+        }
     }
 
     /// The place bound to `badge`.
@@ -351,6 +360,10 @@ impl Sessions {
                 match open.server.try_receive() {
                     Ok(Some(d)) => {
                         took = true;
+                        #[cfg(feature = "usb-crash-test")]
+                        if d.opcode == link::HANG_NOW {
+                            self.hang = true;
+                        }
                         request(bus, hw, open, d);
                     }
                     Ok(None) => break,

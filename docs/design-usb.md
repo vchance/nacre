@@ -785,7 +785,10 @@ the number the list prints; a hub's port is refused. `usb=off` leaves the
 controller alone. `usbkbd` alone holds the console capability badged for
 `KEYS` (`docs/terminal.md`), send only; the root task keeps the original and
 releases all keys whenever a driver is gone. The layout is US, the only one
-the console has. A named port trusts whatever is plugged into it.
+the console has. A named port trusts whatever is plugged into it. The port
+number is one of the first confined controller, the only one taken. The root
+task supervises from its one thread: in this kernel it has nothing else to
+serve. A thread of its own is due once sticks and the shell share a kernel.
 - **The laptop** is a stage of its own (10.2), after U8 and after G0 to G3 of the other note: about 200 + 100
   lines, and the owner's time at the machine.
 - Left by U4 for later: only the first confined controller is taken (the laptop's stage).

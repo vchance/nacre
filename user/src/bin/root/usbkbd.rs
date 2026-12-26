@@ -178,7 +178,7 @@ impl KeyboardPort {
             if let Some(record) = self.wanted(records)
                 && now >= self.bind_at
             {
-                self.start(boot, xhci, &record, changed, bit)?;
+                return self.start(boot, xhci, &record, changed, bit);
             }
             return Ok(false);
         }
@@ -321,7 +321,7 @@ impl KeyboardPort {
         record: &Record,
         changed: u64,
         bit: u64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         self.badge += 1;
         let badge = self.badge;
         self.connection = record.connection;
@@ -335,13 +335,16 @@ impl KeyboardPort {
                 .ok_or("xhci named a place there is not")?,
             GONE => {
                 self.bind_at = clock().saturating_add(AGAIN_NS);
-                return Ok(());
+                return Ok(false);
             }
             FULL | BIND_AGAIN => {
                 self.later();
-                return Ok(());
+                return Ok(false);
             }
-            _ => return Err("xhci refused the BIND of the keyboard"),
+            _ => {
+                println!("root: usb: port {}: xhci refused the BIND of the keyboard", self.port);
+                return self.failed(xhci);
+            }
         };
         let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
         let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
@@ -363,7 +366,8 @@ impl KeyboardPort {
         let Some((domain, budget)) = started else {
             delete(report).map_err(|_| "could not delete")?;
             self.unbind(xhci, badge)?;
-            return Err("usbkbd did not start");
+            println!("root: usb: port {}: usbkbd did not start", self.port);
+            return self.failed(xhci);
         };
         let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
         domain_notify(domain, changed, bit).map_err(|_| "could not ask to be told of usbkbd's end")?;
@@ -375,7 +379,7 @@ impl KeyboardPort {
             badge,
             starting: Some((report, answer, clock().saturating_add(START_NS))),
         });
-        Ok(())
+        Ok(false)
     }
 
     /// Unbinds `badge` and waits until the controller is done with the session.

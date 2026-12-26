@@ -227,6 +227,13 @@ impl Keyboard {
         codes
     }
 
+    /// Nothing repeats until a key is pressed again. For when the keyboard's
+    /// reports are not all arriving, so that a key may be up unsaid. What is
+    /// held stays held, for the next report to correct.
+    pub fn stop_repeat(&mut self) {
+        self.repeat = None;
+    }
+
     /// The releases of everything held: the keyboard is gone.
     pub fn release_all(&mut self) -> Codes {
         self.report(&[0; REPORT_BYTES], 0)

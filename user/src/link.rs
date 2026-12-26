@@ -409,6 +409,12 @@ pub mod usb {
     pub const CANCEL: u32 = 4;
     pub const CLEAR: u32 = 5;
     pub const DONE: u32 = 6;
+    /// Not a request: `xhci` answers an opcode it does not know at once, with
+    /// `REFUSED` and without touching the device. A class driver asks it to
+    /// learn that `xhci` still serves its ring.
+    pub const PING: u32 = 8;
+    /// Restart test, built with `usb-crash-test`: `xhci` does nothing more.
+    pub const HANG_NOW: u32 = 9;
     /// The device left or the session ended. Nothing follows.
     pub const GONE_NOW: u32 = 7;
 

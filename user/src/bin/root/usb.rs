@@ -122,6 +122,10 @@ pub fn run(boot: &Boot, control: u64, console: Option<u64>) -> Result<(), &'stat
             println!("root: usb: {}", refused.sentence());
             None
         }
+        (Ok(Some(_)), None) => {
+            println!("root: usb: usb-keyboard= is given, but there is no shell here to type into");
+            None
+        }
         _ => None,
     };
     // The function and its BAR stay with the root task for the whole boot
