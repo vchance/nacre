@@ -144,7 +144,7 @@ nothing.
 |---|---|---|
 | 5 to 9 (2009 to 2015) | No capability. Registers of its own do the like: a peer-decode register in the chipset's memory block, and a check of the bus number in each port | Linux [5] |
 | 100, 200, and the mobile parts of that time | There, **laid out wrongly**: the control register is at offset 8, not 6 | Linux, citing Intel's errata [5] |
-| 300 and later | As the standard says. Linux lists no exception for them [5]; read by us only for the 500 series [2] | |
+| 300 and later | Where the standard puts it. Linux lists no exception for them [5]; read by us only for the 500 series [2]. The 300 and 400 series offer no Upstream Forwarding (found in review) | |
 
 In the 500 series the capability's own header is written **by the firmware**: "For
 systems that support ACS ... BIOS should write a 000Dh to this register else it should
@@ -544,9 +544,11 @@ P3 needs no decision now. When its turn comes: is a machine with such ports at h
 - That bus mastering off at a port stops requests *before* the peer comparison. The
   datasheet says how they are handled [2], not in what order.
 - That ports of other makers and years have no registers in memory beyond their BARs.
-- The ACS of the 300, 400, 600 series and later was not read in a datasheet; it is
-  inferred from Linux's having no exception. A summary of one listing with ports
-  `1c.0`, `1c.2`, `1c.4`, `1d.0` in groups of their own was seen, the listing not.
+- Where the ACS registers of the 300, 400, 600 series and later are was not read by
+  us in a datasheet; it is inferred from Linux's having no exception. A summary of one
+  listing with ports `1c.0`, `1c.2`, `1c.4`, `1d.0` in groups of their own was seen,
+  the listing not. That the 100 to 400 series offer no Upstream Forwarding is from the
+  review.
 - Why `00:1c.0` of the laptop lacks ACS; whether `00:1c.7`'s slot is hot-plug capable;
   whether `00:1c.0` takes "bus mastering off".
 - All of 5.2. Everything marked "from memory". The current PCI Express text was not
