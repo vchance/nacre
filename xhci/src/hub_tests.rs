@@ -752,3 +752,86 @@ fn a_usb_3_port_with_an_inactive_link_gets_a_warm_reset() {
     }
     assert!(rig.off("5.1"), "{:?}", rig.events);
 }
+
+/// A change that says nothing has happened to a device in use does not take
+/// it: suspend and over-current leave it, a reset lists it anew.
+#[test]
+fn a_change_on_the_port_of_a_device_in_use() {
+    for (bit, anew) in [(1 << 2, false), (1 << 3, false), (1 << 4, true)] {
+        let mut rig = rig();
+        rig.fake
+            .attach(HS, with(hub(1, 4), vec![(1, stick_full())]));
+        rig.run(4 * SEC);
+        let was = rig.there("1.1");
+        rig.inside("1").ports[0].change |= bit;
+        rig.run(2 * SEC);
+        assert_eq!(rig.there("1.1") != was, anew, "{bit:#x}: {:?}", rig.events);
+        assert_ne!(rig.inside("1").ports[0].status & 2, 0, "{bit:#x}");
+        rig.reads("1.1", 0);
+        assert!(!rig.off("1.1"), "{bit:#x}");
+    }
+}
+
+/// Ends a warm reset the fake left under way.
+fn end_warm_reset(rig: &mut Rig) {
+    let hub = rig.inside("5");
+    hub.inactive_on_reset = false;
+    let port = &mut hub.ports[0];
+    port.status = port.status & !(0xf << 5) & !(1 << 4) | 2;
+    port.change |= 1 << 5;
+    let device = port.device.as_mut().unwrap();
+    device.reset();
+    device.fresh = true;
+}
+
+/// While a warm reset runs, the link still inactive is not another failure.
+#[test]
+fn a_warm_reset_that_takes_time_is_one_failure() {
+    let mut rig = rig();
+    let mut h = with(hub(4, 4), vec![(1, stick_super())]);
+    h.hub.as_mut().unwrap().warm_waits = true;
+    rig.fake.attach(SS, h);
+    rig.run(2 * SEC);
+    rig.there("5.1");
+    let port = &mut rig.inside("5").ports[0];
+    port.status = port.status & !(1 << 1) | 6 << 5;
+    port.change |= 1 << 6;
+    rig.run(100 * MS);
+    for _ in 0..8 {
+        assert_ne!(rig.inside("5").ports[0].status & 1 << 4, 0);
+        rig.inside("5").ports[0].change |= 1 << 6;
+        rig.run(50 * MS);
+    }
+    end_warm_reset(&mut rig);
+    rig.run(2 * SEC);
+    assert!(!rig.off("5.1"), "{:?}", rig.events);
+    rig.there("5.1");
+}
+
+/// The same when it is the enumeration's own reset that leaves the link so.
+#[test]
+fn a_link_that_goes_inactive_during_a_reset() {
+    let mut rig = rig();
+    let mut bad = stick_super();
+    bad.address_errors = 1;
+    let mut h = with(hub(4, 4), vec![(1, bad)]);
+    let inside = h.hub.as_mut().unwrap();
+    (inside.inactive_on_reset, inside.warm_waits) = (true, true);
+    rig.fake.attach(SS, h);
+    let mut warm = 0;
+    for _ in 0..800 {
+        rig.run(10 * MS);
+        if rig.found("5").is_some() && rig.inside("5").ports[0].status & 1 << 4 != 0 {
+            warm += 1;
+            // A second, longer than the port reset it came out of may take.
+            if warm == 100 {
+                end_warm_reset(&mut rig);
+            }
+        }
+    }
+    assert!(warm >= 100);
+    let failed = |e: &BusEvent| matches!(e, BusEvent::Failed { .. });
+    assert!(!rig.events.iter().any(failed), "{:?}", rig.events);
+    assert!(!rig.off("5.1"), "{:?}", rig.events);
+    rig.there("5.1");
+}

@@ -137,6 +137,8 @@ So nothing that firmware left in the controller can reach memory. This is the or
   endpoint of a low- or full-speed device behind a high-speed hub, the hub's translator may still hold the
   failed transaction, and the endpoint may stay stuck until the hub is taken out. Sending it needs the address
   the controller gave the device and a request of the hub from each of the two recovery paths.
+- **A hub that is just being started again counts as not there**: with all 64 places taken, one of its ports
+  that is off could be given to another hub in that moment.
 - **Ports turned off behind hubs, other than the keyboard's, are forgotten when `xhci` is started again**: the
   root task keeps the controller's ports and the keyboard's place.
 

@@ -862,6 +862,14 @@ impl Bus<'_> {
             }
         }
         if hub_super && status.inactive() {
+            // A reset of ours that left the link so is over.
+            if let Some(hub) = &mut self.store.devices[device].hub {
+                hub.resetting &= !bit;
+            }
+            // The warm reset is under way: nothing new to count.
+            if status.resetting() {
+                return;
+            }
             // Only a warm reset leaves this link state (`USB3` 10.2); what
             // was there is gone, and comes back as new. Each counts, so that
             // a link that keeps falling is turned off.
@@ -908,7 +916,17 @@ impl Bus<'_> {
         // A USB 2 port that is enabled without a reset being waited for, and
         // is not one that was: a reset that ended after it was given up. The
         // device is at the default address, so the port is disabled again.
-        if !hub.super_speed && status.enabled() && !asked && !self.store.ports[place].enabled {
+        // A device that is listed, or being listed, was enabled by a reset
+        // that was waited for, whatever changes its port shows.
+        let live = self.store.devices.iter().any(|d| {
+            matches!(d.life, Life::Ready | Life::Enumerating) && usize::from(d.place) == place
+        });
+        if !hub.super_speed
+            && status.enabled()
+            && !asked
+            && !live
+            && !self.store.ports[place].enabled
+        {
             self.hub_disable(place);
             return;
         }
