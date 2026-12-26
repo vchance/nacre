@@ -523,7 +523,10 @@ fn start_root(scheduler: &Scheduler) {
     });
     // After the boot objects, which took their frames from the pool.
     let budget = scheduler.create(nacre_core::scheduler::root_budget(frames::free_count()));
-    if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities, budget.id()) {
+    // A USB kernel's root task has no slot to spare for the page of an options
+    // file that is not there: the empty entry is last, and is not given.
+    let given = if cfg!(feature = "usb") { IMAGE_SLOTS + count } else { capabilities.len() };
+    if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities[..given], budget.id()) {
         let _ = writeln!(arch::Console, "[kernel] could not start root: {error}");
     }
     for handle in handles {
