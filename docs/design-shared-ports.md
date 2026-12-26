@@ -110,7 +110,7 @@ Two things follow.
 - Shared bandwidth, a hung block that takes all ports with it, timing.
 - **I/O requests are not redirected.** ACS redirects memory requests, not I/O requests,
   so a redirecting port may still pass a device's I/O request to the I/O window of a
-  sibling **(from memory)**. A hostile driver cannot make a device send one; a hostile
+  sibling (Intel's ACS text [9]). A hostile driver cannot make an ordinary PCIe endpoint send one; a hostile
   device could.
 
 ### 2.4 What today's rule asks of a lone port
@@ -190,8 +190,9 @@ since `rule::isolate` is what the kernel calls.
 The IDs were confirmed from Intel's documents [9] in the review of this branch, `9d1b`
 (port 12, `00:1d.3`) among them, which the PCI ID database does not list. The layout is
 Intel's erratum (23 of the 100 series, 22 of the 7th generation) and Linux's quirk [5].
+The 200 series datasheet documents it too (335193, 13.1.48 and 13.1.49).
 **Not found:** the specification update of the 200 series, and volume 2 of the 6th
-generation mobile datasheet, so the layout of those is inferred. The 300 series stays
+generation mobile datasheet, so the layout of those mobile parts is inferred. The 300 series stays
 out: Linux added it to the quirk and took it out again.
 
 Before anything is written at offset 8, the registers must look the part: room for
@@ -255,8 +256,12 @@ found in review): asking for it refuses all of them. It concerns only a request 
 target lies behind the **same** port it came in by. Behind the port of a function handed
 out here there is that one function: a second one, also above function 7, and a switch
 are refused (row 2), at boot, at the claim and at the attach. So there is no such target
-but the function itself. **Wherever more than one function or a switch behind one port
-is ever handed out, the bit has to be asked for again.** Where it is offered it is
+but the function itself. **Before two functions that
+both answer, or anything behind a switch, are handed out behind one port, the bit has to
+be asked for again.** One function of a card whose others are held off
+(`design-shared-groups.md`) needs none: the others answer nothing. A sibling port
+without the bit does not matter either, as nothing behind it is handed out unless it
+passes these rules itself. Where it is offered it is
 turned on, and checked.
 
 **Bus numbers that overlap** (found in review): the walk follows two ports on a root bus
@@ -546,7 +551,7 @@ can enforce the ground for it; critical functions stay protected.
 | 1 | May two drivers work behind sibling ports at once, one of them a disk's, on the word of the ports' ACS registers? | **Yes, only if the ports really keep them apart**: full ACS on both, set, read back, and checked at each claim and attach. "Full" is what row 4 says |
 | 2 | A **lone** port without ACS: allowed today with no word said (2.4) | **Stays allowed, with a printed line** (6.4). It is the one place left where a card might reach a disk |
 | 3 | Hot-plug capable slots | **As today**: refused unless named. This may cancel part of the gain of 4 |
-| 4 | Must a shared port offer Upstream Forwarding, which Intel does not before the 500 series? | **No** (2026-12-25). SV, TB, RR and CR are required, UF is turned on where it is offered, and it is **still required wherever more than one function or a switch is behind the port** (4.1) |
+| 4 | Must a shared port offer Upstream Forwarding, which Intel does not before the 500 series? | **No** (2026-12-25). SV, TB, RR and CR are required, UF is turned on where it is offered, and it is **required before two functions that both answer, or anything behind a switch, are ever handed out behind one port** (4.1); neither is today |
 
 P3 needs no decision now. When its turn comes: is a machine with such ports at hand?
 
@@ -556,8 +561,9 @@ P3 needs no decision now. When its turn comes: is a machine with such ports at h
 - That bus mastering off at a port stops requests *before* the peer comparison. The
   datasheet says how they are handled [2], not in what order.
 - That ports of other makers and years have no registers in memory beyond their BARs.
-- Where the ACS registers of the 300, 400, 600 series and later are was not read by
-  us in a datasheet; it is inferred from Linux's having no exception. A summary of one
+- Where the ACS registers of the series after the 700 are. Those of the 300 and 400
+  (one dword at `144h`, default `0fh`) and of the 600 and 700 (`224h` and `226h`,
+  default `1fh`) were read in Intel's datasheets in the review [9]. A summary of one
   listing with ports `1c.0`, `1c.2`, `1c.4`, `1d.0` in groups of their own was seen,
   the listing not. That the 100 to 400 series offer no Upstream Forwarding is from the
   review.
@@ -593,4 +599,5 @@ Read 2026-12-25.
 9. Read in the review of this branch, for the 100 and 200 series: Intel documents 332690
    and 332691 (100 series, erratum 23), the 200 series datasheet volume 1 and 335193
    (volume 2), 332995 (6th generation), 334658, 334659 and 334660-009 (7th generation,
-   erratum 22); and Linux `drivers/pci/quirks.c`.
+   erratum 22); volume 2 of the 300 series datasheet, 620855 (400 series) and 680836
+   (600 and 700 series); and Linux `drivers/pci/quirks.c`.

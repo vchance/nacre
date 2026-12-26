@@ -791,6 +791,13 @@ fn a_bus_two_bridges_claim_is_not_handed_out_behind_a_lone_port() {
         assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), Verdict::Refused(Reason::BehindBridge), "{secondary}..{subordinate}");
         assert!(buses(&tree, &dmar, 0).is_empty());
     }
+    // Nor if the other bridge is itself below a port.
+    let mut s = one_port(ACS_ALL);
+    s.root_port(at(0, 0x1e, 0), 2, ACS_ALL, false);
+    s.root_port(at(2, 0, 0), 3, ACS_ALL, false);
+    s.set(at(2, 0, 0), 0x18, 4 << 16 | 1 << 8);
+    let tree = walk(&s, 255);
+    assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), Verdict::Refused(Reason::BehindBridge));
     // Ranges apart from it are no matter.
     let mut s = one_port(ACS_ALL);
     s.root_port(at(0, 0x1e, 0), 2, ACS_ALL, false);
