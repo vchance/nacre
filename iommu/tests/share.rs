@@ -380,7 +380,6 @@ fn a_member_that_cannot_be_read_refuses_the_group() {
     };
     assert_eq!(answer(&express_pair()), SHARED);
     let unreadable = unsafe_(Unsafe::Unreadable(f(1)));
-    type Change = fn(&mut Space);
     let changes: &[(&str, Change)] = &[
         ("vendor 0", |s| s.set(f(1), 0, 0x0100_0000)),
         ("vendor 1", |s| s.set(f(1), 0, 0xffff_0001)),
@@ -859,7 +858,9 @@ fn every_switch_must_read_back_off() {
 // ---- Claim and attach -------------------------------------------------------
 
 /// What can happen to a group between boot, claim and attach.
-fn changes() -> Vec<(&'static str, fn(&mut Space))> {
+type Change = fn(&mut Space);
+
+fn changes() -> Vec<(&'static str, Change)> {
     vec![
         ("a function appears", |s| s.endpoint(f(5), (0x8086, 9), NET, false)),
         ("a function appears that is not ready", |s| s.set(f(5), 0, 0xffff_0001)),
