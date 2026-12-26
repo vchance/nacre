@@ -603,17 +603,33 @@ over and logged; the device is refused if none is left.
 **`usbnic/` as built** (the first half of U10; no program yet). Recognising a function and choosing the
 configuration are `usb/`'s (`bind::function`, `bind::choose`), which `xhci` already uses. The new crate has the
 MAC string, the notifications, ECM framing, NCM blocks and an adapter's start, stop and recovery over a trait for
-control requests. NCM blocks are 16-bit only, which every NCM function has (NCM 1.0 section 3.5), and at most
-16 KiB each way; the MTU is 1500. The link is up until a notification says otherwise, so that an adapter that
-sends none can be used **(unverified: QEMU's `usb-net` in ECM mode is such a one)**. The packet filter is directed
-and broadcast; a device that stalls it goes on. A data interface with one setting is never selected. More than 3
-recoveries in 60 s, or one that fails, ends the adapter.
+control requests.
+
+- NCM blocks are 16-bit only, which every NCM function has (NCM 1.0 section 3.5), and at most 16 KiB each way.
+  The device's divisor, remainder and table alignment are honoured (3.3.4); only what the document does not allow
+  is replaced. An adapter under which no full frame fits a block is refused.
+- The MTU is 1500. An adapter whose `wMaxSegmentSize` is under 1514 is refused. An NCM function that takes
+  `SetMaxDatagramSize` is told 1514, with the data interface in setting 0 (7.2); a stall is passed over.
+- The link is up until a notification says otherwise, so that an adapter that sends none can be used
+  **(unverified: QEMU's `usb-net` in ECM mode is such a one)**. Only a change of link or speed is reported.
+- The packet filter is directed and broadcast; a device that stalls it goes on. A data interface with one setting
+  is never selected.
+- A recovery has 5 s for all its requests. More than 3, each less than 60 s after the end of the one before, or
+  one that fails, end the adapter.
+- A received transfer's frames are taken one at a time (`Inbound::next`), so that each can wait for a buffer. A
+  receive that was cancelled or timed out part way is told to the adapter (`receive_cut`), which under ECM drops
+  the rest of that frame.
 
 **`usbnet`, to be written.** It is bound only on the port in `usb-net=` (5.2, unchanged).
 
+- **Who binds and starts it.** `BIND` is an unbadged call, which only the root task's USB supervisor can make;
+  `netroot`, the network's supervisor beside the shell, has no capability for it and should get none, since the
+  same capability turns ports off. So the USB supervisor binds, and passes `netsup` the badged endpoint, the
+  doorbell and the port's state through a call that is not built; `netsup` starts `usbnet` with them.
 - **Start.** Its argument is the interface; the configuration value and the speed come with `ATTACH`.
   `Adapter::start` reads the descriptors and the MAC string through `CONTROL`, sets NCM's parameters and selects the
-  data interface's setting.
+  data interface's setting. `usbnet` reports ready only after it, within one time limit for the whole start; only
+  then is `net` started, or told of the new driver.
 - **Endpoints.** Bulk IN and bulk OUT of the data interface; interrupt IN of the communications interface, if
   there is one.
 - **Pool 0** (the device writes it): 7 receive slots of 16 KiB (NCM) or 2 KiB (ECM), 4 KiB for control data,
@@ -621,18 +637,41 @@ recoveries in 60 s, or one that fails, ends the adapter.
   copied. A completed transfer is copied into the program's own memory before it is read (5.4).
 - **Pool 1** (the device reads it): 4 send slots of 16 KiB and the control data. `Adapter::send` writes straight
   into a slot. ECM keeps at most 3 in flight, each with its packet of no bytes where one is needed, so that the
-  session's 16 requests are not passed.
+  session's 16 requests are not passed. That is at most 14 receives, sends and the interrupt transfer in flight.
 - **Frame ring to `net`**: `vnet`'s protocol, served as `user/src/netserve.rs` does. `ATTACH` is answered once the
-  adapter has started, with its MAC. A received frame is copied into a buffer `net` posted (`RX_DONE`); with none
-  posted it waits, and its slot is not posted again, so a slow `net` makes the adapter drop. A frame to send is
-  copied out of `net`'s pool once, and answered `TX_DONE` when it is in a slot. `LINK` follows the notifications.
-  The speed is only logged.
+  adapter has started, with its MAC. When `net` has posted a buffer, the next frame is taken (`Inbound::next`)
+  and copied into it (`RX_DONE`); with none posted it waits, and its slot is not posted again, so a slow `net`
+  makes the adapter drop. A frame to send is copied out of `net`'s pool once, and answered `TX_DONE` when it is in
+  a slot. `LINK` follows the notifications. The speed is only logged.
+- **Log.** What a device can repeat at will is limited: the lines about its link and speed, and about bad blocks
+  (which are counted), are at most a few a minute.
+- **Time-outs and cancels** (`TIMEOUT`, `CANCELLED`) are not errors and call no recovery: `receive_cut` is called
+  with the bytes moved, for each in the order they were posted, and the receive is posted again.
 - **Errors.** A stalled, babbled or failed transfer: cancel both bulk endpoints and the interrupt endpoint, then
-  `Adapter::recover`, then post again. A bad NCM block is counted and logged, no more.
-- **Pulled.** `GONE` from the ring: `Adapter::removed`, `LINK` down to `net`, and `usbnet` ends. Frames on the way
-  are lost, as on a wire. Root treats it as `vnet` ending (`docs/restart-n6.md`): `net` is ended too, its clients
-  get `GONE`, and both start again when an adapter is on the named port. It does not count against the restart
-  limit. Sending `GONE` to `net` would retire the device for good, so it is not sent.
+  `Adapter::recover`, then post again. The cancels go one after another, each after the answer to the one before:
+  a `CANCEL` is a request too, and 14 of the 16 may be in flight. A bad NCM block is counted, no more.
+
+**When the adapter is pulled, or `usbnet` fails.** Treating it as `vnet` ending is wrong for the code as it is:
+rewiring is on by default (`docs/restart-w1.md`), so `net` keeps running, detached; every death of the driver is
+counted, and without an adapter the failed starts would use up the limit and end the network for good; and with no
+adapter at boot nothing would try again. So:
+
+- `netsup` needs a state "no adapter", outside the restart policy: nothing is started and nothing counted while
+  it lasts.
+- **Pulled or failed is decided by root**, from `Record.connection` of the named port, as `usbsupervise` does for
+  a stick: the record gone, or another connection, is pulled; the same connection still listed is a failure of
+  `usbnet`, and counted. Neither `GONE` from the ring nor `usbnet`'s word decides it.
+- Pulled: `usbnet` calls `Adapter::removed` and ends; root unbinds; `net` stays, detached, and `netsup` tells it
+  the link is down (a call of root's to `net` that is not built). Frames on the way are lost, as on a wire.
+- An adapter on the named port again: start `usbnet`, and when it is ready send `net` `REATTACH`. With the same
+  MAC it is rewired; with another, `net` answers `Gone` and the cascade runs. The link that was down and comes up
+  starts DHCP again.
+- With no adapter at boot, the state is the same, and `net` is first started when there is one.
+- `net` is never sent `GONE`, which would retire the device for good.
+
+**The port.** `usb-net=` names one of the controller's ports. An adapter that comes up at the other speed is on
+the connector's other port number: it is only listed, and the log is to say so. A port behind a hub does not fit
+the 8 bits that carry the port to `xhci`, so such a path is not taken.
 
 **What is still missing under it:**
 
@@ -642,9 +681,10 @@ recoveries in 60 s, or one that fails, ends the adapter.
   on the same interface, and `GET_CONFIGURATION` is not allowed). The rest `usbnet` reads from the descriptors.
 - Choosing a configuration, `SET_INTERFACE` and an interrupt endpoint are there. An interrupt and two bulk
   endpoints in one session, and a transfer of no bytes out, were never run **(unverified)**.
-- A receive has a time limit of at most 30 s. When one is late, `xhci` stops the endpoint and answers the others
-  posted on it "cancelled", so on a quiet link every 30 s all of them are posted again, and a block arriving just
-  then is lost. No limit for `IN` would be better.
+- A receive has to wait without a time limit: `user/src/bin/xhci/sessions.rs` (545 to 553) is to let a limit of 0
+  mean none for `IN`. Today a limit is at most 30 s, and a late receive makes `xhci` stop the endpoint and answer
+  the others "cancelled", so on a quiet link all of them would be posted again every 30 s, and a block arriving
+  just then is lost.
 - Pools are 128 KiB each way, not the 256 KiB of 6.2; the slots above fit. `usbnet` takes one of 3 sessions.
 
 **Keyboard**: HID boot protocol only: 8-byte reports, no report descriptor parser. `usbkbd` compares two

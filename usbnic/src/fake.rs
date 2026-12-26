@@ -113,6 +113,8 @@ pub struct Fake {
     /// Requests still answered before the device leaves.
     pub leaves_after: Option<usize>,
     pub now: u64,
+    /// Time each request and clearing takes.
+    pub slow: u64,
 }
 
 pub const CLEAR: u8 = 0xfe;
@@ -133,11 +135,16 @@ impl Fake {
             fails: Vec::new(),
             leaves_after: None,
             now: 0,
+            slow: 1_000_000,
         }
     }
 
-    fn step(&mut self) -> Result<(), PipeError> {
-        self.now += 1_000_000;
+    fn step(&mut self, timeout_ns: u64) -> Result<(), PipeError> {
+        assert!(timeout_ns > 0 && timeout_ns <= crate::CONTROL_PATIENCE_NS);
+        self.now += self.slow.min(timeout_ns);
+        if self.slow > timeout_ns {
+            return Err(PipeError::Timeout);
+        }
         match &mut self.leaves_after {
             Some(0) => Err(PipeError::Gone),
             Some(n) => {
@@ -160,9 +167,8 @@ impl Fake {
 
 impl Pipe for Fake {
     fn control(&mut self, setup: Setup, data: &mut [u8], timeout_ns: u64) -> Result<usize, PipeError> {
-        assert!(timeout_ns > 0);
         assert_eq!(usize::from(setup.length), data.len(), "{setup:?}");
-        self.step()?;
+        self.step(timeout_ns)?;
         let answer = |data: &mut [u8], from: &[u8]| {
             let n = data.len().min(from.len());
             data[..n].copy_from_slice(&from[..n]);
@@ -191,8 +197,8 @@ impl Pipe for Fake {
         })
     }
 
-    fn clear_halt(&mut self, endpoint: u8, _: u64) -> Result<(), PipeError> {
-        self.step()?;
+    fn clear_halt(&mut self, endpoint: u8, timeout_ns: u64) -> Result<(), PipeError> {
+        self.step(timeout_ns)?;
         self.log.push((CLEAR, 0, u16::from(endpoint), Vec::new()));
         self.failure(CLEAR)
     }

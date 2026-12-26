@@ -22,10 +22,11 @@
 //! | The device says | What is done |
 //! |---|---|
 //! | A block length, an index, a datagram length | used only after it was checked against the bytes that arrived; no sum can wrap |
-//! | A chain of datagram pointer tables | at most [`ncm::NDPS_MAX`] tables, whose lengths together are at most the block's, so a chain that loops ends |
+//! | A chain of datagram pointer tables | their lengths together are at most the block's, so a chain that loops ends |
 //! | Datagrams that overlap | at most [`ncm::DATAGRAMS_MAX`] of them, whose lengths together are at most the block's |
 //! | A frame of the wrong length | dropped and counted; it is never cut short |
-//! | NTB parameters | sizes and alignments are limited, or replaced by the plainest ones; too small to hold a frame, and the adapter is refused |
+//! | NTB parameters | alignments the document allows are honoured, others replaced by the plainest; if no full frame fits so, the adapter is refused |
+//! | A largest segment under 1514 | the adapter is refused |
 //! | A MAC address | twelve hex digits, not all zero, not a group address |
 //! | A notification | read only at its stated length, which is 0 or 8 |
 //!
@@ -59,8 +60,8 @@ mod fake;
 mod tests;
 
 pub use adapter::{
-    Adapter, CONTROL_PATIENCE_NS, Error, Info, Pipe, PipeError, Received, Target, Transfer,
-    RECOVERIES_MAX, RECOVERY_WINDOW_NS,
+    Adapter, CONTROL_PATIENCE_NS, Error, Inbound, Info, Pipe, PipeError, Target, Transfer,
+    RECOVERIES_MAX, RECOVERY_NS, RECOVERY_WINDOW_NS,
 };
 
 /// The largest payload of a frame.

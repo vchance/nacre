@@ -5,10 +5,10 @@ use nacre_usb::CONFIGURATION_MAX;
 use nacre_usb::bind::Kind;
 use nacre_usb::request::{Setup, class, standard};
 
-use crate::fake::{CLEAR, ECM, Fake, MAC, NCM, Shape, adapter_configuration, parameters};
+use crate::fake::{CLEAR, ECM, Fake, MAC, NCM, Shape, parameters};
 use crate::ncm::{self, Builder, Fault, Parameters, Push, datagrams};
 use crate::notify::{Event, Reader};
-use crate::{Adapter, Error, FRAME_MAX, PipeError, RECOVERY_WINDOW_NS, Target, ecm, strings};
+use crate::{Adapter, Error, FRAME_MAX, PipeError, RECOVERY_NS, RECOVERY_WINDOW_NS, Target, ecm, strings};
 
 fn frame(length: usize, seed: u8) -> Vec<u8> {
     (0..length).map(|n| seed.wrapping_add(n as u8)).collect()
@@ -28,6 +28,17 @@ fn started(shape: Shape) -> Adapter<Fake> {
     let mut a = adapter(Fake::new(shape));
     start(&mut a).expect("starts");
     a
+}
+
+/// The frames of a transfer, and what was said of it.
+fn frames_of(a: &mut Adapter<Fake>, transfer: &[u8]) -> (Vec<Vec<u8>>, usize, Option<Fault>) {
+    let mut inbound = a.receive(transfer);
+    let mut got = Vec::new();
+    while let Some(f) = inbound.next(transfer) {
+        got.push(f.to_vec());
+    }
+    assert!(inbound.is_done());
+    (got, inbound.dropped(), inbound.fault())
 }
 
 fn codes(log: &[(u8, u16, u16, Vec<u8>)]) -> Vec<(u8, u16, u16)> {
@@ -102,11 +113,44 @@ fn a_refused_filter_is_passed_over() {
     assert!(!start(&mut a).unwrap().filtered);
 }
 
+/// Changes byte `at` of the descriptor of the adapter's configuration that
+/// starts with `head`.
+fn patch(f: &mut Fake, head: &[u8], at: usize, value: u8) {
+    let config = &mut f.configurations[1];
+    let found = config.windows(head.len()).position(|w| w == head).unwrap();
+    config[found + at] = value;
+}
+
+#[test]
+fn the_largest_datagram_is_set_where_it_can_be() {
+    // `bmNetworkCapabilities`, bit 3.
+    let capable = || {
+        let mut fake = Fake::new(NCM);
+        patch(&mut fake, &[6, 0x24, 0x1a], 5, 1 << 3);
+        fake
+    };
+    let mut a = adapter(capable());
+    assert!(start(&mut a).unwrap().sets_datagram_size);
+    let log = a.pipe().take_log();
+    let at = log.iter().position(|l| l.0 == class::SET_MAX_DATAGRAM_SIZE).unwrap();
+    assert_eq!(log[at].3, (FRAME_MAX as u16).to_le_bytes());
+    assert_eq!(codes(&log[at + 1..at + 2]), [(SET_INTERFACE, 1, 1)], "in setting 0");
+    a.recover().unwrap();
+    assert!(codes(&a.pipe().log).iter().any(|l| l.0 == class::SET_MAX_DATAGRAM_SIZE));
+    for (error, ok) in [(PipeError::Stall, true), (PipeError::Timeout, false)] {
+        let mut fake = capable();
+        fake.fails.push((class::SET_MAX_DATAGRAM_SIZE, error));
+        assert_eq!(start(&mut adapter(fake)).is_ok(), ok, "{error:?}");
+    }
+    assert!(!codes(&started(NCM).pipe().log).iter().any(|l| l.0 == class::SET_MAX_DATAGRAM_SIZE));
+}
+
 #[test]
 fn what_stops_a_start() {
     type Change = fn(&mut Fake);
-    let cases: [(Change, Error); 8] = [
+    let cases: [(Change, Error); 9] = [
         (|f| f.mac[2] = b'G', Error::Mac),
+        (|f| patch(f, &[13, 0x24, 0x0f], 8, 0xe9), Error::Segment),
         (|f| f.parameters[2] = 2, Error::Parameters),
         (|f| f.parameters.truncate(27), Error::Parameters),
         (|f| f.device[0] = 17, Error::Descriptors),
@@ -155,7 +199,7 @@ fn stop_leaves_the_data_interface_without_traffic() {
     assert_eq!(a.recover(), Err(Error::NotStarted));
     let mut out = [0; FRAME_MAX];
     assert_eq!(a.send(&mut out, [&frame(60, 0)[..]]), None);
-    assert_eq!(a.receive(&frame(60, 0), |_| panic!("stopped")).frames, 0);
+    assert!(a.receive(&frame(60, 0)).is_done());
 }
 
 #[test]
@@ -169,8 +213,10 @@ fn recovery_sets_the_adapter_up_again() {
     a.recover().unwrap();
     assert!(a.link(), "unknown again, so up");
     let log = codes(&a.pipe().log);
-    assert_eq!(log[0], (SET_INTERFACE, 0, 1));
-    assert_eq!(log[log.len() - 3..], [(CLEAR, 0, 0x82), (CLEAR, 0, 0x03), (CLEAR, 0, 0x81)]);
+    // The interrupt endpoint is cleared before the working setting is
+    // selected, the others after.
+    assert_eq!(log[..2], [(CLEAR, 0, 0x81), (SET_INTERFACE, 0, 1)]);
+    assert_eq!(log[log.len() - 2..], [(CLEAR, 0, 0x82), (CLEAR, 0, 0x03)]);
     a.send(&mut out, [&one[..]]).unwrap();
     assert_eq!(out[6..8], [0, 0], "the sequence starts again");
 }
@@ -181,14 +227,29 @@ fn recoveries_are_counted() {
     for _ in 0..3 {
         a.recover().unwrap();
     }
+    // Quiet for long enough since the last one ended: they are forgotten.
     a.pipe().now += RECOVERY_WINDOW_NS;
     for _ in 0..3 {
         a.recover().unwrap();
+        a.pipe().now += RECOVERY_WINDOW_NS - 1;
     }
+    // Not quiet since the last one, however far back the first of the three
+    // is.
     a.pipe().take_log();
     assert_eq!(a.recover(), Err(Error::Failed));
     assert!(a.pipe().log.is_empty());
     assert_eq!(a.ended(), Some(Error::Failed));
+}
+
+#[test]
+fn a_recovery_has_one_time_limit() {
+    for (shape, slow) in [(ECM, 2), (NCM, 2), (ECM, 10), (NCM, 1)] {
+        let mut a = started(shape);
+        a.pipe().slow = slow * 1_000_000_000;
+        let before = a.pipe().now;
+        assert_eq!(a.recover(), Err(Error::Failed), "{slow} s a request");
+        assert!(a.pipe().now - before <= RECOVERY_NS, "{slow}: {}", a.pipe().now - before);
+    }
 }
 
 #[test]
@@ -202,6 +263,46 @@ fn a_recovery_that_fails_ends_the_adapter() {
 }
 
 // Sending and receiving through the adapter.
+
+#[test]
+fn a_cut_ecm_receive_drops_the_rest_of_its_frame() {
+    for shape in [ECM, Shape { only_setting: true, ..ECM }] {
+        let mut a = started(shape);
+        a.receive_cut(0);
+        assert_eq!(frames_of(&mut a, &frame(490, 1)).0.len(), 1, "nothing had moved");
+        // Stopped after 1024 of 1514 bytes.
+        a.receive_cut(1024);
+        a.receive_cut(0);
+        assert_eq!(frames_of(&mut a, &frame(490, 1)), (vec![], 1, None));
+        assert_eq!(frames_of(&mut a, &frame(490, 1)).0.len(), 1);
+        // A recovery that selects no setting flushes nothing.
+        a.receive_cut(1024);
+        a.recover().unwrap();
+        assert_eq!(frames_of(&mut a, &frame(490, 1)).0.len(), usize::from(!shape.only_setting));
+    }
+}
+
+#[test]
+fn a_frame_can_wait() {
+    let mut a = started(NCM);
+    let frames = [frame(60, 1), frame(70, 2), frame(80, 3)];
+    let mut out = [0; ncm::BLOCK_MAX];
+    let length = a.send(&mut out, frames.iter().map(Vec::as_slice)).unwrap().length;
+    let mut inbound = a.receive(&out[..length]);
+    for f in &frames {
+        assert!(!inbound.is_done());
+        // Other transfers and notifications come in between.
+        assert!(!a.receive(&out[..length]).is_done());
+        assert_eq!(inbound.next(&out[..length]), Some(&f[..]));
+    }
+    assert!(inbound.is_done());
+    assert_eq!(inbound.next(&out[..length]), None);
+    // Other bytes than were given: nothing is read outside them.
+    let mut inbound = a.receive(&out[..length]);
+    assert_eq!(inbound.next(&out[..20]), None);
+    assert!(inbound.is_done());
+    assert_eq!(inbound.fault(), Some(Fault::BlockLength));
+}
 
 #[test]
 fn ecm_data() {
@@ -219,7 +320,7 @@ fn ecm_data() {
 
     let mut got = Vec::new();
     for length in [60, FRAME_MAX, 0, 13, FRAME_MAX + 1] {
-        a.receive(&frame(length, 4), |f| got.push(f.len()));
+        got.extend(frames_of(&mut a, &frame(length, 4)).0.iter().map(Vec::len));
     }
     assert_eq!(got, [60, FRAME_MAX]);
 }
@@ -242,13 +343,11 @@ fn ncm_data_both_ways() {
     let mut out = [0; ncm::BLOCK_MAX];
     let send = a.send(&mut out, frames.iter().map(Vec::as_slice)).unwrap();
     assert_eq!((send.frames, send.zero_packet), (3, false));
-    let mut got = Vec::new();
-    let received = a.receive(&out[..send.length], |f| got.push(f.to_vec()));
-    assert_eq!((received.frames, received.dropped, received.fault), (3, 0, None));
-    assert_eq!(got, frames);
-    assert_eq!(a.receive(&[], |_| panic!()), crate::Received::default());
+    let (got, dropped, fault) = frames_of(&mut a, &out[..send.length]);
+    assert_eq!((got.as_slice(), dropped, fault), (&frames[..], 0, None));
+    assert_eq!(frames_of(&mut a, &[]), (vec![], 0, None));
     let long = vec![0; ncm::BLOCK_MAX + 1];
-    assert_eq!(a.receive(&long, |_| panic!()).fault, Some(Fault::BlockLength));
+    assert_eq!(frames_of(&mut a, &long), (vec![], 0, Some(Fault::BlockLength)));
 }
 
 #[test]
@@ -325,6 +424,19 @@ fn a_long_notification_is_skipped_to_its_end() {
 }
 
 #[test]
+fn an_unknown_long_notification_is_passed_over_by_its_length() {
+    // 24 bytes of data in full packets, and no packet of no bytes after.
+    for packet in [8usize, 16] {
+        let mut r = Reader::new(0, packet as u16);
+        let long = notification(0x77, 0, &[0xa1; 24]);
+        assert_eq!(long.len() % packet, 0);
+        assert!(long.chunks(packet).all(|p| r.feed(p).is_none()));
+        let said: Vec<_> = notification(0, 0, &[]).chunks(packet).filter_map(|p| r.feed(p)).collect();
+        assert_eq!(said, [Event::Link(false)], "packets of {packet}");
+    }
+}
+
+#[test]
 fn the_link_is_reported_when_it_changes() {
     let mut a = started(ECM);
     assert_eq!(a.notification(&notification(0, 1, &[])), None);
@@ -332,6 +444,7 @@ fn the_link_is_reported_when_it_changes() {
     assert!(!a.link());
     assert_eq!(a.notification(&speed()[..16]), Some(SPEED));
     assert_eq!(a.speed(), Some((1_000_000_000, 200_000_000)));
+    assert_eq!(a.notification(&speed()[..16]), None, "said before");
 }
 
 // Strings.
@@ -462,14 +575,23 @@ fn frames_of_the_wrong_length_are_dropped() {
 
 #[test]
 fn a_chain_that_loops_ends() {
-    // To itself, with no datagram: only the count of the tables ends it.
+    // To itself, with no datagram: only the tables' lengths end it.
     let mut b = block(2048, 12);
     table(&mut b, 12, 12, &[]);
     assert_eq!(read(&b), (vec![], Some(Fault::Chain)));
-    // In a block too small for that many, their lengths end it first.
     let mut b = block(64, 12);
     table(&mut b, 12, 12, &[]);
     assert_eq!(read(&b), (vec![], Some(Fault::Chain)));
+}
+
+#[test]
+fn a_block_with_forty_tables_is_read_whole() {
+    let mut b = block(4096, 12);
+    for n in 0..40u16 {
+        let next = if n == 39 { 0 } else { 12 + 16 * (n + 1) };
+        table(&mut b, usize::from(12 + 16 * n), next, &[(1000 + 20 * n, 14)]);
+    }
+    assert_eq!(read(&b), (vec![14; 40], None));
 }
 
 #[test]
@@ -498,7 +620,7 @@ fn every_cut_and_every_changed_byte_is_read_without_a_panic() {
         for value in [0, 1, 4, 12, 0x7f, 0xff] {
             let mut b = good.clone();
             b[at] = value;
-            assert!(read(&b).0.len() <= 2 * ncm::NDPS_MAX);
+            assert!(read(&b).0.len() <= ncm::DATAGRAMS_MAX);
         }
     }
 }
@@ -524,10 +646,14 @@ fn entries(block: &[u8]) -> Vec<(usize, usize)> {
 
 #[test]
 fn frames_and_the_table_are_aligned_as_the_device_asks() {
-    for (divisor, remainder, alignment) in [(4, 0, 4), (32, 0, 16), (512, 2, 8), (2048, 14, 2048), (3, 1, 4)] {
+    for (divisor, remainder, alignment) in
+        [(1, 0, 4), (4, 0, 4), (32, 0, 16), (512, 2, 8), (2048, 14, 2048), (3, 1, 4), (4096, 0, 4096)]
+    {
         let with = Parameters::parse(&parameters(16384, 16384, divisor, remainder, alignment, 0)).unwrap();
         assert_eq!((with.divisor, with.remainder, with.alignment), (divisor, remainder, alignment));
-        let b = built(with, &[60, 61, 62], 512);
+        // A divisor of 4096 leaves room for two frames and the table.
+        let lengths: &[usize] = if divisor == 4096 { &[60, 61] } else { &[60, 61, 62] };
+        let b = built(with, lengths, 512);
         let at = usize::from(u16::from_le_bytes([b[10], b[11]]));
         assert_eq!(at % usize::from(alignment), 0);
         assert_eq!(b[..10], [b'N', b'C', b'M', b'H', 12, 0, 0x34, 0x12, b.len() as u8, (b.len() >> 8) as u8]);
@@ -535,28 +661,38 @@ fn frames_and_the_table_are_aligned_as_the_device_asks() {
             assert_eq!((index + 14) % usize::from(divisor), usize::from(remainder));
             assert_eq!(b[index..index + length], frame(length, 9)[..]);
         }
-        assert_eq!(entries(&b).len(), 3);
-        assert_eq!(read(&b), (vec![60, 61, 62], None));
+        assert_eq!(entries(&b).len(), lengths.len());
+        assert_eq!(read(&b), (lengths.to_vec(), None));
     }
 }
 
 #[test]
 fn bad_alignments_are_replaced() {
-    for (divisor, remainder, alignment) in [(0, 0, 0), (4, 4, 3), (4096, 0, 4096), (8, 100, 12)] {
+    for (divisor, remainder, alignment) in [(0, 0, 0), (4, 4, 3), (8, 100, 12)] {
         let p = Parameters::parse(&parameters(16384, 16384, divisor, remainder, alignment, 0)).unwrap();
         assert_eq!((p.divisor, p.remainder, p.alignment), (4, 2, 4), "{divisor} {remainder} {alignment}");
     }
-    // Lawful, but a frame would not fit a block of the least size.
-    let p = Parameters::parse(&parameters(2048, 2048, 2048, 0, 4, 0)).unwrap();
-    assert_eq!((p.divisor, p.remainder, p.alignment), (4, 2, 4));
-    assert_eq!(built(p, &[FRAME_MAX], 512).len() % 4, 0);
+}
+
+#[test]
+fn lawful_values_that_cannot_be_met_refuse_the_adapter() {
+    for (out_max, divisor, remainder, alignment) in
+        [(2048, 2048, 0, 4), (16384, 32768, 0, 4), (16384, 4, 2, 32768), (1543, 4, 2, 4)]
+    {
+        let bytes = parameters(16384, out_max, divisor, remainder, alignment, 0);
+        assert_eq!(Parameters::parse(&bytes), None, "{out_max} {divisor} {alignment}");
+    }
+    // What holds one full frame is enough.
+    let p = Parameters::parse(&parameters(16384, 1600, 4, 2, 4, 0)).unwrap();
+    assert_eq!(p.send_bytes(), 1600);
+    assert_eq!(read(&built(p, &[FRAME_MAX], 64)).0, [FRAME_MAX]);
 }
 
 #[test]
 fn parameters_are_limited_or_refused() {
     let p = |in_max, out_max, datagrams| Parameters::parse(&parameters(in_max, out_max, 4, 2, 4, datagrams));
     assert_eq!(p(2047, 16384, 0), None);
-    assert_eq!(p(16384, 2047, 0), None);
+    assert_eq!(p(16384, 0, 0), None);
     let big = p(u32::MAX, u32::MAX, u16::MAX).unwrap();
     assert_eq!((big.receive_bytes(), big.send_bytes(), big.datagrams), (ncm::BLOCK_MAX, ncm::BLOCK_MAX, 32));
     let small = p(2048, 2048, 2).unwrap();
@@ -590,7 +726,7 @@ fn a_block_filled_to_the_last_byte_keeps_room_for_its_end() {
 fn a_block_ends_with_a_short_packet() {
     // Frames of every length: no block shorter than the device's largest is a
     // multiple of the packet size, and none is over its room.
-    for out_max in [2048u32, 3000, 16384, 32768] {
+    for out_max in [1600u32, 2048, 3000, 16384, 32768] {
         let with = Parameters::parse(&parameters(16384, out_max, 4, 2, 4, 0)).unwrap();
         for packet in [64u16, 512, 1024] {
             for n in 14..=FRAME_MAX {
@@ -623,8 +759,11 @@ fn every_request_is_one_xhci_allows() {
     for shape in [ECM, NCM] {
         let mut fake = Fake::new(shape);
         fake.parameters[2] = 3;
+        if shape.ncm {
+            patch(&mut fake, &[6, 0x24, 0x1a], 5, 1 << 3);
+        }
         let device = Device::parse(&fake.device, fake.device[..8].try_into().unwrap(), fake.speed).unwrap();
-        let config = Configuration::parse(&adapter_configuration(1, shape), fake.speed).unwrap();
+        let config = Configuration::parse(&fake.configurations[1], fake.speed).unwrap();
         let port = PortPath::root(1).unwrap();
         let named = Named { keyboard: None, net: Some(port) };
         let Some(Outcome::Bound(grant)) = bind(&device, &config, port, &named).get(0) else {

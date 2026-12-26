@@ -103,7 +103,16 @@ fn adapter(data: &[u8]) {
     };
     assert!(info.receive_bytes() <= ncm::BLOCK_MAX && info.send_bytes() <= ncm::BLOCK_MAX);
     let left = adapter.pipe().0;
-    adapter.receive(left, |_| {});
+    let block = &left[..left.len().min(info.receive_bytes())];
+    let mut inbound = adapter.receive(block);
+    // Also with other bytes than were given.
+    if let Some(shorter) = block.get(..block.len() / 2) {
+        inbound.next(shorter);
+    }
+    while inbound.next(block).is_some() {}
+    assert!(inbound.is_done());
+    adapter.receive_cut(left.len() & 1);
+    adapter.receive(block);
     for packet in left.chunks(16) {
         adapter.notification(packet);
     }

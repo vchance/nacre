@@ -29,6 +29,12 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    /// A transfer was cancelled or timed out after `moved` bytes of a segment:
+    /// what follows is the rest of it, up to its end.
+    pub fn cut(&mut self, moved: usize) {
+        self.skipping |= moved != 0;
+    }
+
     /// One completed transfer of [`RECEIVE_BYTES`], `bytes` long. The
     /// transfers must be given in the order they were posted.
     pub fn receive<'a>(&mut self, bytes: &'a [u8]) -> Received<'a> {

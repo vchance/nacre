@@ -7,10 +7,15 @@ use nacre_usb::{CONFIGURATION_MAX, Speed};
 
 use crate::{FRAME_MAX, FRAME_MIN, ecm, ncm, notify, strings};
 
+/// The time limit of a whole recovery, all its requests together.
+pub const RECOVERY_NS: u64 = 5_000_000_000;
+/// `bmNetworkCapabilities`: `SetMaxDatagramSize` is taken (`NCM` Table 5-2).
+const DATAGRAM_SIZE: u8 = 1 << 3;
+
 /// A control request's time limit.
 pub const CONTROL_PATIENCE_NS: u64 = 3_000_000_000;
-/// Recoveries allowed within [`RECOVERY_WINDOW_NS`] before the adapter is
-/// given up.
+/// Recoveries allowed, each less than [`RECOVERY_WINDOW_NS`] after the end of
+/// the one before, before the adapter is given up.
 pub const RECOVERIES_MAX: usize = 3;
 /// See [`RECOVERIES_MAX`].
 pub const RECOVERY_WINDOW_NS: u64 = 60_000_000_000;
@@ -74,6 +79,8 @@ pub enum Error {
     Mac,
     /// NTB parameters this cannot use.
     Parameters,
+    /// The largest segment it takes is under a full frame.
+    Segment,
     /// A request failed.
     Control(PipeError),
 }
@@ -88,6 +95,10 @@ pub struct Info {
     /// The data interface has one setting only: it is never selected, since a
     /// device may stall that (`USB2` 9.4.10), and `xhci` resets one that does.
     pub only_setting: bool,
+    /// `wMaxSegmentSize`: at least [`FRAME_MAX`].
+    pub max_segment: u16,
+    /// NCM: it is told the largest datagram, [`FRAME_MAX`].
+    pub sets_datagram_size: bool,
     /// NCM's parameters; `None` for ECM.
     pub ncm: Option<ncm::Parameters>,
     /// The device took the packet filter. One that did not passes on what it
@@ -122,15 +133,47 @@ impl Info {
     }
 }
 
-/// What a received transfer held.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Received {
-    /// Frames given to the caller.
-    pub frames: usize,
-    /// Frames, or pieces, dropped.
-    pub dropped: usize,
+/// The frames of one received transfer, taken one at a time, so that each can
+/// wait for a buffer. It borrows nothing: [`Inbound::next`] is given the
+/// transfer's bytes again, which the program keeps until it is done.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Inbound {
+    /// The next frame.
+    next: Option<(usize, usize)>,
+    /// Where the block's frames go on; `None` for ECM.
+    cursor: Option<ncm::Cursor>,
+    dropped: usize,
+    fault: Option<ncm::Fault>,
+}
+
+impl Inbound {
+    /// No frame is left: the transfer's bytes are no longer needed.
+    pub fn is_done(&self) -> bool {
+        self.next.is_none()
+    }
+
+    /// The next frame of `transfer`, the bytes [`Adapter::receive`] was given.
+    pub fn next<'a>(&mut self, transfer: &'a [u8]) -> Option<&'a [u8]> {
+        let (start, end) = self.next.take()?;
+        self.advance(transfer);
+        transfer.get(start..end)
+    }
+
+    fn advance(&mut self, transfer: &[u8]) {
+        if let Some(cursor) = &mut self.cursor {
+            self.next = cursor.next(transfer).map(|r| (r.start, r.end));
+        }
+    }
+
+    /// Frames, or pieces, dropped so far.
+    pub fn dropped(&self) -> usize {
+        self.dropped + self.cursor.map_or(0, |c| c.dropped())
+    }
+
     /// An NCM block ended at something wrong.
-    pub fault: Option<ncm::Fault>,
+    pub fn fault(&self) -> Option<ncm::Fault> {
+        self.fault.or_else(|| self.cursor.and_then(|c| c.fault()))
+    }
 }
 
 /// One transfer to the device.
@@ -163,8 +206,21 @@ pub struct Adapter<P> {
     reader: notify::Reader,
     ecm: ecm::Receiver,
     sequence: u16,
-    /// When the latest recoveries began, the oldest first.
-    recoveries: [Option<u64>; RECOVERIES_MAX],
+    /// Recoveries without a quiet [`RECOVERY_WINDOW_NS`] between them.
+    recoveries: usize,
+    /// When the last of them ended.
+    recovered_at: u64,
+    /// The end of the recovery that is running: no request waits past it.
+    deadline: Option<u64>,
+}
+
+/// What [`Adapter::recognise`] read from the descriptors.
+#[derive(Clone, Copy)]
+struct Found {
+    grant: Grant,
+    only_setting: bool,
+    max_segment: u16,
+    sets_datagram_size: bool,
 }
 
 /// The descriptor failure of a request that answered with fewer or other
@@ -186,7 +242,9 @@ impl<P: Pipe> Adapter<P> {
             reader: notify::Reader::new(target.interface, 0),
             ecm: ecm::Receiver::default(),
             sequence: 0,
-            recoveries: [None; RECOVERIES_MAX],
+            recoveries: 0,
+            recovered_at: 0,
+            deadline: None,
         }
     }
 
@@ -222,8 +280,21 @@ impl<P: Pipe> Adapter<P> {
         self.speed
     }
 
+    /// The time limit of the next request: none is sent once a recovery's
+    /// time is up.
+    fn patience(&mut self) -> Result<u64, Error> {
+        let Some(deadline) = self.deadline else {
+            return Ok(CONTROL_PATIENCE_NS);
+        };
+        match deadline.saturating_sub(self.pipe.now_ns()) {
+            0 => Err(Error::Control(PipeError::Timeout)),
+            left => Ok(left.min(CONTROL_PATIENCE_NS)),
+        }
+    }
+
     fn control(&mut self, setup: Setup, data: &mut [u8]) -> Result<usize, Error> {
-        match self.pipe.control(setup, data, CONTROL_PATIENCE_NS) {
+        let patience = self.patience()?;
+        match self.pipe.control(setup, data, patience) {
             Ok(moved) => Ok(moved.min(data.len())),
             Err(PipeError::Gone) => Err(Error::Removed),
             Err(error) => Err(Error::Control(error)),
@@ -250,8 +321,8 @@ impl<P: Pipe> Adapter<P> {
         Ok(&into[..moved])
     }
 
-    /// The grant of the target's interface, from the descriptors.
-    fn recognise(&mut self, scratch: &mut [u8; CONFIGURATION_MAX]) -> Result<(Grant, bool), Error> {
+    /// What the descriptors say of the target's interface.
+    fn recognise(&mut self, scratch: &mut [u8; CONFIGURATION_MAX]) -> Result<Found, Error> {
         let Target { interface, configuration, speed } = self.target;
         let mut bytes = [0; DEVICE_BYTES];
         let read = self.read(descriptor_kind::DEVICE, 0, 0, &mut bytes)?;
@@ -275,8 +346,14 @@ impl<P: Pipe> Adapter<P> {
             return match bind::function(&device, &parsed, interface) {
                 Some(grant) if matches!(grant.kind(), Kind::Ecm | Kind::Ncm) => {
                     let data = grant.data().map(|(n, _)| n);
-                    let only = data.is_some_and(|n| parsed.settings_of(n).count() == 1);
-                    Ok((grant, only))
+                    let only_setting = data.is_some_and(|n| parsed.settings_of(n).count() == 1);
+                    let cdc = parsed.cdc(interface);
+                    let max_segment = cdc.ethernet.map_or(0, |(_, size)| size);
+                    if usize::from(max_segment) < FRAME_MAX {
+                        return Err(Error::Segment);
+                    }
+                    let sets_datagram_size = grant.kind() == Kind::Ncm && cdc.network & DATAGRAM_SIZE != 0;
+                    Ok(Found { grant, only_setting, max_segment, sets_datagram_size })
                 }
                 _ => Err(Error::NotAdapter),
             };
@@ -295,7 +372,8 @@ impl<P: Pipe> Adapter<P> {
     /// Puts the data interface into its setting with no traffic, sets the
     /// parameters and selects the working one (`ECM` 3.3, `NCM` 7.2). Returns
     /// whether the packet filter was taken.
-    fn configure(&mut self, grant: &Grant, only_setting: bool, ncm: Option<ncm::Parameters>) -> Result<bool, Error> {
+    fn configure(&mut self, found: &Found, ncm: Option<ncm::Parameters>) -> Result<bool, Error> {
+        let Found { grant, only_setting, sets_datagram_size, .. } = *found;
         let (data, alternate) = grant.data().ok_or(Error::NotAdapter)?;
         if !only_setting {
             self.select(data, 0)?;
@@ -309,6 +387,15 @@ impl<P: Pipe> Adapter<P> {
             // Four bytes: the form every function takes (`NCM` 6.2.7).
             let mut size = (parameters.receive_bytes() as u32).to_le_bytes();
             self.control(Setup::set_ntb_input_size(interface, 4), &mut size)?;
+            // With the data interface still in setting 0 (`NCM` 7.2). A
+            // device that stalls it keeps its own size.
+            if sets_datagram_size {
+                let mut size = (FRAME_MAX as u16).to_le_bytes();
+                match self.control(Setup::set_max_datagram_size(interface), &mut size) {
+                    Ok(_) | Err(Error::Control(PipeError::Stall)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
         }
         if alternate != 0 {
             self.select(data, alternate)?;
@@ -318,14 +405,19 @@ impl<P: Pipe> Adapter<P> {
         self.link = true;
         self.speed = None;
         self.sequence = 0;
-        self.ecm = ecm::Receiver::default();
+        // A single setting is not selected again, so the device flushed
+        // nothing: the rest of a cut segment may still come.
+        if !only_setting {
+            self.ecm = ecm::Receiver::default();
+        }
         let packet = grant.interrupt_in().map_or(0, |e| e.packet_size);
         self.reader = notify::Reader::new(grant.interface(), packet);
         Ok(filtered)
     }
 
     fn begin(&mut self, scratch: &mut [u8; CONFIGURATION_MAX]) -> Result<Info, Error> {
-        let (grant, only_setting) = self.recognise(scratch)?;
+        let found = self.recognise(scratch)?;
+        let Found { grant, only_setting, max_segment, sets_datagram_size } = found;
         let mac = self.address(grant.mac_string())?;
         let ncm = if grant.kind() == Kind::Ncm {
             let mut bytes = [0; ncm::PARAMETERS_BYTES];
@@ -339,8 +431,8 @@ impl<P: Pipe> Adapter<P> {
         } else {
             None
         };
-        let filtered = self.configure(&grant, only_setting, ncm)?;
-        Ok(Info { grant, mac, only_setting, ncm, filtered })
+        let filtered = self.configure(&found, ncm)?;
+        Ok(Info { grant, mac, only_setting, max_segment, sets_datagram_size, ncm, filtered })
     }
 
     /// Reads the adapter and sets it up. `scratch` holds its configuration
@@ -393,8 +485,10 @@ impl<P: Pipe> Adapter<P> {
     /// failed. The program first cancels what it has posted; afterwards it
     /// posts again, and the link is up until the device says otherwise.
     ///
-    /// More than [`RECOVERIES_MAX`] within [`RECOVERY_WINDOW_NS`], or one
-    /// that fails, ends the adapter.
+    /// All of it takes [`RECOVERY_NS`] at most, plus what the pipe needs to
+    /// cancel. More than [`RECOVERIES_MAX`] with less than
+    /// [`RECOVERY_WINDOW_NS`] from the end of one to the next, or one that
+    /// fails, ends the adapter.
     pub fn recover(&mut self) -> Result<(), Error> {
         let info = match (self.state, self.info) {
             (State::Running, Some(info)) => info,
@@ -402,13 +496,18 @@ impl<P: Pipe> Adapter<P> {
             _ => return Err(Error::NotStarted),
         };
         let now = self.pipe.now_ns();
-        let oldest = self.recoveries[0];
-        if oldest.is_some_and(|at| now.saturating_sub(at) < RECOVERY_WINDOW_NS) {
+        if now.saturating_sub(self.recovered_at) >= RECOVERY_WINDOW_NS {
+            self.recoveries = 0;
+        }
+        if self.recoveries >= RECOVERIES_MAX {
             return Err(self.end(Error::Failed));
         }
-        self.recoveries.rotate_left(1);
-        self.recoveries[RECOVERIES_MAX - 1] = Some(now);
-        match self.again(&info) {
+        self.recoveries += 1;
+        self.deadline = Some(now.saturating_add(RECOVERY_NS));
+        let done = self.again(&info);
+        self.deadline = None;
+        self.recovered_at = self.pipe.now_ns();
+        match done {
             Ok(filtered) => {
                 if let Some(info) = &mut self.info {
                     info.filtered = filtered;
@@ -425,21 +524,35 @@ impl<P: Pipe> Adapter<P> {
         error
     }
 
-    fn again(&mut self, info: &Info) -> Result<bool, Error> {
-        let filtered = self.configure(&info.grant, info.only_setting, info.ncm)?;
-        let interrupt = info.interrupt().map(|(address, _)| address);
-        for endpoint in [Some(info.bulk_in().0), Some(info.bulk_out().0), interrupt].into_iter().flatten() {
-            match self.pipe.clear_halt(endpoint, CONTROL_PATIENCE_NS) {
-                Ok(()) => {}
-                Err(PipeError::Gone) => return Err(Error::Removed),
-                Err(error) => return Err(Error::Control(error)),
-            }
+    fn clear(&mut self, endpoint: u8) -> Result<(), Error> {
+        let patience = self.patience()?;
+        match self.pipe.clear_halt(endpoint, patience) {
+            Ok(()) => Ok(()),
+            Err(PipeError::Gone) => Err(Error::Removed),
+            Err(error) => Err(Error::Control(error)),
         }
+    }
+
+    fn again(&mut self, info: &Info) -> Result<bool, Error> {
+        // Before the working setting is selected: what the device then says
+        // of its link is not thrown away by the clearing.
+        if let Some((interrupt, _)) = info.interrupt() {
+            self.clear(interrupt)?;
+        }
+        let found = Found {
+            grant: info.grant,
+            only_setting: info.only_setting,
+            max_segment: info.max_segment,
+            sets_datagram_size: info.sets_datagram_size,
+        };
+        let filtered = self.configure(&found, info.ncm)?;
+        self.clear(info.bulk_in().0)?;
+        self.clear(info.bulk_out().0)?;
         Ok(filtered)
     }
 
     /// The data of one transfer of the interrupt endpoint. Returns what
-    /// changed, for the caller to tell the stack.
+    /// changed, and only that: a device that repeats itself says nothing.
     pub fn notification(&mut self, packet: &[u8]) -> Option<notify::Event> {
         if self.state != State::Running {
             return None;
@@ -448,24 +561,30 @@ impl<P: Pipe> Adapter<P> {
         match event {
             notify::Event::Link(up) if up == self.link => return None,
             notify::Event::Link(up) => self.link = up,
+            notify::Event::Speed { down, up } if self.speed == Some((down, up)) => return None,
             notify::Event::Speed { down, up } => self.speed = Some((down, up)),
         }
         Some(event)
     }
 
+    /// A receive was cancelled or timed out after `moved` bytes. The program
+    /// calls this for each, in the order they were posted.
+    pub fn receive_cut(&mut self, moved: usize) {
+        if self.info().is_some_and(|i| i.ncm.is_none()) {
+            self.ecm.cut(moved);
+        }
+    }
+
     /// The data of one completed transfer of the bulk IN endpoint, in the
-    /// order they were posted. Every frame in it goes to `frame`.
-    pub fn receive(&mut self, transfer: &[u8], mut frame: impl FnMut(&[u8])) -> Received {
-        let mut out = Received::default();
+    /// order they were posted: its frames, one at a time.
+    pub fn receive(&mut self, transfer: &[u8]) -> Inbound {
+        let mut out = Inbound::default();
         let Some(info) = self.info().copied() else {
             return out;
         };
         if info.ncm.is_none() {
             match self.ecm.receive(transfer) {
-                ecm::Received::Frame(bytes) => {
-                    out.frames = 1;
-                    frame(bytes);
-                }
+                ecm::Received::Frame(bytes) => out.next = Some((0, bytes.len())),
                 ecm::Received::Dropped => out.dropped = 1,
                 ecm::Received::Empty => {}
             }
@@ -477,16 +596,10 @@ impl<P: Pipe> Adapter<P> {
             return out;
         }
         // A packet of no bytes after a block of the largest size.
-        if transfer.is_empty() {
-            return out;
+        if !transfer.is_empty() {
+            out.cursor = Some(ncm::Cursor::new(transfer));
+            out.advance(transfer);
         }
-        let mut datagrams = ncm::datagrams(transfer);
-        for bytes in datagrams.by_ref() {
-            out.frames += 1;
-            frame(bytes);
-        }
-        out.dropped = datagrams.dropped();
-        out.fault = datagrams.fault();
         out
     }
 

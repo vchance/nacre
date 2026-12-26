@@ -5,6 +5,8 @@
 //! the frames, in any order but that the header is first. [`datagrams`] reads
 //! one; [`Builder`] writes one.
 
+use core::ops::Range;
+
 use crate::{FRAME_MAX, FRAME_MIN};
 
 /// Bytes of a block, each way, at most: what the driver offers the device and
@@ -13,16 +15,12 @@ pub const BLOCK_MAX: usize = 16 * 1024;
 /// Bytes of a block the device must at least be able to send and take
 /// (`NCM` 6.2.7 has this for blocks towards the host).
 pub const BLOCK_MIN: usize = 2048;
-/// Datagram pointer tables of a block, at most.
-pub const NDPS_MAX: usize = 32;
 /// Datagrams of a received block, at most.
 pub const DATAGRAMS_MAX: usize = 512;
 /// Datagrams this puts into one block, at most.
 pub const SEND_MAX: usize = 32;
 /// Bytes of the parameter structure (`NCM` Table 6-3).
 pub const PARAMETERS_BYTES: usize = 28;
-/// The largest alignment or divisor taken from the device.
-const ALIGN_MAX: u16 = 2048;
 
 /// Bytes of `NTH16` (`NCM` Table 3-1).
 const HEADER: usize = 12;
@@ -57,8 +55,8 @@ pub enum Fault {
     /// A table has the wrong signature or a wrong length, or ends outside the
     /// block, or has no empty entry at its end.
     Table,
-    /// More tables than [`NDPS_MAX`], or longer together than the block: a
-    /// chain that loops, or tables over each other.
+    /// Tables that are longer together than the block: a chain that loops,
+    /// or tables over each other.
     Chain,
     /// A datagram is not inside the block, after the header.
     Datagram,
@@ -78,15 +76,16 @@ struct Table {
     following: usize,
 }
 
-/// The frames of one block, in the order its tables name them. It ends at the
-/// first fault; the frames before it were given.
-#[derive(Clone, Debug)]
-pub struct Datagrams<'a> {
-    block: &'a [u8],
+/// A place in a block's frames that borrows nothing, so that a driver can
+/// wait between two of them. It is given the block's bytes each time; other
+/// or fewer bytes end it, and nothing outside them is read.
+#[derive(Clone, Copy, Debug)]
+pub struct Cursor {
+    /// Bytes of the block.
+    length: usize,
     table: Option<Table>,
     /// The index of the next table to read, 0 for none.
     pending: usize,
-    tables: usize,
     table_bytes: usize,
     datagrams: usize,
     datagram_bytes: usize,
@@ -94,13 +93,47 @@ pub struct Datagrams<'a> {
     fault: Option<Fault>,
 }
 
+/// The frames of one block, in the order its tables name them. It ends at the
+/// first fault; the frames before it were given.
+#[derive(Clone, Debug)]
+pub struct Datagrams<'a> {
+    transfer: &'a [u8],
+    cursor: Cursor,
+}
+
 /// Reads a block: the bytes one transfer from the device brought.
 pub fn datagrams(transfer: &[u8]) -> Datagrams<'_> {
-    let mut out = Datagrams {
-        block: &[],
+    Datagrams { transfer, cursor: Cursor::new(transfer) }
+}
+
+impl<'a> Datagrams<'a> {
+    /// Why it ended early, once it has ended.
+    pub fn fault(&self) -> Option<Fault> {
+        self.cursor.fault()
+    }
+
+    /// Frames passed over for their length.
+    pub fn dropped(&self) -> usize {
+        self.cursor.dropped()
+    }
+}
+
+impl<'a> Iterator for Datagrams<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let range = self.cursor.next(self.transfer)?;
+        self.transfer.get(range)
+    }
+}
+
+impl Cursor {
+    /// At the start of the block in `transfer`.
+    pub fn new(transfer: &[u8]) -> Cursor {
+    let mut out = Cursor {
+        length: 0,
         table: None,
         pending: 0,
-        tables: 0,
         table_bytes: 0,
         datagrams: 0,
         datagram_bytes: 0,
@@ -121,7 +154,7 @@ pub fn datagrams(transfer: &[u8]) -> Datagrams<'_> {
         other => other,
     };
     match length.and_then(|n| transfer.get(..n)) {
-        Some(block) if block.len() >= HEADER => out.block = block,
+        Some(block) if block.len() >= HEADER => out.length = block.len(),
         _ => {
             out.fault = Some(Fault::BlockLength);
             return out;
@@ -133,9 +166,8 @@ pub fn datagrams(transfer: &[u8]) -> Datagrams<'_> {
         out.fault = Some(Fault::Index);
     }
     out
-}
+    }
 
-impl<'a> Datagrams<'a> {
     /// Why it ended early, once it has ended.
     pub fn fault(&self) -> Option<Fault> {
         self.fault
@@ -146,13 +178,30 @@ impl<'a> Datagrams<'a> {
         self.dropped
     }
 
+    /// Where the next frame is in `transfer`.
+    pub fn next(&mut self, transfer: &[u8]) -> Option<Range<usize>> {
+        if self.fault.is_some() {
+            return None;
+        }
+        let Some(block) = transfer.get(..self.length) else {
+            self.fault = Some(Fault::BlockLength);
+            return None;
+        };
+        match self.step(block) {
+            Ok(frame) => frame,
+            Err(fault) => {
+                self.fault = Some(fault);
+                None
+            }
+        }
+    }
+
     /// Takes the table at `pending`.
-    fn open(&mut self) -> Result<Table, Fault> {
+    fn open(&mut self, block: &[u8]) -> Result<Table, Fault> {
         let at = self.pending;
         if at % 4 != 0 || at < HEADER {
             return Err(Fault::Index);
         }
-        let block = self.block;
         if block.len().checked_sub(at).is_none_or(|room| room < TABLE_MIN) {
             return Err(Fault::Index);
         }
@@ -164,9 +213,9 @@ impl<'a> Datagrams<'a> {
         {
             return Err(Fault::Table);
         }
-        self.tables += 1;
+        // A table has 16 bytes or more, so this also counts them.
         self.table_bytes += length;
-        if self.tables > NDPS_MAX || self.table_bytes > block.len() {
+        if self.table_bytes > block.len() {
             return Err(Fault::Chain);
         }
         Ok(Table {
@@ -176,14 +225,13 @@ impl<'a> Datagrams<'a> {
         })
     }
 
-    fn step(&mut self) -> Result<Option<&'a [u8]>, Fault> {
-        let block = self.block;
+    fn step(&mut self, block: &[u8]) -> Result<Option<Range<usize>>, Fault> {
         loop {
             let Some(mut table) = self.table else {
                 if self.pending == 0 {
                     return Ok(None);
                 }
-                self.table = Some(self.open()?);
+                self.table = Some(self.open(block)?);
                 continue;
             };
             // Every table ends with an empty entry (`NCM` 3.7).
@@ -202,9 +250,10 @@ impl<'a> Datagrams<'a> {
             if index < HEADER {
                 return Err(Fault::Datagram);
             }
-            let Some(frame) = block.get(index..index + length) else {
+            let frame = index..index + length;
+            if frame.end > block.len() {
                 return Err(Fault::Datagram);
-            };
+            }
             self.datagrams += 1;
             self.datagram_bytes += length;
             if self.datagrams > DATAGRAMS_MAX || self.datagram_bytes > block.len() {
@@ -219,22 +268,6 @@ impl<'a> Datagrams<'a> {
     }
 }
 
-impl<'a> Iterator for Datagrams<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<&'a [u8]> {
-        if self.fault.is_some() {
-            return None;
-        }
-        match self.step() {
-            Ok(frame) => frame,
-            Err(fault) => {
-                self.fault = Some(fault);
-                None
-            }
-        }
-    }
-}
 
 /// What `GET_NTB_PARAMETERS` said, checked (`NCM` Table 6-3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,11 +290,14 @@ pub struct Parameters {
 
 impl Parameters {
     /// From the structure's [`PARAMETERS_BYTES`]. `None`: the adapter cannot
-    /// be used (no 16-bit blocks, or blocks too small to hold a frame).
+    /// be used: no 16-bit blocks, blocks to the host under [`BLOCK_MIN`], or
+    /// no full frame fits a block to the device as the device wants it
+    /// aligned.
     ///
-    /// Alignments that break the document (not a power of two, under 4, a
-    /// remainder at or over its divisor) or are larger than [`ALIGN_MAX`] are
-    /// replaced by the plainest: a table on 4 bytes, frames on 4 bytes.
+    /// A divisor, remainder or alignment the document allows is honoured.
+    /// Only what it does not allow (a divisor of 0, a remainder not under its
+    /// divisor, a table alignment under 4 or no power of two) is replaced by
+    /// the plainest.
     pub fn parse(bytes: &[u8]) -> Option<Parameters> {
         let b = bytes.get(..PARAMETERS_BYTES)?;
         if usize::from(word(b, 0)?) < PARAMETERS_BYTES {
@@ -270,22 +306,22 @@ impl Parameters {
         let formats = word(b, 2)?;
         let in_max = long(b, 4)?;
         let out_max = long(b, 16)?;
-        if formats & 1 == 0 || (in_max as usize) < BLOCK_MIN || (out_max as usize) < BLOCK_MIN {
+        if formats & 1 == 0 || (in_max as usize) < BLOCK_MIN {
             return None;
         }
         let (mut divisor, mut remainder) = (word(b, 20)?, word(b, 22)?);
-        if divisor == 0 || divisor > ALIGN_MAX || remainder >= divisor {
+        if divisor == 0 || remainder >= divisor {
             (divisor, remainder) = (4, 2);
         }
         let mut alignment = word(b, 24)?;
-        if alignment < 4 || alignment > ALIGN_MAX || !alignment.is_power_of_two() {
+        if alignment < 4 || !alignment.is_power_of_two() {
             alignment = 4;
         }
         let datagrams = match word(b, 26)? {
             0 => SEND_MAX as u16,
             n => n.min(SEND_MAX as u16),
         };
-        let mut out = Parameters {
+        let out = Parameters {
             has_32_bit: formats & 2 != 0,
             in_max,
             out_max,
@@ -294,13 +330,10 @@ impl Parameters {
             alignment,
             datagrams,
         };
-        // A whole frame and its table must fit a block of the least size.
+        // A full frame and its table must fit a block.
         let start = out.place(HEADER);
         let table = (start + FRAME_MAX).next_multiple_of(usize::from(out.alignment));
-        if table + TABLE_MIN > out.send_room() {
-            (out.divisor, out.remainder, out.alignment) = (4, 2, 4);
-        }
-        Some(out)
+        (table + TABLE_MIN <= out.send_room()).then_some(out)
     }
 
     /// Bytes of the blocks the device is told to send: what the driver posts.
@@ -317,7 +350,7 @@ impl Parameters {
     /// byte is kept for ending a block with a short packet, when the device
     /// takes more than this builds.
     fn send_room(&self) -> usize {
-        self.send_bytes() - usize::from((self.out_max as usize) > BLOCK_MAX)
+        self.send_bytes().saturating_sub(usize::from((self.out_max as usize) > BLOCK_MAX))
     }
 
     /// The first place at or after `from` for a frame: its payload, 14 bytes

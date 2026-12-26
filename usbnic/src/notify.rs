@@ -40,9 +40,9 @@ pub struct Reader {
     packet: usize,
     bytes: [u8; WHOLE],
     have: usize,
-    /// What came is not a notification this reads: nothing until a short
-    /// packet.
-    skip: bool,
+    /// Bytes still to pass over: of one that is longer than is kept, its
+    /// stated length; of what is no notification, all until a short packet.
+    skip: usize,
 }
 
 impl Reader {
@@ -54,22 +54,30 @@ impl Reader {
             packet: usize::from(packet).max(1),
             bytes: [0; WHOLE],
             have: 0,
-            skip: false,
+            skip: 0,
         }
     }
 
     /// Takes one packet, the data of one transfer.
     pub fn feed(&mut self, packet: &[u8]) -> Option<Event> {
         let short = packet.len() < self.packet;
-        let event = if self.skip { None } else { self.take(packet) };
+        let event = if self.skip != 0 {
+            self.skip = self.skip.saturating_sub(packet.len());
+            None
+        } else {
+            self.take(packet)
+        };
         if short {
             self.have = 0;
-            self.skip = false;
+            self.skip = 0;
         }
         event
     }
 
     fn take(&mut self, packet: &[u8]) -> Option<Event> {
+        // All of the notification so far: while the head is not complete,
+        // every byte was kept.
+        let seen = self.have + packet.len();
         let room = WHOLE - self.have;
         let taken = packet.len().min(room);
         self.bytes[self.have..self.have + taken].copy_from_slice(&packet[..taken]);
@@ -82,11 +90,14 @@ impl Reader {
         if kind != REQUEST_TYPE {
             // Not one: its end is a short packet.
             self.have = 0;
-            self.skip = true;
+            self.skip = usize::MAX;
             return None;
         }
-        // One longer than is kept never becomes whole: the short packet that
-        // ends it starts the next.
+        if HEAD + length > WHOLE {
+            self.have = 0;
+            self.skip = (HEAD + length).saturating_sub(seen);
+            return None;
+        }
         if self.have < HEAD + length {
             return None;
         }
