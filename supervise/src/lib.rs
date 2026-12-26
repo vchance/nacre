@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod adapter;
 pub mod netkill;
 #[cfg(any(test, feature = "crash-names"))]
 pub mod netcrash;
