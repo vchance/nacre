@@ -1,6 +1,8 @@
 # One kernel with everything
 
-Status: **proposal**, 2026-12-26, written against `bfa7552`. Nothing is built.
+Status: **approved**, 2026-12-26, written against `bfa7552`. Stage 1 is built; where the
+code turned out different from the proposal, the section says so. Citations of lines are
+still of `bfa7552`.
 
 Wanted: one x86-64 kernel with the shell, the file service on a disk, the
 supervised network, the USB keyboard and USB sticks, and shell commands that
@@ -227,9 +229,23 @@ takes four more for a moment (budget, domain, memory twice: `user/src/spawn.rs:1
   and the other driver is forgotten; and entropy and clock are deleted after the
   network's hand-over, as the write build does (`root/usb.rs:209-212`). The shell's start then
   peaks at 29.
-- The line "N slots are free beside the shell" counts too many: the library does not know
-  of places the kernel filled until it hits them (`user/src/slots.rs:8-13`). Stage 1
+- The line "N slots are free beside the shell" counted too many: the library did not know
+  of places the kernel filled until it hit them (`user/src/slots.rs:8-13`). Stage 1
   reserves them at the start, so that the line is true and a test can hold it.
+
+**Built in stage 1.** The library reserves what `Boot::read` mapped, root its control,
+entropy and clock, and `netroot` what it was handed. A PC's empty device tree page is
+not reserved but deleted: it holds nothing and no program reads it. Both easy gains are
+in. The line now also says the fewest places free up to then. Measured on the
+disk-and-shell kernels, the same with `virtio-net` carried or not:
+
+| Kernel, boot | Free beside the shell | Fewest up to then |
+|---|---|---|
+| `shell-net`, a card | 12 | 4 |
+| `shell-net` with no card, `shell-files` | 12 | 5 |
+
+The boots of `x86-virtio-blk-shell` and `-shell-net` hold these. With no reservations the
+same boots counted 15 and 16.
 
 ### 4.2 `usbroot`'s 32 places
 
@@ -280,10 +296,12 @@ second stick would take four more: that is why there is one.
 ## 5. The devices
 
 - **Disk**: virtio-blk alone. No NVMe driver is in the image (question 1).
-- **Network**: both `vnet` and `igb` are carried. Today the image chooses
-  (`root.rs:1568`). Here root looks which card is there, virtio first, and gives `netroot` that one
-  driver. `netsup.rs` needs no change: it sees only the image it was given
-  (`user/src/boot.rs:75-81`).
+- **Network**: both `vnet` and `igb` are carried. Before stage 1 the image chose
+  (`root.rs:1568`). Root now looks which card is there before the console starts and forgets
+  the other driver, so that the rest of the code still sees one image
+  (`choose_network_driver`; the rule is `nacre_igb::device::driver_for`, with host tests).
+  A virtio-net counts if it is one `vnet` takes: a transitional one does not keep an Intel
+  card out. No kernel carries both yet. `netsup.rs` needs no change.
 - **USB**: the first controller that may be handed out, as today (`root/usb.rs:94`); the
   others are named in the log and left alone. A second one would be two more domains at least,
   and a port number would no longer say which connector is meant. On the laptop
@@ -304,6 +322,13 @@ hand-over to `usbroot`, and root would fault.
 So, first of all: `Boot` forgets an image when root does, and the storage code reads
 options only in a `restart-test` kernel, by feature. In `full` only `usbroot` reads them, and
 only `usb=off` and `usb-keyboard=`. (`netroot` is not given the image, so it has none.)
+
+**Built in stage 1.** `Boot::forget` deletes the capability; from there `image` has the
+name as empty and `entries` leaves it out, so that a slot used again is never taken for
+the image. `user` has a feature `restart-test`, which `kernel/build.rs` turns on for the
+kernel's, and `supervise_storage::test_options` is the one place the storage code (the
+driver's trace among it) reads them. The network's supervisor is left as it was: it reads
+them as root in the `net-restart-test` kernel, and as `netroot` has none.
 
 ## 7. The features
 

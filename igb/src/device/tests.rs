@@ -384,3 +384,23 @@ fn link_and_interrupt() {
     fake.gone = true;
     assert_eq!(link_up(&mut fake), None);
 }
+
+#[test]
+fn a_kernel_with_both_drivers_runs_the_one_whose_card_is_there() {
+    let virtio = (nacre_virtio::VENDOR, nacre_virtio::net::DEVICE_MODERN);
+    let transitional = (nacre_virtio::VENDOR, nacre_virtio::net::DEVICE_TRANSITIONAL);
+    let (igb, blank, other) = ((VENDOR, DEVICE_I210), (VENDOR, DEVICE_I210_BLANK), (VENDOR, 0x100e));
+    let pick = |functions: &[(u16, u16)]| driver_for(functions.iter().copied());
+    assert_eq!(pick(&[]), "vnet");
+    assert_eq!(pick(&[other]), "vnet");
+    assert_eq!(pick(&[other, igb]), "igb");
+    assert_eq!(pick(&[(VENDOR, DEVICE_82576)]), "igb");
+    // A blank I210 is named by `igb`'s claim.
+    assert_eq!(pick(&[blank]), "igb");
+    // virtio first, in either order.
+    assert_eq!(pick(&[igb, virtio]), "vnet");
+    assert_eq!(pick(&[virtio, igb]), "vnet");
+    // One that `vnet` refuses does not keep a card `igb` serves out.
+    assert_eq!(pick(&[transitional, igb]), "igb");
+    assert_eq!(pick(&[transitional]), "vnet");
+}

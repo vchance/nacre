@@ -52,6 +52,9 @@ usb-report = []
 # The same look, whose lines are then saved to a stick marked with NACRE.RPT,
 # through `usbfat` (10.7). The kernel's `usb-save` turns it on.
 usb-save = ["usb-report", "usb-write"]
+# Test only: the root task's storage code reads its test options out of the
+# `options` image. The kernel's `restart-test` turns it on.
+restart-test = []
 # Test only: `block` can serve a disk out of its own memory, with no device,
 # and root is its client. The kernel's `ramdisk-test` turns it on.
 ramdisk-test = []

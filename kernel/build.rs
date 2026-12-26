@@ -74,6 +74,11 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         (false, true) => vec!["--features", "nvme-write"],
         (false, false) => vec![],
     };
+    // The test kernels whose storage code obeys the boot options
+    // (docs/restart-r3.md): in no other build, whatever options it carries.
+    if env::var_os("CARGO_FEATURE_RESTART_TEST").is_some() {
+        features.extend(["--features", "restart-test"]);
+    }
     // The test kernel whose network services fault when asked
     // (docs/design-net-supervisor.md): in no other build.
     if env::var_os("CARGO_FEATURE_SHELL_NET_CRASH").is_some() {

@@ -124,6 +124,13 @@ pub fn claim_function(nvme: bool) -> Option<u64> {
     None
 }
 
+/// The boot options as the storage code reads them: in a test kernel only
+/// (`restart-test`). Another kernel may carry the file for something else, such
+/// as `usb-keyboard=`, and a line in it must not have the file service killed.
+pub fn test_options(boot: &Boot) -> &'static [u8] {
+    if cfg!(feature = "restart-test") { boot.image("options") } else { &[] }
+}
+
 /// Starts instance `instance` of the driver. `function` is given in its slot
 /// if there is one, `ready` is the notification it signals (badge
 /// `DRIVER_READY`) once it serves. `read_only` is the gate's latch.
@@ -141,7 +148,7 @@ pub fn start_driver(
     let mut gives = [give(CONTROL_SLOT as u64, 0, CONTROL, 0); 6];
     let mut count = 1;
     // With the boot options file (the test kernels) writes and flushes are traced.
-    let trace = !boot.image("options").is_empty();
+    let trace = !test_options(boot).is_empty();
     if mode != driver::SHUTDOWN_ONLY {
         gives[count] = give(driver_ep, 1, RECEIVE, 0);
         count += 1;
@@ -163,7 +170,7 @@ pub fn start_driver(
     // at its Nth write or flush, as for a device that will not stop. The
     // drivers read it only with the trace, which only the options image gives.
     if trace && instance == 0 && mode == driver::SERVE {
-        match kills::parse_driver_stuck(boot.image("options")) {
+        match kills::parse_driver_stuck(test_options(boot)) {
             Ok(at) => argument = driver::with_stuck(argument, at),
             Err(why) => println!("root: WRONG, the boot options: {why}"),
         }
@@ -260,7 +267,7 @@ fn start_files_instance(
         give(range, 3, READ, 0),
         give(events, wiring::SERVING, SIGNAL, ev::SERVING),
     ];
-    let ungrouped = !kills::parse_files_group(boot.image("options")).unwrap_or(true);
+    let ungrouped = !kills::parse_files_group(test_options(boot)).unwrap_or(true);
     let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance) | if ungrouped { wiring::UNGROUPED } else { 0 };
     let Some((domain, budget)) =
         start_on_kept(boot, "files", argument, &gives, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
@@ -522,7 +529,7 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
         Spec { max_instance: FILES_MAX_INSTANCE, depends_on: 1 },
     ];
     let mut policy = Supervisor::<2>::new_firsts(specs, [0, 1]).ok_or("no supervisor")?;
-    st.rewire = match kills::parse_files_rewire(boot.image("options")) {
+    st.rewire = match kills::parse_files_rewire(test_options(boot)) {
         Ok(rewire) => rewire,
         Err(why) => {
             println!("root: WRONG, the boot options for the restart test: {why}");
@@ -536,7 +543,7 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
         policy.set_rewirable(FILES, DRIVER);
     }
     st.files = Some(start_files(st, 1).ok_or("the file service did not start again")?);
-    let options = match kills::parse_options(boot.image("options")) {
+    let options = match kills::parse_options(test_options(boot)) {
         Ok(options) => options,
         Err(why) => {
             println!("root: WRONG, the boot options for the restart test: {why}");
@@ -577,7 +584,7 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
     // else: the client's asks for a kill are not acted on, and the end it sees
     // is the driver's own.
     let mut armed = false;
-    let stuck_run = kills::parse_driver_stuck(boot.image("options")).is_ok_and(|at| at != 0);
+    let stuck_run = kills::parse_driver_stuck(test_options(boot)).is_ok_and(|at| at != 0);
     loop {
         let bits = wait_until(events, 0, give_up).map_err(|_| "the second reader did not end")?;
         if bits & ev::SERVING != 0 {
