@@ -1311,6 +1311,33 @@ proptest! {
 /// The machine can change under a claim, as when a driver resets its device
 /// through the device's own registers: that refuses the attach and no more.
 /// An IOMMU that does not confirm still stops the kernel.
+/// A refused attach may mean that others are no longer held up either (a port
+/// device changed): they are cut off in the same call.
+#[test]
+fn a_refused_attach_cuts_off_what_the_change_takes_with_it() {
+    let mut w = world();
+    let space = w.space();
+    let (other, _) = w.claim(WEAK);
+    w.ok(call::DMA_ATTACH, [space, other, 0, 0]);
+    let (device, _) = w.claim(EDU);
+    let second = w.space();
+    fake_dma::with(|iommu| {
+        iommu.changed.insert(EDU);
+        iommu.with_changed.push(WEAK);
+    });
+    assert_eq!(
+        w.rig.call_exact(w.p, call::DMA_ATTACH, [second, device, 0, 0]),
+        failed(status::NOT_PERMITTED)
+    );
+    fake_dma::with(|iommu| assert!(!iommu.attached.contains_key(&WEAK)));
+    let log = w.rig.world.log().join("\n");
+    assert!(
+        log.contains("pci 0000:00:04.0: what its claim rests on changed: its DMA is cut off"),
+        "{log}"
+    );
+    w.rig.check();
+}
+
 #[test]
 fn an_attach_of_a_function_that_changed_is_refused() {
     let mut w = world();
