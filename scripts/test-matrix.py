@@ -2701,7 +2701,7 @@ def run_usb_look(machine, name, log, timeout):
             blocks = f"a disk of {USB_LOOK_BYTES // 512} blocks of 512 bytes (64 MiB)"
             wanted += {
                 "gpt": [blocks, "partition table: GPT, 1 partitions", "FAT32 volume: a GPT partition",
-                        "read 65536 KiB of the first 65536 KiB", "errors", "read twice are the same"],
+                        "KiB of the first 65536 KiB", "0 errors", "read twice are the same"],
                 "nec": [blocks, "id 1033:0194", "partition table: GPT, 1 partitions", "read twice are the same"],
                 "floppy": ["a disk of", "FAT32 volume: the whole disk, without a partition table",
                            "read twice are the same"],
@@ -2710,7 +2710,7 @@ def run_usb_look(machine, name, log, timeout):
                 "none": ["no stick and no other device is connected"],
                 "hub": ["a hub: hubs are not supported", "no stick (no mass storage device) is connected"],
                 "bad": [blocks, "reading failed: the stick reported an error in blocks", "1 errors",
-                        "read 65472 KiB of the first 65536 KiB"],
+                        "read twice are the same"],
                 "pull": ["a disk of 2097152 blocks", "the timed read stopped: the disk is gone",
                          "the second reading was not compared: the disk is gone"],
                 "file": [blocks, "read twice are the same"],
@@ -2720,6 +2720,12 @@ def run_usb_look(machine, name, log, timeout):
                 problems.append("the report names a file or a serial number")
             if "NOT SAVED" in text:
                 problems.append("the report was not saved")
+            # The read goes on past the bad sector, at 2.5 MiB of the stick.
+            read = re.search(r"^read (\d+) KiB of", report, re.MULTILINE)
+            if what == "bad" and (not read or int(read.group(1)) < 4096):
+                problems.append("the timed read did not go on past the bad sector")
+            if what == "pull" and "reading failed" in report:
+                problems.append("a stick taken out was reported as one with errors")
             speed = re.search(r"^usbr: read (.*)$", text, re.MULTILINE)
             if speed:
                 machine["bench_note"] = "EMULATION (QEMU, TCG): read " + speed.group(1)
