@@ -1837,3 +1837,102 @@ fn a_mute_device_is_said_to_be_listed_while_another_waits() {
 
 #[path = "hub_tests.rs"]
 mod hubs;
+
+/// What `usbnet` posts: every receive slot and the interrupt transfer with no
+/// limit, sends beside them, and a transfer of no bytes after one.
+#[test]
+fn an_adapters_three_endpoints_in_one_session() {
+    let mut rig = rig();
+    let s = rig.session(NET, net(), 0);
+    let select = Request::Control {
+        setup: Setup::set_interface(1, 1),
+        offset: 0,
+    };
+    assert_eq!(rig.ask(s, select), (Status::Ok, 0));
+    let waiting = |endpoint, offset, length| Request::In {
+        endpoint,
+        offset,
+        length,
+        limit_ns: None,
+    };
+    for slot in 0..7 {
+        rig.submit(s, slot, waiting(0x82, slot as u32 * 2048, 2048))
+            .unwrap();
+    }
+    rig.submit(s, 7, waiting(0x81, 0x4000, 16)).unwrap();
+    // Nothing ends them, however long.
+    rig.run(120 * SEC);
+    assert_eq!(rig.done(), []);
+    for frame in 0..3u64 {
+        rig.submit(s, 10 + 2 * frame, output(2, 0x5000, 512))
+            .unwrap();
+        rig.submit(s, 11 + 2 * frame, output(2, 0x5000, 0)).unwrap();
+    }
+    rig.run(20 * MS);
+    let done = rig.done();
+    assert_eq!(done.len(), 6, "{done:?}");
+    assert!(done.iter().all(|&(_, status, _)| status == Status::Ok));
+    assert_eq!(rig.fake.dev(NET).sent[&2], [512, 0, 512, 0, 512, 0]);
+    // A frame arrives in the first slot posted, a notification beside it.
+    let device = rig.fake.dev(NET);
+    device.inbox.entry(0x82).or_default().push_back(pattern(60));
+    device.inbox.entry(0x81).or_default().push_back(pattern(8));
+    rig.run(20 * MS);
+    let done = rig.done();
+    assert!(done.contains(&(0, Status::Ok, 60)), "{done:?}");
+    assert!(done.contains(&(7, Status::Ok, 8)), "{done:?}");
+    assert_eq!(done.len(), 2);
+    // A cancel ends what has no limit, oldest first.
+    rig.submit(s, 20, Request::Cancel { endpoint: 0x82 })
+        .unwrap();
+    rig.run(20 * MS);
+    let done: Vec<u64> = rig.done().iter().map(|d| d.0).collect();
+    assert_eq!(done, [1, 2, 3, 4, 5, 6, 20]);
+}
+
+#[test]
+fn a_receive_with_no_limit_ends_with_the_session_or_the_device() {
+    let waiting = Request::In {
+        endpoint: 0x82,
+        offset: 0,
+        length: 2048,
+        limit_ns: None,
+    };
+    let select = Request::Control {
+        setup: Setup::set_interface(1, 1),
+        offset: 0,
+    };
+    for reset in [false, true] {
+        let mut rig = rig();
+        let s = rig.session(NET, net(), 0);
+        assert_eq!(rig.ask(s, select), (Status::Ok, 0));
+        rig.submit(s, 1, waiting).unwrap();
+        rig.run(60 * SEC);
+        if reset {
+            assert!(rig.bus.reset_device(rig.id(NET)));
+        } else {
+            rig.bus.close(s);
+        }
+        rig.run(SEC);
+        let how = if reset { Status::Gone } else { Status::Cancelled };
+        assert_eq!(rig.done(), [(1, how, 0)]);
+        assert!(rig.events.contains(&BusEvent::SessionGone(s)));
+    }
+}
+
+/// The adapter's port is named after the bus is made, and may be a hub's.
+#[test]
+fn the_network_port_named_later() {
+    for named in [None, PortPath::root(NET), PortPath::root(HS)] {
+        let mut rig = rig_named(Fake::for_bus(), Named::default());
+        rig.bus.name_net(named);
+        rig.fake.attach(NET, net());
+        rig.run(SEC);
+        let id = rig.id(NET);
+        let bound = matches!(
+            rig.bus.device(id).unwrap().bindings.unwrap().get(0),
+            Some(Bound::Bound(_))
+        );
+        assert_eq!(bound, named == PortPath::root(NET), "{named:?}");
+    }
+}

@@ -29,6 +29,8 @@ pub struct Device {
     pub inbox: BTreeMap<u8, VecDeque<Vec<u8>>>,
     /// What came OUT.
     pub outbox: BTreeMap<u8, Vec<u8>>,
+    /// The length of each transfer to an OUT endpoint, those of no bytes too.
+    pub sent: BTreeMap<u8, Vec<usize>>,
     /// Every setup packet.
     pub log: Vec<[u8; 8]>,
     /// `(bmRequestType, bRequest)` that is stalled, or never answered.
@@ -1151,6 +1153,7 @@ impl Fake {
                 bytes.extend(self.bytes(t.parameter, t.length() as usize));
             }
             let device = self.at(port, route).unwrap();
+            device.sent.entry(address).or_default().push(bytes.len());
             device.outbox.entry(address).or_default().extend(bytes);
             *ep = next;
             self.transfer_event(slot, dci, last.at, 1, 0);

@@ -680,6 +680,13 @@ impl<'s> Bus<'s> {
         true
     }
 
+    /// The port path `usb-net=` named, for a program that learns it only
+    /// after [`Bus::new`]. It holds for the listings that follow, so a program
+    /// calls this before its first [`Bus::poll`].
+    pub fn name_net(&mut self, path: Option<PortPath>) {
+        self.named.net = path;
+    }
+
     /// The place of a port path's word: a controller's port is its number.
     fn place_of(&self, word: u32) -> Option<usize> {
         if word == 0 {

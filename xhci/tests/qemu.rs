@@ -1052,6 +1052,15 @@ fn serve(model: &str, id: u32, usb3: bool) {
     let grant = *s.bus.grant(net_id, 0).expect("a grant");
     assert_eq!(grant.kind(), Kind::Ecm);
     let (data, alternate) = grant.data().expect("a data interface");
+    // What `usbnet` is written for (design 7.4): RNDIS in the first
+    // configuration, of value 2, and CDC-ECM in the second, of value 1.
+    for (index, value, class) in [(0, 2, [2, 2, 0xff]), (1, 1, [2, 6, 0])] {
+        let header = Setup::get_descriptor(2, index, 0, 18);
+        assert_eq!(s.control(net, header, 0x3000), (Status::Ok, 18));
+        let read = s.m.read_bytes(net_base + 0x3000, 18);
+        // Its value, then its first interface's class, subclass and protocol.
+        assert_eq!((read[5], &read[14..17]), (value, &class[..]), "{read:02x?}");
+    }
     let mac = Setup::get_descriptor(3, grant.mac_string(), 0x409, 64);
     assert_eq!(s.control(net, mac, 0).0, Status::Ok);
     let select = Setup::set_interface(data, alternate);
@@ -1062,6 +1071,24 @@ fn serve(model: &str, id: u32, usb3: bool) {
     frame[12..14].copy_from_slice(&[0x88, 0xb5]);
     s.m.write_bytes(net_base, &frame);
     assert_eq!(s.ask(net, bulk(out, 0, 64)), (Status::Ok, 64));
+    // A packet of no bytes, which ends a transfer of a whole number of them.
+    assert_eq!(s.ask(net, bulk(out, 0, 0)), (Status::Ok, 0));
+    // Its interrupt endpoint answers every time it is asked, with
+    // `NETWORK_CONNECTION` for interface 1, the data interface: not the
+    // communications interface, so it is passed over and the link is up.
+    let notify = grant.interrupt_in().expect("in").address;
+    let asked = Request::In {
+        endpoint: notify,
+        offset: 0x2000,
+        length: 16,
+        limit_ns: None,
+    };
+    for _ in 0..2 {
+        assert_eq!(s.ask(net, asked), (Status::Ok, 8));
+        let said = s.m.read_bytes(net_base + 0x2000, 8);
+        assert_eq!(said, [0xa1, 0, 1, 0, 1, 0, 0, 0]);
+    }
+    assert_eq!(grant.interface(), 0);
     let received = Request::In {
         endpoint: grant.bulk_in().expect("in").address,
         offset: 0x1000,
