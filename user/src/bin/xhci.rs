@@ -18,9 +18,10 @@
 //! with `ATTACH`.
 //!
 //! What the controller and the devices say reaches the log only as numbers, and
-//! the lines they can cause are limited in number. No hub yet. Of the functions
-//! `Bus` knows, sticks are bound, and a keyboard only on the port the root task
-//! says the owner named (`usb-keyboard=`).
+//! the lines they can cause are limited in number. Hubs are walked by
+//! the bus. Of the functions `Bus` knows, sticks are bound, on a port or behind
+//! hubs, and a keyboard only at the port path the root task says the owner named
+//! (`usb-keyboard=`).
 #![no_std]
 #![no_main]
 
@@ -33,8 +34,8 @@ use nacre_xhci::{
     BUS_MEMORY_BYTES, MAX_DEVICES, PAGE_BYTES,
 };
 use user::link::usb::{
-    doorbell_bit, unmapped_bit, verdict, Record, ATTACH, BAD, BAR, BELL, BIND, BIT_CALL, BIT_INTERRUPT, CHANGED, END,
-    FUNCTION, GIVE_UP, KEYBOARD_PORT_SHIFT, LIST, OK, PORT_OFF, PRETEND_STUCK, SERVICE, SESSIONS, STATS, UNBIND,
+    doorbell_bit, unmapped_bit, verdict, At, Record, ATTACH, BAD, BAR, BELL, BIND, BIT_CALL, BIT_INTERRUPT, CHANGED, END,
+    FUNCTION, GIVE_UP, KEYBOARD_PATH_SHIFT, LIST, OK, PORT_OFF, PRETEND_STUCK, SERVICE, SESSIONS, STATS, UNBIND,
 };
 use user::sync::Mutex;
 use user::window::Mapped;
@@ -86,7 +87,7 @@ const OWED_MOST_NS: u64 = 5_000_000_000;
 const LOG_LINES: u32 = 16;
 const LOG_NS: u64 = 60_000_000_000;
 
-/// The bus's state, about 57 KiB: not on the stack.
+/// The bus's state, about 76 KiB: not on the stack.
 static STORE: Mutex<Store> = Mutex::new(Store::new());
 
 fn main(argument: usize) {
@@ -228,7 +229,7 @@ fn stuck() {
 
 fn run(argument: usize) -> Result<(), &'static str> {
     let pages = argument & (PRETEND_STUCK as usize - 1);
-    let named = Named { keyboard: PortPath::root((argument as u64 >> KEYBOARD_PORT_SHIFT) as u8), net: None };
+    let named = Named { keyboard: PortPath::from_word((argument as u64 >> KEYBOARD_PATH_SHIFT) as u32), net: None };
     let pretend_stuck = cfg!(feature = "usb-crash-test") && argument as u64 & PRETEND_STUCK != 0;
     #[cfg(feature = "usb-crash-test")]
     let refuse = argument as u64 & user::link::usb::PRETEND_REFUSE != 0;
@@ -499,6 +500,10 @@ fn serve(
                     log.line(format_args!("port {port}: connected again; the port is on"));
                     changed = true;
                 }
+                BusEvent::Hub { at, note } => {
+                    report!("port {at}: {note}");
+                    log.line(format_args!("port {at}: {note}"))
+                }
                 event @ (BusEvent::Done { .. } | BusEvent::SessionGone(_) | BusEvent::Released(_)) => {
                     sessions.event(event)
                 }
@@ -614,7 +619,10 @@ fn serve(
                 ending = Some(clock().saturating_add(LOST_NS / 2));
             }
             if let Some(port) = asked.off {
-                log.line(format_args!("port {port}: turned off by the system; it is on again after a new connection"));
+                log.line(format_args!(
+                    "port {}: turned off by the system; it is on again after a new connection",
+                    At(port)
+                ));
                 sequence += 1;
                 let _ = signal(CHANGED);
             }
@@ -659,7 +667,7 @@ const CALLS_A_PASS: usize = 8;
 #[derive(Default)]
 struct Asked {
     status: bool,
-    off: Option<u8>,
+    off: Option<u32>,
     /// The end of the list said which ports' slots could not be disabled.
     lost_told: bool,
     /// The test's: the rings are to be taken from the controller.
@@ -724,7 +732,7 @@ fn answer_calls(
                 let busy = stats.busy + clock().saturating_sub(stats.awake);
                 Message::new(OK, [stats.wakes, busy, faults, left_out])
             }
-            (0, PORT_OFF) => match u8::try_from(m.words[0]) {
+            (0, PORT_OFF) => match u32::try_from(m.words[0]) {
                 Ok(port) if bus.port_off(machine, port) => {
                     asked.off = Some(port);
                     Message::new(OK, [0; 4])
@@ -773,7 +781,10 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
     for (place, device) in devices.iter_mut().zip(bus.devices()) {
         *place = Some(device);
     }
-    devices.sort_unstable_by_key(|d| d.map_or(u8::MAX, |(id, _)| id.port));
+    // In the order of the ports, a hub before what is behind it: a route has
+    // the nearest hub's port lowest.
+    let order = |id: DeviceId| (id.port, (0..5).fold(0u32, |key, tier| key << 4 | id.route >> (4 * tier) & 15));
+    devices.sort_unstable_by_key(|d| d.map_or((u8::MAX, 0), |(id, _)| order(id)));
     let mut left = usize::try_from(wanted).ok()?;
     for (id, info) in devices.into_iter().flatten() {
         let interfaces = info.bindings.map_or(0, |b| b.iter().count());
@@ -784,6 +795,7 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
         let descriptor = info.descriptor;
         let mut record = Record {
             port: id.port,
+            route: id.route,
             generation: id.generation,
             speed: match info.speed {
                 Speed::Low => 1,
@@ -797,7 +809,7 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
             configuration: info.configuration,
             sequence,
             faults: info.faults,
-            connection: bus.connections(id.port),
+            connection: bus.connections(u32::from(id.port) | id.route << 8),
             verdict: verdict::NONE,
             interface: 0,
         };

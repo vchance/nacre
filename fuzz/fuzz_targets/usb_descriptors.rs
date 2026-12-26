@@ -4,12 +4,14 @@
 //!
 //! The input is a byte of speed, 18 bytes of device descriptor, and the rest
 //! as configurations, one after another by the total lengths they give (and
-//! the first again as a string).
+//! the first again as a string). The rest is also read as what a hub says:
+//! its class descriptor, a port's status and a report of changes.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use nacre_usb::bind::{Kind, Named, Outcome, PortPath, bind, choose, function};
 use nacre_usb::descriptor::{Configuration, Device, Error, Name, total_length};
+use nacre_usb::hub::{Hub, PORTS_MAX, PortStatus, changed, hub_status};
 use nacre_usb::{CONFIGURATION_MAX, ENDPOINTS_MAX, INTERFACES_MAX, SETTINGS_MAX, Speed};
 
 fuzz_target!(|data: &[u8]| {
@@ -25,6 +27,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(name.as_str().bytes().all(|b| (0x20..0x7f).contains(&b)));
     }
     let _ = total_length(rest);
+    check_hub(rest);
     let first = device[..8].try_into().unwrap();
     let device = Device::parse(device, &first, speed);
     // Up to eight configurations.
@@ -155,4 +158,21 @@ fn check_choice(device: &Device, configs: &[Result<Configuration, Error>]) {
         Ok(None) => assert!(looked == 0),
         Err(_) => assert!((0..looked).all(|i| usable(i).is_none())),
     }
+}
+
+/// What a hub says: nothing of it takes a port number out of the route
+/// string's range.
+fn check_hub(bytes: &[u8]) {
+    for super_speed in [false, true] {
+        if let Some(hub) = Hub::parse(bytes, super_speed) {
+            assert!((1..=PORTS_MAX).contains(&hub.ports) && hub.ports <= hub.said);
+            assert!(hub.power_good_ms <= 510 && hub.think_time < 4);
+            let map = changed(bytes, hub.ports);
+            assert!(u32::from(map) < 2 << hub.ports);
+        }
+        if let Some(status) = PortStatus::parse(bytes, super_speed) {
+            assert!(status.changes().count() <= 6);
+        }
+    }
+    let _ = hub_status(bytes);
 }

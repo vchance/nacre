@@ -4,6 +4,7 @@
 
 extern crate std;
 
+use std::boxed::Box;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::format;
 use std::vec::Vec;
@@ -40,6 +41,208 @@ pub struct Device {
     /// How long each control transfer takes to be answered.
     pub slow: u64,
     pub since: Option<u64>,
+    /// It is a hub.
+    pub hub: Option<Box<Hub>>,
+    /// Reset and not addressed since.
+    pub fresh: bool,
+}
+
+/// A port of a fake hub.
+#[derive(Clone, Default)]
+pub struct HubPort {
+    pub device: Option<Device>,
+    pub status: u16,
+    pub change: u16,
+}
+
+#[derive(Clone, Default)]
+pub struct Hub {
+    pub super_speed: bool,
+    pub ports: Vec<HubPort>,
+    /// The number of ports its descriptor says, if not that of `ports`.
+    pub said: Option<u8>,
+    /// Sent for the hub descriptor instead.
+    pub descriptor: Option<Vec<u8>>,
+    /// `CLEAR_FEATURE` of a change does nothing.
+    pub never_clears: bool,
+    /// The status endpoint always reports port 1.
+    pub restless: bool,
+    /// A port reset does not end.
+    pub reset_never_ends: bool,
+    pub depth: Option<u8>,
+    /// The hub's own status and change.
+    pub status: u16,
+    pub change: u16,
+}
+
+const CONNECTED: u16 = 1;
+const ENABLED: u16 = 1 << 1;
+const OVER_CURRENT: u16 = 1 << 3;
+const RESETTING: u16 = 1 << 4;
+const POWER: u16 = 1 << 8;
+
+impl Hub {
+    pub fn new(ports: u8, super_speed: bool) -> Hub {
+        Hub {
+            super_speed,
+            ports: (0..ports).map(|_| HubPort::default()).collect(),
+            ..Hub::default()
+        }
+    }
+
+    fn port(&mut self, number: u16) -> Option<&mut HubPort> {
+        self.ports.get_mut(usize::from(number).checked_sub(1)?)
+    }
+
+    /// What a port shows once it has power and something is in it.
+    fn look(super_speed: bool, port: &mut HubPort) {
+        if port.status & POWER == 0 || port.status & CONNECTED != 0 {
+            return;
+        }
+        let Some(device) = &mut port.device else {
+            return;
+        };
+        port.status |= CONNECTED;
+        port.change |= 1;
+        if super_speed {
+            // A USB 3 link trains by itself.
+            port.status |= ENABLED;
+            device.reset();
+            device.fresh = true;
+        }
+    }
+
+    pub fn attach(&mut self, number: u8, device: Device) {
+        let super_speed = self.super_speed;
+        let port = self.port(number.into()).unwrap();
+        port.device = Some(device);
+        Self::look(super_speed, port);
+    }
+
+    pub fn pull(&mut self, number: u8) {
+        let port = self.port(number.into()).unwrap();
+        port.device = None;
+        if port.status & CONNECTED != 0 {
+            port.change |= 1;
+        }
+        port.status &= POWER;
+    }
+
+    pub fn over_current(&mut self, number: u8, on: bool) {
+        let super_speed = self.super_speed;
+        let port = self.port(number.into()).unwrap();
+        if on {
+            port.status = OVER_CURRENT;
+        } else {
+            port.status &= !OVER_CURRENT;
+        }
+        port.change |= 1 << 3;
+        Self::look(super_speed, port);
+    }
+
+    /// The hub was reset or lost its power.
+    fn reset(&mut self) {
+        for port in &mut self.ports {
+            port.status = 0;
+            port.change = 0;
+        }
+        (self.depth, self.status, self.change) = (None, 0, 0);
+    }
+
+    fn report(&self) -> Option<Vec<u8>> {
+        let mut map = u16::from(self.change != 0);
+        for (n, port) in self.ports.iter().enumerate() {
+            if port.change != 0 && n < 15 {
+                map |= 2 << n;
+            }
+        }
+        if self.restless {
+            map |= 2;
+        }
+        let bytes = (self.ports.len() + 8) / 8;
+        (map != 0).then(|| map.to_le_bytes()[..bytes.min(2)].to_vec())
+    }
+
+    fn request(&mut self, kind: u8, request: u8, value: u16, index: u16) -> Option<Answer> {
+        let super_speed = self.super_speed;
+        let words = |status: u16, change: u16| {
+            let ([a, b], [c, d]) = (status.to_le_bytes(), change.to_le_bytes());
+            Answer::Data(std::vec![a, b, c, d])
+        };
+        Some(match (kind, request) {
+            (0xa0, 6) => {
+                if let Some(bytes) = &self.descriptor {
+                    return Some(Answer::Data(bytes.clone()));
+                }
+                let ports = self.said.unwrap_or(self.ports.len() as u8);
+                let kind = if super_speed { 0x2a } else { 0x29 };
+                if value >> 8 != kind {
+                    return Some(Answer::Stall);
+                }
+                // As QEMU's: one byte of the power mask.
+                Answer::Data(std::vec![9, kind as u8, ports, 0, 0, 1, 0, 0, 0xff])
+            }
+            (0xa0, 0) => words(self.status, self.change),
+            (0x20, 1) => {
+                self.change &= !(1 << value);
+                Answer::Ack
+            }
+            (0x20, 12) => {
+                self.depth = Some(value as u8);
+                Answer::Ack
+            }
+            (0xa3, 0) => match self.port(index) {
+                Some(port) => words(port.status, port.change),
+                None => Answer::Stall,
+            },
+            (0x23, 3) => {
+                let never = self.reset_never_ends;
+                let Some(port) = self.port(index) else {
+                    return Some(Answer::Stall);
+                };
+                match value {
+                    8 => {
+                        port.status |= POWER;
+                        Self::look(super_speed, port);
+                    }
+                    4 if port.status & CONNECTED != 0 => {
+                        if never {
+                            port.status |= RESETTING;
+                        } else if let Some(device) = &mut port.device {
+                            device.reset();
+                            device.fresh = true;
+                            port.status |= ENABLED;
+                            port.status &= !(3 << 9);
+                            if !super_speed {
+                                port.status |= match device.speed_id {
+                                    2 => 1 << 9,
+                                    3 => 1 << 10,
+                                    _ => 0,
+                                };
+                            }
+                            port.change |= 1 << 4;
+                        }
+                    }
+                    _ => {}
+                }
+                Answer::Ack
+            }
+            (0x23, 1) => {
+                let never = self.never_clears;
+                let Some(port) = self.port(index) else {
+                    return Some(Answer::Stall);
+                };
+                match value {
+                    1 => port.status &= !ENABLED,
+                    16..=26 if !never => port.change &= !(1 << (value - if value >= 25 { 19 } else { 16 })),
+                    29 if !never => port.change &= !(1 << 5),
+                    _ => {}
+                }
+                Answer::Ack
+            }
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,6 +267,9 @@ pub struct Endpoint {
 pub struct Slot {
     /// 0: not addressed.
     pub port: u8,
+    pub route: u32,
+    /// Its slot context says that it is a hub.
+    pub hub: bool,
     /// Its device has left.
     pub detached: bool,
     pub endpoints: BTreeMap<u8, Endpoint>,
@@ -106,6 +312,9 @@ impl Device {
         self.configuration = 0;
         self.alternate.clear();
         self.halted.clear();
+        if let Some(hub) = &mut self.hub {
+            hub.reset();
+        }
     }
 
     fn packet0(&self) -> u16 {
@@ -133,7 +342,7 @@ impl Device {
 
     fn control(&mut self, setup: [u8; 8], out: &[u8]) -> Answer {
         self.log.push(setup);
-        let [kind, request, v0, v1, i0, _, _, _] = setup;
+        let [kind, request, v0, v1, i0, i1, _, _] = setup;
         if self.silent.contains(&(kind, request)) {
             return Answer::Silent;
         }
@@ -141,6 +350,11 @@ impl Device {
             return Answer::Stall;
         }
         let _ = out;
+        if let Some(hub) = &mut self.hub
+            && let Some(answer) = hub.request(kind, request, u16::from_le_bytes([v0, v1]), u16::from_le_bytes([i0, i1]))
+        {
+            return answer;
+        }
         match (kind, request) {
             (0x80, 6) => match v1 {
                 1 => Answer::Data(self.descriptor.clone()),
@@ -187,6 +401,38 @@ impl Fake {
     }
 
     /// Pulls it: nothing of it is answered again.
+    /// The device at `port` and the hubs' ports of `route` from there, if its
+    /// way is there: every port on it powered and enabled.
+    pub fn at(&mut self, port: u8, route: u32) -> Option<&mut Device> {
+        let mut device = self.devices[usize::from(port).checked_sub(1)?].as_mut()?;
+        let mut route = route;
+        while route != 0 {
+            let hub = device.hub.as_mut()?;
+            device = hub.port((route & 15) as u16)?.device.as_mut()?;
+            route >>= 4;
+        }
+        Some(device)
+    }
+
+    /// The hub at `port` and `route`.
+    pub fn hub(&mut self, port: u8, route: u32) -> &mut Hub {
+        self.at(port, route).unwrap().hub.as_mut().unwrap()
+    }
+
+    /// Pulls a device out of a hub's port: nothing of it or of what is behind
+    /// it is answered again.
+    pub fn pull_at(&mut self, port: u8, route: u32, number: u8) {
+        let depth = (0..5).find(|d| route >> (4 * d) == 0).unwrap_or(5);
+        let gone = route | u32::from(number) << (4 * depth);
+        let mask = (1u32 << (4 * (depth + 1))) - 1;
+        for slot in self.usb_slots.values_mut() {
+            if slot.port == port && slot.route & mask == gone {
+                slot.detached = true;
+            }
+        }
+        self.hub(port, route).pull(number);
+    }
+
     pub fn pull(&mut self, port: u8) {
         self.devices[usize::from(port) - 1] = None;
         for slot in self.usb_slots.values_mut() {
@@ -393,13 +639,14 @@ impl Fake {
         }
         let first = self.input_word(input, 1, 0);
         let port = (self.input_word(input, 1, 1) >> 16) as u8;
-        if first >> 27 != 1 || first & 0xfffff != 0 || port == 0 || usize::from(port) > PORTS {
+        let route = first & 0xfffff;
+        if first >> 27 != 1 || first & 1 << 26 != 0 || port == 0 || usize::from(port) > PORTS {
             self.wrong("a bad slot context");
             return 17;
         }
         let n = usize::from(port) - 1;
-        let enabled = self.ports[n].sc & crate::regs::PORT_PED != 0;
-        let Some(device) = self.devices[n].clone().filter(|_| enabled) else {
+        let enabled = self.ports[n].sc & crate::regs::PORT_PED != 0 && self.way(port, route);
+        let Some(device) = self.at(port, route).map(|d| d.clone()).filter(|_| enabled) else {
             return 4;
         };
         if first >> 20 & 15 != device.speed_id {
@@ -408,11 +655,12 @@ impl Fake {
         if self
             .usb_slots
             .iter()
-            .any(|(&other, s)| other != slot && s.port == port && !s.detached)
+            .any(|(&other, s)| other != slot && s.port == port && s.route == route && !s.detached)
         {
             self.wrong("two slots for one device");
             return 5;
         }
+        self.check_translator(input, port, route, device.speed_id);
         let ep0 = self.new_endpoint(input, 1);
         let start = match device.speed_id {
             3 => 64,
@@ -422,24 +670,23 @@ impl Fake {
         if ep0.kind != 4 || ep0.packet != start {
             self.wrong("a bad context for endpoint 0");
         }
-        if !std::mem::take(&mut self.ports[n].fresh) {
+        let fresh = if route == 0 {
+            std::mem::take(&mut self.ports[n].fresh)
+        } else {
+            self.at(port, route).is_some_and(|d| std::mem::take(&mut d.fresh))
+        };
+        if !fresh {
             self.wrong("Address Device again without a port reset");
         }
         // USB 2.0 7.1.7.5.
-        if !Self::usb3(port) && self.time < self.ports[n].enabled_at + 10_000_000 {
+        if route == 0 && !Self::usb3(port) && self.time < self.ports[n].enabled_at + 10_000_000 {
             self.wrong("Address Device within 10 ms of the reset");
         }
         // Another that would take the command too.
-        let at_default = (0..PORTS).any(|other| {
-            other != n
-                && !Self::usb3(other as u8 + 1)
-                && self.ports[other].sc & crate::regs::PORT_PED != 0
-                && self.devices[other].as_ref().is_some_and(|d| !d.addressed)
-        });
-        if at_default && !Self::usb3(port) {
+        if !Self::usb3(port) && self.others_at_default(port, route) {
             self.wrong("two devices at the default address");
         }
-        let device = self.devices[n].as_mut().unwrap();
+        let device = self.at(port, route).unwrap();
         if device.address_errors > 0 {
             device.address_errors -= 1;
             return 4;
@@ -451,11 +698,92 @@ impl Fake {
         device.addressed = true;
         let mut new = Slot {
             port,
+            route,
             ..Slot::default()
         };
         new.endpoints.insert(1, ep0);
         self.usb_slots.insert(slot, new);
         1
+    }
+
+    /// Every hub port on the way is enabled.
+    fn way(&mut self, port: u8, mut route: u32) -> bool {
+        let Some(mut device) = self.devices[usize::from(port) - 1].as_ref() else {
+            return false;
+        };
+        while route != 0 {
+            let number = (route & 15) as usize;
+            let next = device.hub.as_ref().and_then(|h| h.ports.get(number.wrapping_sub(1)));
+            let Some(next) = next.filter(|p| p.status & ENABLED != 0) else {
+                return false;
+            };
+            let Some(below) = next.device.as_ref() else {
+                return false;
+            };
+            device = below;
+            route >>= 4;
+        }
+        true
+    }
+
+    /// Some other device under a USB 2 port of the controller is enabled and
+    /// has no address.
+    fn others_at_default(&self, port: u8, route: u32) -> bool {
+        fn any(device: &Device, here: (u8, u32, u32), target: (u8, u32)) -> bool {
+            let (port, route, depth) = here;
+            if !device.addressed && (port, route) != target {
+                return true;
+            }
+            let Some(hub) = &device.hub else {
+                return false;
+            };
+            hub.ports.iter().enumerate().any(|(n, p)| {
+                p.status & ENABLED != 0
+                    && p.device
+                        .as_ref()
+                        .is_some_and(|d| any(d, (port, route | (n as u32 + 1) << (4 * depth), depth + 1), target))
+            })
+        }
+        (0..PORTS).any(|n| {
+            !Self::usb3(n as u8 + 1)
+                && self.ports[n].sc & crate::regs::PORT_PED != 0
+                && self.devices[n].as_ref().is_some_and(|d| any(d, (n as u8 + 1, 0, 0), (port, route)))
+        })
+    }
+
+    /// A slow device below a high-speed hub names that hub's slot and port
+    /// (4.3.7); every hub above is one the controller was told of.
+    fn check_translator(&mut self, input: u64, port: u8, route: u32, speed: u32) {
+        let slow = matches!(speed, 1 | 2);
+        let mut translator = 0;
+        for depth in 0..5 {
+            if route >> (4 * depth) == 0 {
+                break;
+            }
+            let above = route & ((1u32 << (4 * depth)) - 1);
+            let number = route >> (4 * depth) & 15;
+            let high = self.at(port, above).is_some_and(|d| d.speed_id == 3);
+            let found = self
+                .usb_slots
+                .iter()
+                .find(|(_, s)| s.port == port && s.route == above && !s.detached)
+                .map(|(&slot, s)| (slot, s.hub));
+            let Some((slot, told)) = found else {
+                return self.wrong("a device below a hub that has no slot");
+            };
+            if !told {
+                self.wrong("a device below a hub the controller was not told of");
+            }
+            if slow && high {
+                translator = u32::from(slot) | number << 8;
+            }
+        }
+        if self.input_word(input, 1, 2) & 0xffff != translator {
+            self.wrong("the transaction translator's slot and port");
+        }
+        if self.input_word(input, 1, 0) & 1 << 25 != 0 {
+            self.wrong("multiple transaction translators");
+        }
     }
 
     fn evaluate(&mut self, slot: u8, input: u64) -> u32 {
@@ -485,9 +813,25 @@ impl Fake {
             self.wrong("Configure Endpoint flags");
             return 17;
         }
-        let device = self.devices[usize::from(new.port) - 1]
-            .clone()
+        let device = self
+            .at(new.port, new.route)
+            .map(|d| d.clone())
             .filter(|_| !new.detached);
+        if self.input_word(input, 1, 0) & 1 << 26 != 0 {
+            let ports = self.input_word(input, 1, 1) >> 24;
+            let said = device
+                .as_ref()
+                .and_then(|d| d.hub.as_ref())
+                .map(|h| u32::from(h.said.unwrap_or(h.ports.len() as u8).min(15)));
+            if said.is_some_and(|s| s != ports) {
+                self.wrong("a hub with another number of ports");
+            }
+            new.hub = true;
+        }
+        if new.route != 0 {
+            let speed = device.as_ref().map_or(0, |d| d.speed_id);
+            self.check_translator(input, new.port, new.route, speed);
+        }
         for dci in 2..32u8 {
             if drop & 1 << dci != 0 {
                 match new.endpoints.remove(&dci) {
@@ -611,17 +955,17 @@ impl Fake {
             let Some(mut ep) = s.endpoints.get(&dci).copied() else {
                 return;
             };
-            let port = s.port;
+            let (port, route) = (s.port, s.route);
             if ep.state != State::Running || s.detached {
                 return;
             }
-            if self.devices[usize::from(port) - 1].is_none() {
+            if self.at(port, route).is_none() {
                 return;
             }
             let moved = if dci == 1 {
-                self.control_transfer(slot, port, &mut ep)
+                self.control_transfer(slot, (port, route), &mut ep)
             } else {
-                self.data_transfer(slot, port, dci, &mut ep)
+                self.data_transfer(slot, (port, route), dci, &mut ep)
             };
             if let Some(s) = self.usb_slots.get_mut(&slot) {
                 s.endpoints.insert(dci, ep);
@@ -632,7 +976,7 @@ impl Fake {
         }
     }
 
-    fn control_transfer(&mut self, slot: u8, port: u8, ep: &mut Endpoint) -> bool {
+    fn control_transfer(&mut self, slot: u8, (port, route): (u8, u32), ep: &mut Endpoint) -> bool {
         let start = *ep;
         let mut next = *ep;
         let Some(setup) = self.take(&mut next) else {
@@ -684,7 +1028,7 @@ impl Fake {
                 out.extend(self.bytes(t.parameter, t.length() as usize));
             }
         }
-        let device = self.devices[usize::from(port) - 1].as_ref().unwrap();
+        let device = self.at(port, route).unwrap();
         if length > 8 && ep.packet != device.packet0() {
             self.wrong("endpoint 0 with another packet size than the device's");
         }
@@ -698,7 +1042,7 @@ impl Fake {
             }
         }
         let now = self.time;
-        let device = self.devices[usize::from(port) - 1].as_mut().unwrap();
+        let device = self.at(port, route).unwrap();
         if device.slow > 0 {
             let since = *device.since.get_or_insert(now);
             if now < since + device.slow {
@@ -707,10 +1051,7 @@ impl Fake {
             }
             device.since = None;
         }
-        let answer = self.devices[usize::from(port) - 1]
-            .as_mut()
-            .unwrap()
-            .control(packet, &out);
+        let answer = self.at(port, route).unwrap().control(packet, &out);
         match answer {
             Answer::Silent => {
                 *ep = start;
@@ -748,7 +1089,7 @@ impl Fake {
         }
     }
 
-    fn data_transfer(&mut self, slot: u8, port: u8, dci: u8, ep: &mut Endpoint) -> bool {
+    fn data_transfer(&mut self, slot: u8, (port, route): (u8, u32), dci: u8, ep: &mut Endpoint) -> bool {
         let mut next = *ep;
         let mut td = Vec::new();
         loop {
@@ -772,8 +1113,7 @@ impl Fake {
         if last.control & IOC == 0 {
             self.wrong("a TD without an event");
         }
-        let n = usize::from(port) - 1;
-        let device = self.devices[n].as_mut().unwrap();
+        let device = self.at(port, route).unwrap();
         let error = device
             .inject
             .remove(&address)
@@ -796,13 +1136,19 @@ impl Fake {
             for &t in &td {
                 bytes.extend(self.bytes(t.parameter, t.length() as usize));
             }
-            let device = self.devices[n].as_mut().unwrap();
+            let device = self.at(port, route).unwrap();
             device.outbox.entry(address).or_default().extend(bytes);
             *ep = next;
             self.transfer_event(slot, dci, last.at, 1, 0);
             return true;
         }
-        let Some(chunk) = device.inbox.get_mut(&address).and_then(VecDeque::pop_front) else {
+        // A hub's one IN endpoint says which ports changed, and nothing while
+        // none has.
+        let chunk = match &device.hub {
+            Some(hub) => hub.report(),
+            None => device.inbox.get_mut(&address).and_then(VecDeque::pop_front),
+        };
+        let Some(chunk) = chunk else {
             return false;
         };
         let room: usize = td.iter().map(|t| t.length() as usize).sum();

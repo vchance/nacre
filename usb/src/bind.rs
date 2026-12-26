@@ -54,6 +54,36 @@ impl PortPath {
         Some(self)
     }
 
+    /// The path as one number: the controller's port in the low byte and the
+    /// route string above it. A root port's word is its number.
+    pub fn word(&self) -> u32 {
+        u32::from(self.root) | self.route() << 8
+    }
+
+    /// The path of a [`PortPath::word`]; `None` if it is none: port 0, a
+    /// route with a hole in it or bits beyond five hubs.
+    pub fn from_word(word: u32) -> Option<PortPath> {
+        let mut path = PortPath::root(word as u8)?;
+        let mut route = word >> 8;
+        while route != 0 {
+            path = path.child((route & 15) as u8)?;
+            route >>= 4;
+        }
+        Some(path)
+    }
+
+    /// The hub this port is on; `None` for a port of the controller.
+    pub fn parent(mut self) -> Option<PortPath> {
+        self.depth = self.depth.checked_sub(1)?;
+        self.hubs[self.depth] = 0;
+        Some(self)
+    }
+
+    /// Plugged in somewhere below the hub at `hub`.
+    pub fn is_under(&self, hub: &PortPath) -> bool {
+        self.root == hub.root && self.depth > hub.depth && self.hubs[..hub.depth] == hub.hubs[..hub.depth]
+    }
+
     /// The controller's port.
     pub fn root_port(&self) -> u8 {
         self.root
@@ -98,6 +128,14 @@ pub struct Named {
     pub keyboard: Option<PortPath>,
     /// `usb-net=`.
     pub net: Option<PortPath>,
+}
+
+/// As it is written: `3`, `3.1.4`.
+impl core::fmt::Display for PortPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.root)?;
+        self.hub_ports().iter().try_for_each(|port| write!(f, ".{port}"))
+    }
 }
 
 /// What a function is served as.

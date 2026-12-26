@@ -273,6 +273,8 @@ pub mod vnet {
 /// The USB controller's driver, `xhci`, and the root task (`docs/design-usb.md`
 /// 3.2, 4.2 (2)).
 pub mod usb {
+    use nacre_usb::bind::PortPath;
+
     /// `xhci`'s slots, as `root` fills them: the function (with `CONTROL` only),
     /// the BAR, the endpoint the root task's calls arrive on, the notification
     /// `xhci` sleeps on (the message interrupt and the root task's doorbell set
@@ -293,9 +295,9 @@ pub mod usb {
     /// In that kernel alone too: the driver spoils every Disable Slot command,
     /// so that the controller refuses it.
     pub const PRETEND_REFUSE: u64 = 1 << 33;
-    /// The argument's eight bits from here: the port whose keyboard the owner
-    /// named (`usb-keyboard=`), 0 for none.
-    pub const KEYBOARD_PORT_SHIFT: u32 = 40;
+    /// The argument's 28 bits from here: the port path whose keyboard the
+    /// owner named (`usb-keyboard=`), as [`PortPath::word`]; 0 for none.
+    pub const KEYBOARD_PATH_SHIFT: u32 = 36;
 
     /// The argument is the BAR's size in pages.
     ///
@@ -315,8 +317,8 @@ pub mod usb {
 
     /// `LIST`, unbadged: word 0 is the record wanted, from 0. The answer is
     /// `OK` with a [`Record`], or `END` with only the list's sequence number
-    /// (word 2) and, in word 0, the ports that are turned off (bit `p - 1`
-    /// for port `p`, the first 64) when there is no such record. An `xhci`
+    /// (word 2) and, in word 0, the controller's ports that are turned off
+    /// (bit `p - 1` for port `p`, the first 64) when there is no such record. An `xhci`
     /// that is about to end because slots could not be disabled says those
     /// devices' ports in word 1, in the same way. Word 3 is the port whose
     /// device is being listed or waits to be, or 0.
@@ -328,8 +330,8 @@ pub mod usb {
     pub const STATS: u32 = 2;
     /// `BIND`, unbadged (only the root task has that): word 0 is the badge
     /// the class driver will call with, not 0 and not in use; word 1 the port
-    /// in bits 0 to 7 and the device's generation above bit 32; word 2 the
-    /// interface. `OK` with the session's place `n` in word 0: the root task
+    /// in bits 0 to 31, as [`Record::place`] names it, and the device's
+    /// generation above bit 32; word 2 the interface. `OK` with the session's place `n` in word 0: the root task
     /// gives the class driver a doorbell that signals [`doorbell_bit`]`(n)`.
     /// `BAD` for no such grant or a badge in use, `FULL` for no place,
     /// `GONE` for a device that is not there.
@@ -338,7 +340,8 @@ pub mod usb {
     /// place freed once the controller is done with its memory: `OK` when
     /// that is so, `AGAIN` until then.
     pub const UNBIND: u32 = 4;
-    /// `PORT_OFF`, unbadged: word 0 is the port. Its device goes, and the
+    /// `PORT_OFF`, unbadged: word 0 is the port, as [`Record::place`] names
+    /// it: a controller's port is its number. Its device goes, and the
     /// port stays off until a new connection after it has been empty for a
     /// few seconds. `OK`, or `BAD` for no such port.
     pub const PORT_OFF: u32 = 6;
@@ -486,6 +489,19 @@ pub mod usb {
         pub const ALIVE: u64 = 4;
     }
 
+    /// A place's number ([`Record::place`]) as it is written.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct At(pub u32);
+
+    impl core::fmt::Display for At {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match PortPath::from_word(self.0) {
+                Some(path) => path.fmt(f),
+                None => write!(f, "{}", self.0),
+            }
+        }
+    }
+
     /// What became of an interface.
     pub mod verdict {
         /// The device has no configuration or no interface.
@@ -509,8 +525,11 @@ pub mod usb {
     /// the interface's, which the crate `nacre-xhci` does not keep.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Record {
-        /// The controller's port; hubs come with stage U9.
+        /// The controller's port the device is on or below.
         pub port: u8,
+        /// The ports of the hubs from there, four bits each, nearest first; 0
+        /// for a device on the port itself.
+        pub route: u32,
         pub interface: u8,
         /// 1 low, 2 full, 3 high, 4 SuperSpeed.
         pub speed: u8,
@@ -525,13 +544,24 @@ pub mod usb {
         pub sequence: u64,
         /// Descriptor faults of the device.
         pub faults: u16,
-        /// The port's connections since the controller's driver started: a
-        /// device under a new generation on the same one was reset, not taken
-        /// out.
+        /// The connections of its place since the controller's driver started
+        /// (28 bits): a device under a new generation on the same one was
+        /// reset, not taken out.
         pub connection: u32,
     }
 
     impl Record {
+        /// Where the device is, as one number: `port` for a controller's port,
+        /// with the route above it behind a hub ([`PortPath::word`]).
+        pub fn place(&self) -> u32 {
+            u32::from(self.port) | self.route << 8
+        }
+
+        /// Where the device is, as it is written: `2`, `2.1.4`.
+        pub fn path(&self) -> At {
+            At(self.place())
+        }
+
         pub fn words(&self) -> [u64; 4] {
             let [a, b, c] = self.class.map(u64::from);
             [
@@ -547,7 +577,9 @@ pub mod usb {
                     | c << 48
                     | u64::from(self.configuration) << 56,
                 self.sequence,
-                u64::from(self.faults) | u64::from(self.connection) << 16,
+                u64::from(self.faults)
+                    | u64::from(self.connection & 0x0fff_ffff) << 16
+                    | u64::from(self.route & 0x000f_ffff) << 44,
             ]
         }
 
@@ -564,7 +596,8 @@ pub mod usb {
                 configuration: (w[1] >> 56) as u8,
                 sequence: w[2],
                 faults: w[3] as u16,
-                connection: (w[3] >> 16) as u32,
+                connection: (w[3] >> 16) as u32 & 0x0fff_ffff,
+                route: (w[3] >> 44) as u32,
             }
         }
     }

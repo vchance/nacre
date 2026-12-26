@@ -8,6 +8,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use user::link::usb::At as Place;
 use nacre_report::{marked, not_saved, send, Identity, Marked, Marks, Same};
 
 use super::super::saver;
@@ -62,7 +63,7 @@ struct Kept {
     memory: u64,
     pages: usize,
     address: u32,
-    port: u8,
+    port: Place,
     /// What the marked stick is known again by.
     identity: Identity,
     /// The look's buffer, mapped at `BUFFER_AT`.
@@ -75,13 +76,13 @@ pub(super) struct Saving {
     marks: Marks,
     /// The first marked stick, on the controller being looked at: its port,
     /// what it is known by, and the look's buffer.
-    here: Option<(u8, Identity, u64)>,
+    here: Option<(Place, Identity, u64)>,
     kept: Option<Kept>,
 }
 
 impl Saving {
     /// A stick has been looked at, and its disk is open.
-    pub(super) fn looked(&mut self, port: u8, buffer: u64, disk: &mut Blocks) {
+    pub(super) fn looked(&mut self, port: Place, buffer: u64, disk: &mut Blocks) {
         let found = marked(disk);
         match found {
             Marked::Yes(identity) => {
@@ -99,7 +100,7 @@ impl Saving {
     }
 
     /// A stick is there whose mark was not read: it may be a marked one.
-    pub(super) fn unread(&mut self, port: u8) {
+    pub(super) fn unread(&mut self, port: Place) {
         say!("port {port}: could not be read for the mark (NACRE.RPT)");
         self.marks.take(Marked::Unread);
     }

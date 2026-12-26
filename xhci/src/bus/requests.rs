@@ -558,6 +558,10 @@ impl Bus<'_> {
             self.control_event(hw, device, pointer, code, residual, sink);
             return;
         }
+        if self.store.devices[device].hub.is_some_and(|h| h.dci == dci) {
+            self.hub_report(hw, device, code, residual, sink);
+            return;
+        }
         let memory = self.controller.memory();
         let dev = &self.store.devices[device];
         let Some(n) = (0..PIPES).find(|&n| dev.pipes[n].is_some_and(|p| p.dci == dci)) else {

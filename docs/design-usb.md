@@ -98,11 +98,29 @@ So nothing that firmware left in the controller can reach memory. This is the or
   device may or may not have its address. So after it, and after any failed step, the slot is disabled and the
   port disabled, and reset again for the next try.
 - **Behind a hub** the slot context carries the route, and for a slow device behind a high-speed hub also the
-  hub's slot and port (4.3.7).
+  hub's slot and port (4.3.7). Hubs are described below.
 - **What `xhci` configures** (U3): only the endpoints of the grants (`endpoints_in`), no others a device
   describes. An alternate setting other than 0 that a grant needs, such as bulk-only behind UAS, is selected
   before the class driver starts. A control read of length 0 has no data stage.
 - **Detach**: Disable Slot. Its rings are free only after the answer (4.6.4).
+
+**Hubs**, as built (`xhci/src/bus/hub.rs`, `usb/src/hub.rs`):
+
+- A hub is a device of the bus with no session: nothing but `xhci` asks it anything. Its descriptor is read,
+  the slot context told that it is one (Configure Endpoint with the slot context alone), a USB 3 hub told its
+  depth, the ports powered, and after the power-good time (100 ms at least) each port is read. The interrupt
+  endpoint then says which ports changed. A port's reset is also looked at every 10 ms.
+- A hub's port is a **place** like a port of the controller: it has its own failures, its own turning off and
+  its own connections, kept by its path when the hub leaves and returns. 64 places for hubs' ports.
+- **Translators**: one a hub (alternate setting 0, `MTT` 0), also in a hub that has one for each port.
+- **Limits**: 15 ports of a hub are used; five hubs deep are walked, and a sixth is listed with nothing behind
+  it; devices behind hubs are 12 of the 16 at most, so that the computer's ports always have places.
+- **A hostile hub** costs its own port. A request unanswered, or three that fail, restart it, which counts
+  against the port it is on; so does a controller that refuses its context, a failing status endpoint, or more
+  than 300 reports in 10 s (they are asked 20 ms apart). A change that will not clear after six reads fails
+  that port of the hub and it is not read again.
+- **Removal** of a hub takes everything below it, each request answered once, nothing counted against the
+  places below.
 
 ### 2.5 Interrupts
 
@@ -366,6 +384,12 @@ union may name only an interface of the CDC data class, so it cannot take in a k
 controller's port and then each hub's, in decimal with dots (`3.1.4`), at most five hubs deep, which is what the
 route string holds.
 
+**Behind a hub** a device has the rights of its own path and none of a port above it. `usb-keyboard=2` is the
+computer's port 2: a keyboard behind a hub there is listed, not bound, and the log names its path.
+`usb-keyboard=2.1` binds the keyboard at that place only. Sticks are bound wherever they are, read-only as on
+a port; the stick `usbdisk` is tested with is the one on the computer's port 2 itself. `usb-report` and
+`usb-save` look at sticks behind hubs as at others.
+
 **A named path trusts whatever is on it.** The path names a place, not a device: a hostile device plugged in
 there, or anywhere on the way, can pose as a hub and put a keyboard at any port behind the path's hubs,
 including the named one. And one connector is two of the controller's ports, one for USB 2 and one for
@@ -453,7 +477,7 @@ first version.
 | A disk session's pools | 128 KiB each way; one command moves at most 64 KiB |
 | Other pools | Network: 256 KiB each way. Keyboard: 1 page each |
 
-- **16 devices, hubs included, 4 sessions.** The limit is capability places: a program has 32
+- **16 devices, hubs included (at most 12 behind hubs), 4 sessions.** The limit is capability places: a program has 32
   (`abi/src/lib.rs:31`). `xhci` uses about 12 for itself, 4 for each session and 4 in passing. A fifth session
   is refused with a line in the log. Larger capability tables (`docs/limits.md`) would lift it.
   The crate has 8 session places: one that is closing holds its place until its transfers are stopped.
@@ -756,6 +780,7 @@ two models behaved alike; only their ids and the NEC's extra MSI capability diff
 | `sendkey` holds the key for 100 ms: its release is a second report, that much later | The harness takes both before it goes on |
 | `usb-net` has RNDIS in its first configuration, of value 2; ECM is in the second, of value 1 | The configuration is chosen, not the first taken (7.4), and set by its value, not its index |
 | `usb-hub`'s hub descriptor has 10 bytes for 8 ports: its power mask has one byte where USB 2.0 (11.23.2.1) has two | U9 must not require the mask |
+| `usb-hub` is full speed, and there is no other hub | Transaction translators, high-speed and USB 3 hubs run only against the fake |
 | The script did not clear a ring when a slot number came back. The controller then ran the old device's requests on the new device | Zero every ring before its slot is used again. The fake checks it |
 
 ### 8.2 Layers
@@ -1048,10 +1073,15 @@ program 820.
 
 - U1, U2 and U7 do not depend on each other. U9 is two pull requests if hubs grow.
 
-**U9 as built, the keyboard part** (no hubs yet). Kernel `shell-usb`: the
+**U9 as built, hubs** (2.4). Boot lines `x86-usb-report-hub`, `-hubs`, `-hubpull`, `x86-usb-hub-kill` and
+`x86-usb-kbd-hub`; hostile hubs in `xhci/src/hub_tests.rs`. A port is written as its path (`6.1.3`) in every
+line. Not tried: a real hub, so no translator, high-speed or USB 3 hub. A slot that cannot be disabled behind
+a hub is still counted against the computer's port above it.
+
+**U9 as built, the keyboard part**. Kernel `shell-usb`: the
 shell, `xhci` and `usbkbd`, no `usbdisk`; the root task supervises them after
-the shell has started. `usb-keyboard=<port>` names a port of the computer, by
-the number the list prints; a hub's port is refused. `usb=off` leaves the
+the shell has started. `usb-keyboard=<path>` names a port as the list
+prints it, of the computer (`2`) or of a hub (`2.1`), and no other (5.2). `usb=off` leaves the
 controller alone. `usbkbd` alone holds the console capability badged for
 `KEYS` (`docs/terminal.md`), send only; the root task keeps the original and
 releases all keys whenever a driver is gone. The layout is US, the only one

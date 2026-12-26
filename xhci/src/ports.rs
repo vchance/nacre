@@ -46,6 +46,17 @@ pub enum Speed {
 }
 
 impl Speed {
+    /// The speed number that stands for this speed under `protocol`: what a
+    /// slot context of a device behind a hub says.
+    pub(crate) fn id_in(self, protocol: &Protocol) -> u8 {
+        (1..=15).find(|&id| Speed::of(protocol, id) == self).unwrap_or(match self {
+            Speed::Full => 1,
+            Speed::Low => 2,
+            Speed::High => 3,
+            _ => 4,
+        })
+    }
+
     /// The speed number of `PORTSC` under `protocol`: by the capability's own
     /// table, or the default one if it has none (`xHCI` 7.2.1, 7.2.2.1.1).
     fn of(protocol: &Protocol, id: u8) -> Speed {

@@ -35,9 +35,10 @@
 
 mod device;
 mod enumerate;
+mod hub;
 mod requests;
 
-use nacre_usb::bind::{Bindings, Grant, Named};
+use nacre_usb::bind::{Bindings, Grant, Kind, Named, PortPath};
 use nacre_usb::filter::Session;
 use nacre_usb::request::Setup;
 
@@ -47,6 +48,7 @@ use crate::{Failed, Halted, Hw, MEMORY_BYTES};
 
 use device::Device;
 use enumerate::Enumeration;
+pub use hub::{BEHIND_HUBS, HubFault, HubNote};
 
 /// Devices at once (`docs/design-usb.md` 6.2).
 pub const MAX_DEVICES: usize = 16;
@@ -54,6 +56,11 @@ pub const MAX_DEVICES: usize = 16;
 pub const MAX_SESSIONS: usize = 8;
 /// Requests of one session that may be unanswered (6.2).
 pub const SESSION_REQUESTS: usize = 32;
+/// Ports of hubs that are known at once, at most.
+const HUB_PLACES: usize = 64;
+/// The places a device may be: the controller's ports, then the ports of hubs.
+const ROOT_PLACES: usize = MAX_PORTS as usize;
+const PLACES: usize = ROOT_PLACES + HUB_PLACES;
 /// Requests of all sessions.
 const REQUESTS: usize = MAX_SESSIONS * SESSION_REQUESTS;
 /// Pages of one device: its context, the input context, the buffer of
@@ -86,11 +93,13 @@ const LISTINGS_NS: u64 = 600_000_000_000;
 const REOPENS: usize = 5;
 const REOPEN_NS: u64 = FAILURE_NS;
 
-/// A device: its port, and which of the devices that were there.
+/// A device: where it is, and which of the devices that were there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceId {
     /// The controller's port, from 1.
     pub port: u8,
+    /// The hubs' ports from there, as a route string; 0 on the port itself.
+    pub route: u32,
     /// Never used twice.
     pub generation: u32,
 }
@@ -247,16 +256,23 @@ pub enum BusEvent {
     /// A port's device could not be enumerated, after the retries.
     Failed {
         /// The port.
-        port: u8,
+        port: PortPath,
         /// Why, the last time.
         why: Failure,
     },
     /// Five failures or returns in 60 s: the port is left alone until
     /// [`Bus::allow_port`], or until it has been empty for 3 s and something
     /// is connected again.
-    PortOff(u8),
+    PortOff(PortPath),
     /// A port that was off has a new connection and is taken up again.
-    PortOn(u8),
+    PortOn(PortPath),
+    /// Something of a hub.
+    Hub {
+        /// Where the hub is.
+        at: PortPath,
+        /// What.
+        note: HubNote,
+    },
     /// A request's one answer.
     Done {
         /// Whose.
@@ -360,6 +376,11 @@ struct PortState {
     /// A digest of what the device at the port said of itself when it was
     /// last listed; 0: none.
     described: u64,
+    /// A port of a hub: its [`PortPath::word`]; 0 for a port of the
+    /// controller, whose number is its place, and for a place nobody has.
+    word: u32,
+    /// Not to be enumerated before: a connection on a hub settles.
+    not_before: u64,
 }
 
 impl PortState {
@@ -385,6 +406,8 @@ impl PortState {
         reopened: false,
         limited: false,
         described: 0,
+        word: 0,
+        not_before: 0,
     };
 }
 
@@ -396,8 +419,10 @@ pub struct Store {
     devices: [Device; MAX_DEVICES],
     sessions: [Option<SessionState>; MAX_SESSIONS],
     requests: [Option<requests::Slot>; REQUESTS],
-    ports: [PortState; MAX_PORTS as usize],
-    /// The port enumerated last: the next one after it has its turn.
+    ports: [PortState; PLACES],
+    /// The time of the last poll.
+    now: u64,
+    /// The place enumerated last: the next one after it has its turn.
     turn: u8,
     work: Enumeration,
     batch: [Option<Event>; BATCH],
@@ -418,7 +443,8 @@ impl Store {
             devices: [const { Device::FREE }; MAX_DEVICES],
             sessions: [const { None }; MAX_SESSIONS],
             requests: [const { None }; REQUESTS],
-            ports: [PortState::NONE; MAX_PORTS as usize],
+            ports: [PortState::NONE; PLACES],
+            now: 0,
             turn: 0,
             work: Enumeration::IDLE,
             batch: [None; BATCH],
@@ -438,7 +464,8 @@ impl Store {
         }
         self.sessions = [const { None }; MAX_SESSIONS];
         self.requests = [const { None }; REQUESTS];
-        self.ports = [PortState::NONE; MAX_PORTS as usize];
+        self.ports = [PortState::NONE; PLACES];
+        self.now = 0;
         self.work = Enumeration::IDLE;
     }
 
@@ -562,6 +589,13 @@ impl<'s> Bus<'s> {
         }) else {
             return Err((Refused::NotAllowed, region));
         };
+        // A hub is nobody's but the bus's.
+        if self.store.devices[device].grants[grant]
+            .as_ref()
+            .is_some_and(|g| g.grant().kind() == Kind::Hub)
+        {
+            return Err((Refused::NotAllowed, region));
+        }
         let held =
             self.store.sessions.iter().flatten().any(|s| {
                 usize::from(s.device) == device && usize::from(s.grant) == grant && !s.gone
@@ -580,11 +614,11 @@ impl<'s> Bus<'s> {
                 .iter()
                 .flatten()
                 .any(|s| usize::from(s.device) == device && !s.gone);
-            let port = usize::from(id.port) - 1;
-            if others || self.store.ports[port].limited {
+            let place = usize::from(self.store.devices[device].place);
+            if others || self.store.ports[place].limited {
                 return Err((Refused::Busy, region));
             }
-            self.store.ports[port].reopened = true;
+            self.store.ports[place].reopened = true;
             self.again(id);
             return Err((Refused::NoSession, region));
         }
@@ -628,9 +662,10 @@ impl<'s> Bus<'s> {
     /// Resets a device's port, which counts as a failure of the port: it goes,
     /// its sessions end, and it is enumerated anew under a new name.
     pub fn reset_device(&mut self, id: DeviceId) -> bool {
+        let place = self.find(id).map(|at| usize::from(self.store.devices[at].place));
         let found = self.again(id);
-        if found && let Some(state) = self.store.ports.get_mut(usize::from(id.port) - 1) {
-            state.reset = true;
+        if found && let Some(place) = place {
+            self.store.ports[place].reset = true;
         }
         found
     }
@@ -645,12 +680,37 @@ impl<'s> Bus<'s> {
         true
     }
 
+    /// The place of a port path's word: a controller's port is its number.
+    fn place_of(&self, word: u32) -> Option<usize> {
+        if word == 0 {
+            None
+        } else if word <= ROOT_PLACES as u32 {
+            Some(word as usize - 1)
+        } else {
+            (ROOT_PLACES..PLACES).find(|&n| self.store.ports[n].word == word)
+        }
+    }
+
+    /// Where a place is.
+    fn place_path(&self, place: usize) -> Option<PortPath> {
+        if place < ROOT_PLACES {
+            PortPath::root(place as u8 + 1)
+        } else {
+            PortPath::from_word(self.store.ports.get(place)?.word)
+        }
+    }
+
+    /// The controller's port above a place.
+    fn root_of(&self, place: usize) -> u8 {
+        self.place_path(place).map_or(0, |p| p.root_port())
+    }
+
     /// How many connections a port has had, from 1: a device under a new name
-    /// on the same connection is the one that was there.
-    pub fn connections(&self, port: u8) -> u32 {
-        port.checked_sub(1)
-            .and_then(|at| self.store.ports.get(usize::from(at)))
-            .map_or(0, |p| p.connections)
+    /// on the same connection is the one that was there. The port is named by
+    /// its number or, behind a hub, by [`PortPath::word`].
+    pub fn connections(&self, port: impl Into<u32>) -> u32 {
+        self.place_of(port.into())
+            .map_or(0, |at| self.store.ports[at].connections)
     }
 
     /// The ports of the devices whose slot the controller would not disable,
@@ -662,13 +722,11 @@ impl<'s> Bus<'s> {
     }
 
     /// Takes up a port that was turned off.
-    pub fn allow_port(&mut self, port: u8) {
-        let Some(state) = port
-            .checked_sub(1)
-            .and_then(|at| self.store.ports.get_mut(usize::from(at)))
-        else {
+    pub fn allow_port(&mut self, port: impl Into<u32>) {
+        let Some(place) = self.place_of(port.into()) else {
             return;
         };
+        let state = &mut self.store.ports[place];
         if state.off {
             state.empty_since = 0;
             state.off = false;
@@ -682,50 +740,74 @@ impl<'s> Bus<'s> {
         }
     }
 
-    /// Turns a port off: its device goes and nothing at it is enumerated until
-    /// [`Bus::allow_port`], or a new connection after the port has been empty.
+    /// Turns a port off: its device goes, with all behind it if it is a hub,
+    /// and nothing at it is enumerated until [`Bus::allow_port`], or a new
+    /// connection after the port has been empty. The port is named as for
+    /// [`Bus::connections`]; one of a hub that is not there yet may be named.
     /// `false`: there is no such port.
-    pub fn port_off(&mut self, hw: &mut impl Hw, port: u8) -> bool {
+    pub fn port_off(&mut self, hw: &mut impl Hw, port: impl Into<u32>) -> bool {
         let now = hw.now();
-        let Some(state) = port
-            .checked_sub(1)
-            .and_then(|at| self.store.ports.get_mut(usize::from(at)))
-        else {
+        let word = port.into();
+        let place = self.place_of(word).or_else(|| {
+            let path = PortPath::from_word(word)?;
+            path.parent()?;
+            self.place_for(path)
+        });
+        let Some(place) = place else {
             return false;
         };
+        let state = &mut self.store.ports[place];
         state.off = true;
         state.want = false;
         state.enabled = false;
         state.empty_since = if state.present { 0 } else { now.max(1) };
-        self.controller.disable_port(hw, port);
-        self.gone(port);
+        self.disable_place(hw, place);
+        self.gone(place);
         self.dirty = true;
         true
     }
 
-    /// The port whose device is being listed, or the next that waits to be;
-    /// `None` when nothing is left to list.
-    pub fn listing_port(&self) -> Option<u8> {
-        let current = self.store.work.current_port();
-        current.or_else(|| self.wanting().map(|at| at as u8 + 1))
+    fn disable_place(&mut self, hw: &mut impl Hw, place: usize) {
+        if place < ROOT_PLACES {
+            self.controller.disable_port(hw, place as u8 + 1);
+        } else {
+            self.hub_disable(place);
+        }
     }
 
-    /// Whether a port is off, from 1.
-    pub fn port_is_off(&self, port: u8) -> bool {
-        port.checked_sub(1)
-            .and_then(|at| self.store.ports.get(usize::from(at)))
-            .is_some_and(|p| p.off)
+    /// The controller's port under which a device is being listed or waits to
+    /// be, or a hub's ports are still being looked at; `None` when nothing is
+    /// left to list.
+    pub fn listing_port(&self) -> Option<u8> {
+        if let Some(place) = self.store.work.current_place().or_else(|| self.wanting()) {
+            return Some(self.root_of(place));
+        }
+        let waiting = self.store.ports.iter().position(|p| p.want && p.present && !p.off && p.not_before > self.store.now);
+        if let Some(place) = waiting {
+            return Some(self.root_of(place));
+        }
+        self.store
+            .devices
+            .iter()
+            .find(|d| d.life == device::Life::Ready && d.hub.is_some_and(|h| h.busy()))
+            .map(|d| d.port)
+    }
+
+    /// Whether a port is off, named as for [`Bus::connections`].
+    pub fn port_is_off(&self, port: impl Into<u32>) -> bool {
+        self.place_of(port.into())
+            .is_some_and(|at| self.store.ports[at].off)
     }
 
     /// Takes the controller's events, keeps the time limits and moves on what
     /// waits. `Ok(true)`: call again. After an `Err`, [`Bus::abandon`].
     pub fn poll(&mut self, hw: &mut impl Hw, mut sink: impl FnMut(BusEvent)) -> Result<bool, Dead> {
         self.dirty = false;
-        self.count_reopens(hw.now());
-        for port in 1..=MAX_PORTS {
-            let state = &mut self.store.ports[usize::from(port) - 1];
-            if core::mem::take(&mut state.reset) {
-                self.failure(hw, port, &mut sink);
+        self.store.now = hw.now();
+        self.count_reopens(self.store.now);
+        for place in 0..PLACES {
+            if core::mem::take(&mut self.store.ports[place].reset) {
+                self.failure(hw, place, &mut sink);
             }
         }
         // The controller's sink cannot reach the rest of the bus: its events
@@ -787,83 +869,102 @@ impl<'s> Bus<'s> {
             | PortEvent::Disconnected { port }
             | PortEvent::Failed { port, .. } => port,
         };
-        let Some(state) = number
-            .checked_sub(1)
-            .and_then(|at| self.store.ports.get_mut(usize::from(at)))
-        else {
+        if number == 0 || number > MAX_PORTS {
             return;
-        };
+        }
+        let place = usize::from(number) - 1;
         match event {
-            PortEvent::Connected { again, .. } => {
-                let now = hw.now();
-                if again && state.connections != 0 {
-                    // The same connection, listed once more: the listing is
-                    // counted, so that a link that never holds is bounded.
-                    state.listed = 0;
-                } else {
-                    state.connections = state.connections.wrapping_add(1);
-                }
-                if !again && state.off && state.empty_since != 0 && now.saturating_sub(state.empty_since) >= EMPTY_NS {
-                    state.off = false;
-                    state.failures = [0; FAILURES];
-                    state.listings = 0;
-                    state.reset_needed = false;
-                    sink(BusEvent::PortOn(number));
-                }
-                state.empty_since = 0;
-                state.present = true;
-                state.enabled = false;
-                state.attempts = 0;
-                state.described = 0;
-                state.want = !state.off;
-                // Another device, perhaps: it starts anew.
-                state.reopens = [0; REOPENS];
-                state.limited = false;
-            }
+            PortEvent::Connected { again, .. } => self.place_connected(hw, place, again, sink),
             PortEvent::Enabled {
                 speed, speed_id, ..
-            } => {
-                let now = hw.now();
-                state.present = true;
-                state.enabled = true;
-                state.speed = speed;
-                state.speed_id = speed_id;
-                let two = matches!(speed, Speed::Low | Speed::Full | Speed::High);
-                state.ready_at = now.saturating_add(if two { RECOVERY_NS } else { 0 });
-                self.enabled(number);
-            }
-            PortEvent::Disconnected { .. } => {
-                let now = hw.now();
-                let held = state.listed_at != 0 && now.saturating_sub(state.listed_at) >= HELD_NS;
-                if state.off {
-                    state.empty_since = now.max(1);
-                }
-                state.present = false;
-                state.enabled = false;
-                state.want = false;
-                state.described = 0;
-                self.gone(number);
-                if !held {
-                    self.failure(hw, number, sink);
-                }
-            }
-            PortEvent::Failed { fault, .. } => {
-                state.want = false;
-                state.enabled = false;
-                sink(BusEvent::Failed {
-                    port: number,
-                    why: Failure::Port(fault),
-                });
-                self.gone(number);
-                self.failure(hw, number, sink);
-            }
+            } => self.place_enabled(hw, place, speed, speed_id),
+            PortEvent::Disconnected { .. } => self.place_disconnected(hw, place, sink),
+            PortEvent::Failed { fault, .. } => self.place_failed(hw, place, fault, sink),
         }
     }
 
-    /// Counts a failure or a return of a port; five in 60 s turn it off.
-    fn failure(&mut self, hw: &mut impl Hw, number: u8, sink: Sink) {
+    /// Something is connected at a port, of the controller or of a hub.
+    fn place_connected(&mut self, hw: &mut impl Hw, place: usize, again: bool, sink: Sink) {
         let now = hw.now();
-        let state = &mut self.store.ports[usize::from(number) - 1];
+        let Some(path) = self.place_path(place) else {
+            return;
+        };
+        let state = &mut self.store.ports[place];
+        if again && state.connections != 0 {
+            // The same connection, listed once more: the listing is counted,
+            // so that a link that never holds is bounded.
+            state.listed = 0;
+        } else {
+            state.connections = state.connections.wrapping_add(1);
+        }
+        if !again && state.off && state.empty_since != 0 && now.saturating_sub(state.empty_since) >= EMPTY_NS {
+            state.off = false;
+            state.failures = [0; FAILURES];
+            state.listings = 0;
+            state.reset_needed = false;
+            sink(BusEvent::PortOn(path));
+        }
+        state.empty_since = 0;
+        state.present = true;
+        state.enabled = false;
+        state.attempts = 0;
+        state.described = 0;
+        state.want = !state.off;
+        state.not_before = 0;
+        // Another device, perhaps: it starts anew.
+        state.reopens = [0; REOPENS];
+        state.limited = false;
+    }
+
+    /// A port's device is in the default state, at this speed.
+    fn place_enabled(&mut self, hw: &mut impl Hw, place: usize, speed: Speed, speed_id: u8) {
+        let now = hw.now();
+        let state = &mut self.store.ports[place];
+        state.present = true;
+        state.enabled = true;
+        state.speed = speed;
+        state.speed_id = speed_id;
+        let two = matches!(speed, Speed::Low | Speed::Full | Speed::High);
+        state.ready_at = now.saturating_add(if two { RECOVERY_NS } else { 0 });
+        self.enabled(place);
+    }
+
+    fn place_disconnected(&mut self, hw: &mut impl Hw, place: usize, sink: Sink) {
+        let now = hw.now();
+        let state = &mut self.store.ports[place];
+        let held = state.listed_at != 0 && now.saturating_sub(state.listed_at) >= HELD_NS;
+        if state.off {
+            state.empty_since = now.max(1);
+        }
+        state.present = false;
+        state.enabled = false;
+        state.want = false;
+        state.described = 0;
+        self.gone(place);
+        if !held {
+            self.failure(hw, place, sink);
+        }
+    }
+
+    fn place_failed(&mut self, hw: &mut impl Hw, place: usize, fault: PortFault, sink: Sink) {
+        let Some(path) = self.place_path(place) else {
+            return;
+        };
+        let state = &mut self.store.ports[place];
+        state.want = false;
+        state.enabled = false;
+        sink(BusEvent::Failed {
+            port: path,
+            why: Failure::Port(fault),
+        });
+        self.gone(place);
+        self.failure(hw, place, sink);
+    }
+
+    /// Counts a failure or a return of a port; five in 60 s turn it off.
+    fn failure(&mut self, hw: &mut impl Hw, place: usize, sink: Sink) {
+        let now = hw.now();
+        let state = &mut self.store.ports[place];
         if state.off {
             return;
         }
@@ -871,31 +972,34 @@ impl<'s> Bus<'s> {
         state.failures[FAILURES - 1] = now.max(1);
         let oldest = state.failures[0];
         if oldest != 0 && now - oldest < FAILURE_NS {
-            self.off_by_itself(hw, number, sink);
+            self.off_by_itself(hw, place, sink);
         }
     }
 
     /// A port that misbehaved: off, and said so. One that is empty already may
     /// take what is connected later.
-    fn off_by_itself(&mut self, hw: &mut impl Hw, number: u8, sink: Sink) {
+    fn off_by_itself(&mut self, hw: &mut impl Hw, place: usize, sink: Sink) {
         let now = hw.now();
-        let state = &mut self.store.ports[usize::from(number) - 1];
+        let Some(path) = self.place_path(place) else {
+            return;
+        };
+        let state = &mut self.store.ports[place];
         state.off = true;
         state.want = false;
         state.enabled = false;
         if !state.present {
             state.empty_since = now.max(1);
         }
-        self.controller.disable_port(hw, number);
-        sink(BusEvent::PortOff(number));
-        self.gone(number);
+        self.disable_place(hw, place);
+        sink(BusEvent::PortOff(path));
+        self.gone(place);
     }
 
     /// Counts a listing of a connection that was not listed before. `false`:
     /// too many, and the port is off.
-    pub(super) fn listing(&mut self, hw: &mut impl Hw, number: u8, sink: Sink) -> bool {
+    pub(super) fn listing(&mut self, hw: &mut impl Hw, place: usize, sink: Sink) -> bool {
         let now = hw.now();
-        let state = &mut self.store.ports[usize::from(number) - 1];
+        let state = &mut self.store.ports[place];
         if state.listed == state.connections {
             return true;
         }
@@ -906,7 +1010,7 @@ impl<'s> Bus<'s> {
         }
         state.listings += 1;
         if state.listings > LISTINGS {
-            self.off_by_itself(hw, number, sink);
+            self.off_by_itself(hw, place, sink);
             return false;
         }
         true
@@ -924,9 +1028,13 @@ impl<'s> Bus<'s> {
         let requests = self.store.requests.iter().flatten();
         let devices = self.store.devices.iter();
         let limits = self.store.ports.iter().filter(|p| p.limited);
+        let settling = self.store.ports.iter().filter(|p| p.want && p.present && !p.off && p.not_before > self.store.now);
+        let hubs = self.store.devices.iter().filter(|d| d.life == device::Life::Ready);
         requests
             .filter_map(|s| s.deadline(&self.store.devices))
             .chain(limits.map(|p| p.reopens[0].saturating_add(REOPEN_NS)))
+            .chain(settling.map(|p| p.not_before))
+            .chain(hubs.filter_map(|d| d.hub.and_then(|h| h.deadline())))
             .chain(devices.filter_map(Device::deadline))
             .chain(self.store.work.deadline(&self.store.ports))
             .chain(self.controller.next_deadline())
