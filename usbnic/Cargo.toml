@@ -1,0 +1,12 @@
+[package]
+name = "nacre-usbnic"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "USB network adapters: CDC-ECM and CDC-NCM (docs/design-usb.md stage U10). No unsafe, no system calls, no_std, so it runs under cargo test."
+
+[dependencies]
+nacre-usb = { path = "../usb" }
+
+[lib]
+bench = false

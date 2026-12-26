@@ -416,6 +416,9 @@ pub struct Cdc {
     /// Ethernet Networking descriptor (ECM 5.4): the string that holds the
     /// MAC address, and the largest segment.
     pub ethernet: Option<(u8, u16)>,
+    /// `bmNetworkCapabilities` of the NCM Functional descriptor (NCM
+    /// Table 5-2); 0 without one. It decides no binding.
+    pub network: u8,
     /// One of the two was short, twice, or named several subordinates.
     pub broken: bool,
 }
@@ -437,6 +440,12 @@ impl Cdc {
                     self.broken = true;
                 } else {
                     self.ethernet = Some((d[3], word(d[8], d[9])));
+                }
+            }
+            // NCM Functional.
+            Some(0x1a) => {
+                if d.len() >= 6 {
+                    self.network = d[5];
                 }
             }
             _ => {}
