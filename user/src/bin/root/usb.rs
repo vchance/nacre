@@ -3,7 +3,6 @@
 //! on the port it names is bound and read (`usbdisk`); nothing on another port
 //! is driven. Both programs are supervised (stage U6, `usbsupervise.rs`).
 
-use abi::boot::{CLOCK_SLOT, ENTROPY_SLOT};
 use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
 use user::link::usb::{verdict, Record, END, LIST, OK};
 use user::sync::Mutex;
@@ -114,8 +113,9 @@ pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     // (design 3.2).
     let (function, memory, pages) = claim(control)?;
     // Nothing here uses these again, and the root task's slots are few (32):
-    // this kernel runs no other program that would be handed them.
-    for slot in [control, ENTROPY_SLOT as u64, CLOCK_SLOT as u64] {
+    // a kernel with a `usbfat` needs the places.
+    #[cfg(all(feature = "usb-write", not(feature = "usb-write-test")))]
+    for slot in [control, abi::boot::ENTROPY_SLOT as u64, abi::boot::CLOCK_SLOT as u64] {
         delete(slot).map_err(|_| "could not delete")?;
     }
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
