@@ -241,12 +241,7 @@ fn calibrate() {
 
 /// Every core: its timer, off, and its entry in the table of cores.
 pub fn start_core(core: usize) {
-    if X2APIC.load(Relaxed) {
-        let apic = read_msr(0x1b);
-        if apic & 1 << 10 == 0 {
-            write_msr(0x1b, apic | 1 << 11 | 1 << 10);
-        }
-    }
+    follow_x2apic();
     local::of(core).apic_id.store(apic_id(), Relaxed);
     set_logical(core);
     write(0x0f0, 0x100 | SPURIOUS as u32);
@@ -430,6 +425,17 @@ pub fn interrupt_core(core: usize) {
     send(apic_id_of(core), KICK as u32);
 }
 
+/// Where the kernel uses x2APIC mode, this core's APIC switched over too: it
+/// takes no `send` before.
+fn follow_x2apic() {
+    if X2APIC.load(Relaxed) {
+        let apic = read_msr(0x1b);
+        if apic & 1 << 10 == 0 {
+            write_msr(0x1b, apic | 1 << 11 | 1 << 10);
+        }
+    }
+}
+
 /// An NMI to every other core that can take one, and a short wait for each to
 /// say it has halted (`stop`). For a crash, so nothing here waits without a
 /// limit.
@@ -438,6 +444,8 @@ pub fn stop_others() {
     if !X2APIC.load(Relaxed) && BASE.load(Relaxed) == 0 {
         return;
     }
+    // The crash may be on a core before `start_core`.
+    follow_x2apic();
     let me = core_id();
     let others = || (0..local::count()).filter(move |&core| core != me && local::of(core).stoppable.load(SeqCst));
     // SAFETY: a barrier only: the x2APIC's MSR write does not wait for stores.
@@ -445,7 +453,7 @@ pub fn stop_others() {
     for core in others() {
         send_nmi(apic_id_of(core));
     }
-    // A hundredth of a second at most: a core in system management mode takes
+    // About a hundredth of a second at most: a core in system management mode takes
     // its NMI when it leaves.
     for _ in 0..10_000 {
         if others().all(|core| local::of(core).stopped.load(SeqCst)) {
@@ -492,6 +500,12 @@ pub fn enable_x2apic() {
         // The flat ID set in xAPIC mode is gone: the LDR is now the processor's.
         set_logical(super::core_id());
     }
+}
+
+/// Whether the kernel uses x2APIC mode, and whether this core's APIC is in it.
+#[cfg(feature = "ap-stack-test")]
+pub fn x2apic_modes() -> (bool, bool) {
+    (X2APIC.load(Relaxed), read_msr(0x1b) & 1 << 10 != 0)
 }
 
 pub fn boot_apic_id() -> u32 {

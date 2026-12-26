@@ -435,8 +435,10 @@ pub mod call {
     /// number, its offset, its length, and (for notify) the multiplier
     /// `queue_notify_off` is multiplied by; the other three leave that word
     /// zero. A length of zero means the function has no structure of that
-    /// kind, or the first one does not fit in the BAR it names. The region
-    /// does not require the claim.
+    /// kind, or the first one does not fit in the BAR it names, or, before a
+    /// claim, that the function is not one the kernel answers for: not a
+    /// virtio endpoint, or one that may not be handed out. The region does not
+    /// require the claim.
     ///
     /// With `which` 5, since 4.3: the function's shared group
     /// (`docs/iommu.md` 11.10), in `bar`, `offset`, `length` and the word
