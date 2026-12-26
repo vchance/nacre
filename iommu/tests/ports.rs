@@ -7,7 +7,7 @@ mod space;
 
 use iommu::config::Config;
 use iommu::dmar::Dmar;
-use iommu::ports::{self, Answer, Device, Refusal, State};
+use iommu::ports::{self, Answer, Decision, Device, Refusal, State};
 use iommu::rule::{self, ACS_ISOLATE, Machine, Reason, Verdict};
 use iommu::share;
 use pci::{Address, ConfigRead, ConfigWrite, Function};
@@ -863,4 +863,67 @@ proptest! {
         }
         prop_assert!(s.writes.is_empty());
     }
+}
+
+// ---- The one place that decides, and what is printed ------------------------
+
+impl Boot {
+    fn decide(&self, at: Address) -> Decision {
+        let function = self.function(at);
+        let (machine, free) = (self.machine(), share::State::Free);
+        ports::decide(&function, machine, &self.options, &self.tree, None, free, Some(&self.device))
+    }
+}
+
+#[test]
+fn ports_are_asked_only_where_todays_rule_refuses_the_shared_port() {
+    let today = |why| Decision::Group(share::Answer::Alone(Verdict::Refused(why)));
+    let mut boot = Boot::new(&pair(ACS_ALL, ACS_ALL));
+    assert_eq!(boot.decide(e(0)), Decision::Port(OUT));
+    boot.options = Config::parse(b"shared-groups=off");
+    assert_eq!(boot.decide(e(0)), today(Reason::SharedPort));
+    // A lone port is today's.
+    let boot = Boot::new(&ports_of(&[(ACS_ALL, NET)]));
+    assert!(matches!(boot.decide(e(0)), Decision::Group(share::Answer::Alone(Verdict::Confined { .. }))));
+    // Another refusal of the ports' rule is said as the ports' rule says it.
+    let mut s = pair(ACS_ALL, ACS_ALL);
+    s.slot(p(0), true);
+    assert_eq!(Boot::new(&s).decide(e(0)), Decision::Port(refused(Reason::HotPlug)));
+    // A second function behind the port: a card of several functions behind
+    // such a port keeps today's answer.
+    let mut s = pair(ACS_ALL, ACS_ALL);
+    s.endpoint(at(1, 0, 3), (0x1234, 2), NET, true);
+    s.set(e(0), 0x0c, 0x0080_0000);
+    let boot = Boot::new(&s);
+    assert_eq!(boot.decide(e(0)), today(Reason::SharedPort));
+    assert_eq!(boot.decide(at(1, 0, 3)), today(Reason::SharedPort));
+}
+
+#[test]
+fn a_port_device_is_wanted_above_an_endpoint_whose_port_shares_its_device() {
+    let boot = Boot::new(&pair(ACS_ALL, ACS_ALL));
+    assert_eq!(ports::shared_port(&boot.function(e(0)), &boot.tree), Some(p(0)));
+    assert_eq!(ports::shared_port(&boot.function(p(0)), &boot.tree), None);
+    let lone = Boot::new(&ports_of(&[(ACS_ALL, NET)]));
+    assert_eq!(ports::shared_port(&lone.function(e(0)), &lone.tree), None);
+    assert_eq!(boot.device.address(), Some(p(0)));
+}
+
+#[test]
+fn the_line_says_which_ports_isolate_and_which_are_closed_and_why() {
+    let boot = Boot::new(&pair(ACS_ALL, ACS_ALL));
+    assert_eq!(boot.device.to_string(), "root ports of one device: isolate 00:1c.0, 00:1c.1");
+    assert_eq!(boot.device.closed().to_string(), "none");
+    let mut s = ports_of(&[(ACS_ALL, NET), (0, NVME), (ACS_ALL & !CR, 0), (ACS_ALL, 0), (0, 0)]);
+    // Port 3 has no bus number.
+    s.set(p(3), 0x18, 0);
+    let mut boot = Boot::new(&s);
+    assert_eq!(
+        boot.device.to_string(),
+        "root ports of one device: isolate 00:1c.0; closed upwards once a device behind another is claimed: \
+         00:1c.1 (no ACS), 00:1c.2 (not all of ACS), 00:1c.3 (no bus number), 00:1c.4 (no ACS)"
+    );
+    assert_eq!(boot.device.closed().to_string(), "none");
+    assert_eq!(boot.claim(&mut s, e(0)), Ok(()));
+    assert_eq!(boot.device.closed().to_string(), "00:1c.1, 00:1c.2, 00:1c.3, 00:1c.4");
 }

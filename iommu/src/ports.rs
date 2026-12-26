@@ -1,6 +1,5 @@
 //! Handing out behind root ports that are functions of one device
-//! (docs/design-shared-ports.md, the strong case of 4.1). Not used by the
-//! kernel yet.
+//! (docs/design-shared-ports.md, the strong case of 4.1).
 //!
 //! The proof is made port by port: every port of the device either redirects
 //! all requests to the root complex (ACS), or passes none up at all (bus
@@ -13,10 +12,14 @@
 //! * [`claim`]: compares with boot, sets the other ports, then the function's
 //!   own ([`rule::isolate`]), and reads all back.
 //! * [`attach`]: reads all of it again, and writes nothing.
+//! * [`decide`]: which of the rules a function is under. The kernel and the
+//!   hardware report ask this and no other.
 //!
 //! The weak case (4.2), where the function's own port has no ACS, is not
 //! built: it is refused. Nor is a function of a multi-function card behind
 //! such a port ([`crate::share`] asks for a port alone in its device).
+
+use core::fmt;
 
 use pci::{Address, Below, ConfigRead, ConfigWrite, Function, Header};
 
@@ -24,6 +27,10 @@ use crate::config::Config;
 use crate::dmar::{Cover, Dmar, UNITS};
 use crate::rule::{self, ACS_ISOLATE, Machine, Port, Reason, Tree, Verdict};
 use crate::share::{self, Group};
+
+/// The most port devices kept: a PC has at most 32 bridges, and a port device
+/// here has two or more. Behind one past these, today's answers hold.
+pub const DEVICES: usize = 16;
 
 /// The functions of a port device.
 const FUNCTIONS: usize = 8;
@@ -89,6 +96,16 @@ pub enum State {
     Marked,
 }
 
+impl Refusal {
+    /// The `dma::reason` number.
+    pub fn code(self) -> u64 {
+        match self {
+            Refusal::Rule(reason) => reason as u64,
+            Refusal::Changed => share::Refusal::Changed.code(),
+        }
+    }
+}
+
 /// The root ports of one device, and what has become of them. The only holder
 /// of their [`Port`] facts: the kernel keeps one for each such device, under
 /// one lock.
@@ -142,6 +159,16 @@ impl Device {
     /// Whether the port at `port` is one of these.
     pub fn holds(&self, port: Address) -> bool {
         self.side(port).is_some()
+    }
+
+    /// The first function of the device that answered at boot.
+    pub fn address(&self) -> Option<Address> {
+        self.sides.iter().flatten().next().map(|side| side.at)
+    }
+
+    /// The ports whose bus mastering the kernel turned off, for the log.
+    pub fn closed(&self) -> Closed<'_> {
+        Closed(self)
     }
 
     fn side(&self, port: Address) -> Option<&Side> {
@@ -247,6 +274,113 @@ impl Device {
         let holds = !side.facts.refused && rule::unchanged(config, &port, function, &side.facts);
         side.facts.refused |= !holds;
         holds
+    }
+}
+
+/// A port as lines name it, with no segment.
+struct Name(Address);
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{:02x}:{:02x}.{}", self.0.bus(), self.0.device(), self.0.function())
+    }
+}
+
+/// What the rule makes of each port (6.4): which redirect, and which are
+/// closed upwards at the first claim, with why.
+impl fmt::Display for Device {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("root ports of one device: isolate")?;
+        let mut any = false;
+        for side in self.sides.iter().flatten().filter(|s| s.redirects()) {
+            write!(f, "{} {}", if any { "," } else { "" }, Name(side.at))?;
+            any = true;
+        }
+        if !any {
+            f.write_str(" none")?;
+        }
+        let others = || self.sides.iter().flatten().filter(|s| !s.redirects());
+        for (n, side) in others().enumerate() {
+            f.write_str(if n == 0 { "; closed upwards once a device behind another is claimed: " } else { ", " })?;
+            let why = if !side.facts.root {
+                "not a root port"
+            } else if side.facts.acs.is_none() {
+                "no ACS"
+            } else if !side.has_acs() {
+                "not all of ACS"
+            } else {
+                "no bus number"
+            };
+            write!(f, "{} ({why})", Name(side.at))?;
+        }
+        Ok(())
+    }
+}
+
+/// [`Device::closed`].
+pub struct Closed<'a>(&'a Device);
+
+impl fmt::Display for Closed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut any = false;
+        for side in self.0.sides.iter().flatten().filter(|s| s.set && !s.redirects()) {
+            write!(f, "{}{}", if any { ", " } else { "" }, Name(side.at))?;
+            any = true;
+        }
+        if !any {
+            f.write_str("none")?;
+        }
+        Ok(())
+    }
+}
+
+/// The port above `function` whose device needs a [`Device`]: `function` is an
+/// endpoint behind a bridge on a root bus that shares its device.
+pub fn shared_port(function: &Function, tree: &impl Tree) -> Option<Address> {
+    if !matches!(function.header, Header::Endpoint { .. }) {
+        return None;
+    }
+    let parent = function.parent?;
+    let port = tree.functions().find(|f| f.address == parent)?;
+    (port.parent.is_none() && !rule::alone(tree, parent)).then_some(parent)
+}
+
+/// Which rule a function is under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Today's rule, or that of shared groups ([`share::verdict`]).
+    Group(share::Answer),
+    /// That of ports which share a device: never [`Answer::Alone`].
+    Port(Answer),
+}
+
+/// The one place that says which rule `function` is under, so that no function
+/// is ever handed out by two. `group` and `state` are as [`share::verdict`]
+/// takes them, `device` as [`verdict`] does.
+///
+/// Ports are asked only where today's rule refuses the function for its port
+/// being one of several (`SHARED_PORT`). A second function behind that port,
+/// or in the function's own device, keeps that answer: a card of several
+/// functions behind such a port would need both kinds of claim at once, which
+/// is not built.
+pub fn decide(
+    function: &Function,
+    machine: Machine,
+    config: &Config,
+    tree: &impl Tree,
+    group: Option<&Group>,
+    state: share::State,
+    device: Option<&Device>,
+) -> Decision {
+    let grouped = share::verdict(function, machine, config, tree, group, state);
+    if grouped != share::Answer::Alone(Verdict::Refused(Reason::SharedPort)) {
+        return Decision::Group(grouped);
+    }
+    match verdict(function, machine, config, tree, device) {
+        Answer::Alone(_) | Answer::Refused(Refusal::Rule(Reason::SharedGroup | Reason::MultiFunction)) => {
+            Decision::Group(grouped)
+        }
+        answer => Decision::Port(answer),
     }
 }
 

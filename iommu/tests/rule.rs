@@ -202,6 +202,12 @@ fn the_laptops_report_says_so() {
         "  unit 2: the kernel would drive it",
         "  BAR0 at 0xb0000000, below 4 GiB",
         "  today: Confined { unit: 2, weaker: false }",
+        "== root ports of one device ==",
+        "00:1c: root ports of one device: isolate 00:1c.7; closed upwards once a device behind another is claimed: \
+         00:1c.0 (no ACS)",
+        "    slot Hot-Plug Capable: no",
+        "    ACS: none",
+        "  0a:00.0: may be handed out",
     ] {
         assert!(out.contains(line), "missing {line:?} in\n{out}");
     }
@@ -214,7 +220,8 @@ fn the_laptops_report_says_so() {
     };
     assert_eq!(verdict_of("05:00.0"), "may be handed out: confined by unit 2");
     assert_eq!(verdict_of("01:00.0"), "may be handed out: confined by unit 2");
-    assert_eq!(verdict_of("0a:00.0"), "not handed out: SharedPort");
+    // Behind a port that shares its device with one without ACS.
+    assert_eq!(verdict_of("0a:00.0"), "may be handed out: confined by unit 2");
     assert_eq!(verdict_of("00:1d.0"), "not handed out: NotEndpoint");
     assert_eq!(verdict_of("00:02.0"), "not handed out: Reserved");
 }
