@@ -3421,7 +3421,9 @@ def usb_save_machine(what, note):
     if what in ("shared", "refused"):
         machine["command"] = [a.replace("qemu-xhci,id=usb,addr=3", "qemu-xhci,id=usb,addr=3.0,multifunction=on")
                               for a in machine["command"]] + ["-device", "e1000,addr=3.1" if what == "shared" else "edu,addr=3.1"]
-    machine.update(runner=run_usb_save, what=what, usbsave=True)
+    # The kernel's own limits are 110 s for the look and 200 s for the save, and
+    # the firmware comes before them.
+    machine.update(runner=run_usb_save, what=what, usbsave=True, timeout=330)
     return machine
 
 
@@ -7742,6 +7744,8 @@ def panic_machines():
 def run(machine, attempt, timeout):
     name = machine["name"] + (f"-{attempt}" if attempt else "")
     log = os.path.join(OUT, name + ".log")
+    # A line whose machine needs longer than `--timeout` says how long.
+    timeout = max(timeout, machine.get("timeout", 0))
     start = time.monotonic()
     # The host's wall clock over the run, which the machine's must read within.
     began = time.time()

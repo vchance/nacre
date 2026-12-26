@@ -194,7 +194,9 @@ pub fn unmask(line: u32) {
 }
 
 /// Sends `line` to `core`, by its APIC ID. The entry has 8 bits for it: a core
-/// past that gets none, and core 0 takes the line.
+/// past that gets none, and core 0 takes the line. A boot processor with an ID
+/// of 256 or more has the same limit: without remapping its entry gets the low
+/// 8 bits, which are another core's.
 pub fn route(line: u32, core: usize) {
     let Some((i, base, pin)) = controller_of(line) else {
         return;

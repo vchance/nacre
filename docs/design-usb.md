@@ -981,7 +981,8 @@ unseen. The look keeps of the marked stick its number of blocks, its block size 
 of the marked volume's boot sector (the volume's serial number is in there; it is only compared, never printed).
 The new driver's disk is read again, by the root task with a badge that reads only, deleted before `usbfat` is
 started; different or unreadable, nothing is written. Two sticks that are copies in all of these are not told
-apart; two new sticks of one make may be byte-equal until one is formatted. The root task's read session stays in `usbdisk` until it ends; nothing can call on it.
+apart; two new sticks of one make may be byte-equal until one is formatted. The root task's read session stays in
+`usbdisk` until it ends; nothing can call on it.
 
 **What the file holds.** The look's own lines, without stage lines, and `report: end`; at most 32 KiB. A line
 that does not fit is left out, which the file says and, after `SAVED`, the last line too; room for `report: end`

@@ -25,6 +25,8 @@ use user::{
     domain_notify, map, println, wait_until, Message, BUDGET,
 };
 
+use nacre_usb::list::Answer;
+
 use super::disk::{self, Begun, Polled, Running};
 use super::{claim_next, confined, Boot, Claimed, Xhci, CLASS, XHCI_PAGES};
 use super::super::{give, start_on_kept};
@@ -51,8 +53,10 @@ const BIT_SAVER: u64 = 1 << 8;
 const CALL_MOST_NS: u64 = 20_000_000_000;
 /// Times a stick whose driver is told to ask again is tried.
 const TRIES: u32 = 4;
-/// Interfaces of one controller that are listed.
+/// Interfaces of one controller that are listed, and how long one reading of
+/// the list may take.
 const LISTED: usize = 32;
+const LIST_MOST_NS: u64 = 5_000_000_000;
 /// What is read and timed, and for how long at most.
 const TIMED: u64 = 64 << 20;
 const TIMED_NS: u64 = 30_000_000_000;
@@ -381,35 +385,23 @@ fn finish(function: u64, at: &At, running: Controller) {
 }
 
 /// What `LIST` gave.
-struct Listed {
-    records: [[u64; 4]; LISTED],
-    count: usize,
-    /// The port whose device is being listed or waits to be, or 0.
-    busy: u64,
-    /// There are more records than are kept.
-    more: bool,
-}
+type Listed = nacre_usb::list::Listed<LISTED>;
 
 fn read_list(xhci: &Xhci) -> Result<Listed, &'static str> {
-    let mut listed = Listed { records: [[0; 4]; LISTED], count: 0, busy: 0, more: false };
-    loop {
-        // Past the records that are kept, the end is asked for at once.
-        let index = if listed.more { 1 << 20 } else { listed.count };
-        let answered = xhci.call(LIST, index as u64)?;
-        match answered.label {
-            OK if listed.count < LISTED => {
-                listed.records[listed.count] = answered.words;
-                listed.count += 1;
-            }
-            OK => listed.more = true,
-            label => {
-                if label == END {
-                    listed.busy = answered.words[3];
-                }
-                return Ok(listed);
-            }
-        }
-    }
+    let until = clock().saturating_add(LIST_MOST_NS);
+    nacre_usb::list::read(
+        |index| {
+            let answered = xhci.call(LIST, index)?;
+            Ok(match answered.label {
+                OK => Answer::Record(answered.words),
+                END => Answer::End(answered.words[3]),
+                _ => Answer::Other,
+            })
+        },
+        // With the call that is under way, this much longer than the bound at
+        // most: each call has its own.
+        || (clock() >= until).then_some("the controller's driver is too slow with its list"),
+    )
 }
 
 /// Waits for `xhci`'s first word and for its list to settle.

@@ -479,10 +479,14 @@ fn serve(
         None => println!("xhci: no message interrupt; looking every {} ms", POLL_NS / 1_000_000),
     }
     #[cfg(feature = "usb-report")]
-    if let Some(mut about) = About::from_words(details(), BAR_MOST) {
-        about.message = interrupt.is_some();
-        about.interrupt_line(|line| report!("{line}"));
-        keep_details(&about);
+    {
+        let message = interrupt.is_some();
+        // Said whatever the root task will make of the other values.
+        About { message, ..About::default() }.interrupt_line(|line| report!("{line}"));
+        if let Some(mut about) = About::from_words(details(), BAR_MOST) {
+            about.message = message;
+            keep_details(&about);
+        }
     }
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
     let mut log = Log { since: clock(), lines: 0, left_out: 0 };
