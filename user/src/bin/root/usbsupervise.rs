@@ -25,11 +25,11 @@
 //! it, so a client of one that is gone is told at once.
 
 use abi::dma::quality::ATTACHED;
-use nacre_supervise::usbstick::{Choice, Listed, LostSlots, Next, Signals, Stick, PLACES};
+use nacre_supervise::usbstick::{Choice, Faults, Listed, OffPlaces, LostSlots, Next, Signals, Stick, PLACES};
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
-    verdict, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
-    BIT_TEST, BIT_UNREADABLE, KEYBOARD_PORT_SHIFT, PORT_OFF, SERVICE, STATS,
+    verdict, At, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
+    BIT_TEST, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, PORT_OFF, SERVICE, STATS,
 };
 use user::rights::{CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT, WRITE};
 use user::spawn::DEEP_STACK_PAGES;
@@ -77,14 +77,14 @@ fn ended(domain: u64) -> bool {
     domain_info(domain).map_or(true, |i| i.state == abi::domain::state::ENDED)
 }
 
-fn cannot_be_served(port: u8) {
-    println!("root: usb: port {port}: this stick cannot be served (no disk, or a disk that cannot be read)");
+fn cannot_be_served(place: u32) {
+    println!("root: usb: port {}: this stick cannot be served (no disk, or a disk that cannot be read)", At(place));
 }
 
 /// A driver ended or gave up while it started, and its stick is no longer the
 /// one it was started on: that is not the stick's failure.
-fn left_while_starting(port: u8) {
-    println!("root: usb: port {port}: the stick was taken out while its driver started");
+fn left_while_starting(place: u32) {
+    println!("root: usb: port {}: the stick was taken out while its driver started", At(place));
 }
 
 /// The records of the sticks.
@@ -92,9 +92,18 @@ fn sticks(records: &[[u64; 4]]) -> impl Iterator<Item = Record> + '_ {
     records.iter().map(|&w| Record::from_words(w)).filter(|r| r.verdict == verdict::STORAGE)
 }
 
-/// Whether the stick on `connection` of `port` is in the records.
-fn there(records: &[[u64; 4]], port: u8, connection: u32) -> bool {
-    sticks(records).any(|r| r.port == port && r.connection == connection)
+/// Whether the stick on `connection` of `place` is in the records.
+fn there(records: &[[u64; 4]], place: u32, connection: u32) -> bool {
+    sticks(records).any(|r| r.place() == place && r.connection == connection)
+}
+
+/// Keeps the named keyboard's port off for the instances of `xhci` to come: a
+/// controller's port with the others, a hub's by its place.
+fn keyboard_off(off: &mut u64, hub_off: &mut Option<u32>, place: u32) {
+    match place {
+        1..=64 => *off |= 1 << (place - 1),
+        _ => *hub_off = Some(place),
+    }
 }
 
 /// One running `xhci`, and what the root task made for it.
@@ -134,9 +143,11 @@ struct Held<'a> {
     alive: u64,
     xhci_policy: Supervisor<1>,
     stick: Stick,
-    /// The port of the stick that was chosen last, whose record [`Held::stick`]
-    /// is, and the connection its driver was bound on.
-    port: u8,
+    /// The controller's DMA faults, whichever stick was driven.
+    stick_faults: Faults,
+    /// The place of the stick that was chosen last, whose record
+    /// [`Held::stick`] is, and the connection its driver was bound on.
+    place: u32,
     connection: u32,
     /// Where any port's stick may be driven, which made way.
     choice: Choice,
@@ -144,6 +155,11 @@ struct Held<'a> {
     drove: bool,
     /// Ports that are off, to be turned off again in a new instance.
     off: u64,
+    /// The named keyboard's port of a hub, turned off: the same, for a place
+    /// `xhci` does not say with its list.
+    hub_off: Option<u32>,
+    /// The same for sticks behind hubs.
+    stick_off: OffPlaces,
     /// Slots that could not be disabled, by port.
     lost: LostSlots,
     badge: u64,
@@ -180,11 +196,14 @@ pub(super) fn run(
         alive: create_notification(BUDGET).map_err(|_| "no notification")?,
         xhci_policy: policy()?,
         stick: Stick::new().ok_or("no policy")?,
-        port: disk::DISK_PORT,
+        stick_faults: Faults::default(),
+        place: u32::from(disk::DISK_PORT),
         connection: 0,
         choice: Choice::default(),
         drove: false,
         off: 0,
+        hub_off: None,
+        stick_off: OffPlaces::default(),
         lost: LostSlots::default(),
         badge: 0x5544_0000,
         tested: false,
@@ -250,9 +269,10 @@ impl Held<'_> {
         let any = self.any_port();
         let mut list = [(0, 0); PLACES];
         let mut count = 0;
-        for r in sticks(records).filter(|r| if any { r.port != keyboard } else { r.port == disk::DISK_PORT }) {
+        let wanted = |at: u32| if any { at != keyboard } else { at == u32::from(disk::DISK_PORT) };
+        for r in sticks(records).filter(|r| wanted(r.place())) {
             if count < PLACES {
-                list[count] = (r.port, r.connection);
+                list[count] = (r.place(), r.connection);
                 count += 1;
             }
         }
@@ -263,22 +283,22 @@ impl Held<'_> {
     /// there is a driver, whose stick stays the chosen one.
     fn chosen(&self, records: &[[u64; 4]], driven: bool) -> Option<Record> {
         let (list, count) = self.drivable(records);
-        let current = Some((self.port, self.connection));
-        let (port, connection) = if driven {
+        let current = Some((self.place, self.connection));
+        let (place, connection) = if driven {
             current.filter(|c| list[..count].contains(c))?
         } else {
             self.choice.pick(&list[..count], current)?
         };
-        sticks(records).find(|r| r.port == port && r.connection == connection)
+        sticks(records).find(|r| r.place() == place && r.connection == connection)
     }
 
     /// The stick that was chosen cannot be read: `true` if another waits for
     /// its place, which is said, and its driver is to be ended.
     fn make_way(&mut self, records: &[[u64; 4]]) -> bool {
         let (list, count) = self.drivable(records);
-        let made = self.choice.make_way(&list[..count], (self.port, self.connection));
+        let made = self.choice.make_way(&list[..count], (self.place, self.connection));
         if made {
-            println!("root: usb: port {}: this stick cannot be read; it makes way for another", self.port);
+            println!("root: usb: port {}: this stick cannot be read; it makes way for another", At(self.place));
         }
         made
     }
@@ -302,7 +322,7 @@ impl Held<'_> {
             give(stuck, GIVE_UP, SIGNAL, 0),
         ];
         let port = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
-        let argument = self.pages as u64 | flags | u64::from(port) << KEYBOARD_PORT_SHIFT;
+        let argument = self.pages as u64 | flags | u64::from(port) << KEYBOARD_PATH_SHIFT;
         let started =
             start_on_kept(self.boot, "xhci", argument, &gives, XHCI_PAGES, DEEP_STACK_PAGES, &mut |_| {});
         for slot in [endpoint, tell, stuck] {
@@ -356,7 +376,7 @@ impl Held<'_> {
             keyboard.reap()?;
             // As the stick's, below: faults while it typed count against it.
             if faults > self.faults && keyboard.faulted() {
-                self.off |= 1 << (keyboard.port() - 1);
+                keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
             }
         }
         let running = match disk {
@@ -370,7 +390,7 @@ impl Held<'_> {
         // The controller's driver had faults while it drove the stick: that may
         // be the stick's doing, and in the end only its port is off.
         if self.drove && faults > self.faults {
-            let next = self.stick.faulted(clock());
+            let next = self.stick.faulted(clock(), &mut self.stick_faults);
             self.counted(next, None)?;
         }
         self.faults = faults;
@@ -395,11 +415,14 @@ impl Held<'_> {
         println!(
             "root: usb: port {}: turned off: the stick's driver failed too often; take the stick out, wait a few \
              seconds and put it back to try again",
-            self.port
+            At(self.place)
         );
-        self.off |= 1 << (self.port - 1);
+        match self.place {
+            1..=64 => self.off |= 1 << (self.place - 1),
+            _ => self.stick_off.add(self.place),
+        }
         if let Some(xhci) = xhci {
-            xhci.call(PORT_OFF, u64::from(self.port))?;
+            xhci.call(PORT_OFF, u64::from(self.place))?;
         }
         self.failed_at = None;
         if let Some(test) = &mut self.test {
@@ -456,6 +479,9 @@ impl Held<'_> {
                 xhci.call(PORT_OFF, u64::from(port))?;
             }
         }
+        for place in self.hub_off.into_iter().chain(self.stick_off.iter()) {
+            xhci.call(PORT_OFF, u64::from(place))?;
+        }
         let disks = !self.boot.image("usbdisk").is_empty();
         let keyboard = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
         let any = self.any_port().then_some(keyboard);
@@ -490,8 +516,8 @@ impl Held<'_> {
             let stick = self.chosen(records, !matches!(disk, Disk::None)).filter(|_| disks);
             if let Some(stick) = stick {
                 // Another port's stick: its record starts anew.
-                if stick.port != self.port {
-                    self.port = stick.port;
+                if stick.place() != self.place {
+                    self.place = stick.place();
                     self.connection = stick.connection;
                     self.stick = Stick::new().ok_or("no policy")?;
                     (self.failed_at, bind_at, again) = (None, 0, AGAIN_NS);
@@ -592,7 +618,10 @@ impl Held<'_> {
                     let gone = generation.is_some_and(|g| !has(records, g));
                     // Another connection's stick is there: the one that was
                     // bound was taken out, and there is nothing to count.
-                    let taken = sticks(records).any(|s| s.port == self.port && s.connection != self.connection);
+                    let taken = sticks(records).any(|s| s.place() == self.place && s.connection != self.connection);
+                    for stick in sticks(records) {
+                        self.stick_off.listed(stick.place());
+                    }
                     let (list, count) = self.drivable(records);
                     self.choice.listed(&list[..count]);
                     if (gone || over)
@@ -606,7 +635,7 @@ impl Held<'_> {
                                 Some(saver) if !ended(running.domain) => saver.name(),
                                 _ => "the stick's driver",
                             };
-                            println!("root: usb: port {}: {which} ended", self.port);
+                            println!("root: usb: port {}: {which} ended", At(self.place));
                             disk::end(xhci, running)?;
                         }
                         // Reset or taken out, it is one failure of its stick,
@@ -615,10 +644,15 @@ impl Held<'_> {
                             bind_at = self.disk_failed(xhci)?;
                         }
                     }
+                    // Its keyboard is listed again: `xhci` has turned the port
+                    // on, after a new connection.
+                    if self.keyboard.as_ref().is_some_and(|k| k.wanted(records).is_some()) {
+                        self.hub_off = None;
+                    }
                     if let Some(keyboard) = &mut self.keyboard
                         && keyboard.listed(xhci, records)?
                     {
-                        self.off |= 1 << (keyboard.port() - 1);
+                        keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
                     }
                 }
                 continue;
@@ -665,7 +699,7 @@ impl Held<'_> {
                 if missed >= MISSED
                     && let Some(domain) = watched
                 {
-                    println!("root: usb: port {}: the stick's driver stopped answering", self.port);
+                    println!("root: usb: port {}: the stick's driver stopped answering", At(self.place));
                     self.failed_at.get_or_insert(clock());
                     let _ = domain_end(domain);
                     missed = 0;
@@ -685,7 +719,7 @@ impl Held<'_> {
             if let Some(keyboard) = &mut self.keyboard {
                 let records = &listed.lists.printed[..listed.count];
                 if keyboard.tick(self.boot, xhci, records, note, BIT_KEYBOARD, !starting(disk))? {
-                    self.off |= 1 << (keyboard.port() - 1);
+                    keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
                 }
             }
             // A stick that cannot be read makes way for one that waits: said by
@@ -768,7 +802,7 @@ impl Held<'_> {
             {
                 // Whether the drive it was started on is in the list still.
                 let records = &listed.lists.printed[..listed.count];
-                let listed_still = there(records, self.port, self.connection);
+                let listed_still = there(records, self.place, self.connection);
                 let polled = starting.poll()?;
                 let ended = matches!(polled, disk::Polled::Refused(_) | disk::Polled::Died(_));
                 // A driver that gave up may be quicker than the list: `xhci`
@@ -780,16 +814,16 @@ impl Held<'_> {
                     }
                 }
                 let still =
-                    !ended || disk::stick_on(xhci, self.port)?.is_some_and(|s| s.connection == self.connection);
+                    !ended || disk::stick_on(xhci, self.place)?.is_some_and(|s| s.connection == self.connection);
                 match polled {
                     disk::Polled::Pending(starting) if starting.empty && !listed_still => {
                         let running = starting.abandon()?;
                         disk::end(xhci, running)?;
-                        println!("root: usb: port {}: the empty drive was taken out", self.port);
+                        println!("root: usb: port {}: the empty drive was taken out", At(self.place));
                     }
                     disk::Polled::Pending(starting) => *disk = Disk::Starting(starting),
                     disk::Polled::Empty(starting) => {
-                        println!("root: usb: port {}: an empty drive; its driver waits for a medium", self.port);
+                        println!("root: usb: port {}: an empty drive; its driver waits for a medium", At(self.place));
                         missed = 0;
                         let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
                         beat_at = clock().saturating_add(BEAT_NS);
@@ -821,19 +855,19 @@ impl Held<'_> {
                         again = (again * 2).min(AGAIN_MOST_NS);
                     }
                     disk::Polled::Refused(running) | disk::Polled::Died(running) if !still => {
-                        left_while_starting(self.port);
+                        left_while_starting(self.place);
                         disk::end(xhci, running)?;
                     }
                     disk::Polled::Refused(running) => {
                         if told != Some(self.connection) {
-                            cannot_be_served(self.port);
+                            cannot_be_served(self.place);
                             told = Some(self.connection);
                         }
                         disk::end(xhci, running)?;
                         bind_at = self.failed_or_made_way(xhci, &listed.lists.printed[..listed.count])?;
                     }
                     disk::Polled::Died(running) => {
-                        println!("root: usb: port {}: the stick's driver ended as it started", self.port);
+                        println!("root: usb: port {}: the stick's driver ended as it started", At(self.place));
                         disk::end(xhci, running)?;
                         bind_at = self.failed_or_made_way(xhci, &listed.lists.printed[..listed.count])?;
                     }
@@ -867,7 +901,7 @@ impl Held<'_> {
     fn served(&mut self, running: &Running, seen: u64) -> Result<(), &'static str> {
         println!(
             "root: usb: port {}: the stick is served, {} blocks, {} ms after it was listed",
-            self.port,
+            At(self.place),
             running.blocks,
             (clock() - seen) / 1_000_000
         );

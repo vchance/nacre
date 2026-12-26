@@ -59,7 +59,7 @@ root ── console
 | Program | Gets | Does not get |
 |---|---|---|
 | `root` | As today in `shell-net` | Keeps nothing of USB after the hand-over |
-| `usbroot` | The boot information; the controller's function (`CONTROL`) and BAR; the console capability that may send `KEYS` and nothing else; the stick endpoint, all rights; the images `xhci`, `usbkbd`, `usbdisk`, `usbread`, `options` | Device control: it can claim nothing else. No console output, files, network, entropy or clock |
+| `usbroot` | The boot information; the controller's function (`CONTROL`) and BAR; the console capability that may send `KEYS` and nothing else, only where `usb-keyboard=` names a port (`KEYS` carries scan codes as a keyboard's: its holder types at whatever has the console, and can read nothing and write nothing else); the stick endpoint, all rights; the images `xhci`, `usbkbd`, `usbdisk`, `usbread`, `options` | Device control: it can claim nothing else. No console output, files, network, entropy or clock |
 | `xhci`, `usbkbd`, `usbdisk` | As today (`docs/design-usb.md` 3.2) | |
 | `usbread` | One block session on its `usbdisk`, with a badge that reads; `RECEIVE` on the stick endpoint; a signal that says it is alive | Any device, the console, files |
 | `shell` | As today, and a capability to call the stick endpoint, in slot 4 (free today: `user/src/link.rs:201-209`) | What it runs gets none of it, as with files and the network |
@@ -330,8 +330,9 @@ stage 4 brings `usbdisk` and `usbread`.
   A card that may be handed out (confined, not trusted) decides before one that may not, so
   that a refused virtio-net does not keep a good Intel card out; where none may, the cards
   that are there decide, so that the refusal names what is wrong. A virtio-net counts if it
-  is one `vnet` takes: a transitional one does not keep an Intel card out, and `vnet`'s
-  claim passes over it to a later one it takes.
+  is one `vnet` takes: a transitional one does not keep an Intel card out, and one that shares
+  its group may not be handed to `vnet`. Both drivers' claims follow the same rule: the first
+  card that may be handed out, and where there is none, the first, for its refusal.
   `netsup.rs` needs no change.
 - **USB**: the first controller that may be handed out, as today (`root/usb.rs:94`); the
   others are named in the log and left alone. A second one would be two more domains at least,
@@ -425,7 +426,14 @@ say, with these differences and choices:
 - **Which stick.** `nacre_supervise::usbstick::Choice`. That a volume cannot be read is for
   `usbread` to say: at its start it looks (`Server::probe`) and signals a second bit on a
   notification of `usbroot`'s, slot 3. A drive with no medium, and a stick whose driver
-  refuses it, make way too. A wrong `usbread` can so set its own stick aside, and no more.
+  refuses it, make way too. A wrong `usbread` can so set its own stick aside; by signalling without end it can also keep
+  `usbroot` awake and cut short the half second it waits to tell a pulled stick from a driver that
+  ended, so that a pull is counted against the stick.
+- **Places.** A stick is known by its place, a controller's port or a hub's (`2`, `6.1`): two
+  on one hub are two, and one behind a hub on the keyboard's port is not the keyboard's place.
+  `xhci` says which of its own ports are off; `usbroot` remembers the hubs'. The times of the
+  controller's DMA faults are kept across sticks, so after three in ten minutes each further
+  one turns its stick's port off at once.
 - **One start at a time.** The keyboard is looked after before a stick is bound, and the
   report of a stick's driver is not taken while a keyboard starts. `xhci` lists one device
   after another, so while a named keyboard is not in the list, a stick's driver waits until
@@ -443,9 +451,10 @@ say, with these differences and choices:
 |---|---|
 | `usbroot`, the keyboard alone (the keyboard's boots; 10 in stage 3, before the two images) | 6 |
 | `usbroot`, keyboard typing and a stick served, or its driver started again beside the stick's two programs | 2 |
+| `usbroot`, the driver of an empty reader waiting while the keyboard is plugged again | 1 |
 | Root, `full` (its console's start, with 16 images: 4.1) | 1 |
 
-So `usbroot` holds 30 at the most. No place is left for a second stick or a third program.
+So `usbroot` holds 31 at the most. No place is left for a second stick or a third program.
 
 `shell-usb` goes in stage 3, when `full` passes its boots. The first run on the laptop comes after
 stage 4 and is the owner's to start: it reads the stick, touches no drive, and holds the Wi-Fi

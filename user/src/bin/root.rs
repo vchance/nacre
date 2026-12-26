@@ -954,9 +954,13 @@ fn start_usb(boot: &Boot, keys: u64) -> Result<Option<u64>, &'static str> {
     let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 10];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
     gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
-    gives[3] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
-    gives[4] = give(endpoint, wire::SUPERVISOR_STICK, user::rights::RECEIVE, 0);
-    let mut count = 5;
+    gives[3] = give(endpoint, wire::SUPERVISOR_STICK, user::rights::RECEIVE, 0);
+    let mut count = 4;
+    // What types at the shell is given only where a keyboard is named.
+    if usb::keyboard_named(boot) {
+        gives[count] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
+        count += 1;
+    }
     // There is no options image where the boot volume has no options file.
     for (name, slot) in boot.entries() {
         if ["xhci", "usbkbd", "usbdisk", "usbread", "options"].contains(&name) {
@@ -995,7 +999,8 @@ fn usb_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
         wire::SUPERVISOR_FUNCTION,
         wire::SUPERVISOR_BAR,
         (argument >> wire::SUPERVISOR_PAGES_SHIFT) as usize,
-        Some(wire::SUPERVISOR_KEYS),
+        usb::keyboard_named(boot).then_some(wire::SUPERVISOR_KEYS),
+        true,
     )
 }
 
@@ -1009,6 +1014,16 @@ fn forget_images(boot: &Boot, names: &[&str]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether a network card's claim will take it: the one rule for the choice of
+/// the driver and for the driver's claim, so that a card which would be refused
+/// hides no good one. `vnet`, unlike `igb`, takes no card that shares its
+/// group.
+fn may_hand_out(function: &user::PciFunction) -> bool {
+    use abi::dma::quality::{CONFINED, SHARED, TRUSTED};
+    let shares = function.quality & SHARED != 0 && nacre_virtio::net::is_net(function.vendor, function.device).is_ok();
+    function.reason == 0 && function.quality & TRUSTED == 0 && function.quality & CONFINED != 0 && !shares
+}
+
 /// Where a kernel carries both network drivers, the one whose card is not there
 /// is given up: from here the images say which there is, as in a kernel that
 /// carries one.
@@ -1016,11 +1031,9 @@ fn choose_network_driver(boot: &Boot) -> Result<(), &'static str> {
     if boot.image("vnet").is_empty() || boot.image("igb").is_empty() {
         return Ok(());
     }
-    use abi::dma::quality::{CONFINED, TRUSTED};
     let functions = (0..).map_while(|index| {
         let function = user::pci_info(CONTROL_SLOT as u64, index, 0).ok().flatten()?;
-        let may = function.quality & TRUSTED == 0 && function.quality & CONFINED != 0;
-        Some((function.vendor, function.device, may))
+        Some((function.vendor, function.device, may_hand_out(&function)))
     });
     let other = if nacre_igb::device::driver_for(functions) == "vnet" { "igb" } else { "vnet" };
     forget_images(boot, &[other])
@@ -1601,22 +1614,25 @@ fn network(boot: &Boot, shell: Option<u64>) -> Result<(), &'static str> {
     use user::link::vnet::NO_ISR;
     let control = CONTROL_SLOT as u64;
     let mut index = 0;
-    // A transitional card listed before one `vnet` takes does not keep it out.
+    // The first card that may be handed out; where none may, the first of them,
+    // whose refusal says why. A transitional card keeps neither out.
     let mut transitional = false;
-    let function = loop {
+    let mut first = None;
+    let (index, function) = loop {
         let Some(function) = user::pci_info(control, index, 0).map_err(|_| "no device control")? else {
-            return Err(match transitional {
+            break first.ok_or(match transitional {
                 true => "virtio-net is transitional (0x1000); refused before the claim",
                 false => "no virtio-net function",
-            });
+            })?;
         };
         match is_net(function.vendor, function.device) {
-            Ok(()) => break function,
-            Err(refused) => {
-                transitional |= matches!(refused, Refuse::Transitional);
-                index += 1;
+            Ok(()) if may_hand_out(&function) => break (index, function),
+            Ok(()) => {
+                first.get_or_insert((index, function));
             }
+            Err(refused) => transitional |= matches!(refused, Refuse::Transitional),
         }
+        index += 1;
     };
     let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
     if mark & TRUSTED != 0 || mark & CONFINED == 0 {
@@ -1715,15 +1731,27 @@ fn claim_igb(control: u64) -> Result<Claimed, &'static str> {
     use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
     use nacre_igb::device::{identify, Refuse};
     let mut index = 0;
-    let function = loop {
+    // As `network` chooses a virtio-net: a blank one is never handed out.
+    let mut first = None;
+    let (index, function) = loop {
         let Some(function) = user::pci_info(control, index, 0).map_err(|_| "no device control")? else {
-            return Err("no network card that igb serves");
+            let (index, function, blank) = first.ok_or("no network card that igb serves")?;
+            if blank {
+                return Err("the I210's flash is blank (8086:1531); refused before the claim");
+            }
+            break (index, function);
         };
         match identify(function.vendor, function.device) {
-            Ok(_) => break function,
-            Err(Refuse::Blank) => return Err("the I210's flash is blank (8086:1531); refused before the claim"),
-            Err(_) => index += 1,
+            Ok(_) if may_hand_out(&function) => break (index, function),
+            Ok(_) => {
+                first.get_or_insert((index, function, false));
+            }
+            Err(Refuse::Blank) => {
+                first.get_or_insert((index, function, true));
+            }
+            Err(_) => {}
         }
+        index += 1;
     };
     let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
     if mark & TRUSTED != 0 || mark & CONFINED == 0 {
@@ -2031,8 +2059,14 @@ fn main(argument: usize) {
     #[cfg(not(feature = "usb-report"))]
     if argument as u64 & 0xff == user::link::usb::SUPERVISOR {
         use user::link::usb as wire;
-        for slot in [wire::SUPERVISOR_FUNCTION, wire::SUPERVISOR_BAR, wire::SUPERVISOR_KEYS, wire::SUPERVISOR_STICK] {
+        for slot in [wire::SUPERVISOR_FUNCTION, wire::SUPERVISOR_BAR, wire::SUPERVISOR_STICK] {
             user::slots::reserve(slot);
+        }
+        // Looked at before anything is made that could take the empty slot.
+        if usb::keyboard_named(&boot) {
+            user::slots::reserve(wire::SUPERVISOR_KEYS);
+        } else if delete(wire::SUPERVISOR_KEYS).is_ok() {
+            println!("root: WRONG, usb: what types was given with no keyboard named");
         }
         if let Err(what) = usb_supervisor(&boot, argument as u64) {
             println!("root: WRONG, usb: {what}");

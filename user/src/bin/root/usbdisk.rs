@@ -192,23 +192,23 @@ pub(super) fn open(to: u64, pages: u64, buffer: u64) -> u32 {
 
 /// The record of the stick on [`DISK_PORT`] that is in the list now.
 pub(super) fn stick(xhci: &Xhci) -> Result<Option<Record>, &'static str> {
-    stick_on(xhci, DISK_PORT)
+    stick_on(xhci, u32::from(DISK_PORT))
 }
 
-/// The same on any port.
-pub(super) fn stick_on(xhci: &Xhci, port: u8) -> Result<Option<Record>, &'static str> {
-    storage_on(xhci, |at| at == port)
+/// The same at any place, as [`Record::place`] names it.
+pub(super) fn stick_on(xhci: &Xhci, at: u32) -> Result<Option<Record>, &'static str> {
+    storage_on(xhci, |place| place == at)
 }
 
 /// The first stick in the list on a port that `wanted` takes.
-fn storage_on(xhci: &Xhci, wanted: impl Fn(u8) -> bool) -> Result<Option<Record>, &'static str> {
+fn storage_on(xhci: &Xhci, wanted: impl Fn(u32) -> bool) -> Result<Option<Record>, &'static str> {
     for n in 0..super::RECORDS as u64 {
         let answered = xhci.call(LIST, n)?;
         if answered.label != OK {
             break;
         }
         let record = Record::from_words(answered.words);
-        if wanted(record.port) && record.verdict == verdict::STORAGE {
+        if wanted(record.place()) && record.verdict == verdict::STORAGE {
             return Ok(Some(record));
         }
     }
@@ -263,6 +263,70 @@ pub(super) enum Clients {
     Writer,
 }
 
+/// The capabilities made for one start. Where one cannot be made, they are
+/// deleted and the start counts as a failed one: USB goes on.
+#[derive(Default)]
+pub(super) struct Made {
+    slots: [u64; 12],
+    count: usize,
+}
+
+impl Made {
+    pub(super) fn keep<E>(&mut self, made: Result<u64, E>) -> Option<u64> {
+        let slot = made.ok()?;
+        *self.slots.get_mut(self.count)? = slot;
+        self.count += 1;
+        Some(slot)
+    }
+
+    pub(super) fn delete(self) -> Result<(), &'static str> {
+        self.slots[..self.count].iter().try_for_each(|&slot| delete(slot).map_err(|_| "could not delete"))
+    }
+}
+
+/// What a start of `usbdisk` needs; a client's capability that is not wanted
+/// is `NO_SLOT`.
+struct Channels {
+    clients: u64,
+    report: u64,
+    session: u64,
+    doorbell: u64,
+    client: u64,
+    other: u64,
+    large: u64,
+    supervisor: u64,
+    #[cfg(feature = "usb-write-test")]
+    writer: u64,
+}
+
+fn channels(made: &mut Made, xhci: &Xhci, place: usize, badge: u64, others: Clients) -> Option<Channels> {
+    let clients = made.keep(create_endpoint(BUDGET))?;
+    let report = made.keep(create_endpoint(BUDGET))?;
+    let session = made.keep(derive(xhci.service, SEND | GRANT, badge))?;
+    let doorbell = made.keep(derive(xhci.bell, SIGNAL, doorbell_bit(place)))?;
+    #[cfg(feature = "usb-save")]
+    let checked = others == Clients::Checked;
+    #[cfg(not(feature = "usb-save"))]
+    let checked = false;
+    let mut badged = |wanted: bool, badge| {
+        if wanted { made.keep(derive(clients, SEND | GRANT, badge)) } else { Some(u64::from(user::NO_SLOT)) }
+    };
+    let read = others == Clients::Read;
+    Some(Channels {
+        clients,
+        report,
+        session,
+        doorbell,
+        client: badged(true, if others == Clients::Saver || checked { saver::BADGE } else { CLIENT })?,
+        // Any badge but the writer's reads only (`usbdisk`).
+        other: if checked { badged(true, CLIENT)? } else { badged(read, OTHER)? },
+        large: badged(read, LARGE)?,
+        supervisor: badged(read, nacre_blk::SHUTDOWN_BADGE)?,
+        #[cfg(feature = "usb-write-test")]
+        writer: badged(others == Clients::Writer, nacre_blk::WRITER_BADGE)?,
+    })
+}
+
 /// Binds `record`'s interface and starts `usbdisk` on it, with `flags` in its
 /// argument.
 pub(super) fn begin(
@@ -273,7 +337,7 @@ pub(super) fn begin(
     flags: u64,
     others: Clients,
 ) -> Result<Begun, &'static str> {
-    let device = u64::from(record.port) | u64::from(record.generation) << 32;
+    let device = u64::from(record.place()) | u64::from(record.generation) << 32;
     let answered = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
     let place = match answered.label {
         OK => place_of(answered.words[0])?,
@@ -284,24 +348,17 @@ pub(super) fn begin(
             return Ok(Begun::Failed);
         }
     };
-    let clients = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
-    let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
-    let badged = |badge| derive(clients, SEND | GRANT, badge).map_err(|_| "could not badge the disk");
-    #[cfg(feature = "usb-save")]
-    let checked = others == Clients::Checked;
-    #[cfg(not(feature = "usb-save"))]
-    let checked = false;
-    let client = badged(if others == Clients::Saver || checked { saver::BADGE } else { CLIENT })?;
-    let none = u64::from(user::NO_SLOT);
-    let other_badged = |badge| if others == Clients::Read { badged(badge) } else { Ok(none) };
-    // Any badge but the writer's reads only (`usbdisk`).
-    let other = if checked { badged(CLIENT)? } else { other_badged(OTHER)? };
-    let large = other_badged(LARGE)?;
-    let supervisor = other_badged(nacre_blk::SHUTDOWN_BADGE)?;
+    let mut made = Made::default();
+    let Some(channels) = channels(&mut made, xhci, place, badge, others) else {
+        println!("root: usb: no capability for the stick's driver could be made");
+        made.delete()?;
+        unbind(xhci, badge)?;
+        return Ok(Begun::Failed);
+    };
+    let Channels { clients, report, session, doorbell, client, other, large, supervisor, .. } = channels;
     #[cfg(feature = "usb-write-test")]
-    let writer = if others == Clients::Writer { badged(nacre_blk::WRITER_BADGE)? } else { none };
-    let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
-    let doorbell = derive(xhci.bell, SIGNAL, doorbell_bit(place)).map_err(|_| "no doorbell")?;
+    let writer = channels.writer;
+    let none = u64::from(user::NO_SLOT);
     let gives = [
         give(clients, disk::BLOCK, RECEIVE, 0),
         give(session, disk::XHCI, SEND | GRANT, 0),
@@ -323,7 +380,17 @@ pub(super) fn begin(
         }
         return Ok(Begun::Failed);
     };
-    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    // Made once the start's own places are free again: with it, a start beside
+    // a waiting driver would fill this program's table.
+    let Ok(answer) = create_reply(BUDGET) else {
+        println!("root: usb: no reply object for the stick's driver");
+        unbind(xhci, badge)?;
+        destroy(budget).map_err(|_| "could not destroy usbdisk's budget")?;
+        for slot in [domain, budget, client, other, large, supervisor, report].into_iter().filter(|&s| s != none) {
+            delete(slot).map_err(|_| "could not delete")?;
+        }
+        return Ok(Begun::Failed);
+    };
     let running = Running {
         generation: record.generation,
         domain,
@@ -857,7 +924,7 @@ fn ring_at(memory: u64, at: usize) -> Result<ring::Region, &'static str> {
 impl Raw {
     /// `BIND`s `record`'s interface and lays out a ring; nothing is attached.
     fn bind(xhci: &Xhci, record: &Record, badge: u64) -> Result<(Raw, usize), &'static str> {
-        let device = u64::from(record.port) | u64::from(record.generation) << 32;
+        let device = u64::from(record.place()) | u64::from(record.generation) << 32;
         let bound = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
         expect(bound.label == OK, "xhci refused the BIND")?;
         let place = place_of(bound.words[0])?;
@@ -914,7 +981,7 @@ fn refusals(xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str
 }
 
 fn wrong(raw: &mut Raw, xhci: &Xhci, record: &Record, badge: u64) -> Result<(), &'static str> {
-    let device = u64::from(record.port) | u64::from(record.generation) << 32;
+    let device = u64::from(record.place()) | u64::from(record.generation) << 32;
     let twice = xhci.call3(BIND, [badge + 1, device, u64::from(record.interface)])?;
     expect(twice.label == BAD, "one interface was bound twice")?;
     let large = allocate(abi::dma::WINDOW_PAGES + 1).map_err(|_| "no memory")?;
@@ -945,7 +1012,7 @@ fn wrong(raw: &mut Raw, xhci: &Xhci, record: &Record, badge: u64) -> Result<(), 
 /// transfer under way: a bulk read that nothing was asked of, which pends.
 /// Nothing but that is sent to that stick.
 pub(super) fn second_session(xhci: &Xhci, badge: u64) -> Result<Option<Raw>, &'static str> {
-    let Some(record) = storage_on(xhci, |port| port != DISK_PORT)? else {
+    let Some(record) = storage_on(xhci, |place| place != u32::from(DISK_PORT))? else {
         return Ok(None);
     };
     let (mut raw, _) = Raw::bind(xhci, &record, badge)?;

@@ -119,6 +119,15 @@ fn claim_next(control: u64, from: &mut usize) -> Result<Option<Claimed>, &'stati
         let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
         // The report keeps the lines that start `usbr:`.
         let lead = if cfg!(feature = "usb-report") { "usbr:" } else { "root: usb:" };
+        if function.reason == abi::dma::reason::HELD_OFF {
+            // In `full` the network's card is claimed first
+            // (`docs/design-shared-groups.md` 5.5).
+            println!(
+                "root: usb: controller {bus:02x}:{device:02x}.{number} is switched off: it shares its group with a \
+                 function claimed before, as the network's card is; left alone"
+            );
+            continue;
+        }
         if function.reason != 0 {
             println!("root: usb: controller {bus:02x}:{device:02x}.{number} is refused by the kernel; left alone");
             continue;
@@ -193,6 +202,12 @@ pub fn off(boot: &Boot) -> bool {
     off
 }
 
+/// Whether the boot options name a keyboard's port.
+#[cfg(not(feature = "usb-report"))]
+pub fn keyboard_named(boot: &Boot) -> bool {
+    matches!(nacre_usb::options::parse(boot.image("options")).keyboard, Ok(Some(_)))
+}
+
 /// Claims a controller and supervises it, with no console to type into;
 /// returns when USB is given up.
 #[cfg(not(feature = "usb-report"))]
@@ -209,19 +224,20 @@ pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     for slot in [control, abi::boot::ENTROPY_SLOT as u64, abi::boot::CLOCK_SLOT as u64] {
         delete(slot).map_err(|_| "could not delete")?;
     }
-    serve(boot, function, memory, pages, None)
+    serve(boot, function, memory, pages, None, false)
 }
 
 /// Starts `xhci` on a controller that was claimed and supervises it and the
 /// class drivers; returns when USB is given up. `console`: the console's
-/// endpoint with the badge that may send `KEYS`, if there is a console to type
-/// into.
+/// endpoint with the badge that may send `KEYS`, if a keyboard may type.
+/// `typing`: there is a shell to type into, so that a keyboard which types
+/// nothing is said.
 #[cfg(not(feature = "usb-report"))]
-pub fn serve(boot: &Boot, function: u64, memory: u64, pages: usize, console: Option<u64>) -> Result<(), &'static str> {
+pub fn serve(boot: &Boot, function: u64, memory: u64, pages: usize, console: Option<u64>, typing: bool) -> Result<(), &'static str> {
     let options = nacre_usb::options::parse(boot.image("options"));
     #[cfg_attr(not(feature = "usb-crash-test"), allow(unused_mut))]
     let mut keyboard = match (options.keyboard, console) {
-        (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port, console)?),
+        (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port.word(), console)?),
         (Err(refused), _) => {
             println!("root: usb: {}", refused.sentence());
             None
@@ -240,7 +256,6 @@ pub fn serve(boot: &Boot, function: u64, memory: u64, pages: usize, console: Opt
             boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"usbroot-ends");
     }
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-    let typing = console.is_some();
     LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists, keyboard, typing))
 }
 
@@ -303,7 +318,7 @@ struct List<'a> {
     disks: bool,
     /// A stick on any port is served, one at a time, but for this one, the
     /// keyboard's (0: none is named). `None`: the named port's alone.
-    any: Option<u8>,
+    any: Option<u32>,
 }
 
 /// Whether no record before the `n`-th is of its device.
@@ -374,7 +389,7 @@ impl List<'_> {
         for n in 0..self.count {
             let old = Record::from_words(self.lists.printed[n]);
             if first(&self.lists.printed, n) && !has(&self.lists.read[..count], old.generation) && self.line() {
-                println!("root: usb: port {} device {}: gone", old.port, old.generation);
+                println!("root: usb: port {} device {}: gone", old.path(), old.generation);
             }
         }
         for n in 0..count {
@@ -382,28 +397,30 @@ impl List<'_> {
             if !has(&self.lists.printed[..self.count], record.generation) && self.line() {
                 print(&record);
                 if record.verdict == verdict::STORAGE && !self.disks {
-                    println!("root: usb: port {}: a stick; this kernel serves none", record.port);
+                    println!("root: usb: port {}: a stick; this kernel serves none", record.path());
                 } else if record.verdict == verdict::STORAGE {
+                    let at = record.place();
                     match self.any {
-                        None if record.port != disk::DISK_PORT => println!(
+                        None if at != u32::from(disk::DISK_PORT) => println!(
                             "root: usb: port {}: a stick on a port that is not named; never driven",
-                            record.port
+                            record.path()
                         ),
-                        Some(keyboard) if record.port == keyboard => {
-                            println!("root: usb: port {}: a stick on the keyboard's port; never driven", record.port)
+                        Some(keyboard) if at == keyboard => {
+                            println!("root: usb: port {}: a stick on the keyboard's port; never driven", record.path())
                         }
                         Some(keyboard)
-                            if (self.lists.read[..count].iter().map(|&w| Record::from_words(w)).any(|other| {
-                                other.verdict == verdict::STORAGE
-                                    && other.port != keyboard
-                                    && other.generation != record.generation
-                                    && (has(&self.lists.printed[..self.count], other.generation)
-                                        || other.port < record.port)
-                            })) =>
+                            if (self.lists.read[..count].iter().map(|&w| Record::from_words(w)).enumerate().any(
+                                |(m, other)| {
+                                    other.verdict == verdict::STORAGE
+                                        && other.place() != keyboard
+                                        && other.generation != record.generation
+                                        && (has(&self.lists.printed[..self.count], other.generation) || m < n)
+                                },
+                            )) =>
                         {
                             println!(
                                 "root: usb: port {}: a second stick; it waits until the first is taken out",
-                                record.port
+                                record.path()
                             );
                         }
                         _ => {}
@@ -413,7 +430,7 @@ impl List<'_> {
                     println!(
                         "root: usb: port {0}: a keyboard or adapter on a port that is not named; it types nothing \
                          (usb-keyboard={0} in the boot options names a keyboard's port)",
-                        record.port
+                        record.path()
                     );
                 }
             }
@@ -453,7 +470,7 @@ fn print(r: &Record) {
     println!(
         "root: usb: port {} device {}: {speed} speed, {:04x}:{:04x} class {:02x}/{:02x}/{:02x} configuration {} \
          interface {}: {what} ({} descriptor faults)",
-        r.port, r.generation, r.vendor, r.product, r.class[0], r.class[1], r.class[2], r.configuration, r.interface,
+        r.path(), r.generation, r.vendor, r.product, r.class[0], r.class[1], r.class[2], r.configuration, r.interface,
         r.faults
     );
 }
