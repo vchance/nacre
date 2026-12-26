@@ -440,6 +440,13 @@ name = "nacre-usb"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-usbnic"
+version = "0.1.0"
+dependencies = [
+ "nacre-usb",
+]
+
+[[package]]
 name = "nacre-usbstor"
 version = "0.1.0"
 

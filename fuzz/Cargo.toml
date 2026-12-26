@@ -23,6 +23,7 @@ nacre-virtio = { path = "../virtio" }
 nacre-blk = { path = "../blk" }
 nacre-igb = { path = "../igb" }
 nacre-usb = { path = "../usb" }
+nacre-usbnic = { path = "../usbnic" }
 nacre-xhci = { path = "../xhci" }
 nacre-fat = { path = "../fat", features = ["own-volume"] }
 nacre-usbstor = { path = "../usbstor", features = ["write"] }
@@ -197,3 +198,10 @@ bench = false
 
 # Not part of the kernel's workspace: it needs nightly and its own settings.
 [workspace]
+
+[[bin]]
+name = "cdc_ncm"
+path = "fuzz_targets/cdc_ncm.rs"
+test = false
+doc = false
+bench = false

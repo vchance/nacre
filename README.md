@@ -259,6 +259,11 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            writing only with the feature `write`; no `unsafe`,
                            so all of it runs on the host. The program is
                            user/src/bin/usbdisk.rs
+    usbnic/                `nacre-usbnic`: USB network adapters (docs/design-usb.md,
+                           stage U10): CDC-ECM and NCM framing, their
+                           notifications and an adapter's start and recovery;
+                           no `unsafe`, so all of it runs on the host. No
+                           program uses it yet
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring

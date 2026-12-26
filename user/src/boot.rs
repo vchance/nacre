@@ -1,9 +1,11 @@
 //! The boot information the kernel gives the root task (`abi::boot`), which the
 //! root task passes on to the shell: the images, mapped, by name.
 
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
 use abi::boot::{ENTRY_WORDS, HEADER_WORDS, INFO_SLOT, MAGIC, MAX_IMAGES, SCREEN_WORD};
 
-use crate::{Error, map};
+use crate::{Error, delete, map, slots};
 
 /// Where the boot information is mapped, and where the images are: 448 GiB
 /// into program memory, each in a region of its own of 1 GiB. An image is one
@@ -13,6 +15,7 @@ use crate::{Error, map};
 const INFO: usize = 0x4000_9000_0000;
 const IMAGES: usize = 0x4070_0000_0000;
 const REGION: usize = 1 << 30;
+const _: () = assert!(MAX_IMAGES <= 32, "the images given up are one word");
 
 /// The part of the screen a console program may be given: the physical
 /// address of its memory, its size in pixels, pixels per line and how a pixel
@@ -40,6 +43,8 @@ pub struct Boot {
     pub screen: Option<Screen>,
     images: [(&'static [u8], &'static [u8], u64); MAX_IMAGES],
     count: usize,
+    /// Bit `i`: entry `i` was given up (`forget`).
+    gone: AtomicU32,
 }
 
 impl Boot {
@@ -64,7 +69,11 @@ impl Boot {
             }),
             images: [(&[], &[], 0); MAX_IMAGES],
             count: info[2] as usize,
+            gone: AtomicU32::new(0),
         };
+        // What the kernel filled, the library cannot know of: without this its
+        // count of free slots says too many.
+        slots::reserve(INFO_SLOT as u64);
         for i in 0..boot.count {
             let entry = HEADER_WORDS + i * ENTRY_WORDS;
             let (length, slot) = (info[entry + 2] as usize, info[entry + 3]);
@@ -75,7 +84,10 @@ impl Boot {
             // A program that was not given the image, as the shell is not given
             // the ones it does not run, has it as empty.
             let mapped = match map(slot, at) {
-                Ok(()) => true,
+                Ok(()) => {
+                    slots::reserve(slot);
+                    true
+                }
                 Err(Error::NoCapability) => false,
                 Err(error) => return Err(error),
             };
@@ -98,18 +110,41 @@ impl Boot {
     }
 
     /// The image of the program `name`; empty, which no loader accepts, if the
-    /// kernel has none by that name.
+    /// kernel has none by that name or it was given up.
     pub fn image(&self, name: &str) -> &'static [u8] {
-        self.images[..self.count]
-            .iter()
+        self.listed()
             .find(|(n, ..)| *n == name.as_bytes())
             .map_or(&[], |&(_, image, _)| image)
     }
 
-    /// The name and slot of each image, in the order listed.
+    /// The name and slot of each image that was not given up, in the order
+    /// listed.
     pub fn entries(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        self.listed()
+            .map(|&(name, _, slot)| (core::str::from_utf8(name).unwrap_or("?"), slot))
+    }
+
+    /// Deletes the capability to the image `name`, which unmaps it and frees
+    /// its slot. From here `image` has it as empty and `entries` leaves it out:
+    /// the address is no longer mapped, and the slot may hold something else.
+    /// A slice taken from `image` before must not be read again.
+    pub fn forget(&self, name: &str) -> Result<(), Error> {
+        let gone = self.gone.load(Relaxed);
+        for (i, &(n, _, slot)) in self.images[..self.count].iter().enumerate() {
+            if n == name.as_bytes() && gone & 1 << i == 0 {
+                delete(slot)?;
+                self.gone.fetch_or(1 << i, Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn listed(&self) -> impl Iterator<Item = &(&'static [u8], &'static [u8], u64)> {
+        let gone = self.gone.load(Relaxed);
         self.images[..self.count]
             .iter()
-            .map(|&(name, _, slot)| (core::str::from_utf8(name).unwrap_or("?"), slot))
+            .enumerate()
+            .filter(move |(i, _)| gone & 1 << i == 0)
+            .map(|(_, entry)| entry)
     }
 }

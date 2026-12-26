@@ -183,9 +183,7 @@ pub(super) fn run(
     };
     // Whoever reads the boot options has: the image's place in this program's
     // table is wanted for what a write build makes.
-    for (_, slot) in boot.entries().filter(|(name, _)| *name == "options") {
-        delete(slot).map_err(|_| "could not delete an image")?;
-    }
+    boot.forget("options").map_err(|_| "could not delete an image")?;
     loop {
         let flags = held.test.as_mut().map_or(0, Test::xhci_flags);
         let why = match held.start(flags) {

@@ -194,6 +194,7 @@ dependencies = [
  "nacre-igb",
  "nacre-net",
  "nacre-usb",
+ "nacre-usbnic",
  "nacre-usbstor",
  "nacre-virtio",
  "nacre-xhci",
@@ -219,6 +220,13 @@ version = "0.1.0"
 [[package]]
 name = "nacre-usb"
 version = "0.1.0"
+
+[[package]]
+name = "nacre-usbnic"
+version = "0.1.0"
+dependencies = [
+ "nacre-usb",
+]
 
 [[package]]
 name = "nacre-usbstor"
