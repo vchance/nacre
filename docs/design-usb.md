@@ -3,7 +3,8 @@
 Status: **proposal** of 2026-12-25, written against `fca17b6` (`master`). The owner approved stages U0 to U8
 with the recommended decisions of section 13. Of these U1 is built (`usb/`); what building it changed here is in
 sections 4.2, 5, 7.4, 8.1 and 14. U4, the program, is in section 4.3. U8 is in 7.5 and 7.6:
-`usbfat` writes a report to a stick, in QEMU.
+`usbfat` writes a report to a stick, in QEMU. On 2026-12-26 a real controller was driven and a real stick read for
+the first time, on the laptop: 10.6.
 
 The goal: a USB stack made of user programs, an xHCI controller driver first, built and tested in QEMU, that can
 later serve sticks, keyboards and network adapters on real PCs.
@@ -792,6 +793,8 @@ takes the first of class `0c0330` that the rule allows. One takes over the boot 
 
 ## 10. The laptop
 
+Sections 10.1 to 10.4 are the plan as it was written before the first run. What the laptop did is in 10.6.
+
 ### 10.1 What is in the way
 
 `00:14.0` shares its device with shared SRAM and the Wi-Fi, `00:0d.0` with Thunderbolt
@@ -918,6 +921,36 @@ cannot be served), `-short`, `-off`; and `x86-usb-trace-claim` (a shared device)
 `-done`, `-full` (a nearly full variable store). CI also builds the
 stick and boots it (`scripts/test-laptop-stick.py --usb-report`).
 
+### 10.6 The first run on the laptop
+
+2026-12-26, one run of the `usb-report` kernel of `ddac1ed`. It only reads USB devices; the report was written by the
+firmware, after a restart, to the stick it was loaded from.
+
+**The controller `00:14.0`** (`8086:43ed`) was handed out as a shared function (`docs/iommu.md` 11.10), with
+`00:14.2` (shared SRAM) and `00:14.3` (Wi-Fi) held off for that boot.
+
+| What | Value |
+|---|---|
+| Firmware's hold | `USBLEGSUP` `0x01002201`: firmware does not own it. `USBLEGCTLSTS` `0xe0000000`: no SMI switched on. The driver's hand-off took 0 ms |
+| State when claimed | `USBCMD` 0, `USBSTS` 1: halted |
+| Capabilities | xHCI 1.20, 64 slots, 34 scratchpad pages, contexts of 32 bytes, 64-bit addresses, 64 KiB of registers |
+| Ports | 22: USB 2 on 1 to 16, USB 3 on 17 to 22 |
+| Interrupt | a message (MSI or MSI-X) |
+| DMA faults | 0 |
+
+**The devices:** the stick on port 1, at high speed; `06cb:00bd` on port 3; `04f2:b6be` on port 4 (five interfaces);
+`8087:0026` on port 14, of the wireless class. The last three were listed and not served.
+
+**The stick:** 122 880 000 blocks of 512 bytes, an MBR with one FAT32 volume. The first 64 MiB were read in 2028 ms,
+33.0 MB/s, without an error. The first 1 MiB, read twice, gave the same checksum.
+
+**Refused:** the other controller, `00:0d.0` (`8086:9a17`), for reason 13: `00:0d.2`, on the same device, is of a kind
+that may not be switched off.
+
+**What it does not show.** It is one run, on one machine, with one stick at high speed. Not tried on hardware: USB 3
+speeds, hubs, pulling a stick out, writing, the keyboard, contexts of 64 bytes, a controller that firmware still owns.
+That no DMA fault was counted does not show that functions of one device cannot reach each other.
+
 ## 11. Borrowed code
 
 | Source | Licence | Use |
@@ -996,13 +1029,10 @@ serve. A thread of its own is due once sticks and the shell share a kernel.
 
 ## 14. Unverified
 
-- What the laptop's firmware does with the controller at the end of boot services, and which SMI enables it
-  leaves on.
-- The laptop's real register values: 2.6 has the datasheet's defaults. The second controller was not looked up
-  at all.
-- That the BAR of the laptop's controller can be mapped where firmware put it.
-- Behaviour with 64-byte contexts and with scratchpads. QEMU has neither, and checks little: it resets at once,
-  halted or not.
+- The laptop's register values beyond those in 10.6: 2.6 has the datasheet's defaults. The second controller was
+  not looked up at all.
+- Behaviour with 64-byte contexts. QEMU has none, nor has the laptop. QEMU has no scratchpads either, and checks
+  little: it resets at once, halted or not.
 - Ubuntu's QEMU 10.2 was not run. The adapters' protocols (7.4) are taken over from the network note.
 - The time limits of 6.3 without a section number are habit (OpenBSD's constants, our own sums), not
   specification. No slow stick was measured.
