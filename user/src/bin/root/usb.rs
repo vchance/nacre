@@ -81,7 +81,9 @@ fn claim(control: u64) -> Result<(u64, u64, usize), &'static str> {
             println!("root: usb: controller {bus:02x}:{device:02x}.{number} is not confined; left alone");
             continue;
         }
-        let Ok((function_cap, claimed)) = user::pci_claim(control, a) else {
+        // `xhci` may take a controller that shares its group (`SHARED`): the
+        // functions that share it are switched off for the boot.
+        let Ok((function_cap, claimed)) = user::pci_claim_shared(control, a) else {
             println!("root: usb: controller {bus:02x}:{device:02x}.{number} could not be claimed");
             continue;
         };

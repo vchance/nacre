@@ -1,8 +1,8 @@
 # Handing out devices that share an isolation group
 
-Status: **G1 built**, 2026-12-25: the rule, the setting and the fuzz target are
-in the `iommu` crate (`iommu/src/share.rs`, `iommu/tests/share.rs`). The kernel
-does not use them: what it hands out has not changed. The owner's decisions of
+Status: **G1 and G2 built**, 2026-12-25: the rule in the `iommu` crate
+(`iommu/src/share.rs`) and the kernel that uses it (`docs/iommu.md` 11.10), in
+QEMU; nothing has run on hardware. The owner's decisions of
 the same day are in section 10, and sections 1, 4 to 6, 9 and 10 follow them.
 Written against `8097ae0` (`master`).
 
@@ -44,8 +44,9 @@ estimates.
   driver can work the registers of its siblings. Nobody is asked first.
 - **This is not `trusted-dma=`.** That option gives a driver all of memory, on a
   machine with no IOMMU. This needs a driven IOMMU.
-- **On the laptop** the rule allows either USB controller, or the Wi-Fi in
-  place of the first of them. The **wired port stays refused**: the eSPI bridge
+- **On the laptop** the rule allows the chipset's USB controller, or the Wi-Fi
+  in place of it. The USB-C controller stays refused: its neighbour is the
+  Thunderbolt controller, which is not on the list. The **wired port stays refused**: the eSPI bridge
   beside it cannot be switched off [3], and the flash controller is there too.
 - **This alone makes no device work.** Nacre has no Wi-Fi driver.
 - **A gap in the old rule, found on the way**: a root-bus device whose function 0
@@ -316,8 +317,11 @@ allowed and not what is forbidden.
 |---|---|---|---|
 | `02xx` | network | a port or radio that is off is off; nothing of the machine runs through it for the kernel. The management engine's own way to a wired port is not this | **yes** |
 | `0500` | RAM | the laptop's shared SRAM: memory decoding is off after reset [3] (decision 4) | no |
-| `0c03`, interface `00`, `10`, `20`, `30` | USB host controller | the firmware's keyboard emulation ends with it (4.2) | **yes** |
-| `0c03`, other | USB4 and Thunderbolt (`40`), USB device controller, unnamed | idle when off. USB4 makes new paths on the bus | no |
+| `0c0330` | USB host controller, xHCI | the firmware's keyboard emulation ends with it (4.2), and only once the firmware's switches say it has let go (`docs/iommu.md` 11.10) | **yes** |
+
+Every other function of class `0c03` refuses the group: USB4 and Thunderbolt
+(`0c0340`) make new paths on the bus, and an older controller's switches are
+not read.
 | `04xx` | multimedia: audio, video | nothing of the machine waits for it | no |
 | `0dxx` | wireless: Bluetooth, infrared | as network | no: no driver, and none planned |
 
@@ -329,7 +333,7 @@ allowed and not what is forbidden.
 | `03xx`, display | It may be showing the screen. The kernel knows its own screen (the list above) but not what firmware or a later program draws on. Plug-in graphics cards with a USB-C controller, the case that would gain, also have a `0c80` function, which refuses them already |
 | all else | nobody has thought about it |
 
-**May be handed out** (`share::may_hand_out`): `02xx`, and USB host controllers.
+**May be handed out** (`share::may_hand_out`): `02xx`, and xHCI.
 
 ### 5.4 The setting
 
@@ -485,14 +489,13 @@ image is made by compiling the setting in and signing what comes out:
       cargo build --release -p kernel --target x86_64-unknown-uefi
 
 with the features the image needs, then signed as `docs/design-signed-boot.md`
-3 says. Two limits. `scripts/laptop-stick.py` drops `NACRE_BOOT_OPTIONS`, so it
-does not make a strict image as it stands. And with Secure Boot **off** a
-`NACRE.CFG` that lacks the word turns sharing back on; whoever writes that file
-can replace the kernel anyway.
+3 says. One limit: `scripts/laptop-stick.py` drops `NACRE_BOOT_OPTIONS`, so it
+does not make a strict image as it stands. **Compiled in, `off` stands** even
+where a `NACRE.CFG` without the word is read: the word only narrows. An options
+file that is cut short, or opened and not read, counts as `off` too.
 
-Whoever can write the file can now only narrow this rule, not widen it. G2 adds
-the line to the table of `docs/design-signed-boot.md` 2.3 and a case to
-`scripts/test-secure-boot.py`.
+Whoever can write the file can only narrow this rule, not widen it.
+`scripts/test-secure-boot.py` asks for both.
 
 ## 7. Where it helps
 
@@ -509,8 +512,8 @@ not known, and either can refuse a group that this table allows.
 | `00:14.0` | USB controller | refused | with `.2`, `.3` | **could**; SRAM and Wi-Fi off | could, with Wi-Fi |
 | `00:14.2` | shared SRAM | refused | with the group | held off only | held off only |
 | `00:14.3` | Wi-Fi | refused | with the group | **could**; USB controller off | could, with USB |
-| `00:0d.0` | USB controller of the USB-C port | refused | with `.2` | **could**; Thunderbolt off | the same |
-| `00:0d.2` | Thunderbolt controller | refused | with the group | held off only | held off only |
+| `00:0d.0` | USB controller of the USB-C port | refused | with `.2` | refused: `.2` is not on the list | the same |
+| `00:0d.2` | Thunderbolt controller | refused | with the group | refused (`0c0340`) | refused |
 | `00:16.0`, `.3` | management engine, its serial line | refused | refused | refused | refused |
 | `00:1f.6` | **wired port** | refused | refused | **refused** | refused |
 | `00:1f.0`, `.3`, `.4`, `.5` | eSPI, audio, SMBus, flash | refused | refused | refused | refused |
@@ -523,7 +526,6 @@ What could still stop it, all **(unverified)**:
 - whether the shared SRAM takes "off", and whether anything misses it. Its datasheet
   calls it the power controller's memory, and shows memory decoding off as the state
   after reset [3];
-- whether the USB-C controller works with its Thunderbolt neighbour off;
 - whether the firmware touches the USB controller after the start.
 
 **What each still needs.** The figures are those of `docs/design-laptop-network.md`
@@ -607,13 +609,18 @@ Sizes are code + tests, in lines.
 |---|---|---|---|
 | G0 | The repair of 4.5 (built). The hardware report prints each group, its members' switches and capabilities, and the row of 5.2 that applies (not built) | 180 + 160 | One read-only boot of the laptop answers several questions of 7.1 |
 | G1 | **Built.** The rule, the setting and the fuzz target in the `iommu` crate | 450 + 900 | The table can be reviewed and attacked before it decides anything |
-| G2 | The kernel: 9.1; `root`'s policy; the QEMU lines of 8.2 | 300 + 350 | Model (b) works, in QEMU |
+| G2 | **Built.** The kernel: 9.1; `root`'s policy; the QEMU lines of 8.2 | 300 + 350 | Model (b) works, in QEMU |
 | G3 | A laptop stick that claims `00:14.0`, holds the siblings off, reads the controller's fixed registers and lets go. No DMA | 150 + 60 | Shows that real siblings take the switches |
 | G4 | The experiment of 8.3 with the USB driver running | small | Evidence on the main assumption |
 | G5 | Model (c): two members, two programs. Not decided to build | 120 + 200 | USB and Wi-Fi together, once there is Wi-Fi |
 | G6 | No holding off where ACS does it: every function of a card has the capability, and its redirects are on or declared absent, behind a port with ACS. Ports that share a device with other ports, the card reader's among them, have a design of their own: `docs/design-shared-ports.md` | 100 + 150 | Narrower than sharing; helps server cards |
 
-### 9.1 What G2 needs
+### 9.1 What G2 needed
+
+Built, with three things added: the claim is refused where a USB controller to
+be held off may still be the firmware's (`docs/iommu.md` 11.10); a function
+that changed since its claim is refused at the attach instead of stopping the
+kernel; a released function stays spent, so its siblings stay off.
 
 **ABI**, checked against `abi/src/lib.rs` on 2026-12-25 (version 4.2):
 

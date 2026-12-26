@@ -163,7 +163,7 @@ fn pci_info_names_a_virtio_region_without_a_claim() {
     // that is said: the length is zero.
     w.rig.call8(w.p, call::PCI_INFO, [CONTROL, 0, 0, 1, 0, 0, 0, 0]);
     assert_eq!(w.rig.answer(w.p)[4..], [0, 0, 0, 0]);
-    w.refused(call::PCI_INFO, [CONTROL, 0, 0, 5], status::INVALID);
+    w.refused(call::PCI_INFO, [CONTROL, 0, 0, 6], status::INVALID);
     // `which` zero still rejects a BAR number.
     w.refused(call::PCI_INFO, [CONTROL, 0, 6, 0], status::INVALID);
 }
@@ -1301,4 +1301,195 @@ proptest! {
         prop_assert!(w.rig.frames_used() <= used + 1);
         let _ = Fake;
     }
+}
+
+/// The machine can change under a claim, as when a driver resets its device
+/// through the device's own registers: that refuses the attach and no more.
+/// An IOMMU that does not confirm still stops the kernel.
+#[test]
+fn an_attach_of_a_function_that_changed_is_refused() {
+    let mut w = world();
+    let space = w.space();
+    let (device, _) = w.claim(EDU);
+    fake_dma::with(|iommu| iommu.changed.insert(EDU));
+    w.refused(call::DMA_ATTACH, [space, device, 0, 0], status::NOT_PERMITTED);
+    assert!(!fake_dma::with(|iommu| iommu.attached.contains_key(&EDU)));
+    assert_eq!(w.rig.scheduler.global().dma.counts.attached, 0);
+}
+
+// --- A shared group (`docs/iommu.md` 11.10) ---
+
+/// 00:07.0, a function that may be handed out, and 00:07.2, its sibling.
+const SHARED: u32 = 7 << 3;
+const SIBLING: u32 = 7 << 3 | 2;
+/// Where `SHARED`'s own registers are.
+const REGISTERS: u64 = 0xfeb0_0000;
+
+/// `world` with a group of two functions of one device, both marked `SHARED`.
+fn sharing() -> World {
+    let w = world();
+    fake_dma::add_function(SHARED, quality::CONFINED | quality::SHARED, REGISTERS, 4);
+    fake_dma::add_function(SIBLING, quality::CONFINED | quality::SHARED, 0xfec0_0000, 1);
+    fake_dma::add_group(&[SHARED, SIBLING]);
+    w
+}
+
+impl World {
+    /// `PCI_CLAIM` of `address` by a program that takes `accept`.
+    fn claim_accepting(&mut self, address: u32, accept: u64) -> Result<(u64, u64), u64> {
+        let slot = self.free_slot();
+        let args = [CONTROL, u64::from(address), slot, accept];
+        let answer = self.rig.call_exact(self.p, call::PCI_CLAIM, args);
+        self.rig.check();
+        match answer {
+            Outcome::Reply([status::OK, mark, _]) => Ok((slot, mark)),
+            Outcome::Reply([status, ..]) => Err(status),
+            other => panic!("PCI_CLAIM gave {other:?}"),
+        }
+    }
+
+    /// The function `SHARED`, claimed and attached: space, function.
+    fn shared_attached(&mut self) -> (u64, u64) {
+        let space = self.space();
+        let (device, _) = self.claim_accepting(SHARED, dma::accept::SHARED).expect("claimed");
+        self.ok(call::DMA_ATTACH, [space, device, 0, 0]);
+        (space, device)
+    }
+
+    /// The `state` word and the four of `PCI_INFO`'s `which`, of the function
+    /// at `address`.
+    fn info(&mut self, address: u32, which: u64) -> (u64, [u64; 4]) {
+        let index = (0..)
+            .find(|&index| {
+                self.rig.call8(self.p, call::PCI_INFO, [CONTROL, index, 0, 0, 0, 0, 0, 0]);
+                let answer = self.rig.answer(self.p);
+                assert_eq!(answer[0], status::OK, "no function {address:#x}");
+                answer[1] == u64::from(address)
+            })
+            .unwrap();
+        self.rig.call8(self.p, call::PCI_INFO, [CONTROL, index, 0, which, 0, 0, 0, 0]);
+        let answer = self.rig.answer(self.p);
+        assert_eq!(answer[0], status::OK);
+        (answer[3], [answer[4], answer[5], answer[6], answer[7]])
+    }
+
+    fn state_of(&mut self, address: u32) -> u64 {
+        self.info(address, 0).0
+    }
+}
+
+#[test]
+fn a_shared_function_is_given_only_to_a_program_that_takes_it() {
+    let mut w = sharing();
+    assert_eq!(w.claim_accepting(SHARED, 0), Err(status::NOT_PERMITTED));
+    // A bit that means nothing is refused, with the one that does or without.
+    for accept in [2, dma::accept::SHARED | 2, 1 << 63] {
+        assert_eq!(w.claim_accepting(SHARED, accept), Err(status::INVALID));
+    }
+    // Nothing was touched, and the group is still anyone's.
+    assert_eq!(fake_dma::take_events(), []);
+    assert_eq!(w.state_of(SIBLING), quality::CONFINED | quality::SHARED);
+    let (_, mark) = w.claim_accepting(SIBLING, dma::accept::SHARED).expect("claimed");
+    assert_eq!(mark, quality::CONFINED | quality::SHARED);
+}
+
+#[test]
+fn the_claim_of_a_shared_function_holds_the_others_off_for_the_boot() {
+    let mut w = sharing();
+    assert_eq!(w.info(SHARED, 5).1, [0, 2, 0, 0]);
+    let (device, mark) = w.claim_accepting(SHARED, dma::accept::SHARED).expect("claimed");
+    assert_eq!(mark, quality::CONFINED | quality::SHARED);
+    assert_eq!(w.info(SIBLING, 5).1, [0, 2, 1 << 2, 1 << 0]);
+    // A held-off member gets no entry at the IOMMU, ever: only what is
+    // attached has one, and a held-off member cannot be claimed to be.
+    let space = w.space();
+    w.ok(call::DMA_ATTACH, [space, device, 0, 0]);
+    assert!(fake_dma::with(|iommu| iommu.attached.contains_key(&SHARED) && !iommu.attached.contains_key(&SIBLING)));
+    // A function alone has no group, and nothing past `which` 5 is asked.
+    assert_eq!(w.info(EDU, 5).1, [0; 4]);
+    assert_eq!(w.state_of(SIBLING), reason::HELD_OFF << quality::REASON_SHIFT);
+    let looks = fake_dma::with(|iommu| iommu.looks);
+    assert_eq!(w.claim_accepting(SIBLING, dma::accept::SHARED), Err(status::NOT_PERMITTED));
+    // The claim that is refused still read the group again.
+    assert_eq!(fake_dma::with(|iommu| iommu.looks), looks + 1);
+    assert_eq!(w.claim_accepting(SHARED, dma::accept::SHARED), Err(status::FULL));
+    assert_eq!(w.rig.ok(w.p, call::DMA_INFO, [device, 0, 0, 0])[1] & quality::SHARED, quality::SHARED);
+    let counts = w.rig.scheduler.global().dma.counts;
+    assert_eq!((counts.confined, counts.shared), (1, 1));
+    // Its holder lets go: it is spent, and the sibling stays off.
+    w.ok(call::DELETE, [device, 0, 0, 0]);
+    assert_eq!(w.claim_accepting(SIBLING, dma::accept::SHARED), Err(status::NOT_PERMITTED));
+    assert_eq!(w.claim_accepting(SHARED, dma::accept::SHARED), Err(status::NOT_PERMITTED));
+    assert_eq!(w.info(SIBLING, 5).1, [0, 2, 1 << 2, 0]);
+}
+
+#[test]
+fn no_window_lies_on_the_registers_of_a_shared_function() {
+    let mut w = sharing();
+    let (space, device) = w.shared_attached();
+    let memory = w.memory(2);
+    for at in [REGISTERS, REGISTERS - P, REGISTERS + 3 * P] {
+        w.refused(call::DMA_MAP, [space, memory, at, WRITE], status::INVALID);
+    }
+    w.ok(call::DMA_MAP, [space, memory, REGISTERS - 2 * P, WRITE]);
+    w.ok(call::DMA_UNMAP, [space, REGISTERS - 2 * P, 0, 0]);
+    w.ok(call::DMA_MAP, [space, memory, REGISTERS + 4 * P, WRITE]);
+    // The other order: the window first, in a space nothing is attached to.
+    w.ok(call::DELETE, [device, 0, 0, 0]);
+    drop(w);
+    let mut w = sharing();
+    let space = w.space();
+    let memory = w.memory(2);
+    w.ok(call::DMA_MAP, [space, memory, REGISTERS + P, WRITE]);
+    let (device, _) = w.claim_accepting(SHARED, dma::accept::SHARED).expect("claimed");
+    w.refused(call::DMA_ATTACH, [space, device, 0, 0], status::INVALID);
+    w.ok(call::DMA_UNMAP, [space, REGISTERS + P, 0, 0]);
+    w.ok(call::DMA_ATTACH, [space, device, 0, 0]);
+    // A function that shares nothing may have a window there.
+    let other = w.space();
+    w.ok(call::DMA_MAP, [other, memory, 0xfea0_0000, WRITE]);
+    let (edu, _) = w.claim(EDU);
+    w.ok(call::DMA_ATTACH, [other, edu, 0, 0]);
+}
+
+#[test]
+fn a_driver_is_cut_off_when_a_claim_finds_its_group_changed() {
+    let mut w = sharing();
+    let (space, device) = w.shared_attached();
+    let memory = w.memory(1);
+    w.ok(call::DMA_MAP, [space, memory, 0x10_0000, WRITE]);
+    assert!(writes(SHARED, 0x10_0000).is_some());
+    fake_dma::with(|iommu| iommu.groups[0].disturbed = true);
+    // Nothing watches: it goes on until something reads the group again.
+    assert!(writes(SHARED, 0x10_0000).is_some());
+    assert_eq!(w.claim_accepting(SIBLING, dma::accept::SHARED), Err(status::NOT_PERMITTED));
+    assert!(fake_dma::take_events().iter().any(|e| matches!(e, Event::Detached(SHARED, ..))));
+    assert!(writes(SHARED, 0x10_0000).is_none());
+    for address in [SHARED, SIBLING] {
+        assert_eq!(w.state_of(address) & !quality::CLAIMED, reason::GROUP_CHANGED << quality::REASON_SHIFT);
+    }
+    w.refused(call::DMA_ATTACH, [space, device, 0, 0], status::NOT_PERMITTED);
+    assert!(!fake_dma::with(|iommu| iommu.attached.contains_key(&SHARED)));
+    assert_eq!(w.claim_accepting(SIBLING, dma::accept::SHARED), Err(status::NOT_PERMITTED));
+    w.ok(call::DELETE, [device, 0, 0, 0]);
+    w.ok(call::DELETE, [space, 0, 0, 0]);
+}
+
+#[test]
+fn an_attach_reads_the_group_again() {
+    let mut w = sharing();
+    let space = w.space();
+    let (device, _) = w.claim_accepting(SHARED, dma::accept::SHARED).expect("claimed");
+    fake_dma::with(|iommu| iommu.groups[0].disturbed = true);
+    w.refused(call::DMA_ATTACH, [space, device, 0, 0], status::NOT_PERMITTED);
+    assert!(!fake_dma::with(|iommu| iommu.attached.contains_key(&SHARED)));
+}
+
+#[test]
+fn a_group_that_changed_before_the_claim_is_given_to_nobody() {
+    let mut w = sharing();
+    fake_dma::with(|iommu| iommu.groups[0].disturbed = true);
+    assert_eq!(w.claim_accepting(SHARED, dma::accept::SHARED), Err(status::NOT_PERMITTED));
+    assert_eq!(w.state_of(SIBLING), reason::GROUP_CHANGED << quality::REASON_SHIFT);
+    assert!(!fake_dma::take_events().iter().any(|e| matches!(e, Event::Claimed(_))));
 }

@@ -436,7 +436,14 @@ pub mod call {
     /// `queue_notify_off` is multiplied by; the other three leave that word
     /// zero. A length of zero means the function has no structure of that
     /// kind, or the first one does not fit in the BAR it names. The region
-    /// does not require the claim. A `which` outside 0 to 4 is `INVALID`.
+    /// does not require the claim.
+    ///
+    /// With `which` 5, since 4.3: the function's shared group
+    /// (`docs/iommu.md` 11.10), in `bar`, `offset`, `length` and the word
+    /// after it: the group's number, how many functions it has (0 if it is in
+    /// none, and then all four are 0), which of them are held off (switched
+    /// off for this boot, also once the group is marked `GROUP_CHANGED`) and which are claimed now, both as a mask with bit
+    /// n for function number n. A `which` above 5 is `INVALID`.
     ///
     /// With `which` zero: the `index`-th PCI function the kernel found at boot
     /// (`INVALID` past the last), for the holder of the device control
@@ -451,7 +458,7 @@ pub mod call {
     /// `DEVICE_MEMORY` takes once the function is claimed; `faults` is how
     /// many of its requests the IOMMU has refused since boot.
     pub const PCI_INFO: u64 = 48;
-    /// (control, address, destination) -> quality: a capability for the PCI
+    /// (control, address, destination, accept) -> quality: a capability for the PCI
     /// function at `address`, with `rights::CONTROL`, and the mark on it
     /// (`dma::quality`): `CONFINED` (its DMA goes through an IOMMU and
     /// reaches only the windows of the space it is attached to; nothing
@@ -461,6 +468,17 @@ pub mod call {
     /// one that is not handed out (`PCI_INFO` says why), `FULL` if it is held
     /// already. A function is held once a boot: after its capability goes it
     /// is `SPENT`, because nothing resets it.
+    ///
+    /// Since 4.3: a function marked `SHARED` is one of several that may reach
+    /// each other without the IOMMU seeing it. The claim switches the others
+    /// off for the boot, and no other of them is handed out. It is given only
+    /// if `accept` has `dma::accept::SHARED`, else `NOT_PERMITTED`: a program
+    /// that does not know the mark does not get such a function. Any other bit
+    /// of `accept` is `INVALID`.
+    ///
+    /// Since 4.3 a USB xHCI is also `NOT_PERMITTED`, with nothing written to
+    /// it, if its registers do not show that the firmware has let it go, and
+    /// so is a function whose claim would switch such a controller off.
     pub const PCI_CLAIM: u64 = 49;
     /// (budget, destination): a DMA space with no window, with
     /// `rights::CONTROL`, paid for by `budget` (two pages, and up to four for
@@ -471,6 +489,13 @@ pub mod call {
     /// One function a space and one space a function, `OCCUPIED` otherwise;
     /// `REFUSED` for a `TRUSTED` function. It is detached when either
     /// capability's object goes.
+    /// Since 4.3, for a `SHARED` function its group is read again first:
+    /// `NOT_PERMITTED` if it changed (the function then stays cut off,
+    /// `dma::reason::GROUP_CHANGED`), and `INVALID` if a window of the space
+    /// lies on the addresses of the function's own memory BARs.
+    /// `NOT_PERMITTED` also if, behind a root port, the port or the function
+    /// no longer reads as at the claim: nothing behind the port is handed out
+    /// or attached again this boot.
     pub const DMA_ATTACH: u64 = 51;
     /// (space, memory, address, access): makes a window: the whole of the
     /// memory object in `memory` (RAM, of at most `dma::WINDOW_PAGES` pages)
@@ -484,6 +509,9 @@ pub mod call {
     /// the capability in `memory` (`DELETE`, `REVOKE` of an ancestor, the
     /// domain's end), with `DMA_UNMAP`, and with the space. Whichever way,
     /// the device can no longer reach the pages before they are used again.
+    /// Since 4.3, `INVALID` also for a space whose function is `SHARED` and a
+    /// window that lies on the addresses of that function's own memory BARs:
+    /// its transfer could end at a register instead of memory.
     pub const DMA_MAP: u64 = 52;
     /// (space, address): removes the window that begins at `address`;
     /// `INVALID` if none does.
@@ -644,6 +672,11 @@ pub mod dma {
         pub const SPENT: u64 = 32;
         /// It is attached to a DMA space.
         pub const ATTACHED: u64 = 64;
+        /// Confined, and other functions that share its isolation group are
+        /// switched off for its sake (`docs/iommu.md` 11.10). What confines it
+        /// from memory is as for `CONFINED`; what keeps it from them is only
+        /// that they are off. Since 4.3.
+        pub const SHARED: u64 = 128;
         /// Above this many bits of `PCI_INFO`'s state: a `reason`.
         pub const REASON_SHIFT: u32 = 8;
     }
@@ -678,6 +711,22 @@ pub mod dma {
         /// Its root port's slot is Hot-Plug Capable, and the boot options
         /// do not name the port. Since 4.1.
         pub const HOT_PLUG: u64 = 12;
+        /// Its shared group may not be shared: something in it may not be
+        /// switched off, or something in its path cannot be relied on. Since
+        /// 4.3.
+        pub const GROUP_UNSAFE: u64 = 13;
+        /// Its shared group was found changed, or a function of it did not
+        /// stay switched off: none of it is handed out again this boot, and
+        /// an attached function of it is cut off. Since 4.3.
+        pub const GROUP_CHANGED: u64 = 14;
+        /// Another function of its shared group was claimed this boot, or it
+        /// is of a kind that is only ever switched off. Since 4.3.
+        pub const HELD_OFF: u64 = 15;
+    }
+    /// What `call::PCI_CLAIM`'s fourth argument says the program takes.
+    pub mod accept {
+        /// A function marked `quality::SHARED`. Since 4.3.
+        pub const SHARED: u64 = 1;
     }
     /// What a device may do with a window.
     pub mod access {
@@ -800,7 +849,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 4;
-pub const VERSION_MINOR: u64 = 2;
+pub const VERSION_MINOR: u64 = 3;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget

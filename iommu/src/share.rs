@@ -1,6 +1,5 @@
 //! One function of a shared isolation group, with every other member held off
-//! (docs/design-shared-groups.md sections 5 and 6). Not used by the kernel
-//! yet.
+//! (docs/design-shared-groups.md sections 5 and 6).
 //!
 //! * [`read`]: the group of a function, from configuration space.
 //! * [`verdict`]: the table. Where the group is the function alone, and with
@@ -15,6 +14,8 @@
 //! answer no memory requests, and nothing shows that a vendor left no other
 //! way between them (section 3). So both lists here name what is allowed:
 //! a class nobody has thought about refuses the whole group.
+
+use core::fmt;
 
 use pci::{Address, ConfigRead, ConfigWrite, Function, Header};
 
@@ -65,6 +66,11 @@ pub struct Member {
 }
 
 impl Member {
+    /// Its vendor and device IDs.
+    pub fn ids(&self) -> (u16, u16) {
+        (self.id as u16, (self.id >> 16) as u16)
+    }
+
     /// Base class, subclass and programming interface.
     pub fn class(&self) -> u32 {
         self.class >> 8
@@ -283,21 +289,124 @@ fn never(member: &Member, on_root_bus: bool) -> Option<Never> {
     })
 }
 
+/// The registers of an xHCI controller that [`usb_check`] may ask for are
+/// all below this many bytes.
+pub const USB_REGISTERS: usize = 0x1_0000;
+
+/// The class of an xHCI: a USB host controller with programming interface
+/// `30`.
+pub const XHCI: u32 = 0x0c_0330;
+
+/// What an xHCI's registers say of the firmware ([`usb_check`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Usb {
+    /// Nothing may be written to the controller unless this is true.
+    pub let_go: bool,
+    /// `USBLEGSUP` and `USBLEGCTLSTS`, if it has the capability and both
+    /// were read.
+    pub legacy: Option<(u32, u32)>,
+}
+
+/// Whether a USB host controller of programming interface `interface` may be
+/// written to or switched off: **only if its registers show that the firmware
+/// has no claim on it.** A firmware that still drives a controller (keyboard
+/// emulation) may have a system management interrupt on writes of its command
+/// register or of a BAR, and writing would raise what nobody can clear.
+///
+/// Only xHCI is read (`xHCI` 7.1). Its Legacy Support capability, if it has
+/// one, must show the firmware not owning it and no interrupt to the firmware
+/// enabled; an owner that is the operating system, as after our own driver,
+/// does not count against it. Any other controller, registers that read all
+/// ones or all zeros, and a list that is empty (every xHCI names its ports'
+/// protocols there) or does not end, refuse. `read` reads 32 bits of the
+/// controller's first memory BAR, at an offset below [`USB_REGISTERS`].
+/// Nothing is written.
+pub fn usb_check(interface: u8, read: impl Fn(usize) -> u32) -> Usb {
+    const NO: Usb = Usb { let_go: false, legacy: None };
+    const YES: Usb = Usb { let_go: true, legacy: None };
+    if interface != 0x30 {
+        return NO;
+    }
+    // CAPLENGTH and HCIVERSION, then HCCPARAMS1: the extended capabilities,
+    // in dwords from the BAR.
+    let (version, capabilities) = (read(0), read(0x10));
+    if version == 0 || version == u32::MAX || capabilities == u32::MAX {
+        return NO;
+    }
+    let mut at = (capabilities >> 16) as usize * 4;
+    if at == 0 {
+        return NO;
+    }
+    for _ in 0..64 {
+        if at + 8 > USB_REGISTERS {
+            return NO;
+        }
+        let word = read(at);
+        // Capability ID 0 is reserved.
+        if word == u32::MAX || word & 0xff == 0 {
+            return NO;
+        }
+        if word & 0xff == 1 {
+            // USBLEGSUP bit 16: the firmware owns it. USBLEGCTLSTS bits 0, 4,
+            // 13, 14 and 15 enable interrupts to the firmware.
+            let control = read(at + 4);
+            return Usb {
+                let_go: word & 1 << 16 == 0 && control & 0xe011 == 0,
+                legacy: Some((word, control)),
+            };
+        }
+        let next = (word >> 8 & 0xff) as usize * 4;
+        if next == 0 {
+            return YES;
+        }
+        at += next;
+    }
+    NO
+}
+
+/// [`Usb::let_go`] of [`usb_check`].
+pub fn usb_let_go(interface: u8, read: impl Fn(usize) -> u32) -> bool {
+    usb_check(interface, read).let_go
+}
+
+/// The USB controllers whose switches are read before a claim of `function`
+/// writes anything, each with its programming interface: itself if it is an
+/// xHCI, alone or not, and each controller of its group that would be
+/// switched off. In a group already claimed by it, as when a claim failed
+/// after its siblings were switched off and is tried again, nothing is
+/// switched off and they are not asked: they decode nothing by then.
+pub fn usb_to_ask<'a>(
+    function: &'a Function,
+    group: Option<&'a Group>,
+    state: State,
+) -> impl Iterator<Item = (Address, u8)> + 'a {
+    let own = (function.class == XHCI).then_some((function.address, XHCI as u8));
+    let others = group
+        .filter(|_| state != State::Claimed(function.address))
+        .into_iter()
+        .flat_map(Group::members)
+        .filter(|member| member.at != function.address && member.class() >> 8 == XHCI >> 8)
+        .map(|member| (member.at, member.class() as u8));
+    own.into_iter().chain(others)
+}
+
 /// Whether a member of this class (24 bits) may be held off. Each is a device
 /// that does nothing for the machine while it answers nothing, as far as we
 /// know (section 5.3 has the reason for each, and why storage and display are
 /// not here).
 pub fn may_hold_off(class: u32) -> bool {
     let base = class >> 16;
-    // Network, multimedia, wireless; RAM; USB.
-    matches!(base, 0x02 | 0x04 | 0x0d) || matches!(class >> 8, 0x0500 | 0x0c03)
+    // Network, multimedia, wireless; RAM; an xHCI. No other function of class
+    // 0c03: USB4 and Thunderbolt (0c0340) make new paths on the bus, and an
+    // older controller's firmware switches are not read ([`usb_check`]).
+    matches!(base, 0x02 | 0x04 | 0x0d) || class >> 8 == 0x0500 || class == XHCI
 }
 
 /// Whether a member of this class may be handed out: network functions and
 /// USB host controllers (UHCI, OHCI, EHCI, xHCI). Not USB4 (0c0340), which
 /// makes new paths on the bus.
 pub fn may_hand_out(class: u32) -> bool {
-    class >> 16 == 0x02 || matches!(class, 0x0c_0300 | 0x0c_0310 | 0x0c_0320 | 0x0c_0330)
+    class >> 16 == 0x02 || class == XHCI
 }
 
 /// Why a group is not shared at all.
@@ -306,7 +415,8 @@ pub enum Unsafe {
     /// A member is not among the functions the kernel found and kept, or
     /// differs from what it kept, or not every function was kept.
     NotKept,
-    /// The port forwards ARI: there may be more members than are asked.
+    /// The port forwards ARI, or a member names a function above 7: there may
+    /// be more members than are asked.
     Ari,
     Never(Address, Never),
     Unreadable(Address),
@@ -328,6 +438,64 @@ pub enum Refusal {
     Changed,
     /// This member is only ever held off, or another one was claimed first.
     HeldOff,
+}
+
+impl Refusal {
+    /// The number `PCI_INFO` gives for it (`abi::dma::reason`).
+    pub fn code(self) -> u64 {
+        match self {
+            Refusal::Rule(reason) => reason as u64,
+            Refusal::Unsafe(_) => 13,
+            Refusal::Changed => 14,
+            Refusal::HeldOff => 15,
+        }
+    }
+}
+
+/// `bus:device.function`, as a line prints it.
+struct Bdf(Address);
+
+impl fmt::Display for Bdf {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{:02x}:{:02x}.{}", self.0.bus(), self.0.device(), self.0.function())
+    }
+}
+
+/// Why, in words.
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match *self {
+            Refusal::Changed => f.write_str("the group changed since boot, or a function did not stay switched off"),
+            Refusal::HeldOff => f.write_str("another function of it was claimed, or this one is only ever switched off"),
+            Refusal::Rule(reason) => f.write_str(match reason {
+                Reason::NotTrusted => "there is no IOMMU in its path",
+                Reason::Reserved => "firmware reserved memory for one of them (RMRR)",
+                Reason::NotDriven => "its IOMMU is not driven",
+                Reason::Conflict => "the firmware's tables do not put them all under one IOMMU",
+                Reason::HotPlug => "the root port's slot can be plugged while running",
+                Reason::PortRefused => "the root port did not keep its settings",
+                _ => return write!(f, "{reason:?}"),
+            }),
+            Refusal::Unsafe(why) => match why {
+                Unsafe::NotKept => f.write_str("they are not what was found when the machine was listed"),
+                Unsafe::Ari => f.write_str("ARI: the port forwards it or a function names one above 7, so there may be more than can be asked"),
+                Unsafe::Interrupts => f.write_str("interrupts are not remapped, so one could raise another's"),
+                Unsafe::Unreadable(at) => write!(f, "what {} says of itself cannot be read to the end", Bdf(at)),
+                Unsafe::VirtualFunctions(at) => write!(f, "{} has virtual functions on", Bdf(at)),
+                Unsafe::NotListed(at) => write!(f, "{} is of a kind that is not on the list of those that may be switched off", Bdf(at)),
+                Unsafe::Never(at, never) => write!(f, "{} {}", Bdf(at), match never {
+                    Never::HostBridge => "is the host bridge",
+                    Never::FirmwareBridge => "is the bridge to the firmware's buses",
+                    Never::Bridge => "is a bridge",
+                    Never::Smbus => "is the SMBus controller",
+                    Never::SerialBus => "is the firmware's own serial bus",
+                    Never::ManagementEngine => "is the management engine",
+                    Never::Unnamed => "does not say what it is",
+                    Never::UsedByKernel => "is in use by the kernel (the screen)",
+                }),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -543,14 +711,22 @@ pub fn context_buses<'a>(
         remapping: true,
     };
     let mut seen = [false; 256];
-    for function in tree.functions().filter(|f| f.parent.is_some()) {
-        let bus = usize::from(function.address.bus());
-        let at = verdict(&function, machine, config, tree, group(&function), State::Free);
-        if matches!(at, Answer::Alone(Verdict::Confined { unit: u, .. }) | Answer::Shared { unit: u } if u == unit)
-            && !seen[bus]
-        {
-            seen[bus] = true;
-            visit(function.address.bus());
+    // What is handed out alone first: where the tables run out, it is a
+    // shared function that goes without, never one handed out before there
+    // was sharing.
+    for shared in [false, true] {
+        for function in tree.functions().filter(|f| f.parent.is_some()) {
+            let bus = usize::from(function.address.bus());
+            let at = verdict(&function, machine, config, tree, group(&function), State::Free);
+            let wanted = match at {
+                Answer::Alone(Verdict::Confined { unit: u, .. }) => !shared && u == unit,
+                Answer::Shared { unit: u } => shared && u == unit,
+                _ => false,
+            };
+            if wanted && !seen[bus] {
+                seen[bus] = true;
+                visit(function.address.bus());
+            }
         }
     }
 }

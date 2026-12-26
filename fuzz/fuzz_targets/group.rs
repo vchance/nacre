@@ -157,8 +157,8 @@ fn function(space: &mut Space, at: Address, input: &mut Input, multi: bool) {
 /// Whether a class may be a member, and whether it may be handed out, as
 /// section 5.3 of the design says it.
 fn listed(class: u32) -> (bool, bool) {
-    let out = matches!(class >> 16, 0x02) || [0x0c_0300, 0x0c_0310, 0x0c_0320, 0x0c_0330].contains(&class);
-    let held = matches!(class >> 16, 0x02 | 0x04 | 0x0d) || class >> 8 == 0x0500 || class >> 8 == 0x0c03;
+    let out = class >> 16 == 0x02 || class == 0x0c_0330;
+    let held = matches!(class >> 16, 0x02 | 0x04 | 0x0d) || class >> 8 == 0x0500 || class == 0x0c_0330;
     (held, out)
 }
 

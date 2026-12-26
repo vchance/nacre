@@ -1078,6 +1078,29 @@ pub fn pci_info(control: u64, index: usize, bar: usize) -> Result<Option<PciFunc
     }))
 }
 
+/// A function's shared group (`pci_group`).
+pub struct PciGroup {
+    pub number: u64,
+    /// How many functions it has.
+    pub members: u64,
+    /// Which are switched off for this boot, and which a program holds: bit n
+    /// for function number n of the group's device.
+    pub held_off: u64,
+    pub claimed: u64,
+}
+
+/// The shared group of the `index`-th function, asked with the device control
+/// in `control`: `None` past the last function, and for one in no group.
+pub fn pci_group(control: u64, index: usize) -> Result<Option<PciGroup>, Error> {
+    let [status, _, _, _, number, members, held_off, claimed] =
+        syscall8(call::PCI_INFO, [control, index as u64, 0, 5, 0, 0, 0, 0]);
+    if status == abi::status::INVALID {
+        return Ok(None);
+    }
+    check(status)?;
+    Ok((members != 0).then_some(PciGroup { number, members, held_off, claimed }))
+}
+
 /// Where a virtio structure sits in a BAR. `which` is 1 common, 2 notify,
 /// 3 ISR or 4 device. `None` past the last function. A length of zero means
 /// the function has no such structure. This does not claim the function.
@@ -1114,9 +1137,22 @@ pub fn pci_virtio(control: u64, index: usize, which: u64) -> Result<Option<Virti
 /// means nothing confines the device, and `WEAKER` that nothing confines the
 /// interrupts it can raise.
 pub fn pci_claim(control: u64, address: u32) -> Result<(u64, u64), Error> {
+    claim_accepting(control, address, 0)
+}
+
+/// As `pci_claim`, by a program that also takes a function marked
+/// `abi::dma::quality::SHARED`: the claim switches off the functions that
+/// share its isolation group, for the rest of the boot. Only for a driver
+/// that the loss of them may be asked of, and never for one that holds data
+/// worth more than the convenience (`docs/iommu.md` 11.10).
+pub fn pci_claim_shared(control: u64, address: u32) -> Result<(u64, u64), Error> {
+    claim_accepting(control, address, abi::dma::accept::SHARED)
+}
+
+fn claim_accepting(control: u64, address: u32, accept: u64) -> Result<(u64, u64), Error> {
     let mut mark = 0;
     let slot = slots::placed(|slot| {
-        let [quality, _] = syscall(call::PCI_CLAIM, [control, u64::from(address), slot, 0])?;
+        let [quality, _] = syscall(call::PCI_CLAIM, [control, u64::from(address), slot, accept])?;
         mark = quality;
         Ok(())
     })?;

@@ -53,8 +53,10 @@ def load(name, file):
 matrix = load("matrix", "test-matrix.py")
 laptop = load("laptop_stick_test", "test-laptop-stick.py")
 
-# The test device of the matrix, and options that name it.
-OPTIONS = f"trusted-dma={matrix.EDU_ADDRESS}"
+# The test device of the matrix, and options that name it and turn off the
+# sharing of isolation groups, which is on without the word.
+OPTIONS = f"trusted-dma={matrix.EDU_ADDRESS} shared-groups=off"
+UNSHARED = "pci: shared groups are off (shared-groups=off)"
 TRUSTED = f"pci {matrix.EDU_ADDRESS}: TRUSTED by the boot option"
 # What the shell program says when it starts. The altered image has the first
 # letter in the other case: one bit of a program inside the kernel image.
@@ -387,12 +389,13 @@ def cases(certificates, images):
         ("no-keys-signed", (images["signed"], no_keys), booted(OFF)),
         # The options.
         ("file", (images["signed"], keys, file),
-         booted(ON, IGNORED + "is on", without=(TRUSTED, from_file, FROM_IMAGE, READ))),
+         booted(ON, IGNORED + "is on", without=(TRUSTED, UNSHARED, from_file, FROM_IMAGE, READ))),
         ("image", (images["signed-options"], keys, comment),
-         booted(ON, IGNORED + "is on", FROM_IMAGE, TRUSTED, without=(READ,))),
-        ("no-keys-file", (images["plain"], no_keys, file), booted(OFF, from_file, TRUSTED, READ, without=(IGNORED,))),
+         booted(ON, IGNORED + "is on", FROM_IMAGE, TRUSTED, UNSHARED, without=(READ,))),
+        ("no-keys-file", (images["plain"], no_keys, file),
+         booted(OFF, from_file, TRUSTED, UNSHARED, READ, without=(IGNORED,))),
         ("no-keys-file-over-image", (images["options"], no_keys, comment),
-         booted(OFF, FROM_FILE.format(len(comment)), without=(TRUSTED, FROM_IMAGE))),
+         booted(OFF, FROM_FILE.format(len(comment)), UNSHARED, without=(TRUSTED, FROM_IMAGE))),
         # The firmware the matrix boots, which has no Secure Boot.
         ("not-enforced", (images["plain"], keys, None, False), not_enforced),
         ("no-support-file", (images["plain"], no_keys, file, False), booted(NONE, from_file, TRUSTED)),

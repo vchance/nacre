@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::vec::Vec;
 
 use crate::arch::Arch;
-use crate::dma::{DmaHost, Function, quality};
+use crate::dma::{DmaHost, Function, quality, reason};
 use crate::fake::Fake;
 use crate::mm::PAGE;
 
@@ -72,6 +72,54 @@ pub struct Iommu {
     /// Functions whose path cannot be set up (`pci_prepare`), as a root port
     /// that does not take its settings.
     pub unprepared: BTreeSet<u32>,
+    /// Functions whose path no longer reads as their claim left it, as a
+    /// device that resets itself behind its root port: an attach is refused.
+    pub changed: BTreeSet<u32>,
+    pub groups: Vec<Group>,
+    /// Functions a program holds.
+    pub claimed: BTreeSet<u32>,
+    /// Calls that read a claimed group again.
+    pub looks: u64,
+}
+
+/// A shared group: functions of one device that only one of may be handed
+/// out, the others switched off. What a test does to them is `disturbed`.
+pub struct Group {
+    pub members: Vec<u32>,
+    /// The member claimed this boot.
+    pub owner: Option<u32>,
+    /// A function held off is on again, which is seen at the next look.
+    pub disturbed: bool,
+    pub marked: bool,
+    cut: bool,
+}
+
+impl Iommu {
+    fn group(&mut self, address: u32) -> Option<&mut Group> {
+        self.groups.iter_mut().find(|g| g.members.contains(&address))
+    }
+
+    /// Reads the group of a claimed function again. False if it is marked.
+    fn look(&mut self, address: u32) -> bool {
+        self.looks += 1;
+        let Some(group) = self.group(address) else { return true };
+        if group.disturbed && !group.marked && group.owner.is_some() {
+            group.marked = true;
+            group.cut = true;
+        }
+        !group.marked
+    }
+
+    /// The mark, as the group leaves it.
+    fn state(&self, function: &Function) -> u64 {
+        match self.groups.iter().find(|g| g.members.contains(&function.address)) {
+            Some(g) if g.marked => reason::GROUP_CHANGED << quality::REASON_SHIFT,
+            Some(g) if g.owner.is_some_and(|owner| owner != function.address) => {
+                reason::HELD_OFF << quality::REASON_SHIFT
+            }
+            _ => function.state,
+        }
+    }
 }
 
 impl Iommu {
@@ -91,6 +139,10 @@ impl Iommu {
             synced: 0,
             regions: Vec::new(),
             unprepared: BTreeSet::new(),
+            changed: BTreeSet::new(),
+            groups: Vec::new(),
+            claimed: BTreeSet::new(),
+            looks: 0,
         }
     }
 }
@@ -125,6 +177,20 @@ pub fn add_function(address: u32, state: u64, bar: u64, pages: u64) {
             ids: 0x11e8_1234 | 0x00ff_00 << 32 | 0x10 << 56,
             state,
             bars,
+        })
+    });
+}
+
+/// Puts the functions at `members` into one shared group: they are of one
+/// device, and each was added marked `SHARED`.
+pub fn add_group(members: &[u32]) {
+    with(|iommu| {
+        iommu.groups.push(Group {
+            members: members.to_vec(),
+            owner: None,
+            disturbed: false,
+            marked: false,
+            cut: false,
         })
     });
 }
@@ -194,6 +260,7 @@ impl DmaHost for Fake {
     fn pci_function(index: usize) -> Option<Function> {
         with(|iommu| {
             let mut function = *iommu.functions.get(index)?;
+            function.state = iommu.state(&function);
             if iommu.spent.contains(&function.address) {
                 function.state |= quality::SPENT;
             }
@@ -203,29 +270,45 @@ impl DmaHost for Fake {
 
     fn pci_quality(address: u32) -> Result<u64, u64> {
         with(|iommu| {
-            let function = iommu
+            let function = *iommu
                 .functions
                 .iter()
                 .find(|f| f.address == address)
                 .ok_or(abi::status::INVALID)?;
+            if iommu.group(address).is_some_and(|g| g.owner.is_some_and(|owner| owner != address)) {
+                iommu.look(address);
+            }
             let handed = quality::CONFINED | quality::TRUSTED;
-            if function.state & handed == 0 || iommu.spent.contains(&address) {
+            let state = iommu.state(&function);
+            if state & handed == 0 || iommu.spent.contains(&address) {
                 return Err(abi::status::NOT_PERMITTED);
             }
-            Ok(function.state & (handed | quality::WEAKER))
+            Ok(state & (handed | quality::WEAKER | quality::SHARED))
         })
     }
 
     fn pci_prepare(address: u32) -> Result<(), &'static str> {
         with(|iommu| {
             iommu.events.push(Event::Prepared(address));
-            if iommu.unprepared.contains(&address) { Err("unprepared") } else { Ok(()) }
+            if iommu.unprepared.contains(&address) {
+                return Err("unprepared");
+            }
+            if let Some(group) = iommu.group(address) {
+                if group.disturbed {
+                    group.marked = true;
+                    group.cut = true;
+                    return Err("a function held off did not stay off");
+                }
+                group.owner = Some(address);
+            }
+            Ok(())
         })
     }
 
     fn pci_claimed(address: u32) {
         with(|iommu| {
             iommu.events.push(Event::Claimed(address));
+            iommu.claimed.insert(address);
             let trusted = iommu
                 .functions
                 .iter()
@@ -246,6 +329,46 @@ impl DmaHost for Fake {
         })
     }
 
+    fn pci_unchanged(address: u32) -> bool {
+        with(|iommu| !iommu.changed.contains(&address))
+    }
+
+    fn pci_group(address: u32) -> Option<[u64; 4]> {
+        with(|iommu| {
+            let at = iommu.groups.iter().position(|g| g.members.contains(&address))?;
+            let group = &iommu.groups[at];
+            let bit = |address: u32| 1u64 << (address & 7);
+            let all = group.members.iter().fold(0, |mask, &m| mask | bit(m));
+            // Kept once it is marked: they are still off.
+            let off = group.owner.map_or(0, |owner| all & !bit(owner));
+            let claimed = group.members.iter().filter(|m| iommu.claimed.contains(m)).fold(0, |mask, &m| mask | bit(m));
+            Some([at as u64, group.members.len() as u64, off, claimed])
+        })
+    }
+
+    fn pci_group_intact(address: u32) -> bool {
+        with(|iommu| iommu.look(address))
+    }
+
+    fn pci_cut() -> Option<(u32, &'static str)> {
+        with(|iommu| {
+            let group = iommu.groups.iter_mut().find(|g| g.cut)?;
+            group.cut = false;
+            Some((group.owner?, "a function held off did not stay off"))
+        })
+    }
+
+    fn dma_shadowed(function: u32, address: u64, pages: usize) -> bool {
+        with(|iommu| {
+            iommu.group(function).is_some()
+                && iommu.functions.iter().filter(|f| f.address == function).any(|f| {
+                    f.bars.iter().any(|&(base, size)| {
+                        size != 0 && address < base + size * PAGE as u64 && base < address + (pages * PAGE) as u64
+                    })
+                })
+        })
+    }
+
     fn pci_quiesce(address: u32) {
         with(|iommu| {
             iommu.mastering.remove(&address);
@@ -258,6 +381,7 @@ impl DmaHost for Fake {
             assert!(!iommu.attached.contains_key(&address), "released while attached");
             iommu.mastering.remove(&address);
             iommu.spent.insert(address);
+            iommu.claimed.remove(&address);
             iommu.events.push(Event::Released(address));
         });
     }
@@ -272,7 +396,7 @@ impl DmaHost for Fake {
 
     fn dma_attach(address: u32, domain: u16, tables: usize) -> bool {
         with(|iommu| {
-            if iommu.broken {
+            if iommu.broken || iommu.changed.contains(&address) {
                 return false;
             }
             assert!(domain != 0, "domain 0 is not used");

@@ -493,14 +493,12 @@ A second option, `hot-plug-ports=00:1d.0`, a list of the same form, names
 root ports with a hot-plug slot behind which an endpoint found at boot may
 still be handed out (`docs/design-nvme.md` section 12, decision 7).
 
-A third, `shared-groups=off`, is read by the parser and **changes nothing
-yet**: it turns off the sharing of isolation groups, one function handed out
-and the others held off, which is built in the `iommu` crate
-(`iommu/src/share.rs`) and which the kernel does not use
-(`docs/design-shared-groups.md`). It is read so that a mistake narrows: any
-word not understood that has `share` or `group` in it, in any case, or any byte
-that is not ASCII (a UTF-8 byte order mark at the start is skipped), counts as
-`off`, and once off no later word turns it on.
+A third, `shared-groups=off`, turns off the sharing of isolation groups
+(11.10). It is read so that a mistake narrows: any word not understood that has
+`share` or `group` in it, in any case, or any byte that is not ASCII (a UTF-8
+byte order mark at the start is skipped), counts as `off`, and once off no
+later word turns it on. So does a file that is cut short, or is there and cannot be opened or read, and
+`off` compiled into the image stands whatever the file says.
 
 ### 11.6 Faults
 
@@ -562,6 +560,65 @@ PCI on AArch64; the asynchronous wait.
   checks that its memory is unchanged and the fault count rose each time.
   (As built: section 12.5.)
 
+### 11.10 A shared group (built 2026-12-25, ABI 4.3)
+
+`docs/design-shared-groups.md` has the reasons and the table of what may be
+shared. As built:
+
+- **Read at boot** (`share::read`): each group of more than one function, on a
+  root bus or behind a root port; at most 32 are kept. The function whose BAR
+  holds the screen counts as the kernel's own. One line of the log says for each
+  group whether one function of it may be claimed, or why not.
+- **Claim.** A function marked `dma::quality::SHARED` is given only to a
+  `PCI_CLAIM` whose fourth argument has `accept::SHARED`. Its claim switches the
+  others off and reads that back (`share::claim`), before the function is
+  measured or switched on. From then on the others answer `HELD_OFF` until the
+  next boot, also after the claim is released: a released function is spent, and
+  `root` keeps a claim over its driver's restarts.
+- **Read again** at each claim of a member and at each attach. A group that
+  changed, a sibling on again among it, is marked `GROUP_CHANGED` for the boot,
+  and a claimed function is detached (its DMA refused) and its driver's attach
+  answers `NOT_PERMITTED`. Nothing watches between two such calls.
+- **A USB xHCI is written only if the firmware has let it go**
+  (`share::usb_check`): the one claimed, alone in its device or not, and each
+  one that its claim would hold off. Before anything is written, its Legacy
+  Support registers are read through its BAR as the firmware left it, and both
+  are printed. The firmware must not own it and no interrupt to the firmware
+  may be enabled, since a write of its command register (bit 14) or of a BAR
+  (bit 15) would raise one. Registers that cannot be read, that read all ones
+  or all zeros, or whose capability list is empty, refuse; so does a controller
+  the firmware left not decoding memory, which cannot be asked without writing
+  it. The kernel writes nothing to `USBLEGCTLSTS`. An owner that is the
+  operating system does not count, so our own driver having had it refuses
+  nothing. Of class `0c03` only an xHCI may be held off at all.
+- **Nothing measures a USB controller before its claim**: `PCI_INFO` with a
+  `which` other than zero gives nothing for class `0c03`, since measuring
+  writes it.
+- **A driver restart claims nothing again** (`root` keeps the capability, and a
+  released function is spent), so the registers are asked once, at the one
+  claim. A claim that failed after the kernel's part (`NO_MEMORY`) may be made
+  again: the controller claimed is untouched and is asked again, and those
+  already held off, which decode nothing by then, are not.
+- **Each stage says so first**: the registers read, the others switched off,
+  the registers measured.
+- **No window on registers.** `DMA_MAP` and `DMA_ATTACH` refuse (`INVALID`) a
+  window over a memory BAR of the claimed function. **Known gap:** a BAR that
+  the kernel cannot size (its mask is not one power of two) and the expansion
+  ROM are not in that list, so a window may lie on them.
+- **Never measured, never attached** while held off: no BAR of another member
+  is sized, and none has an entry at the IOMMU.
+- **`PCI_INFO` with `which` 5** gives the group: its number, how many functions,
+  and by function number those held off and those claimed.
+- **`root`** takes such a function for `xhci` (`usbdisk` behind it: it reads and
+  writes reports, and is never a pool) and for `igb`. Its storage drivers ask
+  without `accept::SHARED` and are refused. No image claims both a USB
+  controller and a network function; where one does, USB is to be claimed first.
+
+`usbdisk` needs no exception in the kernel: a kernel with USB carries `xhci` and
+`usbdisk` alone, `usbdisk` holds no device and no DMA space, and the only write
+it can be built with is to the volume holding the report
+(`docs/design-usb.md` 10.2).
+
 ## 12. Stage 1 as built (2026-12-15)
 
 ### 12.1 Where it is
@@ -621,7 +678,10 @@ PCI on AArch64; the asynchronous wait.
   boot, right after the scan read it, it stays refused). Behind a root port it
   is asked at the attach too, and whatever differs, silence too, refuses the
   port for the boot (`PORT_REFUSED`). On a root bus it is not asked there:
-  nothing is plugged in, and an attachment that is refused stops the kernel.
+  nothing is plugged in. What an attach finds is asked before it
+  (`DmaHost::pci_unchanged`) and answers `NOT_PERMITTED`: a driver can make its
+  own device reset or change. Only a unit that does not confirm an attachment
+  stops the kernel.
   The scan still does not list such a sibling: the boot log and the hardware
   report say of the one it lists that "another function of its device answers
   and is not listed". The cost, each time, is eight reads of configuration

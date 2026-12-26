@@ -13,6 +13,8 @@
 //! 2. The PCI functions of segment 0, through the `MCFG` table's window if
 //!    it is below 4 GiB, read only: no register is written until a function
 //!    is handed out.
+//!    Unless `shared-groups=off`, the other functions of each endpoint's
+//!    isolation group are read too (`share::read`, `docs/iommu.md` 11.10).
 //! 3. The `DMAR` table. For each unit that can be driven (`Caps::usable`,
 //!    registers below 4 GiB, **no device under it that firmware reserved
 //!    memory for**): a root table whose context tables are empty, so that
@@ -43,6 +45,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8};
 use iommu::config::Config;
 use iommu::dmar::{Cover, Dmar, UNITS};
 use iommu::rule::{self, Machine, Port, Tree, Unprepared, Verdict};
+use iommu::share::{self, Answer, Refusal};
 use iommu::vtd::{self, CONTEXTS, Caps, Contexts, Interrupt, Memory, Registers};
 use nacre_core::arch::Arch;
 use nacre_core::dma::{Counts, DmaHost, Function, SPACES, quality};
@@ -52,10 +55,17 @@ use pci::{Address, ConfigRead, ConfigWrite, Ecam, Header};
 use crate::machine::Hw;
 use crate::raw_cell::RawCell;
 
+use core::arch::x86_64::__cpuid;
+
 use super::{Console, DIRECT, acpi, ioapic, options, screen, timer};
+use crate::window;
 
 /// The functions kept: more are counted and not handed out.
 pub(super) const FUNCTIONS: usize = 64;
+/// The shared groups kept: each has two of the functions at least.
+const GROUPS: usize = FUNCTIONS / 2;
+/// What is said when a group did not stay as its claim needs it.
+const GROUP_REFUSED: &str = "its group changed since boot, or a function did not stay switched off";
 /// The interrupt line the units' fault events arrive as: the last one that
 /// has a vector, which no I/O APIC of the machine may have a pin for.
 pub const FAULT_LINE: u32 = ioapic::LINES as u32 - 1;
@@ -162,8 +172,9 @@ impl ConfigWrite for Space {
     fn write(&mut self, at: Address, offset: u16, value: u32) {
         if let Some(register) = self.register(at, offset) {
             // SAFETY: as in `read`. Only a function being handed out or
-            // taken back, and the root port above one being handed out, are
-            // written (`claimed`, `set_command`, `prepare`).
+            // taken back, the root port above one being handed out, and the
+            // functions of its shared group that are switched off for it are
+            // written (`claimed`, `set_command`, `prepare`, `share::claim`).
             unsafe { (register as *mut u32).write_volatile(value) };
         }
     }
@@ -185,9 +196,37 @@ struct Found {
     probe: [(u64, u64); 6],
     claimed: bool,
     spent: bool,
+    /// Its shared group, in `State::groups`.
+    group: Option<u8>,
+    /// Handed out as one function of a shared group, and then the base and
+    /// bytes of each of its memory BARs, on which no window may lie.
+    shared: bool,
+    shadow: [(u64, u64); 6],
     faults: u64,
     /// Its faults are no longer recorded.
     quiet: bool,
+}
+
+/// A function's address as `PCI_INFO` gives it, written as lines name it.
+struct Bdf(u32);
+
+impl core::fmt::Display for Bdf {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let a = self.0;
+        write!(f, "{:04x}:{:02x}:{:02x}.{}", a >> 16, (a >> 8) & 0xff, (a >> 3) & 0x1f, a & 7)
+    }
+}
+
+/// An isolation group of more than one function, which its members share.
+#[derive(Clone, Copy)]
+struct Grouped {
+    group: share::Group,
+    state: share::State,
+    /// The functions a claim switched off, a bit for each function number:
+    /// they stay off whatever the group is marked later.
+    off: u64,
+    /// The claimed function to cut off, and what was found (`pci_cut`).
+    cut: Option<(u32, &'static str)>,
 }
 
 /// A unit the kernel drives.
@@ -217,6 +256,9 @@ struct State {
     functions: [Option<Found>; FUNCTIONS],
     /// Functions found beyond `FUNCTIONS`.
     more: usize,
+    groups: [Option<Grouped>; GROUPS],
+    /// The function whose BAR holds the screen: never switched off.
+    screen: Option<Address>,
     ecam: Option<Space>,
     config: Config,
     dmar: Option<Dmar>,
@@ -262,6 +304,8 @@ const MESSAGE_LINES: usize = 63;
 static STATE: SpinLock<State> = SpinLock::new(State {
     functions: [None; FUNCTIONS],
     more: 0,
+    groups: [None; GROUPS],
+    screen: None,
     ecam: None,
     config: Config::NONE,
     dmar: None,
@@ -314,7 +358,8 @@ impl State {
             .position(|found| found.is_some_and(|f| encode(f.function.address) == address))
     }
 
-    fn verdict(&self, found: &Found) -> Verdict {
+    /// What the rule says of `found`, alone or as a member of its group.
+    fn answer(&self, found: &Found) -> Answer {
         let mut driven = [false; UNITS];
         for (flag, unit) in driven.iter_mut().zip(&self.units) {
             *flag = unit.as_ref().is_some_and(|unit| !unit.unit.failed());
@@ -328,18 +373,137 @@ impl State {
             None if self.unreadable => Machine::Unreadable,
             None => Machine::None,
         };
-        match rule::verdict(&found.function, machine, &self.config, self) {
-            // A bus with no context table at the unit: its requests are
-            // refused whatever is attached, so it is not handed out.
-            Verdict::Confined { unit, .. }
-                if self.units[unit]
-                    .as_ref()
-                    .is_none_or(|driven| driven.contexts.of(found.function.address.bus()).is_none()) =>
-            {
-                Verdict::Refused(rule::Reason::NotDriven)
+        let grouped = found.group.and_then(|group| self.groups[usize::from(group)].as_ref());
+        let answer = share::verdict(
+            &found.function,
+            machine,
+            &self.config,
+            self,
+            grouped.map(|grouped| &grouped.group),
+            grouped.map_or(share::State::Free, |grouped| grouped.state),
+        );
+        // A bus with no context table at the unit: its requests are refused
+        // whatever is attached, so it is not handed out.
+        let tableless = |unit: usize| {
+            self.units[unit]
+                .as_ref()
+                .is_none_or(|driven| driven.contexts.of(found.function.address.bus()).is_none())
+        };
+        match answer {
+            Answer::Alone(Verdict::Confined { unit, .. }) if tableless(unit) => {
+                Answer::Alone(Verdict::Refused(rule::Reason::NotDriven))
             }
-            verdict => verdict,
+            Answer::Shared { unit } if tableless(unit) => Answer::Refused(Refusal::Rule(rule::Reason::NotDriven)),
+            answer => answer,
         }
+    }
+
+    /// Runs `f` on the claim of `functions[index]`, a member of a group:
+    /// `share::claim` or `share::attach`. What they learn of the root port and
+    /// of the group is kept, and a group that turns out changed after a claim
+    /// has its claimed function marked to be cut off.
+    fn with_claim(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(&mut Space, share::Claim, &mut share::State, &dyn Fn(Address) -> bool) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        const UNKNOWN: Refusal = Refusal::Changed;
+        let found = self.functions[index].ok_or(UNKNOWN)?;
+        let group = usize::from(found.group.ok_or(UNKNOWN)?);
+        let mut grouped = self.groups[group].ok_or(UNKNOWN)?;
+        let mut space = self.ecam.ok_or(UNKNOWN)?;
+        let mut port = match found.function.parent {
+            Some(parent) => {
+                let at = self.index(encode(parent)).ok_or(UNKNOWN)?;
+                let port = self.functions[at].ok_or(UNKNOWN)?;
+                Some((at, port.function, port.port))
+            }
+            None => None,
+        };
+        let before = grouped.state;
+        let screen = self.screen;
+        let claim = share::Claim {
+            function: &found.function,
+            port: port.as_mut().map(|(_, function, facts)| (&*function, facts)),
+            group: &grouped.group,
+        };
+        let result = f(&mut space, claim, &mut grouped.state, &|at| Some(at) == screen);
+        if let Some((at, _, facts)) = port
+            && let Some(port) = self.functions[at].as_mut()
+        {
+            port.port = facts;
+        }
+        // Switched off by a claim that took, or by one that did not and still
+        // left them off.
+        let owner = match (before, grouped.state) {
+            (_, share::State::Claimed(owner)) => Some(owner),
+            (share::State::Free, share::State::Marked)
+                if share::held(&space, &share::plan(&grouped.group, found.function.address)) =>
+            {
+                Some(found.function.address)
+            }
+            _ => None,
+        };
+        if let Some(owner) = owner {
+            grouped.off = grouped
+                .group
+                .members()
+                .filter(|member| member.at != owner)
+                .fold(0, |mask, member| mask | 1 << member.at.function());
+        }
+        if let share::State::Claimed(owner) = before
+            && grouped.state == share::State::Marked
+        {
+            let held = share::held(&space, &share::plan(&grouped.group, owner));
+            let why = if held {
+                "its group is no longer as it was at boot"
+            } else {
+                "a function held off was found switched on again"
+            };
+            grouped.cut = Some((encode(owner), why));
+        }
+        self.groups[group] = Some(grouped);
+        result
+    }
+
+    /// What the registers of the xHCI at `at` say of the firmware
+    /// (`share::usb_check`). They are read where it decodes them, as the
+    /// firmware left it; where they cannot be read, it has not let go.
+    /// Nothing is written.
+    fn usb_check(&self, at: Address, interface: u8) -> share::Usb {
+        let unread = share::Usb { let_go: false, legacy: None };
+        let Some(space) = self.ecam else {
+            return unread;
+        };
+        let low = space.read(at, 0x10);
+        // A memory BAR, of 32 or 64 bits.
+        let wide = low & 6 == 4;
+        let high = if wide { space.read(at, 0x14) } else { 0 };
+        let base = u64::from(high) << 32 | u64::from(low & !0xf);
+        let decodes = space.read(at, 4) & 2 != 0;
+        // The registers are whole pages, inside what the processor can
+        // address: an entry past that would fault.
+        let width = __cpuid(0x8000_0008).eax & 0xff;
+        let past = base.saturating_add(share::USB_REGISTERS as u64) > 1 << width.min(52);
+        if !decodes || low & 1 != 0 || base == 0 || past || base % 4096 != 0 {
+            return unread;
+        }
+        share::usb_check(interface, |offset| {
+            assert!(offset + 4 <= share::USB_REGISTERS && offset % 4 == 0);
+            let at = base as usize + offset;
+            window::with_registers(0, at & !4095, |page| {
+                // SAFETY: a memory BAR that its function decodes: device
+                // registers, mapped uncached for this read, and the offset is
+                // in the page. Only read.
+                unsafe { page.add(at & 4095).cast::<u32>().read_volatile() }
+            })
+        })
+    }
+
+    /// Reads the group of `functions[index]` again, once a member of it has
+    /// been claimed (`share::attach`).
+    fn look(&mut self, index: usize) -> Result<(), Refusal> {
+        self.with_claim(index, |space, claim, state, used| share::attach(&*space, claim, state, used))
     }
 
     /// Before `function` is handed out: what the claim rests on, the root port
@@ -357,8 +521,7 @@ impl State {
     /// Before `endpoint`, behind the root port at `port`, is attached: the
     /// port was set up (`prepare`), and it and the endpoint still read as then
     /// (`rule::unchanged`). Else the port is marked, and nothing behind it is
-    /// handed out this boot. On a root bus nothing is asked at the attach: a
-    /// refusal there stops the kernel.
+    /// handed out this boot.
     fn port_unchanged(&mut self, port: Address, endpoint: &pci::Function) -> bool {
         let found = self.functions.iter_mut().flatten().find(|found| found.function.address == port);
         let (Some(space), Some(found)) = (self.ecam, found) else {
@@ -371,12 +534,15 @@ impl State {
 
     /// The `quality` bits of a function, with why it is not handed out.
     fn mark(&self, found: &Found) -> u64 {
-        let rule = match self.verdict(found) {
-            Verdict::Confined { weaker, .. } => {
+        let rule = match self.answer(found) {
+            Answer::Alone(Verdict::Confined { weaker, .. }) => {
                 quality::CONFINED | if weaker { quality::WEAKER } else { 0 }
             }
-            Verdict::Trusted => quality::TRUSTED,
-            Verdict::Refused(reason) => (reason as u64) << quality::REASON_SHIFT,
+            // A shared group is refused without interrupt remapping.
+            Answer::Shared { .. } => quality::CONFINED | quality::SHARED,
+            Answer::Alone(Verdict::Trusted) => quality::TRUSTED,
+            Answer::Alone(Verdict::Refused(reason)) => (reason as u64) << quality::REASON_SHIFT,
+            Answer::Refused(refusal) => refusal.code() << quality::REASON_SHIFT,
         };
         rule | if found.spent { quality::SPENT } else { 0 }
             | if found.quiet { quality::FAULTS_OFF } else { 0 }
@@ -487,7 +653,7 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
         }
         if contexts.full() {
             // That bus stays without a root entry, and its endpoint is
-            // refused (`State::verdict`).
+            // refused (`State::answer`).
             let _ = writeln!(Console, "iommu: unit {n}: no room for a context table for bus {bus:#04x}");
             continue;
         }
@@ -535,7 +701,12 @@ pub(super) const BRIDGES: usize = 32;
 /// Core 0, once, with interrupts off and after `ioapic::init`.
 pub fn init() {
     options::report();
-    let config = Config::parse(options::bytes());
+    let mut config = Config::parse(options::bytes());
+    // `off` compiled in stands whatever a file says: it only narrows. So
+    // does a file that was cut, or opened and not read.
+    if options::cut() || !Config::parse(options::built_in()).shared_groups() {
+        config.no_sharing();
+    }
     // SAFETY: `init` runs once, on core 0, before any other core or any
     // interrupt handler runs kernel code that could reach this module, and
     // nothing else names `TABLE`: the reference is the only one.
@@ -568,6 +739,9 @@ pub fn init() {
                         probe: [(0, 0); 6],
                         claimed: false,
                         spent: false,
+                        group: None,
+                        shared: false,
+                        shadow: [(0, 0); 6],
                         faults: 0,
                         quiet: false,
                     });
@@ -578,6 +752,12 @@ pub fn init() {
             });
         }
         state.more = more;
+        if let Some(space) = ecam {
+            state.screen = screen_function(&space, &state.functions);
+            if state.config.shared_groups() {
+                read_groups(&space, &mut state);
+            }
+        }
         let found = state.functions.iter().flatten().filter_map(|found| match found.function.header {
             Header::Bridge { secondary, subordinate } => {
                 Some((found.function.address, secondary, subordinate))
@@ -627,7 +807,11 @@ pub fn init() {
         {
             let state = STATE.lock();
             for (n, (list, used)) in buses.iter_mut().enumerate().take(dmar.units().len()) {
-                rule::context_buses(dmar, &config, &*state, n, |bus| {
+                let group = |function: &pci::Function| {
+                    let found = &state.functions[state.index(encode(function.address))?]?;
+                    state.groups[usize::from(found.group?)].as_ref().map(|grouped| &grouped.group)
+                };
+                share::context_buses(dmar, &config, &*state, group, n, |bus| {
                     if let Some(slot) = list.get_mut(*used) {
                         *slot = bus;
                     }
@@ -782,6 +966,21 @@ pub fn init() {
     state.units = units;
     state.remapping = remapping;
     state.apics = apics;
+    // A group of which the rule says nothing of its own, behind a bridge
+    // that is not a root port alone in its device, is forgotten.
+    for n in 0..GROUPS {
+        let says = state.functions.iter().flatten().any(|found| {
+            found.group == Some(n as u8) && !matches!(state.answer(found), Answer::Alone(_))
+        });
+        if !says {
+            state.groups[n] = None;
+            for found in state.functions.iter_mut().flatten() {
+                if found.group == Some(n as u8) {
+                    found.group = None;
+                }
+            }
+        }
+    }
     // What the rule says of each function, for the log, without the lock.
     let mut marks = [(0u32, 0u64, false); FUNCTIONS];
     let mut unlisted = [None; FUNCTIONS];
@@ -793,6 +992,29 @@ pub fn init() {
         *mark = (encode(found.function.address), state.mark(found), endpoint && found.function.parent.is_some());
     }
     drop(state);
+    if !config.shared_groups() {
+        let _ = writeln!(
+            Console,
+            "pci: shared groups are off (shared-groups=off): a function that shares its device or root port is not handed out"
+        );
+    }
+    // One group at a time: all of them would be too much for the boot stack.
+    for n in 0..GROUPS {
+        let said = {
+            let state = STATE.lock();
+            state.groups[n].and_then(|grouped| {
+                // Of a member that could be the one claimed, if there is one.
+                let members = || state.functions.iter().flatten().filter(|found| found.group == Some(n as u8));
+                let member = members()
+                    .find(|found| share::may_hand_out(found.function.class))
+                    .or_else(|| members().next());
+                member.map(|found| (grouped.group, state.answer(found)))
+            })
+        };
+        if let Some((group, answer)) = said {
+            report_group(&group, answer);
+        }
+    }
     let handed = |mark: u64| mark & (quality::CONFINED | quality::TRUSTED) != 0;
     let _ = writeln!(
         Console,
@@ -836,6 +1058,115 @@ pub fn init() {
             address >> 3 & 0x1f,
             address & 7
         );
+    }
+}
+
+/// The function whose BAR holds the screen: of the memory BARs that begin at
+/// or below it, and near, the one that begins last. No register is written.
+fn screen_function(space: &Space, functions: &[Option<Found>; FUNCTIONS]) -> Option<Address> {
+    let shown = screen::extent()?.0 as u64;
+    functions
+        .iter()
+        .flatten()
+        .flat_map(|found| {
+            let at = found.function.address;
+            pci::read_bars(space, &found.function)
+                .into_iter()
+                .flatten()
+                .filter(|bar| !matches!(bar.kind, pci::BarKind::Io))
+                .map(move |bar| (bar.address, at))
+        })
+        .filter(|&(base, _)| base <= shown && shown - base < 1 << 28)
+        .max_by_key(|&(base, _)| base)
+        .map(|(_, at)| at)
+}
+
+/// Reads the isolation group of each endpoint found, and keeps those of more
+/// than one function, once each. No register is written.
+fn read_groups(space: &Space, state: &mut State) {
+    let mut count = 0;
+    let screen = state.screen;
+    for index in 0..FUNCTIONS {
+        let Some(found) = state.functions[index] else { continue };
+        let function = found.function;
+        if found.group.is_some() || !matches!(function.header, Header::Endpoint { .. }) {
+            continue;
+        }
+        let port = match function.parent {
+            Some(parent) => {
+                let Some(port) = state.index(encode(parent)).and_then(|at| state.functions[at]) else {
+                    continue;
+                };
+                Some(port.function)
+            }
+            None => None,
+        };
+        let Some(group) = share::read(space, &function, port.as_ref(), |at| Some(at) == screen) else {
+            continue;
+        };
+        if group.members().count() < 2 || count == GROUPS {
+            // With no room a group is as if not known: the old rule, which
+            // hands out none of a shared one.
+            continue;
+        }
+        for other in state.functions.iter_mut().flatten() {
+            if other.function.parent == group.port && group.member(other.function.address).is_some() {
+                other.group = Some(count as u8);
+            }
+        }
+        state.groups[count] = Some(Grouped { group, state: share::State::Free, off: 0, cut: None });
+        count += 1;
+    }
+}
+
+/// One line for a group of more than one function: what may be claimed of it
+/// and what is then switched off, or why it is not shared.
+fn report_group(group: &share::Group, answer: Answer) {
+    let Some(first) = group.members().next().map(|member| member.at) else {
+        return;
+    };
+    let _ = write!(
+        Console,
+        "pci {:04x}:{:02x}:{:02x}.{}: ",
+        first.segment(),
+        first.bus(),
+        first.device(),
+        first.function()
+    );
+    match answer {
+        Answer::Shared { unit } => {
+            let _ = write!(
+                Console,
+                "SHARED GROUP: confined by unit {unit}, but functions of one device may reach each other; one of them may be claimed, the others are then held off:"
+            );
+            for (n, member) in group.members().enumerate() {
+                let (vendor, device) = member.ids();
+                let _ = write!(
+                    Console,
+                    "{} {:02x}:{:02x}.{} {vendor:04x}:{device:04x} class {:06x}{}",
+                    if n == 0 { "" } else { "," },
+                    member.at.bus(),
+                    member.at.device(),
+                    member.at.function(),
+                    member.class(),
+                    if share::may_hand_out(member.class()) { "" } else { " (held off only)" },
+                );
+            }
+            let _ = writeln!(Console);
+        }
+        Answer::Refused(Refusal::HeldOff) => {
+            let _ = writeln!(
+                Console,
+                "group not shared: none of its functions is of a kind that may be handed out (reason {})",
+                Refusal::HeldOff.code()
+            );
+        }
+        Answer::Refused(refusal) => {
+            let _ = writeln!(Console, "group not shared: {refusal} (reason {})", refusal.code());
+        }
+        Answer::Alone(_) => {
+            let _ = writeln!(Console, "group not shared: today's rule");
+        }
     }
 }
 
@@ -1104,6 +1435,13 @@ pub fn report(counts: Counts) {
         counts.attached,
         counts.detached
     );
+    if counts.shared != 0 {
+        let _ = writeln!(
+            Console,
+            "dma: {} of them SHARED: the other functions of their groups were held off",
+            counts.shared
+        );
+    }
     for &(address, count, quiet) in faults.iter().filter(|f| f.1 != 0) {
         let _ = writeln!(
             Console,
@@ -1123,12 +1461,15 @@ pub fn report(counts: Counts) {
     }
 }
 
-/// Memory BARs as `(base, pages)`. The screen's are left unmeasured: sizing
+/// Memory BARs as `(base, pages)`, those that whole pages make, and as
+/// `(base, bytes)`, all of them. The screen's are left unmeasured: sizing
 /// writes the BAR registers (`pci::size_bars`).
-fn measure_bars(state: &mut State, found: &Found) -> [(u64, u64); 6] {
+#[allow(clippy::type_complexity)]
+fn measure_bars(state: &mut State, found: &Found) -> ([(u64, u64); 6], [(u64, u64); 6]) {
     let mut bars = [(0, 0); 6];
+    let mut all = [(0, 0); 6];
     let Some(mut space) = state.ecam else {
-        return bars;
+        return (bars, all);
     };
     let shown = screen::extent().map(|(start, _)| start as u64);
     let unmeasured = pci::read_bars(&space, &found.function);
@@ -1140,15 +1481,19 @@ fn measure_bars(state: &mut State, found: &Found) -> [(u64, u64); 6] {
     } else {
         pci::size_bars(&mut space, &found.function)
     };
-    for (slot, bar) in bars.iter_mut().zip(measured) {
+    for ((slot, whole), bar) in bars.iter_mut().zip(&mut all).zip(measured) {
         let Some(bar) = bar else { continue };
         let memory = !matches!(bar.kind, pci::BarKind::Io);
         let size = bar.size.unwrap_or(0);
+        if memory && bar.address != 0 {
+            // A size not known is taken as a page at least.
+            *whole = (bar.address, size.max(4096));
+        }
         if memory && bar.address != 0 && bar.address % 4096 == 0 && size % 4096 == 0 {
             *slot = (bar.address, size / 4096);
         }
     }
-    bars
+    (bars, all)
 }
 
 impl DmaHost for Hw {
@@ -1177,7 +1522,22 @@ impl DmaHost for Hw {
         } else if found.probed {
             found.probe
         } else {
-            let bars = measure_bars(&mut state, &found);
+            // A member of a shared group is not measured before it is
+            // claimed: the claim comes first.
+            // Nor is one measured while another member is claimed.
+            let taken = found
+                .group
+                .and_then(|group| state.groups[usize::from(group)])
+                .is_some_and(|grouped| grouped.state != share::State::Free);
+            // Nor a USB controller, ever: measuring writes it, and nothing
+            // may before its firmware's switches were read (`pci_prepare`).
+            if found.function.class >> 8 == 0x0c03 {
+                return None;
+            }
+            if taken || found.group.is_some() && !matches!(state.answer(&found), Answer::Alone(_)) {
+                return None;
+            }
+            let (bars, _) = measure_bars(&mut state, &found);
             if let Some(slot) = state.functions[index].as_mut() {
                 slot.probed = true;
                 slot.probe = bars;
@@ -1199,23 +1559,90 @@ impl DmaHost for Hw {
     }
 
     fn pci_quality(address: u32) -> Result<u64, u64> {
-        let state = STATE.lock();
+        let mut state = STATE.lock();
         let index = state.index(address).ok_or(abi::status::INVALID)?;
+        // A claim of another function of a claimed group is where a function
+        // found switched on again is seen: it is read again.
+        let claimed = state.functions[index]
+            .and_then(|found| state.groups[usize::from(found.group?)])
+            .is_some_and(|grouped| {
+                matches!(grouped.state, share::State::Claimed(owner) if encode(owner) != address)
+            });
+        if claimed {
+            let _ = state.look(index);
+        }
         let found = state.functions[index].expect("found");
         let mark = state.mark(&found);
         if found.spent || mark & (quality::CONFINED | quality::TRUSTED) == 0 {
             return Err(abi::status::NOT_PERMITTED);
         }
-        Ok(mark & (quality::CONFINED | quality::WEAKER | quality::TRUSTED))
+        Ok(mark & (quality::CONFINED | quality::WEAKER | quality::TRUSTED | quality::SHARED))
     }
 
     fn pci_prepare(address: u32) -> Result<(), &'static str> {
         const CHANGED: &str = "it is no longer handed out";
+        // Before anything is written, to the function, its port or its
+        // neighbours: what the firmware says of every USB controller a claim
+        // writes.
+        let mut asked = [None; share::MEMBERS + 1];
+        {
+            let state = STATE.lock();
+            let index = state.index(address).ok_or(CHANGED)?;
+            let found = state.functions[index].expect("found");
+            if found.spent || state.mark(&found) & (quality::CONFINED | quality::TRUSTED) == 0 {
+                return Err(CHANGED);
+            }
+            let grouped = found.group.and_then(|group| state.groups[usize::from(group)].as_ref());
+            let shared = matches!(state.answer(&found), Answer::Shared { .. });
+            let ask = share::usb_to_ask(
+                &found.function,
+                grouped.filter(|_| shared).map(|grouped| &grouped.group),
+                grouped.map_or(share::State::Free, |grouped| grouped.state),
+            );
+            for (slot, function) in asked.iter_mut().zip(ask) {
+                *slot = Some(function);
+            }
+        }
+        // The lock is not held while printing. Each line is out before the
+        // stage it names, so that the last one says where a machine stopped.
+        let claim = Bdf(address);
+        for (at, interface) in asked.into_iter().flatten() {
+            let of = Bdf(encode(at));
+            let _ = writeln!(Console, "pci {claim}: reading the firmware's switches of {of}");
+            let read = STATE.lock().usb_check(at, interface);
+            let _ = match read.legacy {
+                Some((support, control)) => writeln!(
+                    Console,
+                    "pci {of}: USBLEGSUP {support:#010x} USBLEGCTLSTS {control:#010x}"
+                ),
+                None if read.let_go => writeln!(Console, "pci {of}: no legacy support capability"),
+                None => writeln!(Console, "pci {of}: its registers say nothing that can be relied on"),
+            };
+            if !read.let_go {
+                return Err("a USB controller it would write to may still be the firmware's (docs/iommu.md 11.10)");
+            }
+        }
+        let shared = {
+            let state = STATE.lock();
+            let index = state.index(address).ok_or(CHANGED)?;
+            let found = state.functions[index].expect("found");
+            matches!(state.answer(&found), Answer::Shared { .. })
+        };
+        if shared {
+            let _ = writeln!(Console, "pci {claim}: switching off the other functions of its group");
+        }
         let mut state = STATE.lock();
         let index = state.index(address).ok_or(CHANGED)?;
         let found = state.functions[index].expect("found");
         if found.spent || state.mark(&found) & (quality::CONFINED | quality::TRUSTED) == 0 {
             return Err(CHANGED);
+        }
+        // One function of a shared group: its siblings are switched off and
+        // its port set up, and all of it read back (`share::claim`).
+        if matches!(state.answer(&found), Answer::Shared { .. }) {
+            return state
+                .with_claim(index, |space, claim, group, used| share::claim(space, claim, group, used))
+                .map_err(|_| GROUP_REFUSED);
         }
         state.prepare(&found.function).map_err(|why| match why {
             Unprepared::Sibling => "another function of its device answers now",
@@ -1224,24 +1651,88 @@ impl DmaHost for Hw {
         })
     }
 
+    fn pci_unchanged(address: u32) -> bool {
+        let mut state = STATE.lock();
+        let Some(found) = state.index(address).and_then(|index| state.functions[index]) else {
+            return true;
+        };
+        // Behind a root port: the port and the function are still as the
+        // rule judged them, and the port as the claim set it up.
+        found.function.parent.is_none_or(|port| state.port_unchanged(port, &found.function))
+    }
+
     fn pci_claimed(address: u32) {
+        // Said before the BARs are written, for the functions whose claim has
+        // stages of its own.
+        let said = {
+            let state = STATE.lock();
+            let found = state.index(address).and_then(|index| state.functions[index]);
+            found.is_some_and(|found| {
+                found.function.class == share::XHCI || matches!(state.answer(&found), Answer::Shared { .. })
+            })
+        };
+        if said {
+            let _ = writeln!(Console, "pci {}: measuring its registers", Bdf(address));
+        }
         let mut state = STATE.lock();
         let Some(index) = state.index(address) else {
             return;
         };
         let found = state.functions[index].expect("found");
         let at = found.function.address;
-        let trusted = matches!(state.verdict(&found), Verdict::Trusted);
+        let answer = state.answer(&found);
+        let trusted = answer == Answer::Alone(Verdict::Trusted);
         // A confined function masters the bus only once it is attached.
         state.set_command(at, 0, 4);
-        let bars = measure_bars(&mut state, &found);
+        let (bars, all) = measure_bars(&mut state, &found);
         // Its registers answer from here on; a trusted function may master
         // the bus at once, since nothing would stop it anyway.
         state.set_command(at, if trusted { 2 | 4 } else { 2 }, 0);
         if let Some(found) = state.functions[index].as_mut() {
             found.claimed = true;
             found.bars = bars;
+            found.shared = matches!(answer, Answer::Shared { .. });
+            found.shadow = all;
         }
+    }
+
+    fn pci_group(address: u32) -> Option<[u64; 4]> {
+        let state = STATE.lock();
+        let number = state.functions[state.index(address)?]?.group?;
+        let grouped = state.groups[usize::from(number)]?;
+        let bit = |at: Address| 1u64 << at.function();
+        let all = grouped.group.members().fold(0, |mask, member| mask | bit(member.at));
+        let claimed = state
+            .functions
+            .iter()
+            .flatten()
+            .filter(|found| found.group == Some(number) && found.claimed)
+            .fold(0, |mask, found| mask | bit(found.function.address));
+        Some([u64::from(number), u64::from(all.count_ones()), grouped.off, claimed])
+    }
+
+    fn pci_group_intact(address: u32) -> bool {
+        let mut state = STATE.lock();
+        let Some(index) = state.index(address) else {
+            return true;
+        };
+        !state.functions[index].is_some_and(|found| found.shared) || state.look(index).is_ok()
+    }
+
+    fn pci_cut() -> Option<(u32, &'static str)> {
+        STATE.lock().groups.iter_mut().flatten().find_map(|grouped| grouped.cut.take())
+    }
+
+    fn dma_shadowed(function: u32, address: u64, pages: usize) -> bool {
+        let state = STATE.lock();
+        let end = address.saturating_add(pages as u64 * 4096);
+        state.index(function).and_then(|index| state.functions[index]).is_some_and(|found| {
+            found.shared
+                && found
+                    .shadow
+                    .iter()
+                    .any(|&(base, bytes)| bytes != 0 && address < base.saturating_add(bytes) && base < end)
+        })
     }
 
     fn pci_message(address: u32) -> Option<u32> {
@@ -1268,8 +1759,10 @@ impl DmaHost for Hw {
         let Some(index) = state.index(address) else {
             return;
         };
-        let at = state.functions[index].expect("found").function.address;
-        state.set_command(at, 0, 4);
+        let found = state.functions[index].expect("found");
+        // A function of a shared group decodes no longer either: what it
+        // shares its group with is off, and so is it.
+        state.set_command(found.function.address, 0, if found.shared { 2 | 4 } else { 4 });
         if let Some(found) = state.functions[index].as_mut() {
             found.claimed = false;
             // Nothing resets it, so what its last holder left in it stays.
@@ -1306,17 +1799,10 @@ impl DmaHost for Hw {
         };
         let found = state.functions[index].expect("found");
         let at = found.function.address;
-        let Verdict::Confined { unit, .. } = state.verdict(&found) else {
+        let (Answer::Alone(Verdict::Confined { unit, .. }) | Answer::Shared { unit }) = state.answer(&found) else {
             return false;
         };
         if usize::from(domain) > SPACES {
-            return false;
-        }
-        // Behind a root port: the port and the function are still as the
-        // rule judged them, and the port as the claim set it up.
-        if let Some(port) = found.function.parent
-            && !state.port_unchanged(port, &found.function)
-        {
             return false;
         }
         let levels = LEVELS.load(Relaxed);

@@ -120,9 +120,11 @@ impl Driver {
         // Three PCI functions behind the machine's IOMMU, whose model keeps
         // translations cached until they are invalidated (`check_waits`
         // compares the cache with the windows), and one with no IOMMU.
-        fake_dma::add_function(FUNCTIONS[0], quality::CONFINED, 0, 0);
+        // The first and third share an isolation group.
+        fake_dma::add_function(FUNCTIONS[0], quality::CONFINED | quality::SHARED, 0, 0);
         fake_dma::add_function(FUNCTIONS[1], quality::CONFINED | quality::WEAKER, 0, 0);
-        fake_dma::add_function(FUNCTIONS[2], quality::CONFINED, 0, 0);
+        fake_dma::add_function(FUNCTIONS[2], quality::CONFINED | quality::SHARED, 0, 0);
+        fake_dma::add_group(&[FUNCTIONS[0], FUNCTIONS[2]]);
         fake_dma::add_function(FUNCTIONS[3], quality::TRUSTED, 0, 0);
         let before = world.free_count() + world.kernel_free_count();
         let mut d = Driver {
@@ -548,14 +550,24 @@ impl Driver {
                 args[0] = CONTROL;
                 args[1] %= 6;
                 args[2] %= 7;
-                args[3] %= 5;
+                args[3] %= 6;
             }
             call::PCI_CLAIM => {
                 args[0] = CONTROL;
                 args[1] = u64::from(FUNCTIONS[seed as usize % FUNCTIONS.len()]);
+                if seed & 0x40 == 0 {
+                    args[3] = abi::dma::accept::SHARED;
+                }
             }
             call::DMA_CREATE if seed & 3 != 0 => args[0] = BUDGET_SLOT,
             call::DMA_ATTACH => {
+                // Now and then the group has changed, or the function's path.
+                if seed & 0x70 == 0x70 {
+                    fake_dma::with(|iommu| iommu.groups[0].disturbed = true);
+                }
+                if seed & 0x70 == 0x60 {
+                    fake_dma::with(|iommu| iommu.changed.insert(FUNCTIONS[seed as usize % FUNCTIONS.len()]));
+                }
                 args[0] = self.held(p, Kind::Dma, seed).unwrap_or(args[0]);
                 args[1] = self.held(p, Kind::Function, seed >> 8).unwrap_or(args[1]);
             }

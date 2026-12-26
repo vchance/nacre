@@ -11,8 +11,9 @@
 //! signed.
 //!
 //! Without the file and the variable there are no options. Nothing here can
-//! stop a boot: a file that cannot be opened is no file, and one that cannot be
-//! read is an empty one. What the text means is `iommu::config`'s.
+//! stop a boot: a file that is not there is no file, and one that is there and
+//! cannot be opened or read turns sharing off, since it may have said so. What
+//! the text means is `iommu::config`'s.
 
 use core::ffi::c_void;
 use core::fmt::Write;
@@ -29,8 +30,13 @@ use super::efi::{BootServices, Guid, Status};
 /// be cut too, which the parser counts as a word it did not understand.
 const MOST: usize = 1024;
 
-static TEXT: RawCell<[u8; MOST]> = RawCell::new([0; MOST]);
+/// One byte more than is kept, to see that a file goes on.
+static TEXT: RawCell<[u8; MOST + 1]> = RawCell::new([0; MOST + 1]);
 static LENGTH: AtomicUsize = AtomicUsize::new(0);
+/// The file is longer than `MOST`: what follows was not read.
+static CUT: AtomicBool = AtomicBool::new(false);
+/// The file is there and could not be opened or read.
+static UNREAD: AtomicBool = AtomicBool::new(false);
 /// Whether there was a file, whose text then stands in place of `BUILT_IN`.
 static FILE_OPENED: AtomicBool = AtomicBool::new(false);
 
@@ -55,6 +61,16 @@ pub fn bytes() -> &'static [u8] {
     unsafe { &(&*TEXT.get())[..length] }
 }
 
+/// The text compiled into the image, whether or not a file stands in its place.
+pub fn built_in() -> &'static [u8] {
+    BUILT_IN.as_bytes()
+}
+
+/// Whether the options are a file that was cut short, or not read.
+pub fn cut() -> bool {
+    CUT.load(Relaxed)
+}
+
 /// Says at boot what Secure Boot is, and where the options came from.
 pub fn report() {
     // SAFETY: written only by `collect`, before boot services ended.
@@ -64,8 +80,17 @@ pub fn report() {
         let why = if *state == State::On { "is on" } else { "cannot be read" };
         let _ = writeln!(Console, "options: NACRE.CFG ignored, not opened: Secure Boot {why}");
     }
+    if UNREAD.load(Relaxed) {
+        let _ = writeln!(Console, "options: NACRE.CFG could not be read: shared groups are off");
+    }
     if FILE_OPENED.load(Relaxed) {
         let _ = writeln!(Console, "options: {} bytes from NACRE.CFG", LENGTH.load(Relaxed));
+        if cut() && !UNREAD.load(Relaxed) {
+            let _ = writeln!(
+                Console,
+                "options: NACRE.CFG is longer than that and was cut: shared groups are off"
+            );
+        }
     } else if !BUILT_IN.is_empty() {
         let _ = writeln!(Console, "options: {} bytes from the image", BUILT_IN.len());
     }
@@ -111,6 +136,8 @@ struct File {
 }
 
 const READ: u64 = 1;
+/// `EFI_NOT_FOUND`: there is no such file.
+const NOT_FOUND: Status = 1 << 63 | 14;
 
 /// `\EFI\BOOT\NACRE.CFG`, in UCS-2 with its terminator.
 const PATH: [u16; 21] = {
@@ -162,11 +189,22 @@ pub(super) unsafe fn collect(image: *mut c_void, services: *mut BootServices, st
             return;
         }
         let mut file: *mut File = core::ptr::null_mut();
-        if ((*root).open)(root, &mut file, PATH.as_ptr(), READ, 0) == 0 && !file.is_null() {
+        let status = ((*root).open)(root, &mut file, PATH.as_ptr(), READ, 0);
+        if status != 0 && status != NOT_FOUND {
+            // There may be a file, and what it says is unknown.
+            CUT.store(true, Relaxed);
+            UNREAD.store(true, Relaxed);
+        }
+        if status == 0 && !file.is_null() {
             FILE_OPENED.store(true, Relaxed);
-            let mut size = MOST;
+            let mut size = MOST + 1;
             if ((*file).read)(file, &mut size, TEXT.get().cast()) == 0 {
+                CUT.store(size > MOST, Relaxed);
                 LENGTH.store(size.min(MOST), Relaxed);
+            } else {
+                // Nothing is known of it: as if something were cut off.
+                CUT.store(true, Relaxed);
+                UNREAD.store(true, Relaxed);
             }
             ((*file).close)(file);
         }

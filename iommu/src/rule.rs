@@ -22,7 +22,7 @@
 //!
 //! Handing out one function of a shared group, with the others held off, is
 //! [`crate::share`]; handing out behind a root port that shares its device is
-//! [`crate::ports`]. The kernel uses neither yet.
+//! [`crate::ports`], which the kernel does not use yet.
 //!
 //! Anything else, a switch, a bridge with other functions, a second function
 //! behind the port, a port whose kind or buses the kernel cannot read, or a

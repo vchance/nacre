@@ -146,9 +146,10 @@ fn the_laptop_as_section_7_1_says() {
     assert_eq!(of(0, 0x14, 0), shared);
     assert_eq!(of(0, 0x14, 2), held);
     assert_eq!(of(0, 0x14, 3), shared);
-    // The USB-C controller and Thunderbolt.
-    assert_eq!(of(0, 0x0d, 0), shared);
-    assert_eq!(of(0, 0x0d, 2), held);
+    // The USB-C controller beside Thunderbolt, which is not on the list.
+    for function in [0, 2] {
+        assert_eq!(of(0, 0x0d, function), unsafe_(Unsafe::NotListed(at(0, 0x0d, 2))));
+    }
     // The management engine and its serial line.
     for function in [0, 3] {
         assert_eq!(of(0, 0x16, function), never(0x16, 0, Never::ManagementEngine));
@@ -217,8 +218,9 @@ fn the_laptops_first_claim_decides() {
         }
         assert_eq!(boots[0].under(&dmar, state), Answer::Shared { unit: 2 });
         assert_eq!(boots[0].run(&mut space, &mut boots[0].facts(), &mut state, true, unused), Ok(()));
-        // The other group of the machine is its own.
-        assert_eq!(Boot::new(&space, at(0, 0x0d, 0)).under(&dmar, State::Free), Answer::Shared { unit: 2 });
+        // The other group of the machine is its own, and not shared.
+        let other = unsafe_(Unsafe::NotListed(at(0, 0x0d, 2)));
+        assert_eq!(Boot::new(&space, at(0, 0x0d, 0)).under(&dmar, State::Free), other);
     }
 }
 
@@ -309,14 +311,14 @@ fn the_two_class_lists() {
         (0x02_0000, true, true),
         (0x02_8000, true, true),
         (0x02_0700, true, true),
-        (0x0c_0300, true, true),
-        (0x0c_0310, true, true),
-        (0x0c_0320, true, true),
+        (0x0c_0300, false, false),
+        (0x0c_0310, false, false),
+        (0x0c_0320, false, false),
         (0x0c_0330, true, true),
         // USB4 and Thunderbolt, a USB device controller, one unnamed.
-        (0x0c_0340, true, false),
-        (0x0c_03fe, true, false),
-        (0x0c_0380, true, false),
+        (0x0c_0340, false, false),
+        (0x0c_03fe, false, false),
+        (0x0c_0380, false, false),
         (0x05_0000, true, false),
         (0x04_0000, true, false),
         (0x04_0100, true, false),
@@ -1202,6 +1204,122 @@ fn a_silent_owner_does_not_mark_the_group_at_anothers_claim() {
     s.set(f(1), 4, 0x0010_0407);
     assert_eq!(other.claim(&mut s, &mut state), Err(Refusal::Changed));
     assert_eq!(state, State::Marked);
+}
+
+#[test]
+fn a_usb_controller_is_switched_off_only_if_the_firmware_has_let_it_go() {
+    // HCCPARAMS1 points at 0x500; a protocol capability, then legacy support.
+    let registers = |legacy: u32, control: u32| {
+        move |at: usize| match at {
+            0 => 0x0100_0080,
+            0x10 => 0x0140_0000,
+            0x500 => 0x0000_0402,
+            0x510 => legacy,
+            0x514 => control,
+            _ => 0,
+        }
+    };
+    let os = 1 << 24 | 1;
+    // Ours, as after our own driver, and nobody's.
+    assert!(share::usb_let_go(0x30, registers(os, 0)));
+    assert!(share::usb_let_go(0x30, registers(1, 0xe000_0000 | 0x1fee)));
+    assert!(!share::usb_let_go(0x30, registers(os | 1 << 16, 0)), "the firmware owns it");
+    for enable in [0, 4, 13, 14, 15] {
+        let read = share::usb_check(0x30, registers(os, 1 << enable));
+        assert_eq!(read, share::Usb { let_go: false, legacy: Some((os, 1 << enable)) }, "interrupt {enable}");
+    }
+    // A list with no legacy support in it, as QEMU's controller has.
+    let without = |first: u32| {
+        move |at: usize| match at {
+            0 => 0x0100_0040,
+            0x10 => 0x0140_0000,
+            0x500 => first,
+            _ => 0,
+        }
+    };
+    assert_eq!(share::usb_check(0x30, without(2)), share::Usb { let_go: true, legacy: None });
+    // Not xHCI; registers that read all zeros or all ones; no list; a list
+    // that ends in nothing, does not end or leaves the registers.
+    for interface in [0, 0x10, 0x20, 0x40, 0x80, 0xfe] {
+        assert!(!share::usb_let_go(interface, without(2)));
+    }
+    assert!(!share::usb_let_go(0x30, |_| 0), "all zeros");
+    assert!(!share::usb_let_go(0x30, |_| u32::MAX), "all ones");
+    assert!(!share::usb_let_go(0x30, |at| if at == 0 { 0x0100_0040 } else { 0 }), "no list");
+    assert!(!share::usb_let_go(0x30, |at| if at == 0x10 { 0x0140_0000 } else if at == 0x500 { 2 } else { 0 }), "no version");
+    assert!(!share::usb_let_go(0x30, without(0)), "a capability of all zeros");
+    assert!(!share::usb_let_go(0x30, without(u32::MAX)));
+    assert!(!share::usb_let_go(0x30, |at| if at == 0 { 0x0100_0040 } else if at == 0x10 { 0x0140_0000 } else { 0x102 }), "no end");
+    assert!(!share::usb_let_go(0x30, |at| if at == 0 { 0x0100_0040 } else if at == 0x10 { 0xffff_0000 } else { 0 }), "outside");
+}
+
+#[test]
+fn the_switches_are_read_of_the_claimed_controller_and_of_those_to_be_held_off() {
+    let ask = |functions: &[u32], claim: u8, state: fn(Address) -> State| {
+        let s = card(functions);
+        let boot = Boot::new(&s, at(1, 0, claim));
+        let found = walk(&s, 0x49);
+        let function = *found.functions.iter().find(|f| f.address == at(1, 0, claim)).unwrap();
+        share::usb_to_ask(&function, boot.group.as_ref(), state(function.address))
+            .map(|(a, interface)| (a.function(), interface))
+            .collect::<Vec<_>>()
+    };
+    let free: fn(Address) -> State = |_| State::Free;
+    let mine: fn(Address) -> State = State::Claimed;
+    // Alone in its device: itself.
+    assert_eq!(ask(&[XHCI], 0, free), [(0, 0x30)]);
+    assert_eq!(ask(&[NET], 0, free), []);
+    // In a group: itself and the others that are controllers.
+    assert_eq!(ask(&[NET, XHCI, XHCI], 0, free), [(1, 0x30), (2, 0x30)]);
+    assert_eq!(ask(&[NET, XHCI, XHCI], 1, free), [(1, 0x30), (2, 0x30)]);
+    // Claimed by itself already, as at a second try: the others are off and
+    // decode nothing.
+    assert_eq!(ask(&[NET, XHCI], 0, mine), []);
+    assert_eq!(ask(&[XHCI, XHCI], 0, mine), [(0, 0x30)]);
+}
+
+#[test]
+fn of_usb_only_an_xhci_may_be_held_off() {
+    assert!(share::may_hold_off(0x0c_0330));
+    for class in [0x0c_0300, 0x0c_0310, 0x0c_0320, 0x0c_0340, 0x0c_0380, 0x0c_03fe] {
+        assert!(!share::may_hold_off(class), "{class:#x}");
+    }
+    // The laptop's USB-C controller beside its Thunderbolt one is not shared.
+    let s = laptop();
+    let boot = Boot::new(&s, at(0, 0xd, 0));
+    assert!(matches!(boot.under(&laptop_dmar(), State::Free), Answer::Refused(Refusal::Unsafe(Unsafe::NotListed(_)))));
+}
+
+#[test]
+fn shared_cards_do_not_take_the_table_of_a_function_handed_out_alone() {
+    let mut s = Space::default();
+    // Seven two-function cards on buses 1 to 7, then a lone drive on bus 8.
+    for n in 0..8u8 {
+        s.root_port(at(0, 0x10 + n, 0), n + 1, ACS_ALL, false);
+        if n < 7 {
+            s.endpoint(at(n + 1, 0, 0), (0x10de, 1), NET, true);
+            s.endpoint(at(n + 1, 0, 1), (0x10de, 2), NET, false);
+        } else {
+            s.endpoint(at(8, 0, 0), (0x144d, 1), 0x01_0802, false);
+        }
+    }
+    let dmar = catch_all(None);
+    let tree = walk(&s, 0x49);
+    let old = buses(&tree, &dmar, 0);
+    assert_eq!(old, [8]);
+    let groups: Vec<_> = tree
+        .functions
+        .iter()
+        .map(|f| {
+            let port = f.parent.map(|p| find(&tree, p));
+            (f.address, share::read(&s, f, port.as_ref(), unused))
+        })
+        .collect();
+    let mut new = Vec::new();
+    let group = |f: &Function| groups.iter().find(|g| g.0 == f.address).and_then(|g| g.1.as_ref());
+    share::context_buses(&dmar, &Config::NONE, &tree, group, 0, |bus| new.push(bus));
+    assert_eq!(new, [8, 1, 2, 3, 4, 5, 6, 7]);
+    assert!(new.starts_with(&old));
 }
 
 #[test]
