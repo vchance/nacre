@@ -1,6 +1,7 @@
 # Handing out devices behind root ports that share a device
 
-Status: **design, not built**, 2026-12-25. It takes the place of the half of stage
+Status, 2026-12-25: **P2 is built. The pure part of P1 is built** (`iommu::ports`),
+and the kernel does not use it yet (6.5). P3 and P4 are not built. It takes the place of the half of stage
 G6 of `docs/design-shared-groups.md` that is about ports.
 
 The question: Nacre refuses every device behind a PCIe root port that is one of
@@ -168,7 +169,36 @@ On the 100 and 200 series `rule::isolate` writes the control bits where that chi
 has none, reads them back as zero, and refuses the port. So on those machines
 **every** endpoint behind a chipset port is refused, a lone port's too: `CONFINED` at
 boot, then `PORT_REFUSED` at the claim. Shown with a made-up port in a copy of the
-host tests. Stage P2 repairs it.
+host tests.
+
+**Repaired by stage P2** (`rule::Layout`). It takes effect with the kernel as it is,
+since `rule::isolate` is what the kernel calls.
+
+| Which ports | Root ports of vendor `8086` with one of these IDs |
+|---|---|
+| 100 and C230 series | `a110` to `a11f`, `a167` to `a16a` |
+| 200 series | `a290` to `a29f`, `a2e7` to `a2ee` |
+| Mobile parts (Sunrise Point-LP) | `9d10` to `9d1a` |
+
+The IDs are those the PCI ID database (<https://pci-ids.ucw.cz/>, version 2023.09.22)
+names as root ports of these series, inside the ranges of Linux's quirk [5] **as
+remembered**: the file was not read again, and Intel's datasheets were not read.
+
+Before anything is written at offset 8, the registers must look the part: room for
+both, no other capability starting in them, nothing in the high half of the dword at 4,
+no reserved capability bit, no egress vector without egress control, no control bit the
+capability does not offer. Else nothing is written and the port is refused. No other
+device is written anywhere else than before.
+
+What changes for a **lone** port of these chipsets:
+
+| The port | Before | Now |
+|---|---|---|
+| with ACS | `CONFINED` at boot, `PORT_REFUSED` at every claim | **handed out**, its redirects on and read back |
+| without ACS | handed out | the same |
+| with ACS registers that do not look the part | `PORT_REFUSED` | the same, and nothing written to ACS |
+
+The hardware report reads ACS at the same place.
 
 ## 4. The rule
 
@@ -342,6 +372,47 @@ And, new, for a **lone** port without ACS that has an endpoint behind it:
     pci 0000:00:1d.0: no ACS: nothing shows that 05:00.0 cannot reach devices
       behind other root ports
 
+### 6.5 As built, and what the kernel part has to do
+
+In `iommu/src/ports.rs`: `Device` (a port device and its `State`: free, open, refused,
+marked), `verdict`, `claim`, `attach`, `context_buses`. Where it differs from the above:
+
+| Point | As built | Why |
+|---|---|---|
+| 6.1, `rule.rs` | `rule::verdict` answers as before; `ports::verdict` is asked beside it, as `share::verdict` is | the kernel cannot hand out behind a shared port by accident, with siblings unset |
+| 6.1, `share.rs` | unchanged: **a function of a multi-function card behind a shared port stays `SHARED_PORT`** | G1 with sibling ports needs both claims in one. Not built |
+| 6.2, a change after a claim | a change of a **port** (IDs, class, header, buses, BARs, ACS, bus mastering, a function come or gone) marks the device. A change of a **function**, or of whether its own port forwards, refuses that port alone | what is behind a port that isolates cannot hurt the others, which is why it is not compared |
+| 6.2, first claim | any failure refuses the whole device (`PORT_REFUSED`), also one of the function claimed | nothing is in use yet |
+| 4.1 row 6 | a closed sibling with a function on its secondary bus that the walk did not list is refused. On deeper buses unlisted functions are not asked | |
+| 6.4, the report | the port devices are **not** in the hardware report | still to do; decision 3 waits for it |
+
+For the kernel:
+
+- **One `Device` for each port device** with an endpoint behind one of its ports, read
+  at boot after the walk (`Device::read` writes nothing). At most 16. Beyond that, pass
+  none: today's answers.
+- **One lock for each.** A claim or attach of anything behind any of its ports holds it
+  from the first read to the last: a claim writes sibling ports and reads all of them.
+  The `Port` facts inside the `Device` are the only ones used for these ports;
+  `rule::prepare` must not be called for them.
+- **A claim** where `ports::verdict` says `Out` is `ports::claim`; an attach is
+  `ports::attach`. `Refusal::Changed` is `GROUP_CHANGED`: detach every function attached
+  behind any port of that device. `weaker` is `WEAKER`.
+- **A claim that closes a sibling must not cut off a function in use there.** The table
+  ensures it for what drivers hold: nothing behind a port that would be closed is ever
+  handed out, by this rule or by today's, and a trusted device cannot be behind a shared
+  port. What the kernel itself uses is not asked about. Today it starts no DMA behind a
+  port; if it comes to, that device gets no `Device`.
+- **A screen behind a sibling** goes on working: only bus mastering is cleared, and the
+  processor's writes go down through Memory Space, which must be left on. A screen whose
+  picture is in system memory without an `RMRR` was already cut off by the IOMMU.
+- **Nothing else may set bus mastering on a port** of such a device, or reset the bus
+  below one: release switches off the function only, and no port is opened again.
+- **Context tables**: `ports::context_buses` in place of `share::context_buses`. It
+  visits today's buses, then the shared cards', then these.
+- The lines of 6.4, and the line of decision 2 for a lone port without ACS, are the
+  kernel's to print.
+
 ## 7. Tests
 
 ### 7.1 On the host
@@ -418,13 +489,16 @@ Sizes are code + tests, in lines. P1 needs the kernel part of G2 merged.
 
 P2 does not depend on P1, and may come first if a machine of that age turns up.
 
-## 9. Decisions for the owner
+## 9. The owner's decisions
 
-| # | Question | Recommendation |
+2026-12-25. Ordinary hardware is to work without naming anything, as long as the kernel
+can enforce the ground for it; critical functions stay protected.
+
+| # | Question | Decided |
 |---|---|---|
-| 1 | May two drivers work behind sibling ports at once, one of them a disk's, on the word of the ports' ACS registers? | **Yes**, when both ports have all five bits and kept them. It is what the standard has them for, what Linux relies on, and more than today's rule asks of a lone port |
-| 2 | A **lone** port without ACS: allowed today with no word said (2.4) | **Keep it, and print the line of 6.4.** Refusing would take the only network port of some older PCs. It is the one place left where a card might reach a disk, so it should not be silent |
-| 3 | Hot-plug capable slots: refused unless named. Boards may leave the bit on for soldered or M.2 devices, and P1's gain is then lost there | **Decide after P1's report** has been read on a few machines. It belongs with the open question H1 of the shared groups' review |
+| 1 | May two drivers work behind sibling ports at once, one of them a disk's, on the word of the ports' ACS registers? | **Yes, only if the ports really keep them apart**: full ACS on both, set, read back, and checked at each claim and attach |
+| 2 | A **lone** port without ACS: allowed today with no word said (2.4) | **Stays allowed, with a printed line** (6.4). It is the one place left where a card might reach a disk |
+| 3 | Hot-plug capable slots | **As today**: refused unless named |
 
 P3 needs no decision now. When its turn comes: is a machine with such ports at hand?
 

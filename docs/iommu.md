@@ -397,7 +397,11 @@ The model of section 4, with these choices:
   multi-function device, waits for ACS support. (Since ABI 4.1 an endpoint
   alone behind a root port alone in its device is handed out too:
   `docs/design-nvme.md` section 12. How "no other function" is found out:
-  section 12.2.) ATS stays off (context
+  section 12.2.) The root ports of Intel's 100 and 200
+  series chipsets have their ACS control at another offset, and are written
+  there (`docs/design-shared-ports.md` 3.4). Handing out behind root ports
+  that share a device is in `iommu::ports`, which the kernel does not use yet
+  (the same document, 6.5). ATS stays off (context
   entries have translation type 00, which blocks translated requests, [19]
   9.3).
 - **The IOMMU path, the rule**: the function is under exactly one unit the
