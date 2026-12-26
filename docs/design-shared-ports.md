@@ -32,10 +32,12 @@ Line counts of future code are estimates.
 - **No change of the ABI.** `shared-groups=off` gives today's answers.
 - **On the laptop** one more device may be handed out, the card reader. Nacre has
   no driver for it.
-- **On other PCs** the gain is Intel chipsets of the 100 series and later. The 100 to
-  400 series and the 6th and 7th generation mobile parts do not offer Upstream
-  Forwarding (capability `0x0f`), which is not needed here (4.1). The 100 and 200 series
-  need a small addition, which *also repairs a fault of today's rule* (3.4). **AMD gains nothing yet**: the kernel does not drive AMD's IOMMU, and most
+- **On other PCs** the gain begins at Intel's **100 series**. The 100 to 400 series and
+  the 6th and 7th generation mobile parts do not offer Upstream Forwarding (capability
+  `0x0f`), which is not asked for (4.1). The 100 and 200 series need a small addition
+  as well, which *also repairs a fault of today's rule* (3.4). **A slot left hot-plug
+  capable is still refused**, which may cancel part of the gain on a board that leaves
+  the bit on. **AMD gains nothing yet**: the kernel does not drive AMD's IOMMU, and most
   devices of such boards are behind a switch, which stays refused.
 
 ## 2. The danger
@@ -283,7 +285,9 @@ anything is out by the strong case, a weak endpoint of that device answers `HELD
 
 "Auto": nobody has to name anything.
 
-"Has ACS" here is the four bits of row 5: a port with capability `0x0f` has it.
+"Has ACS" here is the four bits of row 5: a port with capability `0x0f` has it, so the
+rows below hold from the 100 series on. A function behind a slot that says it is
+hot-plug capable is refused all the same, whatever its ACS.
 
 | Case | Answer | Auto | Lost | Reason seen |
 |---|---|---|---|---|
@@ -340,8 +344,8 @@ From memory unless cited. No such machine was tried.
 
 | Machine | Typical ports | Then |
 |---|---|---|
-| Intel desktop, 100 series and later | Wired port, Wi-Fi, M.2 drives on `1b.x`, `1c.x`, `1d.x` | **Out, together**, unless the slot is hot-plug capable. A wired port *inside* the chipset (`1f.6`) stays refused |
-| Intel desktop, 100, 200 series | the same | The same, after P2 |
+| Intel desktop, 300 series and later | Wired port, Wi-Fi, M.2 drives on `1b.x`, `1c.x`, `1d.x` | **Out, together**, unless the slot is hot-plug capable. A wired port *inside* the chipset (`1f.6`) stays refused |
+| Intel desktop, 100, 200 series | the same | The same, after P2. On all of these a slot left hot-plug capable stays refused (decision 3), which may cancel part of it |
 | Intel desktop, 5 to 9 series | network on `1c.x`; the disk on the chipset's own SATA | P3: one device, if its neighbours may be held off |
 | Intel processor ports `00:01.0` to `.2` | graphics, sometimes a drive; the others often hidden | Hidden ones do not answer: as today. If two are there and lack ACS: refused, since display may not be held off |
 | 12th generation and later | `00:01.0`, `00:06.0`, each its own device | As today |
@@ -524,7 +528,7 @@ Sizes are code + tests, in lines. P1 needs the kernel part of G2 merged.
 
 | Stage | What | Size | Useful by itself because |
 |---|---|---|---|
-| **P1** | The strong case: rule, kernel, fuzz target, QEMU lines, printed lines, the hardware report's port devices (ACS words, the dword after, BARs, slot) | 330 + 600 | The safest, and the largest gain: Intel 300 series and later, several devices at once, no loss. The laptop can show it |
+| **P1** | The strong case: rule, kernel, fuzz target, QEMU lines, printed lines, the hardware report's port devices (ACS words, the dword after, BARs, slot) | 330 + 600 | The safest, and the largest gain: Intel 100 series and later (100 and 200 with P2), several devices at once, no loss; less where slots are left hot-plug capable. The laptop can show it |
 | **P2** | The 100, 200 series layout of ACS, by the device IDs of Intel's datasheets, for lone and shared ports | 50 + 90 | Repairs 3.4 |
 | **P3** | The weak case, W1 and W2 | 160 + 300 | Older Intel machines |
 | **P4** | The inert host bridge as a sibling | 30 + 60 | Only with an AMD IOMMU driver. Not before |
@@ -539,9 +543,10 @@ can enforce the ground for it; critical functions stay protected.
 
 | # | Question | Decided |
 |---|---|---|
-| 1 | May two drivers work behind sibling ports at once, one of them a disk's, on the word of the ports' ACS registers? | **Yes, only if the ports really keep them apart**: full ACS on both, set, read back, and checked at each claim and attach. As built, "full" is SV, TB, RR and CR, and UF where offered (4.1): **the owner is being asked** |
+| 1 | May two drivers work behind sibling ports at once, one of them a disk's, on the word of the ports' ACS registers? | **Yes, only if the ports really keep them apart**: full ACS on both, set, read back, and checked at each claim and attach. "Full" is what row 4 says |
 | 2 | A **lone** port without ACS: allowed today with no word said (2.4) | **Stays allowed, with a printed line** (6.4). It is the one place left where a card might reach a disk |
-| 3 | Hot-plug capable slots | **As today**: refused unless named |
+| 3 | Hot-plug capable slots | **As today**: refused unless named. This may cancel part of the gain of 4 |
+| 4 | Must a shared port offer Upstream Forwarding, which Intel does not before the 500 series? | **No** (2026-12-25). SV, TB, RR and CR are required, UF is turned on where it is offered, and it is **still required wherever more than one function or a switch is behind the port** (4.1) |
 
 P3 needs no decision now. When its turn comes: is a machine with such ports at hand?
 
