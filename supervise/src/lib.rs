@@ -419,6 +419,17 @@ impl<const N: usize> Supervisor<N> {
         plan
     }
 
+    /// Restarts a running `id` for a reason that is not its fault: as a
+    /// cascade does, uncounted, at once, with its running dependants. A
+    /// rewire it was awaiting is void. All `None` unless `id` is running.
+    pub fn restart(&mut self, id: usize, now_ns: u64) -> Plan<N> {
+        let mut plan = [Action::None; N];
+        let Some(State::Running { .. }) = self.state(id) else { return plan };
+        self.cascade_restart(id, now_ns, &mut plan);
+        self.cascade(id, now_ns, &mut plan);
+        plan
+    }
+
     /// The caller spawned the pending instance of `id`.
     pub fn started(&mut self, id: usize) {
         if let Some(s) = self.slots.get_mut(id) {

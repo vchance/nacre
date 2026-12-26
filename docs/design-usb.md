@@ -392,7 +392,7 @@ Each is noted for the log. None gives a class driver more than the same device w
 | Class | Bound | Why |
 |---|---|---|
 | Hub | Always | It has no user; it is walked by `xhci` |
-| Mass storage (SCSI command set, bulk-only) | Always, read-only | Reading it changes nothing but what a client asked for |
+| Mass storage (SCSI command set, bulk-only) | Always, read-only; not on the port named for a network adapter | Reading it changes nothing but what a client asked for |
 | Mass storage, for writing | Only if its FAT volume has a file `NACRE.RPT` in the root | A borrowed stick is never written. The stick builder can make the file |
 | Keyboard (HID boot interface) | Only on the port in `usb-keyboard=` | A keyboard has the power of the person at the shell |
 | Network adapter (CDC ECM or NCM) | Only on the port in `usb-net=` | It would see and change all traffic |
