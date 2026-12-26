@@ -24,6 +24,7 @@ fn request() -> impl Strategy<Value = Request> {
         Just(Request::Size),
         any::<(u64, u64)>().prop_map(|(interrupt, size)| Request::Watch { interrupt, size }),
         Just(Request::Reset),
+        chunk().prop_map(Request::Keys),
     ]
 }
 
@@ -36,6 +37,7 @@ fn reply() -> impl Strategy<Value = Reply> {
         Some(Op::Size),
         Some(Op::Watch),
         Some(Op::Reset),
+        Some(Op::Keys),
     ]);
     let error = prop::sample::select(vec![Error::Malformed, Error::Busy, Error::Cancelled]);
     prop_oneof![
@@ -54,6 +56,7 @@ fn reply() -> impl Strategy<Value = Reply> {
         any::<(u16, u16)>().prop_map(|(rows, columns)| Reply::Size(Size { rows, columns })),
         Just(Reply::Watching),
         Just(Reply::Reset),
+        any::<bool>().prop_map(|caps_lock| Reply::Keys { caps_lock }),
         (op, error).prop_map(|(op, error)| Reply::Failed { op, error }),
     ]
 }
