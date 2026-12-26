@@ -2,8 +2,8 @@
 
 Status: **proposal** of 2026-12-25, written against `fca17b6` (`master`). The owner approved stages U0 to U8
 with the recommended decisions of section 13. Of these U1 is built (`usb/`); what building it changed here is in
-sections 4.2, 5, 7.4, 8.1 and 14. U4, the program, is in section 4.3. The first part of U8, `usbfat` on a
-virtio-blk disk, is in 7.5.
+sections 4.2, 5, 7.4, 8.1 and 14. U4, the program, is in section 4.3. U8 is in 7.5 and 7.6:
+`usbfat` writes a report to a stick, in QEMU.
 
 The goal: a USB stack made of user programs, an xHCI controller driver first, built and tested in QEMU, that can
 later serve sticks, keyboards and network adapters on real PCs.
@@ -592,8 +592,9 @@ refused. Lamps are set through the control pipe.
 
 ### 7.5 `usbfat`, as built (first part of U8)
 
-The program (`user/src/bin/usbfat.rs`), its logic and `REPORT` (`report/`). Until `usbdisk` exists it runs on a
-virtio-blk disk in a test kernel (`usb-write`; boot lines `x86-usbfat-report`, `-refused`, `-cut`). No other
+The program (`user/src/bin/usbfat.rs`), its logic and `REPORT` (`report/`). On a stick it is beside `usbdisk`
+(below); it is also run alone on a virtio-blk disk in a test kernel (`usb-write` without `usb`; boot lines
+`x86-usbfat-report`, `-refused`, `-cut`). No other
 build has the program: `scripts/test-matrix.py` refuses any other kernel that holds its name.
 
 - **The messages** are one call each, with no capability: `OPEN` (a name), `APPEND` (at most 24 bytes, in the
@@ -604,58 +605,80 @@ build has the program: `scripts/test-matrix.py` refuses any other kernel that ho
   whole report up. None of it is logged.
 - **One report at a time.** Another sender is told "busy" until the first finishes, root drops it, it has been
   idle for 60 s, or 180 s have passed since its sender first opened it. Opening again does not start that time
-  again, and a sender whose report ran out of it is refused until the next start or until root drops it. The time
+  again, and a sender whose report ran out of it is refused until `usbfat` starts again or root drops it. The time
   ends with the report: when it is finished, refused for a byte or its length, or dropped. The report is held in
   memory until `FINISH`, so a dead sender leaves no file.
-- **Counts.** 16 reports of one badge between two starts, and 64 of all of them together: those saved and those
-  refused for their own text, not those the stick failed. Root's badge has neither a count nor the 180 s.
+- **Counts.** 16 reports of one badge, and 64 of all of them together: those saved and those refused for their
+  own text, not those the stick failed. Root's badge has neither a count nor the 180 s. `usbfat` keeps the counts,
+  so on a stick (below) they begin again with each new one: when the stick is put in again, or its driver or
+  `usbfat` started again. **For later:** once real programs send reports, the root task has to keep the counts, or
+  they limit nothing across a boot.
 - **The name** is 8.3 and ends in `.TXT`, so a sender cannot make a file that a computer runs. Root chooses any
   such name; every other badge's must begin with `NR`. A list of forbidden names cannot be complete: systems
   read many text files of a stick or a boot medium when they start (`CONFIG.TXT`, `SSH.TXT`, `USERCONF.TXT`,
   `AUTOBOOT.TXT` among them), so a program gets a space of names that none of them reads. A name is never one
   that is taken: `NR.TXT`, then `NR1.TXT`, to `NR999.TXT`, the taken ones found with one look at the root
-  directory.
+  directory. A name that only the creation finds taken (another file's long name) costs a pass over the
+  directory: after 8 of those the report is refused ("every name is taken").
 - **The volume** is looked for at each `OPEN` and `FINISH`. A GPT with more than 128 entry slots, or more than 16
   KiB of entries, is not read. `NACRE.RPT` on an EFI system partition alone is answered "this is a boot stick".
-  Before anything is written the disk is asked to flush, and one that cannot is refused: a write would leave it
-  marked dirty. Then the session is narrowed to the partition (`DERIVE`), so the driver refuses a write outside it.
+  Before anything is written the disk is asked to flush: one that has none is refused, a write would leave it
+  marked dirty; a flush that fails is the stick's failure. Then the session is narrowed to the partition (`DERIVE`), so the driver refuses a write outside it.
 - **The session** takes transfers no larger than `INFO` says, sends `OPEN` again before the next look if it could
   not be widened, asks `INFO` again at each look for the volume and each time it is opened again, and ends the
   program if the size or the block size is another.
 - **"Saved"** means written, flushed and read back equal. The read-back may be answered from the stick's own cache,
   so it does not prove what is on its medium. Once the file is written, a read-back that fails is never told as "no
-  stick". Only a failure after something was written says that the stick needs a check on another computer.
+  stick". A failure after a write was asked for, even one that was not answered, says that the stick may need a
+  check on another computer.
 - **A power cut** can leave the volume dirty. The next report is then refused until another computer has checked
   the stick, also when the file is not on it at all. The `x86-usbfat-cut` line kills QEMU, which is not a power
   cut: the host keeps what was written and not flushed. The loss of unflushed writes is what
   `fat/tests/power.rs` covers.
 
-**Rules for the join**, from how `usbdisk` serves a call (7.6):
+#### On a stick (the join)
 
-- After a call that timed out, a client does not touch its buffer until a new `OPEN` has succeeded: the driver
-  may still be copying from it or into it.
-- The 45 s a client waits for an answer also cover the time the call waits behind other clients' calls, and the
-  40 s of `usbdisk` do not. So `usbfat` is to be the only client of a stick that may be written.
+In the kernel with `usb` and `usb-write` the root task starts one `usbfat` for each `usbdisk` that serves
+(`user/src/bin/root/usbsaver.rs`).
 
-To join with `usbdisk`:
+- **One pair for each stick.** `usbfat`'s block session is on its `usbdisk`'s endpoint, with `WRITER_BADGE`, and
+  nothing else holds that badge. Both end together: when the stick goes, when either ends, and with `xhci`. So a
+  stick exchanged for one of the same size is seen by a new `usbfat`. `usbfat` is the only client of the stick.
+- **`REPORT` has one endpoint for the whole boot**, so that a sender keeps its capability from one stick to the
+  next. The root task makes a sender's capability, with a badge of its own (not 0, not 1). While no `usbfat` runs
+  it answers there itself, "no stick", within half a second; while `xhci` is being started again a call waits.
+  A report that was open ends with its `usbfat`: the next call is answered "no report is open".
+- **Answers.** `OK` only as below ("saved"). No stick, no `NACRE.RPT`, write protected, full, dirty: the status of
+  that, and the sender may send again. A stick pulled or a driver ended under a report: the root task ends the
+  driver first and gives `usbfat` 5 s to answer (it finds its disk gone). If `usbfat` itself ends, the sender's
+  call ends and its library says "may or may not be on the stick" (`Status::Unknown`), as when it gets no answer
+  in time. A sender should give a call 150 s: each of `usbfat`'s calls to the disk has 45 s, and a report takes
+  several. An answer after "may or may not be", or after "may not be on it", does not say the report is missing:
+  sent again it can become a second file, with the next number. It never replaces one.
+- **A `usbfat` that does not finish** is ended. It says between requests that it is alive (at least each second
+  when idle); one that is silent for 150 s, hung or at a request without end, is ended with its driver, which
+  counts against the port.
+- **After a call that timed out** `usbfat` neither touches its buffer nor asks anything until a new `OPEN` has
+  been answered: the driver may still be copying.
+- **What counts against the port** (6.5): a save that is refused or fails counts nothing by itself. The driver
+  ending counts, as before, and so does `usbfat` ending. A driver that lost writes ends (7.6), so a flush that
+  the stick failed is counted, although the transport did not fail.
+- **The stick is not looked at by the root task.** The read test and the reads of a stick served again (U5, U6)
+  are for the scripts' pattern and are not in this kernel.
+- **Capability places.** The root task has 32. In this kernel it deletes the device control, the entropy and the
+  clock capabilities once the controller is claimed, which nothing here uses again, and the boot options' image
+  once it is read. Measured with the test's sender, three places are left at the lowest (`x86-usb-join-kill-xhci`).
+- **No program sends yet.** The only sender is the test's (`usb-report-test`, `usbsender.rs`).
 
-- Serve the same block session, with flush answered only when `SYNCHRONIZE CACHE` is done. **Done** (7.6).
-- Writes must be allowed **for one badge**, `usbfat`'s. **Done** (7.6): `WRITER_BADGE`.
-- A new endpoint for each stick: `usbfat` holds one session on one disk for its life, so a new stick takes a new
-  instance, and ends both when the stick goes. This is a condition of the join: a stick exchanged for one of
-  the same size and block size is not noticed by `INFO`.
-- `usbdisk`'s own waits for a call must add up to under 45 s, which is how long `usbfat` waits for an answer
-  (`DRIVER_CALL_WAIT_NS`). **Done** (7.6).
-- `usbstor`'s `write` feature turned on by `usb-write`. **Done** (7.6).
-- `usbfat`'s image in the `usb` + `usb-write` kernel (`kernel/src/kmain.rs`) and the root task starting it. The
-  root task has 32 capability places and in its stick test **none to spare**: one image more, or one client's
-  capability more, and `usbdisk` cannot be started. The join has to free some first.
+Boot lines (daily): `x86-usb-join-report`, `-refused`, `-pull`, `-kill-usbfat`, `-kill-usbdisk`, `-kill-xhci`, `-hang`, `-product` (which proves only that `usbfat` starts for
+each stick and that nothing is written without a sender). Each
+begins with a stick without `NACRE.RPT`, which must stay byte for byte what it was.
 
 ### 7.6 `usbdisk` writes, as built (second part of U8)
 
 Only the kernel built with `usb` and `usb-write` together has it: `xhci` and `usbdisk` able to write. `usbfat`
-joins it next (7.5); until then its image is not in this kernel, and only the root task's test (feature
-`usb-write-test`) holds the badge that may write. `usb-write` turns `usbstor`'s `write` feature on. Without it,
+is started beside each `usbdisk` and holds the badge that may write (7.5). In the kernel with `usb-write-test`
+there is no `usbfat`: the root task's test holds the badge. `usb-write` turns `usbstor`'s `write` feature on. Without it,
 `usbdisk` is as in 4.4, and no code that can send a `WRITE` is in the image.
 
 **Who can write.** One badge, `nacre_blk::WRITER_BADGE`. A badge is set once, on a capability derived from the
@@ -692,7 +715,7 @@ in hand. A read that finds such a loss is answered `GONE`, not with what may be 
 | `usbdisk` or `xhci` started again | Nothing is written again |
 
 **The test that writes** is in the root task only with the kernel feature `usb-write-test`, which is `usb`,
-`usb-write` and the test; without it the kernel has a `usbdisk` that can write and no client that may. It runs
+`usb-write` and the test. It runs
 after the read checks, and not if one of them failed.
 
 Boot lines (daily): `x86-usb-write` (the image compared byte for byte), `-protect`, `-unsigned` (the root task's
@@ -834,6 +857,18 @@ program 820.
 | | Together | 7 370 + 6 060 | |
 
 - U1, U2 and U7 do not depend on each other. U9 is two pull requests if hubs grow.
+
+**U9 as built, the keyboard part** (no hubs yet). Kernel `shell-usb`: the
+shell, `xhci` and `usbkbd`, no `usbdisk`; the root task supervises them after
+the shell has started. `usb-keyboard=<port>` names a port of the computer, by
+the number the list prints; a hub's port is refused. `usb=off` leaves the
+controller alone. `usbkbd` alone holds the console capability badged for
+`KEYS` (`docs/terminal.md`), send only; the root task keeps the original and
+releases all keys whenever a driver is gone. The layout is US, the only one
+the console has. A named port trusts whatever is plugged into it. The port
+number is one of the first confined controller, the only one taken. The root
+task supervises from its one thread: in this kernel it has nothing else to
+serve. A thread of its own is due once sticks and the shell share a kernel.
 - **The laptop** is a stage of its own (10.2), after U8 and after G0 to G3 of the other note: about 200 + 100
   lines, and the owner's time at the machine.
 - Left by U4 for later: only the first confined controller is taken (the laptop's stage).

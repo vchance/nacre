@@ -157,6 +157,9 @@ def build_usb():
                     "--features", "usb", "--target-dir", USB_TARGET], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "usb-restart-test", "--target-dir", USB_RESTART_TARGET], cwd=ROOT, check=True)
+    for feature in ("shell-usb", "shell-usb-crash"):
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features", feature,
+                        "--target-dir", os.path.join(ROOT, "target", feature)], cwd=ROOT, check=True)
 
 
 # The same with the restart test's hooks and the boot options as an image
@@ -640,11 +643,11 @@ def make_stick(kernel=None, stick=None, options=None):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
-    if writes and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL):
+    if writes and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     # Nor any but the one with `usbdisk` able to write hold code that can send
     # a `WRITE` to a stick.
-    if USB_STOR_WRITE_MARK in data and kernel != USBWRITE_KERNEL:
+    if USB_STOR_WRITE_MARK in data and kernel not in (USBWRITE_KERNEL, *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
     os.makedirs(OUT, exist_ok=True)
     disk = gpt_disk(fat32_volume(data, SECTORS - FIRST_LBA - 33 - 1, options))
@@ -2388,6 +2391,305 @@ def build_usbwrite():
                     "--features", "usb-write-test", "--target-dir", USBWRITE_TARGET], cwd=ROOT, check=True)
 
 
+# docs/design-usb.md stage U8: `usbfat` beside `usbdisk` on a stick that is an
+# image file. `product` is the kernel as it is (`usb` and `usb-write`), `test`
+# the one with a program that sends two reports, again until each is saved
+# (`user/src/bin/root/usbsender.rs`). Every line begins with a stick without
+# NACRE.RPT, which must stay byte for byte what it was.
+USB_JOIN_FEATURES = {"product": "usb,usb-write", "test": "usb-report-test"}
+USB_JOIN_KERNELS = {kind: os.path.join(ROOT, "target", f"usbjoin-{kind}", "x86_64-unknown-uefi", "debug", "kernel.efi")
+                    for kind in USB_JOIN_FEATURES}
+
+
+def usb_join_report(letter):
+    """What the sender sends as NR`letter`.TXT."""
+    return b"".join(b"line %05d of report NR%c of the test..\r\n" % (n, ord(letter)) for n in range(3000))
+
+
+USB_JOIN_READY = r"^usbfat: ready$"
+USB_JOIN_REPORTS = {"NRA.TXT": usb_join_report("A"), "NRB.TXT": usb_join_report("B")}
+
+
+def build_usbjoin(kind):
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features",
+                    USB_JOIN_FEATURES[kind], "--target-dir", os.path.join(ROOT, "target", f"usbjoin-{kind}")],
+                   cwd=ROOT, check=True)
+
+
+def usb_join_stick(what):
+    """`plain`: no NACRE.RPT anywhere. `full`: too few clusters free for a report. Otherwise the
+    stick of `usbfat`'s own lines. All are of one size."""
+    files = usb_files()
+    if what == "plain":
+        del files["NACRE.RPT"]
+        decoy = usb_volume({"BOOT.TXT": b"a computer boots from this\n"})
+        disk = bytearray(usb_disk(usb_volume(files)))
+        at = USB_FIRST * SECTOR
+        disk[at:at + len(decoy)] = decoy
+        return bytes(disk)
+    return usb_disk(usb_volume(files, leave=100 if what == "full" else None))
+
+
+def usb_join_held(before, after, saved, label, pulled=False):
+    """The stick holds each report `saved` names, as sent, and every file it
+    had, as it was. Any other new file is a whole report. A stick that was not
+    `pulled` changed nowhere else and is clean."""
+    old, *_ = usb_read(usb_parts(before)[1])
+    new, dirty, wrong = usb_read(usb_parts(after)[1])
+    problems = []
+    if usb_parts(after)[0] != usb_parts(before)[0]:
+        problems.append(f"{label}: the disk changed outside the data partition")
+    changed = sorted(path for path in old if new.get(path) != old[path])
+    if changed:
+        problems.append(f"{label}: files it had are changed or gone: {changed}")
+    for path in set(new) - set(old):
+        if new[path][1] not in USB_JOIN_REPORTS.values():
+            problems.append(f"{label}: {path} is there and is not a whole report ({len(new[path][1])} bytes)")
+    for path, sent in saved.items():
+        if path not in new or new[path][1] != USB_JOIN_REPORTS[sent]:
+            problems.append(f"{label}: {sent} was said to be saved as {path}, which does not hold it")
+    bad = [w for w in wrong if "two chains" in w or "two entries" in w]
+    if not pulled:
+        bad = wrong + (["the volume is left dirty"] if dirty else [])
+        taken = set().union(*[usb_chain(usb_parts(after)[1], path) for path in set(new) - set(old)])
+        if set(new) != set(old):
+            problems += usb_kept(before, after, taken, label)
+        elif after != before:
+            problems.append(f"{label}: nothing was saved and the stick changed")
+        bad += fsck_volume(usb_parts(after)[1], label)
+    return problems + [f"{label}: {w}" for w in bad]
+
+
+def usb_join_machine(name, what, note):
+    machine = usb_disk_machine(name, "qemu-xhci", note)
+    machine.update(runner=run_usb_join, what=what, usbjoin="product" if what == "product" else "test")
+    return machine
+
+
+def run_usb_join(machine, name, log, timeout):
+    what, kind = machine["what"], machine["usbjoin"]
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    kernel = USB_JOIN_KERNELS[kind]
+    stick = os.path.join(OUT, f"usbjoin-{name}-boot.img")
+    options = f"report-kill={what.removeprefix('kill-')}\n".encode() if what.startswith("kill-") else None
+    if what == "hang":
+        options = b"report-deadline=short\n"
+    make_stick(kernel, stick, options=options)
+    with open(kernel, "rb") as f:
+        image = f.read()
+    problems = [f"the kernel lacks the mark {m}" for m in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK) if m not in image]
+    # The test's hooks, which the kernel as it is must not hold.
+    for mark in (b"report-kill=", b"report-deadline="):
+        if (mark in image) != (kind == "test"):
+            problems.append(f"the {kind} kernel {'holds' if mark in image else 'lacks'} {mark}")
+
+    # The sticks of this line, in the order they are first put in; `slow` ones
+    # take about two seconds for a report.
+    sticks = {"report": ["plain", "marked"], "refused": ["plain", "protected", "full", "marked"],
+              "pull": ["plain", "slow1", "slow2", "slow3", "marked"], "kill-usbfat": ["plain", "slow1", "marked"],
+              "kill-usbdisk": ["plain", "slow1", "marked"], "kill-xhci": ["plain", "slow1", "marked"],
+              "hang": ["plain", "stuck", "marked"], "product": ["plain", "marked"]}[what]
+    paths = {k: os.path.join(OUT, f"usbjoin-{name}-{k}.img") for k in sticks}
+    contents = {k: usb_join_stick(k if k in ("plain", "full") else "marked") for k in sticks}
+    command = [a.replace(usb_file(STICK), stick) for a in machine["command"]]
+    # The stick on the port that is not named is one a report could go to.
+    paths["other"] = os.path.join(OUT, f"usbjoin-{name}-other.img")
+    contents["other"] = usb_join_stick("marked")
+    with open(paths["other"], "wb") as f:
+        f.write(contents["other"])
+    command[command.index("driver=null-co,node-name=other,size=1048576,read-zeroes=on")] = (
+        f"driver=file,filename={paths['other']},node-name=other")
+    for k in sticks:
+        with open(paths[k], "wb") as f:
+            f.write(contents[k])
+        read_only = ",read-only=on" if k == "protected" else ""
+        if k.startswith("slow") or k == "stuck":
+            # `stuck` takes longer for a report than its line gives `usbfat`,
+            # and less for one command than `usbdisk` gives the stick (10 s).
+            rate = 12288 if k == "stuck" else 65536
+            command += ["-object", f"throttle-group,id=group-{k},x-bps-write={rate}",
+                        "-blockdev", f"driver=file,filename={paths[k]},node-name=file-{k}",
+                        "-blockdev", f"driver=throttle,node-name={k},throttle-group=group-{k},file=file-{k}"]
+        else:
+            command += ["-blockdev", f"driver=file,filename={paths[k]},node-name={k}{read_only}"]
+    command += ["-device", "usb-storage,id=o1,drive=other,bus=usb.0,port=1",
+                "-device", "usb-storage,id=s1,drive=plain,bus=usb.0,port=2"]
+
+    # For each stick: the reports said to be saved while it was in, as
+    # {name on the stick: name sent}.
+    saved = {k: {} for k in sticks}
+    pulled = set()
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def said():
+                # Whole lines only.
+                text = log_text(log)
+                return text[:text.rfind("\n") + 1]
+
+            def wait(ready, what_for):
+                while True:
+                    got = ready()
+                    if got:
+                        return got
+                    text = said()
+                    stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk|usbfat|sender): WRONG.*$", text, re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what_for} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.01)
+
+            def until(pattern, after=0):
+                return wait(lambda: re.compile(pattern, re.MULTILINE).search(said(), after), f"'{pattern}'")
+
+            def outcome(after):
+                """The sender's next outcome from `after` on: (why not, or None; where it ends)."""
+                found = until(r"^sender: (NR.\.TXT) (?:not saved: (.*)|saved as (\S+), \d+ bytes)$|"
+                              r"^sender: saved (NR.\.TXT) as (\S+), \d+ bytes$", after)
+                if found.group(4):
+                    saved[into][found.group(5)] = found.group(4)
+                return found.group(2), found.end()
+
+            monitor = Monitor(path, process)
+            count, into = 1, "plain"
+
+            def unplug():
+                nonlocal count
+                monitor.command(f"device_del s{count}")
+                wait(lambda: len(re.findall(r"^root: usb: port 2 device \d+: gone$", said(), re.MULTILINE)) >= count,
+                     "the stick gone")
+
+            def plug(k):
+                nonlocal count, into
+                count, into = count + 1, k
+                mark = len(said())
+                monitor.command(f"device_add usb-storage,id=s{count},drive={k},bus=usb.0,port=2")
+                return mark
+
+            def nothing_new(k):
+                """Whether the stick of `k` holds only the files it was made with."""
+                with open(paths[k], "rb") as f:
+                    held = f.read()
+                return set(usb_read(usb_parts(held)[1])[0]) == set(usb_read(usb_parts(contents[k])[1])[0])
+
+            def exchange(k):
+                """Another stick in the port, once its `usbfat` runs."""
+                unplug()
+                # With no stick in, a report is answered all the same.
+                if kind == "test" and "sender: done" not in said():
+                    until(r"^sender: NR.\.TXT not saved: no stick for reports", len(said()))
+                mark = plug(k)
+                until(USB_JOIN_READY, mark)
+                return mark
+
+            def differing(k):
+                with open(paths[k], "rb") as f:
+                    held = f.read()
+                return sum(held[n:n + SECTOR] != contents[k][n:n + SECTOR] for n in range(0, len(held), SECTOR))
+
+            first = until(USB_JOIN_READY)
+            if kind == "product":
+                exchange("marked")
+                time.sleep(2)
+            else:
+                # Asked of the `usbfat` that has this stick.
+                until(r"^sender: sending NRA\.TXT\n(?:.*\n)*?sender: NRA\.TXT not saved: no stick for reports",
+                      first.end())
+            if what == "report":
+                exchange("marked")
+                until(r"^sender: done$")
+            elif what == "refused":
+                until(r"^sender: NRA\.TXT not saved: the stick takes no writes", exchange("protected"))
+                until(r"^sender: NRA\.TXT not saved: the stick is full", exchange("full"))
+                exchange("marked")
+                until(r"^sender: done$")
+            elif what == "pull":
+                # Before anything is written, at the first sector that
+                # changes, and in the middle of the report's data.
+                for k, ready in (("slow1", None), ("slow2", 1), ("slow3", 120)):
+                    mark = exchange(k)
+                    if ready is None:
+                        until(r"^sender: sending NR.\.TXT$", mark)
+                    else:
+                        wait(lambda: differing(k) >= ready, f"{ready} sectors written to {k}")
+                    pulled.add(k)
+                    at = len(said())
+                    unplug()
+                    why, at = outcome(at)
+                    # Pulled in the middle of the writes, it is said to need a
+                    # check; "not on it" only of a stick that does not hold it.
+                    if ready is not None and not (why or "").startswith("the stick failed while being written"):
+                        problems.append(f"{k}: pulled while written, the sender was told: {why}")
+                    if ready is None and (why is None or "while being written" in why):
+                        problems.append(f"{k}: pulled before anything was written, the sender was told: {why}")
+                    if why is not None and ("not on it" in why or ready is None) and not nothing_new(k):
+                        problems.append(f"{k}: the sender was told '{why}', and there is a new file")
+                    # Put back: the report is sent again, and saved or refused.
+                    mark = plug(k)
+                    until(USB_JOIN_READY, mark)
+                    found = until(r"^sender: (saved NR.*|NR.\.TXT not saved: (this stick needs a check.*))$", mark)
+                    outcome(found.start())
+                    if found.group(2) is not None and ready is None:
+                        problems.append(f"{k}: pulled before anything was written, and then: {found.group(0)}")
+                exchange("marked")
+                until(r"^sender: done$")
+            elif what.startswith("kill-") or what == "hang":
+                first = "stuck" if what == "hang" else "slow1"
+                mark = exchange(first)
+                pulled.add(first)
+                if what == "hang":
+                    until(r"^root: usb: usbfat did not finish in time$", mark)
+                else:
+                    until(f"^root: usb: test: ending {what.removeprefix('kill-')}$", mark)
+                if what != "kill-xhci":
+                    which = "the stick's driver" if what == "kill-usbdisk" else "usbfat"
+                    until(f"^root: usb: port 2: {which} ended$", mark)
+                why, at = outcome(mark)
+                # Its driver gone, `usbfat` still answers; itself gone, the
+                # sender's library has to.
+                expected = "no answer" if what in ("kill-usbfat", "hang") else "the stick failed while being written"
+                if why is None or not why.startswith(expected):
+                    problems.append(f"the sender of the report that was cut was told: {why}")
+                # What is asked while neither runs, the root task answers.
+                why, at = outcome(until(USB_JOIN_READY, at).end())
+                if why is not None and not why.startswith("this stick needs a check"):
+                    problems.append(f"the report sent again was refused: {why}")
+                exchange("marked")
+                until(r"^sender: done$")
+            unplug()
+            # Every saved line, with the stick that was in when it was said.
+            text = said()
+            if re.search(r"(\d+) DMA faults", text) and any(int(n) for n in re.findall(r"(\d+) DMA faults", text)):
+                problems.append("DMA faults")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+
+    # The last reports were saved while the last stick was in.
+    text = log_text(log)
+    for sent, as_name in re.findall(r"^sender: saved (NR.\.TXT) as (\S+), \d+ bytes$", text, re.MULTILINE):
+        if not any(held.get(as_name) == sent for held in saved.values()):
+            saved[sticks[-1]][as_name] = sent
+    for k in sticks:
+        with open(paths[k], "rb") as f:
+            after = f.read()
+        if k in ("plain", "protected", "full") or kind == "product":
+            if after != contents[k]:
+                problems.append(f"{k}: the stick changed")
+        else:
+            problems += usb_join_held(contents[k], after, saved[k], k, pulled=k in pulled)
+    if kind == "test":
+        names = set(re.findall(r"^sender: saved (NR.\.TXT) as", text, re.MULTILINE))
+        if names != set(USB_JOIN_REPORTS):
+            problems.append(f"reports saved: {sorted(names)}")
+    machine["bench_note"] = "; ".join(f"{k}: {sorted(v)}" for k, v in saved.items() if v)
+    return text, problems
+
+
 def usb_written(sector, tag):
     """Sector `sector` as write `tag` leaves it (`root/usbwrite.rs`)."""
     mask = (0x5a000000 | tag * 0x00010101) & 0xffffffff
@@ -2744,6 +3046,317 @@ def run_usb_restart(machine, name, log, timeout):
     except OSError as error:
         problems.append(f"no capture: {error}")
     return log_text(log), problems
+
+
+# The lines of stage U9 (docs/design-usb.md): a USB keyboard types into the
+# shell of the `shell-usb` kernel. The keys are QEMU's monitor's `sendkey`,
+# which the USB keyboard added last takes; the machine has no PS/2 keyboard,
+# and the capture of the USB keyboard's traffic shows the reports. Only the US
+# layout exists.
+TYPED_KEYS = {" ": "spc", "\n": "ret", ",": "comma", ".": "dot", "!": "shift-1", "-": "minus"}
+KBD_TYPES = r"root: usb: port 6: the keyboard types$"
+KBD_LEFT = r"root: usb: port 6: the keyboard left$"
+KBD_NOT_NAMED = r"root: usb: port {}: a keyboard or adapter on a port that is not named; it types nothing"
+
+
+def usb_keyboard_machine(name, feature, note):
+    """A PC with the shell and two controllers: the first holds the keyboard on
+    the port the options name (port 6 is the second connector at high speed)
+    and, without the restart test, another on a port that is not named; the
+    second holds the boot stick."""
+    command = [
+        # No PS/2 keyboard: `sendkey` falls back to it when no USB one is
+        # left, and whatever reaches the shell is to have come over USB.
+        "qemu-system-x86_64", "-machine", "q35,i8042=off", "-smp", "4", "-m", "256M", "-display", "none",
+        "-serial", "stdio", "-net", "none", "-no-reboot",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={firmware()}",
+        "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
+        "-device", "intel-iommu,intremap=on",
+        "-device", "qemu-xhci,id=usb,addr=3",
+        "-device", "qemu-xhci,id=boot,addr=4",
+    ]
+    return dict(name=name, command=command, cores=4, ram=256, supported=True, note=note, usb=True,
+                runner=run_usb_keyboard, variants=False, clock=2, feature=feature)
+
+
+def usb_reports(capture):
+    """Of a `pcap=` file of a QEMU USB keyboard: the reports its interrupt
+    endpoint sent, and the bytes of each `SET_REPORT` of its lamps."""
+    with open(capture, "rb") as f:
+        data = f.read()
+    order = "<" if data[:4] in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    reports, lamps, at = [], [], 24
+    while at + 16 <= len(data):
+        length = struct.unpack(order + "I", data[at + 8:at + 12])[0]
+        record = data[at + 16:at + 16 + length]
+        at += 16 + length
+        if len(record) == 64 + 8 and record[8:10] == b"C\x01":
+            reports.append(record[64:])
+        if len(record) == 64 + 1 and record[9] == 2 and record[40:44] == b"\x21\x09\x00\x02":
+            lamps.append(record[64])
+    return reports, lamps
+
+
+def run_usb_keyboard(machine, name, log, timeout):
+    problems = []
+    feature = machine["feature"]
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    stick = os.path.join(OUT, f"usb-stick-{name}.img")
+    kernel = os.path.join(ROOT, "target", feature, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target")))
+    make_stick(kernel, stick, b"usb-keyboard=6\n")
+    capture = os.path.join(OUT, f"usb-kbd-{name}.pcap")
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(capture)
+    command = machine["command"] + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+    ]
+    crash = feature == "shell-usb-crash"
+    # `sendkey` goes to the keyboard added last: the unnamed one first.
+    if not crash:
+        command += ["-device", "usb-kbd,id=k2,bus=usb.0,port=3"]
+    command += ["-device", f"usb-kbd,id=k1,bus=usb.0,port=2,pcap={capture}"]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                text = output()
+                return text[:text.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|console): WRONG.*$", whole(),
+                                                               re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                """`count` whole lines that match."""
+                def ready():
+                    found = re.findall(pattern, whole(), re.MULTILINE)
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def seen(text, count=1):
+                """A prompt or an echo, which ends no line."""
+                wait(lambda: output().count(text) >= count, f"'{text}' times {count}")
+
+            monitor = Monitor(path, process)
+
+            def type_text(text):
+                for c in text:
+                    key = TYPED_KEYS.get(c) or (f"shift-{c.lower()}" if c.isupper() else c)
+                    monitor.command(f"sendkey {key} 20")
+                    # Its release is another report: the keyboard of QEMU keeps
+                    # few, and a slow machine takes them one at a time.
+                    time.sleep(0.12)
+
+            demos = 0
+
+            def demo():
+                """Starts the program that reads one line and repeats it."""
+                nonlocal demos
+                demos += 1
+                type_text("run demo\n")
+                seen("demo: type a line: ", demos)
+
+            def typed(line):
+                # The kernel's line that the program exited may begin before
+                # the program's own line has ended.
+                return until(rf"demo: you typed: {line}(?=\[|$)")
+
+            until(KBD_TYPES)
+            if not crash:
+                until(KBD_NOT_NAMED.format(7))
+            # What the root task says of the idle controller comes after this:
+            # nothing of the kernel's is printed while the shell is typed at.
+            until(r"xhci idle: .*$")
+            demo()
+            type_text("Hello, World!\n")
+            typed("Hello, World!")
+            if crash:
+                usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
+            else:
+                # A held key repeats, and stops when it is up.
+                demo()
+                monitor.command("sendkey x 1500")
+                time.sleep(2.5)
+                type_text(".\n")
+                repeated = typed(r"(x+)\.")[0]
+                if not 4 <= len(repeated) <= 60:
+                    problems.append(f"a key held 1.5 s typed {len(repeated)} characters")
+                # Caps Lock shifts the letters, and lights the lamp.
+                demo()
+                monitor.command("sendkey caps_lock 20")
+                time.sleep(0.2)
+                type_text("abc")
+                monitor.command("sendkey caps_lock 20")
+                time.sleep(0.2)
+                type_text("d\n")
+                typed("ABCd")
+                # A scroll and Ctrl-] are the console's, as from any keyboard.
+                type_text("run hog\n")
+                seen("hog: I will not let go")
+                monitor.command("sendkey ctrl-bracket_right 20")
+                seen("console taken back: ")
+                # Longer than a transfer may wait: it times out and is asked
+                # again.
+                time.sleep(32)
+                demo()
+                type_text("still\n")
+                typed("still")
+                # A keyboard on a port that is not named, added now, takes
+                # what is typed: the shell hears nothing, though the named one
+                # is there.
+                monitor.command("device_add usb-kbd,id=k3,bus=usb.0,port=4")
+                until(KBD_NOT_NAMED.format(8))
+                mark = len(output())
+                type_text("run demo\nqqq\n")
+                time.sleep(2)
+                if "q" in output()[mark:] or "demo" in output()[mark:]:
+                    problems.append("a keyboard plugged into a port that is not named typed")
+                monitor.command("device_del k3")
+                until(r"root: usb: port 8 device \d+: gone$")
+                # Pulled with a key and shift down.
+                demo()
+                # QEMU waits the hold time after each press and each release:
+                # y goes down after 5 s, and what is sent next waits 20 s.
+                released_at = time.monotonic() + 21
+                monitor.command("sendkey shift-y 5000")
+                seen("YYY")
+                monitor.command("device_del k1")
+                until(KBD_LEFT)
+                time.sleep(1)
+                stopped = output().count("Y")
+                time.sleep(1.5)
+                if output().count("Y") != stopped:
+                    problems.append("a key repeated after its keyboard left")
+                # The only keyboard now is the one that was there from the start
+                # on a port that was not named.
+                time.sleep(max(0, released_at - time.monotonic()))
+                mark = len(output())
+                type_text("zzz\n")
+                time.sleep(2)
+                if "z" in output()[mark:] or "demo: you typed: Y" in output():
+                    problems.append("a keyboard on a port that is not named typed")
+                monitor.command("device_del k2")
+                until(r"root: usb: port 7 device \d+: gone$")
+                # Put back on the named port: shift and the key are up.
+                monitor.command(f"device_add usb-kbd,id=k4,bus=usb.0,port=2,pcap={capture}4")
+                until(KBD_TYPES, 2)
+                type_text(".abc\n")
+                typed(r"Y+\.abc")
+                reports, lamps = usb_reports(capture)
+                if len(reports) < 40 or b"\x00\x00\x04\x00\x00\x00\x00\x00" not in reports:
+                    problems.append(f"the keys did not go through the USB keyboard: {len(reports)} reports")
+                # (The firmware's own settings come before.)
+                if lamps[-2:] != [3, 1]:
+                    problems.append(f"the lamps were set to {lamps}")
+                # A keyboard put in while caps lock is on is lit as it starts.
+                monitor.command("sendkey caps_lock 20")
+                time.sleep(0.5)
+                monitor.command("device_del k4")
+                until(KBD_LEFT, 2)
+                monitor.command(f"device_add usb-kbd,id=k6,bus=usb.0,port=2,pcap={capture}6")
+                until(KBD_TYPES, 3)
+                time.sleep(1)
+                # Its capture is written out as it goes.
+                monitor.command("device_del k6")
+                until(KBD_LEFT, 3)
+                lamps = usb_reports(f"{capture}6")[1]
+                if lamps != [3]:
+                    problems.append(f"a keyboard put in under caps lock had its lamps set to {lamps}")
+                time.sleep(1.5)
+            text = whole()
+            faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
+            if not faults or any(faults):
+                problems.append(f"DMA faults: {faults}")
+            if not crash:
+                problems += expect_lines(text, ["root: usb: port 6: the keyboard left"])
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    return log_text(log), problems
+
+
+def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems):
+    """`usbkbd` ended, hung and ended until its port is turned off, then a
+    release lost and `xhci` hung with a key down, in the kernel where keys ask
+    for each (`usbkbd`'s test hooks)."""
+    again = r"root: usb: typing again \d+ ms after the failure was noticed$"
+    # Ended with shift down: what follows is not shifted.
+    demo()
+    monitor.command("sendkey shift-f12 500")
+    until(r"usbkbd: ending, as the test asks$")
+    until(r"root: usb: port 6: the keyboard's driver ended$")
+    until(KBD_TYPES, 2)
+    until(again)
+    type_text("bc\n")
+    typed("bc")
+    demo()
+    monitor.command("sendkey f11 100")
+    until(r"usbkbd: hanging, as the test asks$")
+    until(r"root: usb: port 6: the keyboard's driver stopped answering$")
+    until(KBD_TYPES, 3)
+    type_text("de\n")
+    typed("de")
+    # Two failures so far; the sixth in ten minutes turns the port off.
+    types = 3
+    for n in range(2, 6):
+        monitor.command("sendkey f12 100")
+        until(r"usbkbd: ending, as the test asks$", n)
+        if n < 5:
+            types += 1
+            until(KBD_TYPES, types)
+    until(r"root: usb: port 6: turned off: the keyboard's driver failed too often.*$")
+    monitor.command("device_del k1")
+    until(r"root: usb: port 6 device \d+: gone$")
+    # An off port is taken up again after it was empty three seconds.
+    time.sleep(4)
+    monitor.command("device_add usb-kbd,id=k5,bus=usb.0,port=2")
+    until(KBD_TYPES, types + 1)
+    demo()
+    type_text("ok\n")
+    typed("ok")
+    # The report that releases j is lost: j types no more, and the next report
+    # says that it is up.
+    demo()
+    monitor.command("sendkey f8 20")
+    monitor.command("sendkey j 1500")
+    until(r"usbkbd: a report is lost, as the test asks$")
+    time.sleep(0.5)
+    before = output().count("j")
+    time.sleep(1.5)
+    if not before or output().count("j") != before:
+        problems.append("a key whose release was lost went on repeating")
+    type_text(".\n")
+    typed(r"j+\.")
+    # `xhci` hangs with j down and repeating. No report can say that it is up,
+    # so it repeats no more, long before the root task notices.
+    demo()
+    released_at = time.monotonic() + 13
+    monitor.command("sendkey f7-j 3000")
+    until(r"xhci: hanging, as the test asks$")
+    until(r"root: usb: xhci stopped answering; starting it again$")
+    since = output().split("xhci: hanging, as the test asks")[1].split("xhci stopped answering")[0]
+    if since.count("j") > 3:
+        problems.append(f"a key repeated {since.count('j')} times while xhci hung")
+    until(KBD_TYPES, types + 2)
+    time.sleep(max(0, released_at - time.monotonic()))
+    type_text(".\n")
+    typed(r"j+\.")
 
 
 def usb_machine(name, model, note, remap=True, shared=False):
@@ -6153,12 +6766,25 @@ def main():
                   usb_restart_machine("hang", "xhci and usbdisk hang, and are started again"),
                   usb_restart_machine("halt", "a halted controller, and one that does not halt"),
                   usb_restart_machine("off", "a stick whose driver keeps ending turns its port off"),
+                  usb_keyboard_machine("x86-usb-kbd", "shell-usb",
+                                       "a USB keyboard types at the shell; unnamed ones do not; pulled and put back"),
+                  usb_keyboard_machine("x86-usb-kbd-kill", "shell-usb-crash",
+                                       "usbkbd ended, hung and ended until its port is off"),
                   usb_write_machine("x86-usb-write", "write", "one client writes a stick, another may not; the image compared"),
                   usb_write_machine("x86-usb-write-protect", "protect", "a write-protected stick"),
                   usb_write_machine("x86-usb-write-unsigned", "unsigned",
                                     "a stick without the test's signature is not written"),
                   usb_write_machine("x86-usb-write-flush", "flush", "a stick whose flush fails is never answered OK"),
-                  usb_write_machine("x86-usb-write-pull", "pull", "a stick pulled in the middle of a write")]
+                  usb_write_machine("x86-usb-write-pull", "pull", "a stick pulled in the middle of a write"),
+                  usb_join_machine("x86-usb-join-report", "report", "two reports saved to a stick that was put in"),
+                  usb_join_machine("x86-usb-join-refused", "refused", "no NACRE.RPT, write protected, full, then a good stick"),
+                  usb_join_machine("x86-usb-join-pull", "pull", "the stick pulled at three moments and put back"),
+                  usb_join_machine("x86-usb-join-kill-usbfat", "kill-usbfat", "usbfat ended while it writes"),
+                  usb_join_machine("x86-usb-join-kill-usbdisk", "kill-usbdisk", "usbdisk ended while a report is written"),
+                  usb_join_machine("x86-usb-join-kill-xhci", "kill-xhci", "xhci ended while a report is written"),
+                  usb_join_machine("x86-usb-join-hang", "hang", "a usbfat that does not finish is ended"),
+                  usb_join_machine("x86-usb-join-product", "product",
+                                   "the kernel as it is: usbfat starts for each stick, and with no sender nothing is written")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
@@ -6202,6 +6828,8 @@ def main():
             build_usbfat()
         if any(m.get("usbwrite") for m in chosen):
             build_usbwrite()
+        for kind in sorted({m["usbjoin"] for m in chosen if m.get("usbjoin")}):
+            build_usbjoin(kind)
         if usb_only:
             build_usb()
         elif others:

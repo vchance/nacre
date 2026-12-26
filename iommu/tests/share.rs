@@ -1055,6 +1055,9 @@ fn the_option_only_ever_narrows() {
         assert_eq!(parse(wrong), (false, 1), "{wrong}");
     }
     assert!(!Config::parse(b"shared-groups = off").shared_groups());
+    // Also behind the root task's own word.
+    assert_eq!(parse("usb-keyboard=5,shared-groups=off"), (false, 0));
+    assert_eq!(parse("usb-keyboard=5"), (true, 0));
     // A byte order mark is skipped; any other byte that is not ASCII, and a
     // NUL inside the text, turn sharing off whatever the words are.
     assert_eq!(parse("\u{feff}shared-groups=off"), (false, 0));

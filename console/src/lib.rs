@@ -26,4 +26,4 @@ pub mod uart;
 
 pub use line::{LINE, LineDiscipline, LineEvent, QUEUE, Read};
 pub use ring::Ring;
-pub use server::{Console, Counters, Handled, Signal, Typed};
+pub use server::{Console, Counters, Gate, Handled, Signal, Typed, gate};
