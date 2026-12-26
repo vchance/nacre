@@ -18,6 +18,9 @@ struct Driver {
     /// The next `WRITE` is not answered in time.
     late_write: bool,
     late: bool,
+    /// `FLUSH` is refused, as unsupported or as failed.
+    refuses_flush: Option<bool>,
+    unsupported: bool,
     /// Times the buffer was written to.
     filled: u32,
     calls: Vec<(u32, u64, u64)>,
@@ -34,7 +37,12 @@ impl Wire for &mut Driver {
     }
     fn call(&mut self, label: u32, words: [u64; 4]) -> Option<[u64; 4]> {
         self.calls.push((label, words[0], words[1]));
+        self.unsupported = false;
         match label {
+            op::FLUSH if self.refuses_flush.is_some() => {
+                self.unsupported = self.refuses_flush == Some(true);
+                None
+            }
             op::INFO => Some([self.block, self.blocks, self.largest, 0]),
             op::DERIVE => {
                 self.narrowed = true;
@@ -53,6 +61,9 @@ impl Wire for &mut Driver {
     }
     fn unanswered(&mut self) -> bool {
         std::mem::take(&mut self.late)
+    }
+    fn unsupported(&self) -> bool {
+        self.unsupported
     }
 }
 
@@ -151,4 +162,14 @@ fn after_a_call_that_was_not_answered_the_buffer_waits_for_an_open() {
     drop(s);
     assert_eq!((d.filled, d.opens), (2, 3));
     assert_eq!(d.calls.iter().filter(|c| c.0 != op::INFO).count(), 2);
+}
+
+#[test]
+fn a_disk_has_no_flush_only_if_the_driver_says_so() {
+    for unsupported in [false, true] {
+        let mut d = Driver { refuses_flush: Some(unsupported), ..driver(65536) };
+        let mut s = Session::new(&mut d).unwrap();
+        assert!(s.flush().is_err());
+        assert_eq!(s.cannot_flush(), unsupported);
+    }
 }

@@ -488,7 +488,10 @@ pub(super) fn left(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
         sleep(10_000_000);
     }
     if ended() {
-        said(not_served(running.client));
+        // With a `usbfat` the root task has no capability of a client.
+        if running.client != u64::from(user::NO_SLOT) {
+            said(not_served(running.client));
+        }
         end(xhci, running)?;
         println!("root: usbdisk: ended with the stick gone");
     } else {

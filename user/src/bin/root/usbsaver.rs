@@ -4,13 +4,16 @@
 //! in has a new pair, and a new endpoint under `usbfat`'s block session.
 //!
 //! `REPORT` has one endpoint for the whole boot, so that a sender keeps its
-//! capability from one stick to the next: [`Reports::sender`] makes it, with a
-//! badge of the sender's own. While no `usbfat` runs the root task answers
-//! there itself, that there is no stick.
+//! capability from one stick to the next: the root task badges it with a number
+//! of the sender's own (only the test's sender yet, `usbsender.rs`). While no
+//! `usbfat` runs the root task answers there itself, that there is no stick.
+//!
+//! `usbfat` says between requests that it is alive. One that says nothing for
+//! [`SILENT_NS`], hung or at a request with no end, is ended.
 
 use nacre_blk::WRITER_BADGE;
 use nacre_report::{op, Status, SUPERVISOR_BADGE};
-use user::rights::{GRANT, RECEIVE, SEND};
+use user::rights::{GRANT, RECEIVE, SEND, SIGNAL};
 use user::spawn::{Give, STACK_PAGES};
 use user::{
     call, clock, create_endpoint, create_reply, delete, derive, destroy, domain_end, domain_info, domain_notify,
@@ -25,6 +28,11 @@ use super::super::{give, start_on_kept};
 pub(super) const CLIENTS: Clients = Clients::Saver;
 /// The badge `usbfat`'s session carries.
 pub(super) const BADGE: u64 = WRITER_BADGE;
+/// The longest `usbfat` may be at one request: what a sender is told to wait
+/// for an answer.
+const SILENT_NS: u64 = 150_000_000_000;
+/// Its bit on the drivers' notification (`usbdisk` has bit 1).
+const BIT_ALIVE: u64 = 2;
 /// `usbfat`'s budget: its image, the report it holds, and the FAT code's lists.
 const PAGES: usize = 2048;
 /// How long a `usbfat` whose driver is gone is given to answer its sender.
@@ -46,9 +54,21 @@ pub(super) struct Saver {
     budget: u64,
     /// The root task's capability on `REPORT`, not this one's to delete.
     supervisor: u64,
+    /// When it last said it was alive, and how long it may stay silent.
+    heard: u64,
+    limit: u64,
 }
 
 impl Saver {
+    /// Takes what came on the drivers' notification: whether it has now been
+    /// silent too long.
+    pub(super) fn silent(&mut self, bits: u64) -> bool {
+        if bits & BIT_ALIVE != 0 {
+            self.heard = clock();
+        }
+        clock().saturating_sub(self.heard) > self.limit
+    }
+
     pub(super) fn domain(&self) -> u64 {
         self.domain
     }
@@ -101,16 +121,31 @@ impl Reports {
 
     /// Starts a `usbfat` on `running`'s disk and tells `note` when it ends.
     /// `false`: it did not start.
-    pub(super) fn join(&mut self, boot: &Boot, running: &mut Running, note: u64, bit: u64) -> Result<bool, &'static str> {
+    pub(super) fn join(
+        &mut self,
+        boot: &Boot,
+        running: &mut Running,
+        alive: u64,
+        note: u64,
+        bit: u64,
+    ) -> Result<bool, &'static str> {
         let writer = running.take_writer();
-        let gives: [Give; 2] = [give(writer, 0, SEND | GRANT, 0), give(self.endpoint, 1, RECEIVE, 0)];
+        let gives: [Give; 3] = [
+            give(writer, 0, SEND | GRANT, 0),
+            give(self.endpoint, 1, RECEIVE, 0),
+            give(alive, 2, SIGNAL, BIT_ALIVE),
+        ];
         let started = start_on_kept(boot, "usbfat", 0, &gives, PAGES, STACK_PAGES, &mut |_| {});
         // `usbfat` has the only one now.
         delete(writer).map_err(|_| "could not delete")?;
         let Some((domain, budget)) = started else {
             return Ok(false);
         };
-        let saver = Saver { domain, budget, supervisor: self.supervisor };
+        #[cfg(not(feature = "usb-report-test"))]
+        let limit = SILENT_NS;
+        #[cfg(feature = "usb-report-test")]
+        let limit = self.harm.limit(SILENT_NS);
+        let saver = Saver { domain, budget, supervisor: self.supervisor, heard: clock(), limit };
         if domain_notify(domain, note, bit).is_err() {
             saver.stop()?;
             println!("root: usb: could not ask to be told of usbfat's end");

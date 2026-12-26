@@ -36,7 +36,7 @@ mod session;
 pub use client::{send, Refused};
 pub use inbox::{Inbox, Server};
 pub use name::{Name, MAX_NAME};
-pub use save::{choose, save, Disk, Why, MARKER, MAX_NAMES, MAX_PARTITIONS};
+pub use save::{choose, save, Disk, Why, MARKER, MAX_CLASHES, MAX_NAMES, MAX_PARTITIONS};
 pub use session::{Session, Wire};
 
 /// The most bytes of one report.
@@ -49,8 +49,9 @@ pub const IDLE_NS: u64 = 60_000_000_000;
 /// The longest a report may take, from the first `OPEN` of its badge. Opening
 /// again does not start the time again; only a `FINISH` does.
 pub const TOTAL_NS: u64 = 180_000_000_000;
-/// The most reports of one badge between two starts of the computer. Root's
-/// are not counted.
+/// The most reports of one badge that one `usbfat` takes: between two starts of
+/// it, which is each time its stick is put in or its driver started again, and
+/// not for a whole boot. Root's are not counted.
 pub const MAX_REPORTS: u32 = 16;
 /// The most of all badges together, root's aside.
 pub const MAX_ALL_REPORTS: u32 = 64;
@@ -137,9 +138,9 @@ statuses! {
     /// [`MARKER`] is on an EFI system partition only.
     BootStick = 16, "this is a boot stick: use another";
     /// Over [`TOTAL_NS`] since its first `OPEN`.
-    TooSlow = 17, "the report took too long and was given up: no more from this program until the next start";
+    TooSlow = 17, "the report took too long and was given up: no more from this program until the stick is put in again";
     /// [`MAX_REPORTS`] have been finished.
-    TooMany = 18, "no more reports are taken until the next start";
+    TooMany = 18, "no more reports are taken until the stick is taken out and put in again";
     /// The stick failed after something was written to it.
     Broken = 19, "the stick failed while being written: the report may not be on it, and it now needs a check on another computer";
     /// `FINISH` was not answered. Only a sender's own side says this.

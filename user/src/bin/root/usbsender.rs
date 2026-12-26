@@ -2,7 +2,8 @@
 //! `usb-report-test`): a second copy of the root program sends two reports,
 //! again and again until each is saved, and the root task ends `usbfat` or
 //! `usbdisk` or `xhci` in the middle of one if the boot options say so
-//! (`report-kill=usbfat`, `report-kill=usbdisk`, `report-kill=xhci`). The script compares the
+//! (`report-kill=usbfat`, `report-kill=usbdisk`, `report-kill=xhci`), or
+//! gives `usbfat` only ten seconds for a request (`report-deadline=short`). The script compares the
 //! stick's image from outside.
 
 use nacre_report::{op, send};
@@ -97,6 +98,7 @@ pub(super) struct Harm {
     finishing: u64,
     whom: Option<Whom>,
     at: u64,
+    short: bool,
 }
 
 impl Harm {
@@ -117,7 +119,16 @@ impl Harm {
         let sender = start(boot, "sender", SENDER as u64, &gives, PAGES).ok_or("the sender did not start")?;
         // It runs on; the root task's slots are few.
         delete(sender).map_err(|_| "could not delete")?;
-        Ok(Harm { finishing, whom, at: NEVER })
+        Ok(Harm { finishing, whom, at: NEVER, short: has(b"report-deadline=short") })
+    }
+
+    /// How long `usbfat` may be silent: `usual`, unless the line says.
+    pub(super) fn limit(&self, usual: u64) -> u64 {
+        if self.short {
+            10_000_000_000
+        } else {
+            usual
+        }
     }
 
     pub(super) fn wake(&self) -> u64 {

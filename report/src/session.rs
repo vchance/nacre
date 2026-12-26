@@ -22,6 +22,10 @@ pub trait Wire {
     fn unanswered(&mut self) -> bool {
         false
     }
+    /// Whether the last call was answered that the disk cannot do it.
+    fn unsupported(&self) -> bool {
+        false
+    }
 }
 
 /// What `INFO` says of the disk (`nacre_blk::info_words`).
@@ -62,6 +66,8 @@ pub struct Session<W> {
     /// A call was not answered: the buffer is not touched and nothing else is
     /// asked until another `OPEN` has been answered.
     waiting: bool,
+    /// The last flush was answered that the disk has none.
+    no_flush: bool,
 }
 
 impl<W: Wire> Session<W> {
@@ -71,7 +77,7 @@ impl<W: Wire> Session<W> {
         if !wire.open() {
             return Err("the disk session did not open");
         }
-        Ok(Session { wire, facts, changed: false, narrow: false, waiting: false })
+        Ok(Session { wire, facts, changed: false, narrow: false, waiting: false, no_flush: false })
     }
 
     /// Whether the disk is no longer the one the session began on.
@@ -124,7 +130,10 @@ impl<W: Wire> Device for Session<W> {
     }
 
     fn flush(&mut self) -> Result<(), Fault> {
-        self.call(op::FLUSH, [0; 4])
+        let asked = !(self.changed || self.waiting);
+        let flushed = self.call(op::FLUSH, [0; 4]);
+        self.no_flush = asked && flushed.is_err() && self.wire.unsupported();
+        flushed
     }
 }
 
@@ -140,6 +149,10 @@ impl<W: Wire> Disk for Session<W> {
 
     fn read_only(&self) -> bool {
         self.facts.read_only
+    }
+
+    fn cannot_flush(&self) -> bool {
+        self.no_flush
     }
 
     fn refresh(&mut self) -> Result<(), Fault> {

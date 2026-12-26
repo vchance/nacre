@@ -2462,26 +2462,40 @@ def run_usb_join(machine, name, log, timeout):
     kernel = USB_JOIN_KERNELS[kind]
     stick = os.path.join(OUT, f"usbjoin-{name}-boot.img")
     options = f"report-kill={what.removeprefix('kill-')}\n".encode() if what.startswith("kill-") else None
+    if what == "hang":
+        options = b"report-deadline=short\n"
     make_stick(kernel, stick, options=options)
     with open(kernel, "rb") as f:
         image = f.read()
     problems = [f"the kernel lacks the mark {m}" for m in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK) if m not in image]
+    # The test's hooks, which the kernel as it is must not hold.
+    for mark in (b"report-kill=", b"report-deadline="):
+        if (mark in image) != (kind == "test"):
+            problems.append(f"the {kind} kernel {'holds' if mark in image else 'lacks'} {mark}")
 
     # The sticks of this line, in the order they are first put in; `slow` ones
     # take about two seconds for a report.
     sticks = {"report": ["plain", "marked"], "refused": ["plain", "protected", "full", "marked"],
               "pull": ["plain", "slow1", "slow2", "slow3", "marked"], "kill-usbfat": ["plain", "slow1", "marked"],
               "kill-usbdisk": ["plain", "slow1", "marked"], "kill-xhci": ["plain", "slow1", "marked"],
-              "product": ["plain", "marked"]}[what]
+              "hang": ["plain", "stuck", "marked"], "product": ["plain", "marked"]}[what]
     paths = {k: os.path.join(OUT, f"usbjoin-{name}-{k}.img") for k in sticks}
     contents = {k: usb_join_stick(k if k in ("plain", "full") else "marked") for k in sticks}
     command = [a.replace(usb_file(STICK), stick) for a in machine["command"]]
+    # The stick on the port that is not named is one a report could go to.
+    paths["other"] = os.path.join(OUT, f"usbjoin-{name}-other.img")
+    contents["other"] = usb_join_stick("marked")
+    with open(paths["other"], "wb") as f:
+        f.write(contents["other"])
+    command[command.index("driver=null-co,node-name=other,size=1048576,read-zeroes=on")] = (
+        f"driver=file,filename={paths['other']},node-name=other")
     for k in sticks:
         with open(paths[k], "wb") as f:
             f.write(contents[k])
         read_only = ",read-only=on" if k == "protected" else ""
-        if k.startswith("slow"):
-            command += ["-object", f"throttle-group,id=group-{k},x-bps-write=65536",
+        if k.startswith("slow") or k == "stuck":
+            rate = 4096 if k == "stuck" else 65536
+            command += ["-object", f"throttle-group,id=group-{k},x-bps-write={rate}",
                         "-blockdev", f"driver=file,filename={paths[k]},node-name=file-{k}",
                         "-blockdev", f"driver=throttle,node-name={k},throttle-group=group-{k},file=file-{k}"]
         else:
@@ -2509,7 +2523,7 @@ def run_usb_join(machine, name, log, timeout):
                     if got:
                         return got
                     text = said()
-                    stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk|sender): WRONG.*$", text, re.MULTILINE)
+                    stop = PANIC.search(text) or re.search(r"^(root|xhci|usbdisk|usbfat|sender): WRONG.*$", text, re.MULTILINE)
                     if stop or process.poll() is not None or time.monotonic() > deadline:
                         raise OSError(f"no {what_for} ({stop.group(0) if stop else 'ended or out of time'})")
                     time.sleep(0.01)
@@ -2540,6 +2554,12 @@ def run_usb_join(machine, name, log, timeout):
                 mark = len(said())
                 monitor.command(f"device_add usb-storage,id=s{count},drive={k},bus=usb.0,port=2")
                 return mark
+
+            def nothing_new(k):
+                """Whether the stick of `k` holds only the files it was made with."""
+                with open(paths[k], "rb") as f:
+                    held = f.read()
+                return set(usb_read(usb_parts(held)[1])[0]) == set(usb_read(usb_parts(contents[k])[1])[0])
 
             def exchange(k):
                 """Another stick in the port, once its `usbfat` runs."""
@@ -2584,7 +2604,15 @@ def run_usb_join(machine, name, log, timeout):
                     pulled.add(k)
                     at = len(said())
                     unplug()
-                    _, at = outcome(at)
+                    why, at = outcome(at)
+                    # Pulled in the middle of the writes, it is said to need a
+                    # check; "not on it" only of a stick that does not hold it.
+                    if ready is not None and not (why or "").startswith("the stick failed while being written"):
+                        problems.append(f"{k}: pulled while written, the sender was told: {why}")
+                    if ready is None and (why is None or "while being written" in why):
+                        problems.append(f"{k}: pulled before anything was written, the sender was told: {why}")
+                    if why is not None and ("not on it" in why or ready is None) and not nothing_new(k):
+                        problems.append(f"{k}: the sender was told '{why}', and there is a new file")
                     # Put back: the report is sent again, and saved or refused.
                     mark = plug(k)
                     until(USB_JOIN_READY, mark)
@@ -2594,14 +2622,21 @@ def run_usb_join(machine, name, log, timeout):
                         problems.append(f"{k}: pulled before anything was written, and then: {found.group(0)}")
                 exchange("marked")
                 until(r"^sender: done$")
-            elif what.startswith("kill-"):
-                mark = exchange("slow1")
-                pulled.add("slow1")
-                until(f"^root: usb: test: ending {what.removeprefix('kill-')}$", mark)
+            elif what.startswith("kill-") or what == "hang":
+                first = "stuck" if what == "hang" else "slow1"
+                mark = exchange(first)
+                pulled.add(first)
+                if what == "hang":
+                    until(r"^root: usb: port 2: usbfat did not finish in time$", mark)
+                else:
+                    until(f"^root: usb: test: ending {what.removeprefix('kill-')}$", mark)
+                if what != "kill-xhci":
+                    which = "the stick's driver" if what == "kill-usbdisk" else "usbfat"
+                    until(f"^root: usb: port 2: {which} ended$", mark)
                 why, at = outcome(mark)
                 # Its driver gone, `usbfat` still answers; itself gone, the
                 # sender's library has to.
-                expected = "no answer" if what == "kill-usbfat" else "the stick failed"
+                expected = "no answer" if what in ("kill-usbfat", "hang") else "the stick failed while being written"
                 if why is None or not why.startswith(expected):
                     problems.append(f"the sender of the report that was cut was told: {why}")
                 until(r"^root: usb: port 2: the stick is served", at)
@@ -6226,7 +6261,9 @@ def main():
                   usb_join_machine("x86-usb-join-kill-usbfat", "kill-usbfat", "usbfat ended while it writes"),
                   usb_join_machine("x86-usb-join-kill-usbdisk", "kill-usbdisk", "usbdisk ended while a report is written"),
                   usb_join_machine("x86-usb-join-kill-xhci", "kill-xhci", "xhci ended while a report is written"),
-                  usb_join_machine("x86-usb-join-product", "product", "the kernel as it is: a stick served and left alone")]
+                  usb_join_machine("x86-usb-join-hang", "hang", "a usbfat that does not finish is ended"),
+                  usb_join_machine("x86-usb-join-product", "product",
+                                   "the kernel as it is: usbfat starts for each stick, and with no sender nothing is written")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

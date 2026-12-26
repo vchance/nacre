@@ -11,6 +11,10 @@ pub(super) const BADGE: u64 = nacre_blk::CLIENT_BADGE;
 pub(super) enum Saver {}
 
 impl Saver {
+    pub(super) fn silent(&mut self, _: u64) -> bool {
+        match *self {}
+    }
+
     pub(super) fn domain(&self) -> u64 {
         match *self {}
     }
@@ -31,7 +35,7 @@ impl Reports {
         Ok(None)
     }
 
-    pub(super) fn join(&mut self, _: &Boot, _: &mut Running, _: u64, _: u64) -> Result<bool, &'static str> {
+    pub(super) fn join(&mut self, _: &Boot, _: &mut Running, _: u64, _: u64, _: u64) -> Result<bool, &'static str> {
         match *self {}
     }
 

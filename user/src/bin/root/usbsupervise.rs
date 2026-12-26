@@ -439,7 +439,9 @@ impl Held<'_> {
                         if gone {
                             disk::left(xhci, running)?;
                         } else {
-                            println!("root: usb: port {}: the stick's driver ended", disk::DISK_PORT);
+                            // Ending either ends both: which it was.
+                            let which = if ended(running.domain) { "the stick's driver" } else { "usbfat" };
+                            println!("root: usb: port {}: {which} ended", disk::DISK_PORT);
                             disk::end(xhci, running)?;
                         }
                         // Reset or taken out, it is one failure of its stick,
@@ -478,7 +480,8 @@ impl Held<'_> {
                 if before.is_none() {
                     xhci.call(STATS, 0)?;
                 }
-                let spoke = wait_until(self.alive, 0, clock()).is_ok_and(|bits| bits != 0);
+                let bits = wait_until(self.alive, 0, clock()).unwrap_or(0);
+                let spoke = bits & 1 != 0;
                 missed = match disk {
                     Disk::Running(_) if !spoke => missed + 1,
                     _ => 0,
@@ -490,6 +493,14 @@ impl Held<'_> {
                     self.failed_at.get_or_insert(clock());
                     let _ = domain_end(running.domain);
                     missed = 0;
+                }
+                if let Disk::Running(running) = disk
+                    && let Some(saver) = &mut running.saver
+                    && saver.silent(bits)
+                {
+                    println!("root: usb: port {}: usbfat did not finish in time", disk::DISK_PORT);
+                    self.failed_at.get_or_insert(clock());
+                    let _ = domain_end(saver.domain());
                 }
             }
             if let Some(stick) = stick
@@ -544,7 +555,7 @@ impl Held<'_> {
                     disk::Polled::Pending(starting) => *disk = Disk::Starting(starting),
                     disk::Polled::Ready(mut running) => {
                         if let Some(reports) = &mut self.reports
-                            && !reports.join(self.boot, &mut running, note, BIT_DISK)?
+                            && !reports.join(self.boot, &mut running, self.alive, note, BIT_DISK)?
                         {
                             disk::end(xhci, running)?;
                             bind_at = self.disk_failed(xhci)?;
