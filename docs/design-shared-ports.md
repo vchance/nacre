@@ -32,9 +32,11 @@ Line counts of future code are estimates.
 - **No change of the ABI.** `shared-groups=off` gives today's answers.
 - **On the laptop** one more device may be handed out, the card reader. Nacre has
   no driver for it.
-- **On other PCs** the gain is Intel chipsets of the 300 series and later. The 100
-  and 200 series need a small addition, which *also repairs a fault of today's rule*
-  (3.4). **AMD gains nothing yet**: the kernel does not drive AMD's IOMMU, and most
+- **On other PCs** the gain behind shared ports **begins at Intel's 500 series**. The
+  100 to 400 series and the 6th and 7th generation mobile parts do not offer Upstream
+  Forwarding (capability `0x0f`), which row 5 of 4.1 asks for. The 100 and 200 series
+  need a small addition all the same, which *repairs a fault of today's rule* for their
+  lone ports (3.4). **AMD gains nothing yet**: the kernel does not drive AMD's IOMMU, and most
   devices of such boards are behind a switch, which stays refused.
 
 ## 2. The danger
@@ -105,6 +107,10 @@ Two things follow.
 - A hostile *device* may forge completions, or send vendor messages, to a peer. ACS
   stops neither [1]. The peer would have to be waiting for that very answer.
 - Shared bandwidth, a hung block that takes all ports with it, timing.
+- **I/O requests are not redirected.** ACS redirects memory requests, not I/O requests,
+  so a redirecting port may still pass a device's I/O request to the I/O window of a
+  sibling **(from memory)**. A hostile driver cannot make a device send one; a hostile
+  device could.
 
 ### 2.4 What today's rule asks of a lone port
 
@@ -268,6 +274,10 @@ anything is out by the strong case, a weak endpoint of that device answers `HELD
 
 "Auto": nobody has to name anything.
 
+"Has ACS" here is all five bits of row 5. Intel documents Upstream Forwarding as not
+supported on the 100 to 400 series and the 6th and 7th generation mobile parts
+(capability `0x0f`), so their shared ports count as without it.
+
 | Case | Answer | Auto | Lost | Reason seen |
 |---|---|---|---|---|
 | Every port has ACS and takes it | **out**, several at once | yes | nothing | |
@@ -323,8 +333,8 @@ From memory unless cited. No such machine was tried.
 
 | Machine | Typical ports | Then |
 |---|---|---|
-| Intel desktop, 300 series and later | Wired port, Wi-Fi, M.2 drives on `1b.x`, `1c.x`, `1d.x` | **Out, together**, unless the slot is hot-plug capable. A wired port *inside* the chipset (`1f.6`) stays refused |
-| Intel desktop, 100, 200 series | the same | The same, after P2 |
+| Intel desktop, 500 series and later | Wired port, Wi-Fi, M.2 drives on `1b.x`, `1c.x`, `1d.x` | **Out, together**, unless the slot is hot-plug capable. A wired port *inside* the chipset (`1f.6`) stays refused |
+| Intel desktop, 100 to 400 series | the same | Shared ports **refused**: no Upstream Forwarding. Lone ports of the 100 and 200 series work, after P2 |
 | Intel desktop, 5 to 9 series | network on `1c.x`; the disk on the chipset's own SATA | P3: one device, if its neighbours may be held off |
 | Intel processor ports `00:01.0` to `.2` | graphics, sometimes a drive; the others often hidden | Hidden ones do not answer: as today. If two are there and lack ACS: refused, since display may not be held off |
 | 12th generation and later | `00:01.0`, `00:06.0`, each its own device | As today |
@@ -400,14 +410,8 @@ For the kernel:
 
 - **One `Device` for each port device** with an endpoint behind one of its ports, read
   at boot after the walk (`Device::read` writes nothing). At most 16. Beyond that, pass
-  none: today's answers.
-- **One lock for each.** A claim or attach of anything behind any of its ports holds it
-  from the first read to the last: a claim writes sibling ports and reads all of them.
-  The `Port` facts inside the `Device` are the only ones used for these ports;
-  `rule::prepare` must not be called for them.
-- **A claim** where `ports::verdict` says `Out` is `ports::claim`; an attach is
-  `ports::attach`. `Refusal::Changed` is `GROUP_CHANGED`: detach every function attached
-  behind any port of that device. `weaker` is `WEAKER`.
+  none: today's answers. The `Port` facts inside it are the only ones used for these
+  ports.
 - **A claim that closes a sibling must not cut off a function in use there.** The table
   ensures it for what drivers hold: nothing behind a port that would be closed is ever
   handed out, by this rule or by today's, and a trusted device cannot be behind a shared
@@ -422,6 +426,28 @@ For the kernel:
   visits today's buses, then the shared cards', then these.
 - The lines of 6.4, and the line of decision 2 for a lone port without ACS, are the
   kernel's to print.
+
+Eight points from the review:
+
+1. **No context table for the bus gives `NOT_DRIVEN` before the claim**, as
+   `State::verdict` does today: `Out` for such a bus is turned into the refusal, and
+   `ports::claim` is not called, so no port is written for it.
+2. **One path decides** among today's rule, `share` and `ports` for a function. A
+   function never holds a group claim and a port claim at once.
+3. **Everything under one hold of `STATE`**, the reads and writes of configuration space
+   too. No lock for each port device: a claim writes sibling ports and reads all of them,
+   and nothing may come between.
+4. **`Changed` detaches every function behind any port of the device**, with the flush
+   finished before the lock is let go. It is `GROUP_CHANGED`. **`PortRefused` leaves
+   nothing attached behind that port.**
+5. **`rule::prepare` and `port_unchanged` never run for these ports.** `ports::claim`
+   and `ports::attach` take their place.
+6. **`mark`, `prepare`, claim and attach branch on the same answer**, and the claim
+   comes before `measure_bars`.
+7. **Sleep and resume** are a later matter: the ports' settings would be lost and have
+   to be made and checked again before any driver runs.
+8. **The hardware report prints each port's ACS words and slot bit**, for every function
+   of a port device.
 
 ## 7. Tests
 
@@ -491,7 +517,7 @@ Sizes are code + tests, in lines. P1 needs the kernel part of G2 merged.
 
 | Stage | What | Size | Useful by itself because |
 |---|---|---|---|
-| **P1** | The strong case: rule, kernel, fuzz target, QEMU lines, printed lines, the hardware report's port devices (ACS words, the dword after, BARs, slot) | 330 + 600 | The safest, and the largest gain: Intel 300 series and later, several devices at once, no loss. The laptop can show it |
+| **P1** | The strong case: rule, kernel, fuzz target, QEMU lines, printed lines, the hardware report's port devices (ACS words, the dword after, BARs, slot) | 330 + 600 | The safest, and the largest gain: Intel 500 series and later, several devices at once, no loss. The laptop can show it |
 | **P2** | The 100, 200 series layout of ACS, by the device IDs of Intel's datasheets, for lone and shared ports | 50 + 90 | Repairs 3.4 |
 | **P3** | The weak case, W1 and W2 | 160 + 300 | Older Intel machines |
 | **P4** | The inert host bridge as a sibling | 30 + 60 | Only with an AMD IOMMU driver. Not before |
