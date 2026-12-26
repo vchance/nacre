@@ -1162,6 +1162,9 @@ serve. A thread of its own is due once sticks and the shell share a kernel.
 - **The laptop** is a stage of its own (10.2), after U8 and after G0 to G3 of the other note: about 200 + 100
   lines, and the owner's time at the machine.
 - Left by U4 for later: only the first confined controller is taken (the laptop's stage).
+Since stage 3 of `docs/design-one-kernel.md` the kernel is `full`, not `shell-usb`: the
+keyboard is beside the disk and the network, and a second copy of the root task's program
+supervises it, started before the disk.
 
 ## 13. Decisions for the owner
 

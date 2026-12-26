@@ -207,6 +207,9 @@ pub mod shell {
     /// (`docs/design-shell-net.md`).
     pub const NETWORK: u64 = 3;
     pub const WITH_NETWORK: u64 = 2;
+    /// The kernel carries the USB supervisor, whose programs take domains of
+    /// their own: the shell runs fewer.
+    pub const WITH_USB: u64 = 4;
     /// Where a program the shell runs finds the console it was lent.
     pub const LENT_CONSOLE: u64 = 0;
 }
@@ -285,6 +288,18 @@ pub mod usb {
     /// Signals the same notification as [`CHANGED`], with [`BIT_STUCK`]: the
     /// controller did not halt.
     pub const GIVE_UP: u64 = 5;
+
+    /// In the kernel `full` the root task's program, started again, claims
+    /// nothing and supervises `xhci` and its class drivers: this value in the
+    /// argument's low byte says so (the network's supervisor has
+    /// [`super::net::SUPERVISOR`]), and the BAR's size in pages is above
+    /// [`SUPERVISOR_PAGES_SHIFT`]. It is given the function, the BAR and the
+    /// console's capability for `KEYS` in these slots.
+    pub const SUPERVISOR: u64 = 2;
+    pub const SUPERVISOR_PAGES_SHIFT: u32 = 8;
+    pub const SUPERVISOR_FUNCTION: u64 = 1;
+    pub const SUPERVISOR_BAR: u64 = 2;
+    pub const SUPERVISOR_KEYS: u64 = 3;
 
     /// The argument is the BAR's size in pages, below this bit; this bit, in
     /// the kernel `usb-restart-test` alone, makes the driver take the

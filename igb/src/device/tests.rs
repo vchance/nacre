@@ -390,7 +390,9 @@ fn a_kernel_with_both_drivers_runs_the_one_whose_card_is_there() {
     let virtio = (nacre_virtio::VENDOR, nacre_virtio::net::DEVICE_MODERN);
     let transitional = (nacre_virtio::VENDOR, nacre_virtio::net::DEVICE_TRANSITIONAL);
     let (igb, blank, other) = ((VENDOR, DEVICE_I210), (VENDOR, DEVICE_I210_BLANK), (VENDOR, 0x100e));
-    let pick = |functions: &[(u16, u16)]| driver_for(functions.iter().copied());
+    let pick = |functions: &[(u16, u16)]| driver_for(functions.iter().map(|&(v, d)| (v, d, true)));
+    // With whether each may be handed out.
+    let of = |functions: &[((u16, u16), bool)]| driver_for(functions.iter().map(|&((v, d), may)| (v, d, may)));
     assert_eq!(pick(&[]), "vnet");
     assert_eq!(pick(&[other]), "vnet");
     assert_eq!(pick(&[other, igb]), "igb");
@@ -403,4 +405,12 @@ fn a_kernel_with_both_drivers_runs_the_one_whose_card_is_there() {
     // One that `vnet` refuses does not keep a card `igb` serves out.
     assert_eq!(pick(&[transitional, igb]), "igb");
     assert_eq!(pick(&[transitional]), "vnet");
+    // Nor does one that may not be handed out, whichever it is.
+    assert_eq!(of(&[(virtio, false), (igb, true)]), "igb");
+    assert_eq!(of(&[(igb, false), (virtio, true)]), "vnet");
+    assert_eq!(of(&[(virtio, true), (igb, false)]), "vnet");
+    // With none that may, the claim of the card that is there refuses it.
+    assert_eq!(of(&[(virtio, false)]), "vnet");
+    assert_eq!(of(&[(igb, false), (other, true)]), "igb");
+    assert_eq!(of(&[(virtio, false), (igb, false)]), "vnet");
 }

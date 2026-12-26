@@ -134,6 +134,19 @@ fn start_on_kept(
     stack_pages: u64,
     ready: &mut dyn FnMut(u64),
 ) -> Option<(u64, u64)> {
+    start_image_kept(boot.image(name), name, argument, capabilities, pages, stack_pages, ready)
+}
+
+/// As [`start_on_kept`], for a program whose image has another name.
+fn start_image_kept(
+    image: &[u8],
+    name: &str,
+    argument: u64,
+    capabilities: &[Give],
+    pages: usize,
+    stack_pages: u64,
+    ready: &mut dyn FnMut(u64),
+) -> Option<(u64, u64)> {
     let budget = match split(BUDGET, pages) {
         Ok(slot) => slot,
         Err(error) => {
@@ -145,7 +158,7 @@ fn start_on_kept(
     gives[..capabilities.len()].copy_from_slice(capabilities);
     let program = Program {
         name,
-        image: boot.image(name),
+        image,
         argument,
         capabilities: &gives[..capabilities.len() + 1],
     };
@@ -867,6 +880,9 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
         argument |= user::link::shell::WITH_NETWORK;
         count += 1;
     }
+    if terminal.usb {
+        argument |= user::link::shell::WITH_USB;
+    }
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
@@ -893,6 +909,8 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
 struct Terminal {
     console: u64,
     network: Option<u64>,
+    /// The kernel carries the USB supervisor.
+    usb: bool,
 }
 
 /// Starts the network of a `shell-net` kernel: its root grant, which outlives
@@ -906,8 +924,65 @@ fn start_network(boot: &Boot) -> Result<u64, &'static str> {
     if started.is_err() {
         delete(grant).map_err(|_| "could not delete")?;
     }
-    forget_images(boot, &[network_driver(boot), "net", "netroot"])?;
+    forget_images(boot, &[network_driver(boot), "net"])?;
     started.map(|()| grant)
+}
+
+/// Claims the USB controller and starts this program once more to supervise it
+/// (`docs/design-one-kernel.md` 2). The supervisor is given the function and
+/// its BAR, the capability that types, the images of its programs and the boot
+/// options, and no device control. The root task keeps nothing of USB. Of the
+/// boot options it reads `usb=off` alone: a controller that is to be left
+/// alone must not be claimed.
+#[cfg(not(feature = "usb-report"))]
+fn start_usb(boot: &Boot, keys: u64) -> Result<(), &'static str> {
+    use user::link::usb as wire;
+    if usb::off(boot) {
+        return Ok(());
+    }
+    let (function, memory, pages) = usb::claim(CONTROL_SLOT as u64)?;
+    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 7];
+    gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
+    gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
+    gives[3] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
+    let mut count = 4;
+    // There is no options image where the boot volume has no options file.
+    for (name, slot) in boot.entries() {
+        if ["xhci", "usbkbd", "options"].contains(&name) {
+            gives[count] = give(slot, slot, READ, 0);
+            count += 1;
+        }
+    }
+    let argument = wire::SUPERVISOR | (pages as u64) << wire::SUPERVISOR_PAGES_SHIFT;
+    // The root task's program is in the image named for the network's supervisor.
+    let program = boot.image("netroot");
+    let started = start_image_kept(program, "usbroot", argument, &gives[..count], USBROOT_PAGES, DEEP_STACK_PAGES, &mut |_| {});
+    for held in [function, memory] {
+        delete(held).map_err(|_| "could not delete")?;
+    }
+    let (child, budget) = started.ok_or("the USB supervisor did not start")?;
+    for held in [child, budget] {
+        delete(held).map_err(|_| "could not delete")?;
+    }
+    Ok(())
+}
+
+/// Its own memory (1,024 pages), `xhci`'s budget (2,560), `usbkbd`'s (256) and
+/// as much again to spare.
+#[cfg(not(feature = "usb-report"))]
+const USBROOT_PAGES: usize = 4096;
+
+/// This program as the USB supervisor: until USB is given up.
+#[cfg(not(feature = "usb-report"))]
+fn usb_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
+    use user::link::usb as wire;
+    usb::serve(
+        boot,
+        wire::SUPERVISOR_FUNCTION,
+        wire::SUPERVISOR_BAR,
+        (argument >> wire::SUPERVISOR_PAGES_SHIFT) as usize,
+        Some(wire::SUPERVISOR_KEYS),
+    )
 }
 
 /// Deletes the capabilities to images that are not started again, which unmaps
@@ -927,11 +1002,11 @@ fn choose_network_driver(boot: &Boot) -> Result<(), &'static str> {
     if boot.image("vnet").is_empty() || boot.image("igb").is_empty() {
         return Ok(());
     }
-    let mut index = 0;
-    let functions = core::iter::from_fn(|| {
+    use abi::dma::quality::{CONFINED, TRUSTED};
+    let functions = (0..).map_while(|index| {
         let function = user::pci_info(CONTROL_SLOT as u64, index, 0).ok().flatten()?;
-        index += 1;
-        Some((function.vendor, function.device))
+        let may = function.quality & TRUSTED == 0 && function.quality & CONFINED != 0;
+        Some((function.vendor, function.device, may))
     });
     let other = if nacre_igb::device::driver_for(functions) == "vnet" { "igb" } else { "vnet" };
     forget_images(boot, &[other])
@@ -948,8 +1023,8 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     choose_network_driver(boot)?;
     let console = start_console(boot)?;
     forget_images(boot, &["console"])?;
-    // A kernel with the USB keyboard's driver: the capability that may send the
-    // console `KEYS` is made before the shell gets the console.
+    // A kernel with the USB keyboard's driver (`full`): the capability that may
+    // send the console `KEYS` is made before the shell gets the console.
     let keys = if boot.image("usbkbd").is_empty() {
         None
     } else {
@@ -968,7 +1043,19 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     for slot in [ENTROPY_SLOT, CLOCK_SLOT] {
         delete(slot as u64).map_err(|_| "could not delete")?;
     }
-    let terminal = Cell::new(Some(Terminal { console, network }));
+    // Before the disk, which may take long to be given up.
+    let usb = keys.is_some();
+    #[cfg(not(feature = "usb-report"))]
+    if let Some(keys) = keys {
+        if let Err(what) = start_usb(boot, keys) {
+            println!("root: no USB: {what}");
+        }
+        delete(keys).map_err(|_| "could not delete")?;
+        forget_images(boot, &["xhci", "usbkbd", "options"])?;
+    }
+    // Both supervisors are this program's image.
+    forget_images(boot, &["netroot"])?;
+    let terminal = Cell::new(Some(Terminal { console, network, usb }));
     if !boot.image("block").is_empty()
         && let Err(what) = virtio(boot, &terminal)
     {
@@ -977,15 +1064,6 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     if let Some(terminal) = terminal.take() {
         println!("root: no file system; the shell starts without one");
         start_shell(boot, terminal, None)?;
-    }
-    // Only a kernel with no disk has it: this program's only work from here.
-    if keys.is_some() {
-        // The shell and its programs have theirs; the slots are needed here.
-        forget_images(boot, &["hog", "clock", "heap", "spinner"])?;
-        if let Err(what) = usb::run(boot, CONTROL_SLOT as u64, keys) {
-            println!("root: WRONG, usb: {what}");
-        }
-        println!("root: no USB keyboard from here on");
     }
     Ok(())
 }
@@ -1506,14 +1584,21 @@ fn network(boot: &Boot, shell: Option<u64>) -> Result<(), &'static str> {
     use user::link::vnet::NO_ISR;
     let control = CONTROL_SLOT as u64;
     let mut index = 0;
+    // A transitional card listed before one `vnet` takes does not keep it out.
+    let mut transitional = false;
     let function = loop {
         let Some(function) = user::pci_info(control, index, 0).map_err(|_| "no device control")? else {
-            return Err("no virtio-net function");
+            return Err(match transitional {
+                true => "virtio-net is transitional (0x1000); refused before the claim",
+                false => "no virtio-net function",
+            });
         };
         match is_net(function.vendor, function.device) {
             Ok(()) => break function,
-            Err(Refuse::Transitional) => return Err("virtio-net is transitional (0x1000); refused before the claim"),
-            Err(_) => index += 1,
+            Err(refused) => {
+                transitional |= matches!(refused, Refuse::Transitional);
+                index += 1;
+            }
         }
     };
     let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
@@ -1926,6 +2011,18 @@ fn main(argument: usize) {
         }
         return;
     }
+    #[cfg(not(feature = "usb-report"))]
+    if argument as u64 & 0xff == user::link::usb::SUPERVISOR {
+        use user::link::usb as wire;
+        for slot in [wire::SUPERVISOR_FUNCTION, wire::SUPERVISOR_BAR, wire::SUPERVISOR_KEYS] {
+            user::slots::reserve(slot);
+        }
+        if let Err(what) = usb_supervisor(&boot, argument as u64) {
+            println!("root: WRONG, usb: {what}");
+        }
+        println!("root: no USB from here on");
+        return;
+    }
     // The kernel filled these, and the library cannot know of it
     // (`Boot::read` reserves the information's and the images').
     for slot in [CONTROL_SLOT, ENTROPY_SLOT, CLOCK_SLOT] {
@@ -1951,7 +2048,7 @@ fn main(argument: usize) {
     }
     // A kernel built with the `usb` feature carries `xhci` alone.
     if !boot.image("xhci").is_empty() {
-        if let Err(what) = usb::run(&boot, CONTROL_SLOT as u64, None) {
+        if let Err(what) = usb::run(&boot, CONTROL_SLOT as u64) {
             println!("root: WRONG, usb: {what}");
         }
         return;
