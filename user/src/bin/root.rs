@@ -883,10 +883,15 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
     if terminal.usb {
         argument |= user::link::shell::WITH_USB;
     }
+    if let Some(stick) = terminal.stick {
+        capabilities[count] = give(stick, user::stick::wiring::SHELL, SEND | GRANT, 0);
+        argument |= user::link::shell::WITH_STICK;
+        count += 1;
+    }
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "options"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "options"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
@@ -895,7 +900,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
     // Its commands on files and the network go deeper than most programs do.
     let shell = start_on(boot, "shell", argument, &capabilities[..count], SHELL_PAGES, DEEP_STACK_PAGES, &mut |_| {})
         .ok_or("no shell")?;
-    for held in [Some(terminal.console), terminal.network].into_iter().flatten() {
+    for held in [Some(terminal.console), terminal.network, terminal.stick].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
     }
     forget_images(boot, &["shell", "demo", "crash"])?;
@@ -911,6 +916,8 @@ struct Terminal {
     network: Option<u64>,
     /// The kernel carries the USB supervisor.
     usb: bool,
+    /// The capability to call the stick endpoint, if USB was started.
+    stick: Option<u64>,
 }
 
 /// Starts the network of a `shell-net` kernel: its root grant, which outlives
@@ -933,18 +940,22 @@ fn start_network(boot: &Boot) -> Result<u64, &'static str> {
 /// its BAR, the capability that types, the images of its programs and the boot
 /// options, and no device control. The root task keeps nothing of USB. Of the
 /// boot options it reads `usb=off` alone: a controller that is to be left
-/// alone must not be claimed.
+/// alone must not be claimed. Returns the shell's capability to call the stick
+/// endpoint, which the supervisor receives on.
 #[cfg(not(feature = "usb-report"))]
-fn start_usb(boot: &Boot, keys: u64) -> Result<(), &'static str> {
+fn start_usb(boot: &Boot, keys: u64) -> Result<Option<u64>, &'static str> {
     use user::link::usb as wire;
     if usb::off(boot) {
-        return Ok(());
+        return Ok(None);
     }
     let (function, memory, pages) = usb::claim(CONTROL_SLOT as u64)?;
-    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 7];
+    let endpoint = create_endpoint(BUDGET).map_err(|_| "no stick endpoint")?;
+    let stick = derive(endpoint, SEND | GRANT, 0).map_err(|_| "no capability to call for the stick")?;
+    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 10];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
     gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
-    let mut count = 3;
+    gives[3] = give(endpoint, wire::SUPERVISOR_STICK, user::rights::RECEIVE, 0);
+    let mut count = 4;
     // What types at the shell is given only where a keyboard is named.
     if usb::keyboard_named(boot) {
         gives[count] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
@@ -952,7 +963,7 @@ fn start_usb(boot: &Boot, keys: u64) -> Result<(), &'static str> {
     }
     // There is no options image where the boot volume has no options file.
     for (name, slot) in boot.entries() {
-        if ["xhci", "usbkbd", "options"].contains(&name) {
+        if ["xhci", "usbkbd", "usbdisk", "usbread", "options"].contains(&name) {
             gives[count] = give(slot, slot, READ, 0);
             count += 1;
         }
@@ -961,20 +972,23 @@ fn start_usb(boot: &Boot, keys: u64) -> Result<(), &'static str> {
     // The root task's program is in the image named for the network's supervisor.
     let program = boot.image("netroot");
     let started = start_image_kept(program, "usbroot", argument, &gives[..count], USBROOT_PAGES, DEEP_STACK_PAGES, &mut |_| {});
-    for held in [function, memory] {
+    for held in [function, memory, endpoint] {
         delete(held).map_err(|_| "could not delete")?;
     }
-    let (child, budget) = started.ok_or("the USB supervisor did not start")?;
+    let Some((child, budget)) = started else {
+        delete(stick).map_err(|_| "could not delete")?;
+        return Err("the USB supervisor did not start");
+    };
     for held in [child, budget] {
         delete(held).map_err(|_| "could not delete")?;
     }
-    Ok(())
+    Ok(Some(stick))
 }
 
-/// Its own memory (1,024 pages), `xhci`'s budget (2,560), `usbkbd`'s (256) and
-/// as much again to spare.
+/// Its own memory (1,024 pages), `xhci`'s budget (2,560), `usbkbd`'s (256),
+/// `usbdisk`'s and `usbread`'s (1,024 each) and 256 to spare.
 #[cfg(not(feature = "usb-report"))]
-const USBROOT_PAGES: usize = 4096;
+const USBROOT_PAGES: usize = 6144;
 
 /// This program as the USB supervisor: until USB is given up.
 #[cfg(not(feature = "usb-report"))]
@@ -1058,17 +1072,20 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     }
     // Before the disk, which may take long to be given up.
     let usb = keys.is_some();
+    #[cfg_attr(feature = "usb-report", allow(unused_mut))]
+    let mut stick = None;
     #[cfg(not(feature = "usb-report"))]
     if let Some(keys) = keys {
-        if let Err(what) = start_usb(boot, keys) {
-            println!("root: no USB: {what}");
+        match start_usb(boot, keys) {
+            Ok(grant) => stick = grant,
+            Err(what) => println!("root: no USB: {what}"),
         }
         delete(keys).map_err(|_| "could not delete")?;
-        forget_images(boot, &["xhci", "usbkbd", "options"])?;
+        forget_images(boot, &["xhci", "usbkbd", "usbdisk", "usbread", "options"])?;
     }
     // Both supervisors are this program's image.
     forget_images(boot, &["netroot"])?;
-    let terminal = Cell::new(Some(Terminal { console, network, usb }));
+    let terminal = Cell::new(Some(Terminal { console, network, usb, stick }));
     if !boot.image("block").is_empty()
         && let Err(what) = virtio(boot, &terminal)
     {
@@ -2046,7 +2063,7 @@ fn main(argument: usize) {
     #[cfg(not(feature = "usb-report"))]
     if argument as u64 & 0xff == user::link::usb::SUPERVISOR {
         use user::link::usb as wire;
-        for slot in [wire::SUPERVISOR_FUNCTION, wire::SUPERVISOR_BAR] {
+        for slot in [wire::SUPERVISOR_FUNCTION, wire::SUPERVISOR_BAR, wire::SUPERVISOR_STICK] {
             user::slots::reserve(slot);
         }
         // Looked at before anything is made that could take the empty slot.

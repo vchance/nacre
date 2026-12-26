@@ -11,8 +11,9 @@
 //! held.
 
 use console::protocol::{Chunk, Reply, Request};
-use nacre_supervise::usbstick::{Next, Stick};
+use nacre_supervise::usbstick::{Faults, Next, Stick};
 use nacre_usb::hid::RESET;
+use super::disk::Made;
 use user::link::usb::{
     disk::{AGAIN, READY},
     doorbell_bit, keyboard, verdict, At, Record, AGAIN as BIND_AGAIN, BIND, FULL, GONE, OK, PORT_OFF, SESSIONS, UNBIND,
@@ -66,6 +67,9 @@ pub(super) struct KeyboardPort {
     /// What counts as a failure and when the record is clean again: the rule
     /// of the stick's port (`nacre_supervise::usbstick`).
     record: Stick,
+    /// The controller's DMA faults while this keyboard typed, of this
+    /// connection.
+    faults: Faults,
     /// The connection the driver that serves or starts was bound on, and
     /// whether this instance of `xhci` has had one.
     connection: u32,
@@ -92,6 +96,7 @@ impl KeyboardPort {
             port,
             console,
             record: Stick::new().ok_or("no policy")?,
+            faults: Faults::default(),
             connection: 0,
             typed: false,
             running: None,
@@ -127,7 +132,7 @@ impl KeyboardPort {
     /// be turned off for it.
     pub(super) fn faulted(&mut self) -> bool {
         self.typed && {
-            let next = self.record.faulted(clock());
+            let next = self.record.faulted(clock(), &mut self.faults);
             self.counted(next)
         }
     }
@@ -159,6 +164,11 @@ impl KeyboardPort {
             .find(|r| r.place() == self.port && r.verdict == verdict::KEYBOARD)
     }
 
+    /// Whether no keyboard is bound and none is in the list to be.
+    pub(super) fn awaited(&self, records: &[[u64; 4]]) -> bool {
+        self.running.is_none() && self.wanted(records).is_none()
+    }
+
     /// When [`KeyboardPort::tick`] is next to be called. `may_start`: no other
     /// driver is being started.
     pub(super) fn deadline(&self, records: &[[u64; 4]], may_start: bool) -> u64 {
@@ -186,6 +196,7 @@ impl KeyboardPort {
             && self.record.listed(record.connection)
         {
             (self.failed_at, self.bind_at, self.again) = (None, 0, AGAIN_NS);
+            self.faults = Faults::default();
         }
         if self.running.is_none() {
             if let Some(record) = self.wanted(records)
@@ -327,6 +338,7 @@ impl KeyboardPort {
             At(self.port)
         );
         self.failed_at = None;
+        self.faults = Faults::default();
         true
     }
 
@@ -372,9 +384,19 @@ impl KeyboardPort {
                 return self.failed(xhci);
             }
         };
-        let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
-        let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
-        let doorbell = derive(xhci.bell, SIGNAL, doorbell_bit(place)).map_err(|_| "no doorbell")?;
+        let mut made = Made::default();
+        let channels = (|| {
+            let report = made.keep(create_endpoint(BUDGET))?;
+            let session = made.keep(derive(xhci.service, SEND | GRANT, badge))?;
+            let doorbell = made.keep(derive(xhci.bell, SIGNAL, doorbell_bit(place)))?;
+            Some((report, session, doorbell))
+        })();
+        let Some((report, session, doorbell)) = channels else {
+            made.delete()?;
+            self.unbind(xhci, badge)?;
+            println!("root: usb: port {}: no capability for usbkbd could be made", At(self.port));
+            return self.failed(xhci);
+        };
         let gives = [
             // Send only: it cannot be passed on.
             give(self.console, keyboard::CONSOLE, SEND, 0),
@@ -395,7 +417,17 @@ impl KeyboardPort {
             println!("root: usb: port {}: usbkbd did not start", At(self.port));
             return self.failed(xhci);
         };
-        let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+        // Made once the start's own places are free again: with it, a start
+        // beside a stick's waiting driver would fill this program's table.
+        let Ok(answer) = create_reply(BUDGET) else {
+            self.unbind(xhci, badge)?;
+            destroy(budget).map_err(|_| "could not destroy usbkbd's budget")?;
+            for slot in [domain, budget, report] {
+                delete(slot).map_err(|_| "could not delete")?;
+            }
+            println!("root: usb: port {}: no reply object for usbkbd", At(self.port));
+            return self.failed(xhci);
+        };
         domain_notify(domain, changed, bit).map_err(|_| "could not ask to be told of usbkbd's end")?;
         self.record.started();
         self.running = Some(Running {

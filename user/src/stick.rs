@@ -24,6 +24,12 @@ pub mod wiring {
     pub const STICK: u64 = 1;
     /// What `usbread` signals between requests to say that it is alive.
     pub const ALIVE: u64 = 2;
+    /// What `usbread` signals once, at its start, if the volume cannot be read:
+    /// the stick may then make way for another.
+    pub const UNREADABLE: u64 = 3;
+    /// In the test kernel `full-crash` alone: signalled by `usbread` to have its
+    /// `usbdisk` ended while it lists.
+    pub const TEST: u64 = 5;
     /// The shell's capability to call the stick endpoint: to send, and to
     /// give, for `OPEN` carries the buffer's capability.
     pub const SHELL: u64 = 4;
