@@ -512,6 +512,11 @@ extern "sysv64" fn arch_exception(frame: &mut Frame) {
     // NMI between a SWAPGS and the next instruction would make a guess from
     // CS wrong), `core_id` reads the APIC, and the handler only prints and
     // panics.
+    // After a crash an NMI is the order to stop (`stop`): the core halts here,
+    // whatever it was doing, the firmware's own code included.
+    if frame.vector == 2 && super::stop::nmi() {
+        return;
+    }
     if matches!(frame.vector, 2 | 8 | 18) {
         match fault::handle(decode(frame), frame) {
             Action::Resume => {}

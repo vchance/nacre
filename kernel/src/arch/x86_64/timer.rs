@@ -14,7 +14,7 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 
 use super::local;
@@ -265,6 +265,7 @@ pub fn start_core(core: usize) {
     // SAFETY: a barrier only.
     unsafe { asm!("mfence", options(nostack)) };
     disarm_timer();
+    super::stop::ready(core);
 }
 
 /// What `now_ns` read, or would have, when the time stamp counter read
@@ -429,11 +430,42 @@ pub fn interrupt_core(core: usize) {
     send(apic_id_of(core), KICK as u32);
 }
 
-/// INIT to every other core, which stops it where it is. For a crash.
+/// An NMI to every other core that can take one, and a short wait for each to
+/// say it has halted (`stop`). For a crash, so nothing here waits without a
+/// limit.
 pub fn stop_others() {
     // Before `start` there is no APIC to send with, and no other core.
-    if X2APIC.load(Relaxed) || BASE.load(Relaxed) != 0 {
-        send(0, 0b11 << 18 | 0x4500);
+    if !X2APIC.load(Relaxed) && BASE.load(Relaxed) == 0 {
+        return;
+    }
+    let me = core_id();
+    let others = || (0..local::count()).filter(move |&core| core != me && local::of(core).stoppable.load(SeqCst));
+    // SAFETY: a barrier only: the x2APIC's MSR write does not wait for stores.
+    unsafe { asm!("mfence", options(nostack)) };
+    for core in others() {
+        send_nmi(apic_id_of(core));
+    }
+    // A hundredth of a second at most: a core in system management mode takes
+    // its NMI when it leaves.
+    for _ in 0..10_000 {
+        if others().all(|core| local::of(core).stopped.load(SeqCst)) {
+            break;
+        }
+        delay_us(1);
+    }
+}
+
+/// As `send`, but giving up on an APIC that does not take the interrupt.
+fn send_nmi(destination: u32) {
+    const NMI: u32 = 0x4400;
+    if X2APIC.load(Relaxed) {
+        write_msr(0x830, u64::from(destination) << 32 | u64::from(NMI));
+    } else if destination < 0xff {
+        let idle = || (0..100_000).any(|_| read(0x300) & 1 << 12 == 0);
+        idle();
+        write(0x310, destination << 24);
+        write(0x300, NMI);
+        idle();
     }
 }
 

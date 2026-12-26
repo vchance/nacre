@@ -30,6 +30,7 @@ mod screen;
 mod serial;
 mod services;
 mod smp;
+mod stop;
 mod timer;
 #[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report", feature = "storage-bench", feature = "usb-report"))]
 mod usbfile;
@@ -39,7 +40,6 @@ mod varstore;
 
 use core::arch::asm;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub const NAME: &str = "x86_64";
 pub const ELF_MACHINE: u16 = 62;
@@ -58,10 +58,9 @@ pub fn boot_options() -> &'static [u8] {
 
 /// The kernel is about to report that it cannot go on: the other cores stop,
 /// so that nothing draws over the report, and the screen is the kernel's.
-/// Only the first core to get here does this.
+/// The first core to get here does this; any other stops here.
 pub fn crash() {
-    static CRASHED: AtomicBool = AtomicBool::new(false);
-    if !CRASHED.swap(true, Relaxed) {
+    if stop::claim() {
         timer::stop_others();
         screen::take_back();
     }
