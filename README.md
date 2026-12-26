@@ -36,23 +36,42 @@ overcommit, full formal verification.
 
 ## Status
 
-Built and tested (in QEMU on both architectures, on a real x86 laptop for the
-benchmarks, `docs/laptop-results.md`): boot, capabilities and budgets, message passing with a same-core
-fast path, threads and domains, user-space programs, fault handling, teardown
-and revocation, fixed priorities with bounded kernel paths, a screen and
-keyboard console and a shell, entropy and wall-clock services, and the first
-stages of fine-grained locking.
+Built, and tested in QEMU; what has also run on real hardware is listed below.
 
-In progress or planned: removing the fixed limits (large memory objects), the
-batched call queue, CPU-time reservations, speculation-attack protections,
-the IOMMU and user-space drivers (disk, network), a file system, signed boot,
-a network stack (`docs/design-network.md`, a proposal).
+- **Kernel, on both architectures:** capabilities and budgets, message passing
+  with a same-core fast path, threads and domains, fault handling, teardown and
+  revocation, fixed priorities, CPU budgets and periods with an admission test,
+  memory objects of any size, entropy and wall-clock time, and the first stages
+  of fine-grained locking.
+- **Console and shell:** over a serial line, or a PC's screen and PS/2 keyboard.
+- **The IOMMU, on x86-64 with Intel VT-d only** (`docs/iommu.md`): a driver's
+  device reaches only the memory the driver was given.
+- **Drivers as ordinary programs, on x86-64:** virtio disk and network, NVMe,
+  Intel's I210 and 82576 network cards, and USB (xHCI controllers, sticks, a
+  keyboard with the US layout). Disk, network and USB drivers are restarted when
+  they fail.
+- **Pearl, a file system** with checksums and atomic commits, and the file
+  service on top of it (`docs/filesystem.md`).
+- **A network service:** IPv4, DHCP, DNS, TCP and plain HTTP. There is no TLS.
+- **Signed boot with UEFI Secure Boot** (`docs/design-signed-boot.md`), tested
+  with throw-away keys. No real signing key exists and no release is signed.
+
+Most of these are in kernels built with a feature of their own, not in the
+default one.
+
+**On real hardware,** all of it one laptop: boot, the shell, the kernel
+benchmarks (`docs/laptop-results.md`), and the NVMe driver with the file service
+on its disk (`docs/storage-bench-laptop.md`). USB, the network cards and signed
+boot have run only in QEMU, and nothing has run on a real AArch64 board.
+
+Planned: the batched call queue, deadline-scheduled CPU reservations, protections
+against speculation attacks, the remaining fixed limits, and WASI components.
 
 Known gaps you should not rely on: no speculation-attack mitigations beyond a
-Meltdown check, no address-space randomisation, no IOMMU yet (so no DMA
-devices), no signed or measured boot. `docs/review-2026-12-15.md` is an
-independent design review with the open problems and the owner's decisions;
-`docs/` holds a design note for each part.
+Meltdown check, no address-space randomisation, no IOMMU support on AMD or
+AArch64 (so no confined DMA devices there), no measured boot.
+`docs/review-2026-12-15.md` is an independent design review of an earlier state,
+with the owner's decisions; `docs/` holds a design note for each part.
 
 ## Run in QEMU
 
@@ -185,6 +204,18 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
     net/                   the network stack's packet formats (docs/design-network.md,
                            stage N1): Ethernet, ARP, IPv4, ICMP echo, UDP and the
                            Internet checksum; no `unsafe`; builds on the host
+    pci/                   PCI Express enumeration (docs/iommu.md)
+    iommu/                 Intel VT-d and the rule for which device may be handed
+                           out (docs/iommu.md section 11)
+    blk/, nvme/            the logic of the virtio disk and NVMe drivers
+                           (docs/virtio-blk.md, docs/design-nvme.md)
+    gpt/, store/, fat/     partition tables, a range of the disk for each
+                           partition, and FAT32 (docs/gpt.md, docs/storage.md,
+                           docs/fat.md)
+    supervise/             when a failed service is restarted
+                           (docs/design-restart.md)
+    report/                saving a report to a USB stick (docs/design-usb.md)
+    font/                  the bitmap font
     fs/                    Pearl, the file system's core (docs/filesystem.md, stage
                            F1): no I/O of its own, no `unsafe`, driven through
                            a block-device trait; builds on the host, where its
@@ -194,8 +225,7 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            (docs/filesystem-service.md, stage F3): sessions,
                            handles and requests over `fs`; no `unsafe`, no
                            system calls, so all of it runs on the host. The
-                           program around it is user/src/bin/files.rs, which
-                           has not run on a machine yet
+                           program around it is user/src/bin/files.rs
     virtio/                `nacre-virtio`: what every virtio PCI driver shares, the
                            common-configuration sequence for any number of
                            queues, the checks every device type must pass and the
@@ -212,17 +242,20 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            (docs/design-usb.md, stage U1): descriptors, control
                            requests, the filter of a class driver's requests and
                            the rule for what is bound; no `unsafe`; builds on the
-                           host. No program uses it yet
+                           host. Used by user/src/bin/{xhci,usbdisk,usbkbd}.rs
     xhci/                  `nacre-xhci`: the logic of the driver for xHCI USB
                            controllers (docs/design-usb.md, stage U2): the
                            hand-off from the firmware, reset, the command and
                            event rings, the root ports; no `unsafe`, so all of
-                           it runs on the host. No program uses it yet
+                           it runs on the host. The program is
+                           user/src/bin/xhci.rs, in a kernel built with the
+                           feature usb
     usbstor/               `nacre-usbstor`: USB mass storage (docs/design-usb.md,
                            stage U5): the bulk-only transport and the SCSI
                            commands a stick needs, over a trait for the pipe;
                            writing only with the feature `write`; no `unsafe`,
-                           so all of it runs on the host. No program uses it yet
+                           so all of it runs on the host. The program is
+                           user/src/bin/usbdisk.rs
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring
@@ -324,9 +357,7 @@ read-write or read-execute; `THREAD_CREATE` takes it as its second argument
 (28) says whether it runs and how it ended. Every call that makes a capability
 takes the slot to put it in from the caller (ABI 2.0, `abi/CHANGELOG.md`): the
 kernel never picks one, and the `user` library keeps the free list. `VERSION`
-reports 2.0 and the
-`THREADS`, `DOMAINS`, `DEVICES`, `FAULTS`, `TEARDOWN` and `PRIORITY` feature
-bits.
+reports the interface's version and a bit for each feature.
 
 Threads may have fixed priorities (`docs/realtime.md`). A scheduling context
 (`CREATE`), set with a priority and a core by `CONTEXT_SET` (36) and bound to a
