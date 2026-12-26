@@ -429,6 +429,8 @@ mod shared {
         dma_info, dma_map, dma_unmap, pci_claim, pci_claim_shared, pci_group, pci_info, println, wait_until,
     };
 
+    /// Where device addresses end (`docs/iommu.md` 11.4).
+    const WINDOWS_END: u64 = 1 << 39;
     /// An address no BAR of the test machines is at.
     const ELSEWHERE: u64 = 0x10_0000;
     /// How long it is given to the test to switch a sibling on again.
@@ -510,17 +512,23 @@ mod shared {
         let base = base as u64;
         let memory = allocate(1)?;
         let space = dma_create(BUDGET)?;
-        dma_map(space, memory, base, true)?;
-        if base == 0 || dma_attach(space, held) != Err(Error::Invalid) {
-            println!("shared: WRONG, attached with a window on the registers at {base:#x}");
-        }
-        dma_unmap(space, base)?;
-        dma_attach(space, held)?;
-        if dma_map(space, memory, base, true) != Err(Error::Invalid) {
-            println!("shared: WRONG, a window on the registers at {base:#x} of an attached function");
+        // Registers past the device addresses there are cannot be shadowed.
+        if base < WINDOWS_END {
+            dma_map(space, memory, base, true)?;
+            if base == 0 || dma_attach(space, held) != Err(Error::Invalid) {
+                println!("shared: WRONG, attached with a window on the registers at {base:#x}");
+            }
+            dma_unmap(space, base)?;
+            dma_attach(space, held)?;
+            if dma_map(space, memory, base, true) != Err(Error::Invalid) {
+                println!("shared: WRONG, a window on the registers at {base:#x} of an attached function");
+            }
+            println!("shared: no window on its registers, mapped before the attach or after");
+        } else {
+            dma_attach(space, held)?;
+            println!("shared: its registers are past every device address");
         }
         dma_map(space, memory, ELSEWHERE, true)?;
-        println!("shared: no window on its registers, mapped before the attach or after");
 
         // The test may now switch a sibling on again, behind the kernel's
         // back: the next claim of it sees that.

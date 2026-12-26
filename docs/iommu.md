@@ -576,8 +576,8 @@ shared. As built:
   and a claimed function is detached (its DMA refused) and its driver's attach
   answers `NOT_PERMITTED`. Nothing watches between two such calls.
 - **A USB controller is held off only if the firmware has let it go**
-  (`share::usb_let_go`): an xHCI whose registers, read through its BAR below
-  4 GiB, show no firmware owner and no interrupt to the firmware enabled. Any
+  (`share::usb_let_go`): an xHCI whose registers, read through its BAR, show
+  no firmware owner and no interrupt to the firmware enabled. Any
   other USB controller, or one whose registers cannot be read so, refuses the
   claim of its neighbour. A firmware with such an interrupt on the command
   register would be raised by switching it off.

@@ -662,7 +662,7 @@ GPT_ENTRY_SECTORS = 32
 def fat32_volume(kernel, sectors, options=None):
     """A FAT32 volume of `sectors` sectors, one sector to a cluster (so that
     firmware sees enough clusters to call it FAT32), holding \\EFI\\BOOT\\BOOTX64.EFI
-    and, if there are `options`, \\EFI\\BOOT\\NACRE.CFG, of one cluster."""
+    and, if there are `options`, \\EFI\\BOOT\\NACRE.CFG."""
     reserved = 32
     fat_sectors = 1
     while True:
@@ -673,7 +673,8 @@ def fat32_volume(kernel, sectors, options=None):
     assert clusters >= 65525, "too few clusters for FAT32"
     file_clusters = -(-len(kernel) // SECTOR)
     assert file_clusters + 5 <= clusters, "the kernel does not fit"
-    assert options is None or 0 < len(options) <= SECTOR, "the options are one cluster"
+    assert options is None or options, "no empty options file"
+    option_clusters = -(-len(options or b"") // SECTOR)
     options_cluster = 5 + file_clusters
     # Clusters 2, 3 and 4 are the root, EFI and BOOT directories; the file follows.
     fat = [0] * (fat_sectors * SECTOR // 4)
@@ -682,8 +683,8 @@ def fat32_volume(kernel, sectors, options=None):
         fat[c] = 0x0FFFFFFF
     for i in range(file_clusters):
         fat[5 + i] = 5 + i + 1 if i + 1 < file_clusters else 0x0FFFFFFF
-    if options is not None:
-        fat[options_cluster] = 0x0FFFFFFF
+    for i in range(option_clusters):
+        fat[options_cluster + i] = options_cluster + i + 1 if i + 1 < option_clusters else 0x0FFFFFFF
     fat = struct.pack(f"<{len(fat)}I", *fat)
 
     boot = bytearray(SECTOR)
@@ -699,7 +700,7 @@ def fat32_volume(kernel, sectors, options=None):
     boot[510:512] = b"\x55\xaa"
     info = bytearray(SECTOR)
     struct.pack_into("<I", info, 0, 0x41615252)
-    used = 3 + file_clusters + (options is not None)
+    used = 3 + file_clusters + option_clusters
     struct.pack_into("<III", info, 484, 0x61417272, clusters - used, 2 + used)
     info[510:512] = b"\x55\xaa"
 
@@ -5616,7 +5617,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 4.2 features 0xffff",
+        "version: 4.3 features 0xffff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -5915,10 +5916,11 @@ def run_shared(machine, name, log, timeout):
             def until(pattern):
                 while True:
                     text = log_text(log)
-                    found = re.search(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
+                    whole = text[:text.rfind("\n") + 1]
+                    found = re.search(pattern, whole, re.MULTILINE)
                     if found:
                         return found
-                    stop = PANIC.search(text) or re.search(r"WRONG.*$|^all programs done.*$", text, re.MULTILINE)
+                    stop = PANIC.search(text) or re.search(r"WRONG.*$|^all programs done.*$", whole, re.MULTILINE)
                     if stop or process.poll() is not None or time.monotonic() > deadline:
                         raise OSError(f"no '{pattern}' ({stop.group(0) if stop else 'ended or out of time'})")
                     time.sleep(0.05)

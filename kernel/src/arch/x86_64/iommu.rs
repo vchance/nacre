@@ -56,6 +56,7 @@ use crate::machine::Hw;
 use crate::raw_cell::RawCell;
 
 use super::{Console, DIRECT, acpi, ioapic, options, screen, timer};
+use crate::window;
 
 /// The functions kept: more are counted and not handed out.
 pub(super) const FUNCTIONS: usize = 64;
@@ -434,8 +435,8 @@ impl State {
 
     /// Whether every USB controller that a claim of `found` would switch off
     /// is one the firmware has let go (`share::usb_let_go`). Its registers
-    /// are read where it decodes them, below 4 GiB; where they cannot be
-    /// read, the answer is no.
+    /// are read where it decodes them; where they cannot be read, the answer
+    /// is no.
     fn usb_beside_is_let_go(&self, found: &Found) -> bool {
         let grouped = found.group.and_then(|group| self.groups[usize::from(group)].as_ref());
         let (Some(grouped), Some(space)) = (grouped, self.ecam) else {
@@ -452,15 +453,20 @@ impl State {
                 let high = if wide { space.read(member.at, 0x14) } else { 0 };
                 let base = u64::from(high) << 32 | u64::from(low & !0xf);
                 let decodes = space.read(member.at, 4) & 2 != 0;
-                if !decodes || low & 1 != 0 || base == 0 || base > FOUR_GIB - share::USB_REGISTERS as u64 {
+                // No machine puts registers past 46 bits of address, and
+                // the registers are whole pages.
+                if !decodes || low & 1 != 0 || base == 0 || base >> 46 != 0 || base % 4096 != 0 {
                     return false;
                 }
                 share::usb_let_go(member.class() as u8, |offset| {
                     assert!(offset + 4 <= share::USB_REGISTERS && offset % 4 == 0);
-                    // SAFETY: a memory BAR that its function decodes, below
-                    // 4 GiB: device registers, which the kernel maps at
-                    // `DIRECT` (`paging::init`). Only read.
-                    unsafe { ((DIRECT + base as usize + offset) as *const u32).read_volatile() }
+                    let at = base as usize + offset;
+                    window::with_registers(0, at & !4095, |page| {
+                        // SAFETY: a memory BAR that its function decodes:
+                        // device registers, mapped uncached for this read,
+                        // and the offset is in the page. Only read.
+                        unsafe { page.add(at & 4095).cast::<u32>().read_volatile() }
+                    })
                 })
             })
     }
