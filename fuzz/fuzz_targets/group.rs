@@ -3,11 +3,16 @@
 //! group (docs/design-shared-groups.md, `iommu::share`). The checks read the
 //! configuration space themselves and do not ask the rule:
 //!
-//! * never a shared group with a member that may not be in one;
+//! * never a shared group with a member that may not be in one, among them one
+//!   with virtual functions on or one that names a function above 7;
 //! * never two members of a group;
 //! * never without every other function of the group in the plan of holding
 //!   off, and off;
-//! * never without a driven unit and remapped interrupts;
+//! * never without a driven unit and remapped interrupts, nor where the input
+//!   put reserved memory or a second unit on a member, or a hot-plug slot or
+//!   ARI forwarding on the port;
+//! * after a claim, every sibling's ATS and errors off too, its pin interrupt
+//!   disabled, and the port isolating and forwarding;
 //! * with `shared-groups=off`, today's answer.
 #![no_main]
 
@@ -123,20 +128,27 @@ fn function(space: &mut Space, at: Address, input: &mut Input, multi: bool) {
         space.registers.insert((at, 0x60), 0x8000_0011);
         space.registers.insert((at, 0x100), 0x1401_000f);
         space.registers.insert((at, 0x104), 0x8000_0000);
-        space.registers.insert((at, 0x140), 0x0001_0010);
+        // SR-IOV, and after it now and then ARI naming the next function.
+        let ari = flags & 0x10 != 0;
+        space.registers.insert((at, 0x140), if ari { 0x1801_0010 } else { 0x0001_0010 });
+        if ari {
+            let next = if flags & 0x20 != 0 { 8 } else { u32::from(at.function()) };
+            space.registers.insert((at, 0x180), 0x0001_000e);
+            space.registers.insert((at, 0x184), next << 8);
+        }
         space.registers.insert((at, 0x148), u32::from(flags & 4 != 0 && flags & 8 != 0));
     }
     // A register replaced by anything at all.
     if flags & 0x80 != 0 {
-        let offset = [0, 4, 8, 0x0c, 0x34, 0x3c, 0x40, 0x50, 0x100, 0x104, 0x140, 0x148];
+        let offset = [0, 4, 8, 0x0c, 0x34, 0x3c, 0x40, 0x50, 0x100, 0x104, 0x140, 0x148, 0x180, 0x184];
         let offset = offset[usize::from(input.byte()) % offset.len()];
         let value = input.word();
         space.registers.insert((at, offset), value);
     }
     // A switch that does not take.
     if flags & 0x40 != 0 {
-        let (offset, bits) = [(4, 7), (4, 0x400), (0x50, 1 << 16), (0x60, 1 << 31), (0x104, 1 << 31)]
-            [usize::from(input.byte()) % 5];
+        let (offset, bits) = [(4, 7), (4, 0x400), (0x50, 1 << 16), (0x60, 1 << 31), (0x104, 1 << 31), (4, 0x140)]
+            [usize::from(input.byte()) % 6];
         space.stuck.insert((at, offset), bits);
     }
 }
@@ -157,10 +169,47 @@ fn answering(space: &Space, own: Address) -> Vec<Address> {
         .collect()
 }
 
+/// The offset of the extended capability `id` of the function at `at`, if it
+/// has a PCI Express capability and one is found.
+fn extended(space: &Space, at: Address, id: u16) -> Vec<u16> {
+    let mut found = Vec::new();
+    let mut express = false;
+    if space.read(at, 4) >> 16 & 0x10 != 0 {
+        let mut next = space.read(at, 0x34) as u8 & !3;
+        for _ in 0..48 {
+            if next < 0x40 {
+                break;
+            }
+            let word = space.read(at, u16::from(next));
+            express |= word as u8 == 0x10;
+            next = (word >> 8) as u8 & !3;
+        }
+    }
+    let mut next = if express { 0x100u16 } else { 0 };
+    for _ in 0..64 {
+        if next < 0x100 {
+            break;
+        }
+        let word = space.read(at, next);
+        if word as u16 == id {
+            found.push(next);
+        }
+        next = (word >> 20) as u16 & !3;
+    }
+    found
+}
+
 /// Every sibling of `own` answers no I/O, memory or messages.
 fn siblings_off(space: &Space, own: Address) {
     for at in answering(space, own).into_iter().filter(|&at| at != own) {
         assert_eq!(space.read(at, 4) & 7, 0, "{at:?} decodes");
+        assert_eq!(space.read(at, 4) & 0x140, 0, "{at:?} reports errors");
+        if space.read(at, 0x3c) >> 8 & 0xff != 0 {
+            assert_ne!(space.read(at, 4) & 0x400, 0, "{at:?} raises its pin");
+        }
+        for ats in extended(space, at, 0x0f) {
+            assert_eq!(space.read(at, ats + 4) >> 31, 0, "{at:?} ATS");
+        }
         if space.read(at, 4) >> 16 & 0x10 == 0 {
             continue;
         }
@@ -205,6 +254,15 @@ fuzz_target!(|data: &[u8]| {
         if shape & 128 != 0 {
             space.stuck.insert((port, 4), 4);
         }
+        // ACS on the port, now and then with a bit that does not take.
+        let acs = input.byte();
+        if acs & 1 != 0 {
+            space.registers.insert((port, 0x100), 0x0001_000d);
+            space.registers.insert((port, 0x104), 0x1f);
+            if acs & 2 != 0 {
+                space.stuck.insert((port, 0x104), u32::from(acs >> 2 & 0x1f) << 16);
+            }
+        }
     }
     for number in 0..(count % 8 + 1) {
         let multi = number == 0 && count & 0x80 == 0;
@@ -223,10 +281,19 @@ fuzz_target!(|data: &[u8]| {
         0 => b"shared-groups=off",
         1 => b"trusted-dma=00:10.0,00:10.1,01:00.0 hot-plug-ports=00:1d.0",
         2 => b"shared-groups=on",
+        3 => b"shared-groups=off shared-groups=on",
         _ => b"",
     };
     let config = Config::parse(words);
     let dmar = table(which);
+    // What the table above and the port say that no shared group may have,
+    // from the input alone.
+    let reserved = (which & 0x60 == 0x20).then(|| {
+        if which & 1 != 0 { Address::new(0, 0, 0x10, 2).unwrap() } else { port_at() }
+    });
+    let second_unit = (which & 2 != 0).then(|| Address::new(0, 0, 0x10, 1).unwrap());
+    let hot_plug = behind && shape & 16 != 0 && shape & 32 != 0;
+    let forwarding = behind && shape & 64 != 0;
     let driven = [which & 4 == 0, which & 8 == 0];
     let remapping = which & 16 == 0;
     let machine = match which >> 5 & 3 {
@@ -241,6 +308,9 @@ fuzz_target!(|data: &[u8]| {
     for (function, group) in tree.functions.iter().zip(&groups) {
         let answer = share::verdict(function, machine, &config, &tree, group.as_ref(), State::Free);
         let was = rule::verdict(function, machine, &config, &tree);
+        if matches!(options >> 4, 0 | 3) {
+            assert!(!config.shared_groups());
+        }
         if !config.shared_groups() {
             assert_eq!(answer, Answer::Alone(was));
         }
@@ -259,12 +329,25 @@ fuzz_target!(|data: &[u8]| {
                 };
                 assert!(driven[unit] && remapping);
                 assert!(tree.complete);
+                assert!(!hot_plug, "shared behind a hot-plug slot");
+                assert!(!forwarding, "shared behind a port that forwards ARI");
+                let here = answering(&space, own);
+                for at in here.iter().copied().chain(behind.then(port_at)) {
+                    assert!(reserved != Some(at), "{at:?} has reserved memory");
+                }
+                assert!(second_unit.is_none_or(|at| !here.contains(&at)), "members under two units");
                 let group = group.expect("a group");
                 let plan = share::plan(&group, own);
                 for at in answering(&space, own) {
                     let class = space.read(at, 8) >> 8;
                     let (held, out) = listed(class);
                     assert!(held, "{at:?} class {class:#x} in a shared group");
+                    for sriov in extended(&space, at, 0x10) {
+                        assert_eq!(space.read(at, sriov + 8) & 1, 0, "{at:?} virtual functions");
+                    }
+                    for ari in extended(&space, at, 0x0e) {
+                        assert!(space.read(at, ari + 4) >> 8 & 0xff <= 7, "{at:?} names a function above 7");
+                    }
                     assert!(!used(at), "{at:?} is the kernel's");
                     assert_eq!(space.read(at, 0x0c) >> 16 & 0x7f, 0);
                     assert!(tree.functions.iter().any(|f| f.address == at), "{at:?} not kept");
@@ -273,6 +356,9 @@ fuzz_target!(|data: &[u8]| {
                         assert!(plan.steps().all(|step| step.at != at));
                     } else {
                         assert!(plan.steps().any(|step| step.at == at && step.offset == 4 && step.set & 7 == 0 && step.keep & 7 == 0));
+                        for ats in extended(&space, at, 0x0f) {
+                            assert!(plan.steps().any(|step| step.at == at && step.offset == ats + 4 && step.keep >> 31 == 0), "{at:?} ATS not planned");
+                        }
                     }
                 }
                 shared.push((*function, group));
@@ -324,6 +410,8 @@ fuzz_target!(|data: &[u8]| {
             port: port.as_ref().zip(facts.as_mut()),
             group: &first,
         };
+        let silent = owner.is_some_and(|owner: Address| space.read(owner, 0) == u32::MAX);
+        let before = state;
         let done = if step & 1 != 0 {
             share::attach(&space, claim, &mut state, used)
         } else {
@@ -337,12 +425,23 @@ fuzz_target!(|data: &[u8]| {
             let (_, out) = listed(space.read(own, 8) >> 8);
             assert!(out);
             siblings_off(&space, own);
+            if behind {
+                let port = port_at();
+                assert_eq!(space.read(port, 4) & 6, 6, "the port does not forward");
+                if space.read(port, 0x100) & 0xffff == 0x000d {
+                    // ACS: the isolating bits it has, on.
+                    assert_eq!(space.read(port, 0x104) >> 16 & 0x1f, space.read(port, 0x104) & 0x1f, "ACS");
+                }
+            }
             assert_eq!(answering(&space, own).len(), first.members().count());
         }
         if let State::Claimed(at) = state {
             assert!(*owner.get_or_insert(at) == at);
         } else {
             assert!(owner.is_none() || state == State::Marked, "a claim was forgotten");
+        }
+        if silent && owner != Some(function.address) && done == Err(Refusal::HeldOff) {
+            assert_eq!(state, before, "a silent owner marked the group");
         }
         // A group said to have changed is never handed out again.
         marked |= state == State::Marked || done == Err(Refusal::Changed);
