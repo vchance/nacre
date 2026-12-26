@@ -484,6 +484,18 @@ pub fn bridge(tree: &impl Tree, at: Address) -> Option<(u8, u8)> {
     }
 }
 
+/// Whether `bus` is in the range of a bridge of the segment other than the
+/// root port `port`. The port is on a root bus, so no bridge is above it: the
+/// bus numbers contradict each other, and where a request for that bus goes is
+/// not known.
+pub(crate) fn overlapped(tree: &impl Tree, port: Address, bus: u8) -> bool {
+    tree.functions().any(|f| {
+        f.address != port
+            && f.address.segment() == port.segment()
+            && matches!(f.header, Header::Bridge { secondary, subordinate } if (secondary..=subordinate).contains(&bus))
+    })
+}
+
 /// For an endpoint behind the bridge at `parent`: `Ok` if its group is
 /// proved to be that bridge, a root port, and itself.
 /// With `beside`, a port that shares its device is not refused for that: the

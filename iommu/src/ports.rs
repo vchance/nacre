@@ -337,6 +337,10 @@ pub fn verdict(
     let Machine::Units { dmar, driven, .. } = machine else {
         return refused(Reason::SharedPort);
     };
+    // No other bridge claims the function's bus.
+    if rule::overlapped(tree, parent, function.address.bus()) {
+        return refused(Reason::SharedPort);
+    }
     // Rows 3 and 4: each function that answered is a root port, which is only
     // said of a bridge the walk kept; and the walk kept none that did not
     // answer.
