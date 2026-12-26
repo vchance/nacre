@@ -1708,6 +1708,15 @@ impl DmaHost for Hw {
         } else if found.probed {
             found.probe
         } else {
+            // Measuring turns a function's decoding off and writes its BARs,
+            // and drivers may be running behind a port: only a virtio
+            // endpoint that may be handed out is measured.
+            if !matches!(found.function.header, Header::Endpoint { .. })
+                || found.function.vendor != 0x1af4
+                || state.mark(&found) & (quality::CONFINED | quality::TRUSTED) == 0
+            {
+                return None;
+            }
             // A member of a shared group is not measured before it is
             // claimed: the claim comes first.
             // Nor is one measured while another member is claimed.

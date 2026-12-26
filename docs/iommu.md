@@ -596,7 +596,9 @@ shared. As built:
   nothing. Of class `0c03` only an xHCI may be held off at all.
 - **Nothing measures a USB controller before its claim**: `PCI_INFO` with a
   `which` other than zero gives nothing for class `0c03`, since measuring
-  writes it.
+  writes it. Before a claim it measures only a virtio endpoint that may be
+  handed out: measuring turns decoding off and writes the BARs, which must not
+  happen to a port with drivers running behind it.
 - **A driver restart claims nothing again** (`root` keeps the capability, and a
   released function is spent), so the registers are asked once, at the one
   claim. A claim that failed after the kernel's part (`NO_MEMORY`) may be made

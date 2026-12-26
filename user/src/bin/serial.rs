@@ -606,6 +606,8 @@ mod ports {
 
     pub fn run(control: u64) -> Result<(), Error> {
         let (mut test_machine, mut behind, mut found) = (false, [0; 2], 0);
+        // A virtio-rng on the root bus says which of the two orders is tried.
+        let mut claim_both = false;
         let mut index = 0;
         while let Some(function) = pci_info(control, index, 0)? {
             test_machine |= (function.vendor, function.device) == (0x1234, 0x11e8);
@@ -614,12 +616,22 @@ mod ports {
                 behind[found] = function.address;
                 found += 1;
             }
+            claim_both |= rng && function.address >> 8 & 0xff == 0;
             index += 1;
         }
         if !test_machine || found < 2 {
             return Ok(());
         }
         let [first, second] = behind;
+        // Asks for the virtio regions of every function there is, as a driver
+        // looking for its own does: the line's trace shows what was written.
+        println!("ports: sweep begins");
+        let mut index = 0;
+        while pci_info(control, index, 0)?.is_some() {
+            user::pci_virtio(control, index, 1)?;
+            index += 1;
+        }
+        println!("ports: sweep ends: {index} functions");
         let (held, mark) = pci_claim(control, first)?;
         if mark & quality::SHARED != 0 {
             println!("ports: WRONG, the mark is {mark:#x}");
@@ -628,9 +640,32 @@ mod ports {
         let space = dma_create(BUDGET)?;
         dma_map(space, memory, ELSEWHERE, true)?;
         dma_attach(space, held)?;
+        let both = match claim_both {
+            false => None,
+            true => {
+                let (other, _) = pci_claim(control, second)?;
+                let space = dma_create(BUDGET)?;
+                dma_map(space, memory, ELSEWHERE, true)?;
+                Some((other, space))
+            }
+        };
         println!("ports: attached; watching");
         let never = create_notification(BUDGET)?;
         let _ = wait_until(never, u64::MAX, clock() + WATCH_NS);
+        if let Some((other, space2)) = both {
+            // Both were claimed before the port changed: the attach finds it.
+            if dma_attach(space2, other) != Err(Error::NotPermitted)
+                || dma_info(held)?.0 & quality::ATTACHED != 0
+                || dma_attach(space, held) != Err(Error::NotPermitted)
+                || at(control, first)?.reason != reason::GROUP_CHANGED
+                || at(control, second)?.reason != reason::GROUP_CHANGED
+            {
+                println!("ports: WRONG, an attach after a port changed did not cut both off");
+            } else {
+                println!("ports: a port changed before the second attach: both are cut off");
+            }
+            return Ok(());
+        }
         match pci_claim(control, second) {
             Ok((other, _)) => {
                 let space = dma_create(BUDGET)?;

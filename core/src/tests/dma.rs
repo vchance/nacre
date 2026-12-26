@@ -1308,9 +1308,6 @@ proptest! {
     }
 }
 
-/// The machine can change under a claim, as when a driver resets its device
-/// through the device's own registers: that refuses the attach and no more.
-/// An IOMMU that does not confirm still stops the kernel.
 /// A refused attach may mean that others are no longer held up either (a port
 /// device changed): they are cut off in the same call.
 #[test]
@@ -1338,6 +1335,9 @@ fn a_refused_attach_cuts_off_what_the_change_takes_with_it() {
     w.rig.check();
 }
 
+/// The machine can change under a claim, as when a driver resets its device
+/// through the device's own registers: that refuses the attach and no more.
+/// An IOMMU that does not confirm still stops the kernel.
 #[test]
 fn an_attach_of_a_function_that_changed_is_refused() {
     let mut w = world();

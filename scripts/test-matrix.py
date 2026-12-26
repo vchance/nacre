@@ -6715,14 +6715,17 @@ def check_ports(monitor, redirect, closed):
     return problems
 
 
-def ports_machine(name, note, devices, expect, absent=(), stick=None, watch=False, disturb=False):
+def ports_machine(name, note, devices, expect, absent=(), stick=None, watch=False, disturb=False,
+                  sweep=False):
     """The test programs on a PC with devices behind root ports of one
     device."""
     machine = x86(name, 1, devices=("intel-iommu,intremap=on", EDU) + devices, note=note)
     stick = stick or nvme_file(STICK, "portstest")
     machine["command"] = [a.replace(f"file={STICK}", f"file={stick}") for a in machine["command"]]
+    if sweep:
+        machine["command"] += ["-trace", "pci_cfg_write"]
     return dict(machine, runner=run_ports, variants=False, kernel="portstest", expect=expect, absent=absent,
-                watch=watch, disturb=disturb)
+                watch=watch, disturb=disturb, sweep=sweep)
 
 
 def run_ports(machine, name, log, timeout):
@@ -6763,6 +6766,15 @@ def run_ports(machine, name, log, timeout):
     text = log_text(log)
     problems += expect_lines(text, machine["expect"])
     problems += [f"saw '{line}'" for line in machine["absent"] if line in text]
+    if machine["sweep"]:
+        # Asking for virtio regions measures virtio functions and no other.
+        swept = re.search(r"^ports: sweep begins$(.*?)^ports: sweep ends", text, re.MULTILINE | re.DOTALL)
+        writes = re.findall(r"pci_cfg_write (\S+) (\S+)", swept.group(1) if swept else "")
+        others = sorted({f"{who} {at}" for who, at in writes if not who.startswith("virtio")})
+        if not writes:
+            problems.append("the trace shows no write at all during the sweep")
+        if others:
+            problems.append(f"the sweep wrote to {others}")
     return text, problems
 
 
@@ -6789,12 +6801,21 @@ def port_machines():
                f"{rng},bus=p2", shared_port(3, ",hotplug=off", "ioh3420"), f"{rng},bus=p3")
     return [
         ports_machine("x86-ports", "two devices behind root ports of one device, claimed and attached", pair,
-                      pair_lines + ("ports: both claimed and attached, each behind its own port",), watch=True),
+                      pair_lines + ("ports: both claimed and attached, each behind its own port",), watch=True,
+                      sweep=True),
         ports_machine("x86-ports-changed", "a port beside is changed from outside: the claim is cut off", pair,
                       pair_lines + (
                           "pci 0000:02:00.0: claim refused: a root port of its port's device changed since they were set",
                           "pci 0000:01:00.0: a root port of its port's device changed: its DMA is cut off",
                           "ports: a port changed: the driver is cut off",
+                      ), watch=True, disturb=True),
+        ports_machine("x86-ports-attach-changed", "a port changed between two attaches: both are cut off",
+                      pair + (f"{rng},addr=0x18",),
+                      pair_lines + (
+                          "pci 0000:02:00.0: attach refused: it or its root port changed since the claim",
+                          "pci 0000:01:00.0: a root port of its port's device changed: its DMA is cut off",
+                          "pci 0000:02:00.0: a root port of its port's device changed: refused for this boot",
+                          "ports: a port changed before the second attach: both are cut off",
                       ), watch=True, disturb=True),
         ports_machine(
             "x86-ports-refused", "behind ports of one device: two functions, hot-plug, a port without ACS", refused,
