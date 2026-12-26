@@ -14,7 +14,7 @@
 use abi::dma::{quality, reason};
 use nacre_blk::{answer, op};
 use nacre_fat::{Device, Error as FatError, Fault, Kind};
-use user::link::usb::{
+use user::link::usb::{At as Place, 
     verdict, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_ENDED, BIT_STUCK, CHANGED, END, FUNCTION, GIVE_UP, LIST,
     OK, SERVICE,
 };
@@ -357,7 +357,7 @@ fn one(boot: &Boot, control: u64, controller: Claimed, look: &mut Look) {
 }
 
 /// A stick is there on `port` whose mark is not read: what saves must know.
-fn unread(look: &mut Look, port: u8) {
+fn unread(look: &mut Look, port: Place) {
     #[cfg(feature = "usb-save")]
     look.saving.unread(port);
     #[cfg(not(feature = "usb-save"))]
@@ -463,10 +463,10 @@ fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'s
             last = r.generation;
             say!(
                 "port {}: device {:04x}:{:04x}, class {:02x}/{:02x}/{:02x}, {speed} speed",
-                r.port, r.vendor, r.product, r.class[0], r.class[1], r.class[2]
+                r.path(), r.vendor, r.product, r.class[0], r.class[1], r.class[2]
             );
             if r.class[0] == 9 || r.verdict == verdict::HUB {
-                say!("port {}: a hub: hubs are not supported, and nothing behind it is seen", r.port);
+                say!("port {0}: a hub: what is plugged into it is listed as port {0}.1 and on", r.path());
             }
         }
         let what = match r.verdict {
@@ -476,35 +476,37 @@ fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'s
             verdict::HUB => continue,
             _ => "not served",
         };
-        say!("port {}: interface {}: {what}", r.port, r.interface);
+        say!("port {}: interface {}: {what}", r.path(), r.interface);
     }
     if listed.more {
         say!("more than {LISTED} interfaces: the rest are not listed, and no stick among them is looked at");
     }
-    let (mut sticks, mut seen, mut read, mut stopped) = (0, 0u64, false, None);
+    let (mut sticks, mut read, mut stopped) = (0, false, None);
+    let mut last = 0;
     for record in records.filter(|r| r.verdict == verdict::STORAGE) {
         // Once a device, whatever its interfaces.
-        if seen & 1 << (record.port & 63) != 0 {
+        // A device's interfaces are next to each other in the list.
+        if record.generation == last {
             continue;
         }
-        seen |= 1 << (record.port & 63);
+        last = record.generation;
         sticks += 1;
         if stopped.is_some() {
-            say!("not looked at: the stick on port {} (the look at this controller stopped)", record.port);
-            unread(look, record.port);
+            say!("not looked at: the stick on port {} (the look at this controller stopped)", record.path());
+            unread(look, record.path());
             continue;
         }
         if clock().saturating_add(STICK_LEAST_NS) >= look.deadline {
-            say!("not looked at: the stick on port {} (no time left)", record.port);
-            unread(look, record.port);
+            say!("not looked at: the stick on port {} (no time left)", record.path());
+            unread(look, record.path());
             continue;
         }
-        say!("stage: port {}: looking at the stick", record.port);
+        say!("stage: port {}: looking at the stick", record.path());
         match stick(boot, &running.xhci, &record, look) {
             Ok(looked) => read |= looked,
             Err(what) => {
-                say!("port {}: the look at this stick stopped: {what}", record.port);
-                unread(look, record.port);
+                say!("port {}: the look at this stick stopped: {what}", record.path());
+                unread(look, record.path());
                 stopped = Some(what);
             }
         }
@@ -523,7 +525,7 @@ fn devices(boot: &Boot, running: &Controller, look: &mut Look) -> Result<(), &'s
 /// Starts `usbdisk` on `record`'s stick and looks at it. `true`: there was a
 /// disk, and it was looked at.
 fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<bool, &'static str> {
-    let port = record.port;
+    let port = record.path();
     let mut record = *record;
     for _ in 0..TRIES {
         look.badge += 1;
@@ -590,12 +592,12 @@ fn stick(boot: &Boot, xhci: &Xhci, record: &Record, look: &mut Look) -> Result<b
 }
 
 /// Says that the stick on `port` left, and that nothing was looked at.
-fn left(port: u8) -> bool {
+fn left(port: Place) -> bool {
     say!("port {port}: the stick was taken out");
     false
 }
 
-fn same_port(xhci: &Xhci, port: u8) -> Result<Option<Record>, &'static str> {
+fn same_port(xhci: &Xhci, port: Place) -> Result<Option<Record>, &'static str> {
     // Its port is being reset: it is listed again in a moment.
     let until = clock().saturating_add(5_000_000_000);
     loop {
@@ -603,7 +605,7 @@ fn same_port(xhci: &Xhci, port: u8) -> Result<Option<Record>, &'static str> {
         let found = listed.records[..listed.count]
             .iter()
             .map(|&w| Record::from_words(w))
-            .find(|r| r.port == port && r.verdict == verdict::STORAGE);
+            .find(|r| r.path() == port && r.verdict == verdict::STORAGE);
         if found.is_some() || clock() >= until {
             return Ok(found);
         }
@@ -626,7 +628,7 @@ enum Unread {
 /// ends by `deadline`.
 struct Blocks {
     /// The stick's, for every line about it.
-    port: u8,
+    port: Place,
     client: u64,
     blocks: u64,
     block: usize,
@@ -699,7 +701,7 @@ impl Device for Blocks {
     }
 }
 
-fn contents(port: u8, running: &Running, look: &mut Look) -> Result<(), &'static str> {
+fn contents(port: Place, running: &Running, look: &mut Look) -> Result<(), &'static str> {
     let deadline = look.deadline;
     let block = usize::try_from(running.block_size).map_err(|_| "a block size there is not")?;
     say!(

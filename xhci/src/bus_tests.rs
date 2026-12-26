@@ -52,6 +52,11 @@ fn net() -> Device {
     device
 }
 
+/// A port of the controller, as events name it.
+fn at(port: u8) -> PortPath {
+    PortPath::root(port).unwrap()
+}
+
 fn region_base(n: u32) -> u64 {
     // At a 64 KiB line, so that an offset says where the next one is.
     LOW + (BUS_MEMORY_BYTES as u64).next_multiple_of(0x1_0000) + u64::from(n * REGION)
@@ -75,13 +80,17 @@ fn controller(fake: &mut Fake) -> Controller {
     start(fake, &caps, done, LOW, 32).expect("start")
 }
 
-fn rig_with(mut fake: Fake) -> Rig {
-    let controller = controller(&mut fake);
-    let store = Box::leak(Box::new(Store::new()));
+fn rig_with(fake: Fake) -> Rig {
     let named = Named {
         keyboard: PortPath::root(KBD),
         net: PortPath::root(NET),
     };
+    rig_named(fake, named)
+}
+
+fn rig_named(mut fake: Fake, named: Named) -> Rig {
+    let controller = controller(&mut fake);
+    let store = Box::leak(Box::new(Store::new()));
     let bus = Bus::new(controller, store, named).ok().expect("low memory");
     Rig {
         fake,
@@ -761,7 +770,7 @@ fn an_address_that_fails_once_and_always() {
     rig.fake.attach(SS, stick_super());
     rig.run(3 * SEC);
     let failed = BusEvent::Failed {
-        port: HS,
+        port: at(HS),
         why: Failure::Command(4),
     };
     assert!(rig.events.contains(&failed), "{:?}", rig.events);
@@ -796,7 +805,7 @@ fn a_device_that_does_not_answer_does_not_stop_the_others() {
     rig.fake.attach(KBD, keyboard());
     rig.run(20 * SEC);
     let failed = BusEvent::Failed {
-        port: HS,
+        port: at(HS),
         why: Failure::Transfer(Status::Timeout),
     };
     assert!(rig.events.contains(&failed), "{:?}", rig.events);
@@ -814,8 +823,8 @@ fn descriptors_that_are_refused() {
         rig.events.iter().any(|e| matches!(
             e,
             BusEvent::Failed {
-                port: HS,
-                why: Failure::Descriptors(_)
+                why: Failure::Descriptors(_),
+                ..
             }
         )),
         "{:?}",
@@ -982,7 +991,7 @@ fn a_port_that_keeps_returning_is_turned_off() {
         rig.run(500 * MS);
     }
     assert!(
-        rig.events.contains(&BusEvent::PortOff(HS)),
+        rig.events.contains(&BusEvent::PortOff(at(HS))),
         "{:?}",
         rig.events
     );
@@ -1350,7 +1359,7 @@ fn a_try_has_one_time_limit_and_a_failed_port_waits_its_turn() {
     );
     rig.run(25 * SEC);
     let why = Failure::Transfer(Status::Timeout);
-    let failed = BusEvent::Failed { port: HS, why };
+    let failed = BusEvent::Failed { port: at(HS), why };
     assert!(rig.events.contains(&failed), "{:?}", rig.events);
     // Three tries count three times: two more turn the port off.
     rig.take();
@@ -1361,7 +1370,7 @@ fn a_try_has_one_time_limit_and_a_failed_port_waits_its_turn() {
     rig.fake.attach(HS, mute);
     rig.run(SEC);
     assert!(
-        rig.events.contains(&BusEvent::PortOff(HS)),
+        rig.events.contains(&BusEvent::PortOff(at(HS))),
         "{:?}",
         rig.events
     );
@@ -1380,7 +1389,7 @@ fn a_reset_whose_slot_cannot_be_disabled_is_reported() {
     let why = Failure::Command(0);
     assert_eq!(
         rig.take(),
-        [BusEvent::Removed(id), BusEvent::Failed { port: SS, why }]
+        [BusEvent::Removed(id), BusEvent::Failed { port: at(SS), why }]
     );
 }
 
@@ -1398,13 +1407,13 @@ fn a_port_that_was_turned_off_is_reset_when_allowed() {
         for _ in 0..8 {
             rig.fake.attach(port, device());
             rig.run(500 * MS);
-            if rig.events.contains(&BusEvent::PortOff(port)) {
+            if rig.events.contains(&BusEvent::PortOff(at(port))) {
                 break;
             }
             rig.fake.pull(port);
             rig.run(500 * MS);
         }
-        assert!(rig.events.contains(&BusEvent::PortOff(port)));
+        assert!(rig.events.contains(&BusEvent::PortOff(at(port))));
         rig.bus.allow_port(port);
         rig.run(SEC);
         assert_eq!(rig.bus.devices().count(), 1, "{:?}", rig.events);
@@ -1428,7 +1437,7 @@ fn a_usb_3_port_turned_off_with_its_device_still_there() {
         rig.run(100 * MS);
     }
     assert!(
-        rig.events.contains(&BusEvent::PortOff(SS)),
+        rig.events.contains(&BusEvent::PortOff(at(SS))),
         "{:?}",
         rig.events
     );
@@ -1547,7 +1556,7 @@ fn opening_again_resets_a_port_five_times_a_minute_at_most() {
         }
     }
     let id = rig.id(SS);
-    assert!(!rig.events.contains(&BusEvent::PortOff(SS)));
+    assert!(!rig.events.contains(&BusEvent::PortOff(at(SS))));
     // The limit ends by itself, with nothing else to wake the bus.
     rig.run(61 * SEC);
     assert_eq!(refusal(&mut rig, id, 0), Refused::NoSession);
@@ -1599,7 +1608,7 @@ fn the_sizes() {
     let (bus, store) = (size_of::<Bus>(), size_of::<Store>());
     std::println!("bus {bus}, store {store}, memory {BUS_MEMORY_BYTES}");
     assert!(bus <= 5 * 1024, "{bus}");
-    assert!(store <= 64 * 1024, "{store}");
+    assert!(store <= 80 * 1024, "{store}");
 }
 
 #[test]
@@ -1612,7 +1621,7 @@ fn a_device_taken_out_after_a_while_is_no_failure() {
         rig.fake.pull(HS);
         rig.run(500 * MS);
     }
-    assert!(!rig.events.contains(&BusEvent::PortOff(HS)), "{:?}", rig.events);
+    assert!(!rig.events.contains(&BusEvent::PortOff(at(HS))), "{:?}", rig.events);
 }
 
 #[test]
@@ -1632,12 +1641,12 @@ fn a_port_that_is_off_is_taken_up_by_a_connection_after_it_was_empty() {
         rig.fake.attach(port, device());
         rig.run(SEC);
         assert_eq!(rig.bus.devices().count(), 0);
-        assert!(!rig.events.contains(&BusEvent::PortOn(port)));
+        assert!(!rig.events.contains(&BusEvent::PortOn(at(port))));
         rig.fake.pull(port);
         rig.run(4 * SEC);
         rig.fake.attach(port, device());
         rig.run(SEC);
-        assert!(rig.events.contains(&BusEvent::PortOn(port)), "{:?}", rig.events);
+        assert!(rig.events.contains(&BusEvent::PortOn(at(port))), "{:?}", rig.events);
         assert_eq!(rig.bus.devices().count(), 1, "{:?}", rig.events);
     }
 }
@@ -1650,7 +1659,7 @@ fn a_port_turned_off_before_its_device_was_seen_stays_off() {
     rig.run(10 * SEC);
     assert_eq!(rig.bus.devices().count(), 0, "{:?}", rig.events);
     assert!(rig.bus.port_is_off(SS));
-    assert!(!rig.bus.port_off(&mut rig.fake, 0));
+    assert!(!rig.bus.port_off(&mut rig.fake, 0u8));
 }
 
 #[test]
@@ -1664,7 +1673,7 @@ fn off_by_a_departure_then_empty_is_taken_up() {
             rig.fake.pull(port);
             rig.run(SEC);
         }
-        assert!(rig.events.contains(&BusEvent::PortOff(port)), "{:?}", rig.events);
+        assert!(rig.events.contains(&BusEvent::PortOff(at(port))), "{:?}", rig.events);
         rig.run(20 * SEC);
         rig.fake.attach(port, device());
         rig.run(3 * SEC);
@@ -1825,3 +1834,6 @@ fn a_mute_device_is_said_to_be_listed_while_another_waits() {
     rig.run(60 * SEC);
     assert_eq!(rig.bus.listing_port(), None, "{:?}", rig.events);
 }
+
+#[path = "hub_tests.rs"]
+mod hubs;

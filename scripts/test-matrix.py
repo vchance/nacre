@@ -2925,13 +2925,13 @@ USB_LISTED_STICK = r"^root: usb: port 2 device (\d+): .*: storage, bound"
 USB_SERVED = r"^root: usb: port 2: the stick is served, \d+ blocks, (\d+) ms after it was listed$"
 
 
-def usb_restart_machine(what, note, shared=False):
+def usb_restart_machine(what, note, shared=False, hubs=False):
     """`usb_disk_machine` with `what` done to it: `cycle`, `empty`, `card` and
     `error` with the ordinary kernel, `kill`, `hang`, `halt`, `off`, `slot` and
     `fault` with the restart test's."""
-    name = f"x86-usb-shared-{what}" if shared else f"x86-usb-{what}"
+    name = f"x86-usb-shared-{what}" if shared else f"x86-usb-hub-{what}" if hubs else f"x86-usb-{what}"
     machine = usb_disk_machine(name, "qemu-xhci", note, pull=what == "cycle", shared=shared)
-    machine.update(runner=run_usb_restart, what=what)
+    machine.update(runner=run_usb_restart, what=what, hubs=hubs)
     return machine
 
 
@@ -2976,6 +2976,15 @@ def run_usb_restart(machine, name, log, timeout):
     else:
         drive = "large" if what == "cycle" else "disk"
         command += ["-device", f"usb-storage,id=s1,drive={drive},bus=usb.0,port=2,pcap={named}"]
+    if machine.get("hubs"):
+        # A hub with a stick behind it and a hub below with another: listed
+        # again by each new `xhci`, and never driven.
+        command += ["-blockdev", "driver=null-co,node-name=b1,size=1048576,read-zeroes=on",
+                    "-blockdev", "driver=null-co,node-name=b2,size=1048576,read-zeroes=on",
+                    "-device", "usb-hub,id=h1,bus=usb.0,port=3",
+                    "-device", f"usb-storage,id=bs1,drive=b1,bus=usb.0,port=3.1,pcap={unnamed}1",
+                    "-device", "usb-hub,id=h2,bus=usb.0,port=3.2",
+                    "-device", f"usb-storage,id=bs2,drive=b2,bus=usb.0,port=3.2.4,pcap={unnamed}2"]
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
@@ -3128,6 +3137,12 @@ def run_usb_restart(machine, name, log, timeout):
             }.get(what, [])
             missing = [line for line in expected if line not in text]
             problems += [f"no line '{line}'" for line in missing]
+            if machine.get("hubs"):
+                for path in ("7.1", "7.2.4"):
+                    stick_line = rf"^root: usb: port {re.escape(path)} device \d+: full speed, .*storage, bound"
+                    listed_times = len(re.findall(stick_line, text, re.MULTILINE))
+                    if listed_times < 2:
+                        problems.append(f"the stick at {path} was listed {listed_times} times, not by each xhci")
             times = [int(ms) for ms in re.findall(r"working again (\d+) ms after", text)]
             listed = [int(ms) for ms in re.findall(USB_SERVED, text, re.MULTILINE)]
             figures = []
@@ -3143,7 +3158,8 @@ def run_usb_restart(machine, name, log, timeout):
             process.kill()
             process.wait()
     try:
-        if usb_commands(unnamed):
+        behind = [f"{unnamed}1", f"{unnamed}2"] if machine.get("hubs") else []
+        if any(usb_commands(capture) for capture in [unnamed, *behind]):
             problems.append("the stick on the unnamed port was driven")
         for capture in glob.glob(named + "*"):
             if set(usb_commands(capture)) - USB_COMMANDS:
@@ -3190,6 +3206,8 @@ USB_STOP_KERNELS = {what: os.path.join(target, "x86_64-unknown-uefi", "debug", "
 USB_STOPPED = "NACRE TEST: the machine is stopped here"
 # The lines whose report is written to the boot stick, at a second boot.
 USB_LOOK_WRITTEN = ("file", "short", "off")
+# The lines whose sticks are behind hubs.
+USB_BEHIND = ("hub", "hubs", "hubpull")
 
 
 def usb_look_machine(what, note, model="qemu-xhci"):
@@ -3211,7 +3229,7 @@ def usb_look_machine(what, note, model="qemu-xhci"):
 
 def usb_look_image(what, path):
     """The stick of a line, written to `path`."""
-    if what in ("gpt", "shared", "nec", "bad", "file", "hub", "refused", "short", "odd", "off"):
+    if what in ("gpt", "shared", "nec", "bad", "file", "hub", "hubs", "refused", "short", "odd", "off"):
         disk = gpt_disk(fat32_volume(b"nacre" * 100, SECTORS - FIRST_LBA - GPT_ENTRY_SECTORS - 2))
     elif what == "floppy":
         disk = usb_volume({"SECRET.TXT": b"a name that no report has\n"})
@@ -3251,7 +3269,7 @@ def run_usb_look(machine, name, log, timeout):
         at = next(i for i, a in enumerate(command) if a.startswith("if=pflash"))
         command[at + 1:at + 1] = ["-drive", f"if=pflash,format=raw,file={variables}"]
     usb_look_image(what, image)
-    if what == "pull":
+    if what in ("pull", "hubpull"):
         # Slow enough to be pulled while it is read.
         command += ["-blockdev", "driver=null-co,node-name=disk,size=1073741824,read-zeroes=on,latency-ns=20000000"]
     elif what == "bad":
@@ -3269,8 +3287,15 @@ def run_usb_look(machine, name, log, timeout):
         # A second stick, on the first connector.
         command += ["-blockdev", "driver=null-co,node-name=second,size=1048576,read-zeroes=on",
                     "-device", "usb-storage,id=s2,drive=second,bus=usb.0,port=1"]
-    if what == "hub":
-        command += ["-device", "usb-hub,id=h1,bus=usb.0,port=2", "-device", device + ",port=2.1"]
+    if what in USB_BEHIND:
+        # QEMU's `usb-hub` is full speed with 8 ports, so it and what is behind
+        # it come up on the USB 2 side of the second connector, port 6.
+        command += ["-device", "usb-hub,id=h1,bus=usb.0,port=2"]
+        if what == "hubs":
+            command += ["-device", "usb-kbd,id=k1,bus=usb.0,port=2.1", "-device", "usb-hub,id=h2,bus=usb.0,port=2.3",
+                        "-device", device + ",port=2.3.2"]
+        else:
+            command += ["-device", device + ",port=2.1"]
     elif what != "none":
         command += ["-device", device + ",port=2"]
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
@@ -3293,6 +3318,10 @@ def run_usb_look(machine, name, log, timeout):
                 until(r"^usbr: port 2: a disk of ")
                 time.sleep(1)
                 monitor.command("device_del s1")
+            elif what == "hubpull":
+                until(r"^usbr: port 6\.1: a disk of ")
+                time.sleep(1)
+                monitor.command("device_del h1")
             until(r"^==== usb report ends ====$")
             if what in USB_LOOK_WRITTEN:
                 until(r"written: USBREPORT-")
@@ -3317,8 +3346,14 @@ def run_usb_look(machine, name, log, timeout):
                 "empty": [f"a disk of {USB_LOOK_BYTES // 4096} blocks of 4096 bytes (64 MiB)",
                           "partition table: none", "FAT32 volume: none found", "read twice are the same"],
                 "none": ["no stick and no other device is connected to this controller"],
-                "hub": ["a hub: hubs are not supported",
-                        "no stick (no mass storage device) is connected to this controller"],
+                "hub": ["port 6: a hub: what is plugged into it is listed", "port 6: a hub; 8 of its 8 ports are used",
+                        "port 6.1: a disk of", "port 6.1: partition table: GPT, 1 partitions",
+                        "read twice are the same"],
+                "hubs": ["port 6: a hub", "port 6.3: a hub", "port 6.1: interface 0: not served",
+                         "port 6.3.2: a disk of", "port 6.3.2: partition table: GPT, 1 partitions",
+                         "read twice are the same"],
+                "hubpull": ["port 6.1: a disk of 2097152 blocks", "the timed read stopped: the disk is gone",
+                            "the second reading was not compared: the disk is gone"],
                 "refused": ["USB controller 00:03.0 id 1b36:000d: REFUSED by the kernel: it shares its "
                             "device with something that may not be switched off, or its path to the memory is "
                             "not known to be safe (reason 13)",
@@ -3356,12 +3391,12 @@ def run_usb_look(machine, name, log, timeout):
             if "NOT SAVED" in text:
                 problems.append("the report was not saved")
             # The read goes on past the bad sector, at 2.5 MiB of the stick.
-            read = re.search(r"^port \d+: read (\d+) KiB of", report, re.MULTILINE)
+            read = re.search(r"^port [\d.]+: read (\d+) KiB of", report, re.MULTILINE)
             if what == "bad" and (not read or int(read.group(1)) < 4096):
                 problems.append("the timed read did not go on past the bad sector")
-            if what == "pull" and "reading failed" in report:
+            if what in ("pull", "hubpull") and "reading failed" in report:
                 problems.append("a stick taken out was reported as one with errors")
-            speed = re.search(r"^usbr: port \d+: read (.*)$", text, re.MULTILINE)
+            speed = re.search(r"^usbr: port [\d.]+: read (.*)$", text, re.MULTILINE)
             if speed:
                 machine["bench_note"] = "EMULATION (QEMU, TCG): read " + speed.group(1)
         except OSError as error:
@@ -3389,7 +3424,7 @@ def run_usb_look(machine, name, log, timeout):
             sent = set(usb_commands(capture))
             if sent - USB_COMMANDS:
                 problems.append(f"commands to the stick: {sorted(sent)}")
-            if what not in ("hub", "odd") and 0x28 not in sent:
+            if what != "odd" and 0x28 not in sent:
                 problems.append("nothing was read")
         except OSError as error:
             problems.append(f"no capture: {error}")
@@ -4125,6 +4160,109 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
     time.sleep(max(0, released_at - time.monotonic()))
     type_text(".\n")
     typed(r"j+\.")
+
+
+def usb_keyboard_hub_machine(note):
+    """`usb_keyboard_machine` with the keyboards behind a hub on port 6, and the
+    one that types named by its whole path."""
+    machine = usb_keyboard_machine("x86-usb-kbd-hub", "shell-usb", note)
+    machine.update(runner=run_usb_keyboard_hub)
+    return machine
+
+
+def run_usb_keyboard_hub(machine, name, log, timeout):
+    problems = []
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    stick = os.path.join(OUT, f"usb-stick-{name}.img")
+    kernel = os.path.join(ROOT, "target", machine["feature"],
+                          os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target")))
+    make_stick(kernel, stick, b"usb-keyboard=6.1\n")
+    # The hub first, then the unnamed keyboard: `sendkey` goes to the one added
+    # last.
+    command = machine["command"] + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-device", "usb-hub,id=h1,bus=usb.0,port=2",
+        "-device", "usb-kbd,id=k2,bus=usb.0,port=2.2",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2.1",
+    ]
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                text = output()
+                return text[:text.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(r"(root|xhci|usbkbd|console): WRONG.*$", whole(),
+                                                               re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                def ready():
+                    found = re.findall(pattern, whole(), re.MULTILINE)
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            monitor = Monitor(path, process)
+
+            def type_text(text):
+                for c in text:
+                    key = TYPED_KEYS.get(c) or (f"shift-{c.lower()}" if c.isupper() else c)
+                    monitor.command(f"sendkey {key} 20")
+                    time.sleep(0.12)
+
+            demos = 0
+
+            def typed(line):
+                nonlocal demos
+                demos += 1
+                type_text("run demo\n")
+                wait(lambda: output().count("demo: type a line: ") >= demos, "the demo's prompt")
+                type_text(line + "\n")
+                until(rf"demo: you typed: {re.escape(line)}(?=\[|$)")
+
+            types, left = r"root: usb: port 6\.1: the keyboard types$", r"root: usb: port 6\.1: the keyboard left$"
+            until(types)
+            until(KBD_NOT_NAMED.format(r"6\.2"))
+            until(r"xhci idle: .*$")
+            typed("behind a hub")
+            # Out of the hub's port and into it again.
+            monitor.command("device_del k1")
+            until(left)
+            monitor.command("device_add usb-kbd,id=k3,bus=usb.0,port=2.1")
+            until(types, 2)
+            typed("again")
+            # The hub out with everything behind it, and back.
+            monitor.command("device_del h1")
+            until(left, 2)
+            until(r"root: usb: port 6 device \d+: gone$")
+            time.sleep(1)
+            monitor.command("device_add usb-hub,id=h9,bus=usb.0,port=2")
+            monitor.command("device_add usb-kbd,id=k4,bus=usb.0,port=2.1")
+            until(types, 3)
+            typed("the branch is back")
+            faults = [int(n) for n in re.findall(r"(\d+) DMA faults", whole())]
+            if not faults or any(faults):
+                problems.append(f"DMA faults: {faults}")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    return log_text(log), problems
 
 
 def usb_machine(name, model, note, remap=True, shared=False):
@@ -7897,6 +8035,7 @@ def main():
                   usb_restart_machine("empty", "a drive with no disc costs only itself"),
                   usb_restart_machine("error", "a stick with a sector that cannot be read costs only its check"),
                   usb_restart_machine("kill", "xhci and usbdisk ended by the seed"),
+                  usb_restart_machine("kill", "as x86-usb-kill, with hubs and sticks behind them", hubs=True),
                   usb_restart_machine("hang", "xhci and usbdisk hang, and are started again"),
                   usb_restart_machine("halt", "a halted controller, and one that does not halt"),
                   usb_restart_machine("off", "a stick whose driver keeps ending turns its port off"),
@@ -7908,7 +8047,9 @@ def main():
                   usb_look_machine("floppy", "a FAT32 volume without a partition table"),
                   usb_look_machine("empty", "an empty stick of 4096-byte blocks"),
                   usb_look_machine("none", "no stick at all"),
-                  usb_look_machine("hub", "a stick behind a hub, which is said"),
+                  usb_look_machine("hub", "a stick behind a hub, read as on a port"),
+                  usb_look_machine("hubs", "a stick behind two hubs, with a keyboard beside them"),
+                  usb_look_machine("hubpull", "a hub pulled while the stick behind it is read"),
                   usb_look_machine("bad", "a stick with a sector that cannot be read"),
                   usb_look_machine("pull", "a stick pulled while it is read"),
                   usb_look_machine("file", "the report written to the boot stick at the next boot"),
@@ -7943,6 +8084,7 @@ def main():
                   usb_save_machine("refused", "a controller the kernel refuses: its marked stick is not written"),
                   usb_keyboard_machine("x86-usb-kbd", "shell-usb",
                                        "a USB keyboard types at the shell; unnamed ones do not; pulled and put back"),
+                  usb_keyboard_hub_machine("a keyboard behind a hub, named by its path, pulled with and without the hub"),
                   usb_keyboard_machine("x86-usb-kbd-kill", "shell-usb-crash",
                                        "usbkbd ended, hung and ended until its port is off"),
                   usb_write_machine("x86-usb-write", "write", "one client writes a stick, another may not; the image compared"),

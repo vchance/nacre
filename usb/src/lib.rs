@@ -46,6 +46,7 @@ pub mod bind;
 pub mod descriptor;
 pub mod filter;
 pub mod hid;
+pub mod hub;
 pub mod list;
 pub mod options;
 pub mod request;

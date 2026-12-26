@@ -3,8 +3,8 @@
 //! 1.2 (cited as `xHCI` with its section), over a small trait for the machine
 //! ([`Hw`]). `docs/design-usb.md` is the plan; this is its stages U2 and U3:
 //! taking the controller over, the command and event rings and the root ports;
-//! then, in [`Bus`], device slots, enumeration and transfers. Hubs are not here
-//! yet (U9).
+//! then, in [`Bus`], device slots, enumeration and transfers, and the hubs
+//! between a port and a device (U9).
 //!
 //! No GPL source was read. What QEMU's two models do was learned by running
 //! them (`tests/qemu.rs`).
@@ -124,7 +124,7 @@ mod fake;
 mod tests;
 
 pub use bus::{
-    BUS_MEMORY_BYTES, Bus, BusEvent, DeviceId, DeviceInfo, Failure, MAX_DEVICES, MAX_SESSIONS,
+    BEHIND_HUBS, BUS_MEMORY_BYTES, Bus, BusEvent, DeviceId, DeviceInfo, Failure, HubFault, HubNote, MAX_DEVICES, MAX_SESSIONS,
     Refused, Region, Request, SESSION_REQUESTS, SessionId, Status, Stopped, Store,
 };
 pub use caps::{Caps, Protocol, Refuse, Usb, probe};

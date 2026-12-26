@@ -8,6 +8,7 @@ use nacre_usb::request::Setup;
 use super::{
     Bus, BusEvent, DeviceId, DeviceInfo, MAX_DEVICES, MAX_SESSIONS, SessionId, Sink, Status,
 };
+use super::hub::HubState;
 use crate::context::{self, Input};
 use crate::controller::{Command, Outcome, Ticket, code};
 use crate::ring::{CONTEXT_ARRAY, trb};
@@ -115,6 +116,8 @@ pub(super) enum Owner {
     Enumeration,
     Job,
     Request(u16),
+    /// A hub's own.
+    Hub,
 }
 
 /// A control transfer on the ring of endpoint 0.
@@ -190,13 +193,21 @@ pub(super) enum Purpose {
     Enumeration,
     Ep0,
     Job,
+    Hub,
     Disable,
 }
 
 pub(super) struct Device {
     pub life: Life,
+    /// The controller's port it is on or below.
     pub port: u8,
+    /// The hubs' ports from there.
+    pub route: u32,
+    /// The place it is at.
+    pub place: u8,
     pub generation: u32,
+    /// What a hub's device has beyond others.
+    pub hub: Option<HubState>,
     /// 0: none yet.
     pub slot: u8,
     /// [`super::BusEvent::Added`] was said.
@@ -222,7 +233,10 @@ impl Device {
     pub(super) const FREE: Device = Device {
         life: Life::Free,
         port: 0,
+        route: 0,
+        place: 0,
         generation: 0,
+        hub: None,
         slot: 0,
         announced: false,
         waiting: None,
@@ -241,6 +255,7 @@ impl Device {
     pub(super) fn listed(&self) -> Option<(DeviceId, &DeviceInfo)> {
         let id = DeviceId {
             port: self.port,
+            route: self.route,
             generation: self.generation,
         };
         match (self.life, &self.info) {
@@ -507,6 +522,7 @@ impl Bus<'_> {
             Owner::Enumeration => self.enumeration_control(hw, device, status, bytes, sink),
             Owner::Job => self.job_control(hw, device, status, sink),
             Owner::Request(index) => self.answer(usize::from(index), status, bytes, sink),
+            Owner::Hub => self.hub_control(hw, device, status, bytes, sink),
         }
     }
 
@@ -554,6 +570,7 @@ impl Bus<'_> {
             Purpose::Enumeration => self.enumeration_command(hw, device, command, outcome, sink),
             Purpose::Ep0 => self.ep0_command(hw, device, command, code, sink),
             Purpose::Job => self.job_command(hw, device, command, code, sink),
+            Purpose::Hub => self.hub_command(hw, device, code, sink),
             Purpose::Disable => {}
         }
     }
@@ -629,9 +646,9 @@ impl Bus<'_> {
         if dev.life == Life::Enumerating {
             self.enumeration_failed(device, super::Failure::Command(0));
         } else {
-            let port = dev.port;
+            let place = usize::from(dev.place);
             dev.remove(true);
-            self.failure(hw, port, sink);
+            self.failure(hw, place, sink);
         }
     }
 
@@ -642,6 +659,15 @@ impl Bus<'_> {
         match dev.life {
             Life::Free | Life::Quarantined => return,
             Life::Removing { .. } => {
+                // A hub takes all behind it along, whatever else it waits for.
+                if dev.hub.is_some() {
+                    dev.hub = None;
+                    let place = usize::from(dev.place);
+                    if let Some(path) = self.place_path(place) {
+                        self.branch_gone(path);
+                    }
+                }
+                let dev = &mut self.store.devices[device];
                 if dev.waiting.is_none() {
                     if dev.slot == 0 {
                         self.removed(hw, device, sink);
@@ -668,6 +694,9 @@ impl Bus<'_> {
         self.issue_control(hw, device, sink);
         // A job that the control requests began.
         self.issue_command(hw, device);
+        if self.store.devices[device].life == Life::Ready {
+            self.hub_step(hw, device, sink);
+        }
     }
 
     /// The command that is next, if none is outstanding.
@@ -848,11 +877,10 @@ impl Bus<'_> {
             return;
         }
         let slot = dev.slot;
-        let port = dev.port;
         let entries = pipes.iter().flatten().map(|p| p.dci).max().unwrap_or(1);
-        let speed_id = self.store.ports[usize::from(port) - 1].speed_id;
         input.begin(hw, drop, add | 1);
-        input.slot(hw, 0, speed_id, port, entries);
+        let context = self.slot_context(device, entries);
+        input.slot(hw, context);
         for (dci, words) in new.into_iter().flatten() {
             input.endpoint(hw, dci, words);
         }
@@ -1043,9 +1071,10 @@ impl Bus<'_> {
         // It was to be enumerated anew, which its slot stands in the way of.
         let again = matches!(dev.life, Life::Removing { again: true });
         dev.life = Life::Quarantined;
-        let port = dev.port;
+        let place = usize::from(dev.place);
         let id = DeviceId {
-            port,
+            port: dev.port,
+            route: dev.route,
             generation: dev.generation,
         };
         let announced = core::mem::take(&mut dev.announced);
@@ -1068,7 +1097,7 @@ impl Bus<'_> {
         if announced {
             sink(BusEvent::Removed(id));
         }
-        if again {
+        if again && let Some(port) = self.place_path(place) {
             sink(BusEvent::Failed {
                 port,
                 why: super::Failure::Command(code),
@@ -1090,6 +1119,7 @@ impl Bus<'_> {
         let again = matches!(dev.life, Life::Removing { again: true });
         let id = DeviceId {
             port: dev.port,
+            route: dev.route,
             generation: dev.generation,
         };
         let announced = dev.announced;

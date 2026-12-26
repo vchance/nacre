@@ -1,0 +1,508 @@
+//! The bus against hubs of the fake controller, honest and not.
+
+use nacre_usb::bind::{Named, Outcome as Bound, PortPath};
+
+use super::*;
+use crate::fake::usb::Hub;
+
+/// A hub's device at `speed_id` with `ports` ports.
+fn hub(speed_id: u32, ports: u8) -> Device {
+    let (bcd, protocol, packet0) = match speed_id {
+        4 => ("0003", "03", "09"),
+        3 => ("0002", "01", "40"),
+        _ => ("1001", "00", "08"),
+    };
+    let device = sets::hex(&std::format!(
+        "1201{bcd}0900{protocol}{packet0}0904aa55010101020301"
+    ));
+    let config = if speed_id == 4 {
+        "09021f00010100e000 090400000109000000 07058103020008 063000000200"
+    } else {
+        "09021900010100e000 090400000109000000 0705810302000c"
+    };
+    Device {
+        speed_id,
+        descriptor: device,
+        configs: vec![sets::hex(config)],
+        hub: Some(Box::new(Hub::new(ports, speed_id == 4))),
+        ..Device::default()
+    }
+}
+
+fn stick_full() -> Device {
+    from(sets::stick_full(), 1)
+}
+
+/// A boot keyboard at full or low speed.
+fn keyboard_slow(speed_id: u32) -> Device {
+    let mut device = from(sets::keyboard(), speed_id);
+    device.descriptor[2..4].copy_from_slice(&[0x10, 0x01]);
+    device.descriptor[7] = 8;
+    device
+}
+
+fn with(mut hub: Device, ports: Vec<(u8, Device)>) -> Device {
+    let inside = hub.hub.as_mut().unwrap();
+    for (port, device) in ports {
+        inside.ports[usize::from(port) - 1].device = Some(device);
+    }
+    hub
+}
+
+fn path(text: &str) -> PortPath {
+    PortPath::parse(text).unwrap()
+}
+
+/// The controller's port and the route of a written path.
+fn split(text: &str) -> (u8, u32) {
+    (path(text).root_port(), path(text).route())
+}
+
+impl Rig {
+    fn found(&self, text: &str) -> Option<DeviceId> {
+        let (port, route) = split(text);
+        let found = self
+            .bus
+            .devices()
+            .find(|(id, _)| id.port == port && id.route == route);
+        found.map(|(id, _)| id)
+    }
+
+    fn there(&self, text: &str) -> DeviceId {
+        self.found(text)
+            .unwrap_or_else(|| panic!("nothing at {text}: {:?}", self.events))
+    }
+
+    fn inside(&mut self, text: &str) -> &mut Hub {
+        let (port, route) = split(text);
+        self.fake.hub(port, route)
+    }
+
+    fn pull_at(&mut self, hub: &str, number: u8) {
+        let (port, route) = split(hub);
+        self.fake.pull_at(port, route, number);
+    }
+
+    fn off(&self, text: &str) -> bool {
+        self.events.contains(&BusEvent::PortOff(path(text)))
+    }
+
+    /// A stick at `text` answers a read.
+    fn reads(&mut self, text: &str, n: u32) -> SessionId {
+        let id = self.there(text);
+        let s = self.bus.open(id, 0, region(n)).expect("open");
+        let (port, route) = split(text);
+        let device = self.fake.at(port, route).unwrap();
+        device.inbox.entry(0x81).or_default().push_back(pattern(9));
+        assert_eq!(self.ask(s, input(0x81, 0, 512)), (Status::Ok, 9));
+        s
+    }
+
+    /// The stick on the controller's own port beside the trouble is served.
+    fn neighbour_lives(&mut self) {
+        self.fake.attach(SS, stick_super());
+        self.run(SEC);
+        self.reads("5", 2);
+    }
+}
+
+#[test]
+fn devices_behind_a_full_speed_hub_are_listed_and_served() {
+    let mut rig = rig();
+    let inside = vec![(1, stick_full()), (3, keyboard_slow(1))];
+    rig.fake.attach(HS, with(hub(1, 8), inside));
+    rig.run(2 * SEC);
+    rig.there("1");
+    rig.there("1.1");
+    rig.there("1.3");
+    assert_eq!(rig.found("1.2"), None);
+    assert!(rig.events.contains(&BusEvent::Hub {
+        at: path("1"),
+        note: HubNote::Ports { used: 8, said: 8 },
+    }));
+    assert_eq!(rig.bus.listing_port(), None);
+    // The hub itself is nobody's.
+    let hub = rig.there("1");
+    assert_eq!(
+        rig.bus.open(hub, 0, region(0)).unwrap_err().0,
+        Refused::NotAllowed
+    );
+    rig.reads("1.1", 0);
+    assert_eq!(rig.bus.connections(path("1.1").word()), 1);
+}
+
+#[test]
+fn a_keyboard_behind_a_hub_has_no_right_of_the_port_above_it() {
+    // The options name the controller's port 2.
+    let mut rig = rig();
+    rig.fake
+        .attach(KBD, with(hub(1, 4), vec![(1, keyboard_slow(1))]));
+    rig.run(2 * SEC);
+    let id = rig.there("2.1");
+    let info = rig.bus.device(id).unwrap();
+    assert!(
+        matches!(
+            info.bindings.unwrap().get(0),
+            Some(Bound::Listed(nacre_usb::bind::Why::PortNotNamed))
+        ),
+        "{:?}",
+        info.bindings
+    );
+    assert_eq!(
+        rig.bus.open(id, 0, region(0)).unwrap_err().0,
+        Refused::NotAllowed
+    );
+    assert!(rig.bus.grant(id, 0).is_none());
+}
+
+#[test]
+fn a_keyboard_is_bound_where_the_whole_path_is_named() {
+    let named = Named {
+        keyboard: Some(path("2.1")),
+        net: None,
+    };
+    let mut rig = rig_named(Fake::for_bus(), named);
+    let ports = vec![(1, keyboard_slow(1)), (2, keyboard_slow(1))];
+    rig.fake.attach(KBD, with(hub(1, 4), ports));
+    rig.run(2 * SEC);
+    assert!(rig.bus.grant(rig.there("2.1"), 0).is_some());
+    assert!(rig.bus.grant(rig.there("2.2"), 0).is_none());
+    // Nor does the same path below another port of the controller.
+    rig.fake
+        .attach(HS, with(hub(1, 4), vec![(1, keyboard_slow(1))]));
+    rig.run(2 * SEC);
+    assert!(rig.bus.grant(rig.there("1.1"), 0).is_none());
+}
+
+#[test]
+fn slow_devices_behind_a_high_speed_hub_name_its_translator() {
+    let mut rig = rig();
+    // A full-speed hub below a high-speed one, with a low-speed keyboard: the
+    // translator is the high-speed hub's, at the port towards the full-speed
+    // one. The fake checks every slot context for that.
+    let below = with(hub(1, 4), vec![(2, keyboard_slow(2))]);
+    let ports = vec![(3, below), (1, keyboard_slow(1)), (2, stick_high())];
+    rig.fake.attach(HS, with(hub(3, 4), ports));
+    rig.run(3 * SEC);
+    for at in ["1.1", "1.2", "1.3", "1.3.2"] {
+        rig.there(at);
+    }
+    rig.reads("1.2", 0);
+}
+
+#[test]
+fn a_usb_3_hub_is_told_its_depth() {
+    let mut rig = rig();
+    let below = with(hub(4, 4), vec![(2, stick_super())]);
+    rig.fake.attach(SS, with(hub(4, 4), vec![(1, below)]));
+    rig.run(3 * SEC);
+    assert_eq!(rig.inside("5").depth, Some(0));
+    assert_eq!(rig.inside("5.1").depth, Some(1));
+    rig.reads("5.1.2", 0);
+    rig.pull_at("5.1", 2);
+    rig.run(SEC);
+    assert_eq!(rig.found("5.1.2"), None);
+}
+
+#[test]
+fn five_hubs_are_walked_and_no_sixth() {
+    let mut rig = rig();
+    let mut chain = with(hub(1, 2), vec![(1, stick_full())]);
+    for _ in 0..5 {
+        chain = with(hub(1, 2), vec![(1, chain)]);
+    }
+    rig.fake.attach(HS, chain);
+    rig.run(6 * SEC);
+    // Six hubs: at 1 and five below; the sixth is listed and not walked.
+    rig.there("1.1.1.1.1.1");
+    assert!(rig.events.contains(&BusEvent::Hub {
+        at: path("1.1.1.1.1.1"),
+        note: HubNote::TooDeep,
+    }));
+    assert_eq!(rig.bus.devices().count(), 6);
+    assert_eq!(rig.bus.listing_port(), None);
+}
+
+#[test]
+fn a_device_taken_from_a_hub_and_put_back() {
+    let mut rig = rig();
+    rig.fake
+        .attach(HS, with(hub(1, 4), vec![(1, stick_full())]));
+    rig.run(2 * SEC);
+    let old = rig.there("1.1");
+    rig.run(3 * SEC);
+    rig.pull_at("1", 1);
+    rig.run(SEC);
+    assert_eq!(rig.found("1.1"), None);
+    assert!(rig.events.contains(&BusEvent::Removed(old)));
+    rig.inside("1").attach(1, stick_full());
+    rig.run(SEC);
+    assert_ne!(rig.there("1.1"), old);
+    assert_eq!(rig.bus.connections(path("1.1").word()), 2);
+}
+
+#[test]
+fn a_hub_pulled_takes_its_branch_and_every_request_is_answered() {
+    let mut rig = rig();
+    let below = with(hub(1, 4), vec![(2, stick_full())]);
+    rig.fake
+        .attach(HS, with(hub(1, 4), vec![(1, below), (2, stick_full())]));
+    rig.run(3 * SEC);
+    let near = rig.reads("1.2", 0);
+    let far = rig.reads("1.1.2", 1);
+    rig.take();
+    rig.submit(near, 1, input(0x81, 0, 8)).unwrap();
+    rig.submit(far, 2, input(0x81, 0, 8)).unwrap();
+    rig.run(10 * MS);
+    rig.fake.pull(HS);
+    rig.run(10 * SEC);
+    let mut done = rig.done();
+    done.sort_by_key(|d| d.0);
+    assert_eq!(done, [(1, Status::Gone, 0), (2, Status::Gone, 0)]);
+    let events = rig.take();
+    assert!(
+        events.contains(&BusEvent::Released(region(0))),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&BusEvent::Released(region(1))),
+        "{events:?}"
+    );
+    assert_eq!(rig.bus.devices().count(), 0);
+    assert!(rig.fake.slots.is_empty(), "{:?}", rig.fake.slots);
+    assert_eq!(rig.bus.listing_port(), None);
+    // And again, the same branch.
+    let below = with(hub(1, 4), vec![(2, stick_full())]);
+    rig.fake.attach(HS, with(hub(1, 4), vec![(1, below)]));
+    rig.run(3 * SEC);
+    rig.reads("1.1.2", 0);
+}
+
+#[test]
+fn an_over_current_costs_its_port_and_ends() {
+    let mut rig = rig();
+    rig.fake.attach(
+        HS,
+        with(hub(1, 4), vec![(1, stick_full()), (2, stick_full())]),
+    );
+    rig.run(2 * SEC);
+    rig.inside("1").over_current(1, true);
+    rig.run(SEC);
+    assert_eq!(rig.found("1.1"), None);
+    rig.there("1.2");
+    assert!(rig.events.contains(&BusEvent::Failed {
+        port: path("1.1"),
+        why: Failure::Port(crate::PortFault::OverCurrent),
+    }));
+    // Over: the port is powered again and its device found.
+    rig.inside("1").over_current(1, false);
+    rig.run(2 * SEC);
+    rig.there("1.1");
+}
+
+#[test]
+fn a_port_of_a_hub_is_turned_off_and_stays_off_when_the_hub_returns() {
+    let mut rig = rig();
+    rig.fake.attach(
+        HS,
+        with(hub(1, 4), vec![(1, stick_full()), (2, stick_full())]),
+    );
+    rig.run(2 * SEC);
+    let word = path("1.1").word();
+    assert!(rig.bus.port_off(&mut rig.fake, word));
+    rig.run(SEC);
+    assert_eq!(rig.found("1.1"), None);
+    assert!(rig.bus.port_is_off(word));
+    rig.there("1.2");
+    // The hub is enumerated anew; its port is as it was.
+    let hub = rig.there("1");
+    rig.bus.reset_device(hub);
+    rig.run(2 * SEC);
+    rig.there("1.2");
+    assert_eq!(rig.found("1.1"), None);
+}
+
+#[test]
+fn a_port_named_off_before_its_hub_is_there_stays_off() {
+    let mut rig = rig();
+    assert!(rig.bus.port_off(&mut rig.fake, path("1.1").word()));
+    rig.fake.attach(
+        HS,
+        with(hub(1, 4), vec![(1, stick_full()), (2, stick_full())]),
+    );
+    rig.run(2 * SEC);
+    rig.there("1.2");
+    assert_eq!(rig.found("1.1"), None);
+}
+
+#[test]
+fn a_device_that_fails_behind_a_hub_costs_its_own_port() {
+    let mut rig = rig();
+    let mut bad = stick_full();
+    bad.address_errors = 100;
+    rig.fake
+        .attach(HS, with(hub(1, 4), vec![(1, bad), (2, stick_full())]));
+    rig.run(10 * SEC);
+    assert!(rig.events.contains(&BusEvent::Failed {
+        port: path("1.1"),
+        why: Failure::Command(4),
+    }));
+    rig.there("1");
+    rig.reads("1.2", 0);
+    assert!(!rig.off("1"));
+}
+
+#[test]
+fn a_hub_that_lies_about_its_ports() {
+    for (said, ports) in [(255, 15), (16, 15), (2, 2)] {
+        let mut rig = rig();
+        let mut device = with(hub(1, 4), vec![(1, stick_full())]);
+        device.hub.as_mut().unwrap().said = Some(said);
+        rig.fake.attach(HS, device);
+        rig.run(10 * SEC);
+        assert!(
+            rig.events.contains(&BusEvent::Hub {
+                at: path("1"),
+                note: HubNote::Ports { used: ports, said },
+            }),
+            "{said}: {:?}",
+            rig.events
+        );
+        // Ports it does not have stall: it is restarted, and in the end off.
+        assert_eq!(rig.off("1"), ports > 4, "{said}: {:?}", rig.events);
+        if ports <= 4 {
+            rig.there("1.1");
+        }
+        rig.neighbour_lives();
+    }
+}
+
+/// A hub that is restarted again and again is turned off, and only it.
+fn costs_its_port(change: impl FnOnce(&mut Hub), why: fn(HubFault) -> bool) {
+    let mut rig = rig();
+    let mut device = with(hub(1, 4), vec![(1, stick_full())]);
+    change(device.hub.as_mut().unwrap());
+    rig.fake.attach(HS, device);
+    for _ in 0..6 {
+        rig.run(10 * SEC);
+    }
+    let faults = rig
+        .events
+        .iter()
+        .any(|e| matches!(e, BusEvent::Hub { note: HubNote::Failed(f), .. } if why(*f)));
+    assert!(faults, "{:?}", rig.events);
+    assert!(rig.off("1"), "{:?}", rig.events);
+    assert_eq!(rig.found("1"), None);
+    assert_eq!(rig.bus.devices().count(), 0);
+    assert_eq!(rig.bus.listing_port(), None);
+    rig.neighbour_lives();
+}
+
+#[test]
+fn a_hub_with_a_descriptor_that_is_none() {
+    for bytes in [
+        vec![],
+        vec![9, 0x29, 0, 0, 0, 1, 0, 0, 0xff],
+        vec![9, 1, 4, 0, 0, 1, 0, 0, 0],
+        vec![9, 0x29, 4],
+    ] {
+        costs_its_port(
+            |h| h.descriptor = Some(bytes),
+            |f| matches!(f, HubFault::Descriptor | HubFault::Request(_)),
+        );
+    }
+}
+
+#[test]
+fn a_hub_that_never_stops_reporting() {
+    costs_its_port(|h| h.restless = true, |f| f == HubFault::Restless);
+}
+
+#[test]
+fn a_change_that_never_clears_costs_that_port() {
+    let mut rig = rig();
+    let mut device = with(hub(1, 4), vec![(1, stick_full())]);
+    device.hub.as_mut().unwrap().never_clears = true;
+    rig.fake.attach(HS, device);
+    rig.run(5 * SEC);
+    assert!(rig.events.contains(&BusEvent::Failed {
+        port: path("1.1"),
+        why: Failure::Port(crate::PortFault::Stuck),
+    }));
+    rig.neighbour_lives();
+}
+
+#[test]
+fn a_reset_that_never_ends_costs_that_port() {
+    let mut rig = rig();
+    let mut device = with(hub(1, 4), vec![(1, stick_full())]);
+    device.hub.as_mut().unwrap().reset_never_ends = true;
+    rig.fake.attach(HS, device);
+    rig.run(12 * SEC);
+    assert!(rig.events.contains(&BusEvent::Failed {
+        port: path("1.1"),
+        why: Failure::Port(crate::PortFault::ResetTimeout),
+    }));
+    assert!(!rig.off("1"));
+    rig.there("1");
+    assert_eq!(rig.bus.listing_port(), None);
+    rig.neighbour_lives();
+}
+
+#[test]
+fn a_hub_whose_requests_fail_or_go_unanswered() {
+    for silent in [false, true] {
+        // Its descriptor, its ports' power, their status.
+        for request in [(0xa0, 6), (0x23, 3), (0xa3, 0)] {
+            let mut rig = rig();
+            let mut device = with(hub(1, 4), vec![(1, stick_full())]);
+            if silent {
+                device.silent.insert(request);
+            } else {
+                device.stall.insert(request);
+            }
+            rig.fake.attach(HS, device);
+            rig.fake.attach(SS, stick_super());
+            rig.run(SEC);
+            rig.reads("5", 2);
+            for _ in 0..6 {
+                rig.run(10 * SEC);
+            }
+            assert!(rig.off("1"), "{silent} {request:?}: {:?}", rig.events);
+            assert_eq!(rig.found("1"), None);
+        }
+    }
+}
+
+#[test]
+fn a_hub_pulled_at_every_moment() {
+    for after in 0..80 {
+        let mut rig = rig();
+        let below = with(hub(1, 4), vec![(2, stick_full())]);
+        rig.fake
+            .attach(HS, with(hub(3, 4), vec![(1, below), (2, keyboard_slow(2))]));
+        rig.run(after * 12 * MS);
+        rig.fake.pull(HS);
+        rig.run(15 * SEC);
+        assert_eq!(rig.bus.devices().count(), 0, "after {after}");
+        assert!(
+            rig.fake.slots.is_empty(),
+            "after {after}: {:?}",
+            rig.fake.slots
+        );
+        assert_eq!(rig.bus.listing_port(), None, "after {after}");
+    }
+}
+
+#[test]
+fn hubs_leave_places_for_the_controllers_ports() {
+    let mut rig = rig();
+    let many = (1..=15).map(|p| (p, stick_full())).collect();
+    rig.fake.attach(HS, with(hub(1, 15), many));
+    for _ in 0..5 {
+        rig.run(10 * SEC);
+    }
+    let behind = rig.bus.devices().filter(|(id, _)| id.route != 0).count();
+    assert_eq!(behind, BEHIND_HUBS);
+    rig.neighbour_lives();
+}

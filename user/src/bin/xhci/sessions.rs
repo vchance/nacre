@@ -19,7 +19,7 @@ use nacre_usb::request::Setup;
 use nacre_xhci::{Bus, BusEvent, DeviceId, Hw, Refused, Region as Buffer, Request, SessionId, Status};
 use ring::{Descriptor, Region, Server, Word};
 use user::link::usb::{
-    self as link, status, unmapped_bit, CANCEL, CLEAR, CLEAR_LEAST_NS, CONTROL, DONE, GONE_NOW, IN, LIMIT_MOST_NS,
+    self as link, status, unmapped_bit, At, CANCEL, CLEAR, CLEAR_LEAST_NS, CONTROL, DONE, GONE_NOW, IN, LIMIT_MOST_NS,
     OUT, OUTSTANDING,
     POOL_BYTES, POOL_PAGES, RING_PAGES, SESSIONS,
 };
@@ -132,7 +132,11 @@ impl Sessions {
     pub fn bind(&mut self, bus: &Bus<'_>, words: [u64; 4]) -> Message {
         let [badge, device, interface, _] = words;
         let answer = |label, place: u64| Message::new(label, [place, 0, 0, 0]);
-        let id = DeviceId { port: device as u8, generation: (device >> 32) as u32 };
+        let id = DeviceId {
+            port: device as u8,
+            route: (device >> 8) as u32 & 0x000f_ffff,
+            generation: (device >> 32) as u32,
+        };
         let Ok(interface) = u8::try_from(interface) else {
             return answer(link::BAD, 0);
         };
@@ -419,7 +423,10 @@ impl Sessions {
                     entry.late = true;
                     entry.deadline = now.saturating_add(GRACE_NS);
                 } else {
-                    log.line(format_args!("port {}: a request did not end in its time; the device is reset", device.port));
+                    log.line(format_args!(
+                    "port {}: a request did not end in its time; the device is reset",
+                    At(u32::from(device.port) | device.route << 8)
+                ));
                     bus.reset_device(device);
                     entry.deadline = NEVER;
                 }
