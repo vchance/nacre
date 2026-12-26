@@ -415,7 +415,7 @@ mod dma {
     }
 }
 
-/// A shared group (`docs/iommu.md` 11.7), claimed by a program that tries
+/// A shared group (`docs/iommu.md` 11.10), claimed by a program that tries
 /// everything out of order: without saying it takes a `SHARED` function, a
 /// sibling after the first claim, a window on the function's own registers
 /// before and after the attach, and an attach after the group changed. It runs
@@ -548,6 +548,11 @@ mod shared {
             let _ = wait_until(never, u64::MAX, clock() + 100_000_000);
         };
         if changed {
+            // What was switched off is still said to be, though marked.
+            let held_off = pci_group(control, own)?.ok_or(Error::Invalid)?.held_off;
+            if held_off != others {
+                println!("shared: WRONG, {held_off:#x} held off once the group changed");
+            }
             let attached = dma_info(held)?.0 & quality::ATTACHED != 0;
             if attached || dma_attach(space, held) != Err(Error::NotPermitted) || at(control, first)?.1.reason != reason::GROUP_CHANGED {
                 println!("shared: WRONG, the driver was not cut off");

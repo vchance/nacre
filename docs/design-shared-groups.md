@@ -44,8 +44,9 @@ estimates.
   driver can work the registers of its siblings. Nobody is asked first.
 - **This is not `trusted-dma=`.** That option gives a driver all of memory, on a
   machine with no IOMMU. This needs a driven IOMMU.
-- **On the laptop** the rule allows either USB controller, or the Wi-Fi in
-  place of the first of them. The **wired port stays refused**: the eSPI bridge
+- **On the laptop** the rule allows the chipset's USB controller, or the Wi-Fi
+  in place of it. The USB-C controller stays refused: its neighbour is the
+  Thunderbolt controller, which is not on the list. The **wired port stays refused**: the eSPI bridge
   beside it cannot be switched off [3], and the flash controller is there too.
 - **This alone makes no device work.** Nacre has no Wi-Fi driver.
 - **A gap in the old rule, found on the way**: a root-bus device whose function 0
@@ -315,8 +316,11 @@ allowed and not what is forbidden.
 |---|---|---|---|
 | `02xx` | network | a port or radio that is off is off; nothing of the machine runs through it for the kernel. The management engine's own way to a wired port is not this | **yes** |
 | `0500` | RAM | the laptop's shared SRAM: memory decoding is off after reset [3] (decision 4) | no |
-| `0c03`, interface `00`, `10`, `20`, `30` | USB host controller | the firmware's keyboard emulation ends with it (4.2) | **yes** |
-| `0c03`, other | USB4 and Thunderbolt (`40`), USB device controller, unnamed | idle when off. USB4 makes new paths on the bus | no |
+| `0c0330` | USB host controller, xHCI | the firmware's keyboard emulation ends with it (4.2), and only once the firmware's switches say it has let go (`docs/iommu.md` 11.10) | **yes** |
+
+Every other function of class `0c03` refuses the group: USB4 and Thunderbolt
+(`0c0340`) make new paths on the bus, and an older controller's switches are
+not read.
 | `04xx` | multimedia: audio, video | nothing of the machine waits for it | no |
 | `0dxx` | wireless: Bluetooth, infrared | as network | no: no driver, and none planned |
 
@@ -328,7 +332,7 @@ allowed and not what is forbidden.
 | `03xx`, display | It may be showing the screen. The kernel knows its own screen (the list above) but not what firmware or a later program draws on. Plug-in graphics cards with a USB-C controller, the case that would gain, also have a `0c80` function, which refuses them already |
 | all else | nobody has thought about it |
 
-**May be handed out** (`share::may_hand_out`): `02xx`, and USB host controllers.
+**May be handed out** (`share::may_hand_out`): `02xx`, and xHCI.
 
 ### 5.4 The setting
 
@@ -507,8 +511,8 @@ not known, and either can refuse a group that this table allows.
 | `00:14.0` | USB controller | refused | with `.2`, `.3` | **could**; SRAM and Wi-Fi off | could, with Wi-Fi |
 | `00:14.2` | shared SRAM | refused | with the group | held off only | held off only |
 | `00:14.3` | Wi-Fi | refused | with the group | **could**; USB controller off | could, with USB |
-| `00:0d.0` | USB controller of the USB-C port | refused | with `.2` | **could**; Thunderbolt off | the same |
-| `00:0d.2` | Thunderbolt controller | refused | with the group | held off only | held off only |
+| `00:0d.0` | USB controller of the USB-C port | refused | with `.2` | refused: `.2` is not on the list | the same |
+| `00:0d.2` | Thunderbolt controller | refused | with the group | refused (`0c0340`) | refused |
 | `00:16.0`, `.3` | management engine, its serial line | refused | refused | refused | refused |
 | `00:1f.6` | **wired port** | refused | refused | **refused** | refused |
 | `00:1f.0`, `.3`, `.4`, `.5` | eSPI, audio, SMBus, flash | refused | refused | refused | refused |
@@ -521,7 +525,6 @@ What could still stop it, all **(unverified)**:
 - whether the shared SRAM takes "off", and whether anything misses it. Its datasheet
   calls it the power controller's memory, and shows memory decoding off as the state
   after reset [3];
-- whether the USB-C controller works with its Thunderbolt neighbour off;
 - whether the firmware touches the USB controller after the start.
 
 **What each still needs.** The figures are those of `docs/design-laptop-network.md`

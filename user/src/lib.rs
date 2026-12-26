@@ -1144,7 +1144,7 @@ pub fn pci_claim(control: u64, address: u32) -> Result<(u64, u64), Error> {
 /// `abi::dma::quality::SHARED`: the claim switches off the functions that
 /// share its isolation group, for the rest of the boot. Only for a driver
 /// that the loss of them may be asked of, and never for one that holds data
-/// worth more than the convenience (`docs/iommu.md` 11.7).
+/// worth more than the convenience (`docs/iommu.md` 11.10).
 pub fn pci_claim_shared(control: u64, address: u32) -> Result<(u64, u64), Error> {
     claim_accepting(control, address, abi::dma::accept::SHARED)
 }

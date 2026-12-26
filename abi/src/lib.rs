@@ -439,10 +439,10 @@ pub mod call {
     /// does not require the claim.
     ///
     /// With `which` 5, since 4.3: the function's shared group
-    /// (`docs/iommu.md` 11.7), in `bar`, `offset`, `length` and the word
+    /// (`docs/iommu.md` 11.10), in `bar`, `offset`, `length` and the word
     /// after it: the group's number, how many functions it has (0 if it is in
     /// none, and then all four are 0), which of them are held off (switched
-    /// off for this boot) and which are claimed now, both as a mask with bit
+    /// off for this boot, also once the group is marked `GROUP_CHANGED`) and which are claimed now, both as a mask with bit
     /// n for function number n. A `which` above 5 is `INVALID`.
     ///
     /// With `which` zero: the `index`-th PCI function the kernel found at boot
@@ -473,7 +473,12 @@ pub mod call {
     /// each other without the IOMMU seeing it. The claim switches the others
     /// off for the boot, and no other of them is handed out. It is given only
     /// if `accept` has `dma::accept::SHARED`, else `NOT_PERMITTED`: a program
-    /// that does not know the mark does not get such a function.
+    /// that does not know the mark does not get such a function. Any other bit
+    /// of `accept` is `INVALID`.
+    ///
+    /// Since 4.3 a USB xHCI is also `NOT_PERMITTED`, with nothing written to
+    /// it, if its registers do not show that the firmware has let it go, and
+    /// so is a function whose claim would switch such a controller off.
     pub const PCI_CLAIM: u64 = 49;
     /// (budget, destination): a DMA space with no window, with
     /// `rights::CONTROL`, paid for by `budget` (two pages, and up to four for
@@ -668,7 +673,7 @@ pub mod dma {
         /// It is attached to a DMA space.
         pub const ATTACHED: u64 = 64;
         /// Confined, and other functions that share its isolation group are
-        /// switched off for its sake (`docs/iommu.md` 11.7). What confines it
+        /// switched off for its sake (`docs/iommu.md` 11.10). What confines it
         /// from memory is as for `CONFINED`; what keeps it from them is only
         /// that they are off. Since 4.3.
         pub const SHARED: u64 = 128;

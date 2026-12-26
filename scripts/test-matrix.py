@@ -6508,7 +6508,7 @@ def check_switches(monitor, off, claimed, decoding=2):
 def shared_machine(name, note, devices, iommu="intel-iommu,intremap=on", stick=None, expect=(), absent=(),
                    claimed=None, off=(), untouched=(), disturb=False):
     """The test kernel on a PC with devices that share an isolation group
-    (docs/iommu.md 11.7). `claimed` is the function the test program takes and
+    (docs/iommu.md 11.10). `claimed` is the function the test program takes and
     `off` those then held off, both as (bus, device, function) and read from
     outside the guest; `untouched` are functions that must still decode."""
     machine = x86(name, 1, devices=((iommu,) if iommu else ()) + (EDU,) + devices, note=note)
@@ -6592,8 +6592,14 @@ def shared_machines():
     pair_off = dict(absent=("SHARED GROUP", "SHARED:"), untouched=[(0, 5, 0), (0, 5, 1)])
 
     def one(name, note, order, **kind):
+        # The controller's switches are read, claimed or to be held off.
+        usb = "00:05.0" if order[0] == "usb" else "00:05.1"
         return shared_machine(name, note, pair(*order), claimed=(0, 5, 0), off=[(0, 5, 1)],
                               expect=(shared_line("00:05.0"), handed("00:05.0", "00:05.1"),
+                                      f"pci 0000:00:05.0: reading the firmware's switches of 0000:{usb}",
+                                      f"pci 0000:{usb}: no legacy support capability",
+                                      "pci 0000:00:05.0: switching off the other functions of its group",
+                                      "pci 0000:00:05.0: measuring its registers",
                                       "dma: 1 of them SHARED"), **kind)
 
     return [

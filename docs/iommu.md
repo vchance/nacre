@@ -493,7 +493,7 @@ A third, `shared-groups=off`, turns off the sharing of isolation groups
 (11.10). It is read so that a mistake narrows: any word not understood that has
 `share` or `group` in it, in any case, or any byte that is not ASCII (a UTF-8
 byte order mark at the start is skipped), counts as `off`, and once off no
-later word turns it on. So does a file that is cut short or cannot be read, and
+later word turns it on. So does a file that is cut short, or is there and cannot be opened or read, and
 `off` compiled into the image stands whatever the file says.
 
 ### 11.6 Faults
@@ -575,14 +575,32 @@ shared. As built:
   changed, a sibling on again among it, is marked `GROUP_CHANGED` for the boot,
   and a claimed function is detached (its DMA refused) and its driver's attach
   answers `NOT_PERMITTED`. Nothing watches between two such calls.
-- **A USB controller is held off only if the firmware has let it go**
-  (`share::usb_let_go`): an xHCI whose registers, read through its BAR, show
-  no firmware owner and no interrupt to the firmware enabled. Any
-  other USB controller, or one whose registers cannot be read so, refuses the
-  claim of its neighbour. A firmware with such an interrupt on the command
-  register would be raised by switching it off.
+- **A USB xHCI is written only if the firmware has let it go**
+  (`share::usb_check`): the one claimed, alone in its device or not, and each
+  one that its claim would hold off. Before anything is written, its Legacy
+  Support registers are read through its BAR as the firmware left it, and both
+  are printed. The firmware must not own it and no interrupt to the firmware
+  may be enabled, since a write of its command register (bit 14) or of a BAR
+  (bit 15) would raise one. Registers that cannot be read, that read all ones
+  or all zeros, or whose capability list is empty, refuse; so does a controller
+  the firmware left not decoding memory, which cannot be asked without writing
+  it. The kernel writes nothing to `USBLEGCTLSTS`. An owner that is the
+  operating system does not count, so our own driver having had it refuses
+  nothing. Of class `0c03` only an xHCI may be held off at all.
+- **Nothing measures a USB controller before its claim**: `PCI_INFO` with a
+  `which` other than zero gives nothing for class `0c03`, since measuring
+  writes it.
+- **A driver restart claims nothing again** (`root` keeps the capability, and a
+  released function is spent), so the registers are asked once, at the one
+  claim. A claim that failed after the kernel's part (`NO_MEMORY`) may be made
+  again: the controller claimed is untouched and is asked again, and those
+  already held off, which decode nothing by then, are not.
+- **Each stage says so first**: the registers read, the others switched off,
+  the registers measured.
 - **No window on registers.** `DMA_MAP` and `DMA_ATTACH` refuse (`INVALID`) a
-  window over a memory BAR of the claimed function.
+  window over a memory BAR of the claimed function. **Known gap:** a BAR that
+  the kernel cannot size (its mask is not one power of two) and the expansion
+  ROM are not in that list, so a window may lie on them.
 - **Never measured, never attached** while held off: no BAR of another member
   is sized, and none has an entry at the IOMMU.
 - **`PCI_INFO` with `which` 5** gives the group: its number, how many functions,

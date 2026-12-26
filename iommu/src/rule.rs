@@ -21,7 +21,7 @@
 //! nothing cannot be found.
 //!
 //! Handing out one function of a shared group, with the others held off, is
-//! [`crate::share`], which the kernel does not use yet.
+//! [`crate::share`].
 //!
 //! Anything else, a switch, a bridge with other functions, a second function
 //! behind the port, a port whose kind or buses the kernel cannot read, or a

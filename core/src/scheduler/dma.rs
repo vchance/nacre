@@ -150,6 +150,9 @@ impl<H: Host> Locked<'_, '_, H> {
     pub(super) fn pci_claim(&mut self, d: usize, control: u64, address: u64, destination: u64, accept: u64) -> Reply {
         self.device_control(d, control)?;
         let address = u32::try_from(address).map_err(|_| status::INVALID)?;
+        if accept & !dma::accept::SHARED != 0 {
+            return Err(status::INVALID);
+        }
         let quality = H::pci_quality(address);
         // A claim of another function of a claimed group reads the group
         // again, whatever it is answered.

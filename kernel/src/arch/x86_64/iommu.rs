@@ -14,7 +14,7 @@
 //!    it is below 4 GiB, read only: no register is written until a function
 //!    is handed out.
 //!    Unless `shared-groups=off`, the other functions of each endpoint's
-//!    isolation group are read too (`share::read`, `docs/iommu.md` 11.7).
+//!    isolation group are read too (`share::read`, `docs/iommu.md` 11.10).
 //! 3. The `DMAR` table. For each unit that can be driven (`Caps::usable`,
 //!    registers below 4 GiB, **no device under it that firmware reserved
 //!    memory for**): a root table whose context tables are empty, so that
@@ -54,6 +54,8 @@ use pci::{Address, ConfigRead, ConfigWrite, Ecam, Header};
 
 use crate::machine::Hw;
 use crate::raw_cell::RawCell;
+
+use core::arch::x86_64::__cpuid;
 
 use super::{Console, DIRECT, acpi, ioapic, options, screen, timer};
 use crate::window;
@@ -205,11 +207,24 @@ struct Found {
     quiet: bool,
 }
 
+/// A function's address as `PCI_INFO` gives it, written as lines name it.
+struct Bdf(u32);
+
+impl core::fmt::Display for Bdf {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let a = self.0;
+        write!(f, "{:04x}:{:02x}:{:02x}.{}", a >> 16, (a >> 8) & 0xff, (a >> 3) & 0x1f, a & 7)
+    }
+}
+
 /// An isolation group of more than one function, which its members share.
 #[derive(Clone, Copy)]
 struct Grouped {
     group: share::Group,
     state: share::State,
+    /// The functions a claim switched off, a bit for each function number:
+    /// they stay off whatever the group is marked later.
+    off: u64,
     /// The claimed function to cut off, and what was found (`pci_cut`).
     cut: Option<(u32, &'static str)>,
 }
@@ -418,6 +433,24 @@ impl State {
         {
             port.port = facts;
         }
+        // Switched off by a claim that took, or by one that did not and still
+        // left them off.
+        let owner = match (before, grouped.state) {
+            (_, share::State::Claimed(owner)) => Some(owner),
+            (share::State::Free, share::State::Marked)
+                if share::held(&space, &share::plan(&grouped.group, found.function.address)) =>
+            {
+                Some(found.function.address)
+            }
+            _ => None,
+        };
+        if let Some(owner) = owner {
+            grouped.off = grouped
+                .group
+                .members()
+                .filter(|member| member.at != owner)
+                .fold(0, |mask, member| mask | 1 << member.at.function());
+        }
         if let share::State::Claimed(owner) = before
             && grouped.state == share::State::Marked
         {
@@ -433,42 +466,38 @@ impl State {
         result
     }
 
-    /// Whether every USB controller that a claim of `found` would switch off
-    /// is one the firmware has let go (`share::usb_let_go`). Its registers
-    /// are read where it decodes them; where they cannot be read, the answer
-    /// is no.
-    fn usb_beside_is_let_go(&self, found: &Found) -> bool {
-        let grouped = found.group.and_then(|group| self.groups[usize::from(group)].as_ref());
-        let (Some(grouped), Some(space)) = (grouped, self.ecam) else {
-            return false;
+    /// What the registers of the xHCI at `at` say of the firmware
+    /// (`share::usb_check`). They are read where it decodes them, as the
+    /// firmware left it; where they cannot be read, it has not let go.
+    /// Nothing is written.
+    fn usb_check(&self, at: Address, interface: u8) -> share::Usb {
+        let unread = share::Usb { let_go: false, legacy: None };
+        let Some(space) = self.ecam else {
+            return unread;
         };
-        grouped
-            .group
-            .members()
-            .filter(|member| member.at != found.function.address && member.class() >> 8 == 0x0c03)
-            .all(|member| {
-                let low = space.read(member.at, 0x10);
-                // A memory BAR, of 32 or 64 bits.
-                let wide = low & 6 == 4;
-                let high = if wide { space.read(member.at, 0x14) } else { 0 };
-                let base = u64::from(high) << 32 | u64::from(low & !0xf);
-                let decodes = space.read(member.at, 4) & 2 != 0;
-                // No machine puts registers past 46 bits of address, and
-                // the registers are whole pages.
-                if !decodes || low & 1 != 0 || base == 0 || base >> 46 != 0 || base % 4096 != 0 {
-                    return false;
-                }
-                share::usb_let_go(member.class() as u8, |offset| {
-                    assert!(offset + 4 <= share::USB_REGISTERS && offset % 4 == 0);
-                    let at = base as usize + offset;
-                    window::with_registers(0, at & !4095, |page| {
-                        // SAFETY: a memory BAR that its function decodes:
-                        // device registers, mapped uncached for this read,
-                        // and the offset is in the page. Only read.
-                        unsafe { page.add(at & 4095).cast::<u32>().read_volatile() }
-                    })
-                })
+        let low = space.read(at, 0x10);
+        // A memory BAR, of 32 or 64 bits.
+        let wide = low & 6 == 4;
+        let high = if wide { space.read(at, 0x14) } else { 0 };
+        let base = u64::from(high) << 32 | u64::from(low & !0xf);
+        let decodes = space.read(at, 4) & 2 != 0;
+        // The registers are whole pages, inside what the processor can
+        // address: an entry past that would fault.
+        let width = __cpuid(0x8000_0008).eax & 0xff;
+        let past = base.saturating_add(share::USB_REGISTERS as u64) > 1 << width.min(52);
+        if !decodes || low & 1 != 0 || base == 0 || past || base % 4096 != 0 {
+            return unread;
+        }
+        share::usb_check(interface, |offset| {
+            assert!(offset + 4 <= share::USB_REGISTERS && offset % 4 == 0);
+            let at = base as usize + offset;
+            window::with_registers(0, at & !4095, |page| {
+                // SAFETY: a memory BAR that its function decodes: device
+                // registers, mapped uncached for this read, and the offset is
+                // in the page. Only read.
+                unsafe { page.add(at & 4095).cast::<u32>().read_volatile() }
             })
+        })
     }
 
     /// Reads the group of `functions[index]` again, once a member of it has
@@ -624,7 +653,7 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) 
         }
         if contexts.full() {
             // That bus stays without a root entry, and its endpoint is
-            // refused (`State::verdict`).
+            // refused (`State::answer`).
             let _ = writeln!(Console, "iommu: unit {n}: no room for a context table for bus {bus:#04x}");
             continue;
         }
@@ -1085,7 +1114,7 @@ fn read_groups(space: &Space, state: &mut State) {
                 other.group = Some(count as u8);
             }
         }
-        state.groups[count] = Some(Grouped { group, state: share::State::Free, cut: None });
+        state.groups[count] = Some(Grouped { group, state: share::State::Free, off: 0, cut: None });
         count += 1;
     }
 }
@@ -1500,6 +1529,11 @@ impl DmaHost for Hw {
                 .group
                 .and_then(|group| state.groups[usize::from(group)])
                 .is_some_and(|grouped| grouped.state != share::State::Free);
+            // Nor a USB controller, ever: measuring writes it, and nothing
+            // may before its firmware's switches were read (`pci_prepare`).
+            if found.function.class >> 8 == 0x0c03 {
+                return None;
+            }
             if taken || found.group.is_some() && !matches!(state.answer(&found), Answer::Alone(_)) {
                 return None;
             }
@@ -1547,6 +1581,56 @@ impl DmaHost for Hw {
 
     fn pci_prepare(address: u32) -> Result<(), &'static str> {
         const CHANGED: &str = "it is no longer handed out";
+        // Before anything is written, to the function, its port or its
+        // neighbours: what the firmware says of every USB controller a claim
+        // writes.
+        let mut asked = [None; share::MEMBERS + 1];
+        {
+            let state = STATE.lock();
+            let index = state.index(address).ok_or(CHANGED)?;
+            let found = state.functions[index].expect("found");
+            if found.spent || state.mark(&found) & (quality::CONFINED | quality::TRUSTED) == 0 {
+                return Err(CHANGED);
+            }
+            let grouped = found.group.and_then(|group| state.groups[usize::from(group)].as_ref());
+            let shared = matches!(state.answer(&found), Answer::Shared { .. });
+            let ask = share::usb_to_ask(
+                &found.function,
+                grouped.filter(|_| shared).map(|grouped| &grouped.group),
+                grouped.map_or(share::State::Free, |grouped| grouped.state),
+            );
+            for (slot, function) in asked.iter_mut().zip(ask) {
+                *slot = Some(function);
+            }
+        }
+        // The lock is not held while printing. Each line is out before the
+        // stage it names, so that the last one says where a machine stopped.
+        let claim = Bdf(address);
+        for (at, interface) in asked.into_iter().flatten() {
+            let of = Bdf(encode(at));
+            let _ = writeln!(Console, "pci {claim}: reading the firmware's switches of {of}");
+            let read = STATE.lock().usb_check(at, interface);
+            let _ = match read.legacy {
+                Some((support, control)) => writeln!(
+                    Console,
+                    "pci {of}: USBLEGSUP {support:#010x} USBLEGCTLSTS {control:#010x}"
+                ),
+                None if read.let_go => writeln!(Console, "pci {of}: no legacy support capability"),
+                None => writeln!(Console, "pci {of}: its registers say nothing that can be relied on"),
+            };
+            if !read.let_go {
+                return Err("a USB controller it would write to may still be the firmware's (docs/iommu.md 11.10)");
+            }
+        }
+        let shared = {
+            let state = STATE.lock();
+            let index = state.index(address).ok_or(CHANGED)?;
+            let found = state.functions[index].expect("found");
+            matches!(state.answer(&found), Answer::Shared { .. })
+        };
+        if shared {
+            let _ = writeln!(Console, "pci {claim}: switching off the other functions of its group");
+        }
         let mut state = STATE.lock();
         let index = state.index(address).ok_or(CHANGED)?;
         let found = state.functions[index].expect("found");
@@ -1556,9 +1640,6 @@ impl DmaHost for Hw {
         // One function of a shared group: its siblings are switched off and
         // its port set up, and all of it read back (`share::claim`).
         if matches!(state.answer(&found), Answer::Shared { .. }) {
-            if !state.usb_beside_is_let_go(&found) {
-                return Err("a USB controller that would be held off may still be the firmware's (docs/iommu.md 11.7)");
-            }
             return state
                 .with_claim(index, |space, claim, group, used| share::claim(space, claim, group, used))
                 .map_err(|_| GROUP_REFUSED);
@@ -1581,6 +1662,18 @@ impl DmaHost for Hw {
     }
 
     fn pci_claimed(address: u32) {
+        // Said before the BARs are written, for the functions whose claim has
+        // stages of its own.
+        let said = {
+            let state = STATE.lock();
+            let found = state.index(address).and_then(|index| state.functions[index]);
+            found.is_some_and(|found| {
+                found.function.class == share::XHCI || matches!(state.answer(&found), Answer::Shared { .. })
+            })
+        };
+        if said {
+            let _ = writeln!(Console, "pci {}: measuring its registers", Bdf(address));
+        }
         let mut state = STATE.lock();
         let Some(index) = state.index(address) else {
             return;
@@ -1609,17 +1702,13 @@ impl DmaHost for Hw {
         let grouped = state.groups[usize::from(number)]?;
         let bit = |at: Address| 1u64 << at.function();
         let all = grouped.group.members().fold(0, |mask, member| mask | bit(member.at));
-        let off = match grouped.state {
-            share::State::Claimed(owner) => all & !bit(owner),
-            share::State::Free | share::State::Marked => 0,
-        };
         let claimed = state
             .functions
             .iter()
             .flatten()
             .filter(|found| found.group == Some(number) && found.claimed)
             .fold(0, |mask, found| mask | bit(found.function.address));
-        Some([u64::from(number), u64::from(all.count_ones()), off, claimed])
+        Some([u64::from(number), u64::from(all.count_ones()), grouped.off, claimed])
     }
 
     fn pci_group_intact(address: u32) -> bool {

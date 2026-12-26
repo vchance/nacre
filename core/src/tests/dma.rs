@@ -1317,7 +1317,7 @@ fn an_attach_of_a_function_that_changed_is_refused() {
     assert_eq!(w.rig.scheduler.global().dma.counts.attached, 0);
 }
 
-// --- A shared group (`docs/iommu.md` 11.7) ---
+// --- A shared group (`docs/iommu.md` 11.10) ---
 
 /// 00:07.0, a function that may be handed out, and 00:07.2, its sibling.
 const SHARED: u32 = 7 << 3;
@@ -1381,8 +1381,10 @@ impl World {
 #[test]
 fn a_shared_function_is_given_only_to_a_program_that_takes_it() {
     let mut w = sharing();
-    for accept in [0, !dma::accept::SHARED] {
-        assert_eq!(w.claim_accepting(SHARED, accept), Err(status::NOT_PERMITTED));
+    assert_eq!(w.claim_accepting(SHARED, 0), Err(status::NOT_PERMITTED));
+    // A bit that means nothing is refused, with the one that does or without.
+    for accept in [2, dma::accept::SHARED | 2, 1 << 63] {
+        assert_eq!(w.claim_accepting(SHARED, accept), Err(status::INVALID));
     }
     // Nothing was touched, and the group is still anyone's.
     assert_eq!(fake_dma::take_events(), []);

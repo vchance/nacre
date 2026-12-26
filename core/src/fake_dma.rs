@@ -339,7 +339,8 @@ impl DmaHost for Fake {
             let group = &iommu.groups[at];
             let bit = |address: u32| 1u64 << (address & 7);
             let all = group.members.iter().fold(0, |mask, &m| mask | bit(m));
-            let off = group.owner.filter(|_| !group.marked).map_or(0, |owner| all & !bit(owner));
+            // Kept once it is marked: they are still off.
+            let off = group.owner.map_or(0, |owner| all & !bit(owner));
             let claimed = group.members.iter().filter(|m| iommu.claimed.contains(m)).fold(0, |mask, &m| mask | bit(m));
             Some([at as u64, group.members.len() as u64, off, claimed])
         })
