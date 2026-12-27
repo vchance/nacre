@@ -401,6 +401,10 @@ pub enum EndError {
 
 /// What the shell can do, and where it prints (through [`Write`]).
 pub trait System: Write {
+    /// What this system has to say after `help`.
+    fn after_help(&mut self) -> core::fmt::Result {
+        Ok(())
+    }
     /// The name of the `index`th program there is to run; `None` past the
     /// last.
     fn program(&self, index: usize) -> Option<&str>;
@@ -477,7 +481,7 @@ pub fn execute(
             if system.has_network() {
                 system.write_str(NET_HELP)?;
             }
-            Ok(())
+            system.after_help()
         }
         Ok(Command::File(command)) => {
             let done = system.file(command);

@@ -53,6 +53,84 @@ cable (not 5 V, not RS-232).
 boots Raspberry Pi OS with the added lines removed. A firmware message but
 nothing from Nacre is worth reporting as it is.
 
+## Try the shell on a PC
+
+The `full` kernel: the shell, sticks, a USB keyboard or network adapter on a named
+port, and the PC's NVMe drive, which it can only read. It writes no disk and no
+stick, and no firmware variable. Nothing is written, but switching the PC off
+without a shutdown may add one to the drive's count of unsafe shutdowns. Read
+"Check first" below before you start.
+
+**`full` has never run on real hardware.** "You should see", below, is what QEMU
+and the code say, not what a PC has shown.
+
+1. Build:
+
+        python3 scripts/laptop-stick.py --full HEAD
+
+   It checks the image and leaves the folder `target/laptop/full-<rev>/EFI`.
+   With `--full --nvme-off` the folder is `full-nvmeoff-<rev>` and that kernel
+   never claims the NVMe drive, whatever is on the stick.
+2. Copy the `EFI` folder to a FAT32 stick.
+3. **Save the BitLocker recovery key first** if the disk is encrypted:
+   changing Secure Boot can make Windows ask for it. Then, in the firmware
+   setup, turn **Secure Boot off**.
+4. Start from the stick in the boot menu.
+5. When you are done, turn Secure Boot back on.
+
+The only file of options is `EFI/BOOT/NACRE.CFG` on that stick, one word each:
+`nvme=off`, `usb=off`, `usb-keyboard=PORT`, `usb-net=PORT`. Any word with `nvme`
+in it, in any case, turns the drive off, except `nvme=on`, which is the usual
+state. With Secure Boot on the file is not read.
+
+**If the shell does not say `nvme=off is set`, the drive is not off.** Check the
+file's name: Windows may have saved it as `NACRE.CFG.txt`, which counts as
+missing.
+
+**Try in this order.** Nothing needs a photograph: type back what the shell says.
+
+| Do | You should see |
+|---|---|
+| Wait for the prompt | `nacre shell; type help`, then `files: none` (a PC with no Nacre partition). A `note:` line under it means `NACRE.CFG` was not taken as meant. `help` says these lines again |
+| Type on the built-in keyboard | the letters appear |
+| `help` | the commands, `stick` among them |
+| `stick` | the files of the stick you started from: an `EFI` folder |
+| Pull that stick (Nacre is in memory), `stick` | `there is no stick` |
+| Put in a second FAT32 stick, wait a few seconds, `stick` | its files. `show` and `write` are for the disk, so they fail while there is no file system |
+| Pull it, `stick`; put it back, `stick` | `there is no stick`, then its files again |
+| Plug in a USB keyboard | it types nothing, and a kernel line under the rule names its port: `port N: a keyboard or adapter on a port that is not named ... (usb-keyboard=N ...)` |
+| Put `usb-keyboard=N` in `NACRE.CFG`, start again, keyboard in the same port | `root: usb: port N: the keyboard types`, and it types |
+| `network` | `there is no network` (see below) |
+| Hold the power button | off. Nothing was written, so nothing is lost |
+
+**The drive.** Where it has no Nacre partition, as with Windows on it, the kernel
+resets and identifies the drive and reads its partition table, and no file of
+yours: `files: none`, and `files` says there is
+no file system. Where it has a Nacre pool, the shell says `files: on the NVMe
+drive, read-only`: `files` and `show` work and `write` is refused. To leave the
+drive untouched, use `nvme=off` or `--nvme-off`; the shell then says `files:
+none; nvme=off is set, so no NVMe drive is used`.
+
+**Scrolling back.** Shift with Page Up and Page Down scrolls what the shell and
+its programs wrote through the console. The kernel's lines, the five under the
+rule, are not kept: note them as they appear.
+
+**On the owner's laptop**, going by runs of other Nacre kernels there, not of
+`full` (`docs/design-laptop-network.md`, `docs/design-usb.md` 10.6):
+
+- The USB controller at `00:14.0` works, and to get it two other functions of its
+  device are switched off: `00:14.2` (shared memory) and `00:14.3`, **the Wi-Fi**.
+  That is meant for that boot only. If USB, Bluetooth or Wi-Fi is missing
+  afterwards: shut down, unplug the charger, and hold the power button for some
+  seconds.
+- The other USB controller, `00:0d.0` (the Thunderbolt ports), is refused: use
+  another port.
+- **The wired network port (`00:1f.6`) is refused**, its group not being shared,
+  and the Wi-Fi has no driver. So there is no network unless a USB adapter of the
+  CDC Ethernet (ECM or NCM) kind is plugged in and named with `usb-net=PORT`.
+- The card reader and Thunderbolt have no driver either. No battery, fan, lid or
+  power-button handling: watch heat and charge.
+
 ## x86-64 laptop or PC
 
 No serial port is needed: the shell is on the screen, typed at with the built-in
@@ -116,4 +194,4 @@ To measure the kernel on such a machine, see `docs/laptop-measurements.md`.
 ## What to report
 
 The last lines on screen or serial, the machine's model, and how much RAM it
-has. A photograph is fine.
+has. A photograph is fine, and so is typing them.

@@ -454,7 +454,7 @@ fn start_root(scheduler: &Scheduler) {
     // A PC has no device tree: the boot options' text is the one more image.
     #[cfg(feature = "full")]
     let images = {
-        let mut images: [(&str, &[u8]); COUNT] = [("options", arch::boot_options()); COUNT];
+        let mut images: [(&str, &[u8]); COUNT] = [("options", arch::root_options()); COUNT];
         images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
         images
     };

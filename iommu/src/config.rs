@@ -41,7 +41,7 @@ pub struct Config {
     shared: bool,
     /// Words that were not understood, or were wrong: reported at boot.
     pub ignored: usize,
-    /// The root task's words (USB's, and `nvme=off`), which a USB kernel's reads and checks: any
+    /// The root task's words (`nacre_usb::words::ROOT`), which a USB kernel's reads and checks: any
     /// other kernel reports them with `ignored`.
     pub usb_words: usize,
 }
@@ -78,7 +78,7 @@ impl Config {
                     // The default, and no word takes `off` back.
                 } else if let Some(Some(trusted)) = word.strip_prefix(b"trusted-dma=").map(list) {
                     config.trusted = trusted;
-                } else if word == b"usb=off" || word == b"nvme=off" || word.starts_with(b"usb-keyboard=") {
+                } else if nacre_usb::words::is_in(word, nacre_usb::words::ROOT) {
                     // The root task's (docs/design-usb.md U9; `nvme=off`:
                     // docs/design-one-kernel.md 11).
                     config.usb_words += 1;
@@ -124,6 +124,58 @@ impl Config {
     pub fn allows_hot_plug(&self, port: Address) -> bool {
         self.hot_plug.iter().flatten().any(|&named| named == port)
     }
+}
+
+/// Whether the text asks for no NVMe drive, word by word
+/// (`nacre_usb::words::asks_no_nvme`, by which the root task reads too).
+pub fn asks_nvme_off(text: &[u8]) -> bool {
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+    text.split(|&b| b == b'\n' || b == b'\r').any(|line| {
+        let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
+        line.split(|&b| b == b' ' || b == b'\t' || b == 0)
+            .any(nacre_usb::words::asks_no_nvme)
+    })
+}
+
+/// What became of the options file.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct File {
+    /// Secure Boot is on, or unknown: it was not opened.
+    pub not_opened: bool,
+    /// It is longer than what is kept.
+    pub cut: bool,
+    /// It is there and could not be read.
+    pub unread: bool,
+}
+
+/// The options as the root task of `full` is given them: `text`, the file's or
+/// the image's own; `nvme=off` again if the image's own asks for it, so that a
+/// file cannot take that back; and a word for what became of the file. Each
+/// addition is a line of its own, after a comment or a word cut in two.
+/// Returns the length in `out`; what does not fit is left out from the front
+/// of `text`'s end, never an addition.
+pub fn root_text(text: &[u8], built_in: &[u8], file: File, out: &mut [u8]) -> usize {
+    let mut additions: [&[u8]; 3] = [b""; 3];
+    if asks_nvme_off(built_in) {
+        additions[0] = b"\nnvme=off";
+    }
+    if file.not_opened {
+        additions[1] = b"\nnacre-options=secure-boot";
+    }
+    if file.unread {
+        additions[2] = b"\nnacre-options=unread";
+    } else if file.cut {
+        additions[2] = b"\nnacre-options=cut";
+    }
+    let added: usize = additions.iter().map(|one| one.len()).sum();
+    let mut length = text.len().min(out.len().saturating_sub(added));
+    out[..length].copy_from_slice(&text[..length]);
+    for one in additions {
+        let end = (length + one.len()).min(out.len());
+        out[length..end].copy_from_slice(&one[..end - length]);
+        length = end;
+    }
+    length
 }
 
 /// Whether `part` is in `word`, whatever the case of its letters.

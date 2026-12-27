@@ -157,6 +157,8 @@ struct Jobs {
     taken_back: u64,
     /// Whether `FILES` holds a grant.
     files: bool,
+    /// What the shell was started with.
+    argument: u64,
     /// Whether `NETWORK` holds one.
     network: bool,
     /// Whether `STICK` holds a capability.
@@ -329,6 +331,12 @@ fn why(error: Error) -> RunError {
 }
 
 impl System for Jobs {
+    // Said again, for whoever has scrolled it away.
+    fn after_help(&mut self) -> fmt::Result {
+        let argument = self.argument;
+        say_files(self, argument)
+    }
+
     fn program(&self, index: usize) -> Option<&str> {
         self.boot
             .entries()
@@ -531,10 +539,36 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         ended: 0,
         failed: 0,
         taken_back: 0,
+        argument,
         files: argument & WITH_FILES != 0,
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,
     })
+}
+
+/// In `full`, where the files are and what of the boot options must be known:
+/// said on the shell's own screen, which keeps it, unlike the kernel's lines.
+fn say_files(out: &mut impl Write, argument: u64) -> core::fmt::Result {
+    use user::link::shell::*;
+    if argument & SAYS_FILES == 0 {
+        return Ok(());
+    }
+    let note = argument >> NOTE_SHIFT & NOTE_MASK;
+    let read_only = if argument & READ_ONLY != 0 { ", read-only" } else { "" };
+    let disk = if argument & ON_NVME != 0 { "the NVMe drive" } else { "the virtio disk" };
+    if argument & WITH_FILES != 0 {
+        writeln!(out, "files: on {disk}{read_only}")?;
+    } else if note == NOTE_OFF {
+        writeln!(out, "files: none; nvme=off is set, so no NVMe drive is used")?;
+    } else {
+        writeln!(out, "files: none")?;
+    }
+    match note {
+        NOTE_NOT_OPENED => writeln!(out, "note: Secure Boot: NACRE.CFG is not read; nvme=off in it has no effect"),
+        NOTE_CUT => writeln!(out, "note: NACRE.CFG was cut or not read; the NVMe drive is NOT switched off"),
+        NOTE_UNKNOWN => writeln!(out, "note: NACRE.CFG has words not understood; the NVMe drive is NOT off"),
+        _ => Ok(()),
+    }
 }
 
 user::program!(main);
@@ -549,7 +583,9 @@ fn main(argument: usize) {
     };
     let console = jobs.console;
     let mut shell = Shell::new();
-    let mut said = writeln!(jobs, "nacre shell; type help").and_then(|()| shell.start(&mut jobs));
+    let mut said = writeln!(jobs, "nacre shell; type help")
+        .and_then(|()| say_files(&mut jobs, argument as u64))
+        .and_then(|()| shell.start(&mut jobs));
     loop {
         if said.is_err() {
             println!("shell: WRONG, lost the console");

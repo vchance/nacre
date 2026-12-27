@@ -7,6 +7,8 @@ description = "Intel VT-d without unsafe: the DMAR table, the boot option, and t
 
 [dependencies]
 pci = { path = "../pci" }
+# The one list of the boot options' words (`nacre_usb::words`).
+nacre-usb = { path = "../usb" }
 
 [dev-dependencies]
 proptest = "1"

@@ -61,7 +61,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // one that cannot write.
     let write = cfg!(feature = "nvme-write") || cfg!(feature = "full-nvme-write");
     let zero = cfg!(feature = "nvme-zero");
-    for name in ["SERIAL", "NSID", "BLOCK", "FIRST", "COUNT"] {
+    for name in ["SERIAL", "NSID", "BLOCK", "FIRST", "COUNT", "EXPECT_SERIAL"] {
         println!("cargo:rerun-if-env-changed=NACRE_NVME_{name}");
     }
     // The kernel that ends its own NVMe driver for a test is for QEMU's test

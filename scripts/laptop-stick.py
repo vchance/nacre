@@ -10,14 +10,21 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --nvme-write NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT REVISION
-       scripts/laptop-stick.py --full REVISION
+       scripts/laptop-stick.py --full [--nvme-off] REVISION
 
 With --full nothing is measured: the kernel is REVISION's plain `full`
 (docs/design-one-kernel.md), built with nothing of the caller's environment that
 changes what is compiled. It is refused unless its NVMe driver is the one with no
 Write command, its gate is none, and it holds no code that writes a USB stick and
 no test's hooks: see `check_full_image`. It leaves
-target/laptop/full-<rev>/EFI and target/laptop/nacre-full-<rev>.img.
+target/laptop/full-<rev>/EFI and target/laptop/nacre-full-<rev>.img. With
+--nvme-off the option `nvme=off` is compiled in, so that no NVMe drive is claimed
+whatever the stick's NACRE.CFG says or whether it is read (Secure Boot); it
+leaves full-nvmeoff-<rev>/EFI and nacre-full-nvmeoff-<rev>.img.
+
+No stick's build takes anything of the caller's environment that changes what
+is compiled, and none is made where a cargo configuration would: see
+`compiles` and `check_cargo_config`.
 
 With --hardware-report nothing is measured: the kernel is REVISION's `hw-report`
 build, which writes what the PC's PCI tree and DMAR table hold to the stick and
@@ -206,14 +213,66 @@ def write_features(zero, bench=False):
     return ["nvme-zero"] if zero else ["nvme-write", "storage-bench"] if bench else ["nvme-write"]
 
 
+# The boot options compiled in by `--full --nvme-off`, comment and all: a text
+# that no kernel holds for another reason, so that the image says whether it
+# was made so.
+NVME_OFF_OPTIONS = "nvme=off # laptop-stick: the NVMe drive is off"
+# In a kernel that keeps the compiled-in `nvme=off` when a file stands in its
+# place; one that says this is one that does both.
+KEEPS_NVME_OFF = b"nacre-options=secure-boot"
+
+
+def compiles(name):
+    """Whether the environment variable `name` can change what cargo compiles,
+    or with what."""
+    return name.startswith(("CARGO_BUILD_", "CARGO_FEATURE_", "CARGO_TARGET_", "CARGO_PROFILE_")) \
+        or name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+                    "RUSTC_BOOTSTRAP", "RUSTUP_TOOLCHAIN")
+
+
+def cargo_configs(source, environment):
+    """The configuration files cargo would read for a build in `source`."""
+    folders, at = [], os.path.abspath(source)
+    while True:
+        folders.append(os.path.join(at, ".cargo"))
+        if os.path.dirname(at) == at:
+            break
+        at = os.path.dirname(at)
+    folders.append(environment.get("CARGO_HOME") or os.path.expanduser("~/.cargo"))
+    return [path for folder in folders for name in ("config.toml", "config")
+            if os.path.isfile(path := os.path.join(folder, name))]
+
+
+def check_cargo_config(source, environment):
+    """Raises `Refused` if a cargo configuration that applies in `source` sets
+    what is compiled or with what. The repository's own flags for the AArch64
+    target are no part of an x86-64 build."""
+    import tomllib
+    for path in cargo_configs(source, environment):
+        with open(path, "rb") as f:
+            try:
+                config = tomllib.load(f)
+            except (tomllib.TOMLDecodeError, UnicodeDecodeError) as why:
+                raise Refused(f"{path} cannot be read: {why}")
+        build = config.get("build", {})
+        found = [f"build.{key}" for key in ("rustflags", "rustc", "rustc-wrapper", "rustc-workspace-wrapper")
+                 if key in build]
+        found += [f"target.{target}.{key}" for target, table in config.get("target", {}).items()
+                  if target != "aarch64-unknown-none-softfloat" for key in ("rustflags", "linker") if key in table]
+        found += [f"env.{key}" for key in config.get("env", {}) if key.startswith("NACRE_") or compiles(key)]
+        found += ["profile.release"] if "release" in config.get("profile", {}) else []
+        # Other code than the revision's.
+        found += [key for key in ("include", "paths", "patch", "source") if key in config]
+        if found:
+            raise Refused(f"{path} sets {', '.join(found)}")
+
+
 def write_environment(environment, window):
     """The build environment with the window of the report and nothing else's
     NACRE_NVME_ variables, and nothing of the caller's that changes what is
-    compiled: RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, CARGO_BUILD_*, CARGO_FEATURE_* and the
-    boot options (NACRE_BOOT_OPTIONS)."""
+    compiled (`compiles`) or the boot options (NACRE_BOOT_OPTIONS)."""
     clean = {k: v for k, v in environment.items()
-             if not k.startswith(("NACRE_NVME_", "CARGO_BUILD_", "CARGO_FEATURE_"))
-             and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "NACRE_BOOT_OPTIONS")}
+             if not (compiles(k) or k.startswith("NACRE_NVME_") or k == "NACRE_BOOT_OPTIONS")}
     return dict(clean, NACRE_NVME_SERIAL=window["serial"], NACRE_NVME_NSID=str(window["nsid"]),
                 NACRE_NVME_BLOCK=str(window["block"]), NACRE_NVME_FIRST=str(window["first"]),
                 NACRE_NVME_COUNT=str(window["count"]))
@@ -254,19 +313,22 @@ def read_only_features(features):
 
 def read_only_environment(environment, keep=()):
     """The build environment of a stick that may write nothing: nothing of the
-    caller's that changes what is compiled (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS,
-    CARGO_BUILD_*, CARGO_FEATURE_*) and no NACRE_* variable, a write gate's
-    window among them, but those named in `keep`."""
+    caller's that changes what is compiled (`compiles`) and no NACRE_*
+    variable, a write gate's window among them, but those named in `keep`."""
     return {k: v for k, v in environment.items()
-            if k in keep or not (k.startswith(("NACRE_", "CARGO_BUILD_", "CARGO_FEATURE_"))
-                                 or k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"))}
+            if k in keep or not (compiles(k) or k.startswith("NACRE_"))}
 
 
-def check_full_image(image, matrix):
+def check_full_image(image, matrix, nvme_off=False):
     """Raises `Refused` unless the kernel image is a plain `full`: the NVMe
     driver's read-only line and `nacre-gate: none;` exactly once each, no
     window, no write or zeroing build's line, no code that writes a USB stick,
-    and no test's hooks or stop."""
+    and no test's hooks or stop; and `nvme=off` compiled in exactly if
+    `nvme_off`."""
+    if image.count(NVME_OFF_OPTIONS.encode()) != int(nvme_off):
+        raise Refused("nvme=off is not compiled in as asked" if nvme_off else "nvme=off is compiled in, unasked")
+    if nvme_off and KEEPS_NVME_OFF not in image:
+        raise Refused("this revision lets the stick's NACRE.CFG replace the compiled-in nvme=off")
     for mark in (READ_ONLY_MARK, b"nacre-gate: none;", b"nacre-gate: "):
         if image.count(mark) != 1:
             raise Refused(f"{mark.decode()!r} is not in the image exactly once")
@@ -278,18 +340,22 @@ def check_full_image(image, matrix):
         raise Refused(f"the image holds {held}")
 
 
-def check_read_only(kernel):
+def check_read_only(kernel, data=None):
     """Exits unless the kernel image holds the driver of the read-only build:
     the driver says which it is in a line of its report, and the write build's
     line is not in this image. Not a proof by itself: the build was made
     without the write feature (read_only_features), and the host tests show
     that build refuses every opcode but Read and Flush."""
-    with open(kernel, "rb") as f:
-        image = f.read()
+    image = contents(kernel) if data is None else data
     if image.count(READ_ONLY_MARK) != 1:
         sys.exit(f"{kernel}: the read-only driver is not in it exactly once; not a stick for the owner's disk")
     if WRITE_MARK in image or ZERO_MARK in image:
         sys.exit(f"{kernel}: it holds the write or zeroing build of the NVMe driver; not a stick for the owner's disk")
+
+
+def contents(path):
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def load_matrix():
@@ -329,11 +395,10 @@ report gives."""
 USB_SAVE_MARK = b"marked for reports (NACRE.RPT)"
 
 
-def check_usb_read_only(kernel, matrix):
+def check_usb_read_only(kernel, matrix, data=None):
     """Exits if the image holds either mark of code that writes a USB stick:
     the program that writes files (`usbfat`), or the driver's WRITE command."""
-    with open(kernel, "rb") as f:
-        image = f.read()
+    image = contents(kernel) if data is None else data
     held = [mark.decode() for mark in (*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK) if mark in image]
     if held:
         sys.exit(f"{kernel}: it can write to a USB stick ({held}); not a report stick")
@@ -357,11 +422,10 @@ stick out. If a red panic screen shows, or nothing moves for five minutes,
 hold the power button."""
 
 
-def check_usb_save(kernel, matrix):
+def check_usb_save(kernel, matrix, data=None):
     """Exits unless the image is the one that saves its report to a stick,
     with no test's writer, sender or stop in it."""
-    with open(kernel, "rb") as f:
-        image = f.read()
+    image = contents(kernel) if data is None else data
     held = [mark.decode() for mark in matrix.USB_TEST_MARKS if mark in image]
     if held:
         sys.exit(f"{kernel}: it is a test's build ({held}); not a stick for the owner")
@@ -383,6 +447,9 @@ def main():
     full = arguments[:1] == ["--full"]
     window = None
     if report or nvme or usb or save or write or full:
+        del arguments[0]
+    nvme_off = full and arguments[:1] == ["--nvme-off"]
+    if nvme_off:
         del arguments[0]
     if write:
         if len(arguments) != 2 or arguments[1].startswith("-"):
@@ -426,7 +493,8 @@ def main():
         ("usb-report", "NACRE_USB_REPORT_REV") if usb else \
         ("usb-save", "NACRE_USB_SAVE_REV") if save else \
         ("hw-report", "NACRE_REPORT_REV") if report else ("full", "NACRE_FULL_REV") if full else ("bench", "NACRE_BENCH_REV")
-    environment = dict(os.environ, **{variable: short})
+    environment = {k: v for k, v in os.environ.items() if not compiles(k)}
+    environment[variable] = short
     # Options in the shell are not this stick's.
     environment.pop("NACRE_BOOT_OPTIONS", None)
     if nvme:
@@ -434,6 +502,8 @@ def main():
         environment = read_only_environment(environment, keep=(variable,))
     if full:
         environment = read_only_environment(os.environ)
+        if nvme_off:
+            environment["NACRE_BOOT_OPTIONS"] = NVME_OFF_OPTIONS
     if usb or save:
         # A test's build, which takes the report not to fit.
         environment.pop("NACRE_TEST_USB_REPORT_SHORT", None)
@@ -444,30 +514,36 @@ def main():
         if bench:
             # The name of the report file the bench writes to the stick (BENCH-NVME-<rev>.TXT).
             environment["NACRE_STORAGE_BENCH_REV"] = short
+    try:
+        check_cargo_config(source, environment)
+    except Refused as why:
+        sys.exit(f"refusing to build: {why}")
     subprocess.run(["cargo", "build", "-q", "--release", "-p", "kernel", "--features", feature,
                     "--target", TARGET, "--target-dir", build],
                    cwd=source, check=True, env=environment)
     kernel = os.path.join(build, TARGET, "release", "kernel.efi")
+    # Read once: what is checked is what is put on the stick.
+    data = contents(kernel)
     if nvme:
-        check_read_only(kernel)
+        check_read_only(kernel, data)
     if write:
-        with open(kernel, "rb") as f:
-            try:
-                check_write_image(f.read(), window, zero, bench, short)
-            except Refused as why:
-                sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
+        try:
+            check_write_image(data, window, zero, bench, short)
+        except Refused as why:
+            sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
 
     matrix = load_matrix()
     if full:
-        with open(kernel, "rb") as f:
-            try:
-                check_full_image(f.read(), matrix)
-            except Refused as why:
-                sys.exit(f"{kernel}: {why}; not a stick for the owner's PC")
+        try:
+            check_full_image(data, matrix, nvme_off)
+        except Refused as why:
+            sys.exit(f"{kernel}: {why}; not a stick for the owner's PC")
     if usb:
-        check_usb_read_only(kernel, matrix)
+        check_usb_read_only(kernel, matrix, data)
     if save:
-        check_usb_save(kernel, matrix)
+        check_usb_save(kernel, matrix, data)
+    if nvme_off:
+        kind = "full-nvmeoff"
     folder = f"{kind}-{short}" if report or nvme or usb or save or write or full else short
     boot = os.path.join(OUT, folder, "EFI", "BOOT")
     os.makedirs(boot, exist_ok=True)
@@ -476,9 +552,14 @@ def main():
     # is left to copy to one.
     # `may_write` only for the one kernel `check_usb_save` has passed, and
     # `may_nvme` only for one `check_write_image` has.
-    matrix.make_stick(kernel, image, may_write=save, may_nvme=write)
-    shutil.copy(kernel, os.path.join(boot, "BOOTX64.EFI"))
+    matrix.make_stick(kernel, image, may_write=save, may_nvme=write, data=data)
+    with open(os.path.join(boot, "BOOTX64.EFI"), "wb") as f:
+        f.write(data)
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
+    if nvme_off:
+        print("made: `full` with nvme=off compiled in: it claims no NVMe drive, with or without Secure Boot")
+    elif full:
+        print("made: plain `full`: where the PC has an NVMe drive with a Nacre pool it reads it, and cannot write it")
     if usb:
         print(USB_INSTRUCTIONS)
     if save:
