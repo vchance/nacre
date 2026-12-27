@@ -11,7 +11,8 @@
 //! no way to wait for both in one thread, so the two share the console behind a
 //! lock.
 //!
-//! The kernel prints to the same serial port by polling its transmit side.
+//! The kernel prints to the same serial port, so output goes out through it
+//! (`console_write`), which keeps both sides' lines whole.
 //! This program changes no line setting: only interrupt enables (and, on a PC,
 //! the modem control line that lets the port's interrupt out). The kernel keeps
 //! the bottom of the screen; this program has the rest, which it never reads.
@@ -22,13 +23,13 @@ use console::protocol::{Message as Protocol, Reply, Request, Size};
 use console::terminal::{Scroll, Terminal};
 use console::keyboard::Keyboard;
 use console::uart::{Cause, Uart};
-use console::{Console, Gate, Handled, Ring, Signal, gate};
+use console::{Console, Gate, Handled, Ring, Sent, Signal, Transmit, gate};
 use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
 use user::rights::SIGNAL;
 use user::sync::Mutex;
 use user::terminal::{INTERRUPTS, STATS, from_message, to_message};
 use user::{
-    BUDGET, Error, Message, NEVER, allocate, create_notification, create_reply, delete, derive,
+    BUDGET, Error, Message, NEVER, allocate, console_write, create_notification, create_reply, delete, derive,
     interrupt_ack, interrupt_bind, map, println, receive, reply, signal, thread_create,
     thread_start, wait,
 };
@@ -281,6 +282,7 @@ struct State {
     usb_keys: Keyboard,
     console: Console<u64>,
     output: Ring<u8, OUTPUT>,
+    transmit: Transmit,
     /// The reply object of the read that waits.
     waiting: Option<u64>,
     /// The lender's notification and the bits the attention key sets in it.
@@ -316,13 +318,13 @@ impl State {
         let Some(uart) = &mut self.uart else {
             return;
         };
-        while let Some(byte) = self.output.peek() {
-            if !uart.send(byte) {
-                break;
-            }
-            self.output.pop();
-        }
-        uart.enable_interrupts(true, !self.output.is_empty());
+        let more = self.transmit.run(&mut self.output, &mut |piece| match console_write(DEVICE, piece) {
+            Ok((_, true)) => Sent::Cut,
+            Ok((taken, false)) => Sent::Took(taken),
+            // Not the port of the kernel's log: written directly.
+            Err(_) => Sent::Took(piece.iter().take_while(|&&byte| uart.send(byte)).count()),
+        });
+        uart.enable_interrupts(true, more);
     }
 
     fn answer(&mut self, reader: Option<Reply>) {
@@ -549,6 +551,7 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             usb_keys: Keyboard::new(),
             console: Console::new(size),
             output: Ring::new_with(0),
+            transmit: Transmit::new(),
             waiting: None,
             owner: None,
         });

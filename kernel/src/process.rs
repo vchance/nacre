@@ -862,6 +862,22 @@ impl Host for Hw {
         }
     }
 
+    fn console_memory(base: usize, pages: usize) -> bool {
+        arch::console_memory(base, pages)
+    }
+
+    fn console_ports(first: u16, count: u16) -> bool {
+        arch::console_ports(first, count)
+    }
+
+    fn serial_try_write(bytes: &[u8]) -> usize {
+        arch::serial_try_write(bytes)
+    }
+
+    fn serial_break(bytes: &[u8]) {
+        arch::serial_break(bytes);
+    }
+
     fn log(message: fmt::Arguments) {
         // A failed console write has nowhere to be reported.
         let _ = writeln!(arch::Console, "[kernel] {message}");

@@ -566,6 +566,10 @@ Outermost first. "One" means never two of the class at once.
 | 4 | Budget (built: rank 11, above every other, no index) | section 3.2 | one; nothing under it |
 | 5–11 | Endpoint or notification, reply, link, thread, timer, run queue, console | as now (docs/ipc.md 4.13) | as now |
 
+The console lock also guards the state of the serial port's open line
+(`core/src/serial.rs`). A panic takes it no more than before: it writes past
+it.
+
 Of row 3, the memory half is built: each domain's address space, regions and
 charge have their own lock, rank `DOMAIN`, which `REGION_MAP`, `REGION_UNMAP`
 and most region faults take with the world shared
@@ -1109,6 +1113,7 @@ listed in the order taken; "then" means nested.
 | `FAULT_HANDLER` | own table, then holders of the endpoint, then the domain or thread | constant |
 | A fault delivered | the thread or its domain, then the endpoint as a send | one message |
 | `WRITE` | own domain for the copy; console alone for the output | 256 bytes copied; the port as now |
+| `CONSOLE_WRITE` | own table, then console; no world | 16 bytes into the FIFO, no waiting. The table is held so that nothing goes out once a `REVOKE` has answered |
 | `DEVICE_MEMORY`, `INTERRUPT_CREATE`, `PORTS_CREATE`, `INTERRUPT_BIND` | world, exclusive | as today |
 | Boot, `end_all`, `end_if_stuck`, the stuck-fault search | world, exclusive | as today |
 

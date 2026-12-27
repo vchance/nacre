@@ -258,6 +258,18 @@ pub fn domain_notify(domain: u64, notification: u64, bits: u64) -> Result<(), Er
     syscall(call::DOMAIN_NOTIFY, [domain, notification, bits, 0]).map(drop)
 }
 
+/// Writes of `bytes`, at most `abi::serial::WRITE_MAX`, to the serial port of
+/// the kernel's log what it takes now (`call::CONSOLE_WRITE`, which has the
+/// rules): how many it took, and whether the line was cut since the last call.
+pub fn console_write(port: u64, bytes: &[u8]) -> Result<(usize, bool), Error> {
+    let mut words = [0; abi::serial::WRITE_MAX];
+    let length = bytes.len().min(words.len());
+    words[..length].copy_from_slice(&bytes[..length]);
+    let [low, high] = [0, 8].map(|at| u64::from_le_bytes(words[at..at + 8].try_into().expect("8 bytes")));
+    let [status, taken, cut, ..] = syscall8(call::CONSOLE_WRITE, [port, length as u64, low, high, 0, 0, 0, 0]);
+    check(status).map(|()| (taken as usize, cut != 0))
+}
+
 pub fn domain_info(domain: u64) -> Result<DomainInfo, Error> {
     let [status, state, threads, how, ..] =
         syscall8(call::DOMAIN_INFO, [domain, 0, 0, 0, 0, 0, 0, 0]);

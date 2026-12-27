@@ -68,6 +68,7 @@ pub use budget::{CoreTime, Yielded};
 mod services;
 pub use priority::Placement;
 
+use crate::serial::SerialLine;
 use crate::arch::Arch;
 use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
 use crate::elf;
@@ -228,6 +229,25 @@ pub trait Host: Arch + crate::dma::DmaHost {
     /// no others. Returns only when no core can reach any other port for it.
     fn set_ports(domain: usize, ranges: &[(u16, u16)]);
 
+    // The serial port the log goes to, which a console program writes too
+    // (`CONSOLE_WRITE`, `docs/terminal.md`).
+
+    /// Whether the registers of that port are in the `pages` at `base`.
+    fn console_memory(_base: usize, _pages: usize) -> bool {
+        false
+    }
+    /// Whether its I/O ports are among the `count` from `first`.
+    fn console_ports(_first: u16, _count: u16) -> bool {
+        false
+    }
+    /// Writes of `bytes` to it what it takes now, and says how much. Never
+    /// waits. Called with the console lock held.
+    fn serial_try_write(bytes: &[u8]) -> usize {
+        bytes.len()
+    }
+    /// Writes `bytes` to it, and nowhere else, before a line of the log.
+    fn serial_break(_bytes: &[u8]) {}
+
     /// Mixes into `entropy` what the machine can give at this moment, with
     /// the credit it deserves: called by the core that does a reseed, with no
     /// lock held (`docs/entropy-and-time.md`). A machine with no source of its
@@ -377,6 +397,9 @@ fn status_of(error: cap::Error) -> u64 {
         cap::Error::Deleting => status::GONE,
     }
 }
+
+/// No device slot is the serial port's.
+const NO_CONSOLE: u32 = u32::MAX;
 
 /// The results a call gives: the status, then seven words.
 type Results = [u64; WORDS];
@@ -1042,7 +1065,10 @@ pub struct Scheduler<H: Host> {
     /// One writer at a time to the kernel's output, apart from the global
     /// lock: `WRITE` to a slow port then holds up no call but another's
     /// output.
-    console: SpinLock<()>,
+    console: SpinLock<SerialLine>,
+    /// The device slot whose capability is for the serial port of the log, for
+    /// `CONSOLE_WRITE`; `NO_CONSOLE` while there is none.
+    console_device: AtomicU32,
     /// Set while every domain is being ended: no thread is queued again, since
     /// its address space is about to be freed.
     ending_all: AtomicBool,
@@ -1138,7 +1164,8 @@ macro_rules! scheduler_body {
             throttled: AtomicU64::new(0),
             overrun_pending: AtomicU64::new(0),
             times: budget::CoreTimes::new(),
-            console: SpinLock::new(()),
+            console: SpinLock::new(SerialLine::new()),
+            console_device: AtomicU32::new(NO_CONSOLE),
             ending_all: AtomicBool::new(false),
             working: AtomicU64::new(0),
             faulted: AtomicU64::new(0),
@@ -2199,6 +2226,7 @@ impl<H: Host> Scheduler<H> {
             call::INTERRUPT_ACK => self.interrupt_ack(i, args[0]),
             call::ENTROPY_READ => self.entropy_read(i, args[0], args[1]),
             call::ENTROPY_ADD => self.entropy_add(i, args),
+            call::CONSOLE_WRITE => self.console_program(i, args),
             call::TIME_READ => self.time_read(i, args[0]),
             call::TIME_SET => self.time_set(i, args[0], args[1]),
             call::ALLOCATE => self.allocate(i, args[0], args[1], args[2]),
@@ -2244,7 +2272,8 @@ impl<H: Host> Scheduler<H> {
             }
         }
         self.console_write();
-        let _console = self.console.lock_rank(rank::CONSOLE);
+        let mut console = self.console.lock_rank(rank::CONSOLE);
+        H::serial_break(console.kernel().bytes());
         H::output(text);
         DONE
     }
@@ -2252,7 +2281,8 @@ impl<H: Host> Scheduler<H> {
     /// A line of the kernel's log, kept whole.
     fn log(&self, message: fmt::Arguments) {
         self.console_write();
-        let _console = self.console.lock_rank(rank::CONSOLE);
+        let mut console = self.console.lock_rank(rank::CONSOLE);
+        H::serial_break(console.kernel().bytes());
         H::log(message);
     }
 

@@ -7,6 +7,19 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 4.4 (2026-12-27): console output in turn with the kernel
+
+- `CONSOLE_WRITE` (66) `(serial port capability, length, bytes, bytes)` ->
+  `(taken, cut)`: writes at most 16 bytes, carried in registers, to the serial
+  port of the kernel's log, what the transmit FIFO takes now. `cut` says, once,
+  that the kernel ended the caller's unfinished line to write its own
+  (`docs/terminal.md`). The capability is the port's I/O ports (x86-64) or
+  registers (AArch64) with the write right.
+- `user::console_write`, `abi::serial`. `VERSION` reports 4.4. As before, a
+  program built for 4.4 ends at once on an older kernel (`user::check_version`);
+  one built for an older version runs unchanged and may still write the port
+  itself. Metrics layout 14 (one more system-call bucket).
+
 ## 4.2 (2026-12-21): a domain's end as an event
 
 - `DOMAIN_NOTIFY` (65) `(domain, notification, bits)`: when the domain

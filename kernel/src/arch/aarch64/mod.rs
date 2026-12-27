@@ -37,6 +37,46 @@ static UART: AtomicUsize = AtomicUsize::new(0);
 const UART_FR: usize = 0x18;
 const UART_FR_TXFF: u32 = 1 << 5;
 
+/// Whether the registers of the log's serial port are in the `pages` at
+/// `base`.
+pub fn console_memory(base: usize, pages: usize) -> bool {
+    let uart = UART.load(Relaxed);
+    uart != 0 && (base..base.saturating_add(pages.saturating_mul(4096))).contains(&(uart - DIRECT))
+}
+
+/// No I/O ports here.
+pub fn console_ports(_first: u16, _count: u16) -> bool {
+    false
+}
+
+/// Writes of `bytes` to the serial port what its FIFO takes now.
+pub fn serial_try_write(bytes: &[u8]) -> usize {
+    let uart = UART.load(Relaxed);
+    if uart == 0 {
+        return bytes.len();
+    }
+    let mut taken = 0;
+    for &byte in bytes {
+        // SAFETY: as in `Console::write_str`.
+        unsafe {
+            if ((uart + UART_FR) as *const u32).read_volatile() & UART_FR_TXFF != 0 {
+                break;
+            }
+            (uart as *mut u32).write_volatile(u32::from(byte));
+        }
+        taken += 1;
+    }
+    taken
+}
+
+/// Writes `bytes` to the serial port, waiting for room.
+pub fn serial_break(bytes: &[u8]) {
+    use fmt::Write;
+    bytes.iter().for_each(|&byte| {
+        let _ = Console.write_char(char::from(byte));
+    });
+}
+
 pub struct Console;
 
 impl fmt::Write for Console {

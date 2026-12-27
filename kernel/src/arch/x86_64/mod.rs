@@ -73,6 +73,27 @@ pub fn panicked(_said: &core::panic::PanicInfo) {
     progress::panicked(_said);
 }
 
+/// Whether the registers of the log's serial port are in this memory: they
+/// are I/O ports here.
+pub fn console_memory(_base: usize, _pages: usize) -> bool {
+    false
+}
+
+/// Whether the log's serial port is among these I/O ports.
+pub fn console_ports(first: u16, count: u16) -> bool {
+    (first..first.saturating_add(count)).contains(&serial::PORT)
+}
+
+/// Writes of `bytes` to the serial port what it takes now.
+pub fn serial_try_write(bytes: &[u8]) -> usize {
+    serial::try_write(bytes)
+}
+
+/// Writes `bytes` to the serial port alone.
+pub fn serial_break(bytes: &[u8]) {
+    bytes.iter().for_each(|&byte| serial::put_raw(byte));
+}
+
 /// Writes to both the first serial port and the screen: QEMU shows the former,
 /// a PC without a serial port shows the latter.
 pub struct Console;

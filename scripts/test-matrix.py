@@ -6112,6 +6112,200 @@ def stick_contents(kind):
     return stick_disk(volume, 0xEF if kind == "efi" else 0x0C)
 
 
+def plain_serial(log):
+    """A serial log without colours and what ends an open line."""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0\x18]", "", log_text(log))
+
+
+# What starts a line of the kernel's log or of a part's, on a serial line.
+LOG_STARTS = r"\[kernel\] |root: |xhci: |usbread: |usbdisk: |files: |vnet: |(?<![a-z])net: |block: |kernel panic: |fault: "
+
+
+def whole_lines(text):
+    """The log lines of `text` that do not start their line."""
+    return [f"a log line starts inside a line: {line[:160]!r}"
+            for line in text.split("\n") if re.search(rf"(?<=.)({LOG_STARTS})", line)][:3]
+
+
+def full_console_machine():
+    machine = usb_keyboard_machine("x86-full-console", "full",
+                                   "long listings while USB devices come and go: every line of the shell and of the "
+                                   "log is whole; then a panic in the middle of a listing")
+    return dict(machine, runner=run_full_console)
+
+
+def run_full_console(machine, name, log, timeout):
+    """The shell lists a folder of 500 names, again and again, while mice are
+    plugged and pulled behind a hub, which the log tells of. One mouse a port:
+    a port that keeps coming back is turned off. Then a panic (an NMI) comes in
+    the middle of a listing."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    problems = []
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    stick = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), stick, KBD_OPTIONS)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    image = os.path.join(OUT, f"stick-{name}.img")
+    with open(image, "wb") as f:
+        f.write(stick_contents("fat"))
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+        "-drive", f"if=none,id=listed,format=raw,file={image}",
+        "-device", "usb-storage,id=listed,drive=listed,bus=usb.0,port=1,removable=on",
+        "-device", "usb-hub,bus=usb.0,port=3",
+    ]
+    rounds, listed = 12, ""
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return plain_serial(log)
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} (ended or out of time)")
+                    time.sleep(0.05)
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+            wait(lambda: "the stick is served" in output() and "xhci idle: " in output(), "stick")
+            time.sleep(3.5)
+            start, turns, turned = len(output()), 0, 0.0
+            for n in range(1, rounds + 1):
+                mark = len(output())
+                serial("stick big\r")
+
+                # The last name, the end of the list and the prompt. Not by a
+                # count: a line that was cut is written again.
+                def listed_all():
+                    after = output()[mark:]
+                    end = after.find("  F499.DAT  0 bytes\n")
+                    cut = after.find("the list is cut here", end)
+                    return end >= 0 and cut >= 0 and "> " in after[cut:]
+
+                # The log goes on until then.
+                while not listed_all():
+                    # 32 plugs at most, four a port.
+                    if time.monotonic() - turned >= 0.4 and turns < 64:
+                        said = monitor.command(f"device_add usb-mouse,id=m{turns // 2},bus=usb.0,port=3.{turns // 2 % 8 + 1}"
+                                               if turns % 2 == 0 else f"device_del m{turns // 2}")
+                        if "Error" in said:
+                            raise OSError(f"the mouse: {said!r}")
+                        turns, turned = turns + 1, time.monotonic()
+                    wait(lambda: True, "nothing")
+                    time.sleep(0.05)
+            time.sleep(2)
+            listed = output()[start:]
+            mark = len(output())
+            serial("stick big\r")
+            wait(lambda: "F100.DAT" in output()[mark:], "the listing that is to be cut by a panic")
+            monitor.command("nmi")
+            wait(lambda: re.search(r"kernel panic: [^\n]*\n", output()), "the panic")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    if not problems:
+        lines = listed.split("\n")
+        short = [n for n in range(500) if lines.count(f"  F{n:03}.DAT  0 bytes") < rounds]
+        if short:
+            problems.append(f"not {rounds} times whole: {len(short)} names of the listings, F{short[0]:03}.DAT first")
+        # Else the test has tested nothing.
+        within = len(re.findall(r"DAT  0 bytes[^\n]*\n(?:[^\n]*\n){0,3}?root: usb: ", listed))
+        if within < 3:
+            problems.append(f"the log came into a listing {within} times only")
+        problems += whole_lines(output())
+        os.remove(disk)
+        os.remove(image)
+    return log_text(log), problems
+
+
+def console_lines_machine(machine):
+    """A shell of `machine` that takes the console back from programs it
+    started, and prints while they write to the log and end."""
+    shell = shell_machine(machine)
+    return dict(shell, name=machine["name"] + "-console", runner=run_console_lines, shell=False,
+                note="programs write to the log while the shell prints: every line of both is whole")
+
+
+def run_console_lines(machine, name, log, timeout):
+    problems = []
+    deadline = time.monotonic() + timeout
+    spinners = 6
+    with open(log, "wb") as out:
+        process = subprocess.Popen(machine["command"], stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return plain_serial(log)
+
+            def wait(ready, what):
+                while not ready():
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} (ended or out of time)")
+                    time.sleep(0.02)
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            wait(lambda: "nacre shell; type help" in output() and "> " in output(), "the shell")
+            time.sleep(1)
+            # They never give up the CPU, and are taken back from at once: each
+            # writes and ends later, on a core of its own.
+            for n in range(1, spinners + 1):
+                serial("run spinner\r")
+                wait(lambda: f"started {n}" in output()
+                     and output().count("spinner: started") >= n, f"spinner {n}")
+                serial("\x1d")
+                wait(lambda: f"taken back: {n} " in output(), f"the console back from spinner {n}")
+            # `help` goes out until the last of them has ended.
+            sent = 0
+            while len(re.findall(r"spinner exited", output())) < spinners:
+                sent += 4
+                serial("help\r" * 4)
+                wait(lambda: output().count("stats       counters") >= sent, f"the {sent}th help")
+            time.sleep(1)
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    text = plain_serial(log)
+    if not problems:
+        lines = text.split("\n")
+        for line in ("stats       counters", "run <name>  start a program"):
+            # A few may stand behind the prompt or the echo of what was typed
+            # ahead, which is not the log's doing.
+            whole = sum(1 for said in lines if said == line)
+            if whole < sent * 3 // 4:
+                problems.append(f"'{line}' is a whole line {whole} times of {sent}")
+        ends = len(re.findall(r"^\[kernel\] spinner exited, preempted \d+ times, used [\d.]+ ms CPU, ran on cores [\d, ]+$",
+                              text, re.MULTILINE))
+        said = sum(1 for line in lines if line == "spinner: finished")
+        if ends != spinners or said != spinners:
+            problems.append(f"{ends} whole lines of the kernel's and {said} of the program's, for {spinners}")
+        problems += whole_lines(text)
+        problems += [f"the program's line starts inside a line: {line[:160]!r}"
+                     for line in lines if re.search(r"(?<=.)spinner: (floating|finished)", line)][:3]
+    return log_text(log), problems
+
+
 def full_stick_machine(name, kind, note):
     machine = usb_keyboard_machine(name, kind, note)
     return dict(machine, runner=run_full_stick)
@@ -8438,6 +8632,7 @@ def full_machines():
         usb_keyboard_machine("x86-usb-root-ends", "fullcrash",
                              "the USB supervisor ends; the keyboard, disk, files, network and serial shell go on",
                              ends=True),
+        full_console_machine(),
         full_stick_machine("x86-full-stick", "full",
                            "`stick` lists sticks that are plugged and pulled: odd and hostile names, NTFS and a boot "
                            "stick that make way, Ctrl-C and a pull in the middle; nothing is written"),
@@ -10869,6 +11064,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
+    everything += [console_lines_machine(m) for m in everything if m["name"] == "arm-virt-4"]
     everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),

@@ -565,3 +565,84 @@ fn only_the_bound_notifications_waiter_keeps_the_kernel_from_ending_it() {
     assert!(w.rig.scheduler.end_if_stuck(|| true, format_args!("stuck")));
     assert!(!w.rig.alive(w.p));
 }
+
+fn words(bytes: &[u8]) -> [u64; 2] {
+    let mut all = [0; 16];
+    all[..bytes.len()].copy_from_slice(bytes);
+    [0, 8].map(|at| u64::from_le_bytes(all[at..at + 8].try_into().unwrap()))
+}
+
+impl World {
+    /// `CONSOLE_WRITE` of `bytes` through `port`: (taken, cut).
+    fn serial(&mut self, port: u64, bytes: &[u8]) -> (u64, bool) {
+        let [low, high] = words(bytes);
+        let results = self.rig.ok(self.p, call::CONSOLE_WRITE, [port, bytes.len() as u64, low, high]);
+        (results[1], results[2] != 0)
+    }
+}
+
+#[test]
+fn only_a_holder_of_the_serial_port_writes_it() {
+    let mut w = world();
+    let other = w.ports(0x2f8, 8);
+    let port = w.ports(0x3f8, 8);
+    w.refused(call::CONSOLE_WRITE, [other, 1, 0, 0], status::NO_CAPABILITY);
+    w.refused(call::CONSOLE_WRITE, [NOTIFY, 1, 0, 0], status::NO_CAPABILITY);
+    w.refused(call::CONSOLE_WRITE, [20, 1, 0, 0], status::NO_CAPABILITY);
+    w.refused(call::CONSOLE_WRITE, [port, 17, 0, 0], status::INVALID);
+    let read_only = w.ok(call::DERIVE, [port, rights::READ, 0, 0]);
+    w.refused(call::CONSOLE_WRITE, [read_only, 1, 0, 0], status::NOT_PERMITTED);
+    assert!(w.rig.world.output().is_empty());
+    assert_eq!(w.serial(port, b"0123456789abcdef"), (16, false));
+    assert_eq!(w.rig.world.output(), b"0123456789abcdef");
+    // Given up, and the slot taken by ports that are not the serial port's.
+    w.ok(call::DELETE, [read_only, 0, 0, 0]);
+    w.ok(call::DELETE, [port, 0, 0, 0]);
+    w.ok(call::DELETE, [other, 0, 0, 0]);
+    // The serial port's device slot, the second one freed, is the first taken.
+    w.ports(0x2f8, 4);
+    let elsewhere = w.ports(0x2fc, 4);
+    w.refused(call::CONSOLE_WRITE, [elsewhere, 1, 0, 0], status::NO_CAPABILITY);
+    w.rig.check();
+}
+
+#[test]
+fn a_line_of_the_log_ends_the_programs_open_one_and_says_so_once() {
+    let mut w = world();
+    let port = w.ports(0x3f8, 8);
+    // Only what the port takes is counted as written.
+    w.rig.world.serial_takes(3);
+    assert_eq!(w.serial(port, b"> ls"), (3, false));
+    w.rig.world.serial_takes(16);
+    assert_eq!(w.serial(port, b"s"), (1, false));
+    w.rig.ok(w.p, call::WRITE, [0, 0, 0, 0]);
+    assert_eq!(w.rig.world.output(), b"> ls\r\n");
+    assert_eq!(w.serial(port, b"-l"), (0, true));
+    assert_eq!(w.serial(port, b"> ls\r\n"), (6, false));
+    // A line that ended needs nothing before the kernel's, and nothing is cut.
+    w.rig.ok(w.p, call::WRITE, [0, 0, 0, 0]);
+    assert_eq!(w.serial(port, b"x\r\n"), (3, false));
+    assert_eq!(w.rig.world.output(), b"> ls\r\n> ls\r\nx\r\n");
+}
+
+#[test]
+fn a_sequence_left_open_does_not_take_the_log() {
+    let mut line = crate::serial::SerialLine::new();
+    let put = |line: &mut crate::serial::SerialLine, bytes: &[u8]| line.program(bytes, <[u8]>::len);
+    assert_eq!(line.kernel().bytes(), b"");
+    // Nothing shows yet: the sequence is ended, and no empty line is made.
+    for open in [&b"\x1b"[..], b"\x1b[3", b"\x1b]0;title", b"\x1bP\x1b"] {
+        put(&mut line, open);
+        assert_eq!(line.kernel().bytes(), b"\x18\x1b[0m", "{open:?}");
+        assert_eq!(put(&mut line, b"a"), (0, true));
+        assert_eq!(line.kernel().bytes(), b"");
+    }
+    put(&mut line, b"\x1b[91mred\x1b[");
+    assert_eq!(line.kernel().bytes(), b"\x18\x1b[0m\r\n");
+    put(&mut line, b"");
+    // Colours alone leave no line, and a carriage return none either.
+    let mut line = crate::serial::SerialLine::new();
+    put(&mut line, b"a\r\n\x1b[0m\r");
+    assert_eq!(line.kernel().bytes(), b"\x1b[0m");
+    assert_eq!(put(&mut line, b"b"), (1, false));
+}

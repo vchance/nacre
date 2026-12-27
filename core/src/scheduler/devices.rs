@@ -266,16 +266,22 @@ impl<H: Host> Locked<'_, '_, H> {
         if !H::device_memory_allowed(base as usize, bytes as usize) {
             return Err(status::NOT_PERMITTED);
         }
+        let (scheduler, console) = (self.s, H::console_memory(base as usize, pages as usize));
         let made = self.claim(
             d,
             Claim::Memory { base, end },
             rights::READ | rights::WRITE,
             destination,
-            |slot| Object::DeviceMemory {
-                base: base as usize,
-                pages: pages as usize,
-                slot,
-                mapped: None,
+            |slot| {
+                if console {
+                    scheduler.console_device.store(u32::from(slot), Release);
+                }
+                Object::DeviceMemory {
+                    base: base as usize,
+                    pages: pages as usize,
+                    slot,
+                    mapped: None,
+                }
             },
         )?;
         H::device_memory_given(base as usize, bytes as usize);
@@ -318,10 +324,12 @@ impl<H: Host> Locked<'_, '_, H> {
             first: u32::from(first),
             end: u32::from(first) + u32::from(count),
         };
-        self.claim(d, claim, rights::READ | rights::WRITE, destination, |slot| Object::Ports {
-            first,
-            count,
-            slot,
+        let (scheduler, console) = (self.s, H::console_ports(first, count));
+        self.claim(d, claim, rights::READ | rights::WRITE, destination, |slot| {
+            if console {
+                scheduler.console_device.store(u32::from(slot), Release);
+            }
+            Object::Ports { first, count, slot }
         })
     }
 
@@ -390,6 +398,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// line is masked. (A binding went with the capability it was made
     /// through, so none is left.)
     pub(super) fn free_device(&mut self, kind: Kind, slot: Slot) {
+        // No capability for it is left: the slot may be another's next.
+        let _ = self.s.console_device.compare_exchange(u32::from(slot), NO_CONSOLE, Release, Relaxed);
         let slot = usize::from(slot);
         if kind == Kind::Interrupt {
             let mut state = self.s.line(slot);
