@@ -6338,6 +6338,20 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
 END_FS, END_DRIVER = b"END.FS!\n", b"END.DRV!\n"
 # Fewer than any of the programs' supervisors gives up at.
 FAULT_ROUNDS = 3
+# The line each part's end leaves, by part. After a fault these may grow for
+# what it was meant to hit and for nothing else: a part that is ended or
+# restarted beside it answers again, and only its line shows it.
+FAULT_PARTS = {
+    "files": r"root: files restarted \(",
+    "driver": r"root: the storage driver \(instance \d+\) ended",
+    "net": r"root: net restarted",
+    "vnet": r"root: vnet restarted",
+    "usbkbd": r"root: usb: port 6: the keyboard's driver (?:ended|stopped answering)",
+    "usbread": r"root: usb: port 1: usbread (?:ended|did not)",
+    "usbdisk": r"root: usb: port 1: the stick's driver (?:ended|stopped answering)",
+    "xhci": r"root: usb: xhci .*; starting it again",
+    "off": r"turned off|given up|is off until",
+}
 
 
 class Boot:
@@ -6380,19 +6394,33 @@ class Boot:
         self.serial(line + "\r")
         return line, mark
 
-    def ended(self, started, *expected):
-        """What the command printed, which holds one of `expected`, if any."""
+    def counts(self):
+        return {part: len(self.lines(pattern)) for part, pattern in FAULT_PARTS.items()}
+
+    def hit(self, before, *parts):
+        """The restarts are done, and only `parts` were ended since `before`."""
+        time.sleep(3.5)
+        now = self.counts()
+        ended = sorted(part for part in now if now[part] != before[part])
+        if ended != sorted(parts):
+            raise OSError(f"a fault of {sorted(parts)} ended {ended}: {before} then {now}")
+
+    def ended(self, started):
+        """What was printed up to the command's prompt. Another program's line
+        may be mixed into it, byte by byte: nothing is read off it."""
         line, mark = started
         self.wait(lambda: "\n> " in self.output()[mark:], f"the end of '{line}'")
-        # A service's line may begin in the middle of one of the shell's.
-        said = re.sub(r"(?:\[kernel\] |(?:net|files|root|vnet|block|store|xhci|usbkbd|usbdisk|usbread): )[^\n]*\n", "",
-                      self.output()[mark:])
-        if expected and not any(e in said for e in expected):
-            raise OSError(f"'{line}' did not say {expected}: {self.output()[mark:][-600:]!r}")
-        return said
+        return self.output()[mark:]
 
     def answered(self, line, *expected):
-        return self.ended(self.start(line), *expected)
+        """Enters `line`, which changes nothing, until what it says holds each
+        of `expected`: three times, for what another line was mixed into."""
+        for _ in range(3):
+            said = self.ended(self.start(line))
+            if all(e in said for e in expected):
+                return said
+            time.sleep(1)
+        raise OSError(f"'{line}' did not say {expected}: {said[-600:]!r}")
 
     def type_text(self, text):
         for c in text:
@@ -6455,12 +6483,12 @@ def run_full_faults(machine, name, log, timeout):
         serve(f"drv{r}", END_DRIVER + random_bytes(130_000 + r))
         serve(f"after{r}", random_bytes(40_000 + r))
         serve(f"slow{r}", random_bytes(60_000 + r), slow=True)
-        serve(f"beside{r}", random_bytes(100_000 + r))
+        serve(f"beside{r}", random_bytes(60_000 + r), slow=True)
     web = Web(answers)
     at = f"http://10.0.2.2:{web.port}"
     problems = []
-    # Files a failed command must leave nothing of, and those where it may have
-    # been too late to stop (docs/restart-w2.md): there whole, or not there.
+    # Files a command that lost its network must leave nothing of, and those
+    # that are there whole or not at all.
     absent, either = [], {}
     places = {"root": [], "netroot": [], "files": [], "usb": []}
     text = ""
@@ -6487,11 +6515,17 @@ def run_full_faults(machine, name, log, timeout):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     problems += [f"saw '{wrong}'" for wrong in ("WRONG", "given up", "  .incoming-", "the network is gone",
                                                 "the file system is gone", "no USB from here on") if wrong in text]
-    faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
-    if any(faults):
-        problems.append(f"DMA faults: {faults}")
-    if not problems:
-        # The same after each round: nothing is left behind by a restart.
+    # One access of the card's may be refused: `net` ends while frames come in,
+    # its buffers are taken back at once, and `vnet` resets the card only after.
+    # The count is the card's driver's, said again as it goes. None elsewhere.
+    plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\r", "", text)
+    for who, count, allowed in [(line.split(":")[0], int(n), int(line.startswith("vnet:")))
+                                for line, n in re.findall(r"^(.*?(\d+) (?:DMA|IOMMU) faults.*)$", plain, re.MULTILINE)]:
+        if count > allowed:
+            problems.append(f"{who}: {count} DMA faults")
+    # The same after each round: nothing is left behind by a restart. (Looked
+    # at only where the rounds were gone through.)
+    if all(places.values()):
         for who, seen in places.items():
             if len(seen) != FAULT_ROUNDS or len(set(seen)) != 1:
                 problems.append(f"{who}'s free slots after the rounds: {seen}")
@@ -6521,24 +6555,16 @@ def host_reads_nothing(disk, path):
 
 def full_faults_rounds(boot, at, bodies, wanted, absent, either, places):
     """The rounds. `bring` is the one way a file comes in, so that another (a
-    copy from the stick) is one more like it."""
-    lost_files = ("the file system was restarted", "the change may or may not be on the disk",
-                  "the file system does not answer")
-    lost_network = "the network service was restarted"
+    copy from the stick) is one more like it. What a command did is read off
+    the files, not off what it printed."""
     served = r"root: usb: port 1: the stick is served, \d+ blocks, \d+ ms after it was listed$"
-    keyboard_back = 1
-
     def bring(path, file):
         return boot.start(f"fetch {at}/{path} {file}")
 
     def brought(started, path, file):
-        boot.ended(started, f"fetched {len(bodies[path])} bytes")
+        """It arrived: the host compares it at the end."""
+        boot.ended(started)
         wanted[file] = bodies[path]
-
-    def stick_back(before):
-        boot.until(served, before + 1)
-        # What is said of the idle controller comes after this.
-        time.sleep(3.5)
 
     def keyboard_types(said):
         boot.type_text("run demo\n")
@@ -6547,89 +6573,121 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places):
         boot.until(rf"demo: you typed: still {said}(?=\[|$)")
         time.sleep(1)
 
+    def again(line, before):
+        """A USB program is back: said, and then the rest of what is said."""
+        boot.until(line, before + 1)
+
+    working = r"root: usb: working again \d+ ms after the failure was noticed"
+    typing = r"root: usb: typing again \d+ ms after the failure was noticed"
+
     boot.until(KBD_TYPES)
     boot.until(r"files: opened a pool .* sessions at most.*$")
     boot.until(served)
     boot.until(r"xhci idle: .*$")
-    time.sleep(3)
+    time.sleep(3.5)
     brought(bring("kept", "kept"), "kept", "kept")
     for r in range(1, FAULT_ROUNDS + 1):
         brought(bring(f"plain{r}", f"plain{r}"), f"plain{r}", f"plain{r}")
         # The file service ends at the first write of a file that was to take
         # the place of one: the old one stays.
-        boot.ended(bring(f"fs{r}", "kept"), *lost_files)
-        boot.until(r"root: files restarted \(instance \d+, after an end of kind \d+\)$", r)
+        before = boot.counts()
+        opened = len(boot.lines(r"files: opened a pool "))
+        boot.ended(bring(f"fs{r}", "kept"))
+        boot.until(r"root: files restarted \(instance \d+, after an end of kind \d+\)", r)
+        boot.until(r"files: opened a pool ", opened + 1)
+        boot.hit(before, "files")
         # The storage driver ends under a file that comes in: it arrives, or the
         # command says that it did not. The next one arrives.
-        said = boot.ended(bring(f"drv{r}", f"drv{r}"), f"fetched {len(bodies[f'drv{r}'])} bytes",
-                          "the file system failed", "the file system was restarted", "may or may not be on the disk")
-        if "fetched " in said:
+        before = boot.counts()
+        boot.ended(bring(f"drv{r}", f"drv{r}"))
+        boot.until(r"root: ended the storage driver, as the test asks", r)
+        boot.until(r"root: files rewired \(driver instance \d+\)", r)
+        boot.hit(before, "driver")
+        # There whole, or not there: the write that met the driver's end is not
+        # run again (docs/restart-w2.md).
+        listing = boot.answered("files", "  kept  150001 bytes")
+        if f"  drv{r}  {len(bodies[f'drv{r}'])} bytes" in listing:
             wanted[f"drv{r}"] = bodies[f"drv{r}"]
-        elif "may or may not" in said:
-            either[f"drv{r}"] = bodies[f"drv{r}"]
         else:
-            absent.append(f"drv{r}")
+            either[f"drv{r}"] = bodies[f"drv{r}"]
         brought(bring(f"after{r}", f"after{r}"), f"after{r}", f"after{r}")
-        boot.until(r"root: ended the storage driver, as the test asks$", r)
-        boot.until(r"root: the storage driver \(instance \d+\) ended \(kind \d+\)$", r)
         # A network program and the keyboard's driver end under one file, and
         # the stick is pulled. `vnet`'s end loses nothing; `net`'s loses the
         # command.
         who = "net" if r == 2 else "vnet"
-        boot.answered(f"lookup crash-{who}-3.test", "there is no such name")
+        boot.answered(f"lookup crash-{who}-3.test")
+        before = boot.counts()
+        typed_again = len(boot.lines(typing))
+        restarted = len(boot.lines(rf"root: {who} restarted \(instance"))
         slow = bring(f"slow{r}", f"slow{r}")
         time.sleep(1)
         boot.monitor.command("sendkey shift-f12 500")
+        # The stick's programs go on, seen while the stick is still in.
+        stick = len(boot.lines(served))
+        again(typing, typed_again)
+        time.sleep(3.5)
+        now = boot.counts()
+        if len(boot.lines(served)) != stick or any(now[p] != before[p] for p in ("usbread", "usbdisk", "xhci")):
+            raise OSError(f"the keyboard's driver took the stick's programs with it: {before} then {now}")
         gone = len(boot.lines(USB_GONE))
         boot.monitor.command("device_del plugged")
         boot.until(USB_GONE, gone + 1)
-        boot.until(rf"{who}: TEST BUILD: faulting now$", 1 if r < 3 else 2)
         if who == "net":
-            boot.ended(slow, lost_network)
+            # (Its message comes among the restart's lines, and is not looked
+            # for: that nothing was left is.)
+            boot.ended(slow)
+            absent.append(f"slow{r}")
         else:
             brought(slow, f"slow{r}", f"slow{r}")
-        boot.until(rf"root: {who} restarted \(instance", 1 if r < 3 else 2)
-        keyboard_back += 1
-        boot.until(KBD_TYPES, keyboard_back)
-        before = len(boot.lines(served))
+        boot.until(rf"root: {who} restarted \(instance", restarted + 1)
+        boot.hit(before, who, "usbkbd")
+        stick = len(boot.lines(served))
         said = boot.monitor.command("device_add usb-storage,id=plugged,drive=plugged,bus=usb.0,port=1,removable=on")
         if "Error" in said:
             raise OSError(f"the stick was not plugged: {said!r}")
-        stick_back(before)
-        # `usbread`, then `usbdisk`, end under a listing.
-        for folder, said in (("CRASH.ME", r"usbread: ending, as the test asks$"),
-                             ("KILL.DSK", r"root: usb: ending usbdisk, as the test asks$")):
-            before = len(boot.lines(served))
-            boot.answered(f"stick {folder}", "the stick is gone")
+        boot.until(served, stick + 1)
+        boot.hit(before, who, "usbkbd")
+        # `usbread`, then `usbdisk`, end under a listing. The one goes with the
+        # other: `usbread` holds a session on `usbdisk`.
+        for folder, said, parts in (("CRASH.ME", r"usbread: ending, as the test asks", ("usbread",)),
+                                    ("KILL.DSK", r"root: usb: ending usbdisk, as the test asks",
+                                     ("usbdisk",))):
+            before = boot.counts()
+            stick, worked = len(boot.lines(served)), len(boot.lines(working))
+            boot.ended(boot.start(f"stick {folder}"))
             boot.until(said, r)
-            stick_back(before)
+            boot.until(served, stick + 1)
+            again(working, worked)
+            boot.hit(before, *parts)
             boot.answered("stick docs", "  NOTE.TXT  7 bytes")
         # The controller's driver hangs while a file comes in, and takes the
         # keyboard's and the stick's with it.
-        before = len(boot.lines(served))
+        before = boot.counts()
+        stick, worked = len(boot.lines(served)), len(boot.lines(working))
+        types = len(boot.lines(KBD_TYPES))
         beside = bring(f"beside{r}", f"beside{r}")
         boot.monitor.command("sendkey f7-j 100")
-        boot.until(r"xhci: hanging, as the test asks$", r)
+        boot.until(r"xhci: hanging, as the test asks", r)
         brought(beside, f"beside{r}", f"beside{r}")
-        keyboard_back += 1
-        boot.until(KBD_TYPES, keyboard_back)
-        stick_back(before)
+        again(working, worked)
+        # The keyboard is bound again and is not charged with a failure, so it
+        # does not say that it types "again".
+        boot.until(KBD_TYPES, types + 1)
+        boot.until(served, stick + 1)
+        boot.hit(before, "xhci")
         # Everything answers again. (A line the keys may have left goes first.)
         boot.answered("")
-        boot.answered("ping 10.0.2.2", "4 of 4 answered")
+        boot.answered("ping 10.0.2.2", "4 of 4")
         boot.answered("stick docs", "  NOTE.TXT  7 bytes")
         boot.answered("files", "  kept  150001 bytes")
         keyboard_types(r)
-        for who, pattern in (("root", r"root: (\d+) slots are free after the restart$"),
-                             ("netroot", r"root: netroot has (\d+) slots free$"),
-                             ("files", r"files: (\d+) slots are free for sessions.*$"),
-                             ("usb", r"root: usb: (\d+) slots are free, \d+ at the least so far$")):
+        for part, pattern in (("root", r"root: (\d+) slots are free after the restart"),
+                              ("netroot", r"root: netroot has (\d+) slots free"),
+                              ("files", r"files: (\d+) slots are free for sessions"),
+                              ("usb", r"root: usb: (\d+) slots are free, \d+ at the least so far")):
             seen = boot.lines(pattern)
-            places[who].append(seen[-1] if seen else None)
-    listing = boot.answered("files", "  kept  150001 bytes")
-    for file, body in wanted.items():
-        if f"  {file}  {len(body)} bytes" not in listing:
-            raise OSError(f"'files' lacks {file} of {len(body)} bytes: {listing[-900:]!r}")
+            places[part].append(seen[-1] if seen else None)
+    boot.answered("files", *(f"  {file}  {len(body)} bytes" for file, body in wanted.items()))
 
 
 def full_machines():
