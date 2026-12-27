@@ -804,7 +804,7 @@ impl Held<'_> {
                                 *disk = Disk::Running(running);
                             } else {
                                 println!("root: usb: could not ask to be told of usbdisk's end");
-                                disk::end(xhci, running)?;
+                                disk::unwatched(xhci, running)?;
                                 bind_at = self.disk_failed(xhci)?;
                             }
                         }
@@ -831,7 +831,7 @@ impl Held<'_> {
                                 *disk = Disk::Starting(starting);
                             } else {
                                 println!("root: usb: could not ask to be told of usbdisk's end");
-                                disk::end(xhci, starting.abandon()?)?;
+                                disk::unwatched(xhci, starting.abandon()?)?;
                                 bind_at = self.disk_failed(xhci)?;
                             }
                         }

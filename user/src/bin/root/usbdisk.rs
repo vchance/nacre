@@ -576,6 +576,15 @@ pub(super) fn end(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
     unbound
 }
 
+/// Ends a `usbdisk` that is not to run on. Everything is deleted first:
+/// unbinding needs a place for its doorbell, and this program has none to
+/// spare.
+pub(super) fn unwatched(xhci: &Xhci, running: Running) -> Result<(), &'static str> {
+    let badge = running.badge;
+    reap(running)?;
+    unbind(xhci, badge)
+}
+
 /// Ends a `usbdisk` whose `xhci` is gone: nothing to unbind.
 pub(super) fn reap(running: Running) -> Result<(), &'static str> {
     destroy(running.budget).map_err(|_| "could not destroy usbdisk's budget")?;
