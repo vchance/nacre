@@ -564,17 +564,24 @@ bound (`Faults`, `supervise/src/usbstick.rs`). From the third end in ten minutes
 port: the stick's, else the adapter's, else the keyboard's, the first of them that had a session bound in that
 instance of `xhci`. With all three bound the 3rd end takes the stick, the 4th the adapter, the 5th the
 keyboard, and `xhci` is started again after each of these; its own limit (the 6th end in ten minutes) is as it
-was, and ends from other causes count toward it, so that with those USB is off first. Such an end is not also
+was. All three ports are off before it only with one stick, no end of `xhci` from another cause in those ten
+minutes and no device that comes back; else all USB may be off first. Such an end is not also
 counted as a failure of any device's driver. The IOMMU confines as before: a faulting access stays blocked.
 
 What it costs, and what remains possible:
 
 - A hostile adapter or keyboard costs the healthy devices before it in the order their ports first: a hostile
-  adapter the stick, a hostile keyboard the stick and the adapter. A hostile stick costs nothing but itself.
+  adapter the stick, a hostile keyboard the stick and the adapter. A hostile stick costs nothing but itself only
+  while it is the only stick and stays bound. The turn goes to the port of the stick bound last: with a second
+  stick, or after a hostile one that cannot be read has made way, that may be a healthy one's. A fault made while
+  no session of the hostile stick is bound is charged as if it were not there.
+- A device that disconnects itself for 3 s and comes back is on again, and can take the turn again and so shield
+  the devices after it in the order, up to `xhci`'s limit, when all USB goes off.
 - Plugging out and in does not clear the record, so a device put in within the ten minutes goes off at the first
   further end, in the same order. A healthy stick put back while a hostile adapter is in goes off again before it.
 - A device that had a session in an instance is taken for bound at its end, also if it was pulled just before. A
-  turn so spent on an empty port gives a hostile device one more end.
+  turn so spent on an empty port gives a hostile device after it one more end, and one more for each such device
+  before it.
 - The order is by what was bound, not by who is hostile: a fault made while no session of the faulting device is
   bound is charged to the others.
 

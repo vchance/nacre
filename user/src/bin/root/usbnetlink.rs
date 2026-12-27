@@ -69,9 +69,13 @@ impl NetLink {
 
     fn turn_off(&mut self, xhci: &Xhci) -> Result<(), &'static str> {
         if self.port.take_turn_off() {
+            let why = if self.port.off_for_faults() {
+                "DMA faults of the controller's driver, again and again"
+            } else {
+                "the network adapter failed too often"
+            };
             println!(
-                "root: usb: port {}: turned off: the network adapter failed too often; take it out, wait a few seconds \
-                 and put it back to try again",
+                "root: usb: port {}: turned off: {why}; take it out, wait a few seconds and put it back to try again",
                 At(self.path)
             );
             xhci.call(PORT_OFF, u64::from(self.path))?;

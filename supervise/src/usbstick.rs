@@ -12,7 +12,8 @@ use crate::{Action, Spec, Supervisor};
 
 /// Ends of the controller's driver with DMA faults at which a port is turned
 /// off: few enough that the third device's turn comes before the driver's own
-/// limit, so that all three ports are off before USB is.
+/// limit. With one stick, no other end of the driver in those ten minutes and
+/// no device that comes back, all three ports are off before USB is.
 pub const FAULTS: usize = 3;
 /// How long one of them counts, as [`crate`]'s own window.
 const FAULTS_NS: u64 = 600_000_000_000;
@@ -44,8 +45,8 @@ pub struct Faults {
 /// A device whose port DMA faults can turn off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
-    /// The stick that is driven.
-    Stick,
+    /// The stick on this place.
+    Stick(u32),
     /// The network adapter.
     Adapter,
     /// The named keyboard.
@@ -55,8 +56,9 @@ pub enum Device {
 /// Which of them had a session bound when the driver ended.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bound {
-    /// The stick's driver was.
-    pub stick: bool,
+    /// A stick's driver was: the place of the last one bound, whichever is
+    /// chosen by now.
+    pub stick: Option<u32>,
     /// The network adapter was.
     pub adapter: bool,
     /// The keyboard was.
@@ -75,9 +77,11 @@ impl Faults {
         if oldest == 0 || now.saturating_sub(oldest) >= FAULTS_NS {
             return None;
         }
-        [(bound.stick, Device::Stick), (bound.adapter, Device::Adapter), (bound.keyboard, Device::Keyboard)]
-            .into_iter()
-            .find_map(|(is, device)| is.then_some(device))
+        bound
+            .stick
+            .map(Device::Stick)
+            .or(bound.adapter.then_some(Device::Adapter))
+            .or(bound.keyboard.then_some(Device::Keyboard))
     }
 }
 
@@ -140,10 +144,9 @@ impl Stick {
 }
 
 /// The ports whose device's slot the controller would not disable, which ends
-/// the controller's driver. They are counted against the port, as DMA faults
-/// are against the stick, and at [`FAULTS`] in ten minutes the port is to be
-/// off: before the driver's own limit, so that one device does not take USB
-/// away.
+/// the controller's driver. They are counted against the port, and at
+/// [`FAULTS`] in ten minutes the port is to be off: before the driver's own
+/// limit, so that one device does not take USB away.
 pub struct LostSlots {
     /// The times for each port, from 1 at place 0, the latest last.
     at: [[u64; FAULTS]; 64],
@@ -351,20 +354,21 @@ mod tests {
         assert!(stick.listed(2));
     }
 
-    const ALL: Bound = Bound { stick: true, adapter: true, keyboard: true };
+    const ALL: Bound = Bound { stick: Some(2), adapter: true, keyboard: true };
+    const STICK: Option<Device> = Some(Device::Stick(2));
 
     #[test]
     fn every_port_is_off_in_turn_before_the_controllers_driver_is_given_up() {
         let (mut faults, mut xhci) = (Faults::default(), policy().unwrap());
         let mut bound = ALL;
-        let turns = [None, None, Some(Device::Stick), Some(Device::Adapter), Some(Device::Keyboard)];
+        let turns = [None, None, STICK, Some(Device::Adapter), Some(Device::Keyboard)];
         for (death, turn) in (1u64..).zip(turns) {
             let now = death * 5_000 * MS;
             xhci.started(0);
             assert!(matches!(xhci.died(0, now)[0], Action::Restart { .. }), "xhci was given up at death {death}");
             assert_eq!(faults.ended(now, bound), turn, "death {death}");
             match turn {
-                Some(Device::Stick) => bound.stick = false,
+                Some(Device::Stick(_)) => bound.stick = None,
                 Some(Device::Adapter) => bound.adapter = false,
                 Some(Device::Keyboard) => bound.keyboard = false,
                 None => {}
@@ -375,9 +379,9 @@ mod tests {
     #[test]
     fn the_third_turns_off_the_first_of_those_bound() {
         for n in 0..8 {
-            let bound = Bound { stick: n & 1 != 0, adapter: n & 2 != 0, keyboard: n & 4 != 0 };
-            let first = if bound.stick {
-                Some(Device::Stick)
+            let bound = Bound { stick: (n & 1 != 0).then_some(2), adapter: n & 2 != 0, keyboard: n & 4 != 0 };
+            let first = if bound.stick.is_some() {
+                STICK
             } else if bound.adapter {
                 Some(Device::Adapter)
             } else {
@@ -399,8 +403,9 @@ mod tests {
         }
         // Put in, or back in, after that: at its first, in the same order.
         assert_eq!(faults.ended(4 * MS, Bound { keyboard: true, ..Bound::default() }), Some(Device::Keyboard));
-        assert_eq!(faults.ended(5 * MS, Bound { adapter: true, ..ALL }), Some(Device::Stick));
-        assert_eq!(faults.ended(6 * MS, Bound { stick: false, ..ALL }), Some(Device::Adapter));
+        // The stick's place is the one that was bound.
+        assert_eq!(faults.ended(5 * MS, Bound { stick: Some(9), ..ALL }), Some(Device::Stick(9)));
+        assert_eq!(faults.ended(6 * MS, Bound { stick: None, ..ALL }), Some(Device::Adapter));
     }
 
     #[test]
@@ -413,7 +418,7 @@ mod tests {
         let mut faults = Faults::default();
         assert_eq!(faults.ended(1, ALL), None);
         assert_eq!(faults.ended(2, ALL), None);
-        assert_eq!(faults.ended(FAULTS_NS, ALL), Some(Device::Stick));
+        assert_eq!(faults.ended(FAULTS_NS, ALL), STICK);
         // And long after, one is one again.
         assert_eq!(faults.ended(3 * FAULTS_NS, ALL), None);
     }

@@ -133,7 +133,12 @@ impl KeyboardPort {
     /// (`nacre_supervise::usbstick::Faults`).
     pub(super) fn turn_off(&mut self) {
         self.record.clear();
-        self.counted(Next::TurnOff);
+        println!(
+            "root: usb: port {}: turned off: DMA faults of the controller's driver, again and again; take the keyboard \
+             out, wait a few seconds and put it back to try again",
+            At(self.port)
+        );
+        self.failed_at = None;
     }
 
     /// Whether a driver has been started and has not reported.

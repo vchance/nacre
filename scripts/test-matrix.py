@@ -3336,8 +3336,7 @@ def run_usb_restart(machine, name, log, timeout):
                 "off": ["root: usb: test: usbdisk is ended, time 6"],
                 "slot": ["xhci: a slot could not be disabled; ending, to have the controller reset"],
                 "fault": ["root: usb: test: xhci is told to fault, time 3",
-                          "root: usb: DMA faults again and again: the stick's port is turned off",
-                          "root: usb: port 2: turned off: the stick's driver failed too often"],
+                          "root: usb: port 2: turned off: DMA faults of the controller's driver"],
             }.get(what, [])
             missing = [line for line in expected if line not in text]
             problems += [f"no line '{line}'" for line in missing]
@@ -7650,8 +7649,7 @@ def usbnet_dma(boot, run):
     """DMA faults made five times with stick, adapter and keyboard bound: from
     the third on each turns one port off, and the others go on."""
     served = r"root: usb: port 1: the stick is served"
-    offs = (r"root: usb: port 1: turned off: the stick's driver failed too often", USBNET_OFF,
-            r"root: usb: port 6: turned off: the keyboard's driver failed too often")
+    offs = tuple(rf"root: usb: port {port}: turned off: DMA faults of the controller's driver" for port in (1, 7, 6))
     with run("", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
         b.up()
         b.again(served)
@@ -7679,7 +7677,15 @@ def usbnet_dma(boot, run):
                 b.answered("ping 10.0.2.2", ["the network cable is out"])
             if n < 5:
                 b.keyboard_types()
+        # The keyboard is off: nothing typed on it arrives.
+        mark = len(b.output())
+        for c in "zqzq":
+            b.monitor.command(f"sendkey {c} 20")
+            time.sleep(0.12)
+        time.sleep(2)
         b.answered("files", ["after3"])
+        if "zq" in b.output()[mark:]:
+            raise OSError(f"the keyboard whose port is off typed: {b.output()[mark:][-600:]!r}")
     return {f"after{n}": "one" for n in (1, 2, 3)}
 
 

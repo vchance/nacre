@@ -152,8 +152,9 @@ struct Held<'a> {
     connection: u32,
     /// Where any port's stick may be driven, which made way.
     choice: Choice,
-    /// Whether this instance of `xhci` has had a driver of a stick.
-    drove: bool,
+    /// The place of the last stick this instance of `xhci` has had a driver
+    /// of.
+    drove: Option<u32>,
     /// Ports that are off, to be turned off again in a new instance.
     off: u64,
     /// The named keyboard's port of a hub, turned off: the same, for a place
@@ -206,7 +207,7 @@ pub(super) fn run<'a>(
         place: u32::from(disk::DISK_PORT),
         connection: 0,
         choice: Choice::default(),
-        drove: false,
+        drove: None,
         off: 0,
         hub_off: None,
         stick_off: OffPlaces::default(),
@@ -353,7 +354,7 @@ impl Held<'_> {
         let xhci = Xhci { service, bell, alive: self.alive };
         self.stick.new_instance();
         self.choice = Choice::default();
-        self.drove = false;
+        self.drove = None;
         if let Some(keyboard) = &mut self.keyboard {
             keyboard.new_instance();
         }
@@ -403,21 +404,21 @@ impl Held<'_> {
         } else {
             None
         };
-        if let Some(device) = off {
-            let which = match device {
-                Device::Stick => "stick's",
-                Device::Adapter => "network adapter's",
-                Device::Keyboard => "keyboard's",
-            };
-            println!("root: usb: DMA faults again and again: the {which} port is turned off");
-        }
         if let Some(adapter) = &mut self.adapter {
             adapter.reaped(off == Some(Device::Adapter));
         }
         match off {
-            Some(Device::Stick) => {
-                self.stick.clear();
-                self.counted(Next::TurnOff, None)?;
+            Some(Device::Stick(place)) => {
+                println!(
+                    "root: usb: port {}: turned off: DMA faults of the controller's driver, again and again; take the \
+                     stick out, wait a few seconds and put it back to try again",
+                    At(place)
+                );
+                // Another stick's record stays as it is.
+                if place == self.place {
+                    self.stick.clear();
+                }
+                self.port_off(place, None)?;
             }
             Some(Device::Keyboard) => {
                 if let Some(keyboard) = &mut self.keyboard {
@@ -451,18 +452,24 @@ impl Held<'_> {
              seconds and put it back to try again",
             At(self.place)
         );
-        match self.place {
-            1..=64 => self.off |= 1 << (self.place - 1),
-            _ => self.stick_off.add(self.place),
+        self.port_off(self.place, xhci)?;
+        Ok(clock())
+    }
+
+    /// Keeps a stick's port off, and tells `xhci` if there is one.
+    fn port_off(&mut self, place: u32, xhci: Option<&Xhci>) -> Result<(), &'static str> {
+        match place {
+            1..=64 => self.off |= 1 << (place - 1),
+            _ => self.stick_off.add(place),
         }
         if let Some(xhci) = xhci {
-            xhci.call(PORT_OFF, u64::from(self.place))?;
+            xhci.call(PORT_OFF, u64::from(place))?;
         }
         self.failed_at = None;
         if let Some(test) = &mut self.test {
             test.port_off();
         }
-        Ok(clock())
+        Ok(())
     }
 
     /// `xhci` is about to end because slots of these ports' devices could not
@@ -817,7 +824,7 @@ impl Held<'_> {
                     seen = Some((stick.generation, clock()));
                 }
                 self.connection = stick.connection;
-                self.drove = true;
+                self.drove = Some(self.place);
                 if self.test.is_none() && self.reports.is_none() && !self.tested {
                     // Once, whatever it comes to.
                     self.tested = true;

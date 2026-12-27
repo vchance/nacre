@@ -318,8 +318,8 @@ The root task supervises `xhci` and `usbdisk` (`user/src/bin/root/usbsupervise.r
   A device reset gets a new generation on the same connection, and keeps its record; a new connection starts clean.
 - **DMA faults** (decided by the owner, 2026-12-27): one record for the controller of when `xhci` ended with new
   ones. From the third in 10 minutes on, each turns off one port that had a session bound: the stick's, else the
-  network adapter's, else the keyboard's (`docs/design-one-kernel.md` 10). All three are off before the limit of
-  `xhci` is reached.
+  network adapter's, else the keyboard's (`docs/design-one-kernel.md` 10). With one stick, no other end of `xhci`
+  in those 10 minutes and no device that comes back, all three are off before the limit of `xhci` is reached.
 - **A slot that cannot be disabled** ends `xhci`. It first says the device's port with the end of the list, and ends
   when that was read (1 s at most). The root task counts it against that port, any port, and at the third in 10
   minutes the port is off before the next `xhci` looks at it.

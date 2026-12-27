@@ -475,7 +475,7 @@ pub mod usb {
     /// learn that `xhci` still serves its ring.
     pub const PING: u32 = 8;
     /// Restart test, built with `usb-crash-test`: `xhci` does nothing more, or,
-    /// with `inline[0]` 1, ends.
+    /// with `inline[0]` 1, ends; with 2, makes DMA faults.
     pub const HANG_NOW: u32 = 9;
     /// The device left or the session ended. Nothing follows.
     pub const GONE_NOW: u32 = 7;
