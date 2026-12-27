@@ -62,6 +62,8 @@ fn main(argument: usize) {
             slots::reserve(DISK);
             slots::reserve(RANGE);
             slots::reserve(wiring::SERVING);
+            #[cfg(feature = "usb-crash-test")]
+            slots::reserve(wiring::END_DRIVER);
             let error = serve_disk_range(instance);
             println!("files: WRONG, the service stopped: {error:?}");
         }
@@ -976,6 +978,13 @@ impl<D: BlockDevice + Clone> Server<D> {
                     user::exit();
                 }
                 let began = clock();
+                // The same, for the storage driver: the root task ends it
+                // while this write goes on, so that the write meets the end.
+                #[cfg(feature = "usb-crash-test")]
+                if label & proto::OP_MASK == op::WRITE && self.private[..input].starts_with(b"END.DRV!\n") {
+                    println!("files: asking for the storage driver to be ended, as the test asks");
+                    let _ = user::signal(wiring::END_DRIVER);
+                }
                 // A request that must be durable is applied and waits, bound
                 // to `answer`, for the checkpoint its group shares.
                 let submitted = if UNGROUPED.load(Ordering::Relaxed) {

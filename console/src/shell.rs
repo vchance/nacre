@@ -242,6 +242,28 @@ pub fn print_bytes(out: &mut (impl Write + ?Sized), mut bytes: &[u8], lines: boo
     Ok(())
 }
 
+/// Why the file service did not make a request that committed nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmade {
+    /// It answered that it failed.
+    Failed,
+    /// It answered that the transaction is gone.
+    Aborted,
+}
+
+/// What the shell says of it. `opened_again`: the service's pool was opened
+/// again since the command began, after its driver's end or a failure of the
+/// disk, which the answer does not tell apart: neither "restarted" nor "try
+/// again" would be true of both. A transaction that is gone without that had
+/// been open longer than the service allows.
+pub const fn unmade(why: Unmade, opened_again: bool) -> &'static str {
+    match (why, opened_again) {
+        (_, true) => "the file system failed and was opened again; nothing was changed",
+        (Unmade::Failed, false) => "the file system failed",
+        (Unmade::Aborted, false) => "it took too long; nothing was changed",
+    }
+}
+
 /// Why a command on files or the network did not do what it says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
