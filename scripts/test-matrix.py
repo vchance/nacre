@@ -6175,7 +6175,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 time.sleep(3.5)
 
             def unplug(one):
-                gone = len(re.findall(USB_GONE, whole(), re.MULTILINE))
+                gone = len(lines_found(USB_GONE, whole()))
                 monitor.command(f"device_del {one}")
                 until(USB_GONE, gone + 1)
                 time.sleep(1)
@@ -6320,7 +6320,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 until(r"root: usb: port 7\.2: a second stick; it waits until the first is taken out$")
                 time.sleep(3.5)
                 answered("stick", listing)
-                ended = len(re.findall(r"root: usbdisk: ended with the stick gone$", whole(), re.MULTILINE))
+                ended = len(lines_found(r"root: usbdisk: ended with the stick gone$", whole()))
                 monitor.command("device_del hub")
                 until(r"root: usbdisk: ended with the stick gone$", ended + 1)
                 until(r"root: usb: port 7 device \d+: gone$")
@@ -6337,7 +6337,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                     raise OSError(f"the reader was not plugged: {said!r}")
                 until(r"root: usb: port 1: an empty drive; its driver waits for a medium$")
                 time.sleep(3.5)
-                types = len(re.findall(KBD_TYPES, whole(), re.MULTILINE))
+                types = len(lines_found(KBD_TYPES, whole()))
                 monitor.command("device_del k1")
                 until(KBD_LEFT)
                 time.sleep(1)
@@ -6437,7 +6437,7 @@ def run_full_stick_hub(machine, name, log, timeout):
                 return text[:text.rfind("\n") + 1]
 
             def count(pattern):
-                return len(re.findall(pattern, whole(), re.MULTILINE))
+                return len(lines_found(pattern, whole()))
 
             def wait(ready, what):
                 while not ready():
@@ -6666,7 +6666,7 @@ def run_full_copy(machine, name, log, timeout):
 
             def until(pattern, count=1):
                 def ready():
-                    found = re.findall(pattern, whole(), re.MULTILINE)
+                    found = lines_found(pattern, whole())
                     return found if len(found) >= count else None
                 return wait(ready, f"'{pattern}' times {count}")
 
@@ -6717,7 +6717,7 @@ def run_full_copy(machine, name, log, timeout):
                 now_served()
 
             def unplug(one):
-                gone = len(re.findall(USB_GONE, whole(), re.MULTILINE))
+                gone = len(lines_found(USB_GONE, whole()))
                 monitor.command(f"device_del {one}")
                 until(USB_GONE, gone + 1)
                 settled(output, wait)
