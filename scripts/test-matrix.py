@@ -9345,7 +9345,7 @@ def run_shell_restart(machine, name, log, timeout):
                 "giveup": ["/old"]}[case]
     if paths != sorted(expected):
         problems.append(f"the server was asked for {paths}, not {sorted(expected)}")
-    if len(crash_marks("fullcrash")) != len(CRASH_MARKS):
+    if len(crash_marks(machine["kernel"])) != len(CRASH_MARKS):
         problems.append("the test image lacks the marks the check of the other image looks for")
     problems += check_memory(text, machine["ram"]) + host_check(disk)
     for path, body in wanted.items():
