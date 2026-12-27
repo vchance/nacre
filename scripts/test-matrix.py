@@ -6467,8 +6467,355 @@ def run_full_stick_hub(machine, name, log, timeout):
     return log_text(log), problems
 
 
+def pattern_bytes(length, seed):
+    return random.Random(seed).randbytes(length)
+
+
+def usb_file_at(volume, name, offset):
+    """The sector of the disk `stick_disk(volume)` that holds byte `offset` of
+    the root's file `name`, and the place of its directory entry's size."""
+    reserved = struct.unpack_from("<H", volume, 14)[0]
+    fat_sectors = struct.unpack_from("<I", volume, 36)[0]
+    start = (reserved + 2 * fat_sectors) * SECTOR
+    base, _, ext = name.partition(".")
+    at = volume.index(base.ljust(8).encode() + ext.ljust(3).encode(), start)
+    cluster = struct.unpack_from("<H", volume, at + 20)[0] << 16 | struct.unpack_from("<H", volume, at + 26)[0]
+    for _ in range(offset // SECTOR):
+        cluster = struct.unpack_from("<I", volume, reserved * SECTOR + 4 * cluster)[0]
+    return USB_FIRST + start // SECTOR + cluster - 2, at + 28
+
+
+# The files of the sticks of the `copy` boots: what each holds is what the
+# host compares with what Nacre's disk holds afterwards.
+COPY_SMALL = b"a small file of one cluster\n"
+COPY_NOTES = b"notes, in a file with a blank in its name\n"
+COPY_BIG = 5 << 20
+
+
+def copy_files():
+    return {"SMALL.TXT": COPY_SMALL, "EMPTY.BIN": b"", "BIG.BIN": pattern_bytes(COPY_BIG, 1),
+            "MY NOTES.TXT": COPY_NOTES, "TOOBIG.BIN": b"not as large as its entry says"}
+
+
+def copy_kill_files():
+    marked = bytearray(pattern_bytes(3 << 19, 2))
+    marked[1 << 20:(1 << 20) + 8] = b"END.FS!\n"
+    return {"SMALL.TXT": COPY_SMALL, "END.RD": pattern_bytes(3 << 20, 3), "END.DSK": pattern_bytes(3 << 20, 4),
+            "END.HC": pattern_bytes(3 << 20, 5), "END.FS": bytes(marked)}
+
+
+def full_copy_machine(name, kind, note):
+    machine = usb_keyboard_machine(name, kind, note)
+    return dict(machine, runner=run_full_copy)
+
+
+def run_full_copy(machine, name, log, timeout):
+    """`copy` from sticks to Nacre's files. What is on the disk afterwards is
+    read by the host and compared with what the sticks hold."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    problems = []
+    crash = machine["kernel"] == "fullcrash"
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    stick = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), stick, KBD_OPTIONS)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+    ]
+    plain = usb_volume(copy_kill_files() if crash else copy_files())
+    images, sums = {}, {}
+
+    def image(one, data):
+        images[one] = os.path.join(OUT, f"stick-{one}-{name}.img")
+        with open(images[one], "wb") as f:
+            f.write(data)
+        sums[one] = binascii.crc32(data)
+
+    if crash:
+        image("kill", stick_disk(plain))
+        command += ["-blockdev", f"driver=file,node-name=kill,filename={images['kill']}",
+                    "-device", "usb-storage,id=kill,drive=kill,bus=usb.0,port=1,removable=on"]
+    else:
+        # The entry of one says 65 MiB, over what is read.
+        patched = bytearray(plain)
+        struct.pack_into("<I", patched, usb_file_at(plain, "TOOBIG.BIN", 0)[1], 65 << 20)
+        image("main", stick_disk(bytes(patched)))
+        image("slow", stick_disk(plain))
+        bad = usb_volume({"BADSEC.BIN": pattern_bytes(3 << 20, 6)})
+        image("bad", stick_disk(bad))
+        image("huge", stick_disk(usb_volume({"HUGE.BIN": bytes(30 << 20)})))
+        command += [
+            "-blockdev", f"driver=file,node-name=main,filename={images['main']}",
+            # 1 MiB a second: slow enough to be stopped and pulled.
+            "-object", "throttle-group,id=oneMiB,x-bps-total=1048576",
+            "-blockdev", f"driver=file,node-name=slowfile,filename={images['slow']}",
+            "-blockdev", "driver=throttle,node-name=slow,throttle-group=oneMiB,file=slowfile",
+            "-blockdev", f"driver=blkdebug,node-name=bad,image.driver=file,image.filename={images['bad']},"
+                         "inject-error.0.event=none,inject-error.0.iotype=read,"
+                         f"inject-error.0.sector={usb_file_at(bad, 'BADSEC.BIN', 1 << 20)[0]},inject-error.0.errno=5",
+            "-blockdev", f"driver=file,node-name=huge,filename={images['huge']}",
+        ]
+    fetched = pattern_bytes(1 << 20, 7)
+    web = Web({"/one": b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(fetched) + fetched})
+    # What each file of Nacre is to hold at the end.
+    wanted = {}
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+            def whole():
+                text = output()
+                return text[:text.rfind("\n") + 1]
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    stop = PANIC.search(output()) or re.search(
+                        r"(root|xhci|usbkbd|usbread|shell|console|files): WRONG.*$", whole(), re.MULTILINE)
+                    if stop or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+                    time.sleep(0.05)
+
+            def until(pattern, count=1):
+                def ready():
+                    found = re.findall(pattern, whole(), re.MULTILINE)
+                    return found if len(found) >= count else None
+                return wait(ready, f"'{pattern}' times {count}")
+
+            def seen(text, count=1):
+                wait(lambda: output().count(text) >= count, f"'{text}' times {count}")
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+
+            def type_text(text):
+                for c in text:
+                    key = TYPED_KEYS.get(c) or {'"': "shift-apostrophe"}.get(c) or (
+                        f"shift-{c.lower()}" if c.isupper() else c)
+                    monitor.command(f"sendkey {key} 20")
+                    time.sleep(0.12)
+
+            def answered(line, expected=(), typed=False):
+                """Enters `line` and waits for the prompt after it: what it
+                printed holds each of `expected`."""
+                mark = len(output())
+                (type_text if typed else serial)(line + ("\n" if typed else "\r"))
+                wait(lambda: "\n> " in output()[mark:], f"the end of '{line}'")
+                said = output()[mark:]
+                missing = [e for e in expected if e not in said]
+                if missing:
+                    raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+                return said
+
+            served = r"root: usb: port 1: the stick is served, \d+ blocks, \d+ ms after it was listed$"
+            served_count = [0]
+
+            def now_served():
+                served_count[0] += 1
+                until(served, served_count[0])
+                # What is said of the idle controller comes after this.
+                time.sleep(3.5)
+
+            def plug(one):
+                said = monitor.command(f"device_add usb-storage,id={one},drive={one},bus=usb.0,port=1,removable=on")
+                if "Error" in said:
+                    raise OSError(f"the stick {one} was not plugged: {said!r}")
+                now_served()
+
+            def unplug(one):
+                gone = len(re.findall(USB_GONE, whole(), re.MULTILINE))
+                monitor.command(f"device_del {one}")
+                until(USB_GONE, gone + 1)
+                time.sleep(1)
+
+            demos = 0
+
+            def keyboard_types():
+                nonlocal demos
+                demos += 1
+                type_text("run demo\n")
+                seen("demo: type a line: ", demos)
+                type_text(f"still {demos}\n")
+                until(rf"demo: you typed: still {demos}(?=\[|$)")
+                time.sleep(1)
+
+            def keep():
+                """A file that a copy which fails is to leave as it is, and no
+                part beside it."""
+                answered("show keep.bin", ["keep me"])
+                said = answered("files", ["keep.bin"])
+                if ".incoming" in said:
+                    raise OSError(f"a part was left: {said[-600:]!r}")
+
+            def copied(source, target, data, typed=False):
+                quoted = [f'"{p}"' if " " in p else p for p in (source, target)]
+                said = answered(f"copy {quoted[0]} {quoted[1]}", [f"copied {len(data)} bytes"], typed=typed)
+                wanted[target] = data
+                return said
+
+            def stopped(line, ends, meanwhile=None):
+                """Enters a `copy` and waits for it to fail with one of `ends`,
+                having done `meanwhile` once it has said how far it is."""
+                mark = len(output())
+                serial(line + "\r")
+                if meanwhile:
+                    wait(lambda: re.search(r" of \d+ KiB\n", output()[mark:]), f"progress of '{line}'")
+                    meanwhile()
+                wait(lambda: "\n> " in output()[mark:] and any(e in output()[mark:] for e in ends),
+                     f"'{line}' to end with one of {ends}")
+                said = output()[mark:]
+                if "copied " in said:
+                    raise OSError(f"'{line}' finished: {said[-600:]!r}")
+                progress = len(re.findall(r"^  \d+ of \d+ KiB$", said, re.MULTILINE))
+                if progress > 20:
+                    raise OSError(f"'{line}' said how far it is {progress} times")
+
+            until(r"files: opened a pool .* sessions at most.*$")
+            until(KBD_TYPES)
+            until(r"xhci idle: .*$")
+            time.sleep(2)
+            answered("write keep.bin keep me", ["wrote 8 bytes"])
+            wanted["keep.bin"] = b"keep me\n"
+            gone = ("the stick is gone", "the stick failed", "there is no stick",
+                    "the stick was changed or its reader restarted")
+            if crash:
+                now_served()
+                keyboard = 1
+                for file, said, served_again in (
+                        ("END.RD", r"usbread: ending, as the test asks", True),
+                        ("END.DSK", r"root: usb: ending usbdisk, as the test asks", True),
+                        ("END.HC", r"root: usb: ending xhci, as the test asks", True),
+                        ("END.FS", r"files: ending, as the test asks", False)):
+                    stopped(f"copy {file} keep.bin", gone if served_again else ("the file system was restarted",))
+                    until(said)
+                    if file == "END.HC":
+                        keyboard += 1
+                        until(KBD_TYPES, keyboard)
+                    if served_again:
+                        now_served()
+                    else:
+                        time.sleep(5)
+                    keep()
+                    copied("SMALL.TXT", f"after-{file[4:].lower()}", COPY_SMALL)
+                    keyboard_types()
+            else:
+                answered("help", ["copy <on stick> <file>"])
+                answered("copy a b", ["there is no stick"])
+                plug("main")
+                # Typed while a fetch runs: the copy waits for its turn.
+                serial(f"fetch http://10.0.2.2:{web.port}/one fetched.bin\rcopy SMALL.TXT after-fetch\r")
+                seen(f"fetched {len(fetched)} bytes")
+                seen(f"copied {len(COPY_SMALL)} bytes")
+                wanted.update({"fetched.bin": fetched, "after-fetch": COPY_SMALL})
+                time.sleep(2)
+                copied("SMALL.TXT", "small", COPY_SMALL)
+                copied("empty.bin", "empty", b"")
+                copied("BIG.BIN", "big", copy_files()["BIG.BIN"])
+                # Over a file that is there, a longer and a shorter one.
+                answered("write over.bin a line that is longer than the file that replaces it", ["wrote"])
+                copied("SMALL.TXT", "over.bin", COPY_SMALL)
+                copied("BIG.BIN", "small", copy_files()["BIG.BIN"])
+                copied("MY NOTES.TXT", "my notes", COPY_NOTES, typed=True)
+                answered('show "my notes"', ["notes, in a file"])
+                answered('stick "no dir"', ["not found on the stick"])
+                answered("copy toobig.bin keep.bin", ["larger than 64 MiB"])
+                answered("copy nope keep.bin", ["not found on the stick"])
+                answered("copy SMALL.TXT nofolder/x", ["no such file or folder"])
+                answered("copy SMALL.TXT ..", ["not a name for a file"])
+                answered("copy SMALL.TXT .incoming-x", ["are for files on their way"])
+                keep()
+                keyboard_types()
+                unplug("main")
+                plug("slow")
+                stopped("copy BIG.BIN keep.bin", ("interrupted",), lambda: serial("\x03"))
+                keep()
+                stopped("copy BIG.BIN keep.bin", gone, lambda: monitor.command("device_del slow"))
+                time.sleep(2)
+                keep()
+                keyboard_types()
+                plug("bad")
+                stopped("copy BADSEC.BIN keep.bin", gone)
+                time.sleep(3)
+                keep()
+                unplug("bad")
+                plug("huge")
+                stopped("copy HUGE.BIN keep.bin", ("the disk is full",))
+                keep()
+                unplug("huge")
+                plug("main")
+                copied("SMALL.TXT", "last", COPY_SMALL)
+                keyboard_types()
+            text = whole()
+            if not crash:
+                faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
+                if not faults or any(faults):
+                    problems.append(f"DMA faults: {faults}")
+                problems += check_places(text, FULL_USB_PLACES, SHELL_FREE)
+            places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
+            if not places or any(int(low) < USBREAD_PLACES for _, low in places):
+                problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+            web.close()
+    if not problems:
+        for file, data in wanted.items():
+            problems += host_copy(disk, file, data)
+        problems += host_parts(disk) + host_check(disk)
+    for one, written in images.items():
+        with open(written, "rb") as f:
+            if binascii.crc32(f.read()) != sums[one]:
+                problems.append(f"the image of the stick {one} was written")
+    if not problems:
+        for held in [disk, *images.values()]:
+            os.remove(held)
+    return log_text(log), problems
+
+
+def host_copy(disk, path, wanted):
+    """As `host_reads`, for a file that may be large."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
+    os.remove(image)
+    if cat.returncode == 0 and cat.stdout == wanted:
+        return []
+    differ = next((i for i, (a, b) in enumerate(zip(cat.stdout, wanted)) if a != b), None)
+    return [f"{path} has {len(cat.stdout)} bytes, wanted {len(wanted)}; first difference at {differ}"]
+
+
+def host_parts(disk):
+    """Whether a file on its way is left in the top folder."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    listed = subprocess.run([NACRE_FS, "ls", image], capture_output=True, text=True)
+    os.remove(image)
+    if listed.returncode != 0:
+        return [f"nacre-fs ls: {listed.stderr.strip()}"]
+    return [f"left on the disk: {line}" for line in listed.stdout.splitlines() if ".incoming" in line]
+
+
 def full_machines():
-    """The lines of `full` (docs/design-one-kernel.md stages 3 and 4)."""
+    """The lines of `full` (docs/design-one-kernel.md stages 3 to 5)."""
     return [
         full_net_machine("virtio-net"),
         full_net_machine("igb"),
@@ -6491,6 +6838,12 @@ def full_machines():
         full_stick_hub_machine("x86-full-stick-hub",
                                "a hub's port turned off for its stick stays off across a restart of xhci, beside a "
                                "keyboard on the hub; what is put there later is not turned off"),
+        full_copy_machine("x86-full-copy", "full",
+                          "`copy` from a stick: small, empty, 5 MiB, over a file, a blank in a name, after a fetch; "
+                          "Ctrl-C, a pull, a bad sector, a full disk: the old file is whole and no part is left; the "
+                          "host reads the disk and compares"),
+        full_copy_machine("x86-full-copy-kill", "fullcrash",
+                          "usbread, usbdisk, xhci and the file service each ended in the middle of a copy"),
     ]
 
 

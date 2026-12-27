@@ -232,3 +232,66 @@ fn network_commands() {
     assert!(without.text().starts_with("there is no network\n> "));
     assert!(!without.text().contains("fetch"));
 }
+
+#[test]
+fn a_name_with_blanks_goes_in_quotes() {
+    let copy = |from, to| Ok(Command::Copy(from, to));
+    assert_eq!(parse(b"copy a.txt /d/b/"), copy("a.txt", "d/b"));
+    assert_eq!(parse(b"copy \"MY NOTES.TXT\" notes"), copy("MY NOTES.TXT", "notes"));
+    assert_eq!(parse(b"copy  \"my dir/a b\"\t\"c d\" "), copy("my dir/a b", "c d"));
+    assert_eq!(parse(b"stick \"MY DIR/\""), Ok(Command::Stick("MY DIR")));
+    assert_eq!(parse(b"files \"a b\""), Ok(Command::File(FileCommand::List("a b"))));
+    assert_eq!(parse(b"show \"a b\""), Ok(Command::File(FileCommand::Show("a b"))));
+    assert_eq!(parse(b"remove \"a \"b\""), Ok(Command::File(FileCommand::Remove("a \"b"))));
+    assert_eq!(parse(b"fetch http://h/x \"a b\""), Ok(Command::Net(NetCommand::Fetch("http://h/x", "a b"))));
+    assert_eq!(parse(b"copy"), Err(ParseError::Missing));
+    assert_eq!(parse(b"copy a"), Err(ParseError::Missing));
+    assert_eq!(parse(b"copy \"a b\""), Err(ParseError::Missing));
+    assert_eq!(parse(b"copy a b c"), Err(ParseError::Extra));
+    assert_eq!(parse(b"copy / b"), Err(ParseError::Missing));
+    // No blank between the quotes, or no quote at a word's end: as typed.
+    assert_eq!(parse(b"show \"a\""), Ok(Command::File(FileCommand::Show("\"a\""))));
+    assert_eq!(parse(b"show \""), Ok(Command::File(FileCommand::Show("\""))));
+    assert_eq!(parse(b"copy \"a\" b\""), copy("\"a\"", "b\""));
+    assert_eq!(parse(b"show \"a b\"c"), Err(ParseError::Extra));
+    assert_eq!(parse(b"show \"a b"), Err(ParseError::Extra));
+    // `write` and the URL of `fetch` end at their first blank, as they did.
+    assert_eq!(parse(b"write \"a b\" c"), Ok(Command::File(FileCommand::Write("\"a", "b\" c"))));
+    assert_eq!(parse(b"fetch \"a b\""), Ok(Command::Net(NetCommand::Fetch("\"a", "b\""))));
+}
+
+/// Every line of a few characters that named files before quotes did means
+/// what it meant.
+#[test]
+fn quotes_change_no_line_that_meant_something() {
+    fn words(line: &str) -> Vec<&str> {
+        line.split([' ', '\t']).filter(|w| !w.is_empty()).collect()
+    }
+    let named = |path: &'static str| path.trim_matches('/');
+    let mut rests = vec![String::new()];
+    for length in 1..=7 {
+        for n in 0..5_usize.pow(length) {
+            rests.push((0..length).map(|at| ['a', ' ', '"', '/', '\t'][n / 5_usize.pow(at) % 5]).collect());
+        }
+    }
+    let mut meant = 0;
+    for rest in rests {
+        for command in ["files", "stick", "show", "remove", "fetch u"] {
+            let line: &'static str = Box::leak(format!("{command} {rest}").into_boxed_str());
+            let words = words(line);
+            let before = match words.as_slice() {
+                ["files"] => Command::File(FileCommand::List("")),
+                ["files", path] => Command::File(FileCommand::List(named(path))),
+                ["stick"] => Command::Stick(""),
+                ["stick", path] => Command::Stick(named(path)),
+                ["show", path] if !named(path).is_empty() => Command::File(FileCommand::Show(named(path))),
+                ["remove", path] if !named(path).is_empty() => Command::File(FileCommand::Remove(named(path))),
+                ["fetch", url, path] if !named(path).is_empty() => Command::Net(NetCommand::Fetch(url, named(path))),
+                _ => continue,
+            };
+            assert_eq!(parse(line.as_bytes()), Ok(before), "{line:?}");
+            meant += 1;
+        }
+    }
+    assert!(meant > 1000);
+}

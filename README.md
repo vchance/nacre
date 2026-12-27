@@ -102,7 +102,8 @@ then X.
 
 With `DISK=target/shell-disk.img cargo x86-shell-files` there is a disk under
 the shell (`docs/design-shell-files.md`): `files`, `show <file>`, `write <file> <text>`
-and `remove <file>`. The disk file is made on the first
+and `remove <file>`. A name with a blank goes in double quotes (`show "my notes"`; not for
+`write`). The disk file is made on the first
 run and kept. `NET=1 DISK=target/shell-disk.img cargo x86-shell-net` adds a network
 (`docs/design-shell-net.md`): `network`, `lookup <name>`, `ping <host>` and
 `fetch <url> <file>`, over plain HTTP.

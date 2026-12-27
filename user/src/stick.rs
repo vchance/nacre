@@ -30,6 +30,8 @@ pub mod wiring {
     /// In the test kernel `full-crash` alone: signalled by `usbread` to have its
     /// `usbdisk` ended while it lists.
     pub const TEST: u64 = 5;
+    /// The same for `xhci`.
+    pub const TEST_CONTROLLER: u64 = 6;
     /// The shell's capability to call the stick endpoint: to send, and to
     /// give, for `OPEN` carries the buffer's capability.
     pub const SHELL: u64 = 4;

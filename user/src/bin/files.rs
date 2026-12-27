@@ -967,6 +967,14 @@ impl<D: BlockDevice + Clone> Server<D> {
                 if let Err(lost) = copied {
                     panic!("the service lost its own memory at {:#x}", lost.address);
                 }
+                // Test only, in `full-crash`: this program ends at a write of
+                // bytes that ask for it, in the middle of whatever they are
+                // part of.
+                #[cfg(feature = "usb-crash-test")]
+                if label & proto::OP_MASK == op::WRITE && self.private[..input].starts_with(b"END.FS!\n") {
+                    println!("files: ending, as the test asks");
+                    user::exit();
+                }
                 let began = clock();
                 // A request that must be durable is applied and waits, bound
                 // to `answer`, for the checkpoint its group shares.

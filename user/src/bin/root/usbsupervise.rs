@@ -29,7 +29,7 @@ use nacre_supervise::usbstick::{Choice, Faults, Listed, OffPlaces, LostSlots, Ne
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
     verdict, At, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
-    BIT_TEST, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, PORT_OFF, SERVICE, STATS,
+    BIT_TEST, BIT_TEST_XHCI, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, PORT_OFF, SERVICE, STATS,
 };
 use user::rights::{CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT, WRITE};
 use user::spawn::DEEP_STACK_PAGES;
@@ -735,6 +735,11 @@ impl Held<'_> {
                 println!("root: usb: ending usbdisk, as the test asks");
                 let _ = domain_end(running.domain);
             }
+            #[cfg(feature = "usb-crash-test")]
+            if signals.consume(BIT_TEST_XHCI) {
+                println!("root: usb: ending xhci, as the test asks");
+                let _ = domain_end(domain);
+            }
             let waits_for_medium = matches!(disk, Disk::Starting(starting) if starting.empty);
             if (waits_for_medium || unreadable && matches!(disk, Disk::Running(_)))
                 && self.make_way(&listed.lists.printed[..listed.count])
@@ -845,7 +850,7 @@ impl Held<'_> {
                     disk::Polled::Ready(mut running) => {
                         // Nothing the one before said counts for this one.
                         signals.take(wait_until(note, 0, clock()).unwrap_or(0));
-                        let _ = signals.consume(BIT_UNREADABLE | BIT_TEST);
+                        let _ = signals.consume(BIT_UNREADABLE | BIT_TEST | BIT_TEST_XHCI);
                         unreadable = false;
                         if let Some(reports) = &mut self.reports
                             && !reports.join(self.boot, &mut running, self.alive, note, BIT_DISK)?
