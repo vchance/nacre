@@ -83,7 +83,9 @@ impl Reader {
             }
             if self.lost {
                 self.lost = false;
-                // The first line that is left has lost its start.
+                // The first line that is left may have lost its start: whether
+                // it did cannot be told, the byte before it being gone, so it
+                // is passed over even where it is whole.
                 self.skip_line(view);
                 for &byte in LOST.as_bytes() {
                     piece.put(byte)?;
@@ -127,6 +129,14 @@ impl Reader {
         let more = self.at < self.end;
         if !more && column != 0 {
             piece.put(b'\n')?;
+        }
+        // The ring passed the end of the reading: nothing that is left is to be
+        // shown, and that it is gone is still said.
+        if !more && self.lost {
+            self.lost = false;
+            for &byte in LOST.as_bytes().iter().chain(b"\n") {
+                piece.put(byte)?;
+            }
         }
         piece.flush()?;
         Ok(more)

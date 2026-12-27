@@ -55,7 +55,25 @@ fn what_is_written_over_between_two_pages_is_said() {
     let mut rest = String::new();
     // It ends where the log ended when it began.
     assert!(!reader.page(ring.view(), 99, 80, &mut rest).unwrap());
-    assert_eq!(rest, "");
+    assert_eq!(rest, "[older lines were lost]\n");
+}
+
+#[test]
+fn what_is_partly_written_over_between_two_pages_is_said_and_the_rest_shown() {
+    let ring = Box::new(Ring::<64>::new());
+    for n in 0..5 {
+        ring.push(format!("old {n}\n").as_bytes());
+    }
+    let mut reader = Reader::new(ring.view());
+    let mut first = String::new();
+    assert!(reader.page(ring.view(), 1, 80, &mut first).unwrap());
+    // 76 bytes in 64 places: the oldest left is where `old 2` begins, which
+    // cannot be known to be whole.
+    ring.push(&[b'n'; 45]);
+    ring.push(b"\n");
+    let mut rest = String::new();
+    assert!(!reader.page(ring.view(), 99, 80, &mut rest).unwrap());
+    assert_eq!(rest, "[older lines were lost]\nold 3\nold 4\n");
 }
 
 #[test]

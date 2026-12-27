@@ -1106,6 +1106,8 @@ impl<A: Arch> PageTree<A> {
     /// shrunk, for its pages cannot be given back. `None` if the kernel is out
     /// of memory or `count` is past `most`.
     pub fn over(base: usize, count: usize) -> Option<Self> {
+        // An address within a page would map the pages around it.
+        assert!(base % PAGE == 0, "not a page's address");
         let mut pages = Self::empty(count, Self::FAN_LOG)?;
         while pages.count < count {
             let Some((leaf, at)) = pages.leaf(pages.count, true) else {

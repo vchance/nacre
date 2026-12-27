@@ -265,7 +265,8 @@ writes, and it changes nothing of what is printed. Each slot holds its byte
 and which time round the ring it is of, in one store: a reader that finds
 another time round knows the byte is not there, still being written or written
 over (`klog/src/lib.rs`; host tests and a loom model). The pager says `[older
-lines were lost]` where the ring has passed it, shows a byte that is missing as
+lines were lost]` where the ring has passed it (the first line that is left is
+passed over, since whether it lost its start cannot be told), shows a byte that is missing as
 `?`, and anything but printable ASCII as `\xNN`.
 
 **Who has it.** The kernel lists one more entry, `log`, in the boot information

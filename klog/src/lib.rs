@@ -18,8 +18,10 @@
 //!
 //! A writer that stopped for 255 times round the ring (4 MiB of log with 16,384
 //! slots) between its two steps could be taken for a current one; nothing
-//! worse than a wrong character follows. All accesses are relaxed: no byte
-//! says anything about other memory.
+//! worse than a wrong character follows. A writer delayed between the two steps
+//! for one time round or more may also store its old byte over a newer one:
+//! the slot then has the old tag, and the newer byte stays `?`. All accesses
+//! are relaxed: no byte says anything about other memory.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -35,7 +37,9 @@ use core::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
 pub const HEADER: usize = 4096;
 
 /// The first page. Only these two words are ever written in it.
-#[repr(C, align(4096))]
+// The loom model's atomics are large, and aligned so they overflow its stacks;
+// the layout is what a reader of the kernel's pages relies on.
+#[cfg_attr(not(loom), repr(C, align(4096)))]
 pub struct Header {
     /// Bytes ever logged, or reserved and about to be.
     pub head: AtomicU64,
@@ -44,7 +48,7 @@ pub struct Header {
 }
 
 /// Whole pages, and nothing but the ring in them.
-#[repr(C, align(4096))]
+#[cfg_attr(not(loom), repr(C, align(4096)))]
 pub struct Ring<const N: usize> {
     header: Header,
     slots: [AtomicU16; N],
