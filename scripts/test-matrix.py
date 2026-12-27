@@ -234,16 +234,9 @@ NVME_KERNELS = {
     # Its build refuses a gate that is not the test drive's.
     "restart": ("nvme-restart-test", NVME_GATE),
     "vbench": ("storage-bench", {"NACRE_STORAGE_BENCH_REV": BENCH_REV}),
-    # The shell with the virtio-blk disk under it (docs/design-shell-files.md):
-    # no NVMe driver, and so no gate.
-    "shellfiles": ("shell-files", {}),
-    # The same with a network (docs/design-shell-net.md).
-    "shellnet": ("shell-net", {}),
-    # The same whose `net` and `vnet` fault when asked
-    # (docs/design-net-supervisor.md section 7).
-    "shellcrash": ("shell-net-crash", {}),
     # The one kernel (docs/design-one-kernel.md), and the same whose network
-    # and USB programs fault when asked.
+    # and USB programs fault when asked. Their NVMe driver only reads, and so
+    # they have no gate.
     "full": ("full", {}),
     "fullcrash": ("full-crash", {}),
     # `full` whose NVMe driver writes inside the gate, and the same whose
@@ -253,8 +246,8 @@ NVME_KERNELS = {
     # The test programs and three of the above where QEMU's root ports have
     # their BARs cleared (docs/design-shared-ports.md 7.3; `x86-ports*`).
     "portstest": ("qemu-port-bars-test", {}),
-    "portsnet": ("shell-net,qemu-port-bars-test", {}),
-    "portscrash": ("shell-net-crash,qemu-port-bars-test", {}),
+    "portsnet": ("full,qemu-port-bars-test", {}),
+    "portscrash": ("full-crash,qemu-port-bars-test", {}),
     "portsnvme": ("nvme-write,qemu-port-bars-test", NVME_GATE),
     # Cores 1 and 2 panic at once while core 0 runs (`x86-panic-ap`).
     "appanic": ("ap-panic-test", {}),
@@ -670,7 +663,7 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     # Every x86 kernel that is booted passes here, and the laptop stick's: only
     # the test build may hold its hooks.
     marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
-    if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("shellcrash", "portscrash", "fullcrash")):
+    if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("portscrash", "fullcrash")):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
     # Only the test kernels built for it hold an NVMe driver that can write.
     writers = ("nvme-write", "nvme-zero", "nvme-restart-test", "full-nvme-write", "full-nvme-crash")
@@ -679,8 +672,9 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
                                                 for k, (features, _) in NVME_KERNELS.items()
                                                 if set(features.split(",")) & set(writers)):
         raise SystemExit(f"{kernel} carries an NVMe driver that can write: {nvme}")
-    # And the USB programs' hooks only the two test kernels that have them.
+    # And the USB programs' hooks only the test kernels that have them.
     usb_hooks = (in_nvme_target(X86_KERNEL, "fullcrash"), in_nvme_target(X86_KERNEL, "fullnvmecrash"),
+                 in_nvme_target(X86_KERNEL, "portscrash"),
                  os.path.join(USB_RESTART_TARGET, os.path.relpath(X86_KERNEL, os.path.join(ROOT, "target"))))
     if USB_HOOKS_MARK in data and kernel not in usb_hooks:
         raise SystemExit(f"{kernel} carries the USB test build's hooks")
@@ -5764,17 +5758,19 @@ NO_FILES_SCRIPT = [
 
 
 # Root's places beside the shell with a disk, of its 32 (`check_places`): free
-# once the shell has files, and the fewest free up to then, without a network
-# card and with one.
+# once the shell has files.
 SHELL_FREE = 12
-SHELL_FILES_PLACES = 5
-SHELL_NET_PLACES = 4
+# The fewest free up to then, and those, with a network card and without:
+# `full` carries 17 images, and its fewest are at its console's start
+# (docs/design-one-kernel.md 4.1), with a USB controller or none.
+FULL_PLACES = ((1, SHELL_FREE), (1, SHELL_FREE))
 
 
 def shell_files_machine():
-    machine = dict(block_machine(), name="x86-virtio-blk-shell", kernel="shellfiles", runner=run_shell_files,
-                   note="types at the shell: files are written, and read after QEMU is killed")
-    machine["command"] = [a.replace(block_file(STICK), nvme_file(STICK, "shellfiles")) for a in machine["command"]]
+    machine = dict(block_machine(), name="x86-full-shell-files", kernel="full", runner=run_shell_files,
+                   places=FULL_PLACES,
+                   note="types at the shell: files are written, and read after QEMU is killed; no card")
+    machine["command"] = [a.replace(block_file(STICK), nvme_file(STICK, "full")) for a in machine["command"]]
     return machine
 
 
@@ -5800,7 +5796,7 @@ def run_shell_files(machine, name, log, timeout):
             found.append(f"saw '{PANIC.search(text).group(0)}'")
         if text.count("WRONG") != wrong:
             found.append(f"saw 'WRONG' {text.count('WRONG')} times, expected {wrong}")
-        found += check_places(text, SHELL_FILES_PLACES, free)
+        found += check_places(text, machine["places"][1][0], free)
         problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
         return text
 
@@ -5857,30 +5853,24 @@ def shell_net_machine():
                         f"virtio-net-pci,netdev=n0,addr=0x12,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}"]
             skip = True
             continue
-        command.append(arg.replace(nvme_file(STICK, "shellfiles"), nvme_file(STICK, "shellnet")))
-    return dict(machine, name="x86-virtio-blk-shell-net", command=command, kernel="shellnet", runner=run_shell_net,
+        command.append(arg)
+    return dict(machine, name="x86-full-shell-net", command=command, runner=run_shell_net,
                 note="types at the shell: files are fetched from a server on the host, some of them hostile")
 
 
-# Root's places in `full`, which carries 17 images: the fewest are at its
-# console's start (docs/design-one-kernel.md 4.1), with a USB controller or
-# none.
-FULL_PLACES = ((1, SHELL_FREE), (1, SHELL_FREE))
-
-
 def full_net_machine(card):
-    """`shell_net_machine` on the kernel `full` (docs/design-one-kernel.md),
-    which carries both drivers, with its own card or an 82576 behind a root
-    port. The controller the boot stick is on is the one root claims."""
+    """`shell_net_machine` with its own card or an 82576 behind a root port:
+    `full` carries both drivers. The controller the boot stick is on is the one
+    root claims."""
     machine = shell_net_machine()
-    command = [a.replace(nvme_file(STICK, "shellnet"), nvme_file(STICK, "full")) for a in machine["command"]]
+    command = list(machine["command"])
     name = "x86-full-shell-net"
     if card == "igb":
         at = command.index("-netdev")
         command[at + 3] = f"igb,netdev=n0,bus=rp,romfile=,mac={NET_MAC}"
         command[at:at] = ["-device", "pcie-root-port,id=rp,chassis=1,addr=0x1d.0,hotplug=off"]
         name += "-igb"
-    return dict(machine, name=name, command=command, kernel="full", places=FULL_PLACES,
+    return dict(machine, name=name, command=command,
                 note=f"the shell-net script on `full`, the card {card}")
 
 
@@ -6031,7 +6021,7 @@ LOST_S = 4
 # wait for an address, 10 s.
 NO_WAIT_S = 5
 
-# What only the test build `shell-net-crash` may hold.
+# What only the test build `full-crash` may hold.
 CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
 # What the USB programs say of their test hooks: only in the kernels
 # `usb-restart-test` and `full-crash`.
@@ -8829,17 +8819,17 @@ def full_machines():
 
 
 def shell_restart_machine(case):
-    """`shell_net_machine` on the `shell-net-crash` kernel: `net` or `vnet` is
+    """`shell_net_machine` on the `full-crash` kernel: `net` or `vnet` is
     made to fault under the shell (docs/design-net-supervisor.md section 7)."""
     machine = shell_net_machine()
-    command = [a.replace(nvme_file(STICK, "shellnet"), nvme_file(STICK, "shellcrash")) for a in machine["command"]]
+    command = [a.replace(nvme_file(STICK, "full"), nvme_file(STICK, "fullcrash")) for a in machine["command"]]
     assert command != machine["command"]
     name, note = {
-        "net": ("x86-shell-net-restart", "`net` faults at the shell's prompt and under a fetch, and is restarted"),
-        "vnet": ("x86-shell-vnet-restart", "`vnet` faults at the shell's prompt and under a fetch, and is restarted"),
-        "giveup": ("x86-shell-net-giveup", "`net` faults six times and is given up on; files go on"),
+        "net": ("x86-full-net-restart", "`net` faults at the shell's prompt and under a fetch, and is restarted"),
+        "vnet": ("x86-full-vnet-restart", "`vnet` faults at the shell's prompt and under a fetch, and is restarted"),
+        "giveup": ("x86-full-net-giveup", "`net` faults six times and is given up on; files go on"),
     }[case]
-    return dict(machine, name=name, command=command, kernel="shellcrash", runner=run_shell_restart, case=case,
+    return dict(machine, name=name, command=command, kernel="fullcrash", runner=run_shell_restart, case=case,
                 note=note)
 
 
@@ -9006,7 +8996,7 @@ def run_shell_restart(machine, name, log, timeout):
                 "giveup": ["/old"]}[case]
     if paths != sorted(expected):
         problems.append(f"the server was asked for {paths}, not {sorted(expected)}")
-    if len(crash_marks("shellcrash")) != len(CRASH_MARKS):
+    if len(crash_marks("fullcrash")) != len(CRASH_MARKS):
         problems.append("the test image lacks the marks the check of the other image looks for")
     problems += check_memory(text, machine["ram"]) + host_check(disk)
     for path, body in wanted.items():
@@ -9167,7 +9157,7 @@ def run_shell_net(machine, name, log, timeout):
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     problems += [f"saw '{wrong}'" for wrong in ("WRONG", "  .incoming-") if wrong in text]
-    with_card, without = machine.get("places", ((SHELL_NET_PLACES, SHELL_FREE), (SHELL_FILES_PLACES, SHELL_FREE)))
+    with_card, without = machine["places"]
     problems += check_places(text, *with_card)
     problems += check_memory(text, machine["ram"]) + host_check(disk)
     for path, wanted in (("target", plain), ("large", last), ("empty", b"")):
@@ -11243,7 +11233,7 @@ def main():
     everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
