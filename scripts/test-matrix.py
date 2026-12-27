@@ -7091,6 +7091,8 @@ class UsbnetBoot:
         ] + devices
         self.at = f"http://10.0.2.2:{web.port}"
         self.types = 0
+        # Where what the command started last printed begins.
+        self.mark = 0
 
     def __enter__(self):
         self.out, self.sockets = open(self.log, "wb"), tempfile.TemporaryDirectory()
