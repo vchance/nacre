@@ -4057,7 +4057,8 @@ def run_usb_trace(machine, name, log, timeout):
 TYPED_KEYS = {" ": "spc", "\n": "ret", ",": "comma", ".": "dot", "!": "shift-1", "-": "minus"}
 KBD_TYPES = r"root: usb: port 6: the keyboard types$"
 KBD_LEFT = r"root: usb: port 6: the keyboard left$"
-KBD_NOT_NAMED = r"root: usb: port {}: a keyboard or adapter on a port that is not named; it types nothing"
+# Not to the end of its line, which the shell's greeting cuts.
+KBD_NOT_NAMED = r"root: usb: port {}: a keyboard or adapter on a port that is not named"
 KBD_OPTIONS = b"usb-keyboard=6\n"
 # A device's line when it leaves, on a controller's port or a hub's.
 USB_GONE = r"root: usb: port [\d.]+ device \d+: gone$"
