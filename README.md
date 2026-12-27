@@ -126,7 +126,9 @@ That machine has no USB controller. The test matrix boots `full` with one:
 `scripts/test-matrix.py --only x86-full-stick` and `--only x86-usb-kbd`.
 
 Beside the shell's commands above, `stick [folder]` lists the files of a USB
-stick. To run it on a PC, build it, and copy the kernel to
+stick, and `copy <file on the stick> <file>` copies one into Nacre's files. A
+file of that name is replaced whole, and a copy that stops half way leaves the
+old one. To run it on a PC, build it, and copy the kernel to
 `EFI/BOOT/BOOTX64.EFI` on a FAT32 USB stick:
 
     cargo build --release -p kernel --features full --target x86_64-unknown-uefi
@@ -144,10 +146,12 @@ Limits:
 - It has run only in QEMU. Real hubs, keyboards and network cards are untested.
 - Files need a virtio disk, so on a PC there are none. It has no NVMe driver.
   The network needs a virtio card, or an Intel I210 or 82576.
-- A stick is only read, and only from the shell: `stick` lists names and sizes.
-  One stick at a time, with one FAT32 volume that is not an EFI system partition.
+- A stick is only read, and only from the shell. One stick at a time, with one
+  FAT32 volume that is not an EFI system partition.
+- `copy` needs the file system, so not on a PC yet. It takes files up to 64 MiB
+  and makes no folders.
 - Names are 8.3, so a long name shows in its short form. A folder whose name
-  has a space is listed, but cannot be opened.
+  has a space is listed, but cannot be opened; a file like that cannot be copied.
 - The first xHCI controller that may be handed out is the only one used.
 - Two programs run at once.
 
