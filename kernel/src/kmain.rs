@@ -22,7 +22,7 @@ use crate::window;
 /// Programs from the `user` crate, built by `build.rs` for this architecture.
 /// The kernel starts only `ROOT`, which gets the others as memory objects, by
 /// name, and starts them.
-#[cfg(all(feature = "nvme-zero", any(feature = "nvme-write", feature = "block", feature = "nvme-report")))]
+#[cfg(all(feature = "nvme-zero", any(feature = "nvme-write", feature = "full-nvme-write", feature = "block", feature = "nvme-report")))]
 compile_error!("the NVMe zeroing stick is a kernel of its own: not with nvme-write, block or nvme-report");
 
 #[cfg(all(feature = "restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "storage-bench", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
@@ -30,7 +30,7 @@ compile_error!("restart-test is the x86-64 block kernel with the options image: 
 // A kernel that can write a real drive never carries the kills: `restart-test`
 // meets `nvme-write` only as `nvme-restart-test`, whose build refuses a window
 // that is not the test drive's.
-#[cfg(all(feature = "restart-test", feature = "nvme-write", not(feature = "nvme-restart-test")))]
+#[cfg(all(feature = "restart-test", any(feature = "nvme-write", feature = "full-nvme-write"), not(feature = "nvme-restart-test")))]
 compile_error!("restart-test is not for a kernel that writes an NVMe drive: only as nvme-restart-test, on the test drive");
 #[cfg(all(feature = "net-restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "restart-test", feature = "net-tcp")))]
 compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options image: not with shell, scale, block, restart-test or net-tcp");
@@ -53,7 +53,7 @@ compile_error!("usb-save writes to a stick: never a kernel that faults on purpos
 
 #[cfg(all(feature = "usb-write", feature = "usb-restart-test"))]
 compile_error!("the USB restart test kills and hangs its programs: never in the write build");
-#[cfg(all(feature = "shell-net-crash", any(feature = "nvme-write", feature = "nvme-zero")))]
+#[cfg(all(feature = "shell-net-crash", any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero")))]
 compile_error!("shell-net-crash is a test kernel: never with nvme-write or nvme-zero");
 #[cfg(all(feature = "igb", any(not(target_arch = "x86_64"), not(any(feature = "net-service", feature = "shell-net")))))]
 compile_error!("igb is x86-64 only, in place of vnet beside the network service: with net-service (or net-dhcp, net-tcp, net-restart-test) or shell-net");
@@ -61,6 +61,14 @@ compile_error!("igb is x86-64 only, in place of vnet beside the network service:
 compile_error!("igb is for the network kernels and shell-net: not with scale, block, restart-test, nvme-report or nvme-zero");
 #[cfg(all(feature = "storage-bench", any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("the storage bench is a kernel of its own: only with block and nvme-write");
+
+// `full-nvme-write` is `full` whose NVMe driver can write inside its build's
+// window: what `nvme-write` may not be beside, it may not be either (`full`
+// itself refuses the rest), and it never faults on purpose.
+#[cfg(all(feature = "full-nvme-write", any(feature = "nvme-write", feature = "nvme-zero", feature = "nvme-report", feature = "restart-test", feature = "shell-net-crash", feature = "scale", feature = "block")))]
+compile_error!("full-nvme-write is not combined with nvme-write, nvme-zero, nvme-report, a restart test, a crash kernel, scale or block");
+#[cfg(all(feature = "full-nvme-write", any(feature = "fault-test", feature = "stack-test", feature = "memory-test", feature = "pan-test", feature = "ap-panic-test", feature = "ap-stack-test", feature = "bench")))]
+compile_error!("full-nvme-write writes a drive: never a kernel that faults on purpose");
 
 mod programs {
     macro_rules! program {
@@ -211,14 +219,16 @@ mod programs {
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
     /// The kernel `full` (docs/design-one-kernel.md): `shell-net`'s, both
-    /// network drivers, and the USB keyboard's, stick's and network adapter's.
+    /// network drivers, both disk drivers, and the USB keyboard's, stick's and network adapter's.
     #[cfg(feature = "full")]
-    pub const IMAGES: [(&str, &[u8]); 16] = [
+    pub const IMAGES: [(&str, &[u8]); 17] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
         ("crash", program!("crash")),
         ("block", program!("block")),
+        // Or this one: root keeps the one whose disk is there.
+        ("nvme", program!("nvme")),
         ("store", program!("store")),
         ("files", program!("files")),
         // Root keeps the one whose card is there.

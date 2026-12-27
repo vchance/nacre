@@ -638,6 +638,8 @@ impl Disk {
         } else {
             #[cfg(feature = "nvme-write")]
             {
+                #[cfg(feature = "usb-crash-test")]
+                end_if_asked(parts);
                 self.controller.write_many(extents, depth)
             }
             #[cfg(not(feature = "nvme-write"))]
@@ -662,6 +664,8 @@ impl Device for Disk {
         if user::blockserve::stuck_now() {
             end_stuck();
         }
+        #[cfg(feature = "usb-crash-test")]
+        end_if_asked(&[Part { iova, block, bytes }]);
         outcome(self.controller.write(block, u64::from(bytes), iova))
     }
 
@@ -706,6 +710,27 @@ impl Device for Disk {
             Err(why) => {
                 println!("nvme: the drive did not report a clean shutdown: {}", describe(why));
                 Outcome::Dead
+            }
+        }
+    }
+}
+
+/// Test only, in `full-nvme-crash`: as `block`'s, this driver ends before a
+/// write of a block that begins with `END.BLK!`, so that a test loses what the
+/// file service has not checkpointed at a place in a file that it chooses.
+#[cfg(all(feature = "usb-crash-test", feature = "nvme-write"))]
+fn end_if_asked(parts: &[Part]) {
+    for part in parts {
+        for block in (0..u64::from(part.bytes)).step_by(4096) {
+            let at = CLIENT_AT + (part.iova - CLIENT_IOVA + block) as usize;
+            // SAFETY: an admitted write lies in its client's buffer, mapped at
+            // the same offset from `CLIENT_AT` as its address for the device
+            // is from `CLIENT_IOVA`, and holds whole blocks. Read once, as
+            // memory the client shares.
+            let first = unsafe { core::ptr::read_volatile(at as *const [u8; 8]) };
+            if first == *b"END.BLK!" {
+                println!("nvme: ending, as the test asks");
+                user::exit();
             }
         }
     }

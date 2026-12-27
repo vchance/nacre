@@ -41,7 +41,7 @@ pub struct Config {
     shared: bool,
     /// Words that were not understood, or were wrong: reported at boot.
     pub ignored: usize,
-    /// USB's words, which the root task of a USB kernel reads and checks: any
+    /// The root task's words (USB's, and `nvme=off`), which a USB kernel's reads and checks: any
     /// other kernel reports them with `ignored`.
     pub usb_words: usize,
 }
@@ -78,8 +78,9 @@ impl Config {
                     // The default, and no word takes `off` back.
                 } else if let Some(Some(trusted)) = word.strip_prefix(b"trusted-dma=").map(list) {
                     config.trusted = trusted;
-                } else if word == b"usb=off" || word.starts_with(b"usb-keyboard=") {
-                    // The root task's (docs/design-usb.md U9).
+                } else if word == b"usb=off" || word == b"nvme=off" || word.starts_with(b"usb-keyboard=") {
+                    // The root task's (docs/design-usb.md U9; `nvme=off`:
+                    // docs/design-one-kernel.md 11).
                     config.usb_words += 1;
                     if holds(word, b"share") || holds(word, b"group") {
                         config.shared = false;

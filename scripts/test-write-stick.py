@@ -164,6 +164,27 @@ class Build(unittest.TestCase):
         self.assertEqual({k for k in env if not k.startswith("NACRE_NVME_")}, {"CARGO_HOME", "PATH"})
         self.assertNotIn("NACRE_BOOT_OPTIONS", stick.read_only_environment(dirty))
 
+    def test_a_read_only_stick_takes_nothing_of_the_callers_that_compiles(self):
+        dirty = {"RUSTFLAGS": "x", "CARGO_ENCODED_RUSTFLAGS": "x", "CARGO_BUILD_RUSTFLAGS": "y",
+                 "CARGO_FEATURE_NVME_WRITE": "1", "CARGO_FEATURE_USB_WRITE": "1", "NACRE_NVME_SERIAL": "S",
+                 "NACRE_TEST_USB_STOP": "z", "NACRE_USB_REPORT_REV": "abc", "CARGO_HOME": "/h", "PATH": "/bin"}
+        self.assertEqual(stick.read_only_environment(dirty), {"CARGO_HOME": "/h", "PATH": "/bin"})
+        self.assertEqual(stick.read_only_environment(dirty, keep=("NACRE_USB_REPORT_REV",))["NACRE_USB_REPORT_REV"],
+                         "abc")
+
+    def test_a_full_that_can_write_is_refused(self):
+        matrix = stick.load_matrix()
+        good = b"\0".join((b"junk", stick.READ_ONLY_MARK, b"nacre-gate: none;", b"more"))
+        stick.check_full_image(good, matrix)
+        write = b"\0".join((b"junk", stick.WRITE_MARK + b" (a Write command exists in this build)",
+                            stick.gate_text(self.window).encode()))
+        for image in (write, good + stick.WRITE_MARK, good + stick.ZERO_MARK, good + stick.READ_ONLY_MARK,
+                      good + b"nacre-gate: none;", good + stick.gate_text(self.window).encode(),
+                      good.replace(b"nacre-gate: none;", b""), good + matrix.USB_STOR_WRITE_MARK,
+                      good + b"NACRE.RPT", good + matrix.USB_HOOKS_MARK, good + matrix.CRASH_MARKS[0]):
+            with self.assertRaises(stick.Refused):
+                stick.check_full_image(image, matrix)
+
     def test_the_features_are_one_build_or_the_other(self):
         self.assertEqual(stick.write_features(False), ["nvme-write"])
         self.assertEqual(stick.write_features(True), ["nvme-zero"])

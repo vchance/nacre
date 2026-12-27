@@ -49,23 +49,37 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         ),
         other => panic!("no program target for {other}"),
     };
+    // Which features the kernel has is asked of `cfg!` alone: cargo sets
+    // `CARGO_FEATURE_*` for the features that are on, and passes on whatever
+    // else of that name the caller's environment holds.
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let target_dir = out.join("user");
     let root = dir.parent().unwrap();
     // A separate target directory, so the outer build's lock is not needed.
     // The NVMe write build (docs/design-nvme.md section 5.2).
-    let write = env::var_os("CARGO_FEATURE_NVME_WRITE").is_some();
-    let zero = env::var_os("CARGO_FEATURE_NVME_ZERO").is_some();
+    // `full-nvme-write` is `full` with the same driver; `full` alone has the
+    // one that cannot write.
+    let write = cfg!(feature = "nvme-write") || cfg!(feature = "full-nvme-write");
+    let zero = cfg!(feature = "nvme-zero");
     for name in ["SERIAL", "NSID", "BLOCK", "FIRST", "COUNT"] {
         println!("cargo:rerun-if-env-changed=NACRE_NVME_{name}");
     }
     // The kernel that ends its own NVMe driver for a test is for QEMU's test
     // drive alone (docs/restart-r5.md): its gate must name that serial.
-    if env::var_os("CARGO_FEATURE_NVME_RESTART_TEST").is_some() {
+    if cfg!(feature = "nvme-restart-test") {
         let serial = env::var("NACRE_NVME_SERIAL").unwrap_or_default();
         assert!(
             serial.starts_with("NACRE-QEMU-"),
             "nvme-restart-test is for QEMU's test drive (serial NACRE-QEMU-...), not for {serial:?}"
+        );
+    }
+    // And the `full` kernel that ends its NVMe driver: its programs have test
+    // hooks, and it may write.
+    if cfg!(feature = "full-nvme-crash") {
+        let serial = env::var("NACRE_NVME_SERIAL").unwrap_or_default();
+        assert!(
+            serial.starts_with("NACRE-QEMU-"),
+            "full-nvme-crash is for QEMU's test drive (serial NACRE-QEMU-...), not for {serial:?}"
         );
     }
     // The zeroing stick's driver includes the write build's; the serving
@@ -77,38 +91,38 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     };
     // The test kernels whose storage code obeys the boot options
     // (docs/restart-r3.md): in no other build, whatever options it carries.
-    if env::var_os("CARGO_FEATURE_RESTART_TEST").is_some() {
+    if cfg!(feature = "restart-test") {
         features.extend(["--features", "restart-test"]);
     }
     // The test kernel whose network services fault when asked
     // (docs/design-net-supervisor.md): in no other build.
-    if env::var_os("CARGO_FEATURE_SHELL_NET_CRASH").is_some() {
+    if cfg!(feature = "shell-net-crash") {
         features.extend(["--features", "net-crash-test"]);
     }
     // The test kernel whose USB programs hang when asked: in no other build.
-    if env::var_os("CARGO_FEATURE_USB_RESTART_TEST").is_some() || env::var_os("CARGO_FEATURE_FULL_CRASH").is_some() {
+    if cfg!(feature = "usb-restart-test") || cfg!(feature = "full-crash") || cfg!(feature = "full-nvme-crash") {
         features.extend(["--features", "usb-crash-test"]);
     }
     // The look at an ordinary stick (docs/design-usb.md 10.5).
-    if env::var_os("CARGO_FEATURE_USB_REPORT").is_some() {
+    if cfg!(feature = "usb-report") {
         features.extend(["--features", "usb-report"]);
     }
     // The same look, saved to a marked stick (10.7).
     println!("cargo:rerun-if-env-changed=NACRE_USB_SAVE_REV");
-    if env::var_os("CARGO_FEATURE_USB_SAVE").is_some() {
+    if cfg!(feature = "usb-save") {
         features.extend(["--features", "usb-save"]);
     }
     // The test kernel whose root task writes a stick: in no other build.
-    if env::var_os("CARGO_FEATURE_USB_WRITE_TEST").is_some() {
+    if cfg!(feature = "usb-write-test") {
         features.extend(["--features", "usb-write-test"]);
     }
     // The test kernel with a sender of reports: in no other build.
-    if env::var_os("CARGO_FEATURE_USB_REPORT_TEST").is_some() {
+    if cfg!(feature = "usb-report-test") {
         features.extend(["--features", "usb-report-test"]);
     }
     // The write build of the USB stack: `usbfat` is built in no other
     // (docs/design-usb.md stage U8).
-    let usb_write = env::var_os("CARGO_FEATURE_USB_WRITE").is_some();
+    let usb_write = cfg!(feature = "usb-write");
     if usb_write {
         features.extend(["--features", "usb-write"]);
     }
@@ -117,7 +131,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         only_esp_replaces_files(&root.join(sources), &root.join("user/src/bin/esp.rs"));
     }
     // The test kernel of the copying block session: in no other build.
-    if env::var_os("CARGO_FEATURE_RAMDISK_TEST").is_some() {
+    if cfg!(feature = "ramdisk-test") {
         features.extend(["--features", "ramdisk-test"]);
     }
     let status = Command::new(env::var("CARGO").unwrap())
@@ -139,6 +153,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         .status()
         .expect("could not run cargo");
     assert!(status.success(), "building the user programs failed");
+    check_what_writes(&target_dir.join(target).join("release"), zero, write, usb_write);
     for name in PROGRAMS.into_iter().chain(usb_write.then_some("usbfat")) {
         let built = target_dir.join(target).join("release").join(name);
         std::fs::copy(&built, out.join(name)).expect("missing user program");
@@ -176,6 +191,26 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     for file in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
         println!("cargo:rerun-if-changed={}", root.join(file).display());
     }
+}
+
+/// Fails the build unless the programs that can write a disk or a stick are
+/// the ones the kernel's features call for, by the lines they hold: `nvme`
+/// exactly its build's line and no other, `usbdisk` the mark of the code that
+/// sends `WRITE` to a stick in a `usb-write` kernel and in no other.
+fn check_what_writes(built: &std::path::Path, zero: bool, write: bool, usb_write: bool) {
+    let held = |program: &str, line: &str| {
+        let data = std::fs::read(built.join(program)).expect("missing user program");
+        data.windows(line.len()).filter(|at| *at == line.as_bytes()).count()
+    };
+    let wanted = match (zero, write) {
+        (true, _) => [0, 0, 1],
+        (false, true) => [0, 1, 0],
+        (false, false) => [1, 0, 0],
+    };
+    let found = ["driver build: read-only (", "driver build: write (", "driver build: zero ("].map(|line| held("nvme", line));
+    assert_eq!(found, wanted, "the nvme driver's build lines (read-only, write, zero) are not the ones this kernel calls for");
+    let sends = held("usbdisk", "nacre-usbstor: this image can send WRITE(10) to a stick") != 0;
+    assert_eq!(sends, usb_write, "usbdisk can write a stick in a kernel that does not ask for it, or cannot in one that does");
 }
 
 /// `nacre-fat`'s feature `own-volume` lets a program replace a file, and

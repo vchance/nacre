@@ -1259,5 +1259,5 @@ pub mod boot {
     pub const ENTRY_WORDS: usize = 4;
     /// The most images: one capability each, leaving room in the root task's
     /// table for what it makes.
-    pub const MAX_IMAGES: usize = 17;
+    pub const MAX_IMAGES: usize = 18;
 }

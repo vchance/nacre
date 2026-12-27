@@ -36,8 +36,8 @@ use super::{screen, timer, usbfile, varstore};
 use crate::arch::Console;
 use crate::raw_cell::RawCell;
 
-#[cfg(any(feature = "nvme-write", feature = "nvme-zero"))]
-compile_error!("the NVMe report stick is the read-only build: not with nvme-write or nvme-zero");
+#[cfg(any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero"))]
+compile_error!("the NVMe report stick is the read-only build: not with nvme-write, full-nvme-write or nvme-zero");
 
 /// What differs between the two reports.
 struct Kind {

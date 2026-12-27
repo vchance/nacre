@@ -39,10 +39,20 @@ usb-report = ["usb"]
 # One kernel for the shell, the files, the network and a USB keyboard
 # (docs/design-one-kernel.md): `shell-net` with both network drivers, `xhci`,
 # `usbkbd` and a second supervisor for them, and the boot options as an image,
-# of which `usb=off` and `usb-keyboard=N` alone are read. x86-64 only. No
-# stick is served yet. It carries no NVMe driver and nothing that writes a
-# stick.
+# of which `usb=off` and `usb-keyboard=N` alone are read. x86-64 only. A
+# stick's files are listed and copied from; nothing writes one. Its disk is
+# virtio-blk's, or, where there is none, an NVMe drive, which this build's
+# driver cannot write (docs/design-one-kernel.md section 11).
 full = ["shell-net"]
+# `full` whose `nvme` driver can write (docs/design-nvme.md section 16): the
+# same gate as `nvme-write`, fixed at build time from NACRE_NVME_SERIAL, _NSID,
+# _BLOCK, _FIRST and _COUNT. Not with anything `nvme-write` may not be beside,
+# nor with a test that faults. No stick is made of it (scripts/laptop-stick.py).
+full-nvme-write = ["full"]
+# Test only: `full-nvme-write` whose programs end the disk's driver at marked
+# blocks and have the other hooks of the USB crash test. Its build refuses a
+# serial that is not QEMU's test drive's: never a stick for a real drive.
+full-nvme-crash = ["full-nvme-write"]
 # Test only: `full` whose `net` and `vnet` fault as in `shell-net-crash` and
 # whose USB programs fault when keys ask. Never in a kernel that is used.
 full-crash = ["full", "shell-net-crash"]

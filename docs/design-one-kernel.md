@@ -24,6 +24,7 @@ answer: it takes the recommendation.
    A kernel that writes the owner's drive is built for one window on one drive
    (`kernel/Cargo.toml`, `nvme-write`), and that is a decision of its own, as
    `docs/design-shell-files.md` 3 says.
+   *Changed (owner, 2026-12-27): NVMe is in, tested in QEMU alone (section 11).*
 2. **Long file names.** `docs/design-usb.md` 13, decision 6, has 8.3 names only. A
    PC's `Meeting notes.txt` is then listed as `MEETIN~1.TXT`, and is copied by that
    name. Recommended: **keep it for now**, and add long names to the list later as a
@@ -301,7 +302,8 @@ Stage 3 has 11 domains and the shell's 2, 13 of 16; `usbroot`'s budget is 4 096 
 stage 4 brings `usbdisk` and `usbread`.
 
 - **Images: 16 of 17** (`abi/src/lib.rs:1262`): console, shell, demo, crash, block, store, files, vnet, igb,
-  net, netroot, xhci, usbkbd, usbdisk, usbread, options.
+  net, netroot, xhci, usbkbd, usbdisk, usbread, options. (Since: `usbnet`, section 10,
+  and `nvme`, section 11: 18 of 18.)
 - **Domains: 13 of 16**: root, console, shell, block, files, netroot, a network driver,
   net, usbroot, xhci, usbkbd, usbdisk, usbread. The shell's limit is 8 programs
   elsewhere (`shell.rs:31`). With all of 16 taken, a stick put in could not be served, and
@@ -325,7 +327,7 @@ stage 4 brings `usbdisk` and `usbread`.
 
 ## 5. The devices
 
-- **Disk**: virtio-blk alone. No NVMe driver is in the image (question 1).
+- **Disk**: virtio-blk, or where there is none an NVMe drive (section 11).
 - **Network**: both `vnet` and `igb` are carried. Before stage 1 the image chose
   (`root.rs:1568`). Root now looks which card is there before the console starts and forgets
   the other driver, so that the rest of the code still sees one image
@@ -384,6 +386,7 @@ test kernels' words in its options file and shows none of them obeyed.
 | `usb`, `usb-restart-test` | Stay: the tests of the USB programs, with their pattern sticks |
 | `usb-write`, `usb-save`, `usb-report` and their tests | **Stay apart.** Each writes a stick, or is a report of its own |
 | `block`, `nvme-*`, `storage-bench`, `hw-report`, `restart-test`, `net*`, the fault tests | Stay apart |
+| `full-nvme-write`, `full-nvme-crash` | `full` whose NVMe driver can write, and its test kernel (section 11) |
 
 `full` does not build with `usb`, `usb-write`, `nvme-write`, `nvme-zero` or any restart
 test (`compile_error!`, as at `kmain.rs:37-46`). The script already refuses a kernel that
@@ -513,7 +516,7 @@ the programs `full` carries, none runs on once the console is taken from it.
 ## 9. What it does not do
 
 - Write a stick, in any way. Reports stay in their own kernels.
-- NVMe, so no files on the laptop.
+- Write an NVMe drive, in the build without a window (section 11).
 - exFAT, NTFS, FAT12 and FAT16; more than one volume on a stick.
 - Two sticks at once, a second USB controller. (Hubs are done, and a USB network adapter is section 10.)
 - Show a stick's file without copying it, copy a folder, or copy to a stick.
@@ -629,7 +632,7 @@ no instance number left.
 
 | What | With the adapter |
 |---|---|
-| Images (17 at most, `abi/src/lib.rs`) | **17: full.** The next program needs `MAX_IMAGES` raised |
+| Images (17 at most then, `abi/src/lib.rs`) | **17: full.** 18 of 18 with the NVMe driver (section 11) |
 | Domains (16) | 15 with two programs of the shell's, by count: `usbnet` takes the card driver's place |
 | `xhci` sessions (3) | **3: full** (keyboard, stick, adapter) |
 | Root's places (32), fewest free | **1**, measured; as before. The link endpoint is one more only between `netroot`'s start and `usbroot`'s |
@@ -663,3 +666,101 @@ checked to be empty where it is not to be used.
 | `x86-full-usbnet-dma` | `full-crash`: DMA faults made five times (F5) with stick, adapter and keyboard bound: after the 3rd the stick's port is off, after the 4th the adapter's, after the 5th the keyboard's, and what is left works each time |
 | `x86-full-usbnet-seed` | No seeded generator: `net` ends at each start and is given up on for that; the port is not turned off |
 | `x86-full-usbnet-said` | `usb-net=` not a path, given twice and differing, or with `usb=off`: the card is used and the log says why |
+
+## 11. An NVMe drive
+
+The owner approved on 2026-12-27: the NVMe driver in `full`, tested in QEMU
+alone. Nothing here has run on a PC.
+
+**Which disk.** The image holds both drivers, and root keeps one before the
+console starts (`choose_disk_driver`): virtio-blk's where there is a virtio-blk
+function, **also when an NVMe drive is beside it**, which is then not claimed
+and not touched; else NVMe's where there is an NVMe function that is confined by
+the IOMMU. With neither, virtio-blk's runs and finds nothing, as before. The one
+NVMe function driven is the first of class 01:08:02; with several drives, root
+cannot tell them apart and the others are left alone.
+
+**`nvme=off`** in the boot options (`EFI/BOOT/NACRE.CFG`): no NVMe drive is
+claimed or driven, and there are no files unless a virtio-blk disk is there. It
+is read by the root task, as `usb=off` is, and by no other kernel's.
+
+**Two builds.**
+
+| Build | The driver | On a drive |
+|---|---|---|
+| `full` | Has no Write command (`docs/design-nvme.md` 5.2); the kernel's range is read-only too | Reads files from a pool that is there. `write`, `copy` and `fetch` to a file are answered `the file system takes no writes` |
+| `full-nvme-write` | The write build of `block`'s `nvme-write`: the serial, namespace, block size, first block and count are fixed at build time (`NACRE_NVME_*`), checked against the drive and against both partition tables | Writes inside that window alone. On another drive it serves nothing; where the tables do not have one Nacre partition exactly at the window, it withdraws the gate and serves read-only |
+
+`full-nvme-write` does not build with `nvme-write`, `nvme-zero`, `nvme-report`,
+`restart-test`, `shell-net-crash` (so not as `full-crash`), `scale`, `block` or
+a test that faults, nor with anything `full` does not build with.
+`full-nvme-crash` is its test kernel, whose driver ends at a marked block; its
+build refuses a serial that does not begin with `NACRE-QEMU-`.
+`scripts/laptop-stick.py` makes no stick of either: the owner has not approved
+one.
+
+**Formatting.** Nothing is initialised: no partition table is written, and no
+partition is made. One thing is formatted, as by `block` and by `full` on
+virtio-blk: a partition of the Nacre pool type whose every byte is zero, by
+`files`. On an NVMe drive that is the write build alone, and only where the
+partition is the window.
+
+**When there are no files.** The shell, the network and USB work; `files` says
+`there is no file system`, and the log says why:
+
+| The drive | The log |
+|---|---|
+| Not the one the build names | `nvme: its serial number is not the one this build names` |
+| No partition of the pool type | `store: the disk has no partition of the Nacre pool type` |
+| No partition table, or one the gate cannot check | `nvme: WRITE GATE WITHDRAWN: ...`, `store: WRONG, the partition table was refused` |
+| A pool-type partition that holds other data | `files: refusing the data partition: it holds data and no Nacre label` |
+| A blank one, under `full` | `files: refusing the data partition: it takes no writes, and holds no pool` |
+| Not confined by the IOMMU | `root: there is an NVMe drive that is not confined by the IOMMU: it is not driven` |
+| None | `root: no file system; the shell starts without one` |
+
+A driver that ends before the partition table has been read (a drive it
+refuses, or none) is heard at once by root, which then starts the shell: it does
+not wait out the storage manager's call to it.
+
+As with virtio-blk, `store` wants an EFI system partition that the table lets
+be written, and refuses a drive with none. It hands an NVMe drive's out
+read-only.
+
+**Restart.** The supervisor is `block`'s and virtio-blk's: a driver that ends is
+reaped and started again on the function root keeps, and the file service goes
+on. Nothing shuts the drive down (`full`'s shell runs until the power goes):
+what a command reported written was flushed, and a drive with a volatile cache
+is left as for a power cut.
+
+So plain `full` sends the drive **no shutdown notification** (`CC.SHN`). The
+drive is not told that power is about to go: it counts the next start as after
+an unsafe shutdown and may take longer to come ready. That build has nothing of
+the owner's to lose by it, as it writes no block. It may send **Flush**, which
+asks the drive to make durable what is in its cache and changes no data.
+
+**The builds' environment.** `kernel/build.rs` asks which features are on with
+`cfg!` alone, and fails unless `nvme` holds exactly the build line they call
+for and `usbdisk` can write a stick only under `usb-write`
+(`scripts/test-build-env.py`). `scripts/laptop-stick.py --full REVISION` makes
+a stick image of plain `full` and refuses one that could write.
+
+**Room.** `boot::MAX_IMAGES` went from 17 to 18 (`abi/CHANGELOG.md`): 18 of 18.
+Root gives the unused disk driver's image up with its choice, so its places
+beside the shell are as before.
+
+| Boot | Does |
+|---|---|
+| `x86-full-nvme-serve` | A blank pool: formatted, written, `copy` from a stick, `fetch`; after a reboot the files are there; the host reads them. Then `full`, which cannot write: reads them, `write` and `copy` refused, the whole drive unchanged byte for byte |
+| `x86-full-nvme-kill` | `full-nvme-crash`: the driver ended in the middle of four copies; restarted, the old file whole |
+| `x86-full-nvme-both` | A virtio-blk disk and an NVMe drive, under each build: the virtio disk used, the drive unchanged |
+| `x86-full-nvme-foreign`, `-foreign-ro` | A Windows-like drive with no pool, under each build: unchanged |
+| `x86-full-nvme-no-table` | A drive of zeros: unchanged |
+| `x86-full-nvme-nonzero` | A pool-type partition with one byte that is not zero: unchanged |
+| `x86-full-nvme-outside` | A blank pool-type partition one block off the window: unchanged |
+| `x86-full-nvme-blank-ro` | A blank pool-type partition under `full`: unchanged |
+| `x86-full-nvme-serial` | Another serial number: unchanged |
+| `x86-full-nvme-none` | No drive |
+| `x86-full-nvme-off` | `nvme=off` with a blank pool that the kernel would format: never claimed, unchanged |
+
+In the boots with no files, `files` and `write` say so, `ping` answers and
+`stick` lists the stick.

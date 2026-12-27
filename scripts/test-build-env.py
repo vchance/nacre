@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Builds `full` with the environment a careless shell might hold, and reads
+the image: what may write is decided by the kernel's features alone
+(kernel/build.rs), never by a variable of the caller's.
+
+Also builds `full-nvme-write` and sees `laptop-stick.py --full`'s check refuse
+it, so that the check is known to tell the two apart. Writes no device."""
+
+import importlib.util
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = "x86_64-unknown-uefi"
+# Every name cargo would set for a feature that lets something write or puts a
+# test's hooks in, and a whole write gate.
+DIRTY = {f"CARGO_FEATURE_{name}": "1" for name in (
+    "NVME_WRITE", "FULL_NVME_WRITE", "NVME_ZERO", "FULL_NVME_CRASH", "FULL_CRASH", "USB_RESTART_TEST",
+    "SHELL_NET_CRASH", "RESTART_TEST", "USB_REPORT", "USB_SAVE", "USB_WRITE", "USB_WRITE_TEST",
+    "USB_REPORT_TEST", "RAMDISK_TEST")}
+GATE = dict(NACRE_NVME_SERIAL="NACRE-QEMU-0001", NACRE_NVME_NSID="1", NACRE_NVME_BLOCK="512",
+            NACRE_NVME_FIRST="2048", NACRE_NVME_COUNT="65536")
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, "scripts", file))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def build(feature, environment):
+    target = os.path.join(ROOT, "target", "build-env")
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "kernel", "--features", feature,
+                    "--target", TARGET, "--target-dir", target], cwd=ROOT, check=True, env=environment)
+    with open(os.path.join(target, TARGET, "release", "kernel.efi"), "rb") as f:
+        return f.read()
+
+
+def main():
+    stick, matrix = load("stick", "laptop-stick.py"), load("matrix", "test-matrix.py")
+    environment = dict(os.environ, **DIRTY, **GATE)
+    try:
+        stick.check_full_image(build("full", environment), matrix)
+    except stick.Refused as why:
+        sys.exit(f"test-build-env: `full` built in a dirty environment: {why}")
+    try:
+        stick.check_full_image(build("full-nvme-write", dict(os.environ, **GATE)), matrix)
+    except stick.Refused:
+        print("test-build-env: passed")
+        return
+    sys.exit("test-build-env: the check did not refuse `full-nvme-write`")
+
+
+if __name__ == "__main__":
+    main()

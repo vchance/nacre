@@ -121,7 +121,12 @@ pub fn claim_function(nvme: bool) -> Option<u64> {
             if function.quality & TRUSTED != 0 || function.quality & CONFINED == 0 {
                 return None;
             }
-            return user::pci_claim(CONTROL_SLOT as u64, function.address).ok().map(|(slot, _)| slot);
+            let claimed = user::pci_claim(CONTROL_SLOT as u64, function.address).ok().map(|(slot, _)| slot);
+            // Said for a drive, whose use `nvme=off` forbids: a test looks.
+            if nvme && claimed.is_some() {
+                println!("root: the NVMe drive is claimed");
+            }
+            return claimed;
         }
         index += 1;
     }
