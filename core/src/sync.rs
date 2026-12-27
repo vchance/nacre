@@ -417,6 +417,34 @@ impl<T> SpinLock<T> {
         self.enter(ticket, rank)
     }
 
+    /// As `lock_rank` if nobody holds the lock or waits for it; else `None`,
+    /// without waiting.
+    pub fn try_lock_rank(&self, rank: u32) -> Option<Guard<'_, T>> {
+        #[cfg(all(loom, test))]
+        if let Some(mutex) = &self.blocking {
+            let blocked = mutex.try_lock().ok()?;
+            if rank != 0 {
+                held::acquire(rank);
+            }
+            return Some(Guard {
+                lock: self,
+                ticket: 0,
+                rank,
+                blocked: Some(blocked),
+            });
+        }
+        // The lock is free if the next ticket is the one being served, and
+        // taking that ticket takes it.
+        let serving = self.serving.load(Relaxed);
+        self.next
+            .compare_exchange(serving, serving.wrapping_add(1), Relaxed, Relaxed)
+            .ok()?;
+        if rank != 0 {
+            held::acquire(rank);
+        }
+        Some(self.enter(serving, rank))
+    }
+
     /// As `lock_rank`, and if the lock was held when asked for, how long the
     /// wait was on `clock`. An acquisition that does not wait reads no clock.
     pub fn lock_rank_timed(&self, rank: u32, clock: fn() -> u64) -> (Guard<'_, T>, Option<u64>) {

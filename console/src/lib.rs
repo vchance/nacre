@@ -22,8 +22,10 @@ mod ring;
 mod server;
 pub mod shell;
 pub mod terminal;
+mod transmit;
 pub mod uart;
 
 pub use line::{LINE, LineDiscipline, LineEvent, QUEUE, Read};
+pub use transmit::{Sent, Transmit};
 pub use ring::Ring;
 pub use server::{Console, Counters, Gate, Handled, Signal, Typed, gate};

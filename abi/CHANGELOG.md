@@ -7,12 +7,46 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 4.4 (2026-12-27): console output in turn with the kernel
+
+- `CONSOLE_WRITE` (66) `(serial port capability, length, bytes, bytes)` ->
+  `(taken, cut)`: writes at most 16 bytes, carried in registers, to the serial
+  port of the kernel's log, what the transmit FIFO takes now. `cut` says, once,
+  that the kernel ended the caller's unfinished line to write its own
+  (`docs/terminal.md`). The capability is the port's I/O ports (x86-64) or
+  registers (AArch64) with the write right. It takes nothing, rather than wait,
+  while something else is writing.
+- Since 4.4 the kernel may signal the bits bound to the serial port's interrupt
+  with no interrupt of the device: when a refused writer may try again, and
+  when it has ended an unfinished line. The line is not masked or counted. Both
+  follow a `CONSOLE_WRITE`, so a system with no caller of it gets none. To a
+  holder of the interrupt that does not expect it, it is an interrupt with no
+  cause, which a driver reads the port for, finds nothing and acknowledges, as
+  the console built for 4.3 does.
+- `user::console_write`, `abi::serial`. `VERSION` reports 4.4. As before, a
+  program built for 4.4 ends at once on an older kernel (`user::check_version`);
+  one built for an older version runs unchanged and may still write the port
+  itself. Metrics layout 14 (one more system-call bucket).
+
 ## The boot information lists up to 18 images (2026-12-27)
 
 `boot::MAX_IMAGES` goes from 17 to 18: the `full` kernel carries the `nvme`
 driver beside `block` (`docs/design-one-kernel.md`). No call, argument, result
-or status changes, and `VERSION` stays 4.2. A program built for 17 refuses the
+or status changes, and `VERSION` stays 4.3. A program built for 17 refuses the
 information of a kernel that lists more (`user::boot::Boot::read`).
+
+## 4.3 (2026-12-25): a function that shares its isolation group
+
+- `PCI_CLAIM` takes a fourth argument, `accept`. A function marked
+  `quality::SHARED` is given only with `dma::accept::SHARED`, else
+  `NOT_PERMITTED`; the claim switches the others of its group off for the boot.
+  Any other bit is `INVALID`.
+- `PCI_INFO` with `which` 5 answers the function's shared group.
+- `dma::reason::GROUP_UNSAFE` (13), `GROUP_CHANGED` (14) and `HELD_OFF` (15).
+- For a `SHARED` function its group is read again before it is attached, and a
+  window on its own memory BARs is `INVALID`.
+- A USB xHCI is `NOT_PERMITTED` if its registers do not show that the firmware
+  has let it go. `VERSION` reports 4.3. (This entry was added on 2026-12-27.)
 
 ## 4.2 (2026-12-21): a domain's end as an event
 

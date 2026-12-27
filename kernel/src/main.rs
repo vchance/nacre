@@ -25,6 +25,9 @@ mod window;
 fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write;
     arch::crash();
+    // No lock is waited for, whoever holds the console's: what a program left
+    // open on the serial port is ended blind.
+    arch::serial_break(b"\x18\x1b[0m\r\n");
     let _ = writeln!(arch::Console, "kernel panic: {info}");
     #[cfg(target_arch = "x86_64")]
     arch::panicked(info);

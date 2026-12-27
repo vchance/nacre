@@ -618,6 +618,30 @@ pub mod call {
     /// reference and no record), and ends only with the notification. `NO_CAPABILITY` if `domain` is not a
     /// domain capability or `notification` is not a notification capability.
     pub const DOMAIN_NOTIFY: u64 = 65;
+    /// (capability, length, bytes 0..8, bytes 8..16) -> (taken, cut).
+    /// Since 4.4: writes to the serial port the kernel's log goes to, so that
+    /// a program's lines and the kernel's stay whole (`docs/terminal.md`).
+    /// `capability` must be for that port, with `rights::WRITE`: the I/O
+    /// ports that hold it on a PC, its registers on Arm; else `NO_CAPABILITY`
+    /// (or `NOT_PERMITTED`, `GONE`). The bytes are the little-endian words,
+    /// `length` of them, at most `serial::WRITE_MAX`, else `INVALID`; no
+    /// memory of the caller is read. The call waits neither for the port nor
+    /// for another core's line: it writes what the transmit FIFO takes now and
+    /// answers how many bytes that was, which may be 0, and is while the
+    /// kernel or another call is writing. `cut` is 1, and nothing is written,
+    /// if the kernel has written since the caller's last bytes while they had
+    /// not ended their line: the kernel ended the line first, and the caller
+    /// may want to write it again. It is said once.
+    ///
+    /// When to try again: the port's transmit interrupt, or the kernel's
+    /// signal. To whatever notification and bits the port's interrupt is bound
+    /// (`INTERRUPT_BIND`), the kernel signals them after a refusal for a busy
+    /// writer, once it is done, and after it has ended an unfinished line, so
+    /// that a call with `length` 0 may ask and the line be written again. The
+    /// line itself is neither masked nor counted, and `INTERRUPT_ACK` of it
+    /// changes nothing. A program that expects only its device must take such
+    /// a signal as it does an interrupt with no cause.
+    pub const CONSOLE_WRITE: u64 = 66;
 }
 
 /// Not part of the ABI: the one call that only a kernel built to measure (its
@@ -650,6 +674,76 @@ pub mod bench {
         "unmap-512",
         "delete-16",
     ];
+}
+
+/// `call::CONSOLE_WRITE`, and what a byte stream to a terminal is in the
+/// middle of.
+pub mod serial {
+    /// The most bytes of one write.
+    pub const WRITE_MAX: usize = 16;
+
+    /// Between characters, or inside an escape sequence or a character of
+    /// several bytes.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum Within {
+        #[default]
+        Nothing,
+        /// After `ESC`, and any intermediate bytes.
+        Escape,
+        /// After `ESC [`, until the final byte.
+        Control,
+        /// An `ESC ]`, `P`, `X`, `^` or `_` string, until `BEL` or `ESC \`.
+        String,
+        /// An `ESC` inside such a string.
+        StringEnd,
+        /// The first byte of a C1 control written as a character (`U+0080` to
+        /// `U+00BF` begin with it), some of which open a sequence.
+        C1,
+        /// A UTF-8 character with this many bytes to come.
+        Character(u8),
+    }
+
+    impl Within {
+        /// Whether an escape sequence is open: one that would take what is
+        /// written next for its own.
+        pub fn escaped(self) -> bool {
+            !matches!(self, Within::Nothing | Within::Character(_) | Within::C1)
+        }
+
+        /// What `byte` leads to.
+        pub fn after(self, byte: u8) -> Within {
+            use Within::*;
+            // CAN and SUB end any sequence; ESC starts one anew.
+            match (self, byte) {
+                (_, 0x18 | 0x1a) => Nothing,
+                (String, 0x1b) => StringEnd,
+                (String, 0x07) => Nothing,
+                (String, _) => String,
+                (_, 0x1b) => Escape,
+                (Escape, b'[') => Control,
+                (Escape, b']' | b'P' | b'X' | b'^' | b'_') => String,
+                // A control byte inside a sequence is carried out, and the
+                // sequence goes on.
+                (Escape | Control, 0..0x20 | 0x7f) => self,
+                (Escape, 0x20..=0x2f) => Escape,
+                (Escape, _) => Nothing,
+                // `ESC` ends the string and begins a sequence of its own.
+                (StringEnd, _) => Escape.after(byte),
+                (C1, 0x9b) => Control,
+                (C1, 0x90 | 0x98 | 0x9d | 0x9e | 0x9f) => String,
+                (C1, 0x80..=0xbf) => Nothing,
+                (Control, 0x40..=0x7e) => Nothing,
+                (Control, _) => Control,
+                (Character(left), 0x80..=0xbf) if left > 1 => Character(left - 1),
+                (Character(_), 0x80..=0xbf) => Nothing,
+                (_, 0xc2) => C1,
+                (_, 0xc0..=0xdf) => Character(1),
+                (_, 0xe0..=0xef) => Character(2),
+                (_, 0xf0..=0xf7) => Character(3),
+                _ => Nothing,
+            }
+        }
+    }
 }
 
 /// PCI functions and DMA: `call::PCI_INFO` to `call::DMA_PHYSICAL`
@@ -851,7 +945,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 4;
-pub const VERSION_MINOR: u64 = 3;
+pub const VERSION_MINOR: u64 = 4;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget

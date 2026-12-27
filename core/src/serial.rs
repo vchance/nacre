@@ -1,0 +1,230 @@
+//! The serial port as the kernel's log and the console program share it
+//! (`docs/terminal.md`): what of the program's line is open, so that a line
+//! of the kernel's starts on one of its own.
+
+use core::ops::{Deref, DerefMut};
+
+use abi::serial::Within;
+
+use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+use crate::sync::atomic::{AtomicBool, fence};
+use crate::sync::{Guard, SpinLock, rank};
+
+/// The console lock, and what is owed to the console program: a signal on its
+/// serial interrupt, when a call of its was refused because the lock was held
+/// and it is free again, and when the kernel ended its unfinished line. The
+/// signal is not made here, where other locks may be held: whoever lets the
+/// lock go notes that one is owed, and takes it up once it holds nothing
+/// (`Scheduler::console_signal`).
+pub struct Console {
+    line: SpinLock<SerialLine>,
+    /// A call was refused and no holder has seen so yet.
+    wanted: AtomicBool,
+    owed: Owed,
+}
+
+/// Whether a signal is owed. Every core reads it each turn of its loop, so it
+/// has a cache line of its own, away from the lock and the line's state, which
+/// every write changes.
+#[repr(align(64))]
+struct Owed(AtomicBool);
+
+impl Console {
+    #[cfg(not(loom))]
+    pub const fn new() -> Self {
+        Console {
+            line: SpinLock::new(SerialLine::new()),
+            wanted: AtomicBool::new(false),
+            owed: Owed(AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Self {
+        Console {
+            line: SpinLock::new(SerialLine::new()),
+            wanted: AtomicBool::new(false),
+            owed: Owed(AtomicBool::new(false)),
+        }
+    }
+
+    /// Waits for the lock: the kernel's own lines.
+    pub fn lock(&self) -> Held<'_> {
+        self.held(self.line.lock_rank(rank::CONSOLE))
+    }
+
+    /// The lock if it is free, never waiting. If not, a signal is owed once
+    /// it is.
+    ///
+    /// No wake-up is lost: `wanted` is set and then the lock is tried again,
+    /// and a holder lets go and then reads `wanted`, with a sequentially
+    /// consistent fence between each pair. Either the holder's fence comes
+    /// first, and the second try sees the lock let go, or the caller's does,
+    /// and the holder sees `wanted`. A second try that finds another holder
+    /// is the same case again with that one.
+    pub fn try_lock(&self) -> Option<Held<'_>> {
+        if let Some(line) = self.line.try_lock_rank(rank::CONSOLE) {
+            return Some(self.held(line));
+        }
+        self.wanted.store(true, SeqCst);
+        fence(SeqCst);
+        self.line
+            .try_lock_rank(rank::CONSOLE)
+            .map(|line| self.held(line))
+    }
+
+    /// Holds the lock as another core would: unranked, so that the test that
+    /// holds it may go on to make calls.
+    #[cfg(test)]
+    pub(crate) fn occupy(&self) -> Held<'_> {
+        self.held(self.line.lock())
+    }
+
+    /// Whether a signal is owed, which is the caller's to make from here on.
+    #[inline]
+    pub fn take_owed(&self) -> bool {
+        self.owed.0.load(Relaxed) && self.owed.0.swap(false, Acquire)
+    }
+
+    fn held<'a>(&'a self, line: Guard<'a, SerialLine>) -> Held<'a> {
+        Held {
+            cut: line.cut,
+            line: Some(line),
+            console: self,
+        }
+    }
+}
+
+impl Default for Console {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Held<'a> {
+    line: Option<Guard<'a, SerialLine>>,
+    console: &'a Console,
+    /// Whether the line was cut already, which has been signalled.
+    cut: bool,
+}
+
+impl Deref for Held<'_> {
+    type Target = SerialLine;
+
+    fn deref(&self) -> &SerialLine {
+        self.line.as_ref().expect("held until dropped")
+    }
+}
+
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut SerialLine {
+        self.line.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        // One signal for the first line that cuts, not one for each after it.
+        let newly_cut = !self.cut && self.line.as_ref().is_some_and(|line| line.cut);
+        self.line = None;
+        fence(SeqCst);
+        let console = self.console;
+        let refused = console.wanted.load(Relaxed) && console.wanted.swap(false, SeqCst);
+        if newly_cut || refused {
+            console.owed.0.store(true, Release);
+        }
+    }
+}
+
+/// Under the console lock.
+#[derive(Default)]
+pub struct SerialLine {
+    within: Within,
+    /// Something shows on the line the program has not ended.
+    open: bool,
+    /// A colour, or concealing, was set and not reset. It outlives the line.
+    coloured: bool,
+    /// It was set on the line the program has not ended.
+    painted: bool,
+    /// How much of `ESC [ 0 m` or `ESC [ m`, the reset, has gone by.
+    reset: u8,
+    /// The kernel ended a line of the program's, which has not been told.
+    cut: bool,
+}
+
+/// What goes before the kernel's own line.
+pub struct Break {
+    bytes: [u8; 8],
+    length: usize,
+}
+
+impl Break {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+impl SerialLine {
+    pub const fn new() -> Self {
+        SerialLine { within: Within::Nothing, open: false, coloured: false, painted: false, reset: 0, cut: false }
+    }
+
+    /// The program's `bytes`, given to `write`, which takes what the port does
+    /// now: how many it took, and whether the line was cut since the last
+    /// call, in which case nothing is written.
+    pub fn program(&mut self, bytes: &[u8], write: impl FnOnce(&[u8]) -> usize) -> (usize, bool) {
+        if core::mem::take(&mut self.cut) {
+            return (0, true);
+        }
+        let taken = write(bytes).min(bytes.len());
+        for &byte in &bytes[..taken] {
+            let within = self.within;
+            self.within = within.after(byte);
+            if byte == b'\n' {
+                (self.open, self.painted) = (false, false);
+            } else if within == Within::Nothing && byte >= 0x20 && byte != 0x7f && byte != 0xc2 {
+                self.open = true;
+            } else if within == Within::C1 && self.within == Within::Nothing {
+                self.open = true;
+            }
+            // A control sequence that ends in `m` sets how text looks.
+            if within == Within::Control && byte == b'm' {
+                self.coloured = !matches!(self.reset, 2 | 3);
+                self.painted = self.coloured;
+            }
+            self.reset = match (self.reset, byte) {
+                (_, 0x1b) => 1,
+                (1, b'[') => 2,
+                (2, b'0') => 3,
+                _ => 0,
+            };
+        }
+        (taken, false)
+    }
+
+    /// Before the kernel writes: CAN if a sequence is open, so that it takes
+    /// nothing of the kernel's, the plain colours if the line had any, and a
+    /// line's end if something shows on it.
+    pub fn kernel(&mut self) -> Break {
+        let mut out = Break { bytes: [0; 8], length: 0 };
+        let mut add = |bytes: &[u8]| {
+            out.bytes[out.length..out.length + bytes.len()].copy_from_slice(bytes);
+            out.length += bytes.len();
+        };
+        let escaped = self.within.escaped();
+        if escaped {
+            add(b"\x18");
+        }
+        if self.coloured {
+            add(b"\x1b[0m");
+        }
+        if self.open {
+            add(b"\r\n");
+        }
+        // A colour alone too: writing the line again brings it back.
+        self.cut |= self.open || self.painted || escaped;
+        (self.within, self.open) = (Within::Nothing, false);
+        (self.coloured, self.painted, self.reset) = (false, false, 0);
+        out
+    }
+}

@@ -566,6 +566,29 @@ Outermost first. "One" means never two of the class at once.
 | 4 | Budget (built: rank 11, above every other, no index) | section 3.2 | one; nothing under it |
 | 5–11 | Endpoint or notification, reply, link, thread, timer, run queue, console | as now (docs/ipc.md 4.13) | as now |
 
+The console lock also guards the state of the serial port's open line
+(`core/src/serial.rs`). A panic takes it no more than before: it writes past
+it, and signals nothing.
+
+`CONSOLE_WRITE` only tries the console lock, so that nothing is waited for with
+the caller's table held, and a refused call is owed a signal on the serial
+port's interrupt. No wake-up is lost: the caller records that it waits and then
+tries the lock again; a holder releases and then reads the record; each has a
+sequentially consistent fence between its two steps. If the holder's fence is
+first, the second try sees the release; if the caller's is, the holder sees the
+record. A second try that finds a new holder is the same case with that one
+(`loom_services.rs`, `loom_a_refused_console_call_*`).
+
+The holder does not signal. The log is written with the world lock, table
+locks and an interrupt line's lock held, and the signal takes a line's lock,
+rank 1a, then a notification's: below the console's. So the holder only notes
+that a signal is owed, and `Scheduler::console_signal` makes it with nothing
+held. Every core calls it at the top of each turn of its loop, which every
+system call, interrupt and step of a teardown returns through before the core
+runs a program; and once more before it sleeps, for what it logged since, as
+when it ends a stuck program. So the signal waits at most for the rest of the
+call that held the lock. Whichever core takes the note up may make the signal.
+
 Of row 3, the memory half is built: each domain's address space, regions and
 charge have their own lock, rank `DOMAIN`, which `REGION_MAP`, `REGION_UNMAP`
 and most region faults take with the world shared
@@ -1109,6 +1132,7 @@ listed in the order taken; "then" means nested.
 | `FAULT_HANDLER` | own table, then holders of the endpoint, then the domain or thread | constant |
 | A fault delivered | the thread or its domain, then the endpoint as a send | one message |
 | `WRITE` | own domain for the copy; console alone for the output | 256 bytes copied; the port as now |
+| `CONSOLE_WRITE` | own table, then console if free; no world | 16 bytes into the FIFO; neither the port nor the console lock is waited for. The table is held so that nothing goes out once a `REVOKE` has answered |
 | `DEVICE_MEMORY`, `INTERRUPT_CREATE`, `PORTS_CREATE`, `INTERRUPT_BIND` | world, exclusive | as today |
 | Boot, `end_all`, `end_if_stuck`, the stuck-fault search | world, exclusive | as today |
 

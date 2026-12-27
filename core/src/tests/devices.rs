@@ -1,9 +1,10 @@
 //! Device memory, interrupts and ports (`docs/devices.md`), on the fake
 //! machine's devices and interrupt controller.
 
+use super::admission::{context, set};
 use super::harness::{OK, Outcome, Rig, batches, failed};
 use crate::cap::{ObjectId, rights};
-use crate::fake::{COM_PORTS, DEVICE_BASE, DEVICE_PAGES, decode};
+use crate::fake::{COM_PORTS, CONSOLE_LINE, DEVICE_BASE, DEVICE_PAGES, decode};
 use crate::mm::PAGE;
 use crate::scheduler::{BUDGET_SLOT, NONE, call, status};
 use crate::space::USER_BASE;
@@ -564,4 +565,309 @@ fn only_the_bound_notifications_waiter_keeps_the_kernel_from_ending_it() {
     );
     assert!(w.rig.scheduler.end_if_stuck(|| true, format_args!("stuck")));
     assert!(!w.rig.alive(w.p));
+}
+
+fn words(bytes: &[u8]) -> [u64; 2] {
+    let mut all = [0; 16];
+    all[..bytes.len()].copy_from_slice(bytes);
+    [0, 8].map(|at| u64::from_le_bytes(all[at..at + 8].try_into().unwrap()))
+}
+
+impl World {
+    /// `CONSOLE_WRITE` of `bytes` through `port`: (taken, cut).
+    fn serial(&mut self, port: u64, bytes: &[u8]) -> (u64, bool) {
+        let [low, high] = words(bytes);
+        let results = self.rig.ok(self.p, call::CONSOLE_WRITE, [port, bytes.len() as u64, low, high]);
+        (results[1], results[2] != 0)
+    }
+}
+
+#[test]
+fn only_a_holder_of_the_serial_port_writes_it() {
+    let mut w = world();
+    let other = w.ports(0x2f8, 8);
+    let port = w.ports(0x3f8, 8);
+    w.refused(call::CONSOLE_WRITE, [other, 1, 0, 0], status::NO_CAPABILITY);
+    w.refused(call::CONSOLE_WRITE, [NOTIFY, 1, 0, 0], status::NO_CAPABILITY);
+    w.refused(call::CONSOLE_WRITE, [20, 1, 0, 0], status::NO_CAPABILITY);
+    w.refused(call::CONSOLE_WRITE, [port, 17, 0, 0], status::INVALID);
+    let read_only = w.ok(call::DERIVE, [port, rights::READ, 0, 0]);
+    w.refused(call::CONSOLE_WRITE, [read_only, 1, 0, 0], status::NOT_PERMITTED);
+    assert!(w.rig.world.output().is_empty());
+    assert_eq!(w.serial(port, b"0123456789abcdef"), (16, false));
+    assert_eq!(w.rig.world.output(), b"0123456789abcdef");
+    // Given up, and the slot taken by ports that are not the serial port's.
+    w.ok(call::DELETE, [read_only, 0, 0, 0]);
+    w.ok(call::DELETE, [port, 0, 0, 0]);
+    w.ok(call::DELETE, [other, 0, 0, 0]);
+    // The serial port's device slot, the second one freed, is the first taken.
+    w.ports(0x2f8, 4);
+    let elsewhere = w.ports(0x2fc, 4);
+    w.refused(call::CONSOLE_WRITE, [elsewhere, 1, 0, 0], status::NO_CAPABILITY);
+    w.rig.check();
+}
+
+#[test]
+fn a_line_of_the_log_ends_the_programs_open_one_and_says_so_once() {
+    let mut w = world();
+    let port = w.ports(0x3f8, 8);
+    // Only what the port takes is counted as written.
+    w.rig.world.serial_takes(3);
+    assert_eq!(w.serial(port, b"> ls"), (3, false));
+    w.rig.world.serial_takes(16);
+    assert_eq!(w.serial(port, b"s"), (1, false));
+    w.rig.ok(w.p, call::WRITE, [0, 0, 0, 0]);
+    assert_eq!(w.rig.world.output(), b"> ls\r\n");
+    assert_eq!(w.serial(port, b"-l"), (0, true));
+    assert_eq!(w.serial(port, b"> ls\r\n"), (6, false));
+    // A line that ended needs nothing before the kernel's, and nothing is cut.
+    w.rig.ok(w.p, call::WRITE, [0, 0, 0, 0]);
+    assert_eq!(w.serial(port, b"x\r\n"), (3, false));
+    assert_eq!(w.rig.world.output(), b"> ls\r\n> ls\r\nx\r\n");
+}
+
+#[test]
+fn a_sequence_left_open_does_not_take_the_log() {
+    let mut line = crate::serial::SerialLine::new();
+    let put = |line: &mut crate::serial::SerialLine, bytes: &[u8]| line.program(bytes, <[u8]>::len);
+    assert_eq!(line.kernel().bytes(), b"");
+    // Nothing shows yet: the sequence is ended, and no empty line is made.
+    let opens = [&b"\x1b"[..], b"\x1b[3", b"\x1b]0;title", b"\x1bP\x1b", b"\x1b]\x1b[", b"\xc2\x9b3", b"\xc2\x9dt"];
+    for open in opens {
+        put(&mut line, open);
+        assert_eq!(line.kernel().bytes(), b"\x18", "{open:?}");
+        assert_eq!(put(&mut line, b"a"), (0, true));
+        assert_eq!(line.kernel().bytes(), b"");
+    }
+    put(&mut line, b"\x1b[91mred\x1b[");
+    assert_eq!(line.kernel().bytes(), b"\x18\x1b[0m\r\n");
+    put(&mut line, b"");
+    // A carriage return and a reset leave no line and nothing to reset.
+    let mut line = crate::serial::SerialLine::new();
+    put(&mut line, b"a\r\n\x1b[31m\x1b[0m\x1b[m\r");
+    assert_eq!(line.kernel().bytes(), b"");
+    assert_eq!(put(&mut line, b"b\r\n"), (3, false));
+    // A colour alone leaves no line, and is told so that it comes back.
+    put(&mut line, b"\x1b[1;32m");
+    assert_eq!(line.kernel().bytes(), b"\x1b[0m");
+    assert_eq!(put(&mut line, b"c"), (0, true));
+    // Concealing outlives its line: reset, with nothing to write again.
+    put(&mut line, b"\x1b[8m\r\n");
+    assert_eq!(line.kernel().bytes(), b"\x1b[0m");
+    assert_eq!(put(&mut line, b"d\r\n"), (3, false));
+}
+
+#[test]
+fn a_dead_capability_to_the_serial_port_is_gone() {
+    let mut w = world();
+    // `q` claims the port out of a part of the budget, which `p` then ends.
+    let part = w.ok(call::SPLIT, [B, 128, 0, 0]);
+    let budget = w.rig.object_in(w.p, part).expect("a budget");
+    let notification = w.rig.notification();
+    let q = w.rig.spawn(&[(w.control, rights::CONTROL), (notification, rights::WAIT)], budget);
+    let port = w.rig.ok(q, call::PORTS_CREATE, [CONTROL, 0x3f8, 8, 0])[1];
+    let mine = w.rig.scheduler.give(w.rig.domain(q), port, w.rig.domain(w.p), rights::ALL);
+    // It goes in steps.
+    let mut outcome = w.rig.call(w.p, call::DESTROY, [part, 0, 0, 0]);
+    for _ in 0..1000 {
+        if outcome != Outcome::Blocked {
+            break;
+        }
+        // `q`'s thread leaves its core.
+        if w.rig.alive(q) {
+            let id = w.rig.scheduler.id(q);
+            w.rig.scheduler.interrupted(id);
+        }
+        outcome = w.rig.step(w.p);
+    }
+    assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+    w.refused(call::CONSOLE_WRITE, [mine, 0, 0, 0], status::GONE);
+}
+
+/// The first port claimed takes device slot 0, which is also the table slot of
+/// the first notification and endpoint: only the kind tells them apart.
+#[test]
+fn another_kind_with_the_serial_ports_number_writes_nothing() {
+    let mut w = world();
+    w.ports(0x3f8, 8);
+    w.refused(call::CONSOLE_WRITE, [NOTIFY, 1, 0, 0], status::NO_CAPABILITY);
+    // The endpoint.
+    w.refused(call::CONSOLE_WRITE, [2, 1, 0, 0], status::NO_CAPABILITY);
+    assert!(w.rig.world.output().is_empty());
+}
+
+#[test]
+fn the_serial_ports_registers_write_it_too() {
+    let mut w = world();
+    let registers = w.memory(DEVICE, 1);
+    assert_eq!(w.serial(registers, b"ok"), (2, false));
+    assert_eq!(w.rig.world.output(), b"ok");
+}
+
+#[test]
+fn a_claim_that_ran_out_of_memory_leaves_no_serial_port() {
+    let mut w = world();
+    let mut hog = Vec::new();
+    // The frames, then the slots left in the chunks there are.
+    while let Some(list) = crate::object::Object::memory(0, None) {
+        let Some(made) = w.rig.scheduler.global().objects.create(list) else { break };
+        hog.push(made);
+    }
+    while let Some(made) = w.rig.scheduler.global().objects.create(crate::object::Object::DeviceControl) {
+        hog.push(made);
+    }
+    w.refused(call::PORTS_CREATE, [CONTROL, 0x3f8, 8, 0], status::NO_MEMORY);
+    w.refused(call::DEVICE_MEMORY, [CONTROL, DEVICE, 1, 0], status::NO_MEMORY);
+    // Room for one object again: what is claimed now takes the same device slot.
+    let last = hog.pop().expect("something was made");
+    w.rig.scheduler.global().objects.release(last);
+    let other = w.ports(0x2f8, 8);
+    w.refused(call::CONSOLE_WRITE, [other, 0, 0, 0], status::NO_CAPABILITY);
+    for made in hog {
+        w.rig.scheduler.global().objects.release(made);
+    }
+}
+
+/// The serial port held, its interrupt bound to `NOTIFY` for bits 1.
+fn serial_with_interrupt(w: &mut World) -> (u64, u64) {
+    let port = w.ports(0x3f8, 8);
+    let line = w.line(u64::from(CONSOLE_LINE));
+    w.ok(call::INTERRUPT_BIND, [line, NOTIFY, 1, 0]);
+    (port, line)
+}
+
+impl World {
+    /// Makes what signal is owed, and takes the bits `NOTIFY` then has.
+    fn signalled(&mut self) -> u64 {
+        self.rig.scheduler.console_signal();
+        self.rig.collect();
+        match self.rig.call(self.p, call::WAIT, [NOTIFY, 0, 0, 0]) {
+            Outcome::Reply([status::OK, bits, _]) => bits,
+            answer => {
+                assert_eq!(answer, failed(status::TIMED_OUT));
+                0
+            }
+        }
+    }
+
+    /// A line of the log, from the program's `WRITE`.
+    fn log_line(&mut self) {
+        self.rig.ok(self.p, call::WRITE, [0, 0, 0, 0]);
+    }
+
+    /// The kernel ends a line the console has open on `port`.
+    fn cut(&mut self, port: u64) {
+        assert_eq!(self.serial(port, b"> "), (2, false));
+        self.log_line();
+    }
+}
+
+#[test]
+fn a_call_refused_while_the_console_is_held_is_signalled_once_it_is_free() {
+    let mut w = world();
+    let (port, _) = serial_with_interrupt(&mut w);
+    // Nothing is owed by a call that was not refused.
+    assert_eq!(w.serial(port, b"a\r\n"), (3, false));
+    assert_eq!(w.signalled(), 0);
+    let scheduler = w.rig.scheduler.clone();
+    let held = scheduler.console.occupy();
+    assert_eq!(w.serial(port, b"b"), (0, false));
+    // Not before the holder has let go.
+    assert_eq!(w.signalled(), 0);
+    drop(held);
+    assert_eq!(w.signalled(), 1);
+    assert_eq!(w.signalled(), 0, "once");
+    assert_eq!(w.serial(port, b"b"), (1, false));
+    assert_eq!(w.signalled(), 0);
+    // The line is neither counted nor masked by it.
+    assert_eq!(w.rig.scheduler.interrupt_count(CONSOLE_LINE), 0);
+    assert!(w.rig.world.unmasked(CONSOLE_LINE));
+}
+
+#[test]
+fn a_line_cut_is_signalled_once_for_a_burst() {
+    let mut w = world();
+    let (port, _) = serial_with_interrupt(&mut w);
+    // A line of the log with no line of the console's open: nothing.
+    w.log_line();
+    assert_eq!(w.signalled(), 0);
+    w.cut(port);
+    w.log_line();
+    w.log_line();
+    assert_eq!(w.signalled(), 1);
+    assert_eq!(w.signalled(), 0);
+    // Further lines of the same burst say nothing more until the console has
+    // been told, which a call with no bytes does.
+    w.log_line();
+    assert_eq!(w.signalled(), 0);
+    assert_eq!(w.serial(port, b""), (0, true));
+    assert_eq!(w.serial(port, b""), (0, false));
+    w.cut(port);
+    assert_eq!(w.signalled(), 1);
+}
+
+#[test]
+fn only_a_binding_of_the_serial_ports_interrupt_is_signalled() {
+    let mut w = world();
+    // Bound to another line, or to none: nothing, and nothing owed is kept.
+    let port = w.ports(0x3f8, 8);
+    let other = w.line(LINE);
+    w.ok(call::INTERRUPT_BIND, [other, NOTIFY, 2, 0]);
+    w.cut(port);
+    assert_eq!(w.signalled(), 0);
+    let line = w.line(u64::from(CONSOLE_LINE));
+    assert_eq!(w.serial(port, b""), (0, true));
+    w.cut(port);
+    assert_eq!(w.signalled(), 0, "not bound");
+    // Bound, with bits of the binder's choosing.
+    w.ok(call::INTERRUPT_BIND, [line, NOTIFY, 0b1000, 0]);
+    assert_eq!(w.serial(port, b""), (0, true));
+    w.cut(port);
+    assert_eq!(w.signalled(), 0b1000);
+    // The capability deleted: the binding went with it.
+    assert_eq!(w.serial(port, b""), (0, true));
+    w.ok(call::DELETE, [line, 0, 0, 0]);
+    w.cut(port);
+    assert_eq!(w.signalled(), 0);
+    // The line's slot taken by another line is not signalled for this one.
+    let next = w.line(LINE + 1);
+    w.ok(call::INTERRUPT_BIND, [next, NOTIFY, 4, 0]);
+    assert_eq!(w.serial(port, b""), (0, true));
+    w.cut(port);
+    assert_eq!(w.signalled(), 0);
+    w.rig.check();
+}
+
+#[test]
+fn a_revoked_holder_of_the_interrupt_is_not_signalled() {
+    let mut w = world();
+    let (port, line) = serial_with_interrupt(&mut w);
+    // Another binds it through a derived capability, which is then revoked.
+    let (q, given) = w.other(&[(line, rights::CONTROL)]);
+    w.rig.ok(q, call::INTERRUPT_BIND, [given[0], 1, 2, 0]);
+    w.ok(call::REVOKE, [line, 0, 0, 0]);
+    w.cut(port);
+    w.rig.scheduler.console_signal();
+    w.rig.collect();
+    assert_eq!(
+        w.rig.call(q, call::WAIT, [1, 0, 0, 0]),
+        failed(status::TIMED_OUT)
+    );
+    assert_eq!(w.signalled(), 0);
+}
+
+#[test]
+fn a_refused_console_write_is_not_counted_for_admission() {
+    let mut w = world();
+    let port = w.ports(0x3f8, 8);
+    let p = w.p;
+    let sc = context(&mut w.rig, p);
+    assert_eq!(set(&mut w.rig, p, sc, 0, 1_000_000, 10_000_000), Outcome::Reply(OK));
+    let scheduler = w.rig.scheduler.clone();
+    let held = scheduler.console.occupy();
+    assert_eq!(w.serial(port, b"a"), (0, false));
+    assert_eq!(scheduler.metrics().admission_totals().1, 0);
+    drop(held);
+    assert_eq!(w.serial(port, b"a"), (1, false));
+    assert_eq!(scheduler.metrics().admission_totals().1, 1);
 }

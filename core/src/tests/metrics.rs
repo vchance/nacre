@@ -52,8 +52,10 @@ fn a_number_that_is_not_a_call_is_counted_as_unknown() {
     assert_eq!(metrics.thread(p).syscalls, 5);
     assert_eq!(bucket(call::DOMAIN_CEILING), call::DOMAIN_CEILING as usize);
     assert_eq!(bucket(call::DOMAIN_CEILING + 1), UNKNOWN_CALL);
-    // `DOMAIN_NOTIFY` is past the region calls and has a bucket of its own.
-    assert_eq!(bucket(call::DOMAIN_NOTIFY), UNKNOWN_CALL - 1);
+    // `DOMAIN_NOTIFY` and `CONSOLE_WRITE` are past the region calls and have
+    // buckets of their own.
+    assert_eq!(bucket(call::DOMAIN_NOTIFY), UNKNOWN_CALL - 2);
+    assert_eq!(bucket(call::CONSOLE_WRITE), UNKNOWN_CALL - 1);
     assert_ne!(bucket(call::DOMAIN_NOTIFY), bucket(call::REGION_UNMAP));
     assert!(UNKNOWN_CALL < CALLS);
 }

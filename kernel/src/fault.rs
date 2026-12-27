@@ -46,6 +46,8 @@ pub enum Action {
 pub fn handle(fault: Fault, registers: &dyn fmt::Display) -> Action {
     if !matches!(fault, Fault::Breakpoint) {
         arch::crash();
+        // As in the panic handler.
+        arch::serial_break(b"\x18\x1b[0m\r\n");
     }
     // A failed console write has nowhere to be reported.
     let _ = writeln!(arch::Console, "fault: {fault:x?}");

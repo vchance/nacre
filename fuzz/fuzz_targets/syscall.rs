@@ -800,6 +800,8 @@ fuzz_target!(|data: &[u8]| {
             233..=249 => 1000 + number as u64,
             // `DOMAIN_NOTIFY` (65), likewise.
             250..=253 => call::DOMAIN_NOTIFY,
+            // `CONSOLE_WRITE` (66), likewise.
+            254 => call::CONSOLE_WRITE,
             _ => u64::MAX,
         };
         // The calls on domains get nowhere with random slots: often name a

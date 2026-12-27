@@ -1,9 +1,11 @@
 //! The first serial port (COM1), a 16550 UART.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
-const PORT: u16 = 0x3f8;
+pub const PORT: u16 = 0x3f8;
+/// Bytes the transmitter takes when it is empty: 16 with working FIFOs.
+static DEPTH: AtomicUsize = AtomicUsize::new(1);
 
 fn write(register: u16, value: u8) {
     // SAFETY: the COM1 registers; writing them has no effect on memory.
@@ -50,14 +52,36 @@ pub fn init() {
     ] {
         write(register, value);
     }
+    if read(2) & 0xc0 == 0xc0 {
+        DEPTH.store(16, Relaxed);
+    }
+}
+
+/// Writes of `bytes` what the port takes without waiting: all of a FIFO's
+/// worth when it is empty, else nothing. A machine without a port takes all.
+pub fn try_write(bytes: &[u8]) -> usize {
+    if !PRESENT.load(Relaxed) {
+        return bytes.len();
+    }
+    if read(5) & 0x20 == 0 {
+        return 0;
+    }
+    let taken = bytes.len().min(DEPTH.load(Relaxed));
+    bytes[..taken].iter().for_each(|&byte| write(0, byte));
+    taken
 }
 
 pub fn put(byte: u8) {
+    if byte == b'\n' {
+        put_raw(b'\r');
+    }
+    put_raw(byte);
+}
+
+/// One byte as it is, waiting for room.
+pub fn put_raw(byte: u8) {
     if !PRESENT.load(Relaxed) {
         return;
-    }
-    if byte == b'\n' {
-        put(b'\r');
     }
     // Bounded, so a missing or stuck port cannot hang the kernel.
     for _ in 0..100_000 {

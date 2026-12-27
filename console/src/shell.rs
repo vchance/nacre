@@ -294,6 +294,12 @@ pub fn print_listed(
 ) -> core::fmt::Result {
     out.write_str("  ")?;
     let mut marked = false;
+    // The shortest command line that asks for the long name: `stick <folder>`,
+    // or `copy <on stick> <file>` with a file of one letter. The path has a `/`
+    // after its folder, and quotes if the name has a blank.
+    let mut typed = if folder { "stick ".len() } else { "copy  x".len() };
+    typed += before + usize::from(before > 0);
+    typed += 2 * usize::from(long.is_some_and(|long| long.contains(' ')));
     match long {
         None => print_quoted(out, short, |out| print_bytes(out, short, false))?,
         Some(long) => {
@@ -302,8 +308,10 @@ pub fn print_listed(
                 for c in long.chars() {
                     // No name has these; one that says it has is not believed.
                     if matches!(c, ' '..='~') && !"\\\"/".contains(c) {
+                        typed += 1;
                         out.write_char(c)?;
                     } else {
+                        typed += c.escape_unicode().len();
                         write!(out, "\\u{{{:x}}}", u32::from(c))?;
                         marked = true;
                     }
@@ -323,8 +331,9 @@ pub fn print_listed(
                 out.write_str("]")?;
             }
             Short::Taken => out.write_str(" [the short name is an earlier one's]")?,
-            // A long name that is not in doubt still asks for it.
-            Short::Untypable if unsure => out.write_str(" [the short name cannot be typed]")?,
+            // Neither a long name in doubt, nor one no command line holds, can
+            // be asked for.
+            Short::Untypable if unsure || typed > LINE => out.write_str(" [the short name cannot be typed]")?,
             Short::Untypable => {}
         }
     }

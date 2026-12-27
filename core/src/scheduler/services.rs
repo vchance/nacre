@@ -42,6 +42,54 @@ impl<H: Host> Scheduler<H> {
         Ok(capability)
     }
 
+    /// `CONSOLE_WRITE`, under the caller's table lock and the console's: no
+    /// world lock, and nothing of the caller's memory. Not inlined: inside the
+    /// dispatch it made the IPC round trip about 5% slower.
+    #[inline(never)]
+    pub(super) fn console_program(&self, i: usize, args: [u64; WORDS]) -> Flow {
+        let [slot, length, low, high, ..] = args;
+        let results = self.serial_write(i, slot, length, [low, high]);
+        self.answer(i, results.unwrap_or_else(|status| short([status, 0, 0, 0])));
+        Flow::Ran
+    }
+
+    fn serial_write(&self, i: usize, slot: u64, length: u64, words: [u64; 2]) -> Result<Results, u64> {
+        // Held over the write, so that nothing goes out once a `REVOKE` of the
+        // capability has answered.
+        let table = self.table(self.domain_of(i));
+        let capability = table.get(slot).map_err(status_of)?;
+        if capability.kind == Kind::Dead {
+            return Err(status::GONE);
+        }
+        if !matches!(capability.kind, Kind::Ports | Kind::DeviceMemory)
+            || u32::from(capability.slot) != self.console_device.load(Acquire)
+        {
+            return Err(status::NO_CAPABILITY);
+        }
+        if capability.rights & rights::WRITE == 0 {
+            return Err(status::NOT_PERMITTED);
+        }
+        let mut bytes = [0; abi::serial::WRITE_MAX];
+        for (to, word) in bytes.chunks_exact_mut(8).zip(words) {
+            to.copy_from_slice(&word.to_le_bytes());
+        }
+        let bytes = usize::try_from(length).ok().and_then(|n| bytes.get(..n)).ok_or(status::INVALID)?;
+        // Nothing is waited for with the table held: a busy console takes
+        // nothing now and signals its interrupt once it is free.
+        let (taken, cut) = match self.console.try_lock() {
+            Some(mut console) => {
+                let done = console.program(bytes, H::serial_try_write);
+                // Counted for admission only now that it has written, and
+                // with the console let go, whose rank is above the count's.
+                drop(console);
+                self.console_write();
+                done
+            }
+            None => (0, false),
+        };
+        Ok(short([status::OK, taken as u64, u64::from(cut), 0]))
+    }
+
     /// `ENTROPY_READ`.
     ///
     /// The bytes pass through this call's stack on their way to the caller's

@@ -3097,8 +3097,44 @@ def self_test():
     idle(lambda: cut[0], at_once, lambda line: (entered.append(line), cut.__setitem__(0, cut[0] + "\n> ")), 0.01)
     assert entered == ["\r"] and cut[0].endswith("\n> ")
     # One whose prompt did come is left alone.
-    prompt_after(lambda: cut[0], at_once, entered.append, 0, "lookup")
+    prompt_after(lambda: "> lookup\nthere is no such name\n> ", at_once, entered.append, 0, "lookup")
     assert entered == ["\r"]
+    # The command's prompt, from the ends of the logs of two boots that took
+    # the one written again at the first key for it. Each is what was printed
+    # since the command was entered, then, at the end, with no answer yet.
+    empty = "\x1b[1;32m> \x1b[0m\x1b[0m\n"
+    log_line = "root: usb: 1 devices; xhci idle: woke 36 times, 121721 us awake in 1018 ms; 0 DMA faults, 0 lines left out\n"
+    for said, line in (("\x1b[1;32m> \x1b[0mping 10.0.2.2\n", "ping 10.0.2.2"),
+                       ("\x1b[1;32m> \x1b[0mstick\n", "stick")):
+        for before in ("", empty + log_line, log_line + empty + log_line):
+            for prompt in ("\n> ", "> "):
+                # No answer yet.
+                assert prompt_behind(before + said, line, prompt) is None, (before, said, prompt)
+                answered = before + said + "4 of 4 answered\n> "
+                assert prompt_behind(answered, line, prompt) is False, (answered, prompt)
+                # A prompt after the end, cut and written again, counts.
+                assert prompt_behind(answered + "\x1b[0m\n" + log_line, line, prompt) is True
+                assert prompt_behind(answered + "\x1b[0m\n" + log_line + "> ", line, prompt) is True
+    # A line cut while it was typed, and once more when it was whole and its
+    # Enter not yet taken.
+    typed = "> ping 1\x18\x1b[0m\n" + log_line + "> ping 10.0.2.2\x1b[0m\n" + log_line + "> ping 10.0.2.2"
+    for prompt in ("\n> ", "> "):
+        for n in range(len(typed) + 1):
+            # A bare prompt at the end may be one still being written: it is
+            # waited under. Nothing else here is one.
+            said = prompt_behind(typed[:n], "ping 10.0.2.2", prompt)
+            assert said is None or said is False and unmarked(typed[:n]).endswith("> "), (typed[:n], prompt)
+        assert prompt_behind(typed + "\nno answer yet", "ping 10.0.2.2", prompt) is None
+        assert prompt_behind(typed + "\n4 of 4 answered\n> ", "ping 10.0.2.2", prompt) is False
+    # A script's prompt passes over the line written again.
+    text = "> \x1b[0m\n" + log_line + "> write note still\x1b[0m\n" + log_line + "> write note still here\n"
+    assert next_prompt(text, "write note still here") == 2  # The one before it was typed.
+    assert next_prompt(text, "write note still here", 2) == -1
+    assert next_prompt(text + "> ", "write note still here", 2) == len(text) + 2
+    # The version looked for is read from `abi`, whose newest change it is.
+    with open(os.path.join(ROOT, "abi", "CHANGELOG.md")) as f:
+        newest_change = re.search(r"^## (\d+\.\d+)\b", f.read(), re.MULTILINE).group(1)
+    assert newest_change == abi_version(), f"abi is {abi_version()}, its CHANGELOG's newest is {newest_change}"
     # A round with no line of its own takes none of an earlier one.
     assert newest(["13", "13"], 1) == ("13", 2) and newest(["13", "13"], 2) == (None, 2)
     # An end of a part that was to end, twice, is one too many, but for
@@ -4114,6 +4150,13 @@ def usb_keyboard_machine(name, kind, note, ends=False):
                 note=note)
 
 
+def longest_run(text, letter):
+    """The longest run of `letter` in `text`: what was typed of them on one
+    line. A line the log cut is written again, so counting them all counts some
+    twice."""
+    return max((len(run) for run in re.findall(f"{letter}+", text)), default=0)
+
+
 def usb_reports(capture):
     """Of a `pcap=` file of a QEMU USB keyboard: the reports its interrupt
     endpoint sent, and the bytes of each `SET_REPORT` of its lamps."""
@@ -4212,8 +4255,9 @@ def run_usb_keyboard(machine, name, log, timeout):
                 """Starts the program that reads one line and repeats it."""
                 nonlocal demos
                 demos += 1
+                mark = len(output())
                 type_text("run demo\n")
-                seen("demo: type a line: ", demos)
+                wait(lambda: "demo: type a line: " in output()[mark:], "the demo's prompt")
 
             def typed(line):
                 # The kernel's line that the program exited may begin before
@@ -4322,9 +4366,9 @@ def run_usb_keyboard(machine, name, log, timeout):
                 monitor.command("device_del k1")
                 until(KBD_LEFT)
                 time.sleep(1)
-                stopped = output().count("Y")
+                stopped = longest_run(output(), "Y")
                 time.sleep(1.5)
-                if output().count("Y") != stopped:
+                if longest_run(output(), "Y") != stopped:
                     problems.append("a key repeated after its keyboard left")
                 # The only keyboard now is the one that was there from the start
                 # on a port that was not named.
@@ -4437,9 +4481,9 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
     monitor.command("sendkey j 1500")
     until(r"usbkbd: a report is lost, as the test asks$")
     time.sleep(0.5)
-    before = output().count("j")
+    before = longest_run(output(), "j")
     time.sleep(1.5)
-    if not before or output().count("j") != before:
+    if not before or longest_run(output(), "j") != before:
         problems.append("a key whose release was lost went on repeating")
     type_text(".\n")
     typed(r"j+\.")
@@ -4450,9 +4494,12 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
     monitor.command("sendkey f7-j 3000")
     until(r"xhci: hanging, as the test asks$")
     until(r"root: usb: xhci stopped answering; starting it again$")
-    since = output().split("xhci: hanging, as the test asks")[1].split("xhci stopped answering")[0]
-    if since.count("j") > 3:
-        problems.append(f"a key repeated {since.count('j')} times while xhci hung")
+    held, since = output().split("xhci: hanging, as the test asks")[:2]
+    # Of the demo's line only: the test before held `j` for much longer.
+    held = held[held.rfind("demo: type a line: "):]
+    repeated = longest_run(since.split("xhci stopped answering")[0], "j") - longest_run(held, "j")
+    if repeated > 3:
+        problems.append(f"a key repeated {repeated} times while xhci hung")
     until(KBD_TYPES, types + 2)
     time.sleep(max(0, released_at - time.monotonic()))
     type_text(".\n")
@@ -4529,8 +4576,9 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
             def typed(line):
                 nonlocal demos
                 demos += 1
+                mark = len(output())
                 type_text("run demo\n")
-                wait(lambda: output().count("demo: type a line: ") >= demos, "the demo's prompt")
+                wait(lambda: "demo: type a line: " in output()[mark:], "the demo's prompt")
                 type_text(line + "\n")
                 until(rf"demo: you typed: {re.escape(line)}(?=\[|$)")
                 # The shell's prompt comes next, and is not to land in a line
@@ -6121,6 +6169,231 @@ def stick_contents(kind):
     return stick_disk(volume, 0xEF if kind == "efi" else 0x0C)
 
 
+def plain_serial(log):
+    """A serial log without colours and what ends an open line."""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0\x18]", "", log_text(log))
+
+
+# What starts a line of the kernel's log or of a part's, on a serial line.
+LOG_STARTS = r"\[kernel\] |root: |xhci: |usbread: |usbdisk: |files: |vnet: |(?<![a-z])net: |block: |kernel panic: |fault: "
+
+
+def whole_lines(text):
+    """The log lines of `text` that do not start their line."""
+    return [f"a log line starts inside a line: {line[:160]!r}"
+            for line in text.split("\n") if re.search(rf"(?<=.)({LOG_STARTS})", line)][:3]
+
+
+def prompt_is_back(output, wait):
+    """Whether the shell's prompt ends what was said, with no key pressed
+    since the log cut it. It has 10 seconds."""
+    until = time.monotonic() + 10
+    wait(lambda: output().endswith("> ") or time.monotonic() > until, "prompt")
+    return output().endswith("> ")
+
+
+def full_console_machine():
+    machine = usb_keyboard_machine("x86-full-console", "full",
+                                   "long listings while USB devices come and go: every line of the shell and of the "
+                                   "log is whole; then a panic in the middle of a listing")
+    return dict(machine, runner=run_full_console)
+
+
+def run_full_console(machine, name, log, timeout):
+    """The shell lists a folder of 500 names, again and again, while mice are
+    plugged and pulled behind a hub, which the log tells of. One mouse a port:
+    a port that keeps coming back is turned off. Then a panic (an NMI) comes in
+    the middle of a listing."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    problems = []
+    deadline = time.monotonic() + timeout
+    os.makedirs(OUT, exist_ok=True)
+    stick = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), stick, KBD_OPTIONS)
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    image = os.path.join(OUT, f"stick-{name}.img")
+    with open(image, "wb") as f:
+        f.write(stick_contents("fat"))
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+        "-drive", f"if=none,id=listed,format=raw,file={image}",
+        "-device", "usb-storage,id=listed,drive=listed,bus=usb.0,port=1,removable=on",
+        "-device", "usb-hub,bus=usb.0,port=3",
+    ]
+    rounds, listed = 12, ""
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return plain_serial(log)
+
+            def wait(ready, what):
+                while True:
+                    found = ready()
+                    if found:
+                        return found
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} (ended or out of time)")
+                    time.sleep(0.05)
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            monitor = Monitor(path, process)
+            wait(lambda: "the stick is served" in output() and "xhci idle: " in output(), "stick")
+            time.sleep(3.5)
+            start, turns, turned = len(output()), 0, 0.0
+            for n in range(1, rounds + 1):
+                mark = len(output())
+                serial("stick big\r")
+
+                # The last name, the end of the list and the prompt. Not by a
+                # count: a line that was cut is written again.
+                def listed_all():
+                    after = output()[mark:]
+                    end = after.find("  F499.DAT  0 bytes\n")
+                    cut = after.find("the list is cut here", end)
+                    return end >= 0 and cut >= 0 and "> " in after[cut:]
+
+                # The log goes on until then.
+                while not listed_all():
+                    # 32 plugs at most, four a port.
+                    if time.monotonic() - turned >= 0.4 and turns < 64:
+                        said = monitor.command(f"device_add usb-mouse,id=m{turns // 2},bus=usb.0,port=3.{turns // 2 % 8 + 1}"
+                                               if turns % 2 == 0 else f"device_del m{turns // 2}")
+                        if "Error" in said:
+                            raise OSError(f"the mouse: {said!r}")
+                        turns, turned = turns + 1, time.monotonic()
+                    # Ends a listing that a mixed line leaves without its end.
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no end of listing {n} (ended or out of time)")
+                    time.sleep(0.05)
+            time.sleep(2)
+            listed = output()[start:]
+            # A prompt that waits, and a mouse of its own on the last port.
+            settled(output, wait)
+            mark = len(output())
+            said = monitor.command("device_add usb-mouse,id=idle,bus=usb.0,port=4")
+            if "Error" in said:
+                raise OSError(f"the mouse: {said!r}")
+            wait(lambda: "root: usb: " in output()[mark:], "the log of the mouse")
+            settled(output, wait)
+            if not prompt_is_back(output, wait):
+                problems.append(f"a prompt the log cut did not come back: {output()[mark:][-300:]!r}")
+            mark = len(output())
+            serial("stick big\r")
+            wait(lambda: "F100.DAT" in output()[mark:], "the listing that is to be cut by a panic")
+            monitor.command("nmi")
+            wait(lambda: re.search(r"kernel panic: [^\n]*\n", output()), "the panic")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    if not problems:
+        lines = listed.split("\n")
+        short = [n for n in range(500) if lines.count(f"  F{n:03}.DAT  0 bytes") < rounds]
+        if short:
+            problems.append(f"not {rounds} times whole: {len(short)} names of the listings, F{short[0]:03}.DAT first")
+        # Else the test has tested nothing.
+        within = len(re.findall(r"DAT  0 bytes[^\n]*\n(?:[^\n]*\n){0,3}?root: usb: ", listed))
+        if within < 3:
+            problems.append(f"the log came into a listing {within} times only")
+        problems += whole_lines(output())
+        os.remove(disk)
+        os.remove(image)
+    return log_text(log), problems
+
+
+def console_lines_machine(machine):
+    """A shell of `machine` that takes the console back from programs it
+    started, and prints while they write to the log and end."""
+    shell = shell_machine(machine)
+    return dict(shell, name=machine["name"] + "-console", runner=run_console_lines, shell=False,
+                note="programs write to the log while the shell prints: every line of both is whole")
+
+
+def run_console_lines(machine, name, log, timeout):
+    problems = []
+    deadline = time.monotonic() + timeout
+    spinners = 6
+    with open(log, "wb") as out:
+        process = subprocess.Popen(machine["command"], stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def output():
+                return plain_serial(log)
+
+            def wait(ready, what):
+                while not ready():
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what} (ended or out of time)")
+                    time.sleep(0.02)
+
+            def serial(text):
+                process.stdin.write(text.encode())
+                process.stdin.flush()
+
+            wait(lambda: "nacre shell; type help" in output() and "> " in output(), "the shell")
+            time.sleep(1)
+            # They never give up the CPU, and are taken back from at once: each
+            # writes and ends later, on a core of its own.
+            for n in range(1, spinners + 1):
+                serial("run spinner\r")
+                wait(lambda: f"started {n}" in output()
+                     and output().count("spinner: started") >= n, f"spinner {n}")
+                serial("\x1d")
+                wait(lambda: f"taken back: {n} " in output(), f"the console back from spinner {n}")
+            # `help` goes out until the last of them has ended.
+            # One at a time, so that no echo of typing ahead tears a line.
+            sent = 0
+            while len(re.findall(r"spinner exited", output())) < spinners:
+                sent += 1
+                mark = len(output())
+                serial("help\r")
+                wait(lambda: "take the terminal back\n" in output()[mark:], f"help {sent}")
+            time.sleep(1)
+            # One more, whose end cuts a prompt that waits.
+            serial("run spinner\r")
+            wait(lambda: output().count("spinner: started") > spinners, "the last spinner")
+            serial("\x1d")
+            wait(lambda: re.search(rf"taken back: {spinners + 1} [^\n]*\n[^\n]*> $", output()), "a prompt")
+            wait(lambda: len(re.findall(r"spinner exited", output())) > spinners, "its end")
+            time.sleep(1)
+            if not prompt_is_back(output, wait):
+                problems.append(f"a prompt the log cut did not come back: {output()[-300:]!r}")
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    text = plain_serial(log)
+    if not problems:
+        lines = text.split("\n")
+        for line in ("stats       counters", "run <name>  start a program"):
+            # It may stand behind the prompt, but every one is whole: a line the
+            # log cut is written again from its start.
+            whole = sum(1 for said in lines if said.endswith(line))
+            if whole < sent:
+                problems.append(f"'{line}' is a whole line {whole} times of {sent}")
+        ends = len(re.findall(r"^\[kernel\] spinner exited, preempted \d+ times, used [\d.]+ ms CPU, ran on cores [\d, ]+$",
+                              text, re.MULTILINE))
+        said = sum(1 for line in lines if line == "spinner: finished")
+        if ends != spinners + 1 or said != spinners + 1:
+            problems.append(f"{ends} whole lines of the kernel's and {said} of the program's, for {spinners + 1}")
+        problems += whole_lines(text)
+        problems += [f"the program's line starts inside a line: {line[:160]!r}"
+                     for line in lines if re.search(r"(?<=.)spinner: (floating|finished)", line)][:3]
+    return log_text(log), problems
+
+
 def full_stick_machine(name, kind, note):
     machine = usb_keyboard_machine(name, kind, note)
     return dict(machine, runner=run_full_stick)
@@ -6186,23 +6459,57 @@ def idle(output, wait, serial, quiet_s=3.5):
     wait(ready, "a prompt after all was said")
 
 
+def unmarked(text):
+    """Serial text without colours and what ends an open line, nor the start of
+    a colour that is all that has come of it."""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b(\[[0-9;?]*)?$|[\r\0\x18]", "", text)
+
+
+def of_the_line(behind, line):
+    """Whether what stands behind a prompt is `line`, whole or in part: that
+    prompt is one the console wrote again under a line of the log, with what
+    was typed so far, and not the one that follows the command."""
+    typed = unmarked(behind).split("\n", 1)[0]
+    return typed != "" and line.startswith(typed)
+
+
+def prompt_behind(said, line, prompt="\n> "):
+    """Of `said`, what was printed since `line` was entered: `None` while the
+    prompt that follows the command has not come, and then whether something
+    was said after it. It comes after the line's last echo that is whole, with
+    its end, and has nothing of the line behind it."""
+    said = unmarked(said)
+    done = said.rfind(line + "\n")
+    if done < 0:
+        return None
+    at = said.find(prompt, done + len(line))
+    while at >= 0:
+        behind = said[at + len(prompt):]
+        if not of_the_line(behind, line):
+            return behind != ""
+        at = said.find(prompt, at + 1)
+    return None
+
+
 def prompt_after(output, wait, serial, mark, line, prompt="\n> "):
-    """Waits for the prompt after `line`, entered at `mark`. A part's line may
-    cut it, so that it never comes as it is: after 5 s of quiet without it,
-    `idle` gets another."""
+    """Waits for the prompt after `line`, entered at `mark` (`prompt_behind`).
+    One that is the last thing said is taken once it has stayed so for 0.3 s:
+    a line written again comes in pieces. If none comes and all is quiet for
+    5 s, `idle` gets another."""
     said, since = -1, 0.0
 
     def ready():
         nonlocal said, since
         now = output()
-        if prompt in now[mark:]:
+        more = prompt_behind(now[mark:], line, prompt)
+        if more:
             return True
         if len(now) != said:
             said, since = len(now), time.monotonic()
-        return time.monotonic() - since >= 5
+        return time.monotonic() - since >= (5 if more is None else 0.3)
 
     wait(ready, f"the end of '{line}'")
-    if prompt not in output()[mark:]:
+    if prompt_behind(output()[mark:], line, prompt) is None:
         idle(output, wait, serial)
 
 
@@ -6330,8 +6637,9 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
             def keyboard_types():
                 nonlocal demos
                 demos += 1
+                mark = len(output())
                 type_text("run demo\n")
-                seen("demo: type a line: ", demos)
+                wait(lambda: "demo: type a line: " in output()[mark:], "the demo's prompt")
                 type_text(f"still {demos}\n")
                 until(rf"demo: you typed: still {demos}(?=\[|$)")
                 time.sleep(1)
@@ -6617,7 +6925,8 @@ def run_full_stick_hub(machine, name, log, timeout):
             def keyboard_types():
                 nonlocal demos
                 demos += 1
-                for text, ready in (("run demo\n", lambda: output().count("demo: type a line: ") >= demos),
+                mark = len(output())
+                for text, ready in (("run demo\n", lambda: "demo: type a line: " in output()[mark:]),
                                     (f"still {demos}\n",
                                      lambda: re.search(rf"demo: you typed: still {demos}(?=\[|$)", output(),
                                                        re.MULTILINE))):
@@ -6903,8 +7212,9 @@ def run_full_copy(machine, name, log, timeout):
             def keyboard_types():
                 nonlocal demos
                 demos += 1
+                mark = len(output())
                 type_text("run demo\n")
-                seen("demo: type a line: ", demos)
+                wait(lambda: "demo: type a line: " in output()[mark:], "the demo's prompt")
                 type_text(f"still {demos}\n")
                 until(rf"demo: you typed: still {demos}(?=\[|$)")
                 time.sleep(1)
@@ -7289,11 +7599,12 @@ class UsbnetBoot:
 
     def keyboard_types(self):
         self.types += 1
+        mark = len(self.output())
         for c in f"run demo\n":
             self.monitor.command(f"sendkey {TYPED_KEYS.get(c) or c} 20")
             time.sleep(0.12)
         # No newline ends it.
-        self.wait(lambda: self.output().count("demo: type a line: ") >= self.types, "demo's question")
+        self.wait(lambda: "demo: type a line: " in self.output()[mark:], "demo's question")
         for c in f"still {self.types}\n":
             self.monitor.command(f"sendkey {TYPED_KEYS.get(c) or c} 20")
             time.sleep(0.12)
@@ -8188,8 +8499,9 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
         wanted[file] = bodies[path]
 
     def keyboard_types(said):
+        mark = len(boot.output())
         boot.type_text("run demo\n")
-        boot.wait(lambda: boot.output().count("demo: type a line: ") >= said, "the program's prompt")
+        boot.wait(lambda: "demo: type a line: " in boot.output()[mark:], "the program's prompt")
         boot.type_text(f"still {said}\n")
         boot.until(rf"demo: you typed: still {said}(?=\[|$)")
         time.sleep(1)
@@ -8834,6 +9146,7 @@ def full_machines():
         usb_keyboard_machine("x86-usb-root-ends", "fullcrash",
                              "the USB supervisor ends; the keyboard, disk, files, network and serial shell go on",
                              ends=True),
+        full_console_machine(),
         full_stick_machine("x86-full-stick", "full",
                            "`stick` lists sticks that are plugged and pulled: odd and hostile names, NTFS and a boot "
                            "stick that make way, Ctrl-C and a pull in the middle; nothing is written"),
@@ -10100,11 +10413,21 @@ def find(text, want, start=0):
     return -1
 
 
+def next_prompt(text, line, start=0):
+    """Where the first prompt from `start` ends that has nothing of `line`, the
+    last typed, behind it, or -1."""
+    end = find(text, "> ", start)
+    while end >= 0 and of_the_line(text[end:], line):
+        end = find(text, "> ", end)
+    return end
+
+
 def type_script(process, log, timeout, type_text=None, script=None):
     """Carries out `script` (`SCRIPT` if not said), typing with `type_text` or at the serial port;
     returns the problem, or None."""
     start = time.monotonic()
-    seen = 0
+    seen, line = 0, ""
+    said, since = -1, 0.0
 
     def send(text):
         if type_text:
@@ -10131,7 +10454,14 @@ def type_script(process, log, timeout, type_text=None, script=None):
             while True:
                 with open(log, "rb") as f:
                     text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
-                end = find(text, want, seen)
+                if len(text) != said:
+                    said, since = len(text), time.monotonic()
+                end = next_prompt(text, line, seen) if want == "> " else find(text, want, seen)
+                # A prompt with nothing after it, where the log has spoken,
+                # may be one still being written again: as `prompt_after`.
+                if (end >= 0 and want == "> " and not unmarked(text[end:]) and time.monotonic() - since < 0.3
+                        and re.search(LOG_STARTS, text[seen:end])):
+                    end = -1
                 if end >= 0:
                     seen = end
                     break
@@ -10149,6 +10479,7 @@ def type_script(process, log, timeout, type_text=None, script=None):
                     return "the host waited in vain"
                 time.sleep(0.05)
         elif typed is not None:
+            line = typed.rstrip("\r\x03")
             send(typed)
     return None
 
@@ -10219,6 +10550,14 @@ PANIC = re.compile(r"kernel panic|unrecoverable fault|could not start|stopped: w
 # The bits of the quality word `random` prints (abi::entropy::quality), by the
 # names machines use for the sources they must have.
 SOURCES = {"seed": 0x100, "generator": 0x200, "firmware": 0x400, "tree": 0x800}
+
+
+def abi_version():
+    """The version `call::VERSION` reports, as `abi` has it."""
+    with open(os.path.join(ROOT, "abi", "src", "lib.rs")) as f:
+        text = f.read()
+    return ".".join(re.search(rf"^pub const VERSION_{part}: u64 = (\d+);", text, re.MULTILINE).group(1)
+                    for part in ("MAJOR", "MINOR"))
 
 
 def check_services(text, machine, window):
@@ -10419,7 +10758,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 4.3 features 0xffff",
+        f"version: {abi_version()} features 0xffff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -11065,6 +11404,7 @@ def panic_machine(name, note, kernel=None, nmi=False, cpu=None, x2apic=None):
 def run_panic(machine, name, log, timeout):
     problems = []
     deadline = time.monotonic() + timeout
+    before = None
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(machine["command"] + ["-monitor", f"unix:{path},server=on,wait=off"],
@@ -11077,7 +11417,6 @@ def run_panic(machine, name, log, timeout):
                     time.sleep(0.05)
 
             monitor = Monitor(path, process)
-            before = None
             if machine["nmi"]:
                 until(r"all programs done")
                 before = len(log_text(log))
@@ -11266,6 +11605,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
+    everything += [console_lines_machine(m) for m in everything if m["name"] == "arm-virt-4"]
     everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),

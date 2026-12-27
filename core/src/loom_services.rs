@@ -10,6 +10,7 @@ use loom::sync::Arc;
 use loom::thread;
 
 use crate::entropy::{Entropy, quality};
+use crate::serial::Console;
 use crate::wallclock::{EARLIEST, STEPS_SHIFT, WallClock, source};
 
 fn seeded() -> Arc<Entropy> {
@@ -179,5 +180,52 @@ fn loom_two_setters_of_the_clock_are_both_counted() {
         let last = clock.read(0).expect("started");
         assert_eq!(last.info, source::SET | 2 << STEPS_SHIFT);
         assert!([EARLIEST + 1_000_000, EARLIEST + 2_000_000].contains(&last.boot));
+    });
+}
+
+/// A call that would be refused races a holder that lets the console go: it
+/// gets the lock, or the signal it is owed is noted, whichever core takes it
+/// up.
+#[test]
+fn loom_a_refused_console_call_loses_no_signal() {
+    loom::model(|| {
+        let console = Arc::new(Console::new());
+        let holder = {
+            let console = console.clone();
+            thread::spawn(move || {
+                drop(console.lock());
+                console.take_owed()
+            })
+        };
+        let refused = console.try_lock().is_none();
+        let holders = holder.join().expect("holder");
+        let mine = console.take_owed();
+        assert!(!refused || holders || mine, "a signal was lost");
+    });
+}
+
+/// The same with two holders in turn, the second of which may be what refuses
+/// the second try. On loom's mutex in place of the ticket lock, whose holders
+/// spinning for each other have no end of interleavings; the test above is on
+/// the ticket lock itself.
+#[test]
+fn loom_a_refused_console_call_between_two_holders() {
+    loom::model(|| {
+        let console = Arc::new(crate::sync::blocking_locks(Console::new));
+        let holders: Vec<_> = (0..2)
+            .map(|_| {
+                let console = console.clone();
+                thread::spawn(move || {
+                    drop(console.lock());
+                    console.take_owed()
+                })
+            })
+            .collect();
+        let refused = console.try_lock().is_none();
+        let theirs = holders
+            .into_iter()
+            .fold(false, |any, t| t.join().expect("holder") || any);
+        let mine = console.take_owed();
+        assert!(!refused || theirs || mine, "a signal was lost");
     });
 }

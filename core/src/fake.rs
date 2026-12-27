@@ -37,6 +37,8 @@ pub const DEVICE_BASE: usize = 0x1_0000_0000;
 pub const DEVICE_PAGES: usize = 16;
 pub const LINES: core::ops::Range<u32> = 32..64;
 pub const COM_PORTS: [(u16, u16); 2] = [(0x3f8, 8), (0x2f8, 8)];
+/// The interrupt line of the serial port of the kernel's log.
+pub const CONSOLE_LINE: u32 = 36;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 
 #[repr(C, align(4096))]
@@ -110,6 +112,8 @@ fn take_entry(thread: ThreadId) -> Option<Run<FakeContext>> {
 struct HostLog {
     runs: Vec<Run<FakeContext>>,
     output: Vec<u8>,
+    /// The most bytes the serial port takes at once.
+    serial_takes: usize,
     log: Vec<String>,
     unmapped: Vec<(usize, Option<usize>)>,
     /// The sandbox frames free at each of those requests.
@@ -137,6 +141,7 @@ impl HostLog {
         HostLog {
             runs: Vec::new(),
             output: Vec::new(),
+            serial_takes: usize::MAX,
             log: Vec::new(),
             unmapped: Vec::new(),
             unmapped_free: Vec::new(),
@@ -345,6 +350,11 @@ impl World {
     /// What programs asked to have written so far.
     pub fn output(&self) -> Vec<u8> {
         HOST.with(|host| host.borrow().output.clone())
+    }
+
+    /// From now on the serial port takes at most `bytes` at once.
+    pub fn serial_takes(&self, bytes: usize) {
+        HOST.with(|host| host.borrow_mut().serial_takes = bytes);
     }
 
     /// The lines the scheduler logged so far, without the `[kernel]` prefix.
@@ -700,6 +710,32 @@ impl Host for Fake {
 
     fn reschedule(core: usize) {
         HOST.with(|host| host.borrow_mut().reschedules.push(core));
+    }
+
+    fn console_memory(base: usize, pages: usize) -> bool {
+        base <= DEVICE_BASE && DEVICE_BASE < base + pages * PAGE
+    }
+
+    fn console_line(line: u32) -> bool {
+        line == CONSOLE_LINE
+    }
+
+    fn console_ports(first: u16, count: u16) -> bool {
+        (first..first + count).contains(&COM_PORTS[0].0)
+    }
+
+    /// Both are kept with what `WRITE` gives, to be seen in their order.
+    fn serial_try_write(bytes: &[u8]) -> usize {
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            let taken = bytes.len().min(host.serial_takes);
+            host.output.extend_from_slice(&bytes[..taken]);
+            taken
+        })
+    }
+
+    fn serial_break(bytes: &[u8]) {
+        Self::output(bytes);
     }
 
     fn output(text: &[u8]) {

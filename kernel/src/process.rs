@@ -296,6 +296,10 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 cpu.yield_to_woken(scheduler);
             }
         }
+        // The console program's signal, owed by whoever let the console's lock
+        // go: here nothing is held, and whatever this core logged since it
+        // was last here comes before it runs a program or sleeps.
+        scheduler.console_signal();
         if cpu.current.is_none() {
             cpu.current = take(scheduler, core);
         }
@@ -428,6 +432,11 @@ impl Cpu {
             // The others sleep, and must see it too.
             per_core().queues.wake_all();
             Idle::Finished
+        } else if scheduler.console_signal() {
+            // Owed for a line this core logged since the top of its loop, as
+            // in ending a stuck program: what it woke may be run here.
+            per_core().queues.idle_leave(core);
+            Idle::Slept
         } else {
             // Nothing runs, so no slice; but wake for a deadline, or for a
             // thread set aside whose next period begins.
@@ -860,6 +869,26 @@ impl Host for Hw {
         for &byte in text {
             let _ = arch::Console.write_char(char::from(byte));
         }
+    }
+
+    fn console_memory(base: usize, pages: usize) -> bool {
+        arch::console_memory(base, pages)
+    }
+
+    fn console_ports(first: u16, count: u16) -> bool {
+        arch::console_ports(first, count)
+    }
+
+    fn console_line(line: u32) -> bool {
+        arch::console_line(line)
+    }
+
+    fn serial_try_write(bytes: &[u8]) -> usize {
+        arch::serial_try_write(bytes)
+    }
+
+    fn serial_break(bytes: &[u8]) {
+        arch::serial_break(bytes);
     }
 
     fn log(message: fmt::Arguments) {

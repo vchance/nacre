@@ -25,6 +25,7 @@ pub mod admit;
 pub mod reserve;
 pub mod scheduler;
 pub mod secureboot;
+pub mod serial;
 pub mod shootdown;
 pub mod slots;
 pub mod space;

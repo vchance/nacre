@@ -44,9 +44,57 @@ whoever started the shell takes back the whole console from it.
 ## The serial port (owner, 2026-12-14)
 
 The serial driver and the kernel share it. The driver owns input and the
-port's interrupts and writes output; the kernel keeps printing its own
-messages and programs' `WRITE` to the same port, so they can appear in the
-middle of a terminal line.
+port's interrupts; the kernel prints its own messages and programs' `WRITE`
+to the same port. So that neither lands in the middle of the other's line,
+the driver's output goes through the kernel as well (owner, 2026-12-27, ABI
+4.4).
+
+**`CONSOLE_WRITE`** (`abi::call::CONSOLE_WRITE`). The caller shows a
+capability for the serial port with the write right. Up to 16 bytes travel in
+registers. Under the console lock the kernel writes what the transmit FIFO
+takes at that moment, without waiting for the port, and says how many it took.
+If a `WRITE` or a line of the log holds that lock, the call waits for neither:
+it takes nothing, and the kernel signals the port's interrupt, as the driver
+bound it, once the lock is free. No user memory is read and the world lock is
+not taken. Serial only: the driver draws the screen itself.
+
+The kernel keeps track of whether the driver's last line is ended. Before a
+line of its own or a `WRITE` it sends, as needed, CAN (which ends an escape
+sequence left open), the plain colours (if one was set, or concealing, and not
+reset since, on this line or an earlier one) and a line's end.
+If anything showed, or a colour was set on the open line, the
+driver's next call writes nothing and says that the line was cut; the
+driver writes the line it kept again (prompt, what was typed, or partial
+output) and goes on. The kernel also signals the port's interrupt when it has
+cut a line, so the driver asks at once, with a call of no bytes, and a prompt
+that the log cut comes back with no key pressed. Lines of the log that follow
+before the driver has asked add no signal.
+
+The driver cuts its output into calls only between characters and escape
+sequences. A line that was about to end is not written again, a line over 512
+bytes is written again only in its last part. After three rewrites with
+nothing new, output that waits behind the line goes without another, so that a
+busy log cannot hold it back; a line with nothing behind it, as a prompt, is
+written again however often it is cut. Where the port takes only part of a call (a PL011 whose FIFO is
+full), a sequence can still be split; the kernel's CAN keeps its own line whole
+and the rewrite restores the program's.
+
+**What a program that holds the port can still do.** It cannot stop the
+kernel's log: each call is at most 16 bytes, the lock is handed out in turn,
+and nothing waits under it. A line never ended costs the kernel one extra line
+end; a sequence never closed is cancelled. But a sequence that is finished
+stays in force in the terminal: a program can hide the cursor, change the
+scrolling region or the screen it draws on, or clear what is there, and the
+kernel does not undo that (only colours and concealing, before a line of its
+own). And the port's
+capability is unchanged: its holder can still write the port's registers
+itself, past all of this. It cannot be narrowed to receiving and interrupts:
+on a PC one I/O port is both the receive and the transmit register and the
+I/O bitmap does not separate reading from writing, and on Arm the registers
+are one page.
+
+A panic or a fatal fault waits for no lock: it sends CAN, the plain colours
+and a line's end, then its message.
 
 ## 3. Protocol
 
@@ -69,6 +117,7 @@ program that holds a console and serves new ones. It is not part of this.
 
 - A capability for a device's registers, mapped into the driver.
 - A capability for a range of I/O ports (x86 serial).
+- Writing the serial port in turn with the kernel (`CONSOLE_WRITE`, above).
 - A capability for an interrupt, delivered as a notification, with the kernel
   routing interrupts on both architectures.
 

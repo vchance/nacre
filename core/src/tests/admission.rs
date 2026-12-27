@@ -41,11 +41,11 @@ fn thread(rig: &mut Rig, p: usize, domain: u64) -> (u64, usize) {
     (slot, t)
 }
 
-fn set(rig: &mut Rig, p: usize, sc: u64, core: u64, budget: u64, period: u64) -> Outcome {
+pub(super) fn set(rig: &mut Rig, p: usize, sc: u64, core: u64, budget: u64, period: u64) -> Outcome {
     rig.call8(p, call::CONTEXT_SET, [sc, 1, core, budget, period, 0, 0, 0])
 }
 
-fn context(rig: &mut Rig, p: usize) -> u64 {
+pub(super) fn context(rig: &mut Rig, p: usize) -> u64 {
     let slot = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
     assert_eq!(set(rig, p, slot, 0, 0, 0), OK);
     slot

@@ -55,6 +55,11 @@ impl<T: Copy, const N: usize> Ring<T, N> {
         items.iter().all(|&item| self.push(item))
     }
 
+    /// The item `index` places after the oldest.
+    pub fn get(&self, index: usize) -> Option<T> {
+        (index < self.len).then(|| self.items[(self.head + index) % N])
+    }
+
     /// The oldest item.
     pub fn peek(&self) -> Option<T> {
         (self.len != 0).then(|| self.items[self.head])
