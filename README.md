@@ -49,8 +49,8 @@ Built, and tested in QEMU; what has also run on real hardware is listed below.
   device reaches only the memory the driver was given.
 - **Drivers as ordinary programs, on x86-64:** virtio disk and network, NVMe,
   Intel's I210 and 82576 network cards, and USB (xHCI controllers, hubs,
-  sticks, a keyboard with the US layout). Disk, network and USB drivers are
-  restarted when they fail.
+  sticks, a keyboard with the US layout, CDC network adapters). Disk, network
+  and USB drivers are restarted when they fail.
 - **Pearl, a file system** with checksums and atomic commits, and the file
   service on top of it (`docs/filesystem.md`).
 - **A network service:** IPv4, DHCP, DNS, TCP and plain HTTP. There is no TLS.
@@ -141,11 +141,15 @@ port is named, as `usb-keyboard=2` (or `2.1`, behind a hub) in
 `EFI/BOOT/NACRE.CFG`; the boot log gives each device's port. `usb=off` there
 leaves USB alone.
 
+The network can be a USB adapter (CDC-ECM or CDC-NCM) instead of a card: name
+its port as `usb-net=3` in the same file. The card is then not used.
+
 Limits:
 
-- It has run only in QEMU. Real hubs, keyboards and network cards are untested.
+- It has run only in QEMU. Real hubs, keyboards, network cards and USB network
+  adapters are untested; NCM adapters have been tried in host tests only.
 - Files need a virtio disk, so on a PC there are none. It has no NVMe driver.
-  The network needs a virtio card, or an Intel I210 or 82576.
+  The network needs a virtio card, an Intel I210 or 82576, or a USB adapter.
 - A stick is only read, and only from the shell. One stick at a time, with one
   FAT32 volume that is not an EFI system partition.
 - `copy` needs the file system, so not on a PC yet. It takes files up to 64 MiB
@@ -310,8 +314,9 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
     usbnic/                `nacre-usbnic`: USB network adapters (docs/design-usb.md,
                            stage U10): CDC-ECM and NCM framing, their
                            notifications and an adapter's start and recovery;
-                           no `unsafe`, so all of it runs on the host. No
-                           kernel uses it yet
+                           no `unsafe`, so all of it runs on the host. The
+                           program is user/src/bin/usbnet.rs, in a kernel built
+                           with the feature full
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring
