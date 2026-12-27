@@ -441,6 +441,16 @@ fn follow_x2apic() {
     }
 }
 
+/// Whether every other core that can be stopped has said it halted: what
+/// `stop_others` waited for, if it came within its time.
+#[cfg(feature = "usb-report")]
+pub fn others_halted() -> bool {
+    let me = core_id();
+    (0..local::count())
+        .filter(|&core| core != me && local::of(core).stoppable.load(SeqCst))
+        .all(|core| local::of(core).stopped.load(SeqCst))
+}
+
 /// An NMI to every other core that can take one, and a short wait for each to
 /// say it has halted (`stop`). For a crash, so nothing here waits without a
 /// limit.

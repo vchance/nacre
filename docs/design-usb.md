@@ -1166,11 +1166,18 @@ only once the file has read back, and runs nothing. The start after that runs th
 removes its records; if its report cannot be saved, they stay, with one more that says so.
 
 What the file cannot say: a freeze, a panic and the power button look alike in it, but for a panic whose first line
-the kernel could still store. It stores one only of a panic on core 0, on that core's ordinary stack, outside a
-firmware call and a record being stored; **every other panic is only on the screen**. Core 0 alone because a panic
-once sent INIT, which restarted it; it sends NMI now, and storing from another core has been neither decided nor
-tried. And the stacks of page faults, of traps from programs, and of double
-faults, NMIs and machine checks (16 and 8 KiB) are too small for a call into it. The stage named is the last one
+the kernel could still store. It stores a panic of any core's, made on that core's ordinary stack, outside a
+firmware call and a record being stored; **every other panic is only on the screen**. The stacks of page faults, of
+traps from programs, and of double faults, NMIs and machine checks (16 and 8 KiB) are too small for a call into the
+firmware.
+
+**A panic on a core other than 0** is stored by that core. The variable services are not tied to one processor: what
+UEFI 2.10 forbids (8.1, "Runtime Services", the table of rules for reentry) is entering one while a call of them is
+under way, and a run's records are already stored from whichever core printed the line. So core 0 is not asked to
+do it: it has been stopped. The reporter sends the NMIs and waits its 10 ms first, as before, and another core than 0
+stores only if every core it stopped has said so. A call under way, or a record half stored, on a core stopped in it,
+is seen (`varstore::in_firmware`, the trace's own flag), and then nothing is called. A call that did not return would
+cost only the halt: the panic is on the screen before it. The stage named is the last one
 **stored**: later ones may be missing, and a freeze in the call that stores one is reported as the stage before. That
 call may enter system management mode, where the firmware's USB code also runs. A freeze before the first record (the
 kernel's own start) leaves nothing, and the next start simply runs.

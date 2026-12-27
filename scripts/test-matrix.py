@@ -3395,7 +3395,8 @@ USB_STOPS = {"claim": "pci 0000:00:03.0: switching off", "driver": "usbr: capabi
              "reset": "usbr: the controller is halted and reset", "start": "usbr: interrupt: ",
              # A panic of the kernel's in place of a freeze.
              "panic": "panic:usbr: port 2: a disk of",
-             # Where the trace takes no panic: on another core, and in a fault.
+             # On another core, which stores it as core 0 does; and in a fault's
+             # handler, where the trace takes none.
              "panic-ap": "panic-ap:usbr: port 2: a disk of", "panic-fault": "panic-fault:usbr: port 2: a disk of", "stick": "usbr: port 2: a disk of"}
 USB_STOP_TARGETS = {what: os.path.join(ROOT, "target", f"usb-report-stop-{what}") for what in USB_STOPS}
 USB_STOP_KERNELS = {what: os.path.join(target, "x86_64-unknown-uefi", "debug", "kernel.efi")
@@ -3970,14 +3971,16 @@ def run_usb_trace(machine, name, log, timeout):
     try:
         if stops:
             panics = what.startswith("panic")
-            stored = what == "panic"
-            last = {"panic": "progress: the panic is stored", "panic-ap": "a test's panic",
+            stored = what in ("panic", "panic-ap")
+            last = {"panic": "progress: the panic is stored", "panic-ap": "progress: the panic is stored",
                     "panic-fault": "unrecoverable fault"}.get(what, USB_STOPPED)
-            # After a panic the kernel is silent, and the machine stays.
+            # After a panic the kernel is silent, and the machine stays: after
+            # one on another core too, which has to stop core 0 without letting
+            # the firmware start again.
             another = what == "panic-ap"
             text = one_boot(last, panics=panics, watch=PANIC_WATCH_S if another else 3 if panics else 0)
             expect(not panics or "kernel panic: " in text, "the panic was not shown")
-            if stored or another:
+            if stored:
                 said = text.split(last, 1)[1]
                 expect(not said.strip(), f"something was printed after the panic: {said.strip()[:200]!r}")
             if panics and not stored:
@@ -10788,7 +10791,7 @@ def main():
                   usb_trace_machine("reset", "stopped after a controller's reset, before it is started"),
                   usb_trace_machine("start", "stopped once a controller is started"),
                   usb_trace_machine("panic", "the kernel panics as a stick is read: the trace holds what it said"),
-                  usb_trace_machine("panic-ap", "another core panics: the trace takes nothing, the firmware is not called"),
+                  usb_trace_machine("panic-ap", "another core panics: the trace holds what it said, too"),
                   usb_trace_machine("panic-fault", "a panic in a fault's handler: the screen alone says it"),
                   usb_trace_machine("stick", "stopped as a stick is read, then a stick that takes no file"),
                   usb_trace_machine("done", "a run that ends leaves no trace"),
