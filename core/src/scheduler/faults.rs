@@ -775,7 +775,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
                 continue;
             }
-            let Some(t) = self.lost_fault() else {
+            let lost = self.lost_fault();
+            #[cfg(all(test, not(loom)))]
+            self.check_lost(lost);
+            let Some(t) = lost else {
                 return;
             };
             s.cancel(t, None, Filter::Any, &How::Quiet);

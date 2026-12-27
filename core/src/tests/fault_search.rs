@@ -43,6 +43,31 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
+    /// Panics unless `lost`, what `lost_fault` chose, is the thread the old
+    /// `settle` would have cancelled: which one goes first is part of the
+    /// decision.
+    pub(super) fn check_lost(&self, lost: Option<usize>) {
+        assert_eq!(lost, self.old_lost(), "the thread to cancel");
+    }
+
+    fn old_lost(&self) -> Option<usize> {
+        let s = self.s;
+        let queued = |t: usize| {
+            if s.thread(t).dying {
+                return None;
+            }
+            s.threads.wait(t).filter(|wait| wait.on == Queued::Senders)
+        };
+        let doubtful = bits(s.faulted.load(Relaxed)).any(|t| {
+            queued(t).is_some_and(|wait| !self.old_answerable(wait.slot, Kind::Endpoint, 0))
+        });
+        if !doubtful {
+            return None;
+        }
+        let good = self.old_hopeful();
+        bits(s.faulted.load(Relaxed) & !good).find(|&t| queued(t).is_some())
+    }
+
     fn old_hopeful(&self) -> u64 {
         let s = self.s;
         let mut good = 0;
@@ -182,6 +207,7 @@ fn fabricate(threads: &[ThreadState], held: &[Held]) -> Rig {
 fn compare(rig: &Rig, asked: &[u16]) {
     let mut lock = rig.scheduler.lock_slow(None);
     let locked = lock.view();
+    locked.check_lost(locked.lost_fault());
     for &slot in asked {
         // `search` itself compares, and here the answers are compared again,
         // so that the test does not rest on that call staying there.
