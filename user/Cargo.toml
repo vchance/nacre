@@ -43,7 +43,7 @@ nvme-write = ["nacre-nvme/write"]
 # window once (docs/design-nvme.md section 15). Never in the stick that serves.
 nvme-zero = ["nvme-write"]
 # Test only (docs/design-net-supervisor.md section 7): `net` and `vnet` fault
-# when a reserved name is looked up. The kernel's `shell-net-crash` turns it on.
+# when a reserved name is looked up. The kernel's `full-crash` turns it on.
 net-crash-test = ["nacre-supervise/crash-names"]
 # Test only (docs/design-usb.md U6): `xhci` and `usbdisk` hang, or take the
 # controller for one that does not halt, when the root task asks. The kernel's

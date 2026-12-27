@@ -4,7 +4,8 @@ Status: built. The third of the features approved on 2026-12-24.
 
 ## 1. What it does
 
-A kernel built with `shell-files` (x86-64) starts the console, the virtio-blk
+The kernel `full` (x86-64, `cargo x86-full`; the former `shell-files`,
+`docs/design-one-kernel.md` 8.1) starts the console, the virtio-blk
 driver, the storage manager, the file service on the data partition, and the
 shell. The shell has four commands more:
 
@@ -66,7 +67,7 @@ would need a stick that writes to its drive, which is a decision of its own.
 
 - Host (`console/tests/shell.rs`): parsing, escaping, a system with and without
   files.
-- QEMU (`x86-virtio-blk-shell`): a session that writes, replaces, shows, lists and
+- QEMU (`x86-full-shell-files`): a session that writes, replaces, shows, lists and
   removes files; QEMU is killed as soon as the
   last `write` is answered. Two more boots read what is there and what is not.
   This shows that the writes had left the guest, not that the drive was told to
@@ -78,7 +79,7 @@ would need a stick that writes to its drive, which is a decision of its own.
   prompt must not wait for a timeout.
 
 That Ctrl-C stops a long `show` is tested where there is a long file
-(`x86-virtio-blk-shell-net`, `docs/design-shell-net.md`).
+(`x86-full-shell-net`, `docs/design-shell-net.md`).
 
 A command that waits for the service cannot be stopped until the service answers
 or the supervisor gives it up: a request that was sent may still be done, and the
