@@ -45,6 +45,10 @@ mod ev {
     pub const DRIVER_READY: u64 = 32;
     /// A traced driver is in the middle of an armed request.
     pub const DRIVER_INFLIGHT: u64 = 64;
+    /// Test build only (`usb-crash-test`): the file service asks for the
+    /// driver to be ended.
+    #[cfg(feature = "usb-crash-test")]
+    pub const END_DRIVER: u64 = 128;
 }
 
 /// How long the root waits for a traced driver to be in the middle of a request
@@ -266,6 +270,8 @@ fn start_files_instance(
         give(driver_node, 2, SEND | GRANT, 0),
         give(range, 3, READ, 0),
         give(events, wiring::SERVING, SIGNAL, ev::SERVING),
+        #[cfg(feature = "usb-crash-test")]
+        give(events, wiring::END_DRIVER, SIGNAL, ev::END_DRIVER),
     ];
     let ungrouped = !kills::parse_files_group(test_options(boot)).unwrap_or(true);
     let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance) | if ungrouped { wiring::UNGROUPED } else { 0 };
@@ -624,6 +630,11 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
                 println!("root: ended the file service, as the test asked");
             }
         }
+        #[cfg(feature = "usb-crash-test")]
+        if bits & ev::END_DRIVER != 0 && let Some(running) = &st.driver {
+            let _ = domain_end(running.domain);
+            println!("root: ended the storage driver, as the test asks");
+        }
         let driver_dead = st.driver.as_ref().is_some_and(|d| ended(d.domain));
         let files_dead = st.files.as_ref().is_some_and(|f| ended(f.domain));
         if driver_dead {
@@ -633,6 +644,11 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
         } else if files_dead && !files_died(st, &mut policy, &mut restarts, &mut given_up) {
             // The driver has ended since: it is the cause, and the cascade is its.
             driver_died(st, &mut policy, &mut restarts, &mut driver_restarts, &mut given_up);
+        }
+        // The matrix compares these from one restart to the next.
+        #[cfg(feature = "usb-crash-test")]
+        if driver_dead || files_dead {
+            println!("root: {} slots are free after the restart", user::slots::free());
         }
         if bits & ev::CLIENT_ENDED != 0 {
             break;

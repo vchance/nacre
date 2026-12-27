@@ -92,7 +92,7 @@ PS/2 keyboard do.
 | `xhci` | As today: its class drivers end, all start again; after the limit USB is off until the next boot | Disk, network, shell: untouched. Serial and PS/2 still type |
 | USB given up, or none | `usbroot` ends and the stick endpoint closes: the shell says that USB is off | Untouched |
 | `usbroot` itself | What it started runs on, and nothing starts it again, as with `netroot` (`docs/design-shell-net.md` 2). An unplugged stick is not followed by the next | Untouched |
-| `block`, `files`, `net`, driver | As today. A copy ends with "the file system was restarted" | USB untouched |
+| `block`, `files`, `net`, driver | As today. A copy that the file service's end cuts ends with "the file system was restarted; try again"; one whose pool was opened again, with "the file system failed and was opened again; nothing was changed", as the driver's end and a failure of the disk are not told apart | USB untouched |
 
 ## 3. Reading a stick
 
@@ -473,6 +473,17 @@ function off as the run of 10.6 did.
 the lowest number of free ones, and a boot line holds it. The start of `usbroot`
 moves code that the USB test kernels share, so their lines are run again.
 
+**Built for stage 5, the fault test.** `x86-full-faults` boots `full-crash` once and goes
+three rounds (`x86-full-usbnet-faults` the same over a USB network adapter) in which the file service, the storage driver, `net` or `vnet`, `usbkbd`,
+`usbread`, `usbdisk` and `xhci` end or hang while files are fetched or copied from the stick, two
+or three of them under one file, and the stick is pulled and put back. Each file is read back on the host,
+and the free places of the supervisors and of `files` are the same after every round. Two
+words make ends that had none, in `full-crash` alone (`files.rs`): a write that begins
+`END.FS!` ends the file service, one that begins `END.DRV!` has the root task end the
+storage driver. A write that meets the driver's end is not run again (`docs/restart-w2.md`);
+the shell says that the file system failed and was opened again when the request committed nothing,
+and that the change may or may not be on the disk when that cannot be known. Kernel memory is not compared: no call says how much is free.
+
 **Built in stage 3.** As the row says, with these differences. The USB supervisor is a
 domain named `usbroot`; its image is the one `netroot` has. The keyboard's two boots of
 `shell-usb` are on `full` and `full-crash`; `x86-usb-root-ends` (the options word
@@ -550,6 +561,10 @@ which ends every session.
 on the function is counted against each device a session was bound to, the keyboard, the stick and the adapter
 alike, since nothing says whose transfer faulted. So three such ends turn off all of their ports, healthy ones
 among them. Relaxing this would loosen a security rule and is the owner's to decide; it is kept.
+
+**Known limit: a `usbnet` that answers `ATTACH` wrongly ends the network for that boot.** A compromised
+one can do so in a way that is counted against `net`, so `net` is given up on in its place and the port is
+not turned off. It is a matter of availability, not of confinement: `usbnet` gets nothing by it.
 
 ### 10.4 Room
 

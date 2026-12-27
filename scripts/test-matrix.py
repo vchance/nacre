@@ -3037,6 +3037,7 @@ def said_in(text, said):
 
 
 def self_test():
+    """Checks of this script's own checks, with no machine. Raises."""
     for text, said in (("the stick is gone", "root: starthe stick is gotneing it again"),
                        ("the stick is gone", "root: usb: xhthe stick is gocnei ended; start\ning > it again"),
                        ("there is no stick", "there is [kernel] usbread ended\nno stick")):
@@ -3049,7 +3050,6 @@ def self_test():
             ("there is no stick", "usbread: the stick's driver ended: there is no USB"),
             ("copied 28 bytes", "copied 5242880 bytes\n")):
         assert not said_in(text, said), (text, said)
-    """Checks of this script's own checks, with no machine. Raises."""
     def missing(*steps):
         lives, text, start = UsbLives(), "", time.monotonic() - 1000
         for at, add in steps:
@@ -3071,10 +3071,37 @@ def self_test():
     # No start or one, as when the version's line is reworded: not a pass.
     assert missing() != []
     assert missing((0, version), (10, both)) != []
+    # A part's line and the shell's answer in one, its prompt cut off the line's
+    # end: no prompt of the command's own is there to wait for, and `idle` gets
+    # one of its own.
+    cut = ["usbnet: TEST BUILD: crasthhere is no such name-vnet-3\n.t> est was asked for\n"
+           "usbnet: TEST BUILD: faulting now\n"]
+    assert "\n> " not in cut[0] and said_in("there is no such name", cut[0])
+
+    def at_once(ready, what):
+        deadline = time.monotonic() + 5
+        while not ready():
+            assert time.monotonic() < deadline, what
+
+    entered = []
+    idle(lambda: cut[0], at_once, lambda line: (entered.append(line), cut.__setitem__(0, cut[0] + "\n> ")), 0.01)
+    assert entered == ["\r"] and cut[0].endswith("\n> ")
+    # One whose prompt did come is left alone.
+    prompt_after(lambda: cut[0], at_once, entered.append, 0, "lookup")
+    assert entered == ["\r"]
+    # A round with no line of its own takes none of an earlier one.
+    assert newest(["13", "13"], 1) == ("13", 2) and newest(["13", "13"], 2) == (None, 2)
+    # An end of a part that was to end, twice, is one too many, but for
+    # `usbnet`'s.
+    none, once, twice = ({"files": n, "vnet": n} for n in (0, 1, 2))
+    assert ended_wrongly(none, once, ("files", "vnet"), False) == []
+    assert ended_wrongly(none, twice, ("files", "vnet"), False) == ["files", "vnet"]
+    assert ended_wrongly(none, twice, ("files", "vnet"), True) == ["files"]
+    assert ended_wrongly(none, once, ("files",), True) == ["vnet"]
     # Lines cut by what the shell printed, as they came from real boots.
-    gone, idle, demo = r"root: usb: port 6 device \d+: gone$", r"xhci idle: .*$", r"\[kernel\] demo exited, .*$"
+    gone, asleep, demo = r"root: usb: port 6 device \d+: gone$", r"xhci idle: .*$", r"\[kernel\] demo exited, .*$"
     assert len(lines_found(gone, "r> oot: usb: port 6 device 1: gone\nroot: usb: port 6 device 7: gone\n")) == 2
-    assert len(lines_found(idle, "root: usb: 2 devices; xhci idnacre shell; type help\nle: wo> ke 30 times\n")) == 1
+    assert len(lines_found(asleep, "root: usb: 2 devices; xhci idnacre shell; type help\nle: wo> ke 30 times\n")) == 1
     assert len(lines_found(demo, "demo: you typed: x[k\nernel] demo exited, preempted 0 times\n")) == 1
     fault = r"usbnet: TEST BUILD: faulting now"
     assert len(lines_found(fault, "there is no such nameus\nbne> t: TEST BUILD: faulting now\n" + fault + "\n")) == 2
@@ -6081,7 +6108,7 @@ def run_full_stick(machine, name, log, timeout):
     return text, problems
 
 
-def settled(output, wait):
+def settled(output, wait, quiet_s=3.5):
     """Waits until nothing has been said for 3.5 s: a restart is then through
     with its lines, and what is typed or looked for next is not mixed into
     them. The kernel and the shell write to the one port byte by byte, so that
@@ -6093,9 +6120,56 @@ def settled(output, wait):
         now = len(output())
         if now != said:
             said, since = now, time.monotonic()
-        return time.monotonic() - since >= 3.5
+        return time.monotonic() - since >= quiet_s
 
-    wait(quiet, "3.5 s of quiet")
+    wait(quiet, f"{quiet_s} s of quiet")
+
+
+def idle(output, wait, serial, quiet_s=3.5):
+    """The one way to wait for the end of a command that made a part say
+    something while the shell answered: its prompt may be cut anywhere, so it
+    is not waited for. Waits for the lines to be over, presses Enter, and waits
+    for the prompt that is then the last of all; again, if a late line has come
+    after it. A caller waits for the part's lines, or the restart, first."""
+    settled(output, wait, quiet_s)
+    serial("\r")
+    said, since = -1, 0.0
+
+    def ready():
+        nonlocal said, since
+        now = output()
+        if len(now) != said:
+            said, since = len(now), time.monotonic()
+        if time.monotonic() - since < quiet_s:
+            return False
+        if now.endswith("> "):
+            return True
+        # A lease, say, that was asked for again a while after the restart.
+        serial("\r")
+        since = time.monotonic()
+        return False
+
+    wait(ready, "a prompt after all was said")
+
+
+def prompt_after(output, wait, serial, mark, line, prompt="\n> "):
+    """Waits for the prompt after `line`, entered at `mark`. A part's line may
+    cut it, so that it never comes as it is: after 5 s of quiet without it,
+    `idle` gets another."""
+    said, since = -1, 0.0
+
+    def ready():
+        nonlocal said, since
+        now = output()
+        if prompt in now[mark:]:
+            return True
+        if len(now) != said:
+            said, since = len(now), time.monotonic()
+        return time.monotonic() - since >= 5
+
+    wait(ready, f"the end of '{line}'")
+    if prompt not in output()[mark:]:
+        idle(output, wait, serial)
 
 
 def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
@@ -6187,7 +6261,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 mark = len(output())
                 (type_text if typed else serial)(line + ("\n" if typed else "\r"))
                 # The next prompt; a line of the kernel's may follow it.
-                wait(lambda: "\n> " in output()[mark:], f"the end of '{line}'")
+                prompt_after(output, wait, serial, mark, line)
                 said = output()[mark:]
                 missing = [e for e in expected if e not in said]
                 if missing:
@@ -6252,12 +6326,15 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 for folder, said in (("CRASH.ME", r"usbread: ending, as the test asks$"),
                                      ("KILL.DSK", r"root: usb: ending usbdisk, as the test asks$")):
                     before = counts[1]
-                    answered(f"stick {folder}", ["the stick is gone"])
+                    mark = len(output())
+                    serial(f"stick {folder}\r")
                     until(said)
                     counts[1] = before + 1
                     until(served.format(1), counts[1])
                     until(WORKING_AGAIN, counts[1] - 1)
-                    time.sleep(3.5)
+                    idle(output, wait, serial)
+                    if not said_in("the stick is gone", output()[mark:]):
+                        raise OSError(f"'stick {folder}' did not say that the stick is gone")
                     answered("stick docs", ["  NOTE.TXT  7 bytes", "  DEEP/"])
                     keyboard_types()
                 until(r"root: usb: port 1: usbread ended$")
@@ -6334,12 +6411,12 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 monitor.command("device_del slow")
                 ends = ("the stick is gone", "the stick failed", "there is no stick",
                         "the stick was changed or its reader restarted")
-                wait(lambda: any(e in output()[mark:] for e in ends) and "\n> " in output()[mark:],
-                     "the end of a listing whose stick was pulled")
+                until(r"root: usbdisk: ended with the stick gone$", 5)
+                idle(output, wait, serial)
+                if not any(said_in(e, output()[mark:]) for e in ends):
+                    raise OSError(f"a listing whose stick was pulled did not end with one of {ends}")
                 if "the list is cut" in output()[mark:]:
                     problems.append("the stick was not pulled in the middle")
-                until(r"root: usbdisk: ended with the stick gone$", 5)
-                time.sleep(2)
                 answered("stick", ["there is no stick"])
                 keyboard_types()
                 # Behind a hub: served like any other, one at a time, and
@@ -6750,7 +6827,7 @@ def run_full_copy(machine, name, log, timeout):
                 printed holds each of `expected`."""
                 mark = len(output())
                 (type_text if typed else serial)(line + ("\n" if typed else "\r"))
-                wait(lambda: "\n> " in output()[mark:], f"the end of '{line}'")
+                prompt_after(output, wait, serial, mark, line)
                 said = output()[mark:]
                 missing = [e for e in expected if not said_in(e, said)]
                 if missing:
@@ -6795,7 +6872,13 @@ def run_full_copy(machine, name, log, timeout):
             def keep():
                 """A file that a copy which fails is to leave as it is, and no
                 part beside it."""
-                answered("show keep.bin", ["keep me"])
+                # Read again where the file service's timing lines cut it.
+                for _ in range(2):
+                    with contextlib.suppress(OSError):
+                        answered("show keep.bin", ["keep me"])
+                        break
+                else:
+                    answered("show keep.bin", ["keep me"])
                 said = answered("files", ["keep.bin"])
                 if ".incoming" in said:
                     raise OSError(f"a part was left: {said[-600:]!r}")
@@ -6806,27 +6889,10 @@ def run_full_copy(machine, name, log, timeout):
                 wanted[target] = data
                 return said
 
-            def idle():
-                """Waits for the lines of a restart to be over, presses Enter
-                once, and waits for the prompt that is then the last of all:
-                the one before may be cut by those lines."""
-                settled(output, wait)
-                serial("\r")
-                quiet = [0, time.monotonic()]
-
-                def ready():
-                    now = output()
-                    if len(now) != quiet[0]:
-                        quiet[0], quiet[1] = len(now), time.monotonic()
-                    return now.endswith("> ") and time.monotonic() - quiet[1] > 3.5
-
-                wait(ready, "a prompt after all was said")
-
             def stopped(line, ends=(), meanwhile=None, restart=None):
-                """Enters a `copy` that is to fail: with one of `ends`, or by
-                the restart that `restart` waits for, when what the shell says
-                of it may be cut anywhere. `meanwhile` is done once it has said
-                how far it is."""
+                """Enters a `copy` that is to fail, with one of `ends`: by
+                itself, or by the restart that `restart` waits for. `meanwhile`
+                is done once it has said how far it is."""
                 mark = len(output())
                 began = time.monotonic()
                 serial(line + "\r")
@@ -6837,10 +6903,12 @@ def run_full_copy(machine, name, log, timeout):
                     restart()
                 else:
                     wait(lambda: any(said_in(e, output()[mark:]) for e in ends), f"'{line}' to end with one of {ends}")
-                idle()
+                idle(output, wait, serial)
                 said = output()[mark:]
                 if said_in("copied ", said):
                     raise OSError(f"'{line}' finished: {said[-600:]!r}")
+                if not any(said_in(e, said) for e in ends):
+                    raise OSError(f"'{line}' did not end with one of {ends}: {said[-600:]!r}")
                 # The shell says how far it is once in two seconds at most.
                 reached = [int(n) for n in re.findall(r"^  (\d+) of \d+ KiB$", said, re.MULTILINE)]
                 most = int((time.monotonic() - began) / 2) + 1
@@ -6855,6 +6923,10 @@ def run_full_copy(machine, name, log, timeout):
             wanted["keep.bin"] = b"keep me\n"
             gone = ("the stick is gone", "the stick failed", "there is no stick",
                     "the stick was changed or its reader restarted")
+            # Nothing of the copy took the old file's place, and the shell knows.
+            renewed = ("the file system was restarted; try again",)
+            # The disk's driver ends and the file service lives on.
+            reopened = ("the file system failed and was opened again; nothing was changed",)
             if crash:
                 now_served()
                 keyboard = 1
@@ -6875,7 +6947,7 @@ def run_full_copy(machine, name, log, timeout):
                             failures += 1
                             now_served(failures)
 
-                    stopped(f"copy {file} keep.bin", restart=restarted_after)
+                    stopped(f"copy {file} keep.bin", gone if served_again else renewed, restart=restarted_after)
                     keep()
                     copied("SMALL.TXT", f"after-{file[4:].lower()}", COPY_SMALL)
                     keyboard_types()
@@ -6885,7 +6957,8 @@ def run_full_copy(machine, name, log, timeout):
                 # The last is at the commit that gives the name.
                 lines.insert(-1, f"fetch http://10.0.2.2:{web.port}/ends-disk keep.bin")
                 for instance, line in enumerate(lines, 1):
-                    stopped(line, restart=lambda: until(rf"root: driver restarted \(instance {instance}\)"))
+                    stopped(line, reopened,
+                            restart=lambda: until(rf"root: driver restarted \(instance {instance}\)"))
                     keep()
                     copied("SMALL.TXT", f"after-disk-{instance}", COPY_SMALL)
                 keyboard_types()
@@ -6895,8 +6968,8 @@ def run_full_copy(machine, name, log, timeout):
                 plug("main")
                 # Typed while a fetch runs: the copy waits for its turn.
                 serial(f"fetch http://10.0.2.2:{web.port}/one fetched.bin\rcopy SMALL.TXT after-fetch\r")
-                seen(f"fetched {len(fetched)} bytes")
-                seen(f"copied {len(COPY_SMALL)} bytes")
+                until(r"net: session \d+ closed$")
+                idle(output, wait, serial)
                 wanted.update({"fetched.bin": fetched, "after-fetch": COPY_SMALL})
                 time.sleep(2)
                 copied("SMALL.TXT", "small", COPY_SMALL)
@@ -7035,6 +7108,8 @@ class UsbnetBoot:
         ] + devices
         self.at = f"http://10.0.2.2:{web.port}"
         self.types = 0
+        # Where what the command started last printed begins.
+        self.mark = 0
 
     def __enter__(self):
         self.out, self.sockets = open(self.log, "wb"), tempfile.TemporaryDirectory()
@@ -7091,7 +7166,7 @@ class UsbnetBoot:
 
     def ends(self, line, expected=()):
         # The prompt may follow a part of another program's line.
-        self.wait(lambda: "> " in self.output()[self.mark:], f"the end of '{line}'")
+        prompt_after(self.output, self.wait, self.serial, self.mark, line, "> ")
         said = self.output()[self.mark:]
         if missing := [e for e in expected if e not in said]:
             raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
@@ -7100,6 +7175,16 @@ class UsbnetBoot:
     def answered(self, line, expected=()):
         self.start(line)
         return self.ends(line, expected)
+
+    def idle(self, expected=()):
+        """The end of the command started last, under which a part spoke
+        (`idle`): what was printed since it was entered holds each of
+        `expected`."""
+        idle(self.output, self.wait, self.serial)
+        said = self.output()[self.mark:]
+        if missing := [e for e in expected if not said_in(e, said)]:
+            raise OSError(f"the command did not say {missing}: {said[-600:]!r}")
+        return said
 
     def again(self, pattern, count=1):
         """Waits for a restart's last line, and until what the idle controller
@@ -7131,8 +7216,10 @@ class UsbnetBoot:
         self.wait(lambda: self.web.sent[0] >= sent + 3, "the slow file under way")
 
     def fault(self, who, seconds=0):
-        """Has `net`, or with `vnet` the adapter's driver, fault."""
-        self.answered(f"lookup crash-{who}-{seconds}.test", ["there is no such name"])
+        """Has `net`, or with `vnet` the adapter's driver, fault. The shell's
+        answer is not waited for: it comes among the part's lines, and what is
+        entered next waits for its turn."""
+        self.start(f"lookup crash-{who}-{seconds}.test")
 
     def command_of(self, line):
         said = self.monitor.command(line)
@@ -7243,8 +7330,8 @@ def usbnet_pull(boot, run):
                 b.under_way("cut")
             b.next(USBNET_GONE, lambda: b.command_of("device_del " + last))
             if n == 1:
-                said = b.ends("fetch of the slow file")
-                if "fetched" in said:
+                said = b.idle()
+                if said_in("fetched ", said):
                     raise OSError("a fetch ended well with its adapter pulled")
             time.sleep(2)
             last = f"a{n}"
@@ -7263,24 +7350,34 @@ def usbnet_pull(boot, run):
     return {"one": "one", "again6": "one", "other": "one"}
 
 
+# What a part fails before its supervisor gives up on it: five restarts
+# (`nacre_supervise::MAX_RESTARTS`) and the failure after them.
+GIVES_UP_AT = 6
+
+
 def kill_until_off(b):
     """Has the adapter's driver fault, each time once it serves again, until the
-    port is turned off."""
+    port is turned off: at its `GIVES_UP_AT`th failure of the boot, and no
+    earlier."""
     for _ in range(8):
         if b.count(USBNET_OFF):
             break
         faults, ups = b.count(r"usbnet: TEST BUILD: faulting now"), b.count(USBNET_UP)
-        b.serial("lookup crash-vnet-0.test\r")
+        # Two seconds on, so that the shell's answer is over when `usbnet`
+        # speaks and does not cut the line that is counted.
+        b.serial("lookup crash-vnet-2.test\r")
         b.wait(lambda: b.count(r"usbnet: TEST BUILD: faulting now") > faults, "usbnet's end")
         b.wait(lambda: b.count(USBNET_UP) > ups or b.count(USBNET_OFF), "the network again, or the port off")
         time.sleep(3.5)
     b.until(USBNET_OFF)
+    b.idle()
+    if (faults := b.count(r"usbnet: TEST BUILD: faulting now")) != GIVES_UP_AT:
+        raise OSError(f"the adapter's port was turned off after {faults} failures, not {GIVES_UP_AT}")
 
 
 def usbnet_kill(boot, run):
     served = r"root: usb: port 1: the stick is served"
     typing = r"root: usb: (typing|working) again \d+ ms"
-    netroot = r"root: netroot has \d+ slots free"
     with run("", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
         b.up()
         b.again(served)
@@ -7288,35 +7385,42 @@ def usbnet_kill(boot, run):
         # One of the three at a time: the other two go on.
         before = b.ends_of()
         ups = b.count(USBNET_UP)
-        b.fault("vnet", 0)
+        b.fault("vnet", 2)
         b.again(USBNET_UP, ups + 1)
+        b.idle()
         b.alone("adapter", before)
         before = b.ends_of()
         b.monitor.command("sendkey shift-f12 500")
         b.again(typing)
         b.alone("keyboard", before)
         before = b.ends_of()
-        b.answered("stick CRASH.ME", ["the stick is gone"])
+        b.start("stick CRASH.ME")
+        b.until(r"usbread: ending, as the test asks")
         b.again(served, 2)
+        b.idle(["the stick is gone"])
         b.alone("stick", before)
         b.fetch("one", "after-the-three")
         b.keyboard_types()
         b.answered("stick", STICK_LISTING)
         # The adapter's driver, under a fetch.
         ups = b.count(USBNET_UP)
+        faults = b.count(r"usbnet: TEST BUILD: faulting now")
         b.fault("vnet", 3)
         b.under_way("a")
-        b.until(r"usbnet: TEST BUILD: faulting now")
-        b.ends("fetch of the slow file")
+        b.until(r"usbnet: TEST BUILD: faulting now", faults + 1)
         b.again(USBNET_UP, ups + 1)
+        b.idle()
         b.fetch("one", "after-usbnet")
         # `net`.
-        starts = b.count(netroot)
+        # The new `net`'s lease, not the root task's count of places: what the
+        # shell says of the fetch cuts that line in more than one place.
+        leases = b.count(r"net: lease ")
+        faults = b.count(r"(?<![a-z])net: TEST BUILD: faulting now")
         b.fault("net", 3)
         b.under_way("b")
-        b.until(r"net: TEST BUILD: faulting now")
-        b.ends("fetch of the slow file")
-        b.again(netroot, starts + 1)
+        b.until(r"(?<![a-z])net: TEST BUILD: faulting now", faults + 1)
+        b.again(r"net: lease ", leases + 1)
+        b.idle()
         b.fetch("one", "after-net")
         # `xhci`, hung by a key of the keyboard's.
         typed, ups, serves = b.count(typing), b.count(USBNET_UP), b.count(served)
@@ -7325,19 +7429,19 @@ def usbnet_kill(boot, run):
         # The keys of the held `j` fall into lines, `xhci`'s own among them:
         # what the root task says of it is waited for instead.
         b.until(r"root: usb: xhci stopped answering; starting it again")
-        b.ends("fetch of the slow file")
         b.until(typing, typed + 1)
         b.until(served, serves + 1)
         b.again(USBNET_UP, ups + 1)
-        # The keys typed with `j` held are still in the line.
-        b.answered("")
+        # The keys typed with `j` held are still in the line: `idle`'s Enter
+        # takes them.
+        b.idle()
         b.fetch("one", "after-xhci")
         # The adapter's driver until its port is off: the others stay.
         before = b.ends_of()
         kill_until_off(b)
         time.sleep(3.5)
         b.alone("adapter", before)
-        b.answered("ping 10.0.2.2")
+        b.answered("ping 10.0.2.2", ["the network cable is out"])
         b.answered("stick", STICK_LISTING)
         b.keyboard_types()
     return {"one": "one", "after-the-three": "one", "after-usbnet": "one", "after-net": "one", "after-xhci": "one"}
@@ -7390,9 +7494,7 @@ def usbnet_ends(boot, run):
         b.fetch("one")
         b.next(USBNET_GONE, lambda: b.monitor.command("sendkey f6 100"))
         time.sleep(3.5)
-        b.answered("ping 10.0.2.2")
-        if b.count("4 of 4 answered"):
-            raise OSError("a ping was answered with no xhci")
+        b.answered("ping 10.0.2.2", ["the network cable is out"])
     with run("netroot", USBNET_OPTIONS + b"netroot-ends\n", KBD + USBNET + usb_stick(boot, 1)) as b:
         b.up()
         b.until(r"root: the network's supervisor ends, as the boot options ask$")
@@ -7421,12 +7523,12 @@ def usbnet_ends(boot, run):
                 break
             time.sleep(3.5)
             if n == 3:
-                b.ends("fetch of the slow file")
+                b.idle()
                 time.sleep(5)
                 b.fetch("one", "between")
         b.until(r"root: no USB from here on$")
         b.again(USBNET_GONE)
-        b.answered("ping 10.0.2.2")
+        b.answered("ping 10.0.2.2", ["the network cable is out"])
     return {}
 
 
@@ -7495,6 +7597,24 @@ def usbnet_macs(boot, run):
 
 
 def usbnet_off(boot, run):
+    with run("givenup", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
+        b.up()
+        b.until(r"root: usb: port 1: the stick is served")
+        for n in range(8):
+            if b.count(r"root: net given up"):
+                break
+            faults = b.count(r"net: TEST BUILD: faulting now$")
+            b.serial("lookup crash-net-2.test\r")
+            b.wait(lambda: b.count(r"net: TEST BUILD: faulting now$") > faults, "net's end")
+            time.sleep(4)
+        b.until(r"root: net given up")
+        b.idle()
+        if (faults := b.count(r"net: TEST BUILD: faulting now$")) != GIVES_UP_AT:
+            raise OSError(f"net was given up on after {faults} failures, not {GIVES_UP_AT}")
+        time.sleep(3)
+        b.answered("ping 10.0.2.2", ["the network is gone"])
+        b.answered("stick", STICK_LISTING)
+        b.keyboard_types()
     with run("port", USBNET_OPTIONS, KBD + USBNET) as b:
         b.up()
         kill_until_off(b)
@@ -7506,22 +7626,7 @@ def usbnet_off(boot, run):
         time.sleep(5)
         b.fetch("one")
         b.keyboard_types()
-    with run("givenup", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
-        b.up()
-        b.until(r"root: usb: port 1: the stick is served")
-        for n in range(8):
-            if b.count(r"root: net given up"):
-                break
-            faults = b.count(r"net: TEST BUILD: faulting now$")
-            b.serial("lookup crash-net-0.test\r")
-            b.wait(lambda: b.count(r"net: TEST BUILD: faulting now$") > faults, "net's end")
-            time.sleep(4)
-        b.until(r"root: net given up")
-        time.sleep(3)
-        b.answered("ping 10.0.2.2", ["the network is gone"])
-        b.answered("stick", STICK_LISTING)
-        b.keyboard_types()
-    return {}
+    return {"one": "one"}
 
 
 def usbnet_said(boot, run):
@@ -7604,6 +7709,540 @@ def run_full_usbnet(machine, name, log, timeout):
     return text, problems
 
 
+# The fault test of the joined `full` (docs/design-one-kernel.md): rounds in one
+# boot of `full-crash`, each ending the file service, the storage driver, a
+# network program and the USB programs while files come in. A file whose
+# content begins so ends what it names, as it is written (`files.rs`).
+END_FS, END_DRIVER = b"END.FS!\n", b"END.DRV!\n"
+# What the fault test copies whole: one small, one that takes about three
+# seconds at the stick's pace, one that takes ten.
+FAULT_COPIES = {"SMALL.TXT": b"a small file of one cluster\n", "MID.BIN": random.Random(15).randbytes(3 << 20),
+                "BIG.BIN": random.Random(16).randbytes(10 << 20)}
+# Fewer than any of the programs' supervisors gives up at.
+FAULT_ROUNDS = 3
+# The line each part's end leaves, by part. After a fault these may grow for
+# what it was meant to hit and for nothing else: a part that is ended or
+# restarted beside it answers again, and only its line shows it.
+FAULT_PARTS = {
+    "files": r"root: files restarted \(",
+    "driver": r"root: the storage driver \(instance \d+\) ended",
+    "net": r"root: net restarted",
+    "vnet": r"root: vnet restarted",
+    "usbkbd": r"root: usb: port 6: the keyboard's driver (?:ended|stopped answering)",
+    "usbread": r"root: usb: port 1: usbread (?:ended|did not)",
+    "usbdisk": r"root: usb: port 1: the stick's driver (?:ended|stopped answering)",
+    "xhci": r"root: usb: xhci .*; starting it again",
+    "off": r"turned off|given up|is off until",
+}
+# With the USB adapter in the card's place, `usbnet` is what `vnet` is, and no
+# line of the root task's says that `net` ended: the kernel's does.
+FAULT_PARTS_USBNET = dict(FAULT_PARTS, **{
+    "net": r"\[kernel\] net (?:killed|exited|ended)|net did not attach to the new usbnet",
+    "vnet": r"root: usbnet (?:ended|stopped answering|did not)",
+})
+
+
+def ended_wrongly(before, now, parts, usbnet):
+    """The parts, of counts of end lines, that ended though not of `parts`, or
+    more than once for it. `usbnet`'s one fault can end two of it: its port is
+    then listed anew, and takes with it the one that was just offered."""
+    most = {"vnet": 2} if usbnet else {}
+    return sorted(part for part in now if now[part] - before[part] > (most.get(part, 1) if part in parts else 0))
+
+
+def newest(lines, counted):
+    """The last of `lines` if there are more than `counted` of them, so that an
+    earlier round's is not taken for this one's, and the count to go on from."""
+    return (lines[-1] if len(lines) > counted else None), len(lines)
+
+
+class Boot:
+    """A QEMU with its serial port and monitor, typed at."""
+
+    def __init__(self, process, monitor, log, deadline, parts):
+        self.process, self.monitor, self.log, self.deadline = process, monitor, log, deadline
+        self.parts = parts
+
+    def output(self):
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(self.log))
+
+    def whole(self):
+        text = self.output()
+        return text[:text.rfind("\n") + 1]
+
+    def wait(self, ready, what):
+        while True:
+            found = ready()
+            if found:
+                return found
+            stop = PANIC.search(self.output()) or re.search(r"(root|xhci|usbkbd|usbread|shell|console|files): WRONG.*$",
+                                                            self.whole(), re.MULTILINE)
+            if stop or self.process.poll() is not None or time.monotonic() > self.deadline:
+                raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+            time.sleep(0.05)
+
+    def lines(self, pattern):
+        return lines_found(pattern, self.whole())
+
+    def until(self, pattern, count=1):
+        return self.wait(lambda: len(self.lines(pattern)) >= count and self.lines(pattern), f"'{pattern}' times {count}")
+
+    def serial(self, text):
+        self.process.stdin.write(text.encode())
+        self.process.stdin.flush()
+
+    def start(self, line):
+        """Enters `line`; `ended` waits for its prompt."""
+        mark = len(self.output())
+        self.serial(line + "\r")
+        return line, mark
+
+    def counts(self):
+        return {part: len(self.lines(pattern)) for part, pattern in self.parts.items()}
+
+    def hit(self, before, *parts):
+        """The restarts are done, no part but `parts` was ended since
+        `before`, and none of those more often than one fault does. That each
+        was ended is what the caller waited for: a line of an end comes as the
+        shell answers, which may cut it where no count finds it."""
+        time.sleep(3.5)
+        now = self.counts()
+        if wrong := ended_wrongly(before, now, parts, self.parts is FAULT_PARTS_USBNET):
+            raise OSError(f"a fault of {sorted(parts)} ended {wrong}: {before} then {now}")
+
+    def ended(self, started):
+        """What was printed up to the command's prompt. Another program's line
+        may be mixed into it, byte by byte: nothing is read off it."""
+        line, mark = started
+        prompt_after(self.output, self.wait, self.serial, mark, line)
+        return self.output()[mark:]
+
+    def answered(self, line, *expected):
+        """Enters `line`, which changes nothing, until what it says holds each
+        of `expected`: three times, for what another line was mixed into. A
+        `ping` or a `stick` is entered again only if its text was cut, and not
+        if it said something else."""
+        for _ in range(3):
+            said = self.ended(self.start(line))
+            if all(e in said for e in expected):
+                return said
+            if line.split(" ")[0] in ("ping", "stick") and not all(said_in(e, said) for e in expected):
+                break
+            print(f"'{line}' is entered again: not found whole, {said[-300:]!r}", flush=True)
+            time.sleep(1)
+        raise OSError(f"'{line}' did not say {expected}: {said[-600:]!r}")
+
+    def type_text(self, text):
+        for c in text:
+            self.monitor.command(f"sendkey {TYPED_KEYS.get(c) or c} 20")
+            time.sleep(0.12)
+
+    def idle(self):
+        idle(self.output, self.wait, self.serial)
+
+
+def fault_stick():
+    """The stick of the fault test: `STICK_NAMES`, and files to copy. A copy of
+    `END.FS` or `END.DRV` ends the file service or the storage driver a
+    megabyte in, one of `END.RD`, `END.DSK` or `END.HC` ends a USB program."""
+    ends_driver = bytearray(pattern_bytes(3 << 20, 13))
+    ends_driver[1 << 20:(1 << 20) + len(END_DRIVER)] = END_DRIVER
+    ends_files = bytearray(pattern_bytes(3 << 20, 14))
+    ends_files[1 << 20:(1 << 20) + len(END_FS)] = END_FS
+    files = dict(FAULT_COPIES, **{"END.FS": bytes(ends_files), "END.DRV": bytes(ends_driver),
+                                  "END.RD": pattern_bytes(3 << 20, 3), "END.DSK": pattern_bytes(3 << 20, 4),
+                                  "END.HC": pattern_bytes(3 << 20, 5)})
+    volume = usb_volume(dict(STICK_NAMES, **files))
+    assert volume.count(b"HOSTILE TXT") == 1
+    return stick_disk(volume.replace(b"HOSTILE TXT", STICK_HOSTILE))
+
+
+def full_faults_machine(usbnet=False):
+    if usbnet:
+        machine = full_usbnet_machine("faults", "the rounds of `x86-full-faults` over the USB network adapter, with "
+                                      "`usbnet` in `vnet`'s place", "fullcrash")
+        return dict(machine, runner=run_full_faults, usbnet=True, timeout=900)
+    machine = usb_keyboard_machine("x86-full-faults", "fullcrash",
+                                   "rounds of ends of the file service, the storage driver, `net`, `vnet` and the USB "
+                                   "programs while files come in; every file is read back on the host")
+    # Three rounds of copies at the stick's pace: longer than the job gives.
+    return dict(machine, runner=run_full_faults, usbnet=False, timeout=900)
+
+
+def run_full_faults(machine, name, log, timeout):
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    stick = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), stick,
+               USBNET_OPTIONS if machine["usbnet"] else KBD_OPTIONS)
+    plugged = os.path.join(OUT, f"stick-{name}.img")
+    with open(plugged, "wb") as f:
+        f.write(fault_stick())
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+        # A `-blockdev` stays when its device is pulled; a `-drive` does not.
+        # 1 MiB a second: a copy is still under way when a part ends.
+        "-object", "throttle-group,id=oneMiB,x-bps-total=1048576",
+        "-blockdev", f"driver=file,node-name=plugfile,filename={plugged}",
+        "-blockdev", "driver=throttle,node-name=plugged,throttle-group=oneMiB,file=plugfile",
+        "-device", "usb-storage,id=plugged,drive=plugged,bus=usb.0,port=1,removable=on",
+    ] + (["-device", usbnet_device()] if machine["usbnet"] else [])
+    ok = b"HTTP/1.1 200 OK\r\n"
+    random_bytes = random.Random(23).randbytes
+
+    def sized(body):
+        return ok + b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+    def trickle(body):
+        def pieces():
+            yield ok + b"Content-Length: %d\r\n\r\n" % len(body)
+            for at in range(0, len(body), 1000):
+                time.sleep(0.2)
+                yield body[at:at + 1000]
+        return pieces
+
+    # What each path serves, and what each file is to hold at the end.
+    answers, bodies, wanted = {}, {}, {}
+
+    def serve(path, body, slow=False):
+        bodies[path] = body
+        answers["/" + path] = trickle(body) if slow else sized(body)
+
+    serve("kept", random_bytes(150_001))
+    for r in range(1, FAULT_ROUNDS + 1):
+        serve(f"plain{r}", random_bytes(120_000 + r))
+        serve(f"fs{r}", END_FS + random_bytes(90_000))
+        serve(f"drv{r}", END_DRIVER + random_bytes(130_000 + r))
+        serve(f"after{r}", random_bytes(40_000 + r))
+        serve(f"slow{r}", random_bytes(60_000 + r), slow=True)
+        serve(f"beside{r}", random_bytes(60_000 + r), slow=True)
+    web = Web(answers)
+    at = f"http://10.0.2.2:{web.port}"
+    problems = []
+    # Files a command that lost its network must leave nothing of, and those
+    # that are there whole or not at all.
+    absent, either = [], {}
+    places = {"root": [], "netroot": [], "files": [], "usb": []}
+    text = ""
+    try:
+        with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+            path = os.path.join(sockets, "monitor")
+            process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                       stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                parts = FAULT_PARTS_USBNET if machine["usbnet"] else FAULT_PARTS
+                full_faults_rounds(Boot(process, Monitor(path, process), log, time.monotonic() + timeout, parts),
+                                   at, bodies, wanted, absent, either, places, machine["usbnet"])
+            except OSError as error:
+                problems.append(str(error))
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+    finally:
+        web.close()
+    with open(plugged, "rb") as f:
+        if f.read() != fault_stick():
+            problems.append("the stick was written")
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"saw '{wrong}'" for wrong in ("WRONG", "given up", "  .incoming-", "the network is gone",
+                                                "the file system is gone", "no USB from here on") if wrong in text]
+    # One access of the card's may be refused: `net` ends while frames come in,
+    # its buffers are taken back at once, and `vnet` resets the card only after.
+    # The count is the card's driver's, said again as it goes. None elsewhere.
+    plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\r", "", text)
+    for who, count, allowed in [(line.split(":")[0], int(n), int(line.startswith("vnet:")))
+                                for line, n in re.findall(r"^(.*?(\d+) (?:DMA|IOMMU) faults.*)$", plain, re.MULTILINE)]:
+        if count > allowed:
+            problems.append(f"{who}: {count} DMA faults")
+    # The same after each round: nothing is left behind by a restart. (Looked
+    # at only where the rounds were gone through.)
+    if all(places.values()):
+        for who, seen in places.items():
+            # `netroot`'s line comes as the shell answers, which may cut it
+            # past finding: one round's may be missing. The others have none
+            # of this: each is said when the shell is quiet, or more than once
+            # in a round.
+            found = [slots for slots in seen if slots is not None]
+            if len(seen) != FAULT_ROUNDS or len(found) < FAULT_ROUNDS - (who == "netroot") or len(set(found)) != 1:
+                problems.append(f"{who}'s free slots after the rounds: {seen}")
+        problems += check_places(text, FULL_USB_PLACES)
+    problems += check_memory(text, machine["ram"]) + host_parts(disk) + host_check(disk)
+    for file, body in wanted.items():
+        problems += [f"on the host, {file}: {p[:200]}" for p in host_reads(disk, file, body)]
+    for file in absent + list(either):
+        there = not host_reads_nothing(disk, file)
+        if there and (file in absent or host_reads(disk, file, either[file])):
+            problems.append(f"on the host, {file} is there, in part or after a command that changed nothing")
+    if not problems:
+        os.remove(disk)
+        os.remove(plugged)
+    return text, problems
+
+
+def host_reads_nothing(disk, path):
+    """Whether `nacre-fs` finds no file `path` on the host."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
+    os.remove(image)
+    return cat.returncode != 0
+
+
+def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet):
+    """The rounds. `bring` is the one way a file comes in, so that another (a
+    copy from the stick) is one more like it. What a command did is read off
+    the files, not off what it printed."""
+    served = r"root: usb: port 1: the stick is served, \d+ blocks, \d+ ms after it was listed$"
+    def bring(path, file):
+        return boot.start(f"fetch {at}/{path} {file}")
+
+    def brought(started, path, file):
+        """It arrived: the host compares it at the end."""
+        boot.ended(started)
+        wanted[file] = bodies[path]
+
+    def keyboard_types(said):
+        boot.type_text("run demo\n")
+        boot.wait(lambda: boot.output().count("demo: type a line: ") >= said, "the program's prompt")
+        boot.type_text(f"still {said}\n")
+        boot.until(rf"demo: you typed: still {said}(?=\[|$)")
+        time.sleep(1)
+
+    def again(line, before):
+        """A USB program is back: said, and then the rest of what is said."""
+        boot.until(line, before + 1)
+
+    working = r"root: usb: working again \d+ ms after the failure was noticed"
+    typing = r"root: usb: typing again \d+ ms after the failure was noticed"
+
+    def network_back(who):
+        """The line that says `net`, or the card's driver, is there again."""
+        if not usbnet:
+            return rf"root: {who} restarted \(instance"
+        # `net`'s own lease: the root task's line after it is often cut.
+        return r"net: lease " if who == "net" else USBNET_UP.rstrip("$")
+
+    gone = ("the stick is gone", "the stick failed", "there is no stick",
+            "the stick was changed or its reader restarted")
+    renewed = ("the file system was restarted; try again",)
+    reopened = ("the file system failed and was opened again; nothing was changed",)
+
+    def copy(source, target="keep.bin"):
+        return boot.start(f"copy {source} {target}")
+
+    def stopped(started, ends):
+        """The copy failed, and said why: the old file is still there."""
+        line, mark = started
+        boot.idle()
+        said = boot.output()[mark:]
+        if said_in("copied ", said) or not any(said_in(e, said) for e in ends):
+            raise OSError(f"'{line}' was to end with one of {ends}: {said[-600:]!r}")
+        boot.answered("files", "  keep.bin  8 bytes")
+
+    def copied(source, target):
+        """It arrived: the host compares it at the end."""
+        boot.start(f"copy {source} {target}")
+        boot.idle()
+        wanted[target] = FAULT_COPIES[source]
+
+    boot.until(KBD_TYPES)
+    boot.until(r"net: lease ")
+    boot.until(r"files: opened a pool .* sessions at most.*$")
+    boot.until(served)
+    boot.until(r"xhci idle: .*$")
+    time.sleep(3.5)
+    brought(bring("kept", "kept"), "kept", "kept")
+    boot.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
+    wanted["keep.bin"] = b"keep me\n"
+    # The first round's commands under an end are fetches and listings, the
+    # others' copies from the stick: each part ends as often in all.
+    places_said = {"root": r"root: (\d+) slots are free after the restart",
+                   "netroot": r"root: netroot has (\d+) slots free",
+                   "files": r"files: (\d+) slots are free for sessions",
+                   "usb": r"root: usb: (\d+) slots are free, \d+ at the least so far"}
+    # What was said before the first round is none of a round's.
+    counted = {part: len(boot.lines(pattern)) for part, pattern in places_said.items()}
+    for r in range(1, FAULT_ROUNDS + 1):
+        brought(bring(f"plain{r}", f"plain{r}"), f"plain{r}", f"plain{r}")
+        # The file service ends at the first write of a file that was to take
+        # the place of one, or a megabyte into a copy: the old one stays. In
+        # the second round the keyboard's driver ends with it.
+        before = boot.counts()
+        opened = len(boot.lines(r"files: opened a pool "))
+        ended = len(boot.lines(r"root: files restarted \(instance \d+, after an end of kind \d+\)"))
+        typed_again = len(boot.lines(typing))
+        if r == 1:
+            bring(f"fs{r}", "kept")
+        else:
+            started = copy("END.FS")
+            if r == 2:
+                time.sleep(0.5)
+                boot.monitor.command("sendkey shift-f12 500")
+        boot.until(r"root: files restarted \(instance \d+, after an end of kind \d+\)", ended + 1)
+        boot.until(r"files: opened a pool ", opened + 1)
+        if r == 2:
+            again(typing, typed_again)
+        if r > 1:
+            stopped(started, renewed)
+        else:
+            boot.idle()
+        boot.hit(before, "files", *(["usbkbd"] if r == 2 else []))
+        # The storage driver ends under a file that comes in, or under a copy;
+        # in the third round `vnet` ends during that copy too.
+        before = boot.counts()
+        ended = len(boot.lines(r"root: ended the storage driver, as the test asks"))
+        rewired = len(boot.lines(r"root: files rewired \(driver instance \d+\)"))
+        restarted = len(boot.lines(network_back("vnet")))
+        if r == 1:
+            bring(f"drv{r}", f"drv{r}")
+        else:
+            if r == 3:
+                # Its answer is not waited for: `vnet` speaks into it.
+                boot.start("lookup crash-vnet-3.test")
+            started = copy("END.DRV")
+        boot.until(r"root: ended the storage driver, as the test asks", ended + 1)
+        boot.until(r"root: files rewired \(driver instance \d+\)", rewired + 1)
+        if r == 3:
+            boot.until(network_back("vnet"), restarted + 1)
+        if r == 1:
+            boot.idle()
+            boot.hit(before, "driver")
+            # There whole, or not there: the write that met the driver's end is
+            # not run again (docs/restart-w2.md).
+            listing = boot.answered("files", "  kept  150001 bytes")
+            if f"  drv{r}  {len(bodies[f'drv{r}'])} bytes" in listing:
+                wanted[f"drv{r}"] = bodies[f"drv{r}"]
+            else:
+                either[f"drv{r}"] = bodies[f"drv{r}"]
+        else:
+            stopped(started, reopened)
+            boot.hit(before, "driver", *(["vnet"] if r == 3 else []))
+        brought(bring(f"after{r}", f"after{r}"), f"after{r}", f"after{r}")
+        copied("SMALL.TXT", f"small{r}")
+        # A network program and the keyboard's driver end under one file, and
+        # the stick is pulled. `vnet`'s end loses nothing; `net`'s loses a
+        # fetch and no copy. The pull loses a copy that is still under way:
+        # the second round's is large enough to be.
+        who = "vnet" if r == 3 else "net"
+        boot.start(f"lookup crash-{who}-3.test")
+        before = boot.counts()
+        typed_again = len(boot.lines(typing))
+        restarted = len(boot.lines(network_back(who)))
+        if r == 1:
+            slow = bring(f"slow{r}", f"slow{r}")
+        elif r == 2:
+            slow = copy("BIG.BIN")
+        else:
+            slow = copy("MID.BIN", f"copy{r}")
+        time.sleep(1)
+        boot.monitor.command("sendkey shift-f12 500")
+        # The stick's programs go on, seen while the stick is still in.
+        stick = len(boot.lines(served))
+        again(typing, typed_again)
+        time.sleep(3.5)
+        now = boot.counts()
+        if len(boot.lines(served)) != stick or any(now[p] != before[p] for p in ("usbread", "usbdisk", "xhci")):
+            raise OSError(f"the keyboard's driver took the stick's programs with it: {before} then {now}")
+        if r == 3:
+            boot.idle()
+            wanted[f"copy{r}"] = FAULT_COPIES["MID.BIN"]
+        pulls = len(boot.lines(USB_GONE))
+        boot.monitor.command("device_del plugged")
+        boot.until(USB_GONE, pulls + 1)
+        if r == 2:
+            stopped(slow, gone)
+        elif r == 1:
+            # (Its message comes among the restart's lines, and is not looked
+            # for: that nothing was left is.)
+            boot.idle()
+            absent.append(f"slow{r}")
+        boot.until(network_back(who), restarted + 1)
+        boot.hit(before, who, "usbkbd")
+        stick = len(boot.lines(served))
+        said = boot.monitor.command("device_add usb-storage,id=plugged,drive=plugged,bus=usb.0,port=1,removable=on")
+        if "Error" in said:
+            raise OSError(f"the stick was not plugged: {said!r}")
+        boot.until(served, stick + 1)
+        boot.hit(before, who, "usbkbd")
+        # `usbread`, then `usbdisk`, end under a listing or a copy. The one
+        # goes with the other: `usbread` holds a session on `usbdisk`.
+        for folder, file, said, part in (("CRASH.ME", "END.RD", r"usbread: ending, as the test asks", "usbread"),
+                                         ("KILL.DSK", "END.DSK", r"root: usb: ending usbdisk, as the test asks",
+                                          "usbdisk")):
+            before = boot.counts()
+            stick, worked = len(boot.lines(served)), len(boot.lines(working))
+            asked = len(boot.lines(said))
+            if r == 1:
+                boot.start(f"stick {folder}")
+            else:
+                started = copy(file)
+            boot.until(said, asked + 1)
+            boot.until(served, stick + 1)
+            again(working, worked)
+            if r > 1:
+                stopped(started, gone)
+            else:
+                boot.idle()
+            boot.hit(before, part)
+            boot.answered("stick docs", "  NOTE.TXT  7 bytes")
+        # The controller's driver hangs while a file comes in or is copied, and
+        # takes the keyboard's and the stick's with it. In the third round the
+        # root task ends it during a copy.
+        before = boot.counts()
+        stick, worked = len(boot.lines(served)), len(boot.lines(working))
+        types = len(boot.lines(KBD_TYPES))
+        # A USB adapter goes with its controller, and `net` loses its lease.
+        joined, leases = len(boot.lines(network_back("vnet"))), len(boot.lines(r"net: lease "))
+        ends = r"root: usb: ending xhci, as the test asks" if r == 3 else r"xhci: hanging, as the test asks"
+        asked = len(boot.lines(ends))
+        if r == 3:
+            beside = copy("END.HC")
+        else:
+            beside = bring(f"beside{r}", f"beside{r}") if r == 1 else copy("BIG.BIN")
+            time.sleep(0.5)
+            boot.monitor.command("sendkey f7-j 100")
+        boot.until(ends, asked + 1)
+        if r == 1 and not usbnet:
+            brought(beside, f"beside{r}", f"beside{r}")
+        elif r == 1:
+            boot.idle()
+            absent.append(f"beside{r}")
+        again(working, worked)
+        # The keyboard is bound again and is not charged with a failure, so it
+        # does not say that it types "again".
+        boot.until(KBD_TYPES, types + 1)
+        boot.until(served, stick + 1)
+        if usbnet:
+            boot.until(network_back("vnet"), joined + 1)
+            boot.until(r"net: lease ", leases + 1)
+        if r > 1:
+            stopped(beside, gone)
+        # `usbnet` goes with its controller: by itself, which is said, or ended
+        # by `netroot`, which is not.
+        boot.hit(before, "xhci", *(["vnet"] if usbnet else []))
+        # Everything answers again. (A line the keys may have left goes first.)
+        boot.answered("")
+        boot.answered("ping 10.0.2.2", "4 of 4")
+        boot.answered("stick docs", "  NOTE.TXT  7 bytes")
+        boot.answered("files", "  kept  150001 bytes")
+        keyboard_types(r)
+        # And a copy after all of the round's ends, whole on the host.
+        copied("MID.BIN", f"end{r}")
+        for part, pattern in places_said.items():
+            slots, counted[part] = newest(boot.lines(pattern), counted[part])
+            places[part].append(slots)
+    boot.answered("files", *(f"  {file}  {len(body)} bytes" for file, body in wanted.items()))
+
+
 def full_machines():
     """The lines of `full` (docs/design-one-kernel.md stages 3 to 5)."""
     return [
@@ -7646,6 +8285,8 @@ def full_machines():
                           "host reads the disk and compares"),
         full_copy_machine("x86-full-copy-kill", "fullcrash",
                           "usbread, usbdisk, xhci and the file service each ended in the middle of a copy"),
+        full_faults_machine(),
+        full_faults_machine(usbnet=True),
     ]
 
 

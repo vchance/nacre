@@ -84,6 +84,10 @@ pub mod wiring {
     /// In the service on a partition, when the root task supervises it: a
     /// notification it signals once it serves.
     pub const SERVING: u64 = 4;
+    /// Test build only (`usb-crash-test`), in the service on a partition: a
+    /// notification the root task waits on. A signal asks it to end the
+    /// storage driver.
+    pub const END_DRIVER: u64 = 5;
     /// In a restart client's argument: the storage driver is ended and the
     /// file service is to keep its session across each end (`docs/restart-w2.md`).
     pub const KEEP_SESSION: u64 = 1 << 48;
