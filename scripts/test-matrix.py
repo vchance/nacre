@@ -7937,7 +7937,10 @@ def run_full_faults(machine, name, log, timeout):
     # at only where the rounds were gone through.)
     if all(places.values()):
         for who, seen in places.items():
-            if len(seen) != FAULT_ROUNDS or len(set(seen)) != 1:
+            # `netroot`'s line comes as the shell answers, which may cut it
+            # past finding: one round's may be missing.
+            found = [slots for slots in seen if slots is not None]
+            if len(seen) != FAULT_ROUNDS or len(found) < FAULT_ROUNDS - (who == "netroot") or len(set(found)) != 1:
                 problems.append(f"{who}'s free slots after the rounds: {seen}")
         problems += check_places(text, FULL_USB_PLACES)
     problems += check_memory(text, machine["ram"]) + host_parts(disk) + host_check(disk)
