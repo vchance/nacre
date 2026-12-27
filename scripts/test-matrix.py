@@ -7356,11 +7356,16 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
         before = boot.counts()
         stick, worked = len(boot.lines(served)), len(boot.lines(working))
         types = len(boot.lines(KBD_TYPES))
-        joined = len(boot.lines(network_back("vnet"))) if usbnet else 0
+        # A USB adapter goes with its controller, and `net` loses its lease.
+        joined, leases = len(boot.lines(network_back("vnet"))), len(boot.lines(r"net: lease "))
         beside = bring(f"beside{r}", f"beside{r}")
         boot.monitor.command("sendkey f7-j 100")
         boot.until(r"xhci: hanging, as the test asks", r)
-        brought(beside, f"beside{r}", f"beside{r}")
+        if usbnet:
+            boot.ended(beside)
+            absent.append(f"beside{r}")
+        else:
+            brought(beside, f"beside{r}", f"beside{r}")
         again(working, worked)
         # The keyboard is bound again and is not charged with a failure, so it
         # does not say that it types "again".
@@ -7368,7 +7373,9 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
         boot.until(served, stick + 1)
         if usbnet:
             boot.until(network_back("vnet"), joined + 1)
-        boot.hit(before, "xhci", *(["vnet"] if usbnet else []))
+            boot.until(r"net: lease ", leases + 1)
+        # `usbnet`'s end with its controller is no failure of its own.
+        boot.hit(before, "xhci")
         # Everything answers again. (A line the keys may have left goes first.)
         boot.answered("")
         boot.answered("ping 10.0.2.2", "4 of 4")
