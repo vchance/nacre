@@ -3336,6 +3336,7 @@ def run_usb_restart(machine, name, log, timeout):
                 "off": ["root: usb: test: usbdisk is ended, time 6"],
                 "slot": ["xhci: a slot could not be disabled; ending, to have the controller reset"],
                 "fault": ["root: usb: test: xhci is told to fault, time 3",
+                          "root: usb: DMA faults again and again: the stick's port is turned off",
                           "root: usb: port 2: turned off: the stick's driver failed too often"],
             }.get(what, [])
             missing = [line for line in expected if line not in text]
@@ -7645,10 +7646,47 @@ def usbnet_said(boot, run):
     return {"one": "one"}
 
 
+def usbnet_dma(boot, run):
+    """DMA faults made five times with stick, adapter and keyboard bound: from
+    the third on each turns one port off, and the others go on."""
+    served = r"root: usb: port 1: the stick is served"
+    offs = (r"root: usb: port 1: turned off: the stick's driver failed too often", USBNET_OFF,
+            r"root: usb: port 6: turned off: the keyboard's driver failed too often")
+    with run("", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
+        b.up()
+        b.again(served)
+        for n in range(1, 6):
+            gone = max(0, n - 2)
+            waited = [KBD_TYPES, USBNET_UP, served]
+            # The stick's, then the adapter's, then the keyboard's.
+            stay = waited if n < 3 else [KBD_TYPES, USBNET_UP] if n == 3 else [KBD_TYPES] if n == 4 else []
+            counts = {pattern: b.count(pattern) for pattern in stay}
+            b.monitor.command("sendkey f5 100")
+            b.until(r"root: usb: xhci ended; starting it again", n)
+            for pattern, count in counts.items():
+                b.until(pattern, count + 1)
+            time.sleep(3.5)
+            off = [b.count(pattern) > 0 for pattern in offs]
+            if off != [at < gone for at in range(3)]:
+                raise OSError(f"after {n} ends with faults the ports off (stick, adapter, keyboard) are {off}")
+            if n < 3:
+                b.answered("stick", STICK_LISTING)
+            else:
+                b.answered("stick", ["there is no stick"])
+            if n < 4:
+                b.fetch("one", f"after{n}")
+            else:
+                b.answered("ping 10.0.2.2", ["the network cable is out"])
+            if n < 5:
+                b.keyboard_types()
+        b.answered("files", ["after3"])
+    return {f"after{n}": "one" for n in (1, 2, 3)}
+
+
 USBNET_CASES = {
     "": usbnet_basic, "card": usbnet_card, "pull": usbnet_pull, "kill": usbnet_kill, "hub": usbnet_hub,
     "ends": usbnet_ends, "reader": usbnet_reader, "lost": usbnet_lost, "macs": usbnet_macs, "off": usbnet_off,
-    "said": usbnet_said, "seed": usbnet_seed,
+    "said": usbnet_said, "seed": usbnet_seed, "dma": usbnet_dma,
 }
 
 
@@ -8259,6 +8297,7 @@ def full_machines():
         full_usbnet_machine("lost", "usbroot held in the bind: the offer is not received, the next one works", "fullcrash"),
         full_usbnet_machine("macs", "seven changes of MAC: the network still works"),
         full_usbnet_machine("off", "the port off and then a new connection; net given up with keyboard and stick going on", "fullcrash"),
+        full_usbnet_machine("dma", "DMA faults turn off the stick's port, then the adapter's, then the keyboard's", "fullcrash"),
         full_usbnet_machine("seed", "no seeded generator: net is given up for that, the adapter is not blamed"),
         full_usbnet_machine("said", "usb-net= that cannot be meant: the card is used and the log says why"),
         usb_keyboard_machine("x86-usb-kbd", "full",

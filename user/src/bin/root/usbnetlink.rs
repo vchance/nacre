@@ -53,10 +53,16 @@ impl NetLink {
         self.turn_off(xhci)
     }
 
-    /// The controller's driver is gone.
-    pub(super) fn reaped(&mut self, faults: bool) {
-        if faults {
-            self.port.faulted(clock());
+    /// Whether a session was bound in this instance of `xhci`.
+    pub(super) fn drove(&self) -> bool {
+        self.port.drove()
+    }
+
+    /// The controller's driver is gone. `off`: the adapter's port is to be off
+    /// for its DMA faults.
+    pub(super) fn reaped(&mut self, off: bool) {
+        if off {
+            self.port.turn_off();
         }
         self.port.new_instance();
     }

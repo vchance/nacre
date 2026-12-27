@@ -25,7 +25,7 @@
 //! it, so a client of one that is gone is told at once.
 
 use abi::dma::quality::ATTACHED;
-use nacre_supervise::usbstick::{Choice, Faults, Listed, OffPlaces, LostSlots, Next, Signals, Stick, PLACES};
+use nacre_supervise::usbstick::{Bound, Choice, Device, Faults, Listed, OffPlaces, LostSlots, Next, Signals, Stick, PLACES};
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
     verdict, At, Record, BAR, BELL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
@@ -144,8 +144,8 @@ struct Held<'a> {
     alive: u64,
     xhci_policy: Supervisor<1>,
     stick: Stick,
-    /// The controller's DMA faults, whichever stick was driven.
-    stick_faults: Faults,
+    /// The ends of `xhci` with DMA faults, whatever was bound.
+    dma_faults: Faults,
     /// The place of the stick that was chosen last, whose record
     /// [`Held::stick`] is, and the connection its driver was bound on.
     place: u32,
@@ -202,7 +202,7 @@ pub(super) fn run<'a>(
         alive: create_notification(BUDGET).map_err(|_| "no notification")?,
         xhci_policy: policy()?,
         stick: Stick::new().ok_or("no policy")?,
-        stick_faults: Faults::default(),
+        dma_faults: Faults::default(),
         place: u32::from(disk::DISK_PORT),
         connection: 0,
         choice: Choice::default(),
@@ -382,10 +382,6 @@ impl Held<'_> {
         );
         if let Some(keyboard) = &mut self.keyboard {
             keyboard.reap()?;
-            // As the stick's, below: faults while it typed count against it.
-            if faults > self.faults && keyboard.faulted() {
-                keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
-            }
         }
         let running = match disk {
             Disk::None => None,
@@ -395,14 +391,41 @@ impl Held<'_> {
         if let Some(running) = running {
             disk::reap(running)?;
         }
-        // The controller's driver had faults while it drove the stick: that may
-        // be the stick's doing, and in the end only its port is off.
-        if let Some(adapter) = &mut self.adapter {
-            adapter.reaped(faults > self.faults);
+        // The controller's driver had faults, which may be any bound device's
+        // doing: in the end one port goes off for each such end.
+        let off = if faults > self.faults {
+            let bound = Bound {
+                stick: self.drove,
+                adapter: self.adapter.as_ref().is_some_and(NetLink::drove),
+                keyboard: self.keyboard.as_ref().is_some_and(KeyboardPort::typed),
+            };
+            self.dma_faults.ended(clock(), bound)
+        } else {
+            None
+        };
+        if let Some(device) = off {
+            let which = match device {
+                Device::Stick => "stick's",
+                Device::Adapter => "network adapter's",
+                Device::Keyboard => "keyboard's",
+            };
+            println!("root: usb: DMA faults again and again: the {which} port is turned off");
         }
-        if self.drove && faults > self.faults {
-            let next = self.stick.faulted(clock(), &mut self.stick_faults);
-            self.counted(next, None)?;
+        if let Some(adapter) = &mut self.adapter {
+            adapter.reaped(off == Some(Device::Adapter));
+        }
+        match off {
+            Some(Device::Stick) => {
+                self.stick.clear();
+                self.counted(Next::TurnOff, None)?;
+            }
+            Some(Device::Keyboard) => {
+                if let Some(keyboard) = &mut self.keyboard {
+                    keyboard.turn_off();
+                    keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
+                }
+            }
+            _ => {}
         }
         self.faults = faults;
         for slot in [domain, budget, xhci.service, xhci.bell, changed] {

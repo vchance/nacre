@@ -105,6 +105,9 @@ pub struct Sessions {
     /// A class driver of the restart test asked for a hang.
     #[cfg(feature = "usb-crash-test")]
     pub hang: bool,
+    /// A class driver asked for DMA faults.
+    #[cfg(feature = "usb-crash-test")]
+    pub fault: bool,
 }
 
 impl Sessions {
@@ -115,6 +118,8 @@ impl Sessions {
             note,
             #[cfg(feature = "usb-crash-test")]
             hang: false,
+            #[cfg(feature = "usb-crash-test")]
+            fault: false,
         }
     }
 
@@ -367,12 +372,16 @@ impl Sessions {
                         took = true;
                         #[cfg(feature = "usb-crash-test")]
                         if d.opcode == link::HANG_NOW {
-                            // With 1, it ends here.
+                            // With 1, it ends here; with 2, it faults.
                             if d.inline[0] == 1 {
                                 user::println!("xhci: ending, as the test asks");
                                 user::exit();
                             }
-                            self.hang = true;
+                            if d.inline[0] == 2 {
+                                self.fault = true;
+                            } else {
+                                self.hang = true;
+                            }
                         }
                         request(bus, hw, open, d);
                     }
