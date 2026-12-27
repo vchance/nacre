@@ -3,7 +3,7 @@
 //! | Function | Bound |
 //! |---|---|
 //! | Hub | always; `xhci` walks it, no program gets it |
-//! | Mass storage, SCSI, bulk-only | always |
+//! | Mass storage, SCSI, bulk-only | on every port but the one named for an adapter |
 //! | Boot keyboard | only on the port the owner named |
 //! | CDC network adapter (ECM, NCM) | only on the port the owner named |
 //! | Anything else | never |
@@ -387,6 +387,8 @@ pub enum Why {
     NotServed,
     /// A keyboard or network adapter on a port the owner did not name.
     PortNotNamed,
+    /// Storage on the port named for a network adapter.
+    AdaptersPort,
     /// The device already has a bound function of this kind.
     Second,
 }
@@ -436,11 +438,15 @@ pub fn bind(device: &Device, config: &Configuration, port: PortPath, named: &Nam
             Some(grant) => {
                 let (slot, allowed) = match grant.kind {
                     Kind::Hub => (0, true),
-                    Kind::Storage => (1, true),
+                    // A port named for a network adapter is named for
+                    // nothing else.
+                    Kind::Storage => (1, named.net != Some(port)),
                     Kind::Keyboard => (2, named.keyboard == Some(port)),
                     Kind::Ecm | Kind::Ncm => (3, named.net == Some(port)),
                 };
-                if !allowed {
+                if !allowed && grant.kind == Kind::Storage {
+                    Outcome::Listed(Why::AdaptersPort)
+                } else if !allowed {
                     Outcome::Listed(Why::PortNotNamed)
                 } else if core::mem::replace(&mut taken[slot], true) {
                     Outcome::Listed(Why::Second)

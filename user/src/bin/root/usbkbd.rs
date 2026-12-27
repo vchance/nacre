@@ -420,11 +420,12 @@ impl KeyboardPort {
         // Made once the start's own places are free again: with it, a start
         // beside a stick's waiting driver would fill this program's table.
         let Ok(answer) = create_reply(BUDGET) else {
-            self.unbind(xhci, badge)?;
+            // Deleted first: unbinding needs a place for its doorbell.
             destroy(budget).map_err(|_| "could not destroy usbkbd's budget")?;
             for slot in [domain, budget, report] {
                 delete(slot).map_err(|_| "could not delete")?;
             }
+            self.unbind(xhci, badge)?;
             println!("root: usb: port {}: no reply object for usbkbd", At(self.port));
             return self.failed(xhci);
         };

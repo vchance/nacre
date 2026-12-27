@@ -874,10 +874,10 @@ fn the_new_requests_are_decoded_strictly() {
     ] {
         assert_eq!(proto::decode(&bad), Err(Status::Invalid), "{bad:?}");
     }
-    for code in 0..=17 {
+    for code in 0..=18 {
         assert_eq!(Status::from_code(code).map(Status::code), Some(code));
     }
-    assert_eq!(Status::from_code(18), None);
+    assert_eq!(Status::from_code(19), None);
 }
 
 #[test]

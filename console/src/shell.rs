@@ -203,6 +203,10 @@ pub enum Failure {
     Said(&'static str),
     /// The same, with a number after it.
     Number(&'static str, u32),
+    /// No USB network adapter on the port the owner named, as the one number
+    /// of its path: the controller's port in the low byte, then four bits for
+    /// each hub.
+    NoAdapter(u32),
 }
 
 impl From<core::fmt::Error> for Failure {
@@ -329,6 +333,21 @@ pub fn execute(
     }
 }
 
+/// A port path written as `usb-net=` takes it: `3`, `3.1.4`.
+struct Port(u32);
+
+impl core::fmt::Display for Port {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.0 & 0xff)?;
+        let mut route = self.0 >> 8;
+        while route != 0 {
+            write!(f, ".{}", route & 15)?;
+            route >>= 4;
+        }
+        Ok(())
+    }
+}
+
 /// Says what went wrong, if anything did.
 fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Result {
     match done {
@@ -336,6 +355,7 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
         Err(Failure::Print) => Err(core::fmt::Error),
         Err(Failure::Said(what)) => complain(system, format_args!("{what}")),
         Err(Failure::Number(what, number)) => complain(system, format_args!("{what} {number}")),
+        Err(Failure::NoAdapter(port)) => complain(system, format_args!("there is no network adapter on port {}", Port(port))),
     }
 }
 

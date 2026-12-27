@@ -105,6 +105,10 @@ pub enum Status {
     Reset = 16,
     /// The peer refused the connection (a reset answered the SYN).
     Refused = 17,
+    /// The network is to be a USB adapter and there is none. Said by the
+    /// supervisor while no service runs; word 0 is the path of the port it
+    /// waits for (`nacre_usb::bind::PortPath::word`).
+    NoAdapter = 18,
 }
 
 impl Status {
@@ -132,6 +136,7 @@ impl Status {
             15 => Status::DnsFailed,
             16 => Status::Reset,
             17 => Status::Refused,
+            18 => Status::NoAdapter,
             _ => return None,
         })
     }

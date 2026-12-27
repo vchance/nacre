@@ -143,6 +143,11 @@ impl Reports {
         Ok(true)
     }
 
+    /// The reply object, which also answers the network's supervisor.
+    pub(super) fn answer(&self) -> u64 {
+        self.answer
+    }
+
     /// Answers the calls that are waiting, while no `usbread` runs: every one,
     /// so that a call that was queued for one that ended ends too.
     pub(super) fn refuse(&mut self) {

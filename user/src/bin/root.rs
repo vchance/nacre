@@ -907,7 +907,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "options"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbnet", "options"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
@@ -952,6 +952,59 @@ fn start_network(boot: &Boot) -> Result<u64, &'static str> {
     started.map(|()| grant)
 }
 
+/// The path of the port whose USB network adapter is to be the network, if
+/// `usb-net=` names one and that can be meant: otherwise the card is used, and
+/// why is said here (`docs/design-one-kernel.md` 10.3).
+fn adapter_port(boot: &Boot) -> Option<u32> {
+    if boot.image("usbnet").is_empty() || boot.image("netroot").is_empty() {
+        return None;
+    }
+    let options = nacre_usb::options::parse(boot.image("options"));
+    let port = match options.net {
+        Ok(port) => port?,
+        Err(refused) => {
+            println!("root: usb: {}; the network card is used", refused.sentence());
+            return None;
+        }
+    };
+    let why = if options.off {
+        "usb=off is given"
+    } else if !usb::there(CONTROL_SLOT as u64) {
+        "there is no USB controller that would be handed out"
+    } else {
+        return Some(port.word());
+    };
+    println!("root: usb-net= names a port, but {why}: the network card is used");
+    None
+}
+
+/// As [`start_network`], with no card: the network's supervisor is given its
+/// end of the link to USB's and `usbnet`'s image, and waits for an adapter.
+fn start_adapter_network(boot: &Boot, link: u64, port: u32) -> Result<u64, &'static str> {
+    use user::link::net as wire;
+    let net_ep = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let grant = derive(net_ep, SEND | GRANT, wire::ROOT_BADGE).map_err(|_| "could not mint the root grant")?;
+    let service = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let gives = [
+        give(link, wire::SUPERVISOR_LINK, SEND, 0),
+        give(service, wire::SUPERVISOR_VNET, ALL, 0),
+        give(net_ep, wire::SUPERVISOR_NET, ALL, 0),
+    ];
+    let argument = wire::SUPERVISOR | wire::SUPERVISOR_ADAPTER;
+    // Test only: the network's supervisor is to end once the network is up.
+    let ends = cfg!(feature = "net-crash-test")
+        && boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"netroot-ends");
+    let started = start_supervisor(boot, &gives, "usbnet", argument, service, [u64::from(port), u64::from(ends), 0, 0]);
+    for held in [net_ep, service] {
+        delete(held).map_err(|_| "could not delete")?;
+    }
+    if started.is_err() {
+        delete(grant).map_err(|_| "could not delete")?;
+    }
+    forget_images(boot, &["usbnet", "net"])?;
+    started.map(|()| grant)
+}
+
 /// Claims the USB controller and starts this program once more to supervise it
 /// (`docs/design-one-kernel.md` 2). The supervisor is given the function and
 /// its BAR, the capability that types, the images of its programs and the boot
@@ -960,7 +1013,7 @@ fn start_network(boot: &Boot) -> Result<u64, &'static str> {
 /// alone must not be claimed. Returns the shell's capability to call the stick
 /// endpoint, which the supervisor receives on.
 #[cfg(not(feature = "usb-report"))]
-fn start_usb(boot: &Boot, keys: u64) -> Result<Option<u64>, &'static str> {
+fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<Option<u64>, &'static str> {
     use user::link::usb as wire;
     if usb::off(boot) {
         return Ok(None);
@@ -968,7 +1021,7 @@ fn start_usb(boot: &Boot, keys: u64) -> Result<Option<u64>, &'static str> {
     let (function, memory, pages) = usb::claim(CONTROL_SLOT as u64)?;
     let endpoint = create_endpoint(BUDGET).map_err(|_| "no stick endpoint")?;
     let stick = derive(endpoint, SEND | GRANT, 0).map_err(|_| "no capability to call for the stick")?;
-    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 10];
+    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 11];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
     gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
     gives[3] = give(endpoint, wire::SUPERVISOR_STICK, user::rights::RECEIVE, 0);
@@ -978,6 +1031,13 @@ fn start_usb(boot: &Boot, keys: u64) -> Result<Option<u64>, &'static str> {
         gives[count] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
         count += 1;
     }
+    let mut argument = wire::SUPERVISOR | (pages as u64) << wire::SUPERVISOR_PAGES_SHIFT;
+    // The link the network's supervisor calls on, for a USB network adapter.
+    if let Some(link) = network {
+        gives[count] = give(link, wire::SUPERVISOR_NET_LINK, user::rights::RECEIVE, 0);
+        count += 1;
+        argument |= wire::SUPERVISOR_NETWORK;
+    }
     // There is no options image where the boot volume has no options file.
     for (name, slot) in boot.entries() {
         if ["xhci", "usbkbd", "usbdisk", "usbread", "options"].contains(&name) {
@@ -985,7 +1045,6 @@ fn start_usb(boot: &Boot, keys: u64) -> Result<Option<u64>, &'static str> {
             count += 1;
         }
     }
-    let argument = wire::SUPERVISOR | (pages as u64) << wire::SUPERVISOR_PAGES_SHIFT;
     // The root task's program is in the image named for the network's supervisor.
     let program = boot.image("netroot");
     let started = start_image_kept(program, "usbroot", argument, &gives[..count], USBROOT_PAGES, DEEP_STACK_PAGES, &mut |_| {});
@@ -1015,9 +1074,10 @@ fn usb_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
         boot,
         wire::SUPERVISOR_FUNCTION,
         wire::SUPERVISOR_BAR,
-        (argument >> wire::SUPERVISOR_PAGES_SHIFT) as usize,
+        ((argument & !wire::SUPERVISOR_NETWORK) >> wire::SUPERVISOR_PAGES_SHIFT) as usize,
         usb::keyboard_named(boot).then_some(wire::SUPERVISOR_KEYS),
         true,
+        argument & wire::SUPERVISOR_NETWORK != 0,
     )
 }
 
@@ -1064,7 +1124,21 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     // one has nothing to hold (no device tree on a PC): nothing reads it.
     let _ = delete((abi::boot::IMAGE_SLOTS + boot.entries().count()) as u64);
     // Before the console starts: that is when this program's slots are fewest.
-    choose_network_driver(boot)?;
+    let adapter = adapter_port(boot);
+    match adapter {
+        // No card is claimed, so it stays as the firmware left it.
+        Some(_) => {
+            println!("root: usb-net= names a port: the network card is not used");
+            let cards: &[&str] = if boot.image("igb").is_empty() { &["vnet"] } else { &["vnet", "igb"] };
+            forget_images(boot, cards)?;
+        }
+        None => {
+            if !boot.image("usbnet").is_empty() {
+                forget_images(boot, &["usbnet"])?;
+            }
+            choose_network_driver(boot)?;
+        }
+    }
     let console = start_console(boot)?;
     forget_images(boot, &["console"])?;
     // A kernel with the USB keyboard's driver (`full`): the capability that may
@@ -1076,8 +1150,19 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
         Some(derive(console, SEND | GRANT, badge).map_err(|_| "no capability for the keyboard's keys")?)
     };
     let mut network = None;
+    // The root task's end of the link between the two supervisors, until both
+    // have theirs.
+    let mut link = None;
     if !boot.image("netroot").is_empty() {
-        match start_network(boot) {
+        let started = match adapter {
+            Some(port) => {
+                let made = create_endpoint(BUDGET).map_err(|_| "no link endpoint")?;
+                link = Some(made);
+                start_adapter_network(boot, made, port)
+            }
+            None => start_network(boot),
+        };
+        match started {
             Ok(grant) => network = Some(grant),
             Err(what) => println!("root: no network: {what}"),
         }
@@ -1093,12 +1178,18 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     let mut stick = None;
     #[cfg(not(feature = "usb-report"))]
     if let Some(keys) = keys {
-        match start_usb(boot, keys) {
+        // Without a network there is nobody at the other end.
+        match start_usb(boot, keys, link.filter(|_| network.is_some())) {
             Ok(grant) => stick = grant,
             Err(what) => println!("root: no USB: {what}"),
         }
         delete(keys).map_err(|_| "could not delete")?;
         forget_images(boot, &["xhci", "usbkbd", "usbdisk", "usbread", "options"])?;
+    }
+    // A USB supervisor that did not start leaves the link gone, which the
+    // network's sees.
+    if let Some(link) = link {
+        delete(link).map_err(|_| "could not delete")?;
     }
     // Both supervisors are this program's image.
     forget_images(boot, &["netroot"])?;
@@ -1869,28 +1960,49 @@ fn run_network(boot: &Boot, shell: Option<u64>, driver: &'static str, card: Clai
 /// device control, so it can claim nothing else.
 fn hand_over(boot: &Boot, hw: &netsup::Hardware, net_ep: u64) -> Result<(), &'static str> {
     use user::link::net as wire;
+    let gives = [
+        give(hw.function, wire::SUPERVISOR_FUNCTION, CONTROL, 0),
+        give(hw.memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0),
+        give(hw.service, wire::SUPERVISOR_VNET, ALL, 0),
+        give(net_ep, wire::SUPERVISOR_NET, ALL, 0),
+    ];
+    let argument = wire::SUPERVISOR | (hw.pages as u64) << user::link::vnet::PAGES_SHIFT;
+    start_supervisor(boot, &gives, network_driver(boot), argument, hw.service, hw.words)
+}
+
+/// Starts this program once more as the network's supervisor, with `given`,
+/// the images of `driver` and `net` and `argument`; then the rest of what it
+/// needs to know, four words through `service`, the endpoint the driver will
+/// serve.
+fn start_supervisor(
+    boot: &Boot,
+    given: &[Give],
+    driver: &str,
+    argument: u64,
+    service: u64,
+    words: [u64; 4],
+) -> Result<(), &'static str> {
     let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 8];
     gives[1] = give(ENTROPY_SLOT as u64, ENTROPY_SLOT as u64, READ, 0);
-    gives[2] = give(hw.function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
-    gives[3] = give(hw.memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
-    gives[4] = give(hw.service, wire::SUPERVISOR_VNET, ALL, 0);
-    gives[5] = give(net_ep, wire::SUPERVISOR_NET, ALL, 0);
-    for (place, image) in [(6, network_driver(boot)), (7, "net")] {
-        let slot = boot.entries().find(|(name, _)| *name == image).ok_or("no network images")?.1;
-        gives[place] = give(slot, slot, READ, 0);
+    let mut count = 2;
+    for &one in given {
+        gives[count] = one;
+        count += 1;
     }
-    let argument = wire::SUPERVISOR | (hw.pages as u64) << user::link::vnet::PAGES_SHIFT;
-    let child = start_on(boot, "netroot", argument, &gives, NETROOT_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    for image in [driver, "net"] {
+        let slot = boot.entries().find(|(name, _)| *name == image).ok_or("no network images")?.1;
+        gives[count] = give(slot, slot, READ, 0);
+        count += 1;
+    }
+    let child = start_on(boot, "netroot", argument, &gives[..count], NETROOT_PAGES, DEEP_STACK_PAGES, &mut |_| {})
         .ok_or("the network's supervisor did not start")?;
-    // The rest of what it needs to know: four words, through the endpoint
-    // `vnet` will serve.
-    let hello = Message::new(user::link::vnet::CONFIG, hw.words);
+    let hello = Message::new(user::link::vnet::CONFIG, words);
     // This program could receive there too, so the end of the other does not end
     // the call: it is looked for. One that took the message just as this stopped
     // waiting cannot answer it, and ends.
     let give_up = clock().saturating_add(NET_PATIENCE);
     let taken = loop {
-        match call(hw.service, &hello, 0, clock().saturating_add(5_000_000_000)) {
+        match call(service, &hello, 0, clock().saturating_add(5_000_000_000)) {
             Ok(answer) => break answer.label == user::link::vnet::OK,
             Err(user::Error::TimedOut)
                 if clock() < give_up && domain_info(child).is_ok_and(|i| i.state != abi::domain::state::ENDED) => {}
@@ -1915,6 +2027,9 @@ fn network_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
     let hello = receive(service, answer, 0, clock().saturating_add(NET_PATIENCE)).map_err(|_| "nothing was handed over")?;
     reply(answer, &Message::new(user::link::vnet::OK, [0; 4])).map_err(|_| "could not answer")?;
     delete(answer).map_err(|_| "could not delete")?;
+    if argument & wire::SUPERVISOR_ADAPTER != 0 {
+        return netsup::netadapter::run(boot, wire::SUPERVISOR_LINK, service, net_ep, hello.message.words);
+    }
     let hardware = netsup::Hardware {
         function: wire::SUPERVISOR_FUNCTION,
         memory: wire::SUPERVISOR_BAR,
@@ -2068,6 +2183,7 @@ fn main(argument: usize) {
         for slot in [ENTROPY_SLOT as u64, wire::SUPERVISOR_FUNCTION, wire::SUPERVISOR_BAR, wire::SUPERVISOR_VNET, wire::SUPERVISOR_NET] {
             user::slots::reserve(slot);
         }
+        STACK.store(DEEP_STACK_PAGES, Relaxed);
         if let Err(what) = network_supervisor(&boot, argument as u64) {
             println!("root: the network stopped: {what}");
         }
@@ -2078,6 +2194,9 @@ fn main(argument: usize) {
         use user::link::usb as wire;
         for slot in [wire::SUPERVISOR_FUNCTION, wire::SUPERVISOR_BAR, wire::SUPERVISOR_STICK] {
             user::slots::reserve(slot);
+        }
+        if argument as u64 & wire::SUPERVISOR_NETWORK != 0 {
+            user::slots::reserve(wire::SUPERVISOR_NET_LINK);
         }
         // Looked at before anything is made that could take the empty slot.
         if usb::keyboard_named(&boot) {

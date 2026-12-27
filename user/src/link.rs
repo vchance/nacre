@@ -308,6 +308,11 @@ pub mod usb {
     /// The stick endpoint, to receive on, in a kernel with `usbread`
     /// (`docs/design-one-kernel.md` 3.2).
     pub const SUPERVISOR_STICK: u64 = 4;
+    /// The link to the network's supervisor, to receive on, where the network
+    /// is a USB adapter (`docs/design-one-kernel.md` 10).
+    pub const SUPERVISOR_NET_LINK: u64 = 30;
+    /// In the supervisor's argument: that link is there.
+    pub const SUPERVISOR_NETWORK: u64 = 1 << 62;
 
     /// The argument is the BAR's size in pages, below this bit; this bit, in
     /// the kernel `usb-restart-test` alone, makes the driver take the
@@ -467,7 +472,8 @@ pub mod usb {
     /// `REFUSED` and without touching the device. A class driver asks it to
     /// learn that `xhci` still serves its ring.
     pub const PING: u32 = 8;
-    /// Restart test, built with `usb-crash-test`: `xhci` does nothing more.
+    /// Restart test, built with `usb-crash-test`: `xhci` does nothing more, or,
+    /// with `inline[0]` 1, ends.
     pub const HANG_NOW: u32 = 9;
     /// The device left or the session ended. Nothing follows.
     pub const GONE_NOW: u32 = 7;
@@ -575,6 +581,8 @@ pub mod usb {
         pub const SECOND: u8 = 8;
         /// The data interface of a bound network adapter.
         pub const PART: u8 = 9;
+        /// Listed: storage on the port named for a network adapter.
+        pub const ADAPTERS_PORT: u8 = 10;
     }
 
     /// One interface of one device. The device's class triple is given, not
@@ -734,6 +742,17 @@ pub mod net {
     /// the device is retired. Root asks after it starts a service, before it
     /// counts it ready.
     pub const ATTACHED: u32 = 10;
+    /// Tells the service, through the `REATTACH_BADGE` capability, that its
+    /// driver's adapter is gone: it is detached and its link is down until a
+    /// `REATTACH`.
+    pub const DETACHED: u32 = 11;
+
+    /// In the supervisor's argument: the network is a USB adapter
+    /// (`docs/design-one-kernel.md` 10). There is no function and no BAR, and
+    /// word 0 of the hand-over is the path of the adapter's port.
+    pub const SUPERVISOR_ADAPTER: u64 = 1 << 63;
+    /// The link to `usbroot`, in that case, where the function would be.
+    pub const SUPERVISOR_LINK: u64 = SUPERVISOR_FUNCTION;
 
     /// A session's ring: 64 descriptors each way, three pages. The pool
     /// follows it in the same memory object.
