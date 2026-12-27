@@ -21,6 +21,9 @@ pub(super) struct NetLink {
     /// The path of the adapter's port.
     path: u32,
     port: Port,
+    /// Test only: the first bind is held past the caller's patience.
+    #[cfg(feature = "usb-crash-test")]
+    pub(super) slow: bool,
 }
 
 /// The record of the adapter on the port `path`.
@@ -33,7 +36,12 @@ fn adapter(records: &[[u64; 4]], path: u32) -> Option<Record> {
 
 impl NetLink {
     pub(super) fn new(path: u32) -> Option<NetLink> {
-        Some(NetLink { path, port: Port::new()? })
+        Some(NetLink {
+            path,
+            port: Port::new()?,
+            #[cfg(feature = "usb-crash-test")]
+            slow: false,
+        })
     }
 
     /// Names the port to a new `xhci`, which waits for that before it looks at
@@ -167,6 +175,13 @@ impl NetLink {
             return Ok(());
         };
         let (session, doorbell) = (*session, *doorbell);
+        #[cfg(feature = "usb-crash-test")]
+        if core::mem::take(&mut self.slow) {
+            println!("root: usb: holding the bind, as the boot options ask");
+            let never = user::create_notification(super::BUDGET).map_err(|_| "no notification")?;
+            let _ = user::wait_until(never, u64::MAX, clock().saturating_add(7_000_000_000));
+            delete(never).map_err(|_| "could not delete")?;
+        }
         let said = self.port.bound(Bind::Ok, clock());
         let mut slots = [NO_SLOT; 2];
         for (to, from) in slots.iter_mut().zip([session, doorbell]) {
@@ -182,6 +197,7 @@ impl NetLink {
             self.port.lost();
         } else {
             println!("root: usb: port {}: the network adapter is offered", At(self.path));
+            println!("root: usb: {} slots are free, {} at the least so far", user::slots::free(), user::slots::lowest());
         }
         Ok(())
     }

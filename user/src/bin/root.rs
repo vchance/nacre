@@ -974,7 +974,10 @@ fn start_adapter_network(boot: &Boot, link: u64, port: u32) -> Result<u64, &'sta
         give(net_ep, wire::SUPERVISOR_NET, ALL, 0),
     ];
     let argument = wire::SUPERVISOR | wire::SUPERVISOR_ADAPTER;
-    let started = start_supervisor(boot, &gives, "usbnet", argument, service, [u64::from(port), 0, 0, 0]);
+    // Test only: the network's supervisor is to end once the network is up.
+    let ends = cfg!(feature = "net-crash-test")
+        && boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"netroot-ends");
+    let started = start_supervisor(boot, &gives, "usbnet", argument, service, [u64::from(port), u64::from(ends), 0, 0]);
     for held in [net_ep, service] {
         delete(held).map_err(|_| "could not delete")?;
     }
@@ -2008,8 +2011,7 @@ fn network_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
     reply(answer, &Message::new(user::link::vnet::OK, [0; 4])).map_err(|_| "could not answer")?;
     delete(answer).map_err(|_| "could not delete")?;
     if argument & wire::SUPERVISOR_ADAPTER != 0 {
-        let port = hello.message.words[0];
-        return netsup::netadapter::run(boot, wire::SUPERVISOR_LINK, service, net_ep, port);
+        return netsup::netadapter::run(boot, wire::SUPERVISOR_LINK, service, net_ep, hello.message.words);
     }
     let hardware = netsup::Hardware {
         function: wire::SUPERVISOR_FUNCTION,

@@ -591,3 +591,38 @@ fn an_offer_lost_is_nobodys_failure() {
     let did: Vec<Do> = (60..63).flat_map(|second| both.run(second * S)).collect();
     assert_eq!(did, [Do::Start]);
 }
+
+#[test]
+fn the_reset_that_follows_a_counted_failure_is_not_another() {
+    let seen = |generation| Seen {
+        adapter: Some((1, generation)),
+        listed: true,
+        busy: false,
+    };
+    let mut port = Port::new().unwrap();
+    let mut counted = 0;
+    let mut generation = 1;
+    while !port.take_turn_off() {
+        let start = u64::from(generation) * 100 * S;
+        let offer = |port: &mut Port, generation, now| {
+            let Serve::Bind(badge) = port.heard(Say::Ask, 0, now, seen(generation)) else {
+                panic!("no offer")
+            };
+            port.bound(Bind::Ok, now);
+            badge
+        };
+        // Its driver ends, and the next is offered before the device is reset.
+        let badge = offer(&mut port, generation, start);
+        port.heard(Say::Count, badge, start, seen(generation));
+        port.unbound();
+        counted += 1;
+        if port.take_turn_off() {
+            break;
+        }
+        offer(&mut port, generation, start + 40 * S);
+        generation += 1;
+        port.listed(seen(generation), start + 41 * S);
+        port.unbound();
+    }
+    assert_eq!(counted, MAX_RESTARTS + 1);
+}

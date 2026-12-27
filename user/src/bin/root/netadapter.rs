@@ -64,6 +64,9 @@ struct Fixed<'a> {
     alive: u64,
     /// The path of the adapter's port.
     port: u64,
+    /// Test only: this program ends once the network is up.
+    #[cfg(feature = "net-crash-test")]
+    ends_when_up: bool,
     /// For the calls of `net`'s clients while there is no `net`.
     answer: u64,
 }
@@ -85,14 +88,24 @@ struct State {
 }
 
 /// Supervises the network on the adapter until it is given up.
-pub fn run(boot: &Boot, link: u64, service: u64, net_ep: u64, port: u64) -> Result<(), &'static str> {
+pub fn run(boot: &Boot, link: u64, service: u64, net_ep: u64, words: [u64; 4]) -> Result<(), &'static str> {
+    let port = words[0];
     let events = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let alive = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
     let to_vnet = derive(service, SEND | GRANT, VNET_BADGE).map_err(|_| "could not badge the adapter's endpoint")?;
     let reattach = derive(net_ep, SEND, REATTACH_BADGE).map_err(|_| "could not mint the REATTACH capability")?;
     let policy = Supervisor::<1>::new([Spec { max_instance: NET_MAX_INSTANCE, depends_on: 0 }]).ok_or("no supervisor")?;
-    let fixed = Fixed { boot, link, service, alive, port, answer };
+    let fixed = Fixed {
+        boot,
+        link,
+        service,
+        alive,
+        port,
+        answer,
+        #[cfg(feature = "net-crash-test")]
+        ends_when_up: words[1] != 0,
+    };
     let mut held = Held { events, net_ep, to_vnet, vnet: None, net: None, client: None, closed: false, rewire: Rewire::On, race: false, raced: false, serving: true, reattach };
     let mut state = State {
         adapter: Adapter::new(),
@@ -115,6 +128,10 @@ pub fn run(boot: &Boot, link: u64, service: u64, net_ep: u64, port: u64) -> Resu
         let until = state.adapter.due().min(clock().saturating_add(SLICE_NS)).max(clock().saturating_add(MS));
         let _ = wait_until(events, 0, until);
     }
+}
+
+fn places() {
+    println!("root: netroot has {} slots free, {} at the least so far", user::slots::free(), user::slots::lowest());
 }
 
 /// Does what the adapter's state says, until it says no more. `true` once
@@ -242,6 +259,12 @@ fn start(fixed: &Fixed, held: &mut Held, state: &mut State, instance: u32) {
         if !core::mem::replace(&mut state.up, true) {
             println!("root: the network is up");
         }
+        places();
+        #[cfg(feature = "net-crash-test")]
+        if fixed.ends_when_up {
+            println!("root: the network's supervisor ends, as the boot options ask");
+            user::exit();
+        }
         return;
     }
     // A `net` that could not be started never asked `usbnet` anything.
@@ -304,6 +327,7 @@ fn join(fixed: &Fixed, held: &mut Held, state: &mut State) {
     let _ = wait_until(fixed.alive, 0, 0);
     if rewire_net(held) {
         println!("root: net rewired (usbnet)");
+        places();
         state.adapter.joined();
         (state.look_at, state.missed) = (clock().saturating_add(BEAT_NS), 0);
         return;

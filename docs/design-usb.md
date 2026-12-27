@@ -737,10 +737,18 @@ stick's policy (`nacre_supervise::usbstick`: the back-off, the limit, and only a
 |---|---|
 | Ended, or said `FAILED`, or said nothing in 25 s, before `READY` | Yes |
 | Said `AGAIN` | No; asked again later |
-| Ended or hung after `READY`, while `netroot` had started `net` on it, or sent `net` `REATTACH` to it, and that `net` had not ended since | Yes |
-| Ended while no stack was asked to attach to it: between `READY` and that step, or after `net` ended and before the next one was started. This is where its own end after 30 s with no `ATTACH` falls | No |
+| Ended or hung after `READY`, while `netroot` had started `net` on it, or sent `net` `REATTACH` to it (also while the attach was under way), and that `net` had not ended since | Yes |
+| Ended sooner than 25 s after `READY`, with no `net` having ended in between | Yes |
+| Ended otherwise while no stack was asked to attach to it. This is where its own end after 30 s with no `ATTACH` falls | No |
 | Ended by `netroot`: the adapter gone, the network given up | No |
 | Of an `xhci` that has ended (its session is not the current one any more) | No, whatever `netroot` says |
+
+**A failed attach** (`net` started, or sent `REATTACH`) asks whose it was before anything is done to `net`:
+`netroot` waits up to 1 s for `usbnet`'s end and then asks `usbroot` about the session. Ended, or any answer but
+`SAME`: it is the adapter's, `net` is not charged (a start is made again uncounted, a running `net` stays,
+detached). Current, and `usbnet` gave no sign of life since the attach began: it is hung, ended and counted, and
+`net` is not charged. Only otherwise is it `net`'s (a start) or a matter of another MAC (a `REATTACH`). So a
+`usbnet` that ends or hangs on every `ATTACH` reaches its limit, and `net` does not reach its own.
 
 A pull is so at most one failure of the connection that went, which the next does not inherit. A record that
 has left the list does not show a pull by itself (`xhci` takes it off when it resets a device too); `usbroot`
@@ -774,8 +782,7 @@ off before the first look begins its time as an empty one (6.4) at that look, no
   that ends them, is recovered as a failed one. One that moved none is not counted: there may only be no cable. **Limit:** an adapter that takes no byte of any send, with
   its link up, is not recovered; frames to it are lost, 5 s for each.
 
-**Joining it** (proposed. `netroot`'s half is written, `nacre_supervise::adapter` and `root/netadapter.rs`, and
-not reached; `root.rs`'s choice, `usbroot`'s half and `kernel/build.rs` are not). Who holds
+**Joining it** (built, in `full`: `nacre_supervise::adapter`, `root/netadapter.rs`, `root/usbnetlink.rs`). Who holds
 what, what each end does, the choice of network, room and boots are in `docs/design-one-kernel.md` 10. Here is
 what crosses between the two supervisors, and what each owes `xhci` and `usbnet`.
 
@@ -789,7 +796,8 @@ One endpoint, one direction. `netroot` calls, `usbroot` receives. Neither waits 
   driver can take 10 s, so `netroot`'s 5 s can have passed. If the reply fails (`GONE`, `REFUSED`), `usbroot`
   deletes both capabilities and does `UNBIND`, and nothing is counted. An `ASK` that names no session, or an
   older one, while a session is current means the same; it is answered `LATER` until a new `BIND` works.
-- **`LATER` is for a new offer only**, and only while the keyboard driver starts or a disk driver starts that is
+- **`LATER` is never said of the current session**, also not to `READY`: `netroot` takes it as `NONE`. For a new
+  offer it is said, among other times, while the keyboard driver starts or a disk driver starts that is
   not waiting on an empty card reader. An empty reader can wait for the whole boot (its deadline is never), and
   must not hold the network back. An `ASK` that names the current session is answered `SAME`, and reports are
   taken, during a start too.

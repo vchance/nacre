@@ -497,6 +497,10 @@ pub struct Port {
     turn_off: bool,
     /// A session was bound in this instance of `xhci`.
     drove: bool,
+    /// A session's failure was counted, and no session has said `READY`
+    /// since: `xhci` may still reset the device for what that driver left
+    /// under way, which is not another failure.
+    reset_due: bool,
     bind_at: u64,
     again: u64,
 }
@@ -515,6 +519,7 @@ impl Port {
             off: None,
             turn_off: false,
             drove: false,
+            reset_due: false,
             bind_at: 0,
             again: AGAIN_NS,
         })
@@ -548,6 +553,7 @@ impl Port {
                 Answer::None
             }
             Say::Ready if current => {
+                self.reset_due = false;
                 self.record.ready(now);
                 Answer::Same
             }
@@ -555,6 +561,7 @@ impl Port {
                 self.end();
                 let next = self.record.failed(now);
                 self.counted(next);
+                self.reset_due = true;
                 Answer::Later
             }
             Say::Free if current => {
@@ -627,10 +634,11 @@ impl Port {
     pub fn listed(&mut self, seen: Seen, now: u64) {
         if self.session != 0 && seen.adapter != Some(self.of) {
             self.end();
+            let reset = core::mem::take(&mut self.reset_due);
             // Reset or taken out, it is one failure of its connection. Another
             // connection's adapter says that it was taken out: nothing to
             // count.
-            if seen.adapter.is_none_or(|(connection, _)| connection == self.of.0) {
+            if !reset && seen.adapter.is_none_or(|(connection, _)| connection == self.of.0) {
                 let next = self.record.failed(now);
                 self.counted(next);
             }
@@ -660,6 +668,7 @@ impl Port {
         self.session = 0;
         self.unbind = None;
         self.drove = false;
+        self.reset_due = false;
         self.bind_at = 0;
         self.record.new_instance();
         if self.off.is_some() {

@@ -207,7 +207,6 @@ pub fn off(boot: &Boot) -> bool {
 }
 
 /// Whether there is a controller that [`claim`] would take.
-#[cfg(not(feature = "usb-report"))]
 pub fn there(control: u64) -> bool {
     (0..)
         .map_while(|at| user::pci_info(control, at, 0).ok().flatten())
@@ -280,6 +279,11 @@ pub fn serve(
         Ok(Some(port)) if network => netlink::NetLink::new(port.word()),
         _ => None,
     };
+    #[cfg(feature = "usb-crash-test")]
+    let adapter = adapter.map(|mut adapter| {
+        adapter.slow = boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"usbroot-slow-bind");
+        adapter
+    });
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
     LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists, keyboard, typing, adapter))
 }
