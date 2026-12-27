@@ -163,6 +163,8 @@ struct Jobs {
     network: bool,
     /// Whether `STICK` holds a capability.
     stick: bool,
+    /// Where `log` has got to.
+    log: Option<nacre_klog::Reader>,
 }
 
 impl Write for Jobs {
@@ -331,6 +333,29 @@ fn why(error: Error) -> RunError {
 }
 
 impl System for Jobs {
+    fn has_log(&self) -> bool {
+        self.boot.log().is_some()
+    }
+
+    fn log(&mut self, first: bool) -> Result<bool, console::shell::Failure> {
+        let Some(view) = self.boot.log() else {
+            return Err(console::shell::Failure::Said("there is no log"));
+        };
+        // A screen says its size; on the serial port alone, 24 rows of 80.
+        let (rows, columns) = match self.console.size() {
+            Ok((rows, columns)) if rows > 2 && columns > 0 => (usize::from(rows), usize::from(columns)),
+            _ => (24, 80),
+        };
+        let mut reader = match self.log.take() {
+            Some(reader) if !first => reader,
+            _ => nacre_klog::Reader::new(view),
+        };
+        let mut out = self.console;
+        let more = reader.page(view, rows - 2, columns, &mut out).map_err(|_| console::shell::Failure::Print)?;
+        self.log = more.then_some(reader);
+        Ok(more)
+    }
+
     // Said again, for whoever has scrolled it away.
     fn after_help(&mut self) -> fmt::Result {
         let argument = self.argument;
@@ -543,6 +568,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         files: argument & WITH_FILES != 0,
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,
+        log: None,
     })
 }
 

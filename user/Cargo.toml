@@ -7,6 +7,8 @@ license = "Apache-2.0"
 [dependencies]
 abi = { path = "../abi" }
 console = { path = "../console" }
+# The kernel's log, which the shell reads.
+nacre-klog = { path = "../klog" }
 fdt = { path = "../fdt" }
 font = { path = "../font" }
 loader = { path = "../loader" }

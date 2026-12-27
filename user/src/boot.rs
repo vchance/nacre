@@ -43,6 +43,9 @@ pub struct Boot {
     pub screen: Option<Screen>,
     images: [(&'static [u8], &'static [u8], u64); MAX_IMAGES],
     count: usize,
+    /// Where the kernel's log is mapped and how long it is, if listed and
+    /// given.
+    log: Option<(usize, usize)>,
     /// Bit `i`: entry `i` was given up (`forget`).
     gone: AtomicU32,
 }
@@ -69,6 +72,7 @@ impl Boot {
             }),
             images: [(&[], &[], 0); MAX_IMAGES],
             count: info[2] as usize,
+            log: None,
             gone: AtomicU32::new(0),
         };
         // What the kernel filled, the library cannot know of: without this its
@@ -97,7 +101,13 @@ impl Boot {
                 core::slice::from_raw_parts((INFO + entry * 8) as *const u8, abi::NAME_BYTES)
             };
             let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
-            let image = if mapped {
+            // `log` is no image: the kernel goes on writing it, so no slice
+            // of bytes is made of it. [`Boot::log`] reads it.
+            let live = name == b"log";
+            if live && mapped {
+                boot.log = Some((at, length));
+            }
+            let image = if mapped && !live {
                 // SAFETY: the image was just mapped read-only for at least
                 // `length` bytes, and nothing writes it.
                 unsafe { core::slice::from_raw_parts(at as *const u8, length) }
@@ -115,6 +125,24 @@ impl Boot {
         self.listed()
             .find(|(n, ..)| *n == name.as_bytes())
             .map_or(&[], |&(_, image, _)| image)
+    }
+
+    /// The kernel's log (`docs/terminal.md`), if this program was given it
+    /// and has not given it up.
+    pub fn log(&self) -> Option<nacre_klog::View<'_>> {
+        use nacre_klog::{HEADER, Header, View};
+        let (at, length) = self.log?;
+        self.listed().find(|(name, ..)| *name == b"log")?;
+        // SAFETY: the pages are mapped read-only at `at`, which is page
+        // aligned, while the entry is listed, and the borrow of `self` keeps
+        // it listed. The kernel writes them; all of the header is atomics.
+        let header = unsafe { &*(at as *const Header) };
+        let most = length.saturating_sub(HEADER) / 2;
+        let count = (header.slots.load(Relaxed) as usize).min(most);
+        // SAFETY: `count` slots from `HEADER` lie within the `length` mapped
+        // bytes, and are atomics.
+        let slots = unsafe { core::slice::from_raw_parts((at + HEADER) as *const core::sync::atomic::AtomicU16, count) };
+        (count != 0).then(|| View::new(header, slots))
     }
 
     /// The name and slot of each image that was not given up, in the order

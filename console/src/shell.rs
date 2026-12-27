@@ -39,6 +39,13 @@ const STICK_HELP: &str = "stick [folder]       the files of a USB stick
 const COPY_HELP: &str = "copy <on stick> <file>  copy a file of the stick; a name with blanks goes in \"quotes\"
 ";
 
+/// And where the kernel's lines are kept.
+const LOG_HELP: &str = "log                  the kernel's own messages, a screenful at a time
+";
+
+/// What asks for the next screenful of `log`.
+pub const MORE: &str = "-- Enter for more, q and Enter to stop -- ";
+
 /// And where there is a network.
 const NET_HELP: &str = "network              this machine's address
 lookup <name>        the addresses of a name
@@ -55,6 +62,7 @@ pub enum Command<'a> {
     Run(&'a str),
     End(u32),
     Stats,
+    Log,
     File(FileCommand<'a>),
     Net(NetCommand<'a>),
     /// The folder of the stick: no `/` at its start or end; the empty one is
@@ -183,6 +191,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "help" => Command::Help,
         "list" => Command::List,
         "stats" => Command::Stats,
+        "log" => Command::Log,
         "files" => Command::File(FileCommand::List(words.name().unwrap_or("").trim_matches('/'))),
         "show" => Command::File(FileCommand::Show(named(&mut words)?)),
         "remove" => Command::File(FileCommand::Remove(named(&mut words)?)),
@@ -426,6 +435,15 @@ pub trait System: Write {
     fn end(&mut self, number: u32) -> Result<(), EndError>;
     /// Prints the counters.
     fn stats(&mut self) -> core::fmt::Result;
+    /// Whether the kernel's lines are kept and can be read.
+    fn has_log(&self) -> bool {
+        false
+    }
+    /// Prints the first screenful of the kernel's log, or with `first` false
+    /// the one after the last printed; whether there is more.
+    fn log(&mut self, _first: bool) -> Result<bool, Failure> {
+        Err(Failure::Said("there is no log"))
+    }
     /// Whether there is a file system to ask.
     fn has_files(&self) -> bool {
         false
@@ -481,6 +499,9 @@ pub fn execute(
             if system.has_network() {
                 system.write_str(NET_HELP)?;
             }
+            if system.has_log() {
+                system.write_str(LOG_HELP)?;
+            }
             system.after_help()
         }
         Ok(Command::File(command)) => {
@@ -515,6 +536,16 @@ pub fn execute(
             Err(EndError::Failed) => complain(system, format_args!("could not end it")),
         },
         Ok(Command::Stats) => system.stats(),
+        // [`Shell`] asks for what follows; alone, this is the first screenful.
+        Ok(Command::Log) => page(system, true).map(drop),
+    }
+}
+
+/// A screenful of the log: whether there is more.
+fn page(system: &mut impl System, first: bool) -> Result<bool, core::fmt::Error> {
+    match system.log(first) {
+        Ok(more) => Ok(more),
+        Err(failed) => outcome(system, Err(failed)).map(|()| false),
     }
 }
 
@@ -597,6 +628,8 @@ pub struct Shell {
     len: usize,
     /// The line has overflowed: discard up to its end.
     overflowed: bool,
+    /// `log` has more to show: the next line says whether to.
+    paging: bool,
 }
 
 impl Default for Shell {
@@ -611,6 +644,7 @@ impl Shell {
             line: [0; LINE],
             len: 0,
             overflowed: false,
+            paging: false,
         }
     }
 
@@ -629,11 +663,22 @@ impl Shell {
                 } else {
                     parse(&self.line[..self.len])
                 };
-                let done = execute(line, system);
+                let done = if self.paging {
+                    // An empty line goes on; anything else stops, and is not
+                    // carried out.
+                    match line {
+                        Ok(Command::Nothing) => page(system, false),
+                        _ => Ok(false),
+                    }
+                } else if line == Ok(Command::Log) {
+                    page(system, true)
+                } else {
+                    execute(line, system).map(|()| false)
+                };
                 self.len = 0;
                 self.overflowed = false;
-                done?;
-                system.write_str(PROMPT)?;
+                self.paging = done?;
+                system.write_str(if self.paging { MORE } else { PROMPT })?;
             } else if self.len < LINE {
                 self.line[self.len] = byte;
                 self.len += 1;
@@ -649,6 +694,7 @@ impl Shell {
     pub fn interrupted(&mut self, system: &mut impl System) -> core::fmt::Result {
         self.len = 0;
         self.overflowed = false;
+        self.paging = false;
         system.write_str(PROMPT)
     }
 }

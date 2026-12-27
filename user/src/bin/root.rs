@@ -919,7 +919,8 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
     for held in [Some(terminal.console), terminal.network, terminal.stick].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
     }
-    forget_images(boot, &["shell", "demo", "crash"])?;
+    // `log` is the shell's alone from here.
+    forget_images(boot, &["shell", "demo", "crash", "log"])?;
     println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
     check_stack();
     Ok(shell)
