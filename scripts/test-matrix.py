@@ -6863,7 +6863,13 @@ def run_full_copy(machine, name, log, timeout):
             def keep():
                 """A file that a copy which fails is to leave as it is, and no
                 part beside it."""
-                answered("show keep.bin", ["keep me"])
+                # Read again where the file service's timing lines cut it.
+                for _ in range(2):
+                    with contextlib.suppress(OSError):
+                        answered("show keep.bin", ["keep me"])
+                        break
+                else:
+                    answered("show keep.bin", ["keep me"])
                 said = answered("files", ["keep.bin"])
                 if ".incoming" in said:
                     raise OSError(f"a part was left: {said[-600:]!r}")
@@ -7346,7 +7352,9 @@ def kill_until_off(b):
         if b.count(USBNET_OFF):
             break
         faults, ups = b.count(r"usbnet: TEST BUILD: faulting now"), b.count(USBNET_UP)
-        b.serial("lookup crash-vnet-0.test\r")
+        # Two seconds on, so that the shell's answer is over when `usbnet`
+        # speaks and does not cut the line that is counted.
+        b.serial("lookup crash-vnet-2.test\r")
         b.wait(lambda: b.count(r"usbnet: TEST BUILD: faulting now") > faults, "usbnet's end")
         b.wait(lambda: b.count(USBNET_UP) > ups or b.count(USBNET_OFF), "the network again, or the port off")
         time.sleep(3.5)
@@ -7366,7 +7374,7 @@ def usbnet_kill(boot, run):
         # One of the three at a time: the other two go on.
         before = b.ends_of()
         ups = b.count(USBNET_UP)
-        b.fault("vnet", 0)
+        b.fault("vnet", 2)
         b.again(USBNET_UP, ups + 1)
         b.idle()
         b.alone("adapter", before)
@@ -7585,7 +7593,7 @@ def usbnet_off(boot, run):
             if b.count(r"root: net given up"):
                 break
             faults = b.count(r"net: TEST BUILD: faulting now$")
-            b.serial("lookup crash-net-0.test\r")
+            b.serial("lookup crash-net-2.test\r")
             b.wait(lambda: b.count(r"net: TEST BUILD: faulting now$") > faults, "net's end")
             time.sleep(4)
         b.until(r"root: net given up")
