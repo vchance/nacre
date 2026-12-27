@@ -158,8 +158,14 @@ Limits:
   FAT32 volume that is not an EFI system partition.
 - `copy` needs files that may be written, so not on a PC yet. It takes files up to 64 MiB
   and makes no folders.
-- Names are 8.3, so a long name shows in its short form. A name with a space
-  goes in double quotes: `copy "MY NOTES.TXT" notes`. `write` does not take them.
+- A stick's long names are shown and can be typed. The screen shows ASCII only:
+  another character shows as `\u{e9}`, which can be typed as it is shown. The
+  short name is shown beside such a name, and where typing the long one might
+  not do, unless the short one is an earlier file's too or holds bytes that are
+  not ASCII, which cannot be typed: the listing says which. Case is ignored for
+  ASCII letters only. A name too long for a command line is copied by its short
+  name. Nacre's own names keep their rules. A name with a space goes in double quotes:
+  `copy "Meeting notes.txt" notes`. `write` does not take them.
 - The first xHCI controller that may be handed out is the only one used.
 - Two programs run at once.
 

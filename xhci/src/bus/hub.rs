@@ -18,7 +18,7 @@ use nacre_usb::bind::{HUB_DEPTH_MAX, PortPath};
 use nacre_usb::hub::{self, Hub, PortSpeed, PortStatus, feature};
 use nacre_usb::request::Setup;
 
-use super::device::{DATA, Life, Owner, Purpose, at};
+use super::device::{DATA, Ep0, Life, OUTPUT, Owner, Purpose, at};
 use super::{Bus, BusEvent, MAX_DEVICES, PLACES, PortState, ROOT_PLACES, Sink, Status};
 use crate::Hw;
 use crate::context;
@@ -44,6 +44,24 @@ const DEBOUNCE_NS: u64 = 100_000_000;
 /// A port reset ends within this, and is looked at this often.
 const RESET_NS: u64 = 500_000_000;
 const POLL_NS: u64 = 10_000_000;
+/// Buffers of a hub's translator that wait to be cleared, at most. One more is
+/// not asked for, which leaves it as it is.
+const TT_CLEARS: usize = 4;
+/// What a `CLEAR_TT_BUFFER` costs at most: the request's limit, and how long
+/// the recovery of the endpoint it is for waits.
+pub(super) const TT_NS: u64 = 500_000_000;
+
+/// A buffer of the translator's to clear (`USB2` 11.17.5).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TtClear {
+    /// The device whose transaction it was, and which of its lives.
+    device: u8,
+    generation: u32,
+    value: u16,
+    /// A control endpoint's other direction is still to be named.
+    other: bool,
+    until: u64,
+}
 /// Where in a hub's data page its interrupt endpoint writes.
 const REPORT: usize = 2048;
 
@@ -128,6 +146,8 @@ enum Op {
     Disable(u8),
     Warm(u8),
     HubStatus,
+    /// `CLEAR_TT_BUFFER` with this `wValue`.
+    ClearTt(u16),
 }
 
 /// The state of a hub's device.
@@ -167,6 +187,11 @@ pub(super) struct HubState {
     errors: u8,
     /// A transfer is on the interrupt ring.
     queued: bool,
+    tt: [Option<TtClear>; TT_CLEARS],
+    /// `CLEAR_TT_BUFFER` was refused or not answered: it is not sent again.
+    tt_off: bool,
+    /// The last request was one: the next is the ports', if they want one.
+    tt_sent: bool,
     quiet_until: u64,
     reports_from: u64,
     reports: u16,
@@ -205,6 +230,9 @@ impl HubState {
             clears: [0; 6],
             errors: 0,
             queued: false,
+            tt: [None; TT_CLEARS],
+            tt_off: false,
+            tt_sent: false,
             quiet_until: 0,
             reports_from: 0,
             reports: 0,
@@ -231,7 +259,8 @@ impl HubState {
                     self.poll_at.min(self.reset_deadline)
                 };
                 let reset = (self.resetting != 0).then_some(next);
-                report.into_iter().chain(reset).min()
+                let clear = self.tt.iter().flatten().map(|c| c.until).min();
+                report.into_iter().chain(reset).chain(clear).min()
             }
             _ => None,
         }
@@ -390,6 +419,64 @@ impl Bus<'_> {
         self.command(hw, device, Purpose::Hub, command);
     }
 
+    /// A transaction of a control or bulk endpoint of `device` ended without
+    /// the handshake that ends it: a transfer error, or a transfer taken back.
+    /// Behind a high-speed hub a slow device's is held in the hub's
+    /// translator until `CLEAR_TT_BUFFER` names it (`USB2` 11.17.5), which the
+    /// hub is asked here. Nothing for a device with no translator.
+    pub(super) fn clear_translator(&mut self, hw: &mut impl Hw, device: usize, dci: u8) {
+        let Some((slot, _)) = self.slot_context(device, 1).translator else {
+            return;
+        };
+        let Some(translator) = self
+            .store
+            .devices
+            .iter()
+            .position(|d| d.life == Life::Ready && d.slot == slot && d.hub.is_some())
+        else {
+            return;
+        };
+        // The address the controller gave it (6.2.2): the output slot
+        // context's fourth word.
+        hw.acquire();
+        let address = hw.load(at(device, OUTPUT) + 12) as u8;
+        let control = dci == 1;
+        let value = hub::tt_buffer(address, dci / 2, control, !control && dci & 1 != 0);
+        let until = hw.now().saturating_add(TT_NS);
+        let generation = self.store.devices[device].generation;
+        let Some(hub) = &mut self.store.devices[translator].hub else {
+            return;
+        };
+        let named = |c: &TtClear| {
+            usize::from(c.device) == device && c.value & !hub::TT_IN == value & !hub::TT_IN
+                && (control || c.value == value)
+        };
+        if hub.tt_off || hub.tt.iter().flatten().any(named) {
+            return;
+        }
+        if let Some(free) = hub.tt.iter_mut().find(|c| c.is_none()) {
+            *free = Some(TtClear {
+                device: device as u8,
+                generation,
+                value,
+                other: control,
+                until,
+            });
+            self.dirty = true;
+        }
+    }
+
+    /// Whether a hub still has a buffer of `device`'s translator to clear: no
+    /// recovery command of the device's goes on until then.
+    pub(super) fn translator_waits(&self, device: usize, now: u64) -> bool {
+        let generation = self.store.devices[device].generation;
+        self.store.devices.iter().filter_map(|d| d.hub.as_ref()).any(|hub| {
+            hub.tt.iter().flatten().any(|c| {
+                usize::from(c.device) == device && c.generation == generation && now < c.until
+            })
+        })
+    }
+
     /// What the slot context of a device says of it and of what is above it.
     pub(super) fn slot_context(&self, device: usize, entries: u8) -> context::Slot {
         let dev = &self.store.devices[device];
@@ -468,8 +555,15 @@ impl Bus<'_> {
         let Some(path) = self.place_path(usize::from(dev.place)) else {
             return;
         };
+        // One that could not be sent in its time is not sent late: the
+        // endpoint is in use again by then.
+        for clear in &mut hub.tt {
+            if clear.is_some_and(|c| now >= c.until) {
+                *clear = None;
+            }
+        }
         let free = dev.waiting.is_none()
-            && matches!(dev.ep0, super::device::Ep0::Idle)
+            && matches!(dev.ep0, Ep0::Idle)
             && hub.op.is_none();
         // A port whose reset takes too long.
         if hub.resetting != 0 && now >= hub.reset_deadline {
@@ -529,10 +623,37 @@ impl Bus<'_> {
         self.store.devices[device].hub = Some(hub);
         let data = self.address(at(device, DATA));
         self.start_control(hw, device, Owner::Hub, setup, data);
+        if let Op::ClearTt(_) = op {
+            let dev = &mut self.store.devices[device];
+            if let Ep0::Active(control) = &mut dev.ep0 {
+                control.deadline = now.saturating_add(TT_NS);
+            }
+        }
     }
 
-    /// The request a running hub is sent next.
+    /// The request a running hub is sent next. A buffer to clear goes before
+    /// the ports' work, since an endpoint's recovery waits for it, but takes
+    /// every other turn at most: devices that keep failing do not hold up the
+    /// ports of their hub.
     fn running(hub: &mut HubState, now: u64) -> Option<(Op, Setup)> {
+        // One translator for all ports (`MTT` 0): `wIndex` 1.
+        let clear = hub
+            .tt
+            .iter()
+            .flatten()
+            .next()
+            .map(|c| (Op::ClearTt(c.value), hub::clear_tt_buffer(c.value, 1)));
+        if !hub.tt_sent && clear.is_some() {
+            hub.tt_sent = true;
+            return clear;
+        }
+        let port = Self::port_work(hub, now);
+        hub.tt_sent = port.is_none() && clear.is_some();
+        port.or(clear)
+    }
+
+    /// The next request for the hub's ports or itself.
+    fn port_work(hub: &mut HubState, now: u64) -> Option<(Op, Setup)> {
         let port = hub.servicing;
         if let Some(at) = hub.clears.iter().position(|&f| f != 0) {
             let selector = core::mem::take(&mut hub.clears[at]);
@@ -660,6 +781,27 @@ impl Bus<'_> {
         let Some(op) = hub.op.take() else {
             return;
         };
+        if let Op::ClearTt(value) = op {
+            // Not one of the failures that restart the hub: a hub that will
+            // not do it is as it was before it was asked.
+            if status != Status::Ok {
+                hub.tt = [None; TT_CLEARS];
+                hub.tt_off = true;
+            } else if let Some(at) = hub.tt.iter().position(|c| c.is_some_and(|c| c.value == value))
+                && let Some(clear) = &mut hub.tt[at]
+            {
+                if clear.other {
+                    clear.other = false;
+                    clear.value ^= hub::TT_IN;
+                } else {
+                    hub.tt[at] = None;
+                }
+            }
+            self.store.devices[device].hub = Some(hub);
+            // What waited for it goes on.
+            self.dirty = true;
+            return;
+        }
         hw.acquire();
         let mut read = [0u8; 12];
         for (k, word) in read.chunks_mut(4).enumerate() {
@@ -739,7 +881,7 @@ impl Bus<'_> {
                     Stage::Settling(now.saturating_add(hub.power_good_ns.max(DEBOUNCE_NS)))
                 };
             }
-            Op::Clear(..) | Op::Power(_) | Op::Disable(_) | Op::Warm(_) => {}
+            Op::Clear(..) | Op::Power(_) | Op::Disable(_) | Op::Warm(_) | Op::ClearTt(_) => {}
             Op::Reset(port) => {
                 hub.resetting |= 1 << port;
                 hub.reset_deadline = now.saturating_add(RESET_NS);

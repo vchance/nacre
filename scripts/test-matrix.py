@@ -3407,7 +3407,8 @@ USB_STOPS = {"claim": "pci 0000:00:03.0: switching off", "driver": "usbr: capabi
              "reset": "usbr: the controller is halted and reset", "start": "usbr: interrupt: ",
              # A panic of the kernel's in place of a freeze.
              "panic": "panic:usbr: port 2: a disk of",
-             # Where the trace takes no panic: on another core, and in a fault.
+             # On another core, which stores it as core 0 does; and in a fault's
+             # handler, where the trace takes none.
              "panic-ap": "panic-ap:usbr: port 2: a disk of", "panic-fault": "panic-fault:usbr: port 2: a disk of", "stick": "usbr: port 2: a disk of"}
 USB_STOP_TARGETS = {what: os.path.join(ROOT, "target", f"usb-report-stop-{what}") for what in USB_STOPS}
 USB_STOP_KERNELS = {what: os.path.join(target, "x86_64-unknown-uefi", "debug", "kernel.efi")
@@ -3982,14 +3983,16 @@ def run_usb_trace(machine, name, log, timeout):
     try:
         if stops:
             panics = what.startswith("panic")
-            stored = what == "panic"
-            last = {"panic": "progress: the panic is stored", "panic-ap": "a test's panic",
+            stored = what in ("panic", "panic-ap")
+            last = {"panic": "progress: the panic is stored", "panic-ap": "progress: the panic is stored",
                     "panic-fault": "unrecoverable fault"}.get(what, USB_STOPPED)
-            # After a panic the kernel is silent, and the machine stays.
+            # After a panic the kernel is silent, and the machine stays: after
+            # one on another core too, which has to stop core 0 without letting
+            # the firmware start again.
             another = what == "panic-ap"
             text = one_boot(last, panics=panics, watch=PANIC_WATCH_S if another else 3 if panics else 0)
             expect(not panics or "kernel panic: " in text, "the panic was not shown")
-            if stored or another:
+            if stored:
                 said = text.split(last, 1)[1]
                 expect(not said.strip(), f"something was printed after the panic: {said.strip()[:200]!r}")
             if panics and not stored:
@@ -6060,6 +6063,25 @@ STICK_NAMES = {"HELLO.TXT": b"hello, world\n", "EMPTY": {}, "MY NOTES.TXT": b"x"
 STICK_HOSTILE = b"\x1b[2J\x9b\x07 \x7fEXT"
 
 
+# A folder of long names, one that the screen cannot show, two that look alike,
+# one whose entries are damaged and one that would drive the terminal.
+STICK_LONG = {("Meeting notes.txt", "MEETIN~1TXT"): b"notes of a meeting\n",
+              ("caf\u00e9 menu.txt", "CAFE~1  TXT"): b"menu\n",
+              ("twin name.txt", "TWINNA~1TXT"): b"first",
+              ("Twin Name.txt", "TWINNA~2TXT"): b"second!",
+              ("a damaged name.txt", "DAMAGE~1TXT"): b"d",
+              ("a\x1b[2J b.txt", "HOSTIL~1TXT"): b"h"}
+STICK_LONG_FOLDER = ("Long names", "LONGNA~1   ")
+
+
+def stick_damaged(volume):
+    """`volume` with a wrong checksum before `a damaged name.txt`."""
+    out = bytearray(volume)
+    assert volume.count(b"DAMAGE~1TXT") == 1
+    out[volume.index(b"DAMAGE~1TXT") - 32 + 13] ^= 1
+    return bytes(out)
+
+
 def stick_disk(volume, kind=0x0C):
     """An MBR disk with `volume` as its one partition, of type `kind`."""
     disk = bytearray(USB_FIRST * SECTOR)
@@ -6097,9 +6119,9 @@ def stick_contents(kind):
         volume = bytearray(2048 * SECTOR)
         volume[3:11], volume[510:512] = b"NTFS    ", b"\x55\xaa"
         return stick_disk(bytes(volume), 0x07)
-    volume = usb_volume(STICK_NAMES)
+    volume = usb_volume({**STICK_NAMES, STICK_LONG_FOLDER: STICK_LONG})
     assert volume.count(b"HOSTILE TXT") == 1 and len(STICK_HOSTILE) == 11
-    volume = volume.replace(b"HOSTILE TXT", STICK_HOSTILE)
+    volume = stick_damaged(volume.replace(b"HOSTILE TXT", STICK_HOSTILE))
     if kind == "slow":
         volume = stick_scattered(volume, "BIG")
     return stick_disk(volume, 0xEF if kind == "efi" else 0x0C)
@@ -6335,7 +6357,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                     answered("help", ["stick [folder]       the files of a USB stick"])
                     answered("stick", ["there is no stick, or it is still being started"])
                 listing = ["  HELLO.TXT  13 bytes", "  EMPTY/", "  MY NOTES.TXT  7 bytes", "  DOCS/", "  BIG/",
-                           "  \\x1b[2J\\x9b\\x07 \\x7f.EXT  1 bytes"]
+                           "  \\x1b[2J\\x9b\\x07 \\x7f.EXT  1 bytes", "  Long names/"]
             if crash:
                 counts[1] = 1
                 until(served.format(1))
@@ -6377,6 +6399,11 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 answered("stick", listing, typed=True)
                 answered("stick docs", ["  NOTE.TXT  7 bytes", "  DEEP/"], typed=True)
                 answered("stick /DOCS/DEEP/", ["  B.BIN  4096 bytes"])
+                long_listing = ["  Meeting notes.txt  19 bytes", "  caf\\u{e9} menu.txt [CAFE~1.TXT]  5 bytes",
+                                "  twin name.txt  5 bytes", "  Twin Name.txt [TWINNA~2.TXT]  7 bytes",
+                                "  DAMAGE~1.TXT  1 bytes", "  HOSTIL~1.TXT  1 bytes"]
+                answered('stick "long names"', long_listing, typed=False)
+                answered("stick LONGNA~1", long_listing)
                 answered("stick empty", ["nothing there"])
                 answered("stick hello.txt", ["not found on the stick"])
                 # Refused commands leave their session without a CLOSE, the
@@ -6702,7 +6729,8 @@ COPY_BIG = 5 << 20
 
 def copy_files():
     return {"SMALL.TXT": COPY_SMALL, "EMPTY.BIN": b"", "BIG.BIN": pattern_bytes(COPY_BIG, 1),
-            "MY NOTES.TXT": COPY_NOTES, "TOOBIG.BIN": b"not as large as its entry says"}
+            "MY NOTES.TXT": COPY_NOTES, "TOOBIG.BIN": b"not as large as its entry says",
+            STICK_LONG_FOLDER: STICK_LONG}
 
 
 def copy_kill_files():
@@ -6771,7 +6799,7 @@ def run_full_copy(machine, name, log, timeout):
                     "-device", "usb-storage,id=kill,drive=kill,bus=usb.0,port=1,removable=on"]
     else:
         # The entry of one says 65 MiB, over what is read.
-        patched = bytearray(plain)
+        patched = bytearray(stick_damaged(plain))
         struct.pack_into("<I", patched, usb_file_at(plain, "TOOBIG.BIN", 0)[1], 65 << 20)
         image("main", stick_disk(bytes(patched)))
         image("slow", stick_disk(plain))
@@ -6901,6 +6929,11 @@ def run_full_copy(machine, name, log, timeout):
                 if ".incoming" in said:
                     raise OSError(f"a part was left: {said[-600:]!r}")
 
+            def copied_long(source, target, data):
+                """A copy from `long names`, by the name as it is typed."""
+                answered(f'copy "long names/{source}" {target}', [f"copied {len(data)} bytes"])
+                wanted[target] = data
+
             def copied(source, target, data, typed=False):
                 quoted = [f'"{p}"' if " " in p else p for p in (source, target)]
                 said = answered(f"copy {quoted[0]} {quoted[1]}", [f"copied {len(data)} bytes"], typed=typed)
@@ -6998,6 +7031,15 @@ def run_full_copy(machine, name, log, timeout):
                 copied("SMALL.TXT", "over.bin", COPY_SMALL)
                 copied("BIG.BIN", "small", copy_files()["BIG.BIN"])
                 copied("MY NOTES.TXT", "my notes", COPY_NOTES, typed=True)
+                long = {name[0]: data for name, data in STICK_LONG.items()}
+                copied_long("meeting NOTES.txt", "meeting", long["Meeting notes.txt"])
+                copied_long("caf\\u{e9} menu.txt", "menu", long["caf\u00e9 menu.txt"])
+                copied_long("twin name.txt", "twin-1", long["twin name.txt"])
+                copied_long("TWINNA~2.TXT", "twin-2", long["Twin Name.txt"])
+                copied_long("DAMAGE~1.TXT", "damaged", long["a damaged name.txt"])
+                for name in ("a damaged name.txt", "caf\\u{c9} menu.txt"):
+                    answered(f'copy "long names/{name}" keep.bin', ["not found on the stick"])
+                answered('copy "long names/a\\b" keep.bin', ["not a name a stick can have"])
                 answered('show "my notes"', ["notes, in a file"])
                 answered('stick "no dir"', ["not found on the stick"])
                 answered("copy toobig.bin keep.bin", ["larger than 64 MiB"])
@@ -7618,21 +7660,26 @@ def usbnet_off(boot, run):
     with run("givenup", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
         b.up()
         b.until(r"root: usb: port 1: the stick is served")
-        for n in range(8):
-            if b.count(r"root: net given up"):
-                break
-            faults = b.count(r"net: TEST BUILD: faulting now$")
-            b.serial("lookup crash-net-2.test\r")
-            b.wait(lambda: b.count(r"net: TEST BUILD: faulting now$") > faults, "net's end")
-            time.sleep(4)
-        b.until(r"root: net given up")
-        b.idle()
-        if (faults := b.count(r"net: TEST BUILD: faulting now$")) != GIVES_UP_AT:
-            raise OSError(f"net was given up on after {faults} failures, not {GIVES_UP_AT}")
+        usbnet_give_up(b)
         time.sleep(3)
         b.answered("ping 10.0.2.2", ["the network is gone"])
         b.answered("stick", STICK_LISTING)
         b.keyboard_types()
+        usbnet_back(b, "a1")
+    # A `usbnet` that answers every `ATTACH` wrongly: `net`'s restarts run
+    # out, no port is turned off, and another adapter is served.
+    with run("refused", USBNET_OPTIONS + b"usbnet-refuses\n", KBD + USBNET) as b:
+        b.up(network=False)
+        b.until(r"usbnet: refused an ATTACH: the boot options ask it to refuse$")
+        b.again(r"root: net given up")
+        b.idle()
+        if (refused := b.count(r"usbnet: refused an ATTACH: the boot options ask it to refuse")) != GIVES_UP_AT:
+            raise OSError(f"net was given up on after {refused} failures, not {GIVES_UP_AT}")
+        if b.count(USBNET_OFF) or b.count(r"turned off"):
+            raise OSError("a port was turned off for `net`'s end")
+        b.answered("ping 10.0.2.2", ["the network is gone"])
+        b.keyboard_types()
+        usbnet_back(b, "a2")
     with run("port", USBNET_OPTIONS, KBD + USBNET) as b:
         b.up()
         kill_until_off(b)
@@ -7645,6 +7692,77 @@ def usbnet_off(boot, run):
         b.fetch("one")
         b.keyboard_types()
     return {"one": "one"}
+
+
+def usbnet_give_up(b):
+    """Has `net` fault until its restarts have run out, once more than the
+    times they already have."""
+    given = b.count(r"root: net given up")
+    before = b.count(r"net: TEST BUILD: faulting now$")
+    for n in range(8):
+        if b.count(r"root: net given up") > given:
+            break
+        faults = b.count(r"net: TEST BUILD: faulting now$")
+        b.serial("lookup crash-net-2.test\r")
+        b.wait(lambda: b.count(r"net: TEST BUILD: faulting now$") > faults, "net's end")
+        time.sleep(4)
+    b.until(r"root: net given up", given + 1)
+    b.idle()
+    if (faults := b.count(r"net: TEST BUILD: faulting now$") - before) != GIVES_UP_AT:
+        raise OSError(f"net was given up on after {faults} failures, not {GIVES_UP_AT}")
+
+
+def usbnet_thrice(boot, run):
+    """`net`'s restarts run out three times: twice the adapter pulled and put
+    back has a network again, the third time it is given up for the boot."""
+    free = r"root: netroot has (\d+) slots free, (\d+) at the least so far"
+    with run("", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
+        b.up()
+        b.until(r"root: usb: port 1: the stick is served")
+        time.sleep(3.5)
+        places = [re.findall(free, b.whole())[-1]]
+        adapter = "n1"
+        for n in (1, 2):
+            usbnet_give_up(b)
+            if b.count(r"root: net given up \(Limit\) for this boot"):
+                raise OSError(f"net was given up for the boot the {n}. time")
+            b.answered("ping 10.0.2.2", ["the network is gone"])
+            usbnet_back(b, f"a{n}", adapter)
+            adapter = f"a{n}"
+            places.append(re.findall(free, b.whole())[-1])
+        if len({now for now, _ in places}) != 1:
+            raise OSError(f"netroot's free places at the start and after each round: {places}")
+        usbnet_give_up(b)
+        b.until(r"root: net given up \(Limit\) for this boot: it has been 3 times$")
+        time.sleep(3)
+        b.answered("ping 10.0.2.2", ["the network is gone"])
+        # One more adapter starts nothing.
+        started = (r"root: the network is up$", r"root: the adapter's connection ended", r"^usbnet: ", r"^net: ")
+        counts = [b.count(pattern) for pattern in started]
+        b.command_of("device_del " + adapter)
+        time.sleep(5)
+        b.plug(usbnet_device("a3"))
+        time.sleep(10)
+        if (now := [b.count(pattern) for pattern in started]) != counts:
+            raise OSError(f"after the third time something was started: {counts} then {now}")
+        b.answered("ping 10.0.2.2", ["the network is gone"])
+        b.answered("stick", STICK_LISTING)
+        b.keyboard_types()
+    return {"back-a1": "one", "back-a2": "one"}
+
+
+def usbnet_back(b, name, gone="n1"):
+    """After `net` was given up on: the adapter pulled and another plugged in
+    has a network again."""
+    ups = b.count(r"root: the network is up$")
+    b.next(r"root: the adapter's connection ended: net is tried on the next$", lambda: b.command_of("device_del " + gone))
+    time.sleep(2)
+    b.plug(usbnet_device(name))
+    b.until(r"root: the network is up$", ups + 1)
+    time.sleep(3.5)
+    # A name of this adapter's: a file that is there is not written again.
+    b.fetch("one", f"back-{name}")
+    b.keyboard_types()
 
 
 def usbnet_said(boot, run):
@@ -7710,7 +7828,7 @@ def usbnet_dma(boot, run):
 USBNET_CASES = {
     "": usbnet_basic, "card": usbnet_card, "pull": usbnet_pull, "kill": usbnet_kill, "hub": usbnet_hub,
     "ends": usbnet_ends, "reader": usbnet_reader, "lost": usbnet_lost, "macs": usbnet_macs, "off": usbnet_off,
-    "said": usbnet_said, "seed": usbnet_seed, "dma": usbnet_dma,
+    "said": usbnet_said, "seed": usbnet_seed, "dma": usbnet_dma, "thrice": usbnet_thrice,
 }
 
 
@@ -8675,7 +8793,8 @@ def full_machines():
         full_usbnet_machine("reader", "an empty card reader, the adapter, a keyboard and a card"),
         full_usbnet_machine("lost", "usbroot held in the bind: the offer is not received, the next one works", "fullcrash"),
         full_usbnet_machine("macs", "seven changes of MAC: the network still works"),
-        full_usbnet_machine("off", "the port off and then a new connection; net given up with keyboard and stick going on", "fullcrash"),
+        full_usbnet_machine("off", "the port off and then a new connection; net given up, and back on a replug", "fullcrash"),
+        full_usbnet_machine("thrice", "net given up three times: twice back on a replug, the third for the boot", "fullcrash"),
         full_usbnet_machine("dma", "DMA faults turn off the stick's port, then the adapter's, then the keyboard's", "fullcrash"),
         full_usbnet_machine("seed", "no seeded generator: net is given up for that, the adapter is not blamed"),
         full_usbnet_machine("said", "usb-net= that cannot be meant: the card is used and the log says why"),
@@ -9102,7 +9221,8 @@ def usb_volume(files, dirty=False, leave=None, serial=0):
     """A FAT32 volume of one sector to a cluster holding `files` in its root
     (`name`: bytes, or a dict for a directory of files). `leave`: how many
     clusters are free, the rest taken by FILL.BIN. `serial`: the volume's
-    serial number. A name that is not 8.3 gets long-name entries."""
+    serial number. A base of over 8 characters gets long-name entries, as
+    does a name given with its short one: (long, the 11 bytes)."""
     reserved = 32
     fat_sectors = -(-(USB_CLUSTERS + 2) * 4 // SECTOR)
     sectors = reserved + 2 * fat_sectors + USB_CLUSTERS
@@ -9121,11 +9241,15 @@ def usb_volume(files, dirty=False, leave=None, serial=0):
         return first if count else 0
 
     def entry(name, attr, cluster, size):
+        given = None
+        if isinstance(name, tuple):
+            name, given = name
         base, _, ext = name.partition(".") if name.strip(".") else (name, "", "")
-        short = base.ljust(8).encode() + ext.ljust(3).encode()
+        short = given.encode() if given else base.ljust(8).encode() + ext.ljust(3).encode()
         long = b""
-        if len(base) > 8:
-            short = base[:6].encode() + b"~1" + ext.ljust(3).encode()
+        if given or len(base) > 8:
+            if not given:
+                short = base[:6].encode() + b"~1" + ext.ljust(3).encode()
             total = 0
             for byte in short:
                 total = (((total & 1) << 7) + (total >> 1) + byte) & 0xFF
@@ -9142,9 +9266,10 @@ def usb_volume(files, dirty=False, leave=None, serial=0):
         out = b"" if here == 2 else entry(".", 0x10, here, 0) + entry("..", 0x10, 0 if parent == 2 else parent, 0)
         for name, content in held.items():
             if isinstance(content, dict):
-                # Contiguous clusters: 32 bytes for each entry, the dot
-                # entries, and no long names among the many.
-                size = -(-(len(content) + 2) * 32 // SECTOR)
+                # Contiguous clusters: the entries, long names' among them,
+                # and the dot entries.
+                slots = sum(len(entry(held_name, 0, 0, 0)) // 32 for held_name in content)
+                size = -(-(slots + 2) * 32 // SECTOR)
                 cluster = take(b"", size)
                 directory(cluster, here, content, size)
                 out += entry(name, 0x10, cluster, 0)
@@ -11159,7 +11284,7 @@ def main():
                   usb_trace_machine("reset", "stopped after a controller's reset, before it is started"),
                   usb_trace_machine("start", "stopped once a controller is started"),
                   usb_trace_machine("panic", "the kernel panics as a stick is read: the trace holds what it said"),
-                  usb_trace_machine("panic-ap", "another core panics: the trace takes nothing, the firmware is not called"),
+                  usb_trace_machine("panic-ap", "another core panics: the trace holds what it said, too"),
                   usb_trace_machine("panic-fault", "a panic in a fault's handler: the screen alone says it"),
                   usb_trace_machine("stick", "stopped as a stick is read, then a stick that takes no file"),
                   usb_trace_machine("done", "a run that ends leaves no trace"),

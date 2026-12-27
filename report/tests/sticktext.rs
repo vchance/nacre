@@ -4,7 +4,7 @@
 #[path = "../../kernel/src/arch/x86_64/reporttext.rs"]
 mod reporttext;
 
-use reporttext::{NO_MORE, RECORD_MOST, RECORDS, REPORT_ROOM, SHORT_MOST, TRACE_MOST, Trace, may_store, panicked, shorten, stopped};
+use reporttext::{NO_MORE, RECORD_MOST, Panicking, RECORDS, REPORT_ROOM, SHORT_MOST, TRACE_MOST, Trace, may_store, may_store_panic, panicked, shorten, stopped};
 
 /// The short report of a whole one whose USB part is `usb` and whose kernel
 /// part is `kernel`, with plain line ends.
@@ -161,4 +161,19 @@ fn a_panic_is_one_line_and_is_said_first() {
     let text = String::from_utf8(stopped(&format!("stage: one\r\n{record}{NO_MORE}"), &mut into).to_vec()).unwrap();
     assert!(text.contains("was STORED: one\r\nlater ones may be missing.\r\nthe kernel panicked: "), "{text}");
     assert!(text.contains(NO_MORE), "{text}");
+}
+
+#[test]
+fn a_panic_of_any_core_is_stored_where_the_firmware_may_be_called() {
+    let fine = Panicking { core_stack: true, core: 0, others_halted: true, in_firmware: false };
+    assert!(may_store_panic(fine));
+    assert!(may_store_panic(Panicking { core: 3, ..fine }));
+    // Another core than 0 waits for the others' word; core 0 does as before.
+    assert!(!may_store_panic(Panicking { core: 3, others_halted: false, ..fine }));
+    assert!(may_store_panic(Panicking { others_halted: false, ..fine }));
+    // A call under way, or a stack too small for one: on no core.
+    for core in [0, 3] {
+        assert!(!may_store_panic(Panicking { core, in_firmware: true, ..fine }));
+        assert!(!may_store_panic(Panicking { core, core_stack: false, ..fine }));
+    }
 }

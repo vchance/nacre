@@ -10,8 +10,8 @@
 use alloc::vec;
 use core::fmt::Write;
 
-use console::shell::{Failure, print_bytes};
-use user::stick::{Error, Failed, Session};
+use console::shell::{Failure, Short, print_listed};
+use user::stick::{Error, Failed, Seen, Session, Status, typed};
 use user::{clock, wait_until};
 
 use super::storage::Incoming;
@@ -42,6 +42,11 @@ fn open(endpoint: u64, out: &mut impl Write) -> Result<Session, Failure> {
     Ok(session)
 }
 
+/// The path `typed` stands for.
+fn named(path: &str) -> Result<alloc::string::String, Failure> {
+    typed(path).ok_or(said(Error::Status(Status::BadName)))
+}
+
 /// Copies the file `from` of the stick into the file `to` of the grant
 /// `files`, which takes its place whole or not at all, as a fetched one does
 /// (`super::storage::Incoming`). Ctrl-C is heard between the calls.
@@ -55,7 +60,7 @@ pub fn copy(
 ) -> Result<(), Failure> {
     let mut session = open(endpoint, out)?;
     // Nothing is made on the disk before the stick's file is found.
-    let size = session.file(from.as_bytes()).map_err(said)?;
+    let size = session.file(named(from)?.as_bytes()).map_err(said)?;
     let mut incoming = Incoming::start(to, files)?;
     if let Err(failure) = take(&mut session, size, &mut incoming, interrupt, out) {
         incoming.abandon();
@@ -108,7 +113,11 @@ fn take(
 pub fn run(folder: &str, endpoint: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     let stop = || wait_until(interrupt, 0, 0).is_ok();
     let mut session = open(endpoint, out)?;
+    // What a path typed after this listing begins with.
+    let before = folder.len();
+    let folder = named(folder)?;
     let (mut from, mut shown) = (0, 0);
+    let mut seen = Seen::default();
     loop {
         if stop() {
             return Err(Failure::Said("interrupted"));
@@ -123,13 +132,14 @@ pub fn run(folder: &str, endpoint: u64, interrupt: u64, out: &mut impl Write) ->
                 let _ = session.close();
                 return Ok(());
             }
-            write!(out, "  ")?;
-            print_bytes(out, entry.name(), false)?;
-            if entry.folder {
-                writeln!(out, "/")?;
-            } else {
-                writeln!(out, "  {} bytes", entry.size)?;
-            }
+            let like = seen.take(entry);
+            let asks = match (like.taken, entry.findable) {
+                (true, _) => Short::Taken,
+                (false, true) => Short::Asks,
+                (false, false) => Short::Untypable,
+            };
+            let long = entry.long_name();
+            print_listed(out, entry.name(), long, entry.folder, entry.size, like.unsure, asks, before)?;
             shown += 1;
         }
         match next {

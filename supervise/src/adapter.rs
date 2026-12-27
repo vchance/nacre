@@ -138,6 +138,9 @@ enum Driver {
     Starting { until: u64 },
     /// Serving.
     Ready,
+    /// The session is held and nothing runs on it: `net` was given up on it.
+    /// Only its end, or another session, changes that.
+    Shelved,
 }
 
 /// An end of `usbnet` sooner than this after its `READY` is a failure also
@@ -181,6 +184,32 @@ pub fn blame(ended: bool, current: bool, net_ended: Option<u64>, spoke: bool) ->
         _ if net_ended.is_some_and(|after| after < NET_ATTACH_NS / 3 * 2) => Blame::Net,
         _ if !spoke => Blame::Hung,
         _ => Blame::Net,
+    }
+}
+
+/// How often in a boot `net` may use up its restarts on an adapter. Before the
+/// last, the adapter's connection is set aside ([`Adapter::shelve`]); the last
+/// gives the network up for the boot. So an adapter that ends `net` in failures
+/// that are counted, and connects again, does not get fresh restarts without
+/// end. Failures that are not counted or stay under the policy's limit are not
+/// bounded by this (`docs/design-one-kernel.md` 10.3).
+pub const NET_LIMITS: u32 = 3;
+
+/// How often it has.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Limits(u32);
+
+impl Limits {
+    /// Never yet.
+    pub const fn new() -> Self {
+        Limits(0)
+    }
+
+    /// `net` has used up its restarts. `true`: the connection is to be set
+    /// aside; `false`: the network is given up for the boot.
+    pub fn reached(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 < NET_LIMITS
     }
 }
 
@@ -442,6 +471,41 @@ impl Adapter {
         self.report = Some((Say::Leave, 0));
         self.next_call = now;
         self.over |= !self.link;
+    }
+
+    /// `net` has been given up on this session: `usbnet` ends, uncounted, and
+    /// nothing is started until the session is over, which for a session that
+    /// nothing runs on is when the adapter leaves its port (or `xhci` ends).
+    ///
+    /// The port is not turned off and no failure is counted: whether `net` or
+    /// `usbnet` was at fault is not known here (a `usbnet` that answers
+    /// `ATTACH` wrongly ends `net` as `net`'s own fault would), so neither is
+    /// left with more than this connection's end.
+    pub fn shelve(&mut self) {
+        // With `usbroot` gone no other connection will ever be heard of.
+        if !self.link {
+            self.end_for_good();
+            return;
+        }
+        if self.driver == Driver::None {
+            return;
+        }
+        self.stop |= self.running();
+        self.driver = Driver::Shelved;
+        self.stack = false;
+        self.ready_at = None;
+        self.net_up = false;
+        self.join = false;
+    }
+
+    /// There is no adapter from here to the next boot.
+    pub fn over(&self) -> bool {
+        self.over
+    }
+
+    /// The session [`Adapter::shelve`] held is still there.
+    pub fn shelved(&self) -> bool {
+        self.driver == Driver::Shelved
     }
 
     /// What came of [`Do::Probe`].

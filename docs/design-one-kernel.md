@@ -28,7 +28,8 @@ answer: it takes the recommendation.
 2. **Long file names.** `docs/design-usb.md` 13, decision 6, has 8.3 names only. A
    PC's `Meeting notes.txt` is then listed as `MEETIN~1.TXT`, and is copied by that
    name. Recommended: **keep it for now**, and add long names to the list later as a
-   small stage of their own (stage 6), if the short ones annoy.
+   small stage of their own (stage 6), if the short ones annoy. **The owner approved stage 6;
+   it is built (section 8).**
 
 **To know:** a system may have 16 programs' domains (`core/src/scheduler.rs:97`).
 This one uses 13 and leaves one spare, so the shell can run **two programs at
@@ -127,7 +128,7 @@ shell. `usbread` touches it only through `user::guarded`.
 | Call | Says | Answer |
 |---|---|---|
 | `OPEN` | The buffer | A session number, whether the volume was put away cleanly; or why it cannot be read (NTFS, exFAT, several volumes ...) |
-| `LIST` | A folder's path in the buffer, the entry to start at | Entries in the buffer (name, size, folder or not, `findable` or not), and where to go on |
+| `LIST` | A folder's path in the buffer, the entry to start at | Entries in the buffer (short name, long name if any, size, folder or not, `findable` or not), and where to go on |
 | `FILE` | A file's path | Its size; it is now the open file |
 | `READ` | An offset | At most 64 KiB in the buffer: one run of clusters, so one call to the disk |
 | `CLOSE` | | The buffer is not touched any more |
@@ -147,7 +148,7 @@ shell. `usbread` touches it only through `user::guarded`.
   comes nowhere near that. Ctrl-C is heard between calls, as with files. A `usbread` that is
   silent for 150 s is ended, as `usbfat` is (`root/usbsaver.rs:33`).
 - The shell copies each piece out of the buffer once, then looks at it. Names are
-  printed with `print_bytes` (`console/src/shell.rs:174`), so a name cannot drive the
+  printed with `print_bytes` and `print_listed` (`console/src/shell.rs`), so a name cannot drive the
   terminal.
 
 ### 3.3 The commands
@@ -194,7 +195,7 @@ reading only:
 | What | Limit | Where from |
 |---|---|---|
 | File system | One FAT32 volume on the stick, not an EFI system partition | `Volume::open`, `fat/src/volume.rs:45`. Unchanged: a stick made from `laptop-stick.py`'s image is refused |
-| Names | 8.3. Bytes that are not ASCII are shown as `\xNN` and cannot be typed, so such a file cannot be copied. A name with a space goes in quotes (3.3) | Decision 6 |
+| Names | Short (8.3) and long (stage 6). A short name's bytes that are not ASCII are shown as `\xNN` and cannot be typed; such a file is copied by its long name, where it has one. A name with a space goes in quotes (3.3) | `docs/fat.md`, names |
 | Depth | 16 | `fat/src/volume.rs:16` |
 | Entries of a folder | 65 536; listed a piece at a time | `fat/src/dir.rs:14` |
 | A file | 64 MiB; larger ones are listed and refused by `copy` | `fat/src/volume.rs:14`; bounds the chain's list to 512 KiB |
@@ -404,7 +405,7 @@ of the others.
 | 3 | **`full` with the keyboard**: `usbroot`, the feature, the claim cut from the supervision, one start at a time | 300 + 200 | `x86-usb-kbd` and `-kbd-kill` on `full`, with disk and network; the shell-net script on `full`, once with virtio-net and once with `igb`; new: `xhci` given up while files and network go on. `x86-usb-list` and `-kill`, as the shared code changed |
 | 4 | **`stick`**: `usbread`, its interface and client, `usbreader.rs`, any port, one stick at a time and the one that makes way | 700 + 300 | New: `x86-full-stick`: folders and odd names listed; an NTFS stick and one with an EFI partition, said; a stick on the keyboard's port not driven; the stick's traffic captured, with no write command, and its image unchanged. Again `x86-usb-read`, `-cycle`, `-join-report` |
 | 5 | **`copy`** | 150 + 300 | New: `x86-full-copy`: files of 0 bytes, one cluster, 5 MiB, one too large; the host reads the disk and compares. `x86-full-copy-pull`: pulled in the middle, another stick put in, `usbread`, `usbdisk` and `xhci` ended by the seed: the old file is whole each time, and the next copy works |
-| 6 | **Long names in the list** (question 2, only if wanted) | 150 + 200 | `x86-full-stick` |
+| 6 | **Long names** (question 2; the owner approved it) | 150 + 200 | `x86-full-stick`, `x86-full-copy` |
 | 7 | **Folding**: `shell-files`, `shell-net` and what is left of the old kernels go; README; a stick of `full` for the laptop | 100, and as much removed | All shell lines on `full`; the check of the stick's image |
 
 **Built in stage 4: `usbread`, its interface and the shell's client.** No kernel carries
@@ -495,11 +496,28 @@ domain named `usbroot`; its image is the one `netroot` has. The keyboard's two b
 `x86-full-cards` boots with more than one card. The limit of two programs has no boot: of
 the programs `full` carries, none runs on once the console is taken from it.
 
+**Built in stage 6: long names.** Only reading; no program gained a right.
+
+- `fat` reads them (`docs/fat.md`, names) and finds by either name. Reading a folder is
+  bounded as before; a piece of a listing never cuts a long name's entries in two.
+- The interface is version 2: an entry carries both names, a path is at most 1024 bytes
+  of UTF-8, and a piece holds as many entries as fit 64 KiB at their longest (83).
+- The shell prints a long name in ASCII, any other character as `\u{…}`, which `stick`
+  and `copy` take back. It prints the short name beside it when a character had to be
+  written so, when the name and its folder's path are over half a command line, when it
+  looks like a name listed above (ASCII case apart), and for a long name with a space
+  that a short name could be. A short name that an earlier entry has, or that holds bytes
+  which cannot be typed, is not offered; the line says so. A name that begins with a space, has two in a row or
+  holds `" ["` is put in quotes, so that it is not read as what is printed around it.
+- **Not covered.** Case is ignored for ASCII letters only. Accented letters in composed
+  and decomposed form are two names (they show differently). `\u{…}` is not a way to
+  make a name: no name holds a `\`.
+
 ## 9. What it does not do
 
 - Write a stick, in any way. Reports stay in their own kernels.
 - Write an NVMe drive, in the build without a window (section 11).
-- exFAT, NTFS, FAT12 and FAT16; long names (until stage 6); more than one volume on a stick.
+- exFAT, NTFS, FAT12 and FAT16; more than one volume on a stick.
 - Two sticks at once, a second USB controller. (Hubs are done, and a USB network adapter is section 10.)
 - Show a stick's file without copying it, copy a folder, or copy to a stick.
 - Tell a good file from a bad one: what is copied is whatever the stick said.
@@ -532,7 +550,7 @@ end of it going is seen: `netroot`'s calls are answered "gone" once `usbroot`, t
 | Ends | What happens | Keyboard, stick |
 |---|---|---|
 | `usbnet` | `netroot` reaps it and reports it; `usbroot` unbinds and, after its back-off, offers a new session; at the limit the port is off. `net` stays, detached, and is told `REATTACH` to the next | Untouched |
-| `net` | As now: restarted by `netsup`'s policy, and attaches to the same `usbnet`, which saw the memory go and waits. With no adapter at that moment, it is started when there is one. Given up: `netroot` ends `usbnet`, says `LEAVE`, and ends | Untouched |
+| `net` | As now: restarted by `netsup`'s policy, and attaches to the same `usbnet`, which saw the memory go and waits. With no adapter at that moment, it is started when there is one. Its restarts used up: the adapter's connection is set aside (below) | Untouched |
 | `xhci` | `usbroot` restarts it and names the port again. Its session and pools go with it, so `usbnet` ends or is ended. `netroot` is answered `NONE`, not counted; `net` stays; then `HERE`, `usbnet`, `REATTACH` | As today: started again |
 | `usbroot` itself, or gives USB up | `netroot`'s calls are answered "gone"; it asks no more. While `xhci` lives `usbnet` keeps working until it ends by itself; `netroot` probes `xhci` once a second, and when it is gone ends `usbnet` and has `net` say the link is down (`docs/design-usb.md` 7.4). No adapter for the rest of the boot, and `net` stays, detached | As today (2.3) |
 | `netroot` | `usbnet` and `net` run on and serve while the adapter is there; nothing restarts either. `usbroot` is not told: the session stays bound until the adapter leaves | Untouched |
@@ -588,9 +606,27 @@ What it costs, and what remains possible:
 - The order is by what was bound, not by who is hostile: a fault made while no session of the faulting device is
   bound is charged to the others.
 
-**Known limit: a `usbnet` that answers `ATTACH` wrongly ends the network for that boot.** A compromised
-one can do so in a way that is counted against `net`, so `net` is given up on in its place and the port is
-not turned off. It is a matter of availability, not of confinement: `usbnet` gets nothing by it.
+**`net` given up is given up for the adapter's connection, twice; the third time for the boot.** A `usbnet` that
+answers `ATTACH` wrongly ends `net` just as a fault of `net`'s own does, and `netroot` cannot tell which it saw:
+`net`'s word is not evidence against the adapter, or a wrong `net` could get a healthy one's port turned off. So
+nothing is turned off and nothing counted against the port. When `net`'s restarts run out (5 in 10 minutes: the 6th
+failure), `netroot` ends `usbnet`, keeps the session and starts nothing on it; `net`'s clients are answered that the
+network is gone. The session ends when the adapter leaves its port (or with `xhci`), and `net` starts again, with
+its restarts anew, on the next: the same adapter plugged in again, or another.
+
+The third time in a boot that they run out, the network is given up until the next boot (`LEAVE`, as with a card
+whose `net` is given up). So at most 18 starts of `net` on the adapter end in counted failures that use up its
+restarts. This does not bound all starts. Failures under 6 in 10 minutes never use them up. Nor does a failed
+`ATTACH` of an adapter that ends its session or disconnects within a second of it and comes back: that restart is
+not counted. Those are bounded only by `xhci`'s port limits (`docs/design-usb.md` 5.1) and `net`'s instance numbers
+(2^19). `net` stays confined throughout, whatever the number. Both ways were there before `net` could be set aside.
+A card is chosen before the console starts (10.3) and is no way back.
+
+What is left of "until the connection ends": a reset of the device on the same connection ends the session too (and
+counts against the port, as ever), and where `usbnet` is already gone when the restarts run out there is nothing to
+hold, and `net` starts anew on the next session at once. Either is one of the three. With `usbroot` gone no further
+connection is heard of: the log says so and nothing is tried. `netroot` also says `LEAVE`, and ends, when `net` has
+no instance number left.
 
 ### 10.4 Room
 
@@ -626,7 +662,7 @@ checked to be empty where it is not to be used.
 | `x86-full-usbnet-reader` | An empty card reader from the start, with the adapter: the network comes up. Then with keyboard and stick too, where `usbroot` has fewest places |
 | `x86-full-usbnet-lost` | `usbroot` held more than 5 s in the bind: the `HERE` is not received, the session is unbound, the next offer works |
 | `x86-full-usbnet-macs` | More than five changes of MAC in ten minutes: the network still works |
-| `x86-full-usbnet-off` | The port turned off, then a new connection: it works. Another boot with `net` given up: `LEAVE` is sent, keyboard and stick go on |
+| `x86-full-usbnet-off` | The port turned off, then a new connection: it works. Another boot with `net` given up: keyboard and stick go on, and a replug brings the network back. The same with `full-crash`'s `usbnet-refuses`, a `usbnet` that refuses every `ATTACH`: no port is turned off |
 | `x86-full-usbnet-dma` | `full-crash`: DMA faults made five times (F5) with stick, adapter and keyboard bound: after the 3rd the stick's port is off, after the 4th the adapter's, after the 5th the keyboard's, and what is left works each time |
 | `x86-full-usbnet-seed` | No seeded generator: `net` ends at each start and is given up on for that; the port is not turned off |
 | `x86-full-usbnet-said` | `usb-net=` not a path, given twice and differing, or with `usb=off`: the card is used and the log says why |

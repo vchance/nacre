@@ -128,15 +128,21 @@ So nothing that firmware left in the controller can reach memory. This is the or
   that port of the hub and it is not read again. An over-current of the hub counts against its port, and a port
   that is off is not said to fail again. A USB 3 port whose link is inactive is given a warm reset, and each
   counts.
+- **`CLEAR_TT_BUFFER`** (`USB2` 11.17.5, 11.24.2.3): a control or bulk transaction of a low- or full-speed device
+  behind a high-speed hub that did not end in a handshake stays in the hub's translator. So after a transfer
+  error, a stall of a bulk endpoint (part of halt processing; one not needed does nothing) and a Stop Endpoint that
+  took a transfer back, the hub is asked to clear it, by the device's address from its output slot context and `wIndex` 1; twice for endpoint 0, once a
+  direction. The endpoint's recovery commands wait for the answer. It costs 500 ms at most: one not sent in that
+  time is dropped, and a hub that refuses or does not answer is not asked again until it is started anew, with
+  nothing counted against it. Four wait at once; a fifth is not asked for. They go before the ports' requests but
+  take every other turn at most.
 - **Removal** of a hub takes everything below it, each request answered once, nothing counted against the
   places below.
 
 **Known limits** of the hubs:
 
-- **`CLEAR_TT_BUFFER` is not sent** (`USB2` 11.17.5, 11.24.2.3). After a transfer error on a control or bulk
-  endpoint of a low- or full-speed device behind a high-speed hub, the hub's translator may still hold the
-  failed transaction, and the endpoint may stay stuck until the hub is taken out. Sending it needs the address
-  the controller gave the device and a request of the hub from each of the two recovery paths.
+- **A translator is cleared only where a transfer says it failed or is taken back.** A device removed with a
+  transfer outstanding and no event for it (its slot disabled) is not followed by `CLEAR_TT_BUFFER`.
 - **A hub that is just being started again counts as not there**: with all 64 places taken, one of its ports
   that is off could be given to another hub in that moment.
 - **Ports turned off behind hubs, other than the keyboard's, are forgotten when `xhci` is started again**: the
@@ -813,7 +819,7 @@ One endpoint, one direction. `netroot` calls, `usbroot` receives. Neither waits 
 | `READY` | The session's `usbnet` has started: `Stick::ready(now)`. The record is clean only after the healthy time (60 s) |
 | `COUNT` | It ended: one failure ("What counts") |
 | `FREE` | It ended and is not counted |
-| `LEAVE` | The network is given up: `UNBIND`, and offer nothing more this boot |
+| `LEAVE` | The network is given up for the boot (no instance number of `net` is left; restarts used up set the connection aside the first two times, and give up for the boot the third, `docs/design-one-kernel.md` 10.3): `UNBIND`, and offer nothing more |
 
 | `usbroot` answers | |
 |---|---|
@@ -1166,11 +1172,18 @@ only once the file has read back, and runs nothing. The start after that runs th
 removes its records; if its report cannot be saved, they stay, with one more that says so.
 
 What the file cannot say: a freeze, a panic and the power button look alike in it, but for a panic whose first line
-the kernel could still store. It stores one only of a panic on core 0, on that core's ordinary stack, outside a
-firmware call and a record being stored; **every other panic is only on the screen**. Core 0 alone because a panic
-once sent INIT, which restarted it; it sends NMI now, and storing from another core has been neither decided nor
-tried. And the stacks of page faults, of traps from programs, and of double
-faults, NMIs and machine checks (16 and 8 KiB) are too small for a call into it. The stage named is the last one
+the kernel could still store. It stores a panic of any core's, made on that core's ordinary stack, outside a
+firmware call and a record being stored; **every other panic is only on the screen**. The stacks of page faults, of
+traps from programs, and of double faults, NMIs and machine checks (16 and 8 KiB) are too small for a call into the
+firmware.
+
+**A panic on a core other than 0** is stored by that core. The variable services are not tied to one processor: what
+UEFI 2.10 forbids (8.1, "Runtime Services", the table of rules for reentry) is entering one while a call of them is
+under way, and a run's records are already stored from whichever core printed the line. So core 0 is not asked to
+do it: it has been stopped. The reporter sends the NMIs and waits its 10 ms first, as before, and another core than 0
+stores only if every core it stopped has said so. A call under way, or a record half stored, on a core stopped in it,
+is seen (`varstore::in_firmware`, the trace's own flag), and then nothing is called. A call that did not return would
+cost only the halt: the panic is on the screen before it. The stage named is the last one
 **stored**: later ones may be missing, and a freeze in the call that stores one is reported as the stage before. That
 call may enter system management mode, where the firmware's USB code also runs. A freeze before the first record (the
 kernel's own start) leaves nothing, and the next start simply runs.

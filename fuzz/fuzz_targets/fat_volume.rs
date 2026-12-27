@@ -13,7 +13,7 @@ mod common;
 
 use common::{check, strict, Build, Mem, Shape, SMALL};
 use libfuzzer_sys::fuzz_target;
-use nacre_fat::{find, Error, Volume, MAX_FILE, MAX_TRANSFER};
+use nacre_fat::{find, Error, Volume, MAX_FILE, MAX_LONG, MAX_TRANSFER};
 
 const PATHS: [&[&str]; 8] = [
     &["A.BIN"],
@@ -36,6 +36,10 @@ fn base(shape: Shape) -> Vec<u8> {
     b.long_name(2);
     b.long_name(dir);
     let sub = b.dir(dir, b"SUB        ");
+    b.named(dir, "a long name of three whole entries.bin", b"ALONGN~1BIN");
+    b.file(dir, b"ALONGN~1BIN", &[4; 700]);
+    b.named(2, "caf\u{e9} \u{1f600}", b"CAF_~1     ");
+    b.dir(2, b"CAF_~1     ");
     b.file(2, b"A       BIN", &[1; 1500]);
     b.file(dir, b"B       BIN", &[2; 3000]);
     b.file(sub, b"C       BIN", &[3; 10]);
@@ -69,6 +73,18 @@ fn read_all(volume: &mut Volume<&mut Mem>, most: usize, step: u8) {
             let Ok(piece) = volume.list(&path, from, most) else { break };
             assert!(piece.entries.len() <= most.max(1));
             for entry in &piece.entries {
+                if let Some(long) = entry.long_name() {
+                    // What reaches another program is a name, whatever the
+                    // volume holds.
+                    assert!(!long.is_empty() && long.len() <= MAX_LONG && long.encode_utf16().count() <= 255);
+                    assert!(!long.chars().any(|c| c.is_control() || c == '/'), "{long:?}");
+                    let mut full = path.clone();
+                    full.push(long);
+                    if let Err(error) = volume.open_file(&full) {
+                        // It may be a folder's, or another's short name.
+                        assert!(!matches!(error, Error::Name), "a long name: {error:?}");
+                    }
+                }
                 let Ok(name) = core::str::from_utf8(entry.name()) else { continue };
                 let mut full = path.clone();
                 full.push(name);

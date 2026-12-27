@@ -3,7 +3,8 @@
 use nacre_usb::bind::{Named, Outcome as Bound, PortPath};
 
 use super::*;
-use crate::fake::usb::Hub;
+use crate::fake::usb::{ADDRESSES, Hub};
+use nacre_usb::request::Setup;
 
 /// A hub's device at `speed_id` with `ports` ports.
 fn hub(speed_id: u32, ports: u8) -> Device {
@@ -857,4 +858,218 @@ fn a_reset_nobody_asked_for_leaves_one_at_the_default_address() {
         rig.there("1.1");
         rig.there("2");
     }
+}
+
+/// What `CLEAR_TT_BUFFER` names, taken apart: the endpoint, the address, the
+/// type, and whether IN.
+fn named(value: u16) -> (u16, u16, u16, bool) {
+    (value & 15, value >> 4 & 0x7f, value >> 11 & 3, value >> 15 != 0)
+}
+
+/// A full-speed stick and a low-speed keyboard behind a high-speed hub, and a
+/// session on the stick.
+fn behind_a_translator() -> (Rig, SessionId) {
+    let mut rig = rig();
+    let ports = vec![(1, stick_full()), (2, keyboard_slow(2))];
+    rig.fake.attach(HS, with(hub(3, 4), ports));
+    rig.run(3 * SEC);
+    let s = rig.reads("1.1", 0);
+    (rig, s)
+}
+
+/// The address the fake controller gave the device at `text`.
+fn address_of(rig: &Rig, text: &str) -> u32 {
+    let at = split(text);
+    let (slot, _) = rig.fake.usb_slots.iter().find(|(_, s)| (s.port, s.route) == at).unwrap();
+    ADDRESSES + u32::from(*slot)
+}
+
+fn stick_at(rig: &mut Rig) -> &mut Device {
+    let (port, route) = split("1.1");
+    rig.fake.at(port, route).unwrap()
+}
+
+/// The read after a `Clear`.
+fn served(rig: &mut Rig, s: SessionId) {
+    stick_at(rig).inbox.entry(0x81).or_default().push_back(pattern(9));
+    assert_eq!(rig.ask(s, input(0x81, 0, 512)), (Status::Ok, 9));
+}
+
+#[test]
+fn a_bulk_error_behind_a_high_speed_hub_clears_the_translator_first() {
+    // A transaction error, a babble, a split transaction error.
+    for code in [4, 3, 36] {
+        let (mut rig, s) = behind_a_translator();
+        stick_at(&mut rig).inject.insert(0x81, code);
+        assert_ne!(rig.ask(s, input(0x81, 0, 512)).0, Status::Ok);
+        rig.run(SEC);
+        let cleared = rig.inside("1").tt_cleared.clone();
+        assert_eq!(cleared.len(), 1, "{code}: {cleared:?}");
+        let (value, port) = cleared[0];
+        let (endpoint, address, kind, is_in) = named(value);
+        assert_eq!((endpoint, kind, is_in, port), (1, 2, true, 1));
+        // The stick's address, not the hub's or the keyboard's.
+        assert_eq!(u32::from(address), address_of(&rig, "1.1"));
+        assert_eq!(rig.ask(s, Request::Clear { endpoint: 0x81 }), (Status::Ok, 0));
+        served(&mut rig, s);
+        assert_eq!(rig.inside("1").tt_cleared.len(), 1);
+    }
+}
+
+#[test]
+fn a_transfer_taken_back_clears_the_translator() {
+    let (mut rig, s) = behind_a_translator();
+    // Nothing to send: the read stays until it is cancelled.
+    rig.submit(s, 1, input(0x81, 0, 512)).unwrap();
+    rig.run(SEC);
+    assert!(rig.inside("1").tt_cleared.is_empty());
+    rig.submit(s, 2, Request::Cancel { endpoint: 0x81 }).unwrap();
+    rig.run(SEC);
+    assert_eq!(rig.inside("1").tt_cleared.len(), 1);
+    rig.done();
+    served(&mut rig, s);
+}
+
+#[test]
+fn a_control_endpoint_is_cleared_in_both_directions() {
+    // An error, and a request that is never answered.
+    for silent in [false, true] {
+        let (mut rig, s) = behind_a_translator();
+        if silent {
+            stick_at(&mut rig).silent.insert((0xa1, 0xfe));
+        } else {
+            stick_at(&mut rig).inject.insert(0, 4);
+        }
+        let setup = Setup { request_type: 0xa1, request: 0xfe, value: 0, index: 0, length: 1 };
+        rig.submit(s, 1, Request::Control { setup, offset: 0 }).unwrap();
+        rig.run(10 * SEC);
+        let cleared = rig.inside("1").tt_cleared.clone();
+        let names: Vec<_> = cleared.iter().map(|&(v, _)| named(v)).collect();
+        assert_eq!(names.len(), 2, "{silent}: {names:?}");
+        assert_eq!((names[0].0, names[0].2, names[0].3), (0, 0, false));
+        assert_eq!((names[1].0, names[1].2, names[1].3), (0, 0, true));
+        assert_eq!(names[0].1, names[1].1);
+    }
+}
+
+#[test]
+fn a_bulk_stall_clears_the_translator_too() {
+    let (mut rig, s) = behind_a_translator();
+    stick_at(&mut rig).inject.insert(0x81, 6);
+    assert_eq!(rig.ask(s, input(0x81, 0, 512)).0, Status::Stall);
+    rig.submit(s, 1, Request::Clear { endpoint: 0x81 }).unwrap();
+    rig.run(SEC);
+    assert_eq!(rig.done(), [(1, Status::Ok, 0)]);
+    let cleared = rig.inside("1").tt_cleared.clone();
+    assert_eq!(cleared.len(), 1, "{cleared:?}");
+    assert_eq!(named(cleared[0].0), (1, address_of(&rig, "1.1") as u16, 2, true));
+    served(&mut rig, s);
+}
+
+#[test]
+fn a_control_stall_or_no_translator_asks_nothing_of_the_hub() {
+    // A stall of endpoint 0 is the request's answer.
+    let (mut rig, s) = behind_a_translator();
+    let setup = Setup { request_type: 0xa1, request: 0xfe, value: 0, index: 0, length: 1 };
+    stick_at(&mut rig).stall.insert((0xa1, 0xfe));
+    rig.submit(s, 1, Request::Control { setup, offset: 0 }).unwrap();
+    rig.run(SEC);
+    assert!(rig.inside("1").tt_cleared.is_empty());
+    // A full-speed hub translates nothing, and a high-speed stick needs none.
+    for (speed, device) in [(1, stick_full()), (3, stick_high())] {
+        let mut rig = rig_with_hub(speed, device);
+        let s = rig.reads("1.1", 0);
+        stick_at(&mut rig).inject.insert(0x81, 4);
+        assert_ne!(rig.ask(s, input(0x81, 0, 512)).0, Status::Ok);
+        rig.run(SEC);
+        assert!(rig.inside("1").tt_cleared.is_empty(), "{speed}");
+    }
+}
+
+fn rig_with_hub(speed: u32, device: Device) -> Rig {
+    let mut rig = rig();
+    rig.fake.attach(HS, with(hub(speed, 4), vec![(1, device)]));
+    rig.run(3 * SEC);
+    rig
+}
+
+#[test]
+fn a_hub_that_will_not_clear_its_translator_is_asked_once() {
+    for silent in [false, true] {
+        let (mut rig, s) = behind_a_translator();
+        let hub = rig.fake.at(HS, 0).unwrap();
+        if silent {
+            hub.silent.insert((0x23, 8));
+        } else {
+            hub.stall.insert((0x23, 8));
+        }
+        let asked = |rig: &mut Rig| {
+            let log = &rig.fake.at(HS, 0).unwrap().log;
+            log.iter().any(|s| s[..2] == [0x23, 8])
+        };
+        for turn in 0..4 {
+            stick_at(&mut rig).inject.insert(0x81, 4);
+            assert_ne!(rig.ask(s, input(0x81, 0, 512)).0, Status::Ok);
+            // The one that is waited for costs half a second at most.
+            rig.submit(s, 1, Request::Clear { endpoint: 0x81 }).unwrap();
+            rig.run(600 * MS);
+            assert_eq!(rig.done(), [(1, Status::Ok, 0)], "{silent} {turn}");
+            served(&mut rig, s);
+            // Only the first of them.
+            assert_eq!(asked(&mut rig), turn == 0, "{silent} {turn}");
+            rig.fake.at(HS, 0).unwrap().log.clear();
+        }
+        // And nothing is counted against the hub: it and its devices stay.
+        rig.run(10 * SEC);
+        assert!(!rig.events.iter().any(|e| matches!(e, BusEvent::Hub { note: HubNote::Failed(_), .. })));
+        rig.there("1.2");
+    }
+}
+
+#[test]
+fn the_endpoint_waits_for_the_translator() {
+    let (mut rig, s) = behind_a_translator();
+    rig.fake.at(HS, 0).unwrap().slow = 200 * MS;
+    stick_at(&mut rig).inject.insert(0x81, 4);
+    assert_ne!(rig.ask(s, input(0x81, 0, 512)).0, Status::Ok);
+    rig.submit(s, 1, Request::Clear { endpoint: 0x81 }).unwrap();
+    rig.run(100 * MS);
+    // The hub has not answered: the device has not been told anything.
+    assert_eq!(rig.done(), []);
+    assert!(!stick_at(&mut rig).log.iter().any(|s| s[..2] == [2, 1]));
+    rig.run(300 * MS);
+    assert_eq!(rig.done(), [(1, Status::Ok, 0)]);
+    assert_eq!(rig.inside("1").tt_cleared.len(), 1);
+    served(&mut rig, s);
+}
+
+#[test]
+fn clearing_takes_turns_with_the_ports() {
+    let mut rig = rig();
+    let ports = vec![(1, stick_full()), (2, stick_full())];
+    rig.fake.attach(HS, with(hub(3, 4), ports));
+    rig.run(3 * SEC);
+    let first = rig.reads("1.1", 0);
+    let second = rig.reads("1.2", 1);
+    let hub = rig.fake.at(HS, 0).unwrap();
+    hub.slow = 40 * MS;
+    hub.log.clear();
+    // Four buffers to clear: two control endpoints of two directions.
+    for (at, s) in [("1.1", first), ("1.2", second)] {
+        let (port, route) = split(at);
+        rig.fake.at(port, route).unwrap().inject.insert(0, 4);
+        let setup = Setup { request_type: 0xa1, request: 0xfe, value: 0, index: 0, length: 1 };
+        rig.submit(s, 1, Request::Control { setup, offset: 0 }).unwrap();
+    }
+    // Something new on a port once the first is under way.
+    rig.run(20 * MS);
+    rig.inside("1").attach(3, keyboard_slow(1));
+    rig.run(2 * SEC);
+    // Each request once, in the order sent (a slow one is logged when answered).
+    let sent: Vec<[u8; 2]> = rig.fake.at(HS, 0).unwrap().log.iter().map(|s| [s[0], s[1]]).collect();
+    let clears: Vec<usize> = (0..sent.len()).filter(|&k| sent[k] == [0x23, 8]).collect();
+    assert_eq!(clears.len(), 4, "{sent:?}");
+    let port_status = sent.iter().position(|&s| s == [0xa3, 0]).expect("the port read");
+    assert!(port_status < clears[2], "{sent:?}");
+    rig.there("1.3");
 }
