@@ -1,10 +1,12 @@
 //! Directories: 8.3 names and the 32-byte entries.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::boot::{u16_at, u32_at};
 use crate::device::{Device, MAX_TRANSFER};
+use crate::long::{self, checksum, Parts};
 use crate::volume::Volume;
 use crate::Error;
 
@@ -67,6 +69,12 @@ pub(crate) fn find_name(component: &str) -> Result<[u8; 11], Error> {
     Ok(out)
 }
 
+/// Whether `name` is one a short name could be, so that it can ask for an
+/// entry by it.
+pub fn is_short_name(name: &str) -> bool {
+    find_name(name).is_ok()
+}
+
 /// Whether Windows keeps `name` for a device, whatever its extension. A file
 /// of that name could not be opened or deleted there.
 pub(crate) fn reserved(name: &[u8; 11]) -> bool {
@@ -122,11 +130,13 @@ impl Record {
 }
 
 /// One file or folder of a directory, as [`crate::Volume::list`] gives it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// The first `length` bytes are the name.
     bytes: [u8; 12],
     length: u8,
+    /// The long name, where it has one that holds together.
+    long: Option<String>,
     /// The bytes of a file, as its entry says; nothing has checked the chain.
     pub size: u32,
     /// Whether it is a folder.
@@ -146,7 +156,13 @@ impl Entry {
         &self.bytes[..usize::from(self.length)]
     }
 
-    fn of(record: &Record) -> Entry {
+    /// The long name: not empty, at most [`crate::MAX_LONG`] bytes, with no
+    /// control character. Anything else of Unicode may be in it.
+    pub fn long_name(&self) -> Option<&str> {
+        self.long.as_deref()
+    }
+
+    fn of(record: &Record, long: Option<String>) -> Entry {
         let mut short = [0; 11];
         short.copy_from_slice(&record.0[..11]);
         // A first byte of 0xE5 would say deleted, so it is kept as 0x05.
@@ -168,7 +184,7 @@ impl Entry {
             .ok()
             .and_then(|name| find_name(name).ok())
             .is_some_and(|found| found == record.0[..11]);
-        Entry { bytes, length: length as u8, size: if folder { 0 } else { record.size() }, folder, findable }
+        Entry { bytes, length: length as u8, long, size: if folder { 0 } else { record.size() }, folder, findable }
     }
 }
 
@@ -179,11 +195,6 @@ pub struct Listing {
     pub entries: Vec<Entry>,
     /// Where to go on, if there is more.
     pub next: Option<u32>,
-}
-
-/// The checksum of a short name that the parts of its long name carry.
-fn checksum(short: &[u8]) -> u8 {
-    short.iter().fold(0, |sum: u8, &byte| sum.rotate_right(1).wrapping_add(byte))
 }
 
 /// Whether `part`, the long name entry right before `short`, is all of that
@@ -300,7 +311,7 @@ impl<D: Device> Volume<D> {
     /// `from`, which only a changed folder or a wrong caller gives, may list
     /// old entries.
     pub fn list(&mut self, path: &[&str], from: u32, most: usize) -> Result<Listing, Error> {
-        let clusters = self.walk(path, find_name)?.clusters;
+        let clusters = self.walk_to_read(path)?.clusters;
         let per_sector = self.layout.sector / ENTRY;
         let per_cluster_sectors = self.layout.per_cluster as usize;
         let per_cluster = per_sector * per_cluster_sectors;
@@ -312,10 +323,12 @@ impl<D: Device> Volume<D> {
         let mut sectors_left = LIST_SECTORS;
         // A read of several failed: the bad sector may be past the end mark.
         let mut singly = false;
+        let mut parts = Parts::new();
         for index in (from as usize).min(slots)..slots {
             if !held.contains(&index) {
                 if sectors_left == 0 {
-                    listing.next = Some(index as u32);
+                    // From where a long name begins, so that it stays whole.
+                    listing.next = Some(parts.start().unwrap_or(index) as u32);
                     break;
                 }
                 let (at, _) = self.entry_at(&clusters, index)?;
@@ -344,18 +357,63 @@ impl<D: Device> Volume<D> {
             record.0.copy_from_slice(&buffer[byte..byte + ENTRY]);
             match record.0[0] {
                 0x00 => break,
-                // Deleted; `.` and `..`; the label and the parts of long names,
-                // which have its bit.
-                0xE5 | b'.' => {}
-                _ if record.attributes() & LABEL != 0 => {}
+                // Deleted; `.` and `..`.
+                0xE5 | b'.' => parts.reset(),
+                // The parts of long names, which have the label's bit too.
+                _ if record.attributes() & 0x3F == 0x0F => parts.part(&record.0, index),
+                _ if record.attributes() & LABEL != 0 => parts.reset(),
                 _ if listing.entries.len() >= most.max(1) => {
-                    listing.next = Some(index as u32);
+                    listing.next = Some(parts.start().unwrap_or(index) as u32);
                     break;
                 }
-                _ => listing.entries.push(Entry::of(&record)),
+                _ => {
+                    let long = parts.take(&record.0[..11]);
+                    listing.entries.push(Entry::of(&record, long));
+                }
             }
         }
         Ok(listing)
+    }
+
+    /// The entry that `name` asks for in the directory in `clusters`, to read
+    /// it: the first whose short name it is, else the first whose long name it
+    /// is, without regard to the case of ASCII letters.
+    pub(crate) fn seek(&mut self, clusters: &[u32], name: &str) -> Result<Option<Record>, Error> {
+        let short = find_name(name).ok();
+        if short.is_none() && !long::valid(name) {
+            return Err(Error::Name);
+        }
+        let mut by_long = None;
+        let mut parts = Parts::new();
+        let mut sector = vec![0; self.layout.sector];
+        let mut index = 0;
+        for &cluster in clusters {
+            let first = self.layout.sector_of(cluster)?;
+            for n in 0..u64::from(self.layout.per_cluster) {
+                self.read_sectors(first + n, &mut sector)?;
+                for bytes in sector.chunks_exact(ENTRY) {
+                    let mut record = Record([0; ENTRY]);
+                    record.0.copy_from_slice(bytes);
+                    match bytes[0] {
+                        0x00 => return Ok(by_long),
+                        0xE5 | b'.' => parts.reset(),
+                        _ if record.attributes() & 0x3F == 0x0F => parts.part(&record.0, index),
+                        _ if record.attributes() & LABEL != 0 => parts.reset(),
+                        _ => {
+                            let long = parts.take(&bytes[..11]);
+                            if short.is_some_and(|short| bytes[..11] == short) {
+                                return Ok(Some(record));
+                            }
+                            if by_long.is_none() && long.is_some_and(|long| long.eq_ignore_ascii_case(name)) {
+                                by_long = Some(record);
+                            }
+                        }
+                    }
+                    index += 1;
+                }
+            }
+        }
+        Ok(by_long)
     }
 
     /// The short names of the files and directories in the root, as their

@@ -11,7 +11,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use nacre_stick::client::give_back;
 pub use nacre_stick::client::{Client, Error, Failed, Link};
-pub use nacre_stick::{op, Entry, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES};
+pub use nacre_stick::{op, typed, Entry, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES};
 
 use crate::{allocate, call, clock, delete, map, revoke, Message};
 

@@ -250,6 +250,17 @@ impl Build {
         put32(&mut self.v, at + 28, size);
     }
 
+    /// The entries of the long name `long`, for the short entry `short` that
+    /// the caller adds next.
+    pub fn named(&mut self, start: u32, long: &str, short: &[u8; 11]) {
+        let units: Vec<u16> = long.encode_utf16().collect();
+        for part in parts(&units, short) {
+            let index = self.end_of(start);
+            let at = self.slot(start, index);
+            self.v[at..at + 32].copy_from_slice(&part);
+        }
+    }
+
     /// Part of a long name, before the entry it belongs to.
     pub fn long_name(&mut self, start: u32) {
         self.entry(start, b"Al.o.n.g.n.", 0x0F, 0, u32::MAX);
@@ -552,4 +563,34 @@ pub fn strict(base: &[u8], now: &[u8], path: &[&str], what: &str) {
             }
         }
     }
+}
+
+/// Where an entry's units are.
+pub const AT: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+
+fn name_checksum(short: &[u8; 11]) -> u8 {
+    short.iter().fold(0, |sum: u8, &byte| sum.rotate_right(1).wrapping_add(byte))
+}
+
+/// The entries of the long name `units` before the short name `short`, as
+/// Windows lays them out.
+pub fn parts(units: &[u16], short: &[u8; 11]) -> Vec<[u8; 32]> {
+    let mut padded = units.to_vec();
+    if padded.len() % 13 != 0 {
+        padded.push(0);
+        padded.resize(padded.len().next_multiple_of(13), 0xFFFF);
+    }
+    let count = padded.len() / 13;
+    (1..=count)
+        .rev()
+        .map(|number| {
+            let mut entry = [0; 32];
+            entry[0] = number as u8 | if number == count { 0x40 } else { 0 };
+            (entry[11], entry[13]) = (0x0F, name_checksum(short));
+            for (&at, unit) in AT.iter().zip(&padded[(number - 1) * 13..]) {
+                entry[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            entry
+        })
+        .collect()
 }

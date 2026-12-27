@@ -6048,6 +6048,25 @@ STICK_NAMES = {"HELLO.TXT": b"hello, world\n", "EMPTY": {}, "MY NOTES.TXT": b"x"
 STICK_HOSTILE = b"\x1b[2J\x9b\x07 \x7fEXT"
 
 
+# A folder of long names, one that the screen cannot show, two that look alike,
+# one whose entries are damaged and one that would drive the terminal.
+STICK_LONG = {("Meeting notes.txt", "MEETIN~1TXT"): b"notes of a meeting\n",
+              ("caf\u00e9 menu.txt", "CAFE~1  TXT"): b"menu\n",
+              ("twin name.txt", "TWINNA~1TXT"): b"first",
+              ("Twin Name.txt", "TWINNA~2TXT"): b"second!",
+              ("a damaged name.txt", "DAMAGE~1TXT"): b"d",
+              ("a\x1b[2J b.txt", "HOSTIL~1TXT"): b"h"}
+STICK_LONG_FOLDER = ("Long names", "LONGNA~1   ")
+
+
+def stick_damaged(volume):
+    """`volume` with a wrong checksum before `a damaged name.txt`."""
+    out = bytearray(volume)
+    assert volume.count(b"DAMAGE~1TXT") == 1
+    out[volume.index(b"DAMAGE~1TXT") - 32 + 13] ^= 1
+    return bytes(out)
+
+
 def stick_disk(volume, kind=0x0C):
     """An MBR disk with `volume` as its one partition, of type `kind`."""
     disk = bytearray(USB_FIRST * SECTOR)
@@ -6085,9 +6104,9 @@ def stick_contents(kind):
         volume = bytearray(2048 * SECTOR)
         volume[3:11], volume[510:512] = b"NTFS    ", b"\x55\xaa"
         return stick_disk(bytes(volume), 0x07)
-    volume = usb_volume(STICK_NAMES)
+    volume = usb_volume({**STICK_NAMES, STICK_LONG_FOLDER: STICK_LONG})
     assert volume.count(b"HOSTILE TXT") == 1 and len(STICK_HOSTILE) == 11
-    volume = volume.replace(b"HOSTILE TXT", STICK_HOSTILE)
+    volume = stick_damaged(volume.replace(b"HOSTILE TXT", STICK_HOSTILE))
     if kind == "slow":
         volume = stick_scattered(volume, "BIG")
     return stick_disk(volume, 0xEF if kind == "efi" else 0x0C)
@@ -6323,7 +6342,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                     answered("help", ["stick [folder]       the files of a USB stick"])
                     answered("stick", ["there is no stick, or it is still being started"])
                 listing = ["  HELLO.TXT  13 bytes", "  EMPTY/", "  MY NOTES.TXT  7 bytes", "  DOCS/", "  BIG/",
-                           "  \\x1b[2J\\x9b\\x07 \\x7f.EXT  1 bytes"]
+                           "  \\x1b[2J\\x9b\\x07 \\x7f.EXT  1 bytes", "  Long names/"]
             if crash:
                 counts[1] = 1
                 until(served.format(1))
@@ -6365,6 +6384,11 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 answered("stick", listing, typed=True)
                 answered("stick docs", ["  NOTE.TXT  7 bytes", "  DEEP/"], typed=True)
                 answered("stick /DOCS/DEEP/", ["  B.BIN  4096 bytes"])
+                long_listing = ["  Meeting notes.txt  19 bytes", "  caf\\u{e9} menu.txt [CAFE~1.TXT]  5 bytes",
+                                "  twin name.txt  5 bytes", "  Twin Name.txt [TWINNA~2.TXT]  7 bytes",
+                                "  DAMAGE~1.TXT  1 bytes", "  HOSTIL~1.TXT  1 bytes"]
+                answered('stick "long names"', long_listing, typed=False)
+                answered("stick LONGNA~1", long_listing)
                 answered("stick empty", ["nothing there"])
                 answered("stick hello.txt", ["not found on the stick"])
                 # Refused commands leave their session without a CLOSE, the
@@ -6690,7 +6714,8 @@ COPY_BIG = 5 << 20
 
 def copy_files():
     return {"SMALL.TXT": COPY_SMALL, "EMPTY.BIN": b"", "BIG.BIN": pattern_bytes(COPY_BIG, 1),
-            "MY NOTES.TXT": COPY_NOTES, "TOOBIG.BIN": b"not as large as its entry says"}
+            "MY NOTES.TXT": COPY_NOTES, "TOOBIG.BIN": b"not as large as its entry says",
+            STICK_LONG_FOLDER: STICK_LONG}
 
 
 def copy_kill_files():
@@ -6759,7 +6784,7 @@ def run_full_copy(machine, name, log, timeout):
                     "-device", "usb-storage,id=kill,drive=kill,bus=usb.0,port=1,removable=on"]
     else:
         # The entry of one says 65 MiB, over what is read.
-        patched = bytearray(plain)
+        patched = bytearray(stick_damaged(plain))
         struct.pack_into("<I", patched, usb_file_at(plain, "TOOBIG.BIN", 0)[1], 65 << 20)
         image("main", stick_disk(bytes(patched)))
         image("slow", stick_disk(plain))
@@ -6889,6 +6914,11 @@ def run_full_copy(machine, name, log, timeout):
                 if ".incoming" in said:
                     raise OSError(f"a part was left: {said[-600:]!r}")
 
+            def copied_long(source, target, data):
+                """A copy from `long names`, by the name as it is typed."""
+                answered(f'copy "long names/{source}" {target}', [f"copied {len(data)} bytes"])
+                wanted[target] = data
+
             def copied(source, target, data, typed=False):
                 quoted = [f'"{p}"' if " " in p else p for p in (source, target)]
                 said = answered(f"copy {quoted[0]} {quoted[1]}", [f"copied {len(data)} bytes"], typed=typed)
@@ -6986,6 +7016,15 @@ def run_full_copy(machine, name, log, timeout):
                 copied("SMALL.TXT", "over.bin", COPY_SMALL)
                 copied("BIG.BIN", "small", copy_files()["BIG.BIN"])
                 copied("MY NOTES.TXT", "my notes", COPY_NOTES, typed=True)
+                long = {name[0]: data for name, data in STICK_LONG.items()}
+                copied_long("meeting NOTES.txt", "meeting", long["Meeting notes.txt"])
+                copied_long("caf\\u{e9} menu.txt", "menu", long["caf\u00e9 menu.txt"])
+                copied_long("twin name.txt", "twin-1", long["twin name.txt"])
+                copied_long("TWINNA~2.TXT", "twin-2", long["Twin Name.txt"])
+                copied_long("DAMAGE~1.TXT", "damaged", long["a damaged name.txt"])
+                for name in ("a damaged name.txt", "caf\\u{c9} menu.txt"):
+                    answered(f'copy "long names/{name}" keep.bin', ["not found on the stick"])
+                answered('copy "long names/a\\b" keep.bin', ["not a name a stick can have"])
                 answered('show "my notes"', ["notes, in a file"])
                 answered('stick "no dir"', ["not found on the stick"])
                 answered("copy toobig.bin keep.bin", ["larger than 64 MiB"])
@@ -8762,7 +8801,8 @@ def usb_volume(files, dirty=False, leave=None, serial=0):
     """A FAT32 volume of one sector to a cluster holding `files` in its root
     (`name`: bytes, or a dict for a directory of files). `leave`: how many
     clusters are free, the rest taken by FILL.BIN. `serial`: the volume's
-    serial number. A name that is not 8.3 gets long-name entries."""
+    serial number. A base of over 8 characters gets long-name entries, as
+    does a name given with its short one: (long, the 11 bytes)."""
     reserved = 32
     fat_sectors = -(-(USB_CLUSTERS + 2) * 4 // SECTOR)
     sectors = reserved + 2 * fat_sectors + USB_CLUSTERS
@@ -8781,11 +8821,15 @@ def usb_volume(files, dirty=False, leave=None, serial=0):
         return first if count else 0
 
     def entry(name, attr, cluster, size):
+        given = None
+        if isinstance(name, tuple):
+            name, given = name
         base, _, ext = name.partition(".") if name.strip(".") else (name, "", "")
-        short = base.ljust(8).encode() + ext.ljust(3).encode()
+        short = given.encode() if given else base.ljust(8).encode() + ext.ljust(3).encode()
         long = b""
-        if len(base) > 8:
-            short = base[:6].encode() + b"~1" + ext.ljust(3).encode()
+        if given or len(base) > 8:
+            if not given:
+                short = base[:6].encode() + b"~1" + ext.ljust(3).encode()
             total = 0
             for byte in short:
                 total = (((total & 1) << 7) + (total >> 1) + byte) & 0xFF
@@ -8802,9 +8846,10 @@ def usb_volume(files, dirty=False, leave=None, serial=0):
         out = b"" if here == 2 else entry(".", 0x10, here, 0) + entry("..", 0x10, 0 if parent == 2 else parent, 0)
         for name, content in held.items():
             if isinstance(content, dict):
-                # Contiguous clusters: 32 bytes for each entry, the dot
-                # entries, and no long names among the many.
-                size = -(-(len(content) + 2) * 32 // SECTOR)
+                # Contiguous clusters: the entries, long names' among them,
+                # and the dot entries.
+                slots = sum(len(entry(held_name, 0, 0, 0)) // 32 for held_name in content)
+                size = -(-(slots + 2) * 32 // SECTOR)
                 cluster = take(b"", size)
                 directory(cluster, here, content, size)
                 out += entry(name, 0x10, cluster, 0)

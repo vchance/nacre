@@ -58,8 +58,20 @@ opened is good only until the volume is changed.
 - **The backup boot sector** (sector 6) is used only when the first has lost
   its signature, and the volume is then read only: a backup left over from
   before another format must not be written through.
-- **Names** are 8.3. Long names are not read; a file that has one is found by
-  its short name. To **find** a file or folder (`read`, `size`, `open_file`,
+- **Long names** (VFAT) are read, never written. `list` gives one beside the
+  short name, and `size`, `open_file`, `read` and a folder's path take either.
+  One is taken only if its parts come in order, all of them, with the short
+  name's checksum, and it is at most 255 units of UTF-16 with paired
+  surrogates, no control character, none of `"*/:<>?\|`, and no dot or space at
+  its end. A name that is itself an 8.3 name without a space must be the short
+  name's own, in other case. Any other long name is ignored, and the file has
+  its short name. The short name is looked for first, then the long one.
+  Case is ignored for **ASCII letters only**: the volume's own upper-case table
+  is not there in FAT, and Unicode's is not applied. Two entries can have one
+  name (two equal short names, which macOS writes; a long name with a space
+  equal to another's short one): the first that the rule above finds is taken,
+  and `stick` says how to ask for the other, or that its short name does not.
+- **Short names.** To **find** a file or folder (`read`, `size`, `open_file`,
   `list`) a name may hold any printable ASCII that FAT allows in a short name,
   so `MEETIN~1.TXT` and `MY_FILE.TXT` are found; bytes outside ASCII are listed
   as they are and cannot be asked for, since their meaning depends on a code
@@ -188,5 +200,5 @@ which name is bootable is the caller's, not this library's.
 
 ## What this note leaves out
 
-Long names, exFAT, making directories, repairing a volume, and writing or
+Writing long names, exFAT, making directories, repairing a volume, and writing or
 repairing a partition table. `esp` calls the storage manager, which calls the driver.

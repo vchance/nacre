@@ -242,6 +242,98 @@ pub fn print_bytes(out: &mut (impl Write + ?Sized), mut bytes: &[u8], lines: boo
     Ok(())
 }
 
+/// What can be said of a listed entry's short name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Short {
+    /// Typing it asks for this entry.
+    Asks,
+    /// It is an earlier entry's too, and asks for that one.
+    Taken,
+    /// It holds bytes that cannot be typed.
+    Untypable,
+}
+
+/// A name between quotes, if it could be taken for what is printed around it.
+fn print_quoted(out: &mut (impl Write + ?Sized), name: &[u8], print: impl FnOnce(&mut dyn Write) -> core::fmt::Result) -> core::fmt::Result {
+    let quote = name.starts_with(b" ") || name.windows(2).any(|pair| pair == b"  " || pair == b" [");
+    let mut out = out;
+    if quote {
+        out.write_str("\"")?;
+    }
+    print(&mut Through(&mut out))?;
+    if quote {
+        out.write_str("\"")?;
+    }
+    Ok(())
+}
+
+/// A writer that may be unsized, as one that is not.
+struct Through<'a, W: Write + ?Sized>(&'a mut W);
+
+impl<W: Write + ?Sized> Write for Through<'_, W> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        self.0.write_str(text)
+    }
+}
+
+/// One line of a listed folder of a stick. The screen shows ASCII: any other
+/// character of a long name is printed as `\u{…}`, which can be typed. The
+/// short name is then said too, as when the name is too long to type on one
+/// line after the `before` bytes of its folder's path, and when it is `unsure`:
+/// typing it might ask for another entry.
+#[allow(clippy::too_many_arguments)]
+pub fn print_listed(
+    out: &mut (impl Write + ?Sized),
+    short: &[u8],
+    long: Option<&str>,
+    folder: bool,
+    size: u32,
+    unsure: bool,
+    asks: Short,
+    before: usize,
+) -> core::fmt::Result {
+    out.write_str("  ")?;
+    let mut marked = false;
+    match long {
+        None => print_quoted(out, short, |out| print_bytes(out, short, false))?,
+        Some(long) => {
+            marked = before + long.len() > LINE / 2;
+            print_quoted(out, long.as_bytes(), |out| {
+                for c in long.chars() {
+                    // No name has these; one that says it has is not believed.
+                    if matches!(c, ' '..='~') && !"\\\"/".contains(c) {
+                        out.write_char(c)?;
+                    } else {
+                        write!(out, "\\u{{{:x}}}", u32::from(c))?;
+                        marked = true;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+    if folder {
+        out.write_str("/")?;
+    }
+    if marked || unsure {
+        match asks {
+            Short::Asks => {
+                out.write_str(" [")?;
+                print_quoted(out, short, |out| print_bytes(out, short, false))?;
+                out.write_str("]")?;
+            }
+            Short::Taken => out.write_str(" [the short name is an earlier one's]")?,
+            // A long name that is not in doubt still asks for it.
+            Short::Untypable if unsure => out.write_str(" [the short name cannot be typed]")?,
+            Short::Untypable => {}
+        }
+    }
+    if !folder {
+        write!(out, "  {size} bytes")?;
+    }
+    out.write_str("\n")
+}
+
 /// Why the file service did not make a request that committed nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unmade {
