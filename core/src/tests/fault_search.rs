@@ -336,6 +336,17 @@ fn a_search_sweeps_the_tables_once() {
     assert_eq!(SWEEPS.get() - before, 1);
 }
 
+#[test]
+fn with_no_fault_queued_no_table_is_read() {
+    let (mut threads, held) = chain(0, u64::MAX);
+    threads[0].faulted = false;
+    // Every fault of the chain is bound to a reply object: none is queued.
+    let rig = fabricate(&threads, &held);
+    let before = SWEEPS.get();
+    rig.scheduler.lock_slow(None).view().settle();
+    assert_eq!(SWEEPS.get() - before, 0);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 2048 }))]
 

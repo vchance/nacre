@@ -708,13 +708,18 @@ impl<H: Host> Locked<'_, '_, H> {
     #[inline(never)]
     fn lost_fault(&self) -> Option<usize> {
         let s = self.s;
-        // Read again for each search: what was done for the last thread that
-        // was lost may have ended a domain and emptied its table.
-        let search = self.search(None);
         let queued = |t: usize| {
             !s.thread(t).dying
                 && s.threads.wait(t).is_some_and(|wait| wait.on == Queued::Senders)
         };
+        // `settle` ends nearly every call that is not plain IPC: with no fault
+        // queued, no table is read.
+        if !bits(s.faulted.load(Relaxed)).any(queued) {
+            return None;
+        }
+        // Read again for each search: what was done for the last thread that
+        // was lost may have ended a domain and emptied its table.
+        let search = self.search(None);
         // As in `could_be_received`: the fixpoint only if some queued fault is
         // not answerable without it.
         let doubtful = bits(search.faulted)
