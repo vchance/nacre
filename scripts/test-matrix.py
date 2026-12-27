@@ -6119,9 +6119,9 @@ def settled(output, wait, quiet_s=3.5):
 def idle(output, wait, serial, quiet_s=3.5):
     """The one way to wait for the end of a command that made a part say
     something while the shell answered: its prompt may be cut anywhere, so it
-    is not waited for. Waits for the lines to be over, presses Enter once, and
-    waits for the prompt that is then the last of all. A caller waits for the
-    part's lines, or the restart, first."""
+    is not waited for. Waits for the lines to be over, presses Enter, and waits
+    for the prompt that is then the last of all; again, if a late line has come
+    after it. A caller waits for the part's lines, or the restart, first."""
     settled(output, wait, quiet_s)
     serial("\r")
     said, since = -1, 0.0
@@ -6131,7 +6131,14 @@ def idle(output, wait, serial, quiet_s=3.5):
         now = output()
         if len(now) != said:
             said, since = len(now), time.monotonic()
-        return now.endswith("> ") and time.monotonic() - since >= quiet_s
+        if time.monotonic() - since < quiet_s:
+            return False
+        if now.endswith("> "):
+            return True
+        # A lease, say, that was asked for again a while after the restart.
+        serial("\r")
+        since = time.monotonic()
+        return False
 
     wait(ready, "a prompt after all was said")
 
