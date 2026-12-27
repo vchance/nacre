@@ -612,7 +612,11 @@ network is gone. The session ends when the adapter leaves its port (or with `xhc
 its restarts anew, on the next: the same adapter plugged in again, or another.
 
 The third time in a boot that they run out, the network is given up until the next boot (`LEAVE`, as with a card
-whose `net` is given up), so an adapter that ends `net` and connects again has at most 18 starts of it from this.
+whose `net` is given up). So at most 18 starts of `net` on the adapter end in counted failures that use up its
+restarts. This does not bound all starts. Failures under 6 in 10 minutes never use them up. Nor does a failed
+`ATTACH` of an adapter that ends its session or disconnects within a second of it and comes back: that restart is
+not counted. Those are bounded only by `xhci`'s port limits (`docs/design-usb.md` 5.1) and `net`'s instance numbers
+(2^19). `net` stays confined throughout, whatever the number. Both ways were there before `net` could be set aside.
 A card is chosen before the console starts (10.3) and is no way back.
 
 What is left of "until the connection ends": a reset of the device on the same connection ends the session too (and

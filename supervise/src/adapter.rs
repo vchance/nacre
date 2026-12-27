@@ -189,8 +189,10 @@ pub fn blame(ended: bool, current: bool, net_ended: Option<u64>, spoke: bool) ->
 
 /// How often in a boot `net` may use up its restarts on an adapter. Before the
 /// last, the adapter's connection is set aside ([`Adapter::shelve`]); the last
-/// gives the network up for the boot. So an adapter that ends `net` and
-/// connects again cannot have it started without end.
+/// gives the network up for the boot. So an adapter that ends `net` in failures
+/// that are counted, and connects again, does not get fresh restarts without
+/// end. Failures that are not counted or stay under the policy's limit are not
+/// bounded by this (`docs/design-one-kernel.md` 10.3).
 pub const NET_LIMITS: u32 = 3;
 
 /// How often it has.

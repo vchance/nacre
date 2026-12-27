@@ -7645,17 +7645,7 @@ def usbnet_off(boot, run):
     with run("givenup", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
         b.up()
         b.until(r"root: usb: port 1: the stick is served")
-        for n in range(8):
-            if b.count(r"root: net given up"):
-                break
-            faults = b.count(r"net: TEST BUILD: faulting now$")
-            b.serial("lookup crash-net-2.test\r")
-            b.wait(lambda: b.count(r"net: TEST BUILD: faulting now$") > faults, "net's end")
-            time.sleep(4)
-        b.until(r"root: net given up")
-        b.idle()
-        if (faults := b.count(r"net: TEST BUILD: faulting now$")) != GIVES_UP_AT:
-            raise OSError(f"net was given up on after {faults} failures, not {GIVES_UP_AT}")
+        usbnet_give_up(b)
         time.sleep(3)
         b.answered("ping 10.0.2.2", ["the network is gone"])
         b.answered("stick", STICK_LISTING)
@@ -7689,16 +7679,74 @@ def usbnet_off(boot, run):
     return {"one": "one"}
 
 
-def usbnet_back(b, name):
+def usbnet_give_up(b):
+    """Has `net` fault until its restarts have run out, once more than the
+    times they already have."""
+    given = b.count(r"root: net given up")
+    before = b.count(r"net: TEST BUILD: faulting now$")
+    for n in range(8):
+        if b.count(r"root: net given up") > given:
+            break
+        faults = b.count(r"net: TEST BUILD: faulting now$")
+        b.serial("lookup crash-net-2.test\r")
+        b.wait(lambda: b.count(r"net: TEST BUILD: faulting now$") > faults, "net's end")
+        time.sleep(4)
+    b.until(r"root: net given up", given + 1)
+    b.idle()
+    if (faults := b.count(r"net: TEST BUILD: faulting now$") - before) != GIVES_UP_AT:
+        raise OSError(f"net was given up on after {faults} failures, not {GIVES_UP_AT}")
+
+
+def usbnet_thrice(boot, run):
+    """`net`'s restarts run out three times: twice the adapter pulled and put
+    back has a network again, the third time it is given up for the boot."""
+    free = r"root: netroot has (\d+) slots free, (\d+) at the least so far"
+    with run("", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
+        b.up()
+        b.until(r"root: usb: port 1: the stick is served")
+        time.sleep(3.5)
+        places = [re.findall(free, b.whole())[-1]]
+        adapter = "n1"
+        for n in (1, 2):
+            usbnet_give_up(b)
+            if b.count(r"root: net given up \(Limit\) for this boot"):
+                raise OSError(f"net was given up for the boot the {n}. time")
+            b.answered("ping 10.0.2.2", ["the network is gone"])
+            usbnet_back(b, f"a{n}", adapter)
+            adapter = f"a{n}"
+            places.append(re.findall(free, b.whole())[-1])
+        if len({now for now, _ in places}) != 1:
+            raise OSError(f"netroot's free places at the start and after each round: {places}")
+        usbnet_give_up(b)
+        b.until(r"root: net given up \(Limit\) for this boot: it has been 3 times$")
+        time.sleep(3)
+        b.answered("ping 10.0.2.2", ["the network is gone"])
+        # One more adapter starts nothing.
+        started = (r"root: the network is up$", r"root: the adapter's connection ended", r"^usbnet: ", r"^net: ")
+        counts = [b.count(pattern) for pattern in started]
+        b.command_of("device_del " + adapter)
+        time.sleep(5)
+        b.plug(usbnet_device("a3"))
+        time.sleep(10)
+        if (now := [b.count(pattern) for pattern in started]) != counts:
+            raise OSError(f"after the third time something was started: {counts} then {now}")
+        b.answered("ping 10.0.2.2", ["the network is gone"])
+        b.answered("stick", STICK_LISTING)
+        b.keyboard_types()
+    return {"back-a1": "one", "back-a2": "one"}
+
+
+def usbnet_back(b, name, gone="n1"):
     """After `net` was given up on: the adapter pulled and another plugged in
     has a network again."""
     ups = b.count(r"root: the network is up$")
-    b.next(r"root: the adapter's connection ended: net is tried on the next$", lambda: b.command_of("device_del n1"))
+    b.next(r"root: the adapter's connection ended: net is tried on the next$", lambda: b.command_of("device_del " + gone))
     time.sleep(2)
     b.plug(usbnet_device(name))
     b.until(r"root: the network is up$", ups + 1)
     time.sleep(3.5)
-    b.fetch("one")
+    # A name of this adapter's: a file that is there is not written again.
+    b.fetch("one", f"back-{name}")
     b.keyboard_types()
 
 
@@ -7765,7 +7813,7 @@ def usbnet_dma(boot, run):
 USBNET_CASES = {
     "": usbnet_basic, "card": usbnet_card, "pull": usbnet_pull, "kill": usbnet_kill, "hub": usbnet_hub,
     "ends": usbnet_ends, "reader": usbnet_reader, "lost": usbnet_lost, "macs": usbnet_macs, "off": usbnet_off,
-    "said": usbnet_said, "seed": usbnet_seed, "dma": usbnet_dma,
+    "said": usbnet_said, "seed": usbnet_seed, "dma": usbnet_dma, "thrice": usbnet_thrice,
 }
 
 
@@ -8376,6 +8424,7 @@ def full_machines():
         full_usbnet_machine("lost", "usbroot held in the bind: the offer is not received, the next one works", "fullcrash"),
         full_usbnet_machine("macs", "seven changes of MAC: the network still works"),
         full_usbnet_machine("off", "the port off and then a new connection; net given up, and back on a replug", "fullcrash"),
+        full_usbnet_machine("thrice", "net given up three times: twice back on a replug, the third for the boot", "fullcrash"),
         full_usbnet_machine("dma", "DMA faults turn off the stick's port, then the adapter's, then the keyboard's", "fullcrash"),
         full_usbnet_machine("seed", "no seeded generator: net is given up for that, the adapter is not blamed"),
         full_usbnet_machine("said", "usb-net= that cannot be meant: the card is used and the log says why"),
