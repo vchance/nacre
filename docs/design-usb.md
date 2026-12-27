@@ -3,8 +3,8 @@
 Status: **proposal** of 2026-12-25, written against `fca17b6` (`master`). The owner approved stages U0 to U8
 with the recommended decisions of section 13. Of these U1 is built (`usb/`); what building it changed here is in
 sections 4.2, 5, 7.4, 8.1 and 14. U4, the program, is in section 4.3. U8 is in 7.5 and 7.6:
-`usbfat` writes a report to a stick, in QEMU. On 2026-12-26 a real controller was driven and a real stick read for
-the first time, on the laptop: 10.6.
+`usbfat` writes a report to a stick. On 2026-12-26 a real controller was driven and a real stick read for
+the first time, on the laptop: 10.6. On 2026-12-27 a report was written to that stick: 10.7.
 
 The goal: a USB stack made of user programs, an xHCI controller driver first, built and tested in QEMU, that can
 later serve sticks, keyboards and network adapters on real PCs.
@@ -316,8 +316,10 @@ The root task supervises `xhci` and `usbdisk` (`user/src/bin/root/usbsupervise.r
   the stick is taken out, the port has been empty for 3 s, and one is put in.
 - **What a failure is counted against** (`supervise/src/usbstick.rs`): the port's connection, which the list names.
   A device reset gets a new generation on the same connection, and keeps its record; a new connection starts clean.
-- **DMA faults**: the third time in 10 minutes that `xhci` ends with new ones while a stick was driven, the port is
-  turned off, before the limit of `xhci` is reached.
+- **DMA faults** (decided by the owner, 2026-12-27): one record for the controller of when `xhci` ended with new
+  ones. From the third in 10 minutes on, each turns off one port that had a session bound: the stick's, else the
+  network adapter's, else the keyboard's (`docs/design-one-kernel.md` 10). With one stick, no other end of `xhci`
+  in those 10 minutes and no device that comes back, all three are off before the limit of `xhci` is reached.
 - **A slot that cannot be disabled** ends `xhci`. It first says the device's port with the end of the list, and ends
   when that was read (1 s at most). The root task counts it against that port, any port, and at the third in 10
   minutes the port is off before the next `xhci` looks at it.
@@ -833,8 +835,7 @@ One endpoint, one direction. `netroot` calls, `usbroot` receives. Neither waits 
 - **A device that reconnects by itself** is a new connection each time and starts clean: no limit of failures is
   reached. What bounds it is the rate: `netroot` asks once a second and starts `usbnet` at most once a second,
   `xhci` settles a connection before it lists it, and `BIND` is `FULL` while old sessions' places are held.
-- **`PORT_OFF`** is `usbroot`'s, at the limit. DMA faults while a session was bound count against the adapter as
-  against a stick.
+- **`PORT_OFF`** is `usbroot`'s, at the limit. DMA faults turn the adapter's port off after the stick's (6.5).
 - **Who is wrong.** A `netroot` that lies can use this one adapter as `usbnet` may, ring `xhci`'s bell, and get
   the port turned off; the badge takes `ATTACH` alone, so it cannot list, bind or turn off a port. A silent one
   leaves the session bound and costs nothing. A `usbroot` that lies can give `netroot` a capability that is not
@@ -1290,6 +1291,12 @@ boot stick, marked), `-boot-esp`, `-shared`, `-refused`, `-two-controllers` (a m
 number, in the port after the look), `-again` (a stick that holds `USBSAVE.TXT` and an older report: both stay, the
 new one is `USBSAVE1.TXT`). Each compares every stick and the firmware's variable store
 from the kernel's first line to the end: nothing but the new file changes.
+
+**Run on the laptop, 2026-12-27** (`03c7c4a`, one boot). `USBSAVE.TXT` was on the stick afterwards, whole: 2 111 bytes,
+to `report: end`. It was written through `00:14.0`, the controller of 10.6, to the stick the laptop was started from.
+Read on another computer, the twelve reports the stick already held were unchanged, and that computer's check of the
+FAT32 volume found no error. The look read 64 MiB at 32.9 MB/s (10.6: 33.0) with no error and no DMA fault. The last line on the
+screen was not recorded, so that it said `SAVED` is not known. This is one stick and one small file.
 
 ## 11. Borrowed code
 

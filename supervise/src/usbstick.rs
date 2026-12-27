@@ -10,8 +10,10 @@
 
 use crate::{Action, Spec, Supervisor};
 
-/// DMA faults that end the controller's driver: fewer than its limit, so that
-/// the stick's port is off before USB is.
+/// Ends of the controller's driver with DMA faults at which a port is turned
+/// off: few enough that the third device's turn comes before the driver's own
+/// limit. With one stick, no other end of the driver in those ten minutes and
+/// no device that comes back, all three ports are off before USB is.
 pub const FAULTS: usize = 3;
 /// How long one of them counts, as [`crate`]'s own window.
 const FAULTS_NS: u64 = 600_000_000_000;
@@ -32,14 +34,55 @@ pub struct Stick {
     connection: Option<u32>,
 }
 
-/// When the controller's driver ended with DMA faults, the latest last. Kept
-/// beside the records: where one stick after another is driven, what one did
-/// is not forgotten with the next, or with its port being turned off. After
-/// [`FAULTS`] in ten minutes each further one turns its stick's port off at
-/// once, before the controller's driver is given up.
+/// When the controller's driver ended with DMA faults, the latest last. One
+/// record for the controller, whatever was bound: nothing that happens to a
+/// device or its port clears it.
 #[derive(Default)]
 pub struct Faults {
     at: [u64; FAULTS],
+}
+
+/// A device whose port DMA faults can turn off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Device {
+    /// The stick on this place.
+    Stick(u32),
+    /// The network adapter.
+    Adapter,
+    /// The named keyboard.
+    Keyboard,
+}
+
+/// Which of them had a session bound when the driver ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bound {
+    /// A stick's driver was: the place of the last one bound, whichever is
+    /// chosen by now.
+    pub stick: Option<u32>,
+    /// The network adapter was.
+    pub adapter: bool,
+    /// The keyboard was.
+    pub keyboard: bool,
+}
+
+impl Faults {
+    /// The controller's driver ended with DMA faults. Nothing says whose
+    /// transfer faulted, so from the [`FAULTS`]th end in ten minutes on, each
+    /// turns one port off: the stick's, else the adapter's, else the
+    /// keyboard's, which is what a person has left to see and act with.
+    pub fn ended(&mut self, now: u64, bound: Bound) -> Option<Device> {
+        self.at.rotate_left(1);
+        self.at[FAULTS - 1] = now.max(1);
+        let oldest = self.at[0];
+        if oldest == 0 || now.saturating_sub(oldest) >= FAULTS_NS {
+            return None;
+        }
+        bound
+            .stick
+            .map(Device::Stick)
+            .or(bound.adapter.then_some(Device::Adapter))
+            .or(bound.keyboard.then_some(Device::Keyboard))
+    }
 }
 
 fn policy() -> Option<Supervisor<1>> {
@@ -52,7 +95,8 @@ impl Stick {
         Some(Stick { policy: policy()?, connection: None })
     }
 
-    fn clear(&mut self) {
+    /// Its port is turned off: the record is clean again.
+    pub fn clear(&mut self) {
         // It was made once from the same, so it can be made.
         if let Some(clean) = policy() {
             self.policy = clean;
@@ -97,26 +141,12 @@ impl Stick {
         self.clear();
         Next::TurnOff
     }
-
-    /// The controller's driver ended with DMA faults while this stick was
-    /// driven.
-    pub fn faulted(&mut self, now: u64, faults: &mut Faults) -> Next {
-        faults.at.rotate_left(1);
-        faults.at[FAULTS - 1] = now.max(1);
-        let oldest = faults.at[0];
-        if oldest != 0 && now.saturating_sub(oldest) < FAULTS_NS {
-            self.clear();
-            return Next::TurnOff;
-        }
-        self.failed(now)
-    }
 }
 
 /// The ports whose device's slot the controller would not disable, which ends
-/// the controller's driver. They are counted against the port, as DMA faults
-/// are against the stick, and at [`FAULTS`] in ten minutes the port is to be
-/// off: before the driver's own limit, so that one device does not take USB
-/// away.
+/// the controller's driver. They are counted against the port, and at
+/// [`FAULTS`] in ten minutes the port is to be off: before the driver's own
+/// limit, so that one device does not take USB away.
 pub struct LostSlots {
     /// The times for each port, from 1 at place 0, the latest last.
     at: [[u64; FAULTS]; 64],
@@ -324,37 +354,73 @@ mod tests {
         assert!(stick.listed(2));
     }
 
+    const ALL: Bound = Bound { stick: Some(2), adapter: true, keyboard: true };
+    const STICK: Option<Device> = Some(Device::Stick(2));
+
     #[test]
-    fn the_sticks_port_is_off_before_the_controllers_driver_is_given_up() {
-        let (mut xhci, mut stick) = (policy().unwrap(), Stick::new().unwrap());
-        let mut faults = Faults::default();
-        let mut now = 1;
-        for death in 1.. {
-            xhci.ready(0, now);
-            stick.started();
-            stick.ready(now);
-            now += 5_000 * MS;
-            // `reap` counts the stick first, then `run` counts `xhci`.
-            let port_off = off(stick.faulted(now, &mut faults));
-            let given_up = !matches!(xhci.died(0, now)[0], Action::Restart { .. });
-            assert!(!given_up, "the port alone was to be off");
-            if port_off {
-                assert_eq!(death, FAULTS);
-                break;
-            }
+    fn every_port_is_off_in_turn_before_the_controllers_driver_is_given_up() {
+        let (mut faults, mut xhci) = (Faults::default(), policy().unwrap());
+        let mut bound = ALL;
+        let turns = [None, None, STICK, Some(Device::Adapter), Some(Device::Keyboard)];
+        for (death, turn) in (1u64..).zip(turns) {
+            let now = death * 5_000 * MS;
             xhci.started(0);
+            assert!(matches!(xhci.died(0, now)[0], Action::Restart { .. }), "xhci was given up at death {death}");
+            assert_eq!(faults.ended(now, bound), turn, "death {death}");
+            match turn {
+                Some(Device::Stick(_)) => bound.stick = None,
+                Some(Device::Adapter) => bound.adapter = false,
+                Some(Device::Keyboard) => bound.keyboard = false,
+                None => {}
+            }
         }
     }
 
     #[test]
-    fn a_failure_and_a_fault_before_the_next_driver_are_two_failures() {
-        let mut stick = Stick::new().unwrap();
-        stick.listed(1);
-        stick.started();
-        stick.ready(1);
-        assert!(!off(stick.failed(5_000 * MS)));
-        // `xhci` ends before another driver was started.
-        assert!(!off(stick.faulted(5_050 * MS, &mut Faults::default())));
+    fn the_third_turns_off_the_first_of_those_bound() {
+        for n in 0..8 {
+            let bound = Bound { stick: (n & 1 != 0).then_some(2), adapter: n & 2 != 0, keyboard: n & 4 != 0 };
+            let first = if bound.stick.is_some() {
+                STICK
+            } else if bound.adapter {
+                Some(Device::Adapter)
+            } else {
+                bound.keyboard.then_some(Device::Keyboard)
+            };
+            let mut faults = Faults::default();
+            // Two are none's, whoever is bound.
+            assert_eq!(faults.ended(MS, bound), None);
+            assert_eq!(faults.ended(2 * MS, bound), None);
+            assert_eq!(faults.ended(3 * MS, bound), first, "{bound:?}");
+        }
+    }
+
+    #[test]
+    fn faults_count_whoever_was_bound_and_a_device_bound_later_goes_at_the_next() {
+        let mut faults = Faults::default();
+        for n in 1..=3 {
+            assert_eq!(faults.ended(n * MS, Bound::default()), None);
+        }
+        // Put in, or back in, after that: at its first, in the same order.
+        assert_eq!(faults.ended(4 * MS, Bound { keyboard: true, ..Bound::default() }), Some(Device::Keyboard));
+        // The stick's place is the one that was bound.
+        assert_eq!(faults.ended(5 * MS, Bound { stick: Some(9), ..ALL }), Some(Device::Stick(9)));
+        assert_eq!(faults.ended(6 * MS, Bound { stick: None, ..ALL }), Some(Device::Adapter));
+    }
+
+    #[test]
+    fn a_fault_counts_for_ten_minutes() {
+        let mut faults = Faults::default();
+        assert_eq!(faults.ended(1, ALL), None);
+        assert_eq!(faults.ended(2, ALL), None);
+        // The first is ten minutes old: this is the second of its ten.
+        assert_eq!(faults.ended(FAULTS_NS + 1, ALL), None);
+        let mut faults = Faults::default();
+        assert_eq!(faults.ended(1, ALL), None);
+        assert_eq!(faults.ended(2, ALL), None);
+        assert_eq!(faults.ended(FAULTS_NS, ALL), STICK);
+        // And long after, one is one again.
+        assert_eq!(faults.ended(3 * FAULTS_NS, ALL), None);
     }
 
     #[test]
@@ -379,37 +445,6 @@ mod tests {
             assert!(!lost.lost(1, n * FAULTS_NS + 1));
         }
         assert!(!lost.lost(0, 1) && !lost.lost(65, 1));
-    }
-
-    #[test]
-    fn faults_are_counted_across_the_controllers_drivers() {
-        let (mut stick, mut faults) = (Stick::new().unwrap(), Faults::default());
-        for death in 1..=FAULTS as u64 {
-            stick.new_instance();
-            assert!(!stick.listed(1));
-            stick.started();
-            stick.ready(death * 5_000 * MS);
-            assert_eq!(off(stick.faulted((death * 5_000 + 2_000) * MS, &mut faults)), death == FAULTS as u64);
-        }
-    }
-
-    #[test]
-    fn the_next_stick_that_faults_goes_off_at_its_first() {
-        let mut faults = Faults::default();
-        let mut bad = Stick::new().unwrap();
-        for death in 1..=FAULTS as u64 {
-            bad.started();
-            assert_eq!(off(bad.faulted(death * 5_000 * MS, &mut faults)), death == FAULTS as u64);
-        }
-        // Another stick at another place, and the same one put back.
-        for (n, stick) in [(1, &mut Stick::new().unwrap()), (2, &mut bad)] {
-            stick.listed(n);
-            stick.started();
-            assert!(off(stick.faulted((FAULTS as u64 + u64::from(n)) * 5_000 * MS, &mut faults)), "{n}");
-        }
-        // Long after, one fault is one.
-        let mut later = Stick::new().unwrap();
-        assert!(!off(later.faulted(3 * FAULTS_NS, &mut faults)));
     }
 
     #[test]

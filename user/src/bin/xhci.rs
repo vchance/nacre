@@ -596,6 +596,12 @@ fn serve(
         sessions.expire(&mut bus, machine, &mut log);
         let mut took = sessions.serve(&mut bus, machine);
         #[cfg(feature = "usb-crash-test")]
+        if core::mem::take(&mut sessions.fault) {
+            println!("xhci: taking the rings from the controller, as the test asks");
+            let _ = user::dma_unmap(space, SHARED_IOVA);
+            ending = Some(clock().saturating_add(LOST_NS / 2));
+        }
+        #[cfg(feature = "usb-crash-test")]
         if sessions.hang {
             println!("xhci: hanging, as the test asks");
             loop {

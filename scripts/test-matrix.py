@@ -3340,7 +3340,7 @@ def run_usb_restart(machine, name, log, timeout):
                 "off": ["root: usb: test: usbdisk is ended, time 6"],
                 "slot": ["xhci: a slot could not be disabled; ending, to have the controller reset"],
                 "fault": ["root: usb: test: xhci is told to fault, time 3",
-                          "root: usb: port 2: turned off: the stick's driver failed too often"],
+                          "root: usb: port 2: turned off: DMA faults of the controller's driver"],
             }.get(what, [])
             missing = [line for line in expected if line not in text]
             problems += [f"no line '{line}'" for line in missing]
@@ -4061,7 +4061,8 @@ def run_usb_trace(machine, name, log, timeout):
 TYPED_KEYS = {" ": "spc", "\n": "ret", ",": "comma", ".": "dot", "!": "shift-1", "-": "minus"}
 KBD_TYPES = r"root: usb: port 6: the keyboard types$"
 KBD_LEFT = r"root: usb: port 6: the keyboard left$"
-KBD_NOT_NAMED = r"root: usb: port {}: a keyboard or adapter on a port that is not named; it types nothing"
+# Not to the end of its line, which the shell's greeting cuts.
+KBD_NOT_NAMED = r"root: usb: port {}: a keyboard or adapter on a port that is not named"
 KBD_OPTIONS = b"usb-keyboard=6\n"
 # A device's line when it leaves, on a controller's port or a hub's.
 USB_GONE = r"root: usb: port [\d.]+ device \d+: gone$"
@@ -4527,7 +4528,9 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
 
             types, left = r"root: usb: port 6\.1: the keyboard types$", r"root: usb: port 6\.1: the keyboard left$"
             until(types)
-            until(KBD_NOT_NAMED.format(r"6\.2"))
+            # Its line in the list, and not what is said of it after: that comes
+            # with the shell's greeting, which cuts it past finding.
+            until(r"root: usb: port 6\.2 device \d+: .* port not named, listed only")
             until(r"files: opened a pool .* sessions at most.*$")
             until(r"xhci idle: .*$")
             # The address comes from DHCP, a moment after the prompt.
@@ -7649,10 +7652,54 @@ def usbnet_said(boot, run):
     return {"one": "one"}
 
 
+def usbnet_dma(boot, run):
+    """DMA faults made five times with stick, adapter and keyboard bound: from
+    the third on each turns one port off, and the others go on."""
+    served = r"root: usb: port 1: the stick is served"
+    offs = tuple(rf"root: usb: port {port}: turned off: DMA faults of the controller's driver" for port in (1, 7, 6))
+    with run("", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
+        b.up()
+        b.again(served)
+        for n in range(1, 6):
+            gone = max(0, n - 2)
+            waited = [KBD_TYPES, USBNET_UP, served]
+            # The stick's, then the adapter's, then the keyboard's.
+            stay = waited if n < 3 else [KBD_TYPES, USBNET_UP] if n == 3 else [KBD_TYPES] if n == 4 else []
+            counts = {pattern: b.count(pattern) for pattern in stay}
+            b.monitor.command("sendkey f5 100")
+            b.until(r"root: usb: xhci ended; starting it again", n)
+            for pattern, count in counts.items():
+                b.until(pattern, count + 1)
+            time.sleep(3.5)
+            off = [b.count(pattern) > 0 for pattern in offs]
+            if off != [at < gone for at in range(3)]:
+                raise OSError(f"after {n} ends with faults the ports off (stick, adapter, keyboard) are {off}")
+            if n < 3:
+                b.answered("stick", STICK_LISTING)
+            else:
+                b.answered("stick", ["there is no stick"])
+            if n < 4:
+                b.fetch("one", f"after{n}")
+            else:
+                b.answered("ping 10.0.2.2", ["the network cable is out"])
+            if n < 5:
+                b.keyboard_types()
+        # The keyboard is off: nothing typed on it arrives.
+        mark = len(b.output())
+        for c in "zqzq":
+            b.monitor.command(f"sendkey {c} 20")
+            time.sleep(0.12)
+        time.sleep(2)
+        b.answered("files", ["after3"])
+        if "zq" in b.output()[mark:]:
+            raise OSError(f"the keyboard whose port is off typed: {b.output()[mark:][-600:]!r}")
+    return {f"after{n}": "one" for n in (1, 2, 3)}
+
+
 USBNET_CASES = {
     "": usbnet_basic, "card": usbnet_card, "pull": usbnet_pull, "kill": usbnet_kill, "hub": usbnet_hub,
     "ends": usbnet_ends, "reader": usbnet_reader, "lost": usbnet_lost, "macs": usbnet_macs, "off": usbnet_off,
-    "said": usbnet_said, "seed": usbnet_seed,
+    "said": usbnet_said, "seed": usbnet_seed, "dma": usbnet_dma,
 }
 
 
@@ -8574,6 +8621,7 @@ def full_machines():
         full_usbnet_machine("lost", "usbroot held in the bind: the offer is not received, the next one works", "fullcrash"),
         full_usbnet_machine("macs", "seven changes of MAC: the network still works"),
         full_usbnet_machine("off", "the port off and then a new connection; net given up with keyboard and stick going on", "fullcrash"),
+        full_usbnet_machine("dma", "DMA faults turn off the stick's port, then the adapter's, then the keyboard's", "fullcrash"),
         full_usbnet_machine("seed", "no seeded generator: net is given up for that, the adapter is not blamed"),
         full_usbnet_machine("said", "usb-net= that cannot be meant: the card is used and the log says why"),
         usb_keyboard_machine("x86-usb-kbd", "full",
