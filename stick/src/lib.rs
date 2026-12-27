@@ -27,16 +27,19 @@
 //!
 //! # Paths
 //!
-//! Bytes with a length, never a C string and never split at a space: the
-//! names from the root, with `/` between them. The empty path is the root.
-//! No name may be empty, so there is no `/` at either end.
+//! UTF-8 with a length, never a C string and never split at a space: the
+//! names from the root, short or long, with `/` between them. The empty path
+//! is the root. No name may be empty, so there is no `/` at either end.
 //!
 //! # A listed entry
 //!
-//! A byte of [`entry`] bits, a byte with the length of the name, the size in
-//! 4 bytes, little end first, and the name: at most [`NAME_MAX`] bytes, **any
-//! bytes at all**. Only an entry with [`entry::FINDABLE`] can be asked for by
-//! its name. A piece may hold no entry and still say where to go on.
+//! A byte of [`entry`] bits, a byte with the length of the short name, two
+//! with the length of the long one (0 for none), the size in 4 bytes, little
+//! end first, and the two names: the short one at most [`NAME_MAX`] bytes,
+//! **any bytes at all**, the long one at most [`LONG_MAX`] bytes of UTF-8,
+//! **any characters at all**. A short name asks for its entry only with
+//! [`entry::FINDABLE`]; a long one always does. A piece may hold no entry and
+//! still say where to go on.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -47,24 +50,27 @@ pub mod client;
 pub mod disk;
 pub mod server;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The version `OPEN` names.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 /// Bytes of the caller's buffer: what one `READ` gives at most.
 pub const BUFFER: usize = 64 << 10;
 /// The same in pages of 4 KiB.
 pub const PAGES: usize = BUFFER / 4096;
-/// The most bytes of a path: 16 names of 12 and the `/` between them.
-pub const MAX_PATH: usize = MAX_DEPTH * (NAME_MAX + 1) - 1;
+/// The most bytes of a path: more than a line of the shell holds.
+pub const MAX_PATH: usize = 1024;
 /// The most names in a path.
 pub const MAX_DEPTH: usize = nacre_fat::MAX_DEPTH;
-/// The most bytes of a listed name: `BASE.EXT`.
+/// The most bytes of a listed short name: `BASE.EXT`.
 pub const NAME_MAX: usize = 12;
-/// The bytes of a listed entry before its name.
-const RECORD: usize = 6;
+/// The most bytes of a long name.
+pub const LONG_MAX: usize = nacre_fat::MAX_LONG;
+/// The bytes of a listed entry before its names.
+const RECORD: usize = 8;
 /// The most entries of one `LIST`: what the buffer holds of the longest.
-pub const PIECE: usize = BUFFER / (RECORD + NAME_MAX);
+pub const PIECE: usize = BUFFER / (RECORD + NAME_MAX + LONG_MAX);
 /// The largest file that is read.
 pub const MAX_FILE: u32 = nacre_fat::MAX_FILE as u32;
 /// The most entries of a folder, and so the furthest place to go on from.
@@ -169,7 +175,7 @@ statuses! {
     /// The sector size does not fit the drive's blocks.
     Sector = 16, "the stick's sector size is not one that is read";
     /// Not a path of this interface, or not names a file is found by.
-    BadName = 17, "the path is not made of 8.3 names";
+    BadName = 17, "that is not a name a stick can have";
     /// Nothing of that name, or a folder where a file is meant, or the reverse.
     NotFound = 18, "not found on the stick";
     /// A file over [`MAX_FILE`].
@@ -189,7 +195,7 @@ pub fn split_path(path: &[u8]) -> Option<Vec<&str>> {
     }
     let mut names = Vec::new();
     for part in path.split(|&byte| byte == b'/') {
-        if part.is_empty() || part.len() > NAME_MAX || !part.is_ascii() || names.len() == MAX_DEPTH {
+        if part.is_empty() || part.len() > LONG_MAX || names.len() == MAX_DEPTH {
             return None;
         }
         names.push(core::str::from_utf8(part).ok()?);
@@ -198,10 +204,11 @@ pub fn split_path(path: &[u8]) -> Option<Vec<&str>> {
 }
 
 /// One listed file or folder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     bytes: [u8; NAME_MAX],
     length: u8,
+    long: Option<String>,
     /// The bytes of a file, as the stick says; 0 for a folder.
     pub size: u32,
     /// Whether it is a folder.
@@ -215,7 +222,22 @@ impl Entry {
     pub fn new(name: &[u8], size: u32, folder: bool, findable: bool) -> Option<Entry> {
         let mut bytes = [0; NAME_MAX];
         bytes.get_mut(..name.len())?.copy_from_slice(name);
-        Some(Entry { bytes, length: name.len() as u8, size, folder, findable })
+        Some(Entry { bytes, length: name.len() as u8, long: None, size, folder, findable })
+    }
+
+    /// The same with a long name; `None` if it is empty or over [`LONG_MAX`]
+    /// bytes.
+    pub fn with_long(mut self, long: &str) -> Option<Entry> {
+        if long.is_empty() || long.len() > LONG_MAX {
+            return None;
+        }
+        self.long = Some(long.into());
+        Some(self)
+    }
+
+    /// The long name, if it has one: escape it before printing.
+    pub fn long_name(&self) -> Option<&str> {
+        self.long.as_deref()
     }
 
     /// `BASE.EXT` or `BASE`, any bytes at all: escape them before printing.
@@ -226,10 +248,13 @@ impl Entry {
     /// Puts the entry at the end of `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
         let bits = if self.folder { entry::FOLDER } else { 0 } | if self.findable { entry::FINDABLE } else { 0 };
+        let long = self.long.as_deref().unwrap_or("").as_bytes();
         out.push(bits);
         out.push(self.length);
+        out.extend_from_slice(&(long.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.size.to_le_bytes());
         out.extend_from_slice(self.name());
+        out.extend_from_slice(long);
     }
 }
 
@@ -242,14 +267,88 @@ pub fn decode_entries(mut bytes: &[u8], count: u64) -> Option<Vec<Entry>> {
     let mut entries = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let (head, rest) = bytes.split_first_chunk::<RECORD>()?;
-        let [bits, length, size @ ..] = *head;
+        let [bits, length, low, high, size @ ..] = *head;
         if bits & !(entry::FOLDER | entry::FINDABLE) != 0 {
             return None;
         }
         let (name, rest) = rest.split_at_checked(usize::from(length))?;
+        let (long, rest) = rest.split_at_checked(usize::from(u16::from_le_bytes([low, high])))?;
         let folder = bits & entry::FOLDER != 0;
-        entries.push(Entry::new(name, u32::from_le_bytes(size), folder, bits & entry::FINDABLE != 0)?);
+        let mut listed = Entry::new(name, u32::from_le_bytes(size), folder, bits & entry::FINDABLE != 0)?;
+        if !long.is_empty() {
+            listed = listed.with_long(core::str::from_utf8(long).ok()?)?;
+        }
+        entries.push(listed);
         bytes = rest;
     }
     bytes.is_empty().then_some(entries)
+}
+
+/// The name a person meant: `\u{…}`, as a character the screen cannot show is
+/// listed, stands for that character. No name has a `\`, so any other use of
+/// one is not a name: `None`.
+pub fn typed(path: &str) -> Option<String> {
+    let mut name = String::new();
+    let mut rest = path;
+    while let Some((before, after)) = rest.split_once('\\') {
+        name.push_str(before);
+        let (hex, after) = after.strip_prefix("u{")?.split_once('}')?;
+        if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let character = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
+        // Not one that would cut the path.
+        if character == '/' {
+            return None;
+        }
+        name.push(character);
+        rest = after;
+    }
+    name.push_str(rest);
+    Some(name)
+}
+
+/// The names a command has listed, so that what it says of a later one does
+/// not ask for an earlier one.
+#[derive(Default)]
+pub struct Seen {
+    /// Every name, short or long, and the short ones alone.
+    names: Vec<u64>,
+    shorts: Vec<u64>,
+}
+
+/// What an entry's names are to those listed before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Like {
+    /// The name it is listed as may ask for another entry: it looks like an
+    /// earlier name, or it is a long name with a space that another entry,
+    /// listed before or after, could have as its short one. Its short name is
+    /// to be said.
+    pub unsure: bool,
+    /// An earlier entry has its short name, which therefore does not ask for
+    /// this one.
+    pub taken: bool,
+}
+
+impl Seen {
+    /// Takes `entry`'s names, apart from the case of letters.
+    pub fn take(&mut self, entry: &Entry) -> Like {
+        // FNV-1a: two names of one hash only get a mark too many.
+        let hash = |name: &[u8]| {
+            name.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+                (hash ^ u64::from(byte.to_ascii_lowercase())).wrapping_mul(0x100_0000_01b3)
+            })
+        };
+        let long = entry.long_name().map(|name| hash(name.as_bytes()));
+        let short = hash(entry.name());
+        let spaced = entry.long_name().is_some_and(|name| name.contains(' ') && nacre_fat::is_short_name(name));
+        let like = Like {
+            unsure: spaced || self.names.contains(&long.unwrap_or(short)),
+            taken: self.shorts.contains(&short),
+        };
+        self.names.extend(long);
+        self.names.push(short);
+        self.shorts.push(short);
+        like
+    }
 }

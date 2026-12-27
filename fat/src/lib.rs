@@ -19,12 +19,14 @@ mod device;
 mod dir;
 mod find;
 mod install;
+mod long;
 mod table;
 mod volume;
 
 pub use device::{Device, Fault, MAX_TRANSFER};
-pub use dir::{new_name_ok, Entry, Listing, MAX_ENTRIES};
+pub use dir::{is_short_name, new_name_ok, Entry, Listing, MAX_ENTRIES};
 pub use find::{find, Kind, Place, find_capped};
+pub use long::MAX_LONG;
 pub use table::MAX_SEARCH;
 pub use volume::{File, Volume, MAX_DEPTH, MAX_FILE};
 
@@ -69,7 +71,8 @@ pub enum Error {
     Sector,
     /// A FAT32 boot sector whose numbers do not hold together.
     Volume,
-    /// A name is not an 8.3 name, or a path is empty or too deep.
+    /// A name is not one that can be asked for, or a new one is not 8.3, or a
+    /// path is empty or too deep.
     Name,
     /// The path is not on the volume.
     NotFound,
@@ -108,7 +111,7 @@ impl core::fmt::Display for Error {
             Error::Ntfs => "the volume is NTFS, which is not read",
             Error::Sector => "the sector size does not fit the device",
             Error::Volume => "the FAT32 boot sector does not hold together",
-            Error::Name => "not an 8.3 path",
+            Error::Name => "not a path of the volume",
             Error::NotFound => "not found",
             Error::Full => "there is no room",
             Error::Searched => "no free space in the part of the volume that is searched",
