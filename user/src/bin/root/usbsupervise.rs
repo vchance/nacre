@@ -585,7 +585,8 @@ impl Held<'_> {
             if self.adapter.is_some() {
                 deadline = deadline.min(clock().saturating_add(netlink::LOOK_NS));
             }
-            if signals.has(BIT_CHANGED) {
+            // Either may have come during the wait after a driver's end.
+            if signals.has(BIT_CHANGED | BIT_DISK) {
                 deadline = 0;
             }
             match wait_until(note, 0, deadline) {
@@ -607,10 +608,11 @@ impl Held<'_> {
             let _ = signals.consume(BIT_DISK);
             let mut changed = signals.consume(BIT_CHANGED);
             // The driver ended: because its stick left, or for itself?
-            let over = match disk {
+            let disk_over = match disk {
                 Disk::Running(running) => running.over(),
                 _ => false,
-            } || self.keyboard.as_ref().is_some_and(KeyboardPort::ended);
+            };
+            let over = disk_over || self.keyboard.as_ref().is_some_and(KeyboardPort::ended);
             if over && !changed {
                 signals.take(wait_until(note, 0, clock().saturating_add(LEFT_NS)).unwrap_or(0));
                 if signals.has(BIT_STUCK | BIT_ENDED) {
@@ -651,7 +653,8 @@ impl Held<'_> {
                     }
                     let (list, count) = self.drivable(records);
                     self.choice.listed(&list[..count]);
-                    if (gone || over)
+                    // The keyboard's driver ending is nothing of the stick's.
+                    if (gone || disk_over)
                         && let Disk::Running(running) = core::mem::replace(disk, Disk::None)
                     {
                         if gone {

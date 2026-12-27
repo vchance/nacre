@@ -6163,11 +6163,20 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                     keyboard_types()
                 until(r"root: usb: port 1: usbread ended$")
                 # The keyboard's driver started again beside the stick's two
-                # programs: the most places the USB supervisor holds.
+                # programs, which go on: the most places the USB supervisor
+                # holds.
+                stick_ends = r"root: usb: port 1( device \d+: gone|: (usbread|the stick's driver) ended)$"
+                before = re.findall(stick_ends, whole(), re.MULTILINE)
                 monitor.command("sendkey shift-f12 500")
                 until(r"root: usb: port 6: the keyboard's driver ended$")
                 until(KBD_TYPES, 2)
+                until(r"root: usb: typing again \d+ ms after the failure was noticed$")
+                # What is said of the idle controller is not to land in a line
+                # that is waited for.
+                time.sleep(3.5)
                 keyboard_types()
+                if re.findall(stick_ends, whole(), re.MULTILINE) != before:
+                    problems.append("the keyboard's driver took the stick's programs with it")
                 answered("stick docs", ["  NOTE.TXT  7 bytes"])
             elif not on_keyboard:
                 plugged("first")
