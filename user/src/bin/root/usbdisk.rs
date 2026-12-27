@@ -146,29 +146,37 @@ pub(super) fn holds(at: usize, block: u64, bytes: usize, block_size: u64) -> boo
     })
 }
 
+/// Built with the program: 1 KiB that is not on the stack.
+static CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut n = 0;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if c & 1 != 0 { 0xedb8_8320 ^ c >> 1 } else { c >> 1 };
+            bit += 1;
+        }
+        table[n] = c;
+        n += 1;
+    }
+    table
+};
+
 struct Crc {
-    table: [u32; 256],
     value: u32,
 }
 
 impl Crc {
     fn new() -> Crc {
-        let mut table = [0; 256];
-        for (n, entry) in table.iter_mut().enumerate() {
-            let mut c = n as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xedb8_8320 ^ c >> 1 } else { c >> 1 };
-            }
-            *entry = c;
-        }
-        Crc { table, value: !0 }
+        Crc { value: !0 }
     }
 
     fn take(&mut self, at: usize, bytes: usize) {
         for i in 0..bytes {
             // SAFETY: as in `holds`.
             let byte = unsafe { ((at + i) as *const u8).read_volatile() };
-            self.value = self.table[usize::from(self.value as u8 ^ byte)] ^ self.value >> 8;
+            self.value = CRC_TABLE[usize::from(self.value as u8 ^ byte)] ^ self.value >> 8;
         }
     }
 }

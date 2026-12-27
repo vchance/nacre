@@ -43,7 +43,7 @@ use super::saver::{self, Reports};
 use super::kbd::{self, KeyboardPort};
 use super::test::{Test, Where};
 use super::{has, Boot, List, Lists, Xhci, FIRST_NS, QUIET_NS, XHCI_PAGES};
-use super::super::{give, start_on_kept};
+use super::super::{check_stack, give, start_on_kept};
 
 /// `xhci` is asked how it is this often, and `usbdisk`'s signs of life are
 /// looked for.
@@ -161,7 +161,7 @@ struct Held<'a> {
     /// The same for sticks behind hubs.
     stick_off: OffPlaces,
     /// Slots that could not be disabled, by port.
-    lost: LostSlots,
+    lost: &'a mut LostSlots,
     badge: u64,
     /// The first stick has been tested.
     tested: bool,
@@ -179,12 +179,13 @@ struct Held<'a> {
     typing: bool,
 }
 
-pub(super) fn run(
-    boot: &Boot,
+pub(super) fn run<'a>(
+    boot: &'a Boot,
     function: u64,
     memory: u64,
     pages: usize,
     lists: &mut Lists,
+    lost: &'a mut LostSlots,
     keyboard: Option<KeyboardPort>,
     typing: bool,
 ) -> Result<(), &'static str> {
@@ -204,7 +205,7 @@ pub(super) fn run(
         off: 0,
         hub_off: None,
         stick_off: OffPlaces::default(),
-        lost: LostSlots::default(),
+        lost,
         badge: 0x5544_0000,
         tested: false,
         test: Test::from_options(boot)?,
@@ -512,6 +513,7 @@ impl Held<'_> {
         // served.
         let mut told = None;
         loop {
+            check_stack();
             let records = &listed.lists.printed[..listed.count];
             let stick = self.chosen(records, !matches!(disk, Disk::None)).filter(|_| disks);
             if let Some(stick) = stick {

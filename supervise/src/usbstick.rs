@@ -124,11 +124,15 @@ pub struct LostSlots {
 
 impl Default for LostSlots {
     fn default() -> Self {
-        LostSlots { at: [[0; FAULTS]; 64] }
+        LostSlots::NEW
     }
 }
 
 impl LostSlots {
+    /// Nothing lost. 1.5 KiB: a program with a small stack keeps it in a
+    /// static.
+    pub const NEW: LostSlots = LostSlots { at: [[0; FAULTS]; 64] };
+
     /// The driver ends for a slot of `port`. `true`: turn the port off; its
     /// record is clean again.
     pub fn lost(&mut self, port: u8, now: u64) -> bool {
