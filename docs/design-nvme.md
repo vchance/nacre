@@ -741,4 +741,3 @@ unchanged: `full` carries the build with no Write command, and
 `full-nvme-write` the one `nvme-write` carries, with the same five variables.
 The one addition to the program is a test hook, in `full-nvme-crash` alone: it
 ends before a write of a marked block.
-

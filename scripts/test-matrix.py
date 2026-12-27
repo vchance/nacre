@@ -7380,6 +7380,9 @@ def usbnet_card(boot, run):
 def usbnet_pull(boot, run):
     with run("", USBNET_OPTIONS, KBD) as b:
         b.up(network=False)
+        # The start's last line, a second after the keyboard's: it is not to
+        # land in the answer.
+        b.until(r"xhci idle: .*$")
         b.answered("ping 10.0.2.2", ["there is no network adapter on port 7"])
         b.plug(usbnet_device("a0"))
         b.until(r"root: the network is up$")
