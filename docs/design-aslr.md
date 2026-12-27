@@ -38,7 +38,7 @@ with one simple kind of relocation and are 2 to 3 % larger. Speed was not measur
 | `core/src/elf.rs:75`, `core/src/scheduler.rs:120` | The same for the root task, which the kernel loads |
 | `user/src` | About 120 lines, in about 50 files, hold a fixed address in program memory: the heap (`heap.rs:26`), the spawner's window (`spawn.rs:21`), the boot set (`boot.rs:15-16`), extra threads' stacks (`reserve.rs:25`, `recover.rs:34`), and each driver's BAR, queues and buffers |
 | `user/src/link.rs:128`, `user/src/crashtest.rs:7` | `NOWHERE` addresses that a test expects to be unmapped. They must stay outside every random range |
-| `docs/domains.md` 4 | Describes the fixed stack and window. Its window address, `0x4000_7000_0000`, is not the one in `spawn.rs:21` |
+| `docs/domains.md` 4 | Describes the fixed stack and window |
 
 **The pager and recoverable faults** name memory by addresses the program chooses and check only that they are in
 program memory (`core/src/pager.rs:175`), so nothing there changes. A fault handler is told the faulting address,
