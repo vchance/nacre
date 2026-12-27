@@ -885,7 +885,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
     let mut capabilities = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); abi::SLOTS - 1];
     capabilities[1] = give(terminal.console, user::link::shell::CONSOLE, SEND | GRANT, 0);
     let mut count = 2;
-    let mut argument = 0;
+    let mut argument = SHELL_SAYS.load(Relaxed);
     if let Some(grants) = files {
         capabilities[count] = give(grants, user::link::shell::FILES, SEND | GRANT, SHELL_GRANT);
         argument |= user::link::shell::WITH_FILES;
@@ -1141,23 +1141,53 @@ fn virtio_blk_there() -> bool {
     false
 }
 
+/// What the shell of `full` is to say of its files (`link::shell`), 0 in any
+/// other kernel.
+static SHELL_SAYS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the driver behind `driver_ep` says that its disk takes no writes.
+fn takes_no_writes(driver_ep: u64) -> bool {
+    use nacre_blk::info_flag::{READ_ONLY, WRITES_REFUSED};
+    let Ok(ask) = derive(driver_ep, SEND | GRANT, nacre_blk::CLIENT_BADGE) else {
+        return false;
+    };
+    let info = Message::new(nacre_blk::op::INFO, [0; 4]);
+    let answer = call(ask, &info, 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS));
+    let _ = delete(ask);
+    answer.is_ok_and(|a| a.label == nacre_blk::answer::OK && a.words[3] & (READ_ONLY | WRITES_REFUSED) != 0)
+}
+
 /// Where a kernel carries both disk drivers beside the shell (`full`), the one
 /// that is not to run is given up. virtio-blk's is kept where there is such a
 /// disk, whatever NVMe drive is beside it, and where there is no disk, so that
 /// its driver says so. NVMe's is kept where there is a drive it may claim and
 /// no virtio-blk.
 fn choose_disk_driver(boot: &Boot) -> Result<(), &'static str> {
+    use user::link::shell as wire;
     if boot.image("block").is_empty() || boot.image("nvme").is_empty() {
         return Ok(());
     }
+    // A kernel with both is `full`, whose shell says where its files are.
+    SHELL_SAYS.fetch_or(wire::SAYS_FILES, Relaxed);
+    let note = |number: u64| SHELL_SAYS.fetch_or(number << wire::NOTE_SHIFT, Relaxed);
     if virtio_blk_there() {
         return forget_images(boot, &["nvme"]);
     }
-    if nacre_usb::options::parse(boot.image("options")).nvme_off {
+    let options = nacre_usb::options::parse(boot.image("options"));
+    if options.nvme_off {
+        note(wire::NOTE_OFF);
         println!("root: nvme: off, as the boot options say");
         return forget_images(boot, &["nvme"]);
     }
     if nvme_there() {
+        // The drive is used: what may have been meant to stop that is said.
+        if options.not_opened {
+            note(wire::NOTE_NOT_OPENED);
+        } else if options.cut {
+            note(wire::NOTE_CUT);
+        } else if options.unknown {
+            note(wire::NOTE_UNKNOWN);
+        }
         println!("root: the disk is the NVMe drive");
         return forget_images(boot, &["block"]);
     }
@@ -1572,6 +1602,12 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
         }
         for held in [store, client_ep, data_cap] {
             delete(held).map_err(|_| "virtio-blk could not delete")?;
+        }
+        if SHELL_SAYS.load(Relaxed) != 0 {
+            use user::link::shell::{ON_NVME, READ_ONLY};
+            let on = if nvme { ON_NVME } else { 0 };
+            let read_only = takes_no_writes(driver_ep) || nvme && !cfg!(feature = "nvme-write");
+            SHELL_SAYS.fetch_or(on | if read_only { READ_ONLY } else { 0 }, Relaxed);
         }
         // Nothing here hands the driver back: this program ends when the shell
         // does, which is never, and what a commit made durable stays so.

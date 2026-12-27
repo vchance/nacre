@@ -213,6 +213,24 @@ pub mod shell {
     /// The capability to call the stick endpoint, in slot
     /// `stick::wiring::SHELL`, when the argument has [`WITH_STICK`].
     pub const WITH_STICK: u64 = 8;
+    /// `full`: the shell says at its start where its files are, by the bits
+    /// below.
+    pub const SAYS_FILES: u64 = 16;
+    /// The disk is an NVMe drive.
+    pub const ON_NVME: u64 = 32;
+    /// Nothing on the disk can be changed.
+    pub const READ_ONLY: u64 = 64;
+    /// One of the `NOTE_` numbers, from this bit on: what of the boot options
+    /// the person at the shell must know.
+    pub const NOTE_SHIFT: u32 = 7;
+    pub const NOTE_MASK: u64 = 7;
+    /// `nvme=off`: no NVMe drive is used.
+    pub const NOTE_OFF: u64 = 1;
+    /// The drive is used although: the file was not opened under Secure Boot;
+    /// it was cut or not read; it has words that nothing reads.
+    pub const NOTE_NOT_OPENED: u64 = 2;
+    pub const NOTE_CUT: u64 = 3;
+    pub const NOTE_UNKNOWN: u64 = 4;
     /// Where a program the shell runs finds the console it was lent.
     pub const LENT_CONSOLE: u64 = 0;
 }

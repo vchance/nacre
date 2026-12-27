@@ -264,6 +264,7 @@ dependencies = [
 name = "iommu"
 version = "0.1.0"
 dependencies = [
+ "nacre-usb",
  "pci",
  "proptest",
 ]

@@ -49,6 +49,7 @@ pub mod hid;
 pub mod hub;
 pub mod list;
 pub mod options;
+pub mod words;
 pub mod request;
 
 /// Bytes of a configuration with all that follows it, at most.

@@ -243,6 +243,8 @@ NVME_KERNELS = {
     # programs end the driver when asked (`x86-full-nvme*`).
     "fullnvme": ("full-nvme-write", NVME_GATE),
     "fullnvmecrash": ("full-nvme-crash", NVME_GATE),
+    # `full-nvme-write` with `nvme=off` compiled in (`x86-full-nvme-built-in`).
+    "fullnvmeoff": ("full-nvme-write", dict(NVME_GATE, NACRE_BOOT_OPTIONS="nvme=off")),
     # The test programs and three of the above where QEMU's root ports have
     # their BARs cleared (docs/design-shared-ports.md 7.3; `x86-ports*`).
     "portstest": ("qemu-port-bars-test", {}),
@@ -649,17 +651,19 @@ def make_arm_files():
                     os.path.join(ROOT, "scripts", "raspi4b.dts")], check=True)
 
 
-def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False):
+def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False, data=None):
     """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel
     as EFI/BOOT/BOOTX64.EFI and, if there are `options`, those as
     EFI/BOOT/NACRE.CFG. Written here in Python, so that the same image
     comes out on macOS and Linux with no tool but Python. `may_write`: the
     caller has checked a kernel that can write a USB stick. `may_nvme`: the
-    caller has checked one whose NVMe driver can write."""
+    caller has checked one whose NVMe driver can write. `data`: the kernel's
+    bytes as the caller checked them, in place of reading `kernel`."""
     kernel = kernel or X86_KERNEL
     stick = stick or STICK
-    with open(kernel, "rb") as f:
-        data = f.read()
+    if data is None:
+        with open(kernel, "rb") as f:
+            data = f.read()
     # Every x86 kernel that is booted passes here, and the laptop stick's: only
     # the test build may hold its hooks.
     marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
@@ -8489,7 +8493,7 @@ def full_nvme_boot(machine, name, log, timeout, kind, drives, script, options=b"
     """One boot: `drives` are (id, path, device), `options` more of the boot
     options and `script` is given the `Boot`."""
     make = os.path.join(OUT, f"usb-stick-{name}.img")
-    make_stick(in_nvme_target(X86_KERNEL, kind), make, KBD_OPTIONS + options)
+    make_stick(in_nvme_target(X86_KERNEL, kind), make, options + KBD_OPTIONS)
     main = os.path.join(OUT, f"stick-main-{name}.img")
     files = copy_kill_files() if kind == "fullnvmecrash" else copy_files()
     with open(main, "wb") as f:
@@ -8543,6 +8547,17 @@ def nacres_queue(monitor):
         raise OSError(f"the monitor gave no register: {answer!r}")
     queue = int(found.group(1), 16)
     return 0x1000_0000 <= queue < 0x1010_0000
+
+
+def shell_said(boot, text):
+    """What the shell says of its files, at its start and again after `help`:
+    asked for, as the services' lines cut the one said at the start to pieces."""
+    for _ in range(3):
+        said = boot.ended(boot.start("help"))
+        if said_in(text, said):
+            return
+        time.sleep(1)
+    raise OSError(f"'help' did not say {text!r}: {said[-600:]!r}")
 
 
 def full_nvme_works(boot):
@@ -8601,6 +8616,7 @@ def run_full_nvme(machine, name, log, timeout):
             def script(b):
                 for line in lines:
                     b.until(re.escape(line))
+                shell_said(b, "files: none")
                 b.answered("files", listing)
                 b.answered("write note hello", writing)
                 full_nvme_works(b)
@@ -8616,6 +8632,7 @@ def run_full_nvme(machine, name, log, timeout):
             def script(b):
                 b.answered("write note on the virtio disk", "wrote")
                 b.answered("show note", "on the virtio disk")
+                shell_said(b, "files: on the virtio disk")
                 full_nvme_works(b)
 
             for one in (kind, "full"):
@@ -8632,7 +8649,7 @@ def run_full_nvme(machine, name, log, timeout):
                 if "nvme: " in texts[-1]:
                     problems.append(f"the NVMe driver ran under {one}")
             os.remove(virtio)
-        elif case == "off":
+        elif case in ("off", "built-in"):
             # A blank pool in the window, which this kernel would format.
             before = bytes(virtio_gpt())
             with open(disk, "wb") as f:
@@ -8640,17 +8657,29 @@ def run_full_nvme(machine, name, log, timeout):
 
             def script(b):
                 b.until(r"root: nvme: off, as the boot options say$")
+                shell_said(b, "files: none; nvme=off is set, so no NVMe drive is used")
                 b.answered("files", "there is no file system")
                 # Never driven: the queue is still the firmware's.
                 if nacres_queue(b.monitor):
                     raise OSError("the drive's queue is Nacre's: it was claimed and driven")
                 full_nvme_works(b)
 
-            boot(case, kind, [nvme], script, b"nvme=off\n")
+            # As a Windows editor may save it; or nothing in the file, which
+            # stands in the image's place and takes nothing back.
+            boot(case, kind, [nvme], script, b"\xef\xbb\xbfNvMe=Off\n" if case == "off" else b"")
             if image(disk) != before:
                 problems.append("THE DRIVE CHANGED")
             problems += [f"saw '{word}'" for word in ("nvme: serial", "root: the disk is the NVMe drive", "root: the NVMe drive is claimed")
                          if word in texts[-1]]
+        elif case == "typo":
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+
+            def script(b):
+                shell_said(b, "note: NACRE.CFG has words not understood; the NVMe drive is NOT off")
+                b.answered("write note hello", "wrote")
+
+            boot(case, kind, [nvme], script, b"nmve=off\n")
         elif case == "serve":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
@@ -8661,6 +8690,7 @@ def run_full_nvme(machine, name, log, timeout):
             try:
                 def first(b):
                     b.until(r"files: formatted a blank partition.*$")
+                    shell_said(b, "files: on the NVMe drive\n")
                     # What `x86-full-nvme-off` must not see is seen here.
                     b.until(r"root: the NVMe drive is claimed$")
                     if not nacres_queue(b.monitor):
@@ -8693,6 +8723,7 @@ def run_full_nvme(machine, name, log, timeout):
 
             def read(b):
                 b.until(re.escape(FULL_NVME_SAYS_READ_ONLY))
+                shell_said(b, "files: on the NVMe drive, read-only")
                 b.answered("files", "keep.bin", "small", "big")
                 b.answered("show keep.bin", "keep me")
                 b.answered("write keep.bin changed", "takes no writes")
@@ -8764,9 +8795,11 @@ def full_nvme_machines():
         "blank-ro": "a blank partition of the pool type under the kernel that cannot write",
         "serial": "a drive the gate does not name",
         "none": "no drive",
-        "off": "`nvme=off`: a drive that is never claimed",
+        "off": "`nvme=off`, after a byte order mark and in capitals: a drive that is never claimed",
+        "built-in": "`nvme=off` compiled in holds although the stick has an options file without it",
+        "typo": "a mistyped option: the drive is used, and the shell says so",
     }
-    kinds = {"serve": "fullnvme", "both": "fullnvme", "kill": "fullnvmecrash", "off": "fullnvme",
+    kinds = {"serve": "fullnvme", "both": "fullnvme", "kill": "fullnvmecrash", "off": "fullnvme", "built-in": "fullnvmeoff", "typo": "fullnvme",
              **{case: row[0] for case, row in FULL_NVME_UNTOUCHED.items()}}
     return [full_nvme_machine(f"x86-full-nvme-{case}", kinds[case], case, note) for case, note in notes.items()]
 

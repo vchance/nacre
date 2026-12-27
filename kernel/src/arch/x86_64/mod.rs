@@ -51,9 +51,15 @@ pub fn screen_for_programs() -> Option<[u64; 4]> {
 
 /// The text of the boot options file, empty if there is none: for the root
 /// task of the `restart-test` kernel, which reads its own keys from it.
-#[cfg(any(feature = "restart-test", feature = "net-restart-test", feature = "usb", feature = "full"))]
+#[cfg(any(feature = "restart-test", feature = "net-restart-test", feature = "usb"))]
 pub fn boot_options() -> &'static [u8] {
     options::bytes()
+}
+
+/// The options as `full`'s root task is given them.
+#[cfg(feature = "full")]
+pub fn root_options() -> &'static [u8] {
+    options::root_bytes()
 }
 
 /// The kernel is about to report that it cannot go on: the other cores stop,
