@@ -7074,11 +7074,12 @@ class Boot:
     def counts(self):
         return {part: len(self.lines(pattern)) for part, pattern in self.parts.items()}
 
-    def hit(self, before, *parts):
-        """The restarts are done, and only `parts` were ended since `before`."""
+    def hit(self, before, *parts, may=()):
+        """The restarts are done, and only `parts` were ended since `before`;
+        those of `may` may have been."""
         time.sleep(3.5)
         now = self.counts()
-        ended = sorted(part for part in now if now[part] != before[part])
+        ended = sorted(part for part in now if now[part] != before[part] and part not in may)
         if ended != sorted(parts):
             raise OSError(f"a fault of {sorted(parts)} ended {ended}: {before} then {now}")
 
@@ -7374,8 +7375,9 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
         if usbnet:
             boot.until(network_back("vnet"), joined + 1)
             boot.until(r"net: lease ", leases + 1)
-        # `usbnet`'s end with its controller is no failure of its own.
-        boot.hit(before, "xhci")
+        # `usbnet` goes with its controller: by itself, which is said, or ended
+        # by `netroot`, which is not.
+        boot.hit(before, "xhci", may=("vnet",) if usbnet else ())
         # Everything answers again. (A line the keys may have left goes first.)
         boot.answered("")
         boot.answered("ping 10.0.2.2", "4 of 4")
