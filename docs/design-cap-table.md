@@ -1,7 +1,7 @@
 # The 32-place capability table and the 18 boot images
 
 Status: **the recommended build order (section 5) was approved by the owner on 2026-12-27**, with 64 places,
-24 images and ABI 4.5; written against master `41f80bc`. Nothing here is built yet. Question 5 of section 6 is open. It adds to `docs/limits.md`
+24 images and ABI 4.5; written against master `41f80bc`. Of the build order in section 5, step 1 is built (`docs/revocation.md`, "A domain's end"); nothing else is. Question 5 of section 6 is open. It adds to `docs/limits.md`
 section 5 and does not replace it.
 
 Marks used: **code** was read in this tree; **doc** is what another document or the test script records;
@@ -248,7 +248,8 @@ It does not remove the other fixed numbers (16 domains, 64 threads).
 full supervisors. A leaves `usbroot`, at 1 free, with only 3 more.
 
 1. Batch **both** loops at a domain's end. The first hold still marks every place as being deleted, so that none
-   can be used; only the removal is spread over holds. Worth having at 32. Test it.
+   can be used; only the removal is spread over holds. Worth having at 32. Test it. **Done:** 16 capabilities and
+   128 children a hold, `DROP_STEP`.
 2. Make each fault search read the tables once. Worth having at 32. Test it.
 3. `BUDGET_SLOT` fixed at 31, apart from `SLOTS`. No behaviour change.
 4. Make the fuzzer program and the tests of 4.2 follow `SLOTS` and `BUDGET_SLOT` separately.

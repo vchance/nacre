@@ -37,7 +37,7 @@ by capabilities (about 1 GiB), and 16 x 16 x 2 MiB more by such mappings
 | 128 frames an address space (about 250 MiB of page tables' reach) | `space.rs` `MAX_FRAMES` | an array of owned frames | a count (4.3): **gone**, L2 step 1 |
 | Kernel pool: a sixteenth of RAM, at most 256 MiB or RAM/128 | `frames.rs` `Planner` | no kernel mapping changes after boot | grows and shrinks (section 3) |
 | 32 slots a domain | `abi::SLOTS` | an array | a capability space (5) |
-| 592 tree nodes | `PLACES` | a pool sized from the tables | links in the slots (5) |
+| 1 616 tree nodes (592 before the pager places) | `PLACES` | a pool sized from the tables | links in the slots (5) |
 | 16 domains | `MAX_DOMAINS` | arrays; every table locked together; TLB tag is domain + 1; shootdown sets, port bitmaps, metrics | a record in pages (6) |
 | 64 threads | `MAX_THREADS` | arrays; `u64` masks (`awaited_by`, `handled`, `faulted`); run and timer queues of 64 a core | a record in a page, linked lists (6) |
 | 1 024 endpoints, notifications, replies, shared by all budgets | `ENDPOINTS` etc. | static arrays of locks | state inside the object (6) |
@@ -260,6 +260,8 @@ frames, so no limit of 128.
   docs/teardown.md says "the thread that exits does the work"; that thread's
   slot is what the new thread takes, since the exiting thread's own context
   and tables are among what is freed.
+  Its capabilities go in steps too (docs/revocation.md, "A domain's end"):
+  at most 16 removed and 128 of their children handed up a hold.
 - *Who else steps.* The walk keeps no state but the cursor in the space, so
   any holder of the lock continues it: a `DESTROY` of the budget
   (`teardown_step`), the end of the run (in one go). A `DESTROY` never frees
@@ -687,7 +689,8 @@ calls. Built so:
 - **Who else changed.** A domain's end marks all 32 capabilities being
   deleted, removes at once those with nothing mapped, and leaves the rest to
   `free_domain_step`, which unmaps along the domain's ring within the same
-  allowance and then deletes what is left. `REVOKE` takes a mapping by a
+  allowance and then deletes what is left; both a bounded number a hold
+  (docs/revocation.md, "A domain's end"). `REVOKE` takes a mapping by a
   ring's head. `DESTROY` removes one mapping of the object a step, by the
   object's ring, and makes a capability dead in place whether or not it is
   being deleted.

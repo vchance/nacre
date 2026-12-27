@@ -79,7 +79,8 @@ unchanged.
 
 - **Links name nodes, not slots.** There is a fixed pool of nodes, one for each
   place a capability can be (16 tables of 32 slots, 16 domain fault handlers, 64
-  thread fault handlers: 592), and each node records where its capability is.
+  thread fault handlers: 592 when this was written, and 1 616 now, with the
+  1 024 pager places), and each node records where its capability is.
   With links that named slots, moving a capability would have to rewrite the
   parent link of each of its children. Now a move repoints one node: constant
   time.
@@ -130,6 +131,44 @@ A capability the walk reaches while a `DELETE` of it is in progress (it is
 mappings and then the capability, and the `DELETE` finds its work done. A
 `REVOKE` *of* a capability that is being deleted answers `GONE`.
 
+### A domain's end
+
+The first hold marks every capability of the ended domain *being deleted*. One
+hold then removes at most 16 of them and hands at most 128 capabilities derived
+from them to their parents (`DROP_STEP`); the rest is for later steps, by the
+thread that frees the domain, a `DESTROY`, and, for `DOMAIN_END`, the caller,
+which is answered once the ended domain holds none. A domain that fits in one
+hold ends as it always did. Endpoint and reply capabilities go after the
+others, so that whoever is told `GONE` by their going finds the rest gone.
+
+Between two holds of an end that takes several:
+
+- **Nothing of the domain can be used.** No call takes a capability being
+  deleted, so none is derived from, revoked through, sent or mapped; and none
+  arrives in the table, as the domain takes no message and `DOMAIN_GIVE` to it
+  answers `GONE`. A second `DOMAIN_END` answers `GONE`.
+- **The tree is whole.** A child moves to the parent in one hold, so it is under
+  the capability or already under its parent, and below the same ancestors
+  either way. The capability keeps its node, gains no child, and keeps what
+  `MAP_INTO` derived from it until it is removed. A `REVOKE` from above reaches
+  it and what was handed up alike, and takes them as any other; a `DESTROY`
+  makes one dead where it is.
+- **What is not yet removed still holds.** The object lives and its budget is
+  not refunded; an interrupt stays bound, a port and a device function claimed;
+  an endpoint it could receive from stays open, so a send to it waits, or times
+  out, where one later is told `GONE`. (The devices the domain alone could reach
+  were blocked before any of this.)
+- **It finishes, once.** There is no cursor: each step takes what is left, under
+  the exclusive lock. If the caller of the `DOMAIN_END` is ended, the domain's
+  own thread does the rest. That thread is paid for by the dead domain's budget
+  and runs at the best-effort priority, so busier cores can put it off, as they
+  can the freeing of its page tables; a `DESTROY` of the budget does not wait
+  for it. The domain's slot is free only when the table is empty, and a caller's
+  next step knows it from the domain that took the slot since.
+
+A `DOMAIN_END` does not wait for what needs the domain's threads to have left
+their cores first, as before.
+
 ### `GONE`
 
 The walk goes on only while the slot it was given still holds the same
@@ -143,11 +182,11 @@ capability itself, so `GONE` then means only that the work was done by another.
 
 | Step | Bounded by |
 |---|---|
-| Finding a leaf | 592 links at worst; over a walk, about one a capability |
+| Finding a leaf | 1 616 links at worst; over a walk, about one a capability |
 | Deleting it | no children; nothing mapped (the walk removed it first); 64 threads and their wake-ups, at most one endpoint closed (64 queued), one object released (513 frames, if the last reference; `REVOKE` never drops the last reference to memory, which the capability revoked through holds) |
 | Removing a mapping | the head of a ring; one shootdown, and at most what the hold has left of its 512 pages: a larger mapping, of memory or of a device, is unmapped in part and is the head again for the next hold (docs/limits.md 4.4 step 3) |
-| `DELETE` | its mappings 16 a hold (docs/realtime.md section 7), then the above, and one link for each child (at most 591) |
-| A domain's end | 32 deletions, each with its children; their mappings in the steps that free the domain |
+| `DELETE` | its mappings 16 a hold (docs/realtime.md section 7), then the above, and one link for each child (at most 1 615) |
+| A domain's end, one hold | 32 capabilities marked; at most 16 deleted and at most 128 of their children handed up (below); their mappings in the steps that free the domain |
 
 A hold is at most 16 of the middle two rows, so at worst 16 shootdowns, and
 512 pages unmapped in all whatever the mappings' sizes (docs/limits.md 4.4
