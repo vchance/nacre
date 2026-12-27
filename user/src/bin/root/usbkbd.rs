@@ -423,11 +423,12 @@ impl KeyboardPort {
         let answer = create_reply(BUDGET).ok();
         let told = domain_notify(domain, changed, bit).is_ok();
         let (Some(answer), true) = (answer, told) else {
-            self.unbind(xhci, badge)?;
+            // Deleted first: unbinding needs a place for its doorbell.
             destroy(budget).map_err(|_| "could not destroy usbkbd's budget")?;
             for slot in [Some(domain), Some(budget), Some(report), answer].into_iter().flatten() {
                 delete(slot).map_err(|_| "could not delete")?;
             }
+            self.unbind(xhci, badge)?;
             println!("root: usb: port {}: usbkbd could not be watched", At(self.port));
             return self.failed(xhci);
         };

@@ -1035,3 +1035,33 @@ fn driver_stuck_names_the_request_the_first_driver_ends_itself_at() {
     // The word does not disturb the options that exist.
     assert!(parse_options(b"kill-seed=3 service-kills=1 kill-target=driver driver-stuck=4").unwrap().is_some());
 }
+
+#[test]
+fn a_restart_that_is_nobodys_fault_is_not_counted() {
+    // 1 depends on 0 and is rewired to it, 2 depends on 1.
+    let mut s = chain();
+    s.set_rewirable(1, 0);
+    // Far more than the limit, within one window: never given up.
+    for k in 1..=3 * MAX_RESTARTS as u32 {
+        let now = u64::from(k);
+        let p = s.restart(1, now);
+        assert_eq!(p[0], Action::None);
+        assert_eq!(p[1], Action::Restart { instance: k, not_before_ns: now, counted: false });
+        assert_eq!(p[2], Action::Restart { instance: k, not_before_ns: now, counted: false });
+        // Not while it is not running.
+        assert_eq!(s.restart(1, now), [Action::None; 3]);
+        s.started(1);
+        s.started(2);
+    }
+    // Its own record is as it was: the first death restarts at once.
+    let p = s.died(1, 100);
+    assert!(matches!(p[1], Action::Restart { not_before_ns: 100, counted: true, .. }));
+    // A rewire that was awaited is void after a restart.
+    let mut s = chain();
+    s.set_rewirable(1, 0);
+    assert!(matches!(s.died(0, 1)[1], Action::Rewire { dependency: 0 }));
+    s.restart(1, 2);
+    s.started(1);
+    assert_eq!(s.rewire_failed(1, 3), [Action::None; 3]);
+    assert_eq!(s.restart(3, 4), [Action::None; 3]);
+}

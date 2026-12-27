@@ -30,6 +30,10 @@
 
 use super::*;
 
+/// The same where the network is a USB adapter and there is no card.
+#[path = "netadapter.rs"]
+pub mod netadapter;
+
 use nacre_supervise::netkill::{self, Rewire, Target};
 use nacre_supervise::{Action, NET_MAX_INSTANCE, Spec, Supervisor, kills};
 use user::link::net::{self as wire, ATTACHED, KILL, REATTACH_BADGE, ROOT_BADGE, STOP_BADGE, VNET_BADGE};

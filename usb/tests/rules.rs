@@ -35,8 +35,10 @@ fn kind(outcome: Outcome) -> Option<Kind> {
 }
 
 fn grant(set: &Set) -> Grant {
-    match outcomes(set, port(), &named())[0] {
-        Outcome::Bound(grant) => grant,
+    // An adapter is bound only on a named port, a disk only on another.
+    let tried = [named(), Named::default()].map(|named| outcomes(set, port(), &named)[0]);
+    match tried {
+        [Outcome::Bound(grant), _] | [_, Outcome::Bound(grant)] => grant,
         other => panic!("{}: {other:?}", set.name),
     }
 }
@@ -92,6 +94,13 @@ fn what_is_bound() {
     let out = outcomes(&both, port(), &nothing);
     assert_eq!((kind(out[0]), out[1]), (Some(Kind::Storage), unnamed));
     let out = outcomes(&both, port(), &named());
+    let adapters = Outcome::Listed(Why::AdaptersPort);
+    assert_eq!((out[0], kind(out[1])), (adapters, Some(Kind::Keyboard)));
+    let keys = Named {
+        net: None,
+        ..named()
+    };
+    let out = outcomes(&both, port(), &keys);
     assert_eq!(
         (kind(out[0]), kind(out[1])),
         (Some(Kind::Storage), Some(Kind::Keyboard))
@@ -291,7 +300,11 @@ fn one_of_each_kind() {
     let total = set.config.len() as u16;
     set.config[2..4].copy_from_slice(&total.to_le_bytes());
     set.config[4] = 4;
-    let out = outcomes(&set, port(), &named());
+    let keys = Named {
+        net: None,
+        ..named()
+    };
+    let out = outcomes(&set, port(), &keys);
     assert_eq!(kind(out[0]), Some(Kind::Storage));
     assert_eq!(kind(out[1]), Some(Kind::Keyboard));
     assert_eq!(out[2], Outcome::Listed(Why::Second));
@@ -358,6 +371,27 @@ fn which_configuration() {
     let pair = [keyboard, disk];
     assert_eq!(index(&pair, nothing), 1);
     assert_eq!(index(&pair, named()), 0);
+}
+
+#[test]
+fn storage_on_the_adapters_port_is_not_bound_and_hides_no_adapter() {
+    let disk = sets::stick_high();
+    assert_eq!(
+        outcomes(&disk, port(), &named())[0],
+        Outcome::Listed(Why::AdaptersPort)
+    );
+    // Named for an adapter elsewhere, or for nothing: a disk as ever.
+    for net in [None, PortPath::parse("2.1")] {
+        let named = Named { net, ..named() };
+        assert_eq!(
+            kind(outcomes(&disk, port(), &named)[0]),
+            Some(Kind::Storage)
+        );
+    }
+    // A driver disk as the first configuration, the adapter in the second.
+    let both = [valued(&disk, 1), valued(&sets::net_ecm(), 2)];
+    assert_eq!(pick(&both, &named()).unwrap().unwrap().0, 1);
+    assert_eq!(pick(&both, &Named::default()).unwrap().unwrap().0, 0);
 }
 
 #[test]

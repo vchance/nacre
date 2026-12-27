@@ -902,6 +902,7 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
                 Outcome::Listed(Why::NotServed) => verdict::NOT_SERVED,
                 Outcome::Listed(Why::PortNotNamed) => verdict::PORT_NOT_NAMED,
                 Outcome::Listed(Why::Second) => verdict::SECOND,
+                Outcome::Listed(Why::AdaptersPort) => verdict::ADAPTERS_PORT,
             };
         }
         return Some(record);

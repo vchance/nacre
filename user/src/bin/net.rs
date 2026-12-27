@@ -52,7 +52,7 @@ use nacre_net::{Ipv4Addr, Mac};
 use ring::{Bell, Client, Descriptor, Pools, Region, Server, Word};
 use user::link::net::{
     ADD_GRANT, CLOSE, DERIVE, ENTROPY, INFO, MAX_POOL_PAGES, MIN_POOL_PAGES, OPEN, REVOKE,
-    ATTACHED, REATTACH, REATTACH_BADGE, RING_PAGES as SESSION_RING_PAGES, SERVICE, STOP, STOP_BADGE, USAGE, VNET,
+    ATTACHED, DETACHED, REATTACH, REATTACH_BADGE, RING_PAGES as SESSION_RING_PAGES, SERVICE, STOP, STOP_BADGE, USAGE, VNET,
 };
 use user::link::net::split;
 use user::link::vnet::{ATTACH, COMPLETE, GONE, LINK, POOL_PAGES, RING_PAGES, RX_DONE, RX_POST, SUBMIT, TX, TX_DONE};
@@ -742,6 +742,20 @@ impl Net {
                         status(Status::Gone)
                     }
                 }
+            }
+            DETACHED => {
+                drop_caps();
+                if badge != REATTACH_BADGE {
+                    return status(Status::Denied);
+                }
+                // The driver was ended with its adapter: the ring is not
+                // read again before a `REATTACH` lays it out.
+                self.vnet_lost = true;
+                if self.link_up {
+                    self.link_up = false;
+                    self.stack.link(false);
+                }
+                status(Status::Ok)
             }
             STOP => {
                 drop_caps();

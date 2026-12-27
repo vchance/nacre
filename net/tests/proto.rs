@@ -132,10 +132,10 @@ fn completions_carry_the_tag_and_status() {
     let c = proto::complete(op::RECV, 77, Status::Ok, 2, 40, 5, 6);
     assert_eq!((c.opcode, c.tag, c.length), (op::RECV | proto::DONE, 77, 40));
     assert_eq!(c.inline, [0, 2, 5, 6]);
-    for code in 0..=17 {
+    for code in 0..=18 {
         assert_eq!(Status::from_code(code).map(Status::code), Some(code));
     }
-    assert_eq!(Status::from_code(18), None);
+    assert_eq!(Status::from_code(19), None);
 }
 
 proptest! {

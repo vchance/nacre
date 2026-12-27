@@ -367,6 +367,11 @@ impl Sessions {
                         took = true;
                         #[cfg(feature = "usb-crash-test")]
                         if d.opcode == link::HANG_NOW {
+                            // With 1, it ends here.
+                            if d.inline[0] == 1 {
+                                user::println!("xhci: ending, as the test asks");
+                                user::exit();
+                            }
                             self.hang = true;
                         }
                         request(bus, hw, open, d);

@@ -5733,7 +5733,7 @@ def shell_net_machine():
                 note="types at the shell: files are fetched from a server on the host, some of them hostile")
 
 
-# Root's places in `full`, which carries 16 images: the fewest are at its
+# Root's places in `full`, which carries 17 images: the fewest are at its
 # console's start (docs/design-one-kernel.md 4.1), with a USB controller or
 # none.
 FULL_PLACES = ((1, SHELL_FREE), (1, SHELL_FREE))
@@ -6827,12 +6827,635 @@ def host_parts(disk):
     return [f"left on the disk: {line}" for line in listed.stdout.splitlines() if ".incoming" in line]
 
 
+# The adapter of `full_usbnet_machine`: full speed, on the controller's third
+# connector, which the root task numbers 7.
+USBNET_PORT, USBNET_PATH = 3, 7
+USBNET_MAC = "52:54:00:aa:bb:01"
+USBNET_OPTIONS = KBD_OPTIONS + b"usb-net=%d\n" % USBNET_PATH
+
+
+def usbnet_device(device="n1", netdev="n0", mac=USBNET_MAC, port=USBNET_PORT):
+    return f"usb-net,id={device},netdev={netdev},bus=usb.0,port={port},mac={mac}"
+
+
+def full_usbnet_machine(case, note, kind="full"):
+    """docs/design-one-kernel.md 10.5: `full` with no network card, and a USB
+    network adapter on the port `usb-net=` names, beside the keyboard."""
+    machine = usb_keyboard_machine(f"x86-full-usbnet{'-' + case if case else ''}", kind, note)
+    command = list(machine["command"])
+    at = next(i for i, a in enumerate(command) if a.startswith("virtio-net-pci"))
+    del command[at - 1:at + 1]
+    if case == "seed":
+        at = command.index("-cpu")
+        del command[at:at + 2]
+    return dict(machine, command=command, runner=run_full_usbnet, case=case)
+
+
+class UsbnetBoot:
+    """One boot of a `full_usbnet_machine`: what is typed at its serial line,
+    plugged at QEMU's monitor, and waited for."""
+
+    def __init__(self, machine, name, log, web, options, devices, deadline):
+        self.log, self.deadline, self.web = log, deadline, web
+        os.makedirs(OUT, exist_ok=True)
+        stick = os.path.join(OUT, f"usb-stick-{name}.img")
+        make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), stick, options)
+        self.disk = os.path.join(OUT, name + "-disk.img")
+        with open(self.disk, "wb") as f:
+            f.write(virtio_gpt())
+        self.command = on_disk(machine, self.disk) + [
+            "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+            "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        ] + devices
+        self.at = f"http://10.0.2.2:{web.port}"
+        self.types = 0
+
+    def __enter__(self):
+        self.out, self.sockets = open(self.log, "wb"), tempfile.TemporaryDirectory()
+        path = os.path.join(self.sockets.name, "monitor")
+        self.process = subprocess.Popen(self.command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                        stdin=subprocess.PIPE, stdout=self.out, stderr=subprocess.STDOUT)
+        self.monitor = Monitor(path, self.process)
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+        self.out.close()
+        self.sockets.cleanup()
+
+    def output(self):
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(self.log))
+
+    def whole(self):
+        text = self.output()
+        return text[:text.rfind("\n") + 1]
+
+    def wait(self, ready, what):
+        while True:
+            found = ready()
+            if found:
+                return found
+            stop = PANIC.search(self.output()) or re.search(
+                r"(root|xhci|usbkbd|usbread|usbnet|net|shell|console): WRONG.*$", self.whole(), re.MULTILINE)
+            if stop or self.process.poll() is not None or time.monotonic() > self.deadline:
+                raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+            time.sleep(0.05)
+
+    def count(self, pattern):
+        return len(re.findall(pattern, self.whole(), re.MULTILINE))
+
+    def until(self, pattern, count=1):
+        self.wait(lambda: self.count(pattern) >= count, f"'{pattern}' times {count}")
+
+    def next(self, pattern, act):
+        """Does `act` and waits for one more line of `pattern` than there was."""
+        count = self.count(pattern)
+        act()
+        self.until(pattern, count + 1)
+
+    def serial(self, text):
+        self.process.stdin.write(text.encode())
+        self.process.stdin.flush()
+
+    def start(self, line):
+        """Enters `line`; what it prints is looked for by `ends`."""
+        self.mark = len(self.output())
+        self.serial(line + "\r")
+
+    def ends(self, line, expected=()):
+        # The prompt may follow a part of another program's line.
+        self.wait(lambda: "> " in self.output()[self.mark:], f"the end of '{line}'")
+        said = self.output()[self.mark:]
+        if missing := [e for e in expected if e not in said]:
+            raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+        return said
+
+    def answered(self, line, expected=()):
+        self.start(line)
+        return self.ends(line, expected)
+
+    def again(self, pattern, count=1):
+        """Waits for a restart's last line, and until what the idle controller
+        is said to do cannot land in a line that is waited for."""
+        self.until(pattern, count)
+        time.sleep(3.5)
+
+    def ends_of(self):
+        """What has happened so far to the keyboard, the stick and the adapter:
+        their drivers' ends and new starts."""
+        return {who: self.count(pattern) for who, pattern in FAILURES.items()}
+
+    def alone(self, who, before):
+        """Only `who` has failed since `before`."""
+        now = self.ends_of()
+        if others := [one for one in now if one != who and now[one] != before[one]]:
+            raise OSError(f"the failure of the {who} touched {others}: {before} then {now}")
+
+    def fetch(self, what, name=None):
+        name = name or what
+        self.answered(f"fetch {self.at}/{what} {name}", ["fetched"])
+        # Lines of other programs can fall inside the shell's, so the length is
+        # looked at on the host alone.
+
+    def under_way(self, name):
+        """Starts a fetch of the slow file and waits for some of it."""
+        sent = self.web.sent[0]
+        self.start(f"fetch {self.at}/slow {name}")
+        self.wait(lambda: self.web.sent[0] >= sent + 3, "the slow file under way")
+
+    def fault(self, who, seconds=0):
+        """Has `net`, or with `vnet` the adapter's driver, fault."""
+        self.answered(f"lookup crash-{who}-{seconds}.test", ["there is no such name"])
+
+    def command_of(self, line):
+        said = self.monitor.command(line)
+        if "Error" in said:
+            raise OSError(f"'{line}': {said!r}")
+
+    def plug(self, device):
+        self.command_of("device_add " + device)
+
+    def pull(self, device):
+        self.next(USB_GONE, lambda: self.command_of("device_del " + device))
+        time.sleep(1)
+
+    def keyboard_types(self):
+        self.types += 1
+        for c in f"run demo\n":
+            self.monitor.command(f"sendkey {TYPED_KEYS.get(c) or c} 20")
+            time.sleep(0.12)
+        # No newline ends it.
+        self.wait(lambda: self.output().count("demo: type a line: ") >= self.types, "demo's question")
+        for c in f"still {self.types}\n":
+            self.monitor.command(f"sendkey {TYPED_KEYS.get(c) or c} 20")
+            time.sleep(0.12)
+        self.until(rf"demo: you typed: still {self.types}(?=\[|$)")
+        time.sleep(1)
+
+    def up(self, keyboard=True, network=True):
+        """Up to a shell, with a keyboard that types and a network."""
+        self.until(r"files: opened a pool .* sessions at most.*$")
+        if keyboard:
+            self.until(KBD_TYPES)
+        if network:
+            self.until(r"root: the network is up$")
+
+
+FAILURES = {
+    "keyboard": r"root: usb: port 6: the keyboard's driver (ended|stopped answering)",
+    "stick": r"root: usb: port 1( device \d+: gone|: (usbread|the stick's driver) ended)",
+    "adapter": r"root: (usbnet ended|usbnet stopped answering|the USB network adapter is gone)"
+               r"|the network adapter is offered",
+}
+KBD = ["-device", "usb-kbd,id=k1,bus=usb.0,port=2"]
+USBNET = ["-device", usbnet_device()]
+NETDEV = "n0"
+USBNET_UP = r"root: net rewired \(usbnet\)$"
+USBNET_GONE = r"root: the USB network adapter is gone$"
+USBNET_OFF = r"root: usb: port 7: turned off: the network adapter failed too often"
+
+
+def usb_stick(name, port, extra=""):
+    """A drive with a FAT stick of its own on the controller's `port`."""
+    image = os.path.join(OUT, f"stick-{name}.img")
+    os.makedirs(OUT, exist_ok=True)
+    with open(image, "wb") as f:
+        f.write(stick_contents("fat"))
+    return ["-drive", f"if=none,id=one,format=raw,snapshot=on,file={image}",
+            "-device", f"usb-storage,id=one,drive=one,bus=usb.0,port={port},removable=on{extra}"]
+
+
+STICK_LISTING = ["  HELLO.TXT  13 bytes", "  DOCS/"]
+
+
+def usbnet_basic(boot, run):
+    with run("", USBNET_OPTIONS, KBD + USBNET) as b:
+        b.up()
+        b.answered("ping 10.0.2.2", ["4 of 4 answered"])
+        b.fetch("one")
+        b.fetch("big")
+    return {"one": "one", "big": "big"}
+
+
+def usbnet_card(boot, run):
+    capture = os.path.join(OUT, f"usbnet-card-{boot}.pcap")
+    card = ["-netdev", "user,id=c0", "-device",
+            f"virtio-net-pci,netdev=c0,addr=0x12,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}",
+            "-object", f"filter-dump,id=d0,netdev=c0,file={capture}"]
+    with run("named", USBNET_OPTIONS, KBD + USBNET + card) as b:
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.until(r"root: usb-net= names a port: the network card is not used$")
+        b.until(r"root: the network is up$")
+        b.fetch("one")
+        if b.count(r"^vnet: "):
+            raise OSError("the card's driver ran")
+    with open(capture, "rb") as f:
+        if len(f.read()) > 24:
+            raise OSError("the unused card sent frames")
+    with run("unnamed", KBD_OPTIONS, KBD + USBNET + card) as b:
+        b.up(network=False)
+        b.until(r"^vnet: ")
+        b.until(KBD_NOT_NAMED.format(7))
+        b.fetch("one")
+        if b.count(r"the network adapter is offered"):
+            raise OSError("an adapter on a port that is not named was bound")
+    os.remove(capture)
+    return {"one": "one"}
+
+
+def usbnet_pull(boot, run):
+    with run("", USBNET_OPTIONS, KBD) as b:
+        b.up(network=False)
+        b.answered("ping 10.0.2.2", ["there is no network adapter on port 7"])
+        b.plug(usbnet_device("a0"))
+        b.until(r"root: the network is up$")
+        b.fetch("one")
+        last = "a0"
+        for n in range(1, 7):
+            if n == 1:
+                b.under_way("cut")
+            b.next(USBNET_GONE, lambda: b.command_of("device_del " + last))
+            if n == 1:
+                said = b.ends("fetch of the slow file")
+                if "fetched" in said:
+                    raise OSError("a fetch ended well with its adapter pulled")
+            time.sleep(2)
+            last = f"a{n}"
+            b.next(USBNET_UP, lambda: b.plug(usbnet_device(last)))
+            time.sleep(3.5)
+            b.fetch("one", f"again{n}")
+        if b.count(r"root: net did not attach|turned off|root: net given up|root: net restarted"):
+            raise OSError("six pulls cost more than the rewiring")
+        b.next(USBNET_GONE, lambda: b.command_of("device_del " + last))
+        time.sleep(2)
+        b.next(r"root: net did not attach to the new usbnet; starting it again$",
+               lambda: b.plug(usbnet_device("other", mac="52:54:00:aa:bb:02")))
+        time.sleep(3)
+        b.fetch("one", "other")
+        b.keyboard_types()
+    return {"one": "one", "again6": "one", "other": "one"}
+
+
+def kill_until_off(b):
+    """Has the adapter's driver fault, each time once it serves again, until the
+    port is turned off."""
+    for _ in range(8):
+        if b.count(USBNET_OFF):
+            break
+        faults, ups = b.count(r"usbnet: TEST BUILD: faulting now"), b.count(USBNET_UP)
+        b.serial("lookup crash-vnet-0.test\r")
+        b.wait(lambda: b.count(r"usbnet: TEST BUILD: faulting now") > faults, "usbnet's end")
+        b.wait(lambda: b.count(USBNET_UP) > ups or b.count(USBNET_OFF), "the network again, or the port off")
+        time.sleep(3.5)
+    b.until(USBNET_OFF)
+
+
+def usbnet_kill(boot, run):
+    served = r"root: usb: port 1: the stick is served"
+    typing = r"root: usb: (typing|working) again \d+ ms"
+    netroot = r"root: netroot has \d+ slots free"
+    with run("", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
+        b.up()
+        b.again(served)
+        b.fetch("one")
+        # One of the three at a time: the other two go on.
+        before = b.ends_of()
+        ups = b.count(USBNET_UP)
+        b.fault("vnet", 0)
+        b.again(USBNET_UP, ups + 1)
+        b.alone("adapter", before)
+        before = b.ends_of()
+        b.monitor.command("sendkey shift-f12 500")
+        b.again(typing)
+        b.alone("keyboard", before)
+        before = b.ends_of()
+        b.answered("stick CRASH.ME", ["the stick is gone"])
+        b.again(served, 2)
+        b.alone("stick", before)
+        b.fetch("one", "after-the-three")
+        b.keyboard_types()
+        b.answered("stick", STICK_LISTING)
+        # The adapter's driver, under a fetch.
+        ups = b.count(USBNET_UP)
+        b.fault("vnet", 3)
+        b.under_way("a")
+        b.until(r"usbnet: TEST BUILD: faulting now")
+        b.ends("fetch of the slow file")
+        b.again(USBNET_UP, ups + 1)
+        b.fetch("one", "after-usbnet")
+        # `net`.
+        starts = b.count(netroot)
+        b.fault("net", 3)
+        b.under_way("b")
+        b.until(r"net: TEST BUILD: faulting now")
+        b.ends("fetch of the slow file")
+        b.again(netroot, starts + 1)
+        b.fetch("one", "after-net")
+        # `xhci`, hung by a key of the keyboard's.
+        typed, ups, serves = b.count(typing), b.count(USBNET_UP), b.count(served)
+        b.under_way("c")
+        b.monitor.command("sendkey f7-j 3000")
+        # The keys of the held `j` fall into lines, `xhci`'s own among them:
+        # what the root task says of it is waited for instead.
+        b.until(r"root: usb: xhci stopped answering; starting it again")
+        b.ends("fetch of the slow file")
+        b.until(typing, typed + 1)
+        b.until(served, serves + 1)
+        b.again(USBNET_UP, ups + 1)
+        # The keys typed with `j` held are still in the line.
+        b.answered("")
+        b.fetch("one", "after-xhci")
+        # The adapter's driver until its port is off: the others stay.
+        before = b.ends_of()
+        kill_until_off(b)
+        time.sleep(3.5)
+        b.alone("adapter", before)
+        b.answered("ping 10.0.2.2")
+        b.answered("stick", STICK_LISTING)
+        b.keyboard_types()
+    return {"one": "one", "after-the-three": "one", "after-usbnet": "one", "after-net": "one", "after-xhci": "one"}
+
+
+def usbnet_seed(boot, run):
+    # A processor with no random instruction: `net` ends at each start, before
+    # it asks `usbnet` anything.
+    with run("", USBNET_OPTIONS, KBD + USBNET) as b:
+        b.up(network=False)
+        b.until(r"net: the kernel's random generator is not seeded")
+        b.again(r"root: net given up")
+        if b.count(USBNET_OFF) or b.count(r"usbnet stopped answering"):
+            raise OSError("the adapter was blamed for a `net` that could not start")
+        b.answered("ping 10.0.2.2", ["the network is gone"])
+        b.keyboard_types()
+    return {}
+
+
+def usbnet_hub(boot, run):
+    devices = ["-device", "usb-hub,id=hub,bus=usb.0,port=3", *KBD,
+               "-device", usbnet_device("a0", port="3.1")] + usb_stick(boot, 1)
+    with run("", KBD_OPTIONS + b"usb-net=7.1\n", devices) as b:
+        b.up()
+        b.fetch("one")
+        b.until(r"root: usb: port 1: the stick is served")
+        time.sleep(3.5)
+        b.answered("stick", STICK_LISTING)
+        b.keyboard_types()
+        b.next(USBNET_GONE, lambda: b.command_of("device_del hub"))
+        time.sleep(2)
+        b.plug("usb-hub,id=hub2,bus=usb.0,port=3")
+        time.sleep(2)
+        b.next(USBNET_UP, lambda: b.plug(usbnet_device("a1", port="3.1")))
+        time.sleep(3.5)
+        b.fetch("one", "again")
+        b.answered("stick", STICK_LISTING)
+        b.keyboard_types()
+    return {"one": "one", "again": "one"}
+
+
+def usbnet_ends(boot, run):
+    # `usbroot` ends: the keyboard comes when the network is up, and typing ends
+    # its supervisor. Then `xhci` ends.
+    with run("usbroot", USBNET_OPTIONS + b"usbroot-ends\n", USBNET) as b:
+        b.up(keyboard=False)
+        b.next(r"root: usb: the supervisor ends, as the boot options ask$",
+               lambda: b.plug("usb-kbd,id=k1,bus=usb.0,port=2"))
+        time.sleep(3)
+        b.fetch("one")
+        b.next(USBNET_GONE, lambda: b.monitor.command("sendkey f6 100"))
+        time.sleep(3.5)
+        b.answered("ping 10.0.2.2")
+        if b.count("4 of 4 answered"):
+            raise OSError("a ping was answered with no xhci")
+    with run("netroot", USBNET_OPTIONS + b"netroot-ends\n", KBD + USBNET + usb_stick(boot, 1)) as b:
+        b.up()
+        b.until(r"root: the network's supervisor ends, as the boot options ask$")
+        b.until(r"root: usb: port 1: the stick is served")
+        time.sleep(3.5)
+        b.answered("stick", STICK_LISTING)
+        b.keyboard_types()
+    with run("givenup", USBNET_OPTIONS, KBD + USBNET) as b:
+        b.up()
+        types, ups = 1, 0
+        for n in range(8):
+            if b.count(r"root: no USB from here on$"):
+                break
+            if n == 3:
+                b.under_way("cut")
+            ends = b.count(r"xhci: ending, as the test asks$")
+            b.monitor.command("sendkey f6 100")
+            b.until(r"xhci: ending, as the test asks$", ends + 1)
+            types += 1
+            given_up = lambda: b.count(r"root: no USB from here on$")
+            b.wait(lambda: b.count(KBD_TYPES) >= types or given_up(), "the keyboard")
+            # And the network on the new `xhci`, before anything is fetched.
+            ups += 1
+            b.wait(lambda: b.count(USBNET_UP) >= ups or given_up(), "the network again")
+            if given_up():
+                break
+            time.sleep(3.5)
+            if n == 3:
+                b.ends("fetch of the slow file")
+                time.sleep(5)
+                b.fetch("one", "between")
+        b.until(r"root: no USB from here on$")
+        b.again(USBNET_GONE)
+        b.answered("ping 10.0.2.2")
+    return {}
+
+
+def usbnet_reader(boot, run):
+    reader = ["-drive", "if=none,id=reader", "-device", "usb-storage,id=c1,drive=reader,removable=on,bus=usb.0,port=1"]
+    with run("alone", USBNET_OPTIONS, reader + USBNET) as b:
+        b.up(keyboard=False)
+        b.until(r"root: usb: port 1: an empty drive; its driver waits for a medium$")
+        b.fetch("one")
+    image = os.path.join(OUT, f"stick-card-{boot}.img")
+    with open(image, "wb") as f:
+        f.write(stick_contents("fat"))
+    with run("full", USBNET_OPTIONS, reader + KBD + USBNET) as b:
+        b.up()
+        b.until(r"root: usb: port 1: an empty drive; its driver waits for a medium$")
+        b.fetch("one")
+        b.pull("k1")
+        time.sleep(1)
+        # The card while the keyboard is started again, with the adapter up.
+        b.plug("usb-kbd,id=k9,bus=usb.0,port=2")
+        b.command_of(f"change reader {image} raw")
+        b.until(r"root: usb: port 1: the stick is served")
+        b.until(KBD_TYPES, 2)
+        time.sleep(3.5)
+        b.answered("stick", STICK_LISTING)
+        b.fetch("one", "with")
+        # And the adapter offered again with all of them there.
+        b.next(USBNET_GONE, lambda: b.command_of("device_del n1"))
+        time.sleep(2)
+        b.next(USBNET_UP, lambda: b.plug(usbnet_device("a1")))
+        time.sleep(3.5)
+        b.fetch("one", "again")
+        b.keyboard_types()
+    return {"one": "one", "with": "one", "again": "one"}
+
+
+def usbnet_lost(boot, run):
+    with run("", USBNET_OPTIONS + b"usbroot-slow-bind\n", KBD + USBNET) as b:
+        b.up()
+        b.until(r"root: usb: holding the bind, as the boot options ask$")
+        b.until(r"root: usb: port 7: the offer of the network adapter was not received$")
+        b.fetch("one")
+        b.keyboard_types()
+        if b.count(USBNET_OFF):
+            raise OSError("a lost offer was counted")
+    return {"one": "one"}
+
+
+def usbnet_macs(boot, run):
+    wanted = {}
+    with run("", USBNET_OPTIONS, KBD + USBNET) as b:
+        b.up()
+        last = "n1"
+        for n in range(1, 8):
+            b.next(USBNET_GONE, lambda: b.command_of("device_del " + last))
+            time.sleep(2)
+            last = f"m{n}"
+            b.next(r"root: net did not attach to the new usbnet; starting it again$",
+                   lambda: b.plug(usbnet_device(last, mac=f"52:54:00:aa:cc:{n:02x}")))
+            time.sleep(3)
+            b.fetch("one", f"mac{n}")
+            wanted[f"mac{n}"] = "one"
+        if b.count(r"turned off|root: net given up"):
+            raise OSError("a change of MAC was counted")
+    return wanted
+
+
+def usbnet_off(boot, run):
+    with run("port", USBNET_OPTIONS, KBD + USBNET) as b:
+        b.up()
+        kill_until_off(b)
+        time.sleep(1)
+        b.command_of("device_del n1")
+        # An off port is taken up again after it was empty three seconds.
+        time.sleep(5)
+        b.plug(usbnet_device("a1"))
+        time.sleep(5)
+        b.fetch("one")
+        b.keyboard_types()
+    with run("givenup", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
+        b.up()
+        b.until(r"root: usb: port 1: the stick is served")
+        for n in range(8):
+            if b.count(r"root: net given up"):
+                break
+            faults = b.count(r"net: TEST BUILD: faulting now$")
+            b.serial("lookup crash-net-0.test\r")
+            b.wait(lambda: b.count(r"net: TEST BUILD: faulting now$") > faults, "net's end")
+            time.sleep(4)
+        b.until(r"root: net given up")
+        time.sleep(3)
+        b.answered("ping 10.0.2.2", ["the network is gone"])
+        b.answered("stick", STICK_LISTING)
+        b.keyboard_types()
+    return {}
+
+
+def usbnet_said(boot, run):
+    card = ["-netdev", "user,id=c0", "-device",
+            f"virtio-net-pci,netdev=c0,addr=0x12,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}"]
+    for what, options, said in (
+            ("path", b"usb-net=abc\n", r"root: usb: .*usb-net=.*; the network card is used$"),
+            ("twice", b"usb-net=7\nusb-net=3\n", r"root: usb: .*usb-net=.*; the network card is used$"),
+            ("off", b"usb=off\nusb-net=7\n",
+             r"root: usb-net= names a port, but usb=off is given: the network card is used$")):
+        with run(what, options, USBNET + card) as b:
+            b.until(r"files: opened a pool .* sessions at most.*$")
+            b.until(said)
+            b.until(r"^vnet: ")
+            b.fetch("one")
+    return {"one": "one"}
+
+
+USBNET_CASES = {
+    "": usbnet_basic, "card": usbnet_card, "pull": usbnet_pull, "kill": usbnet_kill, "hub": usbnet_hub,
+    "ends": usbnet_ends, "reader": usbnet_reader, "lost": usbnet_lost, "macs": usbnet_macs, "off": usbnet_off,
+    "said": usbnet_said, "seed": usbnet_seed,
+}
+
+
+def run_full_usbnet(machine, name, log, timeout):
+    """The boots of one line of `full_usbnet_machine`. Each gives what the last
+    of them wrote to the disk, which the host compares."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    random_bytes = random.Random(12).randbytes
+    bodies = {"one": random_bytes(5_000), "big": random_bytes(200_000), "slow": random_bytes(30_000)}
+    ok = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"
+    sent = [0]
+
+    def trickle():
+        yield ok % len(bodies["slow"])
+        for at in range(0, len(bodies["slow"]), 1000):
+            time.sleep(0.5)
+            sent[0] += 1
+            yield bodies["slow"][at:at + 1000]
+
+    web = Web({"/one": ok % 5_000 + bodies["one"], "/big": ok % 200_000 + bodies["big"], "/slow": trickle})
+    web.sent = sent
+    deadline = time.monotonic() + timeout
+    boots, problems, texts = [], [], []
+
+    @contextlib.contextmanager
+    def run(what, options, devices):
+        part = f"{log}.{what}" if what else f"{log}.boot"
+        boot = UsbnetBoot(machine, name, part, web, options, devices, deadline)
+        boots.append(boot)
+        try:
+            with boot:
+                yield boot
+        finally:
+            text = log_text(part)
+            os.remove(part)
+            texts.append(f"===== {what or 'the boot'} =====\n{text}")
+            if problem := PANIC.search(text):
+                problems.append(f"{what}: saw '{problem.group(0)}'")
+            problems.extend(f"{what}: saw '{wrong}'" for wrong in ("WRONG", "storage driver") if wrong in text)
+            problems.extend(f"{what}: {p}" for p in check_memory(text, machine["ram"]))
+
+    try:
+        wanted = USBNET_CASES[machine["case"]](name, run)
+        if not problems:
+            problems += host_check(boots[-1].disk)
+            for on_disk_name, what in wanted.items():
+                problems += [f"on the host: {p[:200]}" for p in host_reads(boots[-1].disk, on_disk_name, bodies[what])]
+        if not problems:
+            os.remove(boots[-1].disk)
+    except OSError as error:
+        problems.append(str(error))
+    finally:
+        web.close()
+    text = "\n".join(texts)
+    with open(log, "w") as f:
+        f.write(text)
+    return text, problems
+
+
 def full_machines():
     """The lines of `full` (docs/design-one-kernel.md stages 3 to 5)."""
     return [
         full_net_machine("virtio-net"),
         full_net_machine("igb"),
         full_cards_machine(),
+        full_usbnet_machine("", "no card: DHCP and fetches over the USB network adapter, compared on the host"),
+        full_usbnet_machine("card", "usb-net= leaves a network card alone; without it the card is used and the adapter is not bound"),
+        full_usbnet_machine("pull", "the adapter plugged late, pulled under a fetch and put back six times, then one with another MAC"),
+        full_usbnet_machine("kill", "usbnet, net and xhci ended under a fetch; usbnet ended until its port is off", "fullcrash"),
+        full_usbnet_machine("hub", "the adapter behind a hub beside keyboard and stick; the hub pulled and put back"),
+        full_usbnet_machine("ends", "usbroot ends, then xhci; netroot ends; USB is given up", "fullcrash"),
+        full_usbnet_machine("reader", "an empty card reader, the adapter, a keyboard and a card"),
+        full_usbnet_machine("lost", "usbroot held in the bind: the offer is not received, the next one works", "fullcrash"),
+        full_usbnet_machine("macs", "seven changes of MAC: the network still works"),
+        full_usbnet_machine("off", "the port off and then a new connection; net given up with keyboard and stick going on", "fullcrash"),
+        full_usbnet_machine("seed", "no seeded generator: net is given up for that, the adapter is not blamed"),
+        full_usbnet_machine("said", "usb-net= that cannot be meant: the card is used and the log says why"),
         usb_keyboard_machine("x86-usb-kbd", "full",
                              "a USB keyboard types at the shell of `full`, beside disk and network; unnamed ones do "
                              "not; pulled and put back; test options have no effect"),

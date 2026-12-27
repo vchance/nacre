@@ -198,6 +198,24 @@ impl System for WithFiles {
             _ => Err(Failure::Said("not today")),
         }
     }
+    fn net(&mut self, command: NetCommand<'_>) -> Result<(), Failure> {
+        // The port 3, and port 1 of the hub there and port 4 of the next.
+        match command {
+            NetCommand::Address => Err(Failure::NoAdapter(3)),
+            _ => Err(Failure::NoAdapter(3 | 0x41 << 8)),
+        }
+    }
+}
+
+#[test]
+fn a_missing_adapter_is_said_with_its_port() {
+    let mut system = WithFiles::default();
+    Shell::new()
+        .input(b"network\nlookup a\n", &mut system)
+        .unwrap();
+    assert!(system.0.text().starts_with(
+        "there is no network adapter on port 3\n> there is no network adapter on port 3.1.4\n"
+    ));
 }
 
 #[test]

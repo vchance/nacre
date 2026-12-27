@@ -143,6 +143,15 @@ impl Grant {
         }
     }
 
+    /// The path of the port a USB network adapter is waited for on
+    /// (`PortPath::word`), after a [`Status::NoAdapter`]; `None` if the
+    /// service says something else by now.
+    pub fn adapter_port(&self, wait_ms: u64) -> Option<u32> {
+        let deadline = clock().saturating_add(wait_ms.saturating_mul(1_000_000));
+        let answer = call(self.endpoint, &Message::new(INFO, [0; 4]), 0, deadline).ok()?;
+        (answer.label == Status::NoAdapter.code()).then_some(answer.words[0] as u32)
+    }
+
     /// A session of `pool_pages` pages of pool (`MIN_POOL_PAGES` to
     /// `MAX_POOL_PAGES`), under this grant.
     pub fn open(&self, pool_pages: usize) -> Result<Session, Error> {
