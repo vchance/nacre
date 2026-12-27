@@ -355,6 +355,8 @@ pub mod usb {
     pub const BIT_UNREADABLE: u64 = 32;
     /// Test only: `usbread` asks for its `usbdisk` to be ended.
     pub const BIT_TEST: u64 = 64;
+    /// The same for `xhci`.
+    pub const BIT_TEST_XHCI: u64 = 128;
 
     /// `LIST`, unbadged: word 0 is the record wanted, from 0. The answer is
     /// `OK` with a [`Record`], or `END` with only the list's sequence number

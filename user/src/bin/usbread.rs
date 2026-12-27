@@ -151,29 +151,59 @@ impl Drop for Theirs {
 
 /// Test only, in `full-crash`: a `LIST` of a folder of one of these names ends
 /// this program, or has the root task end its `usbdisk`, with the call taken.
+/// A file of one of those names does it in the middle of a copy: at the first
+/// `READ` a megabyte in or further.
 #[cfg(feature = "usb-crash-test")]
-fn harm(length: u64) {
-    let mut path = [0; 16];
-    let length = usize::try_from(length).unwrap_or(0).min(path.len());
-    // SAFETY: the caller's buffer at `CALLER`, or nothing, which the copy
-    // answers.
-    if unsafe { guarded::copy_in(CALLER as *const u8, &mut path[..length]) }.is_err() {
-        return;
-    }
-    match &path[..length] {
-        b"CRASH.ME" => {
-            println!("usbread: ending, as the test asks");
-            user::exit();
-        }
-        b"KILL.DSK" => {
-            println!("usbread: asking for usbdisk to be ended, as the test asks");
-            let _ = signal(wiring::TEST);
-            // The call is not answered: the root task ends this program too.
-            if let Ok(never) = user::create_notification(BUDGET) {
-                let _ = user::wait_until(never, u64::MAX, clock().saturating_add(10 * BEAT_NS));
+fn harm(label: u32, words: [u64; 4], armed: &mut u8) {
+    match label {
+        nacre_stick::op::LIST => match named(words[1]).as_ref().map(|(path, length)| &path[..*length]) {
+            Some(b"CRASH.ME") => end(),
+            Some(b"KILL.DSK") => ask(wiring::TEST, "usbdisk"),
+            _ => {}
+        },
+        nacre_stick::op::FILE => {
+            *armed = match named(words[1]).as_ref().map(|(path, length)| &path[..*length]) {
+                Some(b"END.RD") => 1,
+                Some(b"END.DSK") => 2,
+                Some(b"END.HC") => 3,
+                _ => 0,
             }
         }
+        nacre_stick::op::READ if words[1] >= 1 << 20 => match core::mem::take(armed) {
+            1 => end(),
+            2 => ask(wiring::TEST, "usbdisk"),
+            3 => ask(wiring::TEST_CONTROLLER, "xhci"),
+            _ => {}
+        },
         _ => {}
+    }
+}
+
+/// The path in the caller's buffer, if it is a short one.
+#[cfg(feature = "usb-crash-test")]
+fn named(length: u64) -> Option<([u8; 16], usize)> {
+    let mut path = [0; 16];
+    let length = usize::try_from(length).ok().filter(|&length| length <= path.len())?;
+    // SAFETY: the caller's buffer at `CALLER`, or nothing, which the copy
+    // answers.
+    unsafe { guarded::copy_in(CALLER as *const u8, &mut path[..length]) }.ok()?;
+    Some((path, length))
+}
+
+#[cfg(feature = "usb-crash-test")]
+fn end() {
+    println!("usbread: ending, as the test asks");
+    user::exit();
+}
+
+/// Has the root task end `what`, by signalling `slot`.
+#[cfg(feature = "usb-crash-test")]
+fn ask(slot: u64, what: &str) {
+    println!("usbread: asking for {what} to be ended, as the test asks");
+    let _ = signal(slot);
+    // The call is not answered: the root task ends this program too.
+    if let Ok(never) = user::create_notification(BUDGET) {
+        let _ = user::wait_until(never, u64::MAX, clock().saturating_add(10 * BEAT_NS));
     }
 }
 
@@ -194,6 +224,8 @@ fn run() -> Result<(), &'static str> {
     if server.probe() != Status::Ok {
         let _ = signal(wiring::UNREADABLE);
     }
+    #[cfg(feature = "usb-crash-test")]
+    let mut armed = 0;
     loop {
         // Between requests only: one that does not end is silence, and the
         // root task ends the program for it.
@@ -220,9 +252,7 @@ fn run() -> Result<(), &'static str> {
             Theirs::map(slot)
         });
         #[cfg(feature = "usb-crash-test")]
-        if message.label == nacre_stick::op::LIST {
-            harm(message.words[1]);
-        }
+        harm(message.label, message.words, &mut armed);
         let (status, words) = server.handle(badge, message.label, message.words, brought);
         // A caller that has ended is not there to hear it.
         let _ = reply(answer_slot, &Message::new(status as u32, words));

@@ -29,7 +29,7 @@ use nacre_supervise::usbstick::{Choice, Faults, Listed, OffPlaces, LostSlots, Ne
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
     verdict, At, Record, BAR, BELL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
-    BIT_TEST, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, NET_FOLLOWS, PORT_OFF, SERVICE, STATS,
+    BIT_TEST, BIT_TEST_XHCI, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, NET_FOLLOWS, PORT_OFF, SERVICE, STATS,
 };
 use user::rights::{CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT, WRITE};
 use user::spawn::DEEP_STACK_PAGES;
@@ -648,8 +648,9 @@ impl Held<'_> {
                     // Another connection's stick is there: the one that was
                     // bound was taken out, and there is nothing to count.
                     let taken = sticks(records).any(|s| s.place() == self.place && s.connection != self.connection);
-                    for stick in sticks(records) {
-                        self.stick_off.listed(stick.place());
+                    // Whatever is there now: a new connection turned it on.
+                    for &words in records {
+                        self.stick_off.listed(Record::from_words(words).place());
                     }
                     let (list, count) = self.drivable(records);
                     self.choice.listed(&list[..count]);
@@ -766,6 +767,11 @@ impl Held<'_> {
                 println!("root: usb: ending usbdisk, as the test asks");
                 let _ = domain_end(running.domain);
             }
+            #[cfg(feature = "usb-crash-test")]
+            if signals.consume(BIT_TEST_XHCI) {
+                println!("root: usb: ending xhci, as the test asks");
+                let _ = domain_end(domain);
+            }
             let waits_for_medium = matches!(disk, Disk::Starting(starting) if starting.empty);
             if (waits_for_medium || unreadable && matches!(disk, Disk::Running(_)))
                 && self.make_way(&listed.lists.printed[..listed.count])
@@ -794,9 +800,13 @@ impl Held<'_> {
                     self.tested = true;
                     match disk::test(self.boot, xhci)? {
                         Some(running) => {
-                            domain_notify(running.domain, note, BIT_DISK)
-                                .map_err(|_| "could not ask to be told of usbdisk's end")?;
-                            *disk = Disk::Running(running);
+                            if domain_notify(running.domain, note, BIT_DISK).is_ok() {
+                                *disk = Disk::Running(running);
+                            } else {
+                                println!("root: usb: could not ask to be told of usbdisk's end");
+                                disk::unwatched(xhci, running)?;
+                                bind_at = self.disk_failed(xhci)?;
+                            }
                         }
                         // An empty drive: nothing to count. It is served
                         // as any other from here, which waits for its medium.
@@ -814,10 +824,16 @@ impl Held<'_> {
                     let flags = self.test.as_mut().map_or(0, Test::disk_flags);
                     self.stick.started();
                     match disk::begin(self.boot, xhci, &stick, self.badge, flags, saver::CLIENTS)? {
+                        // One whose end this program would not be told of
+                        // does not run on.
                         disk::Begun::Starting(starting) => {
-                            domain_notify(starting.running.domain, note, BIT_DISK)
-                                .map_err(|_| "could not ask to be told of usbdisk's end")?;
-                            *disk = Disk::Starting(starting);
+                            if domain_notify(starting.running.domain, note, BIT_DISK).is_ok() {
+                                *disk = Disk::Starting(starting);
+                            } else {
+                                println!("root: usb: could not ask to be told of usbdisk's end");
+                                disk::unwatched(xhci, starting.abandon()?)?;
+                                bind_at = self.disk_failed(xhci)?;
+                            }
                         }
                         disk::Begun::Again => {
                             bind_at = clock().saturating_add(again);
@@ -866,7 +882,7 @@ impl Held<'_> {
                     disk::Polled::Ready(mut running) => {
                         // Nothing the one before said counts for this one.
                         signals.take(wait_until(note, 0, clock()).unwrap_or(0));
-                        let _ = signals.consume(BIT_UNREADABLE | BIT_TEST);
+                        let _ = signals.consume(BIT_UNREADABLE | BIT_TEST | BIT_TEST_XHCI);
                         unreadable = false;
                         if let Some(reports) = &mut self.reports
                             && !reports.join(self.boot, &mut running, self.alive, note, BIT_DISK)?

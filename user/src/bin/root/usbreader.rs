@@ -126,6 +126,8 @@ impl Reports {
             give(note, 3, SIGNAL, BIT_UNREADABLE),
             #[cfg(feature = "usb-crash-test")]
             give(note, user::stick::wiring::TEST, SIGNAL, user::link::usb::BIT_TEST),
+            #[cfg(feature = "usb-crash-test")]
+            give(note, user::stick::wiring::TEST_CONTROLLER, SIGNAL, user::link::usb::BIT_TEST_XHCI),
         ];
         let started = start_on_kept(boot, "usbread", 0, gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
         // `usbread` has the only one now.

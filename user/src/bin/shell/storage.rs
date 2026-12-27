@@ -14,6 +14,11 @@ use user::wait_until;
 /// longest name and what comes with it (257).
 const PIECE: usize = 1024;
 
+/// What is said when the service was restarted, or its pool opened again,
+/// under a command whose change was not made.
+const RESTARTED: &str = "the file system was restarted; try again";
+const FAILED: &str = "the file system failed";
+
 /// What a request that was refused, or that failed, comes to for who typed it.
 /// For one that changes nothing.
 fn said(error: Error) -> Failure {
@@ -32,9 +37,12 @@ fn said(error: Error) -> Failure {
         Error::Status(status::READ_ONLY) => "the file system takes no writes",
         Error::Status(status::CORRUPT) => "what is on the disk is damaged",
         Error::Status(status::REMOVED) => "it was removed meanwhile",
-        Error::Status(_) => "the file system failed",
+        // Answered when the transaction went with a pool that was opened
+        // again, and only then: the shell uses no number twice.
+        Error::Status(status::ABORTED) => RESTARTED,
+        Error::Status(_) => FAILED,
         Error::TooLarge => "too large",
-        error if error.session_lost() => "the file system was restarted; try again",
+        error if error.session_lost() => RESTARTED,
         _ => "the file system does not answer",
     })
 }
@@ -56,10 +64,21 @@ fn said_of_change(error: Error) -> Failure {
             | status::CONFLICT
             | status::FULL
             | status::LATER
-            | status::READ_ONLY,
+            | status::READ_ONLY
+            | status::ABORTED,
         ) => said(error),
         _ => Failure::Said("the file system failed: the change may or may not be on the disk"),
     }
+}
+
+/// What `said` comes to for a command of `session` that committed nothing the
+/// user would see. The driver's end under a request is answered `FAILED` once
+/// the pool is open again, which the session's next answer shows.
+fn explained(session: &mut Session, failure: Failure) -> Failure {
+    if failure == Failure::Said(FAILED) && session.info().is_ok() && session.reopened {
+        return Failure::Said(RESTARTED);
+    }
+    failure
 }
 
 /// The folder a path is in, and its last name.
@@ -90,7 +109,8 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
         FileCommand::Show(path) => show(&mut session, path, &mut stop, out),
         FileCommand::Write(path, text) => write(&mut session, path, text, out),
         FileCommand::Remove(path) => remove(&mut session, path, out),
-    };
+    }
+    .map_err(|failure| explained(&mut session, failure));
     // Whatever was begun and not committed goes with the session.
     let _ = session.close();
     done
@@ -202,6 +222,42 @@ impl Temporary {
     }
 }
 
+
+/// Test only, in `full-crash`: a file holds `END.BLK!` in a block at which the
+/// disk's driver ends when it writes it (`user/src/bin/block.rs`). After the
+/// commit of that piece the shell waits for the end, so that it lands where a
+/// commit that is not durable yet is lost and the next transaction is not begun.
+/// `SLOW.ONE` in a file has it wait after the first commit too, which the
+/// service then makes durable: what is lost later leaves a hole behind it.
+#[cfg(feature = "usb-crash-test")]
+mod test {
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    static MARKED: AtomicBool = AtomicBool::new(false);
+    static SLOW: AtomicBool = AtomicBool::new(false);
+    /// Longer than the service takes to make a checkpoint of its own.
+    const WAIT_NS: u64 = 8_000_000_000;
+
+    pub fn wrote(bytes: &[u8]) {
+        if bytes.windows(8).any(|w| w == b"END.BLK!") {
+            MARKED.store(true, Relaxed);
+        }
+        if bytes.windows(8).any(|w| w == b"SLOW.ONE") {
+            SLOW.store(true, Relaxed);
+        }
+    }
+
+    pub fn committed() {
+        let marked = MARKED.swap(false, Relaxed);
+        if (SLOW.swap(false, Relaxed) || marked)
+            && let Ok(never) = user::create_notification(user::BUDGET)
+        {
+            let _ = user::wait_until(never, 1, user::clock() + WAIT_NS);
+            let _ = user::delete(never);
+        }
+    }
+}
+
 /// A new file that takes its place when all of it is there, or not at all. It
 /// is written under another name, in as many transactions as it takes; the last
 /// one, which is durable, removes the old file and gives this one its name.
@@ -222,12 +278,28 @@ pub struct Incoming<'a> {
 impl<'a> Incoming<'a> {
     pub fn start(path: &'a str, grant: u64) -> Result<Self, Failure> {
         let mut session = open(grant)?;
+        match Self::begin(&mut session, path) {
+            Ok((dir, name, temporary, file, txn)) => {
+                Ok(Incoming { session, grant, path, dir, name, temporary, file, txn, written: 0, in_txn: 0 })
+            }
+            // The service has few sessions, and nothing else closes this one.
+            Err(failure) => {
+                let failure = explained(&mut session, failure);
+                let _ = session.close();
+                Err(failure)
+            }
+        }
+    }
+
+    /// The first transaction, with the file under its other name in it: the
+    /// folder, the name, the other name, the file and the transaction.
+    fn begin(session: &mut Session, path: &'a str) -> Result<(u64, &'a str, Temporary, u64, u64), Failure> {
         let (parent, name) = split(path);
         if name.starts_with(PREFIX) {
             return Err(Failure::Said("names that begin with .incoming- are for files on their way"));
         }
         let temporary = Temporary::of(name).ok_or(Failure::Said("too long a name"))?;
-        let dir = folder(&mut session, 0, parent).map_err(said)?;
+        let dir = folder(session, 0, parent).map_err(said)?;
         // Said now, and not when all of it has come.
         match session.lookup(dir, 0, name).and_then(|file| session.stat(file, 0)) {
             Ok(stat) if stat.kind != kind::FILE => return Err(said(Error::Status(status::IS_DIR))),
@@ -235,20 +307,37 @@ impl<'a> Incoming<'a> {
             Err(error) => return Err(said(error)),
         }
         let txn = session.begin().map_err(said)?;
-        remove_if_there(&mut session, dir, txn, temporary.name()).map_err(said)?;
+        // Nothing has been committed yet: an opening before this one took nothing.
+        session.reopened = false;
+        remove_if_there(session, dir, txn, temporary.name()).map_err(said)?;
         let file = session.create(dir, txn, temporary.name(), kind::FILE, 0, false).map_err(said)?;
-        Ok(Incoming { session, grant, path, dir, name, temporary, file, txn, written: 0, in_txn: 0 })
+        Ok((dir, name, temporary, file, txn))
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+        self.put(bytes).map_err(|failure| explained(&mut self.session, failure))
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         if self.in_txn + bytes.len() as u64 > TXN_BYTES {
             self.session.commit(self.txn, false).map_err(said)?;
+            #[cfg(feature = "usb-crash-test")]
+            test::committed();
             self.txn = self.session.begin().map_err(said)?;
             self.in_txn = 0;
+            // The commits before are not durable. A pool opened again since
+            // the first may have lost some, and this transaction would go on
+            // past the hole. One opened from here on takes this transaction
+            // with it, so neither it nor the last, which names the file, can.
+            if self.session.reopened {
+                return Err(Failure::Said(RESTARTED));
+            }
         }
         self.session.write(self.file, self.txn, self.written, bytes, false).map_err(said)?;
         self.written += bytes.len() as u64;
         self.in_txn += bytes.len() as u64;
+        #[cfg(feature = "usb-crash-test")]
+        test::wrote(bytes);
         Ok(())
     }
 
@@ -261,6 +350,7 @@ impl<'a> Incoming<'a> {
                 Ok(())
             }
             Err(failure) => {
+                let failure = explained(&mut self.session, failure);
                 self.abandon();
                 Err(failure)
             }
@@ -321,7 +411,10 @@ fn write(session: &mut Session, path: &str, text: &str, out: &mut impl Write) ->
     };
     session.write(file, txn, 0, &line[..=len], false).map_err(said)?;
     session.commit(txn, true).map_err(said_of_change)?;
-    writeln!(out, "wrote {} bytes", len + 1)?;
+    // The name is said: `write "my notes" hello` makes a file named `"my`.
+    write!(out, "wrote {} bytes to ", len + 1)?;
+    print_bytes(out, path.as_bytes(), false)?;
+    writeln!(out)?;
     Ok(())
 }
 

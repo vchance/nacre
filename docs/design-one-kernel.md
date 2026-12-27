@@ -156,10 +156,12 @@ shell. `usbread` touches it only through `user::guarded`.
 | `stick [folder]` | The names in a folder of the stick, with sizes |
 | `copy <file on the stick> <file>` | Copies it into Nacre's files. A file of that name is replaced, whole |
 
-The shell splits a command at blanks (`console/src/shell.rs:114`). So a file or folder
-whose name holds a space is listed, and cannot be given to `stick` or `copy` until stage 5
-decides on quotes. The interface itself carries a path as bytes with a length and never
-splits at a space.
+The shell splits a command at blanks. **A name with a blank goes in double quotes**
+(`stick "my dir"`, `copy "MY NOTES.TXT" notes`): a `"` that begins a word, to the next `"` that
+ends one, with a blank between them, around the whole path. Quotes with no blank between them are
+part of the name, as before, so no line that meant something means something else. The same for
+`files`, `show`, `remove` and the file `fetch` makes. **Not for `write`**, whose path ends at its
+first blank: `write "a b" text` already writes the file `"a`, and would change its meaning.
 
 **No half file under the final name.** `copy` uses `Incoming`, which `fetch` has
 (`user/src/bin/shell/storage.rs:205-292`): the bytes go to `.incoming-<name>`, 512 KiB
@@ -191,7 +193,7 @@ reading only:
 | What | Limit | Where from |
 |---|---|---|
 | File system | One FAT32 volume on the stick, not an EFI system partition | `Volume::open`, `fat/src/volume.rs:45`. Unchanged: a stick made from `laptop-stick.py`'s image is refused |
-| Names | 8.3. Bytes that are not ASCII are shown as `\xNN` and cannot be typed, so such a file cannot be copied. A name with a space can be listed, and not given to `copy` before stage 5 decides on quotes | Decision 6 |
+| Names | 8.3. Bytes that are not ASCII are shown as `\xNN` and cannot be typed, so such a file cannot be copied. A name with a space goes in quotes (3.3) | Decision 6 |
 | Depth | 16 | `fat/src/volume.rs:16` |
 | Entries of a folder | 65 536; listed a piece at a time | `fat/src/dir.rs:14` |
 | A file | 64 MiB; larger ones are listed and refused by `copy` | `fat/src/volume.rs:14`; bounds the chain's list to 512 KiB |
@@ -456,6 +458,13 @@ say, with these differences and choices:
 
 So `usbroot` holds 31 at the most. No place is left for a second stick or a third program.
 
+**Built in stage 5: `copy`** (`user/src/bin/shell/stick.rs`), by 3.3 and its table, with
+`fetch`'s `Incoming`. The stick's file is found before anything is made on the disk. How far it
+is, is said every 2 s. In `full-crash` a file named `END.RD`, `END.DSK` or `END.HC` has
+`usbread`, its `usbdisk` or `xhci` ended a megabyte into the copy, and bytes that begin with
+`END.FS!` end the file service when they are written: in the boot, not by a seed. A file over
+64 MiB is met by an entry that says so.
+
 `shell-usb` goes in stage 3, when `full` passes its boots. The first run on the laptop comes after
 stage 4 and is the owner's to start: it reads the stick, touches no drive, and holds the Wi-Fi
 function off as the run of 10.6 did.
@@ -465,15 +474,15 @@ the lowest number of free ones, and a boot line holds it. The start of `usbroot`
 moves code that the USB test kernels share, so their lines are run again.
 
 **Built for stage 5, the fault test.** `x86-full-faults` boots `full-crash` once and goes
-three rounds in which the file service, the storage driver, `net` or `vnet`, `usbkbd`,
-`usbread`, `usbdisk` and `xhci` end or hang while files are fetched, two or three of them
-under one file, and the stick is pulled and put back. Each file is read back on the host,
+three rounds (`x86-full-usbnet-faults` the same over a USB network adapter) in which the file service, the storage driver, `net` or `vnet`, `usbkbd`,
+`usbread`, `usbdisk` and `xhci` end or hang while files are fetched or copied from the stick, two
+or three of them under one file, and the stick is pulled and put back. Each file is read back on the host,
 and the free places of the supervisors and of `files` are the same after every round. Two
 words make ends that had none, in `full-crash` alone (`files.rs`): a write that begins
 `END.FS!` ends the file service, one that begins `END.DRV!` has the root task end the
-storage driver. What the shell says of a driver that ends under a write is
-`the file system failed`, not that it was restarted: that write is not run again
-(`docs/restart-w2.md`). Kernel memory is not compared: no call says how much is free.
+storage driver. A write that meets the driver's end is not run again (`docs/restart-w2.md`);
+the shell says that the file system was restarted when the request committed nothing, and that the
+change may or may not be on the disk when that cannot be known. Kernel memory is not compared: no call says how much is free.
 
 **Built in stage 3.** As the row says, with these differences. The USB supervisor is a
 domain named `usbroot`; its image is the one `netroot` has. The keyboard's two boots of
