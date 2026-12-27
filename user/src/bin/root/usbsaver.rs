@@ -129,6 +129,11 @@ impl Reports {
         }))
     }
 
+    /// The tests' port alone is driven.
+    pub(super) fn any_port(&self) -> bool {
+        false
+    }
+
     /// Starts a `usbfat` on `running`'s disk and tells `note` when it ends.
     /// `false`: it did not start.
     pub(super) fn join(

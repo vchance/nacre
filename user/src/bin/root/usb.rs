@@ -16,6 +16,7 @@
 #![cfg_attr(feature = "usb-report", allow(dead_code, unused_imports))]
 
 use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
+use nacre_supervise::usbstick::LostSlots;
 use user::link::usb::{verdict, Record, END, LIST, OK};
 use user::sync::Mutex;
 use user::{call, clock, create_notification, delete, device_memory, println, signal, Message, BUDGET};
@@ -33,7 +34,7 @@ mod report;
 // `usbdisk.rs` names it; the look starts no `usbfat`.
 #[cfg_attr(feature = "usb-report", allow(dead_code))]
 #[cfg_attr(all(feature = "usb-write", not(feature = "usb-write-test")), path = "usbsaver.rs")]
-#[cfg_attr(not(all(feature = "usb-write", not(feature = "usb-write-test"))), path = "usbnosaver.rs")]
+#[cfg_attr(not(all(feature = "usb-write", not(feature = "usb-write-test"))), path = "usbreader.rs")]
 mod saver;
 #[path = "usbkbd.rs"]
 mod kbd;
@@ -73,7 +74,15 @@ const LINES_NS: u64 = 60_000_000_000;
 
 /// The list as it was last printed and the one being read, as `LIST` answers
 /// them: 8 KiB, not on the stack.
-static LISTS: Mutex<Lists> = Mutex::new(Lists { printed: [[0; 4]; RECORDS], read: [[0; 4]; RECORDS] });
+static LISTS: Mutex<Store> =
+    Mutex::new(Store { lists: Lists { printed: [[0; 4]; RECORDS], read: [[0; 4]; RECORDS] }, lost: LostSlots::NEW });
+
+/// What the supervisor keeps that is too large for the stack.
+struct Store {
+    lists: Lists,
+    /// Slots that could not be disabled, by port.
+    lost: LostSlots,
+}
 
 struct Lists {
     printed: [[u64; 4]; RECORDS],
@@ -256,7 +265,7 @@ pub fn serve(boot: &Boot, function: u64, memory: u64, pages: usize, console: Opt
             boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"usbroot-ends");
     }
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-    LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists, keyboard, typing))
+    LISTS.with(wake, |Store { lists, lost }| supervise::run(boot, function, memory, pages, lists, lost, keyboard, typing))
 }
 
 /// The calls to `xhci`.
@@ -316,6 +325,9 @@ struct List<'a> {
     typing: bool,
     /// The kernel carries `usbdisk`.
     disks: bool,
+    /// A stick on any port is served, one at a time, but for this one, the
+    /// keyboard's (0: none is named). `None`: the named port's alone.
+    any: Option<u32>,
 }
 
 /// Whether no record before the `n`-th is of its device.
@@ -395,8 +407,33 @@ impl List<'_> {
                 print(&record);
                 if record.verdict == verdict::STORAGE && !self.disks {
                     println!("root: usb: port {}: a stick; this kernel serves none", record.path());
-                } else if record.verdict == verdict::STORAGE && record.place() != u32::from(disk::DISK_PORT) {
-                    println!("root: usb: port {}: a stick on a port that is not named; never driven", record.path());
+                } else if record.verdict == verdict::STORAGE {
+                    let at = record.place();
+                    match self.any {
+                        None if at != u32::from(disk::DISK_PORT) => println!(
+                            "root: usb: port {}: a stick on a port that is not named; never driven",
+                            record.path()
+                        ),
+                        Some(keyboard) if at == keyboard => {
+                            println!("root: usb: port {}: a stick on the keyboard's port; never driven", record.path())
+                        }
+                        Some(keyboard)
+                            if (self.lists.read[..count].iter().map(|&w| Record::from_words(w)).enumerate().any(
+                                |(m, other)| {
+                                    other.verdict == verdict::STORAGE
+                                        && other.place() != keyboard
+                                        && other.generation != record.generation
+                                        && (has(&self.lists.printed[..self.count], other.generation) || m < n)
+                                },
+                            )) =>
+                        {
+                            println!(
+                                "root: usb: port {}: a second stick; it waits until the first is taken out",
+                                record.path()
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 if record.verdict == verdict::PORT_NOT_NAMED && self.typing {
                     println!(

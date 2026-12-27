@@ -146,29 +146,37 @@ pub(super) fn holds(at: usize, block: u64, bytes: usize, block_size: u64) -> boo
     })
 }
 
+/// Built with the program: 1 KiB that is not on the stack.
+static CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut n = 0;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if c & 1 != 0 { 0xedb8_8320 ^ c >> 1 } else { c >> 1 };
+            bit += 1;
+        }
+        table[n] = c;
+        n += 1;
+    }
+    table
+};
+
 struct Crc {
-    table: [u32; 256],
     value: u32,
 }
 
 impl Crc {
     fn new() -> Crc {
-        let mut table = [0; 256];
-        for (n, entry) in table.iter_mut().enumerate() {
-            let mut c = n as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xedb8_8320 ^ c >> 1 } else { c >> 1 };
-            }
-            *entry = c;
-        }
-        Crc { table, value: !0 }
+        Crc { value: !0 }
     }
 
     fn take(&mut self, at: usize, bytes: usize) {
         for i in 0..bytes {
             // SAFETY: as in `holds`.
             let byte = unsafe { ((at + i) as *const u8).read_volatile() };
-            self.value = self.table[usize::from(self.value as u8 ^ byte)] ^ self.value >> 8;
+            self.value = CRC_TABLE[usize::from(self.value as u8 ^ byte)] ^ self.value >> 8;
         }
     }
 }
@@ -192,7 +200,12 @@ pub(super) fn open(to: u64, pages: u64, buffer: u64) -> u32 {
 
 /// The record of the stick on [`DISK_PORT`] that is in the list now.
 pub(super) fn stick(xhci: &Xhci) -> Result<Option<Record>, &'static str> {
-    storage_on(xhci, |place| place == u32::from(DISK_PORT))
+    stick_on(xhci, u32::from(DISK_PORT))
+}
+
+/// The same at any place, as [`Record::place`] names it.
+pub(super) fn stick_on(xhci: &Xhci, at: u32) -> Result<Option<Record>, &'static str> {
+    storage_on(xhci, |place| place == at)
 }
 
 /// The first stick in the list on a port that `wanted` takes.
@@ -258,6 +271,70 @@ pub(super) enum Clients {
     Writer,
 }
 
+/// The capabilities made for one start. Where one cannot be made, they are
+/// deleted and the start counts as a failed one: USB goes on.
+#[derive(Default)]
+pub(super) struct Made {
+    slots: [u64; 12],
+    count: usize,
+}
+
+impl Made {
+    pub(super) fn keep<E>(&mut self, made: Result<u64, E>) -> Option<u64> {
+        let slot = made.ok()?;
+        *self.slots.get_mut(self.count)? = slot;
+        self.count += 1;
+        Some(slot)
+    }
+
+    pub(super) fn delete(self) -> Result<(), &'static str> {
+        self.slots[..self.count].iter().try_for_each(|&slot| delete(slot).map_err(|_| "could not delete"))
+    }
+}
+
+/// What a start of `usbdisk` needs; a client's capability that is not wanted
+/// is `NO_SLOT`.
+struct Channels {
+    clients: u64,
+    report: u64,
+    session: u64,
+    doorbell: u64,
+    client: u64,
+    other: u64,
+    large: u64,
+    supervisor: u64,
+    #[cfg(feature = "usb-write-test")]
+    writer: u64,
+}
+
+fn channels(made: &mut Made, xhci: &Xhci, place: usize, badge: u64, others: Clients) -> Option<Channels> {
+    let clients = made.keep(create_endpoint(BUDGET))?;
+    let report = made.keep(create_endpoint(BUDGET))?;
+    let session = made.keep(derive(xhci.service, SEND | GRANT, badge))?;
+    let doorbell = made.keep(derive(xhci.bell, SIGNAL, doorbell_bit(place)))?;
+    #[cfg(feature = "usb-save")]
+    let checked = others == Clients::Checked;
+    #[cfg(not(feature = "usb-save"))]
+    let checked = false;
+    let mut badged = |wanted: bool, badge| {
+        if wanted { made.keep(derive(clients, SEND | GRANT, badge)) } else { Some(u64::from(user::NO_SLOT)) }
+    };
+    let read = others == Clients::Read;
+    Some(Channels {
+        clients,
+        report,
+        session,
+        doorbell,
+        client: badged(true, if others == Clients::Saver || checked { saver::BADGE } else { CLIENT })?,
+        // Any badge but the writer's reads only (`usbdisk`).
+        other: if checked { badged(true, CLIENT)? } else { badged(read, OTHER)? },
+        large: badged(read, LARGE)?,
+        supervisor: badged(read, nacre_blk::SHUTDOWN_BADGE)?,
+        #[cfg(feature = "usb-write-test")]
+        writer: badged(others == Clients::Writer, nacre_blk::WRITER_BADGE)?,
+    })
+}
+
 /// Binds `record`'s interface and starts `usbdisk` on it, with `flags` in its
 /// argument.
 pub(super) fn begin(
@@ -279,24 +356,17 @@ pub(super) fn begin(
             return Ok(Begun::Failed);
         }
     };
-    let clients = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
-    let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
-    let badged = |badge| derive(clients, SEND | GRANT, badge).map_err(|_| "could not badge the disk");
-    #[cfg(feature = "usb-save")]
-    let checked = others == Clients::Checked;
-    #[cfg(not(feature = "usb-save"))]
-    let checked = false;
-    let client = badged(if others == Clients::Saver || checked { saver::BADGE } else { CLIENT })?;
-    let none = u64::from(user::NO_SLOT);
-    let other_badged = |badge| if others == Clients::Read { badged(badge) } else { Ok(none) };
-    // Any badge but the writer's reads only (`usbdisk`).
-    let other = if checked { badged(CLIENT)? } else { other_badged(OTHER)? };
-    let large = other_badged(LARGE)?;
-    let supervisor = other_badged(nacre_blk::SHUTDOWN_BADGE)?;
+    let mut made = Made::default();
+    let Some(channels) = channels(&mut made, xhci, place, badge, others) else {
+        println!("root: usb: no capability for the stick's driver could be made");
+        made.delete()?;
+        unbind(xhci, badge)?;
+        return Ok(Begun::Failed);
+    };
+    let Channels { clients, report, session, doorbell, client, other, large, supervisor, .. } = channels;
     #[cfg(feature = "usb-write-test")]
-    let writer = if others == Clients::Writer { badged(nacre_blk::WRITER_BADGE)? } else { none };
-    let session = derive(xhci.service, SEND | GRANT, badge).map_err(|_| "no session endpoint")?;
-    let doorbell = derive(xhci.bell, SIGNAL, doorbell_bit(place)).map_err(|_| "no doorbell")?;
+    let writer = channels.writer;
+    let none = u64::from(user::NO_SLOT);
     let gives = [
         give(clients, disk::BLOCK, RECEIVE, 0),
         give(session, disk::XHCI, SEND | GRANT, 0),
@@ -318,7 +388,17 @@ pub(super) fn begin(
         }
         return Ok(Begun::Failed);
     };
-    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    // Made once the start's own places are free again: with it, a start beside
+    // a waiting driver would fill this program's table.
+    let Ok(answer) = create_reply(BUDGET) else {
+        println!("root: usb: no reply object for the stick's driver");
+        unbind(xhci, badge)?;
+        destroy(budget).map_err(|_| "could not destroy usbdisk's budget")?;
+        for slot in [domain, budget, client, other, large, supervisor, report].into_iter().filter(|&s| s != none) {
+            delete(slot).map_err(|_| "could not delete")?;
+        }
+        return Ok(Begun::Failed);
+    };
     let running = Running {
         generation: record.generation,
         domain,

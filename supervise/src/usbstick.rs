@@ -30,8 +30,16 @@ pub struct Stick {
     policy: Supervisor<1>,
     /// The connection the record is of; `None`: the next one seen.
     connection: Option<u32>,
-    /// When the controller's driver ended with faults, the latest last.
-    faults: [u64; FAULTS],
+}
+
+/// When the controller's driver ended with DMA faults, the latest last. Kept
+/// beside the records: where one stick after another is driven, what one did
+/// is not forgotten with the next, or with its port being turned off. After
+/// [`FAULTS`] in ten minutes each further one turns its stick's port off at
+/// once, before the controller's driver is given up.
+#[derive(Default)]
+pub struct Faults {
+    at: [u64; FAULTS],
 }
 
 fn policy() -> Option<Supervisor<1>> {
@@ -41,7 +49,7 @@ fn policy() -> Option<Supervisor<1>> {
 impl Stick {
     /// A clean record. `None` if there is no policy.
     pub fn new() -> Option<Stick> {
-        Some(Stick { policy: policy()?, connection: None, faults: [0; FAULTS] })
+        Some(Stick { policy: policy()?, connection: None })
     }
 
     fn clear(&mut self) {
@@ -49,7 +57,6 @@ impl Stick {
         if let Some(clean) = policy() {
             self.policy = clean;
         }
-        self.faults = [0; FAULTS];
     }
 
     /// The stick listed now came on `connection`. `true`: it is another than
@@ -93,10 +100,10 @@ impl Stick {
 
     /// The controller's driver ended with DMA faults while this stick was
     /// driven.
-    pub fn faulted(&mut self, now: u64) -> Next {
-        self.faults.rotate_left(1);
-        self.faults[FAULTS - 1] = now.max(1);
-        let oldest = self.faults[0];
+    pub fn faulted(&mut self, now: u64, faults: &mut Faults) -> Next {
+        faults.at.rotate_left(1);
+        faults.at[FAULTS - 1] = now.max(1);
+        let oldest = faults.at[0];
         if oldest != 0 && now.saturating_sub(oldest) < FAULTS_NS {
             self.clear();
             return Next::TurnOff;
@@ -117,11 +124,15 @@ pub struct LostSlots {
 
 impl Default for LostSlots {
     fn default() -> Self {
-        LostSlots { at: [[0; FAULTS]; 64] }
+        LostSlots::NEW
     }
 }
 
 impl LostSlots {
+    /// Nothing lost. 1.5 KiB: a program with a small stack keeps it in a
+    /// static.
+    pub const NEW: LostSlots = LostSlots { at: [[0; FAULTS]; 64] };
+
     /// The driver ends for a slot of `port`. `true`: turn the port off; its
     /// record is clean again.
     pub fn lost(&mut self, port: u8, now: u64) -> bool {
@@ -162,6 +173,107 @@ impl Signals {
         let had = self.has(mask);
         self.pending &= !mask;
         had
+    }
+}
+
+/// The most sticks that are looked at to choose one: as many as `xhci` lists
+/// devices.
+pub const PLACES: usize = 16;
+
+/// A stick in the list: its place (a controller's port, or a port of a hub as
+/// one number) and the place's count of connections, which together say
+/// whether it is the same one.
+pub type Listed = (u32, u32);
+
+/// The ports of hubs that are turned off, for the instances of the
+/// controller's driver to come: it says which of its own ports are off, and
+/// not which of a hub's.
+#[derive(Default)]
+pub struct OffPlaces {
+    /// 0 for none.
+    places: [u32; PLACES],
+    /// Where the next goes when all are taken: the oldest is forgotten.
+    next: usize,
+}
+
+impl OffPlaces {
+    pub fn add(&mut self, place: u32) {
+        if place == 0 || self.places.contains(&place) {
+            return;
+        }
+        let at = match self.places.iter().position(|&p| p == 0) {
+            Some(at) => at,
+            None => {
+                self.next = (self.next + 1) % PLACES;
+                self.next
+            }
+        };
+        self.places[at] = place;
+    }
+
+    /// The device at `place` is listed: the port is on again.
+    pub fn listed(&mut self, place: u32) {
+        for kept in &mut self.places {
+            if *kept == place {
+                *kept = 0;
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.places.iter().copied().filter(|&p| p != 0)
+    }
+}
+
+/// Which stick is served where any may be, and only one at a time
+/// (`docs/design-one-kernel.md` 3.6): the one listed first, and one that cannot
+/// be read makes way for one that waits. `there` is the sticks that may be
+/// driven, in the list's order.
+#[derive(Default)]
+pub struct Choice {
+    /// The sticks that made way, while they are listed.
+    passed: [Option<Listed>; PLACES],
+}
+
+impl Choice {
+    /// The list was read: a stick that is not there any more starts anew when
+    /// it comes back.
+    pub fn listed(&mut self, there: &[Listed]) {
+        for place in &mut self.passed {
+            if place.is_some_and(|stick| !there.contains(&stick)) {
+                *place = None;
+            }
+        }
+    }
+
+    fn waits(&self, stick: Listed) -> bool {
+        !self.passed.contains(&Some(stick))
+    }
+
+    /// The stick to drive: `current`, the one that was chosen last, while it
+    /// is there and did not make way; else the first that did not; else, as all
+    /// of them did, one is served so that it is said why it cannot be read.
+    pub fn pick(&self, there: &[Listed], current: Option<Listed>) -> Option<Listed> {
+        let current = current.filter(|stick| there.contains(stick));
+        current
+            .filter(|&stick| self.waits(stick))
+            .or_else(|| there.iter().copied().find(|&stick| self.waits(stick)))
+            .or(current)
+            .or_else(|| there.first().copied())
+    }
+
+    /// `current` cannot be read. `true`: another waits that did not make way,
+    /// and `current` now did; its driver is to be ended.
+    pub fn make_way(&mut self, there: &[Listed], current: Listed) -> bool {
+        if !there.iter().any(|&stick| stick != current && self.waits(stick)) {
+            return false;
+        }
+        if self.waits(current)
+            && let Some(place) = self.passed.iter_mut().find(|place| place.is_none())
+        {
+            *place = Some(current);
+        }
+        true
     }
 }
 
@@ -215,6 +327,7 @@ mod tests {
     #[test]
     fn the_sticks_port_is_off_before_the_controllers_driver_is_given_up() {
         let (mut xhci, mut stick) = (policy().unwrap(), Stick::new().unwrap());
+        let mut faults = Faults::default();
         let mut now = 1;
         for death in 1.. {
             xhci.ready(0, now);
@@ -222,7 +335,7 @@ mod tests {
             stick.ready(now);
             now += 5_000 * MS;
             // `reap` counts the stick first, then `run` counts `xhci`.
-            let port_off = off(stick.faulted(now));
+            let port_off = off(stick.faulted(now, &mut faults));
             let given_up = !matches!(xhci.died(0, now)[0], Action::Restart { .. });
             assert!(!given_up, "the port alone was to be off");
             if port_off {
@@ -241,7 +354,7 @@ mod tests {
         stick.ready(1);
         assert!(!off(stick.failed(5_000 * MS)));
         // `xhci` ends before another driver was started.
-        assert!(!off(stick.faulted(5_050 * MS)));
+        assert!(!off(stick.faulted(5_050 * MS, &mut Faults::default())));
     }
 
     #[test]
@@ -270,14 +383,33 @@ mod tests {
 
     #[test]
     fn faults_are_counted_across_the_controllers_drivers() {
-        let mut stick = Stick::new().unwrap();
+        let (mut stick, mut faults) = (Stick::new().unwrap(), Faults::default());
         for death in 1..=FAULTS as u64 {
             stick.new_instance();
             assert!(!stick.listed(1));
             stick.started();
             stick.ready(death * 5_000 * MS);
-            assert_eq!(off(stick.faulted((death * 5_000 + 2_000) * MS)), death == FAULTS as u64);
+            assert_eq!(off(stick.faulted((death * 5_000 + 2_000) * MS, &mut faults)), death == FAULTS as u64);
         }
+    }
+
+    #[test]
+    fn the_next_stick_that_faults_goes_off_at_its_first() {
+        let mut faults = Faults::default();
+        let mut bad = Stick::new().unwrap();
+        for death in 1..=FAULTS as u64 {
+            bad.started();
+            assert_eq!(off(bad.faulted(death * 5_000 * MS, &mut faults)), death == FAULTS as u64);
+        }
+        // Another stick at another place, and the same one put back.
+        for (n, stick) in [(1, &mut Stick::new().unwrap()), (2, &mut bad)] {
+            stick.listed(n);
+            stick.started();
+            assert!(off(stick.faulted((FAULTS as u64 + u64::from(n)) * 5_000 * MS, &mut faults)), "{n}");
+        }
+        // Long after, one fault is one.
+        let mut later = Stick::new().unwrap();
+        assert!(!off(later.faulted(3 * FAULTS_NS, &mut faults)));
     }
 
     #[test]
@@ -289,5 +421,86 @@ mod tests {
         signals.take(0b010);
         assert!(signals.has(0b100));
         assert!(signals.has(0b100));
+    }
+
+    #[test]
+    fn a_hubs_port_that_is_off_is_told_apart_by_its_whole_path() {
+        let mut off = OffPlaces::default();
+        // Port 1 of the hub on port 6, port 2 of it, and port 1 of another.
+        let (first, second, third) = (0x106, 0x206, 0x105);
+        off.add(first);
+        off.add(first);
+        off.add(second);
+        assert!(off.iter().eq([first, second]));
+        off.listed(third);
+        off.listed(0x6);
+        assert!(off.iter().eq([first, second]));
+        off.listed(first);
+        assert!(off.iter().eq([second]));
+        off.add(third);
+        assert!(off.iter().eq([third, second]));
+        for n in 0..2 * PLACES as u32 {
+            off.add(0x1000 + n);
+        }
+        assert_eq!(off.iter().count(), PLACES);
+        assert!(off.iter().any(|p| p == 0x1000 + 2 * PLACES as u32 - 1));
+    }
+
+    #[test]
+    fn sticks_behind_one_hub_are_told_apart() {
+        let mut choice = Choice::default();
+        let two = [(0x106, 1), (0x206, 1)];
+        assert!(choice.make_way(&two, two[0]));
+        assert_eq!(choice.pick(&two, Some(two[0])), Some(two[1]));
+    }
+
+    #[test]
+    fn the_first_stick_is_served_and_stays() {
+        let choice = Choice::default();
+        assert_eq!(choice.pick(&[], None), None);
+        assert_eq!(choice.pick(&[(2, 1), (1, 1)], None), Some((2, 1)));
+        // One that was chosen stays, though another is listed before it now.
+        assert_eq!(choice.pick(&[(1, 1), (2, 1)], Some((2, 1))), Some((2, 1)));
+        // Taken out, or another on its port: the first of what is there.
+        assert_eq!(choice.pick(&[(1, 1)], Some((2, 1))), Some((1, 1)));
+        assert_eq!(choice.pick(&[(1, 1), (2, 2)], Some((2, 1))), Some((1, 1)));
+    }
+
+    #[test]
+    fn a_stick_that_cannot_be_read_makes_way_for_one_that_waits() {
+        let mut choice = Choice::default();
+        // None waits: it is kept, so that it is said why.
+        assert!(!choice.make_way(&[(1, 1)], (1, 1)));
+        let both = [(1, 1), (2, 1)];
+        assert!(choice.make_way(&both, (1, 1)));
+        assert_eq!(choice.pick(&both, Some((1, 1))), Some((2, 1)));
+        // The other cannot be read either: none is left to make way for.
+        assert!(!choice.make_way(&both, (2, 1)));
+        assert_eq!(choice.pick(&both, Some((2, 1))), Some((2, 1)));
+        // It leaves: the first is served again, and a third would take its place.
+        choice.listed(&[(1, 1)]);
+        assert_eq!(choice.pick(&[(1, 1)], Some((2, 1))), Some((1, 1)));
+        assert!(!choice.make_way(&[(1, 1)], (1, 1)));
+        assert!(choice.make_way(&[(1, 1), (3, 1)], (1, 1)));
+        assert_eq!(choice.pick(&[(1, 1), (3, 1)], Some((1, 1))), Some((3, 1)));
+    }
+
+    #[test]
+    fn a_stick_put_back_starts_anew() {
+        let mut choice = Choice::default();
+        assert!(choice.make_way(&[(1, 1), (2, 1)], (1, 1)));
+        choice.listed(&[(2, 1)]);
+        assert_eq!(choice.pick(&[(1, 1), (2, 1)], None), Some((1, 1)));
+    }
+
+    #[test]
+    fn where_all_made_way_the_one_chosen_last_stays() {
+        let mut choice = Choice::default();
+        let three = [(1, 1), (2, 1), (3, 1)];
+        assert!(choice.make_way(&three, (1, 1)));
+        assert!(choice.make_way(&three, (2, 1)));
+        choice.listed(&three[..2]);
+        assert_eq!(choice.pick(&three[..2], Some((2, 1))), Some((2, 1)));
+        assert_eq!(choice.pick(&three[..2], Some((3, 1))), Some((1, 1)));
     }
 }

@@ -31,6 +31,10 @@ write <file> <text>  make a file of one line, or replace it
 remove <file>        remove a file, or an empty folder
 ";
 
+/// And where there is USB.
+const STICK_HELP: &str = "stick [folder]       the files of a USB stick
+";
+
 /// And where there is a network.
 const NET_HELP: &str = "network              this machine's address
 lookup <name>        the addresses of a name
@@ -49,6 +53,9 @@ pub enum Command<'a> {
     Stats,
     File(FileCommand<'a>),
     Net(NetCommand<'a>),
+    /// The folder of the stick: no `/` at its start or end; the empty one is
+    /// the root.
+    Stick(&'a str),
 }
 
 /// The commands on the network (`docs/design-shell-net.md`).
@@ -133,6 +140,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "files" => Command::File(FileCommand::List(words.next().unwrap_or("").trim_matches('/'))),
         "show" => Command::File(FileCommand::Show(file(argument()?)?)),
         "remove" => Command::File(FileCommand::Remove(file(argument()?)?)),
+        "stick" => Command::Stick(words.next().unwrap_or("").trim_matches('/')),
         "network" => Command::Net(NetCommand::Address),
         "lookup" => Command::Net(NetCommand::Lookup(argument()?)),
         "ping" => Command::Net(NetCommand::Ping(argument()?)),
@@ -248,6 +256,14 @@ pub trait System: Write {
     fn file(&mut self, _command: FileCommand<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// Whether there is USB to ask for a stick.
+    fn has_stick(&self) -> bool {
+        false
+    }
+    /// Lists a folder of the stick.
+    fn stick(&mut self, _folder: &str) -> Result<(), Failure> {
+        Err(Failure::Said("there is no USB"))
+    }
     /// Whether there is a network to ask.
     fn has_network(&self) -> bool {
         false
@@ -274,6 +290,9 @@ pub fn execute(
             if system.has_files() {
                 system.write_str(FILE_HELP)?;
             }
+            if system.has_stick() {
+                system.write_str(STICK_HELP)?;
+            }
             if system.has_network() {
                 system.write_str(NET_HELP)?;
             }
@@ -281,6 +300,10 @@ pub fn execute(
         }
         Ok(Command::File(command)) => {
             let done = system.file(command);
+            outcome(system, done)
+        }
+        Ok(Command::Stick(folder)) => {
+            let done = system.stick(folder);
             outcome(system, done)
         }
         Ok(Command::Net(command)) => {

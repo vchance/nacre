@@ -17,15 +17,19 @@
 //!   controller's status then: one that stopped sends nothing), and `usbdisk`
 //!   says at least once a second that it is alive.
 //!
+//! In the kernel `full` a stick on any port but the keyboard's is served, one
+//! at a time, with `usbread` beside its driver (`docs/design-one-kernel.md` 3
+//! and `usbreader.rs`); the other kernels drive the named port alone.
+//!
 //! Every stick gets an endpoint of its own, and only its driver can receive on
 //! it, so a client of one that is gone is told at once.
 
 use abi::dma::quality::ATTACHED;
-use nacre_supervise::usbstick::{LostSlots, Next, Signals, Stick};
+use nacre_supervise::usbstick::{Choice, Faults, Listed, OffPlaces, LostSlots, Next, Signals, Stick, PLACES};
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
-    verdict, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
-    KEYBOARD_PATH_SHIFT, PORT_OFF, SERVICE, STATS,
+    verdict, At, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
+    BIT_TEST, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, PORT_OFF, SERVICE, STATS,
 };
 use user::rights::{CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT, WRITE};
 use user::spawn::DEEP_STACK_PAGES;
@@ -39,7 +43,7 @@ use super::saver::{self, Reports};
 use super::kbd::{self, KeyboardPort};
 use super::test::{Test, Where};
 use super::{has, Boot, List, Lists, Xhci, FIRST_NS, QUIET_NS, XHCI_PAGES};
-use super::super::{give, start_on_kept};
+use super::super::{check_stack, give, start_on_kept};
 
 /// `xhci` is asked how it is this often, and `usbdisk`'s signs of life are
 /// looked for.
@@ -73,17 +77,24 @@ fn ended(domain: u64) -> bool {
     domain_info(domain).map_or(true, |i| i.state == abi::domain::state::ENDED)
 }
 
-fn cannot_be_served() {
-    println!(
-        "root: usb: port {}: this stick cannot be served (no disk, or a disk that cannot be read)",
-        disk::DISK_PORT
-    );
+fn cannot_be_served(place: u32) {
+    println!("root: usb: port {}: this stick cannot be served (no disk, or a disk that cannot be read)", At(place));
 }
 
 /// A driver ended or gave up while it started, and its stick is no longer the
 /// one it was started on: that is not the stick's failure.
-fn left_while_starting() {
-    println!("root: usb: port {}: the stick was taken out while its driver started", disk::DISK_PORT);
+fn left_while_starting(place: u32) {
+    println!("root: usb: port {}: the stick was taken out while its driver started", At(place));
+}
+
+/// The records of the sticks.
+fn sticks(records: &[[u64; 4]]) -> impl Iterator<Item = Record> + '_ {
+    records.iter().map(|&w| Record::from_words(w)).filter(|r| r.verdict == verdict::STORAGE)
+}
+
+/// Whether the stick on `connection` of `place` is in the records.
+fn there(records: &[[u64; 4]], place: u32, connection: u32) -> bool {
+    sticks(records).any(|r| r.place() == place && r.connection == connection)
 }
 
 /// Keeps the named keyboard's port off for the instances of `xhci` to come: a
@@ -93,14 +104,6 @@ fn keyboard_off(off: &mut u64, hub_off: &mut Option<u32>, place: u32) {
         1..=64 => *off |= 1 << (place - 1),
         _ => *hub_off = Some(place),
     }
-}
-
-/// The stick that may be driven, among the records read.
-fn stick_of(records: &[[u64; 4]]) -> Option<Record> {
-    records
-        .iter()
-        .map(|&w| Record::from_words(w))
-        .find(|r| r.place() == u32::from(disk::DISK_PORT) && r.verdict == verdict::STORAGE)
 }
 
 /// One running `xhci`, and what the root task made for it.
@@ -140,17 +143,25 @@ struct Held<'a> {
     alive: u64,
     xhci_policy: Supervisor<1>,
     stick: Stick,
-    /// The connection the driver that serves or starts was bound on, and
-    /// whether this instance of `xhci` has had one.
+    /// The controller's DMA faults, whichever stick was driven.
+    stick_faults: Faults,
+    /// The place of the stick that was chosen last, whose record
+    /// [`Held::stick`] is, and the connection its driver was bound on.
+    place: u32,
     connection: u32,
+    /// Where any port's stick may be driven, which made way.
+    choice: Choice,
+    /// Whether this instance of `xhci` has had a driver of a stick.
     drove: bool,
     /// Ports that are off, to be turned off again in a new instance.
     off: u64,
     /// The named keyboard's port of a hub, turned off: the same, for a place
     /// `xhci` does not say with its list.
     hub_off: Option<u32>,
+    /// The same for sticks behind hubs.
+    stick_off: OffPlaces,
     /// Slots that could not be disabled, by port.
-    lost: LostSlots,
+    lost: &'a mut LostSlots,
     badge: u64,
     /// The first stick has been tested.
     tested: bool,
@@ -168,12 +179,13 @@ struct Held<'a> {
     typing: bool,
 }
 
-pub(super) fn run(
-    boot: &Boot,
+pub(super) fn run<'a>(
+    boot: &'a Boot,
     function: u64,
     memory: u64,
     pages: usize,
     lists: &mut Lists,
+    lost: &'a mut LostSlots,
     keyboard: Option<KeyboardPort>,
     typing: bool,
 ) -> Result<(), &'static str> {
@@ -185,11 +197,15 @@ pub(super) fn run(
         alive: create_notification(BUDGET).map_err(|_| "no notification")?,
         xhci_policy: policy()?,
         stick: Stick::new().ok_or("no policy")?,
+        stick_faults: Faults::default(),
+        place: u32::from(disk::DISK_PORT),
         connection: 0,
+        choice: Choice::default(),
         drove: false,
         off: 0,
         hub_off: None,
-        lost: LostSlots::default(),
+        stick_off: OffPlaces::default(),
+        lost,
         badge: 0x5544_0000,
         tested: false,
         test: Test::from_options(boot)?,
@@ -243,6 +259,51 @@ pub(super) fn run(
 }
 
 impl Held<'_> {
+    /// Whether a stick on any port may be driven, one at a time.
+    fn any_port(&self) -> bool {
+        self.reports.as_ref().is_some_and(Reports::any_port)
+    }
+
+    /// The sticks among `records` that may be driven, and how many.
+    fn drivable(&self, records: &[[u64; 4]]) -> ([Listed; PLACES], usize) {
+        let keyboard = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
+        let any = self.any_port();
+        let mut list = [(0, 0); PLACES];
+        let mut count = 0;
+        let wanted = |at: u32| if any { at != keyboard } else { at == u32::from(disk::DISK_PORT) };
+        for r in sticks(records).filter(|r| wanted(r.place())) {
+            if count < PLACES {
+                list[count] = (r.place(), r.connection);
+                count += 1;
+            }
+        }
+        (list, count)
+    }
+
+    /// The stick that is to be driven, or is, among `records`. `driven`:
+    /// there is a driver, whose stick stays the chosen one.
+    fn chosen(&self, records: &[[u64; 4]], driven: bool) -> Option<Record> {
+        let (list, count) = self.drivable(records);
+        let current = Some((self.place, self.connection));
+        let (place, connection) = if driven {
+            current.filter(|c| list[..count].contains(c))?
+        } else {
+            self.choice.pick(&list[..count], current)?
+        };
+        sticks(records).find(|r| r.place() == place && r.connection == connection)
+    }
+
+    /// The stick that was chosen cannot be read: `true` if another waits for
+    /// its place, which is said, and its driver is to be ended.
+    fn make_way(&mut self, records: &[[u64; 4]]) -> bool {
+        let (list, count) = self.drivable(records);
+        let made = self.choice.make_way(&list[..count], (self.place, self.connection));
+        if made {
+            println!("root: usb: port {}: this stick cannot be read; it makes way for another", At(self.place));
+        }
+        made
+    }
+
     fn start(&mut self, flags: u64) -> Result<Instance, &'static str> {
         let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
         let bell = create_notification(BUDGET).map_err(|_| "no notification")?;
@@ -284,6 +345,7 @@ impl Held<'_> {
         }
         let xhci = Xhci { service, doorbell, bell, alive: self.alive };
         self.stick.new_instance();
+        self.choice = Choice::default();
         self.drove = false;
         if let Some(keyboard) = &mut self.keyboard {
             keyboard.new_instance();
@@ -329,7 +391,7 @@ impl Held<'_> {
         // The controller's driver had faults while it drove the stick: that may
         // be the stick's doing, and in the end only its port is off.
         if self.drove && faults > self.faults {
-            let next = self.stick.faulted(clock());
+            let next = self.stick.faulted(clock(), &mut self.stick_faults);
             self.counted(next, None)?;
         }
         self.faults = faults;
@@ -354,11 +416,14 @@ impl Held<'_> {
         println!(
             "root: usb: port {}: turned off: the stick's driver failed too often; take the stick out, wait a few \
              seconds and put it back to try again",
-            disk::DISK_PORT
+            At(self.place)
         );
-        self.off |= 1 << (disk::DISK_PORT - 1);
+        match self.place {
+            1..=64 => self.off |= 1 << (self.place - 1),
+            _ => self.stick_off.add(self.place),
+        }
         if let Some(xhci) = xhci {
-            xhci.call(PORT_OFF, u64::from(disk::DISK_PORT))?;
+            xhci.call(PORT_OFF, u64::from(self.place))?;
         }
         self.failed_at = None;
         if let Some(test) = &mut self.test {
@@ -415,11 +480,18 @@ impl Held<'_> {
                 xhci.call(PORT_OFF, u64::from(port))?;
             }
         }
-        if let Some(place) = self.hub_off {
+        for place in self.hub_off.into_iter().chain(self.stick_off.iter()) {
             xhci.call(PORT_OFF, u64::from(place))?;
         }
         let disks = !self.boot.image("usbdisk").is_empty();
-        let mut listed = List { lists, count: 0, since: clock(), lines: 0, off: self.off, lost: 0, typing: self.typing, disks };
+        let keyboard = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
+        let any = self.any_port().then_some(keyboard);
+        let mut listed =
+            List { lists, count: 0, since: clock(), lines: 0, off: self.off, lost: 0, typing: self.typing, disks, any };
+        // When the list was last read: `xhci` lists one device after another.
+        let mut listed_at = clock();
+        // `usbread` said that it cannot read its stick's volume.
+        let mut unreadable = false;
         // Whether this instance's lost slots have been counted.
         let mut counted_lost = false;
         let mut turned_off = 0;
@@ -441,13 +513,31 @@ impl Held<'_> {
         // served.
         let mut told = None;
         loop {
-            let stick = stick_of(&listed.lists.printed[..listed.count]).filter(|_| disks);
-            if let Some(stick) = stick
-                && self.stick.listed(stick.connection)
-            {
-                (self.failed_at, bind_at, again) = (None, 0, AGAIN_NS);
+            check_stack();
+            let records = &listed.lists.printed[..listed.count];
+            let stick = self.chosen(records, !matches!(disk, Disk::None)).filter(|_| disks);
+            if let Some(stick) = stick {
+                // Another port's stick: its record starts anew.
+                if stick.place() != self.place {
+                    self.place = stick.place();
+                    self.connection = stick.connection;
+                    self.stick = Stick::new().ok_or("no policy")?;
+                    (self.failed_at, bind_at, again) = (None, 0, AGAIN_NS);
+                }
+                if self.stick.listed(stick.connection) {
+                    (self.failed_at, bind_at, again) = (None, 0, AGAIN_NS);
+                }
             }
             let mut deadline = quiet_at.min(beat_at);
+            // A named keyboard that is not listed is waited for, until the list
+            // has been still, before a stick's driver is started: it may come
+            // after the stick.
+            let stick_from = match &self.keyboard {
+                Some(keyboard) if keyboard.awaited(&listed.lists.printed[..listed.count]) => {
+                    listed_at.saturating_add(QUIET_NS)
+                }
+                _ => 0,
+            };
             if let Some(reports) = &mut self.reports {
                 let (driver, fat) = match disk {
                     Disk::None => (None, None),
@@ -461,7 +551,9 @@ impl Held<'_> {
                 deadline = deadline.min(reports.wake(fat.is_some()));
             }
             match disk {
-                Disk::None if stick.is_some() && !self.keyboard_starting() => deadline = deadline.min(bind_at),
+                Disk::None if stick.is_some() && !self.keyboard_starting() => {
+                    deadline = deadline.min(bind_at.max(stick_from));
+                }
                 Disk::Starting(starting) => {
                     let look = if starting.empty { EMPTY_LOOK_NS } else { STARTING_NS };
                     deadline = deadline.min(clock().saturating_add(look));
@@ -474,7 +566,8 @@ impl Held<'_> {
             if let Some(keyboard) = &self.keyboard {
                 deadline = deadline.min(keyboard.deadline(&listed.lists.printed[..listed.count], !starting(disk)));
             }
-            if signals.has(BIT_CHANGED) {
+            // Either may have come during the wait after a driver's end.
+            if signals.has(BIT_CHANGED | BIT_DISK) {
                 deadline = 0;
             }
             match wait_until(note, 0, deadline) {
@@ -490,10 +583,11 @@ impl Held<'_> {
             let _ = signals.consume(BIT_DISK);
             let mut changed = signals.consume(BIT_CHANGED);
             // The driver ended: because its stick left, or for itself?
-            let over = match disk {
+            let disk_over = match disk {
                 Disk::Running(running) => running.over(),
                 _ => false,
-            } || self.keyboard.as_ref().is_some_and(KeyboardPort::ended);
+            };
+            let over = disk_over || self.keyboard.as_ref().is_some_and(KeyboardPort::ended);
             if over && !changed {
                 signals.take(wait_until(note, 0, clock().saturating_add(LEFT_NS)).unwrap_or(0));
                 if signals.has(BIT_STUCK | BIT_ENDED) {
@@ -505,6 +599,7 @@ impl Held<'_> {
             if changed || over || (quiet && !whole) {
                 before = None;
                 whole = listed.refresh(xhci)?;
+                listed_at = clock();
                 quiet_at = clock().saturating_add(QUIET_NS);
                 if !answered {
                     answered = true;
@@ -527,8 +622,14 @@ impl Held<'_> {
                     let gone = generation.is_some_and(|g| !has(records, g));
                     // Another connection's stick is there: the one that was
                     // bound was taken out, and there is nothing to count.
-                    let taken = stick_of(records).is_some_and(|s| s.connection != self.connection);
-                    if (gone || over)
+                    let taken = sticks(records).any(|s| s.place() == self.place && s.connection != self.connection);
+                    for stick in sticks(records) {
+                        self.stick_off.listed(stick.place());
+                    }
+                    let (list, count) = self.drivable(records);
+                    self.choice.listed(&list[..count]);
+                    // The keyboard's driver ending is nothing of the stick's.
+                    if (gone || disk_over)
                         && let Disk::Running(running) = core::mem::replace(disk, Disk::None)
                     {
                         if gone {
@@ -539,7 +640,7 @@ impl Held<'_> {
                                 Some(saver) if !ended(running.domain) => saver.name(),
                                 _ => "the stick's driver",
                             };
-                            println!("root: usb: port {}: {which} ended", disk::DISK_PORT);
+                            println!("root: usb: port {}: {which} ended", At(self.place));
                             disk::end(xhci, running)?;
                         }
                         // Reset or taken out, it is one failure of its stick,
@@ -592,14 +693,18 @@ impl Held<'_> {
                 let spoke = bits & 1 != 0;
                 let watched = match disk {
                     Disk::Running(running) => Some(running.domain),
-                    Disk::Starting(starting) if starting.empty => Some(starting.running.domain),
+                    // Not while a keyboard starts: one that has a medium again
+                    // waits then for its report to be taken.
+                    Disk::Starting(starting) if starting.empty && !self.keyboard_starting() => {
+                        Some(starting.running.domain)
+                    }
                     _ => None,
                 };
                 missed = if watched.is_some() && !spoke { missed + 1 } else { 0 };
                 if missed >= MISSED
                     && let Some(domain) = watched
                 {
-                    println!("root: usb: port {}: the stick's driver stopped answering", disk::DISK_PORT);
+                    println!("root: usb: port {}: the stick's driver stopped answering", At(self.place));
                     self.failed_at.get_or_insert(clock());
                     let _ = domain_end(domain);
                     missed = 0;
@@ -613,11 +718,42 @@ impl Held<'_> {
                 }
             }
             // One program is started at a time: two would need more places
-            // than this program has (`docs/design-one-kernel.md` 4.2).
+            // than this program has (`docs/design-one-kernel.md` 4.2). The
+            // keyboard comes first: a stick whose driver hangs as it starts
+            // would keep it waiting a minute.
+            if let Some(keyboard) = &mut self.keyboard {
+                let records = &listed.lists.printed[..listed.count];
+                if keyboard.tick(self.boot, xhci, records, note, BIT_KEYBOARD, !starting(disk))? {
+                    keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
+                }
+            }
+            // A stick that cannot be read makes way for one that waits: said by
+            // its `usbread`, or an empty drive.
+            unreadable |= signals.consume(BIT_UNREADABLE);
+            #[cfg(feature = "usb-crash-test")]
+            if signals.consume(BIT_TEST)
+                && let Disk::Running(running) = disk
+            {
+                println!("root: usb: ending usbdisk, as the test asks");
+                let _ = domain_end(running.domain);
+            }
+            let waits_for_medium = matches!(disk, Disk::Starting(starting) if starting.empty);
+            if (waits_for_medium || unreadable && matches!(disk, Disk::Running(_)))
+                && self.make_way(&listed.lists.printed[..listed.count])
+            {
+                unreadable = false;
+                match core::mem::replace(disk, Disk::None) {
+                    Disk::Running(running) => disk::end(xhci, running)?,
+                    Disk::Starting(starting) => disk::end(xhci, starting.abandon()?)?,
+                    Disk::None => {}
+                }
+                (bind_at, again) = (0, AGAIN_NS);
+                continue;
+            }
             if let Some(stick) = stick
                 && matches!(disk, Disk::None)
                 && !self.keyboard_starting()
-                && clock() >= bind_at
+                && clock() >= bind_at.max(stick_from)
             {
                 if seen.is_none_or(|(generation, _)| generation != stick.generation) {
                     seen = Some((stick.generation, clock()));
@@ -663,12 +799,15 @@ impl Held<'_> {
                     }
                 }
             }
+            // Its report is not taken while a keyboard starts: `usbread` is
+            // started on it, and one program is started at a time.
             if matches!(disk, Disk::Starting(_))
+                && !self.keyboard_starting()
                 && let Disk::Starting(starting) = core::mem::replace(disk, Disk::None)
             {
                 // Whether the drive it was started on is in the list still.
                 let records = &listed.lists.printed[..listed.count];
-                let listed_still = stick_of(records).is_some_and(|s| s.connection == self.connection);
+                let listed_still = there(records, self.place, self.connection);
                 let polled = starting.poll()?;
                 let ended = matches!(polled, disk::Polled::Refused(_) | disk::Polled::Died(_));
                 // A driver that gave up may be quicker than the list: `xhci`
@@ -679,25 +818,27 @@ impl Held<'_> {
                         return Ok(Why::Ended);
                     }
                 }
-                let there = !ended || disk::stick(xhci)?.is_some_and(|s| s.connection == self.connection);
+                let still =
+                    !ended || disk::stick_on(xhci, self.place)?.is_some_and(|s| s.connection == self.connection);
                 match polled {
                     disk::Polled::Pending(starting) if starting.empty && !listed_still => {
                         let running = starting.abandon()?;
                         disk::end(xhci, running)?;
-                        println!("root: usb: port {}: the empty drive was taken out", disk::DISK_PORT);
+                        println!("root: usb: port {}: the empty drive was taken out", At(self.place));
                     }
                     disk::Polled::Pending(starting) => *disk = Disk::Starting(starting),
                     disk::Polled::Empty(starting) => {
-                        println!(
-                            "root: usb: port {}: an empty drive; its driver waits for a medium",
-                            disk::DISK_PORT
-                        );
+                        println!("root: usb: port {}: an empty drive; its driver waits for a medium", At(self.place));
                         missed = 0;
                         let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
                         beat_at = clock().saturating_add(BEAT_NS);
                         *disk = Disk::Starting(starting);
                     }
                     disk::Polled::Ready(mut running) => {
+                        // Nothing the one before said counts for this one.
+                        signals.take(wait_until(note, 0, clock()).unwrap_or(0));
+                        let _ = signals.consume(BIT_UNREADABLE | BIT_TEST);
+                        unreadable = false;
                         if let Some(reports) = &mut self.reports
                             && !reports.join(self.boot, &mut running, self.alive, note, BIT_DISK)?
                         {
@@ -718,29 +859,23 @@ impl Held<'_> {
                         bind_at = clock().saturating_add(again);
                         again = (again * 2).min(AGAIN_MOST_NS);
                     }
-                    disk::Polled::Refused(running) | disk::Polled::Died(running) if !there => {
-                        left_while_starting();
+                    disk::Polled::Refused(running) | disk::Polled::Died(running) if !still => {
+                        left_while_starting(self.place);
                         disk::end(xhci, running)?;
                     }
                     disk::Polled::Refused(running) => {
                         if told != Some(self.connection) {
-                            cannot_be_served();
+                            cannot_be_served(self.place);
                             told = Some(self.connection);
                         }
                         disk::end(xhci, running)?;
-                        bind_at = self.disk_failed(xhci)?;
+                        bind_at = self.failed_or_made_way(xhci, &listed.lists.printed[..listed.count])?;
                     }
                     disk::Polled::Died(running) => {
-                        println!("root: usb: port {}: the stick's driver ended as it started", disk::DISK_PORT);
+                        println!("root: usb: port {}: the stick's driver ended as it started", At(self.place));
                         disk::end(xhci, running)?;
-                        bind_at = self.disk_failed(xhci)?;
+                        bind_at = self.failed_or_made_way(xhci, &listed.lists.printed[..listed.count])?;
                     }
-                }
-            }
-            if let Some(keyboard) = &mut self.keyboard {
-                let records = &listed.lists.printed[..listed.count];
-                if keyboard.tick(self.boot, xhci, records, note, BIT_KEYBOARD, !starting(disk))? {
-                    keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
                 }
             }
             if let Some(test) = &mut self.test {
@@ -754,6 +889,15 @@ impl Held<'_> {
         }
     }
 
+    /// A driver could not serve its stick: it makes way for one that waits,
+    /// and else the failure is counted. When the next may be started.
+    fn failed_or_made_way(&mut self, xhci: &Xhci, records: &[[u64; 4]]) -> Result<u64, &'static str> {
+        if self.any_port() && self.make_way(records) {
+            return Ok(0);
+        }
+        self.disk_failed(xhci)
+    }
+
     fn keyboard_starting(&self) -> bool {
         self.keyboard.as_ref().is_some_and(KeyboardPort::starting)
     }
@@ -762,7 +906,7 @@ impl Held<'_> {
     fn served(&mut self, running: &Running, seen: u64) -> Result<(), &'static str> {
         println!(
             "root: usb: port {}: the stick is served, {} blocks, {} ms after it was listed",
-            disk::DISK_PORT,
+            At(self.place),
             running.blocks,
             (clock() - seen) / 1_000_000
         );
@@ -772,8 +916,11 @@ impl Held<'_> {
         if let Some(test) = &mut self.test {
             return test.ready(running);
         }
-        // A stick for reports holds no pattern to look for.
+        // A stick for reports or to be read holds no pattern to look for.
         if self.reports.is_some() {
+            // A program was just started: this one's places at their fewest so
+            // far (`docs/design-one-kernel.md` 4.2).
+            println!("root: usb: {} slots are free, {} at the least so far", user::slots::free(), user::slots::lowest());
             return Ok(());
         }
         // A stick that was put back, or whose driver was started again: read
