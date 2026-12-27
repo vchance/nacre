@@ -154,8 +154,8 @@ Limits:
   FAT32 volume that is not an EFI system partition.
 - `copy` needs the file system, so not on a PC yet. It takes files up to 64 MiB
   and makes no folders.
-- Names are 8.3, so a long name shows in its short form. A folder whose name
-  has a space is listed, but cannot be opened; a file like that cannot be copied.
+- Names are 8.3, so a long name shows in its short form. A name with a space
+  goes in double quotes: `copy "MY NOTES.TXT" notes`. `write` does not take them.
 - The first xHCI controller that may be handed out is the only one used.
 - Two programs run at once.
 
