@@ -101,11 +101,13 @@ At the `> ` prompt: `help`, `list`, `run demo` (reads a line and echoes it),
 from it, whatever it does. Quit QEMU with Ctrl-A
 then X.
 
-With `DISK=target/shell-disk.img cargo x86-shell-files` there is a disk under
-the shell (`docs/design-shell-files.md`): `files`, `show <file>`, `write <file> <text>`
-and `remove <file>`. A name with a blank goes in double quotes (`show "my notes"`; not for
-`write`). The disk file is made on the first
-run and kept. `NET=1 DISK=target/shell-disk.img cargo x86-shell-net` adds a network
+On x86-64 the kernel `full` (below) has the shell with a disk, a network and USB:
+`cargo x86-full`, in place of the former `cargo x86-shell-files` and `cargo
+x86-shell-net`. With `DISK=target/shell-disk.img cargo x86-full` there is a disk
+under the shell (`docs/design-shell-files.md`): `files`, `show <file>`, `write
+<file> <text>` and `remove <file>`. A name with a blank goes in double quotes
+(`show "my notes"`; not for `write`). The disk file is made on the first run and
+kept. `NET=1 DISK=target/shell-disk.img cargo x86-full` adds a network
 (`docs/design-shell-net.md`): `network`, `lookup <name>`, `ping <host>` and
 `fetch <url> <file>`, over plain HTTP.
 
@@ -121,7 +123,7 @@ The kernel feature `full` (x86-64 only, `docs/design-one-kernel.md`) has the
 shell, the file service, the network service, a USB keyboard and USB sticks, on
 the computer's ports or behind hubs. In QEMU, with a disk and a network:
 
-    DISK=target/shell-disk.img NET=1 cargo run -p kernel --features full --target x86_64-unknown-uefi
+    DISK=target/shell-disk.img NET=1 cargo x86-full
 
 That machine has no USB controller. The test matrix boots `full` with one:
 `scripts/test-matrix.py --only x86-full-stick` and `--only x86-usb-kbd`.
@@ -149,11 +151,14 @@ Limits:
 
 - It has run only in QEMU. Real hubs, keyboards, network cards and USB network
   adapters are untested; NCM adapters have been tried in host tests only.
-- Files need a virtio disk, so on a PC there are none. It has no NVMe driver.
-  The network needs a virtio card, an Intel I210 or 82576, or a USB adapter.
+- Files need a virtio disk or, where there is none, an NVMe drive that already
+  holds a Nacre pool. `full` can only read an NVMe drive: its driver has no Write
+  command. A build that writes one (`full-nvme-write`) has the drive's serial
+  number and one partition's place fixed into it. Tried in QEMU only.
+- The network needs a virtio card, an Intel I210 or 82576, or a USB adapter.
 - A stick is only read, and only from the shell. One stick at a time, with one
   FAT32 volume that is not an EFI system partition.
-- `copy` needs the file system, so not on a PC yet. It takes files up to 64 MiB
+- `copy` needs files that may be written, so not on a PC yet. It takes files up to 64 MiB
   and makes no folders.
 - A stick's long names are shown and can be typed. The screen shows ASCII only:
   another character shows as `\u{e9}`, which can be typed as it is shown. The

@@ -20,6 +20,26 @@ both. Call numbers are never reused.
   one built for an older version runs unchanged and may still write the port
   itself. Metrics layout 14 (one more system-call bucket).
 
+## The boot information lists up to 18 images (2026-12-27)
+
+`boot::MAX_IMAGES` goes from 17 to 18: the `full` kernel carries the `nvme`
+driver beside `block` (`docs/design-one-kernel.md`). No call, argument, result
+or status changes, and `VERSION` stays 4.3. A program built for 17 refuses the
+information of a kernel that lists more (`user::boot::Boot::read`).
+
+## 4.3 (2026-12-25): a function that shares its isolation group
+
+- `PCI_CLAIM` takes a fourth argument, `accept`. A function marked
+  `quality::SHARED` is given only with `dma::accept::SHARED`, else
+  `NOT_PERMITTED`; the claim switches the others of its group off for the boot.
+  Any other bit is `INVALID`.
+- `PCI_INFO` with `which` 5 answers the function's shared group.
+- `dma::reason::GROUP_UNSAFE` (13), `GROUP_CHANGED` (14) and `HELD_OFF` (15).
+- For a `SHARED` function its group is read again before it is attached, and a
+  window on its own memory BARs is `INVALID`.
+- A USB xHCI is `NOT_PERMITTED` if its registers do not show that the firmware
+  has let it go. `VERSION` reports 4.3. (This entry was added on 2026-12-27.)
+
 ## 4.2 (2026-12-21): a domain's end as an event
 
 - `DOMAIN_NOTIFY` (65) `(domain, notification, bits)`: when the domain

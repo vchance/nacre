@@ -2,7 +2,7 @@
 //! the other options are: words split by blanks, `#` starts a comment. The
 //! other words are not this module's.
 //!
-//! `usb=off`: no controller is taken. `usb-keyboard=<port path>`: the one port
+//! `nvme=off`: the `full` kernel claims no NVMe drive. `usb=off`: no controller is taken. `usb-keyboard=<port path>`: the one port
 //! whose keyboard may type: a controller's port, `2`, or a port of a hub,
 //! `2.1`. The path is the whole of it: `2` names what is plugged into the
 //! computer there, never a keyboard behind a hub on it. **What cannot be
@@ -45,6 +45,9 @@ impl Refused {
 pub struct Options {
     /// `usb=off`.
     pub off: bool,
+    /// `nvme=off`: not USB's, and here because the root task reads the
+    /// options with this.
+    pub nvme_off: bool,
     /// The port path `usb-keyboard=` names, if any.
     pub keyboard: Result<Option<PortPath>, Refused>,
     /// The port path `usb-net=` names, if any.
@@ -67,6 +70,7 @@ fn named(before: Result<Option<PortPath>, Refused>, value: &[u8], bad: Refused, 
 pub fn parse(text: &[u8]) -> Options {
     let mut options = Options {
         off: false,
+        nvme_off: false,
         keyboard: Ok(None),
         net: Ok(None),
     };
@@ -75,6 +79,8 @@ pub fn parse(text: &[u8]) -> Options {
         for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
             if word == b"usb=off" {
                 options.off = true;
+            } else if word == b"nvme=off" {
+                options.nvme_off = true;
             } else if let Some(value) = word.strip_prefix(b"usb-keyboard=") {
                 options.keyboard = named(options.keyboard, value, Refused::NotAPath, Refused::Twice);
             } else if let Some(value) = word.strip_prefix(b"usb-net=") {

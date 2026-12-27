@@ -4,7 +4,7 @@ name: Daily
 # the pool on a disk (about 20 minutes). Neither is a pull request check, nor
 # waited for before a merge (owner, 2026-12-24): a failure here is looked into the
 # next day. By hand it runs for any branch, and for a few machines with `only`:
-#   gh workflow run daily.yml --ref <branch> -f only=x86-virtio-blk-shell
+#   gh workflow run daily.yml --ref <branch> -f only=x86-full-shell-files
 on:
   schedule:
     - cron: '43 5 * * *'

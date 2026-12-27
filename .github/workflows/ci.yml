@@ -159,11 +159,16 @@ jobs:
           cargo build -p kernel --features usb-report --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features full --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features full-crash --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
+          cargo build -p kernel --features full-nvme-write --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/entropy-and-time.md section 3: the generator's wipes of key
       # material are writes a compiler may drop, so the linked image's
       # disassembly is read for them (the script says what it checks and what
       # it cannot). Release only: that is the kernel that ships, and a build
       # that is not optimised has frames larger than the scrub.
+      # What may write is the features' to say, whatever the shell holds.
+      - name: A dirty environment does not make `full` write
+        if: matrix.target == 'x86_64-unknown-uefi' && matrix.profile == 'release'
+        run: python3 scripts/test-build-env.py
       - name: Key material is wiped in the linked image
         if: matrix.profile == 'release'
         run: |
@@ -220,7 +225,7 @@ jobs:
             cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
-          for feature in block ramdisk-test shell-files shell-net shell-net-crash restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb shell-net,igb bench hw-report nvme-report usb usb-restart-test usb-report usb,usb-write usb-save usb-write-test usb-report-test full full-crash; do
+          for feature in block ramdisk-test restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb bench hw-report nvme-report usb usb-restart-test usb-report usb,usb-write usb-save usb-write-test usb-report-test full full-crash full-nvme-write; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
           # The write build of the USB stack (docs/design-usb.md stage U8).
@@ -231,11 +236,14 @@ jobs:
           # The test kernel that ends its NVMe driver: its build wants QEMU's test drive's gate.
           NACRE_NVME_SERIAL=NACRE-QEMU-0001 NACRE_NVME_NSID=1 NACRE_NVME_BLOCK=512 NACRE_NVME_FIRST=2048 NACRE_NVME_COUNT=65536 \
             cargo clippy -p kernel --features nvme-restart-test --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+          NACRE_NVME_SERIAL=NACRE-QEMU-0001 NACRE_NVME_NSID=1 NACRE_NVME_BLOCK=512 NACRE_NVME_FIRST=2048 NACRE_NVME_COUNT=65536 \
+            cargo clippy -p kernel --features full-nvme-crash --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Programs, both targets
         run: |
           for target in aarch64-unknown-none x86_64-unknown-none; do
             cargo clippy -p user --bins --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features nvme-write --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+            cargo clippy -p user --bins --features nvme-write,usb-crash-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features nvme-zero --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features net-crash-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features ramdisk-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks

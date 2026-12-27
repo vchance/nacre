@@ -207,7 +207,7 @@ fn a_flood_of_nonsense_stays_in_bounds_and_leaves_nothing_down() {
 #[test]
 fn the_port_is_named_only_by_a_word_that_is_understood() {
     let keyboard = |text: &str| parse(text.as_bytes()).keyboard;
-    assert_eq!(parse(b""), Options { off: false, keyboard: Ok(None), net: Ok(None) });
+    assert_eq!(parse(b""), Options { off: false, nvme_off: false, keyboard: Ok(None), net: Ok(None) });
     let at = |text| Ok(PortPath::parse(text));
     assert_eq!(keyboard("usb-keyboard=5"), at("5"));
     assert_eq!(keyboard("trusted-dma=0:1.0 usb-keyboard=12 # usb-keyboard=3\nusb-keyboard=12"), at("12"));
@@ -223,6 +223,10 @@ fn the_port_is_named_only_by_a_word_that_is_understood() {
     assert!(parse(b"usb=off").off);
     assert!(parse(b"usb-keyboard=5 usb=off").off);
     assert!(!parse(b"usb=of usb=on # usb=off").off);
+    // `nvme=off` is a word of its own, and says nothing of USB.
+    let nvme = parse(b"usb-keyboard=5\r\nnvme=off\n");
+    assert!(nvme.nvme_off && !nvme.off);
+    assert!(!parse(b"usb=off nvme=of nvme=on # nvme=off").nvme_off);
 }
 
 #[test]

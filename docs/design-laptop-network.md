@@ -267,7 +267,7 @@ driver uses the advanced ones, which both have.
 | The logic: registers, rings, checks, stop and start | `igb/` (`nacre-igb`) |
 | The program | `user/src/bin/igb.rs` |
 | Hand-over, and supervision under the driver's name | `user/src/bin/root.rs` (`claim_igb`), `root/netsup.rs` |
-| The kernel | feature `igb`, x86-64 only, with `net-service` (or `net-dhcp`, `net-tcp`, `net-restart-test`) or `shell-net`, and refused with `scale`, `block` and the NVMe sticks; no image embeds another program list, `root` itself is changed in all |
+| The kernel | feature `igb`, x86-64 only, with `net-service` (or `net-dhcp`, `net-tcp`, `net-restart-test`), and refused with `scale`, `block` and the NVMe sticks; no image embeds another program list, `root` itself is changed in all |
 | Tests | the crate's host tests, fuzz targets and QEMU test; matrix lines `x86-igb-rootport`, `-restart`, `-shared` |
 
 `x86-igb-rxonly` of 4.6 is stage L3's and is not built. No rule, kernel call or
@@ -306,7 +306,7 @@ What differs from `vnet`:
 - In the test kernels (with `netcheck`, without the restart test's options) the
   driver stops and starts the card once, under the first frame the stack
   sends, with the software semaphore taken between the two. It exists so that
-  QEMU runs that path at all; `shell-net` never does it.
+  QEMU runs that path at all; a kernel with only a network card (the former `shell-net`) never does it.
 
 Unverified:
 
@@ -517,7 +517,7 @@ It is also the smallest, and QEMU can test it in the laptop's own PCI shape.
 | L1 (built) | Split `vnet`: the part that serves a stack becomes a shared module. No change in behaviour | 150 + 50 (700 moved) | every `x86-net-*` and `x86-vnet-*` line as before |
 | L2 (built) | Crate `nacre-igb` (registers, rings, checks, no `unsafe`) and program `igb`; hand-over in `root`; the lines of 4.6 | 1 200 + 1 000 | host tests, fuzzing, QEMU |
 | L3 | Receive-only stick: a build in which no transmit descriptor can be made. Writes link state, counts and faults | 350 + 200 | QEMU's capture is empty; then the laptop's report |
-| L4 | `shell-net` with `igb`: DHCP, `ping`, `lookup`, `fetch` on the laptop | 100 + 100 | QEMU, then the laptop |
+| L4 | `full` (then `shell-net` with `igb`): DHCP, `ping`, `lookup`, `fetch` on the laptop | 100 + 100 | QEMU, then the laptop |
 | L5 | Measurements: throughput, loss, interrupts, against section 4.5 | 100 + 50 | a report from the laptop |
 
 L1 and L2 do not depend on L0 and may start at once. They are worth having if

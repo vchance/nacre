@@ -10,6 +10,14 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --nvme-write NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT REVISION
+       scripts/laptop-stick.py --full REVISION
+
+With --full nothing is measured: the kernel is REVISION's plain `full`
+(docs/design-one-kernel.md), built with nothing of the caller's environment that
+changes what is compiled. It is refused unless its NVMe driver is the one with no
+Write command, its gate is none, and it holds no code that writes a USB stick and
+no test's hooks: see `check_full_image`. It leaves
+target/laptop/full-<rev>/EFI and target/laptop/nacre-full-<rev>.img.
 
 With --hardware-report nothing is measured: the kernel is REVISION's `hw-report`
 build, which writes what the PC's PCI tree and DMAR table hold to the stick and
@@ -244,12 +252,30 @@ def read_only_features(features):
     return features
 
 
-def read_only_environment(environment):
-    """The build environment without the write gate's window, so that nothing
-    the owner's shell holds can name a window."""
+def read_only_environment(environment, keep=()):
+    """The build environment of a stick that may write nothing: nothing of the
+    caller's that changes what is compiled (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS,
+    CARGO_BUILD_*, CARGO_FEATURE_*) and no NACRE_* variable, a write gate's
+    window among them, but those named in `keep`."""
     return {k: v for k, v in environment.items()
-            if not (k.startswith("NACRE_NVME_") and k[len("NACRE_NVME_"):] in GATE_VARIABLES)
-            and k not in ("CARGO_FEATURE_NVME_WRITE", "NACRE_BOOT_OPTIONS")}
+            if k in keep or not (k.startswith(("NACRE_", "CARGO_BUILD_", "CARGO_FEATURE_"))
+                                 or k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"))}
+
+
+def check_full_image(image, matrix):
+    """Raises `Refused` unless the kernel image is a plain `full`: the NVMe
+    driver's read-only line and `nacre-gate: none;` exactly once each, no
+    window, no write or zeroing build's line, no code that writes a USB stick,
+    and no test's hooks or stop."""
+    for mark in (READ_ONLY_MARK, b"nacre-gate: none;", b"nacre-gate: "):
+        if image.count(mark) != 1:
+            raise Refused(f"{mark.decode()!r} is not in the image exactly once")
+    held = [mark.decode() for mark in (b"nacre-gate: serial=", WRITE_MARK, ZERO_MARK, *matrix.USB_WRITE_MARKS,
+                                       matrix.USB_STOR_WRITE_MARK, *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK,
+                                       matrix.PORTS_MARK.encode(), matrix.AP_PANIC.encode(), matrix.AP_STACK.encode(),
+                                       b"NACRE TEST: the machine is stopped here") if mark in image]
+    if held:
+        raise Refused(f"the image holds {held}")
 
 
 def check_read_only(kernel):
@@ -354,8 +380,9 @@ def main():
     write = arguments[:1] in (["--nvme-write"], ["--nvme-zero"], ["--nvme-bench"])
     zero = arguments[:1] == ["--nvme-zero"]
     bench = arguments[:1] == ["--nvme-bench"]
+    full = arguments[:1] == ["--full"]
     window = None
-    if report or nvme or usb or save or write:
+    if report or nvme or usb or save or write or full:
         del arguments[0]
     if write:
         if len(arguments) != 2 or arguments[1].startswith("-"):
@@ -376,7 +403,7 @@ def main():
     revision = git("rev-parse", "--verify", arguments[0] + "^{commit}")
     short = revision[:7]
     # The report is not added to a revision that lacks it.
-    overlay = [] if report or nvme or usb or save or write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
+    overlay = [] if report or nvme or usb or save or write or full else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
                                     "^" + revision).split()
 
     source = os.path.join(OUT, "source-" + short)
@@ -388,22 +415,25 @@ def main():
         applied = subprocess.run(["git", "cherry-pick", "--no-commit", *overlay], cwd=source)
         if applied.returncode:
             sys.exit(f"the measuring code does not apply to {short}: resolve it in {source}")
-    what = "reporting with" if report or nvme or usb or save else "writing with" if write else "measuring"
+    what = "reporting with" if report or nvme or usb or save else "writing with" if write else \
+        "building `full` of" if full else "measuring"
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
     kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else \
-        "usbreport" if usb else "usbsave" if save else "hwreport"
-    build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or write) else "build-hwreport" if report else "build")
+        "usbreport" if usb else "usbsave" if save else "full" if full else "hwreport"
+    build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or write or full) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("usb-report", "NACRE_USB_REPORT_REV") if usb else \
         ("usb-save", "NACRE_USB_SAVE_REV") if save else \
-        ("hw-report", "NACRE_REPORT_REV") if report else ("bench", "NACRE_BENCH_REV")
+        ("hw-report", "NACRE_REPORT_REV") if report else ("full", "NACRE_FULL_REV") if full else ("bench", "NACRE_BENCH_REV")
     environment = dict(os.environ, **{variable: short})
     # Options in the shell are not this stick's.
     environment.pop("NACRE_BOOT_OPTIONS", None)
     if nvme:
         feature = ",".join(read_only_features([feature]))
-        environment = read_only_environment(environment)
+        environment = read_only_environment(environment, keep=(variable,))
+    if full:
+        environment = read_only_environment(os.environ)
     if usb or save:
         # A test's build, which takes the report not to fit.
         environment.pop("NACRE_TEST_USB_REPORT_SHORT", None)
@@ -428,18 +458,25 @@ def main():
                 sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
 
     matrix = load_matrix()
+    if full:
+        with open(kernel, "rb") as f:
+            try:
+                check_full_image(f.read(), matrix)
+            except Refused as why:
+                sys.exit(f"{kernel}: {why}; not a stick for the owner's PC")
     if usb:
         check_usb_read_only(kernel, matrix)
     if save:
         check_usb_save(kernel, matrix)
-    folder = f"{kind}-{short}" if report or nvme or usb or save or write else short
+    folder = f"{kind}-{short}" if report or nvme or usb or save or write or full else short
     boot = os.path.join(OUT, folder, "EFI", "BOOT")
     os.makedirs(boot, exist_ok=True)
-    image = os.path.join(OUT, f"nacre-{kind if report or nvme or usb or save or write else 'bench'}-{short}.img")
+    image = os.path.join(OUT, f"nacre-{kind if report or nvme or usb or save or write or full else 'bench'}-{short}.img")
     # First: it refuses a kernel that must not be on this stick, and then none
     # is left to copy to one.
-    # `may_write` only for the one kernel `check_usb_save` has passed.
-    matrix.make_stick(kernel, image, may_write=save)
+    # `may_write` only for the one kernel `check_usb_save` has passed, and
+    # `may_nvme` only for one `check_write_image` has.
+    matrix.make_stick(kernel, image, may_write=save, may_nvme=write)
     shutil.copy(kernel, os.path.join(boot, "BOOTX64.EFI"))
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
     if usb:

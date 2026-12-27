@@ -1,5 +1,5 @@
 //! One virtio-blk function (`docs/virtio-blk.md`). The test kernel's image
-//! table is full at `boot::MAX_IMAGES`, 17. The kernel built with the
+//! table holds 17 of the `boot::MAX_IMAGES`, 18. The kernel built with the
 //! `block` feature carries this program and `store`, and the root task starts them.
 //!
 //! Regions `PCI_INFO` can name are checked before `PCI_CLAIM`. A missing

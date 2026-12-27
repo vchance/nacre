@@ -8,19 +8,6 @@ license = "Apache-2.0"
 # Start the interactive shell on the serial port instead of the test programs
 # (docs/terminal.md): `cargo arm-shell` or `cargo x86-shell`.
 shell = []
-# The shell with a disk under it (docs/design-shell-files.md): the `shell`
-# kernel with the virtio-blk driver, the storage manager and the file service,
-# and the shell as the file service's client. x86-64 only. It carries no NVMe
-# driver, so it cannot touch the drive of a PC.
-shell-files = ["shell"]
-# `shell-files` with a network (docs/design-shell-net.md): the virtio-net driver
-# and the network service, supervised by a second copy of the root task's
-# program. x86-64 only.
-shell-net = ["shell-files"]
-# Test only (docs/design-net-supervisor.md section 7): `shell-net` whose `net`
-# and `vnet` fault when a reserved name is looked up. Never with a build that
-# writes a drive.
-shell-net-crash = ["shell-net"]
 # Embed `xhci` alone and let the root task claim a USB controller and list its
 # devices (docs/design-usb.md stage U4; matrix lines `x86-usb-list*`). x86-64
 # only. Not combined with `shell`, `scale`, `block`, `net`, `net-service`,
@@ -36,16 +23,29 @@ usb-restart-test = ["usb"]
 # `USBREPORT-<rev>.TXT` at the next boot, as `nvme-report` does. Never with
 # `usb-write` or `usb-restart-test`. x86-64 only.
 usb-report = ["usb"]
-# One kernel for the shell, the files, the network and a USB keyboard
-# (docs/design-one-kernel.md): `shell-net` with both network drivers, `xhci`,
-# `usbkbd` and a second supervisor for them, and the boot options as an image,
-# of which `usb=off` and `usb-keyboard=N` alone are read. x86-64 only. No
-# stick is served yet. It carries no NVMe driver and nothing that writes a
-# stick.
-full = ["shell-net"]
-# Test only: `full` whose `net` and `vnet` fault as in `shell-net-crash` and
-# whose USB programs fault when keys ask. Never in a kernel that is used.
-full-crash = ["full", "shell-net-crash"]
+# The kernel that is used (docs/design-one-kernel.md): the shell, the files on
+# a disk, the network and a USB keyboard. The virtio-blk and NVMe drivers, the
+# storage manager and the file service, `vnet` and `igb` under the network
+# service, `xhci`, `usbkbd` and a second supervisor for them, and the boot
+# options as an image. x86-64 only; `cargo x86-full`. A stick's files are
+# listed and copied from; nothing writes one. Its disk is virtio-blk's, or,
+# where there is none, an NVMe drive, which this build's driver cannot write
+# (section 11).
+full = ["shell"]
+# `full` whose `nvme` driver can write (docs/design-nvme.md section 16): the
+# same gate as `nvme-write`, fixed at build time from NACRE_NVME_SERIAL, _NSID,
+# _BLOCK, _FIRST and _COUNT. Not with anything `nvme-write` may not be beside,
+# nor with a test that faults. No stick is made of it (scripts/laptop-stick.py).
+full-nvme-write = ["full"]
+# Test only: `full-nvme-write` whose programs end the disk's driver at marked
+# blocks and have the other hooks of the USB crash test. Its build refuses a
+# serial that is not QEMU's test drive's: never a stick for a real drive.
+full-nvme-crash = ["full-nvme-write"]
+# Test only (docs/design-net-supervisor.md section 7): `full` whose `net` and
+# `vnet` fault when a reserved name is looked up and whose USB programs fault
+# when keys ask. Never in a kernel that is used, nor in a build that writes a
+# drive.
+full-crash = ["full"]
 # Test only: clears the BAR of QEMU's root ports (`1b36:000c`), which the rule
 # of ports that share a device refuses (docs/design-shared-ports.md 7.3; matrix
 # lines `x86-ports*`). Nothing else is written, and no real port has those IDs.
@@ -91,7 +91,7 @@ net-dhcp = ["net-service"]
 # `net-service` with the TCP checks (docs/design-network.md stage N5; matrix
 # line `x86-net-tcp-q35`): a marker image `tcp` makes the test client run them.
 net-tcp = ["net-service"]
-# A network kernel (`net-service` and those on it, or `shell-net`) with `igb`,
+# A network kernel (`net-service` and those on it) with `igb`,
 # the driver for Intel's I210 and the 82576, in place of `vnet`
 # (docs/design-laptop-network.md stage L2; matrix lines `x86-igb-*`). x86-64
 # only.
