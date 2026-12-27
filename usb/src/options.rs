@@ -2,7 +2,13 @@
 //! the other options are: words split by blanks, `#` starts a comment. The
 //! other words are not this module's.
 //!
-//! `nvme=off`: the `full` kernel claims no NVMe drive. `usb=off`: no controller is taken. `usb-keyboard=<port path>`: the one port
+//! `nvme=off`: the `full` kernel claims no NVMe drive, and so does any other
+//! word that begins with `nvme`, in any case, but `nvme=on`: whoever wrote
+//! one meant something about the drive. A UTF-8 byte order mark at the start
+//! is skipped. `nacre-options=` words are the kernel's own
+//! (`iommu::config::root_text`): what became of the file.
+//!
+//! `usb=off`: no controller is taken. `usb-keyboard=<port path>`: the one port
 //! whose keyboard may type: a controller's port, `2`, or a port of a hub,
 //! `2.1`. The path is the whole of it: `2` names what is plugged into the
 //! computer there, never a keyboard behind a hub on it. **What cannot be
@@ -13,6 +19,7 @@
 //! `usb-net=<port path>`: the one port whose network adapter is served, by the
 //! same rule.
 
+use crate::words::{KERNEL, ROOT, is_in};
 use crate::bind::PortPath;
 
 /// Why `usb-keyboard=` names no port.
@@ -48,6 +55,13 @@ pub struct Options {
     /// `nvme=off`: not USB's, and here because the root task reads the
     /// options with this.
     pub nvme_off: bool,
+    /// The kernel did not open the file: Secure Boot is on, or unknown.
+    pub not_opened: bool,
+    /// The file was cut short, or could not be read.
+    pub cut: bool,
+    /// A word that nothing reads: a typing mistake, or a file in another
+    /// encoding.
+    pub unknown: bool,
     /// The port path `usb-keyboard=` names, if any.
     pub keyboard: Result<Option<PortPath>, Refused>,
     /// The port path `usb-net=` names, if any.
@@ -71,20 +85,30 @@ pub fn parse(text: &[u8]) -> Options {
     let mut options = Options {
         off: false,
         nvme_off: false,
+        not_opened: false,
+        cut: false,
+        unknown: false,
         keyboard: Ok(None),
         net: Ok(None),
     };
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
     for line in text.split(|&b| b == b'\n' || b == b'\r') {
         let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
         for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
             if word == b"usb=off" {
                 options.off = true;
-            } else if word == b"nvme=off" {
-                options.nvme_off = true;
+            } else if word.get(..4).is_some_and(|start| start.eq_ignore_ascii_case(b"nvme")) {
+                options.nvme_off |= word != b"nvme=on";
             } else if let Some(value) = word.strip_prefix(b"usb-keyboard=") {
                 options.keyboard = named(options.keyboard, value, Refused::NotAPath, Refused::Twice);
             } else if let Some(value) = word.strip_prefix(b"usb-net=") {
                 options.net = named(options.net, value, Refused::NetNotAPath, Refused::NetTwice);
+            } else if word == b"nacre-options=secure-boot" {
+                options.not_opened = true;
+            } else if word == b"nacre-options=cut" || word == b"nacre-options=unread" {
+                options.cut = true;
+            } else if !word.is_empty() && !is_in(word, KERNEL) && !is_in(word, ROOT) {
+                options.unknown = true;
             }
         }
     }

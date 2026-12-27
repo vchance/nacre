@@ -682,7 +682,15 @@ cannot tell them apart and the others are left alone.
 
 **`nvme=off`** in the boot options (`EFI/BOOT/NACRE.CFG`): no NVMe drive is
 claimed or driven, and there are no files unless a virtio-blk disk is there. It
-is read by the root task, as `usb=off` is, and by no other kernel's.
+is read by the root task, as `usb=off` is, and by no other kernel's. So does any other word
+beginning with `nvme`, in any case, but `nvme=on`; a byte order mark hides no
+word; and `nvme=off` compiled into the image holds whatever the file says
+(`laptop-stick.py --full --nvme-off`), with Secure Boot on or off. The root task
+is given the file's words with a word for a file that was not opened
+(`nacre-options=secure-boot`), cut or unread (`iommu::config::root_text`; no
+change of the ABI). Where the drive is used although such a word, or one nothing
+reads, is there, the shell says so at its start, and it says which disk its files
+are on and whether they are read-only.
 
 **Two builds.**
 
@@ -760,7 +768,9 @@ beside the shell are as before.
 | `x86-full-nvme-blank-ro` | A blank pool-type partition under `full`: unchanged |
 | `x86-full-nvme-serial` | Another serial number: unchanged |
 | `x86-full-nvme-none` | No drive |
-| `x86-full-nvme-off` | `nvme=off` with a blank pool that the kernel would format: never claimed, unchanged |
+| `x86-full-nvme-off` | `nvme=off`, after a byte order mark and in capitals, with a blank pool that the kernel would format: never claimed, unchanged |
+| `x86-full-nvme-built-in` | `nvme=off` compiled in and an options file without it: the same |
+| `x86-full-nvme-typo` | `nmve=off`: the drive is used, and the shell says the word was not understood |
 
 In the boots with no files, `files` and `write` say so, `ping` answers and
 `stick` lists the stick.

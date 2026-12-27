@@ -6,6 +6,7 @@ features and environment, and which kernel image they accept
 
 Usage: scripts/test-write-stick.py
 """
+import tempfile
 import importlib.util
 import os
 import sys
@@ -184,6 +185,51 @@ class Build(unittest.TestCase):
                       good + b"NACRE.RPT", good + matrix.USB_HOOKS_MARK, good + matrix.CRASH_MARKS[0]):
             with self.assertRaises(stick.Refused):
                 stick.check_full_image(image, matrix)
+
+    def test_no_stick_takes_a_variable_that_compiles(self):
+        for name in ("CARGO_TARGET_X86_64_UNKNOWN_UEFI_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_PROFILE_RELEASE_LTO",
+                     "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS"):
+            dirty = {name: "x", "PATH": "/bin"}
+            self.assertEqual(stick.read_only_environment(dirty), {"PATH": "/bin"}, name)
+            self.assertNotIn(name, stick.write_environment(dirty, self.window), name)
+
+    def test_a_cargo_config_that_changes_the_build_is_refused(self):
+        with tempfile.TemporaryDirectory() as top:
+            source, home = os.path.join(top, "a", "source"), os.path.join(top, "home")
+            for folder in (os.path.join(source, ".cargo"), home):
+                os.makedirs(folder)
+
+            def config(folder, text):
+                with open(os.path.join(folder, "config.toml"), "w") as f:
+                    f.write(text)
+
+            environment = {"CARGO_HOME": home}
+            repository = '[target.aarch64-unknown-none-softfloat]\nrustflags = ["-Cx"]\n[alias]\nx = "run"\n'
+            config(os.path.join(source, ".cargo"), repository)
+            config(home, "[profile.dev]\ndebug = true\n")
+            stick.check_cargo_config(source, environment)
+            for text in ('[build]\nrustflags = ["--cfg", "x"]\n', '[build]\nrustc-wrapper = "w"\n',
+                         '[target.x86_64-unknown-uefi]\nrustflags = []\n',
+                         "[target.'cfg(all())']\nrustflags = []\n", '[env]\nNACRE_BOOT_OPTIONS = "x"\n',
+                         "[profile.release]\nlto = false\n", "not toml ["):
+                config(home, text)
+                with self.assertRaises(stick.Refused, msg=text):
+                    stick.check_cargo_config(source, environment)
+            # An ancestor of the source's counts too.
+            config(home, "")
+            os.makedirs(os.path.join(top, "a", ".cargo"))
+            config(os.path.join(top, "a", ".cargo"), '[build]\nrustflags = []\n')
+            with self.assertRaises(stick.Refused):
+                stick.check_cargo_config(source, environment)
+
+    def test_nvme_off_is_in_the_image_exactly_when_asked_for(self):
+        matrix = stick.load_matrix()
+        plain = b"\0".join((b"junk", stick.READ_ONLY_MARK, b"nacre-gate: none;", b"more"))
+        off = plain + stick.NVME_OFF_OPTIONS.encode()
+        stick.check_full_image(off, matrix, True)
+        for image, asked in ((plain, True), (off, False)):
+            with self.assertRaises(stick.Refused):
+                stick.check_full_image(image, matrix, asked)
 
     def test_the_features_are_one_build_or_the_other(self):
         self.assertEqual(stick.write_features(False), ["nvme-write"])

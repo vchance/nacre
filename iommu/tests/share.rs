@@ -1474,3 +1474,33 @@ fn nvme_off_is_a_word_of_the_root_tasks() {
     assert_eq!((config.ignored, config.usb_words), (0, 2));
     assert!(config.shared_groups());
 }
+
+#[test]
+fn the_root_tasks_text_keeps_the_images_nvme_off_and_says_what_became_of_the_file() {
+    use iommu::config::{File, asks_nvme_off, root_text};
+    for asks in [&b"nvme=off"[..], b"\xef\xbb\xbfnvme=off", b"usb=off NVMe=Off", b"nvme", b"nvme=of # x"] {
+        assert!(asks_nvme_off(asks), "{asks:?}");
+    }
+    for not in [&b""[..], b"nvme=on", b"# nvme=off", b"no-nvme=off"] {
+        assert!(!asks_nvme_off(not), "{not:?}");
+    }
+    let mut out = [0; 128];
+    let n = root_text(b"usb-keyboard=2 # ", b"nvme=off", File::default(), &mut out);
+    assert_eq!(&out[..n], b"usb-keyboard=2 # \nnvme=off");
+    let file = File { not_opened: true, cut: false, unread: false };
+    let n = root_text(b"", b"", file, &mut out);
+    assert_eq!(&out[..n], b"\nnacre-options=secure-boot");
+    let file = File { not_opened: false, cut: true, unread: true };
+    let n = root_text(b"a", b"", file, &mut out);
+    assert_eq!(&out[..n], b"a\nnacre-options=unread");
+    // A full buffer loses the text's end, never an addition.
+    let mut small = [0; 12];
+    let n = root_text(b"0123456789", b"nvme=off", File::default(), &mut small);
+    assert_eq!(&small[..n], b"012\nnvme=off");
+}
+
+#[test]
+fn a_byte_order_mark_hides_no_word() {
+    let config = Config::parse(b"\xef\xbb\xbfnvme=off usb=off");
+    assert_eq!((config.ignored, config.usb_words), (0, 2));
+}

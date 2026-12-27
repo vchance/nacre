@@ -61,6 +61,29 @@ pub fn bytes() -> &'static [u8] {
     unsafe { &(&*TEXT.get())[..length] }
 }
 
+/// [`bytes`] as the root task of `full` is given it: with the image's own
+/// `nvme=off` even where a file stands in its place, and a word for a file
+/// that was not opened, cut or unread (`iommu::config::root_text`). Called
+/// once, while one core runs.
+#[cfg(feature = "full")]
+pub fn root_bytes() -> &'static [u8] {
+    static GIVEN: RawCell<[u8; MOST + 128]> = RawCell::new([0; MOST + 128]);
+    // SAFETY: written only by `collect`, before boot services ended.
+    let state = unsafe { &*STATE.get() };
+    let file = iommu::config::File {
+        not_opened: !state.allows_unsigned(),
+        cut: CUT.load(Relaxed),
+        unread: UNREAD.load(Relaxed),
+    };
+    // SAFETY: the caller is the one that starts the root task, once, before
+    // any program runs; nothing else touches `GIVEN`.
+    unsafe {
+        let given = &mut *GIVEN.get();
+        let length = iommu::config::root_text(bytes(), built_in(), file, given);
+        &given[..length]
+    }
+}
+
 /// The text compiled into the image, whether or not a file stands in its place.
 pub fn built_in() -> &'static [u8] {
     BUILT_IN.as_bytes()
