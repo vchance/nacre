@@ -907,7 +907,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbnet", "options"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbnet", "options"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
@@ -1124,6 +1124,46 @@ fn choose_network_driver(boot: &Boot) -> Result<(), &'static str> {
     forget_images(boot, &[other])
 }
 
+/// Whether there is a virtio-blk function, one that may be driven or not.
+fn virtio_blk_there() -> bool {
+    let mut index = 0;
+    while let Ok(Some(function)) = user::pci_info(CONTROL_SLOT as u64, index, 0) {
+        let decided = nacre_blk::decide(function.vendor, function.device, function.quality);
+        if !matches!(decided, nacre_blk::BeforeClaim::Refuse(nacre_blk::Refuse::NotBlock)) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Where a kernel carries both disk drivers beside the shell (`full`), the one
+/// that is not to run is given up. virtio-blk's is kept where there is such a
+/// disk, whatever NVMe drive is beside it, and where there is no disk, so that
+/// its driver says so. NVMe's is kept where there is a drive it may claim and
+/// no virtio-blk.
+fn choose_disk_driver(boot: &Boot) -> Result<(), &'static str> {
+    if boot.image("block").is_empty() || boot.image("nvme").is_empty() {
+        return Ok(());
+    }
+    if virtio_blk_there() {
+        return forget_images(boot, &["nvme"]);
+    }
+    if nvme_there() {
+        println!("root: the disk is the NVMe drive");
+        return forget_images(boot, &["block"]);
+    }
+    let mut index = 0;
+    while let Ok(Some(function)) = user::pci_info(CONTROL_SLOT as u64, index, 0) {
+        if function.class == 0x01_0802 {
+            println!("root: there is an NVMe drive that is not confined by the IOMMU: it is not driven");
+            break;
+        }
+        index += 1;
+    }
+    forget_images(boot, &["nvme"])
+}
+
 /// The console and the shell; with a `shell-files` kernel the disk, the file
 /// service on it and the shell as its client, for as long as the shell runs. A
 /// disk that cannot be used leaves a shell without files.
@@ -1132,6 +1172,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     // one has nothing to hold (no device tree on a PC): nothing reads it.
     let _ = delete((abi::boot::IMAGE_SLOTS + boot.entries().count()) as u64);
     // Before the console starts: that is when this program's slots are fewest.
+    choose_disk_driver(boot)?;
     let adapter = adapter_port(boot);
     match adapter {
         // No card is claimed, so it stays as the firmware left it.
@@ -1202,7 +1243,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     // Both supervisors are this program's image.
     forget_images(boot, &["netroot"])?;
     let terminal = Cell::new(Some(Terminal { console, network, usb, stick }));
-    if !boot.image("block").is_empty()
+    if !(boot.image("block").is_empty() && boot.image("nvme").is_empty())
         && let Err(what) = virtio(boot, &terminal)
     {
         println!("root: the disk's file system stopped: {what}");
@@ -1431,6 +1472,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     // with any margin.
     let first = supervise_storage::start_driver(boot, nvme, driver_ep, function, None, 0, false, nacre_blk::driver::SERVE)
         .ok_or("the disk driver did not start")?;
+    let driving = first.domain;
     let mut driver = Some(first);
     if nvme {
         *asked = Some(driver_ep);
@@ -1461,8 +1503,22 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     // It says 1; that it ended instead, which it does when there is no table to
     // serve, is 2.
     user::domain_notify(store, partitions, 2).map_err(|_| "could not ask to be told of the storage manager's end")?;
+    // Beside the shell, the driver's own end is heard too: it ends at once on
+    // a drive it refuses, or where there is none, and the storage manager's
+    // call to it would be waited out, with no shell, for a minute and more.
+    let shell = terminal.get().is_some();
+    if shell {
+        user::domain_notify(driving, partitions, 4).map_err(|_| "could not ask to be told of the driver's end")?;
+    }
     let said = wait_until(partitions, 0, clock().saturating_add(2 * nacre_blk::DRIVER_CALL_WAIT_NS))
         .map_err(|_| "storage manager did not finish partition discovery")?;
+    if said & 4 != 0 {
+        // Nothing serves that endpoint now: nothing is asked of it, and what
+        // waits on it is ended.
+        *asked = None;
+        let _ = domain_end(store);
+        return Err("the disk driver ended");
+    }
     if said & 1 == 0 {
         return Err("the storage manager found nothing to serve");
     }
@@ -1471,7 +1527,6 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     let data_cap = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge the data partition")?;
     // With the shell for a client nothing is tested or updated on the way: the
     // first start only makes a pool on an empty partition.
-    let shell = terminal.get().is_some();
     let esp = if nvme || shell {
         None
     } else {

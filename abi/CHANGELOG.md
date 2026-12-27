@@ -7,6 +7,13 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## The boot information lists up to 18 images (2026-12-27)
+
+`boot::MAX_IMAGES` goes from 17 to 18: the `full` kernel carries the `nvme`
+driver beside `block` (`docs/design-one-kernel.md`). No call, argument, result
+or status changes, and `VERSION` stays 4.2. A program built for 17 refuses the
+information of a kernel that lists more (`user::boot::Boot::read`).
+
 ## 4.2 (2026-12-21): a domain's end as an event
 
 - `DOMAIN_NOTIFY` (65) `(domain, notification, bits)`: when the domain

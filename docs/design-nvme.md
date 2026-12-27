@@ -733,3 +733,12 @@ the driver's log says whether the DMA mark is confined or WEAKER.
 the stick runs is not noticed (the gate's numbers are constants, so the window
 cannot move; the table can). Fuzzing `gate::permit` with `cargo fuzz` was not
 done because entries are `pub(crate)`; the property test above takes its place.
+
+## 16. In `full`
+
+`docs/design-one-kernel.md` 11. The driver, its gate (5.2) and its checks are
+unchanged: `full` carries the build with no Write command, and
+`full-nvme-write` the one `nvme-write` carries, with the same five variables.
+The one addition to the program is a test hook, in `full-nvme-crash` alone: it
+ends before a write of a marked block.
+

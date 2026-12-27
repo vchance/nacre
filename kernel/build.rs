@@ -54,7 +54,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     let root = dir.parent().unwrap();
     // A separate target directory, so the outer build's lock is not needed.
     // The NVMe write build (docs/design-nvme.md section 5.2).
-    let write = env::var_os("CARGO_FEATURE_NVME_WRITE").is_some();
+    // `full-nvme-write` is `full` with the same driver; `full` alone has the
+    // one that cannot write.
+    let write = env::var_os("CARGO_FEATURE_NVME_WRITE").is_some() || env::var_os("CARGO_FEATURE_FULL_NVME_WRITE").is_some();
     let zero = env::var_os("CARGO_FEATURE_NVME_ZERO").is_some();
     for name in ["SERIAL", "NSID", "BLOCK", "FIRST", "COUNT"] {
         println!("cargo:rerun-if-env-changed=NACRE_NVME_{name}");
@@ -66,6 +68,15 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         assert!(
             serial.starts_with("NACRE-QEMU-"),
             "nvme-restart-test is for QEMU's test drive (serial NACRE-QEMU-...), not for {serial:?}"
+        );
+    }
+    // And the `full` kernel that ends its NVMe driver: its programs have test
+    // hooks, and it may write.
+    if env::var_os("CARGO_FEATURE_FULL_NVME_CRASH").is_some() {
+        let serial = env::var("NACRE_NVME_SERIAL").unwrap_or_default();
+        assert!(
+            serial.starts_with("NACRE-QEMU-"),
+            "full-nvme-crash is for QEMU's test drive (serial NACRE-QEMU-...), not for {serial:?}"
         );
     }
     // The zeroing stick's driver includes the write build's; the serving
@@ -86,7 +97,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         features.extend(["--features", "net-crash-test"]);
     }
     // The test kernel whose USB programs hang when asked: in no other build.
-    if env::var_os("CARGO_FEATURE_USB_RESTART_TEST").is_some() || env::var_os("CARGO_FEATURE_FULL_CRASH").is_some() {
+    if ["USB_RESTART_TEST", "FULL_CRASH", "FULL_NVME_CRASH"].iter().any(|name| env::var_os(format!("CARGO_FEATURE_{name}")).is_some()) {
         features.extend(["--features", "usb-crash-test"]);
     }
     // The look at an ordinary stick (docs/design-usb.md 10.5).
