@@ -354,6 +354,15 @@ fn a_listed_name_of_a_stick_is_ascii_and_can_be_told_apart() {
     let untypable = said(b"CAF\xE9~1", Some("cafe"), true, true, Short::Untypable, 0);
     assert_eq!(untypable, "  cafe/ [the short name cannot be typed]\n");
 
+    // As typed it does not fit a command line, and the short name cannot be
+    // typed either.
+    for (count, note) in [(42, ""), (43, " [the short name cannot be typed]")] {
+        let long = "\u{e9}".repeat(count);
+        let mut got = String::new();
+        print_listed(&mut got, b"\xE9~1", Some(&long), false, 7, false, Short::Untypable, 0).unwrap();
+        assert_eq!(got, format!("  {}{note}  7 bytes\n", "\\u{e9}".repeat(count)));
+    }
+
     // Too long for a line, by itself or after its folder's path.
     let long = "n".repeat(200);
     assert_eq!(line(b"NNNNNN~1", Some(&long), true, false), format!("  {long}/ [NNNNNN~1]\n"));
