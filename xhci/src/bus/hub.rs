@@ -190,6 +190,8 @@ pub(super) struct HubState {
     tt: [Option<TtClear>; TT_CLEARS],
     /// `CLEAR_TT_BUFFER` was refused or not answered: it is not sent again.
     tt_off: bool,
+    /// The last request was one: the next is the ports', if they want one.
+    tt_sent: bool,
     quiet_until: u64,
     reports_from: u64,
     reports: u16,
@@ -230,6 +232,7 @@ impl HubState {
             queued: false,
             tt: [None; TT_CLEARS],
             tt_off: false,
+            tt_sent: false,
             quiet_until: 0,
             reports_from: 0,
             reports: 0,
@@ -628,14 +631,30 @@ impl Bus<'_> {
         }
     }
 
-    /// The request a running hub is sent next.
+    /// The request a running hub is sent next. A buffer to clear goes before
+    /// the ports' work, since an endpoint's recovery waits for it, but takes
+    /// every other turn at most: devices that keep failing do not hold up the
+    /// ports of their hub.
     fn running(hub: &mut HubState, now: u64) -> Option<(Op, Setup)> {
-        let port = hub.servicing;
-        // First: an endpoint's recovery waits for it.
-        if let Some(clear) = hub.tt.iter().flatten().next() {
-            // One translator for all ports (`MTT` 0): `wIndex` 1.
-            return Some((Op::ClearTt(clear.value), hub::clear_tt_buffer(clear.value, 1)));
+        // One translator for all ports (`MTT` 0): `wIndex` 1.
+        let clear = hub
+            .tt
+            .iter()
+            .flatten()
+            .next()
+            .map(|c| (Op::ClearTt(c.value), hub::clear_tt_buffer(c.value, 1)));
+        if !hub.tt_sent && clear.is_some() {
+            hub.tt_sent = true;
+            return clear;
         }
+        let port = Self::port_work(hub, now);
+        hub.tt_sent = port.is_none() && clear.is_some();
+        port.or(clear)
+    }
+
+    /// The next request for the hub's ports or itself.
+    fn port_work(hub: &mut HubState, now: u64) -> Option<(Op, Setup)> {
+        let port = hub.servicing;
         if let Some(at) = hub.clears.iter().position(|&f| f != 0) {
             let selector = core::mem::take(&mut hub.clears[at]);
             return Some((

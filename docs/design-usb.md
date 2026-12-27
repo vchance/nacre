@@ -130,11 +130,12 @@ So nothing that firmware left in the controller can reach memory. This is the or
   counts.
 - **`CLEAR_TT_BUFFER`** (`USB2` 11.17.5, 11.24.2.3): a control or bulk transaction of a low- or full-speed device
   behind a high-speed hub that did not end in a handshake stays in the hub's translator. So after a transfer
-  error (not a stall, which is a handshake), and after a Stop Endpoint that took a transfer back, the hub is asked
-  to clear it, by the device's address from its output slot context and `wIndex` 1; twice for endpoint 0, once a
+  error, a stall of a bulk endpoint (part of halt processing; one not needed does nothing) and a Stop Endpoint that
+  took a transfer back, the hub is asked to clear it, by the device's address from its output slot context and `wIndex` 1; twice for endpoint 0, once a
   direction. The endpoint's recovery commands wait for the answer. It costs 500 ms at most: one not sent in that
   time is dropped, and a hub that refuses or does not answer is not asked again until it is started anew, with
-  nothing counted against it. Four wait at once; a fifth is not asked for.
+  nothing counted against it. Four wait at once; a fifth is not asked for. They go before the ports' requests but
+  take every other turn at most.
 - **Removal** of a hub takes everything below it, each request answered once, nothing counted against the
   places below.
 
@@ -818,7 +819,7 @@ One endpoint, one direction. `netroot` calls, `usbroot` receives. Neither waits 
 | `READY` | The session's `usbnet` has started: `Stick::ready(now)`. The record is clean only after the healthy time (60 s) |
 | `COUNT` | It ended: one failure ("What counts") |
 | `FREE` | It ended and is not counted |
-| `LEAVE` | The network is given up for the boot (no instance number of `net` is left; restarts used up only set the connection aside, `docs/design-one-kernel.md` 10.3): `UNBIND`, and offer nothing more |
+| `LEAVE` | The network is given up for the boot (no instance number of `net` is left; restarts used up set the connection aside the first two times, and give up for the boot the third, `docs/design-one-kernel.md` 10.3): `UNBIND`, and offer nothing more |
 
 | `usbroot` answers | |
 |---|---|

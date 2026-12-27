@@ -7629,6 +7629,8 @@ def usbnet_off(boot, run):
         b.until(r"usbnet: refused an ATTACH: the boot options ask it to refuse$")
         b.again(r"root: net given up")
         b.idle()
+        if (refused := b.count(r"usbnet: refused an ATTACH: the boot options ask it to refuse")) != GIVES_UP_AT:
+            raise OSError(f"net was given up on after {refused} failures, not {GIVES_UP_AT}")
         if b.count(USBNET_OFF) or b.count(r"turned off"):
             raise OSError("a port was turned off for `net`'s end")
         b.answered("ping 10.0.2.2", ["the network is gone"])

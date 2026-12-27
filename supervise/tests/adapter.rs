@@ -684,6 +684,40 @@ fn a_port_turned_off_for_dma_faults_says_so_until_a_failure_turns_it_off() {
 }
 
 #[test]
+fn the_third_time_net_is_given_up_is_for_the_boot() {
+    let mut limits = Limits::new();
+    assert_eq!(NET_LIMITS, 3);
+    assert_eq!([limits.reached(), limits.reached()], [true, true]);
+    assert_eq!([limits.reached(), limits.reached()], [false, false]);
+}
+
+#[test]
+fn nothing_is_shelved_where_usbnet_is_gone_or_usbroot_is() {
+    // `usbnet` ended just before: nothing is held, so whoever counts it does so
+    // here and not at the end of a connection.
+    let (mut a, mut root) = up();
+    a.ended(false, true, 3 * S);
+    a.shelve();
+    assert!(!a.shelved() && !a.over());
+    assert_eq!(run(&mut a, &mut root, 3 * S), []);
+    // `usbroot` ended: no connection is heard of again.
+    let (mut a, mut root) = up();
+    root.ended = true;
+    run(&mut a, &mut root, 3 * S);
+    assert!(!a.over());
+    a.shelve();
+    assert!(a.over() && !a.shelved());
+    assert_eq!(run(&mut a, &mut root, 4 * S).first(), Some(&Do::Stop));
+    // And where it ends with a session held.
+    let (mut a, mut root) = up();
+    a.shelve();
+    run(&mut a, &mut root, 3 * S);
+    root.ended = true;
+    run(&mut a, &mut root, 4 * S);
+    assert!(a.over() && !a.shelved());
+}
+
+#[test]
 fn a_shelved_session_is_held_until_its_connection_ends() {
     let mut both = Both::new();
     assert_eq!(both.run(0), [Do::Start]);

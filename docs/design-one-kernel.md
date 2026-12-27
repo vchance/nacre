@@ -585,16 +585,23 @@ What it costs, and what remains possible:
 - The order is by what was bound, not by who is hostile: a fault made while no session of the faulting device is
   bound is charged to the others.
 
-**`net` given up is given up for the adapter's connection, not for the boot.** A `usbnet` that answers `ATTACH`
-wrongly ends `net` just as a fault of `net`'s own does, and `netroot` cannot tell which it saw: `net`'s word is
-not evidence against the adapter, or a wrong `net` could get a healthy one's port turned off. So nothing is
-turned off and nothing counted against the port. When `net`'s restarts run out, `netroot` ends `usbnet`, keeps the
-session and starts nothing on it; `net`'s clients are answered that the network is gone. The session ends when the
-adapter leaves its port (or with `xhci`), and `net` starts again, with its limits, on the next: the same adapter
-plugged in again, or another. A wrong `net` then costs one round of restarts a connection, and a wrong `usbnet` its
-own connection. A card is chosen before the console starts (10.3) and is no way back.
+**`net` given up is given up for the adapter's connection, twice; the third time for the boot.** A `usbnet` that
+answers `ATTACH` wrongly ends `net` just as a fault of `net`'s own does, and `netroot` cannot tell which it saw:
+`net`'s word is not evidence against the adapter, or a wrong `net` could get a healthy one's port turned off. So
+nothing is turned off and nothing counted against the port. When `net`'s restarts run out (5 in 10 minutes: the 6th
+failure), `netroot` ends `usbnet`, keeps the session and starts nothing on it; `net`'s clients are answered that the
+network is gone. The session ends when the adapter leaves its port (or with `xhci`), and `net` starts again, with
+its restarts anew, on the next: the same adapter plugged in again, or another.
 
-`netroot` still says `LEAVE`, and ends, when `net` has no instance number left.
+The third time in a boot that they run out, the network is given up until the next boot (`LEAVE`, as with a card
+whose `net` is given up), so an adapter that ends `net` and connects again has at most 18 starts of it from this.
+A card is chosen before the console starts (10.3) and is no way back.
+
+What is left of "until the connection ends": a reset of the device on the same connection ends the session too (and
+counts against the port, as ever), and where `usbnet` is already gone when the restarts run out there is nothing to
+hold, and `net` starts anew on the next session at once. Either is one of the three. With `usbroot` gone no further
+connection is heard of: the log says so and nothing is tried. `netroot` also says `LEAVE`, and ends, when `net` has
+no instance number left.
 
 ### 10.4 Room
 

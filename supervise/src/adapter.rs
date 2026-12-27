@@ -187,6 +187,30 @@ pub fn blame(ended: bool, current: bool, net_ended: Option<u64>, spoke: bool) ->
     }
 }
 
+/// How often in a boot `net` may use up its restarts on an adapter. Before the
+/// last, the adapter's connection is set aside ([`Adapter::shelve`]); the last
+/// gives the network up for the boot. So an adapter that ends `net` and
+/// connects again cannot have it started without end.
+pub const NET_LIMITS: u32 = 3;
+
+/// How often it has.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Limits(u32);
+
+impl Limits {
+    /// Never yet.
+    pub const fn new() -> Self {
+        Limits(0)
+    }
+
+    /// `net` has used up its restarts. `true`: the connection is to be set
+    /// aside; `false`: the network is given up for the boot.
+    pub fn reached(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 < NET_LIMITS
+    }
+}
+
 /// The state of it.
 #[derive(Clone, Copy, Debug)]
 pub struct Adapter {
@@ -456,6 +480,11 @@ impl Adapter {
     /// `ATTACH` wrongly ends `net` as `net`'s own fault would), so neither is
     /// left with more than this connection's end.
     pub fn shelve(&mut self) {
+        // With `usbroot` gone no other connection will ever be heard of.
+        if !self.link {
+            self.end_for_good();
+            return;
+        }
         if self.driver == Driver::None {
             return;
         }
@@ -465,6 +494,11 @@ impl Adapter {
         self.ready_at = None;
         self.net_up = false;
         self.join = false;
+    }
+
+    /// There is no adapter from here to the next boot.
+    pub fn over(&self) -> bool {
+        self.over
     }
 
     /// The session [`Adapter::shelve`] held is still there.

@@ -602,7 +602,9 @@ impl Bus<'_> {
             code::STOPPED_SHORT => partial(residual.min(run.asked)),
             code::STOPPED_NO_LENGTH => {}
             error => {
-                if error != code::STALL && self.bulk(device, n) {
+                // A stall too: clearing is part of the processing of a halt
+                // (`USB2` 11.17.5), and one not needed does nothing.
+                if self.bulk(device, n) {
                     self.clear_translator(hw, device, dci);
                 }
                 // A stall, a babble and the two bus errors halt the endpoint
