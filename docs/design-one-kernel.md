@@ -156,10 +156,12 @@ shell. `usbread` touches it only through `user::guarded`.
 | `stick [folder]` | The names in a folder of the stick, with sizes |
 | `copy <file on the stick> <file>` | Copies it into Nacre's files. A file of that name is replaced, whole |
 
-The shell splits a command at blanks (`console/src/shell.rs:114`). So a file or folder
-whose name holds a space is listed, and cannot be given to `stick` or `copy` until stage 5
-decides on quotes. The interface itself carries a path as bytes with a length and never
-splits at a space.
+The shell splits a command at blanks. **A name with a blank goes in double quotes**
+(`stick "my dir"`, `copy "MY NOTES.TXT" notes`): a `"` that begins a word, to the next `"` that
+ends one, with a blank between them, around the whole path. Quotes with no blank between them are
+part of the name, as before, so no line that meant something means something else. The same for
+`files`, `show`, `remove` and the file `fetch` makes. **Not for `write`**, whose path ends at its
+first blank: `write "a b" text` already writes the file `"a`, and would change its meaning.
 
 **No half file under the final name.** `copy` uses `Incoming`, which `fetch` has
 (`user/src/bin/shell/storage.rs:205-292`): the bytes go to `.incoming-<name>`, 512 KiB
@@ -191,7 +193,7 @@ reading only:
 | What | Limit | Where from |
 |---|---|---|
 | File system | One FAT32 volume on the stick, not an EFI system partition | `Volume::open`, `fat/src/volume.rs:45`. Unchanged: a stick made from `laptop-stick.py`'s image is refused |
-| Names | 8.3. Bytes that are not ASCII are shown as `\xNN` and cannot be typed, so such a file cannot be copied. A name with a space can be listed, and not given to `copy` before stage 5 decides on quotes | Decision 6 |
+| Names | 8.3. Bytes that are not ASCII are shown as `\xNN` and cannot be typed, so such a file cannot be copied. A name with a space goes in quotes (3.3) | Decision 6 |
 | Depth | 16 | `fat/src/volume.rs:16` |
 | Entries of a folder | 65 536; listed a piece at a time | `fat/src/dir.rs:14` |
 | A file | 64 MiB; larger ones are listed and refused by `copy` | `fat/src/volume.rs:14`; bounds the chain's list to 512 KiB |
@@ -456,6 +458,13 @@ say, with these differences and choices:
 
 So `usbroot` holds 31 at the most. No place is left for a second stick or a third program.
 
+**Built in stage 5: `copy`** (`user/src/bin/shell/stick.rs`), by 3.3 and its table, with
+`fetch`'s `Incoming`. The stick's file is found before anything is made on the disk. How far it
+is, is said every 2 s. In `full-crash` a file named `END.RD`, `END.DSK` or `END.HC` has
+`usbread`, its `usbdisk` or `xhci` ended a megabyte into the copy, and bytes that begin with
+`END.FS!` end the file service when they are written: in the boot, not by a seed. A file over
+64 MiB is met by an entry that says so.
+
 `shell-usb` goes in stage 3, when `full` passes its boots. The first run on the laptop comes after
 stage 4 and is the owner's to start: it reads the stick, touches no drive, and holds the Wi-Fi
 function off as the run of 10.6 did.
@@ -476,7 +485,106 @@ the programs `full` carries, none runs on once the console is taken from it.
 - Write a stick, in any way. Reports stay in their own kernels.
 - NVMe, so no files on the laptop.
 - exFAT, NTFS, FAT12 and FAT16; long names (until stage 6); more than one volume on a stick.
-- Two sticks at once, a second USB controller, hubs, USB network adapters.
+- Two sticks at once, a second USB controller. (Hubs are done, and a USB network adapter is section 10.)
 - Show a stick's file without copying it, copy a folder, or copy to a stick.
 - Tell a good file from a bad one: what is copied is whatever the stick said.
 - AArch64: it has no confined devices.
+
+## 10. A USB network adapter
+
+`full` carries `usbnet` (`docs/design-usb.md` 7.4, which also has what crosses between the two
+supervisors and what counts as a failure). This section is the rest. **No change of the kernel interface and no
+security rule made looser.**
+
+### 10.1 Who holds what
+
+The root task makes one endpoint for the two supervisors, gives each its half and deletes its own, so that either
+end of it going is seen: `netroot`'s calls are answered "gone" once `usbroot`, the only receiver, has ended. A
+`usbroot` that cannot be started after `netroot` runs leaves the link gone at once: no adapter for this boot.
+
+| Program | Gets for this | Rights | Does not get |
+|---|---|---|---|
+| `root` | The link endpoint, until both are started | All, then nothing | Anything of the adapter |
+| `usbroot` | The link endpoint; a bit in its argument that says there is a network | `RECEIVE` | Any capability of `netroot`'s; the `usbnet` image |
+| `netroot` | The link endpoint; the `usbnet` image in place of the card driver's; `vnet`'s service endpoint as now; no function and no BAR | Link: `SEND`, without `GRANT` (a reply may carry capabilities without it) | `BIND`, `UNBIND`, `PORT_OFF`; `usbroot`'s list |
+| `netroot`, while there is an adapter | From `HERE`: `xhci`'s endpoint with the session's badge; its doorbell | `SEND`, `GRANT`; `SIGNAL` | A receive on either |
+| `usbnet` | Those two; the service endpoint; a report endpoint; a signal of life; its budget | As `docs/design-usb.md` 7.4 | Any device, DMA space, console, files |
+
+`net` is unchanged: it holds its link to the service endpoint and cannot tell `usbnet` from `vnet`.
+
+### 10.2 When a part ends
+
+| Ends | What happens | Keyboard, stick |
+|---|---|---|
+| `usbnet` | `netroot` reaps it and reports it; `usbroot` unbinds and, after its back-off, offers a new session; at the limit the port is off. `net` stays, detached, and is told `REATTACH` to the next | Untouched |
+| `net` | As now: restarted by `netsup`'s policy, and attaches to the same `usbnet`, which saw the memory go and waits. With no adapter at that moment, it is started when there is one. Given up: `netroot` ends `usbnet`, says `LEAVE`, and ends | Untouched |
+| `xhci` | `usbroot` restarts it and names the port again. Its session and pools go with it, so `usbnet` ends or is ended. `netroot` is answered `NONE`, not counted; `net` stays; then `HERE`, `usbnet`, `REATTACH` | As today: started again |
+| `usbroot` itself, or gives USB up | `netroot`'s calls are answered "gone"; it asks no more. While `xhci` lives `usbnet` keeps working until it ends by itself; `netroot` probes `xhci` once a second, and when it is gone ends `usbnet` and has `net` say the link is down (`docs/design-usb.md` 7.4). No adapter for the rest of the boot, and `net` stays, detached | As today (2.3) |
+| `netroot` | `usbnet` and `net` run on and serve while the adapter is there; nothing restarts either. `usbroot` is not told: the session stays bound until the adapter leaves | Untouched |
+
+`net` with no adapter in all these rows serves its clients as after a lost driver.
+
+### 10.3 Images and the choice of network
+
+- `kernel/build.rs` adds `usbnet` to `full`. The root task gives its image to `netroot` alone, and names it among
+  those `start_shell` leaves out: the shell is given every image that is not named there.
+- **One network, chosen before the console starts**, as between the two card drivers: `usbnet`, `vnet` or `igb`,
+  and the other two images are forgotten.
+- **A failed first start** of the network ends it as today. Waiting for an adapter is not one: with no card there
+  is no function and no BAR to hand over, and `netroot` starts `usbnet` and then `net` when one comes.
+- **`usb-net=` wins for that boot.** The owner named a port. The card is not claimed, so it stays as the firmware
+  left it and switches off nothing in its group; the log says
+  `root: usb-net= names a port: the network card is not used`. No adapter there: no network until one is plugged
+  in. A card is never a fall-back for an adapter that fails or is pulled: the machine would move to another network
+  by itself, with another address.
+- The card is used, and the log says why, when `usb-net=` cannot be meant: it is not a port path or is given twice
+  and differs (the existing sentences), `usb=off` is given, or there is no USB controller that would be handed out.
+  The last is looked at before any claim. A claim that then fails leaves no network for this boot.
+- The root task reads `usb-net=` as it reads `usb=off` (section 6), since the choice is before the claim. So a line
+  on the boot volume chooses the network. Whoever can write that file already chooses which port types at the shell.
+
+I see no better rule. "The card while its link is up" needs both drivers started and `net` moved between two MACs,
+which ends every session.
+
+**Known limit: DMA faults are charged to every bound device.** A controller's driver that ends with DMA faults
+on the function is counted against each device a session was bound to, the keyboard, the stick and the adapter
+alike, since nothing says whose transfer faulted. So three such ends turn off all of their ports, healthy ones
+among them. Relaxing this would loosen a security rule and is the owner's to decide; it is kept.
+
+### 10.4 Room
+
+| What | With the adapter |
+|---|---|
+| Images (17 at most, `abi/src/lib.rs`) | **17: full.** The next program needs `MAX_IMAGES` raised |
+| Domains (16) | 15 with two programs of the shell's, by count: `usbnet` takes the card driver's place |
+| `xhci` sessions (3) | **3: full** (keyboard, stick, adapter) |
+| Root's places (32), fewest free | **1**, measured; as before. The link endpoint is one more only between `netroot`'s start and `usbroot`'s |
+| `usbroot`'s places (32), fewest free | **1**, measured, with an empty card reader, a keyboard and the adapter and then a card in the reader; 2 with a keyboard and a stick, 6 with the adapter and a keyboard. Nothing is left for a further program or capability |
+| `netroot`'s places (32), fewest free | 6, measured |
+| Pages | `netroot` 3 072, `xhci` 2 560, unchanged: `usbnet` in the card driver's 1 024 |
+| First stack, deepest use measured | `root` 7 480 of 16 384 bytes; `usbroot` 9 192 and `netroot` 5 624 of 65 536 |
+
+A create or derive that fails ends USB, the keyboard with it, so no place may be counted on that is not there.
+`usbroot` keeps `xhci`'s notification and not also a doorbell of its own, deriving one for the length of each
+call, and it answers the link with the reply object its drivers' reports already have.
+
+### 10.5 Boots
+
+On `full` and `full-crash`, x86, with QEMU's `usb-net` (ECM in its second configuration; NCM has host tests only,
+and its link cannot be taken down there). What is fetched is compared on the host; the card's capture is
+checked to be empty where it is not to be used.
+
+| Boot | Does |
+|---|---|
+| `x86-full-usbnet` | No card. DHCP, a fetch over the adapter; the host compares the file |
+| `x86-full-usbnet-card` | `usb-net=` and a virtio-net: the card is said to be unused, not claimed, and its capture is empty. A second boot without `usb-net=`: the card is used, the adapter is listed and not bound |
+| `x86-full-usbnet-pull` | Nothing plugged at boot: a network command says there is no adapter. Plugged in: it works. Pulled during a fetch: the fetch fails, `net` is not restarted; put back: rewired, a fetch works. Six pulls do not turn the port off. Put back with another MAC: the cascade, said |
+| `x86-full-usbnet-kill` | `full-crash`: `xhci`, `usbnet` and `net` each ended during a fetch, and the next fetch works; `usbnet` ended until the port is off, said, and the keyboard still types |
+| `x86-full-usbnet-hub` | The adapter behind a hub, named by its path, with the keyboard and a stick beside it: fetch, `stick`, typing; the hub pulled and put back |
+| `x86-full-usbnet-ends` | `full-crash`: `usbroot` ended: the network goes on; then `xhci` ended (F6): the link is said down, no adapter. In another boot `netroot` ended: keyboard and stick go on. In another `xhci` ended until USB is given up, one of them during a fetch |
+| `x86-full-usbnet-reader` | An empty card reader from the start, with the adapter: the network comes up. Then with keyboard and stick too, where `usbroot` has fewest places |
+| `x86-full-usbnet-lost` | `usbroot` held more than 5 s in the bind: the `HERE` is not received, the session is unbound, the next offer works |
+| `x86-full-usbnet-macs` | More than five changes of MAC in ten minutes: the network still works |
+| `x86-full-usbnet-off` | The port turned off, then a new connection: it works. Another boot with `net` given up: `LEAVE` is sent, keyboard and stick go on |
+| `x86-full-usbnet-seed` | No seeded generator: `net` ends at each start and is given up on for that; the port is not turned off |
+| `x86-full-usbnet-said` | `usb-net=` not a path, given twice and differing, or with `usb=off`: the card is used and the log says why |

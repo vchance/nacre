@@ -2,12 +2,12 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 37] = [
+const PROGRAMS: [&str; 38] = [
     "root", "lodger", "producer", "consumer", "spinner", "intruder", "heap", "fuzzer", "clock",
     "echo", "client", "threads", "serial", "console", "shell", "demo", "hog", "crash", "lazy",
     "stubborn", "scale", "random", "large", "files", "block", "store", "esp", "bound", "nvme",
     "vnet", "igb", "net", "netcheck", "xhci", "usbdisk", "usbkbd",
-    "usbread",
+    "usbread", "usbnet",
 ];
 
 fn main() {
@@ -166,6 +166,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         "report",
         "usb",
         "usbstor",
+        "usbnic",
         "xhci",
         "stick",
     ] {

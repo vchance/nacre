@@ -28,8 +28,8 @@ use abi::dma::quality::ATTACHED;
 use nacre_supervise::usbstick::{Choice, Faults, Listed, OffPlaces, LostSlots, Next, Signals, Stick, PLACES};
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
-    verdict, At, Record, BAR, BELL, BIT_CALL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
-    BIT_TEST, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, PORT_OFF, SERVICE, STATS,
+    verdict, At, Record, BAR, BELL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
+    BIT_TEST, BIT_TEST_XHCI, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, NET_FOLLOWS, PORT_OFF, SERVICE, STATS,
 };
 use user::rights::{CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT, WRITE};
 use user::spawn::DEEP_STACK_PAGES;
@@ -41,6 +41,7 @@ use user::{
 use super::disk::{self, Running, Starting};
 use super::saver::{self, Reports};
 use super::kbd::{self, KeyboardPort};
+use super::netlink::{self, NetLink};
 use super::test::{Test, Where};
 use super::{has, Boot, List, Lists, Xhci, FIRST_NS, QUIET_NS, XHCI_PAGES};
 use super::super::{check_stack, give, start_on_kept};
@@ -177,6 +178,9 @@ struct Held<'a> {
     keyboard: Option<KeyboardPort>,
     /// There is a console, so a keyboard that types nothing is said.
     typing: bool,
+    /// The network adapter on the named port, and the link to the network's
+    /// supervisor.
+    adapter: Option<NetLink>,
 }
 
 pub(super) fn run<'a>(
@@ -188,6 +192,7 @@ pub(super) fn run<'a>(
     lost: &'a mut LostSlots,
     keyboard: Option<KeyboardPort>,
     typing: bool,
+    adapter: Option<NetLink>,
 ) -> Result<(), &'static str> {
     let mut held = Held {
         boot,
@@ -215,6 +220,7 @@ pub(super) fn run<'a>(
         check: None,
         keyboard,
         typing,
+        adapter,
     };
     // Whoever reads the boot options has: the image's place in this program's
     // table is wanted for what a write build makes.
@@ -310,7 +316,6 @@ impl Held<'_> {
         let changed = create_notification(BUDGET).map_err(|_| "no notification")?;
         let tell = derive(changed, SIGNAL, BIT_CHANGED).map_err(|_| "no signal")?;
         let stuck = derive(changed, SIGNAL, BIT_STUCK).map_err(|_| "no signal")?;
-        let doorbell = derive(bell, SIGNAL, BIT_CALL).map_err(|_| "no doorbell")?;
         // The root task keeps a capability to call, none to receive: a call to
         // a driver that has ended is answered at once.
         let service = derive(endpoint, SEND | GRANT, 0).map_err(|_| "no capability to call xhci")?;
@@ -323,13 +328,15 @@ impl Held<'_> {
             give(stuck, GIVE_UP, SIGNAL, 0),
         ];
         let port = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
-        let argument = self.pages as u64 | flags | u64::from(port) << KEYBOARD_PATH_SHIFT;
+        // `NAME_NET` follows: `xhci` waits for it before it looks at a port.
+        let follows = if self.adapter.is_some() { NET_FOLLOWS } else { 0 };
+        let argument = self.pages as u64 | flags | follows | u64::from(port) << KEYBOARD_PATH_SHIFT;
         let started =
             start_on_kept(self.boot, "xhci", argument, &gives, XHCI_PAGES, DEEP_STACK_PAGES, &mut |_| {});
         for slot in [endpoint, tell, stuck] {
             delete(slot).map_err(|_| "could not delete")?;
         }
-        let made = [bell, changed, doorbell, service];
+        let made = [bell, changed, service];
         let free = |slots: &[u64]| slots.iter().try_for_each(|&slot| delete(slot).map_err(|_| "could not delete"));
         let Some((domain, budget)) = started else {
             free(&made)?;
@@ -343,7 +350,7 @@ impl Held<'_> {
             free(&[domain, budget])?;
             return Err("could not ask to be told of xhci's end");
         }
-        let xhci = Xhci { service, doorbell, bell, alive: self.alive };
+        let xhci = Xhci { service, bell, alive: self.alive };
         self.stick.new_instance();
         self.choice = Choice::default();
         self.drove = false;
@@ -390,12 +397,15 @@ impl Held<'_> {
         }
         // The controller's driver had faults while it drove the stick: that may
         // be the stick's doing, and in the end only its port is off.
+        if let Some(adapter) = &mut self.adapter {
+            adapter.reaped(faults > self.faults);
+        }
         if self.drove && faults > self.faults {
             let next = self.stick.faulted(clock(), &mut self.stick_faults);
             self.counted(next, None)?;
         }
         self.faults = faults;
-        for slot in [domain, budget, xhci.service, xhci.doorbell, xhci.bell, changed] {
+        for slot in [domain, budget, xhci.service, xhci.bell, changed] {
             delete(slot).map_err(|_| "could not delete")?;
         }
         Ok(clean)
@@ -475,6 +485,12 @@ impl Held<'_> {
     fn serve(&mut self, instance: &mut Instance, lists: &mut Lists, disk: &mut Disk) -> Result<Why, &'static str> {
         let Instance { xhci, domain, changed: note, signals, .. } = instance;
         let (domain, note) = (*domain, *note);
+        // Before anything that looks at a port.
+        if let Some(adapter) = &mut self.adapter {
+            adapter.new_instance(xhci)?;
+        }
+        // Whether the list of this instance has been read whole.
+        let mut read = false;
         for port in 1..=64u8 {
             if self.off & 1 << (port - 1) != 0 {
                 xhci.call(PORT_OFF, u64::from(port))?;
@@ -566,6 +582,9 @@ impl Held<'_> {
             if let Some(keyboard) = &self.keyboard {
                 deadline = deadline.min(keyboard.deadline(&listed.lists.printed[..listed.count], !starting(disk)));
             }
+            if self.adapter.is_some() {
+                deadline = deadline.min(clock().saturating_add(netlink::LOOK_NS));
+            }
             // Either may have come during the wait after a driver's end.
             if signals.has(BIT_CHANGED | BIT_DISK) {
                 deadline = 0;
@@ -579,6 +598,12 @@ impl Held<'_> {
             // has come; `reap` sees which it was.
             if signals.has(BIT_STUCK | BIT_ENDED) || ended(domain) {
                 return Ok(Why::Ended);
+            }
+            // One call of the network's supervisor, whatever else the pass
+            // brings. No new session while a driver is started.
+            let busy = self.keyboard_starting() || starting(disk);
+            if let (Some(adapter), Some(reports)) = (&mut self.adapter, &self.reports) {
+                adapter.look(xhci, &listed.lists.printed[..listed.count], read, busy, reports.answer())?;
             }
             let _ = signals.consume(BIT_DISK);
             let mut changed = signals.consume(BIT_CHANGED);
@@ -623,8 +648,9 @@ impl Held<'_> {
                     // Another connection's stick is there: the one that was
                     // bound was taken out, and there is nothing to count.
                     let taken = sticks(records).any(|s| s.place() == self.place && s.connection != self.connection);
-                    for stick in sticks(records) {
-                        self.stick_off.listed(stick.place());
+                    // Whatever is there now: a new connection turned it on.
+                    for &words in records {
+                        self.stick_off.listed(Record::from_words(words).place());
                     }
                     let (list, count) = self.drivable(records);
                     self.choice.listed(&list[..count]);
@@ -658,6 +684,10 @@ impl Held<'_> {
                         && keyboard.listed(xhci, records)?
                     {
                         keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
+                    }
+                    read = true;
+                    if let Some(adapter) = &mut self.adapter {
+                        adapter.listed(xhci, records)?;
                     }
                 }
                 continue;
@@ -737,6 +767,11 @@ impl Held<'_> {
                 println!("root: usb: ending usbdisk, as the test asks");
                 let _ = domain_end(running.domain);
             }
+            #[cfg(feature = "usb-crash-test")]
+            if signals.consume(BIT_TEST_XHCI) {
+                println!("root: usb: ending xhci, as the test asks");
+                let _ = domain_end(domain);
+            }
             let waits_for_medium = matches!(disk, Disk::Starting(starting) if starting.empty);
             if (waits_for_medium || unreadable && matches!(disk, Disk::Running(_)))
                 && self.make_way(&listed.lists.printed[..listed.count])
@@ -765,9 +800,13 @@ impl Held<'_> {
                     self.tested = true;
                     match disk::test(self.boot, xhci)? {
                         Some(running) => {
-                            domain_notify(running.domain, note, BIT_DISK)
-                                .map_err(|_| "could not ask to be told of usbdisk's end")?;
-                            *disk = Disk::Running(running);
+                            if domain_notify(running.domain, note, BIT_DISK).is_ok() {
+                                *disk = Disk::Running(running);
+                            } else {
+                                println!("root: usb: could not ask to be told of usbdisk's end");
+                                disk::unwatched(xhci, running)?;
+                                bind_at = self.disk_failed(xhci)?;
+                            }
                         }
                         // An empty drive: nothing to count. It is served
                         // as any other from here, which waits for its medium.
@@ -785,10 +824,16 @@ impl Held<'_> {
                     let flags = self.test.as_mut().map_or(0, Test::disk_flags);
                     self.stick.started();
                     match disk::begin(self.boot, xhci, &stick, self.badge, flags, saver::CLIENTS)? {
+                        // One whose end this program would not be told of
+                        // does not run on.
                         disk::Begun::Starting(starting) => {
-                            domain_notify(starting.running.domain, note, BIT_DISK)
-                                .map_err(|_| "could not ask to be told of usbdisk's end")?;
-                            *disk = Disk::Starting(starting);
+                            if domain_notify(starting.running.domain, note, BIT_DISK).is_ok() {
+                                *disk = Disk::Starting(starting);
+                            } else {
+                                println!("root: usb: could not ask to be told of usbdisk's end");
+                                disk::unwatched(xhci, starting.abandon()?)?;
+                                bind_at = self.disk_failed(xhci)?;
+                            }
                         }
                         disk::Begun::Again => {
                             bind_at = clock().saturating_add(again);
@@ -837,7 +882,7 @@ impl Held<'_> {
                     disk::Polled::Ready(mut running) => {
                         // Nothing the one before said counts for this one.
                         signals.take(wait_until(note, 0, clock()).unwrap_or(0));
-                        let _ = signals.consume(BIT_UNREADABLE | BIT_TEST);
+                        let _ = signals.consume(BIT_UNREADABLE | BIT_TEST | BIT_TEST_XHCI);
                         unreadable = false;
                         if let Some(reports) = &mut self.reports
                             && !reports.join(self.boot, &mut running, self.alive, note, BIT_DISK)?

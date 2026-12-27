@@ -419,16 +419,19 @@ impl KeyboardPort {
         };
         // Made once the start's own places are free again: with it, a start
         // beside a stick's waiting driver would fill this program's table.
-        let Ok(answer) = create_reply(BUDGET) else {
-            self.unbind(xhci, badge)?;
+        // Nor does one run on whose end this program would not be told of.
+        let answer = create_reply(BUDGET).ok();
+        let told = domain_notify(domain, changed, bit).is_ok();
+        let (Some(answer), true) = (answer, told) else {
+            // Deleted first: unbinding needs a place for its doorbell.
             destroy(budget).map_err(|_| "could not destroy usbkbd's budget")?;
-            for slot in [domain, budget, report] {
+            for slot in [Some(domain), Some(budget), Some(report), answer].into_iter().flatten() {
                 delete(slot).map_err(|_| "could not delete")?;
             }
-            println!("root: usb: port {}: no reply object for usbkbd", At(self.port));
+            self.unbind(xhci, badge)?;
+            println!("root: usb: port {}: usbkbd could not be watched", At(self.port));
             return self.failed(xhci);
         };
-        domain_notify(domain, changed, bit).map_err(|_| "could not ask to be told of usbkbd's end")?;
         self.record.started();
         self.running = Some(Running {
             generation: record.generation,

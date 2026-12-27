@@ -553,3 +553,56 @@ fn the_start_has_one_limit_for_all_its_requests() {
     assert_eq!(failed, Error::Control(PipeError::Timeout));
     assert!(adapter.pipe().pipe.fake.now <= START_NS);
 }
+
+#[test]
+fn a_cut_zero_packet_after_whole_data_is_recovered() {
+    let cancels = |p: &Post| matches!(p, Post::Cancel { .. });
+    let zero = |p: &Post| matches!(p, Post::Send { length: 0, .. });
+    let data = |p: &Post| matches!(p, Post::Send { length, .. } if *length != 0);
+    for n in [512, 1024] {
+        // How the data was answered, the bytes it moved, and whether the
+        // packet of no bytes then cut leaves the adapter part way.
+        for (how, moved, part) in [(How::Ok, n, true), (How::Cut, n, true), (How::Cut, 0, false)] {
+            let mut rig = rig(ECM);
+            // Once all of it goes, so that nothing is left over in the slot.
+            rig.send(0, frame(n, 1));
+            rig.pump();
+            rig.answer(data, How::Ok, n).unwrap();
+            rig.answer(zero, How::Ok, 0).unwrap();
+            rig.send(1, frame(n, 2));
+            rig.pump();
+            rig.answer(data, how, moved).unwrap();
+            rig.answer(zero, How::Cut, 0).unwrap();
+            rig.send(2, frame(100, 3));
+            rig.pump();
+            assert_eq!(rig.count(cancels), usize::from(part), "{n}: {how:?} {moved}");
+            assert_eq!(rig.count(sends), usize::from(!part), "{n}: {how:?} {moved}");
+        }
+    }
+}
+
+#[test]
+fn a_failure_still_in_the_ring_is_recovered_as_a_stack_attaches() {
+    let cancels = |p: &Post| matches!(p, Post::Cancel { .. });
+    let mut rig = rig(ECM);
+    rig.engine.detach();
+    for n in 0..RECEIVE_SLOTS {
+        let how = if n == 0 { How::Failed } else { How::Cut };
+        let session = rig.session();
+        let at = session.out.iter().position(|(_, p)| receives(p)).expect("posted");
+        let (tag, _) = session.out.remove(at);
+        session.answers.push_back((tag, how, 0));
+    }
+    assert_eq!(rig.engine.attach(), Ok(()));
+    // The recovery is under way: nothing is posted until it is done.
+    assert_eq!((rig.count(cancels), rig.count(receives)), (1, 0));
+    while let Some(post) = rig.session().out.first().map(|o| o.1) {
+        let how = if matches!(post, Post::Cancel { .. }) { How::Ok } else { How::Cut };
+        rig.answer(|p| *p == post, how, 0).unwrap();
+        if rig.count(cancels) == 0 {
+            break;
+        }
+    }
+    assert_eq!(rig.count(receives), RECEIVE_SLOTS);
+    assert_eq!(rig.engine.notice(), Some(Notice::Recovered));
+}

@@ -5,6 +5,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -442,6 +444,17 @@ impl System for Jobs {
         }
         let interrupt = self.interrupt;
         self.attended(|shell| stick::run(folder, STICK, interrupt, shell))
+    }
+
+    fn copy(&mut self, from: &str, to: &str) -> Result<(), Refusal> {
+        if !self.stick {
+            return Err(Refusal::Said("there is no USB"));
+        }
+        if !self.files {
+            return Err(Refusal::Said("there is no file system"));
+        }
+        let interrupt = self.interrupt;
+        self.attended(|shell| stick::copy(from, to, STICK, FILES, interrupt, shell))
     }
 
     fn has_network(&self) -> bool {

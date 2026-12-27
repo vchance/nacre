@@ -211,9 +211,9 @@ mod programs {
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
     /// The kernel `full` (docs/design-one-kernel.md): `shell-net`'s, both
-    /// network drivers, and the USB keyboard's and stick's.
+    /// network drivers, and the USB keyboard's, stick's and network adapter's.
     #[cfg(feature = "full")]
-    pub const IMAGES: [(&str, &[u8]); 15] = [
+    pub const IMAGES: [(&str, &[u8]); 16] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
@@ -231,6 +231,8 @@ mod programs {
         ("usbkbd", program!("usbkbd")),
         ("usbdisk", program!("usbdisk")),
         ("usbread", program!("usbread")),
+        // The driver of a USB network adapter, in place of the card's.
+        ("usbnet", program!("usbnet")),
     ];
     #[cfg(all(feature = "shell", not(feature = "shell-files")))]
     pub const IMAGES: [(&str, &[u8]); 8] = [
