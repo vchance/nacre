@@ -3956,6 +3956,9 @@ KBD_NOT_NAMED = r"root: usb: port {}: a keyboard or adapter on a port that is no
 KBD_OPTIONS = b"usb-keyboard=6\n"
 # A device's line when it leaves, on a controller's port or a hub's.
 USB_GONE = r"root: usb: port [\d.]+ device \d+: gone$"
+# The last line of a failure that was made good: `full`'s waits go by these.
+WORKING_AGAIN = r"root: usb: working again \d+ ms after the failure was noticed"
+TYPING_AGAIN = r"root: usb: typing again \d+ ms after the failure was noticed"
 # What the test kernels of the storage, the file service and USB obey. `full`
 # reads `usb=` and `usb-keyboard=` alone, so none of these may show.
 TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 files-rewire=refuse "
@@ -6000,6 +6003,23 @@ def run_full_stick(machine, name, log, timeout):
     return text, problems
 
 
+def settled(output, wait):
+    """Waits until nothing has been said for 3.5 s: a restart is then through
+    with its lines, and what is typed or looked for next is not mixed into
+    them. The kernel and the shell write to the one port byte by byte, so that
+    a line of either can be cut in two by the other's."""
+    said, since = -1, 0.0
+
+    def quiet():
+        nonlocal said, since
+        now = len(output())
+        if now != said:
+            said, since = now, time.monotonic()
+        return time.monotonic() - since >= 3.5
+
+    wait(quiet, "3.5 s of quiet")
+
+
 def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
     problems = []
     kind = machine["kernel"]
@@ -6158,6 +6178,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                     until(said)
                     counts[1] = before + 1
                     until(served.format(1), counts[1])
+                    until(WORKING_AGAIN, counts[1] - 1)
                     time.sleep(3.5)
                     answered("stick docs", ["  NOTE.TXT  7 bytes", "  DEEP/"])
                     keyboard_types()
@@ -6170,7 +6191,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 monitor.command("sendkey shift-f12 500")
                 until(r"root: usb: port 6: the keyboard's driver ended$")
                 until(KBD_TYPES, 2)
-                until(r"root: usb: typing again \d+ ms after the failure was noticed$")
+                until(TYPING_AGAIN)
                 # What is said of the idle controller is not to land in a line
                 # that is waited for.
                 time.sleep(3.5)
@@ -6428,10 +6449,11 @@ def run_full_stick_hub(machine, name, log, timeout):
                 typed = count(types)
                 monitor.command("sendkey f7-a 1500")
                 until(types, typed + 1)
-                time.sleep(6)
+                time.sleep(3)
+                settled(output, wait)
                 # The key that asked was typed into the shell's line too.
                 serial("")
-                time.sleep(2)
+                settled(output, wait)
 
             until(types)
             until(served)
@@ -6638,9 +6660,12 @@ def run_full_copy(machine, name, log, timeout):
             served = r"root: usb: port 1: the stick is served, \d+ blocks, \d+ ms after it was listed$"
             served_count = [0]
 
-            def now_served():
+            def now_served(again=0):
                 served_count[0] += 1
                 until(served, served_count[0])
+                # After a failure, this is the last of its lines.
+                if again:
+                    until(WORKING_AGAIN, again)
                 # What is said of the idle controller comes after this.
                 time.sleep(3.5)
 
@@ -6654,7 +6679,7 @@ def run_full_copy(machine, name, log, timeout):
                 gone = len(re.findall(USB_GONE, whole(), re.MULTILINE))
                 monitor.command(f"device_del {one}")
                 until(USB_GONE, gone + 1)
-                time.sleep(1)
+                settled(output, wait)
 
             demos = 0
 
@@ -6709,6 +6734,7 @@ def run_full_copy(machine, name, log, timeout):
             if crash:
                 now_served()
                 keyboard = 1
+                failures = 0
                 for file, said, served_again in (
                         ("END.RD", r"usbread: ending, as the test asks", True),
                         ("END.DSK", r"root: usb: ending usbdisk, as the test asks", True),
@@ -6719,10 +6745,12 @@ def run_full_copy(machine, name, log, timeout):
                     if file == "END.HC":
                         keyboard += 1
                         until(KBD_TYPES, keyboard)
+                        until(TYPING_AGAIN, keyboard - 1)
                     if served_again:
-                        now_served()
+                        failures += 1
+                        now_served(failures)
                     else:
-                        time.sleep(5)
+                        settled(output, wait)
                     keep()
                     copied("SMALL.TXT", f"after-{file[4:].lower()}", COPY_SMALL)
                     keyboard_types()
@@ -6758,12 +6786,12 @@ def run_full_copy(machine, name, log, timeout):
                 stopped("copy BIG.BIN keep.bin", ("interrupted",), lambda: serial("\x03"))
                 keep()
                 stopped("copy BIG.BIN keep.bin", gone, lambda: monitor.command("device_del slow"))
-                time.sleep(2)
+                settled(output, wait)
                 keep()
                 keyboard_types()
                 plug("bad")
                 stopped("copy BADSEC.BIN keep.bin", gone)
-                time.sleep(3)
+                settled(output, wait)
                 keep()
                 unplug("bad")
                 plug("huge")
