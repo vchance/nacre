@@ -75,6 +75,11 @@ pub fn panicked(_said: &core::panic::PanicInfo) {
 
 /// Whether the registers of the log's serial port are in this memory: they
 /// are I/O ports here.
+pub fn console_line(line: u32) -> bool {
+    // COM1's ISA interrupt.
+    line == ioapic::isa_line(4)
+}
+
 pub fn console_memory(_base: usize, _pages: usize) -> bool {
     false
 }

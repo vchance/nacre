@@ -75,7 +75,12 @@ impl<H: Host> Scheduler<H> {
         }
         let bytes = usize::try_from(length).ok().and_then(|n| bytes.get(..n)).ok_or(status::INVALID)?;
         self.console_write();
-        let (taken, cut) = self.console.lock_rank(rank::CONSOLE).program(bytes, H::serial_try_write);
+        // Nothing is waited for with the table held: a busy console takes
+        // nothing now and signals its interrupt once it is free.
+        let (taken, cut) = match self.console.try_lock() {
+            Some(mut console) => console.program(bytes, H::serial_try_write),
+            None => (0, false),
+        };
         Ok(short([status::OK, taken as u64, u64::from(cut), 0]))
     }
 

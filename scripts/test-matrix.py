@@ -4110,10 +4110,11 @@ def usb_keyboard_machine(name, kind, note, ends=False):
                 note=note)
 
 
-def longest_j(text):
-    """The longest run of `j` in `text`: what was typed of them on one line. A
-    line the log cut is written again, so counting them all counts some twice."""
-    return max((len(run) for run in re.findall("j+", text)), default=0)
+def longest_run(text, letter):
+    """The longest run of `letter` in `text`: what was typed of them on one
+    line. A line the log cut is written again, so counting them all counts some
+    twice."""
+    return max((len(run) for run in re.findall(f"{letter}+", text)), default=0)
 
 
 def usb_reports(capture):
@@ -4325,9 +4326,9 @@ def run_usb_keyboard(machine, name, log, timeout):
                 monitor.command("device_del k1")
                 until(KBD_LEFT)
                 time.sleep(1)
-                stopped = output().count("Y")
+                stopped = longest_run(output(), "Y")
                 time.sleep(1.5)
-                if output().count("Y") != stopped:
+                if longest_run(output(), "Y") != stopped:
                     problems.append("a key repeated after its keyboard left")
                 # The only keyboard now is the one that was there from the start
                 # on a port that was not named.
@@ -4440,9 +4441,9 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
     monitor.command("sendkey j 1500")
     until(r"usbkbd: a report is lost, as the test asks$")
     time.sleep(0.5)
-    before = longest_j(output())
+    before = longest_run(output(), "j")
     time.sleep(1.5)
-    if not before or longest_j(output()) != before:
+    if not before or longest_run(output(), "j") != before:
         problems.append("a key whose release was lost went on repeating")
     type_text(".\n")
     typed(r"j+\.")
@@ -4454,7 +4455,7 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
     until(r"xhci: hanging, as the test asks$")
     until(r"root: usb: xhci stopped answering; starting it again$")
     held, since = output().split("xhci: hanging, as the test asks")[:2]
-    repeated = longest_j(since.split("xhci stopped answering")[0]) - longest_j(held)
+    repeated = longest_run(since.split("xhci stopped answering")[0], "j") - longest_run(held, "j")
     if repeated > 3:
         problems.append(f"a key repeated {repeated} times while xhci hung")
     until(KBD_TYPES, types + 2)
@@ -6141,6 +6142,14 @@ def whole_lines(text):
             for line in text.split("\n") if re.search(rf"(?<=.)({LOG_STARTS})", line)][:3]
 
 
+def prompt_is_back(output, wait):
+    """Whether the shell's prompt ends what was said, with no key pressed
+    since the log cut it. It has 10 seconds."""
+    until = time.monotonic() + 10
+    wait(lambda: output().endswith("> ") or time.monotonic() > until, "prompt")
+    return output().endswith("> ")
+
+
 def full_console_machine():
     machine = usb_keyboard_machine("x86-full-console", "full",
                                    "long listings while USB devices come and go: every line of the shell and of the "
@@ -6221,10 +6230,22 @@ def run_full_console(machine, name, log, timeout):
                         if "Error" in said:
                             raise OSError(f"the mouse: {said!r}")
                         turns, turned = turns + 1, time.monotonic()
-                    wait(lambda: True, "nothing")
+                    # Ends a listing that a mixed line leaves without its end.
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no end of listing {n} (ended or out of time)")
                     time.sleep(0.05)
             time.sleep(2)
             listed = output()[start:]
+            # A prompt that waits, and a mouse of its own on the last port.
+            settled(output, wait)
+            mark = len(output())
+            said = monitor.command("device_add usb-mouse,id=idle,bus=usb.0,port=4")
+            if "Error" in said:
+                raise OSError(f"the mouse: {said!r}")
+            wait(lambda: "root: usb: " in output()[mark:], "the log of the mouse")
+            settled(output, wait)
+            if not prompt_is_back(output, wait):
+                problems.append(f"a prompt the log cut did not come back: {output()[mark:][-300:]!r}")
             mark = len(output())
             serial("stick big\r")
             wait(lambda: "F100.DAT" in output()[mark:], "the listing that is to be cut by a panic")
@@ -6297,6 +6318,15 @@ def run_console_lines(machine, name, log, timeout):
                 serial("help\r")
                 wait(lambda: "take the terminal back\n" in output()[mark:], f"help {sent}")
             time.sleep(1)
+            # One more, whose end cuts a prompt that waits.
+            serial("run spinner\r")
+            wait(lambda: output().count("spinner: started") > spinners, "the last spinner")
+            serial("\x1d")
+            wait(lambda: re.search(rf"taken back: {spinners + 1} [^\n]*\n[^\n]*> $", output()), "a prompt")
+            wait(lambda: len(re.findall(r"spinner exited", output())) > spinners, "its end")
+            time.sleep(1)
+            if not prompt_is_back(output, wait):
+                problems.append(f"a prompt the log cut did not come back: {output()[-300:]!r}")
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -6314,8 +6344,8 @@ def run_console_lines(machine, name, log, timeout):
         ends = len(re.findall(r"^\[kernel\] spinner exited, preempted \d+ times, used [\d.]+ ms CPU, ran on cores [\d, ]+$",
                               text, re.MULTILINE))
         said = sum(1 for line in lines if line == "spinner: finished")
-        if ends != spinners or said != spinners:
-            problems.append(f"{ends} whole lines of the kernel's and {said} of the program's, for {spinners}")
+        if ends != spinners + 1 or said != spinners + 1:
+            problems.append(f"{ends} whole lines of the kernel's and {said} of the program's, for {spinners + 1}")
         problems += whole_lines(text)
         problems += [f"the program's line starts inside a line: {line[:160]!r}"
                      for line in lines if re.search(r"(?<=.)spinner: (floating|finished)", line)][:3]

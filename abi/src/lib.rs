@@ -625,14 +625,22 @@ pub mod call {
     /// ports that hold it on a PC, its registers on Arm; else `NO_CAPABILITY`
     /// (or `NOT_PERMITTED`, `GONE`). The bytes are the little-endian words,
     /// `length` of them, at most `serial::WRITE_MAX`, else `INVALID`; no
-    /// memory of the caller is read. The call never waits for the port (it
-    /// may wait for another core's line to be written): it
-    /// writes what the transmit FIFO takes now and answers how many bytes
-    /// that was, which may be 0. The port's own transmit interrupt says when
-    /// to try again. `cut` is 1, and nothing is written, if the kernel has
-    /// written since the caller's last bytes while they had not ended their
-    /// line: the kernel ended the line first, and the caller may want to
-    /// write it again. It is said once.
+    /// memory of the caller is read. The call waits neither for the port nor
+    /// for another core's line: it writes what the transmit FIFO takes now and
+    /// answers how many bytes that was, which may be 0, and is while the
+    /// kernel or another call is writing. `cut` is 1, and nothing is written,
+    /// if the kernel has written since the caller's last bytes while they had
+    /// not ended their line: the kernel ended the line first, and the caller
+    /// may want to write it again. It is said once.
+    ///
+    /// When to try again: the port's transmit interrupt, or the kernel's
+    /// signal. To whatever notification and bits the port's interrupt is bound
+    /// (`INTERRUPT_BIND`), the kernel signals them after a refusal for a busy
+    /// writer, once it is done, and after it has ended an unfinished line, so
+    /// that a call with `length` 0 may ask and the line be written again. The
+    /// line itself is neither masked nor counted, and `INTERRUPT_ACK` of it
+    /// changes nothing. A program that expects only its device must take such
+    /// a signal as it does an interrupt with no cause.
     pub const CONSOLE_WRITE: u64 = 66;
 }
 

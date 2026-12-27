@@ -9,8 +9,8 @@ use crate::ring::Ring;
 /// Bytes of the open line that are kept; a longer one is kept from a later
 /// piece on.
 const KEPT: usize = 512;
-/// Times one line is written again with nothing new in between: more would let
-/// a busy log hold all output back.
+/// Times one line is written again with nothing new in between while output
+/// waits behind it: more would let a busy log hold that back.
 const AGAIN: u8 = 3;
 
 /// What the port did with a piece.
@@ -73,6 +73,19 @@ fn ends_at<const N: usize>(pending: &Ring<u8, N>) -> Option<usize> {
 impl Transmit {
     pub const fn new() -> Self {
         Transmit { line: [0; KEPT], length: 0, again: None, cuts: 0 }
+    }
+
+    /// Asks `send`, with nothing, whether the open line was cut, and if so
+    /// readies it to be written again: what the kernel's signal is for, when
+    /// there is no output whose sending would tell.
+    pub fn ask<const N: usize>(
+        &mut self,
+        pending: &mut Ring<u8, N>,
+        send: &mut dyn FnMut(&[u8]) -> Sent,
+    ) {
+        if self.again.is_none() && self.length != 0 && send(&[]) == Sent::Cut {
+            self.cut(pending);
+        }
     }
 
     /// Gives `send` pieces of the line being written again and then of
@@ -144,8 +157,10 @@ impl Transmit {
             return;
         }
         self.cuts = self.cuts.saturating_add(1);
-        if self.cuts > AGAIN {
-            (self.length, self.again) = (0, None);
+        // After a few tries what waits goes first; the line is kept, and with
+        // nothing behind it, a prompt, say, it is written however often.
+        if self.cuts > AGAIN && !pending.is_empty() {
+            self.again = None;
         } else if self.length != 0 {
             self.again = Some(0);
         }
@@ -247,19 +262,49 @@ mod tests {
     }
 
     #[test]
-    fn a_line_is_written_again_three_times_and_no_more() {
+    fn output_goes_first_after_three_cuts_and_a_line_alone_is_never_dropped() {
         let mut t = Transmit::new();
-        run(&mut t, &mut ring(b"open"), 16, &[]);
-        // Every try is cut: the line is written again after the first three.
+        run(&mut t, &mut ring(b"> "), 16, &[]);
+        // With nothing behind it, a prompt is written however often it is cut.
+        let mut pending = ring(b"");
+        for _ in 0..6 {
+            t.ask(&mut pending, &mut |piece| {
+                assert!(piece.is_empty());
+                Sent::Cut
+            });
+            assert_eq!(t.again, Some(0));
+            assert_eq!(run(&mut t, &mut pending, 16, &[]).0, [b"> ".to_vec()]);
+        }
+        // With output waiting, three times; then that goes, and the line is kept.
         let mut pending = ring(b"!");
-        let (sent, _) = run(&mut t, &mut pending, 0, &[1]);
-        assert_eq!(sent, [b"<cut>".to_vec(), Vec::new()]);
-        for tries in 2..=4 {
-            let (sent, _) = run(&mut t, &mut pending, 0, &[1]);
-            assert_eq!(sent, [b"<cut>".to_vec(), Vec::new()], "cut {tries}");
-            assert_eq!(t.again, (tries <= 3).then_some(0), "cut {tries}");
+        for cut in 7..=9 {
+            run(&mut t, &mut pending, 0, &[1]);
+            assert_eq!(t.again, None, "cut {cut}: given up, output waits");
         }
         assert_eq!(run(&mut t, &mut pending, 16, &[]).0, [b"!".to_vec()]);
+        t.ask(&mut pending, &mut |_| Sent::Cut);
+        assert_eq!(run(&mut t, &mut pending, 16, &[]).0.concat(), b"> !");
+    }
+
+    #[test]
+    fn three_rewrites_while_output_waits() {
+        let mut t = Transmit::new();
+        run(&mut t, &mut ring(b"open"), 16, &[]);
+        let mut pending = ring(b"!");
+        for cut in 1..=4 {
+            run(&mut t, &mut pending, 0, &[1]);
+            assert_eq!(t.again, (cut <= 3).then_some(0), "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn asking_learns_of_a_cut_only_where_there_is_a_line() {
+        let mut t = Transmit::new();
+        let mut pending = ring(b"");
+        t.ask(&mut pending, &mut |_| panic!("no line to ask about"));
+        run(&mut t, &mut ring(b"> "), 16, &[]);
+        t.ask(&mut pending, &mut |_| Sent::Took(0));
+        assert_eq!(t.again, None);
     }
 
     #[test]

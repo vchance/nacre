@@ -3,7 +3,7 @@
 
 use super::harness::{OK, Outcome, Rig, batches, failed};
 use crate::cap::{ObjectId, rights};
-use crate::fake::{COM_PORTS, DEVICE_BASE, DEVICE_PAGES, decode};
+use crate::fake::{COM_PORTS, CONSOLE_LINE, DEVICE_BASE, DEVICE_PAGES, decode};
 use crate::mm::PAGE;
 use crate::scheduler::{BUDGET_SLOT, NONE, call, status};
 use crate::space::USER_BASE;
@@ -725,4 +725,132 @@ fn a_claim_that_ran_out_of_memory_leaves_no_serial_port() {
     for made in hog {
         w.rig.scheduler.global().objects.release(made);
     }
+}
+
+/// The serial port held, its interrupt bound to `NOTIFY` for bits 1.
+fn serial_with_interrupt(w: &mut World) -> (u64, u64) {
+    let port = w.ports(0x3f8, 8);
+    let line = w.line(u64::from(CONSOLE_LINE));
+    w.ok(call::INTERRUPT_BIND, [line, NOTIFY, 1, 0]);
+    (port, line)
+}
+
+impl World {
+    /// Makes what signal is owed, and takes the bits `NOTIFY` then has.
+    fn signalled(&mut self) -> u64 {
+        self.rig.scheduler.console_signal();
+        self.rig.collect();
+        match self.rig.call(self.p, call::WAIT, [NOTIFY, 0, 0, 0]) {
+            Outcome::Reply([status::OK, bits, _]) => bits,
+            answer => {
+                assert_eq!(answer, failed(status::TIMED_OUT));
+                0
+            }
+        }
+    }
+
+    /// A line of the log, from the program's `WRITE`.
+    fn log_line(&mut self) {
+        self.rig.ok(self.p, call::WRITE, [0, 0, 0, 0]);
+    }
+
+    /// The kernel ends a line the console has open on `port`.
+    fn cut(&mut self, port: u64) {
+        assert_eq!(self.serial(port, b"> "), (2, false));
+        self.log_line();
+    }
+}
+
+#[test]
+fn a_call_refused_while_the_console_is_held_is_signalled_once_it_is_free() {
+    let mut w = world();
+    let (port, _) = serial_with_interrupt(&mut w);
+    // Nothing is owed by a call that was not refused.
+    assert_eq!(w.serial(port, b"a\r\n"), (3, false));
+    assert_eq!(w.signalled(), 0);
+    let scheduler = w.rig.scheduler.clone();
+    let held = scheduler.console.occupy();
+    assert_eq!(w.serial(port, b"b"), (0, false));
+    // Not before the holder has let go.
+    assert_eq!(w.signalled(), 0);
+    drop(held);
+    assert_eq!(w.signalled(), 1);
+    assert_eq!(w.signalled(), 0, "once");
+    assert_eq!(w.serial(port, b"b"), (1, false));
+    assert_eq!(w.signalled(), 0);
+    // The line is neither counted nor masked by it.
+    assert_eq!(w.rig.scheduler.interrupt_count(CONSOLE_LINE), 0);
+    assert!(w.rig.world.unmasked(CONSOLE_LINE));
+}
+
+#[test]
+fn a_line_cut_is_signalled_once_for_a_burst() {
+    let mut w = world();
+    let (port, _) = serial_with_interrupt(&mut w);
+    // A line of the log with no line of the console's open: nothing.
+    w.log_line();
+    assert_eq!(w.signalled(), 0);
+    w.cut(port);
+    w.log_line();
+    w.log_line();
+    assert_eq!(w.signalled(), 1);
+    assert_eq!(w.signalled(), 0);
+    // Further lines of the same burst say nothing more until the console has
+    // been told, which a call with no bytes does.
+    w.log_line();
+    assert_eq!(w.signalled(), 0);
+    assert_eq!(w.serial(port, b""), (0, true));
+    assert_eq!(w.serial(port, b""), (0, false));
+    w.cut(port);
+    assert_eq!(w.signalled(), 1);
+}
+
+#[test]
+fn only_a_binding_of_the_serial_ports_interrupt_is_signalled() {
+    let mut w = world();
+    // Bound to another line, or to none: nothing, and nothing owed is kept.
+    let port = w.ports(0x3f8, 8);
+    let other = w.line(LINE);
+    w.ok(call::INTERRUPT_BIND, [other, NOTIFY, 2, 0]);
+    w.cut(port);
+    assert_eq!(w.signalled(), 0);
+    let line = w.line(u64::from(CONSOLE_LINE));
+    assert_eq!(w.serial(port, b""), (0, true));
+    w.cut(port);
+    assert_eq!(w.signalled(), 0, "not bound");
+    // Bound, with bits of the binder's choosing.
+    w.ok(call::INTERRUPT_BIND, [line, NOTIFY, 0b1000, 0]);
+    assert_eq!(w.serial(port, b""), (0, true));
+    w.cut(port);
+    assert_eq!(w.signalled(), 0b1000);
+    // The capability deleted: the binding went with it.
+    assert_eq!(w.serial(port, b""), (0, true));
+    w.ok(call::DELETE, [line, 0, 0, 0]);
+    w.cut(port);
+    assert_eq!(w.signalled(), 0);
+    // The line's slot taken by another line is not signalled for this one.
+    let next = w.line(LINE + 1);
+    w.ok(call::INTERRUPT_BIND, [next, NOTIFY, 4, 0]);
+    assert_eq!(w.serial(port, b""), (0, true));
+    w.cut(port);
+    assert_eq!(w.signalled(), 0);
+    w.rig.check();
+}
+
+#[test]
+fn a_revoked_holder_of_the_interrupt_is_not_signalled() {
+    let mut w = world();
+    let (port, line) = serial_with_interrupt(&mut w);
+    // Another binds it through a derived capability, which is then revoked.
+    let (q, given) = w.other(&[(line, rights::CONTROL)]);
+    w.rig.ok(q, call::INTERRUPT_BIND, [given[0], 1, 2, 0]);
+    w.ok(call::REVOKE, [line, 0, 0, 0]);
+    w.cut(port);
+    w.rig.scheduler.console_signal();
+    w.rig.collect();
+    assert_eq!(
+        w.rig.call(q, call::WAIT, [1, 0, 0, 0]),
+        failed(status::TIMED_OUT)
+    );
+    assert_eq!(w.signalled(), 0);
 }

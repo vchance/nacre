@@ -124,16 +124,47 @@ impl<H: Host> Scheduler<H> {
             H::mask_line(line);
             state.masked = true;
             if let Some(bound) = state.bound {
-                let mut notification = self.notification(bound.slot);
-                notification.signal(bound.bits);
-                while let Some((waiter, bits)) = notification.next_waiter(&self.threads) {
-                    self.wake(waiter, short([status::OK, bits, 0, 0]));
-                }
+                self.signal_bound(bound);
             }
             return;
         }
         // Nothing holds it: whatever raised it must not raise it again.
         H::mask_line(line);
+    }
+
+    /// Sets a binding's bits and wakes who waits for them. Holds the line's
+    /// lock, so that the binding stays.
+    fn signal_bound(&self, bound: Binding) {
+        let mut notification = self.notification(bound.slot);
+        notification.signal(bound.bits);
+        while let Some((waiter, bits)) = notification.next_waiter(&self.threads) {
+            self.wake(waiter, short([status::OK, bits, 0, 0]));
+        }
+    }
+
+    /// Signals the serial port's interrupt as bound, if the console program is
+    /// owed that (`serial::Console`): the line is neither masked nor counted.
+    /// Nothing if no thread of the port's holder is bound to it, else `true`.
+    /// The caller holds no lock: a core calls this each turn of its loop,
+    /// before it runs a program, and once more before it sleeps.
+    pub fn console_signal(&self) -> bool {
+        if !self.console.take_owed() {
+            return false;
+        }
+        let slot = self.console_interrupt.load(Acquire);
+        if slot == NO_CONSOLE {
+            return false;
+        }
+        let state = self.line(slot as usize);
+        // The slot may have gone to another line before the lock was had.
+        if self.console_interrupt.load(Acquire) != slot {
+            return false;
+        }
+        let Some(bound) = state.bound else {
+            return false;
+        };
+        self.signal_bound(bound);
+        true
     }
 
     /// How many times `line` has fired since its object was made.
@@ -298,9 +329,17 @@ impl<H: Host> Locked<'_, '_, H> {
             .ok()
             .filter(|&line| line != NO_LINE && H::interrupt_allowed(line))
             .ok_or(status::NOT_PERMITTED)?;
-        self.claim(d, Claim::Line(line), rights::CONTROL, destination, |slot| {
+        let mut taken = None;
+        let made = self.claim(d, Claim::Line(line), rights::CONTROL, destination, |slot| {
+            taken = Some(slot);
             Object::Interrupt { line, slot }
-        })
+        })?;
+        if H::console_line(line)
+            && let Some(slot) = taken
+        {
+            self.s.console_interrupt.store(u32::from(slot), Release);
+        }
+        Ok(made)
     }
 
     /// `PORTS_CREATE`.
@@ -406,6 +445,7 @@ impl<H: Host> Locked<'_, '_, H> {
     pub(super) fn free_device(&mut self, kind: Kind, slot: Slot) {
         // No capability for it is left: the slot may be another's next.
         let _ = self.s.console_device.compare_exchange(u32::from(slot), NO_CONSOLE, Release, Relaxed);
+        let _ = self.s.console_interrupt.compare_exchange(u32::from(slot), NO_CONSOLE, Release, Relaxed);
         let slot = usize::from(slot);
         if kind == Kind::Interrupt {
             let mut state = self.s.line(slot);

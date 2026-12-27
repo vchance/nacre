@@ -68,7 +68,6 @@ pub use budget::{CoreTime, Yielded};
 mod services;
 pub use priority::Placement;
 
-use crate::serial::SerialLine;
 use crate::arch::Arch;
 use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
 use crate::elf;
@@ -82,6 +81,7 @@ use crate::mm::{Kind as Access, PAGE};
 use crate::name::Name;
 use crate::object::{ChargeError, Handle, Meter, Object, Objects, Owed, Slot};
 use crate::records::{Pool, RecordId, Records};
+use crate::serial::Console;
 use crate::slots::Slots;
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
@@ -238,6 +238,10 @@ pub trait Host: Arch + crate::dma::DmaHost {
     }
     /// Whether its I/O ports are among the `count` from `first`.
     fn console_ports(_first: u16, _count: u16) -> bool {
+        false
+    }
+    /// Whether `line` is the interrupt of that port.
+    fn console_line(_line: u32) -> bool {
         false
     }
     /// Writes of `bytes` to it what it takes now, and says how much. Never
@@ -1065,10 +1069,13 @@ pub struct Scheduler<H: Host> {
     /// One writer at a time to the kernel's output, apart from the global
     /// lock: `WRITE` to a slow port then holds up no call but another's
     /// output.
-    console: SpinLock<SerialLine>,
+    pub(crate) console: Console,
     /// The device slot whose capability is for the serial port of the log, for
     /// `CONSOLE_WRITE`; `NO_CONSOLE` while there is none.
     console_device: AtomicU32,
+    /// The device slot of the serial port's interrupt, which the console's
+    /// signal goes to; `NO_CONSOLE` while there is none.
+    console_interrupt: AtomicU32,
     /// Set while every domain is being ended: no thread is queued again, since
     /// its address space is about to be freed.
     ending_all: AtomicBool,
@@ -1164,8 +1171,9 @@ macro_rules! scheduler_body {
             throttled: AtomicU64::new(0),
             overrun_pending: AtomicU64::new(0),
             times: budget::CoreTimes::new(),
-            console: SpinLock::new(SerialLine::new()),
+            console: Console::new(),
             console_device: AtomicU32::new(NO_CONSOLE),
+            console_interrupt: AtomicU32::new(NO_CONSOLE),
             ending_all: AtomicBool::new(false),
             working: AtomicU64::new(0),
             faulted: AtomicU64::new(0),
@@ -2272,7 +2280,7 @@ impl<H: Host> Scheduler<H> {
             }
         }
         self.console_write();
-        let mut console = self.console.lock_rank(rank::CONSOLE);
+        let mut console = self.console.lock();
         H::serial_break(console.kernel().bytes());
         H::output(text);
         DONE
@@ -2281,7 +2289,7 @@ impl<H: Host> Scheduler<H> {
     /// A line of the kernel's log, kept whole.
     fn log(&self, message: fmt::Arguments) {
         self.console_write();
-        let mut console = self.console.lock_rank(rank::CONSOLE);
+        let mut console = self.console.lock();
         H::serial_break(console.kernel().bytes());
         H::log(message);
     }

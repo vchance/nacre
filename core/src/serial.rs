@@ -2,7 +2,132 @@
 //! (`docs/terminal.md`): what of the program's line is open, so that a line
 //! of the kernel's starts on one of its own.
 
+use core::ops::{Deref, DerefMut};
+
 use abi::serial::Within;
+
+use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+use crate::sync::atomic::{AtomicBool, fence};
+use crate::sync::{Guard, SpinLock, rank};
+
+/// The console lock, and what is owed to the console program: a signal on its
+/// serial interrupt, when a call of its was refused because the lock was held
+/// and it is free again, and when the kernel ended its unfinished line. The
+/// signal is not made here, where other locks may be held: whoever lets the
+/// lock go notes that one is owed, and takes it up once it holds nothing
+/// (`Scheduler::console_signal`).
+pub struct Console {
+    line: SpinLock<SerialLine>,
+    /// A call was refused and no holder has seen so yet.
+    wanted: AtomicBool,
+    owed: AtomicBool,
+}
+
+impl Console {
+    #[cfg(not(loom))]
+    pub const fn new() -> Self {
+        Console {
+            line: SpinLock::new(SerialLine::new()),
+            wanted: AtomicBool::new(false),
+            owed: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Self {
+        Console {
+            line: SpinLock::new(SerialLine::new()),
+            wanted: AtomicBool::new(false),
+            owed: AtomicBool::new(false),
+        }
+    }
+
+    /// Waits for the lock: the kernel's own lines.
+    pub fn lock(&self) -> Held<'_> {
+        self.held(self.line.lock_rank(rank::CONSOLE))
+    }
+
+    /// The lock if it is free, never waiting. If not, a signal is owed once
+    /// it is.
+    ///
+    /// No wake-up is lost: `wanted` is set and then the lock is tried again,
+    /// and a holder lets go and then reads `wanted`, with a sequentially
+    /// consistent fence between each pair. Either the holder's fence comes
+    /// first, and the second try sees the lock let go, or the caller's does,
+    /// and the holder sees `wanted`. A second try that finds another holder
+    /// is the same case again with that one.
+    pub fn try_lock(&self) -> Option<Held<'_>> {
+        if let Some(line) = self.line.try_lock_rank(rank::CONSOLE) {
+            return Some(self.held(line));
+        }
+        self.wanted.store(true, SeqCst);
+        fence(SeqCst);
+        self.line
+            .try_lock_rank(rank::CONSOLE)
+            .map(|line| self.held(line))
+    }
+
+    /// Holds the lock as another core would: unranked, so that the test that
+    /// holds it may go on to make calls.
+    #[cfg(test)]
+    pub(crate) fn occupy(&self) -> Held<'_> {
+        self.held(self.line.lock())
+    }
+
+    /// Whether a signal is owed, which is the caller's to make from here on.
+    pub fn take_owed(&self) -> bool {
+        self.owed.load(Relaxed) && self.owed.swap(false, Acquire)
+    }
+
+    fn held<'a>(&'a self, line: Guard<'a, SerialLine>) -> Held<'a> {
+        Held {
+            cut: line.cut,
+            line: Some(line),
+            console: self,
+        }
+    }
+}
+
+impl Default for Console {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Held<'a> {
+    line: Option<Guard<'a, SerialLine>>,
+    console: &'a Console,
+    /// Whether the line was cut already, which has been signalled.
+    cut: bool,
+}
+
+impl Deref for Held<'_> {
+    type Target = SerialLine;
+
+    fn deref(&self) -> &SerialLine {
+        self.line.as_ref().expect("held until dropped")
+    }
+}
+
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut SerialLine {
+        self.line.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        // One signal for the first line that cuts, not one for each after it.
+        let newly_cut = !self.cut && self.line.as_ref().is_some_and(|line| line.cut);
+        self.line = None;
+        fence(SeqCst);
+        let console = self.console;
+        let refused = console.wanted.load(Relaxed) && console.wanted.swap(false, SeqCst);
+        if newly_cut || refused {
+            console.owed.store(true, Release);
+        }
+    }
+}
 
 /// Under the console lock.
 #[derive(Default)]

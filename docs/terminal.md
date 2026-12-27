@@ -52,11 +52,11 @@ the driver's output goes through the kernel as well (owner, 2026-12-27, ABI
 **`CONSOLE_WRITE`** (`abi::call::CONSOLE_WRITE`). The caller shows a
 capability for the serial port with the write right. Up to 16 bytes travel in
 registers. Under the console lock the kernel writes what the transmit FIFO
-takes at that moment, without waiting for the port, and says how many it took;
-the driver waits for the port's transmit interrupt as before. No user memory
-is read and the world lock is not taken. Serial only: the driver draws the
-screen itself. The call does wait for the console lock, behind a `WRITE` or a
-line of the log (`docs/realtime.md`).
+takes at that moment, without waiting for the port, and says how many it took.
+If a `WRITE` or a line of the log holds that lock, the call waits for neither:
+it takes nothing, and the kernel signals the port's interrupt, as the driver
+bound it, once the lock is free. No user memory is read and the world lock is
+not taken. Serial only: the driver draws the screen itself.
 
 The kernel keeps track of whether the driver's last line is ended. Before a
 line of its own or a `WRITE` it sends, as needed, CAN (which ends an escape
@@ -65,14 +65,17 @@ reset since, on this line or an earlier one) and a line's end.
 If anything showed, or a colour was set on the open line, the
 driver's next call writes nothing and says that the line was cut; the
 driver writes the line it kept again (prompt, what was typed, or partial
-output) and goes on. It learns this only when it next writes, so a prompt that
-the log cut reappears at the next keystroke or output.
+output) and goes on. The kernel also signals the port's interrupt when it has
+cut a line, so the driver asks at once, with a call of no bytes, and a prompt
+that the log cut comes back with no key pressed. Lines of the log that follow
+before the driver has asked add no signal.
 
 The driver cuts its output into calls only between characters and escape
 sequences. A line that was about to end is not written again, a line over 512
-bytes is written again only in its last part, and after three rewrites with
-nothing new the driver goes on without one, so that a busy log cannot hold
-output back. Where the port takes only part of a call (a PL011 whose FIFO is
+bytes is written again only in its last part. After three rewrites with
+nothing new, output that waits behind the line goes without another, so that a
+busy log cannot hold it back; a line with nothing behind it, as a prompt, is
+written again however often it is cut. Where the port takes only part of a call (a PL011 whose FIFO is
 full), a sequence can still be split; the kernel's CAN keeps its own line whole
 and the rewrite restores the program's.
 

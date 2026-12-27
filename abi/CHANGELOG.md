@@ -14,7 +14,15 @@ both. Call numbers are never reused.
   port of the kernel's log, what the transmit FIFO takes now. `cut` says, once,
   that the kernel ended the caller's unfinished line to write its own
   (`docs/terminal.md`). The capability is the port's I/O ports (x86-64) or
-  registers (AArch64) with the write right.
+  registers (AArch64) with the write right. It takes nothing, rather than wait,
+  while something else is writing.
+- Since 4.4 the kernel may signal the bits bound to the serial port's interrupt
+  with no interrupt of the device: when a refused writer may try again, and
+  when it has ended an unfinished line. The line is not masked or counted. Both
+  follow a `CONSOLE_WRITE`, so a system with no caller of it gets none. To a
+  holder of the interrupt that does not expect it, it is an interrupt with no
+  cause, which a driver reads the port for, finds nothing and acknowledges, as
+  the console built for 4.3 does.
 - `user::console_write`, `abi::serial`. `VERSION` reports 4.4. As before, a
   program built for 4.4 ends at once on an older kernel (`user::check_version`);
   one built for an older version runs unchanged and may still write the port

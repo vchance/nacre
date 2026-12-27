@@ -309,7 +309,10 @@ fn notify(to: u64, bits: u64) {
 impl State {
     /// Draws what has changed on the screen, and moves output into the port
     /// while it takes it, asking for an interrupt if some is left.
-    fn flush(&mut self) {
+    /// Sends what waits. `signalled` when an interrupt brought us here, which
+    /// the kernel also raises when it ended the open line: that is asked about,
+    /// as no byte waiting to go may be there to tell.
+    fn flush(&mut self, signalled: bool) {
         if let Some(screen) = &self.screen {
             TERMINAL.with(self.lock, |t| {
                 t.flush(&mut |column, row, byte, fg, bg, _| screen.draw(column, row, byte, fg, bg));
@@ -318,12 +321,16 @@ impl State {
         let Some(uart) = &mut self.uart else {
             return;
         };
-        let more = self.transmit.run(&mut self.output, &mut |piece| match console_write(DEVICE, piece) {
+        let mut send = |piece: &[u8]| match console_write(DEVICE, piece) {
             Ok((_, true)) => Sent::Cut,
             Ok((taken, false)) => Sent::Took(taken),
             // Not the port of the kernel's log: written directly.
             Err(_) => Sent::Took(piece.iter().take_while(|&&byte| uart.send(byte)).count()),
-        });
+        };
+        if signalled {
+            self.transmit.ask(&mut self.output, &mut send);
+        }
+        let more = self.transmit.run(&mut self.output, &mut send);
         uart.enable_interrupts(true, more);
     }
 
@@ -373,7 +380,7 @@ impl State {
                 None => keys.as_bytes().iter().for_each(|&b| self.typed(b)),
             }
         }
-        self.flush();
+        self.flush(false);
         self.usb_keys.caps_lock()
     }
 
@@ -394,7 +401,7 @@ impl State {
             });
             self.keyboard = Some(keyboard);
         }
-        self.flush();
+        self.flush(true);
     }
 
     fn drain(&mut self) {
@@ -469,7 +476,7 @@ impl State {
         if let Some(slot) = release {
             let _ = delete(slot);
         }
-        self.flush();
+        self.flush(false);
         waits
     }
 }

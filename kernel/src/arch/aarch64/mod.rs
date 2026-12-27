@@ -49,6 +49,11 @@ pub fn console_ports(_first: u16, _count: u16) -> bool {
     false
 }
 
+/// Whether `line` is the interrupt of that port, as the device tree names it.
+pub fn console_line(line: u32) -> bool {
+    fdt::console_uart(paging::device_tree()).is_some_and(|(_, uart)| uart == line)
+}
+
 /// Writes of `bytes` to the serial port what its FIFO takes now.
 pub fn serial_try_write(bytes: &[u8]) -> usize {
     let uart = UART.load(Relaxed);

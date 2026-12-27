@@ -37,6 +37,8 @@ pub const DEVICE_BASE: usize = 0x1_0000_0000;
 pub const DEVICE_PAGES: usize = 16;
 pub const LINES: core::ops::Range<u32> = 32..64;
 pub const COM_PORTS: [(u16, u16); 2] = [(0x3f8, 8), (0x2f8, 8)];
+/// The interrupt line of the serial port of the kernel's log.
+pub const CONSOLE_LINE: u32 = 36;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 
 #[repr(C, align(4096))]
@@ -712,6 +714,10 @@ impl Host for Fake {
 
     fn console_memory(base: usize, pages: usize) -> bool {
         base <= DEVICE_BASE && DEVICE_BASE < base + pages * PAGE
+    }
+
+    fn console_line(line: u32) -> bool {
+        line == CONSOLE_LINE
     }
 
     fn console_ports(first: u16, count: u16) -> bool {
