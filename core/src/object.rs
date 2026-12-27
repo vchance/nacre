@@ -408,6 +408,18 @@ impl<A: Arch> Object<A> {
         })
     }
 
+    /// A memory object over `count` pages of the kernel's own at physical
+    /// `base` ([`PageTree::over`]), charged to nobody: the log. The kernel
+    /// keeps a reference for ever, so that it is never dropped.
+    pub fn memory_over(base: usize, count: usize) -> Option<Self> {
+        Some(Object::Memory {
+            regions: None,
+            pages: PageTree::<A>::over(base, count)?,
+            budget: None,
+            mapped: None,
+        })
+    }
+
     /// What a memory object of `count` pages costs: the pages and the frames
     /// that list them (`PageTree::cost`). Panics past what a tree holds.
     pub fn memory_cost(count: usize) -> usize {

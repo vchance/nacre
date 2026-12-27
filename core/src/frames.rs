@@ -1101,6 +1101,24 @@ impl<A: Arch> PageTree<A> {
         pages.extend(count).then_some(pages)
     }
 
+    /// A tree over the `count` pages from physical `base`, which are no
+    /// allocator's: memory of the kernel's image. It must never be dropped or
+    /// shrunk, for its pages cannot be given back. `None` if the kernel is out
+    /// of memory or `count` is past `most`.
+    pub fn over(base: usize, count: usize) -> Option<Self> {
+        let mut pages = Self::empty(count, Self::FAN_LOG)?;
+        while pages.count < count {
+            let Some((leaf, at)) = pages.leaf(pages.count, true) else {
+                // Nothing of it is to be given back.
+                core::mem::forget(pages);
+                return None;
+            };
+            set_word::<A>(leaf, at, base + pages.count * PAGE);
+            pages.count += 1;
+        }
+        Some(pages)
+    }
+
     /// A tree of no frames yet, to hold up to `count`; `None` if the kernel is
     /// out of memory or `count` is past `most`.
     pub fn empty(count: usize, fan_log: u32) -> Option<Self> {
