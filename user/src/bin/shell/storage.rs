@@ -5,7 +5,7 @@
 
 use core::fmt::Write;
 
-use console::shell::{Failure, FileCommand, LINE, print_bytes};
+use console::shell::{Failure, FileCommand, LINE, Unmade, print_bytes, unmade};
 use user::files::proto::{ROOT_HANDLE, kind, status};
 use user::files::{Error, Session};
 use user::wait_until;
@@ -14,10 +14,9 @@ use user::wait_until;
 /// longest name and what comes with it (257).
 const PIECE: usize = 1024;
 
-/// What is said when the service was restarted, or its pool opened again,
-/// under a command whose change was not made.
+/// What is said when the service's process ended under a command whose change
+/// was not made.
 const RESTARTED: &str = "the file system was restarted; try again";
-const FAILED: &str = "the file system failed";
 
 /// What a request that was refused, or that failed, comes to for who typed it.
 /// For one that changes nothing.
@@ -37,10 +36,10 @@ fn said(error: Error) -> Failure {
         Error::Status(status::READ_ONLY) => "the file system takes no writes",
         Error::Status(status::CORRUPT) => "what is on the disk is damaged",
         Error::Status(status::REMOVED) => "it was removed meanwhile",
-        // Answered when the transaction went with a pool that was opened
-        // again, and only then: the shell uses no number twice.
-        Error::Status(status::ABORTED) => RESTARTED,
-        Error::Status(_) => FAILED,
+        // The transaction is gone: with a pool that was opened again, or for
+        // its age. `explained` finds out which.
+        Error::Status(status::ABORTED) => unmade(Unmade::Aborted, false),
+        Error::Status(_) => unmade(Unmade::Failed, false),
         Error::TooLarge => "too large",
         error if error.session_lost() => RESTARTED,
         _ => "the file system does not answer",
@@ -72,11 +71,14 @@ fn said_of_change(error: Error) -> Failure {
 }
 
 /// What `said` comes to for a command of `session` that committed nothing the
-/// user would see. The driver's end under a request is answered `FAILED` once
-/// the pool is open again, which the session's next answer shows.
+/// user would see. A request that met the driver's end, or a failure of the
+/// disk, is answered once the pool is open again, which the session's next
+/// answer shows.
 fn explained(session: &mut Session, failure: Failure) -> Failure {
-    if failure == Failure::Said(FAILED) && session.info().is_ok() && session.reopened {
-        return Failure::Said(RESTARTED);
+    for why in [Unmade::Failed, Unmade::Aborted] {
+        if failure == Failure::Said(unmade(why, false)) && session.info().is_ok() && session.reopened {
+            return Failure::Said(unmade(why, true));
+        }
     }
     failure
 }
@@ -222,7 +224,6 @@ impl Temporary {
     }
 }
 
-
 /// Test only, in `full-crash`: a file holds `END.BLK!` in a block at which the
 /// disk's driver ends when it writes it (`user/src/bin/block.rs`). After the
 /// commit of that piece the shell waits for the end, so that it lands where a
@@ -330,7 +331,7 @@ impl<'a> Incoming<'a> {
             // past the hole. One opened from here on takes this transaction
             // with it, so neither it nor the last, which names the file, can.
             if self.session.reopened {
-                return Err(Failure::Said(RESTARTED));
+                return Err(Failure::Said(unmade(Unmade::Failed, true)));
             }
         }
         self.session.write(self.file, self.txn, self.written, bytes, false).map_err(said)?;
@@ -398,6 +399,8 @@ fn write(session: &mut Session, path: &str, text: &str, out: &mut impl Write) ->
     line[len] = b'\n';
     let (parent, name) = split(path);
     let txn = session.begin().map_err(said)?;
+    // Only an opening from here on can take this transaction.
+    session.reopened = false;
     let dir = folder(session, txn, parent).map_err(said)?;
     let file = match session.lookup(dir, txn, name) {
         Ok(file) => {

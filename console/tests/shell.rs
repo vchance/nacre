@@ -1,7 +1,8 @@
 //! Parsing and the built-ins.
 
 use console::shell::{
-    Command, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, parse, print_bytes,
+    Command, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
+    print_bytes, unmade,
 };
 use core::fmt::Write;
 
@@ -312,4 +313,16 @@ fn quotes_change_no_line_that_meant_something() {
         }
     }
     assert!(meant > 1000);
+}
+
+#[test]
+fn a_reopened_pool_is_blamed_only_where_it_was_seen_and_promises_no_retry() {
+    for why in [Unmade::Failed, Unmade::Aborted] {
+        let said = unmade(why, true);
+        assert!(said.contains("opened again") && said.ends_with("nothing was changed"), "{said}");
+        assert!(!said.contains("try again") && !said.contains("restarted"), "{said}");
+    }
+    // Without it, an abort is the transaction's age and a failure is only that.
+    assert_eq!(unmade(Unmade::Aborted, false), "it took too long; nothing was changed");
+    assert_eq!(unmade(Unmade::Failed, false), "the file system failed");
 }

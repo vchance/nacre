@@ -92,7 +92,7 @@ PS/2 keyboard do.
 | `xhci` | As today: its class drivers end, all start again; after the limit USB is off until the next boot | Disk, network, shell: untouched. Serial and PS/2 still type |
 | USB given up, or none | `usbroot` ends and the stick endpoint closes: the shell says that USB is off | Untouched |
 | `usbroot` itself | What it started runs on, and nothing starts it again, as with `netroot` (`docs/design-shell-net.md` 2). An unplugged stick is not followed by the next | Untouched |
-| `block`, `files`, `net`, driver | As today. A copy ends with "the file system was restarted" | USB untouched |
+| `block`, `files`, `net`, driver | As today. A copy that the file service's end cuts ends with "the file system was restarted; try again"; one whose pool was opened again, with "the file system failed and was opened again; nothing was changed", as the driver's end and a failure of the disk are not told apart | USB untouched |
 
 ## 3. Reading a stick
 
@@ -481,8 +481,8 @@ and the free places of the supervisors and of `files` are the same after every r
 words make ends that had none, in `full-crash` alone (`files.rs`): a write that begins
 `END.FS!` ends the file service, one that begins `END.DRV!` has the root task end the
 storage driver. A write that meets the driver's end is not run again (`docs/restart-w2.md`);
-the shell says that the file system was restarted when the request committed nothing, and that the
-change may or may not be on the disk when that cannot be known. Kernel memory is not compared: no call says how much is free.
+the shell says that the file system failed and was opened again when the request committed nothing,
+and that the change may or may not be on the disk when that cannot be known. Kernel memory is not compared: no call says how much is free.
 
 **Built in stage 3.** As the row says, with these differences. The USB supervisor is a
 domain named `usbroot`; its image is the one `netroot` has. The keyboard's two boots of

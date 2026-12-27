@@ -3089,6 +3089,15 @@ def self_test():
     # One whose prompt did come is left alone.
     prompt_after(lambda: cut[0], at_once, entered.append, 0, "lookup")
     assert entered == ["\r"]
+    # A round with no line of its own takes none of an earlier one.
+    assert newest(["13", "13"], 1) == ("13", 2) and newest(["13", "13"], 2) == (None, 2)
+    # An end of a part that was to end, twice, is one too many, but for
+    # `usbnet`'s.
+    none, once, twice = ({"files": n, "vnet": n} for n in (0, 1, 2))
+    assert ended_wrongly(none, once, ("files", "vnet"), False) == []
+    assert ended_wrongly(none, twice, ("files", "vnet"), False) == ["files", "vnet"]
+    assert ended_wrongly(none, twice, ("files", "vnet"), True) == ["files"]
+    assert ended_wrongly(none, once, ("files",), True) == ["vnet"]
     # Lines cut by what the shell printed, as they came from real boots.
     gone, asleep, demo = r"root: usb: port 6 device \d+: gone$", r"xhci idle: .*$", r"\[kernel\] demo exited, .*$"
     assert len(lines_found(gone, "r> oot: usb: port 6 device 1: gone\nroot: usb: port 6 device 7: gone\n")) == 2
@@ -6916,6 +6925,8 @@ def run_full_copy(machine, name, log, timeout):
                     "the stick was changed or its reader restarted")
             # Nothing of the copy took the old file's place, and the shell knows.
             renewed = ("the file system was restarted; try again",)
+            # The disk's driver ends and the file service lives on.
+            reopened = ("the file system failed and was opened again; nothing was changed",)
             if crash:
                 now_served()
                 keyboard = 1
@@ -6946,7 +6957,7 @@ def run_full_copy(machine, name, log, timeout):
                 # The last is at the commit that gives the name.
                 lines.insert(-1, f"fetch http://10.0.2.2:{web.port}/ends-disk keep.bin")
                 for instance, line in enumerate(lines, 1):
-                    stopped(line, renewed,
+                    stopped(line, reopened,
                             restart=lambda: until(rf"root: driver restarted \(instance {instance}\)"))
                     keep()
                     copied("SMALL.TXT", f"after-disk-{instance}", COPY_SMALL)
@@ -7703,11 +7714,11 @@ def run_full_usbnet(machine, name, log, timeout):
 # network program and the USB programs while files come in. A file whose
 # content begins so ends what it names, as it is written (`files.rs`).
 END_FS, END_DRIVER = b"END.FS!\n", b"END.DRV!\n"
-# Fewer than any of the programs' supervisors gives up at.
 # What the fault test copies whole: one small, one that takes about three
 # seconds at the stick's pace, one that takes ten.
 FAULT_COPIES = {"SMALL.TXT": b"a small file of one cluster\n", "MID.BIN": random.Random(15).randbytes(3 << 20),
                 "BIG.BIN": random.Random(16).randbytes(10 << 20)}
+# Fewer than any of the programs' supervisors gives up at.
 FAULT_ROUNDS = 3
 # The line each part's end leaves, by part. After a fault these may grow for
 # what it was meant to hit and for nothing else: a part that is ended or
@@ -7729,6 +7740,20 @@ FAULT_PARTS_USBNET = dict(FAULT_PARTS, **{
     "net": r"\[kernel\] net (?:killed|exited|ended)|net did not attach to the new usbnet",
     "vnet": r"root: usbnet (?:ended|stopped answering|did not)",
 })
+
+
+def ended_wrongly(before, now, parts, usbnet):
+    """The parts, of counts of end lines, that ended though not of `parts`, or
+    more than once for it. `usbnet`'s one fault can end two of it: its port is
+    then listed anew, and takes with it the one that was just offered."""
+    most = {"vnet": 2} if usbnet else {}
+    return sorted(part for part in now if now[part] - before[part] > (most.get(part, 1) if part in parts else 0))
+
+
+def newest(lines, counted):
+    """The last of `lines` if there are more than `counted` of them, so that an
+    earlier round's is not taken for this one's, and the count to go on from."""
+    return (lines[-1] if len(lines) > counted else None), len(lines)
 
 
 class Boot:
@@ -7776,15 +7801,14 @@ class Boot:
         return {part: len(self.lines(pattern)) for part, pattern in self.parts.items()}
 
     def hit(self, before, *parts):
-        """The restarts are done, and no part but `parts` was ended since
-        `before`. That those were is what the caller waited for: a line of an
-        end comes as the shell answers, which may cut it where no count finds
-        it."""
+        """The restarts are done, no part but `parts` was ended since
+        `before`, and none of those more often than one fault does. That each
+        was ended is what the caller waited for: a line of an end comes as the
+        shell answers, which may cut it where no count finds it."""
         time.sleep(3.5)
         now = self.counts()
-        ended = sorted(part for part in now if now[part] != before[part])
-        if not set(ended) <= set(parts):
-            raise OSError(f"a fault of {sorted(parts)} ended {ended}: {before} then {now}")
+        if wrong := ended_wrongly(before, now, parts, self.parts is FAULT_PARTS_USBNET):
+            raise OSError(f"a fault of {sorted(parts)} ended {wrong}: {before} then {now}")
 
     def ended(self, started):
         """What was printed up to the command's prompt. Another program's line
@@ -7795,11 +7819,16 @@ class Boot:
 
     def answered(self, line, *expected):
         """Enters `line`, which changes nothing, until what it says holds each
-        of `expected`: three times, for what another line was mixed into."""
+        of `expected`: three times, for what another line was mixed into. A
+        `ping` or a `stick` is entered again only if its text was cut, and not
+        if it said something else."""
         for _ in range(3):
             said = self.ended(self.start(line))
             if all(e in said for e in expected):
                 return said
+            if line.split(" ")[0] in ("ping", "stick") and not all(said_in(e, said) for e in expected):
+                break
+            print(f"'{line}' is entered again: not found whole, {said[-300:]!r}", flush=True)
             time.sleep(1)
         raise OSError(f"'{line}' did not say {expected}: {said[-600:]!r}")
 
@@ -7938,7 +7967,9 @@ def run_full_faults(machine, name, log, timeout):
     if all(places.values()):
         for who, seen in places.items():
             # `netroot`'s line comes as the shell answers, which may cut it
-            # past finding: one round's may be missing.
+            # past finding: one round's may be missing. The others have none
+            # of this: each is said when the shell is quiet, or more than once
+            # in a round.
             found = [slots for slots in seen if slots is not None]
             if len(seen) != FAULT_ROUNDS or len(found) < FAULT_ROUNDS - (who == "netroot") or len(set(found)) != 1:
                 problems.append(f"{who}'s free slots after the rounds: {seen}")
@@ -8003,6 +8034,7 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
     gone = ("the stick is gone", "the stick failed", "there is no stick",
             "the stick was changed or its reader restarted")
     renewed = ("the file system was restarted; try again",)
+    reopened = ("the file system failed and was opened again; nothing was changed",)
 
     def copy(source, target="keep.bin"):
         return boot.start(f"copy {source} {target}")
@@ -8033,6 +8065,12 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
     wanted["keep.bin"] = b"keep me\n"
     # The first round's commands under an end are fetches and listings, the
     # others' copies from the stick: each part ends as often in all.
+    places_said = {"root": r"root: (\d+) slots are free after the restart",
+                   "netroot": r"root: netroot has (\d+) slots free",
+                   "files": r"files: (\d+) slots are free for sessions",
+                   "usb": r"root: usb: (\d+) slots are free, \d+ at the least so far"}
+    # What was said before the first round is none of a round's.
+    counted = {part: len(boot.lines(pattern)) for part, pattern in places_said.items()}
     for r in range(1, FAULT_ROUNDS + 1):
         brought(bring(f"plain{r}", f"plain{r}"), f"plain{r}", f"plain{r}")
         # The file service ends at the first write of a file that was to take
@@ -8086,7 +8124,7 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
             else:
                 either[f"drv{r}"] = bodies[f"drv{r}"]
         else:
-            stopped(started, renewed)
+            stopped(started, reopened)
             boot.hit(before, "driver", *(["vnet"] if r == 3 else []))
         brought(bring(f"after{r}", f"after{r}"), f"after{r}", f"after{r}")
         copied("SMALL.TXT", f"small{r}")
@@ -8197,12 +8235,11 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
         boot.answered("stick docs", "  NOTE.TXT  7 bytes")
         boot.answered("files", "  kept  150001 bytes")
         keyboard_types(r)
-        for part, pattern in (("root", r"root: (\d+) slots are free after the restart"),
-                              ("netroot", r"root: netroot has (\d+) slots free"),
-                              ("files", r"files: (\d+) slots are free for sessions"),
-                              ("usb", r"root: usb: (\d+) slots are free, \d+ at the least so far")):
-            seen = boot.lines(pattern)
-            places[part].append(seen[-1] if seen else None)
+        # And a copy after all of the round's ends, whole on the host.
+        copied("MID.BIN", f"end{r}")
+        for part, pattern in places_said.items():
+            slots, counted[part] = newest(boot.lines(pattern), counted[part])
+            places[part].append(slots)
     boot.answered("files", *(f"  {file}  {len(body)} bytes" for file, body in wanted.items()))
 
 
