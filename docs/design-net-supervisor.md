@@ -1,7 +1,9 @@
 # Supervision of `net` and `vnet` in the shell system
 
 Status: **built** (2026-12-24). It follows `docs/restart-n6.md`,
-`docs/design-restart.md` and `docs/design-shell-net.md`. No disk format, kernel
+`docs/design-restart.md` and `docs/design-shell-net.md`. The kernels `shell-net` and
+`shell-net-crash` this note names are now `full` and `full-crash`
+(`docs/design-one-kernel.md` 8.1). No disk format, kernel
 ABI or security rule changes. "Read" means read in
 the code, "assumed" is marked. Sections 1 and 2 say how things stood before
 the work; line numbers are of that time.
@@ -183,7 +185,7 @@ the file is saved.
 ## 7. Tests
 
 **Asking for a crash.** A cargo feature, `net-crash-test`, of the `user` crate,
-turned on by a kernel feature `shell-net-crash` (= `shell-net`; `compile_error!`
+turned on by a kernel feature `full-crash` (= `full`; `compile_error!`
 with `nvme-write` and `nvme-zero`), passed down as `kernel/build.rs:72` passes
 the NVMe features. With it:
 
@@ -205,14 +207,14 @@ host's HTTP server, one path of which sends a file in pieces over 15 s:
 
 | Line | Shows |
 |---|---|
-| `x86-shell-net-restart` | `net` faults at an idle prompt, then `ping` and `fetch` work; under a `ping` and under a fetch: the message, within 4 s of the fault, the old file unchanged, the next command works; the doorbell answered `Gone`. Only the fetch proves the check while a request waits (a fault between two pings is found by the next one's signal). A second boot with no DHCP server: an `https` URL is refused within 5 s, `network` takes the 10 s wait, and with the link taken down `ping` says the cable is out within 5 s |
-| `x86-shell-vnet-restart` | the same two places for `vnet`; under a fetch the file arrives whole (rewire), and no session is taken for lost |
-| `x86-shell-net-giveup` | five restarts, the sixth fault under a `ping`: given up, the network is gone; `files`, `write`, `show` work |
+| `x86-full-net-restart` | `net` faults at an idle prompt, then `ping` and `fetch` work; under a `ping` and under a fetch: the message, within 4 s of the fault, the old file unchanged, the next command works; the doorbell answered `Gone`. Only the fetch proves the check while a request waits (a fault between two pings is found by the next one's signal). A second boot with no DHCP server: an `https` URL is refused within 5 s, `network` takes the 10 s wait, and with the link taken down `ping` says the cable is out within 5 s |
+| `x86-full-vnet-restart` | the same two places for `vnet`; under a fetch the file arrives whole (rewire), and no session is taken for lost |
+| `x86-full-net-giveup` | five restarts, the sixth fault under a `ping`: given up, the network is gone; `files`, `write`, `show` work |
 
 Each also wants: as many restarts as asked for, the same free slots in
 `netroot` after each, nothing restarted in storage, no `.incoming-` file, the
 host's reading of the disk, each path asked of the server once, and the memory
-check. `x86-virtio-blk-shell-net` wants a kernel without the marks of the test
+check. `x86-full-shell-net` wants a kernel without the marks of the test
 build (`crash-net-`, `crash-vnet-`, `TEST BUILD`): the matrix refuses to make a
 stick of any x86 kernel that has one, the test kernel apart, and the three lines
 above want a test kernel with all of them, so that the check cannot be empty.

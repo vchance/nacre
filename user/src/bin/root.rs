@@ -937,7 +937,7 @@ struct Terminal {
     stick: Option<u64>,
 }
 
-/// Starts the network of a `shell-net` kernel: its root grant, which outlives
+/// Starts the network of a `full` kernel: its root grant, which outlives
 /// restarts of the service (`docs/restart-n6.md`). The device and the service's
 /// endpoint are its supervisor's, and nothing of them stays here.
 fn start_network(boot: &Boot) -> Result<u64, &'static str> {
@@ -1172,7 +1172,7 @@ fn choose_disk_driver(boot: &Boot) -> Result<(), &'static str> {
     forget_images(boot, &["nvme"])
 }
 
-/// The console and the shell; with a `shell-files` kernel the disk, the file
+/// The console and the shell; with a `full` kernel the disk, the file
 /// service on it and the shell as its client, for as long as the shell runs. A
 /// disk that cannot be used leaves a shell without files.
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
