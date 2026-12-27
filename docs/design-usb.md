@@ -3,8 +3,8 @@
 Status: **proposal** of 2026-12-25, written against `fca17b6` (`master`). The owner approved stages U0 to U8
 with the recommended decisions of section 13. Of these U1 is built (`usb/`); what building it changed here is in
 sections 4.2, 5, 7.4, 8.1 and 14. U4, the program, is in section 4.3. U8 is in 7.5 and 7.6:
-`usbfat` writes a report to a stick, in QEMU. On 2026-12-26 a real controller was driven and a real stick read for
-the first time, on the laptop: 10.6.
+`usbfat` writes a report to a stick. On 2026-12-26 a real controller was driven and a real stick read for
+the first time, on the laptop: 10.6. On 2026-12-27 a report was written to that stick: 10.7.
 
 The goal: a USB stack made of user programs, an xHCI controller driver first, built and tested in QEMU, that can
 later serve sticks, keyboards and network adapters on real PCs.
@@ -1290,6 +1290,12 @@ boot stick, marked), `-boot-esp`, `-shared`, `-refused`, `-two-controllers` (a m
 number, in the port after the look), `-again` (a stick that holds `USBSAVE.TXT` and an older report: both stay, the
 new one is `USBSAVE1.TXT`). Each compares every stick and the firmware's variable store
 from the kernel's first line to the end: nothing but the new file changes.
+
+**Run on the laptop, 2026-12-27** (`03c7c4a`, one boot). `USBSAVE.TXT` was on the stick afterwards, whole: 2 111 bytes,
+to `report: end`. It was written through `00:14.0`, the controller of 10.6, to the stick the laptop was started from.
+Read on another computer, the twelve reports the stick already held were unchanged, and that computer's check of the
+FAT32 volume found no error. The look read 64 MiB at 32.9 MB/s (10.6: 33.0) with no error and no DMA fault. The last line on the
+screen was not recorded, so that it said `SAVED` is not known. This is one stick and one small file.
 
 ## 11. Borrowed code
 

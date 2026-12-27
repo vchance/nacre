@@ -62,11 +62,11 @@ needs a kernel built with a feature.
 
 **On real hardware,** all of it one laptop: boot, the shell, the kernel
 benchmarks (`docs/laptop-results.md`), and the NVMe driver with the file service
-on its disk (`docs/storage-bench-laptop.md`). USB has run there once: Nacre took
-over the laptop's controller, listed its devices and read 64 MiB of a stick
-without an error (`docs/design-usb.md` 10.6). Writing a stick, the USB keyboard,
-the network cards and signed boot have run only in QEMU, and nothing has run on
-a real AArch64 board.
+on its disk (`docs/storage-bench-laptop.md`). USB has run there twice: Nacre took
+over the laptop's controller, listed its devices, read 64 MiB of a stick without
+an error, and the second time wrote its report to that stick
+(`docs/design-usb.md` 10.6 and 10.7). The USB keyboard, the network cards and
+signed boot have run only in QEMU, and nothing has run on a real AArch64 board.
 
 Planned: the batched call queue, deadline-scheduled CPU reservations, protections
 against speculation attacks, the remaining fixed limits, and WASI components.
