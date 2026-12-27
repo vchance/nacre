@@ -207,7 +207,7 @@ fn a_flood_of_nonsense_stays_in_bounds_and_leaves_nothing_down() {
 #[test]
 fn the_port_is_named_only_by_a_word_that_is_understood() {
     let keyboard = |text: &str| parse(text.as_bytes()).keyboard;
-    assert_eq!(parse(b""), Options { off: false, keyboard: Ok(None) });
+    assert_eq!(parse(b""), Options { off: false, keyboard: Ok(None), net: Ok(None) });
     let at = |text| Ok(PortPath::parse(text));
     assert_eq!(keyboard("usb-keyboard=5"), at("5"));
     assert_eq!(keyboard("trusted-dma=0:1.0 usb-keyboard=12 # usb-keyboard=3\nusb-keyboard=12"), at("12"));
@@ -223,4 +223,19 @@ fn the_port_is_named_only_by_a_word_that_is_understood() {
     assert!(parse(b"usb=off").off);
     assert!(parse(b"usb-keyboard=5 usb=off").off);
     assert!(!parse(b"usb=of usb=on # usb=off").off);
+}
+
+#[test]
+fn the_network_port_is_named_by_the_same_rule() {
+    use nacre_usb::bind::PortPath;
+    use nacre_usb::options::{Refused, parse};
+    let named = parse(b"usb-keyboard=2 usb-net=3.1\n");
+    assert_eq!(named.net, Ok(PortPath::parse("3.1")));
+    assert_eq!(named.keyboard, Ok(PortPath::parse("2")));
+    assert_eq!(parse(b"usb-net=4 # usb-net=5").net, Ok(PortPath::parse("4")));
+    assert_eq!(parse(b"usb-net=4 usb-net=4").net, Ok(PortPath::parse("4")));
+    assert_eq!(parse(b"usb-net=4\nusb-net=5").net, Err(Refused::NetTwice));
+    assert_eq!(parse(b"usb-net=04 usb-net=4").net, Err(Refused::NetNotAPath));
+    assert_eq!(parse(b"usb-net= usb-keyboard=2").net, Err(Refused::NetNotAPath));
+    assert_eq!(parse(b"").net, Ok(None));
 }

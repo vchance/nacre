@@ -452,6 +452,7 @@ name = "nacre-usbnic"
 version = "0.1.0"
 dependencies = [
  "nacre-usb",
+ "nacre-virtio",
 ]
 
 [[package]]
@@ -884,6 +885,7 @@ dependencies = [
  "nacre-store",
  "nacre-supervise",
  "nacre-usb",
+ "nacre-usbnic",
  "nacre-usbstor",
  "nacre-virtio",
  "nacre-xhci",

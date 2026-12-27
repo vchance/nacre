@@ -243,7 +243,8 @@ impl Pipe for Session {
         let d = Descriptor {
             opcode: IN,
             length: data.len().min(MOST) as u32,
-            inline: [u64::from(self.bulk_in), timeout_ns, 0, 0],
+            // Never 0, which would be no limit.
+            inline: [u64::from(self.bulk_in), timeout_ns.max(1), 0, 0],
             ..Descriptor::default()
         };
         let result = self.run(d, timeout_ns);
