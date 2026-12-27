@@ -3018,26 +3018,37 @@ def lines_found(pattern, text):
     return max(([m.group(0) for m in cut.finditer(t)] for t in (text, without)), key=len)
 
 
-def said_in(text, said, others=80):
-    """Whether `text` is in `said`, also with up to `others` characters of
-    another program's line in it: the kernel's log and the shell's text share
-    the serial port byte by byte."""
-    start = said.find(text[:1])
-    while start >= 0:
-        at = start
-        for c in text[1:]:
-            at = said.find(c, at + 1, start + len(text) + others)
-            if at < 0:
-                break
-        else:
-            return True
-        start = said.find(text[:1], start + 1)
-    return False
+def said_in(text, said):
+    """Whether the shell's `text` is in `said`, whole or cut in at most two
+    places by the kernel's log, which shares the serial port byte by byte: by a
+    few characters, or by the rest of a line of it. No piece of a cut text is
+    one character, and none is cut at a digit, so that letters that happen to
+    follow each other, or another number, are not taken for it."""
+    if text in said:
+        return True
+    # Every way of cutting keeps both ends.
+    if text[:2] not in said or text[-2:] not in said:
+        return False
+    cut = r"(?:[^\n]{1,8}?|[^\n]{0,200}\n)"
+    ends = [i for i in range(2, len(text) - 1) if not (text[i - 1].isdigit() or text[i].isdigit())]
+    ways = [(text[:i], text[i:]) for i in ends]
+    ways += [(text[:i], text[i:j], text[j:]) for i in ends for j in ends if j >= i + 2]
+    return any(re.search(cut.join(map(re.escape, way)), said) for way in ways)
 
 
 def self_test():
-    assert said_in("the stick is gone", "root: starthe stick is gotneing it again")
-    assert not said_in("the stick is gone", "root: starting it again\nthe stick failed")
+    for text, said in (("the stick is gone", "root: starthe stick is gotneing it again"),
+                       ("the stick is gone", "root: usb: xhthe stick is gocnei ended; start\ning > it again"),
+                       ("there is no stick", "there is [kernel] usbread ended\nno stick")):
+        assert said_in(text, said), (text, said)
+    # Letters that only follow each other are not a shell's line.
+    for text, said in (
+            ("keep me", "root: usb: port 1: usbread ended; kept as it was, 0 DMA faults on the frame"),
+            ("copied 28 bytes", "root: usb: ending usbdisk, as the test asks\nfiles: 2 bytes, writes 8"),
+            ("the stick is gone", "root: usb: the stick is served, 69112 blocks, gone"),
+            ("there is no stick", "usbread: the stick's driver ended: there is no USB"),
+            ("copied 28 bytes", "copied 5242880 bytes\n")):
+        assert not said_in(text, said), (text, said)
     """Checks of this script's own checks, with no machine. Raises."""
     def missing(*steps):
         lives, text, start = UsbLives(), "", time.monotonic() - 1000
@@ -6795,19 +6806,40 @@ def run_full_copy(machine, name, log, timeout):
                 wanted[target] = data
                 return said
 
-            def stopped(line, ends, meanwhile=None):
-                """Enters a `copy` and waits for it to fail with one of `ends`,
-                having done `meanwhile` once it has said how far it is."""
+            def idle():
+                """Waits for the lines of a restart to be over, presses Enter
+                once, and waits for the prompt that is then the last of all:
+                the one before may be cut by those lines."""
+                settled(output, wait)
+                serial("\r")
+                quiet = [0, time.monotonic()]
+
+                def ready():
+                    now = output()
+                    if len(now) != quiet[0]:
+                        quiet[0], quiet[1] = len(now), time.monotonic()
+                    return now.endswith("> ") and time.monotonic() - quiet[1] > 3.5
+
+                wait(ready, "a prompt after all was said")
+
+            def stopped(line, ends=(), meanwhile=None, restart=None):
+                """Enters a `copy` that is to fail: with one of `ends`, or by
+                the restart that `restart` waits for, when what the shell says
+                of it may be cut anywhere. `meanwhile` is done once it has said
+                how far it is."""
                 mark = len(output())
                 began = time.monotonic()
                 serial(line + "\r")
                 if meanwhile:
                     wait(lambda: re.search(r" of \d+ KiB\n", output()[mark:]), f"progress of '{line}'")
                     meanwhile()
-                wait(lambda: "\n> " in output()[mark:] and any(said_in(e, output()[mark:]) for e in ends),
-                     f"'{line}' to end with one of {ends}")
+                if restart:
+                    restart()
+                else:
+                    wait(lambda: any(said_in(e, output()[mark:]) for e in ends), f"'{line}' to end with one of {ends}")
+                idle()
                 said = output()[mark:]
-                if "copied " in said:
+                if said_in("copied ", said):
                     raise OSError(f"'{line}' finished: {said[-600:]!r}")
                 # The shell says how far it is once in two seconds at most.
                 reached = [int(n) for n in re.findall(r"^  (\d+) of \d+ KiB$", said, re.MULTILINE)]
@@ -6832,30 +6864,28 @@ def run_full_copy(machine, name, log, timeout):
                         ("END.DSK", r"root: usb: ending usbdisk, as the test asks", True),
                         ("END.HC", r"root: usb: ending xhci, as the test asks", True),
                         ("END.FS", r"files: ending, as the test asks", False)):
-                    stopped(f"copy {file} keep.bin", gone if served_again else ("the file system was restarted",))
-                    until(said)
-                    if file == "END.HC":
-                        keyboard += 1
-                        until(KBD_TYPES, keyboard)
-                    if served_again:
-                        failures += 1
-                        now_served(failures)
-                    else:
-                        settled(output, wait)
+
+                    def restarted_after():
+                        nonlocal keyboard, failures
+                        until(said)
+                        if file == "END.HC":
+                            keyboard += 1
+                            until(KBD_TYPES, keyboard)
+                        if served_again:
+                            failures += 1
+                            now_served(failures)
+
+                    stopped(f"copy {file} keep.bin", restart=restarted_after)
                     keep()
                     copied("SMALL.TXT", f"after-{file[4:].lower()}", COPY_SMALL)
                     keyboard_types()
                 # The disk's driver, in the middle of a copy and of a fetch:
                 # the old file, or all of the new one, and never a hole.
-                restarted = "the file system was restarted"
-                ends = [(f"copy {file} keep.bin", restarted) for file, *_ in COPY_DISK_ENDS[:-1]]
-                ends.append((f"fetch http://10.0.2.2:{web.port}/ends-disk keep.bin", restarted))
-                # At the commit that gives the name, nobody can say.
-                ends.append((f"copy {COPY_DISK_ENDS[-1][0]} keep.bin", "may or may not be on the disk"))
-                for instance, (line, said) in enumerate(ends, 1):
-                    stopped(line, (said,))
-                    until(rf"root: driver restarted \(instance {instance}\)")
-                    settled(output, wait)
+                lines = [f"copy {file} keep.bin" for file, *_ in COPY_DISK_ENDS]
+                # The last is at the commit that gives the name.
+                lines.insert(-1, f"fetch http://10.0.2.2:{web.port}/ends-disk keep.bin")
+                for instance, line in enumerate(lines, 1):
+                    stopped(line, restart=lambda: until(rf"root: driver restarted \(instance {instance}\)"))
                     keep()
                     copied("SMALL.TXT", f"after-disk-{instance}", COPY_SMALL)
                 keyboard_types()
@@ -6896,12 +6926,10 @@ def run_full_copy(machine, name, log, timeout):
                 stopped("copy BIG.BIN keep.bin", ("interrupted",), lambda: serial("\x03"))
                 keep()
                 stopped("copy BIG.BIN keep.bin", gone, lambda: monitor.command("device_del slow"))
-                settled(output, wait)
                 keep()
                 keyboard_types()
                 plug("bad")
                 stopped("copy BADSEC.BIN keep.bin", gone)
-                settled(output, wait)
                 keep()
                 unplug("bad")
                 plug("huge")
