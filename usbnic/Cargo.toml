@@ -7,6 +7,8 @@ description = "USB network adapters: CDC-ECM and CDC-NCM (docs/design-usb.md sta
 
 [dependencies]
 nacre-usb = { path = "../usb" }
+# For the ring protocol `net` speaks to its drivers (`engine`).
+nacre-virtio = { path = "../virtio" }
 
 [lib]
 bench = false

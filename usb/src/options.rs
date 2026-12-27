@@ -9,6 +9,9 @@
 //! understood names no port**: a keyboard has the power of the person at the
 //! shell, so a mistake or a second word that says otherwise leaves no keyboard
 //! bound, and is said.
+//!
+//! `usb-net=<port path>`: the one port whose network adapter is served, by the
+//! same rule.
 
 use crate::bind::PortPath;
 
@@ -19,6 +22,10 @@ pub enum Refused {
     NotAPath,
     /// Two words that do not name the same port.
     Twice,
+    /// `usb-net=` is not a port path.
+    NetNotAPath,
+    /// Two `usb-net=` words that do not name the same port.
+    NetTwice,
 }
 
 impl Refused {
@@ -27,6 +34,8 @@ impl Refused {
         match self {
             Refused::NotAPath => "usb-keyboard= is not a port number; no USB keyboard will type",
             Refused::Twice => "usb-keyboard= is given twice and differs; no USB keyboard will type",
+            Refused::NetNotAPath => "usb-net= is not a port number; no USB network adapter is used",
+            Refused::NetTwice => "usb-net= is given twice and differs; no USB network adapter is used",
         }
     }
 }
@@ -38,6 +47,20 @@ pub struct Options {
     pub off: bool,
     /// The port path `usb-keyboard=` names, if any.
     pub keyboard: Result<Option<PortPath>, Refused>,
+    /// The port path `usb-net=` names, if any.
+    pub net: Result<Option<PortPath>, Refused>,
+}
+
+/// What one more word naming a port adds to those before it.
+fn named(before: Result<Option<PortPath>, Refused>, value: &[u8], bad: Refused, twice: Refused) -> Result<Option<PortPath>, Refused> {
+    let port = core::str::from_utf8(value).ok().and_then(PortPath::parse).ok_or(bad);
+    match (before, port) {
+        (Ok(None), port) => port.map(Some),
+        (Ok(Some(before)), Ok(port)) if before == port => Ok(Some(port)),
+        (Ok(Some(_)), _) => Err(twice),
+        // The first fault stays.
+        (refused, _) => refused,
+    }
 }
 
 /// Reads the options' text.
@@ -45,6 +68,7 @@ pub fn parse(text: &[u8]) -> Options {
     let mut options = Options {
         off: false,
         keyboard: Ok(None),
+        net: Ok(None),
     };
     for line in text.split(|&b| b == b'\n' || b == b'\r') {
         let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
@@ -52,14 +76,9 @@ pub fn parse(text: &[u8]) -> Options {
             if word == b"usb=off" {
                 options.off = true;
             } else if let Some(value) = word.strip_prefix(b"usb-keyboard=") {
-                let port = core::str::from_utf8(value).ok().and_then(PortPath::parse).ok_or(Refused::NotAPath);
-                options.keyboard = match (options.keyboard, port) {
-                    (Ok(None), port) => port.map(Some),
-                    (Ok(Some(before)), Ok(port)) if before == port => Ok(Some(port)),
-                    (Ok(Some(_)), _) => Err(Refused::Twice),
-                    // The first fault stays.
-                    (refused, _) => refused,
-                };
+                options.keyboard = named(options.keyboard, value, Refused::NotAPath, Refused::Twice);
+            } else if let Some(value) = word.strip_prefix(b"usb-net=") {
+                options.net = named(options.net, value, Refused::NetNotAPath, Refused::NetTwice);
             }
         }
     }
