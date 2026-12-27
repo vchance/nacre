@@ -818,7 +818,7 @@ One endpoint, one direction. `netroot` calls, `usbroot` receives. Neither waits 
 | `READY` | The session's `usbnet` has started: `Stick::ready(now)`. The record is clean only after the healthy time (60 s) |
 | `COUNT` | It ended: one failure ("What counts") |
 | `FREE` | It ended and is not counted |
-| `LEAVE` | The network is given up: `UNBIND`, and offer nothing more this boot |
+| `LEAVE` | The network is given up for the boot (no instance number of `net` is left; restarts used up only set the connection aside, `docs/design-one-kernel.md` 10.3): `UNBIND`, and offer nothing more |
 
 | `usbroot` answers | |
 |---|---|

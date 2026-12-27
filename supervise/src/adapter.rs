@@ -138,6 +138,9 @@ enum Driver {
     Starting { until: u64 },
     /// Serving.
     Ready,
+    /// The session is held and nothing runs on it: `net` was given up on it.
+    /// Only its end, or another session, changes that.
+    Shelved,
 }
 
 /// An end of `usbnet` sooner than this after its `READY` is a failure also
@@ -442,6 +445,31 @@ impl Adapter {
         self.report = Some((Say::Leave, 0));
         self.next_call = now;
         self.over |= !self.link;
+    }
+
+    /// `net` has been given up on this session: `usbnet` ends, uncounted, and
+    /// nothing is started until the session is over, which for a session that
+    /// nothing runs on is when the adapter leaves its port (or `xhci` ends).
+    ///
+    /// The port is not turned off and no failure is counted: whether `net` or
+    /// `usbnet` was at fault is not known here (a `usbnet` that answers
+    /// `ATTACH` wrongly ends `net` as `net`'s own fault would), so neither is
+    /// left with more than this connection's end.
+    pub fn shelve(&mut self) {
+        if self.driver == Driver::None {
+            return;
+        }
+        self.stop |= self.running();
+        self.driver = Driver::Shelved;
+        self.stack = false;
+        self.ready_at = None;
+        self.net_up = false;
+        self.join = false;
+    }
+
+    /// The session [`Adapter::shelve`] held is still there.
+    pub fn shelved(&self) -> bool {
+        self.driver == Driver::Shelved
     }
 
     /// What came of [`Do::Probe`].

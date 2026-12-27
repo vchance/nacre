@@ -7,7 +7,7 @@
 use super::*;
 
 use nacre_net::proto::Status;
-use nacre_supervise::MS;
+use nacre_supervise::{GiveUpReason, MS};
 use nacre_supervise::adapter::{blame, still_current, Adapter, Answer, Blame, CALL, CALL_NS, Do, Reply, Say};
 use user::link::usb::{adapter as slot, disk};
 use user::{Message, NO_SLOT};
@@ -64,6 +64,9 @@ struct Fixed<'a> {
     /// Test only: this program ends once the network is up.
     #[cfg(feature = "net-crash-test")]
     ends_when_up: bool,
+    /// Test only: the first session's `usbnet` refuses every `ATTACH`.
+    #[cfg(feature = "net-crash-test")]
+    refuses: bool,
     /// For the calls of `net`'s clients while there is no `net`.
     answer: u64,
 }
@@ -81,7 +84,14 @@ struct State {
     look_at: u64,
     missed: u32,
     given_up: bool,
+    /// `net` was given up on the adapter's session, which is still there.
+    set_aside: bool,
+    /// The instance of `net` last started.
+    instance: u32,
     up: bool,
+    /// Test only: the session whose `usbnet` refuses, once there is one.
+    #[cfg(feature = "net-crash-test")]
+    refusing: Option<u64>,
 }
 
 /// Supervises the network on the adapter until it is given up.
@@ -102,6 +112,8 @@ pub fn run(boot: &Boot, link: u64, service: u64, net_ep: u64, words: [u64; 4]) -
         answer,
         #[cfg(feature = "net-crash-test")]
         ends_when_up: words[1] != 0,
+        #[cfg(feature = "net-crash-test")]
+        refuses: words[2] != 0,
     };
     let mut held = Held { events, net_ep, to_vnet, vnet: None, net: None, client: None, closed: false, rewire: Rewire::On, race: false, raced: false, serving: true, reattach };
     let mut state = State {
@@ -114,7 +126,11 @@ pub fn run(boot: &Boot, link: u64, service: u64, net_ep: u64, words: [u64; 4]) -
         look_at: 0,
         missed: 0,
         given_up: false,
+        set_aside: false,
+        instance: 0,
         up: false,
+        #[cfg(feature = "net-crash-test")]
+        refusing: None,
     };
     loop {
         check_stack();
@@ -206,6 +222,9 @@ fn look(fixed: &Fixed, held: &mut Held, state: &mut State) {
     if state.given_up {
         return;
     }
+    if state.set_aside && !state.adapter.shelved() {
+        again(state);
+    }
     if held.net.is_none() {
         if let Some((instance, not_before)) = state.pending {
             if state.adapter.serving() && clock() >= not_before {
@@ -215,7 +234,7 @@ fn look(fixed: &Fixed, held: &mut Held, state: &mut State) {
         // Only with no `net` and no adapter: a `net` that is about to start
         // answers its clients itself.
         if held.net.is_none() && !state.adapter.serving() {
-            no_adapter(fixed, held.net_ep);
+            no_adapter(fixed, held.net_ep, state.set_aside);
         }
     }
 }
@@ -227,6 +246,19 @@ const NET_ALONE: usize = 0;
 fn planned(fixed: &Fixed, held: &mut Held, state: &mut State, action: Action) {
     match action {
         Action::Restart { instance, not_before_ns, .. } => state.pending = Some((instance, not_before_ns)),
+        // Its restarts are used up, on this connection of the adapter. Which
+        // of `net` and `usbnet` was wrong is not known, so no port is turned
+        // off and the network is not given up for the boot: both wait for
+        // another connection.
+        Action::GiveUp(GiveUpReason::Limit) => {
+            println!("root: net given up (Limit) until the adapter is plugged in again or another is");
+            if let Some(net) = held.net.take() {
+                end_and_reap_net(net);
+            }
+            state.pending = None;
+            state.set_aside = true;
+            state.adapter.shelve();
+        }
         Action::GiveUp(why) => {
             println!("root: net given up ({why:?})");
             if let Some(net) = held.net.take() {
@@ -241,6 +273,23 @@ fn planned(fixed: &Fixed, held: &mut Held, state: &mut State, action: Action) {
     }
 }
 
+/// The connection `net` was given up on has ended: it starts afresh, with its
+/// limits, at the next instance, once an adapter serves.
+fn again(state: &mut State) {
+    state.set_aside = false;
+    let next = state.instance.saturating_add(1);
+    match Supervisor::<1>::new_at([Spec { max_instance: NET_MAX_INSTANCE, depends_on: 0 }], next) {
+        Some(policy) => {
+            println!("root: the adapter's connection ended: net is tried on the next");
+            state.policy = policy;
+            state.pending = Some((next, 0));
+            state.up = false;
+        }
+        // No instance number is left: nothing more is started.
+        None => println!("root: net has no instance number left"),
+    }
+}
+
 /// Starts instance `instance` of `net` on the serving `usbnet`.
 fn start(fixed: &Fixed, held: &mut Held, state: &mut State, instance: u32) {
     // From here a `usbnet` that ends is counted against the adapter: that is
@@ -248,6 +297,7 @@ fn start(fixed: &Fixed, held: &mut Held, state: &mut State, instance: u32) {
     state.adapter.asked();
     let _ = wait_until(fixed.alive, 0, 0);
     let began = clock();
+    state.instance = instance;
     held.net = start_net(fixed.boot, held, true, instance);
     state.policy.started(NET_ALONE);
     if held.net.is_some() && net_attached(held) {
@@ -407,7 +457,14 @@ fn start_usbnet(fixed: &Fixed, held: &Held, state: &mut State) {
         old.delete();
     }
     state.session = state.offered.take();
-    state.usbnet = state.session.as_ref().and_then(|session| spawn(fixed, held, session));
+    #[cfg(feature = "net-crash-test")]
+    let argument = match &state.session {
+        Some(session) if fixed.refuses => u64::from(*state.refusing.get_or_insert(session.number) == session.number),
+        _ => 0,
+    };
+    #[cfg(not(feature = "net-crash-test"))]
+    let argument = 0;
+    state.usbnet = state.session.as_ref().and_then(|session| spawn(fixed, held, session, argument));
     if state.usbnet.is_none() {
         println!("root: usbnet did not start");
         let lives = state.session.as_ref().is_some_and(probe);
@@ -415,7 +472,7 @@ fn start_usbnet(fixed: &Fixed, held: &Held, state: &mut State) {
     }
 }
 
-fn spawn(fixed: &Fixed, held: &Held, session: &Session) -> Option<Usbnet> {
+fn spawn(fixed: &Fixed, held: &Held, session: &Session, argument: u64) -> Option<Usbnet> {
     let report = create_endpoint(BUDGET).ok()?;
     let Ok(answer) = create_reply(BUDGET) else {
         let _ = delete(report);
@@ -428,8 +485,8 @@ fn spawn(fixed: &Fixed, held: &Held, session: &Session) -> Option<Usbnet> {
         give(report, slot::REPORT, SEND, 0),
         give(fixed.alive, slot::ALIVE, SIGNAL, ALIVE_BIT),
     ];
-    // Its argument is the interface, which it learns from `ATTACH`.
-    let started = start_on_kept(fixed.boot, "usbnet", 0, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
+    // The argument is the test's alone: the interface is learned from `ATTACH`.
+    let started = start_on_kept(fixed.boot, "usbnet", argument, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
     let Some((domain, budget)) = started else {
         for slot in [report, answer] {
             let _ = delete(slot);
@@ -484,13 +541,15 @@ fn probe(session: &Session) -> bool {
 }
 
 /// Answers what `net`'s clients ask while there is no `net`: there is no
-/// adapter, and which port one is waited for on.
-fn no_adapter(fixed: &Fixed, net_ep: u64) {
+/// adapter, and which port one is waited for on; or, with an adapter that
+/// `net` was given up on, that the network is gone.
+fn no_adapter(fixed: &Fixed, net_ep: u64, set_aside: bool) {
     for _ in 0..4 {
         let Ok(got) = receive(net_ep, fixed.answer, abi::MAX_ACCEPT, 0) else { return };
         for &slot in got.message.slots.iter().filter(|&&s| s != NO_SLOT) {
             let _ = delete(u64::from(slot));
         }
-        let _ = reply(fixed.answer, &Message::new(Status::NoAdapter.code(), [fixed.port, 0, 0, 0]));
+        let status = if set_aside { Status::Gone } else { Status::NoAdapter };
+        let _ = reply(fixed.answer, &Message::new(status.code(), [fixed.port, 0, 0, 0]));
     }
 }

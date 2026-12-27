@@ -529,7 +529,7 @@ end of it going is seen: `netroot`'s calls are answered "gone" once `usbroot`, t
 | Ends | What happens | Keyboard, stick |
 |---|---|---|
 | `usbnet` | `netroot` reaps it and reports it; `usbroot` unbinds and, after its back-off, offers a new session; at the limit the port is off. `net` stays, detached, and is told `REATTACH` to the next | Untouched |
-| `net` | As now: restarted by `netsup`'s policy, and attaches to the same `usbnet`, which saw the memory go and waits. With no adapter at that moment, it is started when there is one. Given up: `netroot` ends `usbnet`, says `LEAVE`, and ends | Untouched |
+| `net` | As now: restarted by `netsup`'s policy, and attaches to the same `usbnet`, which saw the memory go and waits. With no adapter at that moment, it is started when there is one. Its restarts used up: the adapter's connection is set aside (below) | Untouched |
 | `xhci` | `usbroot` restarts it and names the port again. Its session and pools go with it, so `usbnet` ends or is ended. `netroot` is answered `NONE`, not counted; `net` stays; then `HERE`, `usbnet`, `REATTACH` | As today: started again |
 | `usbroot` itself, or gives USB up | `netroot`'s calls are answered "gone"; it asks no more. While `xhci` lives `usbnet` keeps working until it ends by itself; `netroot` probes `xhci` once a second, and when it is gone ends `usbnet` and has `net` say the link is down (`docs/design-usb.md` 7.4). No adapter for the rest of the boot, and `net` stays, detached | As today (2.3) |
 | `netroot` | `usbnet` and `net` run on and serve while the adapter is there; nothing restarts either. `usbroot` is not told: the session stays bound until the adapter leaves | Untouched |
@@ -585,9 +585,16 @@ What it costs, and what remains possible:
 - The order is by what was bound, not by who is hostile: a fault made while no session of the faulting device is
   bound is charged to the others.
 
-**Known limit: a `usbnet` that answers `ATTACH` wrongly ends the network for that boot.** A compromised
-one can do so in a way that is counted against `net`, so `net` is given up on in its place and the port is
-not turned off. It is a matter of availability, not of confinement: `usbnet` gets nothing by it.
+**`net` given up is given up for the adapter's connection, not for the boot.** A `usbnet` that answers `ATTACH`
+wrongly ends `net` just as a fault of `net`'s own does, and `netroot` cannot tell which it saw: `net`'s word is
+not evidence against the adapter, or a wrong `net` could get a healthy one's port turned off. So nothing is
+turned off and nothing counted against the port. When `net`'s restarts run out, `netroot` ends `usbnet`, keeps the
+session and starts nothing on it; `net`'s clients are answered that the network is gone. The session ends when the
+adapter leaves its port (or with `xhci`), and `net` starts again, with its limits, on the next: the same adapter
+plugged in again, or another. A wrong `net` then costs one round of restarts a connection, and a wrong `usbnet` its
+own connection. A card is chosen before the console starts (10.3) and is no way back.
+
+`netroot` still says `LEAVE`, and ends, when `net` has no instance number left.
 
 ### 10.4 Room
 
@@ -623,7 +630,7 @@ checked to be empty where it is not to be used.
 | `x86-full-usbnet-reader` | An empty card reader from the start, with the adapter: the network comes up. Then with keyboard and stick too, where `usbroot` has fewest places |
 | `x86-full-usbnet-lost` | `usbroot` held more than 5 s in the bind: the `HERE` is not received, the session is unbound, the next offer works |
 | `x86-full-usbnet-macs` | More than five changes of MAC in ten minutes: the network still works |
-| `x86-full-usbnet-off` | The port turned off, then a new connection: it works. Another boot with `net` given up: `LEAVE` is sent, keyboard and stick go on |
+| `x86-full-usbnet-off` | The port turned off, then a new connection: it works. Another boot with `net` given up: keyboard and stick go on, and a replug brings the network back. The same with `full-crash`'s `usbnet-refuses`, a `usbnet` that refuses every `ATTACH`: no port is turned off |
 | `x86-full-usbnet-dma` | `full-crash`: DMA faults made five times (F5) with stick, adapter and keyboard bound: after the 3rd the stick's port is off, after the 4th the adapter's, after the 5th the keyboard's, and what is left works each time |
 | `x86-full-usbnet-seed` | No seeded generator: `net` ends at each start and is given up on for that; the port is not turned off |
 | `x86-full-usbnet-said` | `usb-net=` not a path, given twice and differing, or with `usb=off`: the card is used and the log says why |

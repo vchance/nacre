@@ -7621,6 +7621,19 @@ def usbnet_off(boot, run):
         b.answered("ping 10.0.2.2", ["the network is gone"])
         b.answered("stick", STICK_LISTING)
         b.keyboard_types()
+        usbnet_back(b, "a1")
+    # A `usbnet` that answers every `ATTACH` wrongly: `net`'s restarts run
+    # out, no port is turned off, and another adapter is served.
+    with run("refused", USBNET_OPTIONS + b"usbnet-refuses\n", KBD + USBNET) as b:
+        b.up(network=False)
+        b.until(r"usbnet: refused an ATTACH: the boot options ask it to refuse$")
+        b.again(r"root: net given up")
+        b.idle()
+        if b.count(USBNET_OFF) or b.count(r"turned off"):
+            raise OSError("a port was turned off for `net`'s end")
+        b.answered("ping 10.0.2.2", ["the network is gone"])
+        b.keyboard_types()
+        usbnet_back(b, "a2")
     with run("port", USBNET_OPTIONS, KBD + USBNET) as b:
         b.up()
         kill_until_off(b)
@@ -7633,6 +7646,19 @@ def usbnet_off(boot, run):
         b.fetch("one")
         b.keyboard_types()
     return {"one": "one"}
+
+
+def usbnet_back(b, name):
+    """After `net` was given up on: the adapter pulled and another plugged in
+    has a network again."""
+    ups = b.count(r"root: the network is up$")
+    b.next(r"root: the adapter's connection ended: net is tried on the next$", lambda: b.command_of("device_del n1"))
+    time.sleep(2)
+    b.plug(usbnet_device(name))
+    b.until(r"root: the network is up$", ups + 1)
+    time.sleep(3.5)
+    b.fetch("one")
+    b.keyboard_types()
 
 
 def usbnet_said(boot, run):
@@ -8308,7 +8334,7 @@ def full_machines():
         full_usbnet_machine("reader", "an empty card reader, the adapter, a keyboard and a card"),
         full_usbnet_machine("lost", "usbroot held in the bind: the offer is not received, the next one works", "fullcrash"),
         full_usbnet_machine("macs", "seven changes of MAC: the network still works"),
-        full_usbnet_machine("off", "the port off and then a new connection; net given up with keyboard and stick going on", "fullcrash"),
+        full_usbnet_machine("off", "the port off and then a new connection; net given up, and back on a replug", "fullcrash"),
         full_usbnet_machine("dma", "DMA faults turn off the stick's port, then the adapter's, then the keyboard's", "fullcrash"),
         full_usbnet_machine("seed", "no seeded generator: net is given up for that, the adapter is not blamed"),
         full_usbnet_machine("said", "usb-net= that cannot be meant: the card is used and the log says why"),
