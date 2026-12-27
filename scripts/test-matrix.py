@@ -3093,8 +3093,41 @@ def self_test():
     idle(lambda: cut[0], at_once, lambda line: (entered.append(line), cut.__setitem__(0, cut[0] + "\n> ")), 0.01)
     assert entered == ["\r"] and cut[0].endswith("\n> ")
     # One whose prompt did come is left alone.
-    prompt_after(lambda: cut[0], at_once, entered.append, 0, "lookup")
+    prompt_after(lambda: "> lookup\nthere is no such name\n> ", at_once, entered.append, 0, "lookup")
     assert entered == ["\r"]
+    # The command's prompt, from the ends of the logs of two boots that took
+    # the one written again at the first key for it. Each is what was printed
+    # since the command was entered, then, at the end, with no answer yet.
+    empty = "\x1b[1;32m> \x1b[0m\x1b[0m\n"
+    log_line = "root: usb: 1 devices; xhci idle: woke 36 times, 121721 us awake in 1018 ms; 0 DMA faults, 0 lines left out\n"
+    for said, line in (("\x1b[1;32m> \x1b[0mping 10.0.2.2\n", "ping 10.0.2.2"),
+                       ("\x1b[1;32m> \x1b[0mstick\n", "stick")):
+        for before in ("", empty + log_line, log_line + empty + log_line):
+            for prompt in ("\n> ", "> "):
+                # No answer yet.
+                assert prompt_behind(before + said, line, prompt) is None, (before, said, prompt)
+                answered = before + said + "4 of 4 answered\n> "
+                assert prompt_behind(answered, line, prompt) is False, (answered, prompt)
+                # A prompt after the end, cut and written again, counts.
+                assert prompt_behind(answered + "\x1b[0m\n" + log_line, line, prompt) is True
+                assert prompt_behind(answered + "\x1b[0m\n" + log_line + "> ", line, prompt) is True
+    # A line cut while it was typed, and once more when it was whole and its
+    # Enter not yet taken.
+    typed = "> ping 1\x18\x1b[0m\n" + log_line + "> ping 10.0.2.2\x1b[0m\n" + log_line + "> ping 10.0.2.2"
+    for prompt in ("\n> ", "> "):
+        for n in range(len(typed) + 1):
+            # A bare prompt at the end may be one still being written: it is
+            # waited under. Nothing else here is one.
+            said = prompt_behind(typed[:n], "ping 10.0.2.2", prompt)
+            assert said is None or said is False and unmarked(typed[:n]).endswith("> "), (typed[:n], prompt)
+        assert prompt_behind(typed + "\nno answer yet", "ping 10.0.2.2", prompt) is None
+        assert prompt_behind(typed + "\n4 of 4 answered\n> ", "ping 10.0.2.2", prompt) is False
+    # A script's prompt passes over the line written again.
+    text = "> \x1b[0m\n" + log_line + "> write note still\x1b[0m\n" + log_line + "> write note still here\n"
+    assert next_prompt(text, "write note still here") == 2  # The one before it was typed.
+    assert next_prompt(text, "write note still here", 2) == -1
+    assert next_prompt(text + "> ", "write note still here", 2) == len(text) + 2
+    assert re.fullmatch(r"\d+\.\d+", abi_version())
     # A round with no line of its own takes none of an earlier one.
     assert newest(["13", "13"], 1) == ("13", 2) and newest(["13", "13"], 2) == (None, 2)
     # An end of a part that was to end, twice, is one too many, but for
@@ -6417,23 +6450,57 @@ def idle(output, wait, serial, quiet_s=3.5):
     wait(ready, "a prompt after all was said")
 
 
+def unmarked(text):
+    """Serial text without colours and what ends an open line, nor the start of
+    a colour that is all that has come of it."""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b(\[[0-9;?]*)?$|[\r\0\x18]", "", text)
+
+
+def of_the_line(behind, line):
+    """Whether what stands behind a prompt is `line`, whole or in part: that
+    prompt is one the console wrote again under a line of the log, with what
+    was typed so far, and not the one that follows the command."""
+    typed = unmarked(behind).split("\n", 1)[0]
+    return typed != "" and line.startswith(typed)
+
+
+def prompt_behind(said, line, prompt="\n> "):
+    """Of `said`, what was printed since `line` was entered: `None` while the
+    prompt that follows the command has not come, and then whether something
+    was said after it. It comes after the line's last echo that is whole, with
+    its end, and has nothing of the line behind it."""
+    said = unmarked(said)
+    done = said.rfind(line + "\n")
+    if done < 0:
+        return None
+    at = said.find(prompt, done + len(line))
+    while at >= 0:
+        behind = said[at + len(prompt):]
+        if not of_the_line(behind, line):
+            return behind != ""
+        at = said.find(prompt, at + 1)
+    return None
+
+
 def prompt_after(output, wait, serial, mark, line, prompt="\n> "):
-    """Waits for the prompt after `line`, entered at `mark`. A part's line may
-    cut it, so that it never comes as it is: after 5 s of quiet without it,
-    `idle` gets another."""
+    """Waits for the prompt after `line`, entered at `mark` (`prompt_behind`).
+    One that is the last thing said is taken once it has stayed so for 0.3 s:
+    a line written again comes in pieces. If none comes and all is quiet for
+    5 s, `idle` gets another."""
     said, since = -1, 0.0
 
     def ready():
         nonlocal said, since
         now = output()
-        if prompt in now[mark:]:
+        more = prompt_behind(now[mark:], line, prompt)
+        if more:
             return True
         if len(now) != said:
             said, since = len(now), time.monotonic()
-        return time.monotonic() - since >= 5
+        return time.monotonic() - since >= (5 if more is None else 0.3)
 
     wait(ready, f"the end of '{line}'")
-    if prompt not in output()[mark:]:
+    if prompt_behind(output()[mark:], line, prompt) is None:
         idle(output, wait, serial)
 
 
@@ -10308,11 +10375,20 @@ def find(text, want, start=0):
     return -1
 
 
+def next_prompt(text, line, start=0):
+    """Where the first prompt from `start` ends that has nothing of `line`, the
+    last typed, behind it, or -1."""
+    end = find(text, "> ", start)
+    while end >= 0 and of_the_line(text[end:], line):
+        end = find(text, "> ", end)
+    return end
+
+
 def type_script(process, log, timeout, type_text=None, script=None):
     """Carries out `script` (`SCRIPT` if not said), typing with `type_text` or at the serial port;
     returns the problem, or None."""
     start = time.monotonic()
-    seen = 0
+    seen, line = 0, ""
 
     def send(text):
         if type_text:
@@ -10339,7 +10415,7 @@ def type_script(process, log, timeout, type_text=None, script=None):
             while True:
                 with open(log, "rb") as f:
                     text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
-                end = find(text, want, seen)
+                end = next_prompt(text, line, seen) if want == "> " else find(text, want, seen)
                 if end >= 0:
                     seen = end
                     break
@@ -10357,6 +10433,7 @@ def type_script(process, log, timeout, type_text=None, script=None):
                     return "the host waited in vain"
                 time.sleep(0.05)
         elif typed is not None:
+            line = typed.rstrip("\r\x03")
             send(typed)
     return None
 
@@ -10427,6 +10504,14 @@ PANIC = re.compile(r"kernel panic|unrecoverable fault|could not start|stopped: w
 # The bits of the quality word `random` prints (abi::entropy::quality), by the
 # names machines use for the sources they must have.
 SOURCES = {"seed": 0x100, "generator": 0x200, "firmware": 0x400, "tree": 0x800}
+
+
+def abi_version():
+    """The version `call::VERSION` reports, as `abi` has it."""
+    with open(os.path.join(ROOT, "abi", "src", "lib.rs")) as f:
+        text = f.read()
+    return ".".join(re.search(rf"^pub const VERSION_{part}: u64 = (\d+);", text, re.MULTILINE).group(1)
+                    for part in ("MAJOR", "MINOR"))
 
 
 def check_services(text, machine, window):
@@ -10627,7 +10712,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 4.3 features 0xffff",
+        f"version: {abi_version()} features 0xffff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
