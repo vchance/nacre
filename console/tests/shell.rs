@@ -2,7 +2,7 @@
 
 use console::shell::{
     Command, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
-    print_bytes, print_listed, unmade,
+    print_bytes, print_listed, unmade, Short,
 };
 use core::fmt::Write;
 
@@ -329,21 +329,39 @@ fn a_reopened_pool_is_blamed_only_where_it_was_seen_and_promises_no_retry() {
 
 #[test]
 fn a_listed_name_of_a_stick_is_ascii_and_can_be_told_apart() {
-    let line = |short: &[u8], long, folder, twin| {
+    let said = |short: &[u8], long, folder, unsure, asks, before| {
         let mut out = String::new();
-        print_listed(&mut out, short, long, folder, 7, twin).unwrap();
+        print_listed(&mut out, short, long, folder, 7, unsure, asks, before).unwrap();
         out
     };
+    let line = |short: &[u8], long, folder, unsure| said(short, long, folder, unsure, Short::Asks, 0);
     assert_eq!(line(b"HELLO.TXT", None, false, false), "  HELLO.TXT  7 bytes\n");
     assert_eq!(line(b"DOCS", None, true, false), "  DOCS/\n");
     assert_eq!(line(b"MEETIN~1.TXT", Some("Meeting notes.txt"), false, false), "  Meeting notes.txt  7 bytes\n");
     assert_eq!(line(b"MEETIN~1.TXT", Some("Meeting notes.txt"), false, true), "  Meeting notes.txt [MEETIN~1.TXT]  7 bytes\n");
     assert_eq!(line(b"CAF~1.TXT", Some("caf\u{e9}.txt"), false, false), "  caf\\u{e9}.txt [CAF~1.TXT]  7 bytes\n");
     assert_eq!(line(b"LONG~1", Some(" two  spaces"), true, false), "  \" two  spaces\"/\n");
-    assert_eq!(line(b"A~1", Some("x [B~1]"), true, false), "  \"x [B~1]\"/\n");
+    assert_eq!(line(b"x [B~1]", Some("x [B~1]"), true, false), "  \"x [B~1]\"/\n");
+    // A short name is quoted as a long one is.
+    assert_eq!(line(b"A  B.TXT", None, false, true), "  \"A  B.TXT\" [\"A  B.TXT\"]  7 bytes\n");
+
+    // A short name that does not ask for this one is not offered.
+    let taken = said(b"MEETIN~2.TXT", Some("Meeting notes 2.txt"), false, true, Short::Taken, 0);
+    assert_eq!(taken, "  Meeting notes 2.txt [the short name is an earlier one's]  7 bytes\n");
+    assert_eq!(said(b"A.TXT", None, false, true, Short::Taken, 0), "  A.TXT [the short name is an earlier one's]  7 bytes\n");
+    let untypable = said(b"CAF\xE9~1", Some("caf\u{e9}"), true, false, Short::Untypable, 0);
+    assert_eq!(untypable, "  caf\\u{e9}/\n");
+    let untypable = said(b"CAF\xE9~1", Some("cafe"), true, true, Short::Untypable, 0);
+    assert_eq!(untypable, "  cafe/ [the short name cannot be typed]\n");
+
+    // Too long for a line, by itself or after its folder's path.
     let long = "n".repeat(200);
     assert_eq!(line(b"NNNNNN~1", Some(&long), true, false), format!("  {long}/ [NNNNNN~1]\n"));
+    let long = "n".repeat(100);
+    assert_eq!(said(b"NNNNNN~1", Some(&long), true, false, Short::Asks, 28), format!("  {long}/\n"));
+    assert_eq!(said(b"NNNNNN~1", Some(&long), true, false, Short::Asks, 29), format!("  {long}/ [NNNNNN~1]\n"));
+
     // A wrong reader's: nothing of it reaches the terminal as it is.
-    let hostile = line(b"\x1b[2J", Some("a\x1b[2J\nb\\u{e9}\u{202e}"), false, false);
-    assert_eq!(hostile, "  a\\u{1b}[2J\\u{a}b\\u{5c}u{e9}\\u{202e} [\\x1b[2J]  7 bytes\n");
+    let hostile = line(b"\x1b[2J", Some("a\x1b[2J\nb\\u{e9}\u{202e}\"/"), false, false);
+    assert_eq!(hostile, "  a\\u{1b}[2J\\u{a}b\\u{5c}u{e9}\\u{202e}\\u{22}\\u{2f} [\\x1b[2J]  7 bytes\n");
 }

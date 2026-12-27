@@ -10,7 +10,7 @@
 use alloc::vec;
 use core::fmt::Write;
 
-use console::shell::{Failure, print_listed};
+use console::shell::{Failure, Short, print_listed};
 use user::stick::{Error, Failed, Seen, Session, Status, typed};
 use user::{clock, wait_until};
 
@@ -113,6 +113,8 @@ fn take(
 pub fn run(folder: &str, endpoint: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     let stop = || wait_until(interrupt, 0, 0).is_ok();
     let mut session = open(endpoint, out)?;
+    // What a path typed after this listing begins with.
+    let before = folder.len();
     let folder = named(folder)?;
     let (mut from, mut shown) = (0, 0);
     let mut seen = Seen::default();
@@ -130,8 +132,14 @@ pub fn run(folder: &str, endpoint: u64, interrupt: u64, out: &mut impl Write) ->
                 let _ = session.close();
                 return Ok(());
             }
-            let twin = seen.twin(entry);
-            print_listed(out, entry.name(), entry.long_name(), entry.folder, entry.size, twin)?;
+            let like = seen.take(entry);
+            let asks = match (like.taken, entry.findable) {
+                (true, _) => Short::Taken,
+                (false, true) => Short::Asks,
+                (false, false) => Short::Untypable,
+            };
+            let long = entry.long_name();
+            print_listed(out, entry.name(), long, entry.folder, entry.size, like.unsure, asks, before)?;
             shown += 1;
         }
         match next {

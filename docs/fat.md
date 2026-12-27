@@ -67,9 +67,10 @@ opened is good only until the volume is changed.
   name's own, in other case. Any other long name is ignored, and the file has
   its short name. The short name is looked for first, then the long one.
   Case is ignored for **ASCII letters only**: the volume's own upper-case table
-  is not there in FAT, and Unicode's is not applied. Two entries can be given
-  one name on a damaged volume (a long name with a space equal to another's
-  short one); the first that the rule above finds is taken.
+  is not there in FAT, and Unicode's is not applied. Two entries can have one
+  name (two equal short names, which macOS writes; a long name with a space
+  equal to another's short one): the first that the rule above finds is taken,
+  and `stick` says how to ask for the other, or that its short name does not.
 - **Short names.** To **find** a file or folder (`read`, `size`, `open_file`,
   `list`) a name may hold any printable ASCII that FAT allows in a short name,
   so `MEETIN~1.TXT` and `MY_FILE.TXT` are found; bytes outside ASCII are listed

@@ -501,8 +501,10 @@ the programs `full` carries, none runs on once the console is taken from it.
   of UTF-8, and a piece holds as many entries as fit 64 KiB at their longest (83).
 - The shell prints a long name in ASCII, any other character as `\u{…}`, which `stick`
   and `copy` take back. It prints the short name beside it when a character had to be
-  written so, when the name is over half a command line, and when it looks like a name
-  listed above (ASCII case apart). A name that begins with a space, has two in a row or
+  written so, when the name and its folder's path are over half a command line, when it
+  looks like a name listed above (ASCII case apart), and for a long name with a space
+  that a short name could be. A short name that an earlier entry has, or that holds bytes
+  which cannot be typed, is not offered; the line says so. A name that begins with a space, has two in a row or
   holds `" ["` is put in quotes, so that it is not read as what is printed around it.
 - **Not covered.** Case is ignored for ASCII letters only. Accented letters in composed
   and decomposed form are two names (they show differently). `\u{…}` is not a way to

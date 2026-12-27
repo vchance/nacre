@@ -12,9 +12,9 @@ use nacre_blk::op as blk;
 use nacre_stick::client::{give_back, Client, Error, Failed, Link};
 use nacre_stick::disk::{Disk, Wire};
 use nacre_stick::server::{Buffer, Limit, Server};
-use nacre_stick::{typed, Seen, LONG_MAX, 
-    decode_entries, op, split_path, Entry, Status, BUFFER, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, PIECE, REQUEST_NS,
-    VERSION,
+use nacre_stick::{
+    decode_entries, op, split_path, typed, Entry, Seen, Status, BUFFER, LONG_MAX, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT,
+    PIECE, REQUEST_NS, VERSION,
 };
 
 /// A driver with a disk in memory, and the clock its reads move.
@@ -722,9 +722,20 @@ fn a_name_that_looks_like_an_earlier_one_is_told() {
         long.map_or(entry.clone(), |long| entry.with_long(long).unwrap())
     };
     let mut seen = Seen::default();
-    assert!(!seen.twin(&entry(b"MY NOTES.TXT", None)));
-    assert!(seen.twin(&entry(b"MYNOTE~1.TXT", Some("my notes.txt"))));
-    assert!(!seen.twin(&entry(b"SAMENA~1.TXT", Some("same name.txt"))));
-    assert!(seen.twin(&entry(b"SAMENA~2.TXT", Some("Same Name.txt"))));
-    assert!(!seen.twin(&entry(b"OTHER.TXT", None)));
+    let mut take = |short: &[u8], long: Option<&str>| {
+        let like = seen.take(&entry(short, long));
+        (like.unsure, like.taken)
+    };
+    // A long name with a space that could be a short one, before the file that
+    // has it as its short name, and after.
+    assert_eq!(take(b"MYNOTE~1.TXT", Some("my notes.txt")), (true, false));
+    assert_eq!(take(b"MY NOTES.TXT", None), (true, false));
+    assert_eq!(take(b"MYNOTE~2.TXT", Some("My Notes.txt")), (true, false));
+    assert_eq!(take(b"SAMENA~1.TXT", Some("same name.txt")), (false, false));
+    assert_eq!(take(b"SAMENA~2.TXT", Some("Same Name.txt")), (true, false));
+    assert_eq!(take(b"OTHER.TXT", None), (false, false));
+    // One short name twice, as macOS writes it.
+    assert_eq!(take(b"MEETIN~2.TXT", Some("Meeting notes.txt")), (false, false));
+    assert_eq!(take(b"MEETIN~2.TXT", Some("Meeting notes 2.txt")), (false, true));
+    assert_eq!(take(b"other.txt", None), (true, true));
 }

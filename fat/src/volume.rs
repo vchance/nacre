@@ -195,11 +195,7 @@ impl<D: Device> Volume<D> {
 
     /// Walks the directories of `path`, all of which must be there, each
     /// looked up by `look`.
-    fn walk(
-        &mut self,
-        path: &[&str],
-        look: Look<D>,
-    ) -> Result<Parent, Error> {
+    fn walk(&mut self, path: &[&str], look: Look<D>) -> Result<Parent, Error> {
         if path.len() >= MAX_DEPTH {
             return Err(Error::Name);
         }

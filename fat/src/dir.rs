@@ -69,6 +69,12 @@ pub(crate) fn find_name(component: &str) -> Result<[u8; 11], Error> {
     Ok(out)
 }
 
+/// Whether `name` is one a short name could be, so that it can ask for an
+/// entry by it.
+pub fn is_short_name(name: &str) -> bool {
+    find_name(name).is_ok()
+}
+
 /// Whether Windows keeps `name` for a device, whatever its extension. A file
 /// of that name could not be opened or deleted there.
 pub(crate) fn reserved(name: &[u8; 11]) -> bool {

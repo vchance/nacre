@@ -308,15 +308,31 @@ pub fn typed(path: &str) -> Option<String> {
     Some(name)
 }
 
-/// The names a command has listed, so that one that looks like an earlier one
-/// is told apart from it.
+/// The names a command has listed, so that what it says of a later one does
+/// not ask for an earlier one.
 #[derive(Default)]
-pub struct Seen(Vec<u64>);
+pub struct Seen {
+    /// Every name, short or long, and the short ones alone.
+    names: Vec<u64>,
+    shorts: Vec<u64>,
+}
+
+/// What an entry's names are to those listed before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Like {
+    /// The name it is listed as may ask for another entry: it looks like an
+    /// earlier name, or it is a long name with a space that another entry,
+    /// listed before or after, could have as its short one. Its short name is
+    /// to be said.
+    pub unsure: bool,
+    /// An earlier entry has its short name, which therefore does not ask for
+    /// this one.
+    pub taken: bool,
+}
 
 impl Seen {
-    /// Takes `entry`'s names: whether what it is listed as looks like a name
-    /// listed before, apart from the case of letters.
-    pub fn twin(&mut self, entry: &Entry) -> bool {
+    /// Takes `entry`'s names, apart from the case of letters.
+    pub fn take(&mut self, entry: &Entry) -> Like {
         // FNV-1a: two names of one hash only get a mark too many.
         let hash = |name: &[u8]| {
             name.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
@@ -325,9 +341,14 @@ impl Seen {
         };
         let long = entry.long_name().map(|name| hash(name.as_bytes()));
         let short = hash(entry.name());
-        let twin = self.0.contains(&long.unwrap_or(short));
-        self.0.extend(long);
-        self.0.push(short);
-        twin
+        let spaced = entry.long_name().is_some_and(|name| name.contains(' ') && nacre_fat::is_short_name(name));
+        let like = Like {
+            unsure: spaced || self.names.contains(&long.unwrap_or(short)),
+            taken: self.shorts.contains(&short),
+        };
+        self.names.extend(long);
+        self.names.push(short);
+        self.shorts.push(short);
+        like
     }
 }

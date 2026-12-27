@@ -109,14 +109,10 @@ impl Parts {
 /// 8.3 name must be the short name's, in its own case: else it could be taken
 /// for another file's. (A name with a space is given a short name without.)
 fn beside(name: String, short: &[u8]) -> Option<String> {
+    // (An 8.3 name is ASCII, so the 0x05 that stands for 0xE5 matches none.)
     if !name.contains(' ') && let Ok(found) = find_name(&name) {
-        let mut entry = [0; 11];
-        entry.copy_from_slice(short);
-        if entry[0] == 0x05 {
-            entry[0] = 0xE5;
-        }
         let same_case = !name.bytes().any(|byte| byte.is_ascii_lowercase());
-        return (found == entry && !same_case).then_some(name);
+        return (found[..] == *short && !same_case).then_some(name);
     }
     Some(name)
 }

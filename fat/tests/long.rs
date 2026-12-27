@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{parts, Build, Mem, AT, SMALL};
+use common::{parts, Build, Mem, Shape, AT, SMALL};
 use nacre_fat::{Error, Volume};
 
 /// The root folder of a FAT32 volume made with `newfs_msdos`, its files made
@@ -189,4 +189,95 @@ fn a_long_name_across_two_pieces_stays_whole() {
         }
         assert_eq!(seen, 20);
     }
+}
+
+/// A root with a whole name of three parts, then a second one damaged by
+/// `change`: the long name of the second.
+fn after_a_whole_name(change: impl Fn(&mut Vec<[u8; 32]>)) -> Option<String> {
+    let mut b = Build::new(SMALL);
+    b.named(2, "an earlier name of 3 parts.txt", b"EARLIE~1TXT");
+    b.file(2, b"EARLIE~1TXT", b"x");
+    let mut damaged = parts(&units("the later name of 3 parts.txt"), b"SOMENA~1TXT");
+    assert_eq!(damaged.len(), 3);
+    change(&mut damaged);
+    // After the first name's three parts and its file.
+    for (index, part) in damaged.iter().enumerate() {
+        let at = b.slot(2, index + 4);
+        b.v[at..at + 32].copy_from_slice(part);
+    }
+    b.file(2, b"SOMENA~1TXT", b"x");
+    let mut volume = Volume::open(Mem::new(b.finish(), 512)).unwrap();
+    let entries = volume.list(&[], 0, 10).unwrap().entries;
+    assert_eq!(entries[0].long_name(), Some("an earlier name of 3 parts.txt"));
+    entries[1].long_name().map(String::from)
+}
+
+#[test]
+fn a_missing_part_is_not_filled_from_the_name_before() {
+    assert_eq!(after_a_whole_name(|_| {}).as_deref(), Some("the later name of 3 parts.txt"));
+    // The middle one, and the one that holds the name's beginning.
+    assert_eq!(after_a_whole_name(|p| { p.remove(1); }), None);
+    assert_eq!(after_a_whole_name(|p| { p.pop(); }), None);
+}
+
+#[test]
+fn a_name_ends_in_its_last_part() {
+    let mut early = units("a name");
+    early.push(0);
+    early.resize(26, 0xFFFF);
+    assert_eq!(listed(&early, b"ANAME~1    ", |_| {}), None);
+}
+
+#[test]
+fn a_label_or_a_deleted_entry_ends_a_long_name() {
+    for (first, attr) in [(b'L', 0x08), (0xE5, 0x20)] {
+        let mut b = Build::new(SMALL);
+        b.named(2, "a long name", b"ALONGN~1   ");
+        let mut between = [b' '; 11];
+        between[0] = first;
+        b.entry(2, &between, attr, 0, 0);
+        b.file(2, b"ALONGN~1   ", b"x");
+        let mut volume = Volume::open(Mem::new(b.finish(), 512)).unwrap();
+        let entries = volume.list(&[], 0, 10).unwrap().entries;
+        assert_eq!(entries.last().unwrap().long_name(), None, "{attr:x}");
+        assert_eq!(volume.size(&["a long name"]), Err(Error::NotFound), "{attr:x}");
+    }
+}
+
+#[test]
+fn a_short_name_is_taken_before_a_long_one_and_the_first_of_two_long_ones() {
+    let mut b = Build::new(SMALL);
+    b.named(2, "my notes.txt", b"MYNOTE~1TXT");
+    b.file(2, b"MYNOTE~1TXT", b"1");
+    b.file(2, b"MY NOTESTXT", b"22");
+    b.named(2, "one long name", b"ONELON~1   ");
+    b.file(2, b"ONELON~1   ", b"333");
+    b.named(2, "One Long Name", b"ONELON~2   ");
+    b.file(2, b"ONELON~2   ", b"4444");
+    let mut volume = Volume::open(Mem::new(b.finish(), 512)).unwrap();
+    assert_eq!(volume.size(&["my notes.txt"]), Ok(2));
+    assert_eq!(volume.size(&["ONE LONG NAME"]), Ok(3));
+}
+
+#[test]
+fn a_piece_that_ends_for_its_sectors_goes_on_at_a_long_name_s_start() {
+    // One call reads 256 sectors, of 16 entries each: the name lies over the end.
+    const START: usize = 256 * 16 - 2;
+    let shape = Shape { clusters: 1300, ..SMALL };
+    let mut b = Build::new(shape);
+    let dir = b.dir(2, b"DIR        ");
+    let long = "a name that lies across the end of a piece";
+    let mut entries = vec![[0; 32]; START - 2];
+    entries.iter_mut().for_each(|entry| entry[0] = 0xE5);
+    entries.extend(parts(&units(long), b"ANAMET~1   "));
+    for (index, entry) in entries.iter().enumerate() {
+        let at = b.slot(dir, index + 2);
+        b.v[at..at + 32].copy_from_slice(entry);
+    }
+    b.file(dir, b"ANAMET~1   ", b"x");
+    let mut volume = Volume::open(Mem::new(b.finish(), 512)).unwrap();
+    let first = volume.list(&["DIR"], 0, 10).unwrap();
+    assert_eq!((first.entries.len(), first.next), (0, Some(START as u32)));
+    let second = volume.list(&["DIR"], START as u32, 10).unwrap();
+    assert_eq!(second.entries[0].long_name(), Some(long));
 }
