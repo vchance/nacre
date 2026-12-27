@@ -1,6 +1,7 @@
 # The 32-place capability table and the 18 boot images
 
-Status: **proposed**, 2026-12-27, against master `41f80bc`. Nothing here is built. It adds to `docs/limits.md`
+Status: **the recommended build order (section 5) was approved by the owner on 2026-12-27**, with 64 places,
+24 images and ABI 4.5; written against master `41f80bc`. Nothing here is built yet. Question 5 of section 6 is open. It adds to `docs/limits.md`
 section 5 and does not replace it.
 
 Marks used: **code** was read in this tree; **doc** is what another document or the test script records;
