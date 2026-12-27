@@ -10,8 +10,12 @@ pub struct SerialLine {
     within: Within,
     /// Something shows on the line the program has not ended.
     open: bool,
-    /// An escape sequence was written on it, so a colour may be on.
+    /// A colour, or concealing, was set and not reset. It outlives the line.
     coloured: bool,
+    /// It was set on the line the program has not ended.
+    painted: bool,
+    /// How much of `ESC [ 0 m` or `ESC [ m`, the reset, has gone by.
+    reset: u8,
     /// The kernel ended a line of the program's, which has not been told.
     cut: bool,
 }
@@ -30,7 +34,7 @@ impl Break {
 
 impl SerialLine {
     pub const fn new() -> Self {
-        SerialLine { within: Within::Nothing, open: false, coloured: false, cut: false }
+        SerialLine { within: Within::Nothing, open: false, coloured: false, painted: false, reset: 0, cut: false }
     }
 
     /// The program's `bytes`, given to `write`, which takes what the port does
@@ -45,11 +49,23 @@ impl SerialLine {
             let within = self.within;
             self.within = within.after(byte);
             if byte == b'\n' {
-                (self.open, self.coloured) = (false, false);
-            } else if within == Within::Nothing && byte >= 0x20 && byte != 0x7f {
+                (self.open, self.painted) = (false, false);
+            } else if within == Within::Nothing && byte >= 0x20 && byte != 0x7f && byte != 0xc2 {
+                self.open = true;
+            } else if within == Within::C1 && self.within == Within::Nothing {
                 self.open = true;
             }
-            self.coloured |= byte == 0x1b;
+            // A control sequence that ends in `m` sets how text looks.
+            if within == Within::Control && byte == b'm' {
+                self.coloured = !matches!(self.reset, 2 | 3);
+                self.painted = self.coloured;
+            }
+            self.reset = match (self.reset, byte) {
+                (_, 0x1b) => 1,
+                (1, b'[') => 2,
+                (2, b'0') => 3,
+                _ => 0,
+            };
         }
         (taken, false)
     }
@@ -73,8 +89,10 @@ impl SerialLine {
         if self.open {
             add(b"\r\n");
         }
-        self.cut |= self.open || escaped;
-        (self.within, self.open, self.coloured) = (Within::Nothing, false, false);
+        // A colour alone too: writing the line again brings it back.
+        self.cut |= self.open || self.painted || escaped;
+        (self.within, self.open) = (Within::Nothing, false);
+        (self.coloured, self.painted, self.reset) = (false, false, 0);
         out
     }
 }

@@ -631,18 +631,98 @@ fn a_sequence_left_open_does_not_take_the_log() {
     let put = |line: &mut crate::serial::SerialLine, bytes: &[u8]| line.program(bytes, <[u8]>::len);
     assert_eq!(line.kernel().bytes(), b"");
     // Nothing shows yet: the sequence is ended, and no empty line is made.
-    for open in [&b"\x1b"[..], b"\x1b[3", b"\x1b]0;title", b"\x1bP\x1b"] {
+    let opens = [&b"\x1b"[..], b"\x1b[3", b"\x1b]0;title", b"\x1bP\x1b", b"\x1b]\x1b[", b"\xc2\x9b3", b"\xc2\x9dt"];
+    for open in opens {
         put(&mut line, open);
-        assert_eq!(line.kernel().bytes(), b"\x18\x1b[0m", "{open:?}");
+        assert_eq!(line.kernel().bytes(), b"\x18", "{open:?}");
         assert_eq!(put(&mut line, b"a"), (0, true));
         assert_eq!(line.kernel().bytes(), b"");
     }
     put(&mut line, b"\x1b[91mred\x1b[");
     assert_eq!(line.kernel().bytes(), b"\x18\x1b[0m\r\n");
     put(&mut line, b"");
-    // Colours alone leave no line, and a carriage return none either.
+    // A carriage return and a reset leave no line and nothing to reset.
     let mut line = crate::serial::SerialLine::new();
-    put(&mut line, b"a\r\n\x1b[0m\r");
+    put(&mut line, b"a\r\n\x1b[31m\x1b[0m\x1b[m\r");
+    assert_eq!(line.kernel().bytes(), b"");
+    assert_eq!(put(&mut line, b"b\r\n"), (3, false));
+    // A colour alone leaves no line, and is told so that it comes back.
+    put(&mut line, b"\x1b[1;32m");
     assert_eq!(line.kernel().bytes(), b"\x1b[0m");
-    assert_eq!(put(&mut line, b"b"), (1, false));
+    assert_eq!(put(&mut line, b"c"), (0, true));
+    // Concealing outlives its line: reset, with nothing to write again.
+    put(&mut line, b"\x1b[8m\r\n");
+    assert_eq!(line.kernel().bytes(), b"\x1b[0m");
+    assert_eq!(put(&mut line, b"d\r\n"), (3, false));
+}
+
+#[test]
+fn a_dead_capability_to_the_serial_port_is_gone() {
+    let mut w = world();
+    // `q` claims the port out of a part of the budget, which `p` then ends.
+    let part = w.ok(call::SPLIT, [B, 128, 0, 0]);
+    let budget = w.rig.object_in(w.p, part).expect("a budget");
+    let notification = w.rig.notification();
+    let q = w.rig.spawn(&[(w.control, rights::CONTROL), (notification, rights::WAIT)], budget);
+    let port = w.rig.ok(q, call::PORTS_CREATE, [CONTROL, 0x3f8, 8, 0])[1];
+    let mine = w.rig.scheduler.give(w.rig.domain(q), port, w.rig.domain(w.p), rights::ALL);
+    // It goes in steps.
+    let mut outcome = w.rig.call(w.p, call::DESTROY, [part, 0, 0, 0]);
+    for _ in 0..1000 {
+        if outcome != Outcome::Blocked {
+            break;
+        }
+        // `q`'s thread leaves its core.
+        if w.rig.alive(q) {
+            let id = w.rig.scheduler.id(q);
+            w.rig.scheduler.interrupted(id);
+        }
+        outcome = w.rig.step(w.p);
+    }
+    assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+    w.refused(call::CONSOLE_WRITE, [mine, 0, 0, 0], status::GONE);
+}
+
+/// The first port claimed takes device slot 0, which is also the table slot of
+/// the first notification and endpoint: only the kind tells them apart.
+#[test]
+fn another_kind_with_the_serial_ports_number_writes_nothing() {
+    let mut w = world();
+    w.ports(0x3f8, 8);
+    w.refused(call::CONSOLE_WRITE, [NOTIFY, 1, 0, 0], status::NO_CAPABILITY);
+    // The endpoint.
+    w.refused(call::CONSOLE_WRITE, [2, 1, 0, 0], status::NO_CAPABILITY);
+    assert!(w.rig.world.output().is_empty());
+}
+
+#[test]
+fn the_serial_ports_registers_write_it_too() {
+    let mut w = world();
+    let registers = w.memory(DEVICE, 1);
+    assert_eq!(w.serial(registers, b"ok"), (2, false));
+    assert_eq!(w.rig.world.output(), b"ok");
+}
+
+#[test]
+fn a_claim_that_ran_out_of_memory_leaves_no_serial_port() {
+    let mut w = world();
+    let mut hog = Vec::new();
+    // The frames, then the slots left in the chunks there are.
+    while let Some(list) = crate::object::Object::memory(0, None) {
+        let Some(made) = w.rig.scheduler.global().objects.create(list) else { break };
+        hog.push(made);
+    }
+    while let Some(made) = w.rig.scheduler.global().objects.create(crate::object::Object::DeviceControl) {
+        hog.push(made);
+    }
+    w.refused(call::PORTS_CREATE, [CONTROL, 0x3f8, 8, 0], status::NO_MEMORY);
+    w.refused(call::DEVICE_MEMORY, [CONTROL, DEVICE, 1, 0], status::NO_MEMORY);
+    // Room for one object again: what is claimed now takes the same device slot.
+    let last = hog.pop().expect("something was made");
+    w.rig.scheduler.global().objects.release(last);
+    let other = w.ports(0x2f8, 8);
+    w.refused(call::CONSOLE_WRITE, [other, 0, 0, 0], status::NO_CAPABILITY);
+    for made in hog {
+        w.rig.scheduler.global().objects.release(made);
+    }
 }

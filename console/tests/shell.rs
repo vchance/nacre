@@ -354,13 +354,17 @@ fn a_listed_name_of_a_stick_is_ascii_and_can_be_told_apart() {
     let untypable = said(b"CAF\xE9~1", Some("cafe"), true, true, Short::Untypable, 0);
     assert_eq!(untypable, "  cafe/ [the short name cannot be typed]\n");
 
-    // As typed it does not fit a command line, and the short name cannot be
-    // typed either.
-    for (count, note) in [(42, ""), (43, " [the short name cannot be typed]")] {
-        let long = "\u{e9}".repeat(count);
+    // No command line holds `copy <on stick> <file>` with the name, and the
+    // short name cannot be typed either. `copy `, 41 `é` and ` x` are 253
+    // bytes; a folder's path and its `/`, or the quotes of a blank, come on top.
+    let note = " [the short name cannot be typed]";
+    for (count, blank, before, said) in
+        [(41, "", 0, false), (42, "", 0, true), (41, "", 2, false), (41, "", 3, true), (41, " ", 0, false), (41, " ", 1, true)]
+    {
+        let long = "\u{e9}".repeat(count) + blank;
         let mut got = String::new();
-        print_listed(&mut got, b"\xE9~1", Some(&long), false, 7, false, Short::Untypable, 0).unwrap();
-        assert_eq!(got, format!("  {}{note}  7 bytes\n", "\\u{e9}".repeat(count)));
+        print_listed(&mut got, b"\xE9~1", Some(&long), false, 7, false, Short::Untypable, before).unwrap();
+        assert_eq!(got.contains(note), said, "{count} {blank:?} after {before}");
     }
 
     // Too long for a line, by itself or after its folder's path.

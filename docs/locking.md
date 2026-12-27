@@ -1113,7 +1113,7 @@ listed in the order taken; "then" means nested.
 | `FAULT_HANDLER` | own table, then holders of the endpoint, then the domain or thread | constant |
 | A fault delivered | the thread or its domain, then the endpoint as a send | one message |
 | `WRITE` | own domain for the copy; console alone for the output | 256 bytes copied; the port as now |
-| `CONSOLE_WRITE` | own table, then console; no world | 16 bytes into the FIFO, no waiting. The table is held so that nothing goes out once a `REVOKE` has answered |
+| `CONSOLE_WRITE` | own table, then console; no world | 16 bytes into the FIFO, no waiting for the port; the console lock is waited for with the table held (docs/realtime.md). The table is held so that nothing goes out once a `REVOKE` has answered |
 | `DEVICE_MEMORY`, `INTERRUPT_CREATE`, `PORTS_CREATE`, `INTERRUPT_BIND` | world, exclusive | as today |
 | Boot, `end_all`, `end_if_stuck`, the stuck-fault search | world, exclusive | as today |
 

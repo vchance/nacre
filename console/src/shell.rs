@@ -294,8 +294,12 @@ pub fn print_listed(
 ) -> core::fmt::Result {
     out.write_str("  ")?;
     let mut marked = false;
-    // What the long name is as typed, with what is before it.
-    let mut typed = before;
+    // The shortest command line that asks for the long name: `stick <folder>`,
+    // or `copy <on stick> <file>` with a file of one letter. The path has a `/`
+    // after its folder, and quotes if the name has a blank.
+    let mut typed = if folder { "stick ".len() } else { "copy  x".len() };
+    typed += before + usize::from(before > 0);
+    typed += 2 * usize::from(long.is_some_and(|long| long.contains(' ')));
     match long {
         None => print_quoted(out, short, |out| print_bytes(out, short, false))?,
         Some(long) => {

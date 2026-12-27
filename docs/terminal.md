@@ -52,14 +52,18 @@ the driver's output goes through the kernel as well (owner, 2026-12-27, ABI
 **`CONSOLE_WRITE`** (`abi::call::CONSOLE_WRITE`). The caller shows a
 capability for the serial port with the write right. Up to 16 bytes travel in
 registers. Under the console lock the kernel writes what the transmit FIFO
-takes at that moment, never waiting, and says how many it took; the driver
-waits for the port's transmit interrupt as before. No user memory is read and
-the world lock is not taken. Serial only: the driver draws the screen itself.
+takes at that moment, without waiting for the port, and says how many it took;
+the driver waits for the port's transmit interrupt as before. No user memory
+is read and the world lock is not taken. Serial only: the driver draws the
+screen itself. The call does wait for the console lock, behind a `WRITE` or a
+line of the log (`docs/realtime.md`).
 
 The kernel keeps track of whether the driver's last line is ended. Before a
 line of its own or a `WRITE` it sends, as needed, CAN (which ends an escape
-sequence left open), the plain colours (if the line had any) and a line's end.
-The driver's next call then writes nothing and says that the line was cut; the
+sequence left open), the plain colours (if one was set, or concealing, and not
+reset since, on this line or an earlier one) and a line's end.
+If anything showed, or a colour was set on the open line, the
+driver's next call writes nothing and says that the line was cut; the
 driver writes the line it kept again (prompt, what was typed, or partial
 output) and goes on. It learns this only when it next writes, so a prompt that
 the log cut reappears at the next keystroke or output.
@@ -78,7 +82,8 @@ and nothing waits under it. A line never ended costs the kernel one extra line
 end; a sequence never closed is cancelled. But a sequence that is finished
 stays in force in the terminal: a program can hide the cursor, change the
 scrolling region or the screen it draws on, or clear what is there, and the
-kernel does not undo that (only colours, on a line it ends). And the port's
+kernel does not undo that (only colours and concealing, before a line of its
+own). And the port's
 capability is unchanged: its holder can still write the port's registers
 itself, past all of this. It cannot be narrowed to receiving and interrupts:
 on a PC one I/O port is both the receive and the transmit register and the

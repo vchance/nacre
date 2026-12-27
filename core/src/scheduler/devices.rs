@@ -267,15 +267,14 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::NOT_PERMITTED);
         }
         let (scheduler, console) = (self.s, H::console_memory(base as usize, pages as usize));
+        let mut taken = None;
         let made = self.claim(
             d,
             Claim::Memory { base, end },
             rights::READ | rights::WRITE,
             destination,
             |slot| {
-                if console {
-                    scheduler.console_device.store(u32::from(slot), Release);
-                }
+                taken = Some(slot);
                 Object::DeviceMemory {
                     base: base as usize,
                     pages: pages as usize,
@@ -284,6 +283,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
             },
         )?;
+        // Only now: a claim that failed leaves the slot to the next one.
+        if console && let Some(slot) = taken {
+            scheduler.console_device.store(u32::from(slot), Release);
+        }
         H::device_memory_given(base as usize, bytes as usize);
         Ok(made)
     }
@@ -325,12 +328,15 @@ impl<H: Host> Locked<'_, '_, H> {
             end: u32::from(first) + u32::from(count),
         };
         let (scheduler, console) = (self.s, H::console_ports(first, count));
-        self.claim(d, claim, rights::READ | rights::WRITE, destination, |slot| {
-            if console {
-                scheduler.console_device.store(u32::from(slot), Release);
-            }
+        let mut taken = None;
+        let made = self.claim(d, claim, rights::READ | rights::WRITE, destination, |slot| {
+            taken = Some(slot);
             Object::Ports { first, count, slot }
-        })
+        })?;
+        if console && let Some(slot) = taken {
+            scheduler.console_device.store(u32::from(slot), Release);
+        }
+        Ok(made)
     }
 
     /// `INTERRUPT_BIND` by thread `t` of domain `d`.

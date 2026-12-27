@@ -4110,6 +4110,12 @@ def usb_keyboard_machine(name, kind, note, ends=False):
                 note=note)
 
 
+def longest_j(text):
+    """The longest run of `j` in `text`: what was typed of them on one line. A
+    line the log cut is written again, so counting them all counts some twice."""
+    return max((len(run) for run in re.findall("j+", text)), default=0)
+
+
 def usb_reports(capture):
     """Of a `pcap=` file of a QEMU USB keyboard: the reports its interrupt
     endpoint sent, and the bytes of each `SET_REPORT` of its lamps."""
@@ -4208,8 +4214,9 @@ def run_usb_keyboard(machine, name, log, timeout):
                 """Starts the program that reads one line and repeats it."""
                 nonlocal demos
                 demos += 1
+                mark = len(output())
                 type_text("run demo\n")
-                seen("demo: type a line: ", demos)
+                wait(lambda: "demo: type a line: " in output()[mark:], "the demo's prompt")
 
             def typed(line):
                 # The kernel's line that the program exited may begin before
@@ -4433,9 +4440,9 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
     monitor.command("sendkey j 1500")
     until(r"usbkbd: a report is lost, as the test asks$")
     time.sleep(0.5)
-    before = output().count("j")
+    before = longest_j(output())
     time.sleep(1.5)
-    if not before or output().count("j") != before:
+    if not before or longest_j(output()) != before:
         problems.append("a key whose release was lost went on repeating")
     type_text(".\n")
     typed(r"j+\.")
@@ -4446,9 +4453,10 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
     monitor.command("sendkey f7-j 3000")
     until(r"xhci: hanging, as the test asks$")
     until(r"root: usb: xhci stopped answering; starting it again$")
-    since = output().split("xhci: hanging, as the test asks")[1].split("xhci stopped answering")[0]
-    if since.count("j") > 3:
-        problems.append(f"a key repeated {since.count('j')} times while xhci hung")
+    held, since = output().split("xhci: hanging, as the test asks")[:2]
+    repeated = longest_j(since.split("xhci stopped answering")[0]) - longest_j(held)
+    if repeated > 3:
+        problems.append(f"a key repeated {repeated} times while xhci hung")
     until(KBD_TYPES, types + 2)
     time.sleep(max(0, released_at - time.monotonic()))
     type_text(".\n")
@@ -4525,8 +4533,9 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
             def typed(line):
                 nonlocal demos
                 demos += 1
+                mark = len(output())
                 type_text("run demo\n")
-                wait(lambda: output().count("demo: type a line: ") >= demos, "the demo's prompt")
+                wait(lambda: "demo: type a line: " in output()[mark:], "the demo's prompt")
                 type_text(line + "\n")
                 until(rf"demo: you typed: {re.escape(line)}(?=\[|$)")
                 # The shell's prompt comes next, and is not to land in a line
@@ -6280,11 +6289,13 @@ def run_console_lines(machine, name, log, timeout):
                 serial("\x1d")
                 wait(lambda: f"taken back: {n} " in output(), f"the console back from spinner {n}")
             # `help` goes out until the last of them has ended.
+            # One at a time, so that no echo of typing ahead tears a line.
             sent = 0
             while len(re.findall(r"spinner exited", output())) < spinners:
-                sent += 4
-                serial("help\r" * 4)
-                wait(lambda: output().count("stats       counters") >= sent, f"the {sent}th help")
+                sent += 1
+                mark = len(output())
+                serial("help\r")
+                wait(lambda: "take the terminal back\n" in output()[mark:], f"help {sent}")
             time.sleep(1)
         except OSError as error:
             problems.append(str(error))
@@ -6295,10 +6306,10 @@ def run_console_lines(machine, name, log, timeout):
     if not problems:
         lines = text.split("\n")
         for line in ("stats       counters", "run <name>  start a program"):
-            # A few may stand behind the prompt or the echo of what was typed
-            # ahead, which is not the log's doing.
-            whole = sum(1 for said in lines if said == line)
-            if whole < sent * 3 // 4:
+            # It may stand behind the prompt, but every one is whole: a line the
+            # log cut is written again from its start.
+            whole = sum(1 for said in lines if said.endswith(line))
+            if whole < sent:
                 problems.append(f"'{line}' is a whole line {whole} times of {sent}")
         ends = len(re.findall(r"^\[kernel\] spinner exited, preempted \d+ times, used [\d.]+ ms CPU, ran on cores [\d, ]+$",
                               text, re.MULTILINE))
@@ -6520,8 +6531,9 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
             def keyboard_types():
                 nonlocal demos
                 demos += 1
+                mark = len(output())
                 type_text("run demo\n")
-                seen("demo: type a line: ", demos)
+                wait(lambda: "demo: type a line: " in output()[mark:], "the demo's prompt")
                 type_text(f"still {demos}\n")
                 until(rf"demo: you typed: still {demos}(?=\[|$)")
                 time.sleep(1)
@@ -6807,7 +6819,8 @@ def run_full_stick_hub(machine, name, log, timeout):
             def keyboard_types():
                 nonlocal demos
                 demos += 1
-                for text, ready in (("run demo\n", lambda: output().count("demo: type a line: ") >= demos),
+                mark = len(output())
+                for text, ready in (("run demo\n", lambda: "demo: type a line: " in output()[mark:]),
                                     (f"still {demos}\n",
                                      lambda: re.search(rf"demo: you typed: still {demos}(?=\[|$)", output(),
                                                        re.MULTILINE))):
@@ -7093,8 +7106,9 @@ def run_full_copy(machine, name, log, timeout):
             def keyboard_types():
                 nonlocal demos
                 demos += 1
+                mark = len(output())
                 type_text("run demo\n")
-                seen("demo: type a line: ", demos)
+                wait(lambda: "demo: type a line: " in output()[mark:], "the demo's prompt")
                 type_text(f"still {demos}\n")
                 until(rf"demo: you typed: still {demos}(?=\[|$)")
                 time.sleep(1)
@@ -7479,11 +7493,12 @@ class UsbnetBoot:
 
     def keyboard_types(self):
         self.types += 1
+        mark = len(self.output())
         for c in f"run demo\n":
             self.monitor.command(f"sendkey {TYPED_KEYS.get(c) or c} 20")
             time.sleep(0.12)
         # No newline ends it.
-        self.wait(lambda: self.output().count("demo: type a line: ") >= self.types, "demo's question")
+        self.wait(lambda: "demo: type a line: " in self.output()[mark:], "demo's question")
         for c in f"still {self.types}\n":
             self.monitor.command(f"sendkey {TYPED_KEYS.get(c) or c} 20")
             time.sleep(0.12)
@@ -8378,8 +8393,9 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
         wanted[file] = bodies[path]
 
     def keyboard_types(said):
+        mark = len(boot.output())
         boot.type_text("run demo\n")
-        boot.wait(lambda: boot.output().count("demo: type a line: ") >= said, "the program's prompt")
+        boot.wait(lambda: "demo: type a line: " in boot.output()[mark:], "the program's prompt")
         boot.type_text(f"still {said}\n")
         boot.until(rf"demo: you typed: still {said}(?=\[|$)")
         time.sleep(1)
@@ -11227,6 +11243,7 @@ def panic_machine(name, note, kernel=None, nmi=False, cpu=None, x2apic=None):
 def run_panic(machine, name, log, timeout):
     problems = []
     deadline = time.monotonic() + timeout
+    before = None
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(machine["command"] + ["-monitor", f"unix:{path},server=on,wait=off"],
@@ -11239,7 +11256,6 @@ def run_panic(machine, name, log, timeout):
                     time.sleep(0.05)
 
             monitor = Monitor(path, process)
-            before = None
             if machine["nmi"]:
                 until(r"all programs done")
                 before = len(log_text(log))

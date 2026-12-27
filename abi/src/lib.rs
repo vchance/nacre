@@ -625,7 +625,8 @@ pub mod call {
     /// ports that hold it on a PC, its registers on Arm; else `NO_CAPABILITY`
     /// (or `NOT_PERMITTED`, `GONE`). The bytes are the little-endian words,
     /// `length` of them, at most `serial::WRITE_MAX`, else `INVALID`; no
-    /// memory of the caller is read. The call never waits for the port: it
+    /// memory of the caller is read. The call never waits for the port (it
+    /// may wait for another core's line to be written): it
     /// writes what the transmit FIFO takes now and answers how many bytes
     /// that was, which may be 0. The port's own transmit interrupt says when
     /// to try again. `cut` is 1, and nothing is written, if the kernel has
@@ -687,6 +688,9 @@ pub mod serial {
         String,
         /// An `ESC` inside such a string.
         StringEnd,
+        /// The first byte of a C1 control written as a character (`U+0080` to
+        /// `U+00BF` begin with it), some of which open a sequence.
+        C1,
         /// A UTF-8 character with this many bytes to come.
         Character(u8),
     }
@@ -695,7 +699,7 @@ pub mod serial {
         /// Whether an escape sequence is open: one that would take what is
         /// written next for its own.
         pub fn escaped(self) -> bool {
-            !matches!(self, Within::Nothing | Within::Character(_))
+            !matches!(self, Within::Nothing | Within::Character(_) | Within::C1)
         }
 
         /// What `byte` leads to.
@@ -714,11 +718,17 @@ pub mod serial {
                 // sequence goes on.
                 (Escape | Control, 0..0x20 | 0x7f) => self,
                 (Escape, 0x20..=0x2f) => Escape,
-                (Escape, _) | (StringEnd, _) => Nothing,
+                (Escape, _) => Nothing,
+                // `ESC` ends the string and begins a sequence of its own.
+                (StringEnd, _) => Escape.after(byte),
+                (C1, 0x9b) => Control,
+                (C1, 0x90 | 0x98 | 0x9d | 0x9e | 0x9f) => String,
+                (C1, 0x80..=0xbf) => Nothing,
                 (Control, 0x40..=0x7e) => Nothing,
                 (Control, _) => Control,
                 (Character(left), 0x80..=0xbf) if left > 1 => Character(left - 1),
                 (Character(_), 0x80..=0xbf) => Nothing,
+                (_, 0xc2) => C1,
                 (_, 0xc0..=0xdf) => Character(1),
                 (_, 0xe0..=0xef) => Character(2),
                 (_, 0xf0..=0xf7) => Character(3),

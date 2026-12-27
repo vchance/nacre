@@ -130,12 +130,17 @@ impl Transmit {
     }
 
     fn cut<const N: usize>(&mut self, pending: &mut Ring<u8, N>) {
-        // The kernel's line's end does for one that was about to end.
+        // The kernel's line's end does for one that was about to end. What
+        // sequences are before it are still to be sent: showing the cursor, say.
         if let Some(end) = ends_at(pending) {
-            (0..end).for_each(|_| {
-                pending.pop();
-            });
-            (self.length, self.again) = (0, None);
+            self.length = 0;
+            for byte in (0..end).filter_map(|_| pending.pop()) {
+                if !matches!(byte, b'\r' | b'\n') && self.length < KEPT {
+                    self.line[self.length] = byte;
+                    self.length += 1;
+                }
+            }
+            self.again = (self.length != 0).then_some(0);
             return;
         }
         self.cuts = self.cuts.saturating_add(1);
@@ -235,8 +240,26 @@ mod tests {
     fn a_line_about_to_end_is_not_written_again() {
         let mut t = Transmit::new();
         run(&mut t, &mut ring(b"done"), 16, &[]);
-        let (sent, _) = run(&mut t, &mut ring(b"\x1b[0m\r\nnext"), 16, &[1]);
-        assert_eq!(sent, [b"<cut>".to_vec(), b"next".to_vec()]);
+        let (sent, _) = run(&mut t, &mut ring(b"\x1b[?25h\r\nnext"), 16, &[1]);
+        assert_eq!(sent, [b"<cut>".to_vec(), b"\x1b[?25h".to_vec(), b"next".to_vec()]);
+        let (sent, _) = run(&mut t, &mut ring(b"\r\nlast"), 16, &[1]);
+        assert_eq!(sent, [b"<cut>".to_vec(), b"last".to_vec()]);
+    }
+
+    #[test]
+    fn a_line_is_written_again_three_times_and_no_more() {
+        let mut t = Transmit::new();
+        run(&mut t, &mut ring(b"open"), 16, &[]);
+        // Every try is cut: the line is written again after the first three.
+        let mut pending = ring(b"!");
+        let (sent, _) = run(&mut t, &mut pending, 0, &[1]);
+        assert_eq!(sent, [b"<cut>".to_vec(), Vec::new()]);
+        for tries in 2..=4 {
+            let (sent, _) = run(&mut t, &mut pending, 0, &[1]);
+            assert_eq!(sent, [b"<cut>".to_vec(), Vec::new()], "cut {tries}");
+            assert_eq!(t.again, (tries <= 3).then_some(0), "cut {tries}");
+        }
+        assert_eq!(run(&mut t, &mut pending, 16, &[]).0, [b"!".to_vec()]);
     }
 
     #[test]
