@@ -149,11 +149,14 @@ Limits:
 
 - It has run only in QEMU. Real hubs, keyboards, network cards and USB network
   adapters are untested; NCM adapters have been tried in host tests only.
-- Files need a virtio disk, so on a PC there are none. It has no NVMe driver.
-  The network needs a virtio card, an Intel I210 or 82576, or a USB adapter.
+- Files need a virtio disk or, where there is none, an NVMe drive that already
+  holds a Nacre pool. `full` can only read an NVMe drive: its driver has no Write
+  command. A build that writes one (`full-nvme-write`) has the drive's serial
+  number and one partition's place fixed into it. Tried in QEMU only.
+- The network needs a virtio card, an Intel I210 or 82576, or a USB adapter.
 - A stick is only read, and only from the shell. One stick at a time, with one
   FAT32 volume that is not an EFI system partition.
-- `copy` needs the file system, so not on a PC yet. It takes files up to 64 MiB
+- `copy` needs files that may be written, so not on a PC yet. It takes files up to 64 MiB
   and makes no folders.
 - Names are 8.3, so a long name shows in its short form. A name with a space
   goes in double quotes: `copy "MY NOTES.TXT" notes`. `write` does not take them.
