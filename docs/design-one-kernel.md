@@ -434,8 +434,9 @@ say, with these differences and choices:
 - **Places.** A stick is known by its place, a controller's port or a hub's (`2`, `6.1`): two
   on one hub are two, and one behind a hub on the keyboard's port is not the keyboard's place.
   `xhci` says which of its own ports are off; `usbroot` remembers the hubs'. The times of the
-  controller's DMA faults are kept across sticks, so after three in ten minutes each further
-  one turns its stick's port off at once.
+  controller's DMA faults are kept in one record for the controller (10, "DMA faults turn off one
+  port at a time"), so after three in ten minutes each further one turns a port off at once, a
+  stick's before any other.
 - **One start at a time.** The keyboard is looked after before a stick is bound, and the
   report of a stick's driver is not taken while a keyboard starts. `xhci` lists one device
   after another, so while a named keyboard is not in the list, a stick's driver waits until
@@ -557,10 +558,32 @@ end of it going is seen: `netroot`'s calls are answered "gone" once `usbroot`, t
 I see no better rule. "The card while its link is up" needs both drivers started and `net` moved between two MACs,
 which ends every session.
 
-**Known limit: DMA faults are charged to every bound device.** A controller's driver that ends with DMA faults
-on the function is counted against each device a session was bound to, the keyboard, the stick and the adapter
-alike, since nothing says whose transfer faulted. So three such ends turn off all of their ports, healthy ones
-among them. Relaxing this would loosen a security rule and is the owner's to decide; it is kept.
+**DMA faults turn off one port at a time** (decided by the owner, 2026-12-27). Nothing says whose transfer
+faulted. `usbroot` keeps one record, for the controller, of when `xhci` ended with new DMA faults, whatever was
+bound (`Faults`, `supervise/src/usbstick.rs`). From the third end in ten minutes on, each end turns off one
+port: the stick's, else the adapter's, else the keyboard's, the first of them that had a session bound in that
+instance of `xhci`. With all three bound the 3rd end takes the stick, the 4th the adapter, the 5th the
+keyboard, and `xhci` is started again after each of these; its own limit (the 6th end in ten minutes) is as it
+was. All three ports are off before it only with one stick, no end of `xhci` from another cause in those ten
+minutes and no device that comes back; else all USB may be off first. Such an end is not also
+counted as a failure of any device's driver. The IOMMU confines as before: a faulting access stays blocked.
+
+What it costs, and what remains possible:
+
+- A hostile adapter or keyboard costs the healthy devices before it in the order their ports first: a hostile
+  adapter the stick, a hostile keyboard the stick and the adapter. A hostile stick costs nothing but itself only
+  while it is the only stick and stays bound. The turn goes to the port of the stick bound last: with a second
+  stick, or after a hostile one that cannot be read has made way, that may be a healthy one's. A fault made while
+  no session of the hostile stick is bound is charged as if it were not there.
+- A device that disconnects itself for 3 s and comes back is on again, and can take the turn again and so shield
+  the devices after it in the order, up to `xhci`'s limit, when all USB goes off.
+- Plugging out and in does not clear the record, so a device put in within the ten minutes goes off at the first
+  further end, in the same order. A healthy stick put back while a hostile adapter is in goes off again before it.
+- A device that had a session in an instance is taken for bound at its end, also if it was pulled just before. A
+  turn so spent on an empty port gives a hostile device after it one more end, and one more for each such device
+  before it.
+- The order is by what was bound, not by who is hostile: a fault made while no session of the faulting device is
+  bound is charged to the others.
 
 **Known limit: a `usbnet` that answers `ATTACH` wrongly ends the network for that boot.** A compromised
 one can do so in a way that is counted against `net`, so `net` is given up on in its place and the port is
@@ -601,5 +624,6 @@ checked to be empty where it is not to be used.
 | `x86-full-usbnet-lost` | `usbroot` held more than 5 s in the bind: the `HERE` is not received, the session is unbound, the next offer works |
 | `x86-full-usbnet-macs` | More than five changes of MAC in ten minutes: the network still works |
 | `x86-full-usbnet-off` | The port turned off, then a new connection: it works. Another boot with `net` given up: `LEAVE` is sent, keyboard and stick go on |
+| `x86-full-usbnet-dma` | `full-crash`: DMA faults made five times (F5) with stick, adapter and keyboard bound: after the 3rd the stick's port is off, after the 4th the adapter's, after the 5th the keyboard's, and what is left works each time |
 | `x86-full-usbnet-seed` | No seeded generator: `net` ends at each start and is given up on for that; the port is not turned off |
 | `x86-full-usbnet-said` | `usb-net=` not a path, given twice and differing, or with `usb=off`: the card is used and the log says why |

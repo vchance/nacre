@@ -5,7 +5,7 @@
 //! [`Port`].
 
 use crate::MS;
-use crate::usbstick::{Faults, Next, Stick};
+use crate::usbstick::{Next, Stick};
 
 /// The label of the call `netroot` makes. Word 0 is [`Say`], word 1 the
 /// session it is about, or 0 for none.
@@ -495,7 +495,6 @@ pub enum Bind {
 /// `usbroot`'s record of the adapter on the named port.
 pub struct Port {
     record: Stick,
-    faults: Faults,
     /// The current session; 0 for none.
     session: u64,
     /// The connection and generation the current session, or the last, is of.
@@ -511,6 +510,8 @@ pub struct Port {
     off: Option<Option<u32>>,
     /// The port is to be turned off and has not been said to `xhci`.
     turn_off: bool,
+    /// It was turned off for the controller's DMA faults, not for failures.
+    for_faults: bool,
     /// A session was bound in this instance of `xhci`.
     drove: bool,
     /// A session's failure was counted, and no session has said `READY`
@@ -526,7 +527,6 @@ impl Port {
     pub fn new() -> Option<Port> {
         Some(Port {
             record: Stick::new()?,
-            faults: Faults::default(),
             session: 0,
             of: (0, 0),
             badges: BADGES,
@@ -534,6 +534,7 @@ impl Port {
             left: false,
             off: None,
             turn_off: false,
+            for_faults: false,
             drove: false,
             reset_due: false,
             bind_at: 0,
@@ -553,6 +554,7 @@ impl Port {
         match next {
             Next::Retry(not_before) => self.bind_at = not_before,
             Next::TurnOff => {
+                self.for_faults = false;
                 self.off = Some(Some(self.of.0));
                 self.turn_off = true;
             }
@@ -670,12 +672,22 @@ impl Port {
         }
     }
 
-    /// The controller's driver ended with DMA faults.
-    pub fn faulted(&mut self, now: u64) {
-        if self.drove {
-            let next = self.record.faulted(now, &mut self.faults);
-            self.counted(next);
-        }
+    /// Whether a session was bound in this instance of `xhci`.
+    pub fn drove(&self) -> bool {
+        self.drove
+    }
+
+    /// The port is to be off for the controller's DMA faults
+    /// ([`crate::usbstick::Faults`]).
+    pub fn turn_off(&mut self) {
+        self.record.clear();
+        self.counted(Next::TurnOff);
+        self.for_faults = true;
+    }
+
+    /// Why the port that is off was turned off: `true` for the DMA faults.
+    pub fn off_for_faults(&self) -> bool {
+        self.for_faults
     }
 
     /// Another instance of `xhci`: its sessions are gone, its connections are

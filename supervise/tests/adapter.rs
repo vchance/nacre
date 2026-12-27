@@ -660,3 +660,25 @@ fn a_device_that_is_not_there_is_nobodys_failure() {
         assert!(!port.take_turn_off());
     }
 }
+
+#[test]
+fn a_port_turned_off_for_dma_faults_says_so_until_a_failure_turns_it_off() {
+    let seen = |connection| Seen { adapter: Some((connection, 1)), listed: true, busy: false };
+    let mut port = Port::new().unwrap();
+    assert!(!port.drove() && !port.off_for_faults());
+    assert!(matches!(port.heard(Say::Ask, 0, S, seen(1)), Serve::Bind(_)));
+    port.bound(Bind::Ok, S);
+    assert!(port.drove());
+    port.turn_off();
+    assert!(port.take_turn_off() && port.off_for_faults());
+    // A new `xhci` is told again, for the same reason.
+    port.new_instance();
+    assert!(!port.drove() && port.take_turn_off() && port.off_for_faults());
+    // A new connection, whose driver keeps failing.
+    port.listed(seen(2), 2 * S);
+    for n in 0..=MAX_RESTARTS as u64 {
+        assert!(matches!(port.heard(Say::Ask, 0, (3 + n * 40) * S, seen(2)), Serve::Bind(_)), "{n}");
+        port.bound(Bind::Failed, (3 + n * 40) * S);
+    }
+    assert!(port.take_turn_off() && !port.off_for_faults());
+}

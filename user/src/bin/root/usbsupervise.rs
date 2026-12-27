@@ -25,7 +25,7 @@
 //! it, so a client of one that is gone is told at once.
 
 use abi::dma::quality::ATTACHED;
-use nacre_supervise::usbstick::{Choice, Faults, Listed, OffPlaces, LostSlots, Next, Signals, Stick, PLACES};
+use nacre_supervise::usbstick::{Bound, Choice, Device, Faults, Listed, OffPlaces, LostSlots, Next, Signals, Stick, PLACES};
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
     verdict, At, Record, BAR, BELL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
@@ -144,16 +144,17 @@ struct Held<'a> {
     alive: u64,
     xhci_policy: Supervisor<1>,
     stick: Stick,
-    /// The controller's DMA faults, whichever stick was driven.
-    stick_faults: Faults,
+    /// The ends of `xhci` with DMA faults, whatever was bound.
+    dma_faults: Faults,
     /// The place of the stick that was chosen last, whose record
     /// [`Held::stick`] is, and the connection its driver was bound on.
     place: u32,
     connection: u32,
     /// Where any port's stick may be driven, which made way.
     choice: Choice,
-    /// Whether this instance of `xhci` has had a driver of a stick.
-    drove: bool,
+    /// The place of the last stick this instance of `xhci` has had a driver
+    /// of.
+    drove: Option<u32>,
     /// Ports that are off, to be turned off again in a new instance.
     off: u64,
     /// The named keyboard's port of a hub, turned off: the same, for a place
@@ -202,11 +203,11 @@ pub(super) fn run<'a>(
         alive: create_notification(BUDGET).map_err(|_| "no notification")?,
         xhci_policy: policy()?,
         stick: Stick::new().ok_or("no policy")?,
-        stick_faults: Faults::default(),
+        dma_faults: Faults::default(),
         place: u32::from(disk::DISK_PORT),
         connection: 0,
         choice: Choice::default(),
-        drove: false,
+        drove: None,
         off: 0,
         hub_off: None,
         stick_off: OffPlaces::default(),
@@ -353,7 +354,7 @@ impl Held<'_> {
         let xhci = Xhci { service, bell, alive: self.alive };
         self.stick.new_instance();
         self.choice = Choice::default();
-        self.drove = false;
+        self.drove = None;
         if let Some(keyboard) = &mut self.keyboard {
             keyboard.new_instance();
         }
@@ -382,10 +383,6 @@ impl Held<'_> {
         );
         if let Some(keyboard) = &mut self.keyboard {
             keyboard.reap()?;
-            // As the stick's, below: faults while it typed count against it.
-            if faults > self.faults && keyboard.faulted() {
-                keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
-            }
         }
         let running = match disk {
             Disk::None => None,
@@ -395,14 +392,41 @@ impl Held<'_> {
         if let Some(running) = running {
             disk::reap(running)?;
         }
-        // The controller's driver had faults while it drove the stick: that may
-        // be the stick's doing, and in the end only its port is off.
+        // The controller's driver had faults, which may be any bound device's
+        // doing: in the end one port goes off for each such end.
+        let off = if faults > self.faults {
+            let bound = Bound {
+                stick: self.drove,
+                adapter: self.adapter.as_ref().is_some_and(NetLink::drove),
+                keyboard: self.keyboard.as_ref().is_some_and(KeyboardPort::typed),
+            };
+            self.dma_faults.ended(clock(), bound)
+        } else {
+            None
+        };
         if let Some(adapter) = &mut self.adapter {
-            adapter.reaped(faults > self.faults);
+            adapter.reaped(off == Some(Device::Adapter));
         }
-        if self.drove && faults > self.faults {
-            let next = self.stick.faulted(clock(), &mut self.stick_faults);
-            self.counted(next, None)?;
+        match off {
+            Some(Device::Stick(place)) => {
+                println!(
+                    "root: usb: port {}: turned off: DMA faults of the controller's driver, again and again; take the \
+                     stick out, wait a few seconds and put it back to try again",
+                    At(place)
+                );
+                // Another stick's record stays as it is.
+                if place == self.place {
+                    self.stick.clear();
+                }
+                self.port_off(place, None)?;
+            }
+            Some(Device::Keyboard) => {
+                if let Some(keyboard) = &mut self.keyboard {
+                    keyboard.turn_off();
+                    keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
+                }
+            }
+            _ => {}
         }
         self.faults = faults;
         for slot in [domain, budget, xhci.service, xhci.bell, changed] {
@@ -428,18 +452,24 @@ impl Held<'_> {
              seconds and put it back to try again",
             At(self.place)
         );
-        match self.place {
-            1..=64 => self.off |= 1 << (self.place - 1),
-            _ => self.stick_off.add(self.place),
+        self.port_off(self.place, xhci)?;
+        Ok(clock())
+    }
+
+    /// Keeps a stick's port off, and tells `xhci` if there is one.
+    fn port_off(&mut self, place: u32, xhci: Option<&Xhci>) -> Result<(), &'static str> {
+        match place {
+            1..=64 => self.off |= 1 << (place - 1),
+            _ => self.stick_off.add(place),
         }
         if let Some(xhci) = xhci {
-            xhci.call(PORT_OFF, u64::from(self.place))?;
+            xhci.call(PORT_OFF, u64::from(place))?;
         }
         self.failed_at = None;
         if let Some(test) = &mut self.test {
             test.port_off();
         }
-        Ok(clock())
+        Ok(())
     }
 
     /// `xhci` is about to end because slots of these ports' devices could not
@@ -794,7 +824,7 @@ impl Held<'_> {
                     seen = Some((stick.generation, clock()));
                 }
                 self.connection = stick.connection;
-                self.drove = true;
+                self.drove = Some(self.place);
                 if self.test.is_none() && self.reports.is_none() && !self.tested {
                     // Once, whatever it comes to.
                     self.tested = true;
