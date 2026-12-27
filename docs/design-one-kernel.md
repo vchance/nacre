@@ -537,6 +537,11 @@ end of it going is seen: `netroot`'s calls are answered "gone" once `usbroot`, t
 I see no better rule. "The card while its link is up" needs both drivers started and `net` moved between two MACs,
 which ends every session.
 
+**Known limit: DMA faults are charged to every bound device.** A controller's driver that ends with DMA faults
+on the function is counted against each device a session was bound to, the keyboard, the stick and the adapter
+alike, since nothing says whose transfer faulted. So three such ends turn off all of their ports, healthy ones
+among them. Relaxing this would loosen a security rule and is the owner's to decide; it is kept.
+
 ### 10.4 Room
 
 | What | With the adapter |
@@ -572,4 +577,5 @@ checked to be empty where it is not to be used.
 | `x86-full-usbnet-lost` | `usbroot` held more than 5 s in the bind: the `HERE` is not received, the session is unbound, the next offer works |
 | `x86-full-usbnet-macs` | More than five changes of MAC in ten minutes: the network still works |
 | `x86-full-usbnet-off` | The port turned off, then a new connection: it works. Another boot with `net` given up: `LEAVE` is sent, keyboard and stick go on |
+| `x86-full-usbnet-seed` | No seeded generator: `net` ends at each start and is given up on for that; the port is not turned off |
 | `x86-full-usbnet-said` | `usb-net=` not a path, given twice and differing, or with `usb=off`: the card is used and the log says why |

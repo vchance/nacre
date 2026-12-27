@@ -745,8 +745,9 @@ stick's policy (`nacre_supervise::usbstick`: the back-off, the limit, and only a
 
 **A failed attach** (`net` started, or sent `REATTACH`) asks whose it was before anything is done to `net`:
 `netroot` waits up to 1 s for `usbnet`'s end and then asks `usbroot` about the session. Ended, or any answer but
-`SAME`: it is the adapter's, `net` is not charged (a start is made again uncounted, a running `net` stays,
-detached). Current, and `usbnet` gave no sign of life since the attach began: it is hung, ended and counted, and
+`SAME` (no answer says nothing either way): it is the adapter's, `net` is not charged (a start is made again
+uncounted, a running `net` stays, detached). Else a `net` being started that ended by itself in less than two
+thirds of the 30 s it gives its own `ATTACH` is its own matter: it is charged, and reaches its own limit. Current, and `usbnet` gave no sign of life since the attach began: it is hung, ended and counted, and
 `net` is not charged. Only otherwise is it `net`'s (a start) or a matter of another MAC (a `REATTACH`). So a
 `usbnet` that ends or hangs on every `ATTACH` reaches its limit, and `net` does not reach its own.
 

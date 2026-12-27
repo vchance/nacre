@@ -141,7 +141,16 @@ impl NetLink {
             None => (Bind::Gone, 0),
             Some(record) => {
                 let device = u64::from(record.place()) | u64::from(record.generation) << 32;
-                let answered = xhci.call3(BIND, [badge, device, u64::from(record.interface)])?;
+                let answered = match xhci.call3(BIND, [badge, device, u64::from(record.interface)]) {
+                    Ok(answered) => answered,
+                    // Answered first: the reply object is left bound otherwise,
+                    // and the drivers' reports use it.
+                    Err(why) => {
+                        let said = self.port.bound(Bind::Later, clock());
+                        let _ = reply(answer, &Message::new(said.label(), [0; 4]));
+                        return Err(why);
+                    }
+                };
                 match answered.label {
                     OK => {
                         let place = usize::try_from(answered.words[0]).ok().filter(|&n| n < SESSIONS);
@@ -168,7 +177,8 @@ impl NetLink {
                 let _ = delete(slot);
             }
             println!("root: usb: port {}: no capability for usbnet could be made", At(self.path));
-            let said = self.port.bound(Bind::Failed, clock());
+            // This program's table being full is nothing of the adapter's.
+            let said = self.port.bound(Bind::Later, clock());
             // What was bound is let go by the next call that sees it.
             self.port.abandon(badge);
             let _ = reply(answer, &Message::new(said.label(), [0; 4]));

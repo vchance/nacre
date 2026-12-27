@@ -157,12 +157,28 @@ pub enum Blame {
     Net,
 }
 
+/// Whether a session is current after what came of asking about it. Only an
+/// answer says that it is not: a `usbroot` that is silent or gone leaves a
+/// `usbnet` of a living `xhci` as it was.
+pub fn still_current(reply: Reply) -> bool {
+    !matches!(reply, Reply::Answer(answer) if answer != Answer::Same)
+}
+
+/// How long `net` itself waits for the answer to its `ATTACH`
+/// (`user/src/bin/net.rs`). One that ends by itself sooner than two thirds of
+/// this ended for a reason of its own: it may never have asked `usbnet`
+/// anything.
+pub const NET_ATTACH_NS: u64 = 30_000 * MS;
+
 /// `ended`: `usbnet` has, within the time given it for that. `current`:
-/// `usbroot` still answers `SAME` for its session. `spoke`: it gave a sign of
+/// [`still_current`]. `net_ended`: how long after its start `net` had ended by
+/// itself, if it had. `spoke`: it gave a sign of
 /// life since before the attach.
-pub fn blame(ended: bool, current: bool, spoke: bool) -> Blame {
+pub fn blame(ended: bool, current: bool, net_ended: Option<u64>, spoke: bool) -> Blame {
     match () {
         _ if ended || !current => Blame::Adapter,
+        // A healthy `usbnet` that waits for a stack gives no sign of life.
+        _ if net_ended.is_some_and(|after| after < NET_ATTACH_NS / 3 * 2) => Blame::Net,
         _ if !spoke => Blame::Hung,
         _ => Blame::Net,
     }

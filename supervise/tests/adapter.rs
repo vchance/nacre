@@ -482,10 +482,28 @@ fn later_for_the_session_that_runs_ends_it() {
 
 #[test]
 fn whose_a_failed_attach_is() {
-    assert_eq!(blame(true, true, true), Blame::Adapter);
-    assert_eq!(blame(false, false, false), Blame::Adapter);
-    assert_eq!(blame(false, true, false), Blame::Hung);
-    assert_eq!(blame(false, true, true), Blame::Net);
+    assert_eq!(blame(true, true, None, true), Blame::Adapter);
+    assert_eq!(blame(false, false, None, false), Blame::Adapter);
+    assert_eq!(blame(false, true, None, false), Blame::Hung);
+    assert_eq!(blame(false, true, None, true), Blame::Net);
+    // `net` ended by itself, long before its own patience: no sign of life is
+    // owed by a `usbnet` it never asked.
+    assert_eq!(blame(false, true, Some(0), false), Blame::Net);
+    assert_eq!(blame(false, true, Some(NET_ATTACH_NS / 2), false), Blame::Net);
+    // One that waited its patience out and then ended says what a hang says.
+    assert_eq!(blame(false, true, Some(NET_ATTACH_NS), false), Blame::Hung);
+    // The adapter's end comes first.
+    assert_eq!(blame(true, true, Some(0), false), Blame::Adapter);
+}
+
+#[test]
+fn only_an_answer_says_that_a_session_is_over() {
+    assert!(still_current(Reply::Answer(Answer::Same)));
+    assert!(still_current(Reply::Silent));
+    assert!(still_current(Reply::Gone));
+    for other in [Answer::None, Answer::Off, Answer::Later, Answer::Here(2)] {
+        assert!(!still_current(Reply::Answer(other)), "{other:?}");
+    }
 }
 
 #[test]
