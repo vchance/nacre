@@ -37,6 +37,7 @@ import argparse
 import binascii
 import concurrent.futures
 import contextlib
+import functools
 import hashlib
 import glob
 import importlib.util
@@ -2342,7 +2343,7 @@ def run_usb_disk(machine, name, log, timeout):
                     text = log_text(log)
                     # Whole lines only: `$` also matches in the middle of one
                     # that is still being printed.
-                    found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
+                    found = lines_found(pattern, text[:text.rfind("\n") + 1])
                     if len(found) >= count:
                         return found
                     stop = PANIC.search(text) or re.search(
@@ -2983,6 +2984,36 @@ class UsbLives:
         return problems
 
 
+@functools.lru_cache(maxsize=None)
+def cut_once(pattern):
+    """`pattern` as it stands, or cut in two at one place by the end of a line
+    or the shell's prompt; `None` where that cannot be said of it."""
+    if "|" in pattern.replace(r"(?=\[|$)", "") or re.compile(pattern).groups:
+        return None
+    ways = [f"(?:{pattern})"]
+    for at in range(2 if pattern.startswith("^") else 1, len(pattern)):
+        head, tail = pattern[:at], pattern[at:]
+        # What is left has to say something of its own.
+        if head.count("{") != head.count("}") or not re.search(r"\w", tail.replace(r"\d", "").replace(r"\w", "")):
+            continue
+        try:
+            re.compile(head), re.compile(tail)
+        except re.error:
+            continue
+        ways.append(rf"(?:{head})(?:[^\n]{{0,30}}\n(?:> )?|> )(?:{tail})")
+    return re.compile("|".join(ways), re.MULTILINE)
+
+
+@functools.lru_cache(maxsize=16)
+def lines_found(pattern, text):
+    """What `pattern` matches in `text`. The kernel's log and the console share
+    a serial line, and what the shell prints may land inside a line of the log:
+    one cut once is found too."""
+    found = re.findall(pattern, text, re.MULTILINE)
+    cut = cut_once(pattern)
+    return found if cut is None else [m.group(0) for m in cut.finditer(text)]
+
+
 def self_test():
     """Checks of this script's own checks, with no machine. Raises."""
     def missing(*steps):
@@ -3006,6 +3037,16 @@ def self_test():
     # No start or one, as when the version's line is reworded: not a pass.
     assert missing() != []
     assert missing((0, version), (10, both)) != []
+    # Lines cut by what the shell printed, as they came from real boots.
+    gone, idle, demo = r"root: usb: port 6 device \d+: gone$", r"xhci idle: .*$", r"\[kernel\] demo exited, .*$"
+    assert len(lines_found(gone, "r> oot: usb: port 6 device 1: gone\nroot: usb: port 6 device 7: gone\n")) == 2
+    assert len(lines_found(idle, "root: usb: 2 devices; xhci idnacre shell; type help\nle: wo> ke 30 times\n")) == 1
+    assert len(lines_found(demo, "demo: you typed: x[k\nernel] demo exited, preempted 0 times\n")) == 1
+    # Lines that say something else, whole and beside each other.
+    assert lines_found(gone, "root: usb: port 6.1 device 5: gone\nroot: usb: port 6\nroot: usb: port 7 device 1: gone\n") == []
+    assert lines_found(r"^vnet: ", "block: serving\nvnet: ready\n") == ["vnet: "]
+    types = r"root: usb: port 6: the keyboard types$"
+    assert lines_found(types, "root: usb: port 6: the keyboard types nothing\nroot: usb: port 6: the keyboard left\n") == []
 
 
 def usb_restart_machine(what, note, shared=False, hubs=False):
@@ -3079,7 +3120,7 @@ def run_usb_restart(machine, name, log, timeout):
                 while True:
                     text = log_text(log)
                     lives.see(text, time.monotonic())
-                    found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
+                    found = lines_found(pattern, text[:text.rfind("\n") + 1])
                     if len(found) >= count:
                         return found
                     wrong = r"^(root|xhci|usbdisk): (usb: test: )?WRONG"
@@ -4066,7 +4107,7 @@ def run_usb_keyboard(machine, name, log, timeout):
             def until(pattern, count=1):
                 """`count` whole lines that match."""
                 def ready():
-                    found = re.findall(pattern, whole(), re.MULTILINE)
+                    found = lines_found(pattern, whole())
                     return found if len(found) >= count else None
                 return wait(ready, f"'{pattern}' times {count}")
 
@@ -4387,7 +4428,7 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
 
             def until(pattern, count=1):
                 def ready():
-                    found = re.findall(pattern, whole(), re.MULTILINE)
+                    found = lines_found(pattern, whole())
                     return found if len(found) >= count else None
                 return wait(ready, f"'{pattern}' times {count}")
 
@@ -4496,7 +4537,7 @@ def run_usb(machine, name, log, timeout):
                     text = log_text(log)
                     # Whole lines only: `$` also matches in the middle of one
                     # that is still being printed.
-                    found = re.findall(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
+                    found = lines_found(pattern, text[:text.rfind("\n") + 1])
                     if len(found) >= count:
                         return found
                     stop = PANIC.search(text) or re.search(r"^root: WRONG.*$|^xhci: WRONG.*$", text, re.MULTILINE)
@@ -6064,7 +6105,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
 
             def until(pattern, count=1):
                 def ready():
-                    found = re.findall(pattern, whole(), re.MULTILINE)
+                    found = lines_found(pattern, whole())
                     return found if len(found) >= count else None
                 return wait(ready, f"'{pattern}' times {count}")
 
@@ -6407,7 +6448,7 @@ class UsbnetBoot:
             time.sleep(0.05)
 
     def count(self, pattern):
-        return len(re.findall(pattern, self.whole(), re.MULTILINE))
+        return len(lines_found(pattern, self.whole()))
 
     def until(self, pattern, count=1):
         self.wait(lambda: self.count(pattern) >= count, f"'{pattern}' times {count}")
