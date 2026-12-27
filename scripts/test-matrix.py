@@ -7820,11 +7820,12 @@ def full_faults_machine(usbnet=False):
     if usbnet:
         machine = full_usbnet_machine("faults", "the rounds of `x86-full-faults` over the USB network adapter, with "
                                       "`usbnet` in `vnet`'s place", "fullcrash")
-        return dict(machine, runner=run_full_faults, usbnet=True)
+        return dict(machine, runner=run_full_faults, usbnet=True, timeout=900)
     machine = usb_keyboard_machine("x86-full-faults", "fullcrash",
                                    "rounds of ends of the file service, the storage driver, `net`, `vnet` and the USB "
                                    "programs while files come in; every file is read back on the host")
-    return dict(machine, runner=run_full_faults, usbnet=False)
+    # Three rounds of copies at the stick's pace: longer than the job gives.
+    return dict(machine, runner=run_full_faults, usbnet=False, timeout=900)
 
 
 def run_full_faults(machine, name, log, timeout):
@@ -7960,7 +7961,7 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
 
     def brought(started, path, file):
         """It arrived: the host compares it at the end."""
-        boot.idle()
+        boot.ended(started)
         wanted[file] = bodies[path]
 
     def keyboard_types(said):
