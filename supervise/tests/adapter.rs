@@ -626,3 +626,19 @@ fn the_reset_that_follows_a_counted_failure_is_not_another() {
     }
     assert_eq!(counted, MAX_RESTARTS + 1);
 }
+
+#[test]
+fn a_device_that_is_not_there_is_nobodys_failure() {
+    let mut port = Port::new().unwrap();
+    let there = Seen {
+        adapter: Some((1, 1)),
+        listed: true,
+        busy: false,
+    };
+    for n in 1..=20u64 {
+        let now = n * 100 * S;
+        assert!(matches!(port.heard(Say::Ask, 0, now, there), Serve::Bind(_)), "{n}");
+        assert_eq!(port.bound(Bind::Gone, now), Answer::None);
+        assert!(!port.take_turn_off());
+    }
+}
