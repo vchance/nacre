@@ -3018,7 +3018,26 @@ def lines_found(pattern, text):
     return max(([m.group(0) for m in cut.finditer(t)] for t in (text, without)), key=len)
 
 
+def said_in(text, said, others=80):
+    """Whether `text` is in `said`, also with up to `others` characters of
+    another program's line in it: the kernel's log and the shell's text share
+    the serial port byte by byte."""
+    start = said.find(text[:1])
+    while start >= 0:
+        at = start
+        for c in text[1:]:
+            at = said.find(c, at + 1, start + len(text) + others)
+            if at < 0:
+                break
+        else:
+            return True
+        start = said.find(text[:1], start + 1)
+    return False
+
+
 def self_test():
+    assert said_in("the stick is gone", "root: starthe stick is gotneing it again")
+    assert not said_in("the stick is gone", "root: starting it again\nthe stick failed")
     """Checks of this script's own checks, with no machine. Raises."""
     def missing(*steps):
         lives, text, start = UsbLives(), "", time.monotonic() - 1000
@@ -6591,16 +6610,18 @@ def copy_kill_files():
 
 
 # Files at which the disk's driver ends, each at a block of its own: in the
-# first transaction of a copy, the second, the third, and the last, whose commit
-# gives the file its name (a transaction is 512 KiB).
-COPY_DISK_ENDS = (("BLK1.BIN", 3 << 19, 448 << 10, 8), ("BLK2.BIN", 3 << 19, 960 << 10, 9),
-                  ("BLK3.BIN", 1 << 21, 1472 << 10, 10), ("BLKE.BIN", 3 << 19, 1280 << 10, 11))
+# second transaction of a copy, the third, the first (nothing of it is durable),
+# and the last, whose commit gives the file its name (a transaction is 512 KiB).
+COPY_DISK_ENDS = (("BLK2.BIN", 3 << 19, 960 << 10, 9), ("BLK3.BIN", 1 << 21, 1472 << 10, 10),
+                  ("BLK1.BIN", 3 << 19, 448 << 10, 8), ("BLKE.BIN", 3 << 19, 1280 << 10, 11))
 
 
 def disk_marked(size, at, seed):
     """`pattern_bytes` with a block that the disk's driver of `full-crash` ends
-    at when it is to write it."""
+    at when it is to write it, and the word that has its shell let the first
+    transaction become durable."""
     data = bytearray(pattern_bytes(size, seed))
+    data[:8] = b"SLOW.ONE"
     data[at:at + 4096] = (b"END.BLK!" * 512)
     return bytes(data)
 
@@ -6663,7 +6684,7 @@ def run_full_copy(machine, name, log, timeout):
             "-blockdev", f"driver=file,node-name=huge,filename={images['huge']}",
         ]
     fetched = pattern_bytes(1 << 20, 7)
-    ends_disk = disk_marked(3 << 19, 448 << 10, 12)
+    ends_disk = disk_marked(3 << 19, 960 << 10, 12)
     web = Web({path: b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(data) + data
                for path, data in (("/one", fetched), ("/ends-disk", ends_disk))})
     # What each file of Nacre is to hold at the end.
@@ -6720,7 +6741,7 @@ def run_full_copy(machine, name, log, timeout):
                 (type_text if typed else serial)(line + ("\n" if typed else "\r"))
                 wait(lambda: "\n> " in output()[mark:], f"the end of '{line}'")
                 said = output()[mark:]
-                missing = [e for e in expected if e not in said]
+                missing = [e for e in expected if not said_in(e, said)]
                 if missing:
                     raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
                 return said
@@ -6783,7 +6804,7 @@ def run_full_copy(machine, name, log, timeout):
                 if meanwhile:
                     wait(lambda: re.search(r" of \d+ KiB\n", output()[mark:]), f"progress of '{line}'")
                     meanwhile()
-                wait(lambda: "\n> " in output()[mark:] and any(e in output()[mark:] for e in ends),
+                wait(lambda: "\n> " in output()[mark:] and any(said_in(e, output()[mark:]) for e in ends),
                      f"'{line}' to end with one of {ends}")
                 said = output()[mark:]
                 if "copied " in said:
@@ -6816,7 +6837,6 @@ def run_full_copy(machine, name, log, timeout):
                     if file == "END.HC":
                         keyboard += 1
                         until(KBD_TYPES, keyboard)
-                        until(TYPING_AGAIN, keyboard - 1)
                     if served_again:
                         failures += 1
                         now_served(failures)

@@ -206,26 +206,33 @@ impl Temporary {
 /// way: what was committed since its last checkpoint is gone.
 const RESTARTED: &str = "the file system was restarted; try again";
 
-/// Test only, in `full-crash`: what a piece holds at which the disk's driver
-/// ends when it writes it (`user/src/bin/block.rs`). After the commit of such a
-/// piece the shell waits for that end, so that it lands where a commit that is
-/// not durable yet is lost and the next transaction is not begun.
+/// Test only, in `full-crash`: a file holds `END.BLK!` in a block at which the
+/// disk's driver ends when it writes it (`user/src/bin/block.rs`). After the
+/// commit of that piece the shell waits for the end, so that it lands where a
+/// commit that is not durable yet is lost and the next transaction is not begun.
+/// `SLOW.ONE` in a file has it wait after the first commit too, which the
+/// service then makes durable: what is lost later leaves a hole behind it.
 #[cfg(feature = "usb-crash-test")]
 mod test {
     use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     static MARKED: AtomicBool = AtomicBool::new(false);
     /// Longer than the service takes to make a checkpoint of its own.
+    static SLOW: AtomicBool = AtomicBool::new(false);
     const WAIT_NS: u64 = 8_000_000_000;
 
     pub fn wrote(bytes: &[u8]) {
         if bytes.windows(8).any(|w| w == b"END.BLK!") {
             MARKED.store(true, Relaxed);
         }
+        if bytes.windows(8).any(|w| w == b"SLOW.ONE") {
+            SLOW.store(true, Relaxed);
+        }
     }
 
     pub fn committed() {
-        if MARKED.swap(false, Relaxed)
+        let marked = MARKED.swap(false, Relaxed);
+        if (SLOW.swap(false, Relaxed) || marked)
             && let Ok(never) = user::create_notification(user::BUDGET)
         {
             let _ = user::wait_until(never, 1, user::clock() + WAIT_NS);
