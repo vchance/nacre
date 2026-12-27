@@ -17,7 +17,7 @@ mod ending;
 mod fast;
 mod faults;
 mod frames;
-mod harness;
+pub(crate) mod harness;
 mod ipc;
 mod large;
 mod locks;
