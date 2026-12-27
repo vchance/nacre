@@ -80,6 +80,9 @@ const HANG_USAGE: u8 = 0x44;
 const LOSE_USAGE: u8 = 0x41;
 #[cfg(feature = "usb-crash-test")]
 const HANG_XHCI_USAGE: u8 = 0x40;
+/// F6: `xhci` ends, as a fault would.
+#[cfg(feature = "usb-crash-test")]
+const END_XHCI_USAGE: u8 = 0x3f;
 #[cfg(feature = "usb-crash-test")]
 #[derive(Default)]
 struct Drill {
@@ -391,6 +394,10 @@ impl Served {
         let Some(array) = report.get(2..REPORT_BYTES) else {
             return;
         };
+        if array.contains(&END_XHCI_USAGE) {
+            let end = Descriptor { opcode: link::HANG_NOW, inline: [1, 0, 0, 0], ..Descriptor::default() };
+            let _ = self.session.submit(end);
+        }
         if array.contains(&CRASH_USAGE) {
             println!("usbkbd: ending, as the test asks");
             user::exit();

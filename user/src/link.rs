@@ -308,6 +308,11 @@ pub mod usb {
     /// The stick endpoint, to receive on, in a kernel with `usbread`
     /// (`docs/design-one-kernel.md` 3.2).
     pub const SUPERVISOR_STICK: u64 = 4;
+    /// The link to the network's supervisor, to receive on, where the network
+    /// is a USB adapter (`docs/design-one-kernel.md` 10).
+    pub const SUPERVISOR_NET_LINK: u64 = 30;
+    /// In the supervisor's argument: that link is there.
+    pub const SUPERVISOR_NETWORK: u64 = 1 << 62;
 
     /// The argument is the BAR's size in pages, below this bit; this bit, in
     /// the kernel `usb-restart-test` alone, makes the driver take the
@@ -319,6 +324,17 @@ pub mod usb {
     /// The argument's 28 bits from here: the port path whose keyboard the
     /// owner named (`usb-keyboard=`), as [`PortPath::word`]; 0 for none.
     pub const KEYBOARD_PATH_SHIFT: u32 = 36;
+    /// The argument's bit that says that [`NAME_NET`] follows: `xhci` looks
+    /// at no port until that call has come, or [`NAME_NET_NS`] have passed, so
+    /// that the adapter is not listed before its port is known.
+    pub const NET_FOLLOWS: u64 = 1 << 34;
+    /// See [`NET_FOLLOWS`].
+    pub const NAME_NET_NS: u64 = 2_000_000_000;
+    /// `NAME_NET`, unbadged: word 0 is the port path whose network adapter
+    /// the owner named (`usb-net=`), as [`PortPath::word`]; 0 for none.
+    /// `OK`; `BAD` for no path, and for a call that is not awaited: the
+    /// argument had no [`NET_FOLLOWS`], or the ports are already looked at.
+    pub const NAME_NET: u32 = 7;
 
     /// The argument is the BAR's size in pages.
     ///
@@ -339,6 +355,8 @@ pub mod usb {
     pub const BIT_UNREADABLE: u64 = 32;
     /// Test only: `usbread` asks for its `usbdisk` to be ended.
     pub const BIT_TEST: u64 = 64;
+    /// The same for `xhci`.
+    pub const BIT_TEST_XHCI: u64 = 128;
 
     /// `LIST`, unbadged: word 0 is the record wanted, from 0. The answer is
     /// `OK` with a [`Record`], or `END` with only the list's sequence number
@@ -390,7 +408,9 @@ pub mod usb {
     /// the answer lends the one the device writes (to be read) and the one it
     /// reads, which the caller maps.
     /// `OK`: word 0 is the interface, the bulk in address, the bulk out
-    /// address (for a keyboard: its interrupt endpoint's and 0) and the speed (as in [`Record`]), a byte each; word 1 the two
+    /// address (for a keyboard: its interrupt endpoint's and 0) and the speed
+    /// (as in [`Record`]), a byte each, and in bits 32 to 39 the value of the
+    /// configuration that is set; word 1 the two
     /// packet sizes, 16 bits each; the capabilities are the two pools.
     /// `AGAIN`: the grant was used before (the device is being reset and will
     /// come under a new generation) or another session of the device is open:
@@ -442,7 +462,7 @@ pub mod usb {
     /// `OUT`: the endpoint address, the time limit; `pool` 0 and 1.
     /// `CANCEL`: the endpoint, 0 for the control transfers. `CLEAR`: the
     /// endpoint, the time limit. A limit is at least 1 ms and at most
-    /// [`LIMIT_MOST_NS`]. A `CLEAR`, or a cancel of a late `CONTROL`, that
+    /// [`LIMIT_MOST_NS`]; an `IN` with a limit of 0 has none. A `CLEAR`, or a cancel of a late `CONTROL`, that
     /// does not end in time resets the device and ends the session.
     pub const CONTROL: u32 = 1;
     pub const IN: u32 = 2;
@@ -454,7 +474,8 @@ pub mod usb {
     /// `REFUSED` and without touching the device. A class driver asks it to
     /// learn that `xhci` still serves its ring.
     pub const PING: u32 = 8;
-    /// Restart test, built with `usb-crash-test`: `xhci` does nothing more.
+    /// Restart test, built with `usb-crash-test`: `xhci` does nothing more, or,
+    /// with `inline[0]` 1, ends.
     pub const HANG_NOW: u32 = 9;
     /// The device left or the session ended. Nothing follows.
     pub const GONE_NOW: u32 = 7;
@@ -531,6 +552,20 @@ pub mod usb {
         }
     }
 
+    /// `usbnet`'s slots, as the root task is to fill them: `xhci`'s endpoint
+    /// badged for this session, the doorbell, the endpoint `net`'s `ATTACH`
+    /// (and a `SHUTDOWN`) arrives on, which is where the other network drivers
+    /// have it, where it reports and where it says that it is alive. The
+    /// argument is the interface. Its report is [`disk::READY`],
+    /// [`disk::AGAIN`] or [`disk::FAILED`].
+    pub mod adapter {
+        pub const XHCI: u64 = 0;
+        pub const DOORBELL: u64 = 1;
+        pub const SERVICE: u64 = crate::link::vnet::SERVICE;
+        pub const REPORT: u64 = 3;
+        pub const ALIVE: u64 = 4;
+    }
+
     /// What became of an interface.
     pub mod verdict {
         /// The device has no configuration or no interface.
@@ -548,6 +583,8 @@ pub mod usb {
         pub const SECOND: u8 = 8;
         /// The data interface of a bound network adapter.
         pub const PART: u8 = 9;
+        /// Listed: storage on the port named for a network adapter.
+        pub const ADAPTERS_PORT: u8 = 10;
     }
 
     /// One interface of one device. The device's class triple is given, not
@@ -707,6 +744,17 @@ pub mod net {
     /// the device is retired. Root asks after it starts a service, before it
     /// counts it ready.
     pub const ATTACHED: u32 = 10;
+    /// Tells the service, through the `REATTACH_BADGE` capability, that its
+    /// driver's adapter is gone: it is detached and its link is down until a
+    /// `REATTACH`.
+    pub const DETACHED: u32 = 11;
+
+    /// In the supervisor's argument: the network is a USB adapter
+    /// (`docs/design-one-kernel.md` 10). There is no function and no BAR, and
+    /// word 0 of the hand-over is the path of the adapter's port.
+    pub const SUPERVISOR_ADAPTER: u64 = 1 << 63;
+    /// The link to `usbroot`, in that case, where the function would be.
+    pub const SUPERVISOR_LINK: u64 = SUPERVISOR_FUNCTION;
 
     /// A session's ring: 64 descriptors each way, three pages. The pool
     /// follows it in the same memory object.

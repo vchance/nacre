@@ -331,7 +331,7 @@ impl Test {
                 if self.n == 0 && reads >= 5 {
                     println!("root: usb: test: xhci is told to hang");
                     self.harm();
-                    let _ = signal(at.xhci.doorbell);
+                    let _ = at.xhci.ring();
                     // Never answered: the wait is only for `xhci` to take it.
                     let _ = call(at.xhci.service, &Message::new(HANG, [0; 4]), 0, clock().saturating_add(TAKEN_NS));
                 } else if self.n == 2 && recovered && reads >= DONE_READS {

@@ -179,6 +179,11 @@ impl Reports {
         Some((answered.label, answered.words))
     }
 
+    /// The reply object, which also answers the network's supervisor.
+    pub(super) fn answer(&self) -> u64 {
+        self.answer
+    }
+
     /// Answers the senders that are waiting, while no `usbfat` runs.
     pub(super) fn refuse(&mut self) {
         for _ in 0..LOOKS {

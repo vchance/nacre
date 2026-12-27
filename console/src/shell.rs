@@ -35,6 +35,10 @@ remove <file>        remove a file, or an empty folder
 const STICK_HELP: &str = "stick [folder]       the files of a USB stick
 ";
 
+/// And where there are both.
+const COPY_HELP: &str = "copy <on stick> <file>  copy a file of the stick; a name with blanks goes in \"quotes\"
+";
+
 /// And where there is a network.
 const NET_HELP: &str = "network              this machine's address
 lookup <name>        the addresses of a name
@@ -56,6 +60,8 @@ pub enum Command<'a> {
     /// The folder of the stick: no `/` at its start or end; the empty one is
     /// the root.
     Stick(&'a str),
+    /// The path of a file of the stick, and the path of the file it becomes.
+    Copy(&'a str, &'a str),
 }
 
 /// The commands on the network (`docs/design-shell-net.md`).
@@ -109,7 +115,43 @@ impl ParseError {
     }
 }
 
-/// Parses one line, without its `\n`. Words are separated by spaces or tabs.
+/// What separates words.
+const BLANK: [char; 2] = [' ', '\t'];
+
+/// The words of a line, taken from its start.
+struct Words<'a>(&'a str);
+
+impl<'a> Words<'a> {
+    fn next(&mut self) -> Option<&'a str> {
+        let rest = self.0.trim_start_matches(BLANK);
+        if rest.is_empty() {
+            return None;
+        }
+        let (word, after) = rest.split_at(rest.find(BLANK).unwrap_or(rest.len()));
+        self.0 = after;
+        Some(word)
+    }
+
+    /// The next argument that is the name or path of a file or folder. One
+    /// with blanks in it goes in double quotes: from a `"` that begins a word
+    /// to the next `"` that ends one, with a blank between them. Quotes with
+    /// no blank between them are part of the name, as they always were.
+    fn name(&mut self) -> Option<&'a str> {
+        if let Some(quoted) = self.0.trim_start_matches(BLANK).strip_prefix('"')
+            && let Some((end, _)) =
+                quoted.match_indices('"').find(|&(at, _)| quoted[at + 1..].chars().next().is_none_or(|c| BLANK.contains(&c)))
+            && quoted[..end].contains(BLANK)
+        {
+            self.0 = &quoted[end + 1..];
+            return Some(&quoted[..end]);
+        }
+        self.next()
+    }
+}
+
+/// Parses one line, without its `\n`. Words are separated by spaces or tabs;
+/// a name with blanks goes in quotes ([`Words::name`]), but not the path of
+/// `write`, which ends at its first blank.
 pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
     if line.len() > LINE {
         return Err(ParseError::TooLong);
@@ -118,42 +160,47 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
     if line.chars().any(|c| c.is_control() && c != '\t') {
         return Err(ParseError::NotText);
     }
-    let mut words = line.split([' ', '\t']).filter(|w| !w.is_empty());
+    let mut words = Words(line);
     let Some(command) = words.next() else {
         return Ok(Command::Nothing);
     };
     if command == "write" {
         // The text is the rest of the line as it was typed, after one blank.
-        let blank = [' ', '\t'];
-        let rest = line.trim_start_matches(blank)[command.len()..].trim_start_matches(blank);
-        let (path, text) = rest.split_once(blank).ok_or(ParseError::Missing)?;
+        let rest = words.0.trim_start_matches(BLANK);
+        let (path, text) = rest.split_once(BLANK).ok_or(ParseError::Missing)?;
         if text.is_empty() {
             return Err(ParseError::Missing);
         }
         return Ok(Command::File(FileCommand::Write(file(path)?, text)));
     }
-    let mut argument = || words.next().ok_or(ParseError::Missing);
+    fn argument<'a>(words: &mut Words<'a>) -> Result<&'a str, ParseError> {
+        words.next().ok_or(ParseError::Missing)
+    }
+    fn named<'a>(words: &mut Words<'a>) -> Result<&'a str, ParseError> {
+        file(words.name().ok_or(ParseError::Missing)?)
+    }
     let parsed = match command {
         "help" => Command::Help,
         "list" => Command::List,
         "stats" => Command::Stats,
-        "files" => Command::File(FileCommand::List(words.next().unwrap_or("").trim_matches('/'))),
-        "show" => Command::File(FileCommand::Show(file(argument()?)?)),
-        "remove" => Command::File(FileCommand::Remove(file(argument()?)?)),
-        "stick" => Command::Stick(words.next().unwrap_or("").trim_matches('/')),
+        "files" => Command::File(FileCommand::List(words.name().unwrap_or("").trim_matches('/'))),
+        "show" => Command::File(FileCommand::Show(named(&mut words)?)),
+        "remove" => Command::File(FileCommand::Remove(named(&mut words)?)),
+        "stick" => Command::Stick(words.name().unwrap_or("").trim_matches('/')),
+        "copy" => Command::Copy(named(&mut words)?, named(&mut words)?),
         "network" => Command::Net(NetCommand::Address),
-        "lookup" => Command::Net(NetCommand::Lookup(argument()?)),
-        "ping" => Command::Net(NetCommand::Ping(argument()?)),
-        "fetch" => Command::Net(NetCommand::Fetch(argument()?, file(argument()?)?)),
+        "lookup" => Command::Net(NetCommand::Lookup(argument(&mut words)?)),
+        "ping" => Command::Net(NetCommand::Ping(argument(&mut words)?)),
+        "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, named(&mut words)?)),
         "run" => {
-            let name = argument()?;
+            let name = argument(&mut words)?;
             if name.len() > NAME {
                 return Err(ParseError::Name);
             }
             Command::Run(name)
         }
         "end" => {
-            let number = argument()?;
+            let number = argument(&mut words)?;
             if !number.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(ParseError::Number);
             }
@@ -203,6 +250,10 @@ pub enum Failure {
     Said(&'static str),
     /// The same, with a number after it.
     Number(&'static str, u32),
+    /// No USB network adapter on the port the owner named, as the one number
+    /// of its path: the controller's port in the low byte, then four bits for
+    /// each hub.
+    NoAdapter(u32),
 }
 
 impl From<core::fmt::Error> for Failure {
@@ -264,6 +315,10 @@ pub trait System: Write {
     fn stick(&mut self, _folder: &str) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
     }
+    /// Copies the file `from` of the stick to the file `to`.
+    fn copy(&mut self, _from: &str, _to: &str) -> Result<(), Failure> {
+        Err(Failure::Said("there is no USB"))
+    }
     /// Whether there is a network to ask.
     fn has_network(&self) -> bool {
         false
@@ -292,6 +347,9 @@ pub fn execute(
             }
             if system.has_stick() {
                 system.write_str(STICK_HELP)?;
+                if system.has_files() {
+                    system.write_str(COPY_HELP)?;
+                }
             }
             if system.has_network() {
                 system.write_str(NET_HELP)?;
@@ -304,6 +362,10 @@ pub fn execute(
         }
         Ok(Command::Stick(folder)) => {
             let done = system.stick(folder);
+            outcome(system, done)
+        }
+        Ok(Command::Copy(from, to)) => {
+            let done = system.copy(from, to);
             outcome(system, done)
         }
         Ok(Command::Net(command)) => {
@@ -329,6 +391,21 @@ pub fn execute(
     }
 }
 
+/// A port path written as `usb-net=` takes it: `3`, `3.1.4`.
+struct Port(u32);
+
+impl core::fmt::Display for Port {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.0 & 0xff)?;
+        let mut route = self.0 >> 8;
+        while route != 0 {
+            write!(f, ".{}", route & 15)?;
+            route >>= 4;
+        }
+        Ok(())
+    }
+}
+
 /// Says what went wrong, if anything did.
 fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Result {
     match done {
@@ -336,6 +413,7 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
         Err(Failure::Print) => Err(core::fmt::Error),
         Err(Failure::Said(what)) => complain(system, format_args!("{what}")),
         Err(Failure::Number(what, number)) => complain(system, format_args!("{what} {number}")),
+        Err(Failure::NoAdapter(port)) => complain(system, format_args!("there is no network adapter on port {}", Port(port))),
     }
 }
 

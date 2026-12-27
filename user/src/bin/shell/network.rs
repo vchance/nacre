@@ -53,6 +53,7 @@ fn said(error: Error) -> Failure {
             Status::Invalid => "that is not a name or an address",
             Status::Quota | Status::Full => "the network is busy; try again",
             Status::Gone => "the network is gone",
+            Status::NoAdapter => "there is no network adapter",
             _ => "the network refused it",
         },
         Error::TimedOut => "no answer",
@@ -62,6 +63,17 @@ fn said(error: Error) -> Failure {
         Error::TooLarge => "too long",
         _ => "the network failed",
     })
+}
+
+/// As [`said`], naming the port where there is no adapter.
+fn no_adapter(grant: &Grant, error: Error) -> Failure {
+    match error {
+        Error::Refused(Status::NoAdapter) => match grant.adapter_port(THERE_MS) {
+            Some(port) => Failure::NoAdapter(port),
+            None => said(error),
+        },
+        error => said(error),
+    }
 }
 
 fn said_of_answer(error: HttpError) -> Failure {
@@ -131,7 +143,7 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
             Err(Error::TimedOut) if clock() < give_up => gone = false,
             Err(Error::TimedOut) => return Err(Failure::Said("the network does not answer")),
             Err(Error::Restarted) if !gone => gone = true,
-            Err(error) => return Err(said(error)),
+            Err(error) => return Err(no_adapter(&grant, error)),
         }
         if wait_until(interrupt, 0, 0).is_ok() {
             return Err(Failure::Said("interrupted"));
@@ -141,7 +153,7 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
     // nothing are asked again.
     let mut session = grant.open_within(POOL_PAGES, SESSION_MS).map_err(|error| match error {
         Error::Call(user::Error::Gone) if there(&grant) => Failure::Said(AGAIN),
-        error => said(error),
+        error => no_adapter(&grant, error),
     })?;
     session.stop_on(interrupt);
     let done = wait_for_address(&mut session, interrupt).and_then(|()| match command {

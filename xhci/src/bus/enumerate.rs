@@ -847,7 +847,14 @@ impl Bus<'_> {
             }
             match dev.life {
                 // Reset behind our back: what was read is no longer so.
-                Life::Ready => self.store.devices[device].remove(true),
+                Life::Ready => {
+                    self.store.devices[device].remove(true);
+                    // It is at the default address: until it is reset again,
+                    // its hub's port is closed to it.
+                    if place >= super::ROOT_PLACES {
+                        self.hub_disable(place);
+                    }
+                }
                 Life::Enumerating => {
                     self.enumeration_failed(device, Failure::Command(0));
                 }

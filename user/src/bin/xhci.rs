@@ -35,11 +35,12 @@ use nacre_usb::about::{About, Firmware, Ports};
 use nacre_usb::Speed;
 use nacre_xhci::{
     halt, hand_off, probe, reset, start, Bus, BusEvent, Caps, DeviceId, DeviceInfo, Failed, HandOff, Hw, Reset, Store,
-    BUS_MEMORY_BYTES, MAX_DEVICES, PAGE_BYTES,
+    BUS_MEMORY_BYTES, EMPTY_NS, MAX_DEVICES, PAGE_BYTES,
 };
 use user::link::usb::{
     doorbell_bit, unmapped_bit, verdict, At, Record, ATTACH, BAD, BAR, BELL, BIND, BIT_CALL, BIT_INTERRUPT, CHANGED, END,
-    FUNCTION, GIVE_UP, KEYBOARD_PATH_SHIFT, LIST, OK, PORT_OFF, PRETEND_STUCK, SERVICE, SESSIONS, STATS, UNBIND,
+    FUNCTION, GIVE_UP, KEYBOARD_PATH_SHIFT, LIST, NAME_NET, NAME_NET_NS, NET_FOLLOWS, OK, PORT_OFF, PRETEND_STUCK,
+    SERVICE, SESSIONS, STATS, UNBIND,
 };
 use user::sync::Mutex;
 use user::window::Mapped;
@@ -54,6 +55,10 @@ mod sessions;
 use sessions::Sessions;
 
 user::program!(main);
+
+// Ports turned off before the first look stay so: that look comes before an
+// empty one of them may be taken up again.
+const _: () = assert!(NAME_NET_NS < EMPTY_NS);
 
 /// A line for the report of the kernel `usb-report`, which keeps those that
 /// begin with `usbr: `; nothing in any other kernel.
@@ -234,6 +239,7 @@ fn stuck() {
 fn run(argument: usize) -> Result<(), &'static str> {
     let pages = argument & (PRETEND_STUCK as usize - 1);
     let named = Named { keyboard: PortPath::from_word((argument as u64 >> KEYBOARD_PATH_SHIFT) as u32), net: None };
+    let net_follows = argument as u64 & NET_FOLLOWS != 0;
     let pretend_stuck = cfg!(feature = "usb-crash-test") && argument as u64 & PRETEND_STUCK != 0;
     #[cfg(feature = "usb-crash-test")]
     let refuse = argument as u64 & user::link::usb::PRETEND_REFUSE != 0;
@@ -357,7 +363,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
         }
         dma_attach(space, FUNCTION).map_err(|_| "could not attach the DMA space")?;
         let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-        STORE.with(wake, |store| serve(&mut machine, &caps, reset, store, space, named))
+        STORE.with(wake, |store| serve(&mut machine, &caps, reset, store, space, named, net_follows))
     })();
     // A controller that was given up is halted if it will be; then its bus
     // mastering goes, whether it halted or not.
@@ -468,6 +474,7 @@ fn serve(
     store: &mut Store,
     space: u64,
     named: Named,
+    net_follows: bool,
 ) -> Result<(), &'static str> {
     report!("stage: starting the controller (it runs and reaches memory from here)");
     let controller = start(machine, caps, reset, SHARED_IOVA, MAX_DEVICES as u8).map_err(|why| {
@@ -509,13 +516,20 @@ fn serve(
     // Calls were left over from the last pass.
     let mut backlog = false;
     let mut sessions = Sessions::new(space, BELL);
+    // Set while the port of the network adapter is still to be named: until
+    // then no port is looked at.
+    let mut held = net_follows.then(|| clock().saturating_add(NAME_NET_NS));
     // Set once a slot could not be disabled: when this program ends.
     let mut ending: Option<u64> = None;
     report!("stage: looking at the ports: the first port reset");
     // The first sign of life: the root task asks nothing before it.
     let _ = signal(CHANGED);
     loop {
-        let more = due && {
+        if held.is_some_and(|until| clock() >= until) {
+            held = None;
+            due = true;
+        }
+        let more = held.is_none() && due && {
             let mut changed = false;
             let again = bus.poll(machine, |event| match event {
                 BusEvent::Added(_) | BusEvent::Removed(_) => changed = true,
@@ -594,7 +608,11 @@ fn serve(
             took = sessions.serve(&mut bus, machine);
         }
         let now = clock();
-        let mut deadline = if more || took || backlog { 0 } else { bus.next_deadline().unwrap_or(NEVER) };
+        let mut deadline = match held {
+            _ if more || took || backlog => 0,
+            Some(until) => until,
+            None => bus.next_deadline().unwrap_or(NEVER),
+        };
         deadline = deadline.min(sessions.next_deadline());
         deadline = deadline.min(ending.unwrap_or(NEVER));
         // Deadlines that stay in the past must not take the whole core.
@@ -644,10 +662,13 @@ fn serve(
         let mut asked = Asked::default();
         if owed != 0 || backlog {
             backlog =
-                answer_calls(&mut bus, machine, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed, &mut asked);
+                answer_calls(&mut bus, machine, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed, &mut asked, held.is_some());
             if asked.lost_told {
                 let soon = clock().saturating_add(LOST_TOLD_NS);
                 ending = ending.map(|at| at.min(soon));
+            }
+            if asked.named {
+                held = None;
             }
             #[cfg(feature = "usb-crash-test")]
             if asked.fault {
@@ -672,6 +693,7 @@ fn serve(
         // A `STATS` looks at the controller's status too: one that has stopped
         // sends nothing.
         due = more
+            || asked.named
             || asked.status
             || bits & BIT_INTERRUPT != 0
             || interrupt.is_none()
@@ -707,6 +729,8 @@ struct Asked {
     off: Option<u32>,
     /// The end of the list said which ports' slots could not be disabled.
     lost_told: bool,
+    /// The network adapter's port was named.
+    named: bool,
     /// The test's: the rings are to be taken from the controller.
     #[cfg(feature = "usb-crash-test")]
     fault: bool,
@@ -732,6 +756,7 @@ fn answer_calls(
     left_out: u64,
     owed: &mut u64,
     asked: &mut Asked,
+    held: bool,
 ) -> bool {
     for _ in 0..CALLS_A_PASS {
         // A deadline that has passed takes a waiting caller and waits for none.
@@ -778,6 +803,17 @@ fn answer_calls(
                 }
                 _ => Message::new(BAD, [0; 4]),
             },
+            (0, NAME_NET) => {
+                let word = u32::try_from(m.words[0]).ok();
+                match word.map(|w| (w, PortPath::from_word(w))) {
+                    Some((word, path)) if held && !asked.named && (word == 0 || path.is_some()) => {
+                        bus.name_net(path);
+                        asked.named = true;
+                        Message::new(OK, [0; 4])
+                    }
+                    _ => Message::new(BAD, [0; 4]),
+                }
+            }
             (0, BIND) => sessions.bind(bus, m.words),
             (0, UNBIND) => sessions.unbind(bus, m.words[0]),
             (badge, ATTACH) if badge != 0 => match sessions.place_of(badge) {
@@ -866,6 +902,7 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
                 Outcome::Listed(Why::NotServed) => verdict::NOT_SERVED,
                 Outcome::Listed(Why::PortNotNamed) => verdict::PORT_NOT_NAMED,
                 Outcome::Listed(Why::Second) => verdict::SECOND,
+                Outcome::Listed(Why::AdaptersPort) => verdict::ADAPTERS_PORT,
             };
         }
         return Some(record);
