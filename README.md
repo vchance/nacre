@@ -43,21 +43,22 @@ Built, and tested in QEMU; what has also run on real hardware is listed below.
   revocation, fixed priorities, CPU budgets and periods with an admission test,
   memory objects of any size, entropy and wall-clock time, and the first stages
   of fine-grained locking.
-- **Console and shell:** over a serial line, or a PC's screen and PS/2 keyboard.
+- **Console and shell:** over a serial line, or a PC's screen and PS/2 keyboard;
+  one kernel, `full`, has files, a network and USB beside them (see below).
 - **The IOMMU, on x86-64 with Intel VT-d only** (`docs/iommu.md`): a driver's
   device reaches only the memory the driver was given.
 - **Drivers as ordinary programs, on x86-64:** virtio disk and network, NVMe,
-  Intel's I210 and 82576 network cards, and USB (xHCI controllers, sticks, a
-  keyboard with the US layout). Disk, network and USB drivers are restarted when
-  they fail.
+  Intel's I210 and 82576 network cards, and USB (xHCI controllers, hubs,
+  sticks, a keyboard with the US layout). Disk, network and USB drivers are
+  restarted when they fail.
 - **Pearl, a file system** with checksums and atomic commits, and the file
   service on top of it (`docs/filesystem.md`).
 - **A network service:** IPv4, DHCP, DNS, TCP and plain HTTP. There is no TLS.
 - **Signed boot with UEFI Secure Boot** (`docs/design-signed-boot.md`), tested
   with throw-away keys. No real signing key exists and no release is signed.
 
-Most of these are in kernels built with a feature of their own, not in the
-default one.
+None of the shell, the drivers or the services is in the default kernel: each
+needs a kernel built with a feature.
 
 **On real hardware,** all of it one laptop: boot, the shell, the kernel
 benchmarks (`docs/laptop-results.md`), and the NVMe driver with the file service
@@ -112,6 +113,43 @@ To see the fault handler work, add `--features fault-test` to either command.
 `--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4). The kernel has no limit of its own; the Arm scripts use GICv2, which reaches at most 8 cores.
 
 For step-by-step instructions (a PC needs no serial port), see docs/hardware.md.
+
+## One kernel with everything
+
+The kernel feature `full` (x86-64 only, `docs/design-one-kernel.md`) has the
+shell, the file service, the network service, a USB keyboard and USB sticks, on
+the computer's ports or behind hubs. In QEMU, with a disk and a network:
+
+    DISK=target/shell-disk.img NET=1 cargo run -p kernel --features full --target x86_64-unknown-uefi
+
+That machine has no USB controller. The test matrix boots `full` with one:
+`scripts/test-matrix.py --only x86-full-stick` and `--only x86-usb-kbd`.
+
+Beside the shell's commands above, `stick [folder]` lists the files of a USB
+stick. To run it on a PC, build it, and copy the kernel to
+`EFI/BOOT/BOOTX64.EFI` on a FAT32 USB stick:
+
+    cargo build --release -p kernel --features full --target x86_64-unknown-uefi
+    # target/x86_64-unknown-uefi/release/kernel.efi
+
+Then as under "Boot a PC from USB" below. The drivers need Intel VT-d, turned on
+in the firmware. Claiming a USB controller that shares its device with other
+functions switches those off for that boot. A USB keyboard types only if its
+port is named, as `usb-keyboard=2` (or `2.1`, behind a hub) in
+`EFI/BOOT/NACRE.CFG`; the boot log gives each device's port. `usb=off` there
+leaves USB alone.
+
+Limits:
+
+- It has run only in QEMU. Real hubs, keyboards and network cards are untested.
+- Files need a virtio disk, so on a PC there are none. It has no NVMe driver.
+  The network needs a virtio card, or an Intel I210 or 82576.
+- A stick is only read, and only from the shell: `stick` lists names and sizes.
+  One stick at a time, with one FAT32 volume that is not an EFI system partition.
+- Names are 8.3, so a long name shows in its short form. A folder whose name
+  has a space is listed, but cannot be opened.
+- The first xHCI controller that may be handed out is the only one used.
+- Two programs run at once.
 
 ## Boot a PC from USB
 
@@ -240,7 +278,7 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            registers, descriptor rings and the checks on what
                            the device writes; no `unsafe`, so all of it runs on
                            the host. The program is user/src/bin/igb.rs, in a kernel
-                           built with the feature igb
+                           built with the feature igb or full
     usb/                   `nacre-usb`: what of USB is pure code
                            (docs/design-usb.md, stage U1): descriptors, control
                            requests, the filter of a class driver's requests and
@@ -249,10 +287,10 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
     xhci/                  `nacre-xhci`: the logic of the driver for xHCI USB
                            controllers (docs/design-usb.md, stage U2): the
                            hand-off from the firmware, reset, the command and
-                           event rings, the root ports; no `unsafe`, so all of
-                           it runs on the host. The program is
+                           event rings, the root ports and hubs; no `unsafe`, so
+                           all of it runs on the host. The program is
                            user/src/bin/xhci.rs, in a kernel built with the
-                           feature usb
+                           feature usb or full
     usbstor/               `nacre-usbstor`: USB mass storage (docs/design-usb.md,
                            stage U5): the bulk-only transport and the SCSI
                            commands a stick needs, over a trait for the pipe;
@@ -263,13 +301,13 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            (docs/design-one-kernel.md 3.2): their encoding, what
                            the reader of a stick answers and the shell's checks;
                            it cannot write; no `unsafe`, so all of it runs on the
-                           host. The program is user/src/bin/usbread.rs, which no
-                           kernel carries yet
+                           host. The program is user/src/bin/usbread.rs, in a
+                           kernel built with the feature full
     usbnic/                `nacre-usbnic`: USB network adapters (docs/design-usb.md,
                            stage U10): CDC-ECM and NCM framing, their
                            notifications and an adapter's start and recovery;
                            no `unsafe`, so all of it runs on the host. No
-                           program uses it yet
+                           kernel uses it yet
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring
@@ -426,8 +464,8 @@ panics at boot. The lists and their sources are with `meltdown()` in
 
 ## Budgets
 
-Every program the root task starts gets a budget of 1024 pages in capability
-slot 31 (the root task's holds all free memory). Its page
+Every program the root task starts gets a budget in capability slot 31, of 1024
+pages unless it needs more or less (the root task's holds all free memory). Its page
 tables, code, stack and every memory object it allocates are charged to it and
 refunded when freed; `split` carves out a smaller budget to hand on. Running
 out returns an error. Page tables, kernel objects and page lists are paid for
@@ -453,7 +491,7 @@ program's saved registers) through `scheduler::Host`; `Fake` implements that
 too and records what it was asked, so the system-call tests drive a
 `Scheduler` directly with fake processes.
 
-    cargo host-test                                  # unit and property tests (core, fs and files)
+    cargo host-test                                  # unit and property tests of the portable crates
     NACRE_FS_CRASH=full cargo test -p nacre-fs --test crash
                                                      # the file system's power-cut tests
                                                      # without their bounds: tens of minutes
