@@ -108,7 +108,10 @@ pub(super) fn run(boot: &Boot, control: u64) {
     }
     say!("done");
     #[cfg(feature = "usb-save")]
-    saving.save(boot, control);
+    {
+        saving.save(boot, control);
+        super::super::check_stack();
+    }
 }
 
 /// A function's place, as `bb:dd.f`.
@@ -288,6 +291,7 @@ fn look(
             Ok(Some(controller)) => {
                 claimed += 1;
                 one(boot, control, controller, &mut look);
+                super::super::check_stack();
             }
             Ok(None) => break,
             // `claim_next` has named a controller it could not take.

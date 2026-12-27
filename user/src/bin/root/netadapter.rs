@@ -120,6 +120,7 @@ pub fn run(boot: &Boot, link: u64, service: u64, net_ep: u64, words: [u64; 4]) -
         up: false,
     };
     loop {
+        check_stack();
         // `LEAVE` is sent until it is answered.
         if drain(&fixed, &mut held, &mut state) && state.given_up {
             return Err("the network services were given up on");
