@@ -289,6 +289,30 @@ pub const fn clear_feature(port: u8, feature: u16) -> Setup {
     feature_request(standard::CLEAR_FEATURE, port, feature)
 }
 
+/// What names a transaction translator's buffer in `CLEAR_TT_BUFFER`'s
+/// `wValue` (`USB2` 11.24.2.3): the endpoint of the device at `address` whose
+/// transaction did not finish. A control endpoint has both directions, each to
+/// be cleared; `is_in` is the direction named.
+pub const fn tt_buffer(address: u8, endpoint: u8, control: bool, is_in: bool) -> u16 {
+    let kind = if control { 0 } else { 2 };
+    (endpoint & 15) as u16 | ((address & 0x7f) as u16) << 4 | kind << 11 | (is_in as u16) << 15
+}
+
+/// The bit of [`tt_buffer`] that says IN.
+pub const TT_IN: u16 = 1 << 15;
+
+/// `CLEAR_TT_BUFFER` of a hub's translator `port`: 1 for a hub with one
+/// translator for all its ports.
+pub const fn clear_tt_buffer(value: u16, port: u8) -> Setup {
+    Setup {
+        request_type: to::CLASS_OTHER,
+        request: 8,
+        value,
+        index: port as u16,
+        length: 0,
+    }
+}
+
 /// `SET_HUB_DEPTH` of a USB 3 hub: the number of hubs above it (`USB3`
 /// 10.16.2.11).
 pub const fn set_depth(depth: u8) -> Setup {

@@ -128,15 +128,20 @@ So nothing that firmware left in the controller can reach memory. This is the or
   that port of the hub and it is not read again. An over-current of the hub counts against its port, and a port
   that is off is not said to fail again. A USB 3 port whose link is inactive is given a warm reset, and each
   counts.
+- **`CLEAR_TT_BUFFER`** (`USB2` 11.17.5, 11.24.2.3): a control or bulk transaction of a low- or full-speed device
+  behind a high-speed hub that did not end in a handshake stays in the hub's translator. So after a transfer
+  error (not a stall, which is a handshake), and after a Stop Endpoint that took a transfer back, the hub is asked
+  to clear it, by the device's address from its output slot context and `wIndex` 1; twice for endpoint 0, once a
+  direction. The endpoint's recovery commands wait for the answer. It costs 500 ms at most: one not sent in that
+  time is dropped, and a hub that refuses or does not answer is not asked again until it is started anew, with
+  nothing counted against it. Four wait at once; a fifth is not asked for.
 - **Removal** of a hub takes everything below it, each request answered once, nothing counted against the
   places below.
 
 **Known limits** of the hubs:
 
-- **`CLEAR_TT_BUFFER` is not sent** (`USB2` 11.17.5, 11.24.2.3). After a transfer error on a control or bulk
-  endpoint of a low- or full-speed device behind a high-speed hub, the hub's translator may still hold the
-  failed transaction, and the endpoint may stay stuck until the hub is taken out. Sending it needs the address
-  the controller gave the device and a request of the hub from each of the two recovery paths.
+- **A translator is cleared only where a transfer says it failed or is taken back.** A device removed with a
+  transfer outstanding and no event for it (its slot disabled) is not followed by `CLEAR_TT_BUFFER`.
 - **A hub that is just being started again counts as not there**: with all 64 places taken, one of its ports
   that is off could be given to another hub in that moment.
 - **Ports turned off behind hubs, other than the keyboard's, are forgotten when `xhci` is started again**: the

@@ -76,10 +76,15 @@ pub struct Hub {
     /// A warm reset only begins: the test ends it.
     pub warm_waits: bool,
     pub depth: Option<u8>,
+    /// `(wValue, wIndex)` of every `CLEAR_TT_BUFFER`.
+    pub tt_cleared: Vec<(u16, u16)>,
     /// The hub's own status and change.
     pub status: u16,
     pub change: u16,
 }
+
+/// A slot's device is given this and the slot's number as its address.
+pub const ADDRESSES: u32 = 40;
 
 const CONNECTED: u16 = 1;
 const ENABLED: u16 = 1 << 1;
@@ -181,6 +186,10 @@ impl Hub {
             Answer::Data(std::vec![a, b, c, d])
         };
         Some(match (kind, request) {
+            (0x23, 8) => {
+                self.tt_cleared.push((value, index));
+                Answer::Ack
+            }
             (0xa0, 6) => {
                 if let Some(bytes) = &self.descriptor {
                     return Some(Answer::Data(bytes.clone()));
@@ -722,6 +731,8 @@ impl Fake {
             return 4;
         }
         device.addressed = true;
+        // The address the controller gives, in the output slot context.
+        self.put(output + 12, ADDRESSES + u32::from(slot));
         let mut new = Slot {
             port,
             route,
@@ -1076,6 +1087,13 @@ impl Fake {
                 return false;
             }
             device.since = None;
+        }
+        // An error injected for endpoint 0, under key 0.
+        if let Some(code) = self.at(port, route).unwrap().inject.remove(&0) {
+            ep.state = State::Halted;
+            let at = data.first().copied().unwrap_or(status);
+            self.transfer_event(slot, 1, at.at, code, at.length());
+            return false;
         }
         let answer = self.at(port, route).unwrap().control(packet, &out);
         match answer {
