@@ -4524,7 +4524,9 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
 
             types, left = r"root: usb: port 6\.1: the keyboard types$", r"root: usb: port 6\.1: the keyboard left$"
             until(types)
-            until(KBD_NOT_NAMED.format(r"6\.2"))
+            # Its line in the list, and not what is said of it after: that comes
+            # with the shell's greeting, which cuts it past finding.
+            until(r"root: usb: port 6\.2 device \d+: .* port not named, listed only")
             until(r"files: opened a pool .* sessions at most.*$")
             until(r"xhci idle: .*$")
             # The address comes from DHCP, a moment after the prompt.
