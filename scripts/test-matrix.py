@@ -6951,8 +6951,8 @@ def run_full_copy(machine, name, log, timeout):
                 plug("main")
                 # Typed while a fetch runs: the copy waits for its turn.
                 serial(f"fetch http://10.0.2.2:{web.port}/one fetched.bin\rcopy SMALL.TXT after-fetch\r")
-                seen(f"fetched {len(fetched)} bytes")
-                seen(f"copied {len(COPY_SMALL)} bytes")
+                until(r"net: session \d+ closed$")
+                idle(output, wait, serial)
                 wanted.update({"fetched.bin": fetched, "after-fetch": COPY_SMALL})
                 time.sleep(2)
                 copied("SMALL.TXT", "small", COPY_SMALL)
