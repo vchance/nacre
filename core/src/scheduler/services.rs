@@ -74,11 +74,17 @@ impl<H: Host> Scheduler<H> {
             to.copy_from_slice(&word.to_le_bytes());
         }
         let bytes = usize::try_from(length).ok().and_then(|n| bytes.get(..n)).ok_or(status::INVALID)?;
-        self.console_write();
         // Nothing is waited for with the table held: a busy console takes
         // nothing now and signals its interrupt once it is free.
         let (taken, cut) = match self.console.try_lock() {
-            Some(mut console) => console.program(bytes, H::serial_try_write),
+            Some(mut console) => {
+                let done = console.program(bytes, H::serial_try_write);
+                // Counted for admission only now that it has written, and
+                // with the console let go, whose rank is above the count's.
+                drop(console);
+                self.console_write();
+                done
+            }
             None => (0, false),
         };
         Ok(short([status::OK, taken as u64, u64::from(cut), 0]))

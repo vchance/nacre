@@ -3131,7 +3131,10 @@ def self_test():
     assert next_prompt(text, "write note still here") == 2  # The one before it was typed.
     assert next_prompt(text, "write note still here", 2) == -1
     assert next_prompt(text + "> ", "write note still here", 2) == len(text) + 2
-    assert re.fullmatch(r"\d+\.\d+", abi_version())
+    # The version looked for is read from `abi`, whose newest change it is.
+    with open(os.path.join(ROOT, "abi", "CHANGELOG.md")) as f:
+        newest_change = re.search(r"^## (\d+\.\d+)\b", f.read(), re.MULTILINE).group(1)
+    assert newest_change == abi_version(), f"abi is {abi_version()}, its CHANGELOG's newest is {newest_change}"
     # A round with no line of its own takes none of an earlier one.
     assert newest(["13", "13"], 1) == ("13", 2) and newest(["13", "13"], 2) == (None, 2)
     # An end of a part that was to end, twice, is one too many, but for
@@ -4492,6 +4495,8 @@ def usb_keyboard_crash(monitor, type_text, demo, typed, until, output, problems)
     until(r"xhci: hanging, as the test asks$")
     until(r"root: usb: xhci stopped answering; starting it again$")
     held, since = output().split("xhci: hanging, as the test asks")[:2]
+    # Of the demo's line only: the test before held `j` for much longer.
+    held = held[held.rfind("demo: type a line: "):]
     repeated = longest_run(since.split("xhci stopped answering")[0], "j") - longest_run(held, "j")
     if repeated > 3:
         problems.append(f"a key repeated {repeated} times while xhci hung")
@@ -10422,6 +10427,7 @@ def type_script(process, log, timeout, type_text=None, script=None):
     returns the problem, or None."""
     start = time.monotonic()
     seen, line = 0, ""
+    said, since = -1, 0.0
 
     def send(text):
         if type_text:
@@ -10448,7 +10454,14 @@ def type_script(process, log, timeout, type_text=None, script=None):
             while True:
                 with open(log, "rb") as f:
                     text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+                if len(text) != said:
+                    said, since = len(text), time.monotonic()
                 end = next_prompt(text, line, seen) if want == "> " else find(text, want, seen)
+                # A prompt with nothing after it, where the log has spoken,
+                # may be one still being written again: as `prompt_after`.
+                if (end >= 0 and want == "> " and not unmarked(text[end:]) and time.monotonic() - since < 0.3
+                        and re.search(LOG_STARTS, text[seen:end])):
+                    end = -1
                 if end >= 0:
                     seen = end
                     break

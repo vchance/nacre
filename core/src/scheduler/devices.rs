@@ -144,13 +144,16 @@ impl<H: Host> Scheduler<H> {
 
     /// Signals the serial port's interrupt as bound, if the console program is
     /// owed that (`serial::Console`): the line is neither masked nor counted.
-    /// Nothing if no thread of the port's holder is bound to it, else `true`.
-    /// The caller holds no lock: a core calls this each turn of its loop,
-    /// before it runs a program, and once more before it sleeps.
+    /// Whoever bound the line is signalled; `false` if nobody has. The caller
+    /// holds no lock: a core calls this each turn of its loop, before it runs
+    /// a program, and once more before it sleeps.
+    #[inline]
     pub fn console_signal(&self) -> bool {
-        if !self.console.take_owed() {
-            return false;
-        }
+        self.console.take_owed() && self.signal_console()
+    }
+
+    #[cold]
+    fn signal_console(&self) -> bool {
         let slot = self.console_interrupt.load(Acquire);
         if slot == NO_CONSOLE {
             return false;

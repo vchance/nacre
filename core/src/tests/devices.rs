@@ -1,6 +1,7 @@
 //! Device memory, interrupts and ports (`docs/devices.md`), on the fake
 //! machine's devices and interrupt controller.
 
+use super::admission::{context, set};
 use super::harness::{OK, Outcome, Rig, batches, failed};
 use crate::cap::{ObjectId, rights};
 use crate::fake::{COM_PORTS, CONSOLE_LINE, DEVICE_BASE, DEVICE_PAGES, decode};
@@ -853,4 +854,20 @@ fn a_revoked_holder_of_the_interrupt_is_not_signalled() {
         failed(status::TIMED_OUT)
     );
     assert_eq!(w.signalled(), 0);
+}
+
+#[test]
+fn a_refused_console_write_is_not_counted_for_admission() {
+    let mut w = world();
+    let port = w.ports(0x3f8, 8);
+    let p = w.p;
+    let sc = context(&mut w.rig, p);
+    assert_eq!(set(&mut w.rig, p, sc, 0, 1_000_000, 10_000_000), Outcome::Reply(OK));
+    let scheduler = w.rig.scheduler.clone();
+    let held = scheduler.console.occupy();
+    assert_eq!(w.serial(port, b"a"), (0, false));
+    assert_eq!(scheduler.metrics().admission_totals().1, 0);
+    drop(held);
+    assert_eq!(w.serial(port, b"a"), (1, false));
+    assert_eq!(scheduler.metrics().admission_totals().1, 1);
 }

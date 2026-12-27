@@ -20,8 +20,14 @@ pub struct Console {
     line: SpinLock<SerialLine>,
     /// A call was refused and no holder has seen so yet.
     wanted: AtomicBool,
-    owed: AtomicBool,
+    owed: Owed,
 }
+
+/// Whether a signal is owed. Every core reads it each turn of its loop, so it
+/// has a cache line of its own, away from the lock and the line's state, which
+/// every write changes.
+#[repr(align(64))]
+struct Owed(AtomicBool);
 
 impl Console {
     #[cfg(not(loom))]
@@ -29,7 +35,7 @@ impl Console {
         Console {
             line: SpinLock::new(SerialLine::new()),
             wanted: AtomicBool::new(false),
-            owed: AtomicBool::new(false),
+            owed: Owed(AtomicBool::new(false)),
         }
     }
 
@@ -38,7 +44,7 @@ impl Console {
         Console {
             line: SpinLock::new(SerialLine::new()),
             wanted: AtomicBool::new(false),
-            owed: AtomicBool::new(false),
+            owed: Owed(AtomicBool::new(false)),
         }
     }
 
@@ -75,8 +81,9 @@ impl Console {
     }
 
     /// Whether a signal is owed, which is the caller's to make from here on.
+    #[inline]
     pub fn take_owed(&self) -> bool {
-        self.owed.load(Relaxed) && self.owed.swap(false, Acquire)
+        self.owed.0.load(Relaxed) && self.owed.0.swap(false, Acquire)
     }
 
     fn held<'a>(&'a self, line: Guard<'a, SerialLine>) -> Held<'a> {
@@ -124,7 +131,7 @@ impl Drop for Held<'_> {
         let console = self.console;
         let refused = console.wanted.load(Relaxed) && console.wanted.swap(false, SeqCst);
         if newly_cut || refused {
-            console.owed.store(true, Release);
+            console.owed.0.store(true, Release);
         }
     }
 }
