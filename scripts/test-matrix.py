@@ -11869,10 +11869,10 @@ def run_log(machine, name, log, timeout):
                     wait(lambda: True, "quiet")
                     time.sleep(0.1)
 
-            def enter(line, ends):
-                """Types `line`; what was printed up to the first of `ends`."""
+            def enter(line, ends, after="\r"):
+                """Types `line` and `after`; what was printed up to the first of `ends`."""
                 mark = len(said())
-                process.stdin.write((line + "\r").encode())
+                process.stdin.write((line + after).encode())
                 process.stdin.flush()
                 wait(lambda: any(end in said(mark) for end in ends), f"{ends} after {line!r}")
                 time.sleep(0.3)
@@ -11885,7 +11885,8 @@ def run_log(machine, name, log, timeout):
             settled()
             if features.endswith(LOG_WRAP):
                 shown = enter("log", ["\n> "])
-                if LOG_LOST not in shown or "hello from nacre" in shown:
+                # The notice alone is not enough: what is left is shown.
+                if LOG_LOST not in shown or "hello from nacre" in shown or "root exited" not in shown:
                     raise OSError(f"a ring that was written over: {shown!r}")
             else:
                 # A short boot fits one screenful, the more so on a tall
@@ -11899,6 +11900,11 @@ def run_log(machine, name, log, timeout):
                     raise OSError(f"the first screenful: {first!r}")
                 # Left early: the next line is the shell's again.
                 enter("q", ["> "])
+                enter("stats", ["programs:"])
+                settled()
+                # So does Ctrl-C.
+                enter("log", [LOG_MORE])
+                enter("", ["> "], after="\x03")
                 enter("stats", ["programs:"])
                 settled()
                 pages = [enter("log", [LOG_MORE])]

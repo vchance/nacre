@@ -334,7 +334,7 @@ fn why(error: Error) -> RunError {
 
 impl System for Jobs {
     fn has_log(&self) -> bool {
-        self.boot.log().is_some()
+        self.boot.has_log()
     }
 
     fn log(&mut self, first: bool) -> Result<bool, console::shell::Failure> {

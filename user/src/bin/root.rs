@@ -1207,9 +1207,6 @@ fn choose_disk_driver(boot: &Boot) -> Result<(), &'static str> {
 /// service on it and the shell as its client, for as long as the shell runs. A
 /// disk that cannot be used leaves a shell without files.
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
-    // The kernel gives a page of zeroes in the slot after the last image where
-    // one has nothing to hold (no device tree on a PC): nothing reads it.
-    let _ = delete((abi::boot::IMAGE_SLOTS + boot.entries().count()) as u64);
     // Before the console starts: that is when this program's slots are fewest.
     choose_disk_driver(boot)?;
     let adapter = adapter_port(boot);

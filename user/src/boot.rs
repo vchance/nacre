@@ -127,15 +127,24 @@ impl Boot {
             .map_or(&[], |&(_, image, _)| image)
     }
 
-    /// The kernel's log (`docs/terminal.md`), if this program was given it
-    /// and has not given it up.
-    pub fn log(&self) -> Option<nacre_klog::View<'_>> {
+    /// Whether this program was given the kernel's log and has not given it up.
+    pub fn has_log(&self) -> bool {
+        self.log.is_some() && self.listed().any(|(name, ..)| *name == b"log")
+    }
+
+    /// The kernel's log (`docs/terminal.md`), if `has_log`. The borrow is
+    /// exclusive, so that it cannot be forgotten, and so unmapped, while the
+    /// view is held.
+    pub fn log(&mut self) -> Option<nacre_klog::View<'_>> {
         use nacre_klog::{HEADER, Header, View};
         let (at, length) = self.log?;
-        self.listed().find(|(name, ..)| *name == b"log")?;
+        if !self.has_log() {
+            return None;
+        }
         // SAFETY: the pages are mapped read-only at `at`, which is page
-        // aligned, while the entry is listed, and the borrow of `self` keeps
-        // it listed. The kernel writes them; all of the header is atomics.
+        // aligned, while the entry is listed, and the exclusive borrow of
+        // `self` keeps `forget` from being called while the view lives. The
+        // kernel writes them; all of the header is atomics.
         let header = unsafe { &*(at as *const Header) };
         let most = length.saturating_sub(HEADER) / 2;
         let count = (header.slots.load(Relaxed) as usize).min(most);
