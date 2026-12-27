@@ -1467,3 +1467,10 @@ fn a_claim_with_no_controller_to_read_still_says_that_it_writes() {
     );
     assert_eq!((done, said), (Some(7), vec![true]));
 }
+
+#[test]
+fn nvme_off_is_a_word_of_the_root_tasks() {
+    let config = Config::parse(b"nvme=off usb=off");
+    assert_eq!((config.ignored, config.usb_words), (0, 2));
+    assert!(config.shared_groups());
+}

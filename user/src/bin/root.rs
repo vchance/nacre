@@ -1149,6 +1149,10 @@ fn choose_disk_driver(boot: &Boot) -> Result<(), &'static str> {
     if virtio_blk_there() {
         return forget_images(boot, &["nvme"]);
     }
+    if nacre_usb::options::parse(boot.image("options")).nvme_off {
+        println!("root: nvme: off, as the boot options say");
+        return forget_images(boot, &["nvme"]);
+    }
     if nvme_there() {
         println!("root: the disk is the NVMe drive");
         return forget_images(boot, &["block"]);

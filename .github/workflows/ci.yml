@@ -165,6 +165,10 @@ jobs:
       # disassembly is read for them (the script says what it checks and what
       # it cannot). Release only: that is the kernel that ships, and a build
       # that is not optimised has frames larger than the scrub.
+      # What may write is the features' to say, whatever the shell holds.
+      - name: A dirty environment does not make `full` write
+        if: matrix.target == 'x86_64-unknown-uefi' && matrix.profile == 'release'
+        run: python3 scripts/test-build-env.py
       - name: Key material is wiped in the linked image
         if: matrix.profile == 'release'
         run: |
