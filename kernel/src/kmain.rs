@@ -188,15 +188,14 @@ mod programs {
         ("files", program!("files")),
     ];
     /// The kernel `full` (docs/design-one-kernel.md): the console, the shell
-    /// and two programs for it to run, the disk its commands on files work on,
+    /// and a program for it to run, the disk its commands on files work on,
     /// both network drivers, both disk drivers, and the USB keyboard's, stick's
     /// and network adapter's.
     #[cfg(feature = "full")]
-    pub const IMAGES: [(&str, &[u8]); 17] = [
+    pub const IMAGES: [(&str, &[u8]); 16] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
-        ("crash", program!("crash")),
         ("block", program!("block")),
         // Or this one: root keeps the one whose disk is there.
         ("nvme", program!("nvme")),
@@ -478,12 +477,19 @@ fn start_root(scheduler: &Scheduler) {
     let images = programs::IMAGES;
     // A machine without a tree has one entry fewer.
     let count = images.iter().filter(|(_, image)| !image.is_empty()).count();
-    const _: () = assert!(COUNT <= MAX_IMAGES);
+    // A kernel with the shell lists one more entry, `log`: the kernel's own
+    // lines, in pages the kernel goes on writing (`klog`). Its slot is after
+    // the listed images': that of an image with nothing in it, which is last,
+    // if there is one.
+    const LOG: usize = cfg!(feature = "shell") as usize;
+    #[cfg(feature = "shell")]
+    let log_slot = IMAGE_SLOTS + count;
+    const _: () = assert!(COUNT + LOG <= MAX_IMAGES);
     const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 5);
     const _: () = assert!(ENTROPY_SLOT == 2 && CLOCK_SLOT == 3 && SEED_SLOT == 4);
 
-    let mut info = [0u64; HEADER_WORDS + COUNT * ENTRY_WORDS];
-    info[..SCREEN_WORD].copy_from_slice(&[MAGIC, kmain as *const () as u64, count as u64]);
+    let mut info = [0u64; HEADER_WORDS + (COUNT + LOG) * ENTRY_WORDS];
+    info[..SCREEN_WORD].copy_from_slice(&[MAGIC, kmain as *const () as u64, (count + LOG) as u64]);
     if let Some(screen) = arch::screen_for_programs() {
         info[SCREEN_WORD..HEADER_WORDS].copy_from_slice(&screen);
     }
@@ -501,13 +507,26 @@ fn start_root(scheduler: &Scheduler) {
             (IMAGE_SLOTS + i) as u64,
         ]);
     }
-    let mut bytes = [0; (HEADER_WORDS + COUNT * ENTRY_WORDS) * 8];
+    #[cfg(feature = "shell")]
+    let log = {
+        let (at, pages) = crate::klog::pages();
+        let [low, high] = abi::pack_name("log");
+        let entry = HEADER_WORDS + count * ENTRY_WORDS;
+        info[entry..entry + ENTRY_WORDS].copy_from_slice(&[low, high, (pages * crate::mm::PAGE) as u64, log_slot as u64]);
+        (arch::kernel_physical(at), pages)
+    };
+    let mut bytes = [0; (HEADER_WORDS + (COUNT + LOG) * ENTRY_WORDS) * 8];
     for (to, word) in bytes.chunks_exact_mut(8).zip(info) {
         to.copy_from_slice(&word.to_le_bytes());
     }
     // The boot code's own references, given back once the program has counted
     // what it was given.
-    let handles: [Handle; COUNT + IMAGE_SLOTS] = core::array::from_fn(|slot| {
+    let handles: [Handle; COUNT + LOG + IMAGE_SLOTS] = core::array::from_fn(|slot| {
+        #[cfg(feature = "shell")]
+        if slot == log_slot {
+            let object = Object::memory_over(log.0, log.1).expect("out of memory for the log");
+            return scheduler.create(object);
+        }
         if slot == CONTROL_SLOT {
             // The authority to ask for devices: there is one.
             return scheduler.create(Object::DeviceControl);
@@ -528,12 +547,12 @@ fn start_root(scheduler: &Scheduler) {
             INFO_SLOT => &bytes,
             // An entry with nothing in it is not listed; its slot holds
             // a page of zeroes, so that there is no hole.
-            _ => Some(images[slot - IMAGE_SLOTS].1).filter(|b| !b.is_empty()).unwrap_or(&[0]),
+            _ => images.get(slot - IMAGE_SLOTS).map(|i| i.1).filter(|b| !b.is_empty()).unwrap_or(&[0]),
         };
         let object = Object::memory_holding(bytes).expect("out of memory for the boot images");
         scheduler.create(object)
     });
-    let capabilities: [(ObjectId, Rights, u64); COUNT + IMAGE_SLOTS] = core::array::from_fn(|slot| {
+    let capabilities: [(ObjectId, Rights, u64); COUNT + LOG + IMAGE_SLOTS] = core::array::from_fn(|slot| {
         let rights = match slot {
             CONTROL_SLOT => rights::CONTROL,
             ENTROPY_SLOT => rights::READ | rights::WRITE | rights::CONTROL,
@@ -545,12 +564,20 @@ fn start_root(scheduler: &Scheduler) {
     // After the boot objects, which took their frames from the pool.
     let budget = scheduler.create(nacre_core::scheduler::root_budget(frames::free_count()));
     // A USB kernel's root task has no slot to spare for the page of an options
-    // file that is not there: the empty entry is last, and is not given.
-    let given = if cfg!(feature = "usb") { IMAGE_SLOTS + count } else { capabilities.len() };
+    // file that is not there: the empty entry is last, and is not given. A
+    // kernel with the shell gives what it lists, the log among it.
+    let given = if cfg!(any(feature = "usb", feature = "shell")) { IMAGE_SLOTS + count + LOG } else { capabilities.len() };
     if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities[..given], budget.id()) {
         let _ = writeln!(arch::Console, "[kernel] could not start root: {error}");
     }
-    for handle in handles {
+    for (_slot, handle) in handles.into_iter().enumerate() {
+        // The log's reference stays for ever: its pages are the kernel's, and
+        // the kernel goes on writing them whoever has given theirs back.
+        #[cfg(feature = "shell")]
+        if _slot == log_slot {
+            core::mem::forget(handle);
+            continue;
+        }
         scheduler.release(handle);
     }
     scheduler.release(budget);

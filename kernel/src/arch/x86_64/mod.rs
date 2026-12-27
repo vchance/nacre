@@ -110,18 +110,39 @@ pub fn serial_break(bytes: &[u8]) {
 /// a PC without a serial port shows the latter.
 pub struct Console;
 
+/// The physical address of `address`, which is in the kernel's image, once the
+/// kernel runs in its linear layout.
+#[cfg(feature = "shell")]
+pub fn kernel_physical(address: usize) -> usize {
+    address - DIRECT
+}
+
+/// Writes what a program wrote: to where the kernel's lines go, but not into
+/// the kernel's log.
+pub fn program_output(text: &[u8]) {
+    let mut utf8 = [0; 4];
+    for &byte in text {
+        put_out(char::from(byte).encode_utf8(&mut utf8));
+    }
+}
+
+fn put_out(s: &str) {
+    for byte in s.bytes() {
+        serial::put(byte);
+        screen::put(byte);
+        // The report sticks keep what they will write to the file.
+        #[cfg(any(feature = "nvme-report", feature = "usb-report"))]
+        nvmereport::tee(byte);
+        // The storage bench keeps its figures for the report file.
+        #[cfg(feature = "storage-bench")]
+        benchreport::tee(byte);
+    }
+}
+
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.bytes() {
-            serial::put(byte);
-            screen::put(byte);
-            // The report sticks keep what they will write to the file.
-            #[cfg(any(feature = "nvme-report", feature = "usb-report"))]
-            nvmereport::tee(byte);
-            // The storage bench keeps its figures for the report file.
-            #[cfg(feature = "storage-bench")]
-            benchreport::tee(byte);
-        }
+        crate::klog::keep(s);
+        put_out(s);
         Ok(())
     }
 }
