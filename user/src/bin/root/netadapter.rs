@@ -3,9 +3,6 @@
 //! it"). `usbroot` has the controller; this program has the link to it, starts
 //! `usbnet` on each session it is offered and `net` on that. What to do and
 //! when is `nacre_supervise::adapter`; `net` is under the policy alone.
-//!
-//! Not reached yet: the root task does not start this program this way before
-//! `usbroot` has its end of the link.
 
 use super::*;
 

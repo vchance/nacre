@@ -720,8 +720,8 @@ adapter at boot nothing would try again. So, for a USB adapter:
   is told `REATTACH` again when there is an adapter. A `net` in that state is as usable as after a `vnet` that
   ended: its `reattach` lays the ring out afresh each time, and no failure of it is kept. A first start of `net`
   that finds the adapter gone is reaped and not counted.
-- When the device is gone, `netsup` ends `usbnet`; `net` stays, and is told the link is down (a call of
-  `netroot`'s to `net`, not built). Frames on the way are lost, as on a wire.
+- When the device is gone, `netsup` ends `usbnet`; `net` stays, and is told the link is down (`DETACHED`,
+  a call of `netroot`'s to `net`). Frames on the way are lost, as on a wire.
 - An adapter on the named port again: start `usbnet`, and when it is ready send `net` `REATTACH`. With the same
   MAC it is rewired; with another, `net` answers `Gone`, `usbnet` is running, and the cascade runs: sessions are
   lost. The link that was down and comes up starts DHCP again.

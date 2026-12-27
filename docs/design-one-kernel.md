@@ -476,16 +476,16 @@ the programs `full` carries, none runs on once the console is taken from it.
 - Write a stick, in any way. Reports stay in their own kernels.
 - NVMe, so no files on the laptop.
 - exFAT, NTFS, FAT12 and FAT16; long names (until stage 6); more than one volume on a stick.
-- Two sticks at once, a second USB controller. (Hubs came after this note; a USB network adapter is section 10.)
+- Two sticks at once, a second USB controller. (Hubs are done, and a USB network adapter is section 10.)
 - Show a stick's file without copying it, copy a folder, or copy to a stick.
 - Tell a good file from a bad one: what is copied is whatever the stick said.
 - AArch64: it has no confined devices.
 
-## 10. A USB network adapter (proposed, not built)
+## 10. A USB network adapter
 
-`usbnet` is built and no kernel carries it (`docs/design-usb.md` 7.4, which also has what crosses between the two
+`full` carries `usbnet` (`docs/design-usb.md` 7.4, which also has what crosses between the two
 supervisors and what counts as a failure). This section is the rest. **No change of the kernel interface and no
-security rule made looser.** To be built after stage 4, which is changing `usbsupervise.rs` and `start_usb`.
+security rule made looser.**
 
 ### 10.1 Who holds what
 
@@ -539,26 +539,26 @@ which ends every session.
 
 ### 10.4 Room
 
-| What | Now, with stage 4 | With the adapter |
-|---|---|---|
-| Images (17 at most, `abi/src/lib.rs`) | 16 | **17: full.** The next program needs `MAX_IMAGES` raised |
-| Domains (16) | 15 with two programs of the shell's (13 before the stick's two) | 15: `usbnet` takes the card driver's place |
-| `xhci` sessions (3) | 2 | **3: full** |
-| Root's places (32), fewest free | 1 | 1. The link endpoint is one more only between `netroot`'s start and `usbroot`'s, where the counts are one below the tightest. Of three network images two are forgotten before the console |
-| `usbroot`'s places (32), fewest free | 1 | 1, by count: the link endpoint is one more, and its own doorbell to `xhci` one less. `HERE` needs two free, also with an empty reader waiting: to be measured |
-| `netroot`'s places | Not counted here | No function or BAR; the link, a report endpoint, two for the session. No trouble expected; to be measured |
-| Pages | `netroot` 3 072, `xhci` 2 560 | Unchanged: `usbnet` in the card driver's 1 024, its session among the three `xhci` has pages for |
+| What | With the adapter |
+|---|---|
+| Images (17 at most, `abi/src/lib.rs`) | **17: full.** The next program needs `MAX_IMAGES` raised |
+| Domains (16) | 15 with two programs of the shell's, by count: `usbnet` takes the card driver's place |
+| `xhci` sessions (3) | **3: full** (keyboard, stick, adapter) |
+| Root's places (32), fewest free | **1**, measured; as before. The link endpoint is one more only between `netroot`'s start and `usbroot`'s |
+| `usbroot`'s places (32), fewest free | **1**, measured, with an empty card reader, a keyboard and the adapter and then a card in the reader; 2 with a keyboard and a stick, 6 with the adapter and a keyboard. Nothing is left for a further program or capability |
+| `netroot`'s places (32), fewest free | 6, measured |
+| Pages | `netroot` 3 072, `xhci` 2 560, unchanged: `usbnet` in the card driver's 1 024 |
+| First stack, deepest use measured | `root` 7 480 of 16 384 bytes; `usbroot` 9 192 and `netroot` 5 624 of 65 536 |
 
 A create or derive that fails ends USB, the keyboard with it, so no place may be counted on that is not there.
-From the outset `usbroot` keeps `xhci`'s notification and not also a doorbell of its own, deriving one for the
-length of each call, and it answers the link with the reply object its drivers' reports already have. The count
-is an estimate (4.2) and is measured first, also with an empty card reader waiting, when a driver stays
-"starting" for as long as the reader is empty.
+`usbroot` keeps `xhci`'s notification and not also a doorbell of its own, deriving one for the length of each
+call, and it answers the link with the reply object its drivers' reports already have.
 
 ### 10.5 Boots
 
 On `full` and `full-crash`, x86, with QEMU's `usb-net` (ECM in its second configuration; NCM has host tests only,
-and its link cannot be taken down there). Each checks the capture of the adapter's network, not the guest's word.
+and its link cannot be taken down there). What is fetched is compared on the host; the card's capture is
+checked to be empty where it is not to be used.
 
 | Boot | Does |
 |---|---|
@@ -567,7 +567,7 @@ and its link cannot be taken down there). Each checks the capture of the adapter
 | `x86-full-usbnet-pull` | Nothing plugged at boot: a network command says there is no adapter. Plugged in: it works. Pulled during a fetch: the fetch fails, `net` is not restarted; put back: rewired, a fetch works. Six pulls do not turn the port off. Put back with another MAC: the cascade, said |
 | `x86-full-usbnet-kill` | `full-crash`: `xhci`, `usbnet` and `net` each ended during a fetch, and the next fetch works; `usbnet` ended until the port is off, said, and the keyboard still types |
 | `x86-full-usbnet-hub` | The adapter behind a hub, named by its path, with the keyboard and a stick beside it: fetch, `stick`, typing; the hub pulled and put back |
-| `x86-full-usbnet-ends` | `usbroot` ended: the network goes on; then `xhci` ended: the link is said down, no adapter. In another boot `netroot` ended: keyboard and stick go on. In another USB given up during a fetch |
+| `x86-full-usbnet-ends` | `full-crash`: `usbroot` ended: the network goes on; then `xhci` ended (F6): the link is said down, no adapter. In another boot `netroot` ended: keyboard and stick go on. In another `xhci` ended until USB is given up, one of them during a fetch |
 | `x86-full-usbnet-reader` | An empty card reader from the start, with the adapter: the network comes up. Then with keyboard and stick too, where `usbroot` has fewest places |
 | `x86-full-usbnet-lost` | `usbroot` held more than 5 s in the bind: the `HERE` is not received, the session is unbound, the next offer works |
 | `x86-full-usbnet-macs` | More than five changes of MAC in ten minutes: the network still works |
