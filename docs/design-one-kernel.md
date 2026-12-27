@@ -553,6 +553,10 @@ on the function is counted against each device a session was bound to, the keybo
 alike, since nothing says whose transfer faulted. So three such ends turn off all of their ports, healthy ones
 among them. Relaxing this would loosen a security rule and is the owner's to decide; it is kept.
 
+**Known limit: a `usbnet` that answers `ATTACH` wrongly ends the network for that boot.** A compromised
+one can do so in a way that is counted against `net`, so `net` is given up on in its place and the port is
+not turned off. It is a matter of availability, not of confinement: `usbnet` gets nothing by it.
+
 ### 10.4 Room
 
 | What | With the adapter |

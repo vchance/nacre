@@ -6642,9 +6642,15 @@ def usbnet_pull(boot, run):
     return {"one": "one", "again6": "one", "other": "one"}
 
 
+# What a part fails before its supervisor gives up on it: five restarts
+# (`nacre_supervise::MAX_RESTARTS`) and the failure after them.
+GIVES_UP_AT = 6
+
+
 def kill_until_off(b):
     """Has the adapter's driver fault, each time once it serves again, until the
-    port is turned off."""
+    port is turned off: at its `GIVES_UP_AT`th failure of the boot, and no
+    earlier."""
     for _ in range(8):
         if b.count(USBNET_OFF):
             break
@@ -6654,12 +6660,13 @@ def kill_until_off(b):
         b.wait(lambda: b.count(USBNET_UP) > ups or b.count(USBNET_OFF), "the network again, or the port off")
         time.sleep(3.5)
     b.until(USBNET_OFF)
+    if (faults := b.count(r"usbnet: TEST BUILD: faulting now")) != GIVES_UP_AT:
+        raise OSError(f"the adapter's port was turned off after {faults} failures, not {GIVES_UP_AT}")
 
 
 def usbnet_kill(boot, run):
     served = r"root: usb: port 1: the stick is served"
     typing = r"root: usb: (typing|working) again \d+ ms"
-    netroot = r"root: netroot has \d+ slots free"
     with run("", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
         b.up()
         b.again(served)
@@ -6683,19 +6690,23 @@ def usbnet_kill(boot, run):
         b.answered("stick", STICK_LISTING)
         # The adapter's driver, under a fetch.
         ups = b.count(USBNET_UP)
+        faults = b.count(r"usbnet: TEST BUILD: faulting now")
         b.fault("vnet", 3)
         b.under_way("a")
-        b.until(r"usbnet: TEST BUILD: faulting now")
+        b.until(r"usbnet: TEST BUILD: faulting now", faults + 1)
         b.ends("fetch of the slow file")
         b.again(USBNET_UP, ups + 1)
         b.fetch("one", "after-usbnet")
         # `net`.
-        starts = b.count(netroot)
+        # The new `net`'s lease, not the root task's count of places: what the
+        # shell says of the fetch cuts that line in more than one place.
+        leases = b.count(r"net: lease ")
+        faults = b.count(r"(?<![a-z])net: TEST BUILD: faulting now")
         b.fault("net", 3)
         b.under_way("b")
-        b.until(r"net: TEST BUILD: faulting now")
+        b.until(r"(?<![a-z])net: TEST BUILD: faulting now", faults + 1)
         b.ends("fetch of the slow file")
-        b.again(netroot, starts + 1)
+        b.again(r"net: lease ", leases + 1)
         b.fetch("one", "after-net")
         # `xhci`, hung by a key of the keyboard's.
         typed, ups, serves = b.count(typing), b.count(USBNET_UP), b.count(served)
@@ -6716,7 +6727,7 @@ def usbnet_kill(boot, run):
         kill_until_off(b)
         time.sleep(3.5)
         b.alone("adapter", before)
-        b.answered("ping 10.0.2.2")
+        b.answered("ping 10.0.2.2", ["the network cable is out"])
         b.answered("stick", STICK_LISTING)
         b.keyboard_types()
     return {"one": "one", "after-the-three": "one", "after-usbnet": "one", "after-net": "one", "after-xhci": "one"}
@@ -6769,9 +6780,7 @@ def usbnet_ends(boot, run):
         b.fetch("one")
         b.next(USBNET_GONE, lambda: b.monitor.command("sendkey f6 100"))
         time.sleep(3.5)
-        b.answered("ping 10.0.2.2")
-        if b.count("4 of 4 answered"):
-            raise OSError("a ping was answered with no xhci")
+        b.answered("ping 10.0.2.2", ["the network cable is out"])
     with run("netroot", USBNET_OPTIONS + b"netroot-ends\n", KBD + USBNET + usb_stick(boot, 1)) as b:
         b.up()
         b.until(r"root: the network's supervisor ends, as the boot options ask$")
@@ -6805,7 +6814,7 @@ def usbnet_ends(boot, run):
                 b.fetch("one", "between")
         b.until(r"root: no USB from here on$")
         b.again(USBNET_GONE)
-        b.answered("ping 10.0.2.2")
+        b.answered("ping 10.0.2.2", ["the network cable is out"])
     return {}
 
 
@@ -6874,17 +6883,6 @@ def usbnet_macs(boot, run):
 
 
 def usbnet_off(boot, run):
-    with run("port", USBNET_OPTIONS, KBD + USBNET) as b:
-        b.up()
-        kill_until_off(b)
-        time.sleep(1)
-        b.command_of("device_del n1")
-        # An off port is taken up again after it was empty three seconds.
-        time.sleep(5)
-        b.plug(usbnet_device("a1"))
-        time.sleep(5)
-        b.fetch("one")
-        b.keyboard_types()
     with run("givenup", USBNET_OPTIONS, KBD + USBNET + usb_stick(boot, 1)) as b:
         b.up()
         b.until(r"root: usb: port 1: the stick is served")
@@ -6896,11 +6894,24 @@ def usbnet_off(boot, run):
             b.wait(lambda: b.count(r"net: TEST BUILD: faulting now$") > faults, "net's end")
             time.sleep(4)
         b.until(r"root: net given up")
+        if (faults := b.count(r"net: TEST BUILD: faulting now$")) != GIVES_UP_AT:
+            raise OSError(f"net was given up on after {faults} failures, not {GIVES_UP_AT}")
         time.sleep(3)
         b.answered("ping 10.0.2.2", ["the network is gone"])
         b.answered("stick", STICK_LISTING)
         b.keyboard_types()
-    return {}
+    with run("port", USBNET_OPTIONS, KBD + USBNET) as b:
+        b.up()
+        kill_until_off(b)
+        time.sleep(1)
+        b.command_of("device_del n1")
+        # An off port is taken up again after it was empty three seconds.
+        time.sleep(5)
+        b.plug(usbnet_device("a1"))
+        time.sleep(5)
+        b.fetch("one")
+        b.keyboard_types()
+    return {"one": "one"}
 
 
 def usbnet_said(boot, run):
@@ -7004,13 +7015,20 @@ FAULT_PARTS = {
     "xhci": r"root: usb: xhci .*; starting it again",
     "off": r"turned off|given up|is off until",
 }
+# With the USB adapter in the card's place, `usbnet` is what `vnet` is, and no
+# line of the root task's says that `net` ended: the kernel's does.
+FAULT_PARTS_USBNET = dict(FAULT_PARTS, **{
+    "net": r"\[kernel\] net (?:killed|exited|ended)|net did not attach to the new usbnet",
+    "vnet": r"root: usbnet (?:ended|stopped answering|did not)",
+})
 
 
 class Boot:
     """A QEMU with its serial port and monitor, typed at."""
 
-    def __init__(self, process, monitor, log, deadline):
+    def __init__(self, process, monitor, log, deadline, parts):
         self.process, self.monitor, self.log, self.deadline = process, monitor, log, deadline
+        self.parts = parts
 
     def output(self):
         return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(self.log))
@@ -7031,7 +7049,7 @@ class Boot:
             time.sleep(0.05)
 
     def lines(self, pattern):
-        return re.findall(pattern, self.whole(), re.MULTILINE)
+        return lines_found(pattern, self.whole())
 
     def until(self, pattern, count=1):
         return self.wait(lambda: len(self.lines(pattern)) >= count and self.lines(pattern), f"'{pattern}' times {count}")
@@ -7047,7 +7065,7 @@ class Boot:
         return line, mark
 
     def counts(self):
-        return {part: len(self.lines(pattern)) for part, pattern in FAULT_PARTS.items()}
+        return {part: len(self.lines(pattern)) for part, pattern in self.parts.items()}
 
     def hit(self, before, *parts):
         """The restarts are done, and only `parts` were ended since `before`."""
@@ -7080,11 +7098,15 @@ class Boot:
             time.sleep(0.12)
 
 
-def full_faults_machine():
+def full_faults_machine(usbnet=False):
+    if usbnet:
+        machine = full_usbnet_machine("faults", "the rounds of `x86-full-faults` over the USB network adapter, with "
+                                      "`usbnet` in `vnet`'s place", "fullcrash")
+        return dict(machine, name="x86-full-faults-usbnet", runner=run_full_faults, usbnet=True)
     machine = usb_keyboard_machine("x86-full-faults", "fullcrash",
                                    "rounds of ends of the file service, the storage driver, `net`, `vnet` and the USB "
                                    "programs while files come in; every file is read back on the host")
-    return dict(machine, runner=run_full_faults)
+    return dict(machine, runner=run_full_faults, usbnet=False)
 
 
 def run_full_faults(machine, name, log, timeout):
@@ -7092,7 +7114,8 @@ def run_full_faults(machine, name, log, timeout):
         return "", ["this QEMU has no user network (-netdev user, libslirp)"]
     os.makedirs(OUT, exist_ok=True)
     stick = os.path.join(OUT, f"usb-stick-{name}.img")
-    make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), stick, KBD_OPTIONS)
+    make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), stick,
+               USBNET_OPTIONS if machine["usbnet"] else KBD_OPTIONS)
     plugged = os.path.join(OUT, f"stick-{name}.img")
     with open(plugged, "wb") as f:
         f.write(stick_contents("fat"))
@@ -7106,7 +7129,7 @@ def run_full_faults(machine, name, log, timeout):
         # A `-blockdev` stays when its device is pulled; a `-drive` does not.
         "-blockdev", f"driver=file,node-name=plugged,filename={plugged}",
         "-device", "usb-storage,id=plugged,drive=plugged,bus=usb.0,port=1,removable=on",
-    ]
+    ] + (["-device", usbnet_device()] if machine["usbnet"] else [])
     ok = b"HTTP/1.1 200 OK\r\n"
     random_bytes = random.Random(23).randbytes
 
@@ -7150,8 +7173,9 @@ def run_full_faults(machine, name, log, timeout):
             process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
                                        stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
             try:
-                full_faults_rounds(Boot(process, Monitor(path, process), log, time.monotonic() + timeout),
-                                   at, bodies, wanted, absent, either, places)
+                parts = FAULT_PARTS_USBNET if machine["usbnet"] else FAULT_PARTS
+                full_faults_rounds(Boot(process, Monitor(path, process), log, time.monotonic() + timeout, parts),
+                                   at, bodies, wanted, absent, either, places, machine["usbnet"])
             except OSError as error:
                 problems.append(str(error))
             finally:
@@ -7205,7 +7229,7 @@ def host_reads_nothing(disk, path):
     return cat.returncode != 0
 
 
-def full_faults_rounds(boot, at, bodies, wanted, absent, either, places):
+def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet):
     """The rounds. `bring` is the one way a file comes in, so that another (a
     copy from the stick) is one more like it. What a command did is read off
     the files, not off what it printed."""
@@ -7232,7 +7256,15 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places):
     working = r"root: usb: working again \d+ ms after the failure was noticed"
     typing = r"root: usb: typing again \d+ ms after the failure was noticed"
 
+    def network_back(who):
+        """The line that says `net`, or the card's driver, is there again."""
+        if not usbnet:
+            return rf"root: {who} restarted \(instance"
+        # `net`'s own lease: the root task's line after it is often cut.
+        return r"net: lease " if who == "net" else USBNET_UP.rstrip("$")
+
     boot.until(KBD_TYPES)
+    boot.until(r"net: lease ")
     boot.until(r"files: opened a pool .* sessions at most.*$")
     boot.until(served)
     boot.until(r"xhci idle: .*$")
@@ -7270,7 +7302,7 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places):
         boot.answered(f"lookup crash-{who}-3.test")
         before = boot.counts()
         typed_again = len(boot.lines(typing))
-        restarted = len(boot.lines(rf"root: {who} restarted \(instance"))
+        restarted = len(boot.lines(network_back(who)))
         slow = bring(f"slow{r}", f"slow{r}")
         time.sleep(1)
         boot.monitor.command("sendkey shift-f12 500")
@@ -7291,7 +7323,7 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places):
             absent.append(f"slow{r}")
         else:
             brought(slow, f"slow{r}", f"slow{r}")
-        boot.until(rf"root: {who} restarted \(instance", restarted + 1)
+        boot.until(network_back(who), restarted + 1)
         boot.hit(before, who, "usbkbd")
         stick = len(boot.lines(served))
         said = boot.monitor.command("device_add usb-storage,id=plugged,drive=plugged,bus=usb.0,port=1,removable=on")
@@ -7317,6 +7349,7 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places):
         before = boot.counts()
         stick, worked = len(boot.lines(served)), len(boot.lines(working))
         types = len(boot.lines(KBD_TYPES))
+        joined = len(boot.lines(network_back("vnet"))) if usbnet else 0
         beside = bring(f"beside{r}", f"beside{r}")
         boot.monitor.command("sendkey f7-j 100")
         boot.until(r"xhci: hanging, as the test asks", r)
@@ -7326,7 +7359,9 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places):
         # does not say that it types "again".
         boot.until(KBD_TYPES, types + 1)
         boot.until(served, stick + 1)
-        boot.hit(before, "xhci")
+        if usbnet:
+            boot.until(network_back("vnet"), joined + 1)
+        boot.hit(before, "xhci", *(["vnet"] if usbnet else []))
         # Everything answers again. (A line the keys may have left goes first.)
         boot.answered("")
         boot.answered("ping 10.0.2.2", "4 of 4")
@@ -7376,6 +7411,7 @@ def full_machines():
         full_stick_machine("x86-full-stick-kill", "fullcrash",
                            "usbread and usbdisk ended while the shell lists; the next command works"),
         full_faults_machine(),
+        full_faults_machine(usbnet=True),
     ]
 
 
