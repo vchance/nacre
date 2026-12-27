@@ -11326,6 +11326,10 @@ def main():
             m.update(kills=args.service_kills, seed=seed, note=f"{m['note']}; {args.service_kills} kills, --seed {seed}")
     for m in everything:
         m["gating"] = not (args.ci and (m["cores"] > host_cores() or m["ram"] >= 6144))
+    # A name that is gone must not pass as "0 of 0". The number of cores does
+    # not count here: CI's jobs split one filter by it.
+    if args.only and not any(args.only in m["name"] for m in everything):
+        sys.exit(f"test-matrix: no machine's name contains {args.only!r}")
     chosen = [m for m in everything if (not args.only or args.only in m["name"])
               and m["cores"] >= args.min_cores
               and (args.max_cores is None or m["cores"] <= args.max_cores)]

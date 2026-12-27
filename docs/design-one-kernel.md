@@ -236,7 +236,7 @@ takes four more for a moment (budget, domain, memory twice: `user/src/spawn.rs:1
 | The shell, beside the supervised disk | 27 | **31** |
 | From then on | 22 | 26 |
 
-- The shell's start takes 31 in `shell-net` today too, by the same count: the stick's
+- The shell's start took 31 in the former `shell-net` too, by the same count: the stick's
   grant takes the place of the empty device tree page (`kernel/src/kmain.rs:535-557`).
 - **Two easy gains**: which network card there is, is looked at before the console starts,
   and the other driver is forgotten; and entropy and clock are deleted after the
@@ -268,7 +268,8 @@ same boots counted 15 and 16.
 | A card, a controller and the disk | 12 | 3 |
 | A card and the disk, no keyboard driven | 12 | 4 |
 
-The boots of `x86-usb-kbd`, `-kbd-kill`, `-root-ends` and `x86-full-shell-net*` hold these.
+The boots of `x86-usb-kbd`, `-kbd-kill`, `-root-ends` and `x86-full-shell-net*` measured
+these; what the boots hold now is in 8.1.
 
 ### 4.2 `usbroot`'s 32 places
 
@@ -322,7 +323,7 @@ stage 4 brings `usbdisk` and `usbread`.
 | `usbroot`: itself 1 024, `xhci` 2 560, `usbkbd` 256, `usbdisk` 1 024, `usbread` 1 024, spare 256 | 6 144 |
 | Together | 20 736, **81 MiB** |
 
-  `shell-net` has 57 MiB. The boots have 256 MiB.
+  The former `shell-net` had 57 MiB. The boots have 256 MiB.
 - **CPU.** The shell kernels set no priority and no share; every program is best effort.
   That stays. `usbroot` sleeps, and wakes every 2 to 3 s for its looks.
 
@@ -527,7 +528,7 @@ Every user of the three features, and what covers it now:
 
 | What used them | Now |
 |---|---|
-| `x86-virtio-blk-shell` (`shell-files`): files written, shown and removed, read after QEMU is killed; a partition that is not ours and a disk with no table left as they were; no card | Moved to `full`: `x86-full-shell-files`. No line on `full` had this. The fewest places of root's that it wants are `full`'s 1, not 5: `full` carries more images |
+| `x86-virtio-blk-shell` (`shell-files`): files written, shown and removed, read after QEMU is killed; a partition that is not ours and a disk with no table left as they were; no card | Moved to `full`: `x86-full-shell-files`. No line on `full` had this. The fewest places of root's that it wants are 1, the fewest of any line on `full`, not 5: `full` carries more images. This line itself measures 2 |
 | `x86-virtio-blk-shell-net` (`shell-net`): the network commands, hostile answers, the host's reading of the disk; a second boot with no card | Removed: `x86-full-shell-net` runs the same script and both boots |
 | `x86-shell-net-restart`, `-vnet-restart`, `-net-giveup` (`shell-net-crash`) | Moved to `full-crash`: `x86-full-net-restart`, `-vnet-restart`, `-net-giveup`. `x86-full-faults` ends `net` and `vnet` too, but under copies, without these checks |
 | `x86-ports-shell-net` | Moved to `full` with `qemu-port-bars-test` |

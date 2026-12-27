@@ -306,7 +306,7 @@ What differs from `vnet`:
 - In the test kernels (with `netcheck`, without the restart test's options) the
   driver stops and starts the card once, under the first frame the stack
   sends, with the software semaphore taken between the two. It exists so that
-  QEMU runs that path at all; `shell-net` never does it.
+  QEMU runs that path at all; a kernel with only a network card (the former `shell-net`) never does it.
 
 Unverified:
 
