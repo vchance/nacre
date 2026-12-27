@@ -48,3 +48,26 @@ fn every_word_in_a_parsers_source_is_in_the_list() {
         assert!(found > 0);
     }
 }
+
+#[test]
+fn a_word_run_into_nvme_off_still_switches_the_drive_off() {
+    for text in [
+        &b"usb-keyboard=2,nvme=off"[..],
+        b"usb-net=1,nvme=off",
+        b"usb-net=1;NVME=OFF",
+        b"trusted-dma=00:03.0,nvme=off",
+        b"hot-plug-ports=00:1d.0,nvme=off",
+    ] {
+        assert!(parse(text).nvme_off, "{text:?}");
+        assert!(iommu::config::asks_nvme_off(text), "{text:?}");
+        // And it gives nothing: no device trusted, no port named.
+        assert_eq!(Config::parse(text).trusted().count(), 0, "{text:?}");
+    }
+    assert!(parse(b"usb-keyboard=2;x").unknown && parse(b"usb-net=1 usb-net=2").unknown);
+    // UTF-16, with its mark: nothing can be read, and that is said.
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend("nvme=off\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+    assert!(parse(&utf16).unknown);
+    assert!(!iommu::config::asks_nvme_off(&utf16));
+    assert!(!Config::parse(&utf16).shared_groups());
+}

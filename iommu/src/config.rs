@@ -126,15 +126,14 @@ impl Config {
     }
 }
 
-/// Whether the text asks for no NVMe drive: any word beginning `nvme`, in any
-/// case, but `nvme=on` (`nacre_usb::options` reads by the same rule).
+/// Whether the text asks for no NVMe drive, word by word
+/// (`nacre_usb::words::asks_no_nvme`, by which the root task reads too).
 pub fn asks_nvme_off(text: &[u8]) -> bool {
     let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
     text.split(|&b| b == b'\n' || b == b'\r').any(|line| {
         let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
-        line.split(|&b| b == b' ' || b == b'\t' || b == 0).any(|word| {
-            word.get(..4).is_some_and(|start| start.eq_ignore_ascii_case(b"nvme")) && word != b"nvme=on"
-        })
+        line.split(|&b| b == b' ' || b == b'\t' || b == 0)
+            .any(nacre_usb::words::asks_no_nvme)
     })
 }
 

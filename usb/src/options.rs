@@ -3,8 +3,8 @@
 //! other words are not this module's.
 //!
 //! `nvme=off`: the `full` kernel claims no NVMe drive, and so does any other
-//! word that begins with `nvme`, in any case, but `nvme=on`: whoever wrote
-//! one meant something about the drive. A UTF-8 byte order mark at the start
+//! word with `nvme` in it, in any case, but `nvme=on`: whoever wrote one
+//! meant something about the drive. A UTF-8 byte order mark at the start
 //! is skipped. `nacre-options=` words are the kernel's own
 //! (`iommu::config::root_text`): what became of the file.
 //!
@@ -19,7 +19,7 @@
 //! `usb-net=<port path>`: the one port whose network adapter is served, by the
 //! same rule.
 
-use crate::words::{KERNEL, ROOT, is_in};
+use crate::words::{KERNEL, ROOT, asks_no_nvme, is_in};
 use crate::bind::PortPath;
 
 /// Why `usb-keyboard=` names no port.
@@ -95,14 +95,16 @@ pub fn parse(text: &[u8]) -> Options {
     for line in text.split(|&b| b == b'\n' || b == b'\r') {
         let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
         for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
+            // Whatever else the word is.
+            options.nvme_off |= asks_no_nvme(word);
             if word == b"usb=off" {
                 options.off = true;
-            } else if word.get(..4).is_some_and(|start| start.eq_ignore_ascii_case(b"nvme")) {
-                options.nvme_off |= word != b"nvme=on";
             } else if let Some(value) = word.strip_prefix(b"usb-keyboard=") {
                 options.keyboard = named(options.keyboard, value, Refused::NotAPath, Refused::Twice);
+                options.unknown |= options.keyboard.is_err();
             } else if let Some(value) = word.strip_prefix(b"usb-net=") {
                 options.net = named(options.net, value, Refused::NetNotAPath, Refused::NetTwice);
+                options.unknown |= options.net.is_err();
             } else if word == b"nacre-options=secure-boot" {
                 options.not_opened = true;
             } else if word == b"nacre-options=cut" || word == b"nacre-options=unread" {

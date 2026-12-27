@@ -18,6 +18,13 @@ pub const ROOT: &[&[u8]] = &[b"usb=off", b"usb-keyboard=", b"usb-net=", b"nvme=o
 /// (`iommu::config::root_text`): no words of the owner's.
 pub const FROM_KERNEL: &[&[u8]] = &[b"nacre-options=secure-boot", b"nacre-options=cut", b"nacre-options=unread"];
 
+/// Whether `word` asks for no NVMe drive: it has `nvme` in it, in any case,
+/// and is not exactly `nvme=on`. So a word run into its neighbour
+/// (`usb-net=1,nvme=off`) still switches the drive off. It only narrows.
+pub fn asks_no_nvme(word: &[u8]) -> bool {
+    word != b"nvme=on" && word.windows(4).any(|four| four.eq_ignore_ascii_case(b"nvme"))
+}
+
 /// Whether `word` is one of `list`.
 pub fn is_in(word: &[u8], list: &[&[u8]]) -> bool {
     list.iter().any(|&known| if known.ends_with(b"=") { word.starts_with(known) } else { word == known })

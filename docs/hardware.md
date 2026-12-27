@@ -57,8 +57,12 @@ nothing from Nacre is worth reporting as it is.
 
 The `full` kernel: the shell, sticks, a USB keyboard or network adapter on a named
 port, and the PC's NVMe drive, which it can only read. It writes no disk and no
-stick, and no firmware variable. The PC and its Windows stay as they are. Read
+stick, and no firmware variable. Nothing is written, but switching the PC off
+without a shutdown may add one to the drive's count of unsafe shutdowns. Read
 "Check first" below before you start.
+
+**`full` has never run on real hardware.** "You should see", below, is what QEMU
+and the code say, not what a PC has shown.
 
 1. Build:
 
@@ -68,12 +72,20 @@ stick, and no firmware variable. The PC and its Windows stay as they are. Read
    With `--full --nvme-off` the folder is `full-nvmeoff-<rev>` and that kernel
    never claims the NVMe drive, whatever is on the stick.
 2. Copy the `EFI` folder to a FAT32 stick.
-3. Firmware setup: **Secure Boot off**. Start from the stick in the boot menu.
+3. **Save the BitLocker recovery key first** if the disk is encrypted:
+   changing Secure Boot can make Windows ask for it. Then, in the firmware
+   setup, turn **Secure Boot off**.
+4. Start from the stick in the boot menu.
+5. When you are done, turn Secure Boot back on.
 
 The only file of options is `EFI/BOOT/NACRE.CFG` on that stick, one word each:
-`nvme=off`, `usb=off`, `usb-keyboard=PORT`, `usb-net=PORT`. Any other word that
-begins with `nvme` also turns the drive off. With Secure Boot on the file is not
-read.
+`nvme=off`, `usb=off`, `usb-keyboard=PORT`, `usb-net=PORT`. Any word with `nvme`
+in it, in any case, turns the drive off, except `nvme=on`, which is the usual
+state. With Secure Boot on the file is not read.
+
+**If the shell does not say `nvme=off is set`, the drive is not off.** Check the
+file's name: Windows may have saved it as `NACRE.CFG.txt`, which counts as
+missing.
 
 **Try in this order.** Nothing needs a photograph: type back what the shell says.
 
@@ -92,7 +104,8 @@ read.
 | Hold the power button | off. Nothing was written, so nothing is lost |
 
 **The drive.** Where it has no Nacre partition, as with Windows on it, the kernel
-reads its partition table and no more: `files: none`, and `files` says there is
+resets and identifies the drive and reads its partition table, and no file of
+yours: `files: none`, and `files` says there is
 no file system. Where it has a Nacre pool, the shell says `files: on the NVMe
 drive, read-only`: `files` and `show` work and `write` is refused. To leave the
 drive untouched, use `nvme=off` or `--nvme-off`; the shell then says `files:
@@ -102,12 +115,14 @@ none; nvme=off is set, so no NVMe drive is used`.
 its programs wrote through the console. The kernel's lines, the five under the
 rule, are not kept: note them as they appear.
 
-**On the laptop this has been tried on** (`docs/design-laptop-network.md`,
-`docs/design-usb.md` 10.6), for that boot only:
+**On the owner's laptop**, going by runs of other Nacre kernels there, not of
+`full` (`docs/design-laptop-network.md`, `docs/design-usb.md` 10.6):
 
 - The USB controller at `00:14.0` works, and to get it two other functions of its
   device are switched off: `00:14.2` (shared memory) and `00:14.3`, **the Wi-Fi**.
-  They are back after the next start.
+  That is meant for that boot only. If USB, Bluetooth or Wi-Fi is missing
+  afterwards: shut down, unplug the charger, and hold the power button for some
+  seconds.
 - The other USB controller, `00:0d.0` (the Thunderbolt ports), is refused: use
   another port.
 - **The wired network port (`00:1f.6`) is refused**, its group not being shared,

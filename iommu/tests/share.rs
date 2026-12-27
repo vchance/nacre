@@ -1478,10 +1478,10 @@ fn nvme_off_is_a_word_of_the_root_tasks() {
 #[test]
 fn the_root_tasks_text_keeps_the_images_nvme_off_and_says_what_became_of_the_file() {
     use iommu::config::{File, asks_nvme_off, root_text};
-    for asks in [&b"nvme=off"[..], b"\xef\xbb\xbfnvme=off", b"usb=off NVMe=Off", b"nvme", b"nvme=of # x"] {
+    for asks in [&b"nvme=off"[..], b"\xef\xbb\xbfnvme=off", b"usb=off NVMe=Off", b"nvme", b"nvme=of # x", b"no-nvme=off", b"x,nvme=on"] {
         assert!(asks_nvme_off(asks), "{asks:?}");
     }
-    for not in [&b""[..], b"nvme=on", b"# nvme=off", b"no-nvme=off"] {
+    for not in [&b""[..], b"nvme=on", b"# nvme=off", b"usb=off"] {
         assert!(!asks_nvme_off(not), "{not:?}");
     }
     let mut out = [0; 128];

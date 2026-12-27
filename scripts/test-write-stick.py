@@ -188,7 +188,8 @@ class Build(unittest.TestCase):
 
     def test_no_stick_takes_a_variable_that_compiles(self):
         for name in ("CARGO_TARGET_X86_64_UNKNOWN_UEFI_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_PROFILE_RELEASE_LTO",
-                     "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS"):
+                     "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "RUSTC_BOOTSTRAP",
+                     "RUSTUP_TOOLCHAIN"):
             dirty = {name: "x", "PATH": "/bin"}
             self.assertEqual(stick.read_only_environment(dirty), {"PATH": "/bin"}, name)
             self.assertNotIn(name, stick.write_environment(dirty, self.window), name)
@@ -211,7 +212,8 @@ class Build(unittest.TestCase):
             for text in ('[build]\nrustflags = ["--cfg", "x"]\n', '[build]\nrustc-wrapper = "w"\n',
                          '[target.x86_64-unknown-uefi]\nrustflags = []\n',
                          "[target.'cfg(all())']\nrustflags = []\n", '[env]\nNACRE_BOOT_OPTIONS = "x"\n',
-                         "[profile.release]\nlto = false\n", "not toml ["):
+                         "[profile.release]\nlto = false\n", 'paths = ["x"]\n', '[patch.crates-io]\nx = { path = "x" }\n',
+                         '[source.crates-io]\nreplace-with = "x"\n', "not toml ["):
                 config(home, text)
                 with self.assertRaises(stick.Refused, msg=text):
                     stick.check_cargo_config(source, environment)
@@ -225,9 +227,11 @@ class Build(unittest.TestCase):
     def test_nvme_off_is_in_the_image_exactly_when_asked_for(self):
         matrix = stick.load_matrix()
         plain = b"\0".join((b"junk", stick.READ_ONLY_MARK, b"nacre-gate: none;", b"more"))
-        off = plain + stick.NVME_OFF_OPTIONS.encode()
+        old = plain + stick.NVME_OFF_OPTIONS.encode()
+        off = old + stick.KEEPS_NVME_OFF
         stick.check_full_image(off, matrix, True)
-        for image, asked in ((plain, True), (off, False)):
+        # And a revision whose kernel lets a file take the option back.
+        for image, asked in ((plain, True), (off, False), (old, True)):
             with self.assertRaises(stick.Refused):
                 stick.check_full_image(image, matrix, asked)
 

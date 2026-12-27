@@ -715,7 +715,7 @@ cannot tell them apart and the others are left alone.
 **`nvme=off`** in the boot options (`EFI/BOOT/NACRE.CFG`): no NVMe drive is
 claimed or driven, and there are no files unless a virtio-blk disk is there. It
 is read by the root task, as `usb=off` is, and by no other kernel's. So does any other word
-beginning with `nvme`, in any case, but `nvme=on`; a byte order mark hides no
+with `nvme` in it, in any case, but `nvme=on`; a byte order mark hides no
 word; and `nvme=off` compiled into the image holds whatever the file says
 (`laptop-stick.py --full --nvme-off`), with Secure Boot on or off. The root task
 is given the file's words with a word for a file that was not opened

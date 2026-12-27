@@ -217,13 +217,17 @@ def write_features(zero, bench=False):
 # that no kernel holds for another reason, so that the image says whether it
 # was made so.
 NVME_OFF_OPTIONS = "nvme=off # laptop-stick: the NVMe drive is off"
+# In a kernel that keeps the compiled-in `nvme=off` when a file stands in its
+# place; one that says this is one that does both.
+KEEPS_NVME_OFF = b"nacre-options=secure-boot"
 
 
 def compiles(name):
     """Whether the environment variable `name` can change what cargo compiles,
     or with what."""
     return name.startswith(("CARGO_BUILD_", "CARGO_FEATURE_", "CARGO_TARGET_", "CARGO_PROFILE_")) \
-        or name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")
+        or name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+                    "RUSTC_BOOTSTRAP", "RUSTUP_TOOLCHAIN")
 
 
 def cargo_configs(source, environment):
@@ -257,7 +261,8 @@ def check_cargo_config(source, environment):
                   if target != "aarch64-unknown-none-softfloat" for key in ("rustflags", "linker") if key in table]
         found += [f"env.{key}" for key in config.get("env", {}) if key.startswith("NACRE_") or compiles(key)]
         found += ["profile.release"] if "release" in config.get("profile", {}) else []
-        found += ["include"] if "include" in config else []
+        # Other code than the revision's.
+        found += [key for key in ("include", "paths", "patch", "source") if key in config]
         if found:
             raise Refused(f"{path} sets {', '.join(found)}")
 
@@ -322,6 +327,8 @@ def check_full_image(image, matrix, nvme_off=False):
     `nvme_off`."""
     if image.count(NVME_OFF_OPTIONS.encode()) != int(nvme_off):
         raise Refused("nvme=off is not compiled in as asked" if nvme_off else "nvme=off is compiled in, unasked")
+    if nvme_off and KEEPS_NVME_OFF not in image:
+        raise Refused("this revision lets the stick's NACRE.CFG replace the compiled-in nvme=off")
     for mark in (READ_ONLY_MARK, b"nacre-gate: none;", b"nacre-gate: "):
         if image.count(mark) != 1:
             raise Refused(f"{mark.decode()!r} is not in the image exactly once")
