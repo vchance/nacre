@@ -55,7 +55,7 @@
 use super::*;
 use crate::metrics::Reclaimed;
 use allocate::Reclaim;
-use mapping::{Freeing, MapWork, RegionWork};
+use mapping::{Drops, Freeing, MapWork, RegionWork};
 
 /// What a thread doing a `DESTROY` has left to do. It holds a reference to the
 /// budget, so that the number stays the budget's while the thread has it.
@@ -72,6 +72,9 @@ pub(super) enum Work {
     /// Freeing an ending domain, by a thread the kernel made for it
     /// (`Locked::undertake`), which ends when the domain is gone.
     End(End),
+    /// The rest of a `DOMAIN_END`: the ended domain's capabilities that one
+    /// hold could not remove.
+    Strip(End),
     /// A `MAP` or `MAP_INTO` of more pages than one hold maps (`mapping`).
     Map(MapWork),
     /// A `REGION_MAP` or `REGION_CREATE` that one hold could not finish,
@@ -220,6 +223,7 @@ impl<H: Host> Locked<'_, '_, H> {
             // here is stopped by the check above, at this step or the next.
             Some(Work::Reclaim(_)) => return Flow::Working(false),
             Some(Work::End(end)) => return self.continue_end(t, end),
+            Some(Work::Strip(end)) => return self.continue_strip(t, end),
             Some(Work::Map(mapping)) => return self.continue_map(t, mapping),
             Some(Work::Region(work)) => return self.continue_region(t, work),
             Some(Work::Free(freeing)) => return self.continue_free(t, freeing),
@@ -294,7 +298,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let there = self.g.domains[d].is_some() && self.g.domain_generation[d] == end.generation;
         let mut finish = None;
         if there {
-            match self.free_domain_step(d) {
+            match self.free_domain_step(d, &mut Drops::new(self.g.drop_step)) {
                 Freed::More => return Flow::Working(false),
                 Freed::Wait => return Flow::Working(true),
                 Freed::Done(owed) => finish = owed,
@@ -314,6 +318,36 @@ impl<H: Host> Locked<'_, '_, H> {
         self.clear_work(t);
         self.retire_thread(t);
         Flow::Ended
+    }
+
+    /// The next step of thread `t`'s `DOMAIN_END`: a step of freeing the
+    /// domain, until it has no capability left. The domain's own steps, or a
+    /// `DESTROY`, may take what is left, or all of it, meanwhile.
+    fn continue_strip(&mut self, t: usize, end: End) -> Flow {
+        let d = end.domain;
+        if self.g.domain_generation[d] == end.generation && self.unstripped(d) {
+            let mut drops = Drops::new(self.g.drop_step);
+            match self.free_domain_step(d, &mut drops) {
+                Freed::More if self.unstripped(d) => return Flow::Working(false),
+                Freed::More | Freed::Done(None) => {}
+                // A core still holds a thread of it: only what needs no step
+                // before it goes now, as at the start.
+                Freed::Wait => {
+                    self.drop_capabilities(d, &mut drops);
+                    if self.dropping(d) {
+                        return Flow::Working(false);
+                    }
+                }
+                Freed::Done(Some(root)) => {
+                    self.release(root);
+                    self.finish_teardown(root);
+                    if !self.s.thread(t).alive || self.s.thread(t).dying {
+                        return Flow::Blocked;
+                    }
+                }
+            }
+        }
+        self.answered(t)
     }
 
     /// The budget thread `t` was destroying is gone: answers its call.
@@ -348,7 +382,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.end(d, domain::how::ENDED, format_args!("destroyed with its budget"));
                 return Step::More;
             }
-            match self.free_domain_step(d) {
+            match self.free_domain_step(d, &mut Drops::new(self.g.drop_step)) {
                 Freed::More | Freed::Done(None) => return Step::More,
                 Freed::Wait => waiting = true,
                 // The domain's end held up a `DESTROY` whose caller is gone:

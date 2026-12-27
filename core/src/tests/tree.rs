@@ -154,3 +154,50 @@ fn roots_put_by_several_threads_at_once_each_get_a_node() {
     }
     tree.check();
 }
+
+/// The most that can be derived from one place, handed up a number at a time:
+/// the tree is whole after each, and each is under one of the two.
+#[test]
+fn as_many_children_as_there_are_places_are_shed_a_number_at_a_time() {
+    use crate::scheduler::{DROP_STEP, PLACES as ALL};
+    const WORDS: usize = ALL.div_ceil(64);
+    let mut tree = Box::new(Tree::<ALL, WORDS>::new());
+    tree.insert(0, None);
+    tree.insert(1, Some(0));
+    for at in 2..ALL {
+        tree.insert(at, Some(1));
+    }
+    let (root, node) = (tree.node(0).unwrap(), tree.node(1).unwrap());
+    let mut left = ALL - 2;
+    loop {
+        let (moved, more) = tree.shed_children(1, DROP_STEP.1);
+        assert_eq!(moved, left.min(DROP_STEP.1));
+        left -= moved;
+        assert_eq!(more, left > 0);
+        tree.check();
+        let under = |parent| (2..ALL).filter(|&at| tree.parent(tree.node(at).unwrap()) == Some(parent)).count();
+        assert_eq!((under(node), under(root)), (left, ALL - 2 - left));
+        if !more {
+            break;
+        }
+    }
+    tree.remove(1);
+    tree.check();
+}
+
+/// A node with no parent leaves its children roots.
+#[test]
+fn a_root_sheds_its_children_as_roots() {
+    let mut tree: Tree<4, 1> = Tree::new();
+    tree.insert(0, None);
+    for at in 1..4 {
+        tree.insert(at, Some(0));
+    }
+    assert_eq!(tree.shed_children(0, 2), (2, true));
+    tree.check();
+    assert_eq!(tree.shed_children(0, 2), (1, false));
+    tree.check();
+    for at in 1..4 {
+        assert_eq!(tree.parent(tree.node(at).unwrap()), None);
+    }
+}

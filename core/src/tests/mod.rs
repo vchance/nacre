@@ -2,6 +2,7 @@
 //! tests, which run many random cases and shrink a failure to a small one.
 
 mod allocate;
+mod batches;
 mod admit;
 mod admission;
 mod budget;

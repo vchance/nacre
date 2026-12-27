@@ -1492,10 +1492,13 @@ fn loom_a_call_racing_the_deletion_of_an_endpoint_nobody_receives_from() {
 /// `GONE` exactly once: at once if the endpoint was closed, by the close if it
 /// had queued, and by the death of the reply object if the server had taken
 /// the call. It is never left waiting, and later calls fail at once.
-fn call_against_server_end(server_waits: bool) {
+fn call_against_server_end(server_waits: bool, a_few_a_hold: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(move || {
         let (s, budget, endpoint) = world();
+        if a_few_a_hold {
+            s.global().drop_step = (1, 1);
+        }
         let reply = s.create_unowned(Object::reply());
         let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
@@ -1513,6 +1516,11 @@ fn call_against_server_end(server_waits: bool) {
             spawn_big(move || syscall(&s, c, 0, call::CALL, message(7, NEVER)))
         };
         s.end(srv, format_args!("killed"));
+        // What one hold did not remove, by the thread made for it, while the
+        // call goes on.
+        if a_few_a_hold {
+            assert_eq!(free_endings(&s, 1), 1);
+        }
         let called = caller.join().unwrap();
         s.check_waits();
         let woken = queued(c);
@@ -1536,12 +1544,19 @@ fn call_against_server_end(server_waits: bool) {
 
 #[test]
 fn loom_a_call_racing_the_end_of_a_server_that_waits() {
-    call_against_server_end(true);
+    call_against_server_end(true, false);
 }
 
 #[test]
 fn loom_a_call_racing_the_end_of_a_server_that_does_not() {
-    call_against_server_end(false);
+    call_against_server_end(false, false);
+}
+
+/// The same, with the server's capabilities removed one a hold: the call may
+/// find its endpoint still open in between, and is told `GONE` all the same.
+#[test]
+fn loom_a_call_racing_the_steps_of_a_servers_end() {
+    call_against_server_end(false, true);
 }
 
 /// A caller queued with a deadline, whose deadline comes on one core while
