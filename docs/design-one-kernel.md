@@ -305,7 +305,8 @@ stage 4 brings `usbdisk` and `usbread`.
 
 - **Images: 16 of 17** (`abi/src/lib.rs:1262`): console, shell, demo, crash, block, store, files, vnet, igb,
   net, netroot, xhci, usbkbd, usbdisk, usbread, options. (Since: `usbnet`, section 10,
-  and `nvme`, section 11: 18 of 18.)
+  and `nvme`, section 11: 18 of 18. Since: `crash` left `full`, whose place the
+  entry `log` has, the kernel's log, `docs/terminal.md`: 18 of 18.)
 - **Domains: 13 of 16**: root, console, shell, block, files, netroot, a network driver,
   net, usbroot, xhci, usbkbd, usbdisk, usbread. The shell's limit is 8 programs
   elsewhere (`shell.rs:31`). With all of 16 taken, a stick put in could not be served, and

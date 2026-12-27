@@ -243,6 +243,40 @@ agreed.
 **Not built.** Bulk rings, the size change, more than one console. `size`
 answers the screen's size, or 0 by 0 where there is only a serial port.
 
+### The kernel's log (`log`)
+
+The kernel's lines scroll away, on a PC's screen out of a strip of five. So a
+kernel with the shell (`shell`, `full` and what is built on them; no other)
+keeps its own lines, and the shell's `log` shows them, a screenful at a time,
+oldest first: Enter for the next, `q` and Enter (or Ctrl-C) to stop. It shows
+what had been logged when it was typed.
+
+**What is kept.** What the kernel itself prints: its boot lines, `iommu:`,
+`options:`, the `[kernel]` lines, a fault's report. **Not** what programs print
+with `WRITE` (`root:`, `files:`, a driver's lines), nor the shell's text, nor
+anything typed.
+
+**The ring** (`klog/`): 16,384 bytes of log, each in a slot of two bytes, after
+a page for the header: **9 pages, 36 KiB**, of the kernel image's zeroed
+memory, and nothing else is in those pages. Writing takes one atomic addition
+to reserve places and one store a byte: no lock, no wait, so it is as safe in
+early boot, an interrupt, on several cores and in a panic as the port's own
+writes, and it changes nothing of what is printed. Each slot holds its byte
+and which time round the ring it is of, in one store: a reader that finds
+another time round knows the byte is not there, still being written or written
+over (`klog/src/lib.rs`; host tests and a loom model). The pager says `[older
+lines were lost]` where the ring has passed it, shows a byte that is missing as
+`?`, and anything but printable ASCII as `\xNN`.
+
+**Who has it.** The kernel lists one more entry, `log`, in the boot information
+(`abi::boot`; no change of the ABI: an entry is a name, a length and a slot),
+a memory object with the read right only, over the ring's own pages, which
+the kernel goes on writing. It cannot be mapped to write or execute, and the
+kernel keeps a reference for ever, so the pages are never given to anyone
+else. `root` has it until the shell is started, gives it to the shell and
+gives its own up; nobody else is given it. Root and the shell can so read
+kernel lines, addresses among them (accepted by the owner).
+
 ### Screen and keyboard (x86-64, owner, 2026-12-14)
 
 For a PC with no serial port. The `console` program drives the screen and the
