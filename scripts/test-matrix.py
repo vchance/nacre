@@ -6318,6 +6318,307 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
     return log_text(log), problems
 
 
+# The fault test of the joined `full` (docs/design-one-kernel.md): rounds in one
+# boot of `full-crash`, each ending the file service, the storage driver, a
+# network program and the USB programs while files come in. A file whose
+# content begins so ends what it names, as it is written (`files.rs`).
+END_FS, END_DRIVER = b"END.FS!\n", b"END.DRV!\n"
+# Fewer than any of the programs' supervisors gives up at.
+FAULT_ROUNDS = 3
+
+
+class Boot:
+    """A QEMU with its serial port and monitor, typed at."""
+
+    def __init__(self, process, monitor, log, deadline):
+        self.process, self.monitor, self.log, self.deadline = process, monitor, log, deadline
+
+    def output(self):
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(self.log))
+
+    def whole(self):
+        text = self.output()
+        return text[:text.rfind("\n") + 1]
+
+    def wait(self, ready, what):
+        while True:
+            found = ready()
+            if found:
+                return found
+            stop = PANIC.search(self.output()) or re.search(r"(root|xhci|usbkbd|usbread|shell|console|files): WRONG.*$",
+                                                            self.whole(), re.MULTILINE)
+            if stop or self.process.poll() is not None or time.monotonic() > self.deadline:
+                raise OSError(f"no {what} ({stop.group(0) if stop else 'ended or out of time'})")
+            time.sleep(0.05)
+
+    def lines(self, pattern):
+        return re.findall(pattern, self.whole(), re.MULTILINE)
+
+    def until(self, pattern, count=1):
+        return self.wait(lambda: len(self.lines(pattern)) >= count and self.lines(pattern), f"'{pattern}' times {count}")
+
+    def serial(self, text):
+        self.process.stdin.write(text.encode())
+        self.process.stdin.flush()
+
+    def start(self, line):
+        """Enters `line`; `ended` waits for its prompt."""
+        mark = len(self.output())
+        self.serial(line + "\r")
+        return line, mark
+
+    def ended(self, started, *expected):
+        """What the command printed, which holds one of `expected`, if any."""
+        line, mark = started
+        self.wait(lambda: "\n> " in self.output()[mark:], f"the end of '{line}'")
+        # A service's line may begin in the middle of one of the shell's.
+        said = re.sub(r"(?:\[kernel\] |(?:net|files|root|vnet|block|store|xhci|usbkbd|usbdisk|usbread): )[^\n]*\n", "",
+                      self.output()[mark:])
+        if expected and not any(e in said for e in expected):
+            raise OSError(f"'{line}' did not say {expected}: {self.output()[mark:][-600:]!r}")
+        return said
+
+    def answered(self, line, *expected):
+        return self.ended(self.start(line), *expected)
+
+    def type_text(self, text):
+        for c in text:
+            self.monitor.command(f"sendkey {TYPED_KEYS.get(c) or c} 20")
+            time.sleep(0.12)
+
+
+def full_faults_machine():
+    machine = usb_keyboard_machine("x86-full-faults", "fullcrash",
+                                   "rounds of ends of the file service, the storage driver, `net`, `vnet` and the USB "
+                                   "programs while files come in; every file is read back on the host")
+    return dict(machine, runner=run_full_faults)
+
+
+def run_full_faults(machine, name, log, timeout):
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    stick = os.path.join(OUT, f"usb-stick-{name}.img")
+    make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), stick, KBD_OPTIONS)
+    plugged = os.path.join(OUT, f"stick-{name}.img")
+    with open(plugged, "wb") as f:
+        f.write(stick_contents("fat"))
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk) + [
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
+        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
+        # A `-blockdev` stays when its device is pulled; a `-drive` does not.
+        "-blockdev", f"driver=file,node-name=plugged,filename={plugged}",
+        "-device", "usb-storage,id=plugged,drive=plugged,bus=usb.0,port=1,removable=on",
+    ]
+    ok = b"HTTP/1.1 200 OK\r\n"
+    random_bytes = random.Random(23).randbytes
+
+    def sized(body):
+        return ok + b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+    def trickle(body):
+        def pieces():
+            yield ok + b"Content-Length: %d\r\n\r\n" % len(body)
+            for at in range(0, len(body), 1000):
+                time.sleep(0.2)
+                yield body[at:at + 1000]
+        return pieces
+
+    # What each path serves, and what each file is to hold at the end.
+    answers, bodies, wanted = {}, {}, {}
+
+    def serve(path, body, slow=False):
+        bodies[path] = body
+        answers["/" + path] = trickle(body) if slow else sized(body)
+
+    serve("kept", random_bytes(150_001))
+    for r in range(1, FAULT_ROUNDS + 1):
+        serve(f"plain{r}", random_bytes(120_000 + r))
+        serve(f"fs{r}", END_FS + random_bytes(90_000))
+        serve(f"drv{r}", END_DRIVER + random_bytes(130_000 + r))
+        serve(f"after{r}", random_bytes(40_000 + r))
+        serve(f"slow{r}", random_bytes(60_000 + r), slow=True)
+        serve(f"beside{r}", random_bytes(100_000 + r))
+    web = Web(answers)
+    at = f"http://10.0.2.2:{web.port}"
+    problems = []
+    # Files a failed command must leave nothing of, and those where it may have
+    # been too late to stop (docs/restart-w2.md): there whole, or not there.
+    absent, either = [], {}
+    places = {"root": [], "netroot": [], "files": [], "usb": []}
+    text = ""
+    try:
+        with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+            path = os.path.join(sockets, "monitor")
+            process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                       stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                full_faults_rounds(Boot(process, Monitor(path, process), log, time.monotonic() + timeout),
+                                   at, bodies, wanted, absent, either, places)
+            except OSError as error:
+                problems.append(str(error))
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+    finally:
+        web.close()
+    with open(plugged, "rb") as f:
+        if f.read() != stick_contents("fat"):
+            problems.append("the stick was written")
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"saw '{wrong}'" for wrong in ("WRONG", "given up", "  .incoming-", "the network is gone",
+                                                "the file system is gone", "no USB from here on") if wrong in text]
+    faults = [int(n) for n in re.findall(r"(\d+) DMA faults", text)]
+    if any(faults):
+        problems.append(f"DMA faults: {faults}")
+    if not problems:
+        # The same after each round: nothing is left behind by a restart.
+        for who, seen in places.items():
+            if len(seen) != FAULT_ROUNDS or len(set(seen)) != 1:
+                problems.append(f"{who}'s free slots after the rounds: {seen}")
+        problems += check_places(text, FULL_USB_PLACES)
+    problems += check_memory(text, machine["ram"]) + host_check(disk)
+    for file, body in wanted.items():
+        problems += [f"on the host, {file}: {p[:200]}" for p in host_reads(disk, file, body)]
+    for file in absent + list(either):
+        there = not host_reads_nothing(disk, file)
+        if there and (file in absent or host_reads(disk, file, either[file])):
+            problems.append(f"on the host, {file} is there, in part or after a command that changed nothing")
+    if not problems:
+        os.remove(disk)
+        os.remove(plugged)
+    return text, problems
+
+
+def host_reads_nothing(disk, path):
+    """Whether `nacre-fs` finds no file `path` on the host."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    cat = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True)
+    os.remove(image)
+    return cat.returncode != 0
+
+
+def full_faults_rounds(boot, at, bodies, wanted, absent, either, places):
+    """The rounds. `bring` is the one way a file comes in, so that another (a
+    copy from the stick) is one more like it."""
+    lost_files = ("the file system was restarted", "the change may or may not be on the disk",
+                  "the file system does not answer")
+    lost_network = "the network service was restarted"
+    served = r"root: usb: port 1: the stick is served, \d+ blocks, \d+ ms after it was listed$"
+    keyboard_back = 1
+
+    def bring(path, file):
+        return boot.start(f"fetch {at}/{path} {file}")
+
+    def brought(started, path, file):
+        boot.ended(started, f"fetched {len(bodies[path])} bytes")
+        wanted[file] = bodies[path]
+
+    def stick_back(before):
+        boot.until(served, before + 1)
+        # What is said of the idle controller comes after this.
+        time.sleep(3.5)
+
+    def keyboard_types(said):
+        boot.type_text("run demo\n")
+        boot.wait(lambda: boot.output().count("demo: type a line: ") >= said, "the program's prompt")
+        boot.type_text(f"still {said}\n")
+        boot.until(rf"demo: you typed: still {said}(?=\[|$)")
+        time.sleep(1)
+
+    boot.until(KBD_TYPES)
+    boot.until(r"files: opened a pool .* sessions at most.*$")
+    boot.until(served)
+    boot.until(r"xhci idle: .*$")
+    time.sleep(3)
+    brought(bring("kept", "kept"), "kept", "kept")
+    for r in range(1, FAULT_ROUNDS + 1):
+        brought(bring(f"plain{r}", f"plain{r}"), f"plain{r}", f"plain{r}")
+        # The file service ends at the first write of a file that was to take
+        # the place of one: the old one stays.
+        boot.ended(bring(f"fs{r}", "kept"), *lost_files)
+        boot.until(r"root: files restarted \(instance \d+, after an end of kind \d+\)$", r)
+        # The storage driver ends under a file that comes in: it arrives, or the
+        # command says that it did not. The next one arrives.
+        said = boot.ended(bring(f"drv{r}", f"drv{r}"), f"fetched {len(bodies[f'drv{r}'])} bytes",
+                          "the file system failed", "the file system was restarted", "may or may not be on the disk")
+        if "fetched " in said:
+            wanted[f"drv{r}"] = bodies[f"drv{r}"]
+        elif "may or may not" in said:
+            either[f"drv{r}"] = bodies[f"drv{r}"]
+        else:
+            absent.append(f"drv{r}")
+        brought(bring(f"after{r}", f"after{r}"), f"after{r}", f"after{r}")
+        boot.until(r"root: ended the storage driver, as the test asks$", r)
+        boot.until(r"root: the storage driver \(instance \d+\) ended \(kind \d+\)$", r)
+        # A network program and the keyboard's driver end under one file, and
+        # the stick is pulled. `vnet`'s end loses nothing; `net`'s loses the
+        # command.
+        who = "net" if r == 2 else "vnet"
+        boot.answered(f"lookup crash-{who}-3.test", "there is no such name")
+        slow = bring(f"slow{r}", f"slow{r}")
+        time.sleep(1)
+        boot.monitor.command("sendkey shift-f12 500")
+        gone = len(boot.lines(USB_GONE))
+        boot.monitor.command("device_del plugged")
+        boot.until(USB_GONE, gone + 1)
+        boot.until(rf"{who}: TEST BUILD: faulting now$", 1 if r < 3 else 2)
+        if who == "net":
+            boot.ended(slow, lost_network)
+        else:
+            brought(slow, f"slow{r}", f"slow{r}")
+        boot.until(rf"root: {who} restarted \(instance", 1 if r < 3 else 2)
+        keyboard_back += 1
+        boot.until(KBD_TYPES, keyboard_back)
+        before = len(boot.lines(served))
+        said = boot.monitor.command("device_add usb-storage,id=plugged,drive=plugged,bus=usb.0,port=1,removable=on")
+        if "Error" in said:
+            raise OSError(f"the stick was not plugged: {said!r}")
+        stick_back(before)
+        # `usbread`, then `usbdisk`, end under a listing.
+        for folder, said in (("CRASH.ME", r"usbread: ending, as the test asks$"),
+                             ("KILL.DSK", r"root: usb: ending usbdisk, as the test asks$")):
+            before = len(boot.lines(served))
+            boot.answered(f"stick {folder}", "the stick is gone")
+            boot.until(said, r)
+            stick_back(before)
+            boot.answered("stick docs", "  NOTE.TXT  7 bytes")
+        # The controller's driver hangs while a file comes in, and takes the
+        # keyboard's and the stick's with it.
+        before = len(boot.lines(served))
+        beside = bring(f"beside{r}", f"beside{r}")
+        boot.monitor.command("sendkey f7-j 100")
+        boot.until(r"xhci: hanging, as the test asks$", r)
+        brought(beside, f"beside{r}", f"beside{r}")
+        keyboard_back += 1
+        boot.until(KBD_TYPES, keyboard_back)
+        stick_back(before)
+        # Everything answers again. (A line the keys may have left goes first.)
+        boot.answered("")
+        boot.answered("ping 10.0.2.2", "4 of 4 answered")
+        boot.answered("stick docs", "  NOTE.TXT  7 bytes")
+        boot.answered("files", "  kept  150001 bytes")
+        keyboard_types(r)
+        for who, pattern in (("root", r"root: (\d+) slots are free after the restart$"),
+                             ("netroot", r"root: netroot has (\d+) slots free$"),
+                             ("files", r"files: (\d+) slots are free for sessions.*$"),
+                             ("usb", r"root: usb: (\d+) slots are free, \d+ at the least so far$")):
+            seen = boot.lines(pattern)
+            places[who].append(seen[-1] if seen else None)
+    listing = boot.answered("files", "  kept  150001 bytes")
+    for file, body in wanted.items():
+        if f"  {file}  {len(body)} bytes" not in listing:
+            raise OSError(f"'files' lacks {file} of {len(body)} bytes: {listing[-900:]!r}")
+
+
 def full_machines():
     """The lines of `full` (docs/design-one-kernel.md stages 3 and 4)."""
     return [
@@ -6339,6 +6640,7 @@ def full_machines():
                            "stick that make way, Ctrl-C and a pull in the middle; nothing is written"),
         full_stick_machine("x86-full-stick-kill", "fullcrash",
                            "usbread and usbdisk ended while the shell lists; the next command works"),
+        full_faults_machine(),
     ]
 
 

@@ -464,6 +464,17 @@ function off as the run of 10.6 did.
 the lowest number of free ones, and a boot line holds it. The start of `usbroot`
 moves code that the USB test kernels share, so their lines are run again.
 
+**Built for stage 5, the fault test.** `x86-full-faults` boots `full-crash` once and goes
+three rounds in which the file service, the storage driver, `net` or `vnet`, `usbkbd`,
+`usbread`, `usbdisk` and `xhci` end or hang while files are fetched, two or three of them
+under one file, and the stick is pulled and put back. Each file is read back on the host,
+and the free places of the supervisors and of `files` are the same after every round. Two
+words make ends that had none, in `full-crash` alone (`files.rs`): a write that begins
+`END.FS!` ends the file service, one that begins `END.DRV!` has the root task end the
+storage driver. What the shell says of a driver that ends under a write is
+`the file system failed`, not that it was restarted: that write is not run again
+(`docs/restart-w2.md`). Kernel memory is not compared: no call says how much is free.
+
 **Built in stage 3.** As the row says, with these differences. The USB supervisor is a
 domain named `usbroot`; its image is the one `netroot` has. The keyboard's two boots of
 `shell-usb` are on `full` and `full-crash`; `x86-usb-root-ends` (the options word
