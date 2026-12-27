@@ -2,8 +2,8 @@
 //! classes that carry Ethernet, the Ethernet Control Model ([`ecm`]) and the
 //! Network Control Model ([`ncm`]), the notifications both send ([`notify`]),
 //! and an adapter's start, stop and recovery ([`Adapter`]) over a small trait
-//! for the pipe to one adapter ([`Pipe`]). The program `usbnet` will supply
-//! the pipe and move the data (design section 7.4).
+//! for the pipe to one adapter ([`Pipe`]). [`engine`] is what the program `usbnet` does with them
+//! (design section 7.4).
 //!
 //! Recognising a function and choosing the configuration are not done again
 //! here: `nacre_usb::bind` does both, and `xhci` has used it before a class
@@ -48,10 +48,13 @@
 
 mod adapter;
 pub mod ecm;
+pub mod engine;
 pub mod ncm;
 pub mod notify;
 pub mod strings;
 
+#[cfg(test)]
+mod engine_tests;
 #[cfg(test)]
 extern crate std;
 #[cfg(test)]

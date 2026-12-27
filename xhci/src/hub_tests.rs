@@ -835,3 +835,26 @@ fn a_link_that_goes_inactive_during_a_reset() {
     assert!(!rig.off("5.1"), "{:?}", rig.events);
     rig.there("5.1");
 }
+
+/// A device reset behind `xhci`'s back is listed anew, and its hub port is
+/// disabled meanwhile: it is at the default address, where a second device
+/// must not be.
+#[test]
+fn a_reset_nobody_asked_for_leaves_one_at_the_default_address() {
+    for after in (0..60u64).step_by(2) {
+        let mut rig = rig();
+        rig.fake
+            .attach(HS, with(hub(1, 4), vec![(1, stick_full())]));
+        rig.run(4 * SEC);
+        rig.fake.attach(KBD, keyboard_slow(1));
+        rig.run(80 * MS + after * MS);
+        let port = &mut rig.inside("1").ports[0];
+        port.change |= 1 << 4;
+        let device = port.device.as_mut().unwrap();
+        device.reset();
+        device.fresh = true;
+        rig.run(3 * SEC);
+        rig.there("1.1");
+        rig.there("2");
+    }
+}

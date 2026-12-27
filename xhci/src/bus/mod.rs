@@ -83,7 +83,7 @@ const HELD_NS: u64 = 2_000_000_000;
 /// next connection. A device that drops off and returns by itself is back
 /// sooner, and so is one that was there all along on a port turned off just
 /// after the bus started, after up to three warm resets.
-const EMPTY_NS: u64 = 3_000_000_000;
+pub const EMPTY_NS: u64 = 3_000_000_000;
 /// A device that stays long enough to be no failure may still come and go for
 /// ever: one port lists this many connections in this time, and no more.
 const LISTINGS: u8 = 30;
@@ -485,6 +485,8 @@ pub struct Bus<'s> {
     named: Named,
     /// Something was asked that the next poll is to start.
     dirty: bool,
+    /// The ports have been looked at: there has been a poll.
+    looked: bool,
 }
 
 type Sink<'a> = &'a mut dyn FnMut(BusEvent);
@@ -516,6 +518,7 @@ impl<'s> Bus<'s> {
             store,
             named,
             dirty: true,
+            looked: false,
         })
     }
 
@@ -680,6 +683,13 @@ impl<'s> Bus<'s> {
         true
     }
 
+    /// The port path `usb-net=` named, for a program that learns it only
+    /// after [`Bus::new`]. It holds for the listings that follow, so a program
+    /// calls this before its first [`Bus::poll`].
+    pub fn name_net(&mut self, path: Option<PortPath>) {
+        self.named.net = path;
+    }
+
     /// The place of a port path's word: a controller's port is its number.
     fn place_of(&self, word: u32) -> Option<usize> {
         if word == 0 {
@@ -761,8 +771,10 @@ impl<'s> Bus<'s> {
         state.want = false;
         state.enabled = false;
         // A hub's port is empty when its hub has said so: not one whose hub is
-        // away or has not read it.
-        let empty = !state.present && (place < ROOT_PLACES || self.seen_empty(place));
+        // away or has not read it. One of the controller's says nothing before
+        // the first look, which starts its time (`Bus::poll`).
+        let present = state.present;
+        let empty = !present && if place < ROOT_PLACES { self.looked } else { self.seen_empty(place) };
         self.store.ports[place].empty_since = if empty { now.max(1) } else { 0 };
         self.disable_place(hw, place);
         self.gone(place);
@@ -809,6 +821,15 @@ impl<'s> Bus<'s> {
         self.dirty = false;
         self.store.now = hw.now();
         self.count_reopens(self.store.now);
+        if !core::mem::replace(&mut self.looked, true) {
+            // Turned off before anything was looked at: what is there is told
+            // within the time an empty port takes to be taken up again.
+            for state in &mut self.store.ports[..ROOT_PLACES] {
+                if state.off && state.empty_since == 0 {
+                    state.empty_since = self.store.now.max(1);
+                }
+            }
+        }
         for place in 0..PLACES {
             if core::mem::take(&mut self.store.ports[place].reset) {
                 self.failure(hw, place, &mut sink);

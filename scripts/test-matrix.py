@@ -4408,6 +4408,10 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
                 wait(lambda: output().count("demo: type a line: ") >= demos, "the demo's prompt")
                 type_text(line + "\n")
                 until(rf"demo: you typed: {re.escape(line)}(?=\[|$)")
+                # The shell's prompt comes next, and is not to land in a line
+                # that is waited for after this.
+                until(r"\[kernel\] demo exited, .*$", demos)
+                time.sleep(1)
 
             types, left = r"root: usb: port 6\.1: the keyboard types$", r"root: usb: port 6\.1: the keyboard left$"
             until(types)

@@ -144,6 +144,9 @@ pub fn wait_attach(name: &str, note: u64, attaches: &mut Attaches) -> Result<Opt
             continue;
         }
         let [ring, rx, tx, bell] = lent;
+        // One left over from the last stack's memory, deleted since: it would
+        // end this stack's round.
+        let _ = wait_until(note, BIT_UNMAP, 0);
         // The unmap notice from each: any of the three going is the stack's end.
         if map_with_notice(ring, RING_AT, note, BIT_UNMAP).is_err()
             || map_with_notice(rx, RX_POOL_AT, note, BIT_UNMAP).is_err()
