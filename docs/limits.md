@@ -774,6 +774,9 @@ timing reference (see step 1).
 
 ## 5. Capability spaces
 
+See `docs/design-cap-table.md` (2026-12-27): what of this section no longer matches the code, and the smaller step
+recommended first.
+
 Slots stay plain numbers, so no call changes. A domain's table is a radix tree
 of kernel pages: leaves of 64 slots (*estimate*: 64 bytes a slot with links),
 under two levels of 512. That is 16 million slots, and a lookup is at most
