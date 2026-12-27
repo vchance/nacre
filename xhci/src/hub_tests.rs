@@ -1054,14 +1054,15 @@ fn clearing_takes_turns_with_the_ports() {
     let hub = rig.fake.at(HS, 0).unwrap();
     hub.slow = 40 * MS;
     hub.log.clear();
-    // Four buffers to clear, two control endpoints of two directions, and
-    // something new on a port at the same time.
+    // Four buffers to clear: two control endpoints of two directions.
     for (at, s) in [("1.1", first), ("1.2", second)] {
         let (port, route) = split(at);
         rig.fake.at(port, route).unwrap().inject.insert(0, 4);
         let setup = Setup { request_type: 0xa1, request: 0xfe, value: 0, index: 0, length: 1 };
         rig.submit(s, 1, Request::Control { setup, offset: 0 }).unwrap();
     }
+    // Something new on a port once the first is under way.
+    rig.run(20 * MS);
     rig.inside("1").attach(3, keyboard_slow(1));
     rig.run(2 * SEC);
     // Each request once, in the order sent (a slow one is logged when answered).
@@ -1069,6 +1070,6 @@ fn clearing_takes_turns_with_the_ports() {
     let clears: Vec<usize> = (0..sent.len()).filter(|&k| sent[k] == [0x23, 8]).collect();
     assert_eq!(clears.len(), 4, "{sent:?}");
     let port_status = sent.iter().position(|&s| s == [0xa3, 0]).expect("the port read");
-    assert!(port_status < clears[3], "{sent:?}");
+    assert!(port_status < clears[2], "{sent:?}");
     rig.there("1.3");
 }
