@@ -488,6 +488,7 @@ fn wait_serving(st: &State<'_>) -> bool {
     let give_up = clock().saturating_add(DRIVER_PATIENCE);
     let Some(driver) = st.driver.as_ref() else { return false };
     loop {
+        super::check_stack();
         let bits = match wait_until(st.events, ev::DRIVER_READY | ev::DRIVER_ENDED, give_up) {
             Ok(bits) => bits,
             Err(_) => return false,

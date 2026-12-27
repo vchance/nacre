@@ -16,6 +16,7 @@
 #![cfg_attr(feature = "usb-report", allow(dead_code, unused_imports))]
 
 use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
+use nacre_supervise::usbstick::LostSlots;
 use user::link::usb::{verdict, Record, END, LIST, OK};
 use user::sync::Mutex;
 use user::{call, clock, create_notification, delete, device_memory, println, signal, Message, BUDGET};
@@ -73,7 +74,15 @@ const LINES_NS: u64 = 60_000_000_000;
 
 /// The list as it was last printed and the one being read, as `LIST` answers
 /// them: 8 KiB, not on the stack.
-static LISTS: Mutex<Lists> = Mutex::new(Lists { printed: [[0; 4]; RECORDS], read: [[0; 4]; RECORDS] });
+static LISTS: Mutex<Store> =
+    Mutex::new(Store { lists: Lists { printed: [[0; 4]; RECORDS], read: [[0; 4]; RECORDS] }, lost: LostSlots::NEW });
+
+/// What the supervisor keeps that is too large for the stack.
+struct Store {
+    lists: Lists,
+    /// Slots that could not be disabled, by port.
+    lost: LostSlots,
+}
 
 struct Lists {
     printed: [[u64; 4]; RECORDS],
@@ -256,7 +265,7 @@ pub fn serve(boot: &Boot, function: u64, memory: u64, pages: usize, console: Opt
             boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"usbroot-ends");
     }
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-    LISTS.with(wake, |lists| supervise::run(boot, function, memory, pages, lists, keyboard, typing))
+    LISTS.with(wake, |Store { lists, lost }| supervise::run(boot, function, memory, pages, lists, lost, keyboard, typing))
 }
 
 /// The calls to `xhci`.

@@ -9104,13 +9104,23 @@ class Cores:
                 self.changed.notify_all()
 
 
+def stack_checked(result):
+    """Any boot fails in which the root program or `usbroot` came near the end
+    of its stack and said so (user/src/bin/root.rs `check_stack`): a change
+    that makes their frames larger is caught before one is killed for it."""
+    said = re.search(r"root: WRONG: \d+ of \d+ bytes of the stack have been used", log_text(result["log"]))
+    if said:
+        result["problems"].append(f"saw '{said.group(0)}'")
+    return result
+
+
 def run_all(chosen, args):
     cores = Cores(host_cores())
 
     def booted(w):
         machine, attempt = w
         with cores.take(machine["cores"]):
-            return run(machine, attempt, args.timeout if machine["supported"] else 20)
+            return stack_checked(run(machine, attempt, args.timeout if machine["supported"] else 20))
 
     work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
@@ -9120,7 +9130,7 @@ def run_all(chosen, args):
     # machines at once, is booted again alone.
     for i, r in enumerate(results):
         if r["machine"]["supported"] and r["problems"] and all(p in TIMING for p in r["problems"]):
-            again = run(r["machine"], f"retry{i}", args.timeout)
+            again = stack_checked(run(r["machine"], f"retry{i}", args.timeout))
             again["note"] = "passed on a rerun alone; first run: " + "; ".join(r["problems"]) if not again["problems"] \
                 else "failed again alone"
             results[i] = again

@@ -8,6 +8,7 @@
 #![no_main]
 
 use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use abi::boot::{CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, INFO_SLOT, SEED_SLOT};
 use user::boot::Boot;
@@ -46,6 +47,21 @@ const PRIORITY_CEILING: u64 = 10;
 const THREADS_SHARE: u64 = 200_000;
 
 user::program!(main);
+
+/// The pages of this program's first stack: the kernel's first program has
+/// 16 KiB, a supervisor it starts 64 KiB.
+static STACK: AtomicU64 = AtomicU64::new(STACK_PAGES);
+
+/// Says, once, that an eighth or less of this program's first stack was left
+/// at the deepest, which fails a boot of the matrix before the stack is full.
+fn check_stack() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let pages = STACK.load(Relaxed);
+    let used = user::stack::used(pages);
+    if used > pages * 4096 * 7 / 8 && !SAID.swap(true, Relaxed) {
+        println!("root: WRONG: {used} of {} bytes of the stack have been used", pages * 4096);
+    }
+}
 
 /// The supervision of the storage pair (the driver and the file service).
 #[path = "root/supervise_storage.rs"]
@@ -905,6 +921,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
     }
     forget_images(boot, &["shell", "demo", "crash"])?;
     println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
+    check_stack();
     Ok(shell)
 }
 
@@ -2076,6 +2093,7 @@ fn main(argument: usize) {
         } else if delete(wire::SUPERVISOR_KEYS).is_ok() {
             println!("root: WRONG, usb: what types was given with no keyboard named");
         }
+        STACK.store(DEEP_STACK_PAGES, Relaxed);
         if let Err(what) = usb_supervisor(&boot, argument as u64) {
             println!("root: WRONG, usb: {what}");
         }
