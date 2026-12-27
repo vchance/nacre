@@ -6576,8 +6576,26 @@ def copy_files():
 def copy_kill_files():
     marked = bytearray(pattern_bytes(3 << 19, 2))
     marked[1 << 20:(1 << 20) + 8] = b"END.FS!\n"
-    return {"SMALL.TXT": COPY_SMALL, "END.RD": pattern_bytes(3 << 20, 3), "END.DSK": pattern_bytes(3 << 20, 4),
-            "END.HC": pattern_bytes(3 << 20, 5), "END.FS": bytes(marked)}
+    files = {"SMALL.TXT": COPY_SMALL, "END.RD": pattern_bytes(3 << 20, 3), "END.DSK": pattern_bytes(3 << 20, 4),
+             "END.HC": pattern_bytes(3 << 20, 5), "END.FS": bytes(marked)}
+    for name, size, at, seed in COPY_DISK_ENDS:
+        files[name] = disk_marked(size, at, seed)
+    return files
+
+
+# Files at which the disk's driver ends, each at a block of its own: in the
+# first transaction of a copy, the second, the third, and the last, whose commit
+# gives the file its name (a transaction is 512 KiB).
+COPY_DISK_ENDS = (("BLK1.BIN", 3 << 19, 448 << 10, 8), ("BLK2.BIN", 3 << 19, 960 << 10, 9),
+                  ("BLK3.BIN", 1 << 21, 1472 << 10, 10), ("BLKE.BIN", 3 << 19, 1280 << 10, 11))
+
+
+def disk_marked(size, at, seed):
+    """`pattern_bytes` with a block that the disk's driver of `full-crash` ends
+    at when it is to write it."""
+    data = bytearray(pattern_bytes(size, seed))
+    data[at:at + 4096] = (b"END.BLK!" * 512)
+    return bytes(data)
 
 
 def full_copy_machine(name, kind, note):
@@ -6638,7 +6656,9 @@ def run_full_copy(machine, name, log, timeout):
             "-blockdev", f"driver=file,node-name=huge,filename={images['huge']}",
         ]
     fetched = pattern_bytes(1 << 20, 7)
-    web = Web({"/one": b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(fetched) + fetched})
+    ends_disk = disk_marked(3 << 19, 448 << 10, 12)
+    web = Web({path: b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(data) + data
+               for path, data in (("/one", fetched), ("/ends-disk", ends_disk))})
     # What each file of Nacre is to hold at the end.
     wanted = {}
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
@@ -6751,6 +6771,7 @@ def run_full_copy(machine, name, log, timeout):
                 """Enters a `copy` and waits for it to fail with one of `ends`,
                 having done `meanwhile` once it has said how far it is."""
                 mark = len(output())
+                began = time.monotonic()
                 serial(line + "\r")
                 if meanwhile:
                     wait(lambda: re.search(r" of \d+ KiB\n", output()[mark:]), f"progress of '{line}'")
@@ -6760,15 +6781,17 @@ def run_full_copy(machine, name, log, timeout):
                 said = output()[mark:]
                 if "copied " in said:
                     raise OSError(f"'{line}' finished: {said[-600:]!r}")
-                progress = len(re.findall(r"^  \d+ of \d+ KiB$", said, re.MULTILINE))
-                if progress > 20:
-                    raise OSError(f"'{line}' said how far it is {progress} times")
+                # The shell says how far it is once in two seconds at most.
+                reached = [int(n) for n in re.findall(r"^  (\d+) of \d+ KiB$", said, re.MULTILINE)]
+                most = int((time.monotonic() - began) / 2) + 1
+                if len(reached) > most or reached != sorted(set(reached)):
+                    raise OSError(f"'{line}' said how far it is wrongly ({most} times at most): {reached}")
 
             until(r"files: opened a pool .* sessions at most.*$")
             until(KBD_TYPES)
             until(r"xhci idle: .*$")
             time.sleep(2)
-            answered("write keep.bin keep me", ["wrote 8 bytes"])
+            answered("write keep.bin keep me", ["wrote 8 bytes to keep.bin"])
             wanted["keep.bin"] = b"keep me\n"
             gone = ("the stick is gone", "the stick failed", "there is no stick",
                     "the stick was changed or its reader restarted")
@@ -6795,6 +6818,20 @@ def run_full_copy(machine, name, log, timeout):
                     keep()
                     copied("SMALL.TXT", f"after-{file[4:].lower()}", COPY_SMALL)
                     keyboard_types()
+                # The disk's driver, in the middle of a copy and of a fetch:
+                # the old file, or all of the new one, and never a hole.
+                restarted = "the file system was restarted"
+                ends = [(f"copy {file} keep.bin", restarted) for file, *_ in COPY_DISK_ENDS[:-1]]
+                ends.append((f"fetch http://10.0.2.2:{web.port}/ends-disk keep.bin", restarted))
+                # At the commit that gives the name, nobody can say.
+                ends.append((f"copy {COPY_DISK_ENDS[-1][0]} keep.bin", "may or may not be on the disk"))
+                for instance, (line, said) in enumerate(ends, 1):
+                    stopped(line, (said,))
+                    until(rf"root: driver restarted \(instance {instance}\)")
+                    settled(output, wait)
+                    keep()
+                    copied("SMALL.TXT", f"after-disk-{instance}", COPY_SMALL)
+                keyboard_types()
             else:
                 answered("help", ["copy <on stick> <file>"])
                 answered("copy a b", ["there is no stick"])
@@ -6820,6 +6857,11 @@ def run_full_copy(machine, name, log, timeout):
                 answered("copy SMALL.TXT nofolder/x", ["no such file or folder"])
                 answered("copy SMALL.TXT ..", ["not a name for a file"])
                 answered("copy SMALL.TXT .incoming-x", ["are for files on their way"])
+                # More refused starts than the service has sessions: none stays.
+                for _ in range(10):
+                    answered("copy SMALL.TXT nofolder/x", ["no such file or folder"])
+                answered("files", ["keep.bin"])
+                copied("SMALL.TXT", "after-refused", COPY_SMALL)
                 keep()
                 keyboard_types()
                 unplug("main")
