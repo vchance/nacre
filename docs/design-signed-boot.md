@@ -244,8 +244,9 @@ proposal, for the owner to carry out:
   is made by the owner, on the owner's machine, from a named revision.
 
 **What may be signed** is a list in the script, which builds the image itself,
-as `scripts/laptop-stick.py` does: `shell`, `shell-files`, `shell-net` and the
-read-only report stick. Never: `bench` (it lets a program switch off the
+as `scripts/laptop-stick.py` does: `shell` and the read-only report stick. (The
+list had `shell-files` and `shell-net`, which are gone; `full`, which holds what
+they had and more, is not on it without the owner's word.) Never: `bench` (it lets a program switch off the
 accounting that makes unmapping safe, `kernel/Cargo.toml`), the restart and
 fault tests. **A signed zeroing or write stick is a tool for whoever holds it**:
 it starts on any machine with the key, though its gate still names one drive's

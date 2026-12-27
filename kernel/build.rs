@@ -96,7 +96,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     }
     // The test kernel whose network services fault when asked
     // (docs/design-net-supervisor.md): in no other build.
-    if cfg!(feature = "shell-net-crash") {
+    if cfg!(feature = "full-crash") {
         features.extend(["--features", "net-crash-test"]);
     }
     // The test kernel whose USB programs hang when asked: in no other build.

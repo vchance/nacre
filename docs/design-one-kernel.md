@@ -54,7 +54,7 @@ root ── console
   the one `netroot` already is; the argument's low byte says which supervisor it is
   (`root.rs:1891`).
 - **One new program, `usbread`**, parses FAT. All else exists.
-- **One new feature, `full`**, which implies `shell-net`.
+- **One new feature, `full`**, which implies `shell`.
 
 ### 2.1 Who holds what
 
@@ -236,7 +236,7 @@ takes four more for a moment (budget, domain, memory twice: `user/src/spawn.rs:1
 | The shell, beside the supervised disk | 27 | **31** |
 | From then on | 22 | 26 |
 
-- The shell's start takes 31 in `shell-net` today too, by the same count: the stick's
+- The shell's start took 31 in the former `shell-net` too, by the same count: the stick's
   grant takes the place of the empty device tree page (`kernel/src/kmain.rs:535-557`).
 - **Two easy gains**: which network card there is, is looked at before the console starts,
   and the other driver is forgotten; and entropy and clock are deleted after the
@@ -257,7 +257,8 @@ disk-and-shell kernels, the same with `virtio-net` carried or not:
 | `shell-net`, a card | 12 | 4 |
 | `shell-net` with no card, `shell-files` | 12 | 5 |
 
-The boots of `x86-virtio-blk-shell` and `-shell-net` hold these. With no reservations the
+These are of the kernels before stage 7; the boots of `x86-full-shell-files` and
+`x86-full-shell-net*` hold `full`'s (8.1). With no reservations the
 same boots counted 15 and 16.
 
 **Measured in stage 3** (`full`, x86), in place of the counts above where they differ:
@@ -267,7 +268,8 @@ same boots counted 15 and 16.
 | A card, a controller and the disk | 12 | 3 |
 | A card and the disk, no keyboard driven | 12 | 4 |
 
-The boots of `x86-usb-kbd`, `-kbd-kill`, `-root-ends` and `x86-full-shell-net*` hold these.
+The boots of `x86-usb-kbd`, `-kbd-kill`, `-root-ends` and `x86-full-shell-net*` measured
+these; what the boots hold now is in 8.1.
 
 ### 4.2 `usbroot`'s 32 places
 
@@ -321,7 +323,7 @@ stage 4 brings `usbdisk` and `usbread`.
 | `usbroot`: itself 1 024, `xhci` 2 560, `usbkbd` 256, `usbdisk` 1 024, `usbread` 1 024, spare 256 | 6 144 |
 | Together | 20 736, **81 MiB** |
 
-  `shell-net` has 57 MiB. The boots have 256 MiB.
+  The former `shell-net` had 57 MiB. The boots have 256 MiB.
 - **CPU.** The shell kernels set no priority and no share; every program is best effort.
   That stays. `usbroot` sleeps, and wakes every 2 to 3 s for its looks.
 
@@ -380,7 +382,7 @@ test kernels' words in its options file and shows none of them obeyed.
 | `full` | New: this kernel. x86-64 only |
 | `shell-usb`, `shell-usb-crash` | Go away. Their boots run on `full` and `full-crash` |
 | `shell-files`, `shell-net` | Go away as kernels in the last stage; their boots run on `full` |
-| `shell-net-crash` | Becomes `full-crash`: the network's and the keyboard's faults in one test kernel |
+| `shell-net-crash` | Becomes `full-crash`: the network's and the keyboard's faults in one test kernel (8.1) |
 | `igb` | Stays for the network test kernels. `full` has both drivers |
 | `shell` | Stays: AArch64 has it, and it is the smallest |
 | `usb`, `usb-restart-test` | Stay: the tests of the USB programs, with their pattern sticks |
@@ -512,6 +514,36 @@ the programs `full` carries, none runs on once the console is taken from it.
 - **Not covered.** Case is ignored for ASCII letters only. Accented letters in composed
   and decomposed form are two names (they show differently). `\u{…}` is not a way to
   make a name: no name holds a `\`.
+
+### 8.1 Stage 7: the shell kernels folded into `full`
+
+The features `shell-files`, `shell-net` and `shell-net-crash` are gone, with the
+aliases `cargo x86-shell-files` and `x86-shell-net`. `cargo x86-full`, with the
+same `DISK=` and `NET=1`, replaces both. `shell` stays, on both architectures.
+`igb` stays for the network test kernels alone. `full`'s own guard now names what
+it took from `shell-files`'s: `block`, `scale`, `nvme-report`, `net` and
+`net-service`.
+
+Every user of the three features, and what covers it now:
+
+| What used them | Now |
+|---|---|
+| `x86-virtio-blk-shell` (`shell-files`): files written, shown and removed, read after QEMU is killed; a partition that is not ours and a disk with no table left as they were; no card | Moved to `full`: `x86-full-shell-files`. No line on `full` had this. The fewest places of root's that it wants are 1, the fewest of any line on `full`, not 5: `full` carries more images. This line itself measures 2 |
+| `x86-virtio-blk-shell-net` (`shell-net`): the network commands, hostile answers, the host's reading of the disk; a second boot with no card | Removed: `x86-full-shell-net` runs the same script and both boots |
+| `x86-shell-net-restart`, `-vnet-restart`, `-net-giveup` (`shell-net-crash`) | Moved to `full-crash`: `x86-full-net-restart`, `-vnet-restart`, `-net-giveup`. `x86-full-faults` ends `net` and `vnet` too, but under copies, without these checks |
+| `x86-ports-shell-net` | Moved to `full` with `qemu-port-bars-test` |
+| `x86-ports-restart` | Moved to `full-crash` with `qemu-port-bars-test`. That kernel also has the USB test hooks, so the matrix's check of hooks lets this build have them |
+| The machines the `x86-full-*` lines are made from | The same, on `full` from the start |
+| CI: clippy of `shell-files`, `shell-net`, `shell-net-crash`, `shell-net,igb` | Removed. `full` and `full-crash` are in the same list, and `full` has `igb`'s program; `net-service,igb` still covers the feature |
+| The daily run's pool test (`--only x86-virtio-blk`) | No longer runs the two shell lines with it; the matrix job runs their successors |
+| `daily.yml`'s example, `.cargo/config.toml`, `README.md` | The new names |
+| `scripts/run-x86_64.sh` | Unchanged: `DISK=` and `NET=1` mean the same under `x86-full` |
+| `docs/design-shell-files.md`, `-shell-net.md`, `-net-supervisor.md`, `-laptop-network.md`, `-signed-boot.md` | The new names. Signed boot's list loses the two and does not gain `full` |
+| Comments in `console`, `net` and `user` that name the two design documents | Unchanged: the documents stay |
+
+No check was found that has no successor. No program's code was used by the old
+kernels alone: what runs where an image is absent is still needed by `shell` and
+the network test kernels.
 
 ## 9. What it does not do
 
@@ -692,7 +724,7 @@ is read by the root task, as `usb=off` is, and by no other kernel's.
 | `full-nvme-write` | The write build of `block`'s `nvme-write`: the serial, namespace, block size, first block and count are fixed at build time (`NACRE_NVME_*`), checked against the drive and against both partition tables | Writes inside that window alone. On another drive it serves nothing; where the tables do not have one Nacre partition exactly at the window, it withdraws the gate and serves read-only |
 
 `full-nvme-write` does not build with `nvme-write`, `nvme-zero`, `nvme-report`,
-`restart-test`, `shell-net-crash` (so not as `full-crash`), `scale`, `block` or
+`restart-test`, `full-crash`, `scale`, `block` or
 a test that faults, nor with anything `full` does not build with.
 `full-nvme-crash` is its test kernel, whose driver ends at a marked block; its
 build refuses a serial that does not begin with `NACRE-QEMU-`.

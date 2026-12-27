@@ -101,11 +101,13 @@ At the `> ` prompt: `help`, `list`, `run demo` (reads a line and echoes it),
 from it, whatever it does. Quit QEMU with Ctrl-A
 then X.
 
-With `DISK=target/shell-disk.img cargo x86-shell-files` there is a disk under
-the shell (`docs/design-shell-files.md`): `files`, `show <file>`, `write <file> <text>`
-and `remove <file>`. A name with a blank goes in double quotes (`show "my notes"`; not for
-`write`). The disk file is made on the first
-run and kept. `NET=1 DISK=target/shell-disk.img cargo x86-shell-net` adds a network
+On x86-64 the kernel `full` (below) has the shell with a disk, a network and USB:
+`cargo x86-full`, in place of the former `cargo x86-shell-files` and `cargo
+x86-shell-net`. With `DISK=target/shell-disk.img cargo x86-full` there is a disk
+under the shell (`docs/design-shell-files.md`): `files`, `show <file>`, `write
+<file> <text>` and `remove <file>`. A name with a blank goes in double quotes
+(`show "my notes"`; not for `write`). The disk file is made on the first run and
+kept. `NET=1 DISK=target/shell-disk.img cargo x86-full` adds a network
 (`docs/design-shell-net.md`): `network`, `lookup <name>`, `ping <host>` and
 `fetch <url> <file>`, over plain HTTP.
 
@@ -121,7 +123,7 @@ The kernel feature `full` (x86-64 only, `docs/design-one-kernel.md`) has the
 shell, the file service, the network service, a USB keyboard and USB sticks, on
 the computer's ports or behind hubs. In QEMU, with a disk and a network:
 
-    DISK=target/shell-disk.img NET=1 cargo run -p kernel --features full --target x86_64-unknown-uefi
+    DISK=target/shell-disk.img NET=1 cargo x86-full
 
 That machine has no USB controller. The test matrix boots `full` with one:
 `scripts/test-matrix.py --only x86-full-stick` and `--only x86-usb-kbd`.

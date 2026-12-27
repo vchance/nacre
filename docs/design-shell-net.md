@@ -4,9 +4,9 @@ Status: built. The fourth of the features approved on 2026-12-24.
 
 ## 1. What it does
 
-A kernel built with `shell-net` (x86-64) is a `shell-files` kernel
-(`docs/design-shell-files.md`) with the virtio-net driver and the network service
-as well. The shell has four commands more:
+The kernel `full` (x86-64; the former `shell-net`, `docs/design-one-kernel.md`
+8.1) is that of `docs/design-shell-files.md` with a network driver and the
+network service as well. The shell has four commands more:
 
 | Command | Does |
 |---|---|
@@ -73,12 +73,12 @@ Without a network card the shell starts without a network and says so when asked
 
 - Host (`net/tests/http.rs`): URLs, requests, answers in pieces of any size,
   hostile answers, any bytes.
-- QEMU (`x86-virtio-blk-shell-net`): a server on the host sends files of several
+- QEMU (`x86-full-shell-net`): a server on the host sends files of several
   sizes and nine hostile or unwanted answers over a file that is there, which must
   not change; one that falls silent is stopped with Ctrl-C, and so is a long
   `show`. The host then reads the files from the disk and compares them with what
   was sent. A second boot has no network card.
-- QEMU (`x86-shell-net-restart`, `-vnet-restart`, `-net-giveup`): restarts and
+- QEMU (`x86-full-net-restart`, `-vnet-restart`, `-net-giveup`): restarts and
   the give-up under commands, on a test kernel
   (`docs/design-net-supervisor.md` section 7).
 - `netcheck` opens and closes more sessions than it has capability slots.
