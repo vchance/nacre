@@ -12,7 +12,7 @@ use nacre_blk::op as blk;
 use nacre_stick::client::{give_back, Client, Error, Failed, Link};
 use nacre_stick::disk::{Disk, Wire};
 use nacre_stick::server::{Buffer, Limit, Server};
-use nacre_stick::{
+use nacre_stick::{typed, Seen, LONG_MAX, 
     decode_entries, op, split_path, Entry, Status, BUFFER, MAX_ENTRIES, MAX_FILE, MAX_PATH, NO_NEXT, PIECE, REQUEST_NS,
     VERSION,
 };
@@ -238,7 +238,8 @@ fn folders_names_and_a_fragmented_file_from_end_to_end() {
             (b"DOCS//X", Status::BadName),
             (b"", Status::BadName),
             (b"a*b", Status::BadName),
-            (b"caf\xC3\xA9", Status::BadName),
+            (b"caf\xC3\xA9", Status::NotFound),
+            (b"caf\xC3", Status::BadName),
         ] {
             assert_eq!(client.file(path), Err(Error::Status(status)), "{path:?}");
             // A `FILE` that failed leaves no file open.
@@ -684,14 +685,46 @@ fn entries_go_and_come_and_paths_split_at_slashes_only() {
     entries.iter().for_each(|e| e.encode(&mut bytes));
     assert_eq!(decode_entries(&bytes, 4), Some(entries));
     assert_eq!(Entry::new(b"thirteen.char", 0, false, false), None);
-    assert!(PIECE * 18 <= BUFFER);
+    let short = Entry::new(b"A~1", 0, false, false).unwrap();
+    assert_eq!(short.clone().with_long(""), None);
+    assert_eq!(short.clone().with_long(&"a".repeat(LONG_MAX + 1)), None);
+    let longest = short.clone().with_long(&"\u{2211}".repeat(255)).unwrap();
+    assert_eq!(longest.long_name().map(str::len), Some(LONG_MAX));
+    let mut full = Vec::new();
+    (0..PIECE).for_each(|_| longest.encode(&mut full));
+    assert!(full.len() <= BUFFER);
+    assert_eq!(decode_entries(&full, PIECE as u64), Some(vec![longest; PIECE as usize]));
+    assert!(short.with_long(&"a".repeat(LONG_MAX)).is_some());
     assert_eq!(split_path(b""), Some(vec![]));
     assert_eq!(split_path(b"A B/c d.e f"), Some(vec!["A B", "c d.e f"]));
     let deep = ["ABCDEFGH.IJK"; 16].join("/");
-    assert_eq!((deep.len(), split_path(deep.as_bytes()).map(|p| p.len())), (MAX_PATH, Some(16)));
+    assert_eq!(split_path(deep.as_bytes()).map(|p| p.len()), Some(16));
     let too_deep = ["a"; 17].join("/");
     let too_long = [b'a'; MAX_PATH + 1];
-    for bad in [&b"/"[..], b"a/", b"/a", b"a//b", b"thirteen.char", b"\xff", &too_long, too_deep.as_bytes()] {
+    for bad in [&b"/"[..], b"a/", b"/a", b"a//b", b"\xff", &too_long, too_deep.as_bytes()] {
         assert_eq!(split_path(bad), None, "{bad:?}");
     }
+}
+
+#[test]
+fn a_shown_name_typed_back_is_the_name() {
+    assert_eq!(typed("docs/caf\\u{e9} \\u{1f600}.txt").as_deref(), Some("docs/caf\u{e9} \u{1f600}.txt"));
+    assert_eq!(typed("plain/MEETIN~1.TXT").as_deref(), Some("plain/MEETIN~1.TXT"));
+    for bad in ["a\\b", "\\u{}", "\\u{d800}", "\\u{110000}", "\\u{2f}", "\\u{+41}", "\\u{41", "\\x41", "\\"] {
+        assert_eq!(typed(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn a_name_that_looks_like_an_earlier_one_is_told() {
+    let entry = |short: &[u8], long: Option<&str>| {
+        let entry = Entry::new(short, 0, false, true).unwrap();
+        long.map_or(entry.clone(), |long| entry.with_long(long).unwrap())
+    };
+    let mut seen = Seen::default();
+    assert!(!seen.twin(&entry(b"MY NOTES.TXT", None)));
+    assert!(seen.twin(&entry(b"MYNOTE~1.TXT", Some("my notes.txt"))));
+    assert!(!seen.twin(&entry(b"SAMENA~1.TXT", Some("same name.txt"))));
+    assert!(seen.twin(&entry(b"SAMENA~2.TXT", Some("Same Name.txt"))));
+    assert!(!seen.twin(&entry(b"OTHER.TXT", None)));
 }

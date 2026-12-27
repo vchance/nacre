@@ -225,7 +225,10 @@ fn list<D: Stepped, B: Buffer>(
     let mut out = Vec::new();
     for listed in &piece.entries {
         // `fat` gives no name over `NAME_MAX`.
-        let entry = Entry::new(listed.name(), listed.size, listed.folder, listed.findable).ok_or(Status::Damaged)?;
+        let mut entry = Entry::new(listed.name(), listed.size, listed.folder, listed.findable).ok_or(Status::Damaged)?;
+        if let Some(long) = listed.long_name() {
+            entry = entry.with_long(long).ok_or(Status::Damaged)?;
+        }
         entry.encode(&mut out);
     }
     session.buffer.copy_out(&out).map_err(|()| Status::BadBuffer)?;

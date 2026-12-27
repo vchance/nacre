@@ -78,8 +78,12 @@ fn odd_short_names_are_listed_and_found_but_not_made() {
     assert_eq!(listed[1].name(), b"A B$%'-.@{");
     assert_eq!(listed[2].name(), b"\xE5\x80.BIN");
     // Not names to ask for.
-    for name in ["a*b", "a?b", "a b ", " a", "a:b", "a|b", "a\\b", "a/b", "a\"b", "a.b.c", "a\u{7f}", "é", "ninechars", "a.four", ""] {
+    for name in ["a*b", "a?b", "a b ", "a:b", "a|b", "a\\b", "a/b", "a\"b", "a\u{7f}", "a\u{1b}[", ""] {
         assert_eq!(volume.size(&[name]), Err(Error::Name), "{name:?}");
+    }
+    // Names that only a long name could be.
+    for name in [" a", "a.b.c", "é", "ninechars", "a.four"] {
+        assert_eq!(volume.size(&[name]), Err(Error::NotFound), "{name:?}");
     }
     // New files, and the folders on the way to one, keep the strict rule.
     assert_eq!(volume.create(&["A_B.TXT"], b"x"), Err(Error::Name));

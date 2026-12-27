@@ -242,6 +242,57 @@ pub fn print_bytes(out: &mut (impl Write + ?Sized), mut bytes: &[u8], lines: boo
     Ok(())
 }
 
+/// One line of a listed folder of a stick. The screen shows ASCII: any other
+/// character of a long name is printed as `\u{…}`, which can be typed, and
+/// the short name is then said too, as for a name too long to type on one line
+/// and for a `twin`, one that looks like a name above. A name that could be
+/// taken for what is printed around it goes in quotes.
+pub fn print_listed(
+    out: &mut (impl Write + ?Sized),
+    short: &[u8],
+    long: Option<&str>,
+    folder: bool,
+    size: u32,
+    twin: bool,
+) -> core::fmt::Result {
+    out.write_str("  ")?;
+    let mut marked = false;
+    match long {
+        None => print_bytes(out, short, false)?,
+        Some(long) => {
+            let quote = long.starts_with(' ') || long.contains("  ") || long.contains(" [");
+            if quote {
+                out.write_char('"')?;
+            }
+            marked = long.len() > LINE / 2;
+            for c in long.chars() {
+                // No name has a `\`; one that says it has is not believed.
+                if matches!(c, ' '..='~') && c != '\\' {
+                    out.write_char(c)?;
+                } else {
+                    write!(out, "\\u{{{:x}}}", u32::from(c))?;
+                    marked = true;
+                }
+            }
+            if quote {
+                out.write_char('"')?;
+            }
+        }
+    }
+    if folder {
+        out.write_str("/")?;
+    }
+    if marked || twin {
+        out.write_str(" [")?;
+        print_bytes(out, short, false)?;
+        out.write_str("]")?;
+    }
+    if !folder {
+        write!(out, "  {size} bytes")?;
+    }
+    out.write_str("\n")
+}
+
 /// Why the file service did not make a request that committed nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unmade {

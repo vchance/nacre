@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use crate::boot::Layout;
 use crate::device::{Device, MAX_TRANSFER};
-use crate::dir::{find_name, short_name, Record};
+use crate::dir::{short_name, Record};
 use crate::find::{find, probe, Place};
 use crate::Error;
 
@@ -18,6 +18,9 @@ pub const MAX_DEPTH: usize = 16;
 /// should be: it was put away, and it had no errors.
 pub(crate) const CLEAN: u32 = 0x0800_0000;
 const NO_ERROR: u32 = 0x0400_0000;
+
+/// Looks a component of a path up in the directory in these clusters.
+type Look<D> = fn(&mut Volume<D>, &[u32], &str) -> Result<Option<Record>, Error>;
 
 /// A FAT32 volume on a device.
 pub struct Volume<D: Device> {
@@ -166,13 +169,12 @@ impl<D: Device> Volume<D> {
         Ok(count)
     }
 
-    /// Finds a file to read it: by any name `find_name` takes, in any folders.
+    /// Finds a file to read it: by its short or long name, in any folders.
     fn file(&mut self, path: &[&str]) -> Result<Record, Error> {
         let (name, parent) = path.split_last().ok_or(Error::Name)?;
-        let short = find_name(name)?;
-        let parent = self.walk(parent, find_name)?;
-        match self.scan(&parent.clusters, &short, name)?.found {
-            Some((_, record)) if !record.is_directory() => Ok(record),
+        let parent = self.walk_to_read(parent)?;
+        match self.seek(&parent.clusters, name)? {
+            Some(record) if !record.is_directory() => Ok(record),
             _ => Err(Error::NotFound),
         }
     }
@@ -180,12 +182,24 @@ impl<D: Device> Volume<D> {
     /// The directory a change is made in: `path`, by the names a new file may
     /// have.
     pub(crate) fn parent(&mut self, path: &[&str]) -> Result<Parent, Error> {
-        self.walk(path, short_name)
+        self.walk(path, |volume, clusters, component| {
+            let name = short_name(component)?;
+            Ok(volume.scan(clusters, &name, component)?.found.map(|(_, record)| record))
+        })
     }
 
-    /// Walks the directories of `path`, all of which must be there, their
-    /// names taken by `name_of`.
-    pub(crate) fn walk(&mut self, path: &[&str], name_of: fn(&str) -> Result<[u8; 11], Error>) -> Result<Parent, Error> {
+    /// The same by the names a folder may be read by.
+    pub(crate) fn walk_to_read(&mut self, path: &[&str]) -> Result<Parent, Error> {
+        self.walk(path, Self::seek)
+    }
+
+    /// Walks the directories of `path`, all of which must be there, each
+    /// looked up by `look`.
+    fn walk(
+        &mut self,
+        path: &[&str],
+        look: Look<D>,
+    ) -> Result<Parent, Error> {
         if path.len() >= MAX_DEPTH {
             return Err(Error::Name);
         }
@@ -193,9 +207,8 @@ impl<D: Device> Volume<D> {
         let mut clusters = self.chain(self.layout.root, limit)?;
         let mut on_the_way = clusters.clone();
         for component in path {
-            let name = name_of(component)?;
-            let record = match self.scan(&clusters, &name, component)?.found {
-                Some((_, record)) if record.is_directory() => record,
+            let record = match look(self, &clusters, component)? {
+                Some(record) if record.is_directory() => record,
                 _ => return Err(Error::NotFound),
             };
             clusters = self.chain(record.first_cluster(), limit)?;
