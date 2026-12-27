@@ -3011,7 +3011,11 @@ def lines_found(pattern, text):
     one cut once is found too."""
     found = re.findall(pattern, text, re.MULTILINE)
     cut = cut_once(pattern)
-    return found if cut is None else [m.group(0) for m in cut.finditer(text)]
+    if cut is None:
+        return found
+    # The end of a line and the prompt after it may land in two places of one.
+    without = re.sub(r"(?<=[^\n])> ", "", text)
+    return max(([m.group(0) for m in cut.finditer(t)] for t in (text, without)), key=len)
 
 
 def self_test():
@@ -3042,6 +3046,9 @@ def self_test():
     assert len(lines_found(gone, "r> oot: usb: port 6 device 1: gone\nroot: usb: port 6 device 7: gone\n")) == 2
     assert len(lines_found(idle, "root: usb: 2 devices; xhci idnacre shell; type help\nle: wo> ke 30 times\n")) == 1
     assert len(lines_found(demo, "demo: you typed: x[k\nernel] demo exited, preempted 0 times\n")) == 1
+    fault = r"usbnet: TEST BUILD: faulting now"
+    assert len(lines_found(fault, "there is no such nameus\nbne> t: TEST BUILD: faulting now\n" + fault + "\n")) == 2
+    assert len(lines_found(fault, "there is no such name\nu> sbnet: TEST BUILD: faulting now\n")) == 1
     # Lines that say something else, whole and beside each other.
     assert lines_found(gone, "root: usb: port 6.1 device 5: gone\nroot: usb: port 6\nroot: usb: port 7 device 1: gone\n") == []
     assert lines_found(r"^vnet: ", "block: serving\nvnet: ready\n") == ["vnet: "]
