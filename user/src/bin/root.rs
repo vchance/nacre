@@ -994,7 +994,11 @@ fn start_adapter_network(boot: &Boot, link: u64, port: u32) -> Result<u64, &'sta
     // Test only: the network's supervisor is to end once the network is up.
     let ends = cfg!(feature = "net-crash-test")
         && boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"netroot-ends");
-    let started = start_supervisor(boot, &gives, "usbnet", argument, service, [u64::from(port), u64::from(ends), 0, 0]);
+    // Test only: the first adapter's `usbnet` refuses the stack.
+    let refuses = cfg!(feature = "net-crash-test")
+        && boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"usbnet-refuses");
+    let words = [u64::from(port), u64::from(ends), u64::from(refuses), 0];
+    let started = start_supervisor(boot, &gives, "usbnet", argument, service, words);
     for held in [net_ep, service] {
         delete(held).map_err(|_| "could not delete")?;
     }

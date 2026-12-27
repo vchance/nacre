@@ -131,7 +131,7 @@ pub(super) struct Control {
     len0: u32,
     /// Bytes moved, as far as an event has said.
     got: Option<u32>,
-    deadline: u64,
+    pub deadline: u64,
 }
 
 /// The command that recovers endpoint 0 next.
@@ -473,6 +473,21 @@ impl Bus<'_> {
         }
         let in_data = offset >= 1 && offset + 1 < usize::from(control.trbs);
         let got = in_data.then(|| moved(offset - 1, control.asked, control.len0, residual));
+        // An error, but not a stall, which is the device's handshake and ends
+        // the transaction.
+        let broken = !matches!(
+            code,
+            code::SUCCESS
+                | code::SHORT_PACKET
+                | code::STOPPED
+                | code::STOPPED_NO_LENGTH
+                | code::STOPPED_SHORT
+                | code::STALL
+        );
+        if broken {
+            self.clear_translator(hw, device, 1);
+        }
+        let dev = &mut self.store.devices[device];
         if let Some((status, step)) = recovering {
             // Stopped: what the data stage had moved by then. An event of the
             // setup or the status stage says nothing of that.
@@ -617,6 +632,10 @@ impl Bus<'_> {
         sink: Sink,
     ) {
         let next = self.next_for(hw, device, 1, command, code);
+        // It ran until now: what was under way is taken back.
+        if matches!(command, Command::StopEndpoint { .. }) && code == code::SUCCESS {
+            self.clear_translator(hw, device, 1);
+        }
         let dev = &mut self.store.devices[device];
         let Ep0::Recover(control, status, _) = dev.ep0 else {
             return;
@@ -709,6 +728,11 @@ impl Bus<'_> {
             return;
         }
         let slot = dev.slot;
+        // The hub's translator first (`hub`), before the endpoint goes on.
+        if self.translator_waits(device, self.store.now) {
+            return;
+        }
+        let dev = &self.store.devices[device];
         if let Ep0::Recover(_, _, step) = dev.ep0 {
             let command = match step {
                 Recover::Reset => Command::ResetEndpoint { slot, dci: 1 },
@@ -954,6 +978,13 @@ impl Bus<'_> {
             return;
         };
         let next = self.next_for(hw, device, dci, command, code);
+        if matches!(command, Command::StopEndpoint { .. })
+            && code == code::SUCCESS
+            && self.bulk(device, usize::from(pipe))
+            && self.oldest(|s| super::requests::on_pipe(s, device, pipe)).is_some()
+        {
+            self.clear_translator(hw, device, dci);
+        }
         let dev = &mut self.store.devices[device];
         let step = match next {
             Next::GiveUp => {

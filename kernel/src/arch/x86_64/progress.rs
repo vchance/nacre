@@ -169,20 +169,25 @@ fn no_more(state: &mut State) {
 }
 
 /// The kernel is panicking and has shown it: the trace keeps what it said.
-/// Only on core 0 on its ordinary stack. The stack: those of exceptions and
-/// traps are too small for a call into the firmware. Core 0: the rule dates
-/// from when a panic sent INIT, which restarted it; a panic sends NMI now
-/// (`stop`), and storing one from another core has been neither decided nor
-/// tried. Not from inside a firmware call, or a record being stored; nothing
-/// here is waited for.
+/// On whichever core panicked (`reporttext::may_store_panic`): every record of
+/// a run is stored from whatever core printed the line, and a panic's needs no
+/// other. Only on a core's ordinary stack: those of exceptions and traps are
+/// too small for a call into the firmware. Not from inside a firmware call, or
+/// a record being stored, on any core; nothing here is waited for. The other
+/// cores have been sent their NMI and had their short time (`crash`). Should
+/// the call not come back, the panic is on the screen already.
 pub fn panicked(said: &core::panic::PanicInfo) {
     // The stack first: before it is a kernel's, there is no core number.
-    if !ON.swap(false, Relaxed)
-        || !super::smp::on_core_stack()
-        || timer::core_id() != 0
-        || varstore::in_firmware()
-        || BUSY.swap(true, Acquire)
-    {
+    if !ON.swap(false, Relaxed) || !super::smp::on_core_stack() {
+        return;
+    }
+    let at = reporttext::Panicking {
+        core_stack: true,
+        core: timer::core_id(),
+        others_halted: timer::others_halted(),
+        in_firmware: varstore::in_firmware(),
+    };
+    if !reporttext::may_store_panic(at) || BUSY.swap(true, Acquire) {
         return;
     }
     let _ = writeln!(Console, "progress: storing the panic");

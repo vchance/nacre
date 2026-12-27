@@ -129,6 +129,28 @@ pub fn may_store(free: u64, spare: u64, length: usize, used: usize, count: usize
         && free >= spare + REPORT_ROOM + length as u64 + RECORD_OVERHEAD + NO_MORE_ROOM
 }
 
+/// Where the kernel stands as it panics, for [`may_store_panic`].
+#[derive(Clone, Copy)]
+pub struct Panicking {
+    /// On a core's ordinary stack, not one of an exception's or a trap's.
+    pub core_stack: bool,
+    pub core: usize,
+    /// Every other core that was told to stop has said that it halted.
+    pub others_halted: bool,
+    /// A call into the firmware is under way, on this core or on one that was
+    /// stopped in it.
+    pub in_firmware: bool,
+}
+
+/// Whether a panic may be stored: whether the firmware may be called for it.
+/// Its variable services are not to be entered while a call of them is under
+/// way anywhere (UEFI 8.1, reentry), and they are not tied to one processor.
+/// A core other than 0 also waits for proof that the others are stopped:
+/// without it, nothing says what they are doing.
+pub fn may_store_panic(at: Panicking) -> bool {
+    at.core_stack && !at.in_firmware && (at.core == 0 || at.others_halted)
+}
+
 /// What is known and not yet stored.
 pub struct Trace {
     known: [u8; RECORD_MOST],

@@ -682,3 +682,87 @@ fn a_port_turned_off_for_dma_faults_says_so_until_a_failure_turns_it_off() {
     }
     assert!(port.take_turn_off() && !port.off_for_faults());
 }
+
+#[test]
+fn the_third_time_net_is_given_up_is_for_the_boot() {
+    let mut limits = Limits::new();
+    assert_eq!(NET_LIMITS, 3);
+    assert_eq!([limits.reached(), limits.reached()], [true, true]);
+    assert_eq!([limits.reached(), limits.reached()], [false, false]);
+}
+
+#[test]
+fn nothing_is_shelved_where_usbnet_is_gone_or_usbroot_is() {
+    // `usbnet` ended just before: nothing is held, so whoever counts it does so
+    // here and not at the end of a connection.
+    let (mut a, mut root) = up();
+    a.ended(false, true, 3 * S);
+    a.shelve();
+    assert!(!a.shelved() && !a.over());
+    assert_eq!(run(&mut a, &mut root, 3 * S), []);
+    // `usbroot` ended: no connection is heard of again.
+    let (mut a, mut root) = up();
+    root.ended = true;
+    run(&mut a, &mut root, 3 * S);
+    assert!(!a.over());
+    a.shelve();
+    assert!(a.over() && !a.shelved());
+    assert_eq!(run(&mut a, &mut root, 4 * S).first(), Some(&Do::Stop));
+    // And where it ends with a session held.
+    let (mut a, mut root) = up();
+    a.shelve();
+    run(&mut a, &mut root, 3 * S);
+    root.ended = true;
+    run(&mut a, &mut root, 4 * S);
+    assert!(a.over() && !a.shelved());
+}
+
+#[test]
+fn a_shelved_session_is_held_until_its_connection_ends() {
+    let mut both = Both::new();
+    assert_eq!(both.run(0), [Do::Start]);
+    both.netroot.ready(S);
+    assert_eq!(both.run(S), [Do::Join]);
+    both.netroot.asked();
+    // `net` is given up on it: `usbnet` ends, and that is all.
+    both.netroot.shelve();
+    assert!(both.netroot.shelved());
+    assert_eq!(both.run(2 * S), [Do::Stop]);
+    both.netroot.net_ended();
+    both.netroot.ended(false, true, 2 * S);
+    for n in 3..200 {
+        assert_eq!(both.run(n * S), [], "{n}");
+    }
+    assert!(both.netroot.shelved() && !both.netroot.serving());
+    // Nothing was counted, and the port is as it was.
+    assert!(both.heard.iter().all(|&(say, _)| matches!(say, Say::Ask | Say::Ready)));
+    assert!(!both.turned_off);
+    // Pulled and plugged in again, or another: a session like the first.
+    both.seen.adapter = None;
+    both.port.listed(both.seen, 200 * S);
+    both.port.unbound();
+    both.run(201 * S);
+    assert!(!both.netroot.shelved());
+    both.seen.adapter = Some((2, 2));
+    both.port.listed(both.seen, 202 * S);
+    let did: Vec<Do> = (203..210).flat_map(|n| both.run(n * S)).collect();
+    assert_eq!(did.first(), Some(&Do::Start), "{did:?}");
+    assert!(!both.turned_off);
+}
+
+#[test]
+fn a_replug_between_two_looks_ends_the_shelving() {
+    let mut both = Both::new();
+    both.run(0);
+    both.netroot.ready(S);
+    both.run(S);
+    both.netroot.shelve();
+    both.run(2 * S);
+    // Another connection by the next look, with no look that saw none.
+    both.seen.adapter = Some((2, 2));
+    both.port.listed(both.seen, 3 * S);
+    both.port.unbound();
+    let did: Vec<Do> = (4..10).flat_map(|n| both.run(n * S)).collect();
+    assert!(!both.netroot.shelved());
+    assert!(did.contains(&Do::Start), "{did:?}");
+}

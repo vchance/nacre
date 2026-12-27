@@ -511,7 +511,11 @@ fn report(label: u32) {
 
 /// Serves one stack after another until the adapter is over or the root task
 /// says to stop.
-fn serve(engine: &mut Engine<'_, Bounded<Session>>, note: u64) -> Result<(), &'static str> {
+fn serve(
+    engine: &mut Engine<'_, Bounded<Session>>,
+    note: u64,
+    #[cfg(feature = "net-crash-test")] refuses: bool,
+) -> Result<(), &'static str> {
     let mut attaches = Attaches::default();
     loop {
         let Some((answer, (ring_memory, rx_pool, tx_pool), bell)) = wait_attach("usbnet", note, &mut attaches)? else {
@@ -519,6 +523,11 @@ fn serve(engine: &mut Engine<'_, Bounded<Session>>, note: u64) -> Result<(), &'s
             return Ok(());
         };
         let lent = [ring_memory, rx_pool, tx_pool, bell, answer];
+        #[cfg(feature = "net-crash-test")]
+        if refuses {
+            turn_down("usbnet", "the boot options ask it to refuse", answer, &lent);
+            continue;
+        }
         // SAFETY: each address is a memory object the stack lent, mapped by
         // `wait_attach` with that many pages and kept mapped until the end of
         // this round, or until the stack's memory goes, which `guarded::arm`
@@ -578,7 +587,7 @@ fn serve(engine: &mut Engine<'_, Bounded<Session>>, note: u64) -> Result<(), &'s
     }
 }
 
-fn run(buffers: &mut Buffers) -> Result<(), Refused> {
+fn run(buffers: &mut Buffers, #[cfg(feature = "net-crash-test")] refuses: bool) -> Result<(), Refused> {
     // The stack's memory may go while it is read.
     guarded::arm().map_err(|_| Refused::Failed("this kernel cannot recover a fault"))?;
     let note = create_notification(BUDGET).map_err(|_| Refused::Failed("no notification"))?;
@@ -598,19 +607,29 @@ fn run(buffers: &mut Buffers) -> Result<(), Refused> {
     engine.begin().map_err(|_| Refused::Failed("the adapter left as it was set up"))?;
     report(READY);
     // Ready has been said: what ends it now is its end, not a failed start.
-    if let Err(why) = serve(&mut engine, note) {
+    if let Err(why) = serve(
+        &mut engine,
+        note,
+        #[cfg(feature = "net-crash-test")]
+        refuses,
+    ) {
         println!("usbnet: {why}");
     }
     Ok(())
 }
 
-fn main(_argument: usize) {
+fn main(argument: usize) {
+    // Test only (`netadapter.rs`).
+    #[cfg(not(feature = "net-crash-test"))]
+    let _ = argument;
     for slot in [XHCI, DOORBELL, SERVICE, REPORT, ALIVE] {
         slots::reserve(slot);
     }
     let Ok(wake) = create_notification(BUDGET) else {
         return report(FAILED);
     };
+    #[cfg(feature = "net-crash-test")]
+    let run = |buffers: &mut Buffers| run(buffers, argument != 0);
     match BUFFERS.with(wake, run) {
         Ok(()) => {}
         Err(Refused::Again) => report(AGAIN),

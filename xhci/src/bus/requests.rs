@@ -1,5 +1,6 @@
 //! What sessions ask, from [`Bus::submit`] to the one answer.
 
+use nacre_usb::descriptor::Transfer;
 use nacre_usb::filter::Permit;
 
 use super::device::{
@@ -257,7 +258,7 @@ impl Bus<'_> {
     }
 
     /// The oldest request that `wanted` accepts.
-    fn oldest(&self, mut wanted: impl FnMut(&Slot) -> bool) -> Option<usize> {
+    pub(super) fn oldest(&self, mut wanted: impl FnMut(&Slot) -> bool) -> Option<usize> {
         (0..REQUESTS)
             .filter_map(|at| self.store.requests[at].as_ref().map(|s| (at, s)))
             .filter(|(_, s)| wanted(s))
@@ -536,6 +537,16 @@ impl Bus<'_> {
         }
     }
 
+    /// Whether pipe `n` of a device is a bulk endpoint.
+    pub(super) fn bulk(&self, device: usize, n: usize) -> bool {
+        self.store.devices[device]
+            .pipes
+            .get(n)
+            .copied()
+            .flatten()
+            .is_some_and(|p| p.endpoint.transfer == Transfer::Bulk)
+    }
+
     pub(super) fn transfer_event(&mut self, hw: &mut impl Hw, words: [u32; 4], sink: Sink) {
         let pointer = u64::from(words[0]) | u64::from(words[1]) << 32;
         let code = (words[2] >> 24) as u8;
@@ -591,6 +602,11 @@ impl Bus<'_> {
             code::STOPPED_SHORT => partial(residual.min(run.asked)),
             code::STOPPED_NO_LENGTH => {}
             error => {
+                // A stall too: clearing is part of the processing of a halt
+                // (`USB2` 11.17.5), and one not needed does nothing.
+                if self.bulk(device, n) {
+                    self.clear_translator(hw, device, dci);
+                }
                 // A stall, a babble and the two bus errors halt the endpoint
                 // (4.10.2). For any other the output context must say that it
                 // runs no more, or only Disable Slot makes sure of it.
@@ -611,7 +627,7 @@ impl Bus<'_> {
     }
 }
 
-fn on_pipe(slot: &Slot, device: usize, pipe: u8) -> bool {
+pub(super) fn on_pipe(slot: &Slot, device: usize, pipe: u8) -> bool {
     slot.run
         .is_some_and(|r| usize::from(r.device) == device && r.pipe == pipe)
 }
