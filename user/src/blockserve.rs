@@ -174,10 +174,9 @@ pub trait Device {
     /// Whether the device was ever given a write or a flush that it did not report
     /// as done. A shutdown that succeeds is then answered as a failure, as nobody may
     /// be told that the power can go. What did not reach the device is not such a one,
-    /// nor is a client whose buffer went away.
-    fn in_doubt(&self) -> bool {
-        false
-    }
+    /// nor is a client whose buffer went away. There is no default: a driver that
+    /// keeps no such mark has to say why it needs none.
+    fn in_doubt(&self) -> bool;
 }
 
 /// A block device that cannot reach a client's buffer itself: it gets its
@@ -201,9 +200,7 @@ pub trait CopyDevice {
         Outcome::Unsupported
     }
     /// As [`Device::in_doubt`].
-    fn in_doubt(&self) -> bool {
-        false
-    }
+    fn in_doubt(&self) -> bool;
     /// How often to ask [`CopyDevice::departed`] while no client calls; `None`,
     /// never. A driver whose device can leave says how long it may go unnoticed.
     /// Less than [`POLL_LEAST_NS`], 0 too, is taken as that: the loop does not

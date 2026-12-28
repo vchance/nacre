@@ -267,7 +267,7 @@ not switch the machine off. The shell stays, for what needs no files.
 |---|---|---|
 | virtio-blk | a flush: it knows no shutdown | `the disk is flushed` |
 | virtio-blk that offers no flush and reports no cache | nothing | `the disk has no flush, and reports no cache that needs one` |
-| NVMe, a build that writes | Flush, then the shutdown notification, until the drive says it is done | `the drive is flushed and shut down` |
+| NVMe, a build that writes, also where the pool is `read-only` in this boot | Flush, then the shutdown notification, until the drive says it is done | `the drive is flushed and shut down` |
 | NVMe, plain `full` | nothing: it cannot write | `nothing was written to the drive; it is not told` |
 | none, one with no files, `nvme=off` | nothing | `there are no files to finish` |
 

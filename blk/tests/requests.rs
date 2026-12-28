@@ -504,6 +504,19 @@ fn every_failed_write_and_flush_leaves_doubt_and_nothing_else_does() {
         device.fault = Some((0, fault));
         assert!(queue.run(&mut device, &[FLUSH_REQUEST]).is_err());
         assert!(queue.in_doubt(), "a flush, {fault:?}");
+        // Nor does a read that fails later, or under which the device is retired,
+        // take back what a write left.
+        if fault != Fault::Drop {
+            for later in [fault, Fault::Drop] {
+                let (mut device, mut queue) = Device::new(64, 1);
+                device.fault = Some((0, fault));
+                assert!(queue.run(&mut device, &requests(T_OUT, 1)).is_err());
+                device.fault = Some((device.posted.len(), later));
+                assert!(queue.run(&mut device, &requests(T_IN, 1)).is_err());
+                assert_eq!(device.posted.len(), 2);
+                assert!(queue.in_doubt(), "a write, {fault:?}, then a read, {later:?}");
+            }
+        }
     }
     let (mut device, mut queue) = Device::new(64, 1);
     let bad = Request { data: Some((CLIENT, 0)), ..requests(T_OUT, 1)[0] };

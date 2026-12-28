@@ -123,6 +123,11 @@ impl CopyDevice for Ram {
         Outcome::Ok
     }
 
+    /// A write is a copy in memory, which does not fail once the client's bytes are here.
+    fn in_doubt(&self) -> bool {
+        false
+    }
+
     fn poll_ns(&self) -> Option<u64> {
         self.mortal.then_some(POLL_NS)
     }

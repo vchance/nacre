@@ -329,7 +329,7 @@ fn shutdown_only(asked: nacre_blk::driver::Parsed) -> Result<(), &'static str> {
     identity_line(&up.namespace);
     match up.controller.shutdown() {
         Ok(()) => {
-            println!("nvme: shutdown-only start: flushed, and the drive reports shutdown complete: safe to power off");
+            println!("nvme: shutdown-only start: flushed, and the drive reports shutdown complete; of writes before this start it knows nothing");
             Ok(())
         }
         Err(why) => {
@@ -414,7 +414,7 @@ fn run(asked: nacre_blk::driver::Parsed) -> Result<(), &'static str> {
     if asked.function_given {
         let _ = user::signal(SERVING);
     }
-    let mut disk = Disk { controller, block: u64::from(drive.block_bytes) };
+    let mut disk = Disk { controller, block: u64::from(drive.block_bytes), first: asked.instance == 0 };
     let buffers = Buffers { space, at: CLIENT_AT.at(), iova: CLIENT_IOVA };
     serve(&mut disk, CLIENTS, buffers, info, roots)
 }
@@ -606,6 +606,8 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
 struct Disk {
     controller: Controller<Machine>,
     block: u64,
+    /// The boot's first driver: a later one knows nothing of writes that failed before it.
+    first: bool,
 }
 
 fn outcome(result: Result<(), Error>) -> Outcome {
@@ -714,7 +716,7 @@ impl Device for Disk {
         }
         match self.controller.shutdown() {
             Ok(()) => {
-                let end = if self.controller.in_doubt() { "" } else { ": safe to power off" };
+                let end = if self.controller.in_doubt() || !self.first { "" } else { ": safe to power off" };
                 println!("nvme: shut down: flushed, and the drive reports shutdown complete{end}");
                 Outcome::Ok
             }

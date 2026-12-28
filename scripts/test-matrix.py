@@ -5480,7 +5480,7 @@ def run_driver_giveup(machine, name, log, timeout):
         # The client's calls were answered `GONE`, not left to wait.
         "files: WRONG, the restart client failed: could not open a session after the restart",
         "root: starting the NVMe driver once more, to flush and shut the drive down",
-        "nvme: shutdown-only start: flushed, and the drive reports shutdown complete: safe to power off",
+        "nvme: shutdown-only start: flushed, and the drive reports shutdown complete; of writes before this start it knows nothing",
         "all programs done, kernel still running",
     ) if line not in text]
     served = len(re.findall(r"^nvme: serving$", text, re.MULTILINE))
@@ -9172,6 +9172,8 @@ def run_full_nvme(machine, name, log, timeout):
                 b.answered("write note hello", "takes no writes")
                 b.answered("copy SMALL.TXT small", "takes no writes")
                 full_nvme_works(b)
+                # The pool never took a write, and the driver confirms its drive.
+                b.answered("off", "the files are finished", "the drive is flushed and shut down", OFF_SAFE)
 
             boot(case, kind, [nvme], script)
             if image(disk) != before:
@@ -9261,6 +9263,7 @@ def run_full_nvme(machine, name, log, timeout):
                 b.answered("show keep.bin", "keep me")
                 b.answered("write keep.bin changed", "takes no writes")
                 full_nvme_works(b)
+                b.answered("off", "the files are finished", "the drive is flushed and shut down", OFF_SAFE)
 
             boot("withdrawn", kind, [nvme], withdrawn)
             if image(disk) != before:
@@ -9340,9 +9343,13 @@ def run_full_off(machine, name, log, timeout):
     nvme = ("disk", disk, f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11")
     texts, problems, small = [], [], COPY_SMALL
 
-    def blank(data=None):
+    def blank(data=None, kind=kind):
+        """The disk anew: `data`, or an empty partition for the pool, with a
+        pool in it where `kind` is a kernel that formats none."""
         with open(disk, "wb") as f:
             f.write(virtio_gpt() if data is None else data)
+        if data is None and kind.startswith("fullnvme"):
+            format_pool(disk)
 
     def boot(step, script, drives, kind=kind, **more):
         try:
@@ -9505,15 +9512,20 @@ def run_full_off(machine, name, log, timeout):
             with open(disk, "rb") as f:
                 if f.read() != image:
                     problems.append("THE DRIVE CHANGED where it was not to be written")
-            # A drive whose partition is not blank and no pool.
-            blank(FULL_NVME_UNTOUCHED["nonzero"][1]())
-
             def refused(b):
+                shell_said(b, "files: none")
                 b.answered("files", "there is no file system")
                 b.answered("off", "there are no files to finish", OFF_SAFE)
                 b.until(r"nvme: shut down: flushed, and the drive reports shutdown complete.*$")
 
-            boot("files refused", refused, [nvme])
+            # A drive whose partition is no pool: not blank, and blank, which
+            # this kernel does not format.
+            for step, data in (("files refused", FULL_NVME_UNTOUCHED["nonzero"][1]()), ("no pool", virtio_gpt())):
+                blank(data)
+                boot(step, refused, [nvme])
+                with open(disk, "rb") as f:
+                    if f.read() != data:
+                        problems.append(f"{step}: THE DRIVE CHANGED")
         elif case == "flush":
             no_files = (unfinished, "the disk is flushed", "the end was NOT confirmed")
             no_disk = ("the files are finished", "the disk did NOT confirm that it is ready", "the end was NOT confirmed")
@@ -9537,7 +9549,7 @@ def run_full_off(machine, name, log, timeout):
                     ("NVMe, slow", "fullnvme", True, False, 8, 0, nvme_done, ""),
                     ("NVMe, a shutdown fails", "fullnvme", True, False, 0, 5, no_disk, ""),
                     ("NVMe, a shutdown does not end", "fullnvme", True, False, 40, 0, no_disk, "")):
-                blank()
+                blank(kind=kind_)
                 with tempfile.TemporaryDirectory() as sockets:
                     slow = SlowDisk(disk, os.path.join(sockets, "disk"))
                     slow.seconds, slow.error = seconds, error
@@ -9607,7 +9619,7 @@ def run_full_off(machine, name, log, timeout):
                     # The driver ends itself with the call in hand.
                     ("in the shutdown", "fullcrash", virtio, ("the files are finished", *unsure), 0),
                     ("in the shutdown", "fullnvmecrash", nvme, ("the files are finished", *unsure), 0)):
-                blank()
+                blank(kind=kind_)
                 itself = fault == "in the shutdown"
 
                 def script(b):

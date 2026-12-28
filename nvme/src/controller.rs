@@ -1431,7 +1431,9 @@ mod tests {
             assert!(!c.in_doubt(), "a read, {status:#x}");
             assert_eq!(c.write(100, 512, BUFFER), Err(Error::Status(status)));
             assert!(c.in_doubt(), "a write, {status:#x}");
-            // What succeeds later takes nothing back.
+            // Neither what fails later nor what succeeds takes anything back.
+            assert_eq!(c.read(100, 512, BUFFER), Err(Error::Status(status)));
+            assert!(c.in_doubt(), "a read after a write, {status:#x}");
             c.hw().status = 0;
             c.write(100, 512, BUFFER).unwrap();
             c.flush().unwrap();
@@ -1447,6 +1449,11 @@ mod tests {
             c.hw().fault = Some((5, Fault::Status(status)));
             assert!(c.write_many(&spread_inside(16, 1), 8).is_err());
             assert!(c.in_doubt(), "one of many, {status:#x}");
+            // A drive that is retired under a read later.
+            let next = c.hw().io.len();
+            c.hw().fault = Some((next, Fault::Drop));
+            assert!(c.read(100, 512, BUFFER).is_err());
+            assert!(c.in_doubt(), "retired under a read, {status:#x}");
         }
         // Retired under it.
         for fault in [Fault::Drop, Fault::Id(0x7773)] {
