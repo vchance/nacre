@@ -4,8 +4,8 @@
 #
 #   scripts/miri.sh --local [PART]   run in this checkout; PART is one of
 #                                    ring, sb, tb or tb I/N (the I-th of N
-#                                    shards of the Tree Borrows part, by a hash
-#                                    of each test's name), as the nightly
+#                                    shards of the Tree Borrows part: every
+#                                    N-th test by name), as the nightly
 #                                    workflow's jobs run them; no PART is all
 #                                    of them in turn
 #   scripts/miri.sh [user@host]      send the committed tree of HEAD to a build
@@ -79,10 +79,12 @@ fi
 if [[ $part == all || $part == tb ]]; then
   # The tests of this part take hours in all (a call costs seconds, a check
   # of the whole scheduler more), so a night spreads them over jobs: nextest
-  # gives each test to the shard its name hashes to.
+  # deals them out in the order of their names, which puts the slow tests that
+  # are one walk or one property in parts, and are neighbours by name, on
+  # different shards; a hash of the names lumps more.
   partition=()
   if [[ -n $shard ]]; then
-    partition=(--partition "hash:$shard")
+    partition=(--partition "count:$shard")
     announce "nacre-core, the rest under Tree Borrows, shard $shard"
   else
     announce "nacre-core, the rest under Tree Borrows"
