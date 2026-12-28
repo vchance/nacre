@@ -1,0 +1,16 @@
+# Cargo's source replacement for the vendored tree (docs/third-party.md).
+# Used with `cargo --config third_party/config.toml ...` from the root of the
+# repository (a path in a `--config` file is relative to where cargo runs), and
+# never found by itself: the repository's own builds use crates.io as before,
+# for their dev-dependencies.
+#
+# With it, the build of `third_party/closure` finds every crate in
+# `third_party/crates/` or fails, and does not go to the network.
+[source.crates-io]
+replace-with = "nacre-third-party"
+
+[source.nacre-third-party]
+directory = "third_party/crates"
+
+[net]
+offline = true
