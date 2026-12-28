@@ -1,5 +1,7 @@
-# Found by cargo from this folder (and from nowhere else): the closure builds
-# from the vendored tree alone, and with the portable code only.
+# Found by cargo when it runs in tls/ (or below). cargo also reads the configs of every folder above
+# (the repository root's `.cargo/config.toml`, if there is one) and merges them, nearer ones winning:
+# so this file says everything the build of tls/ needs itself, and does not rely on the others being
+# silent. It builds from the vendored tree alone, and with the portable code only.
 # docs/third-party.md.
 
 [source.crates-io]
