@@ -3048,6 +3048,18 @@ def said_in(text, said):
 
 def self_test():
     """Checks of this script's own checks, with no machine. Raises."""
+    # The parts of the daily run are together every machine, once.
+    for size in (0, 1, 5, 6, 7, 240):
+        for count in (1, 6):
+            parts = [part(list(range(size)), i, count) for i in range(1, count + 1)]
+            assert sorted(m for p in parts for m in p) == list(range(size)), (size, count)
+    assert shard_of("2/6") == (2, 6)
+    for bad in ("0/6", "7/6", "6", "a/6", "1/0", "-1/6"):
+        try:
+            shard_of(bad)
+        except argparse.ArgumentTypeError:
+            continue
+        raise AssertionError(bad)
     for text, said in (("the stick is gone", "root: starthe stick is gotneing it again"),
                        ("the stick is gone", "root: usb: xhthe stick is gocnei ended; start\ning > it again"),
                        ("there is no stick", "there is [kernel] usbread ended\nno stick")):
@@ -11678,6 +11690,20 @@ def run(machine, attempt, timeout):
     return dict(name=name, machine=machine, problems=problems, seconds=seconds, log=log)
 
 
+def shard_of(text):
+    """`I/N` as two numbers, I from 1 to N."""
+    index, _, count = text.partition("/")
+    if not (index.isdecimal() and count.isdecimal() and 1 <= int(index) <= int(count)):
+        raise argparse.ArgumentTypeError(f"{text!r} is not I/N with I from 1 to N")
+    return int(index), int(count)
+
+
+def part(machines, index, count):
+    """Every `count`-th machine, from the `index`-th on: slow neighbours are
+    spread over the parts, and the parts together are all of them."""
+    return machines[index - 1::count]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repeat", type=int, default=1)
@@ -11686,6 +11712,8 @@ def main():
     parser.add_argument("--only")
     parser.add_argument("--min-cores", type=int, default=0, help="only machines with at least this many cores")
     parser.add_argument("--max-cores", type=int, help="only machines with at most this many cores")
+    parser.add_argument("--shard", type=shard_of, metavar="I/N",
+                        help="only the I-th of N equal parts of the machines chosen (I from 1), every N-th of them")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--kills", type=int, default=3, help="times x86-virtio-blk-crash kills QEMU")
     parser.add_argument("--service-kills", type=int, default=3, help="times x86-files-restart ends the file service")
@@ -11816,6 +11844,10 @@ def main():
     chosen = [m for m in everything if (not args.only or args.only in m["name"])
               and m["cores"] >= args.min_cores
               and (args.max_cores is None or m["cores"] <= args.max_cores)]
+    if args.shard:
+        chosen = part(chosen, *args.shard)
+        if not chosen:
+            sys.exit("test-matrix: this part of the machines is empty")
     # A run of only the machines with a disk needs one kernel and no Arm tool.
     # `usbfat`'s have a kernel of their own and need nothing else.
     usb = any(m.get("usbfat") for m in chosen)
