@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+use user::mapping::Addr;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -29,7 +30,7 @@ fn wide(budget: u64) -> (u64, u64) {
     let page = allocate_from(budget, 1).expect("a page");
     for k in 0..20 {
         let at = 0x4000_0000_0000 + (k + 8) * GIB;
-        map_into(child, page, at, abi::access::READ_ONLY).expect("map into the domain");
+        map_into(child, page, Addr::fixed(at as usize), abi::access::READ_ONLY).expect("map into the domain");
     }
     (child, page)
 }
@@ -78,7 +79,7 @@ fn many_mappings() {
     let mut mapped = 0u64;
     let edge = loop {
         let at = 0x4000_0000_0000 + GIB + mapped * PAGE;
-        match map_into(child, page, at, abi::access::READ_ONLY) {
+        match map_into(child, page, Addr::fixed(at as usize), abi::access::READ_ONLY) {
             Ok(()) => mapped += 1,
             Err(error) => break error,
         }
@@ -96,7 +97,7 @@ fn many_mappings() {
     let through = derive(page, abi::rights::ALL, 0).expect("derive");
     let base = 0x4000_0000_0000 + 40 * GIB;
     for k in 0..300 {
-        map(through, (base + k * PAGE) as usize).expect("map");
+        map(through, Addr::fixed((base + k * PAGE) as usize)).expect("map");
     }
     // One page, 300 times.
     // SAFETY: both addresses were mapped just above, writable, to one page
@@ -108,7 +109,7 @@ fn many_mappings() {
     delete(through).expect("delete");
     // Every place is free again, and the page is still ours.
     for k in [0, 150, 299] {
-        map(page, (base + k * PAGE) as usize).expect("map where it was");
+        map(page, Addr::fixed((base + k * PAGE) as usize)).expect("map where it was");
     }
     // SAFETY: mapped just above; the page is as it was left.
     assert_eq!(unsafe { (base as *const u64).read_volatile() }, 0x6e61_6372_65);

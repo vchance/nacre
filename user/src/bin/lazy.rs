@@ -21,7 +21,7 @@ const PATIENCE_NS: u64 = 10_000_000_000;
 fn run_code() {
     // SAFETY: `root` maps the mailbox before this program starts, and both
     // use it only atomically.
-    let mail = unsafe { &*(MAILBOX as *const [AtomicU64; 3]) };
+    let mail = unsafe { &*(MAILBOX.here() as *const [AtomicU64; 3]) };
     let mut taken = 0;
     let mut since = clock();
     let mut spins = 0u32;
@@ -61,7 +61,7 @@ fn main(argument: usize) {
     if argument as u64 == RUN_CODE {
         return run_code();
     }
-    let page = PAGE_AT as *mut u64;
+    let page = PAGE_AT.here() as *mut u64;
     // SAFETY: nothing of this program's is mapped there: the write faults, and
     // runs again only when its parent has mapped writable memory there, which
     // nothing else refers to.
@@ -70,7 +70,7 @@ fn main(argument: usize) {
         core::ptr::read_volatile(page)
     };
     println!("lazy: the page is here, and holds {value}");
-    let demand = user::link::lazy::REGION_AT as *mut u64;
+    let demand = user::link::lazy::REGION_AT.here() as *mut u64;
     // SAFETY: the parent reserves this page before retrying PAGE_AT.
     // The pager supplies a private writable frame on the first store.
     let value = unsafe {

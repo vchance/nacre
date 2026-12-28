@@ -10,6 +10,7 @@
 //! stick whose flush fails shows at the first flush, and a disk of
 //! [`PULL_BLOCKS`] blocks is written without pause until it is pulled.
 
+use user::mapping::Spot;
 use nacre_blk::{answer, info_flag, op, WRITER_BADGE};
 use user::{allocate, call, clock, map, println, revoke, Error, Message};
 
@@ -26,7 +27,7 @@ const ROUNDS: u64 = 200;
 const SIGNATURE_SECTOR: u64 = 12600;
 const SIGNATURE: &[u8] = b"NACRE usbwrite: this test stick may be overwritten";
 /// A buffer that is taken away under a write.
-const LOST_AT: usize = 0x4000_e800_0000;
+const LOST_AT: Spot = Spot::new(0xe800_0000, 16 << 20);
 
 /// What write `tag` puts over the pattern.
 fn mask(tag: u32) -> u32 {
@@ -105,7 +106,7 @@ struct Both<'a> {
 impl Both<'_> {
     /// One `WRITE` of `count` blocks from `block`, as write `tag`.
     fn write(&self, block: u64, count: u64, tag: u32) -> Result<(), &'static str> {
-        fill(LARGE_AT, block, count, self.size, tag);
+        fill(LARGE_AT.here(), block, count, self.size, tag);
         let label = ask(self.writer, op::WRITE, [block, count, 0, 0]);
         if label != answer::OK {
             println!("root: usbwrite: a write at block {block} was answered {label}");
@@ -115,13 +116,13 @@ impl Both<'_> {
 
     /// The writer reads them back.
     fn holds_write(&self, block: u64, count: u64, tag: u32) -> bool {
-        ask(self.writer, op::READ, [block, count, 0, 0]) == answer::OK && wrote(LARGE_AT, block, count, self.size, tag)
+        ask(self.writer, op::READ, [block, count, 0, 0]) == answer::OK && wrote(LARGE_AT.here(), block, count, self.size, tag)
     }
 
     /// The other client reads `count` blocks the writes left alone.
     fn untouched(&self, block: u64, count: u64) -> bool {
         ask(self.other, op::READ, [block, count, 0, 0]) == answer::OK
-            && holds(FIRST_AT, block, (count * self.size) as usize, self.size)
+            && holds(FIRST_AT.here(), block, (count * self.size) as usize, self.size)
     }
 
     fn all(&self) -> Result<(), &'static str> {
@@ -140,9 +141,9 @@ impl Both<'_> {
         // command.
         let extents = [(4096, 7000, 3, 7), (16384, 9000, 200, 8), (16384 + 200 * size, blocks - 5, 3, 9)];
         for (offset, block, count, tag) in extents {
-            fill(LARGE_AT + offset as usize, block, count, size, tag);
+            fill(LARGE_AT.here() + offset as usize, block, count, size, tag);
         }
-        list(LARGE_AT, &extents.map(|(offset, block, count, _)| (offset, block, count)));
+        list(LARGE_AT.here(), &extents.map(|(offset, block, count, _)| (offset, block, count)));
         expect(ask(writer, op::WRITEV, [3, 0, 0, 0]) == answer::OK, "a vectored write")?;
         expect(ask(writer, op::FLUSH, [0; 4]) == answer::OK, "a FLUSH after the writes")?;
         println!("root: usbwrite: a vectored write and a flush are done");
@@ -155,43 +156,43 @@ impl Both<'_> {
             expect(self.holds_write(block, count, tag), "a vectored write read back")?;
         }
         expect(
-            ask(other, op::READ, [9000, 100, 0, 0]) == answer::OK && wrote(FIRST_AT, 9000, 100, size, 8),
+            ask(other, op::READ, [9000, 100, 0, 0]) == answer::OK && wrote(FIRST_AT.here(), 9000, 100, size, 8),
             "the other client does not read what was written",
         )?;
         expect(self.untouched(299, 1) && self.untouched(308, 4) && self.untouched(6096, 8), "a neighbour changed")?;
         println!("root: usbwrite: what was written is read back, its neighbours are what they were");
 
-        fill(LARGE_AT, blocks - 1, 2, size, 90);
+        fill(LARGE_AT.here(), blocks - 1, 2, size, 90);
         expect(ask(writer, op::WRITE, [blocks - 1, 2, 0, 0]) == answer::INVALID, "a write past the end")?;
         expect(ask(writer, op::WRITE, [blocks, 1, 0, 0]) == answer::INVALID, "a write after the end")?;
-        fill(LARGE_AT + 4096, 12000, 1, size, 90);
-        list(LARGE_AT, &[(4096, 12000, 1), (8192, blocks - 1, 2)]);
+        fill(LARGE_AT.here() + 4096, 12000, 1, size, 90);
+        list(LARGE_AT.here(), &[(4096, 12000, 1), (8192, blocks - 1, 2)]);
         expect(ask(writer, op::WRITEV, [2, 0, 0, 0]) == answer::BAD_LIST, "a vectored write past the end")?;
         println!("root: usbwrite: writes past the end are refused whole");
 
         let seen = flags(writer)?;
         expect(seen == info_flag::FLUSH, "INFO of the client that may write")?;
         expect(flags(other)? == REFUSED, "INFO of the client that may not")?;
-        refused(other, FIRST_AT, 12000, size)?;
+        refused(other, FIRST_AT.here(), 12000, size)?;
         expect(self.untouched(12000, 8), "a refused write is on the disk")?;
         println!("root: usbwrite: a second client is refused for WRITE, WRITEV, FLUSH and DERIVE, and INFO says so");
 
         // As the report saver narrows its session to its partition.
         expect(ask(writer, op::DERIVE, [13000, 16, 1, 0]) == answer::OK, "DERIVE with write")?;
-        fill(LARGE_AT, 13016, 1, size, 90);
+        fill(LARGE_AT.here(), 13016, 1, size, 90);
         expect(ask(writer, op::WRITE, [13016, 1, 0, 0]) != answer::OK, "a write outside the narrowed range")?;
         self.write(13000, 2, 10)?;
         expect(ask(writer, op::DERIVE, [13000, 16, 0, 0]) == answer::OK, "DERIVE without write")?;
-        fill(LARGE_AT, 13004, 1, size, 90);
+        fill(LARGE_AT.here(), 13004, 1, size, 90);
         expect(ask(writer, op::WRITE, [13004, 1, 0, 0]) == answer::READ_ONLY, "a write in a read range")?;
         println!("root: usbwrite: a narrowed session writes only inside its range");
 
         // The buffer goes before the driver copies from it.
         let lost = allocate(CLIENT_PAGES).map_err(|_| "no buffer")?;
-        map(lost, LOST_AT).map_err(|_| "the buffer could not be mapped")?;
+        map(lost, LOST_AT.at()).map_err(|_| "the buffer could not be mapped")?;
         expect(open(writer, CLIENT_PAGES as u64, lost) == answer::OK, "OPEN with another buffer")?;
         let count = (CLIENT_PAGES * 4096) as u64 / size;
-        fill(LOST_AT, 14000, count, size, 90);
+        fill(LOST_AT.here(), 14000, count, size, 90);
         revoke(lost).map_err(|_| "could not take the buffer back")?;
         expect(ask(writer, op::WRITE, [14000, count, 0, 0]) == answer::GONE, "a write from a buffer that is gone")?;
         user::delete(lost).map_err(|_| "could not delete")?;
@@ -202,7 +203,7 @@ impl Both<'_> {
     /// Writes 2 MiB and flushes, round after round, until the stick is pulled.
     fn until_pulled(&self) -> Result<(), &'static str> {
         for round in 1..=ROUNDS {
-            fill(LARGE_AT, PULL_FIRST, PULL_COUNT, self.size, 100 + round as u32);
+            fill(LARGE_AT.here(), PULL_FIRST, PULL_COUNT, self.size, 100 + round as u32);
             let wrote = ask(self.writer, op::WRITE, [PULL_FIRST, PULL_COUNT, 0, 0]);
             let (what, label) = match wrote {
                 answer::OK => ("a flush", ask(self.writer, op::FLUSH, [0; 4])),
@@ -236,15 +237,15 @@ pub(super) fn run(running: &Running, big: u64) -> Result<(), &'static str> {
     )?;
     let signed = SIGNATURE.iter().enumerate().all(|(i, &byte)| {
         // SAFETY: the block just read into this program's own buffer.
-        unsafe { ((LARGE_AT + i) as *const u8).read_volatile() == byte }
+        unsafe { ((LARGE_AT.here() + i) as *const u8).read_volatile() == byte }
     });
     if !signed {
         println!("root: usbwrite: the stick has no test signature: nothing is written");
         return Ok(());
     }
     if flags(writer)? & REFUSED == REFUSED {
-        refused(writer, LARGE_AT, 300, size)?;
-        refused(other, FIRST_AT, 300, size)?;
+        refused(writer, LARGE_AT.here(), 300, size)?;
+        refused(other, FIRST_AT.here(), 300, size)?;
         expect(both.untouched(300, 8), "a refused write is on the disk")?;
         println!("root: usbwrite: the stick is write protected: every write and flush is refused");
         return Ok(());

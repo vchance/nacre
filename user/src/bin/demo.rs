@@ -27,10 +27,11 @@ fn where_it_is() {
     let stack = 0u8;
     let heap = Box::new(0u8);
     println!(
-        "demo: at code {:#x} stack {:p} heap {:p}",
+        "demo: at code {:#x} stack {:p} heap {:p} windows {:#x}",
         main as fn(usize) as usize,
         core::hint::black_box(&stack),
         core::hint::black_box(&*heap),
+        user::mapping::Spot::new(0, 1).here(),
     );
 }
 

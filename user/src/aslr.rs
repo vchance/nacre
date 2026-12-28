@@ -13,6 +13,7 @@ use loader::Limits;
 use loader::place::{self, BLOCK, Block, Place, Seed};
 use nacre_nvme::report::Sha256;
 
+use crate::mapping::{self, Base};
 use crate::println;
 
 const PAGE: usize = 4096;
@@ -60,6 +61,7 @@ pub unsafe fn adopt(stack: *mut u8) {
     }
     STACK_TOP.store((stack as usize).next_multiple_of(PAGE) as u64, Relaxed);
     crate::heap::set_base(block.heap as usize);
+    mapping::set_base(Base::new(block.windows));
     if let Some(seed) = block.seed {
         keep(&seed);
     }
@@ -106,8 +108,10 @@ pub fn root(words: &[u64], seeded: bool) {
         bytes.copy_from_slice(&word.to_le_bytes());
     }
     // Not the boot seed itself, which is for whatever this program keys next.
-    let (_, mut own) = place::derive(&seed, 0, hash);
+    let (random, mut own) = place::derive(&seed, 0, hash);
     keep(&own);
+    // Its windows are random too; its image, stack and heap are as linked.
+    mapping::set_base(Base::new(place::windows(random[3], &Limits::NACRE)));
     wipe(&mut seed);
     wipe(&mut own);
 }
@@ -134,6 +138,7 @@ pub(crate) fn child(starts_programs: bool, span: (u64, u64), stack_pages: u64, n
     let place = place::place(random, &Limits::NACRE, span, stack_pages)?;
     let block = Block {
         heap: place.heap,
+        windows: place.windows,
         seed: starts_programs.then_some(given),
     };
     *note = block.bytes();

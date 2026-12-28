@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""No address a program names by number lies where programs are placed at
-random (docs/design-aslr.md): there it would be found taken, in one boot of
-many, by the program's own image, stack or heap.
+"""No program names an address it maps at (docs/design-aslr.md).
 
-It reads every Rust file under user/src: each `const` whose value is in program
-memory, and each other line with such a number in it, with any arithmetic on
-it. The ranges are read from loader/src/place.rs.
+What holds that is the type: `map`, `map_into`, `map_with_notice` and
+`pager::create` take a `mapping::Addr`, which is made by a `Spot`, an offset
+from a base drawn at random for each program, or by `Addr::fixed`, which says
+it is none. This script keeps the second to the files listed here.
+
+It also reads every Rust file under user/src for numbers in program memory,
+for pointers made from them without mapping. That part is a net with holes: it
+knows hexadecimal numbers and `1 << 46` written out, in a `const` of `u64` or
+`usize` or in a line of code, and no address worked out any other way (a shift
+of a smaller number, a decimal, `user_base +`, a `static` or `let` built from
+parts). `NOWHERE` addresses may be there, below every random place.
 
 Usage: check-addresses.py [--self-test]
 """
@@ -16,25 +22,30 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 USER_BASE, USER_END = 0x4000_0000_0000, 0x4000_0000_0000 + (1 << 39)
 COMMON = {"GIB": 1 << 30, "MIB": 1 << 20, "KIB": 1 << 10, "PAGE": 4096}
-# The only ones that may be in the ranges, or that cannot be worked out, each
-# with why: (file, what the line holds).
+# The only ones beside `NOWHERE`, each with why: (file, what the line holds).
 ALLOWED = [
     # Where the heap of a program that is not placed starts.
     ("heap.rs", "const BASE: usize = 0x4040_0000_0000;"),
-    # A loop to the 27th GiB.
+    # Maps into a domain of no program, up to the kernel's limits of tables.
     ("bin/heap.rs", "let at = 0x4000_0000_0000 + (k + 8) * GIB;"),
     ("bin/heap.rs", "let at = 0x4000_0000_0000 + GIB + mapped * PAGE;"),
-    # 40 GiB.
     ("bin/heap.rs", "let base = 0x4000_0000_0000 + 40 * GIB;"),
     # Addresses a fuzzer hands the kernel to have refused, or not, anywhere.
     ("bin/fuzzer.rs", "const USER_BASE: u64 = 0x4000_0000_0000;"),
 ]
+# Who may say `Addr::fixed`, and why.
+FIXED = {
+    "mapping.rs": "where it is defined",
+    "spawn.rs": "what the loader worked out, and the window rounded to a table",
+    "heap.rs": "the heap goes on from where it got to",
+    "bin/heap.rs": "tests of the kernel's limits, at addresses of their own choosing",
+}
 NUMBER = r"0x[0-9a-fA-F_]+|\b1(?:u64|usize)?\s*<<\s*46\b"
 CONST = re.compile(r"\bconst\s+(\w+)\s*:\s*(?:u64|usize)\s*=\s*([^;]+);")
 
 
-def ranges():
-    """From where an image may be to where a heap may end, from `USER_BASE`."""
+def lowest_placed():
+    """The lowest address anything is put at by random, from loader/src/place.rs."""
     with open(os.path.join(ROOT, "loader", "src", "place.rs")) as f:
         text = f.read()
 
@@ -42,9 +53,7 @@ def ranges():
         found = re.search(rf"const {name}[^=]*=\s*([^;]+);", text).group(1)
         return eval(found, {"__builtins__": {}}, COMMON)
 
-    low = min(value("IMAGES")[0], value("STACKS")[0], value("HEAPS")[0])
-    high = max(value("IMAGES")[1], value("STACKS")[1], value("HEAPS")[1] + value("HEAP_MOST"))
-    return USER_BASE + low, USER_BASE + high
+    return USER_BASE + min(value(name)[0] for name in ("IMAGES", "STACKS", "HEAPS", "WINDOWS"))
 
 
 def work_out(expression, names):
@@ -58,8 +67,9 @@ def work_out(expression, names):
         return None
 
 
-def problems_of(name, text, low, high):
-    """What is wrong in the file `name` of user/src."""
+def problems_of(name, text, low):
+    """What is wrong in the file `name` of user/src; `low` is the lowest
+    address anything is placed at."""
     lines = [re.sub(r"//.*", "", line).strip() for line in text.split("\n")]
     constants = dict(CONST.findall("\n".join(lines)))
     names = dict(COMMON)
@@ -74,47 +84,44 @@ def problems_of(name, text, low, high):
         if any(name == file and held == line for file, held in ALLOWED):
             continue
         constant = CONST.search(line)
-        literals = [work_out(x, {}) for x in re.findall(NUMBER, line)]
-        if constant:
-            value = names.get(constant.group(1))
-            if value is None and any(USER_BASE <= x < USER_END for x in literals):
-                found.append(f"{name}:{number}: cannot work out: {line}")
-            elif value is not None and low <= value < high:
-                found.append(f"{name}:{number}: {value:#x} is where programs are placed: {line}")
-        elif any(USER_BASE <= x < USER_END for x in literals):
-            # A number in a line of code: alone it is what it says; with
-            # arithmetic the whole of it must be said as a constant.
-            if re.search(rf"(?:{NUMBER})\s*(?:\+|-|\||<<)|(?:\+|\|)\s*(?:{NUMBER})", line):
-                found.append(f"{name}:{number}: make this a constant: {line}")
-            elif any(low <= x < high for x in literals):
-                found.append(f"{name}:{number}: where programs are placed: {line}")
+        if "Addr::fixed" in line and name not in FIXED:
+            found.append(f"{name}:{number}: an address that is no `Spot`, in a file not listed for it: {line}")
+        numbers = (work_out(x.rstrip("_"), {}) for x in re.findall(NUMBER, line))
+        inside = any(x is not None and USER_BASE <= x < USER_END for x in numbers)
+        value = names.get(constant.group(1)) if constant else None
+        if constant and "NOWHERE" in constant.group(1):
+            if value is None or not USER_BASE <= value < low:
+                found.append(f"{name}:{number}: not below every random place: {line}")
+        elif inside or (value is not None and USER_BASE <= value < USER_END):
+            found.append(f"{name}:{number}: a fixed address; make it a `mapping::Spot`: {line}")
     return found
 
 
 def self_test():
-    low, high = ranges()
-    assert (low, high) == (USER_BASE + (64 << 30), USER_BASE + (384 << 30)), (hex(low), hex(high))
+    low = lowest_placed()
+    assert low == USER_BASE + (64 << 30), hex(low)
     bad = [
+        "const AT: usize = 0x4000_b000_0000;",
         "const AT: usize = 0x4000_0000_0000 + 128 * GIB;",
-        "const STACK: usize = 0x4000_0000_0000 + 100 * GIB;",
-        "const A: u64 = 0x4020_0000_0000;",
         "const B: usize = (1 << 46) + 200 * GIB;",
         "const BASE: usize = 0x4000_0000_0000;\nconst C: usize = BASE + 64 * GIB;",
         "const D: usize = 0x4000_0000_0000 + LATER * GIB;",
-        "map(memory, 0x4018_0000_0000)?;",
+        "const NOWHERE: usize = 0x4018_0000_0000;",
+        "map(memory, 0x4000_b000_0000)?;",
         "map(memory, 0x4000_0000_0000 + 80 * GIB)?;",
+        "let at = 0x4000_0000_0000_usize;",
+        "map(memory, Addr::fixed(where_from))?;",
     ]
     for line in bad:
-        assert problems_of("x.rs", line, low, high), line
+        assert problems_of("x.rs", line, low), line
     good = [
-        "const AT: usize = 0x4000_0000_0000 + 384 * GIB;",
-        "const STACK: usize = 0x4000_0000_0000 + 50 * GIB;",
+        "const AT: Spot = Spot::new(0xb000_0000);",
         "const NOWHERE: usize = 0x4000_dead_0000;",
-        "map(memory, 0x4000_b000_0000)?; // and not at 0x4020_0000_0000",
+        "map(memory, AT.at())?; // and not at 0x4020_0000_0000",
         "const MAGIC: u64 = 0x6e61_6372_6500_0000;",
     ]
     for line in good:
-        assert not problems_of("x.rs", line, low, high), line
+        assert not problems_of("x.rs", line, low), line
     print("check-addresses: self-test passed")
 
 
@@ -122,7 +129,7 @@ def main():
     if "--self-test" in sys.argv:
         self_test()
         return 0
-    low, high = ranges()
+    low = lowest_placed()
     found, used = [], set()
     source = os.path.join(ROOT, "user", "src")
     for folder, _, files in os.walk(source):
@@ -133,13 +140,13 @@ def main():
             name = os.path.relpath(path, source).replace(os.sep, "/")
             with open(path) as f:
                 text = f.read()
-            found += problems_of(name, text, low, high)
+            found += problems_of(name, text, low)
             used |= {(name, line.split("//")[0].strip()) for line in text.split("\n")}
     found += [f"{file}: allowed, and not there: {line}" for file, line in ALLOWED if (file, line) not in used]
     for problem in found:
         print(problem)
     if not found:
-        print(f"check-addresses: no address in user/src from {low:#x} to {high:#x}")
+        print("check-addresses: no program in user/src names an address it maps at")
     return 1 if found else 0
 
 

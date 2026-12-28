@@ -1,6 +1,7 @@
 //! Region calls and pager messages (docs/pager.md, M1). Check
 //! `version().features & abi::feature::REGIONS` before using them.
 
+use crate::mapping::Addr;
 use crate::{Error, Message, check, slots, syscall, syscall8};
 use abi::{call, fault};
 
@@ -8,7 +9,7 @@ use abi::{call, fault};
 /// The deadline is a duration in nanoseconds, or `abi::NEVER`.
 pub fn create(
     domain: u64,
-    address: u64,
+    address: Addr,
     pages: u64,
     ceiling: u64,
     deadline: u64,
@@ -16,7 +17,7 @@ pub fn create(
     // OCCUPIED can mean an overlapping address range. Retrying through
     // slots::placed would consume every free slot for the same overlap.
     let destination = slots::take()?;
-    let args = [domain, address, pages, ceiling, deadline, destination, 0, 0];
+    let args = [domain, address.get() as u64, pages, ceiling, deadline, destination, 0, 0];
     if let Err(error) = check(syscall8(call::REGION_CREATE, args)[0]) {
         slots::release(destination);
         return Err(error);

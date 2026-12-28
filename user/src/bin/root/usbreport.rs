@@ -3,6 +3,7 @@
 //! only session on it, and root sends reports through `REPORT`. A second copy
 //! of the root program is a sender that ends half way through one.
 
+use user::mapping::Spot;
 use nacre_blk::driver;
 use nacre_report::{op, send, Status, SUPERVISOR_BADGE};
 use user::boot::Boot;
@@ -92,10 +93,10 @@ pub fn run(boot: &Boot) -> Result<(), &'static str> {
 
     let pages = (LINES * 40).div_ceil(4096);
     let memory = user::allocate(pages).map_err(|_| "could not allocate the report")?;
-    user::map(memory, TEXT_AT).map_err(|_| "could not map the report")?;
+    user::map(memory, TEXT_AT.at()).map_err(|_| "could not map the report")?;
     // SAFETY: `pages` pages were just mapped writable at `TEXT_AT`, and only
     // this thread uses them.
-    let text = unsafe { core::slice::from_raw_parts_mut(TEXT_AT as *mut u8, LINES * 40) };
+    let text = unsafe { core::slice::from_raw_parts_mut(TEXT_AT.here() as *mut u8, LINES * 40) };
     for (n, out) in text.chunks_mut(40).enumerate() {
         out.copy_from_slice(&line(n));
     }
@@ -110,4 +111,4 @@ pub fn run(boot: &Boot) -> Result<(), &'static str> {
 }
 
 /// Where the report's text is made.
-const TEXT_AT: usize = 0x4000_b000_0000;
+const TEXT_AT: Spot = Spot::new(0xb000_0000, 16 << 20);
