@@ -10,7 +10,7 @@
 //! stick whose flush fails shows at the first flush, and a disk of
 //! [`PULL_BLOCKS`] blocks is written without pause until it is pulled.
 
-use user::mapping::Spot;
+use crate::spots::LOST_AT as LOST_AT;
 use nacre_blk::{answer, info_flag, op, WRITER_BADGE};
 use user::{allocate, call, clock, map, println, revoke, Error, Message};
 
@@ -26,8 +26,6 @@ const ROUNDS: u64 = 200;
 /// it says there. Nothing else reads or writes the sector.
 const SIGNATURE_SECTOR: u64 = 12600;
 const SIGNATURE: &[u8] = b"NACRE usbwrite: this test stick may be overwritten";
-/// A buffer that is taken away under a write.
-const LOST_AT: Spot = Spot::new(0xe800_0000, 16 << 20);
 
 /// What write `tag` puts over the pattern.
 fn mask(tag: u32) -> u32 {
@@ -189,7 +187,7 @@ impl Both<'_> {
 
         // The buffer goes before the driver copies from it.
         let lost = allocate(CLIENT_PAGES).map_err(|_| "no buffer")?;
-        map(lost, LOST_AT.at()).map_err(|_| "the buffer could not be mapped")?;
+        map(lost, LOST_AT.at(CLIENT_PAGES * 4096)).map_err(|_| "the buffer could not be mapped")?;
         expect(open(writer, CLIENT_PAGES as u64, lost) == answer::OK, "OPEN with another buffer")?;
         let count = (CLIENT_PAGES * 4096) as u64 / size;
         fill(LOST_AT.here(), 14000, count, size, 90);

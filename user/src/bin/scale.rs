@@ -94,9 +94,9 @@ const LEAF_PAGES: usize = 96;
 
 const PAGE: usize = 4096;
 /// Where things are mapped, one region a thread.
-const IMAGE_AT: Spot = Spot::new(0x1_0000_0000, 4 << 30);
-const STACKS: Spot = Spot::new(0x2_0000_0000, 4 << 30);
-const WINDOWS: Spot = Spot::new(0x3_0000_0000, 4 << 30);
+const IMAGE_AT: Spot = user::spot!(0x1_0000_0000, 4 << 30);
+const STACKS: Spot = user::spot!(0x2_0000_0000, 4 << 30);
+const WINDOWS: Spot = user::spot!(0x3_0000_0000, 4 << 30);
 const SPACING: usize = 0x10_0000;
 const STACK_PAGES: usize = 8;
 
@@ -161,7 +161,7 @@ fn start_thread(
 /// slot of the table: the top of stack `n` is at `n + 1` stacks from the start.
 fn stacks(count: usize) -> Result<impl Fn(usize) -> usize, Error> {
     let memory = allocate(count * STACK_PAGES)?;
-    map(memory, STACKS.at())?;
+    map(memory, STACKS.at(count * STACK_PAGES * PAGE))?;
     Ok(|n| STACKS.here() + (n + 1) * STACK_PAGES * PAGE)
 }
 
@@ -199,7 +199,7 @@ extern "C" fn server(slots: usize) -> ! {
 
 /// The image, mapped, for a worker that starts programs from it.
 fn image(length: usize) -> Result<&'static [u8], Error> {
-    map(IMAGE, IMAGE_AT.at())?;
+    map(IMAGE, IMAGE_AT.at(length))?;
     // SAFETY: the object holds this program's image, of this length, and was
     // just mapped readable at `IMAGE_AT`, where it stays.
     Ok(unsafe { core::slice::from_raw_parts(IMAGE_AT.here() as *const u8, length) })
@@ -243,7 +243,7 @@ impl Task {
         Ok(Task {
             case,
             object,
-            at: WINDOWS.at() + n * SPACING,
+            at: WINDOWS.part(n * SPACING, PAGE),
             image,
         })
     }
@@ -595,4 +595,8 @@ fn parent(length: usize) -> Result<(), Error> {
     Ok(())
 }
 
-const _: () = assert!(user::mapping::apart(&[IMAGE_AT, STACKS, WINDOWS]));
+const _: () = assert!(user::mapping::apart(&[
+    &[IMAGE_AT, STACKS, WINDOWS],
+    bench::SPOTS,
+    user::spawn::SPOTS,
+]));

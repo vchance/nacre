@@ -31,9 +31,9 @@ use user::{
 };
 
 /// The block session's buffer.
-const AT: Spot = Spot::new(0xb000_0000, PAGES * 4096);
+const AT: Spot = user::spot!(0xb000_0000, PAGES * 4096);
 /// The caller's buffer.
-const CALLER: Spot = Spot::new(0xb800_0000, 64 << 20);
+const CALLER: Spot = user::spot!(0xb800_0000, 64 << 20);
 /// The block session's buffer: one transfer of the FAT code.
 const PAGES: usize = MAX_TRANSFER / 4096;
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
@@ -111,7 +111,7 @@ impl Theirs {
     /// Maps the memory in `slot`, if it is 16 pages of memory; else the
     /// capability is given up.
     fn map(slot: u64) -> Option<Theirs> {
-        if map(slot, CALLER.at()).is_err() {
+        if map(slot, CALLER.at(BUFFER)).is_err() {
             let _ = delete(slot);
             return None;
         }
@@ -211,7 +211,7 @@ fn ask(slot: u64, what: &str) {
 fn run() -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "could not arm the guarded copies")?;
     let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
-    map(buffer, AT.at()).map_err(|_| "could not map the buffer")?;
+    map(buffer, AT.at(PAGES * 4096)).map_err(|_| "could not map the buffer")?;
     let buffer = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
     let disk = RefCell::new(Disk::new(Driver { buffer, late: false })?);
     // The time it started at: no earlier one of this boot had it.
@@ -263,4 +263,7 @@ fn run() -> Result<(), &'static str> {
     }
 }
 
-const _: () = assert!(user::mapping::apart(&[AT, CALLER]));
+const _: () = assert!(user::mapping::apart(&[
+    &[AT, CALLER],
+    user::stick::SPOTS,
+]));

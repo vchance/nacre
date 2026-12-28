@@ -31,7 +31,8 @@ mod port {
     use user::mapping::Spot;
     use user::{Error, delete, map};
 
-    const AT: Spot = Spot::new(0x2000_0000, 4096);
+    const AT: Spot = user::spot!(0x2000_0000, 4096);
+    pub(super) const SPOTS: &[Spot] = &[AT];
     const DR: usize = 0x00;
     const IMSC: usize = 0x38;
     const ICR: usize = 0x44;
@@ -55,7 +56,7 @@ mod port {
         for (base, line) in PORTS {
             match super::device_memory(control, base, 1) {
                 Ok(memory) => {
-                    map(memory, AT.at())?;
+                    map(memory, AT.at(4096))?;
                     write(IMSC, 0);
                     return Ok((memory, line));
                 }
@@ -174,9 +175,10 @@ mod dma {
     };
 
     /// Where its registers and the page it transfers are mapped.
-    const REGISTERS: Spot = Spot::new(0x3000_0000, 1 << 20);
-    const PAGE_AT: Spot = Spot::new(0x3800_0000, BYTES);
-    const COPY_AT: Spot = PAGE_AT.after(BYTES);
+    const REGISTERS: Spot = user::spot!(0x3000_0000, 1 << 20);
+    const PAGE_AT: Spot = user::spot!(0x3800_0000, BYTES);
+    const COPY_AT: Spot = PAGE_AT.after::<BYTES>();
+    pub(super) const SPOTS: &[Spot] = &[REGISTERS, PAGE_AT, COPY_AT];
     /// The window's address in the device's space, and one outside it: both
     /// below the 256 MiB the device can address.
     const WINDOW: u64 = 0x10_0000;
@@ -286,12 +288,12 @@ mod dma {
             .ok_or(Error::Invalid)?
             .bar;
         let registers = device_memory(control, base, pages)?;
-        map(registers, REGISTERS.at())?;
+        map(registers, REGISTERS.at(pages * 4096))?;
         if read(0) != 0x0100_00ed {
             println!("dma: WRONG, the device does not answer as edu does");
         }
         let memory = allocate(1)?;
-        map(memory, PAGE_AT.at())?;
+        map(memory, PAGE_AT.at(BYTES))?;
 
         if mark & quality::TRUSTED != 0 {
             println!("dma: test device handed out TRUSTED: no IOMMU confines it");
@@ -338,7 +340,7 @@ mod dma {
         // A read of the first is copied onto the second; a write to the first
         // is refused and the page keeps what the processor stored.
         let copy = allocate(1)?;
-        map(copy, COPY_AT.at())?;
+        map(copy, COPY_AT.at(BYTES))?;
         dma_unmap(space, WINDOW)?;
         dma_map(space, memory, WINDOW, false)?;
         dma_map(space, copy, COPY_WINDOW, true)?;
@@ -796,3 +798,10 @@ fn run() -> Result<(), Error> {
     println!("serial: WRONG, the port could still be reached");
     Ok(())
 }
+
+const _: () = assert!(user::mapping::apart(&[
+    #[cfg(target_arch = "aarch64")]
+    port::SPOTS,
+    #[cfg(target_arch = "x86_64")]
+    dma::SPOTS,
+]));

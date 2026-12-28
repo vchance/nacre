@@ -36,9 +36,10 @@ const PAGES: usize = 16;
 const BLOCKS: u64 = (PAGES * 4096 / LOGICAL) as u64;
 /// Where the disk's memory, the bounce buffer and the clients' buffers are
 /// mapped.
-const DISK_AT: Spot = Spot::new(0x5800_0000, 16 << 20);
-const BOUNCE_AT: Spot = Spot::new(0x5900_0000, 16 << 20);
-const CLIENT_AT: Spot = Spot::new(0xc000_0000, 16 << 20);
+const DISK_AT: Spot = user::spot!(0x5a00_0000, 16 << 20);
+const BOUNCE_AT: Spot = user::spot!(0x5b00_0000, 16 << 20);
+const CLIENT_AT: Spot = user::spot!(0xc100_0000, 16 << 20);
+pub(super) const SPOTS: &[Spot] = &[DISK_AT, BOUNCE_AT, CLIENT_AT];
 
 struct Ram {
     mortal: bool,
@@ -145,9 +146,9 @@ pub fn run(argument: usize, clients: u64) {
 
 fn serve(read_only: bool, mortal: bool, clients: u64) -> Result<Ended, &'static str> {
     let memory = allocate(PAGES).map_err(|_| "no memory for the disk")?;
-    map(memory, DISK_AT.at()).map_err(|_| "the disk could not be mapped")?;
+    map(memory, DISK_AT.at(PAGES * 4096)).map_err(|_| "the disk could not be mapped")?;
     let bounce = allocate(MOST / 4096).map_err(|_| "no bounce buffer")?;
-    map(bounce, BOUNCE_AT.at()).map_err(|_| "the bounce buffer could not be mapped")?;
+    map(bounce, BOUNCE_AT.at(MOST)).map_err(|_| "the bounce buffer could not be mapped")?;
     let root = range_create(BUDGET, 0, BLOCKS, u64::from(!read_only)).map_err(|_| "no range")?;
     let origin = range_info(root).map_err(|_| "the range could not be read")?.origin;
     let info = Info {
@@ -165,7 +166,5 @@ fn serve(read_only: bool, mortal: bool, clients: u64) -> Result<Ended, &'static 
         identity: [0; ID_BYTES],
     };
     let roots = Roots { read: Root { slot: root, origin, start: 0, blocks: BLOCKS }, write: None };
-    serve_copying(&mut Ram { mortal, leaves: Cell::new(None) }, clients, CLIENT_AT.at(), info, roots)
+    serve_copying(&mut Ram { mortal, leaves: Cell::new(None) }, clients, CLIENT_AT, info, roots)
 }
-
-const _: () = assert!(user::mapping::apart(&[DISK_AT, BOUNCE_AT, CLIENT_AT]));

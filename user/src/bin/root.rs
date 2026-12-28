@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 
-use user::mapping::Spot;
+use crate::spots::{SEED_AT, WRITE_CODE_AT, WRITE_MAILBOX_AT};
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -463,8 +463,6 @@ fn serial(boot: &Boot) -> Result<(), &'static str> {
     delete(child).map_err(|_| "could not delete")
 }
 
-/// Where the boot seed is mapped while it is read.
-const SEED_AT: Spot = Spot::new(0xa000_0000, 4096);
 
 /// Takes the boot seed (docs/entropy-and-time.md): 32 bytes from the kernel's
 /// generator and their quality, in a page of this program's alone, which it
@@ -473,7 +471,7 @@ const SEED_AT: Spot = Spot::new(0xa000_0000, 4096);
 fn boot_seed() -> Result<(), &'static str> {
     // At the default base: there is nothing random yet, and the page is given
     // up before the base is drawn.
-    let at = SEED_AT.in_child(user::mapping::Base::DEFAULT);
+    let at = SEED_AT.in_child(user::mapping::Base::DEFAULT, 4096);
     user::map(SEED_SLOT as u64, at).map_err(|_| "could not map the boot seed")?;
     // SAFETY: the page was just mapped, read only, and nothing writes it.
     let words = unsafe { core::slice::from_raw_parts(at.get() as *const u64, abi::boot::SEED_WORDS) };
@@ -584,15 +582,15 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
             && fault.access == abi::fault::access::WRITE;
         if ours { Ok(fault) } else { Err("not the fault expected") }
     };
-    if next()?.address != PAGE_AT.in_child(windows).get() as u64 {
+    if next()?.address != PAGE_AT.in_child(windows, 4096).get() as u64 {
         return Err("the first fault was elsewhere");
     }
     let memory = allocate(1).map_err(|_| "no memory")?;
-    map_into(child, memory, PAGE_AT.in_child(windows), abi::access::READ_WRITE)
+    map_into(child, memory, PAGE_AT.in_child(windows, 4096), abi::access::READ_WRITE)
         .map_err(|_| "could not map the page")?;
     // Reserve a distinct page while the child is stopped on PAGE_AT.
     let source = allocate(1).map_err(|_| "no pager frame")?;
-    let region = user::pager::create(child, user::link::lazy::REGION_AT.in_child(windows), 1, abi::access::READ_WRITE, PATIENCE)
+    let region = user::pager::create(child, user::link::lazy::REGION_AT.in_child(windows, 4096), 1, abi::access::READ_WRITE, PATIENCE)
         .map_err(|_| "could not reserve a region")?;
     user::pager::attach(region, [Some(source), None], faults, WHO).map_err(|_| "could not attach pager")?;
     reply(answer, &resume(0)).map_err(|_| "could not resume it")?;
@@ -621,10 +619,6 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
 
 /// The priority `lazy` runs code at, which keeps `root` off its core.
 const CODE_PRIORITY: u64 = 4;
-/// Where `root` writes the code: the frame mapped with `MAP_INTO`, the frame
-/// mapped by `REGION_MAP`, and the mailbox.
-const WRITE_CODE_AT: Spot = Spot::new(0xc000_0000, 2 * 4096);
-const WRITE_MAILBOX_AT: Spot = WRITE_CODE_AT.after(4096);
 
 /// Writes at `at` a function that returns `value`.
 fn write_code(at: usize, value: u16) {
@@ -653,13 +647,13 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
     use user::link::lazy::{AT, CODE_AT, CODE_REGION_AT, DONE, GO, MAILBOX, RUN_CODE, STOP};
 
     let mail_memory = allocate(1).map_err(|_| "code: no mailbox")?;
-    user::map(mail_memory, WRITE_MAILBOX_AT.at()).map_err(|_| "code: no mailbox")?;
+    user::map(mail_memory, WRITE_MAILBOX_AT.at(4096)).map_err(|_| "code: no mailbox")?;
     let frames = [
         allocate(1).map_err(|_| "code: no frame")?,
         allocate(1).map_err(|_| "code: no frame")?,
     ];
     for (n, &frame) in frames.iter().enumerate() {
-        user::map(frame, WRITE_CODE_AT.at() + n * 4096).map_err(|_| "code: could not map the frame")?;
+        user::map(frame, WRITE_CODE_AT.part(n * 4096, 4096)).map_err(|_| "code: could not map the frame")?;
     }
     let budget = split(BUDGET, LODGER_PAGES).map_err(|_| "code: no budget")?;
     let program = Program {
@@ -672,7 +666,7 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
     let mut ready = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
         ready = domain_ceiling(child, CODE_PRIORITY)
-            .and_then(|()| map_into(child, mail_memory, MAILBOX.in_child(user::spawn::child_base()), abi::access::READ_WRITE));
+            .and_then(|()| map_into(child, mail_memory, MAILBOX.in_child(user::spawn::child_base(), 4096), abi::access::READ_WRITE));
     })
     .map_err(|_| "code: could not start lazy")?;
     ready.map_err(|_| "code: could not set lazy up")?;
@@ -685,7 +679,7 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
         context_bind(context, started.thread).map_err(|_| "code: not bound")?;
     }
     let endpoint = create_endpoint(BUDGET).map_err(|_| "code: no endpoint")?;
-    let region = user::pager::create(child, CODE_REGION_AT.in_child(windows), 1, abi::access::READ_EXECUTE, PATIENCE)
+    let region = user::pager::create(child, CODE_REGION_AT.in_child(windows, 4096), 1, abi::access::READ_EXECUTE, PATIENCE)
         .map_err(|_| "code: could not reserve a region")?;
     user::pager::attach(region, [Some(frames[1]), None], endpoint, 1).map_err(|_| "code: could not attach")?;
 
@@ -701,7 +695,7 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
             write_code(WRITE_CODE_AT.here() + way * 4096, value);
             let through = if way == 0 {
                 let through = derive(frames[0], READ | EXECUTE, 0).map_err(|_| "code: could not derive")?;
-                map_into(child, through, CODE_AT.in_child(windows), abi::access::READ_EXECUTE)
+                map_into(child, through, CODE_AT.in_child(windows, 4096), abi::access::READ_EXECUTE)
                     .map_err(|_| "code: could not map the code")?;
                 Some(through)
             } else {
@@ -709,7 +703,7 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
                     .map_err(|_| "code: REGION_MAP failed")?;
                 None
             };
-            mail[AT].store(at.in_child(windows).get() as u64, Relaxed);
+            mail[AT].store(at.in_child(windows, 4096).get() as u64, Relaxed);
             mail[GO].store(turn, Release);
             let give_up = clock() + PATIENCE;
             let answer = loop {
@@ -1439,7 +1433,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     let mut reservation = None;
     let (test, test_budget) = start_kept_then(boot, "filetest", "files", wiring::ROLE_TEST as u64,
         &client[..1], PAGES, &mut |child| {
-            reservation = Some(user::pager::create(child, wiring::REGION_AT.in_child(user::spawn::child_base()), 1,
+            reservation = Some(user::pager::create(child, wiring::REGION_AT.in_child(user::spawn::child_base(), 4096), 1,
                 abi::access::READ_ONLY, FILES_PATIENCE).and_then(|region| {
                 domain_give(child, region, wiring::REGION, user::rights::PAGE, 0)?;
                 Ok(region)
@@ -2524,7 +2518,7 @@ fn main(argument: usize) {
             // It is ended by reading there, and the test compares what the
             // kernel says of that with this.
             if name == "consumer" {
-                println!("root: consumer's ring is at {:x}", user::RING.in_child(user::spawn::child_base()).get());
+                println!("root: consumer's ring is at {:x}", user::RING.in_child(user::spawn::child_base(), 4096).get());
             }
             // The program runs on without it.
             let _ = delete(child);
@@ -2539,4 +2533,52 @@ fn main(argument: usize) {
     // Exiting drops this program's capabilities; the children keep theirs.
 }
 
-const _: () = assert!(user::mapping::apart(&[WRITE_CODE_AT, WRITE_MAILBOX_AT]));
+/// Every address the root task and its modules map at, in one place, so that
+/// the build can tell that no two meet, whatever features it has.
+// Some are used only with a feature.
+#[allow(dead_code)]
+mod spots {
+    use user::mapping::Spot;
+
+    /// Where the boot seed is mapped while it is read.
+    pub const SEED_AT: Spot = user::spot!(0xa000_0000, 4096);
+    /// Where `root` writes the code: the frame mapped with `MAP_INTO`, the frame
+    /// mapped by `REGION_MAP`, and the mailbox.
+    pub const WRITE_CODE_AT: Spot = user::spot!(0xb400_0000, 2 * 4096);
+    pub const WRITE_MAILBOX_AT: Spot = WRITE_CODE_AT.after::<4096>();
+    /// Where the report's text is made.
+    pub const REPORT_TEXT_AT: Spot = user::spot!(0xb000_0000, 16 << 20);
+    pub const SENDER_TEXT_AT: Spot = user::spot!(0xb100_0000, 16 << 20);
+    pub const SAVE_TEXT_AT: Spot = user::spot!(0xdb00_0000, 16 << 20);
+    pub const LOOK_BUFFER_AT: Spot = user::spot!(0xd800_0000, 16 << 20);
+    /// The client's buffer, and the controller's registers for
+    /// [`usbtest::Test::Halt`].
+    pub const TEST_BUFFER_AT: Spot = user::spot!(0xd900_0000, 16 << 20);
+    pub const TEST_BAR_AT: Spot = user::spot!(0xda00_0000, 16 << 20);
+    /// The clients' buffer for the check of a stick that is served again.
+    pub const CHECK_AT: Spot = user::spot!(0xd700_0000, 16 << 20);
+    /// A buffer that is taken away under a write.
+    pub const LOST_AT: Spot = user::spot!(0xe800_0000, 16 << 20);
+    pub const DISK_FIRST_AT: Spot = user::spot!(0xd000_0000, 16 << 20);
+    pub const DISK_OTHER_AT: Spot = user::spot!(0xd100_0000, 16 << 20);
+    pub const DISK_LARGE_AT: Spot = user::spot!(0xe000_0000, 64 << 20);
+    pub const STACK_BYTES: usize = 4 * 4096;
+    /// The other client's thread and its stack.
+    pub const DISK_STACK_AT: Spot = user::spot!(0xd200_0000, STACK_BYTES);
+    /// Where the pipe session the root task lays out itself has its ring.
+    pub const DISK_RAW_AT: Spot = user::spot!(0xd300_0000, 16 << 20);
+    pub const DISK_RAW_LARGE_AT: Spot = user::spot!(0xd400_0000, 16 << 20);
+    /// Where this program maps a buffer larger than a window.
+    pub const RAM_BIG_AT: Spot = user::spot!(0xf200_0000, 64 << 20);
+    /// Where the two clients' buffers are mapped here.
+    pub const RAM_FIRST_AT: Spot = user::spot!(0xf000_0000, 16 << 20);
+    pub const RAM_OTHER_AT: Spot = user::spot!(0xf100_0000, 16 << 20);
+}
+
+const _: () = assert!(user::mapping::apart(&[
+    &[spots::SEED_AT, spots::WRITE_CODE_AT, spots::WRITE_MAILBOX_AT, spots::REPORT_TEXT_AT, spots::SENDER_TEXT_AT, spots::SAVE_TEXT_AT, spots::LOOK_BUFFER_AT, spots::TEST_BUFFER_AT, spots::TEST_BAR_AT, spots::CHECK_AT, spots::LOST_AT, spots::DISK_FIRST_AT, spots::DISK_OTHER_AT, spots::DISK_LARGE_AT, spots::DISK_STACK_AT, spots::DISK_RAW_AT, spots::DISK_RAW_LARGE_AT, spots::RAM_BIG_AT, spots::RAM_FIRST_AT, spots::RAM_OTHER_AT],
+    user::boot::SPOTS,
+    user::files::SPOTS,
+    user::spawn::SPOTS,
+    user::stick::SPOTS,
+]));

@@ -31,7 +31,7 @@ fn where_it_is() {
         main as fn(usize) as usize,
         core::hint::black_box(&stack),
         core::hint::black_box(&*heap),
-        user::mapping::Spot::new(0, 1).here(),
+        user::spot!(0, 1).here(),
     );
 }
 

@@ -37,7 +37,7 @@ const CALLS: u64 = 250;
 /// Increments each thread adds to the shared counter, for each call.
 const PER_CALL: u64 = 4;
 /// Where the threads' stacks go: one region each, with room between.
-const STACKS: Spot = Spot::new(0x8000_0000, 16 << 20);
+const STACKS: Spot = user::spot!(0x8000_0000, 16 << 20);
 const STACK_SPACING: usize = 0x10_0000;
 const STACK_PAGES: usize = 4;
 const PAGE: usize = 4096;
@@ -56,7 +56,7 @@ user::program!(main);
 /// A stack of `STACK_PAGES` pages for thread `n`: returns its top.
 fn stack(n: usize) -> Result<usize, Error> {
     let memory = allocate(STACK_PAGES)?;
-    let base = STACKS.at() + n * STACK_SPACING;
+    let base = STACKS.part(n * STACK_SPACING, STACK_PAGES * PAGE);
     map(memory, base)?;
     Ok(base.get() + STACK_PAGES * PAGE)
 }
@@ -217,3 +217,11 @@ fn main(_: usize) {
     }
     println!("threads: exiting with a thread still running");
 }
+
+const _: () = assert!(user::mapping::apart(&[
+    &[STACKS],
+    user::latency::SPOTS,
+    user::priority::SPOTS,
+    user::recover::SPOTS,
+    user::reserve::SPOTS,
+]));

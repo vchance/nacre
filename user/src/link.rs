@@ -124,9 +124,9 @@ pub mod lazy {
     use crate::mapping::Spot;
 
     /// Where it finds nothing at first, and root maps a page.
-    pub const PAGE_AT: Spot = Spot::new(0xa000_0000, 4096);
+    pub const PAGE_AT: Spot = crate::spot!(0xa000_0000, 4096);
     /// Where nothing is ever mapped.
-    pub const REGION_AT: Spot = PAGE_AT.after(4096);
+    pub const REGION_AT: Spot = PAGE_AT.after::<4096>();
     pub const NOWHERE: usize = 0x4000_bad0_0000;
 
     /// `lazy`'s argument when it runs code `root` maps for it instead.
@@ -135,14 +135,16 @@ pub mod lazy {
     /// `AtomicU64`. `GO` is the number of the turn, or `STOP`; `AT` the
     /// address to call; `DONE` the last turn taken, shifted up by 32, with
     /// what the call returned below.
-    pub const MAILBOX: Spot = Spot::new(0xd000_0000, 4096);
+    pub const MAILBOX: Spot = crate::spot!(0xd000_0000, 4096);
     pub const GO: usize = 0;
     pub const AT: usize = 1;
     pub const DONE: usize = 2;
     pub const STOP: u64 = u64::MAX;
     /// Where the code is: mapped with `MAP_INTO`, and by `REGION_MAP`.
-    pub const CODE_AT: Spot = Spot::new(0xd100_0000, 4096);
-    pub const CODE_REGION_AT: Spot = Spot::new(0xd200_0000, 4096);
+    pub const CODE_AT: Spot = crate::spot!(0xd100_0000, 4096);
+    pub const CODE_REGION_AT: Spot = crate::spot!(0xd200_0000, 4096);
+    /// All of them, for `mapping::apart`.
+    pub const SPOTS: &[Spot] = &[PAGE_AT, REGION_AT, MAILBOX, CODE_AT, CODE_REGION_AT];
 }
 
 /// The slots of the console server's table, as `root` fills it: the serial

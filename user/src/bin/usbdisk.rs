@@ -22,7 +22,6 @@
 #![no_std]
 #![no_main]
 
-use user::mapping::Addr;
 use user::mapping::Spot;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
@@ -62,11 +61,11 @@ macro_rules! report {
 const PAGE: usize = 4096;
 /// Where the ring, the two pools, the bounce buffer and the clients' buffers
 /// are mapped.
-const RING_AT: Spot = Spot::new(0x5000_0000, 16 << 20);
-const IN_AT: Spot = Spot::new(0x5100_0000, 16 << 20);
-const OUT_AT: Spot = Spot::new(0x5200_0000, 16 << 20);
-const BOUNCE_AT: Spot = Spot::new(0x5300_0000, 16 << 20);
-const CLIENT_AT: Spot = Spot::new(0xc000_0000, 16 << 20);
+const RING_AT: Spot = user::spot!(0x5000_0000, 16 << 20);
+const IN_AT: Spot = user::spot!(0x5100_0000, 16 << 20);
+const OUT_AT: Spot = user::spot!(0x5200_0000, 16 << 20);
+const BOUNCE_AT: Spot = user::spot!(0x5300_0000, 16 << 20);
+const CLIENT_AT: Spot = user::spot!(0xc000_0000, 16 << 20);
 /// The longest bulk transfer. A client's request may be far longer
 /// (`MAX_TRANSFER`, which is what the service says it takes: not every client
 /// asks): it is read in pieces of this.
@@ -525,15 +524,15 @@ enum Stop {
 }
 
 /// `pages` pages of this program's budget, mapped at `at`: the capability.
-fn memory(pages: usize, at: Addr) -> Result<u64, Stop> {
+fn memory(pages: usize, at: Spot) -> Result<u64, Stop> {
     let memory = allocate(pages).map_err(|_| Stop::Failed("no memory"))?;
-    map(memory, at).map_err(|_| Stop::Failed("could not map its memory"))?;
+    map(memory, at.at(pages * PAGE)).map_err(|_| Stop::Failed("could not map its memory"))?;
     Ok(memory)
 }
 
 /// Lays the ring out and attaches it: the session.
 fn attach() -> Result<Session, Stop> {
-    let ring = memory(RING_PAGES, RING_AT.at())?;
+    let ring = memory(RING_PAGES, RING_AT)?;
     let note = create_notification(BUDGET).map_err(|_| Stop::Failed("no notification"))?;
     let never = create_notification(BUDGET).map_err(|_| Stop::Failed("no notification"))?;
     let wake = derive(note, SIGNAL, 1).map_err(|_| Stop::Failed("no signal"))?;
@@ -553,7 +552,7 @@ fn attach() -> Result<Session, Stop> {
         _ => return Err(Stop::Failed("xhci refused the session")),
     }
     // The pools are `xhci`'s memory, lent with the answer.
-    for (slot, at) in answer.slots.into_iter().zip([IN_AT.at(), OUT_AT.at()]) {
+    for (slot, at) in answer.slots.into_iter().zip([IN_AT.at(POOL_PAGES * PAGE), OUT_AT.at(POOL_PAGES * PAGE)]) {
         map(u64::from(slot), at).map_err(|_| Stop::Failed("could not map a pool"))?;
     }
     let what = answer.words[0];
@@ -572,7 +571,7 @@ fn attach() -> Result<Session, Stop> {
 
 fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
     let session = attach()?;
-    memory(MOST / PAGE, BOUNCE_AT.at())?;
+    memory(MOST / PAGE, BOUNCE_AT)?;
     let mut disk = Disk::new(session, interface);
     let mut empty = false;
     let info = loop {
@@ -636,7 +635,9 @@ fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
         #[cfg(feature = "usb-crash-test")]
         hang_in: hang.then_some(HANG_AFTER),
     };
-    serve_copying(&mut stick, BLOCK, CLIENT_AT.at(), served, roots).map_err(Stop::Failed)
+    serve_copying(&mut stick, BLOCK, CLIENT_AT, served, roots).map_err(Stop::Failed)
 }
 
-const _: () = assert!(user::mapping::apart(&[RING_AT, IN_AT, OUT_AT, BOUNCE_AT, CLIENT_AT]));
+const _: () = assert!(user::mapping::apart(&[
+    &[RING_AT, IN_AT, OUT_AT, BOUNCE_AT, CLIENT_AT],
+]));

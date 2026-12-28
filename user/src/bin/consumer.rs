@@ -41,7 +41,7 @@ fn main(_: usize) {
     // it then fails where a plain read would be the end of this program.
     let gone = create_notification(BUDGET).expect("create a notification");
     guarded::arm().expect("set the recovery range");
-    map_with_notice(memory, RING.at(), gone, 1).expect("map");
+    map_with_notice(memory, RING.at(4096), gone, 1).expect("map");
     // SAFETY: RING is the shared page just mapped; the producer wrote the
     // header before it handed over the capability.
     let (page, pool) = unsafe { (link::page(), link::pool()) };

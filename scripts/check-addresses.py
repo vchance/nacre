@@ -4,7 +4,10 @@
 What holds that is the type: `map`, `map_into`, `map_with_notice` and
 `pager::create` take a `mapping::Addr`, which is made by a `Spot`, an offset
 from a base drawn at random for each program, or by `Addr::fixed`, which says
-it is none. This script keeps the second to the files listed here.
+it is none. This script keeps the second to the files listed here, however it
+is written, and refuses another name for `Addr`. It also keeps the raw system
+calls that take an address (`MAP`, `MAP_INTO`, `REGION_CREATE`), which go round
+the type, to the files that make them.
 
 It also reads every Rust file under user/src for numbers in program memory,
 for pointers made from them without mapping. That part is a net with holes: it
@@ -36,10 +39,23 @@ ALLOWED = [
 # Who may say `Addr::fixed`, and why.
 FIXED = {
     "mapping.rs": "where it is defined",
-    "spawn.rs": "what the loader worked out, and the window rounded to a table",
+    "spawn.rs": "what the loader worked out",
     "heap.rs": "the heap goes on from where it got to",
     "bin/heap.rs": "tests of the kernel's limits, at addresses of their own choosing",
 }
+# Who may name a system call that takes an address as a number.
+RAW = {
+    "lib.rs": "`map` and its relatives",
+    "pager.rs": "`pager::create`",
+    "bin/fuzzer.rs": "hands the kernel whatever it can",
+}
+# Ways round the lists, looked for in the whole of a file, comments aside.
+UNLISTED = [
+    (FIXED, r"\bAddr\s*>?\s*::\s*fixed\b", "an address that is no `Spot`"),
+    (FIXED, r"\bAddr\s+as\s+\w|\btype\s+\w+\s*=\s*(?:\w+\s*::\s*)*Addr\b", "another name for `Addr`"),
+    (RAW, r"\bcall\s*::\s*(?:(?:MAP|MAP_INTO|REGION_CREATE)\b|\*|\{[^}]*\b(?:MAP|MAP_INTO|REGION_CREATE)\b)", "a raw call that takes an address"),
+    (RAW, r"\babi\s*::\s*call\s+as\s+\w", "another name for the system calls' numbers"),
+]
 NUMBER = r"0x[0-9a-fA-F_]+|\b1(?:u64|usize)?\s*<<\s*46\b"
 CONST = re.compile(r"\bconst\s+(\w+)\s*:\s*(?:u64|usize)\s*=\s*([^;]+);")
 
@@ -80,12 +96,16 @@ def problems_of(name, text, low):
             if isinstance(found, int):
                 names[constant] = found
     found = []
+    whole = "\n".join(lines)
+    for listed, pattern, what in UNLISTED:
+        if name not in listed:
+            for match in re.finditer(pattern, whole):
+                number = whole.count("\n", 0, match.start()) + 1
+                found.append(f"{name}:{number}: {what}, in a file not listed for it: {lines[number - 1]}")
     for number, line in enumerate(lines, 1):
         if any(name == file and held == line for file, held in ALLOWED):
             continue
         constant = CONST.search(line)
-        if "Addr::fixed" in line and name not in FIXED:
-            found.append(f"{name}:{number}: an address that is no `Spot`, in a file not listed for it: {line}")
         numbers = (work_out(x.rstrip("_"), {}) for x in re.findall(NUMBER, line))
         inside = any(x is not None and USER_BASE <= x < USER_END for x in numbers)
         value = names.get(constant.group(1)) if constant else None
@@ -111,17 +131,32 @@ def self_test():
         "map(memory, 0x4000_0000_0000 + 80 * GIB)?;",
         "let at = 0x4000_0000_0000_usize;",
         "map(memory, Addr::fixed(where_from))?;",
+        "map(memory, Addr :: fixed(x))?;",
+        "map(memory, <Addr>::fixed(x))?;",
+        "map(memory, <user::mapping::Addr>::fixed(x))?;",
+        "map(memory, Addr\n    ::fixed(x))?;",
+        "use user::mapping::Addr as A;\nmap(memory, A::fixed(x))?;",
+        "type Anywhere = user::mapping::Addr;",
+        "syscall(call::MAP, [memory, at, 0, 0]);",
+        "syscall(abi::call::MAP_INTO, args);",
+        "syscall8(call::REGION_CREATE, args);",
+        "use abi::call::{MAP, WAIT};",
+        "use abi::call::*;",
+        "use abi::call as numbers;",
     ]
     for line in bad:
         assert problems_of("x.rs", line, low), line
     good = [
-        "const AT: Spot = Spot::new(0xb000_0000);",
+        "const AT: Spot = spot!(0xb000_0000, 4096);",
         "const NOWHERE: usize = 0x4000_dead_0000;",
-        "map(memory, AT.at())?; // and not at 0x4020_0000_0000",
+        "map(memory, AT.at(4096))?; // and not at 0x4020_0000_0000",
         "const MAGIC: u64 = 0x6e61_6372_6500_0000;",
     ]
+    good += ["use abi::call;\nsyscall(call::WAIT, args);", "use user::mapping::{Addr, Spot};"]
     for line in good:
         assert not problems_of("x.rs", line, low), line
+    assert not problems_of("lib.rs", "syscall(call::MAP, args);", low)
+    assert not problems_of("heap.rs", "map(slot, Addr::fixed(end));", low)
     print("check-addresses: self-test passed")
 
 

@@ -45,13 +45,13 @@ const INFLIGHT: u64 = 4;
 /// The notification that arms a `driver-stuck=N` end (given to the first instance only).
 const STUCK_ARM: u64 = 5;
 /// BAR0, at most 64 MiB.
-const BAR_AT: Spot = Spot::new(0x5000_0000, BAR_MOST);
+const BAR_AT: Spot = user::spot!(0x5000_0000, BAR_MOST);
 const BAR_MOST: usize = 64 << 20;
 /// The queue memory, in this program and in the device's DMA space.
-const QUEUE_AT: Spot = Spot::new(0x5800_0000, 16 << 20);
+const QUEUE_AT: Spot = user::spot!(0x5800_0000, 16 << 20);
 const QUEUE_IOVA: u64 = 0x1000_0000;
 /// The client's buffer.
-const CLIENT_AT: Spot = Spot::new(0xc000_0000, 128 << 20);
+const CLIENT_AT: Spot = user::spot!(0xc000_0000, 128 << 20);
 const CLIENT_IOVA: u64 = 0x2000_0000;
 /// Base class 01, subclass 08, interface 02: NVM Express.
 const CLASS: u32 = 0x01_0802;
@@ -65,12 +65,12 @@ const REPORT: usize = 2;
 const ZERO: usize = 3;
 /// Memory the driver reads the partition table and labels into before it
 /// serves: in this program and in the device's DMA space, never the client's.
-const SCRATCH_AT: Spot = Spot::new(0xc800_0000, 128 << 20);
+const SCRATCH_AT: Spot = user::spot!(0xc800_0000, 128 << 20);
 const SCRATCH_IOVA: u64 = 0x3000_0000;
 const SCRATCH_PAGES: usize = 12;
 /// The zeroing stick's buffer of zeros.
 #[cfg(feature = "nvme-zero")]
-const ZEROS_AT: Spot = Spot::new(0xd000_0000, ZEROS_PAGES * PAGE);
+const ZEROS_AT: Spot = user::spot!(0xd000_0000, ZEROS_PAGES * PAGE);
 #[cfg(feature = "nvme-zero")]
 const ZEROS_IOVA: u64 = 0x4000_0000;
 #[cfg(feature = "nvme-zero")]
@@ -268,7 +268,7 @@ fn bring_up(given: bool) -> Result<Up, &'static str> {
         .bar;
     let length = pages.checked_mul(PAGE).filter(|&n| n != 0 && n <= BAR_MOST).ok_or("BAR0 was not measured or is too large")?;
     let bar = device_memory(CONTROL, base, pages).map_err(|_| "BAR0 could not be taken")?;
-    map(bar, BAR_AT.at()).map_err(|_| "BAR0 could not be mapped")?;
+    map(bar, BAR_AT.at(length)).map_err(|_| "BAR0 could not be mapped")?;
     // A doorbell stride that put a register past the BAR would fail the
     // assertion in `register`, which ends the program, having written nothing
     // there.
@@ -280,7 +280,7 @@ fn bring_up(given: bool) -> Result<Up, &'static str> {
     let cold = disable(&mut machine).map_err(describe)?;
 
     let memory = allocate(QUEUE_PAGES).map_err(|_| "no memory for the queues")?;
-    map(memory, QUEUE_AT.at()).map_err(|_| "the queues could not be mapped")?;
+    map(memory, QUEUE_AT.at(QUEUE_PAGES * PAGE)).map_err(|_| "the queues could not be mapped")?;
     let space = dma_create(BUDGET).map_err(|_| "no DMA space")?;
     dma_attach(space, function).map_err(|_| "the DMA space could not be attached")?;
     SPACE.store(space + 1, Ordering::Relaxed);
@@ -415,7 +415,7 @@ fn run(asked: nacre_blk::driver::Parsed) -> Result<(), &'static str> {
         let _ = user::signal(SERVING);
     }
     let mut disk = Disk { controller, block: u64::from(drive.block_bytes) };
-    let buffers = Buffers { space, at: CLIENT_AT.at(), iova: CLIENT_IOVA };
+    let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
     serve(&mut disk, CLIENTS, buffers, info, roots)
 }
 
@@ -426,7 +426,7 @@ fn scratch_begin(space: u64) -> Result<(), &'static str> {
     let mut memory = SCRATCH_MEMORY.load(Ordering::Relaxed);
     if memory == 0 {
         memory = allocate(SCRATCH_PAGES).map_err(|_| "no memory to read the partition table into")?;
-        map(memory, SCRATCH_AT.at()).map_err(|_| "the table's memory could not be mapped")?;
+        map(memory, SCRATCH_AT.at(SCRATCH_PAGES * PAGE)).map_err(|_| "the table's memory could not be mapped")?;
         SCRATCH_MEMORY.store(memory, Ordering::Relaxed);
     }
     dma_map(space, memory, SCRATCH_IOVA, true).map_err(|_| "the table's memory could not be mapped for the device")
@@ -547,7 +547,7 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
     println!("nvz: no Pearl label at either end of the window");
 
     let memory = allocate(ZEROS_PAGES).map_err(|_| "no memory for the zeros")?;
-    map(memory, ZEROS_AT.at()).map_err(|_| "the zeros could not be mapped")?;
+    map(memory, ZEROS_AT.at(ZEROS_PAGES * PAGE)).map_err(|_| "the zeros could not be mapped")?;
     dma_map(up.space, memory, ZEROS_IOVA, true).map_err(|_| "the zeros could not be mapped for the device")?;
 
     struct Zeros;
@@ -862,7 +862,7 @@ fn report_steps(touched: &mut bool) -> Result<(), &'static str> {
         .bar;
     let length = pages.checked_mul(PAGE).filter(|&n| n != 0 && n <= BAR_MOST).ok_or("BAR0 was not measured or is too large")?;
     let bar = device_memory(CONTROL, base, pages).map_err(|_| "BAR0 could not be taken")?;
-    map(bar, BAR_AT.at()).map_err(|_| "BAR0 could not be mapped")?;
+    map(bar, BAR_AT.at(length)).map_err(|_| "BAR0 could not be mapped")?;
     let never = create_notification(BUDGET).map_err(|_| "no notification")?;
     let mut machine = Machine { registers: BAR_AT.here(), length, interrupt: None, never };
     // From the first register access on, whatever happens ends with the
@@ -887,9 +887,9 @@ fn steps_on(machine: &mut Machine, function: u64) -> Result<(), &'static str> {
     println!("nvr: {}", Capabilities(cap));
     let cold = disable(machine).map_err(describe)?;
     let memory = allocate(QUEUE_PAGES).map_err(|_| "no memory for the queues")?;
-    map(memory, QUEUE_AT.at()).map_err(|_| "the queues could not be mapped")?;
+    map(memory, QUEUE_AT.at(QUEUE_PAGES * PAGE)).map_err(|_| "the queues could not be mapped")?;
     let buffer = allocate(REPORT_PAGES).map_err(|_| "no memory for the blocks")?;
-    map(buffer, CLIENT_AT.at()).map_err(|_| "the buffer could not be mapped")?;
+    map(buffer, CLIENT_AT.at(REPORT_PAGES * PAGE)).map_err(|_| "the buffer could not be mapped")?;
     let space = dma_create(BUDGET).map_err(|_| "no DMA space")?;
     dma_attach(space, function).map_err(|_| "the DMA space could not be attached")?;
     SPACE.store(space + 1, Ordering::Relaxed);
@@ -1051,7 +1051,7 @@ fn depth_probe(
     const { assert!(PROBE_PAGES % PART == 0) };
     for at in (0..PROBE_PAGES).step_by(PART).map(|page| page * PAGE) {
         let memory = allocate(PART).map_err(|_| "no memory for the depth probe")?;
-        map(memory, SCRATCH_AT.at() + at).map_err(|_| "the probe's buffer could not be mapped")?;
+        map(memory, SCRATCH_AT.part(at, PART * PAGE)).map_err(|_| "the probe's buffer could not be mapped")?;
         dma_map(space, memory, SCRATCH_IOVA + at as u64, true)
             .map_err(|_| "the probe's buffer could not be mapped for the device")?;
     }
@@ -1177,6 +1177,8 @@ impl core::fmt::Write for String16 {
     }
 }
 
-const _: () = assert!(user::mapping::apart(&[BAR_AT, QUEUE_AT, CLIENT_AT, SCRATCH_AT]));
-#[cfg(feature = "nvme-zero")]
-const _: () = assert!(user::mapping::apart(&[BAR_AT, QUEUE_AT, CLIENT_AT, SCRATCH_AT, ZEROS_AT]));
+const _: () = assert!(user::mapping::apart(&[
+    &[BAR_AT, QUEUE_AT, CLIENT_AT, SCRATCH_AT],
+    #[cfg(feature = "nvme-zero")]
+    &[ZEROS_AT],
+]));

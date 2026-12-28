@@ -53,14 +53,19 @@ pub struct Spot {
 }
 
 impl Spot {
-    pub const fn new(offset: usize, size: usize) -> Spot {
-        assert!(size > 0 && offset as u64 + size as u64 <= WINDOWS_SPAN, "a spot past the windows");
-        Spot { offset, size }
+    /// `SIZE` bytes from `OFFSET`: written `spot!(offset, size)`. Both are
+    /// constants of the program's text, so no spot is made from a number
+    /// worked out while it runs, and one past the windows fails the build.
+    pub const fn new<const OFFSET: usize, const SIZE: usize>() -> Spot {
+        const { assert!(SIZE > 0 && OFFSET as u64 + SIZE as u64 <= WINDOWS_SPAN, "a spot past the windows") };
+        Spot { offset: OFFSET, size: SIZE }
     }
 
-    /// `size` bytes just after this one.
-    pub const fn after(self, size: usize) -> Spot {
-        Spot::new(self.offset + self.size, size)
+    /// `SIZE` bytes just after this one.
+    pub const fn after<const SIZE: usize>(self) -> Spot {
+        let offset = self.offset + self.size;
+        assert!(SIZE > 0 && offset as u64 + SIZE as u64 <= WINDOWS_SPAN, "a spot past the windows");
+        Spot { offset, size: SIZE }
     }
 
     /// From the base: for what is checked when the program is built.
@@ -68,36 +73,68 @@ impl Spot {
         self.offset
     }
 
-    /// Where it is in this program, to map there.
-    pub fn at(self) -> Addr {
-        Addr(Base::own().0 as usize + self.offset)
+    /// The `bytes` from `offset` of this spot, to map there: what is mapped,
+    /// which must lie inside the spot (the program ends if it does not).
+    #[track_caller]
+    pub fn part(self, offset: usize, bytes: usize) -> Addr {
+        self.in_child_part(Base::own(), offset, bytes)
     }
 
-    /// The same, as a number: for pointers into what is mapped there.
+    /// The first `bytes` of this spot.
+    #[track_caller]
+    pub fn at(self, bytes: usize) -> Addr {
+        self.part(0, bytes)
+    }
+
+    /// Where it starts, as a number: for pointers into what is mapped there.
     pub fn here(self) -> usize {
-        self.at().get()
+        Base::own().0 as usize + self.offset
     }
 
-    /// Where it is in a program whose base is `base`: for what a parent maps
-    /// into a child (`spawn::child_base`).
-    pub fn in_child(self, base: Base) -> Addr {
-        Addr(base.0 as usize + self.offset)
+    /// The first `bytes` of it in a program whose base is `base`: for what a
+    /// parent maps into a child (`spawn::child_base`).
+    #[track_caller]
+    pub fn in_child(self, base: Base, bytes: usize) -> Addr {
+        self.in_child_part(base, 0, bytes)
+    }
+
+    #[track_caller]
+    fn in_child_part(self, base: Base, offset: usize, bytes: usize) -> Addr {
+        assert!(offset <= self.size && bytes <= self.size - offset, "a mapping past its spot");
+        Addr(base.0 as usize + self.offset + offset)
     }
 }
 
-/// Whether no two of `spots` share an address.
-pub const fn apart(spots: &[Spot]) -> bool {
-    let mut i = 0;
-    while i < spots.len() {
-        let mut j = i + 1;
-        while j < spots.len() {
-            let (a, b) = (spots[i], spots[j]);
-            if a.offset < b.offset + b.size && b.offset < a.offset + a.size {
-                return false;
+/// A [`Spot`] of `size` bytes at `offset` from the base.
+#[macro_export]
+macro_rules! spot {
+    ($offset:expr, $size:expr) => {
+        $crate::mapping::Spot::new::<{ $offset }, { $size }>()
+    };
+}
+
+/// Whether no two of the spots in `lists` share an address. A program names in
+/// one call every spot it maps at, its own and those of the library it uses
+/// (each module's `SPOTS`).
+pub const fn apart(lists: &[&[Spot]]) -> bool {
+    let (mut i, mut a) = (0, 0);
+    while i < lists.len() {
+        while a < lists[i].len() {
+            let x = lists[i][a];
+            let (mut j, mut b) = (i, a + 1);
+            while j < lists.len() {
+                while b < lists[j].len() {
+                    let y = lists[j][b];
+                    if x.offset < y.offset + y.size && y.offset < x.offset + x.size {
+                        return false;
+                    }
+                    b += 1;
+                }
+                (j, b) = (j + 1, 0);
             }
-            j += 1;
+            a += 1;
         }
-        i += 1;
+        (i, a) = (i + 1, 0);
     }
     true
 }
@@ -119,13 +156,5 @@ impl Addr {
 
     pub const fn get(self) -> usize {
         self.0
-    }
-}
-
-impl core::ops::Add<usize> for Addr {
-    type Output = Addr;
-
-    fn add(self, bytes: usize) -> Addr {
-        Addr(self.0 + bytes)
     }
 }

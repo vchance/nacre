@@ -14,7 +14,7 @@ use nacre_fat::{Device, Fault, Volume};
 use user::{allocate, call, clock, map, println, Message};
 
 const ENDPOINT: u64 = 0;
-const AT: Spot = Spot::new(0xb000_0000, 16 << 20);
+const AT: Spot = user::spot!(0xb000_0000, 16 << 20);
 /// Longer than `store`'s own wait on the driver.
 const PATIENCE_NS: u64 = nacre_blk::ESP_CALL_WAIT_NS;
 const PAGE: usize = 4096;
@@ -91,7 +91,7 @@ fn run() -> Result<(), &'static str> {
     }
     let buffer = allocate(1).map_err(|_| "could not allocate the buffer")?;
     let slot = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
-    map(buffer, AT.at()).map_err(|_| "could not map the buffer")?;
+    map(buffer, AT.at(4096)).map_err(|_| "could not map the buffer")?;
     let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
     call_ok(&open, "open failed")?;
     let mut partition = Partition { blocks, block };

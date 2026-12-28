@@ -5,7 +5,7 @@
 //! copies ([`serve_copying`], `docs/design-usb.md` 4.1). Ranges, the client's
 //! buffer and the admission of each call are here, the same for both.
 
-use crate::mapping::Addr;
+use crate::mapping::Spot;
 use nacre_blk::{
     admit, answer, info_record, info_words, op, reply_of, supervisor_only, window_offset, Action, Info, Limits, Sessions,
     Status, MAX_SESSIONS, MAX_TRANSFER, STRIDE,
@@ -529,7 +529,7 @@ impl Roots {
 #[derive(Clone, Copy)]
 pub struct Buffers {
     pub space: u64,
-    pub at: Addr,
+    pub at: Spot,
     pub iova: u64,
 }
 
@@ -578,14 +578,14 @@ pub fn serve(
 pub fn serve_copying(
     device: &mut impl CopyDevice,
     clients: u64,
-    at: Addr,
+    at: Spot,
     info: Info,
     roots: Roots,
 ) -> Result<Ended, &'static str> {
     run(Copied { device, lost: false }, clients, at, info, roots)
 }
 
-fn run(mut backing: impl Backing, clients: u64, at: Addr, info: Info, roots: Roots) -> Result<Ended, &'static str> {
+fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roots) -> Result<Ended, &'static str> {
     // A fault in the client's buffer is recovered. Without that, `INFO`
     // still answers in the four words and does not write the record.
     let guarded_copy = guarded::arm().is_ok();
@@ -926,7 +926,7 @@ fn close_session(backing: &mut impl Backing, session: &mut Option<Session>) {
 #[allow(clippy::too_many_arguments)]
 fn open_session(
     backing: &mut impl Backing,
-    base: Addr,
+    base: Spot,
     session: &mut Option<Session>,
     place: usize,
     brought: u16,
@@ -943,7 +943,7 @@ fn open_session(
         return reply_of(Status::Invalid);
     }
     // This session's own window, which no other session's reaches.
-    let window = base + place * backing.stride();
+    let window = base.part(place * backing.stride(), STRIDE);
     if map(slot, window).is_err() {
         let _ = delete(slot);
         return reply_of(Status::Invalid);

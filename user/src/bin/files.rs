@@ -122,8 +122,8 @@ fn main(argument: usize) {
 const POOL_BLOCKS: u64 = 1024;
 /// Where the pool's memory is mapped, and the sessions' buffers after it,
 /// a megabyte of addresses each.
-const POOL_AT: Spot = Spot::new(0xd000_0000, 256 << 20);
-const BUFFERS_AT: Spot = Spot::new(0xe000_0000, 256 << 20);
+const POOL_AT: Spot = user::spot!(0xd000_0000, 256 << 20);
+const BUFFERS_AT: Spot = user::spot!(0xe000_0000, 256 << 20);
 const BUFFER_SPAN: usize = 1 << 20;
 const PAGE: usize = 4096;
 /// What the service's heap is given at the start: the pool's nodes in
@@ -197,7 +197,7 @@ const DISK: u64 = 2;
 const RANGE: u64 = 3;
 /// In the first start, the storage manager's endpoint for the data partition.
 const STORE: u64 = 3;
-const DISK_AT: Spot = Spot::new(0xb000_0000, 64 << 20);
+const DISK_AT: Spot = user::spot!(0xb000_0000, 64 << 20);
 /// The pages of the buffer the disk is read and written through: as many
 /// filesystem blocks go in one request. One block a request made the check
 /// that a partition is blank, which reads all of it, take thousands of calls.
@@ -320,7 +320,7 @@ impl DiskDevice {
             let _ = delete(buffer);
             return Err(Error::Invalid);
         };
-        if let Err(error) = map(buffer, DISK_AT.at()) {
+        if let Err(error) = map(buffer, DISK_AT.at(DISK_PAGES as usize * PAGE)) {
             let _ = delete(buffer);
             return Err(error);
         }
@@ -749,7 +749,7 @@ impl Shared {
         let pages = bytes.len().div_ceil(PAGE);
         let memory = allocate(pages)?;
         // The session buffer occupies only the first BUFFER bytes of its span.
-        let window = self.at + BUFFER;
+        let window = BUFFERS_AT.part(self.at.get() - BUFFERS_AT.here() + BUFFER, pages * PAGE);
         let at = window.get();
         let result = map(memory, window).and_then(|()| {
             // SAFETY: fresh zeroed pages mapped exclusively by the service.
@@ -844,7 +844,7 @@ fn serve_disk_range(instance: u32) -> Error {
 
 fn ram_device() -> Result<RamDevice, Error> {
     let memory = allocate(POOL_BLOCKS as usize)?;
-    map(memory, POOL_AT.at())?;
+    map(memory, POOL_AT.at(POOL_BLOCKS as usize * PAGE))?;
     Ok(RamDevice { base: POOL_AT.here(), blocks: POOL_BLOCKS })
 }
 
@@ -1132,9 +1132,9 @@ fn run_service<D: Rewirable>(
     // Never signalled: waiting on it with a deadline is how the service
     // waits for the checkpoint a group of commits shares.
     let sleep = create_notification(BUDGET)?;
-    let mut shared = [Shared { snapshot: None, memory: 0, at: BUFFERS_AT.at(), token: None }; SESSIONS];
+    let mut shared = [Shared { snapshot: None, memory: 0, at: BUFFERS_AT.at(BUFFER), token: None }; SESSIONS];
     for (n, slot) in shared.iter_mut().enumerate() {
-        *slot = Shared { snapshot: None, memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT.at() + n * BUFFER_SPAN, token: None };
+        *slot = Shared { snapshot: None, memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT.part(n * BUFFER_SPAN, BUFFER), token: None };
         map(slot.memory, slot.at)?;
     }
     // The table has `abi::SLOTS` slots (docs/ipc.md): what a full set of
@@ -1710,7 +1710,7 @@ fn note(argument: usize) -> Result<(), &'static str> {
 /// The notification the second churning client signals when it ends.
 static SECOND_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Where its stack is mapped, and how many pages it has.
-const SECOND_STACK_AT: Spot = Spot::new(0xa800_0000, SECOND_STACK_PAGES * PAGE);
+const SECOND_STACK_AT: Spot = user::spot!(0xa800_0000, SECOND_STACK_PAGES * PAGE);
 const SECOND_STACK_PAGES: usize = 16;
 
 extern "C" fn second_churn(_: usize) -> ! {
@@ -1733,7 +1733,7 @@ fn start_second_churn() -> Option<u64> {
         let done = create_notification(BUDGET)?;
         SECOND_DONE.store(done, core::sync::atomic::Ordering::SeqCst);
         let stack = allocate(SECOND_STACK_PAGES)?;
-        map(stack, SECOND_STACK_AT.at())?;
+        map(stack, SECOND_STACK_AT.at(SECOND_STACK_PAGES * PAGE))?;
         let thread = user::thread_create(BUDGET)?;
         user::thread_start(thread, second_churn, SECOND_STACK_AT.here() + SECOND_STACK_PAGES * PAGE, 0)?;
         delete(thread)?;
@@ -2496,21 +2496,23 @@ extern "C" fn read_version(done: usize) -> ! {
     user::thread_exit()
 }
 
+/// The page `demand_version` lends, and the stack of its second thread.
+const FRAME: Spot = user::spot!(0xa500_0000, 1 << 20);
+const VERSION_STACK: Spot = user::spot!(0xa600_0000, 8 * PAGE);
+
 fn demand_version(session: &mut Session, version: u64) -> Result<(), Refused> {
-    const FRAME: Spot = Spot::new(0xa500_0000, 1 << 20);
-    const STACK: Spot = Spot::new(0xa600_0000, 8 * PAGE);
     const BADGE: u64 = 73;
     let mut file = session.demand_mapping(version, 0, PAGE as u64, false)?;
     let source = allocate(1).map_err(Refused::Call)?;
-    map(source, FRAME.at()).map_err(Refused::Call)?;
+    map(source, FRAME.at(PAGE)).map_err(Refused::Call)?;
     let endpoint = create_endpoint(BUDGET).map_err(Refused::Call)?;
     let answer = create_reply(BUDGET).map_err(Refused::Call)?;
     let done = create_notification(BUDGET).map_err(Refused::Call)?;
     user::pager::attach(wiring::REGION, [Some(source), None], endpoint, BADGE).map_err(Refused::Call)?;
     let stack = allocate(8).map_err(Refused::Call)?;
-    map(stack, STACK.at()).map_err(Refused::Call)?;
+    map(stack, VERSION_STACK.at(8 * PAGE)).map_err(Refused::Call)?;
     let thread = user::thread_create(BUDGET).map_err(Refused::Call)?;
-    user::thread_start(thread, read_version, STACK.here() + 8 * PAGE, done as usize).map_err(Refused::Call)?;
+    user::thread_start(thread, read_version, VERSION_STACK.here() + 8 * PAGE, done as usize).map_err(Refused::Call)?;
     let deadline = clock() + 10_000_000_000;
     let got = receive(endpoint, answer, 0, deadline).map_err(Refused::Call)?;
     // SAFETY: FRAME maps the sole fresh source page. Only the waiting
@@ -2886,4 +2888,7 @@ fn victim() -> Refused {
     }
 }
 
-const _: () = assert!(user::mapping::apart(&[POOL_AT, BUFFERS_AT, DISK_AT, SECOND_STACK_AT]));
+const _: () = assert!(user::mapping::apart(&[
+    &[POOL_AT, BUFFERS_AT, DISK_AT, SECOND_STACK_AT, FRAME, VERSION_STACK],
+    user::files::SPOTS,
+]));
