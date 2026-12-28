@@ -174,6 +174,76 @@ jobs:
       - name: IPC round trip with and without counters
         run: python3 scripts/bench-metrics.py --runs 15
 
+  # docs/third-party.md: the outside code is the crates.io archives, unmodified; nothing
+  # is fetched to build it; its licences, bans and sources hold; it links for the three
+  # bare targets and has no vector code in it. A change to third_party/ also gets the
+  # advisories; the rest of the time they are checked daily (daily.yml).
+  third-party:
+    name: Outside code in third_party/
+    needs: placement
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    # `shell: bash` is `bash -eo pipefail`; the default, `bash -e`, lets a failure on the
+    # left of a pipe pass. No step below pipes a build into anything.
+    defaults:
+      run:
+        shell: bash
+    env:
+      # A downloaded program: the version and its SHA-256 change together, by hand.
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The advisories step asks what the change touched.
+          fetch-depth: 0
+      # The closure's compiler (third_party/closure/rust-toolchain.toml) is installed by
+      # rustup on the first cargo call, as the repository's own is.
+      - name: Every file is the one crates.io has, and the notices are current
+        run: |
+          python3 -I scripts/third-party.py --self-test
+          python3 -I scripts/third-party.py verify
+          python3 -I scripts/third-party.py notices --check
+      - name: Install cargo-deny (fixed version, checked SHA-256)
+        run: |
+          [ "$(uname -m)" = x86_64 ] || { echo "::error::the cargo-deny download below is for x86-64" >&2; exit 1; }
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          dir="$RUNNER_TEMP/cargo-deny"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/cargo-deny.tar.gz" "$url"
+          echo "${CARGO_DENY_SHA256}  $dir/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/cargo-deny.tar.gz" -C "$dir" --strip-components=1
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Licences, bans and sources
+        run: cargo-deny --manifest-path third_party/closure/Cargo.toml check bans licenses sources
+      - name: Advisories, when the change is to the tree (otherwise daily.yml has them)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changed=yes
+          if [ -n "$BASE" ]; then
+            files=$(git diff --name-only "$BASE" HEAD)
+            case "$files" in
+              *third_party/*|*deny.toml*|*scripts/third-party.py*) changed=yes ;;
+              *) changed=no ;;
+            esac
+          fi
+          if [ "$changed" = yes ]; then
+            cargo-deny --manifest-path third_party/closure/Cargo.toml check advisories
+          else
+            echo "the change does not touch third_party/ or deny.toml: advisories are daily"
+          fi
+      - name: The program links for the bare targets, from the tree alone, with no vector code
+        run: |
+          command -v objdump
+          python3 -I scripts/third-party.py build-check
+      - name: The existing checks do not see third_party/
+        run: |
+          # Not a workspace member, so no -p list, clippy part or test run names it.
+          meta=$(cargo metadata --format-version 1 --no-deps)
+          case "$meta" in
+            *third_party*) echo "::error::a workspace package is under third_party/" >&2; exit 1 ;;
+          esac
+
   # ARCHITECTURE.md section 14: every unsafe block states its safety argument.
   # Only that lint is enforced; clippy's style lints are not.
   safety-comments:

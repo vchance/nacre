@@ -1,0 +1,1 @@
+compile_error!("A stub, not the crate: scripts/third-party.py wrote it so that cargo can resolve the lock file offline, and no build of third_party/closure needs the crate (docs/third-party.md). A build that reaches this needs the crate vendored in full.");
