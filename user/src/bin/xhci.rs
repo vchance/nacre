@@ -598,6 +598,7 @@ fn serve(
         let mut took = sessions.serve(&mut bus, machine);
         #[cfg(feature = "usb-crash-test")]
         if core::mem::take(&mut sessions.fault) {
+            sessions.faulted = true;
             println!("xhci: taking the rings from the controller, as the test asks");
             let _ = user::dma_unmap(space, SHARED_IOVA);
             ending = Some(clock().saturating_add(LOST_NS / 2));
@@ -679,6 +680,7 @@ fn serve(
             }
             #[cfg(feature = "usb-crash-test")]
             if asked.fault {
+                sessions.faulted = true;
                 println!("xhci: taking the rings from the controller, as the test asks");
                 let _ = user::dma_unmap(space, SHARED_IOVA);
                 ending = Some(clock().saturating_add(LOST_NS / 2));
@@ -721,6 +723,16 @@ fn give_up(
         Ok(halted) => stopped.release(&halted, |_| {}),
         Err(Failed::NotHalted) => stuck(),
         Err(_) => {}
+    }
+    // The test's faulted instance is slow to exit, answering nothing: a call of
+    // the root task's is then waiting when it does, as happens by chance on a
+    // loaded machine.
+    #[cfg(feature = "usb-crash-test")]
+    if sessions.faulted {
+        let until = clock().saturating_add(3_000_000_000);
+        while clock() < until {
+            machine.idle(until, u32::MAX);
+        }
     }
     Err("ending")
 }

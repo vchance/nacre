@@ -7,13 +7,14 @@
 //! word and is not believed: an element that names no request in flight, or one
 //! whose status byte was never written, or says that more was read than the
 //! device was given room for, retires the device. So does
-//! a device that completes nothing for [`VIRTIO_PATIENCE_NS`]. [`Requests::run`]
+//! a device that completes nothing for [`VIRTIO_PATIENCE_NS`] (a flush:
+//! [`VIRTIO_FLUSH_PATIENCE_NS`]). [`Requests::run`]
 //! returns only when nothing is in flight or the device has been reset, so a
 //! flush, which is a call of its own, never runs beside a write, and no buffer is
 //! given back while the device may use it.
 
-use crate::call::{VECTOR_BUDGET_NS, VIRTIO_PATIENCE_NS};
-use crate::virtio::{queue_parts, request_chain, Virtqueue, AVAIL_IDX, AVAIL_RING, S_OK, USED_IDX};
+use crate::call::{VECTOR_BUDGET_NS, VIRTIO_FLUSH_PATIENCE_NS, VIRTIO_PATIENCE_NS};
+use crate::virtio::{queue_parts, request_chain, Virtqueue, AVAIL_IDX, AVAIL_RING, S_OK, T_FLUSH, USED_IDX};
 
 /// The most requests in flight.
 pub const DEPTH_WANT: usize = 16;
@@ -144,6 +145,8 @@ impl Requests {
                 return Err(Failed { index, why: Why::Invalid });
             }
         }
+        let flush = requests.iter().any(|request| request.kind == T_FLUSH);
+        let patience = if flush { VIRTIO_FLUSH_PATIENCE_NS } else { VIRTIO_PATIENCE_NS };
         let began = lane.now();
         let mut progress = began;
         let mut wanted = requests.len();
@@ -169,7 +172,7 @@ impl Requests {
                 return failed.map_or(Ok(next), Err);
             }
             let used = self.rings.device as usize + USED_IDX;
-            if !lane.wait(used, self.seen, progress.saturating_add(VIRTIO_PATIENCE_NS)) {
+            if !lane.wait(used, self.seen, progress.saturating_add(patience)) {
                 return Err(self.give_up(lane, failed, next));
             }
             if self.take(lane, used, &mut failed).is_none() {

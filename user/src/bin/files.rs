@@ -1200,6 +1200,8 @@ fn run_service<D: Rewirable>(
     // checked against.
     let mut current = device;
     let mut attachment: Attachment<Waiting> = Attachment::new();
+    // Whether it was said that there is no pool any more.
+    let mut told = false;
     let verb = if how == Opened::Formatted { "serving" } else { "opened" };
     println!("files: {verb} a pool of {} KiB {place}, {SESSIONS} sessions at most", blocks * 4);
     if announce {
@@ -1221,6 +1223,10 @@ fn run_service<D: Rewirable>(
             if server.service.detached() {
                 println!("files: the storage driver is gone; waiting for the supervisor to say where the new one is");
                 attachment.lost(clock());
+            } else if !told && server.service.fs().is_none() {
+                // Nothing else says it: the program runs on, and refuses.
+                told = true;
+                println!("files: the pool failed and did not open again: every request is refused until the service is started again");
             }
         } else if attachment.expired(clock()) {
             println!("files: the storage driver did not come back in time: ending, so that the supervisor starts the service afresh");

@@ -513,6 +513,7 @@ fn retire(regs: &mut Mmio) {
         end_stuck();
     }
     fail(regs);
+    println!("block: a request did not finish in time, or its completion was wrong: the device was reset, and is not used again");
 }
 
 /// The device's DMA space, plus one (zero: none yet).
