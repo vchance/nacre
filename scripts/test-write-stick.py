@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests of what `scripts/laptop-stick.py --nvme-write` and `--nvme-zero` decide
-without building anything: which report they will make a stick from, which
+"""Tests of what `scripts/laptop-stick.py --nvme-write`, `--nvme-zero` and
+`--full-write` decide without building anything: which report they will make a stick from, which
 features and environment, and which kernel image they accept
 (docs/laptop-write-setup.md).
 
@@ -9,6 +9,7 @@ Usage: scripts/test-write-stick.py
 import tempfile
 import importlib.util
 import os
+import subprocess
 import sys
 import unittest
 
@@ -61,7 +62,7 @@ class Parse(unittest.TestCase):
     def test_the_laptops_report(self):
         window = stick.parse_report(report())
         self.assertEqual(window, dict(serial="S6XYNX0T123456A", nsid=1, block=512, first=1955739648,
-                                      count=41943040, blocks=BLOCKS, pearl=None))
+                                      count=41943040, blocks=BLOCKS, pearl=None, partition=4))
         self.assertEqual(stick.gate_text(window),
                          "nacre-gate: serial=S6XYNX0T123456A nsid=1 block=512 first=1955739648 count=41943040;")
 
@@ -284,6 +285,86 @@ class Build(unittest.TestCase):
         self.refused(self.image(False, stick.gate_text(self.window).encode()))
         self.refused(self.image(False, stick.gate_text(dict(self.window, count=1)).encode()))
         self.refused(b"nothing")
+
+
+class FullWrite(unittest.TestCase):
+    """`--full-write`: the everyday kernel that writes the drive."""
+
+    window = Build.window
+    matrix = stick.load_matrix()
+
+    def image(self, *more, gate=None, marks=stick.FULL_MARKS):
+        return b"\0".join((b"junk", stick.WRITE_MARK + b" (a Write command exists in this build)",
+                           gate or stick.gate_text(self.window).encode(), *marks, *more))
+
+    def pool(self, **kind):
+        return report(extra=("pearl: formatted pool",), **kind)
+
+    def refused(self, image):
+        with self.assertRaises(stick.Refused):
+            stick.check_full_write_image(image, self.matrix, self.window)
+
+    def test_the_right_report_and_image_pass(self):
+        window = stick.full_window(self.pool())
+        self.assertEqual((window["first"], window["count"], window["partition"]), (1955739648, 41943040, 4))
+        stick.check_full_write_image(self.image(), self.matrix, window)
+
+    def test_a_report_that_is_not_good_or_not_of_one_partition(self):
+        two = PARTITIONS + ((NACRE, "Nacre pool", 2000408576, 2000408700),)
+        for text in (self.pool(partitions=two), self.pool(partitions=PARTITIONS[:3] + PARTITIONS[4:]),
+                     self.pool().replace("header CRC ok", "header CRC WRONG"), self.pool(drop=("gpt: entries CRC",))):
+            with self.assertRaises(stick.Refused):
+                stick.full_window(text)
+
+    def test_a_partition_without_a_formatted_pool_is_refused(self):
+        for extra in ((), ("pearl: window is zero",), ("pearl: window holds unknown data",),
+                      ("pearl: window not checked",),
+                      ("pearl: formatted pool, but the label at one end is not valid",),
+                      ("pearl: formatted pool", "pearl: window is zero")):
+            with self.assertRaises(stick.Refused, msg=extra) as caught:
+                stick.full_window(report(extra=extra))
+            self.assertIn("formatted pool", str(caught.exception))
+
+    def test_an_image_of_another_report_or_a_wrong_number_is_refused(self):
+        for change in (dict(serial="S0ANOTHER000000"), dict(first=self.window["first"] + 1),
+                       dict(count=self.window["count"] - 1), dict(nsid=2), dict(block=4096)):
+            self.refused(self.image(gate=stick.gate_text(dict(self.window, **change)).encode()))
+        # The image is right for its own report, and not for another.
+        other = stick.full_window(self.pool(serial="S0ANOTHER000000"))
+        with self.assertRaises(stick.Refused):
+            stick.check_full_write_image(self.image(), self.matrix, other)
+
+    def test_the_reading_build_and_the_nvme_write_test_build_are_refused(self):
+        self.refused(b"\0".join((b"junk", stick.READ_ONLY_MARK, b"nacre-gate: none;", *stick.FULL_MARKS)))
+        self.refused(self.image(stick.READ_ONLY_MARK))
+        self.refused(self.image(stick.ZERO_MARK))
+        self.refused(self.image(marks=()))
+        for mark in stick.FULL_MARKS:
+            self.refused(self.image(marks=(mark,)))
+
+    def test_a_gate_that_is_there_twice_is_refused(self):
+        self.refused(self.image(stick.gate_text(self.window).encode()))
+        self.refused(self.image(b"nacre-gate: none;"))
+
+    def test_a_usb_writer_test_hooks_or_nvme_off_are_refused(self):
+        for mark in (*stick.never_in_full(self.matrix), stick.NVME_OFF_OPTIONS.encode()):
+            self.refused(self.image(mark))
+
+    def test_a_dirty_environment_does_not_reach_the_build(self):
+        dirty = {"RUSTFLAGS": "x", "CARGO_BUILD_RUSTFLAGS": "y", "CARGO_FEATURE_USB_WRITE": "1", "RUSTC_WRAPPER": "w",
+                 "NACRE_NVME_FIRST": "1", "NACRE_NVME_EXPECT_SERIAL": "x", "NACRE_BOOT_OPTIONS": "nvme=off",
+                 "NACRE_TEST_USB_STOP": "z", "NACRE_USB_SAVE_REV": "abc", "CARGO_HOME": "/h", "PATH": "/bin"}
+        self.assertEqual(stick.full_write_environment(dirty, self.window),
+                         {"CARGO_HOME": "/h", "PATH": "/bin", "NACRE_NVME_SERIAL": "S6XYNX0T123456A",
+                          "NACRE_NVME_NSID": "1", "NACRE_NVME_BLOCK": "512", "NACRE_NVME_FIRST": "1955739648",
+                          "NACRE_NVME_COUNT": "41943040"})
+
+    def test_nvme_off_is_not_taken_with_it(self):
+        for arguments in (["--full-write", "--nvme-off", "R", "HEAD"], ["--full-write", "R", "--nvme-off", "HEAD"]):
+            done = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "laptop-stick.py"), *arguments],
+                                  capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("--nvme-off is for --full", done.stderr)
 
 
 if __name__ == "__main__":

@@ -38,7 +38,8 @@ full = ["shell"]
 # `full` whose `nvme` driver can write (docs/design-nvme.md section 16): the
 # same gate as `nvme-write`, fixed at build time from NACRE_NVME_SERIAL, _NSID,
 # _BLOCK, _FIRST and _COUNT. Not with anything `nvme-write` may not be beside,
-# nor with a test that faults. No stick is made of it (scripts/laptop-stick.py).
+# nor with a test that faults. A stick of it is made from a report of the drive
+# (scripts/laptop-stick.py --full-write, docs/laptop-write-setup.md section 8).
 full-nvme-write = ["full"]
 # Test only: `full-nvme-write` whose programs end the disk's driver at marked
 # blocks and have the other hooks of the USB crash test. Its build refuses a
