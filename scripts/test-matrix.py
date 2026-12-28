@@ -8970,21 +8970,26 @@ def full_nvme_boot(machine, name, log, timeout, kind, drives, script, options=b"
     return log_text(log)
 
 
+def nvme_register(monitor, offset):
+    """A register of the drive at 00:11.0, read from outside the guest."""
+    bar = monitor.config((0, 0x11, 0), 0x10)
+    at = bar & ~0xf
+    if bar & 4:
+        at |= monitor.config((0, 0x11, 0), 0x14) << 32
+    answer = monitor.command(f"xp /1wx {at + offset:#x}")
+    found = re.search(r": (0x[0-9a-f]+)", answer)
+    if not found:
+        raise OSError(f"the monitor gave no register: {answer!r}")
+    return int(found.group(1), 16)
+
+
 def nacres_queue(monitor):
     """Whether the admin queue of the drive at 00:11.0 is where Nacre's driver
     puts it (`QUEUE_IOVA` in nvme.rs, which is above all of this machine's RAM,
     where the firmware's own queue is): its `ASQ`, read from outside the guest.
     The firmware leaves the controller enabled and bus mastering on, so neither
     of those says who drives it."""
-    bar = monitor.config((0, 0x11, 0), 0x10)
-    at = bar & ~0xf
-    if bar & 4:
-        at |= monitor.config((0, 0x11, 0), 0x14) << 32
-    answer = monitor.command(f"xp /1wx {at + 0x28:#x}")
-    found = re.search(r": (0x[0-9a-f]+)", answer)
-    if not found:
-        raise OSError(f"the monitor gave no register: {answer!r}")
-    queue = int(found.group(1), 16)
+    queue = nvme_register(monitor, 0x28)
     return 0x1000_0000 <= queue < 0x1010_0000
 
 
@@ -9253,10 +9258,13 @@ def run_full_off(machine, name, log, timeout):
         return said
 
     def told():
-        """What the drive's model in QEMU saw since the file was last read: `CC.SHN` set, and
-        its own `CSTS.SHST` done with it."""
+        """How often QEMU's drive saw a shutdown asked for (`CC.SHN` set)."""
         with open(trace) as f:
-            return [("set" if "shutdown_set" in line else "cleared") for line in f if "shutdown_" in line]
+            return sum("shutdown_set" in line for line in f)
+
+    def shut_down(b):
+        """Whether the drive says that its shutdown is complete (`CSTS.SHST`, bits 3:2, is 10b)."""
+        return nvme_register(b.monitor, 0x1c) >> 2 & 3 == 2
 
     def is_off(b, *lines):
         """After an `off` that ended: files are refused, the rest works, and
@@ -9342,12 +9350,14 @@ def run_full_off(machine, name, log, timeout):
                 b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
                 b.answered("copy SMALL.TXT small", f"copied {len(small)} bytes")
                 before = told()
+                if shut_down(b):
+                    raise OSError("the drive says it is shut down before `off`")
                 b.answered("off", *done)
-                if told()[len(before):] != ["set", "cleared"]:
-                    raise OSError(f"the drive was not told once, and done: {told()}, before `off` {before}")
+                if told() != before + 1 or not shut_down(b):
+                    raise OSError(f"the drive was told {told() - before} times, and says it is shut down: {shut_down(b)}")
                 is_off(b, *done)
-                if len(told()) != len(before) + 2:
-                    raise OSError(f"the drive was told again: {told()}")
+                if told() != before + 1:
+                    raise OSError("the drive was told again")
 
             alone(boot("write", script, [nvme], trace=trace))
             for file, data in (("keep.bin", b"keep me\n"), ("small", small)):
@@ -9370,7 +9380,7 @@ def run_full_off(machine, name, log, timeout):
                 b.answered("off", "the files are finished", "nothing was written to the drive; it is not told", OFF_SAFE)
                 b.answered("files", OFF_FILES)
                 if told() != before:
-                    raise OSError(f"the kernel that cannot write told the drive: {told()}")
+                    raise OSError(f"the kernel that cannot write told the drive")
 
             alone(boot("read-only", reads, [nvme], kind="full", trace=trace))
 
@@ -9378,7 +9388,7 @@ def run_full_off(machine, name, log, timeout):
                 before = told()
                 b.answered("off", "there are no files to finish", OFF_SAFE)
                 if told() != before:
-                    raise OSError(f"a drive that is not used was told: {told()}")
+                    raise OSError(f"a drive that is not used was told")
 
             boot("nvme=off", unused, [nvme], options=b"nvme=off\n", trace=trace)
             with open(disk, "rb") as f:
