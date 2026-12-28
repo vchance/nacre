@@ -103,7 +103,7 @@ remains refers to its number, which may be used again at once: a stale
 capability cannot name the newcomer, because it names nothing. There are no
 generation counts and nothing to compare. A dead capability answers `GONE` to
 every call but `DELETE` and `REVOKE`; sent in a message, or queued in one, it
-arrives dead. The price is a sweep of at most 16 tables of 32 slots for each
+arrives dead. The price is a sweep of at most 16 tables of 64 slots for each
 object destroyed.
 
 ### Dying budgets

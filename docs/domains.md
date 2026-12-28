@@ -269,7 +269,7 @@ The kernel starts one program, `root` (`user/src/bin/root.rs`), with
 
 The information is little-endian words: `MAGIC`; the address of a kernel
 function, for the intruder test; the number of images; then for each, its name
-(two words), its length in bytes and its slot. At most 18 images, each of any
+(two words), its length in bytes and its slot. At most 24 images, each of any
 size (one memory object; `user::boot` keeps 1 GiB of addresses for each).
 A kernel with the shell lists one more entry, `log`, which is no image: the
 kernel's own lines, `READ`, in pages the kernel goes on writing

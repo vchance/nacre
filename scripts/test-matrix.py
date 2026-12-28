@@ -4119,11 +4119,11 @@ TYPING_AGAIN = r"root: usb: typing again \d+ ms after the failure was noticed"
 TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 files-rewire=refuse "
               b"files-group=off net-kill=net usb-test=slot\n")
 # Root's and the USB supervisor's places, at the least.
-FULL_USB_PLACES = 1
-USBROOT_PLACES = 6
+FULL_USB_PLACES = 33
+USBROOT_PLACES = 38
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
-USBREAD_PLACES = 1
+USBREAD_PLACES = 33
 
 
 def usb_keyboard_machine(name, kind, note, ends=False):
@@ -5809,13 +5809,13 @@ NO_FILES_SCRIPT = [
 ]
 
 
-# Root's places beside the shell with a disk, of its 32 (`check_places`): free
+# Root's places beside the shell with a disk, of its 64 (`check_places`): free
 # once the shell has files.
-SHELL_FREE = 12
+SHELL_FREE = 44
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 17 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
-FULL_PLACES = ((1, SHELL_FREE), (1, SHELL_FREE))
+FULL_PLACES = ((33, SHELL_FREE), (33, SHELL_FREE))
 
 
 def shell_files_machine():
