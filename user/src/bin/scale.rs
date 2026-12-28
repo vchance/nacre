@@ -271,6 +271,7 @@ impl Task {
                 delete(through)
             }
             CHURN => {
+                user::spawn::quiet();
                 let budget = split(BUDGET, LEAF_PAGES)?;
                 let leaf = Program {
                     name: "leaf",

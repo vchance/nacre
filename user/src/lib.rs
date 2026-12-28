@@ -8,6 +8,8 @@ extern crate alloc;
 use core::arch::asm;
 use core::fmt;
 
+#[doc(hidden)]
+pub mod aslr;
 pub mod blockserve;
 pub mod boot;
 #[cfg(feature = "net-crash-test")]
@@ -1002,8 +1004,27 @@ macro_rules! println {
 #[macro_export]
 macro_rules! program {
     ($main:path) => {
+        // The stack pointer is as the parent left it only before anything
+        // has run: what is at it is taken first (`aslr.rs`).
+        #[cfg(target_arch = "x86_64")]
         #[unsafe(no_mangle)]
+        #[unsafe(naked)]
         extern "C" fn _start(argument: usize) -> ! {
+            // The kernel has left room for a return address below the pointer
+            // the thread was started with, as if this had been called.
+            core::arch::naked_asm!("lea rsi, [rsp + 8]", "jmp {run}", run = sym __nacre_run)
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[unsafe(no_mangle)]
+        #[unsafe(naked)]
+        extern "C" fn _start(argument: usize) -> ! {
+            core::arch::naked_asm!("mov x1, sp", "b {run}", run = sym __nacre_run)
+        }
+
+        extern "C" fn __nacre_run(argument: usize, stack: *mut u8) -> ! {
+            // SAFETY: the pointer this thread started with, from `_start`.
+            unsafe { $crate::aslr::adopt(stack) };
             $crate::check_version();
             $main(argument);
             $crate::exit()

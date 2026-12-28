@@ -21,6 +21,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod place;
 mod elf;
 mod exec;
 mod plan;

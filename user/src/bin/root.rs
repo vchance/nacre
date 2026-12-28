@@ -439,19 +439,21 @@ const SEED_AT: usize = 0x4000_a000_0000;
 
 /// Takes the boot seed (docs/entropy-and-time.md): 32 bytes from the kernel's
 /// generator and their quality, in a page of this program's alone, which it
-/// then gives up. A root task that randomised anything of its own would key
-/// that with these bytes; this one only says what it was given.
+/// then gives up. The addresses of the programs it starts come from a hash of
+/// them (`user/src/aslr.rs`).
 fn boot_seed() -> Result<(), &'static str> {
     user::map(SEED_SLOT as u64, SEED_AT).map_err(|_| "could not map the boot seed")?;
     // SAFETY: the page was just mapped, read only, and nothing writes it.
     let words = unsafe { core::slice::from_raw_parts(SEED_AT as *const u64, abi::boot::SEED_WORDS) };
-    let (seed, quality) = (&words[..4], user::entropy::Quality(words[4]));
+    let seed = [words[0], words[1], words[2], words[3]];
+    let quality = user::entropy::Quality(words[4]);
     let distinct = seed.iter().all(|&w| w != 0) && (1..4).all(|i| seed[i] != seed[0]);
     // The mapping goes with the capability, and the page with both.
     delete(SEED_SLOT as u64).map_err(|_| "could not delete the boot seed")?;
     if !distinct {
         return Err("the boot seed is not random bytes");
     }
+    user::aslr::root(&seed, quality.seeded());
     if quality.seeded() {
         println!("root: boot seed of 32 bytes, from a seeded generator");
     } else {

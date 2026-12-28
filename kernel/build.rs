@@ -131,6 +131,10 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     for sources in ["user/src", "report/src"] {
         only_esp_replaces_files(&root.join(sources), &root.join("user/src/bin/esp.rs"));
     }
+    // The test kernel whose programs are at the same addresses every boot.
+    if cfg!(feature = "fixed-layout") {
+        features.extend(["--features", "fixed-layout"]);
+    }
     // The test kernel of the copying block session: in no other build.
     if cfg!(feature = "ramdisk-test") {
         features.extend(["--features", "ramdisk-test"]);

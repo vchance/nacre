@@ -269,7 +269,9 @@ at `abi::BUDGET_SLOT`.
 
 - The budget argument pays for the domain, its page tables, its memory objects
   and its thread. Images are not shared: every child gets a copy of its own.
-- The stack is four pages ending 1 GiB into program memory, as the kernel's.
+- The stack is four pages: at a random place where the parent holds a seed
+  (`docs/design-aslr.md`, "As built"), and otherwise ending 1 GiB into program
+  memory, as the kernel's.
 - A memory object is filled through a window at `0x4060_0000_0000` (above the
   heap), mapped through a derived capability which is then deleted. So two
   threads of one program must not spawn at once.

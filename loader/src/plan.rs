@@ -75,6 +75,8 @@ pub enum PlanError {
     /// The segments or the entry point are outside these limits: the image
     /// was parsed with others.
     OutsideUserMemory,
+    /// The note is not a multiple of 16 bytes, or leaves no stack.
+    Note,
 }
 
 /// What it takes to build one child: plain data, and no table of steps, so
@@ -84,6 +86,8 @@ pub struct Plan<'a> {
     entry: u64,
     stack: Stack,
     segments: Segments<'a>,
+    /// Bytes at the top of the stack, above the first stack pointer.
+    note: &'a [u8],
 }
 
 impl<'a> Plan<'a> {
@@ -120,7 +124,20 @@ impl<'a> Plan<'a> {
             entry: image.entry(),
             stack,
             segments: image.segments(),
+            note: &[],
         })
+    }
+
+    /// The same plan with `note` at the top of the child's first stack, and
+    /// the first stack pointer at the note's first byte, which keeps it 16
+    /// aligned: what a parent tells a child at its start.
+    pub fn with_note(mut self, note: &'a [u8]) -> Result<Plan<'a>, PlanError> {
+        let size = self.stack.pages * PAGE;
+        if !note.len().is_multiple_of(16) || note.len() as u64 >= size {
+            return Err(PlanError::Note);
+        }
+        self.note = note;
+        Ok(self)
     }
 
     /// The child's first instruction.
@@ -130,7 +147,7 @@ impl<'a> Plan<'a> {
 
     /// The child's first stack pointer.
     pub fn stack_top(&self) -> u64 {
-        self.stack.top
+        self.stack.top - self.note.len() as u64
     }
 
     /// One step a segment, in the image's order, then the stack's.
@@ -138,6 +155,7 @@ impl<'a> Plan<'a> {
         Steps {
             segments: self.segments.clone(),
             stack: Some(self.stack),
+            note: self.note,
         }
     }
 
@@ -154,6 +172,7 @@ impl<'a> Plan<'a> {
 pub struct Steps<'a> {
     segments: Segments<'a>,
     stack: Option<Stack>,
+    note: &'a [u8],
 }
 
 impl<'a> Iterator for Steps<'a> {
@@ -178,8 +197,8 @@ impl<'a> Iterator for Steps<'a> {
             // `Plan::new` checked that this does not overflow.
             address: stack.top - stack.pages * PAGE,
             pages: stack.pages,
-            offset: 0,
-            data: &[],
+            offset: if self.note.is_empty() { 0 } else { stack.pages * PAGE - self.note.len() as u64 },
+            data: self.note,
             relocations: Relocations::NONE,
             access: Access::ReadWrite,
         })

@@ -1,7 +1,7 @@
 # Random addresses for programs, and whether for the kernel
 
-Status: **stages 1 to 3 approved** by the owner with the recommended answers, 2026-12-27; **stage 1 is built**
-(`docs/domains.md`, "Loader (as built)"). The text below is the proposal.
+Status: **stages 1 to 3 approved** by the owner with the recommended answers, 2026-12-27; **stages 1 and 2 are
+built** (section 8, and `docs/domains.md`, "Loader (as built)"). Sections 1 to 7 are the proposal.
 
 ## To decide
 
@@ -154,3 +154,46 @@ Each is one pull request.
 | 3 | The address allocator; no fixed mapping addresses left but `NOWHERE` | 400 + 100 | All boots that map devices |
 | 4 | If wanted: the root task's image and stack, slid by the kernel | 100 + 100 | |
 | 5 | Not recommended: the kernel | Not sized | |
+
+## 8. As built (stages 1 and 2)
+
+**Who is placed.** Every program that a parent starts with `user::spawn`. **The kernel and the root task are
+not**: the root task has the image, stack and heap it was linked with (stage 4 is not approved). Mapping windows,
+thread stacks and the other fixed addresses of section 1 are not random until stage 3.
+
+**Where**, as offsets into program memory (`loader/src/place.rs`), each drawn on its own, at a 4 KiB page:
+
+| Part | Range | Bits |
+|---|---|---|
+| Image (all segments together) | 64 to 128 GiB | 24 (the programs are far smaller than the range) |
+| First stack | 128 to 192 GiB | 24 |
+| Heap's start | 192 to 256 GiB; it grows at most 128 GiB, below the spawner's window at 384 GiB | 24 |
+
+Every address a program maps by number, the `NOWHERE` ones among them, is below 64 GiB or from 256 GiB up.
+
+**The seed.** The root task hashes its boot seed (`abi::boot::SEED_SLOT`; it uses no capability or call for
+this) into a seed of its own. For child number *n* of a parent, the places are `SHA-256(seed, n, "p")` and the
+child's seed, if it is one that starts programs, `SHA-256(seed, n, "s")`: a child cannot work back to its
+parent's seed, to a sibling's, or to where a sibling was put. *n* only counts up, so a restarted program has new
+addresses. Seeds are held by the root task, `netroot`, `usbroot`, the shell and `scale`, and by nothing else: no
+other program is sent one (`user/src/aslr.rs`, `PARENTS`). A new program that starts programs has to be added
+there; until it is, its children are where they were linked, and their lines say so.
+
+**Hand-over.** 64 bytes at the top of the child's first stack, with the stack pointer at them: the heap's start,
+and the seed or zeros. A stack pointer at a page's edge (the kernel's programs) means there are none. The entry
+code of `program!` takes them before anything else runs and writes zeros over them; the parent writes over its
+copy once the child is made. No ABI change.
+
+**The line.** The parent, not the kernel, prints `loaded <name> at <address> (stack <top>, heap <start>)` before
+the child starts, as program output: it is on the screen and serial port and **not** in the kernel's log ring,
+so `log` does not show it. A program that was not placed says `(no seed)` or `(fixed layout build)`. `scale`'s
+leaves, started in a loop that is measured, print none.
+
+**Weak source.** The root task says once `no good random number source: programs' addresses are weak and can be
+guessed`, and places programs all the same.
+
+**`fixed-layout`.** A kernel feature, for tests: nothing is placed. No option in a file does this. Its programs
+say `fixed layout build`, and `make_stick` refuses a kernel that holds those words, but for the one test line's.
+
+**Boots.** `x86-aslr-weak`, `arm-aslr`: one program twice, two layouts, in range; the weak line once or never.
+`x86-aslr-fixed`, `arm-aslr-fixed`: the same layout twice.

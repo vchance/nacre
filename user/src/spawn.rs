@@ -2,6 +2,9 @@
 //! crate parses the image and says what to do, and `Spawner` does it with
 //! system calls.
 
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use loader::place::{BLOCK, Place};
 use loader::{
     Access, Builder, ElfError, Limits, Plan, PlanError, Relocations, SpawnError, SpawnRequest,
     Spawned, Stack, execute, parse,
@@ -13,6 +16,7 @@ use crate::{
     Error, allocate_from, delete, derive, domain_create, domain_end, domain_give, map, map_into,
     rights, thread_create_in, thread_start_at,
 };
+use crate::{aslr, println};
 
 /// Where a memory object is mapped while the parent fills it, and no longer:
 /// 384 GiB into program memory, above the heap, with room for one of 64 GiB
@@ -83,9 +87,24 @@ pub fn spawn_with(
     stack_pages: u64,
     ready: &mut dyn FnMut(u64),
 ) -> Result<Spawned<u64, u64>, Failure> {
-    let image = parse(program.image, MACHINE, &Limits::NACRE).map_err(Failure::Image)?;
-    let stack = Stack::at_default(&Limits::NACRE, stack_pages);
-    let plan = Plan::new(&image, stack, &Limits::NACRE).map_err(Failure::Plan)?;
+    let mut image = parse(program.image, MACHINE, &Limits::NACRE).map_err(Failure::Image)?;
+    let mut stack = Stack::at_default(&Limits::NACRE, stack_pages);
+    // Where the child goes: somewhere of its own if this program has a seed
+    // and the image can move, or where it was linked (`aslr.rs`).
+    let placed = image
+        .position_independent()
+        .then(|| aslr::child(program.name, image.span(), stack_pages))
+        .flatten();
+    let mut note = [0; BLOCK];
+    if let Some((place, block)) = placed {
+        image = image.slid(place.slide).map_err(Failure::Image)?;
+        stack.top = place.stack_top;
+        note = block;
+    }
+    let mut plan = Plan::new(&image, stack, &Limits::NACRE).map_err(Failure::Plan)?;
+    if placed.is_some() {
+        plan = plan.with_note(&note).map_err(Failure::Plan)?;
+    }
     let request = SpawnRequest {
         budget,
         capabilities: program.capabilities,
@@ -95,8 +114,23 @@ pub fn spawn_with(
         name: program.name,
         ready,
         child: 0,
+        // `span` is of the image as linked.
+        address: image.span().0 + placed.map_or(0, |(place, _)| place.slide),
+        place: placed.map(|(place, _)| place),
     };
-    execute(&mut spawner, &plan, &request).map_err(Failure::Call)
+    let spawned = execute(&mut spawner, &plan, &request).map_err(Failure::Call);
+    // It held the child's seed.
+    aslr::wipe(&mut note);
+    spawned
+}
+
+/// Set by a program that starts so many that a line for each is no use.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// No more "loaded" lines from this program: for a measurement that starts
+/// and destroys programs in a loop.
+pub fn quiet() {
+    QUIET.store(true, Relaxed);
 }
 
 /// `loader::Builder` with the system calls. Capabilities are named by slot.
@@ -104,6 +138,9 @@ struct Spawner<'a> {
     name: &'a str,
     ready: &'a mut dyn FnMut(u64),
     child: u64,
+    /// Where the image's lowest page goes, and the rest if it was placed.
+    address: u64,
+    place: Option<Place>,
 }
 
 impl Builder for Spawner<'_> {
@@ -188,6 +225,17 @@ impl Builder for Spawner<'_> {
         stack: u64,
         argument: u64,
     ) -> Result<(), Error> {
+        // The parent's line, not the kernel's: program output is not in the
+        // log that `log` shows.
+        if !QUIET.load(Relaxed) {
+            match self.place {
+                Some(place) => println!(
+                    "loaded {} at {:#x} (stack {:#x}, heap {:#x})",
+                    self.name, self.address, place.stack_top, place.heap
+                ),
+                None => println!("loaded {} at {:#x} ({})", self.name, self.address, aslr::fixed_because()),
+            }
+        }
         (self.ready)(self.child);
         thread_start_at(thread, entry, stack, argument)
     }

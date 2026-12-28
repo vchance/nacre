@@ -122,7 +122,7 @@ def self_test():
     print("ok: a USB report stick is refused with a write mark or the test's stop in it, and only then")
     with tempfile.TemporaryDirectory() as work:
         kernel, stick = os.path.join(work, "kernel.efi"), os.path.join(work, "stick.img")
-        for mark in (None, matrix.USB_HOOKS_MARK, matrix.CRASH_MARKS[0]):
+        for mark in (None, matrix.USB_HOOKS_MARK, matrix.CRASH_MARKS[0], matrix.FIXED_MARK):
             with open(kernel, "wb") as f:
                 f.write(b"MZ" + bytes(100) + (mark or b"a kernel that is used") + bytes(100))
             try:
