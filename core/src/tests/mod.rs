@@ -16,6 +16,7 @@ mod domains;
 mod elf;
 mod ending;
 mod fast;
+mod fault_model;
 mod faults;
 mod frames;
 pub(crate) mod harness;
