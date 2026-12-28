@@ -116,7 +116,7 @@ pub const MAX_THREADS: usize = if cfg!(loom) {
 pub const WORDS: usize = 8;
 /// Where every domain finds a capability to its own budget, which pays for
 /// its address space and anything it allocates.
-pub const BUDGET_SLOT: usize = cap::SLOTS - 1;
+pub const BUDGET_SLOT: usize = abi::BUDGET_SLOT;
 const STACK_PAGES: usize = 4;
 const STACK_TOP: usize = USER_BASE + (1 << 30);
 const MAX_WRITE: usize = 256;
@@ -377,7 +377,6 @@ const _: () = {
     assert!(WORDS == abi::ARGS);
     assert!(CAPS == abi::CAPS);
     assert!(crate::ipc::WORDS == abi::MESSAGE_WORDS);
-    assert!(BUDGET_SLOT == abi::BUDGET_SLOT);
     assert!(crate::timer::NEVER == abi::NEVER);
 };
 
@@ -4948,8 +4947,16 @@ impl<H: Host> Locked<'_, '_, H> {
         if before > 1 {
             return;
         }
-        self.g.closed[slot].store(true, Relaxed);
-        let mut endpoint = self.s.endpoint(capability.slot);
+        self.shut_endpoint(capability.slot);
+        // Pager children were closed before this was let go (`pagers_block`).
+        debug_assert!(self.g.ring_head(capability.slot, PAGERS).is_none());
+    }
+
+    /// Closes the endpoint in `slot`, which nobody can receive from any more:
+    /// whoever is queued there is told. Closing it again finds nobody.
+    fn shut_endpoint(&mut self, slot: Slot) {
+        self.g.closed[usize::from(slot)].store(true, Relaxed);
+        let mut endpoint = self.s.endpoint(slot);
         assert!(
             endpoint.receivers_idle(),
             "a receiver waits at an endpoint that nobody can receive from"
@@ -4967,9 +4974,6 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.s.ended(sender, &How::Wake(short([status::GONE, 0, 0, 0])));
             }
         }
-        drop(endpoint);
-        // Pager children were closed before this was let go (`pagers_block`).
-        debug_assert!(self.g.ring_head(capability.slot, PAGERS).is_none());
     }
 
     /// The reply object goes: a server that waits to receive with it is told,

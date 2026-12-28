@@ -19,7 +19,8 @@ kernel still does not map sandbox memory.
 As it was before L2. Since L2 (4.4) one memory object is as large as its
 budget pays for, a domain maps as much as its budget pays the records and
 tables of, and the matrix's `large` program holds a quarter of a 16 GiB
-machine in one object. The slots, domains and threads below are unchanged.
+machine in one object. The slots, domains and threads below are as they were
+then; a table has 64 places since ABI 4.5.
 
 A memory object is at most 512 pages (2 MiB, one frame of addresses,
 `PageList`). A domain has 32 slots (31 free beside its budget) and 16
@@ -36,12 +37,12 @@ by capabilities (about 1 GiB), and 16 x 16 x 2 MiB more by such mappings
 | 16 mappings a domain (and 16 segments, `loader`) | `MAX_MAPPINGS` | an array in the domain | records, paid per mapping (4.2): **gone**, L2 steps 2 and 4 |
 | 128 frames an address space (about 250 MiB of page tables' reach) | `space.rs` `MAX_FRAMES` | an array of owned frames | a count (4.3): **gone**, L2 step 1 |
 | Kernel pool: a sixteenth of RAM, at most 256 MiB or RAM/128 | `frames.rs` `Planner` | no kernel mapping changes after boot | grows and shrinks (section 3) |
-| 32 slots a domain | `abi::SLOTS` | an array | a capability space (5) |
-| 1 616 tree nodes (592 before the pager places) | `PLACES` | a pool sized from the tables | links in the slots (5) |
+| 64 slots a domain (32 until ABI 4.5) | `abi::SLOTS` | an array | a capability space (5) |
+| 2 128 tree nodes (592 before the pager places, 1 616 with 32 slots) | `PLACES` | a pool sized from the tables | links in the slots (5) |
 | 16 domains | `MAX_DOMAINS` | arrays; every table locked together; TLB tag is domain + 1; shootdown sets, port bitmaps, metrics | a record in pages (6) |
 | 64 threads | `MAX_THREADS` | arrays; `u64` masks (`awaited_by`, `handled`, `faulted`); run and timer queues of 64 a core | a record in a page, linked lists (6) |
 | 1 024 endpoints, notifications, replies, shared by all budgets | `ENDPOINTS` etc. | static arrays of locks | state inside the object (6) |
-| 18 images, one page of boot information | `abi::boot` | one capability each in 32 slots | gone with the slots and 4.1 |
+| 24 images, one page of boot information | `abi::boot` | one capability each in 64 slots | gone with the slots and 4.1 |
 | 32 device claims, 64 MiB a device memory object | `DEVICE_SLOTS`, `port_masks`, `device::MAX_PAGES` | an array; one unpreemptible `MAP` | claim records; stepped `MAP` |
 | Heap and stack within 1 GiB | `user` library | user space's choice | the whole of program memory. The heap: **gone**, L2 step 4 (128 GiB of addresses from 256 GiB up, one object a growth). The first stack is still four pages below 1 GiB, the caller's choice in `loader::Stack` |
 
@@ -499,8 +500,8 @@ at 3.2").
 - **Images.** The kernel copies a boot image into one object of its size
   (`Object::memory_holding`, any size since step 3); `user::boot` maps each
   in 1 GiB of addresses of its own.
-- **What still limits a program**, beside its budget: 32 capability slots
-  (section 5; each heap growth and each mapped object holds one), 16 boot
+- **What still limits a program**, beside its budget: 64 capability slots
+  (section 5; each heap growth and each mapped object holds one), 24 boot
   images (one slot each), 16 domains and 64 threads (section 6), and 509
   GiB an object, which is also all the addresses a program has.
 
@@ -686,7 +687,7 @@ calls. Built so:
   which keeps `user::delete` as it was. A thread stopped in the middle leaves
   the capability being deleted, for the next `DELETE` of the slot or the
   domain's end.
-- **Who else changed.** A domain's end marks all 32 capabilities being
+- **Who else changed.** A domain's end marks all its capabilities being
   deleted, removes at once those with nothing mapped, and leaves the rest to
   `free_domain_step`, which unmaps along the domain's ring within the same
   allowance and then deletes what is left; both a bounded number a hold

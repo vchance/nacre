@@ -139,6 +139,11 @@ tables, when a fault is raised and after anything that takes away a thread or a
 capability. It does not see a handler that is alive but never receives: that
 thread stays stopped until ended.
 
+**Known gap.** While a fault is being taken, another that is queued counts only
+at the endpoint it waits at, not at its thread's other handler. So the fault
+being taken can end its domain although that other handler could answer the
+queued one, which is moved there only afterwards.
+
 **A faulted thread** waits as a caller does, in the endpoint's queue or bound
 to a reply object, without a deadline and on no run queue. `THREAD_STOP`,
 `EXIT` and `DOMAIN_END` end it like any waiting thread.

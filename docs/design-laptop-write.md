@@ -1,0 +1,102 @@
+# Writing files to the laptop's Nacre partition
+
+Status: **approved** by the owner, 2026-12-28, with the recommended answers below. Stages 1 to 3 are being built. The
+stick is made after they have passed, when the owner has plugged it in and says so.
+
+## To decide
+
+**What it gives.** In the all-in-one kernel on the owner's laptop, `write`, `copy` (from a USB stick) and `remove`
+work on the laptop's own Nacre partition, and the files are there at the next start. Today `full` only reads them.
+
+**What is already there.** The writing build of `full` (`full-nvme-write`) exists and is tested in QEMU
+(`docs/design-one-kernel.md` 11). Test sticks have written to this same partition since 2026-12-21, with the same
+driver and the same limits (`docs/storage-bench-laptop.md`). New is that a person's commands do the writing, in a
+kernel that also runs USB sticks and the shell.
+
+**What it costs.** A command to finish cleanly, a stick option with its checks, four test boots, documents; then two or
+three starts of the laptop.
+
+**Recommendation.** Do it, in the order of section 4, with every limit as strong as it is now.
+
+**Questions for the owner, answered as recommended (2026-12-28).**
+
+| | Question | Answer |
+|---|---|---|
+| 1 | May a stick be made whose `full` writes to the laptop's drive, inside the Nacre partition only? | **Yes**, once stages 1 to 3 have passed. The stick is made when the owner plugs it in and says so |
+| 2 | Which commands may change files? | **`write`, `copy` and `remove`**, as on a virtual machine's disk. `fetch` has no network on the laptop |
+| 3 | Compare the drive outside the partition before and after the first run? | **Yes, once.** It is one start of the report stick before and one after |
+| 4 | Does the writing kernel then become the everyday stick? | **Decide after the first run.** Until then the reading one stays the default |
+
+## 1. What keeps Windows safe
+
+None of this is new, and none of it may be loosened for this work.
+
+| Limit | Where |
+|---|---|
+| The drive's serial number, namespace, block size and the partition's first block and length are fixed when the kernel is built. No file on a stick and no command changes them | `nvme/src/gate.rs` |
+| The driver has one place that sends commands, and it refuses a write that is not wholly inside those blocks. It never sends format, erase, firmware or security commands | `docs/design-nvme.md` 5.2 |
+| The driver checks each write a second time, against the kernel's own object for the range | `docs/design-nvme.md` 14 |
+| At start it reads both partition tables. Unless exactly one Nacre partition lies exactly at those blocks, it gives up writing and only reads | the same |
+| The numbers come from a report that the read-only stick made on this laptop, never from typing, and the finished image is searched for them | `scripts/laptop-stick.py` |
+| The IOMMU confines the drive's own memory access | `docs/design-nvme.md` 12 |
+
+Nacre writes no partition table and no EFI partition of this drive. The partition is not formatted again: it holds a pool,
+and only a partition of zeros is ever formatted.
+
+**What remains.** A fault inside the drive itself, or in the code of the first two lines at the same time. Both were
+open to the test sticks too. A backup of what matters on the laptop is the only answer to the first.
+
+## 2. What can happen to Nacre's own files
+
+- **Power lost during a write.** The file is the old one or the new one. A command that said it was done has been
+  flushed to the drive (`docs/filesystem-format.md`, the order of a checkpoint). Tested in QEMU by killing the machine.
+- **The driver ends in the middle.** It is started again and the old file is whole (`x86-full-nvme-kill`).
+- **`remove` is final** at the shell: it has no way to get a file back.
+- **A bug in the file service** can damage the pool, so what is on it should not be the only copy of anything.
+
+## 3. What is missing
+
+1. **A clean end.** `full` runs until the power goes. No file is lost by that, but the drive is not told, counts an
+   unsafe shutdown and may start more slowly. A new shell command, `off`: no new file command is taken, the file service
+   finishes, the driver flushes and tells the drive (the `SHUTDOWN` request the test sticks use), and the screen says
+   `safe to power off`. The person then holds the power button: Nacre does not switch the PC off. No kernel call is
+   added; if one turns out to be needed, the work stops and the owner is asked.
+2. **Saying so on the screen.** At its start the shell says `files: on the NVMe drive` and, in this build alone, that
+   it can write them. The reading build goes on saying `read-only`.
+3. **A stick option**, `laptop-stick.py --full-write REPORT REVISION`: the numbers from the report, as for the test
+   sticks; all checks of `--full` but the one that forbids writing; the image must hold the gate of the report exactly
+   once. `nvme=off` in `NACRE.CFG` still turns the drive off. The image holds the drive's serial number, so it is not
+   published or committed.
+
+## 4. Stages
+
+Each of 1 to 3 is merged when it passes. Nothing touches the laptop before stage 4.
+
+| | Stage | Tests |
+|---|---|---|
+| 1 | `off` in the shell, on both kinds of disk | QEMU: after `off` the files are there; the drive was told; a write in progress is finished or the old file is whole; `off` with no disk |
+| 2 | The line on the screen; `--full-write` | The script's own tests: another report, two partitions, a wrong number, an image of the wrong build are each refused |
+| 3 | The laptop's layout in QEMU: `x86-nvme-laptop`'s partitions with `full-nvme-write` | `write`, `copy`, `remove`, `off`, restart, read back; power cut during each; **every block outside the partition compared** |
+| 4 | The laptop, with the owner's go (question 1) | Section 5 |
+
+## 5. The run on the laptop
+
+1. Windows: shut down fully (not sleep or hibernate), with a backup of what matters and the BitLocker recovery key at
+   hand.
+2. The report stick (question 3). It only reads, and saves its report to the stick.
+3. The writing stick: `files`; `write` a small file; `show` it; `copy` one from the stick; `off`; hold the power button.
+4. The same stick again: both files are there; `remove` one; `files`; `off`.
+5. The report stick again. The Mac compares the two reports: the partition tables, the Windows recovery partition and
+   the blocks on each side of Nacre's must be the same.
+6. Windows starts as usual.
+
+If the shell says `read-only`, or `WRITE GATE WITHDRAWN`, nothing was written: stop there.
+
+The report does not cover the whole Windows partition: comparing it would mean reading about 930 GiB twice, and Windows
+changes it at every start. What covers it is section 1.
+
+## 6. Not proposed
+
+Writing to any other partition; making, moving or formatting partitions; reading Windows files; a build for a drive that
+is not named; a shorter wait between commits (20 ms today, a separate decision); saving from Nacre to a stick
+(`docs/design-stick-write.md`, which waits for this).

@@ -250,7 +250,7 @@ pub(super) enum Begun {
 }
 
 /// The clients of a driver whose capabilities are made, beside the first. The
-/// root task's slots are few (32), so a driver gets only those it is used with.
+/// root task's slots are few, so a driver gets only those it is used with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Clients {
     /// The first alone: a supervised driver.

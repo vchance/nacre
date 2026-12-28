@@ -108,6 +108,9 @@ pub struct Sessions {
     /// A class driver asked for DMA faults.
     #[cfg(feature = "usb-crash-test")]
     pub fault: bool,
+    /// The DMA faults that were asked for have been set off.
+    #[cfg(feature = "usb-crash-test")]
+    pub faulted: bool,
 }
 
 impl Sessions {
@@ -120,6 +123,8 @@ impl Sessions {
             hang: false,
             #[cfg(feature = "usb-crash-test")]
             fault: false,
+            #[cfg(feature = "usb-crash-test")]
+            faulted: false,
         }
     }
 

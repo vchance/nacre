@@ -10,7 +10,7 @@ use crate::{Error, delete, map, slots};
 /// Where the boot information is mapped, and where the images are: 448 GiB
 /// into program memory, each in a region of its own of 1 GiB. An image is one
 /// memory object of whatever size (it was at most 2 MiB while an object was);
-/// the region is addresses set aside, 18 GiB for the 18 images the
+/// the region is addresses set aside, 24 GiB for the 24 images the
 /// information lists at most.
 const INFO: usize = 0x4000_9000_0000;
 const IMAGES: usize = 0x4070_0000_0000;
@@ -41,8 +41,12 @@ pub struct Boot {
     /// The address of kernel code, for the intruder to try to read.
     pub kernel: u64,
     pub screen: Option<Screen>,
-    images: [(&'static [u8], &'static [u8], u64); MAX_IMAGES],
+    /// The information itself, which stays mapped: the entries are read there,
+    /// for a table of them here would be on the first stack, once a copy.
+    info: &'static [u64],
     count: usize,
+    /// Bit `i`: the image of entry `i` is mapped.
+    mapped: u32,
     /// Where the kernel's log is mapped and how long it is, if listed and
     /// given.
     log: Option<(usize, usize)>,
@@ -70,8 +74,9 @@ impl Boot {
                 stride: (info[SCREEN_WORD + 3] & 0xffff_ffff) as usize,
                 layout: (info[SCREEN_WORD + 3] >> 32) as u8,
             }),
-            images: [(&[], &[], 0); MAX_IMAGES],
+            info,
             count: info[2] as usize,
+            mapped: 0,
             log: None,
             gone: AtomicU32::new(0),
         };
@@ -95,26 +100,15 @@ impl Boot {
                 Err(Error::NoCapability) => false,
                 Err(error) => return Err(error),
             };
-            // SAFETY: the two name words are part of the page above, which
-            // stays mapped.
-            let name = unsafe {
-                core::slice::from_raw_parts((INFO + entry * 8) as *const u8, abi::NAME_BYTES)
-            };
-            let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
             // `log` is no image: the kernel goes on writing it, so no slice
             // of bytes is made of it. [`Boot::log`] reads it.
-            let live = name == b"log";
-            if live && mapped {
-                boot.log = Some((at, length));
+            if boot.name(i) == b"log" {
+                if mapped {
+                    boot.log = Some((at, length));
+                }
+            } else if mapped {
+                boot.mapped |= 1 << i;
             }
-            let image = if mapped && !live {
-                // SAFETY: the image was just mapped read-only for at least
-                // `length` bytes, and nothing writes it.
-                unsafe { core::slice::from_raw_parts(at as *const u8, length) }
-            } else {
-                &[]
-            };
-            boot.images[i] = (name, image, slot);
         }
         Ok(boot)
     }
@@ -123,13 +117,13 @@ impl Boot {
     /// kernel has none by that name or it was given up.
     pub fn image(&self, name: &str) -> &'static [u8] {
         self.listed()
-            .find(|(n, ..)| *n == name.as_bytes())
-            .map_or(&[], |&(_, image, _)| image)
+            .find(|&i| self.name(i) == name.as_bytes())
+            .map_or(&[], |i| self.bytes(i))
     }
 
     /// Whether this program was given the kernel's log and has not given it up.
     pub fn has_log(&self) -> bool {
-        self.log.is_some() && self.listed().any(|(name, ..)| *name == b"log")
+        self.log.is_some() && self.listed().any(|i| self.name(i) == b"log")
     }
 
     /// The kernel's log (`docs/terminal.md`), if `has_log`. The borrow is
@@ -158,7 +152,7 @@ impl Boot {
     /// listed.
     pub fn entries(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
         self.listed()
-            .map(|&(name, _, slot)| (core::str::from_utf8(name).unwrap_or("?"), slot))
+            .map(|i| (core::str::from_utf8(self.name(i)).unwrap_or("?"), self.slot(i)))
     }
 
     /// Deletes the capability to the image `name`, which unmaps it and frees
@@ -166,22 +160,47 @@ impl Boot {
     /// the address is no longer mapped, and the slot may hold something else.
     /// A slice taken from `image` before must not be read again.
     pub fn forget(&self, name: &str) -> Result<(), Error> {
-        let gone = self.gone.load(Relaxed);
-        for (i, &(n, _, slot)) in self.images[..self.count].iter().enumerate() {
-            if n == name.as_bytes() && gone & 1 << i == 0 {
-                delete(slot)?;
+        for i in self.listed() {
+            if self.name(i) == name.as_bytes() {
+                delete(self.slot(i))?;
                 self.gone.fetch_or(1 << i, Relaxed);
             }
         }
         Ok(())
     }
 
-    fn listed(&self) -> impl Iterator<Item = &(&'static [u8], &'static [u8], u64)> {
+    /// The entries that were not given up when this was called, by number.
+    fn listed(&self) -> impl Iterator<Item = usize> + use<> {
         let gone = self.gone.load(Relaxed);
-        self.images[..self.count]
-            .iter()
-            .enumerate()
-            .filter(move |(i, _)| gone & 1 << i == 0)
-            .map(|(_, entry)| entry)
+        (0..self.count).filter(move |i| gone & 1 << i == 0)
+    }
+
+    /// The words of entry `i`, which is below `count`.
+    fn entry(&self, i: usize) -> &'static [u64] {
+        &self.info[HEADER_WORDS + i * ENTRY_WORDS..][..ENTRY_WORDS]
+    }
+
+    fn name(&self, i: usize) -> &'static [u8] {
+        let words = &self.entry(i)[..abi::NAME_BYTES / 8];
+        // SAFETY: the name's words, as bytes, in a page that stays mapped and
+        // that nothing writes.
+        let name = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), abi::NAME_BYTES) };
+        name.split(|&b| b == 0).next().unwrap_or(&[])
+    }
+
+    fn slot(&self, i: usize) -> u64 {
+        self.entry(i)[3]
+    }
+
+    /// The image of entry `i`; empty if this program was not given it, or if
+    /// it is no image.
+    fn bytes(&self, i: usize) -> &'static [u8] {
+        if self.mapped & 1 << i == 0 {
+            return &[];
+        }
+        // SAFETY: `read` mapped the image read-only at this address, for at
+        // least the length listed, and nothing writes it. Until it is given
+        // up, which `forget` warns of and `listed` leaves out.
+        unsafe { core::slice::from_raw_parts((IMAGES + i * REGION) as *const u8, self.entry(i)[2] as usize) }
     }
 }

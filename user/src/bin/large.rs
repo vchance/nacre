@@ -161,7 +161,7 @@ fn run(pages: usize) -> Result<(), Error> {
 
     // The budget to its edge: it cannot pay for the same again, and pays for
     // smaller and smaller objects until it cannot pay for one page. (Not
-    // page by page: a table holds 32 capabilities.)
+    // page by page: a table holds 64 capabilities.)
     assert_eq!(allocate(pages), Err(Error::OutOfMemory));
     let (mut more, mut size) = (0, 8192);
     while size > 0 {

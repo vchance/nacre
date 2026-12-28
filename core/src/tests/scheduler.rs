@@ -6,6 +6,7 @@ use proptest::prelude::*;
 use super::harness::{OK, Outcome, PAGE_SIZE, Rig, failed};
 use crate::cap::{ObjectId, Rights, rights};
 use crate::object::Object;
+use crate::cap;
 use crate::scheduler::{BUDGET_SLOT, MAX_DOMAINS, MAX_THREADS, NO_SLOT, NONE, State, call, info, status};
 use crate::space::{USER_BASE, USER_END};
 use crate::timer::NEVER;
@@ -102,7 +103,7 @@ fn spawn_refuses_what_it_cannot_start() {
     let (endpoint, budget) = (rig.endpoint(), rig.budget(BUDGET));
     // A budget is needed, and not any other object.
     assert_eq!(rig.try_spawn(&[], endpoint), Err("not a budget"));
-    // The last slot is the budget's.
+    // A program is given places below the budget's only.
     let many = vec![(endpoint, rights::SEND); BUDGET_SLOT];
     assert_eq!(rig.try_spawn(&many, budget), Err("too many capabilities"));
     // A bad image costs nothing.
@@ -495,12 +496,12 @@ fn a_full_table_refuses_a_capability_and_leaves_the_receiver_waiting() {
         ],
         budget,
     );
-    // Slots 0 to 29 are full, the program fills 30, and 31 has the budget.
+    // It is given what it can be, and fills the rest of its table itself.
     let reply = rig.reply();
     let mut held = vec![(channel, rights::RECEIVE), (reply, 0)];
     held.resize(BUDGET_SLOT - 1, (notification, rights::ALL));
     let b = rig.spawn(&held, budget);
-    rig.ok(b, call::CREATE, args(BUDGET_SLOT as u64, 0));
+    fill(&mut rig, b);
     assert_eq!(rig.call(b, call::RECEIVE, take(1)), Outcome::Blocked);
     // Sending with a capability is refused to the sender, and b still waits.
     assert_eq!(
@@ -515,6 +516,11 @@ fn a_full_table_refuses_a_capability_and_leaves_the_receiver_waiting() {
         Outcome::Reply(OK)
     );
     assert_eq!(rig.woken(b), Some([status::OK, 1, NONE]));
+}
+
+/// Endpoints in every free place of `p`'s table.
+fn fill(rig: &mut Rig, p: usize) {
+    while rig.call(p, call::CREATE, args(BUDGET_SLOT as u64, 0)) != failed(status::OCCUPIED) {}
 }
 
 #[test]
@@ -532,7 +538,7 @@ fn a_blocked_sender_whose_capability_cannot_be_taken_is_told_and_the_next_is_ser
     let mut held = vec![(channel, rights::RECEIVE), (reply, 0)];
     held.resize(BUDGET_SLOT - 1, (notification, rights::ALL));
     let b = rig.spawn(&held, budget);
-    rig.ok(b, call::CREATE, args(BUDGET_SLOT as u64, 0));
+    fill(&mut rig, b);
     assert_eq!(
         rig.call(a, call::SEND, send_caps(0, 1, &[1])),
         Outcome::Blocked
@@ -763,7 +769,7 @@ fn derive_makes_a_child_with_fewer_rights() {
 #[test]
 fn derive_checks_its_slot_and_a_full_table_and_costs_no_budget() {
     let (mut rig, a, _, _, _) = badged();
-    for slot in [5, 30, 32, u64::MAX] {
+    for slot in [5, 30, cap::SLOTS as u64, u64::MAX] {
         let reply = rig.call(a, call::DERIVE, [slot, rights::ALL, 0, 0]);
         assert_eq!(reply, failed(status::NO_CAPABILITY));
     }
@@ -918,7 +924,7 @@ fn version_tells_the_abi_version_and_features() {
     );
     assert_eq!(
         rig.answer(p),
-        [status::OK, 4, 4, abi::feature::ALL, 0, 0, 0, 0]
+        [status::OK, 4, 5, abi::feature::ALL, 0, 0, 0, 0]
     );
     // The next number after the last does not exist.
     assert_eq!(
@@ -1431,7 +1437,8 @@ fn allocate_checks_its_arguments_and_the_budget() {
     assert_eq!(rig.left(budget), before);
     assert_eq!(rig.frames_used(), frames);
     // The table fills up.
-    for _ in 0..BUDGET_SLOT {
+    // Every place but the budget's.
+    for _ in 0..cap::SLOTS - 1 {
         rig.ok(p, call::ALLOCATE, args(slot, 1));
     }
     assert_eq!(
@@ -1535,7 +1542,8 @@ fn create_makes_endpoints_and_notifications_at_the_price_of_a_chunk() {
 fn create_with_a_full_table_or_an_empty_budget_fails_cleanly() {
     let (mut rig, p, budget) = one(&[]);
     let slot = BUDGET_SLOT as u64;
-    for _ in 0..BUDGET_SLOT {
+    // Every place but the budget's.
+    for _ in 0..cap::SLOTS - 1 {
         rig.ok(p, call::CREATE, args(slot, 0));
     }
     let left = rig.left(budget);

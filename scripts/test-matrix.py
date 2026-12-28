@@ -3048,6 +3048,18 @@ def said_in(text, said):
 
 def self_test():
     """Checks of this script's own checks, with no machine. Raises."""
+    # The parts of the daily run are together every machine, once.
+    for size in (0, 1, 5, 6, 7, 240):
+        for count in (1, 6):
+            parts = [part(list(range(size)), i, count) for i in range(1, count + 1)]
+            assert sorted(m for p in parts for m in p) == list(range(size)), (size, count)
+    assert shard_of("2/6") == (2, 6)
+    for bad in ("0/6", "7/6", "6", "a/6", "1/0", "-1/6"):
+        try:
+            shard_of(bad)
+        except argparse.ArgumentTypeError:
+            continue
+        raise AssertionError(bad)
     for text, said in (("the stick is gone", "root: starthe stick is gotneing it again"),
                        ("the stick is gone", "root: usb: xhthe stick is gocnei ended; start\ning > it again"),
                        ("there is no stick", "there is [kernel] usbread ended\nno stick")):
@@ -4119,11 +4131,11 @@ TYPING_AGAIN = r"root: usb: typing again \d+ ms after the failure was noticed"
 TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 files-rewire=refuse "
               b"files-group=off net-kill=net usb-test=slot\n")
 # Root's and the USB supervisor's places, at the least.
-FULL_USB_PLACES = 1
-USBROOT_PLACES = 6
+FULL_USB_PLACES = 33
+USBROOT_PLACES = 38
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
-USBREAD_PLACES = 1
+USBREAD_PLACES = 33
 
 
 def usb_keyboard_machine(name, kind, note, ends=False):
@@ -5809,13 +5821,13 @@ NO_FILES_SCRIPT = [
 ]
 
 
-# Root's places beside the shell with a disk, of its 32 (`check_places`): free
+# Root's places beside the shell with a disk, of its 64 (`check_places`): free
 # once the shell has files.
-SHELL_FREE = 12
+SHELL_FREE = 44
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 17 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
-FULL_PLACES = ((1, SHELL_FREE), (1, SHELL_FREE))
+FULL_PLACES = ((33, SHELL_FREE), (33, SHELL_FREE))
 
 
 def shell_files_machine():
@@ -7063,9 +7075,88 @@ def disk_marked(size, at, seed):
     return bytes(data)
 
 
-def full_copy_machine(name, kind, note):
+def full_copy_machine(name, kind, note, slow=False):
+    """`slow`: a flush of the disk takes longer than any other request may."""
     machine = usb_keyboard_machine(name, kind, note)
-    return dict(machine, runner=run_full_copy)
+    return dict(machine, runner=run_full_copy, slow=slow)
+
+
+class SlowDisk:
+    """A disk image served to QEMU over NBD, so that a flush can be made to take
+    `SECONDS`: what QEMU's own block drivers cannot do. A flush of a virtio disk
+    is an `fsync` on the host, which takes seconds there when others write."""
+
+    SECONDS = 4
+    OPTION, REPLY = 0x49484156454F5054, 0x3E889045565A9
+    REQUEST, ANSWER = 0x25609513, 0x67446698
+
+    def __init__(self, image, path):
+        self.image, self.armed, self.held = image, threading.Event(), threading.Event()
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(path)
+        self.listener.listen(1)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def close(self):
+        self.listener.close()
+
+    def serve(self):
+        with contextlib.suppress(OSError), self.listener.accept()[0] as peer, open(self.image, "r+b") as disk:
+            if self.agree(peer):
+                self.answer(peer, disk)
+
+    @staticmethod
+    def take(peer, count):
+        data = b""
+        while len(data) < count:
+            more = peer.recv(count - len(data))
+            if not more:
+                raise OSError("QEMU closed the disk")
+            data += more
+        return data
+
+    def agree(self, peer):
+        """The handshake, in the fixed newstyle."""
+        peer.sendall(struct.pack(">8sQH", b"NBDMAGIC", self.OPTION, 1))
+        self.take(peer, 4)
+        while True:
+            _, option, length = struct.unpack(">QII", self.take(peer, 16))
+            self.take(peer, length)
+
+            def said(kind, data=b""):
+                peer.sendall(struct.pack(">QIII", self.REPLY, option, kind, len(data)) + data)
+
+            if option == 7:  # NBD_OPT_GO: the size, and that it takes flushes.
+                said(3, struct.pack(">HQH", 0, os.path.getsize(self.image), 1 | 4))
+                said(1)
+                return True
+            if option == 2:  # NBD_OPT_ABORT
+                said(1)
+                return False
+            said(1 << 31 | 1)
+
+    def answer(self, peer, disk):
+        while True:
+            _, _, kind, cookie, at, length = struct.unpack(">IHHQQI", self.take(peer, 28))
+            data, error = b"", 0
+            if kind == 0:
+                disk.seek(at)
+                data = disk.read(length)
+            elif kind == 1:
+                written = self.take(peer, length)
+                disk.seek(at)
+                disk.write(written)
+            elif kind == 2:
+                return
+            elif kind == 3:
+                disk.flush()
+                if self.armed.is_set():
+                    self.armed.clear()
+                    time.sleep(self.SECONDS)
+                    self.held.set()
+            else:
+                error = 22
+            peer.sendall(struct.pack(">IIQ", self.ANSWER, error, cookie) + data)
 
 
 def run_full_copy(machine, name, log, timeout):
@@ -7082,6 +7173,7 @@ def run_full_copy(machine, name, log, timeout):
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
+    slow = None
     command = on_disk(machine, disk) + [
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
@@ -7128,6 +7220,11 @@ def run_full_copy(machine, name, log, timeout):
     wanted = {}
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
+        if machine["slow"]:
+            slow = SlowDisk(disk, os.path.join(sockets, "disk"))
+            here = f"if=none,id=disk,format=raw,file={disk}"
+            assert here in command
+            command[command.index(here)] = f"if=none,id=disk,format=raw,file=nbd+unix:///?socket={sockets}/disk"
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
                                    stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
@@ -7317,6 +7414,26 @@ def run_full_copy(machine, name, log, timeout):
                     keep()
                     copied("SMALL.TXT", f"after-disk-{instance}", COPY_SMALL)
                 keyboard_types()
+            elif slow:
+                plug("slow")
+
+                def interrupt():
+                    slow.armed.set()
+                    serial("\x03")
+
+                # The first flush after it: the checkpoint that takes away what
+                # the copy had written.
+                stopped("copy BIG.BIN keep.bin", ("interrupted",), interrupt)
+                wait(slow.held.is_set, "a slow flush")
+                keep()
+                slow.held.clear()
+                # A change that waits for one itself is on the disk.
+                slow.armed.set()
+                answered("write slow.txt it took a while", ["wrote 16 bytes to slow.txt"])
+                if not slow.held.is_set():
+                    raise OSError("no flush was slow")
+                wanted["slow.txt"] = b"it took a while\n"
+                copied("SMALL.TXT", "last", COPY_SMALL)
             else:
                 answered("help", ["copy <on stick> <file>"])
                 answered("copy a b", ["there is no stick"])
@@ -7391,6 +7508,8 @@ def run_full_copy(machine, name, log, timeout):
             process.kill()
             process.wait()
             web.close()
+            if slow:
+                slow.close()
     if not problems:
         for file, data in wanted.items():
             problems += host_copy(disk, file, data)
@@ -9161,6 +9280,9 @@ def full_machines():
                           "host reads the disk and compares"),
         full_copy_machine("x86-full-copy-kill", "fullcrash",
                           "usbread, usbdisk, xhci and the file service each ended in the middle of a copy"),
+        full_copy_machine("x86-full-copy-slow", "full",
+                          "a flush of the disk takes 4 s after a copy is interrupted, and under a durable change",
+                          slow=True),
         full_faults_machine(),
         full_faults_machine(usbnet=True),
         *full_nvme_machines(),
@@ -11568,6 +11690,20 @@ def run(machine, attempt, timeout):
     return dict(name=name, machine=machine, problems=problems, seconds=seconds, log=log)
 
 
+def shard_of(text):
+    """`I/N` as two numbers, I from 1 to N."""
+    index, _, count = text.partition("/")
+    if not (index.isdecimal() and count.isdecimal() and 1 <= int(index) <= int(count)):
+        raise argparse.ArgumentTypeError(f"{text!r} is not I/N with I from 1 to N")
+    return int(index), int(count)
+
+
+def part(machines, index, count):
+    """Every `count`-th machine, from the `index`-th on: slow neighbours are
+    spread over the parts, and the parts together are all of them."""
+    return machines[index - 1::count]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repeat", type=int, default=1)
@@ -11576,6 +11712,8 @@ def main():
     parser.add_argument("--only")
     parser.add_argument("--min-cores", type=int, default=0, help="only machines with at least this many cores")
     parser.add_argument("--max-cores", type=int, help="only machines with at most this many cores")
+    parser.add_argument("--shard", type=shard_of, metavar="I/N",
+                        help="only the I-th of N equal parts of the machines chosen (I from 1), every N-th of them")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--kills", type=int, default=3, help="times x86-virtio-blk-crash kills QEMU")
     parser.add_argument("--service-kills", type=int, default=3, help="times x86-files-restart ends the file service")
@@ -11706,6 +11844,10 @@ def main():
     chosen = [m for m in everything if (not args.only or args.only in m["name"])
               and m["cores"] >= args.min_cores
               and (args.max_cores is None or m["cores"] <= args.max_cores)]
+    if args.shard:
+        chosen = part(chosen, *args.shard)
+        if not chosen:
+            sys.exit("test-matrix: this part of the machines is empty")
     # A run of only the machines with a disk needs one kernel and no Arm tool.
     # `usbfat`'s have a kernel of their own and need nothing else.
     usb = any(m.get("usbfat") for m in chosen)

@@ -78,6 +78,12 @@ fn ended(domain: u64) -> bool {
     domain_info(domain).map_or(true, |i| i.state == abi::domain::state::ENDED)
 }
 
+/// Whether nothing has begun to end it. One that has exited answers nobody
+/// from then on, but is `ENDING` for a while before it is `ENDED`.
+fn running(domain: u64) -> bool {
+    domain_info(domain).is_ok_and(|i| i.state == abi::domain::state::RUNNING)
+}
+
 fn cannot_be_served(place: u32) {
     println!("root: usb: port {}: this stick cannot be served (no disk, or a disk that cannot be read)", At(place));
 }
@@ -507,7 +513,8 @@ impl Held<'_> {
             return Ok(Why::Ended);
         }
         match self.serve(instance, lists, disk) {
-            Err("xhci does not answer") => Ok(if ended(instance.domain) { Why::Ended } else { Why::Silent }),
+            // It has stopped answering only if it is still running.
+            Err("xhci does not answer") => Ok(if running(instance.domain) { Why::Silent } else { Why::Ended }),
             other => other,
         }
     }

@@ -192,7 +192,7 @@ fn a_delete_left_half_done_is_finished_by_the_next_one_or_the_domains_end() {
             rig.ok(p, call::MAP, [memory, AT + k * PAGE, 0, 0]);
         }
         let q = second_thread(&mut rig, p);
-        let q_cap = (0..31).find(|&s| {
+        let q_cap = (0..crate::cap::SLOTS as u64).find(|&s| {
             let object = rig.object_in(p, s);
             let global = rig.scheduler.global();
             object.is_some_and(|o| matches!(global.objects.get(o), Some(Object::Thread { .. })))
