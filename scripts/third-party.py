@@ -734,7 +734,7 @@ EXPECTED_SYMBOLS = {
     "HKDF (rustls)": ["HkdfExpanderUsingHmac16expand_unchecked"],
     "rustls": ["rustls6client", "rustls6crypto5tls13"],
     "webpki (path building, name check)": ["6webpki3der14nested_limited"],
-    "our driver and our refusals": ["6driver3get", "7Refusal11from_rustls"],
+    "our driver and our refusals": ["6driver3get", "5Drive3map"],
     "the known-answer runner": ["nacre_tls_provider3kat"],
 }
 # Text that is in the program because the real authorities are (webpki-roots): subjects of a few
