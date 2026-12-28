@@ -171,6 +171,12 @@ pub trait Device {
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
     }
+    /// Whether the device was ever given a write or a flush that it did not report
+    /// as done. A shutdown that succeeds is then answered as a failure, as nobody may
+    /// be told that the power can go. What did not reach the device is not such a one,
+    /// nor is a client whose buffer went away. There is no default: a driver that
+    /// keeps no such mark has to say why it needs none.
+    fn in_doubt(&self) -> bool;
 }
 
 /// A block device that cannot reach a client's buffer itself: it gets its
@@ -193,6 +199,8 @@ pub trait CopyDevice {
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
     }
+    /// As [`Device::in_doubt`].
+    fn in_doubt(&self) -> bool;
     /// How often to ask [`CopyDevice::departed`] while no client calls; `None`,
     /// never. A driver whose device can leave says how long it may go unnoticed.
     /// Less than [`POLL_LEAST_NS`], 0 too, is taken as that: the loop does not
@@ -330,6 +338,8 @@ trait Backing {
     fn flush(&mut self) -> Outcome;
     fn many(&mut self, window: Window, write: bool, parts: &[Self::Part]) -> Batch;
     fn shutdown(&mut self) -> Outcome;
+    /// As [`Device::in_doubt`].
+    fn in_doubt(&self) -> bool;
     /// Whether the buffer was found gone since this was last asked.
     fn lost(&mut self) -> bool {
         false
@@ -395,6 +405,10 @@ impl<D: Device> Backing for Mapped<'_, D> {
 
     fn shutdown(&mut self) -> Outcome {
         self.device.shutdown()
+    }
+
+    fn in_doubt(&self) -> bool {
+        self.device.in_doubt()
     }
 }
 
@@ -480,6 +494,10 @@ impl<D: CopyDevice> Backing for Copied<'_, D> {
 
     fn shutdown(&mut self) -> Outcome {
         self.device.shutdown()
+    }
+
+    fn in_doubt(&self) -> bool {
+        self.device.in_doubt()
     }
 
     fn lost(&mut self) -> bool {
@@ -701,6 +719,12 @@ fn run(mut backing: impl Backing, clients: u64, at: Addr, info: Info, roots: Roo
                     reply_of(Status::Gone)
                 }
                 _ => (answer::TIMEOUT, [0; 4]),
+            };
+            let (label, words) = if backing.in_doubt() && matches!(label, answer::OK | answer::UNSUPPORTED) {
+                crate::println!("driver: a write or a flush failed before this shutdown: what is on the disk is in doubt");
+                (answer::TIMEOUT, [0; 4])
+            } else {
+                (label, words)
             };
             finish(answer_slot, label, words, None);
             if outcome == Outcome::Ok {

@@ -481,3 +481,47 @@ fn a_flush_may_take_longer_than_any_other_request() {
     assert!(device.clock - began + VIRTIO_RETIRE_PATIENCE_NS < DRIVER_CALL_WAIT_NS);
     assert_eq!(device.resets, 1);
 }
+
+/// Every status that is not `S_OK`, those of the specification and others, and a
+/// request that never ends.
+#[test]
+fn every_failed_write_and_flush_leaves_doubt_and_nothing_else_does() {
+    let faults = [S_IOERR, 2, 3, 0x7f, 0xfe].map(Fault::Status).into_iter().chain([Fault::Drop]);
+    for fault in faults {
+        for (kind, changes) in [(T_IN, false), (T_OUT, true)] {
+            for at in [0, 5, 15] {
+                let (mut device, mut queue) = Device::new(64, 1);
+                device.fault = Some((at, fault));
+                assert!(queue.run(&mut device, &requests(kind, 16)).is_err());
+                assert_eq!(queue.in_doubt(), changes, "kind {kind}, {fault:?} at {at}");
+                // What succeeds later, or is not posted any more, changes nothing.
+                device.fault = None;
+                let _ = queue.run(&mut device, &[FLUSH_REQUEST]);
+                assert_eq!(queue.in_doubt(), changes, "kind {kind}, {fault:?} at {at}");
+            }
+        }
+        let (mut device, mut queue) = Device::new(64, 1);
+        device.fault = Some((0, fault));
+        assert!(queue.run(&mut device, &[FLUSH_REQUEST]).is_err());
+        assert!(queue.in_doubt(), "a flush, {fault:?}");
+        // Nor does a read that fails later, or under which the device is retired,
+        // take back what a write left.
+        if fault != Fault::Drop {
+            for later in [fault, Fault::Drop] {
+                let (mut device, mut queue) = Device::new(64, 1);
+                device.fault = Some((0, fault));
+                assert!(queue.run(&mut device, &requests(T_OUT, 1)).is_err());
+                device.fault = Some((device.posted.len(), later));
+                assert!(queue.run(&mut device, &requests(T_IN, 1)).is_err());
+                assert_eq!(device.posted.len(), 2);
+                assert!(queue.in_doubt(), "a write, {fault:?}, then a read, {later:?}");
+            }
+        }
+    }
+    let (mut device, mut queue) = Device::new(64, 1);
+    let bad = Request { data: Some((CLIENT, 0)), ..requests(T_OUT, 1)[0] };
+    assert!(queue.run(&mut device, &[bad]).is_err());
+    assert_eq!(queue.run(&mut device, &requests(T_OUT, 16)), Ok(16));
+    assert_eq!(queue.run(&mut device, &[FLUSH_REQUEST]), Ok(1));
+    assert!(!queue.in_doubt());
+}

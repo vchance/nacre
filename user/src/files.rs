@@ -346,6 +346,59 @@ impl Drop for VersionMapping<'_> {
     }
 }
 
+/// What [`finish`] came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finished {
+    /// What the pool holds is durable.
+    Durable,
+    /// The pool takes no writes, so there is nothing to make durable. At the generation
+    /// at which nothing was lost it never took one.
+    TakesNoWrites,
+}
+
+/// Has the service behind `grant` make everything it still holds durable,
+/// through a session of its own that needs none of its memory mapped. Gives up
+/// at `until`; asking again is then safe.
+///
+/// `generation`: the only one at which nothing was lost
+/// (`nacre_files::attach::first_generation`). At any other the pool was opened again
+/// and the answer is `LOST`, with nothing done: also if what failed was the
+/// checkpoint that an earlier try waited for. 0 is the pool as it is now.
+///
+/// The token is one of this call's own: a caller that has few places keeps none, and
+/// with it goes the session of a call that was given up on.
+pub fn finish(grant: u64, generation: u64, until: u64) -> Result<Finished, Error> {
+    let token = create_endpoint(BUDGET).map_err(Error::Call)?;
+    let done = finish_with(grant, token, generation, until);
+    let _ = delete(token);
+    done
+}
+
+fn finish_with(grant: u64, token: u64, generation: u64, until: u64) -> Result<Finished, Error> {
+    let alive = derive(token, SEND, 0).map_err(Error::Call)?;
+    let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
+    let answer = call(grant, &asked, 2, until).map_err(|error| {
+        // It may not have been sent, and is then still here.
+        let _ = delete(alive);
+        Error::Call(error)
+    })?;
+    if answer.label != status::OK {
+        return Err(Error::Status(answer.label));
+    }
+    let [endpoint, memory, ..] = answer.slots.map(u64::from);
+    let done = call(endpoint, &Message::new(op::SYNC, [generation, 0, 0, 0]), 0, until);
+    if done.is_ok() {
+        let _ = call(endpoint, &Message::new(op::CLOSE, [0; 4]), 0, until);
+    }
+    let _ = delete(memory);
+    let _ = delete(endpoint);
+    match done.map_err(Error::Call)?.label {
+        status::OK => Ok(Finished::Durable),
+        status::READ_ONLY => Ok(Finished::TakesNoWrites),
+        other => Err(Error::Status(other)),
+    }
+}
+
 impl Session {
     /// Map a snapshot in the unused part of this session's address span.
     pub fn version_mapping(&mut self, file: u64, offset: u64, length: usize) -> Result<VersionMapping<'_>, Error> {
