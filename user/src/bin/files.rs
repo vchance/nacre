@@ -837,7 +837,10 @@ fn serve_disk_range(instance: u32) -> Error {
     // instance does is a flush, so that whatever did land is stable before the
     // pool is opened on top of it (`docs/design-restart.md` 5.4). The first
     // start of this role (instance 1) follows an orderly end and has nothing
-    // to flush; a drive that takes no writes has nothing in its cache.
+    // to flush. A drive that takes no writes is sent none either. Where it was
+    // latched so after earlier writes, its cache may still hold what was
+    // written and never flushed, and a power cut can take that: changes not yet
+    // made durable. What was answered as durable had been flushed.
     if instance >= 2 && device.flush && !device.read_only {
         match device.flush() {
             Ok(()) => println!("files: instance {instance} flushed the device before it opened the pool"),

@@ -226,5 +226,11 @@ after files were written, and the shell's line does not change then. A file that
 command reported done is on the drive whenever the power goes. The file service
 may also write with no command typed: once the clock is confirmed it looks every
 60 seconds for history old enough to drop, and writes what it dropped. A machine
-left idle is not one that writes nothing. The first run on the laptop, with the report stick before and after
+left idle is not one that writes nothing.
+
+`files on it can be written` is said of the range the file service is given, not
+of the pool. A pool whose newest root does not read, or that has a feature this
+build only knows how to read, is opened read-only (`files: the newest root does
+not read; opened READ-ONLY at an older one`): the shell's line still says it can
+be written, and every write is refused. The first run on the laptop, with the report stick before and after
 it, is `docs/design-laptop-write.md` section 5.
