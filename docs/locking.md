@@ -713,7 +713,7 @@ the hold is the longest slow call. After:
 
 | Lock | Contenders | Longest hold |
 |---|---|---|
-| Table | cores running the domain, and those sending it capabilities or revoking from it | a search of the table (32 slots) |
+| Table | cores running the domain, and those sending it capabilities or revoking from it | a search of the table (64 slots) |
 | Holders | cores using that object's capabilities | one leaf: at most 512 pages unmapped and a shootdown, at any size of mapping (docs/limits.md 4.4 step 3) |
 | Domain | cores mapping into, or unmapping from, that domain | 512 pages, at any size of mapping |
 | Budget | cores charging that budget | constant |
@@ -765,7 +765,7 @@ The limits that remain are the hardware's:
   255 cores.
 - Without ACPI the cores are counted as they arrive, and the pool is not made
   larger for them.
-- **Still fixed**: 16 domains, 64 threads and 32 slots a domain, which limit
+- **Still fixed**: 16 domains, 64 threads and 64 slots a domain (32 until ABI 4.5), which limit
   what can be run on many cores; `Shootdown` and the run queues no longer
   assume one word of cores.
 
@@ -1143,7 +1143,7 @@ listed in the order taken; "then" means nested.
   and the first thing `scale` case 2 will show.
 - NUMA. The per-core cursor is where a node preference would go.
 - Shortening the holds docs/realtime.md marks "remains".
-- Growing the fixed tables (16 domains, 32 slots, 64 threads). Section 5 notes
+- Growing the fixed tables (16 domains, 64 slots, 64 threads). Section 5 notes
   the one place this design depends on them.
 
 ## 16. Decisions (owner, 2026-12-14)

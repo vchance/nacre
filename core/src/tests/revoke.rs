@@ -288,7 +288,7 @@ fn run(ops: Vec<Op>) {
             Op::Back(a, s, b) if !busy(b) => {
                 let Some(child) = children[a] else { continue };
                 let source = rig.scheduler.capability_of(child.domain, s);
-                let room = (0..cap::SLOTS as u64 - 1).any(|s| id_in(&rig, p[b], s).is_none());
+                let room = (0..cap::SLOTS as u64).any(|s| s != B && id_in(&rig, p[b], s).is_none());
                 // A dead one is not given, and a reply cannot be derived.
                 let Some(source) = source else { continue };
                 if !room || matches!(source.kind, Kind::Reply | Kind::Dead) {
