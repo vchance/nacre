@@ -720,8 +720,9 @@ def local_checksum_problems():
 # that a build which loses one (a cfg, a feature, a dependency that is cut) is noticed. It does not prove that
 # the client *uses* a primitive: the known-answer runner (`nacre_tls_provider::kat`, which the program calls)
 # pulls in every primitive by itself, so a client that stopped calling one would still pass this. That the
-# client uses each is shown by the host tests (tls-host: every suite and group is negotiated, every
-# ECDSA P-256 and P-384 and RSA chain and CertificateVerify is on a path of a handshake; RSA-PSS only by the known answers).
+# client uses each is shown by the host tests (tls-host): every suite and group is negotiated, and ECDSA P-256 and
+# P-384 and RSA certificate chains and CertificateVerify are on paths of handshakes. RSA-PSS is not: it is run by the
+# known answers only, and a client that stopped calling it would pass this check and the host tests.
 EXPECTED_SYMBOLS = {
     "RSA-PSS verification": ["3rsa3pss16decode_signature", "emsa_pss_verify_pre"],
     "RSA PKCS#1 verification": ["nacre_tls_provider6verify3rsa"],

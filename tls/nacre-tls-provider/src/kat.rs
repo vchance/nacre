@@ -213,7 +213,7 @@ impl<'a> Case<'a> {
                     Err("an acceptable share with a secret was refused")
                 }
             }
-            // Every other acceptable case is counted as skipped: the count of each file is fixed (EXPECTED), so a
+            // Every other acceptable case is counted as skipped: the count of each file is fixed (`EMBEDDED`, and `COUNTS` in the host tests), so a
             // case that starts or stops being skipped is noticed.
             (Res::Acceptable, _) => Ok(Outcome::Skipped),
         }

@@ -8,7 +8,7 @@ license = "Apache-2.0"
 # `test-roots` is turned on here and nowhere else (scripts/check-tls.py): the test CA reaches test
 # builds only.
 [dependencies]
-nacre-tls = { path = "../../tls/nacre-tls", features = ["test-roots"] }
+nacre-tls = { path = "../../tls/nacre-tls", features = ["test-roots", "test-provider"] }
 nacre-tls-provider = { path = "../../tls/nacre-tls-provider" }
 rustls = { version = "=0.23.49", default-features = false }
 webpki-roots = "=1.0.12"

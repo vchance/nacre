@@ -5,8 +5,9 @@ survives is a refusal that nothing tests.
 
     python3 -I scripts/mutate-tls.py [--only NAME] [--list]  (a test that does not end is a kill, after 15 minutes)
 
-Needs the test server built (`cd tls-host && cargo build -p nacre-tls-test-server`). The files are
-restored whatever happens (and the script refuses to start if they are not as git has them).
+The script builds the test server itself (`cargo build -p nacre-tls-test-server` in tls-host: without it every test fails and
+every mutant would look killed), and runs the tests once with nothing changed, which must pass, before the first mutant (with
+`--only` too). The files are restored whatever happens (and the script refuses to start if they are not as git has them).
 """
 import argparse
 import os
@@ -80,9 +81,15 @@ MUTANTS = [
     ("oversized-message-not-reported", TLS + "refusal.rs", "E::InvalidMessage(rustls::InvalidMessage::HandshakePayloadTooLarge) => Refusal::TooLarge(Size::Message),",
      "E::InvalidMessage(rustls::InvalidMessage::HandshakePayloadTooLarge) => Refusal::BadEncoding,"),
     ("no-goodbye", TLS + "driver.rs", "        d.farewell(&mut conn, &mut buf, io);\n", ""),
-    ("no-close-notify", TLS + "driver.rs", "Ok(ConnectionState::WriteTraffic(mut st)) if !closed => {", "Ok(ConnectionState::WriteTraffic(mut st)) if false && !closed => {"),
-    ("no-alert-after-a-refusal", TLS + "driver.rs", "Ok(ConnectionState::EncodeTlsData(mut st)) => match st.encode(self.outgoing.get_mut(self.used..).unwrap_or_default()) {\n                    Ok(n) => {\n                        self.used += n;\n                        let data",
-     "Ok(ConnectionState::EncodeTlsData(mut st)) if false => match st.encode(self.outgoing.get_mut(self.used..).unwrap_or_default()) {\n                    Ok(n) => {\n                        self.used += n;\n                        let data"),
+    ("goodbye-after-any-driver-refusal", TLS + "driver.rs", "        if !failed && !(self.established && self.used == 0 && !conn.wants_write()) {\n            return;\n        }\n",
+     ""),
+    ("goodbye-before-established", TLS + "driver.rs", "!(self.established && self.used == 0 && !conn.wants_write())", "!(self.used == 0 && !conn.wants_write())"),
+    ("goodbye-over-waiting-bytes", TLS + "driver.rs", "!(self.established && self.used == 0 && !conn.wants_write())", "!self.established"),
+    ("alert-after-queued-finished-lost", TLS + "driver.rs", "sent && !(failed && !conn.wants_write())", "sent && !failed"),
+    ("alert-loop-never-stops", TLS + "driver.rs", "sent && !(failed && !conn.wants_write())", "sent"),
+    ("no-close-notify", TLS + "driver.rs", "Ok(ConnectionState::WriteTraffic(mut st)) if !closed && !failed => {", "Ok(ConnectionState::WriteTraffic(mut st)) if false => {"),
+    ("no-alert-after-a-refusal", TLS + "driver.rs", "                Ok(ConnectionState::EncodeTlsData(mut st)) => match st.encode(self.outgoing.get_mut(self.used..).unwrap_or_default()) {",
+     "                Ok(ConnectionState::EncodeTlsData(mut st)) if false => match st.encode(self.outgoing.get_mut(self.used..).unwrap_or_default()) {"),
     ("progress-guard-lost", TLS + "driver.rs", "if idle > 8 {", "if false && idle > 8 {"),
     ("rsa-upper-check-lost", PROV + "verify/rsa.rs", "if !(MIN_BITS..=MAX_BITS).contains(&bits) {", "if bits < MIN_BITS {"),
     ("rsa-size-check-lost", PROV + "verify/rsa.rs", "if !(MIN_BITS..=MAX_BITS).contains(&bits) {", "if false && !(MIN_BITS..=MAX_BITS).contains(&bits) {"),
@@ -133,6 +140,13 @@ def main():
         n = (ROOT / rel).read_text().count(old)
         if n != (count[0] if count else 1):
             sys.exit(f"{name}: the text to change occurs {n} times in {rel}, not {count[0] if count else 1}")
+    build = run(["cargo", "build", "--locked", "-p", "nacre-tls-test-server"], ROOT / "tls-host", timeout=900)
+    if build.returncode != 0:
+        sys.exit("the test server did not build:\n" + build.stdout[-800:])
+    base = run(["cargo", "test", "--locked", "-p", "nacre-tls-host-tests", "--no-fail-fast"], ROOT / "tls-host", timeout=900)
+    if base.returncode != 0 or re.search(r"^test \S+ \.\.\. FAILED", base.stdout, re.M):
+        sys.exit("the tests do not pass with nothing changed, so a failure would say nothing about a mutant:\n" + base.stdout[-1200:])
+    print("the tests pass with nothing changed", flush=True)
     survivors = []
     for name, rel, old, new, *count in MUTANTS:
         if a.only and a.only != name:

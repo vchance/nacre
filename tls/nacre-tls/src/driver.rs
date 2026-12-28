@@ -44,6 +44,11 @@ const OUTGOING_MAX: usize = 2 * (5 + 16_384 + 256);
 ///
 /// The end of the connection with no `close_notify` is [`Refusal::Truncated`]: what the sink
 /// got may be a part. Nothing here panics on any input from the peer.
+///
+/// Data before the request, and a close_notify before it, are refused ([`Refusal::Protocol`], [`Refusal::Closed`]),
+/// but only as far as this layer can see them: that is best effort. In the segment after the request TLS cannot
+/// tell "the server answered nothing" from "the server closed early", and the HTTP layer above must refuse an
+/// answer with no status line (docs/design-tls.md, T2).
 pub fn get(
     config: &Config,
     host: &str,
@@ -280,56 +285,54 @@ impl Drive<'_> {
         }
     }
 
-    /// Best effort, after the result is known: send what rustls has queued (the alert of a refusal) or, if
-    /// the connection is open, a close_notify. Errors, a slow peer and anything else are ignored: the result
-    /// is already what it is. At most four steps and one second (and never past the limit of the whole
-    /// connection), whatever the peer does.
+    /// Best effort, after the result is known: after a refusal by rustls, what it queued (the alert, and what came
+    /// before it in the queue); otherwise a close_notify, but only if the connection is established and nothing
+    /// we encoded is still waiting to go out (a driver refusal in the middle of the handshake says nothing: the
+    /// peer would take the goodbye for a part of the handshake). Errors, a slow peer and anything else are ignored: the
+    /// result is already what it is. At most four steps, one second, and never past `total_ms` from the start.
     fn farewell(&mut self, conn: &mut UnbufferedClientConnection, buf: &mut Buffers, io: &mut impl Io) {
-        let end = io.now_ms().saturating_add(FAREWELL_MS).min(self.start.saturating_add(self.limits.total_ms.max(FAREWELL_MS)));
+        let failed = self.rustls_failed.get();
+        if !failed && !(self.established && self.used == 0 && !conn.wants_write()) {
+            return;
+        }
+        let end = io.now_ms().saturating_add(FAREWELL_MS).min(self.start.saturating_add(self.limits.total_ms));
+        // What was encoded and not sent is not wanted when rustls has said no: the alert goes instead.
         self.used = 0;
         let mut closed = false;
-        // After a refusal by rustls the alert is the one thing queued, and it is the first thing `process_tls_records`
-        // gives. A second call would find the rest of the peer's bytes in the buffer, fail on them again and send
-        // a second fatal alert, which rustls forbids (a debug assertion): so one call, and the alert goes.
-        let steps = if self.rustls_failed.get() { 1 } else { 4 };
-        for _ in 0..steps {
+        for _ in 0..4 {
             let left = end.saturating_sub(io.now_ms());
             if left == 0 {
                 return;
             }
             let UnbufferedStatus { discard, state } = conn.process_tls_records(buf.incoming.get_mut(..buf.filled).unwrap_or_default());
             let go = match state {
-                // What rustls queued (the alert of a refusal): encoded and written at once, because the next call
-                // would find the rest of the peer's flight in the buffer and say the connection has failed.
+                // What rustls queued: encoded and written at once, because the next call would find the rest of the
+                // peer's flight in the buffer and fail on it again, and a second fatal alert is something rustls asserts
+                // against. So after a refusal by rustls the loop goes on only while it has more queued (`wants_write`):
+                // the alert is not always the first thing there (a Finished may be before it).
                 Ok(ConnectionState::EncodeTlsData(mut st)) => match st.encode(self.outgoing.get_mut(self.used..).unwrap_or_default()) {
                     Ok(n) => {
-                        self.used += n;
-                        let data = self.outgoing.get(..self.used).unwrap_or_default();
-                        let sent = io.write_all(data, left).is_ok();
+                        let sent = n == 0 || io.write_all(self.outgoing.get(..n).unwrap_or_default(), left).is_ok();
                         self.used = 0;
-                        sent
+                        // Nothing more is queued after a refusal: the next call would deframe the peer's bytes again.
+                        sent && !(failed && !conn.wants_write())
                     }
                     Err(_) => false,
                 },
-                Ok(ConnectionState::TransmitTlsData(st)) => {
-                    let data = self.outgoing.get(..self.used).unwrap_or_default();
-                    let sent = io.write_all(data, left).is_ok();
-                    self.used = 0;
+                Ok(ConnectionState::TransmitTlsData(st)) if !failed => {
                     st.done();
-                    sent
+                    false
                 }
-                Ok(ConnectionState::WriteTraffic(mut st)) if !closed => {
+                Ok(ConnectionState::WriteTraffic(mut st)) if !closed && !failed => {
                     closed = true;
                     match st.queue_close_notify(self.outgoing.get_mut(self.used..).unwrap_or_default()) {
                         // The bytes of the close_notify are ready in `outgoing`: they go as they are.
-                        Ok(n) => {
-                            self.used += n;
-                            let data = self.outgoing.get(..self.used).unwrap_or_default();
-                            let sent = io.write_all(data, left).is_ok();
+                        Ok(n) if n > 0 => {
+                            let sent = io.write_all(self.outgoing.get(..n).unwrap_or_default(), left).is_ok();
                             self.used = 0;
                             sent
                         }
-                        Err(_) => false,
+                        _ => false,
                     }
                 }
                 _ => false,

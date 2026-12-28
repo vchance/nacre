@@ -84,7 +84,6 @@ pub fn config() -> &'static Config {
     })
 }
 
-/// What the client says first, which does not change from one run to the next.
 /// HMAC that makes zeros whatever the key and the message: with it every secret of the key schedule is a
 /// known one and a Finished message is 32 zero bytes, so the fuzzer's "server" can finish a handshake it cannot
 /// compute. In the fuzz build only (see the header).
@@ -164,6 +163,7 @@ pub fn session_config() -> &'static Config {
     })
 }
 
+/// What the client says first, which does not change from one run to the next.
 pub fn client_hello() -> &'static [u8] {
     static H: OnceLock<Vec<u8>> = OnceLock::new();
     H.get_or_init(|| {
@@ -214,6 +214,8 @@ pub struct Script {
     pub chunk: usize,
     /// Writes the client made, and the size of the last.
     pub writes: usize,
+    /// The size of each write, in order.
+    pub sizes: Vec<usize>,
 }
 impl Io for Script {
     fn now_ms(&mut self) -> u64 {
@@ -226,8 +228,9 @@ impl Io for Script {
         self.at += n;
         Ok(n)
     }
-    fn write_all(&mut self, _: &[u8], _: u64) -> Result<(), IoError> {
+    fn write_all(&mut self, b: &[u8], _: u64) -> Result<(), IoError> {
         self.writes += 1;
+        self.sizes.push(b.len());
         Ok(())
     }
 }

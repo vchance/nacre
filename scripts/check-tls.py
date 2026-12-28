@@ -14,16 +14,21 @@ in DIR (default `nacre-tls-link` in `tls/`), SOURCE its file the probe of check 
    `tls-host/tests/Cargo.toml`; nowhere else; `cargo tree -e features` of the `tls` program
    (`nacre-tls-link`, which becomes the program of T2) does not have it; and a call to each function
    named `with_test_*` does not compile in the program's build: the check appends the calls to the program's
-   source for the length of one `cargo check`, and wants an error E0599 (no function or associated item named it) for each
+   source in a temporary copy of the workspace (the repository is not changed), runs one `cargo check` there, and wants an error E0599 (no function or associated item named it) for each
    and no other error (so a function that is there without its `cfg` is found, which a look at the features is not).
+   The public functions of `impl Config` that have no cfg are also compared with a fixed list (CONFIG_PUBLIC): a new
+   constructor, whatever its name, fails the check until it is looked at.
 3. The known-answer files that go into an image are cases of the full files, line for line.
 4. `tls-host/Cargo.lock` and `fuzz/Cargo.lock` have, for every crate of `tls/Cargo.lock`, the same version and
    checksum (the host tests and the fuzz targets test the code that is shipped, not a neighbour of it).
 """
 import argparse
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,25 +68,64 @@ def lock_packages(path):
     return out
 
 
+# The public functions of `impl Config` that every build has. A new one is a new way to make a Config: it must be looked at
+# (and added here) before it can be shipped; one that is only for tests has a cfg and a name `with_test_*`.
+CONFIG_PUBLIC = {"new", "trust_anchors", "check_clock"}
+
+
+def config_public_functions():
+    """The names of the `pub fn`s of the `impl Config` blocks of tls/nacre-tls/src that have no cfg, and those that have one."""
+    ungated, gated = set(), set()
+    for p in sorted((TLS / "nacre-tls" / "src").glob("*.rs")):
+        lines = p.read_text().splitlines()
+        inside = False
+        for i, line in enumerate(lines):
+            if re.match(r"impl(<[^>]*>)?\s+Config\s*(<[^>]*>)?\s*\{", line):
+                inside = True
+            elif inside and line.startswith("}"):
+                inside = False
+            elif inside:
+                m = re.match(r"    pub(?:\s+const)?(?:\s+unsafe)?\s+fn\s+(\w+)", line)
+                if m:
+                    j, cfg = i - 1, False
+                    while j >= 0 and re.match(r"\s*(#\[|///|//)|\s+[\w\"(),.=:]*\)?\]?\s*$", lines[j]) and lines[j].strip():
+                        cfg = cfg or "cfg(" in lines[j]
+                        j -= 1
+                    (gated if cfg else ungated).add(m.group(1))
+    return ungated, gated
+
+
 def probe(program, manifest_dir, source, target, crate, problems):
-    """A call to each `with_test_*` function of the library must not compile in the program's build."""
+    """The public constructors of Config are the known ones; a call to each `with_test_*` must not compile in the program's build.
+
+    The probe is added to a copy of the workspace in a temporary folder, so that nothing of the repository is changed
+    (a run that is killed leaves nothing behind)."""
+    ungated, gated = config_public_functions()
+    if ungated != CONFIG_PUBLIC:
+        problems.append(f"the public functions of `impl Config` without a cfg are {sorted(ungated)}, not {sorted(CONFIG_PUBLIC)}: "
+                        "a new way to make a Config (or one that lost its cfg) must be looked at, then listed in CONFIG_PUBLIC of scripts/check-tls.py")
     names = sorted({m for p in (TLS / "nacre-tls" / "src").glob("*.rs") for m in re.findall(r"pub fn (with_test_\w+)", p.read_text())})
     if not names:
         problems.append("no function named with_test_* found in tls/nacre-tls/src: the probe has nothing to call (renamed?)")
         return
     check = ["cargo", "check", "--locked", "-p", program, "--target", target, "--message-format", "short",
              "--color", "never"]  # GitHub sets CARGO_TERM_COLOR=always, and colour codes would hide the errors looked for
-    base = subprocess.run(check, cwd=manifest_dir, capture_output=True, text=True)
-    if base.returncode != 0:
-        problems.append(f"cargo check of {program} failed before the probe: " + (base.stdout + base.stderr).strip()[-400:])
-        return
-    original = source.read_bytes()
-    calls = "\n".join(f"#[allow(dead_code)]\nfn __probe_{n}() {{ let _ = {crate}::Config::{n}((), (), ()); }}" for n in names)
-    try:
-        source.write_bytes(original + b"\n" + calls.encode() + b"\n")
-        r = subprocess.run(check, cwd=manifest_dir, capture_output=True, text=True)
-    finally:
-        source.write_bytes(original)
+    with tempfile.TemporaryDirectory(prefix="check-tls-") as tmp:
+        tmp = Path(tmp)
+        # What the workspace reads from outside itself (`../third_party`) is linked, the rest is copied.
+        rel = manifest_dir.relative_to(ROOT)
+        (tmp / "third_party").symlink_to(ROOT / "third_party")
+        copy = tmp / rel
+        shutil.copytree(manifest_dir, copy, ignore=shutil.ignore_patterns("target"), symlinks=True)
+        env = dict(os.environ, CARGO_TARGET_DIR=str(tmp / "target"))
+        base = subprocess.run(check, cwd=copy, capture_output=True, text=True, env=env)
+        if base.returncode != 0:
+            problems.append(f"cargo check of {program} failed before the probe: " + (base.stdout + base.stderr).strip()[-400:])
+            return
+        src = copy / source.relative_to(manifest_dir)
+        calls = "\n".join(f"#[allow(dead_code)]\nfn __probe_{n}() {{ let _ = {crate}::Config::{n}((), (), ()); }}" for n in names)
+        src.write_bytes(src.read_bytes() + b"\n" + calls.encode() + b"\n")
+        r = subprocess.run(check, cwd=copy, capture_output=True, text=True, env=env)
     out = r.stdout + r.stderr
     errors = [l for l in out.splitlines() if re.search(r"\berror(\[E\d+\])?:", l) and "could not compile" not in l and "aborting" not in l]
     if r.returncode == 0:

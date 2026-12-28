@@ -104,7 +104,7 @@ fuzz_target!(|data: &[u8]| {
         rest = &rest[3 + n..];
     }
 
-    let mut io = Script { data: stream, at: 0, clock: 0, chunk: 1 + usize::from(*chunk) * 7, writes: 0 };
+    let mut io = Script { data: stream, at: 0, clock: 0, chunk: 1 + usize::from(*chunk) * 7, writes: 0, sizes: Vec::new() };
     let mut got = 0usize;
     let r = nacre_tls::get(session_config(), "good.test", &mut io, b"GET / HTTP/1.1\r\n\r\n", &Limits::DEFAULT, &mut |b| {
         got += b.len();
