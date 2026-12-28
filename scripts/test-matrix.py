@@ -7063,9 +7063,88 @@ def disk_marked(size, at, seed):
     return bytes(data)
 
 
-def full_copy_machine(name, kind, note):
+def full_copy_machine(name, kind, note, slow=False):
+    """`slow`: a flush of the disk takes longer than any other request may."""
     machine = usb_keyboard_machine(name, kind, note)
-    return dict(machine, runner=run_full_copy)
+    return dict(machine, runner=run_full_copy, slow=slow)
+
+
+class SlowDisk:
+    """A disk image served to QEMU over NBD, so that a flush can be made to take
+    `SECONDS`: what QEMU's own block drivers cannot do. A flush of a virtio disk
+    is an `fsync` on the host, which takes seconds there when others write."""
+
+    SECONDS = 4
+    OPTION, REPLY = 0x49484156454F5054, 0x3E889045565A9
+    REQUEST, ANSWER = 0x25609513, 0x67446698
+
+    def __init__(self, image, path):
+        self.image, self.armed, self.held = image, threading.Event(), threading.Event()
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(path)
+        self.listener.listen(1)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def close(self):
+        self.listener.close()
+
+    def serve(self):
+        with contextlib.suppress(OSError), self.listener.accept()[0] as peer, open(self.image, "r+b") as disk:
+            if self.agree(peer):
+                self.answer(peer, disk)
+
+    @staticmethod
+    def take(peer, count):
+        data = b""
+        while len(data) < count:
+            more = peer.recv(count - len(data))
+            if not more:
+                raise OSError("QEMU closed the disk")
+            data += more
+        return data
+
+    def agree(self, peer):
+        """The handshake, in the fixed newstyle."""
+        peer.sendall(struct.pack(">8sQH", b"NBDMAGIC", self.OPTION, 1))
+        self.take(peer, 4)
+        while True:
+            _, option, length = struct.unpack(">QII", self.take(peer, 16))
+            self.take(peer, length)
+
+            def said(kind, data=b""):
+                peer.sendall(struct.pack(">QIII", self.REPLY, option, kind, len(data)) + data)
+
+            if option == 7:  # NBD_OPT_GO: the size, and that it takes flushes.
+                said(3, struct.pack(">HQH", 0, os.path.getsize(self.image), 1 | 4))
+                said(1)
+                return True
+            if option == 2:  # NBD_OPT_ABORT
+                said(1)
+                return False
+            said(1 << 31 | 1)
+
+    def answer(self, peer, disk):
+        while True:
+            _, _, kind, cookie, at, length = struct.unpack(">IHHQQI", self.take(peer, 28))
+            data, error = b"", 0
+            if kind == 0:
+                disk.seek(at)
+                data = disk.read(length)
+            elif kind == 1:
+                written = self.take(peer, length)
+                disk.seek(at)
+                disk.write(written)
+            elif kind == 2:
+                return
+            elif kind == 3:
+                disk.flush()
+                if self.armed.is_set():
+                    self.armed.clear()
+                    time.sleep(self.SECONDS)
+                    self.held.set()
+            else:
+                error = 22
+            peer.sendall(struct.pack(">IIQ", self.ANSWER, error, cookie) + data)
 
 
 def run_full_copy(machine, name, log, timeout):
@@ -7082,6 +7161,7 @@ def run_full_copy(machine, name, log, timeout):
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
+    slow = None
     command = on_disk(machine, disk) + [
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
@@ -7128,6 +7208,11 @@ def run_full_copy(machine, name, log, timeout):
     wanted = {}
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
+        if machine["slow"]:
+            slow = SlowDisk(disk, os.path.join(sockets, "disk"))
+            here = f"if=none,id=disk,format=raw,file={disk}"
+            assert here in command
+            command[command.index(here)] = f"if=none,id=disk,format=raw,file=nbd+unix:///?socket={sockets}/disk"
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
                                    stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
@@ -7317,6 +7402,26 @@ def run_full_copy(machine, name, log, timeout):
                     keep()
                     copied("SMALL.TXT", f"after-disk-{instance}", COPY_SMALL)
                 keyboard_types()
+            elif slow:
+                plug("slow")
+
+                def interrupt():
+                    slow.armed.set()
+                    serial("\x03")
+
+                # The first flush after it: the checkpoint that takes away what
+                # the copy had written.
+                stopped("copy BIG.BIN keep.bin", ("interrupted",), interrupt)
+                wait(slow.held.is_set, "a slow flush")
+                keep()
+                slow.held.clear()
+                # A change that waits for one itself is on the disk.
+                slow.armed.set()
+                answered("write slow.txt it took a while", ["wrote 16 bytes to slow.txt"])
+                if not slow.held.is_set():
+                    raise OSError("no flush was slow")
+                wanted["slow.txt"] = b"it took a while\n"
+                copied("SMALL.TXT", "last", COPY_SMALL)
             else:
                 answered("help", ["copy <on stick> <file>"])
                 answered("copy a b", ["there is no stick"])
@@ -7391,6 +7496,8 @@ def run_full_copy(machine, name, log, timeout):
             process.kill()
             process.wait()
             web.close()
+            if slow:
+                slow.close()
     if not problems:
         for file, data in wanted.items():
             problems += host_copy(disk, file, data)
@@ -9161,6 +9268,9 @@ def full_machines():
                           "host reads the disk and compares"),
         full_copy_machine("x86-full-copy-kill", "fullcrash",
                           "usbread, usbdisk, xhci and the file service each ended in the middle of a copy"),
+        full_copy_machine("x86-full-copy-slow", "full",
+                          "a flush of the disk takes 4 s after a copy is interrupted, and under a durable change",
+                          slow=True),
         full_faults_machine(),
         full_faults_machine(usbnet=True),
         *full_nvme_machines(),
