@@ -222,6 +222,29 @@ impl Machine {
         assert!(!said.contains("Error"), "{command}: {said}");
     }
 
+    /// Plugs the stick in again after it was pulled. Pulling it took its drive
+    /// with it, but QEMU lets go of the image a little later: until then the
+    /// new drive is refused for the old one's lock, and it is asked again.
+    fn plug_stick_again(&mut self) {
+        let image = self.dir.join("stick");
+        self.monitor(&format!(
+            "drive_add 0 if=none,id=disk2,format=raw,file={}",
+            image.display()
+        ));
+        let command = "device_add usb-storage,id=stick,drive=disk2,bus=xhci.0,port=1";
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            writeln!(self.monitor, "{command}").expect("QEMU is gone");
+            let said = self.until_prompt();
+            if !said.contains("Error") {
+                return;
+            }
+            let held = said.contains("Failed to get") && said.contains("lock");
+            assert!(held && Instant::now() < until, "{command}: {said}");
+            sleep(Duration::from_millis(20));
+        }
+    }
+
     fn readl(&mut self, address: u64) -> u32 {
         number(&self.command(&format!("readl {address:#x}"))) as u32
     }
@@ -613,12 +636,7 @@ fn against(model: &str, id: u32) {
     }
     m.phase("plug again");
     // Pulling the stick took its drive with it.
-    let image = m.dir.join("stick");
-    m.monitor(&format!(
-        "drive_add 0 if=none,id=disk2,format=raw,file={}",
-        image.display()
-    ));
-    m.monitor("device_add usb-storage,id=stick,drive=disk2,bus=xhci.0,port=1");
+    m.plug_stick_again();
     m.monitor("device_add usb-kbd,id=kbd,bus=xhci.0,port=2");
     assert_eq!(find(m, &caps, &mut controller), (keyboard, stick));
 
@@ -1110,12 +1128,7 @@ fn serve(model: &str, id: u32, usb3: bool) {
     assert_eq!(s.bus.devices().count(), 0);
 
     s.m.phase("the same ports again");
-    let path = s.m.dir.join("stick");
-    s.m.monitor(&format!(
-        "drive_add 0 if=none,id=disk2,format=raw,file={}",
-        path.display()
-    ));
-    s.m.monitor("device_add usb-storage,id=stick,drive=disk2,bus=xhci.0,port=1");
+    s.m.plug_stick_again();
     s.m.monitor("device_add usb-kbd,id=kbd,bus=xhci.0,port=2");
     let (new_id, mut new_stick) = open_stick(&mut s, stick_port, 0);
     assert_ne!(new_id, stick_id);
