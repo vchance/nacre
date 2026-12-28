@@ -5,6 +5,7 @@
 //! copies ([`serve_copying`], `docs/design-usb.md` 4.1). Ranges, the client's
 //! buffer and the admission of each call are here, the same for both.
 
+use crate::mapping::Addr;
 use nacre_blk::{
     admit, answer, info_record, info_words, op, reply_of, supervisor_only, window_offset, Action, Info, Limits, Sessions,
     Status, MAX_SESSIONS, MAX_TRANSFER, STRIDE,
@@ -170,6 +171,12 @@ pub trait Device {
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
     }
+    /// Whether the device was ever given a write or a flush that it did not report
+    /// as done. A shutdown that succeeds is then answered as a failure, as nobody may
+    /// be told that the power can go. What did not reach the device is not such a one,
+    /// nor is a client whose buffer went away. There is no default: a driver that
+    /// keeps no such mark has to say why it needs none.
+    fn in_doubt(&self) -> bool;
 }
 
 /// A block device that cannot reach a client's buffer itself: it gets its
@@ -192,6 +199,8 @@ pub trait CopyDevice {
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
     }
+    /// As [`Device::in_doubt`].
+    fn in_doubt(&self) -> bool;
     /// How often to ask [`CopyDevice::departed`] while no client calls; `None`,
     /// never. A driver whose device can leave says how long it may go unnoticed.
     /// Less than [`POLL_LEAST_NS`], 0 too, is taken as that: the loop does not
@@ -329,6 +338,8 @@ trait Backing {
     fn flush(&mut self) -> Outcome;
     fn many(&mut self, window: Window, write: bool, parts: &[Self::Part]) -> Batch;
     fn shutdown(&mut self) -> Outcome;
+    /// As [`Device::in_doubt`].
+    fn in_doubt(&self) -> bool;
     /// Whether the buffer was found gone since this was last asked.
     fn lost(&mut self) -> bool {
         false
@@ -394,6 +405,10 @@ impl<D: Device> Backing for Mapped<'_, D> {
 
     fn shutdown(&mut self) -> Outcome {
         self.device.shutdown()
+    }
+
+    fn in_doubt(&self) -> bool {
+        self.device.in_doubt()
     }
 }
 
@@ -481,6 +496,10 @@ impl<D: CopyDevice> Backing for Copied<'_, D> {
         self.device.shutdown()
     }
 
+    fn in_doubt(&self) -> bool {
+        self.device.in_doubt()
+    }
+
     fn lost(&mut self) -> bool {
         core::mem::take(&mut self.lost)
     }
@@ -528,7 +547,7 @@ impl Roots {
 #[derive(Clone, Copy)]
 pub struct Buffers {
     pub space: u64,
-    pub at: usize,
+    pub at: Addr,
     pub iova: u64,
 }
 
@@ -577,14 +596,18 @@ pub fn serve(
 pub fn serve_copying(
     device: &mut impl CopyDevice,
     clients: u64,
-    at: usize,
+    at: Addr,
     info: Info,
     roots: Roots,
 ) -> Result<Ended, &'static str> {
     run(Copied { device, lost: false }, clients, at, info, roots)
 }
 
-fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Roots) -> Result<Ended, &'static str> {
+/// Whether the one `INFO` that `mute-info-test` turns down has been.
+#[cfg(feature = "mute-info-test")]
+static MUTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn run(mut backing: impl Backing, clients: u64, at: Addr, info: Info, roots: Roots) -> Result<Ended, &'static str> {
     // A fault in the client's buffer is recovered. Without that, `INFO`
     // still answers in the four words and does not write the record.
     let guarded_copy = guarded::arm().is_ok();
@@ -616,6 +639,17 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
             continue;
         }
         let asked = incoming.message.label;
+        // Test only (`full-nvme-mute-test`): the first `INFO` through the
+        // endpoint unbadged, which is the root task's alone, is answered
+        // `INVALID`, which the root task counts as no answer. A time-out is not
+        // tested.
+        #[cfg(feature = "mute-info-test")]
+        if incoming.badge == 0 && asked == op::INFO && !MUTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            crate::println!("{}", core::hint::black_box("driver: INFO-MUTE TEST: the root task's INFO is turned down"));
+            drop_slot(brought);
+            finish(answer_slot, answer::INVALID, [0; 4], None);
+            continue;
+        }
         // The storage manager's range badge makes `RANGE` and nothing else.
         if !nacre_blk::badge_allows(incoming.badge, asked) {
             drop_slot(brought);
@@ -686,6 +720,12 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
                     reply_of(Status::Gone)
                 }
                 _ => (answer::TIMEOUT, [0; 4]),
+            };
+            let (label, words) = if backing.in_doubt() && matches!(label, answer::OK | answer::UNSUPPORTED) {
+                crate::println!("driver: a write or a flush failed before this shutdown: what is on the disk is in doubt");
+                (answer::TIMEOUT, [0; 4])
+            } else {
+                (label, words)
             };
             finish(answer_slot, label, words, None);
             if outcome == Outcome::Ok {
@@ -925,7 +965,7 @@ fn close_session(backing: &mut impl Backing, session: &mut Option<Session>) {
 #[allow(clippy::too_many_arguments)]
 fn open_session(
     backing: &mut impl Backing,
-    base: usize,
+    base: Addr,
     session: &mut Option<Session>,
     place: usize,
     brought: u16,
@@ -942,11 +982,12 @@ fn open_session(
         return reply_of(Status::Invalid);
     }
     // This session's own window, which no other session's reaches.
-    let at = base + place * backing.stride();
-    if map(slot, at).is_err() {
+    let window = base + place * backing.stride();
+    if map(slot, window).is_err() {
         let _ = delete(slot);
         return reply_of(Status::Invalid);
     }
+    let at = window.get();
     // The object must hold the pages the client claims: a transfer past its end
     // would be a DMA the window does not cover, and a device fault that retires
     // the driver for every client (a copying driver would lose the session in

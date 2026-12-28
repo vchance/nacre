@@ -107,6 +107,25 @@ least `STORE_CALL_WAIT_NS`, far above 20 ms plus one checkpoint, but a
 client that gives a `files` call a shorter deadline may time out before the
 group's checkpoint and then find its commit durable.
 
+## The waits of `off`
+
+`off` in the shell (`docs/terminal.md`) has root call the file service for at most
+`FINISH_PATIENCE` (three `DRIVER_CALL_WAIT_NS`, 135 s: a checkpoint is several driver
+calls), in calls of `FINISH_ONE` (5 s) each: between two root sees whether the service
+or its driver has ended, as neither would answer then. A `SYNC` asked again does what is
+left. In all, from root taking up the request to its answer:
+
+| Wait | At most |
+|---|---|
+| The `SYNC` (`FINISH_PATIENCE`, and the call that is under way then) | 140 s |
+| The end of the file service (`wait_end`) | 10 s |
+| The driver's `RELEASE` of the service's session (`DRIVER_CALL_WAIT_NS`) | 45 s |
+| `SHUTDOWN` (`DRIVER_CALL_WAIT_NS`) | 45 s |
+| The end of the driver (`wait_end`, twice) | 20 s |
+| **Sum** | **260 s**, about four and a quarter minutes |
+
+A restart that is under way is finished first, with waits of its own.
+
 ## Rewire waits (`docs/restart-w2.md`)
 
 | Wait | Value | Why |

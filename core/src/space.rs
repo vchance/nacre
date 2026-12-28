@@ -87,7 +87,7 @@ pub struct AddressSpace<A: Arch> {
 /// from the kernel pool, with no other live mutable reference to it.
 unsafe fn table<'a, A: Arch>(address: usize) -> &'a mut [u64; 512] {
     // SAFETY: the caller's promise; the kernel pool is mapped, page aligned.
-    unsafe { &mut *(A::kernel_virt(address) as *mut [u64; 512]) }
+    unsafe { &mut *(A::kernel_ptr(address).cast::<[u64; 512]>()) }
 }
 
 impl<A: Arch> AddressSpace<A> {

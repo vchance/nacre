@@ -8,6 +8,7 @@
 //! overrun: three of them, each waited for after the one before, show that
 //! its budget came back twice. What is checked is that and the context's
 //! counters, never how long anything took.
+use crate::mapping::Spot;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -22,7 +23,7 @@ const PERIOD_NS: u64 = 20_000_000;
 const OVERRUNS: u64 = 3;
 /// No thread spins longer than this, whatever goes wrong.
 const PATIENCE_NS: u64 = 4_000_000_000;
-const STACKS: usize = 0x4000_a800_0000;
+const STACKS: Spot = Spot::new(0xa800_0000, 2 * STACK_PAGES * PAGE);
 const STACK_PAGES: usize = 4;
 const PAGE: usize = 4096;
 
@@ -54,7 +55,7 @@ extern "C" fn lower(_: usize) -> ! {
 
 fn test() -> Result<(), Error> {
     let stacks = allocate(2 * STACK_PAGES)?;
-    map(stacks, STACKS)?;
+    map(stacks, STACKS.at())?;
     let over = create_notification(BUDGET)?;
     let done = [create_notification(BUDGET)?, create_notification(BUDGET)?];
     for (slot, done) in DONE.iter().zip(done) {
@@ -85,13 +86,13 @@ fn test() -> Result<(), Error> {
     }
     context_bind(context, spending)?;
     context_notify(context, over, 1)?;
-    thread_start(spending, spender, STACKS + STACK_PAGES * PAGE, 0)?;
+    thread_start(spending, spender, STACKS.here() + STACK_PAGES * PAGE, 0)?;
     delete(spending)?;
     let below = create_context(BUDGET)?;
     crate::context_set(below, 1, 0)?;
     let waiting = thread_create(BUDGET)?;
     context_bind(below, waiting)?;
-    thread_start(waiting, lower, STACKS + 2 * STACK_PAGES * PAGE, 0)?;
+    thread_start(waiting, lower, STACKS.here() + 2 * STACK_PAGES * PAGE, 0)?;
     delete(waiting)?;
     // The lower thread runs only while the higher is set aside.
     wait(done[1])?;

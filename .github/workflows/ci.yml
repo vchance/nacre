@@ -202,7 +202,7 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         if: strategy.job-index == 0
         run: python3 scripts/unsafe-lines.py --max 10.0
-      - name: No program names an address where programs are placed
+      - name: No program names an address it maps at
         if: strategy.job-index == 0
         run: python3 scripts/check-addresses.py --self-test && python3 scripts/check-addresses.py
       - name: The kernel in every build, the programs and the host crates

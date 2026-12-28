@@ -22,6 +22,8 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Addr;
+use user::mapping::Spot;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
 use nacre_blk::{Info, Mark, ID_BYTES};
@@ -60,11 +62,11 @@ macro_rules! report {
 const PAGE: usize = 4096;
 /// Where the ring, the two pools, the bounce buffer and the clients' buffers
 /// are mapped.
-const RING_AT: usize = 0x4000_5000_0000;
-const IN_AT: usize = 0x4000_5100_0000;
-const OUT_AT: usize = 0x4000_5200_0000;
-const BOUNCE_AT: usize = 0x4000_5300_0000;
-const CLIENT_AT: usize = 0x4000_c000_0000;
+const RING_AT: Spot = Spot::new(0x5000_0000, 16 << 20);
+const IN_AT: Spot = Spot::new(0x5100_0000, 16 << 20);
+const OUT_AT: Spot = Spot::new(0x5200_0000, 16 << 20);
+const BOUNCE_AT: Spot = Spot::new(0x5300_0000, 16 << 20);
+const CLIENT_AT: Spot = Spot::new(0xc000_0000, 16 << 20);
 /// The longest bulk transfer. A client's request may be far longer
 /// (`MAX_TRANSFER`, which is what the service says it takes: not every client
 /// asks): it is read in pieces of this.
@@ -202,14 +204,14 @@ fn from_pool(at: usize, to: &mut [u8]) {
     // `POOL_BYTES` long, and `to` is its own memory, apart from it. The
     // controller does not write this range once `xhci` has answered; a
     // controller that does anyway changes only what is copied.
-    unsafe { core::ptr::copy_nonoverlapping((IN_AT + at) as *const u8, to.as_mut_ptr(), to.len()) }
+    unsafe { core::ptr::copy_nonoverlapping((IN_AT.here() + at) as *const u8, to.as_mut_ptr(), to.len()) }
 }
 
 fn to_pool(at: usize, from: &[u8]) {
     assert!(at + from.len() <= POOL_BYTES);
     // SAFETY: as in `from_pool`, the pool at `OUT_AT`, which no one writes but
     // this program.
-    unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), (OUT_AT + at) as *mut u8, from.len()) }
+    unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), (OUT_AT.here() + at) as *mut u8, from.len()) }
 }
 
 impl Pipe for Session {
@@ -302,6 +304,10 @@ struct Stick {
     /// A call used up its time and the disk was given up: this program ends,
     /// so that another starts from a reset.
     given_up: bool,
+    /// The stick was given a write or a flush that it did not report as done, or
+    /// may have lost writes that it did (`CopyDevice::in_doubt`).
+    #[cfg(feature = "usb-write")]
+    doubt: bool,
     /// Reads until this driver hangs, for the test; `None`: never.
     #[cfg(feature = "usb-crash-test")]
     hang_in: Option<u32>,
@@ -340,7 +346,7 @@ impl Stick {
             let length = (bytes as usize - done).min(MOST);
             // SAFETY: `BOUNCE_AT` is `MOST` bytes of this program's own memory,
             // mapped for its whole life and borrowed only here.
-            let bounce = unsafe { core::slice::from_raw_parts_mut(BOUNCE_AT as *mut u8, length) };
+            let bounce = unsafe { core::slice::from_raw_parts_mut(BOUNCE_AT.here() as *mut u8, length) };
             let left = deadline.saturating_sub(clock());
             let read = self.disk.read_within(block, bounce, left);
             // A reset that a read needed can lose writes that no flush has
@@ -377,12 +383,14 @@ impl Stick {
     /// call that must be answered by `deadline`. No piece is sent twice.
     fn put(&mut self, buffer: &mut ClientBuffer, offset: u64, block: u64, bytes: u32, deadline: u64) -> Outcome {
         // SAFETY: as in `copy`.
-        let bounce = unsafe { core::slice::from_raw_parts_mut(BOUNCE_AT as *mut u8, MOST) };
+        let bounce = unsafe { core::slice::from_raw_parts_mut(BOUNCE_AT.here() as *mut u8, MOST) };
         let wrote = self.disk.write_from(block, bytes as usize, bounce, deadline, |at, piece| {
             alive();
             // SAFETY: `piece` is of the bounce buffer, this program's own.
             unsafe { buffer.copy_in(offset + at as u64, piece.as_mut_ptr(), piece.len()) }.is_ok()
         });
+        // Some of these errors come before anything was sent: they count too.
+        self.doubt |= matches!(wrote, Err(FromError::Write(_)));
         self.note_lost();
         match wrote {
             Ok(()) => Outcome::Ok,
@@ -418,6 +426,7 @@ impl Stick {
             return false;
         }
         self.given_up = true;
+        self.doubt = true;
         true
     }
 }
@@ -451,6 +460,7 @@ impl CopyDevice for Stick {
             Ok(Flushed::Unsupported) => Outcome::Unsupported,
             Err(error) => outcome(error),
         };
+        self.doubt |= done != Outcome::Ok;
         self.note_lost();
         done
     }
@@ -483,6 +493,17 @@ impl CopyDevice for Stick {
             }
         }
         Batch::Done
+    }
+
+    #[cfg(feature = "usb-write")]
+    fn in_doubt(&self) -> bool {
+        self.doubt
+    }
+
+    /// This build has no write command, and sends no flush.
+    #[cfg(not(feature = "usb-write"))]
+    fn in_doubt(&self) -> bool {
+        false
     }
 
     fn poll_ns(&self) -> Option<u64> {
@@ -523,7 +544,7 @@ enum Stop {
 }
 
 /// `pages` pages of this program's budget, mapped at `at`: the capability.
-fn memory(pages: usize, at: usize) -> Result<u64, Stop> {
+fn memory(pages: usize, at: Addr) -> Result<u64, Stop> {
     let memory = allocate(pages).map_err(|_| Stop::Failed("no memory"))?;
     map(memory, at).map_err(|_| Stop::Failed("could not map its memory"))?;
     Ok(memory)
@@ -531,13 +552,13 @@ fn memory(pages: usize, at: usize) -> Result<u64, Stop> {
 
 /// Lays the ring out and attaches it: the session.
 fn attach() -> Result<Session, Stop> {
-    let ring = memory(RING_PAGES, RING_AT)?;
+    let ring = memory(RING_PAGES, RING_AT.at())?;
     let note = create_notification(BUDGET).map_err(|_| Stop::Failed("no notification"))?;
     let never = create_notification(BUDGET).map_err(|_| Stop::Failed("no notification"))?;
     let wake = derive(note, SIGNAL, 1).map_err(|_| Stop::Failed("no signal"))?;
     // SAFETY: the ring's pages, mapped writable above for this program's whole
     // life and shared only with `xhci`, which the ring crate treats as hostile.
-    let region = unsafe { Region::new(RING_AT as *mut u8, RING_PAGES * PAGE) }.map_err(|_| Stop::Failed("no ring"))?;
+    let region = unsafe { Region::new(RING_AT.here() as *mut u8, RING_PAGES * PAGE) }.map_err(|_| Stop::Failed("no ring"))?;
     ring::init(region, SUBMIT, COMPLETE).map_err(|_| Stop::Failed("the ring could not be laid out"))?;
     let message = Message::new(ATTACH, [RING_PAGES as u64, POOL_PAGES as u64, POOL_PAGES as u64, 0])
         .with_capabilities(&[ring as u16, wake as u16], false);
@@ -551,7 +572,7 @@ fn attach() -> Result<Session, Stop> {
         _ => return Err(Stop::Failed("xhci refused the session")),
     }
     // The pools are `xhci`'s memory, lent with the answer.
-    for (slot, at) in answer.slots.into_iter().zip([IN_AT, OUT_AT]) {
+    for (slot, at) in answer.slots.into_iter().zip([IN_AT.at(), OUT_AT.at()]) {
         map(u64::from(slot), at).map_err(|_| Stop::Failed("could not map a pool"))?;
     }
     let what = answer.words[0];
@@ -570,7 +591,7 @@ fn attach() -> Result<Session, Stop> {
 
 fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
     let session = attach()?;
-    memory(MOST / PAGE, BOUNCE_AT)?;
+    memory(MOST / PAGE, BOUNCE_AT.at())?;
     let mut disk = Disk::new(session, interface);
     let mut empty = false;
     let info = loop {
@@ -631,8 +652,12 @@ fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
         disk,
         block_size: info.block_size,
         given_up: false,
+        #[cfg(feature = "usb-write")]
+        doubt: false,
         #[cfg(feature = "usb-crash-test")]
         hang_in: hang.then_some(HANG_AFTER),
     };
-    serve_copying(&mut stick, BLOCK, CLIENT_AT, served, roots).map_err(Stop::Failed)
+    serve_copying(&mut stick, BLOCK, CLIENT_AT.at(), served, roots).map_err(Stop::Failed)
 }
+
+const _: () = assert!(user::mapping::apart(&[RING_AT, IN_AT, OUT_AT, BOUNCE_AT, CLIENT_AT]));

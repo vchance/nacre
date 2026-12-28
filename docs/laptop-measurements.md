@@ -166,7 +166,8 @@ and sends **Read** of LBA 0 to 33 (34 blocks, `nacre_nvme::report::BLOCK_CAP`),
 and then of the ranges that the partition table found there names, and only
 those (`report::plan`): the backup GPT (the last 33 blocks), 64 blocks just
 before and just after each partition of the Nacre type, and each Windows
-recovery partition whole (a larger one than 8 GiB is named and not read). It
+recovery partition, EFI system partition and reserved partition whole (a larger
+one than 8 GiB is named and not read). It
 plans them only from a primary table whose CRCs are right; otherwise it reads
 the backup GPT alone. Reading is counted: every read asks the budget, which the
 plan raised by exactly what it names, and the report says `blocks read: N of at

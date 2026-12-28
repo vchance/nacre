@@ -100,6 +100,8 @@ struct Busy {
     index: usize,
     /// Bytes the device may write, the status byte included.
     writable: u32,
+    /// It changes the disk, or makes a change durable.
+    changes: bool,
 }
 
 /// The requests of one queue.
@@ -115,6 +117,7 @@ pub struct Requests {
     seen: u16,
     busy: [Option<Busy>; DEPTH_WANT],
     gone: bool,
+    doubt: bool,
 }
 
 impl Requests {
@@ -123,7 +126,16 @@ impl Requests {
     pub fn new(rings: Virtqueue, size: u16, iova: u64) -> Option<Self> {
         let depth = depth_of(size)?;
         iova.checked_add(queue_parts(rings, depth)?.end as u64)?;
-        Some(Self { rings, size, iova, depth, posted: 0, seen: 0, busy: [None; DEPTH_WANT], gone: false })
+        Some(Self { rings, size, iova, depth, posted: 0, seen: 0, busy: [None; DEPTH_WANT], gone: false, doubt: false })
+    }
+
+    /// Whether the device was ever given a write or a flush that it did not report as
+    /// done: with whatever status it failed, or because it was retired under it. What
+    /// is on the disk is then in doubt for good, as a later flush that succeeds does
+    /// not say that what came before the failure landed. A request that was not
+    /// posted counts for nothing.
+    pub fn in_doubt(&self) -> bool {
+        self.doubt
     }
 
     /// The most requests in flight.
@@ -198,7 +210,7 @@ impl Requests {
         lane.write(self.rings.driver as usize + AVAIL_RING + 2 * place, &chain.head.to_le_bytes());
         let data = request.data.map_or(0, |(_, bytes)| bytes);
         let writable = 1 + if request.device_writes { data } else { 0 };
-        self.busy[slot] = Some(Busy { index, writable });
+        self.busy[slot] = Some(Busy { index, writable, changes: !request.device_writes });
         true
     }
 
@@ -240,6 +252,7 @@ impl Requests {
                 S_OK => continue,
                 status => Why::Status(status),
             };
+            self.doubt |= busy.changes;
             if failed.is_none_or(|first| busy.index < first.index) {
                 *failed = Some(Failed { index: busy.index, why });
             }
@@ -250,6 +263,7 @@ impl Requests {
     /// Retires the device. What was in flight is in doubt, from the first of it.
     fn give_up(&mut self, lane: &mut impl Lane, failed: Option<Failed>, next: usize) -> Failed {
         self.gone = true;
+        self.doubt |= self.busy.iter().flatten().any(|busy| busy.changes);
         lane.retire();
         let first = self.busy.iter().flatten().map(|busy| busy.index).min().unwrap_or(next);
         self.busy = [None; DEPTH_WANT];

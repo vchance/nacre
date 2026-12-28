@@ -63,6 +63,9 @@ fn parsing() {
     assert_eq!(parse(b"help"), Ok(Command::Help));
     assert_eq!(parse(b" list "), Ok(Command::List));
     assert_eq!(parse(b"stats"), Ok(Command::Stats));
+    assert_eq!(parse(b"off"), Ok(Command::Off));
+    assert_eq!(parse(b"off now"), Err(ParseError::Extra));
+    assert_eq!(parse(b"offf"), Err(ParseError::Unknown));
     assert_eq!(parse(b"run  hello"), Ok(Command::Run("hello")));
     assert_eq!(parse(b"end 12"), Ok(Command::End(12)));
     assert_eq!(parse(b"rm"), Err(ParseError::Unknown));
@@ -199,6 +202,9 @@ impl System for WithFiles {
             _ => Err(Failure::Said("not today")),
         }
     }
+    fn off(&mut self) -> Result<(), Failure> {
+        Ok(writeln!(self, "finished")?)
+    }
     fn net(&mut self, command: NetCommand<'_>) -> Result<(), Failure> {
         // The port 3, and port 1 of the hub there and port 4 of the next.
         match command {
@@ -206,6 +212,16 @@ impl System for WithFiles {
             _ => Err(Failure::NoAdapter(3 | 0x41 << 8)),
         }
     }
+}
+
+#[test]
+fn off_is_the_systems_and_a_shell_without_files_says_so() {
+    let mut system = Fake::default();
+    Shell::new().input(b"off\n", &mut system).unwrap();
+    assert_eq!(system.text(), "there are no files to finish\n> ");
+    let mut system = WithFiles::default();
+    Shell::new().input(b"off\nshow a\n", &mut system).unwrap();
+    assert_eq!(system.0.text(), "finished\n> in a\n> ");
 }
 
 #[test]

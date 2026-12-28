@@ -41,7 +41,7 @@ None of this is new, and none of it may be loosened for this work.
 | The IOMMU confines the drive's own memory access | `docs/design-nvme.md` 12 |
 
 Nacre writes no partition table and no EFI partition of this drive. The partition is not formatted again: it holds a pool,
-and only a partition of zeros is ever formatted.
+and the kernel that writes it formats nothing, a partition of zeros neither.
 
 **What remains.** A fault inside the drive itself, or in the code of the first two lines at the same time. Both were
 open to the test sticks too. A backup of what matters on the laptop is the only answer to the first.
@@ -79,21 +79,130 @@ Each of 1 to 3 is merged when it passes. Nothing touches the laptop before stage
 | 3 | The laptop's layout in QEMU: `x86-nvme-laptop`'s partitions with `full-nvme-write` | `write`, `copy`, `remove`, `off`, restart, read back; power cut during each; **every block outside the partition compared** |
 | 4 | The laptop, with the owner's go (question 1) | Section 5 |
 
+### Stage 3 as built
+
+`x86-full-nvme-laptop-use`, `-write-cut`, `-copy-cut` and `-remove-cut` in `scripts/test-matrix.py`. The drive is a sparse
+file of the laptop's size with its partitions; the Nacre partition is all 20 GiB of it, and the gate of the kernel is
+that. The other partitions, both tables among them, are made with made-up identifiers and names, and the serial is the
+test drive's. The pool is made on the host by `scripts/old-pool/main.rs` against the file system of build be7c76c, the
+build whose test stick wrote to the partition first, with the options its file service formatted with. After every boot
+three things are checked, and `-use` ends by breaking each on purpose:
+
+| After every boot | It would miss | Broken on purpose |
+|---|---|---|
+| Every block outside the Nacre partition is as it was before the first boot | Zeros written where there were zeros | Four blocks are changed, and the comparison must name them |
+| The sparse file holds no new data extent outside the partition | A write onto a place that already holds data, which the first sees | Zeros are written into a hole, and it must be named |
+| QEMU's trace of the drive's commands: every write lies inside the partition; no command comes but read, write, flush and the admin commands that find the drive and make its queues, so no write zeroes, discard, format or sanitize | Nothing the drive was sent; it trusts QEMU's trace | The boot's own trace is read again with the window moved, and every write must be named; `--self-test` gives the check made-up lines, a write of zeros outside among them, which no build of the driver sends |
+
+Both sessions of `-use` end with `off`: the shell must say that the files are finished, that the drive is flushed and
+shut down and `safe to power off`, the drive must say that its shutdown is complete, and the trace must show one shutdown
+notification, a flush between the last write and it, and no write after it. Then the host checks the pool and reads every
+file. The cut machines have no `off`: there the machine is killed.
+
+A power cut is QEMU killed, at once after the command is entered or after a chosen number of the drive's writes and
+flushes, each write slowed to a tenth of a second, and once after the command has said it is done. The host then checks
+the pool, and the file must be the old one or the new one, and the new one if the command had said so.
+
+What this does not show:
+
+- **A cache that loses what was not flushed.** What QEMU has taken stays in the file when it is killed: these boots
+  test what is left when writing stops, not a drive's cache. The file system's host tests do that (below).
+
+**Left by a cut `copy`.** The file that was on its way can stay, as `.incoming-<name>`, and `files` shows it. The next
+`copy` to that name removes it. Nothing clears it at start.
+
+**A cache that loses or reorders writes** is what `fs/tests/crash.rs` is about, on every pull request (the `fs` part of
+the host tests), with pools of the laptop's format version. At every point of the log of writes it builds disks on which
+the writes that no flush covered are all kept, all lost, each lost alone, each kept alone, every subset or a sample of
+them, and the write in flight is torn or partly noise. A checkpoint's batches are also completed last first, rotated and
+shuffled. Every such disk must open, pass the checker and hold the last acknowledged state or the one being made. The
+bounds are removed by `NACRE_FS_CRASH=full`, which no workflow sets. These tests stand on a model of the device in which
+a flush that has returned is durable; that Nacre's driver sends the flush, and that the laptop's drive keeps it, is not
+what they show.
+
 ## 5. The run on the laptop
 
-1. Windows: shut down fully (not sleep or hibernate), with a backup of what matters and the BitLocker recovery key at
-   hand.
-2. The report stick (question 3). It only reads, and saves its report to the stick.
-3. The writing stick: `files`; `write` a small file; `show` it; `copy` one from the stick; `off`; hold the power button.
-4. The same stick again: both files are there; `remove` one; `files`; `off`.
-5. The report stick again. The Mac compares the two reports: the partition tables, the Windows recovery partition and
-   the blocks on each side of Nacre's must be the same.
+**One stick**, the owner's ordinary FAT32 stick `NACRE`, to whose top the `EFI` folder of a build is copied
+(`scripts/laptop-stick.py` leaves the folder and says so). It carries the report build and the writing build in turn.
+Copied that way its volume is an ordinary one, so the shell reads it with `stick` and `copy` although the laptop started
+from it.
+
+**Before the run, on the Mac:**
+
+- build the report stick (`--nvme-report`) and the writing stick (`--full-write`, `docs/laptop-write-setup.md` 8);
+- put a short text file `NOTE.TXT` at the top of the stick;
+- see that the stick has no `EFI/BOOT/NACRE.CFG` left from an earlier build.
+
+**At each exchange of `EFI`,** on the Mac: take the old folder away and copy the new one, do not merge the two, look for
+`NACRE.CFG` again, and eject the stick. `NOTE.TXT` and the reports stay at its top. At the first exchange also copy the
+"before" report to the Mac: it is the only one while the drive is written.
+
+**At every start:** the stick in a USB port that is **not** a Thunderbolt one (`docs/hardware.md`, those are refused), and
+**F12** to pick the stick, or Windows starts.
+
+**Windows must not start between the first report and the second.** If it does, the two reports compare nothing: make a
+new "before" report and begin again at step 2.
+
+1. Windows: a backup of what matters and the BitLocker recovery key at hand. Then shut down fully with
+   `shutdown /s /t 0`; not sleep, hibernate or a restart.
+2. **The "before" report**, two starts, with the report build's `EFI` on the stick. The first start reads the drive,
+   shows pages, says `SAVED in firmware memory` and restarts by itself. **F12 again** and pick the stick: it now says
+   `written: NVMEREPORT-<rev>.TXT`. Only then hold the power button. A report is not on the stick until that line.
+   If the first start already says `is waiting: writing it to this stick`, that is an older report: make the two starts
+   again.
+3. **The writing stick** (copy its `EFI` on, on the Mac), F12. Type each command and see its answer:
+
+   | Type | Expected |
+   |---|---|
+   | (nothing yet) | At the start: `files: on the NVMe drive; files on it can be written`. `help` says it again |
+   | `files` | The files that are in the pool already, or nothing |
+   | `write hello.txt written on the laptop` | `wrote 22 bytes to hello.txt` |
+   | `show hello.txt` | `written on the laptop` |
+   | `stick` | `NOTE.TXT` with its size, beside `EFI/` |
+   | `copy NOTE.TXT note.txt` | `copied N bytes`, `N` the size `stick` showed |
+   | `show note.txt` | The text of `NOTE.TXT` |
+   | `off` | `finishing the files; no more are changed until the next start`, then, after up to 260 seconds: `the files are finished`, `the drive is flushed and shut down`, `safe to power off` |
+
+   Hold the power button.
+4. **The writing stick again**, F12: `files` lists `hello.txt` and `note.txt`; `show hello.txt` and `show note.txt` give
+   the same as before; `remove note.txt` says `removed`; `files` lists `hello.txt` and not `note.txt`; `off` as above.
+   Hold the power button.
+5. **The "after" report** (copy the report build's `EFI` back on), two starts as in step 2, until
+   `written: NVMEREPORT-<rev>-2.TXT`. The Mac compares the two (`docs/laptop-write-setup.md` 7): every `sha256 of` line
+   must be the same, those of the EFI system partition, the reserved partition, the recovery partition, the backup table
+   and the blocks beside the Nacre partition among them.
 6. Windows starts as usual.
 
-If the shell says `read-only`, or `WRITE GATE WITHDRAWN`, nothing was written: stop there.
+**When to stop.**
 
-The report does not cover the whole Windows partition: comparing it would mean reading about 930 GiB twice, and Windows
-changes it at every start. What covers it is section 1.
+- **At the start** the shell does not say `files: on the NVMe drive; files on it can be written` (it says `read-only`, or
+  `files: none`): nothing was written. Type `off`, power off, and stop. The shell's line is the thing to go by: the
+  driver's own lines, `WRITE GATE WITHDRAWN` among them, are not kept by `log`.
+- **Any command on files fails:** type `off`, go on with the report (step 5) before Windows starts, and stop there.
+- **A report is not saved** (`NOT SAVED`, `NOT WRITTEN`, `NOT RUN`, `NOT written` or `status: STOPPED`). In step 2: stop;
+  nothing was written to the drive. In step 5: do not start Windows, start the report stick again; if it fails again,
+  write down the `sha256 of` lines from the pages, which repeat. The firmware's free space decides: twice the report and
+  64 KiB must be free. The laptop had 79,840 bytes free when it was last read, which is room for a report of 7,152; its
+  largest so far was 5,497, and the two new lines add about 400.
+- **Only the line of the EFI system partition differs.** The firmware may write there by itself. Before Windows starts,
+  make one more "after" report. If the line changes again, with no start of the writing stick between, something other
+  than Nacre writes there. If it does not, take it as a real difference and stop. Any other line that differs: stop.
+- **What `off` answers** (`docs/terminal.md`, "Before the power goes"):
+
+| The shell says | Then |
+|---|---|
+| `the files are finished`, `the drive is flushed and shut down`, `safe to power off` | Power off and go on |
+| `still finishing, NOT safe to power off yet` | Do not power off. Type `off` again to wait |
+| `did NOT confirm`, or `a change may be LOST`, or `nobody can say whether it is safe to power off` | **The run is not clean.** Write the lines down, power off, and make the report (step 5) before anything else: no more starts of the writing stick |
+
+**Another stick.** With a stick written from the `.img` instead of the copied folder, the volume it starts from is an EFI
+system partition and is not read: `NOTE.TXT` then goes on a second, ordinary stick in another port, which is the one
+served. With the copied stick and a second ordinary one plugged in, only one is served at a time, the one listed first:
+unplug the other, so that `stick` shows the one meant.
+
+**What equal reports do not show.** `C:` is not compared except its last 64 blocks, the ones before the Nacre partition:
+comparing it would mean reading about 930 GiB twice, and Windows changes it at every start. Nor do equal hashes show that
+a place was not written with the bytes it already held. What covers both is section 1.
 
 ## 6. Not proposed
 

@@ -719,8 +719,8 @@ random old data. `x86-nvme-offbyone`: the gate off by a block (and by a pool
 block) from the table, which must come up read-only.
 
 **S6, the before and after report** (`docs/laptop-measurements.md`): the report
-stick also hashes the backup GPT, the whole recovery partition, and 64 blocks
-on each side of a Nacre partition.
+stick also hashes the backup GPT, the whole recovery, EFI system and reserved
+partitions, and 64 blocks on each side of a Nacre partition.
 
 **Smaller items.** `Controller::hw` exists only for tests; `Machine` in the
 driver is no longer `Copy` (the report keeps its own and lends it); a Flush may

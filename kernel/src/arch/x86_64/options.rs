@@ -47,6 +47,14 @@ const BUILT_IN: &str = match option_env!("NACRE_BOOT_OPTIONS") {
 };
 const _: () = assert!(BUILT_IN.len() <= MOST, "NACRE_BOOT_OPTIONS is too long");
 
+/// Says in the image whether any options were compiled in, however they are
+/// spelled: `scripts/laptop-stick.py` checks it.
+#[cfg(feature = "full")]
+const BUILT_IN_MARK: &str = match option_env!("NACRE_BOOT_OPTIONS") {
+    Some(_) => "nacre-built-in-options: set;",
+    None => "nacre-built-in-options: none;",
+};
+
 /// What `collect` was told of Secure Boot; until then, nothing is known.
 static STATE: RawCell<State> = RawCell::new(State::Unreadable(Unreadable::NoService));
 
@@ -67,6 +75,8 @@ pub fn bytes() -> &'static [u8] {
 /// once, while one core runs.
 #[cfg(feature = "full")]
 pub fn root_bytes() -> &'static [u8] {
+    // Kept in the image for whoever checks it; nothing reads it here.
+    core::hint::black_box(BUILT_IN_MARK);
     static GIVEN: RawCell<[u8; MOST + 128]> = RawCell::new([0; MOST + 128]);
     // SAFETY: written only by `collect`, before boot services ended.
     let state = unsafe { &*STATE.get() };

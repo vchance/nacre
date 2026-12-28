@@ -46,12 +46,17 @@ full = ["shell"]
 # `full` whose `nvme` driver can write (docs/design-nvme.md section 16): the
 # same gate as `nvme-write`, fixed at build time from NACRE_NVME_SERIAL, _NSID,
 # _BLOCK, _FIRST and _COUNT. Not with anything `nvme-write` may not be beside,
-# nor with a test that faults. No stick is made of it (scripts/laptop-stick.py).
+# nor with a test that faults. A stick of it is made from a report of the drive
+# (scripts/laptop-stick.py --full-write, docs/laptop-write-setup.md section 8).
 full-nvme-write = ["full"]
 # Test only: `full-nvme-write` whose programs end the disk's driver at marked
 # blocks and have the other hooks of the USB crash test. Its build refuses a
 # serial that is not QEMU's test drive's: never a stick for a real drive.
 full-nvme-crash = ["full-nvme-write"]
+# Test only: `full-nvme-write` whose disk driver answers the root task's first
+# `INFO` with `INVALID` (`x86-full-nvme-mute`); a time-out is not tested. For
+# QEMU's test drive alone.
+full-nvme-mute-test = ["full-nvme-write"]
 # Test only (docs/design-net-supervisor.md section 7): `full` whose `net` and
 # `vnet` fault when a reserved name is looked up and whose USB programs fault
 # when keys ask. Never in a kernel that is used, nor in a build that writes a

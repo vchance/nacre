@@ -619,6 +619,94 @@ fn a_pool_that_fails() {
     assert_eq!(rig.open(Rights::ALL).map(|_| ()), Ok(()));
 }
 
+/// What `off` asks (`docs/terminal.md`): a `SYNC` that names the first generation of
+/// the first instance. One that names none answers for the pool as it is now, and
+/// each of the four tests below shows it say `OK`, or `READ_ONLY`, of a pool that
+/// dropped what it had accepted.
+fn finish<D: nacre_fs::BlockDevice + Clone>(rig: &mut Rig<D>, slot: usize) -> u32 {
+    rig.call(slot, op::SYNC, [nacre_files::attach::first_generation(0), 0, 0, 0], &[]).0
+}
+
+fn unnamed<D: nacre_fs::BlockDevice + Clone>(rig: &mut Rig<D>, slot: usize) -> u32 {
+    rig.call(slot, op::SYNC, [0; 4], &[]).0
+}
+
+/// A pool with a change that was accepted and is not durable.
+fn pending() -> (Rig<FaultDevice>, usize, u64) {
+    let mut rig = Rig::new(FaultDevice::new(1024));
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    rig.write(s, file, 0, b"durable");
+    assert_eq!(finish(&mut rig, s), status::OK);
+    rig.ok(s, op::WRITE, [file, 0, 0, 7], b"pending");
+    (rig, s, file)
+}
+
+/// 1: a checkpoint that nobody asked for fails, before the first question.
+#[test]
+fn a_finish_after_a_failed_background_checkpoint_is_lost() {
+    let (mut rig, s, file) = pending();
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
+    rig.now += 6 * SECOND;
+    let clock = rig.clock();
+    rig.service.tick(&clock);
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
+    assert_eq!(unnamed(&mut rig, s), status::OK);
+    assert_eq!(finish(&mut rig, s), status::LOST);
+    // It stays so, whatever succeeds later.
+    rig.write(s, file, 0, b"written");
+    assert_eq!(finish(&mut rig, s), status::LOST);
+}
+
+/// 2: a new driver, and a new instance of the service.
+#[test]
+fn a_finish_after_a_restart_is_lost() {
+    let (mut rig, s, file) = pending();
+    let device = rig.service.fs().unwrap().device_mut().clone();
+    rig.service.rewire(device.clone(), true).unwrap();
+    assert_eq!(rig.read(s, file, 0, 7).unwrap(), b"durable");
+    assert_eq!(unnamed(&mut rig, s), status::OK);
+    assert_eq!(finish(&mut rig, s), status::LOST);
+
+    let fs = Fs::open(device, nacre_fs::OpenOptions::default()).unwrap();
+    let mut rig = Rig { service: Service::new(fs, Config::F3).with_instance(2).unwrap(), buffer: vec![0; BUFFER], now: SECOND, confirmed: true };
+    let s = rig.open(Rights::ALL).unwrap();
+    assert_eq!(unnamed(&mut rig, s), status::OK);
+    assert_eq!(finish(&mut rig, s), status::LOST);
+}
+
+/// 3: read-only because it failed twice, and because it always was.
+#[test]
+fn a_finish_of_a_pool_that_became_read_only_is_lost() {
+    let (mut rig, s, file) = pending();
+    rig.service.fs().unwrap().device_mut().fail_writes_after = Some(0);
+    for _ in 0..2 {
+        assert_eq!(rig.call(s, op::APPEND | DURABLE, [file, 0, 0, 1], b"!").0, status::FAILED);
+    }
+    rig.service.fs().unwrap().device_mut().fail_writes_after = None;
+    assert_eq!(unnamed(&mut rig, s), status::READ_ONLY);
+    assert_eq!(finish(&mut rig, s), status::LOST);
+
+    let device = rig.service.fs().unwrap().device_mut().clone();
+    let fs = Fs::open(device, nacre_fs::OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true };
+    let s = rig.open(Rights::ALL).unwrap();
+    assert_eq!(finish(&mut rig, s), status::READ_ONLY);
+}
+
+/// 4: the flush that a question waited for fails; asked again, there is nothing left
+/// to write, and the answer comes without a flush.
+#[test]
+fn a_finish_after_a_failed_flush_is_lost() {
+    let (mut rig, s, _) = pending();
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
+    assert_eq!(finish(&mut rig, s), status::FAILED);
+    // No flush succeeds yet: the answer is not of the disk.
+    assert_eq!(unnamed(&mut rig, s), status::OK);
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
+    assert_eq!(finish(&mut rig, s), status::LOST);
+}
+
 /// A device error on a read fails the pool. It is not reported as damage.
 #[test]
 fn a_read_meets_a_failed_device() {

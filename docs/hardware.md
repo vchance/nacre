@@ -109,7 +109,8 @@ missing.
 | Plug in a USB keyboard | it types nothing, and a kernel line under the rule names its port: `port N: a keyboard or adapter on a port that is not named ... (usb-keyboard=N ...)` |
 | Put `usb-keyboard=N` in `NACRE.CFG`, start again, keyboard in the same port | `root: usb: port N: the keyboard types`, and it types |
 | `network` | `there is no network` (see below) |
-| Hold the power button | off. Nothing was written, so nothing is lost |
+| `off` | `safe to power off`. With `files: none`, `there are no files to finish` before it; with files, `nothing was written to the drive; it is not told`. Files are off until the next start |
+| Hold the power button | off: Nacre does not switch the PC off. Nothing was written, so nothing is lost |
 
 **The drive.** Where it has no Nacre partition, as with Windows on it, the kernel
 resets and identifies the drive and reads its partition table, and no file of
@@ -118,6 +119,23 @@ no file system. Where it has a Nacre pool, the shell says `files: on the NVMe
 drive, read-only`: `files` and `show` work and `write` is refused. To leave the
 drive untouched, use `nvme=off` or `--nvme-off`; the shell then says `files:
 none; nvme=off is set, so no NVMe drive is used`.
+
+**The stick that writes the drive.** Another kernel, `full-nvme-write`, writes
+files on the drive's Nacre partition: `write`, `copy` from a stick and `remove`.
+It is made with `scripts/laptop-stick.py --full-write` from a report of this PC's
+drive (`docs/laptop-write-setup.md` 8), for that drive and that partition only,
+and the owner approved it for the laptop (`docs/design-laptop-write.md`, which
+says what keeps the rest of the disk safe). **It has not run on a PC.** Its shell
+says `files: on the NVMe drive; files on it can be written`, or `read-only` where
+the file service was not given the right to write. A line `nvme: WRITE GATE
+WITHDRAWN` can come at any start of the drive's driver, a restart among them:
+**from then on** nothing is written, and what was written before it stays written.
+The shell's line is the one of its start and does not change. The kernel formats
+nothing: a partition that holds no pool gives `files: none`. An idle machine is
+not one that writes nothing: once the clock is confirmed, the file service may
+drop old history every 60 seconds and write that, with no command typed.
+`nvme=off` in `NACRE.CFG` turns the drive off in this kernel too, where the file
+is read.
 
 **The kernel's lines.** `log` shows what the kernel itself printed, a screenful
 at a time: Enter for more, `q` and Enter to stop. It holds the last 16 KiB and

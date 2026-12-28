@@ -243,6 +243,100 @@ agreed.
 **Not built.** Bulk rings, the size change, more than one console. `size`
 answers the screen's size, or 0 by 0 where there is only a serial port.
 
+### Commands on files and on a USB stick
+
+What `help` shows where there are files and USB (`console/src/shell.rs`):
+
+| Command | Does |
+|---|---|
+| `files [folder]` | The files of a folder |
+| `show <file>` | What is in a file |
+| `write <file> <text>` | Makes a file of one line, or replaces it. The name ends at the first blank |
+| `remove <file>` | Removes a file, or an empty folder |
+| `stick [folder]` | The files of a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
+| `copy <on stick> <file>` | Copies a file of the stick; a name with blanks goes in quotes |
+
+The stick that `stick` and `copy` read has one FAT32 volume that is not an EFI system partition. The stick the computer
+was started from is read like any other where it is an ordinary stick onto which the `EFI` folder was copied; one written
+from a build's `.img` holds an EFI system partition and is not read. One stick is served at a time: of several, the one
+listed first, and one that cannot be read makes way (`docs/design-one-kernel.md` 3.6).
+
+### Before the power goes (`off`)
+
+`off` finishes the files for good and says whether the power may go. Nacre does
+not switch the machine off. The shell stays, for what needs no files.
+
+1. The shell takes no command on files from here on, whatever comes of the rest:
+   `files`, `show`, `write`, `remove`, `copy` and `fetch` say `files are off until
+   the next start`. A command that runs has the terminal, so an `off` typed behind
+   a `copy` waits until all of it is there; Ctrl-C gives the copy up instead (the
+   old file is whole), and then `off` can be typed.
+2. It signals the root task's supervisor of the storage, and waits. That is all it
+   can do: it holds a capability that sets one bit, and one to wait on for the
+   answer (`user/src/link.rs`, `OFF_ASK` and `OFF_ANSWER`), and nothing of the driver.
+3. The supervisor first starts again what had ended before, as ever. Then it has
+   the file service make durable all it still holds (`SYNC`, on a session of its
+   own), and ends it.
+4. It sends the driver `SHUTDOWN`, on the badge that only it can make, and ends the
+   driver. Nothing is started again after that, also if one of the two ended in the
+   middle of it: `off` then says what was not confirmed.
+
+| The disk | What is done | The shell says |
+|---|---|---|
+| virtio-blk | a flush: it knows no shutdown | `the disk is flushed` |
+| virtio-blk that offers no flush and reports no cache | nothing | `the disk has no flush, and reports no cache that needs one` |
+| NVMe, a build that writes, also where the pool is `read-only` in this boot | Flush, then the shutdown notification, until the drive says it is done | `the drive is flushed and shut down` |
+| NVMe, plain `full` | nothing: it cannot write | `nothing was written to the drive; it is not told` |
+| none, one with no files, `nvme=off` | nothing | `there are no files to finish` |
+
+**`safe to power off`** is said only when, since the start, no change that the file
+service had accepted was dropped, no write and no flush of the disk failed, and the last
+flush and the shutdown succeeded. When in doubt it is not said:
+
+| What happened | The shell says |
+|---|---|
+| The pool failed and was opened again, the file service or the disk's driver was started again, or the first start (before the shell's) was not finished | `a change may be LOST: the files or the disk failed or restarted since the start` |
+| The file service did not answer in time, or ended | `the file system did NOT confirm that it finished` |
+| A write or a flush of the disk failed at any time, its driver was started again, or the shutdown failed | `the disk did NOT confirm that it is ready` |
+| The root task cannot give its answer (it then takes back the capability that the shell waits on) | `nobody can say whether it is safe to power off` |
+
+This holds until the next start, also if all went well since. The shell then says what
+is still true: what a command said it wrote, copied, fetched or removed was flushed to
+the disk by then, as each says so only after a flush that succeeded. Only what came
+after a write or a flush that failed is in doubt, as a later flush does not say that the
+earlier writes landed.
+
+How it is known: root's `SYNC` names the one generation at which nothing was dropped,
+that of the file service's first instance with its pool never opened again
+(`nacre_files::attach::first_generation`); any other is `LOST`, and what the pool holds
+is then made durable if it can be in the time there is. A `SYNC` that names none would be answered for the
+pool as it is now. A driver remembers that its disk was given a write
+or a flush and did not report it as done, whatever the status, and answers the shutdown
+as failed from then on (`in_doubt` of `nacre_blk::requests::Requests` and of
+`nacre_nvme::controller::Controller`). A request that never reached the disk, and a
+client that went away, count for nothing. A pool that takes no writes
+counts as finished only at that same generation, or under a build that cannot write
+the drive at all.
+
+**A limit.** A disk that reports a flush as done and has not made it durable is
+believed. Where such a disk lost the newest root of the pool between the two starts of
+the file service in one boot, the second opens an older one and nothing says so.
+
+Where there are no files and a virtio disk, or a drive that this build could write and
+that did not take the shutdown, that is said too, and not that it is safe.
+
+Ctrl-C ends the wait and not the work; `off` then waits again. Typed again after
+the answer, it says the answer again.
+
+**How long it takes.** With no restart under way it ends after 260 seconds at the
+most, whatever the disk does: 140 for the file service to finish and 10 for its end, 45
+for the driver to let go of the service's session, 45 for the shutdown (30 for a flush, 10 for the drive to say that
+it is shut down, 3 to turn it off) and 20 for the driver's end. A restart that is
+under way is waited for first, for as long as restarts take (`docs/storage-waits.md`).
+
+What the answers come to is `nacre_supervise::off`, tested on the
+host.
+
 ### The kernel's log (`log`)
 
 The kernel's lines scroll away, on a PC's screen out of a strip of five. So a

@@ -11,6 +11,7 @@
 //! ends within [`WHOLE_NS`] and the last line is `usbr: done`; what there was
 //! no time for is named. Nothing here is an error of the root task's.
 
+use user::mapping::Spot;
 use abi::dma::{quality, reason};
 use nacre_blk::{answer, op};
 use nacre_fat::{Device, Error as FatError, Fault, Kind};
@@ -64,7 +65,7 @@ const TIMED_NS: u64 = 30_000_000_000;
 const TWICE: u64 = 1 << 20;
 /// Reads that fail before the timed read is given up.
 const ERRORS: u32 = 3;
-const BUFFER_AT: usize = 0x4000_d800_0000;
+const BUFFER_AT: Spot = Spot::new(0xd800_0000, 16 << 20);
 const PAGES: usize = 16;
 const CHUNK: usize = PAGES * 4096;
 
@@ -263,7 +264,7 @@ fn look(
 ) -> Result<(), &'static str> {
     controllers(control);
     let buffer = allocate(PAGES).map_err(|_| "no buffer")?;
-    map(buffer, BUFFER_AT).map_err(|_| "the buffer could not be mapped")?;
+    map(buffer, BUFFER_AT.at()).map_err(|_| "the buffer could not be mapped")?;
     let mut look = Look {
         #[cfg(feature = "usb-save")]
         saving,
@@ -676,7 +677,7 @@ fn buffer(bytes: usize) -> &'static [u8] {
     // SAFETY: `CHUNK` bytes are mapped at `BUFFER_AT` before the first use and
     // stay so. The disk's driver writes them only while a call of this one
     // thread is under way, and no use of the slice spans a call.
-    unsafe { core::slice::from_raw_parts(BUFFER_AT as *const u8, bytes.min(CHUNK)) }
+    unsafe { core::slice::from_raw_parts(BUFFER_AT.here() as *const u8, bytes.min(CHUNK)) }
 }
 
 impl Device for Blocks {

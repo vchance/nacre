@@ -20,6 +20,7 @@ list        the programs, and those running
 run <name>  start a program
 end <n>     end a running program
 stats       counters
+off         finish the files, and say when the power may go
 Ctrl-C      to the running program
 Ctrl-]      take the terminal back
 ";
@@ -62,6 +63,8 @@ pub enum Command<'a> {
     Run(&'a str),
     End(u32),
     Stats,
+    /// Finish the files, before the power goes.
+    Off,
     Log,
     File(FileCommand<'a>),
     Net(NetCommand<'a>),
@@ -191,6 +194,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "help" => Command::Help,
         "list" => Command::List,
         "stats" => Command::Stats,
+        "off" => Command::Off,
         "log" => Command::Log,
         "files" => Command::File(FileCommand::List(words.name().unwrap_or("").trim_matches('/'))),
         "show" => Command::File(FileCommand::Show(named(&mut words)?)),
@@ -435,6 +439,11 @@ pub trait System: Write {
     fn end(&mut self, number: u32) -> Result<(), EndError>;
     /// Prints the counters.
     fn stats(&mut self) -> core::fmt::Result;
+    /// Finishes the files for good, makes the disk ready for the power to go,
+    /// and says whether it may.
+    fn off(&mut self) -> Result<(), Failure> {
+        Err(Failure::Said("there are no files to finish"))
+    }
     /// Whether the kernel's lines are kept and can be read.
     fn has_log(&self) -> bool {
         false
@@ -536,6 +545,10 @@ pub fn execute(
             Err(EndError::Failed) => complain(system, format_args!("could not end it")),
         },
         Ok(Command::Stats) => system.stats(),
+        Ok(Command::Off) => {
+            let done = system.off();
+            outcome(system, done)
+        }
         // [`Shell`] asks for what follows; alone, this is the first screenful.
         Ok(Command::Log) => page(system, true).map(drop),
     }

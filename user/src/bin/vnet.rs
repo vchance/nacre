@@ -22,6 +22,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use core::sync::atomic::{fence, Ordering::{Acquire, Release, SeqCst}};
 
 use nacre_net::{arp, ethernet, frame, icmp, ipv4, udp, Ipv4Addr, Mac};
@@ -55,11 +56,11 @@ user::program!(main);
 
 const PAGE: usize = 4096;
 /// Where things are mapped in this program, and where the device sees them.
-const BAR_AT: usize = 0x4000_5000_0000;
-const RXQ_AT: usize = 0x4000_5800_0000;
-const TXQ_AT: usize = 0x4000_5801_0000;
+const BAR_AT: Spot = Spot::new(0x5000_0000, 128 << 20);
+const RXQ_AT: Spot = Spot::new(0x5800_0000, 64 << 10);
+const TXQ_AT: Spot = Spot::new(0x5801_0000, 64 << 10);
 // The BAR is mapped at `BAR_AT`; the queue windows start `MAX_BAR` after it.
-const _: () = assert!(RXQ_AT - BAR_AT == vn::MAX_BAR);
+const _: () = assert!(RXQ_AT.offset() - BAR_AT.offset() == vn::MAX_BAR);
 const RXQ_IOVA: u64 = 0x1000_0000;
 const TXQ_IOVA: u64 = 0x1001_0000;
 const RX_POOL_IOVA: u64 = 0x2000_0000;
@@ -164,11 +165,11 @@ fn run(argument: u64) -> Result<(), &'static str> {
         return Err("the BAR is empty or larger than 128 MiB; refused");
     }
     let layout = hand_over(bar_bytes)?;
-    map(BAR, BAR_AT).map_err(|_| "could not map the BAR")?;
+    map(BAR, BAR_AT.at()).map_err(|_| "could not map the BAR")?;
     // SAFETY: `BAR` is the device's BAR, `bar_bytes` long (checked by the root
     // task against the function and by `bar_fits`), mapped at `BAR_AT` just
     // above, uncached, and not unmapped while this program runs.
-    let bar = unsafe { Mapped::new(BAR_AT, bar_bytes) };
+    let bar = unsafe { Mapped::new(BAR_AT.here(), bar_bytes) };
     let mut regs = Mmio { window: bar.part(layout.common.offset, layout.common.length) };
     // The mark now, from the kernel, not from the root task.
     let (quality, _, _) = dma_info(FUNCTION).map_err(|_| "no function")?;
@@ -196,8 +197,8 @@ fn run(argument: u64) -> Result<(), &'static str> {
 
     // The two queues, one memory object each, read and write (4.3).
     let space = dma_create(BUDGET).map_err(|_| "could not make a DMA space")?;
-    let (rxq, rxq_map) = queue_memory(rx_layout.bytes, RXQ_AT)?;
-    let (txq, txq_map) = queue_memory(tx_layout.bytes, TXQ_AT)?;
+    let (rxq, rxq_map) = queue_memory(rx_layout.bytes, RXQ_AT.at())?;
+    let (txq, txq_map) = queue_memory(tx_layout.bytes, TXQ_AT.at())?;
     dma_attach(space, FUNCTION).map_err(|_| "could not attach the DMA space")?;
     dma_map(space, rxq, RXQ_IOVA, true).map_err(|_| "could not map the RX queue for the device")?;
     dma_map(space, txq, TXQ_IOVA, true).map_err(|_| "could not map the TX queue for the device")?;
@@ -299,11 +300,11 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
     let mut lent = None;
     let (ring_memory, rx_pool, tx_pool) = if selftest {
         let ring_memory = allocate(RING_PAGES).map_err(|_| "could not allocate the ring")?;
-        map(ring_memory, RING_AT).map_err(|_| "could not map the ring")?;
+        map(ring_memory, RING_AT.at()).map_err(|_| "could not map the ring")?;
         let rx_pool = allocate(POOL_PAGES).map_err(|_| "could not allocate the RX pool")?;
         let tx_pool = allocate(POOL_PAGES).map_err(|_| "could not allocate the TX pool")?;
-        map(rx_pool, RX_POOL_AT).map_err(|_| "could not map the RX pool")?;
-        map(tx_pool, TX_POOL_AT).map_err(|_| "could not map the TX pool")?;
+        map(rx_pool, RX_POOL_AT.at()).map_err(|_| "could not map the RX pool")?;
+        map(tx_pool, TX_POOL_AT.at()).map_err(|_| "could not map the TX pool")?;
         (ring_memory, rx_pool, tx_pool)
     } else {
         let attach = wait_attach("vnet", note, attaches).map_err(|what| {
@@ -346,9 +347,9 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
     // as hostile.
     let (region, rx_region, tx_region) = unsafe {
         (
-            Region::new(RING_AT as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
-            Region::new(RX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
-            Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
+            Region::new(RING_AT.here() as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
+            Region::new(RX_POOL_AT.here() as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
+            Region::new(TX_POOL_AT.here() as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
         )
     };
     // The self-test lays the ring out itself; a stack's was laid out by the
@@ -1373,3 +1374,5 @@ impl Regs for Mmio {
         self.write32(offset + 4, (value >> 32) as u32);
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[BAR_AT, RXQ_AT, TXQ_AT, user::netserve::RING_AT, user::netserve::RX_POOL_AT, user::netserve::TX_POOL_AT]));

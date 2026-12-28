@@ -19,6 +19,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use console::protocol::{Message as Protocol, Reply, Request, Size};
 use console::terminal::{Scroll, Terminal};
 use console::keyboard::Keyboard;
@@ -40,7 +41,7 @@ const ATTENTION: u8 = 0x1d;
 /// Output not yet in the port.
 const OUTPUT: usize = 4096;
 /// The interrupt thread's stack.
-const STACK: usize = 0x4000_2100_0000;
+const STACK: Spot = Spot::new(0x2100_0000, STACK_PAGES * 4096);
 const STACK_PAGES: usize = 4;
 /// The screen's cells: more than any screen up to 5120 by 2880 pixels has at
 /// the size the font is drawn there (1919 by 1200, at one pixel a dot, has
@@ -61,21 +62,22 @@ const CAUSES: usize = 64;
 #[cfg(target_arch = "aarch64")]
 mod port {
     use console::uart::{Pl011, Registers};
+    use user::mapping::Spot;
     use user::{Error, map};
 
-    const AT: usize = 0x4000_2000_0000;
+    const AT: Spot = Spot::new(0x2000_0000, 4096);
 
     pub struct Mmio;
 
     impl Registers for Mmio {
         fn read(&mut self, register: usize) -> u32 {
             // SAFETY: a register of the PL011, within its mapped page.
-            unsafe { ((AT + (register & 0xffc)) as *const u32).read_volatile() }
+            unsafe { ((AT.here() + (register & 0xffc)) as *const u32).read_volatile() }
         }
 
         fn write(&mut self, register: usize, value: u32) {
             // SAFETY: as for `read`.
-            unsafe { ((AT + (register & 0xffc)) as *mut u32).write_volatile(value) };
+            unsafe { ((AT.here() + (register & 0xffc)) as *mut u32).write_volatile(value) };
         }
     }
 
@@ -83,7 +85,7 @@ mod port {
 
     /// Maps the registers. The kernel's settings and the firmware's stay.
     pub fn open(device: u64, _first: u16) -> Result<Option<Port>, Error> {
-        map(device, AT)?;
+        map(device, AT.at())?;
         Ok(Some(Pl011::new(Mmio)))
     }
 }
@@ -215,12 +217,12 @@ struct Screen {
     layout: font::Layout,
 }
 
-const FRAMEBUFFER: usize = 0x4000_3000_0000;
+const FRAMEBUFFER: Spot = Spot::new(0x3000_0000, 512 << 20);
 
 impl Screen {
     /// Maps and blanks it, and says how many columns and lines it holds.
     fn open(to: Argument) -> Result<(Screen, usize, usize), Error> {
-        map(SCREEN, FRAMEBUFFER)?;
+        map(SCREEN, FRAMEBUFFER.at())?;
         let screen = Screen {
             stride: to.stride,
             // As the kernel's strip below.
@@ -240,7 +242,7 @@ impl Screen {
     fn pixel(&self, x: usize, y: usize, colour: u32) {
         // SAFETY: callers keep `x` under the width, which is at most the
         // stride, and `y` under the height, all of which is mapped.
-        unsafe { ((FRAMEBUFFER + (y * self.stride + x) * 4) as *mut u32).write_volatile(colour) };
+        unsafe { ((FRAMEBUFFER.here() + (y * self.stride + x) * 4) as *mut u32).write_volatile(colour) };
     }
 
     /// Draws the cell at `column`, `row` in colours `fg` over `bg`.
@@ -570,10 +572,10 @@ fn setup(to: Argument) -> Result<Setup, Error> {
         interrupt_bind(KEYBOARD_INTERRUPT, fired, KEYBOARD_FIRED)?;
     }
     let stack = allocate(STACK_PAGES)?;
-    map(stack, STACK)?;
+    map(stack, STACK.at())?;
     let thread = thread_create(BUDGET)?;
     let packed = (fired | lock << 16) as usize;
-    thread_start(thread, interrupts, STACK + STACK_PAGES * 4096, packed)?;
+    thread_start(thread, interrupts, STACK.here() + STACK_PAGES * 4096, packed)?;
     // What was typed before now raises no edge: look once. This also draws the
     // cursor.
     signal(fired)?;
@@ -617,3 +619,5 @@ fn main(argument: usize) {
         }
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[STACK, FRAMEBUFFER]));
