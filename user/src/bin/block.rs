@@ -340,7 +340,7 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         let _ = user::signal(SERVING);
     }
     let logical = info.logical;
-    let mut device = Virtio { lane, requests, logical };
+    let mut device = Virtio { lane, requests, logical, flushes: info.flush };
     let buffers = Buffers { space, at: CLIENT_AT.at(), iova: CLIENT_IOVA };
     serve(&mut device, CLIENTS, buffers, info, Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None })
 }
@@ -350,6 +350,8 @@ struct Virtio {
     lane: Bar,
     requests: Requests,
     logical: u32,
+    /// The disk takes a flush.
+    flushes: bool,
 }
 
 impl Virtio {
@@ -430,7 +432,35 @@ impl Device for Virtio {
         }
         self.one(Some(FLUSH))
     }
+
+    fn in_doubt(&self) -> bool {
+        self.requests.in_doubt()
+    }
+
+    /// There is no shutdown to tell the disk of: it is flushed, and says that
+    /// there is no more to do. A disk with no cache to flush has nothing even of that.
+    fn shutdown(&mut self) -> Outcome {
+        #[cfg(feature = "usb-crash-test")]
+        if END_AT_SHUTDOWN.load(core::sync::atomic::Ordering::Relaxed) {
+            println!("block: ending in the shutdown, as the test asks");
+            user::exit();
+        }
+        if !self.flushes {
+            return Outcome::Unsupported;
+        }
+        match self.flush() {
+            Outcome::Ok => Outcome::Unsupported,
+            // It said that it has a flush: this is a failure, not "no more to do".
+            Outcome::Unsupported => Outcome::Medium,
+            failed => failed,
+        }
+    }
 }
+
+/// Test only: a block that begins with `END.OFF!` was written, and this driver ends
+/// when it is asked to shut down, with the call in hand.
+#[cfg(feature = "usb-crash-test")]
+static END_AT_SHUTDOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Test only, in `full-crash`: this driver ends before a write of a block that
 /// begins with `END.BLK!`, so that a test loses what the file service has not
@@ -448,6 +478,9 @@ fn end_if_asked(parts: &[Part]) {
             if first == *b"END.BLK!" {
                 println!("block: ending, as the test asks");
                 user::exit();
+            }
+            if first == *b"END.OFF!" {
+                END_AT_SHUTDOWN.store(true, core::sync::atomic::Ordering::Relaxed);
             }
         }
     }

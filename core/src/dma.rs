@@ -352,14 +352,14 @@ impl<H: DmaHost> Space<H> {
         // is mapped at `kernel_virt` and nothing else in the kernel refers
         // to it; `index` is inside it, and the frame is page aligned. An
         // IOMMU may read it meanwhile, which is not a Rust reference.
-        unsafe { (H::kernel_virt(frame) as *const u64).add(index).read_volatile() }
+        unsafe { H::kernel_ptr(frame).cast_const().cast::<u64>().add(index).read_volatile() }
     }
 
     fn set(&mut self, frame: usize, index: usize, value: u64) {
         assert!(frame != 0 && index < PAGE / 8);
         // SAFETY: as in `get`; one aligned word is written whole, so an
         // IOMMU walking the table sees the old entry or the new.
-        unsafe { (H::kernel_virt(frame) as *mut u64).add(index).write_volatile(value) }
+        unsafe { H::kernel_ptr(frame).cast::<u64>().add(index).write_volatile(value) }
     }
 
     /// The root table's physical address, for the IOMMU.

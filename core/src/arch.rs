@@ -22,6 +22,16 @@ pub trait Arch: 'static + Send + Sync {
     /// other frame.
     fn kernel_virt(physical: usize) -> usize;
 
+    /// `kernel_virt` as a pointer, which is how the portable code reaches the
+    /// frames it has. A test's machine derives it from the memory it owns:
+    /// Miri does not know where a pointer made from a number came from, and
+    /// keeps a record of every reference made through one for good, so that
+    /// each access of a test costs more than the one before.
+    #[inline]
+    fn kernel_ptr(physical: usize) -> *mut u8 {
+        Self::kernel_virt(physical) as *mut u8
+    }
+
     /// Maps `physical`, a frame of sandbox memory the caller has claimed, at
     /// its linear address in the kernel's half, writable data, never
     /// executable. The tables that hold the entry exist already (they were

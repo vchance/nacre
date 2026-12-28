@@ -919,8 +919,9 @@ const SHELL_GRANT: u64 = 0x2_0000 | 0b111_1011;
 
 /// Starts the shell on the console's endpoint and gives it the images, in the
 /// slots the boot information names, and with `files` a grant of the file
-/// service (`docs/design-shell-files.md`): its domain.
-fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u64, &'static str> {
+/// service (`docs/design-shell-files.md`): its domain. With `off`, the way to
+/// ask the storage supervisor to finish the files, and to hear its answer.
+fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<supervise_storage::Off>) -> Result<u64, &'static str> {
     // The information, the console and the images.
     let mut capabilities = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); abi::SLOTS - 1];
     capabilities[1] = give(terminal.console, user::link::shell::CONSOLE, SEND | GRANT, 0);
@@ -930,6 +931,12 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
         capabilities[count] = give(grants, user::link::shell::FILES, SEND | GRANT, SHELL_GRANT);
         argument |= user::link::shell::WITH_FILES;
         count += 1;
+    }
+    if let Some(off) = off {
+        capabilities[count] = give(off.ask, user::link::shell::OFF_ASK, SIGNAL, supervise_storage::ASK_OFF);
+        capabilities[count + 1] = give(off.answer, user::link::shell::OFF_ANSWER, WAIT, 0);
+        argument |= user::link::shell::WITH_OFF;
+        count += 2;
     }
     if let Some(network) = terminal.network {
         capabilities[count] = give(network, user::link::shell::NETWORK, SEND | GRANT, 0);
@@ -1235,6 +1242,8 @@ fn choose_disk_driver(boot: &Boot) -> Result<(), &'static str> {
 /// service on it and the shell as its client, for as long as the shell runs. A
 /// disk that cannot be used leaves a shell without files.
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
+    #[cfg(feature = "usb-crash-test")]
+    supervise_storage::set_off_fault(boot.image("options"));
     // Before the console starts: that is when this program's slots are fewest.
     choose_disk_driver(boot)?;
     let adapter = adapter_port(boot);
@@ -1314,7 +1323,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     }
     if let Some(terminal) = terminal.take() {
         println!("root: no file system; the shell starts without one");
-        start_shell(boot, terminal, None)?;
+        start_shell(boot, terminal, None, None)?;
     }
     Ok(())
 }
@@ -1515,7 +1524,14 @@ fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static
     if let Some(endpoint) = asked
         && result.is_err()
     {
-        let _ = nvme_shutdown(endpoint);
+        // A driver that cannot write leaves nothing to shut down. The first start of
+        // the file service may have failed to finish, and no shell has the files to ask.
+        if (nvme_shutdown(endpoint).is_err() || supervise_storage::first_in_doubt()) && cfg!(feature = "nvme-write") {
+            SHELL_SAYS.fetch_or(user::link::shell::DISK_IN_DOUBT, Relaxed);
+        }
+    } else if result.is_err() && virtio_blk_there() {
+        // Its driver, or the file service, may have begun to write.
+        SHELL_SAYS.fetch_or(user::link::shell::DISK_IN_DOUBT, Relaxed);
     }
     result
 }
@@ -1535,7 +1551,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     let function = supervise_storage::claim_function(nvme);
     // The NVMe driver's bring-up is deeper than the usual first stack allows
     // with any margin.
-    let first = supervise_storage::start_driver(boot, nvme, driver_ep, function, None, 0, false, nacre_blk::driver::SERVE)
+    let first = supervise_storage::start_driver(boot, nvme, driver_ep, function, None, supervise_storage::FIRST_INSTANCE[0], false, nacre_blk::driver::SERVE)
         .ok_or("the disk driver did not start")?;
     let driving = first.domain;
     let mut driver = Some(first);
@@ -1615,6 +1631,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     if shell {
         forget_images(boot, &["store"])?;
         first_open(grants)?;
+        supervise_storage::finish_first(grants, nvme);
         delete(esp_cap).map_err(|_| "virtio-blk could not delete")?;
         domain_end(files).map_err(|_| "the file service did not end")?;
         wait_ended(files, "the file service did not end")?;
@@ -1761,8 +1778,12 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     let shut = nvme && nvme_shutdown(driver_ep).is_ok();
     *asked = None;
     let driver = driver.ok_or("no driver at the end")?;
+    // One that shut its drive down and answers that an earlier write failed ends too.
     if !shut {
-        domain_end(driver.domain).map_err(|_| "virtio-blk did not end")?;
+        match domain_end(driver.domain) {
+            Ok(()) | Err(Error::Gone) => {}
+            Err(_) => return Err("virtio-blk did not end"),
+        }
     }
     wait_ended(driver.domain, "virtio-blk did not end")?;
     // The driver's budget goes with it: its DMA space is emptied and the

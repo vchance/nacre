@@ -183,6 +183,7 @@ impl<H: Host> Scheduler<H> {
         let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_FAULT);
         let mut locked = slow.view();
         self.thread(t).fault_cause = 0;
+        let mut first = None;
         match locked.route_pager(t, report, mapping) {
             Route::Retry => return Flow::Ran,
             Route::Pager => {}
@@ -190,10 +191,24 @@ impl<H: Host> Scheduler<H> {
                 if locked.recovered(t, &report) {
                     return Flow::Ran;
                 }
-                locked.raise(t, report, Some(&fault));
+                let (d, gone) = {
+                    let thread = self.thread(t);
+                    (thread.domain, !thread.alive || thread.dying)
+                };
+                if gone {
+                    // Ended from another core; nothing to tell of it.
+                } else if locked.raise(t, report) {
+                    self.metrics.fault_delivered(d);
+                } else {
+                    // No handler as things are. `settle` decides, as for a
+                    // fault delivered again: it first moves or fails what
+                    // nothing can answer, and that may leave one.
+                    locked.g.pending[t] = Some(Pending::Redeliver);
+                    first = Some((t, &fault));
+                }
             }
         }
-        locked.settle();
+        locked.settle_taking(first);
         let thread = self.thread(t);
         if thread.is(id) && !thread.dying {
             Flow::Blocked
@@ -461,7 +476,12 @@ impl<H: Host> Locked<'_, '_, H> {
     fn deliver_pager(&mut self, t: usize, endpoint: Capability, words: [u64; 4]) {
         let s = self.s;
         let deadline = s.thread(t).pager_deadline;
-        if !self.deliver(t, endpoint, words, abi::fault::kind::REGION, deadline) {
+        let deliver = |locked: &mut Self| {
+            locked.deliver(t, endpoint, words, abi::fault::kind::REGION, deadline)
+        };
+        // Not given up while a queued fault has yet to move to a handler that
+        // is answered: its domain may be the one that receives from here.
+        if !(deliver(self) || self.take_back_moved() && deliver(self)) {
             self.g.pending[t] = Some(Pending::PagerFailed(pager::GONE));
         }
     }
@@ -552,30 +572,27 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// Delivers thread `t`'s fault to its handler, its own if it has one that
-    /// can answer, else its domain's; with none, ends the domain. `fault` is
-    /// given the first time, and not when the fault is delivered again after
-    /// a handler was lost. `t` waits for nothing.
-    fn raise(&mut self, t: usize, report: FaultReport, fault: Option<&H::Fault>) {
+    /// can answer, else its domain's. False with neither: the fault is left on
+    /// the thread, for `unhandled` or a later try. `t` waits for nothing.
+    fn raise(&mut self, t: usize, report: FaultReport) -> bool {
         let s = self.s;
         let (d, own) = {
             let thread = s.thread(t);
-            if !thread.alive || thread.dying {
-                return;
-            }
             (thread.domain, thread.handler)
         };
         let default = self.g.domains[d].as_ref().and_then(|d| d.handler);
         s.thread(t).fault = Some(report);
         s.faulted.fetch_or(1 << t, Relaxed);
         let cause = s.thread(t).fault_cause;
-        for handler in [own, default].into_iter().flatten() {
-            if self.deliver(t, handler, report.words(), cause, NEVER) {
-                if fault.is_some() {
-                    s.metrics.fault_delivered(d);
-                }
-                return;
-            }
-        }
+        let mut handlers = [own, default].into_iter().flatten();
+        handlers.any(|handler| self.deliver(t, handler, report.words(), cause, NEVER))
+    }
+
+    /// Ends domain `d`, whose thread `t` has a fault with no handler. `fault`
+    /// is given the first time, and not when the fault is delivered again
+    /// after a handler was lost.
+    fn unhandled(&mut self, t: usize, d: usize, report: FaultReport, fault: Option<&H::Fault>) {
+        let s = self.s;
         s.thread(t).fault = None;
         s.faulted.fetch_and(!(1 << t), Relaxed);
         s.metrics.fault_unhandled(d);
@@ -727,7 +744,38 @@ impl<H: Host> Locked<'_, '_, H> {
         search.answerable(search.asked, 0) || search.answerable(search.asked, search.hopeful())
     }
 
-    /// The first thread whose queued fault nothing can answer any more.
+    /// Takes queued fault `t` back, to be delivered again.
+    fn take_back(&mut self, t: usize) {
+        self.s.cancel(t, None, Filter::Any, &How::Quiet);
+        self.g.pending[t] = Some(Pending::Redeliver);
+    }
+
+    /// Takes back, for a region fault that finds no pager, every queued fault
+    /// that has only to move to another handler: one to be delivered again
+    /// counts at all of them.
+    /// Region faults are left, as taking one back fails its pager. Whether
+    /// there were any.
+    fn take_back_moved(&mut self) -> bool {
+        let mut any = false;
+        loop {
+            let lost = self.lost_fault();
+            #[cfg(all(test, not(loom)))]
+            self.check_lost(lost);
+            let Some(t) = lost else {
+                break;
+            };
+            if self.s.thread(t).pager.is_some() {
+                break;
+            }
+            self.take_back(t);
+            any = true;
+        }
+        any
+    }
+
+    /// The first thread whose queued fault nothing can answer where it is.
+    /// Region faults come last: those that have only to move go first, and may
+    /// make the pager's answerable.
     #[inline(never)]
     fn lost_fault(&self) -> Option<usize> {
         let s = self.s;
@@ -751,7 +799,10 @@ impl<H: Host> Locked<'_, '_, H> {
             return None;
         }
         let good = search.hopeful();
-        bits(search.faulted & !good).find(|&t| queued(t))
+        let lost = || bits(search.faulted & !good).filter(|&t| queued(t));
+        lost()
+            .find(|&t| s.thread(t).pager.is_none())
+            .or_else(|| lost().next())
     }
 
     /// Does what is pending about faults, and finds the queued faults that
@@ -759,9 +810,15 @@ impl<H: Host> Locked<'_, '_, H> {
     /// every call that may have left something, before it lets the global lock
     /// go, with no object locked.
     pub(super) fn settle(&mut self) {
+        self.settle_taking(None);
+    }
+
+    /// `settle`, with the thread whose fault has just been taken and found no
+    /// handler, if there is one.
+    fn settle_taking(&mut self, first: Option<(usize, &H::Fault)>) {
         let s = self.s;
         self.adopt_orphans();
-        while let Some(t) = self.next_to_settle() {
+        while let Some(t) = self.next_to_settle(first.map(|(t, _)| t)) {
             let pending = self.g.pending[t].take().expect("it was chosen for it");
             let (report, d) = {
                 let thread = s.thread(t);
@@ -781,7 +838,14 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             match pending {
                 Pending::PagerFailed(_) => unreachable!("pager wait already ended"),
-                Pending::Redeliver => self.raise(t, report, None),
+                Pending::Redeliver => {
+                    let fault = first.filter(|&(f, _)| f == t).map(|(_, fault)| fault);
+                    if !self.raise(t, report) {
+                        self.unhandled(t, d, report, fault);
+                    } else if fault.is_some() {
+                        s.metrics.fault_delivered(d);
+                    }
+                }
                 Pending::EndThread => {
                     s.metrics.fault_ended(d);
                     self.end_faulted(t, d, report);
@@ -804,8 +868,9 @@ impl<H: Host> Locked<'_, '_, H> {
     /// each as on its way to one. So, in this order: those that wait for a
     /// pager, of which the ones that recover run again and can answer; what a
     /// handler has decided; queued faults that nothing can answer, which are
-    /// taken back; and only then the deliveries.
-    fn next_to_settle(&mut self) -> Option<usize> {
+    /// taken back; and only then the deliveries, that of `taken` before the
+    /// others, as its domain ends at once if it still has no handler.
+    fn next_to_settle(&mut self, taken: Option<usize>) -> Option<usize> {
         let s = self.s;
         loop {
             let due = |t: &usize| self.g.pending[*t].is_some();
@@ -824,10 +889,12 @@ impl<H: Host> Locked<'_, '_, H> {
             #[cfg(all(test, not(loom)))]
             self.check_lost(lost);
             let Some(t) = lost else {
-                return (0..MAX_THREADS).find(|&t| self.g.pending[t].is_some());
+                return taken
+                    .into_iter()
+                    .chain(0..MAX_THREADS)
+                    .find(|&t| self.g.pending[t].is_some());
             };
-            s.cancel(t, None, Filter::Any, &How::Quiet);
-            self.g.pending[t] = Some(Pending::Redeliver);
+            self.take_back(t);
         }
     }
 

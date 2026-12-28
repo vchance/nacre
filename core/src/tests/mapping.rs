@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 
-use super::harness::{OK, Outcome, Rig, batches, failed};
+use super::harness::{OK, Outcome, Part, Rig, batches, failed, in_parts};
 use crate::cap::{ObjectId, rights};
 use crate::object::Object;
 use crate::records::MOST;
@@ -400,10 +400,7 @@ fn what_was_mapped_through_a_moved_capability_goes_with_it() {
     rig.check();
 }
 
-/// `DESTROY` finds the mappings of a memory object by the object's own ring,
-/// wherever they are, one a step.
-#[test]
-fn destroying_a_budget_removes_every_mapping_of_its_memory_wherever_it_is() {
+fn destroying_a_budget_walk(part: Part) {
     let (mut rig, p, child, e) = family(1200);
     let d = rig.domain(p);
     let sub = rig.ok(p, call::SPLIT, [B, 100, 0, 0])[1];
@@ -417,18 +414,24 @@ fn destroying_a_budget_removes_every_mapping_of_its_memory_wherever_it_is() {
     rig.paused = true;
     assert_eq!(rig.call(p, call::DESTROY, [sub, 0, 0, 0]), Outcome::Blocked);
     let mut steps = 1;
+    // Counted once a step, for the next one too: under Miri a count costs
+    // seconds, and the checks between change nothing.
+    let mut mapped = made(&rig, d).len() + made(&rig, e).len();
     loop {
-        let mapped = made(&rig, d).len() + made(&rig, e).len();
         let outcome = rig.step(p);
         steps += 1;
-        assert!(mapped - made(&rig, d).len() - made(&rig, e).len() <= 1, "a mapping a step");
-        rig.check_step(steps);
+        let left = made(&rig, d).len() + made(&rig, e).len();
+        assert!(mapped - left <= 1, "a mapping a step");
+        mapped = left;
+        rig.check_part(steps, part);
         if outcome != Outcome::Blocked {
             assert_eq!(outcome, Outcome::Reply(OK));
             break;
         }
     }
     assert!(steps >= 2 * n);
+    // Else one of the four parts would check nothing on the way.
+    assert!(steps >= 16);
     assert!(!rig.exists(object));
     assert!(made(&rig, d).is_empty() && made(&rig, e).is_empty());
     // Its capability is dead, and deleting it is one hold.
@@ -436,6 +439,13 @@ fn destroying_a_budget_removes_every_mapping_of_its_memory_wherever_it_is() {
     assert_eq!(rig.call(p, call::DELETE, [memory, 0, 0, 0]), Outcome::Reply(OK));
     rig.check();
 }
+
+in_parts!(
+    /// `DESTROY` finds the mappings of a memory object by the object's own ring,
+    /// wherever they are, one a step.
+    destroying_a_budget_removes_every_mapping_of_its_memory_wherever_it_is,
+    destroying_a_budget_walk
+);
 
 /// A budget is destroyed while a capability to its memory is being deleted:
 /// the capability is made dead where it is, still being deleted, and the

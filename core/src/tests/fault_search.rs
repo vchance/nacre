@@ -65,7 +65,12 @@ impl<H: Host> Locked<'_, '_, H> {
             return None;
         }
         let good = self.old_hopeful();
-        bits(s.faulted.load(Relaxed) & !good).find(|&t| queued(t).is_some())
+        let mut lost: std::vec::Vec<usize> = bits(s.faulted.load(Relaxed) & !good)
+            .filter(|&t| queued(t).is_some())
+            .collect();
+        // Those with no pager first, else by number.
+        lost.sort_by_key(|&t| s.thread(t).pager.is_some());
+        lost.first().copied()
     }
 
     fn old_hopeful(&self) -> u64 {
