@@ -150,9 +150,19 @@ counts at both its handlers until it is delivered. Then the region faults
 (`docs/pager.md`) that nothing can answer fail, one at a time, everything being
 looked at again after each: one that its domain recovers runs on, and may be
 able to answer the others. Which of them fails first is not promised. Those
-whose pager is gone all fail. Deadlines that pass at the same time are taken
-one at a time, in no promised order, with all of this after each. Only then are the faults delivered, the one
-being taken first, and a domain whose fault finds no handler is ended.
+whose pager is gone all fail. So, as the one exception to one at a time, do
+the waiters of a region that is given a new pager and cannot be delivered to
+it (`redeliver_pager_waits`): each is marked as failed before anything is
+looked at again. A core takes its deadlines in order of time, as its queue is
+sorted (`docs/ipc.md` 4.13). Equal deadlines, and those on different cores,
+are taken one at a time, in no promised order, with all of this after each.
+Only then are the faults delivered, the one being taken first, and a domain
+whose fault finds no handler is ended.
+
+**Known limit: the order can decide who is ended.** Where region faults are
+stuck on each other's domains, which one fails first can decide whether a
+domain is ended: one can be ended although another order would have kept it.
+In a run of the model this was so in 15 of 17,975 worlds (smallest: seed 7971).
 
 **A faulted thread** waits as a caller does, in the endpoint's queue or bound
 to a reply object, without a deadline and on no run queue. `THREAD_STOP`,

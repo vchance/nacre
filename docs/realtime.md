@@ -256,7 +256,7 @@ yet, so today the second wait is nothing and the first is what it was.
 | `ENTROPY_READ` when a reseed is due (the first read after an interval of 5 to 60 s; `docs/entropy-and-time.md` section 5) | none while the CPU is asked; then the entropy lock | with interrupts masked, in the reader's call: at most 64 `RDSEED` and 80 `RDRAND` attempts (on Arm 32 `RNDRRS` and 64 `RNDR`), then a few blocks hashed under the lock and 3 KiB of stack overwritten. Another program draining `RDSEED` forces the worst case, once an interval | small |
 | The IPC path | the objects' | one message; 64 waiters woken by a signal or a close | small |
 | A device interrupt's delivery | a line, a notification | 64 waiters | small |
-| Deadlines falling due | one at a time | 64 entries, one after another before the core goes on | small |
+| Deadlines falling due | one at a time | 64 entries, one after another before the core goes on; each one for a region fault also runs a `settle` (its row above) | small |
 | Idle core finding nothing can run (`end_if_stuck`) | global | 64 threads, 32 lines; if stuck, every domain ended, which is the end of the run | small |
 | Boot and the end of the run (`clear`, memory checks) | global | everything; no program runs | not a concern |
 

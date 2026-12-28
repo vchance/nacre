@@ -407,6 +407,31 @@ fn a_handler_that_ends_leaves_no_thread_waiting() {
 }
 
 #[test]
+fn a_domain_that_a_fault_ends_is_ended_for_that_fault() {
+    // `b` waits at an endpoint that only its own domain receives on, so `a`'s
+    // fault, which has no handler, leaves both with none. The one being taken
+    // is delivered first, and the domain's line is its line, whichever of the
+    // two has the lower number.
+    for a_first in [true, false] {
+        let mut s = sup();
+        let child = s.child();
+        let first = s.thread(child);
+        let second = s.thread(child);
+        let (a, b) = if a_first { (first, second) } else { (second, first) };
+        s.rig.ok(s.s, call::DOMAIN_GIVE, [child, EP, 0, rights::RECEIVE]);
+        let send = s.rig.ok(s.s, call::DERIVE, [EP, rights::SEND, 0, 0])[1];
+        s.rig.ok(s.s, call::DELETE, [EP, 0, 0, 0]);
+        assert_eq!(s.handle(b.cap, send, 1), Outcome::Reply(OK));
+        assert_eq!(s.write_fault(b.t, 0x10), Outcome::Blocked);
+        let d = s.rig.domain(a.t);
+        assert_eq!(s.write_fault(a.t, 0x20), Outcome::Ended);
+        assert!(s.rig.world.log().iter().any(|line| line == "child killed: \"write\""), "{a_first}");
+        assert_eq!(s.rig.scheduler.metrics().domain_faults(d), [1, 0, 0, 1]);
+        s.ended_by_fault(child);
+    }
+}
+
+#[test]
 fn a_revoked_or_removed_or_closed_handler_counts_as_none() {
     let mut s = sup();
     // Removed.
