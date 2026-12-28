@@ -237,8 +237,10 @@ pub mod call {
     /// address space goes when the last of them has stopped running. Needs
     /// `rights::CONTROL`. Ending the caller's own domain is `EXIT`, and does
     /// not return. Otherwise it returns when the capabilities that nothing is
-    /// mapped or attached through are gone, and `DOMAIN_INFO` says when the
-    /// domain has gone. `GONE` if it is ending or has ended.
+    /// mapped or attached through are gone, but for those to memory of more
+    /// than 512 pages and those to endpoints that regions still name, which
+    /// may go later; `DOMAIN_INFO` says when the domain has gone. `GONE` if
+    /// it is ending or has ended.
     pub const DOMAIN_END: u64 = 27;
     /// (domain) -> (state: `super::domain::state`, threads, how:
     /// `super::domain::how`): needs `rights::READ`. `threads` counts those
