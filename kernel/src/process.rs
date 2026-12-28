@@ -866,9 +866,7 @@ impl Host for Hw {
     }
 
     fn output(text: &[u8]) {
-        for &byte in text {
-            let _ = arch::Console.write_char(char::from(byte));
-        }
+        arch::program_output(text);
     }
 
     fn console_memory(base: usize, pages: usize) -> bool {

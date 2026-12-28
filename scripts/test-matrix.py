@@ -11609,7 +11609,7 @@ def main():
     everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -11709,7 +11709,8 @@ def main():
     # A run of only the machines with a disk needs one kernel and no Arm tool.
     # `usbfat`'s have a kernel of their own and need nothing else.
     usb = any(m.get("usbfat") for m in chosen)
-    others = [m for m in chosen if not m.get("usbfat")]
+    # The `log` lines build their own kernels.
+    others = [m for m in chosen if not m.get("usbfat") and not m.get("log")]
     block_only = bool(others) and all(m.get("block") for m in others)
     net_only = bool(others) and all(m.get("net") for m in others)
     x86_only = all(m.get("block") or m.get("net") for m in others)
@@ -11717,6 +11718,8 @@ def main():
         block_only = net_only = True
     usb_only = bool(others) and all(m.get("usb") for m in others)
     needed = ["qemu-system-x86_64"] if x86_only or usb_only else ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
+    if any(m.get("log") and m["log"][0] == ARM_TARGET for m in chosen):
+        needed.append("qemu-system-aarch64")
     if not args.no_build:
         needed.append("cargo")
     if not args.list:
@@ -11741,6 +11744,7 @@ def main():
         elif others:
             build(block_only, net_only, services, kernels if block_only else None,
                   restart=any(m.get("restart") for m in chosen))
+        build_logs(chosen)
     if not args.list:
         os.makedirs(OUT, exist_ok=True)
         if usb_only:
@@ -11788,6 +11792,141 @@ def make_files(block_only=False, net_only=False, net_services=ALL_NET_KERNELS, k
     make_virtio_disk()
     make_stick(in_usb_target(X86_KERNEL), usb_file(STICK))
     make_arm_files()
+
+
+# The kernels of the `log` lines (docs/terminal.md, "The kernel's log"), by the
+# features they are built with. `log-wrap-test` has a ring that boot fills.
+LOG_FULL = "full"
+LOG_WRAP = "log-wrap-test"
+LOG_MORE = "-- Enter for more, q and Enter to stop -- "
+LOG_LOST = "[older lines were lost]"
+
+
+def log_target(features):
+    return os.path.join(ROOT, "target", "log-" + features.replace(",", "-"))
+
+
+def build_logs(chosen):
+    """The kernels that the chosen `log` lines boot, and what is made of them."""
+    for target, features in sorted({m["log"] for m in chosen if m.get("log")}):
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target, "--features", features,
+                        "--target-dir", log_target(features)], cwd=ROOT, check=True)
+
+
+def log_machine(name, features, note):
+    """A PC with the stick, or an Arm virtual machine, booting a kernel built
+    with `features`, typed at on the serial port."""
+    machine = arm(name, 4) if name.startswith("arm") else x86(name, 4)
+    triple = ARM_TARGET if name.startswith("arm") else X86_TARGET
+    return dict(machine, name=name, note=note, log=(triple, features), runner=run_log, variants=False)
+
+
+def log_machines():
+    return [
+        log_machine("x86-full-log", LOG_FULL, "`log` in `full`: from the kernel's first line, a screenful at a time"),
+        log_machine("x86-full-log-lost", f"{LOG_FULL},{LOG_WRAP}", "the same with a ring that boot fills: lines are lost, and it says so"),
+        log_machine("arm-shell-log", "shell", "`log` on AArch64, in the kernel with the shell"),
+        log_machine("arm-shell-log-lost", LOG_WRAP, "the same with a ring that boot fills"),
+    ]
+
+
+def run_log(machine, name, log, timeout):
+    """One boot: `help` names `log`; `log` shows the kernel's lines and no
+    program's, is left early, and is read to its end."""
+    triple, features = machine["log"]
+    kernel = os.path.join(log_target(features), triple, "debug", "kernel")
+    os.makedirs(OUT, exist_ok=True)
+    made = os.path.join(OUT, name + "-log.img")
+    if triple == ARM_TARGET:
+        subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"), kernel, made], check=True)
+        command = [a.replace(ARM_IMAGE, made) for a in machine["command"]]
+    else:
+        make_stick(kernel + ".efi", made)
+        command = [a.replace(STICK, made) for a in machine["command"]]
+    assert command != machine["command"]
+    problems = []
+    deadline = time.monotonic() + timeout
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            def said(mark=0):
+                return plain_serial(log)[mark:]
+
+            def wait(ready, what):
+                while not ready():
+                    if PANIC.search(said()) or process.poll() is not None or time.monotonic() > deadline:
+                        raise OSError(f"no {what}: {said()[-500:]!r}")
+                    time.sleep(0.05)
+
+            def settled():
+                """Waits until the services have stopped printing."""
+                seen, since = -1, 0.0
+                while True:
+                    if len(said()) != seen:
+                        seen, since = len(said()), time.monotonic()
+                    elif time.monotonic() - since > 2:
+                        return
+                    wait(lambda: True, "quiet")
+                    time.sleep(0.1)
+
+            def enter(line, ends, after="\r"):
+                """Types `line` and `after`; what was printed up to the first of `ends`."""
+                mark = len(said())
+                process.stdin.write((line + after).encode())
+                process.stdin.flush()
+                wait(lambda: any(end in said(mark) for end in ends), f"{ends} after {line!r}")
+                time.sleep(0.3)
+                return said(mark)
+
+            wait(lambda: "nacre shell; type help" in said() and "> " in said(), "shell")
+            settled()
+            if "the kernel's own messages" not in enter("help", ["the kernel's own messages"]):
+                raise OSError("`help` does not name `log`")
+            settled()
+            if features.endswith(LOG_WRAP):
+                shown = enter("log", ["\n> "])
+                # The notice alone is not enough: what is left is shown.
+                if LOG_LOST not in shown or "hello from nacre" in shown or "root exited" not in shown:
+                    raise OSError(f"a ring that was written over: {shown!r}")
+            else:
+                # A short boot fits one screenful, the more so on a tall
+                # screen: each program that ends adds a line of the kernel's.
+                for _ in range(40):
+                    enter("run demo", ["type a line"])
+                    enter("x", ["demo exited"])
+                settled()
+                first = enter("log", [LOG_MORE])
+                if "hello from nacre" not in first or LOG_LOST in first:
+                    raise OSError(f"the first screenful: {first!r}")
+                # Left early: the next line is the shell's again.
+                enter("q", ["> "])
+                enter("stats", ["programs:"])
+                settled()
+                # So does Ctrl-C.
+                enter("log", [LOG_MORE])
+                enter("", ["> "], after="\x03")
+                enter("stats", ["programs:"])
+                settled()
+                pages = [enter("log", [LOG_MORE])]
+                while LOG_MORE in pages[-1]:
+                    pages.append(enter("", [LOG_MORE, "\n> "]))
+                    if len(pages) > 40:
+                        raise OSError("no end of the log")
+                shown = "".join(pages)
+                for line in ("hello from nacre", "cores running", "kernel memory grows"):
+                    if line not in shown:
+                        problems.append(f"`log` lacks '{line}'")
+            # The kernel's lines alone.
+            for line in ("nacre shell", "root: ", "type help"):
+                if line in shown:
+                    problems.append(f"`log` shows '{line}'")
+            enter("stats", ["programs:"])
+        except OSError as error:
+            problems.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+    return log_text(log), problems
 
 
 def host_cores():

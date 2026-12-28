@@ -1,0 +1,15 @@
+[package]
+name = "nacre-klog"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The ring of the kernel's own log lines that the shell's `log` reads (docs/terminal.md): its writer, its reader and the pager. No unsafe, no system calls, no_std."
+
+[lib]
+bench = false
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

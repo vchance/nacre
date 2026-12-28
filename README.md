@@ -97,7 +97,7 @@ the console and the shell instead of the test programs (`docs/terminal.md`):
 At the `> ` prompt: `help`, `list`, `run demo` (reads a line and echoes it),
 `run hog` (ignores Ctrl-C and will not give the terminal back), `end <n>`
 (destroys its budget, and every page comes back),
-`run crash` (faults, which the shell reports), `stats`. Ctrl-C goes to the running program; Ctrl-] takes the terminal back
+`run crash` (faults, which the shell reports; not in `full`), `stats`, `log` (the kernel's own messages, a screenful at a time). Ctrl-C goes to the running program; Ctrl-] takes the terminal back
 from it, whatever it does. Quit QEMU with Ctrl-A
 then X.
 

@@ -134,7 +134,7 @@ impl Rig {
         id
     }
 
-    fn kept(&mut self, object: Object<Fake>) -> ObjectId {
+    pub(super) fn kept(&mut self, object: Object<Fake>) -> ObjectId {
         let id = self.scheduler.create_unowned(object);
         self.scheduler.global().objects.acquire_id(id);
         id

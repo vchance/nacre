@@ -76,29 +76,46 @@ pub fn serial_try_write(bytes: &[u8]) -> usize {
 
 /// Writes `bytes` to the serial port, waiting for room.
 pub fn serial_break(bytes: &[u8]) {
-    use fmt::Write;
-    bytes.iter().for_each(|&byte| {
-        let _ = Console.write_char(char::from(byte));
-    });
+    program_output(bytes);
+}
+
+/// The physical address of `address`, which is in the kernel's image.
+#[cfg(feature = "shell")]
+pub fn kernel_physical(address: usize) -> usize {
+    address - DIRECT
+}
+
+/// Writes what a program wrote: to where the kernel's lines go, but not into
+/// the kernel's log.
+pub fn program_output(text: &[u8]) {
+    let mut utf8 = [0; 4];
+    for &byte in text {
+        put_out(char::from(byte).encode_utf8(&mut utf8));
+    }
 }
 
 pub struct Console;
 
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let uart = UART.load(Relaxed);
-        if uart == 0 {
-            return Ok(());
-        }
-        for byte in s.bytes() {
-            // SAFETY: the device tree says a PL011 is here, and the MMU maps
-            // its page as device memory, in the boot tables or the kernel's.
-            unsafe {
-                while ((uart + UART_FR) as *const u32).read_volatile() & UART_FR_TXFF != 0 {}
-                (uart as *mut u32).write_volatile(u32::from(byte));
-            }
-        }
+        crate::klog::keep(s);
+        put_out(s);
         Ok(())
+    }
+}
+
+fn put_out(s: &str) {
+    let uart = UART.load(Relaxed);
+    if uart == 0 {
+        return;
+    }
+    for byte in s.bytes() {
+        // SAFETY: the device tree says a PL011 is here, and the MMU maps
+        // its page as device memory, in the boot tables or the kernel's.
+        unsafe {
+            while ((uart + UART_FR) as *const u32).read_volatile() & UART_FR_TXFF != 0 {}
+            (uart as *mut u32).write_volatile(u32::from(byte));
+        }
     }
 }
 

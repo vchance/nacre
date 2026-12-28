@@ -919,7 +919,8 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
     for held in [Some(terminal.console), terminal.network, terminal.stick].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
     }
-    forget_images(boot, &["shell", "demo", "crash"])?;
+    // `log` is the shell's alone from here.
+    forget_images(boot, &["shell", "demo", "crash", "log"])?;
     println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
     check_stack();
     Ok(shell)
@@ -1206,9 +1207,6 @@ fn choose_disk_driver(boot: &Boot) -> Result<(), &'static str> {
 /// service on it and the shell as its client, for as long as the shell runs. A
 /// disk that cannot be used leaves a shell without files.
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
-    // The kernel gives a page of zeroes in the slot after the last image where
-    // one has nothing to hold (no device tree on a PC): nothing reads it.
-    let _ = delete((abi::boot::IMAGE_SLOTS + boot.entries().count()) as u64);
     // Before the console starts: that is when this program's slots are fewest.
     choose_disk_driver(boot)?;
     let adapter = adapter_port(boot);

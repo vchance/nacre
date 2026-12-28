@@ -947,3 +947,66 @@ fn a_domain_freed_in_steps_is_told_at_the_last_step_and_a_budget_destroy_tells_t
     assert_eq!(collected(&mut t), 16);
     t.rig.check();
 }
+
+/// The memory object the kernel's log is (`Object::memory_over`): held with
+/// the read right only, and over pages that are never freed.
+#[test]
+fn memory_the_kernel_keeps_is_read_only_and_never_freed() {
+    let mut rig = Rig::new(4096);
+    let taken = Fake::kernel_frames().allocate::<Fake>().expect("a frame");
+    let base = taken.address();
+    core::mem::forget(taken);
+    // The page and the frames that list it; the kernel's, and nobody's budget.
+    rig.kernel_frames += Object::<Fake>::memory_cost(1);
+    let log = rig.kept(Object::memory_over(base, 1).expect("memory"));
+    let budget = rig.budget(BUDGET);
+    let reply = rig.reply();
+    let p = rig.spawn(&[(log, rights::READ), (reply, 0)], budget);
+    let mut t = Parent { rig, p, budget };
+    let d = t.rig.domain(p);
+
+    t.rig.ok(p, call::MAP, [0, DATA, 0, 0]);
+    let mapped = t.page(d, DATA).expect("mapped");
+    assert_eq!((mapped.address, mapped.writable, mapped.executable), (base, false, false));
+
+    // Deriving gives no right the capability lacks.
+    let derived = t.rig.ok(p, call::DERIVE, [0, rights::ALL, 0, 0])[1];
+    let held = t.rig.scheduler.capability_of(d, derived).expect("derived");
+    assert_eq!(held.rights, rights::READ);
+    let none = t.rig.ok(p, call::DERIVE, [0, rights::WRITE, 0, 0])[1];
+    assert_eq!(t.rig.scheduler.capability_of(d, none).expect("derived").rights, 0);
+
+    let child = t.create();
+    let e = t.domain(child);
+    for slot in [0, derived] {
+        for access in [RW, RX] {
+            assert_eq!(t.map_into(child, slot, DATA, access), failed(status::NOT_PERMITTED));
+        }
+    }
+    assert_eq!(t.map_into(child, derived, DATA, RO), Outcome::Reply(OK));
+    let mapped = t.page(e, DATA).expect("mapped");
+    assert_eq!((mapped.address, mapped.writable, mapped.executable), (base, false, false));
+    t.rig.check();
+
+    let kept = |t: &Parent| {
+        assert!(t.rig.exists(log));
+        t.rig.check();
+    };
+    // The child's end, a revoke and the deletes.
+    t.rig.ok(p, call::DOMAIN_END, [child, 0, 0, 0]);
+    kept(&t);
+    t.rig.ok(p, call::REVOKE, [0, 0, 0, 0]);
+    // What was derived is gone; the mapping through the capability itself stays.
+    assert!(t.page(d, DATA).is_some());
+    assert!(!matches!(t.rig.call(p, call::MAP, [derived, DATA + PAGE as u64, 0, 0]), Outcome::Reply(OK)));
+    kept(&t);
+    t.rig.ok(p, call::DELETE, [0, 0, 0, 0]);
+    assert!(t.page(d, DATA).is_none());
+    kept(&t);
+    assert_eq!(t.rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
+    while let Some(u) = t.rig.undertaker() {
+        t.rig.finish_work(u);
+    }
+    assert_eq!(t.rig.left(budget), BUDGET);
+    kept(&t);
+}
