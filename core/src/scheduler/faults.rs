@@ -461,7 +461,11 @@ impl<H: Host> Locked<'_, '_, H> {
     fn deliver_pager(&mut self, t: usize, endpoint: Capability, words: [u64; 4]) {
         let s = self.s;
         let deadline = s.thread(t).pager_deadline;
-        if !self.deliver(t, endpoint, words, abi::fault::kind::REGION, deadline) {
+        let deliver = |locked: &mut Self| {
+            locked.deliver(t, endpoint, words, abi::fault::kind::REGION, deadline)
+        };
+        // As in `raise`.
+        if !(deliver(self) || self.take_back_moved() && deliver(self)) {
             self.g.pending[t] = Some(Pending::PagerFailed(pager::GONE));
         }
     }
@@ -568,13 +572,18 @@ impl<H: Host> Locked<'_, '_, H> {
         s.thread(t).fault = Some(report);
         s.faulted.fetch_or(1 << t, Relaxed);
         let cause = s.thread(t).fault_cause;
-        for handler in [own, default].into_iter().flatten() {
-            if self.deliver(t, handler, report.words(), cause, NEVER) {
-                if fault.is_some() {
-                    s.metrics.fault_delivered(d);
-                }
-                return;
+        let handlers = [own, default];
+        let deliver = |locked: &mut Self| {
+            let mut handlers = handlers.into_iter().flatten();
+            handlers.any(|handler| locked.deliver(t, handler, report.words(), cause, NEVER))
+        };
+        // Not given up while a queued fault has yet to move to a handler that
+        // is answered: its domain may be the one that receives from these.
+        if deliver(self) || self.take_back_moved() && deliver(self) {
+            if fault.is_some() {
+                s.metrics.fault_delivered(d);
             }
+            return;
         }
         s.thread(t).fault = None;
         s.faulted.fetch_and(!(1 << t), Relaxed);
@@ -727,7 +736,37 @@ impl<H: Host> Locked<'_, '_, H> {
         search.answerable(search.asked, 0) || search.answerable(search.asked, search.hopeful())
     }
 
-    /// The first thread whose queued fault nothing can answer any more.
+    /// Takes queued fault `t` back, to be delivered again.
+    fn take_back(&mut self, t: usize) {
+        self.s.cancel(t, None, Filter::Any, &How::Quiet);
+        self.g.pending[t] = Some(Pending::Redeliver);
+    }
+
+    /// Takes back, ahead of `settle`, every queued fault that has only to move
+    /// to another handler: one to be delivered again counts at all of them.
+    /// Region faults are left, as taking one back fails its pager. Whether
+    /// there were any.
+    fn take_back_moved(&mut self) -> bool {
+        let mut any = false;
+        loop {
+            let lost = self.lost_fault();
+            #[cfg(all(test, not(loom)))]
+            self.check_lost(lost);
+            let Some(t) = lost else {
+                break;
+            };
+            if self.s.thread(t).pager.is_some() {
+                break;
+            }
+            self.take_back(t);
+            any = true;
+        }
+        any
+    }
+
+    /// The first thread whose queued fault nothing can answer where it is.
+    /// Region faults come last: those that have only to move go first, and may
+    /// make the pager's answerable.
     #[inline(never)]
     fn lost_fault(&self) -> Option<usize> {
         let s = self.s;
@@ -751,7 +790,10 @@ impl<H: Host> Locked<'_, '_, H> {
             return None;
         }
         let good = search.hopeful();
-        bits(search.faulted & !good).find(|&t| queued(t))
+        let lost = || bits(search.faulted & !good).filter(|&t| queued(t));
+        lost()
+            .find(|&t| s.thread(t).pager.is_none())
+            .or_else(|| lost().next())
     }
 
     /// Does what is pending about faults, and finds the queued faults that
@@ -826,8 +868,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let Some(t) = lost else {
                 return (0..MAX_THREADS).find(|&t| self.g.pending[t].is_some());
             };
-            s.cancel(t, None, Filter::Any, &How::Quiet);
-            self.g.pending[t] = Some(Pending::Redeliver);
+            self.take_back(t);
         }
     }
 

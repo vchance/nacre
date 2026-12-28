@@ -1356,3 +1356,109 @@ fn settle_order(mappings: u64, order: Order, x_first: bool) {
     }
     s.rig.check();
 }
+
+/// A queued fault whose other handler is good counts for one that is being
+/// taken: `t1`'s waits at its own handler, which only `t0`'s domain receives,
+/// and `t0`'s own handler is received only by `t1`'s. With `paged`, `t0`'s is
+/// a region fault and that endpoint its pager's.
+#[test]
+fn a_fault_being_taken_counts_a_queued_one_at_its_other_handler() {
+    for paged in [false, true] {
+        for t0_first in [false, true] {
+            fresh_and_queued(paged, t0_first);
+        }
+    }
+}
+
+fn fresh_and_queued(paged: bool, t0_first: bool) {
+    let case = (paged, t0_first);
+    let mut s = sup();
+    let (d0, d1, healthy) = (s.child(), s.child(), s.child());
+    let (t0, t1) = if t0_first {
+        let t0 = s.thread(d0);
+        (t0, s.thread(d1))
+    } else {
+        let t1 = s.thread(d1);
+        (s.thread(d0), t1)
+    };
+    let _h = s.thread(healthy);
+    let [e1, h0, good] = [d0, d1, healthy].map(|domain| {
+        let endpoint = s.rig.ok(s.s, call::CREATE, [B, 0, 0, 0])[1];
+        let send = s.rig.ok(s.s, call::DERIVE, [endpoint, rights::SEND, 0, 0])[1];
+        let args = [domain, endpoint, 0, rights::RECEIVE, 0, 0, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::DOMAIN_GIVE, args), Outcome::Reply(OK));
+        s.rig.ok(s.s, call::DELETE, [endpoint, 0, 0, 0]);
+        send
+    });
+    assert_eq!(s.handle(t1.cap, e1, BADGE), Outcome::Reply(OK));
+    assert_eq!(s.handle(d1, good, BADGE), Outcome::Reply(OK));
+    if paged {
+        let source = s.rig.ok(s.s, call::ALLOCATE, [B, 2, 0, 0])[1];
+        let args = [d0, REGION_BASE, 2, abi::access::READ_WRITE, NEVER, 0, 0, 0];
+        let made = s.rig.call8(s.s, call::REGION_CREATE, args);
+        let Outcome::Reply([status::OK, region, _]) = made else { panic!("region create: {made:?}") };
+        let args = [region, source, NO_SLOT, h0, 123, 0, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+    } else {
+        assert_eq!(s.handle(t0.cap, h0, BADGE), Outcome::Reply(OK));
+    }
+    assert_eq!(s.write_fault(t1.t, 0x1234), Outcome::Blocked, "{case:?}");
+    let address = if paged { CLIENT_ADDRESS } else { 0x1234 };
+    assert_eq!(s.write_fault(t0.t, address), Outcome::Blocked, "{case:?}");
+    for t in [t0.t, t1.t] {
+        assert!(s.rig.alive(t), "{case:?}");
+        assert!(matches!(s.rig.state(t), State::Sending(_)), "{case:?}");
+    }
+    // Counted and told as any first fault.
+    let log = s.rig.world.log();
+    assert!(!log.iter().any(|line| line.contains("killed")), "{case:?}: {log:?}");
+    s.rig.check();
+}
+
+/// A queued region fault is not failed while the pager has only to move to
+/// its other handler: `u`, in the pager's domain, waits at an endpoint that
+/// `dx` and the client's domain receive from, and `dx` lets it go.
+#[test]
+fn a_queued_region_fault_outlasts_its_pagers_move_to_another_handler() {
+    for c_first in [false, true] {
+        let mut s = sup();
+        let (dc, dp, dx, healthy) = (s.child(), s.child(), s.child(), s.child());
+        let (c, u) = if c_first {
+            let c = s.thread(dc);
+            (c, s.thread(dp))
+        } else {
+            let u = s.thread(dp);
+            (s.thread(dc), u)
+        };
+        let x = s.thread(dx);
+        let _h = s.thread(healthy);
+        let receivers = [&[dp][..], &[dx, dc], &[healthy]];
+        let [pg, e1, good] = receivers.map(|domains| {
+            let endpoint = s.rig.ok(s.s, call::CREATE, [B, 0, 0, 0])[1];
+            let send = s.rig.ok(s.s, call::DERIVE, [endpoint, rights::SEND, 0, 0])[1];
+            for &domain in domains {
+                // The one `dx` has is in its slot 0.
+                let args = [domain, endpoint, 0, rights::RECEIVE, 0, 0, 0, 0];
+                assert_eq!(s.rig.call8(s.s, call::DOMAIN_GIVE, args), Outcome::Reply(OK));
+            }
+            s.rig.ok(s.s, call::DELETE, [endpoint, 0, 0, 0]);
+            send
+        });
+        assert_eq!(s.handle(u.cap, e1, BADGE), Outcome::Reply(OK));
+        assert_eq!(s.handle(dp, good, BADGE), Outcome::Reply(OK));
+        let source = s.rig.ok(s.s, call::ALLOCATE, [B, 2, 0, 0])[1];
+        let args = [dc, REGION_BASE, 2, abi::access::READ_WRITE, NEVER, 0, 0, 0];
+        let made = s.rig.call8(s.s, call::REGION_CREATE, args);
+        let Outcome::Reply([status::OK, region, _]) = made else { panic!("region create: {made:?}") };
+        let args = [region, source, NO_SLOT, pg, 123, 0, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+        assert_eq!(s.write_fault(u.t, 0x1234), Outcome::Blocked, "{c_first}");
+        assert_eq!(s.write_fault(c.t, CLIENT_ADDRESS), Outcome::Blocked, "{c_first}");
+        s.rig.ok(x.t, call::DELETE, [0; 4]);
+        for t in [c.t, u.t] {
+            assert!(s.rig.alive(t), "{c_first}");
+            assert!(matches!(s.rig.state(t), State::Sending(_)), "{c_first}");
+        }
+        s.rig.check();
+    }
+}
