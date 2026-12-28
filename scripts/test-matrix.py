@@ -9445,16 +9445,17 @@ def run_full_off(machine, name, log, timeout):
             # how long it takes, its error, what `off` says, more to check)
             for step, kind_, on_nvme, behind_copy, seconds, error, lines, more in (
                     ("slow, Ctrl-C", "full", False, False, 8, 0, flushed, "interrupt"),
-                    # Longer than one of root's questions waits, so that it asks again.
-                    ("a checkpoint fails late", "full", False, True, 8, 5, (lost, *unsure), ""),
+                    # Longer than one of root's questions waits (5 s), so that it asks again,
+                    # also where the guest's clock is slow; and less than the driver waits (30 s).
+                    ("a checkpoint fails late", "full", False, True, 20, 5, (lost, *unsure), ""),
                     # Nobody waits for it: `off` is typed when it is over.
                     ("a checkpoint had failed", "full", False, True, 0, 5, (lost, *unsure), "after"),
                     ("NVMe, a checkpoint had failed", "fullnvme", True, True, 0, 5, (lost, *unsure), "after"),
                     ("a shutdown fails", "full", False, False, 0, 5, no_disk, ""),
                     # Longer than the driver waits. QEMU's reset waits for it.
                     ("a shutdown does not end", "full", False, False, 40, 0, no_disk, ""),
-                    ("files ends under its checkpoint", "fullcrash", False, True, 8, 0, no_files, "service"),
-                    ("the driver ends under a checkpoint", "fullcrash", False, True, 8, 0, (unfinished, *unsure), "sync"),
+                    ("files ends under its checkpoint", "fullcrash", False, True, 20, 0, no_files, "service"),
+                    ("the driver ends under a checkpoint", "fullcrash", False, True, 20, 0, (unfinished, *unsure), "sync"),
                     ("NVMe, slow", "fullnvme", True, False, 8, 0, nvme_done, ""),
                     ("NVMe, a shutdown fails", "fullnvme", True, False, 0, 5, no_disk, ""),
                     ("NVMe, a shutdown does not end", "fullnvme", True, False, 40, 0, no_disk, "")):
