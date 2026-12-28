@@ -233,6 +233,13 @@ impl Table {
         capability
     }
 
+    /// Takes `rights` from what is in `slot`, which stays as it was in all
+    /// else.
+    pub fn narrow(&mut self, slot: usize, rights: Rights) {
+        let entry = self.slots[slot].as_mut().expect("a capability to narrow");
+        entry.rights &= !rights;
+    }
+
     /// Puts `capability` where the one in `slot` was, which stays being
     /// deleted if it was: a capability whose object was destroyed is made
     /// dead in place.

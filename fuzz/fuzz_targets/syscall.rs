@@ -184,6 +184,9 @@ impl Driver {
         // A mapping a hold, so that a `DELETE` of a capability mapped twice
         // is in steps, and other calls find it being deleted.
         d.scheduler.global().unmap_step = (1, 3);
+        // And one capability and one derived from it, so that a domain's end
+        // is met half done.
+        d.scheduler.global().drop_step = (1, 1);
         // Page trees of frames of 8 entries, so that an object of 9 pages has
         // two levels and one of 41 three, as one of a gigabyte has; mapped 2
         // pages a hold and unmapped and freed 3, so that `MAP`, `DELETE`,

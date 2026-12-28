@@ -477,7 +477,8 @@ pub struct DomainState<H: Host> {
     pub records: Pool<H>,
     /// It has been ended, but a thread of it still runs on some core, so its
     /// address space stays until the last of them has stopped (see
-    /// `Locked::end`). Its capabilities are gone and no new thread is made.
+    /// `Locked::end`). Its capabilities are of no use, though some may still
+    /// be in its table, and no new thread is made.
     pub ending: bool,
     /// Ending, and its capabilities take more than one hold to remove
     /// (`Global::drop_step`): a `DOMAIN_END` of it waits until they are gone.
@@ -3710,11 +3711,11 @@ impl<H: Host> Locked<'_, '_, H> {
     ///    thread is ended, and `free_domain_step` does nothing while a thread
     ///    that ran the domain's program is left.
     ///
-    /// The capabilities go at once, in step with this call and before any
-    /// other thread of the domain can make one more call: a call a thread has
-    /// begun on another core finds its table empty. (Its table's lock is held
-    /// by this call now, so such a call either finished before, or finds the
-    /// empty table.)
+    /// The capabilities are of no use from this call on, before any other
+    /// thread of the domain can make one more call: a call a thread has begun
+    /// on another core finds them gone or being deleted. (Its table's lock is
+    /// held by this call now, so such a call either finished before, or finds
+    /// them so.)
     ///
     /// What this hold costs is fixed by the tables of threads and
     /// capabilities; the mappings and page tables, of which there may be any
@@ -3777,10 +3778,11 @@ impl<H: Host> Locked<'_, '_, H> {
         if let Some(handler) = self.g.domains[d].as_mut().and_then(|d| d.handler.take()) {
             self.drop_handler(domain_handler_place(d), handler);
         }
-        // Its capabilities are of no use from here on, and those with nothing
-        // mapped that stands in their way go now, `Global::drop_step` of them.
-        // The others are being deleted, and go in the steps that free the
-        // domain (`free_domain_step`), which remove its mappings first.
+        // Its capabilities are of no use from here on, what only it received
+        // from or could answer through closes now (`close_ending`), and those
+        // with nothing mapped that stands in their way go, `Global::drop_step`
+        // of them. The others are being deleted, and go in the steps that free
+        // the domain (`free_domain_step`), which remove its mappings first.
         // So do those to a large memory object, which this may be the last
         // to hold: its pages are freed by those steps, not by this hold.
         let mut drops = Drops::new(self.g.drop_step);
@@ -3868,6 +3870,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 // Out of every core's reach before the memory can be freed.
                 self.unmap_within(record, &mut allowance);
             } else if let Some(slot) = self.next_to_drop(d) {
+                // Endpoints that pagers kept open at the start, whatever
+                // `drops` has left.
+                self.close_ending(d, &mut allowance);
                 if !self.drop_within(d, slot, &mut allowance, drops) {
                     let queued = self.g.queued.take();
                     self.domain(d).owed = queued;
@@ -4143,7 +4148,8 @@ impl<H: Host> Locked<'_, '_, H> {
                     let generation = self.g.domain_generation[e];
                     self.end(e, domain::how::ENDED, format_args!("ended by another"));
                     // What one hold could not remove of its capabilities
-                    // goes before the call is answered.
+                    // goes before the call is answered, but for what waits
+                    // for a step of freeing the domain.
                     if self.unstripped(e) && !self.s.thread(t).dying {
                         self.s.working.fetch_or(1 << t, Relaxed);
                         self.s.thread(t).work = Some(Work::Strip(End { domain: e, generation }));

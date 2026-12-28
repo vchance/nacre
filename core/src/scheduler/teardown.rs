@@ -19,10 +19,10 @@
 //! # What a step costs
 //!
 //! Fixed by the kernel's tables, whatever the budget paid for: ending a domain is
-//! at most `MAX_THREADS` threads, `cap::SLOTS` capabilities (each deletion
-//! hands its children in the derivation tree to its parent, at most `PLACES` of
-//! them; one with mappings is left being deleted for the steps that free the
-//! domain); a step at a mapping unmaps at most `UNMAP_PAGES` pages of it,
+//! at most `MAX_THREADS` threads and `cap::SLOTS` capabilities marked, of which
+//! a hold removes `DROP_STEP.0` and hands `DROP_STEP.1` of what was derived
+//! from them to their parents (the rest, and those with mappings, are left
+//! being deleted for later steps); a step at a mapping unmaps at most `UNMAP_PAGES` pages of it,
 //! found by the object's ring of records, whatever its size and whether it
 //! is memory or a device's; destroying an object looks at every table's every
 //! slot and every thread, and frees at most 513 frames (a memory object of
@@ -320,31 +320,17 @@ impl<H: Host> Locked<'_, '_, H> {
         Flow::Ended
     }
 
-    /// The next step of thread `t`'s `DOMAIN_END`: a step of freeing the
-    /// domain, until it has no capability left. The domain's own steps, or a
-    /// `DESTROY`, may take what is left, or all of it, meanwhile.
+    /// The next step of thread `t`'s `DOMAIN_END`: more of the capabilities
+    /// that need no step before they go, as at the start. What something is
+    /// mapped or attached through is left to the steps that free the domain,
+    /// whose unmapping and freeing are on the domain's time, not the caller's.
+    /// Those steps, or a `DESTROY`, may take the rest meanwhile.
     fn continue_strip(&mut self, t: usize, end: End) -> Flow {
         let d = end.domain;
         if self.g.domain_generation[d] == end.generation && self.unstripped(d) {
-            let mut drops = Drops::new(self.g.drop_step);
-            match self.free_domain_step(d, &mut drops) {
-                Freed::More if self.unstripped(d) => return Flow::Working(false),
-                Freed::More | Freed::Done(None) => {}
-                // A core still holds a thread of it: only what needs no step
-                // before it goes now, as at the start.
-                Freed::Wait => {
-                    self.drop_capabilities(d, &mut drops);
-                    if self.dropping(d) {
-                        return Flow::Working(false);
-                    }
-                }
-                Freed::Done(Some(root)) => {
-                    self.release(root);
-                    self.finish_teardown(root);
-                    if !self.s.thread(t).alive || self.s.thread(t).dying {
-                        return Flow::Blocked;
-                    }
-                }
+            self.drop_capabilities(d, &mut Drops::new(self.g.drop_step));
+            if self.unstripped(d) {
+                return Flow::Working(false);
             }
         }
         self.answered(t)

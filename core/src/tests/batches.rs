@@ -6,8 +6,9 @@ use proptest::prelude::*;
 
 use super::harness::{Outcome, Rig};
 use crate::cap::{self, rights};
-use crate::scheduler::{BUDGET_SLOT, DROP_STEP, MAX_DOMAINS, NO_SLOT, call, status};
+use crate::scheduler::{BUDGET_SLOT, DROP_STEP, MAX_DOMAINS, NO_SLOT, NONE, call, status};
 use crate::space::USER_BASE;
+use crate::timer::NEVER;
 
 const B: u64 = BUDGET_SLOT as u64;
 const CODE: u64 = USER_BASE as u64;
@@ -162,55 +163,227 @@ fn a_domain_that_exits_is_stripped_by_the_thread_that_frees_it() {
     w.rig.check();
 }
 
-/// Whoever is told that a server is gone, by the close of its endpoint, finds
-/// everything else of the domain's gone.
-#[test]
-fn the_endpoint_closes_after_everything_else_is_gone() {
-    let mut w = world();
-    let send = w.rig.ok(w.p, call::DERIVE, [EP, rights::SEND, 0, 0])[1];
-    w.fill(0, 6);
-    w.give(EP, 6);
-    w.fill(7, 20);
-    w.rig.ok(w.p, call::DELETE, [EP, 0, 0, 0]);
-    let client = w.thread(NO_SLOT, 1);
-    w.rig.core = 1;
-    let message = [send, 1, crate::scheduler::NONE, crate::timer::NEVER, 0, 0, 0, 0];
-    assert_eq!(w.rig.call8(client, call::SEND, message), Outcome::Blocked);
-    w.rig.core = 0;
-    w.few();
-    assert!(w.end(w.p));
-    loop {
-        let woken = w.rig.woken(client);
-        if let Some(woken) = woken {
-            assert_eq!(woken, [status::GONE, 0, 0]);
-            break;
-        }
-        assert!(held(&w.rig, w.e) > 0, "the client was never told");
-        w.rig.step(w.p);
-    }
-    assert_eq!(held(&w.rig, w.e), 0, "something outlived the endpoint");
+/// How a server's domain is ended.
+#[derive(Clone, Copy, Debug)]
+enum How {
+    Ended,
+    Exits,
 }
 
-/// A thread of the domain that a core still holds: the call answers as it did,
-/// without waiting for what goes only once that thread has left.
+/// A thread of the parent that may send to `send`, queued there with no
+/// deadline.
+fn queued(w: &mut World, send: u64) -> usize {
+    let client = w.thread(NO_SLOT, 1);
+    w.rig.core = 1;
+    let message = [send, 1, NONE, NEVER, 0, 0, 0, 0];
+    assert_eq!(w.rig.call8(client, call::SEND, message), Outcome::Blocked);
+    w.rig.core = 0;
+    client
+}
+
+/// A `SEND` to `send` that does not wait.
+fn try_send(w: &mut World, by: usize, send: u64) -> Outcome {
+    w.rig.core = 1;
+    let outcome = w.rig.call8(by, call::SEND, [send, 1, NONE, 0, 0, 0, 0, 0]);
+    w.rig.core = 0;
+    outcome
+}
+
+/// Ends the child with the one call, and takes no step after it.
+fn end_at_once(w: &mut World, how: How, server: Option<usize>) {
+    match how {
+        How::Ended => {
+            w.end(w.p);
+        }
+        How::Exits => {
+            let server = server.unwrap_or_else(|| w.thread(w.child, 1));
+            w.rig.core = 1;
+            assert_eq!(w.rig.call(server, call::EXIT, [0; 4]), Outcome::Ended);
+            w.rig.core = 0;
+        }
+    }
+}
+
+/// What is left, by the caller's steps and the domain's own.
+fn finish(w: &mut World) {
+    if w.rig.scheduler.is_working(w.rig.scheduler.id(w.p)) {
+        assert_eq!(w.rig.finish_work(w.p), Outcome::Reply(OK));
+    }
+    w.free();
+    assert_eq!(held(&w.rig, w.e), 0);
+    w.rig.check();
+}
+
+const GONE: [u64; 3] = [status::GONE, 0, 0];
+
+/// Callers queued at a server, and those that come after, are told `GONE` in
+/// the hold that ends it, however much else it held.
+#[test]
+#[cfg_attr(miri, ignore = "many whole machines; runs natively")]
+fn a_servers_callers_are_told_at_once_however_much_it_held() {
+    for fillers in [2, 16, 17, 24] {
+        for how in [How::Ended, How::Exits] {
+            for receiving in [false, true] {
+                let mut w = world();
+                let send = w.rig.ok(w.p, call::DERIVE, [EP, rights::SEND, 0, 0])[1];
+                let reply = w.rig.ok(w.p, call::CREATE, [w.sub, 2, 0, 0])[1];
+                w.fill(0, fillers);
+                w.give(EP, 28);
+                // `DOMAIN_GIVE` passes no reply object: as a message would.
+                let at = w.rig.scheduler.give(w.rig.domain(w.p), reply, w.e, 0);
+                w.rig.ok(w.p, call::DELETE, [EP, 0, 0, 0]);
+                w.rig.ok(w.p, call::DELETE, [reply, 0, 0, 0]);
+                let server = w.thread(w.child, 2);
+                let mut caller = None;
+                if receiving {
+                    // The server takes a call, and holds it.
+                    w.rig.core = 2;
+                    let got = w.rig.call(server, call::RECEIVE, [28 | at << 16, 0, NONE, NEVER]);
+                    assert_eq!(got, Outcome::Blocked);
+                    let client = w.thread(NO_SLOT, 1);
+                    w.rig.core = 1;
+                    let message = [send, 1, NONE, NEVER, 0, 0, 0, 0];
+                    assert_eq!(w.rig.call8(client, call::CALL, message), Outcome::Blocked);
+                    w.rig.core = 0;
+                    caller = Some(client);
+                }
+                // Behind it, or with no server to take it.
+                let waiting = (!receiving).then(|| queued(&mut w, send));
+                let exiting = matches!(how, How::Exits) && !receiving;
+                end_at_once(&mut w, how, exiting.then_some(server));
+                let told = caller.or(waiting).unwrap();
+                assert_eq!(w.rig.woken(told), Some(GONE), "{fillers} {how:?} {receiving}");
+                assert_eq!(try_send(&mut w, told, send), Outcome::Reply(GONE), "{fillers} {how:?}");
+                w.rig.core = 2;
+                if w.rig.alive(server) {
+                    w.rig.scheduler.interrupted(w.rig.scheduler.id(server));
+                }
+                w.rig.core = 0;
+                finish(&mut w);
+            }
+        }
+    }
+}
+
+/// More endpoints than a hold removes capabilities: every one closes at once.
+#[test]
+fn every_endpoint_of_a_server_closes_at_once() {
+    const ENDPOINTS: usize = 20;
+    let mut w = world();
+    let sends: std::vec::Vec<u64> = (0..ENDPOINTS as u64)
+        .map(|there| {
+            let endpoint = w.rig.ok(w.p, call::CREATE, [w.sub, 0, 0, 0])[1];
+            let send = w.rig.ok(w.p, call::DERIVE, [endpoint, rights::SEND, 0, 0])[1];
+            w.give(endpoint, there);
+            w.rig.ok(w.p, call::DELETE, [endpoint, 0, 0, 0]);
+            send
+        })
+        .collect();
+    let last = queued(&mut w, sends[ENDPOINTS - 1]);
+    w.few();
+    assert!(w.end(w.p));
+    assert_eq!(held(&w.rig, w.e), ENDPOINTS - FEW);
+    assert_eq!(w.rig.woken(last), Some(GONE));
+    for send in sends {
+        assert_eq!(try_send(&mut w, last, send), Outcome::Reply(GONE));
+    }
+    finish(&mut w);
+}
+
+/// More derived from the endpoint capability than a hold hands up: it closes
+/// while the capability stays.
+#[test]
+#[cfg_attr(miri, ignore = "hundreds of capabilities")]
+fn an_endpoint_with_many_derived_from_it_closes_at_once() {
+    let mut w = world();
+    let send = w.rig.ok(w.p, call::DERIVE, [EP, rights::SEND, 0, 0])[1];
+    w.give(EP, 0);
+    w.rig.ok(w.p, call::DELETE, [EP, 0, 0, 0]);
+    let mut children = 0;
+    for _ in 0..8 {
+        let slot = w.rig.ok(w.p, call::DOMAIN_CREATE, [w.sub, 0, 0, 0])[1];
+        let d = domain(&w.rig, w.p, slot);
+        while w.rig.scheduler.free_slots(d) != 0 {
+            w.rig.scheduler.give(w.e, 0, d, rights::SEND);
+            children += 1;
+        }
+        w.rig.ok(w.p, call::DELETE, [slot, 0, 0, 0]);
+    }
+    assert!(children > DROP_STEP.1);
+    let client = queued(&mut w, send);
+    assert!(w.end(w.p));
+    assert_eq!(held(&w.rig, w.e), 1, "the capability stays");
+    assert_eq!(w.rig.woken(client), Some(GONE));
+    assert_eq!(try_send(&mut w, client, send), Outcome::Reply(GONE));
+    finish(&mut w);
+}
+
+/// A hold frees so many pages of memory by removing capabilities, and no more.
+#[test]
+#[cfg_attr(miri, ignore = "thousands of pages; runs natively")]
+fn a_hold_frees_a_bounded_number_of_pages_by_removing_capabilities() {
+    const PAGES: u64 = 512;
+    let mut w = world();
+    for there in 0..5 {
+        let memory = w.rig.ok(w.p, call::ALLOCATE, [w.sub, PAGES, 0, 0])[1];
+        w.give(memory, there);
+        w.rig.ok(w.p, call::DELETE, [memory, 0, 0, 0]);
+    }
+    let mut used = w.rig.frames_used();
+    assert!(w.end(w.p));
+    let mut left = 5;
+    loop {
+        // One object, and what it takes to list it.
+        assert!(used - w.rig.frames_used() <= PAGES as usize + 8);
+        assert!(left - held(&w.rig, w.e) <= 1);
+        (used, left) = (w.rig.frames_used(), held(&w.rig, w.e));
+        if w.rig.step(w.p) != Outcome::Blocked {
+            break;
+        }
+    }
+    finish(&mut w);
+}
+
+/// A thread of the domain that a core still holds: the call answers without
+/// waiting for what goes only once that thread has left, and all else is gone.
 #[test]
 fn a_thread_held_by_a_core_does_not_hold_up_the_answer() {
     let mut w = world();
     let memory = w.rig.ok(w.p, call::ALLOCATE, [w.sub, 1, 0, 0])[1];
-    w.rig.ok(w.p, call::MAP_INTO, [w.child, memory, CODE + 0x40_0000, abi::access::READ_ONLY]);
     w.give(memory, 0);
     w.fill(1, 12);
     let c = w.thread(w.child, 1);
+    w.rig.core = 1;
+    w.rig.ok(c, call::MAP, [0, CODE + 0x40_0000, 0, 0]);
+    w.rig.core = 0;
     w.few();
     assert!(w.end(w.p));
     assert_eq!(w.rig.finish_work(w.p), Outcome::Reply(OK));
     assert!(w.rig.alive(c), "still held");
+    assert_eq!(held(&w.rig, w.e), 1, "only what something is mapped through");
     assert_eq!(w.rig.scheduler.usable(w.e), 0);
     w.rig.check();
     assert!(!w.rig.scheduler.interrupted(w.rig.scheduler.id(c)));
-    w.free();
-    assert_eq!(held(&w.rig, w.e), 0);
-    w.rig.check();
+    finish(&mut w);
+}
+
+/// The caller takes the capabilities and nothing else: what is mapped is
+/// unmapped, and freed, by the domain's own thread.
+#[test]
+fn the_caller_does_not_do_the_domains_unmapping() {
+    let mut w = world();
+    let memory = w.rig.ok(w.p, call::ALLOCATE, [w.sub, 1, 0, 0])[1];
+    for k in 0..40 {
+        let at = CODE + 0x40_0000 + k * 0x1000;
+        w.rig.ok(w.p, call::MAP_INTO, [w.child, memory, at, abi::access::READ_ONLY]);
+    }
+    w.fill(0, 20);
+    w.few();
+    assert!(w.end(w.p));
+    let mapped = w.rig.scheduler.mappings(w.e).len();
+    assert_eq!(w.rig.finish_work(w.p), Outcome::Reply(OK));
+    assert_eq!(w.rig.scheduler.mappings(w.e).len(), mapped);
+    finish(&mut w);
 }
 
 /// The thread that asked for the end is itself ended between two steps: the
@@ -270,11 +443,20 @@ fn a_step_that_finds_the_slot_used_again_leaves_the_new_domain_alone() {
     w.free();
     let next = w.rig.ok(other, call::DOMAIN_CREATE, [w.sub, 0, 0, 0])[1];
     assert_eq!(domain(&w.rig, w.p, next), w.e, "the same slot");
-    let args = [next, NOTE, 0, rights::ALL, 0, 0, 0, 0];
-    assert_eq!(w.rig.call8(other, call::DOMAIN_GIVE, args), Outcome::Reply(OK));
+    for there in 0..20 {
+        let args = [next, NOTE, there, rights::ALL, 0, 0, 0, 0];
+        assert_eq!(w.rig.call8(other, call::DOMAIN_GIVE, args), Outcome::Reply(OK));
+    }
+    // And is being ended in steps itself.
+    w.rig.paused = true;
+    assert_eq!(w.rig.call(other, call::DOMAIN_END, [next, 0, 0, 0]), Outcome::Blocked);
+    let left = held(&w.rig, w.e);
     w.rig.core = 0;
     assert_eq!(w.rig.step(w.p), Outcome::Reply(OK));
-    assert_eq!(w.rig.scheduler.usable(w.e), 1);
+    assert_eq!(held(&w.rig, w.e), left);
+    w.rig.core = 1;
+    assert_eq!(w.rig.finish_work(other), Outcome::Reply(OK));
+    w.free();
     w.rig.check();
 }
 

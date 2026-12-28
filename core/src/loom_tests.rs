@@ -2278,6 +2278,77 @@ fn loom_the_steps_of_a_domains_end_racing_a_destroy_of_its_budget() {
     });
 }
 
+/// A `DOMAIN_END` in steps, of a child that holds three capabilities, one a
+/// hold: the caller's steps race those of the thread made to free the child,
+/// or a `DESTROY` of its budget. The caller is answered, the domain goes once,
+/// and everything is given back.
+fn strip_against(destroy: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(move || {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let left = s.global().objects.left(budget);
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let child = made(&s, m, call::DOMAIN_CREATE, [sub, 0, 0, 0]);
+        let d = s.domain_of(m);
+        let e = (0..crate::scheduler::MAX_DOMAINS)
+            .find(|&e| e != d && s.global().domains[e].is_some())
+            .expect("the child");
+        for _ in 0..3 {
+            s.give(d, 0, e, rights::SIGNAL);
+        }
+        s.global().drop_step = (1, 1);
+        RUNS.lock().unwrap().clear();
+        // The first hold, and no step yet.
+        CORE.with(|c| c.set(0));
+        let event = Event::Syscall { number: call::DOMAIN_END, args: args([child, 0, 0, 0]) };
+        let After::Work(mut context, _) = s.finish(s.id(m), FakeContext::default(), event, 0) else {
+            panic!("an end in one hold");
+        };
+        let other = {
+            let s = s.clone();
+            spawn_big(move || {
+                if destroy {
+                    let destroyed = syscall(&s, t, 1, call::DESTROY, args([sub, 0, 0, 0]));
+                    assert_eq!(destroyed, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+                } else {
+                    free_endings(&s, 1);
+                }
+            })
+        };
+        loop {
+            match s.finish(s.id(m), context, Event::Work, 0) {
+                After::Work(next, _) => context = next,
+                After::Continue(context) => {
+                    assert_eq!(context.result.expect("answered")[0], status::OK);
+                    break;
+                }
+                _ => panic!("the caller was not answered"),
+            }
+        }
+        other.join().unwrap();
+        // What the other had not got to when the caller was done.
+        free_endings(&s, 0);
+        s.check_waits();
+        assert!(s.global().domains[e].is_none());
+        if destroy {
+            assert_eq!(s.global().objects.left(budget), left, "all of it given back, once");
+        }
+    });
+}
+
+#[test]
+fn loom_the_steps_of_a_domain_end_call_racing_the_domains_own() {
+    strip_against(false);
+}
+
+#[test]
+fn loom_the_steps_of_a_domain_end_call_racing_a_destroy() {
+    strip_against(true);
+}
+
 /// `DOMAIN_END` of a child on one core racing a second call into the child on
 /// another: the call comes wholly first, and what it did is undone by the end,
 /// or finds the domain gone. Either way nothing of the child is left. `into` is
