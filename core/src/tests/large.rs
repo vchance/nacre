@@ -339,7 +339,7 @@ fn memory_left_being_freed_by_a_stopped_thread_is_freed_by_the_next_allocate() {
     let held = rig.scheduler.freeing_frames(Some(budget));
     assert!(held > 250);
     // The thread is ended where it stands (its domain's own doing).
-    let thread_slot = (0..BUDGET_SLOT as u64)
+    let thread_slot = (0..crate::cap::SLOTS as u64)
         .find(|&slot| {
             let object = rig.object_in(p, slot);
             let global = rig.scheduler.global();

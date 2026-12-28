@@ -23,11 +23,11 @@ fn one() -> (Rig, usize, ObjectId) {
 #[test]
 fn a_call_puts_its_capability_where_the_caller_said_and_nowhere_else() {
     let (mut rig, p, _) = one();
-    // Slots 0 to 29 are free, and the call does not take the lowest.
+    // Every place but the budget's is free, and the call does not take the lowest.
     let made = rig.call_exact(p, call::CREATE, [B, kind::ENDPOINT, 17, 0]);
     assert_eq!(made, Outcome::Reply(OK));
     assert!(rig.object_in(p, 17).is_some());
-    assert!((0..30).filter(|&s| s != 17).all(|s| rig.object_in(p, s).is_none()));
+    assert!((0..SLOTS as u64).filter(|&s| s != 17 && s != B).all(|s| rig.object_in(p, s).is_none()));
     // A capability derived from it, named in the same way.
     assert_eq!(
         rig.call_exact(p, call::DERIVE, [17, rights::SEND, 5, 3]),
@@ -77,8 +77,8 @@ fn an_occupied_or_missing_destination_is_refused_before_anything_is_charged() {
     ];
     for (number, mut args) in refused {
         let word = abi::destination_word(number).unwrap();
-        // The slots of the budget and of the endpoint are taken; 32 and the
-        // largest word are not slots.
+        // The slots of the budget and of the endpoint are taken; the table's
+        // size and the largest word are not slots.
         for (destination, expected) in [
             (4, status::OCCUPIED),
             (B, status::OCCUPIED),
@@ -161,7 +161,7 @@ fn a_message_lands_in_the_window_the_receiver_named_each_at_its_position() {
     assert_eq!(rig.object_in(s, 22), rig.object_in(c, 6));
     assert!(rig.object_in(s, 21).is_none());
     // Nothing else of the receiver's table was touched.
-    assert!((0..30).filter(|&k| ![0, 1, 20, 22].contains(&k)).all(|k| rig.object_in(s, k).is_none()));
+    assert!((0..SLOTS as u64).filter(|&k| ![0, 1, 20, 22, B].contains(&k)).all(|k| rig.object_in(s, k).is_none()));
     rig.check();
 }
 

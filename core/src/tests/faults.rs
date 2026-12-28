@@ -691,7 +691,7 @@ fn a_handler_is_not_in_the_programs_table_and_is_let_go_with_it() {
     let (child, a) = s.handled();
     s.handle(child, EP, 0);
     assert_eq!(s.rig.scheduler.global().objects.references(s.endpoint), before + 2);
-    for slot in 0..32 {
+    for slot in 0..crate::cap::SLOTS as u64 {
         assert!(s.rig.scheduler.capability_of(s.rig.domain(a.t), slot).is_none());
     }
     s.rig.ok(s.s, call::DOMAIN_END, [child, 0, 0, 0]);
