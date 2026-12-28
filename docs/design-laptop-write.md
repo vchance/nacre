@@ -122,36 +122,57 @@ what they show.
 
 ## 5. The run on the laptop
 
-Two sticks besides the report stick: the **writing stick** (`scripts/laptop-stick.py --full-write`,
-`docs/laptop-write-setup.md` 8), which the laptop starts from, and a **data stick**, an ordinary one with one FAT32 volume
-holding a short text file, here `NOTE.TXT`. `copy` reads that one: the writing stick itself cannot be copied from, as its
-volume is an EFI system partition. The commands are those of `docs/terminal.md`.
+**One stick**, the owner's ordinary FAT32 stick `NACRE`, to whose top the `EFI` folder of a build is copied
+(`scripts/laptop-stick.py` leaves the folder and says so). It carries the report build and the writing build in turn.
+Copied that way its volume is an ordinary one, so the shell reads it with `stick` and `copy` although the laptop started
+from it.
 
-1. Windows: shut down fully (not sleep or hibernate), with a backup of what matters and the BitLocker recovery key at
-   hand.
-2. The report stick (question 3). It only reads, and saves its report to the stick.
-3. The writing stick, with the data stick in another port. The shell says `files: on the NVMe drive; files on it can be
-   written`. Type:
+**Before the run, on the Mac:**
 
-        files
-        write hello.txt written on the laptop
-        show hello.txt
-        stick
-        copy NOTE.TXT note.txt
-        show note.txt
-        off
+- build the report stick (`--nvme-report`) and the writing stick (`--full-write`, `docs/laptop-write-setup.md` 8);
+- put a short text file `NOTE.TXT` at the top of the stick;
+- see that the stick has no `EFI/BOOT/NACRE.CFG` left from an earlier build.
 
-   Wait for `safe to power off`, then hold the power button.
-4. The writing stick again: `files`, `show hello.txt` and `show note.txt` (both are there), `remove note.txt`, `files`,
-   `off`. Wait for `safe to power off`, then hold the power button.
-5. The report stick again. The Mac compares the two reports (`docs/laptop-write-setup.md` 7): the partition tables, the
-   Windows recovery partition and the blocks on each side of Nacre's must be the same.
+**At every start:** the stick in a USB port that is **not** a Thunderbolt one (`docs/hardware.md`, those are refused), and
+**F12** to pick the stick, or Windows starts.
+
+**Windows must not start between the first report and the second.** If it does, the two reports compare nothing: make a
+new "before" report and begin again at step 2.
+
+1. Windows: a backup of what matters and the BitLocker recovery key at hand. Then shut down fully with
+   `shutdown /s /t 0`; not sleep, hibernate or a restart.
+2. **The "before" report**, two starts, with the report build's `EFI` on the stick. The first start reads the drive,
+   shows pages, says `SAVED in firmware memory` and restarts by itself. **F12 again** and pick the stick: it now says
+   `written: NVMEREPORT-<rev>.TXT`. Only then hold the power button. A report is not on the stick until that line.
+3. **The writing stick** (copy its `EFI` on, on the Mac), F12. Type each command and see its answer:
+
+   | Type | Expected |
+   |---|---|
+   | (nothing yet) | At the start: `files: on the NVMe drive; files on it can be written`. `help` says it again |
+   | `files` | The files that are in the pool already, or nothing |
+   | `write hello.txt written on the laptop` | `wrote 22 bytes to hello.txt` |
+   | `show hello.txt` | `written on the laptop` |
+   | `stick` | `NOTE.TXT` with its size, beside `EFI/` |
+   | `copy NOTE.TXT note.txt` | `copied N bytes`, `N` the size `stick` showed |
+   | `show note.txt` | The text of `NOTE.TXT` |
+   | `off` | `finishing the files; no more are changed until the next start`, then, after up to 260 seconds: `the files are finished`, `the drive is flushed and shut down`, `safe to power off` |
+
+   Hold the power button.
+4. **The writing stick again**, F12: `files` lists `hello.txt` and `note.txt`; `show hello.txt` and `show note.txt` give
+   the same as before; `remove note.txt` says `removed`; `files` lists `hello.txt` and not `note.txt`; `off` as above.
+   Hold the power button.
+5. **The "after" report** (copy the report build's `EFI` back on), two starts as in step 2, until
+   `written: NVMEREPORT-<rev>-2.TXT`. The Mac compares the two (`docs/laptop-write-setup.md` 7): every `sha256 of` line
+   must be the same.
 6. Windows starts as usual.
 
-**At the start:** if the shell says `read-only` or `files: none`, or the log says `WRITE GATE WITHDRAWN`, nothing was
-written: stop there.
+**When to stop.**
 
-**What `off` answers**, and what to do next (`docs/terminal.md`, "Before the power goes"):
+- **At the start** the shell does not say `files: on the NVMe drive; files on it can be written` (it says `read-only`, or
+  `files: none`): nothing was written. Type `off`, power off, and stop. The shell's line is the thing to go by: the
+  driver's own lines, `WRITE GATE WITHDRAWN` among them, are not kept by `log`.
+- **Any command on files fails:** type `off` and stop.
+- **What `off` answers** (`docs/terminal.md`, "Before the power goes"):
 
 | The shell says | Then |
 |---|---|
@@ -159,8 +180,14 @@ written: stop there.
 | `still finishing, NOT safe to power off yet` | Do not power off. Type `off` again to wait |
 | `did NOT confirm`, or `a change may be LOST`, or `nobody can say whether it is safe to power off` | **The run is not clean.** Write the lines down, power off, and make the report (step 5) before anything else: no more starts of the writing stick |
 
-The report does not cover the whole Windows partition: comparing it would mean reading about 930 GiB twice, and Windows
-changes it at every start. What covers it is section 1.
+**Another stick.** With a stick written from the `.img` instead of the copied folder, the volume it starts from is an EFI
+system partition and is not read: `NOTE.TXT` then goes on a second, ordinary stick in another port, which is the one
+served. With the copied stick and a second ordinary one plugged in, only one is served at a time, the one listed first:
+unplug the other, so that `stick` shows the one meant.
+
+**What equal reports do not show.** `C:` is not compared except its last 64 blocks, the ones before the Nacre partition:
+comparing it would mean reading about 930 GiB twice, and Windows changes it at every start. Nor do equal hashes show that
+a place was not written with the bytes it already held. What covers both is section 1.
 
 ## 6. Not proposed
 

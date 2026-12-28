@@ -256,8 +256,10 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 | `stick [folder]` | The files of a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
 | `copy <on stick> <file>` | Copies a file of the stick; a name with blanks goes in quotes |
 
-The stick that `stick` and `copy` read has one FAT32 volume that is not an EFI system partition: the stick the computer
-was started from is not read.
+The stick that `stick` and `copy` read has one FAT32 volume that is not an EFI system partition. The stick the computer
+was started from is read like any other where it is an ordinary stick onto which the `EFI` folder was copied; one written
+from a build's `.img` holds an EFI system partition and is not read. One stick is served at a time: of several, the one
+listed first, and one that cannot be read makes way (`docs/design-one-kernel.md` 3.6).
 
 ### Before the power goes (`off`)
 
