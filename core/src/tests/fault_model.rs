@@ -12,10 +12,11 @@
 //!
 //! - A thread that has no fault can answer. So can a domain that has no thread
 //!   yet (`docs/faults.md` section 8, "Chains end").
-//! - A fault that waits for the pager is answered as long as the pager's
-//!   endpoint is open. When it closes, or the deadline passes, the fault fails:
-//!   the thread runs on if its domain recovers, else the fault is an ordinary
-//!   one (`docs/pager.md` sections 5, 6 and 8).
+//! - A fault that waits for a pager is answered as long as the pager's
+//!   endpoint is received by a domain that can answer. When that ends, or the
+//!   deadline passes, the fault fails: the thread runs on if its domain
+//!   recovers, else the fault is an ordinary one (`docs/pager.md` sections 5,
+//!   6 and 8).
 //! - An ordinary fault can be answered if its thread's own handler or its
 //!   domain's is received by a domain that can answer: one with a thread that
 //!   has no fault, or whose own fault can be answered ("Losing the handler" and
@@ -26,15 +27,20 @@
 //! - A fault that cannot be answered ends its domain. What that domain received
 //!   it receives no more, so the rest is looked at again.
 //!
-//! What is left does not depend on the order of any of this, and the kernel is
-//! to leave the same, whatever numbers its threads have.
+//! Deadlines that have passed are taken one at a time, in no promised order.
+//! Faults that wait for a pager whose endpoint is closed fail together. Those
+//! whose pager is open but cannot answer fail one at a time, before any domain
+//! is ended, and which goes first is not promised (`docs/faults.md` section 8,
+//! "Chains end"): the model leaves every outcome of that, and the kernel is to
+//! leave one of them. Else what is left does not depend on the order of any of
+//! this, whatever numbers its threads have.
 //!
 //! Left out:
 //!
 //! - at which of two good handlers a fault waits, and in which order;
 //! - answers to faults, `REVOKE`, `DESTROY`, `THREAD_STOP`, and handlers set
 //!   anew;
-//! - handlers that are there and never receive, a second pager, a second core.
+//! - handlers that are there and never receive, a second core.
 
 use super::harness::{OK, Outcome, Rig};
 use crate::cap::{ObjectId, rights};
@@ -58,7 +64,8 @@ const DEADLINE: u64 = 100;
 
 const DOMAINS: usize = 5;
 const ENDPOINTS: usize = 4;
-/// As a handler: the endpoint that only the pager receives on.
+/// As a handler or a region's pager: the endpoint that only the pager, a
+/// domain of its own, receives on.
 const PAGER: usize = ENDPOINTS;
 
 /// What a thread's fault waits for.
@@ -78,6 +85,8 @@ struct Domain {
     recovers: bool,
     /// The deadline of the faults in its region.
     deadline: u64,
+    /// The pager of its region.
+    pager: usize,
     /// Which endpoints it receives on.
     receives: [bool; ENDPOINTS],
 }
@@ -139,6 +148,7 @@ enum Now {
     Held,
 }
 
+#[derive(Clone)]
 struct Model<'a> {
     world: &'a World,
     there: Vec<bool>,
@@ -149,7 +159,7 @@ struct Model<'a> {
     open: bool,
 }
 
-impl Model<'_> {
+impl<'a> Model<'a> {
     fn of(&self, d: usize) -> impl Iterator<Item = usize> + '_ {
         (0..self.now.len()).filter(move |&t| self.world.threads[t].domain == d)
     }
@@ -163,22 +173,38 @@ impl Model<'_> {
         }
     }
 
-    /// The faults that wait for the pager, and `which` picks, fail.
-    fn fail(&mut self, which: impl Fn(&Domain) -> bool) {
-        for t in 0..self.now.len() {
-            let domain = &self.world.domains[self.world.threads[t].domain];
-            if self.now[t] == Now::Paged && which(domain) {
-                self.now[t] = if domain.recovers { Now::Runs } else { Now::Ordinary };
-            }
-        }
+    /// Fault `t`, which waits for a pager, fails.
+    fn fail(&mut self, t: usize) {
+        let recovers = self.world.domains[self.world.threads[t].domain].recovers;
+        self.now[t] = if recovers { Now::Runs } else { Now::Ordinary };
     }
 
-    fn change(&mut self) {
+    fn paged(&self) -> Vec<(usize, &'a Domain)> {
+        (0..self.now.len())
+            .filter(|&t| self.now[t] == Now::Paged)
+            .map(|t| (t, &self.world.domains[self.world.threads[t].domain]))
+            .collect()
+    }
+
+    /// Whether anyone at all receives on endpoint `e`.
+    fn is_open(&self, e: usize) -> bool {
+        if e == PAGER {
+            return self.open;
+        }
+        (0..self.there.len()).any(|d| self.there[d] && self.receives[d][e])
+    }
+
+    /// What may be left once the change is done.
+    fn change(mut self) -> Vec<Vec<Fate>> {
         match self.world.change {
             Change::Exit => {
                 self.pager = false;
                 self.open = false;
-                self.fail(|_| true);
+                // The pager holds what every region is attached with, so none
+                // has a pager once it is gone.
+                for (t, _) in self.paged() {
+                    self.fail(t);
+                }
                 for t in 0..self.now.len() {
                     if self.now[t] == Now::Held {
                         self.now[t] = Now::Gone;
@@ -189,23 +215,88 @@ impl Model<'_> {
                     }
                 }
             }
-            Change::Close => {
-                self.open = false;
-                self.fail(|_| true);
+            Change::Close => self.open = false,
+            Change::Deadlines => {
+                let due = self.paged().into_iter().filter(|(_, domain)| domain.deadline != NEVER);
+                let due = due.map(|(t, _)| t).collect();
+                let left = self.expire(due);
+                return left.iter().map(|now| fates(now)).collect();
             }
-            Change::Deadlines => self.fail(|domain| domain.deadline != NEVER),
             Change::End(d) => self.end(d),
             Change::Delete(d, e) => self.receives[d][e] = false,
         }
-        self.settle();
+        self.settle().iter().map(|now| fates(now)).collect()
     }
 
-    /// Ends the domains of the faults that cannot be answered, until all can.
-    fn settle(&mut self) {
+    /// The deadlines of the faults `due` have passed. The timers go off one at
+    /// a time, in no promised order, and all is settled after each.
+    fn expire(self, due: Vec<usize>) -> Vec<Vec<Now>> {
+        let due: Vec<usize> = due.into_iter().filter(|&t| self.now[t] == Now::Paged).collect();
+        if due.is_empty() {
+            return self.settle();
+        }
+        let mut left = Vec::new();
+        for &first in &due {
+            let mut next = self.clone();
+            next.fail(first);
+            for now in next.settle() {
+                let mut then = self.clone();
+                // Who the settling ended is in `now`.
+                then.end_as(&now);
+                for now in then.expire(due.iter().copied().filter(|&t| t != first).collect()) {
+                    if !left.contains(&now) {
+                        left.push(now);
+                    }
+                }
+            }
+        }
+        left
+    }
+
+    /// Takes on the state `now`, which `settle` left.
+    fn end_as(&mut self, now: &[Now]) {
+        for d in 0..self.there.len() {
+            let mut threads = self.of(d).peekable();
+            if threads.peek().is_some() && threads.all(|t| now[t] == Now::Gone) {
+                drop(threads);
+                self.there[d] = false;
+            }
+        }
+        self.now = now.to_vec();
+    }
+
+    /// Fails and ends until all that waits can be answered: the states that
+    /// may be left.
+    fn settle(mut self) -> Vec<Vec<Now>> {
         loop {
+            let closed: Vec<usize> = self
+                .paged()
+                .iter()
+                .filter(|(_, domain)| !self.is_open(domain.pager))
+                .map(|&(t, _)| t)
+                .collect();
+            if !closed.is_empty() {
+                closed.into_iter().for_each(|t| self.fail(t));
+                continue;
+            }
             let good = self.good();
+            let stuck: Vec<usize> =
+                self.paged().iter().filter(|&&(t, _)| !good[t]).map(|&(t, _)| t).collect();
+            if !stuck.is_empty() {
+                let mut left = Vec::new();
+                for t in stuck {
+                    let mut next = self.clone();
+                    next.fail(t);
+                    for now in next.settle() {
+                        if !left.contains(&now) {
+                            left.push(now);
+                        }
+                    }
+                }
+                return left;
+            }
             let lost = (0..self.now.len()).find(|&t| self.now[t] != Now::Gone && !good[t]);
-            let Some(t) = lost else { return };
+            let Some(t) = lost else { return vec![self.now] };
             self.end(self.world.threads[t].domain);
         }
     }
@@ -217,12 +308,13 @@ impl Model<'_> {
             let before = good.clone();
             for t in 0..good.len() {
                 let thread = &self.world.threads[t];
+                let domain = &self.world.domains[thread.domain];
                 good[t] = match self.now[t] {
                     Now::Gone => false,
                     Now::Runs => true,
-                    Now::Paged => self.open,
+                    Now::Paged => self.answers(domain.pager, &before),
                     Now::Held => self.pager,
-                    Now::Ordinary => [thread.handler, self.world.domains[thread.domain].handler]
+                    Now::Ordinary => [thread.handler, domain.handler]
                         .into_iter()
                         .flatten()
                         .any(|e| self.answers(e, &before)),
@@ -243,15 +335,15 @@ impl Model<'_> {
             self.there[d] && self.receives[d][e] && (empty || self.of(d).any(|t| good[t]))
         })
     }
+}
 
-    fn fates(&self) -> Vec<Fate> {
-        let fate = |now: &Now| match now {
-            Now::Gone => Fate::Gone,
-            Now::Runs => Fate::Runs,
-            _ => Fate::Waits,
-        };
-        self.now.iter().map(fate).collect()
-    }
+fn fates(now: &[Now]) -> Vec<Fate> {
+    let fate = |now: &Now| match now {
+        Now::Gone => Fate::Gone,
+        Now::Runs => Fate::Runs,
+        _ => Fate::Waits,
+    };
+    now.iter().map(fate).collect()
 }
 
 // The kernel.
@@ -279,21 +371,27 @@ impl Played {
 }
 
 /// Whose fault was taken, and what the kernel and the model then left.
-type Taken = (usize, Vec<Fate>, Vec<Fate>);
+type Taken = (usize, Vec<Fate>, Vec<Vec<Fate>>);
 
 /// What the kernel and the model left: after each fault taken where they
 /// differ, after the first hold of the change, and when all is done.
 #[derive(PartialEq, Debug)]
 struct Outcomes {
     taking: Vec<Taken>,
+    /// Every region's pager is the one that only the pager's domain receives
+    /// on, which the first hold of the change is done with.
+    at_once: bool,
     first: Vec<Fate>,
     end: Vec<Fate>,
-    model: Vec<Fate>,
+    /// What the model allows.
+    model: Vec<Vec<Fate>>,
 }
 
 impl Outcomes {
     fn agree(&self) -> bool {
-        self.taking.is_empty() && self.first == self.model && self.end == self.model
+        self.taking.is_empty()
+            && (!self.at_once || self.first == self.end)
+            && self.model.contains(&self.end)
     }
 }
 
@@ -334,7 +432,7 @@ impl World {
                 let Outcome::Reply([_, region, _]) = rig.call8(p, call::REGION_CREATE, args) else {
                     panic!("no region")
                 };
-                let args = [region, source, NO_SLOT, EP, 1, 0, 0, 0];
+                let args = [region, source, NO_SLOT, handlers[domain.pager], 1, 0, 0, 0];
                 assert_eq!(rig.call8(p, call::REGION_ATTACH, args), Outcome::Reply(OK));
             }
         }
@@ -368,12 +466,17 @@ impl World {
         }
 
         let mut played = Played { rig, ids };
-        let taking = self.take_faults(&mut played);
+        let (taking, mut states) = self.take_faults(&mut played);
         let held = self.received.then(|| self.receive(&mut played, p, endpoint)).flatten();
 
-        // Read here, so that the model starts from what the faults left, and a
-        // difference in taking one is not counted again for the change.
-        let mut model = self.model(&played.fates(), held);
+        // A fault that the pager has received hangs on its reply object.
+        for now in &mut states {
+            if let Some(t) = held.filter(|&t| now[t] == Now::Ordinary) {
+                now[t] = Now::Held;
+            }
+        }
+        // Who is there now; the states differ only in what a fault waits for.
+        let model = self.model(states[0].clone());
 
         // One hold, where a call takes several.
         played.rig.paused = true;
@@ -412,21 +515,20 @@ impl World {
             played.rig.finish_work(t);
         }
         played.rig.check();
-        model.change();
-        Some(Outcomes { taking, first, end: played.fates(), model: model.fates() })
+        let mut allowed = Vec::new();
+        for now in states {
+            for left in self.model(now).change() {
+                if !allowed.contains(&left) {
+                    allowed.push(left);
+                }
+            }
+        }
+        let at_once = self.domains.iter().all(|domain| domain.pager == PAGER);
+        Some(Outcomes { taking, at_once, first, end: played.fates(), model: allowed })
     }
 
-    /// The model of this world as `fates` found it, the pager having received
-    /// the fault of `held`.
-    fn model(&self, fates: &[Fate], held: Option<usize>) -> Model<'_> {
-        let now = |t: usize| match (fates[t], self.threads[t].fault) {
-            (Fate::Gone, _) => Now::Gone,
-            (Fate::Runs, _) => Now::Runs,
-            (Fate::Waits, Some(Fault::Paged)) => Now::Paged,
-            (Fate::Waits, _) if held == Some(t) => Now::Held,
-            (Fate::Waits, _) => Now::Ordinary,
-        };
-        let now: Vec<Now> = (0..fates.len()).map(now).collect();
+    /// The model of this world with its threads in the state `now`.
+    fn model(&self, now: Vec<Now>) -> Model<'_> {
         let there = |d: usize| {
             let mut threads = (0..now.len()).filter(|&t| self.threads[t].domain == d).peekable();
             threads.peek().is_none() || threads.any(|t| now[t] != Now::Gone)
@@ -442,9 +544,12 @@ impl World {
     }
 
     /// Lets the threads fault, one at a time: those after which the kernel and
-    /// the model differ.
-    fn take_faults(&self, played: &mut Played) -> Vec<Taken> {
+    /// the model differ, and the states the model holds possible at the end.
+    /// There are several when the same threads wait in each, but not all for
+    /// the same.
+    fn take_faults(&self, played: &mut Played) -> (Vec<Taken>, Vec<Vec<Now>>) {
         let mut differ = Vec::new();
+        let mut states = vec![vec![Now::Runs; self.threads.len()]];
         for &t in &self.order {
             let id = played.ids[t];
             if !played.rig.scheduler.interrupted(id) {
@@ -462,17 +567,33 @@ impl World {
                 argument: address as usize,
                 result: None,
             };
-            let before = played.fates();
-            let mut model = self.model(&before, None);
-            model.now[t] = waits;
-            model.settle();
+            let mut next = Vec::new();
+            for mut now in states {
+                now[t] = waits;
+                for left in self.model(now).settle() {
+                    if !next.contains(&left) {
+                        next.push(left);
+                    }
+                }
+            }
             played.rig.fault_as(id.slot, "write", context);
             let after = played.fates();
-            if after != model.fates() {
-                differ.push((t, after, model.fates()));
+            let allowed: Vec<Vec<Fate>> = next.iter().map(|now| fates(now)).collect();
+            next.retain(|now| fates(now) == after);
+            if next.is_empty() {
+                differ.push((t, after.clone(), allowed));
+                // Go on from what the kernel left.
+                let guess = |t: usize| match (after[t], self.threads[t].fault) {
+                    (Fate::Gone, _) => Now::Gone,
+                    (Fate::Runs, _) => Now::Runs,
+                    (Fate::Waits, Some(Fault::Paged)) => Now::Paged,
+                    (Fate::Waits, _) => Now::Ordinary,
+                };
+                next.push((0..after.len()).map(guess).collect());
             }
+            states = next;
         }
-        differ
+        (differ, states)
     }
 
     /// The pager receives a fault, if one waits for it: whose.
@@ -533,8 +654,15 @@ fn draw(seed: u64) -> World {
             recovers: random.one_in(3),
             deadline: if random.one_in(4) { NEVER } else { DEADLINE },
             receives: [false; ENDPOINTS],
+            pager: PAGER,
         })
         .collect();
+    // Every endpoint below `endpoints` is given to some domain, so is open.
+    for domain in &mut domains {
+        if !random.one_in(2) {
+            domain.pager = random.below(endpoints);
+        }
+    }
     for e in 0..endpoints {
         for _ in 0..1 + random.below(2) {
             domains[random.below(count)].receives[e] = true;
@@ -606,7 +734,7 @@ fn compare(seeds: std::ops::RangeInclusive<u64>) {
 /// A domain that does not recover, and has no deadline.
 fn domain(handler: Option<usize>, receives_on: &[usize]) -> Domain {
     let receives = std::array::from_fn(|e| receives_on.contains(&e));
-    Domain { handler, recovers: false, deadline: NEVER, receives }
+    Domain { handler, recovers: false, deadline: NEVER, pager: PAGER, receives }
 }
 
 /// The pager of this world exits, with its threads made in either order: the
@@ -628,7 +756,7 @@ fn in_either_order(domains: &[Domain], threads: &[Thread], expected: &[Fate]) {
             expected.reverse();
         }
         let outcomes = world.play().expect("the pager exits");
-        assert_eq!(outcomes.model, expected, "{turned}");
+        assert_eq!(outcomes.model, [expected], "{turned}");
         assert!(outcomes.agree(), "{turned}: {outcomes:?}");
     }
 }
@@ -675,6 +803,26 @@ fn region_faults_that_fail_together_are_both_delivered_again() {
             thread(1, None, Some(Fault::Paged)),
             thread(2, None, None),
         ],
+        &[Fate::Waits, Fate::Waits, Fate::Runs],
+    );
+}
+
+/// `r`'s region fault waits for a pager that only `a`'s domain can be, and
+/// then `a` takes a fault that only `r`'s domain handles. The region fault is
+/// what fails, and `r`, which then recovers, is there to answer `a`: `a` is
+/// not ended for want of a handler before that has been seen.
+#[test]
+fn a_region_fault_that_nothing_can_answer_fails_before_a_domain_is_ended() {
+    let a = Thread { domain: 0, handler: Some(0), fault: Some(Fault::Ordinary) };
+    let r = Thread { domain: 1, handler: None, fault: Some(Fault::Paged) };
+    let pages = domain(None, &[1]);
+    let handles = Domain { pager: 1, recovers: true, ..domain(None, &[0]) };
+    // Recovered, or sent on to a handler of its domain's.
+    in_either_order(&[pages.clone(), handles.clone()], &[r.clone(), a.clone()], &[Fate::Runs, Fate::Waits]);
+    let sent_on = Domain { recovers: false, handler: Some(2), ..handles };
+    in_either_order(
+        &[pages, sent_on, domain(None, &[2])],
+        &[r, a, Thread { domain: 2, handler: None, fault: None }],
         &[Fate::Waits, Fate::Waits, Fate::Runs],
     );
 }

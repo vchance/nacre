@@ -124,7 +124,11 @@ it faulted with. Ending the last started thread ends the domain, with
 
 **Losing the handler.** A thread's own handler is tried first, then its
 domain's; a lost one (endpoint closed, capability revoked, removed or
-replaced) counts as not there. This applies when the fault is raised and while
+replaced) counts as not there, and so does one that nothing could answer as
+things are when the fault is delivered ("Chains end"). So an own handler whose
+only receiver waits on a fault that has yet to move to another handler is
+passed over if the domain's handler is good then, and the fault stays with the
+domain's. This applies when the fault is raised and while
 it is queued: a queued fault is delivered again, to what is there now, and ends
 the domain if that is nothing. Once received, the fault is bound to the reply
 object, and only that object's death (which ends the thread) affects it.
@@ -138,6 +142,17 @@ rather than left waiting. This is found by looking through the capability
 tables, when a fault is raised and after anything that takes away a thread or a
 capability. It does not see a handler that is alive but never receives: that
 thread stays stopped until ended.
+
+When several faults can no longer be answered at once, or a fault being taken
+finds no handler, no domain is ended until the rest has been moved. First,
+every queued fault that only has to go to another handler is taken back, and
+counts at both its handlers until it is delivered. Then the region faults
+(`docs/pager.md`) that nothing can answer fail, one at a time, everything being
+looked at again after each: one that its domain recovers runs on, and may be
+able to answer the others. Which of them fails first is not promised. Those
+whose pager is gone all fail. Deadlines that pass at the same time are taken
+one at a time, in no promised order, with all of this after each. Only then are the faults delivered, the one
+being taken first, and a domain whose fault finds no handler is ended.
 
 **A faulted thread** waits as a caller does, in the endpoint's queue or bound
 to a reply object, without a deadline and on no run queue. `THREAD_STOP`,
