@@ -112,8 +112,8 @@ counts per domain; root-task spawn time.
 The `loader` crate (workspace member; `no_std`, no heap, no `unsafe`, no
 system calls; `cargo test -p loader`) is the loading half of section 4:
 
-- `parse(image, machine, limits)` checks a static ELF64 executable and returns
-  its entry point and loadable segments. `abi` does not give the program
+- `parse(image, machine, limits)` checks an ELF64 executable, static or
+  position independent, and returns its entry point and loadable segments. `abi` does not give the program
   address range, so it is a parameter; `Limits::NACRE` is the kernel's.
 - `Plan::new(image, stack, limits)` is plain data: one step per memory object
   (pages, the bytes to copy and their offset, address, access), the stack's
@@ -130,6 +130,35 @@ system calls; `cargo test -p loader`) is the loading half of section 4:
   create the domain; for each step allocate, copy, map into the child and
   release; give the capabilities; create and start the thread. On failure it
   releases what it allocated and abandons the child (`DOMAIN_END`).
+
+**Position independent images** (`docs/design-aslr.md`, stage 1). Every
+program is built as a static PIE, linked at the start of program memory.
+`Image::slid` moves one by a whole number of pages: every segment and the
+entry. The one relocation there is, the relative one (`R_X86_64_RELATIVE`,
+`R_AARCH64_RELATIVE`), is eight bytes holding an address of the image; a step
+lists those in its bytes, and the parent writes them, slide added, into its
+copy before the child can see it. So no program relocates itself and code is
+never written.
+
+- **Refused:** any other relocation type or kind of table (`DT_REL`,
+  `DT_RELR`, `DT_JMPREL`, text relocations); a target that is not eight aligned
+  bytes of the file bytes of a writable segment, or not above the one before;
+  a table that is misaligned, not whole, named twice or not inside a segment
+  that is only read; a slide that is not of whole pages or takes anything, a
+  relocated address among them, out of program memory or past the end of the
+  numbers.
+- **Read-only once relocated:** the constants that hold addresses (vtables,
+  tables of `&str`: `.data.rel.ro`, `.got`, `.dynamic`) are in a segment of
+  their own, marked writable in the file, as a target must be, and covered by
+  `PT_GNU_RELRO`. It is mapped **read-only** in the child: the parent writes it
+  through its own window, so the child never has it writable. A `PT_GNU_RELRO`
+  that is not one whole writable segment is refused. (On x86-64 these were
+  writable before: the old script put them in `.data`.)
+- The kernel loads the root task at the addresses it was linked at and applies
+  nothing: the linker writes each relocation's value at no slide into the bytes
+  (`--apply-dynamic-relocs`), and `kernel/build.rs` fails a build where one is
+  missing or where the loader refuses a program. The kernel's loader takes
+  `ET_DYN` and `PT_GNU_RELRO` for that, and reads no relocation.
 
 The `user` library's `spawn` (`user/src/spawn.rs`) implements `Builder`. It
 has to:

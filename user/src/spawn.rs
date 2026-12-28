@@ -3,8 +3,8 @@
 //! system calls.
 
 use loader::{
-    Access, Builder, ElfError, Limits, Plan, PlanError, SpawnError, SpawnRequest, Spawned, Stack,
-    execute, parse,
+    Access, Builder, ElfError, Limits, Plan, PlanError, Relocations, SpawnError, SpawnRequest,
+    Spawned, Stack, execute, parse,
 };
 
 pub use loader::{Give, Stage};
@@ -121,7 +121,7 @@ impl Builder for Spawner<'_> {
         allocate_from(budget, pages as usize)
     }
 
-    fn copy(&mut self, memory: u64, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+    fn copy(&mut self, memory: u64, offset: u64, bytes: &[u8], relocations: Relocations<'_>) -> Result<(), Error> {
         // Mapped through a capability of its own, which is then deleted: that
         // removes the mapping, and there is no other way to.
         let through = derive(memory, rights::READ | rights::WRITE, 0)?;
@@ -133,11 +133,12 @@ impl Builder for Spawner<'_> {
             // elsewhere. The child does not run yet, so nothing else touches
             // the object.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    (WINDOW + offset as usize) as *mut u8,
-                    bytes.len(),
-                );
+                let to = (WINDOW + offset as usize) as *mut u8;
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+                // Each is eight of the bytes just copied: the loader checked.
+                for (at, value) in relocations.iter() {
+                    to.add(at as usize).cast::<[u8; 8]>().write_unaligned(value.to_le_bytes());
+                }
             }
         }
         let removed = delete(through);

@@ -1,6 +1,7 @@
 # Random addresses for programs, and whether for the kernel
 
-Status: **proposed**, 2026-12-27. Nothing here is built. `docs/speculation.md:155-156` lists both as not built.
+Status: **stages 1 to 3 approved** by the owner with the recommended answers, 2026-12-27; **stage 1 is built**
+(`docs/domains.md`, "Loader (as built)"). The text below is the proposal.
 
 ## To decide
 

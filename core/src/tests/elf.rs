@@ -167,7 +167,7 @@ fn the_header_is_checked() {
     bytes[4] = 1;
     rejects(&bytes, "not a 64-bit little-endian executable");
     let mut bytes = good();
-    put(&mut bytes, 16, &3u16.to_le_bytes());
+    put(&mut bytes, 16, &4u16.to_le_bytes());
     rejects(&bytes, "not a 64-bit little-endian executable");
     let mut bytes = good();
     put(&mut bytes, 18, &62u16.to_le_bytes());

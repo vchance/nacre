@@ -30,6 +30,7 @@ fn a_plan_says_what_to_do() {
     assert_eq!(plan.entry(), BASE + 4);
     assert_eq!(plan.stack_top(), BASE + (1 << 30));
     let step = |kind, address, pages, offset, data: &'static [u8], access| Step {
+        relocations: Relocations::NONE,
         kind,
         address,
         pages,
@@ -176,7 +177,7 @@ impl Builder for Recorder {
         self.memories += 1;
         Ok(self.memories)
     }
-    fn copy(&mut self, memory: u32, offset: u64, bytes: &[u8]) -> Result<(), usize> {
+    fn copy(&mut self, memory: u32, offset: u64, bytes: &[u8], _: Relocations<'_>) -> Result<(), usize> {
         self.record(Op::Copy(memory, offset, bytes.to_vec()))
     }
     fn map_into(&mut self, (): (), memory: u32, address: u64, a: Access) -> Result<(), usize> {

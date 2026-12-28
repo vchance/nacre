@@ -1,5 +1,13 @@
-//! A strict parser for the images this system builds: static, little-endian
-//! ELF64 executables (`ET_EXEC`). Only `PT_LOAD` program headers matter.
+//! A strict parser for the images this system builds: little-endian ELF64
+//! executables, static (`ET_EXEC`) or position independent (`ET_DYN`). The
+//! program headers that matter are `PT_LOAD`, and in a position independent
+//! image `PT_DYNAMIC`, for its relocations, and `PT_GNU_RELRO`.
+//!
+//! A position independent image may be moved from the addresses it was linked
+//! at by a *slide* ([`Image::slid`]). The only relocation is the relative one:
+//! eight bytes that hold an address of the image, to which the slide is added.
+//! The parent writes them into the bytes it copies, so no program relocates
+//! itself and no code is ever written.
 //!
 //! The rules are those of the kernel's loader (`core/src/elf.rs`) and more;
 //! docs/domains.md, "Loader (as built)", lists where they differ.
@@ -15,6 +23,42 @@ pub mod machine {
 const HEADER: usize = 64;
 const PROGRAM_HEADER: usize = 56;
 const LOAD: u32 = 1;
+const DYNAMIC: u32 = 2;
+const GNU_RELRO: u32 = 0x6474_e552;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+/// An `Elf64_Rela`: where, what kind, what value.
+const RELA: usize = 24;
+/// The bytes of a relocated address.
+const WORD: u64 = 8;
+
+/// `R_X86_64_RELATIVE` or `R_AARCH64_RELATIVE`, with no symbol; `None` for a
+/// machine whose images are not relocated here.
+fn relative(machine: u16) -> Option<u64> {
+    match machine {
+        machine::X86_64 => Some(8),
+        machine::AARCH64 => Some(1027),
+        _ => None,
+    }
+}
+
+/// Entries of a dynamic section.
+mod tag {
+    pub const NULL: u64 = 0;
+    pub const PLTRELSZ: u64 = 2;
+    pub const RELA: u64 = 7;
+    pub const RELASZ: u64 = 8;
+    pub const RELAENT: u64 = 9;
+    pub const REL: u64 = 17;
+    pub const RELSZ: u64 = 18;
+    pub const TEXTREL: u64 = 22;
+    pub const JMPREL: u64 = 23;
+    pub const FLAGS: u64 = 30;
+    pub const RELRSZ: u64 = 35;
+    pub const RELR: u64 = 36;
+    /// The bit of `FLAGS` that says code is relocated.
+    pub const DF_TEXTREL: u64 = 4;
+}
 const EXECUTE: u32 = 1;
 const WRITE: u32 = 2;
 
@@ -79,7 +123,7 @@ pub enum ElfError {
     NotElf64Le,
     /// Not version 1 of ELF.
     Version,
-    /// Not `ET_EXEC`.
+    /// Neither `ET_EXEC` nor `ET_DYN`.
     NotExecutable,
     /// Built for another architecture.
     WrongMachine,
@@ -106,6 +150,23 @@ pub enum ElfError {
     WritableAndExecutable,
     /// The entry point is not inside an executable segment.
     Entry,
+    /// The dynamic section, or the relocation table it names, is not inside
+    /// the image, is not where a table may be (in a segment that is neither
+    /// writable nor executable), is misaligned or not a whole number of
+    /// entries, or there are two.
+    RelocationTable,
+    /// A relocation of another kind than the relative one.
+    RelocationKind,
+    /// A relocation of something other than eight aligned bytes of a writable
+    /// segment's file bytes, or one that is not above the one before it.
+    RelocationTarget,
+    /// `PT_GNU_RELRO` covers something other than one whole writable segment,
+    /// or there are two.
+    Relro,
+    /// A slide of an image that cannot be moved, one that is not of whole
+    /// pages, or one that takes a segment, the entry or a relocated address
+    /// out of program memory or past the end of the numbers.
+    Slide,
 }
 
 /// A loadable segment of non-zero size.
@@ -117,7 +178,59 @@ pub struct Segment<'a> {
     pub memory_size: u64,
     /// The bytes of the file that start it.
     pub data: &'a [u8],
+    /// What the parent is to write into its copy of `data`.
+    pub relocations: Relocations<'a>,
     pub access: Access,
+}
+
+/// The relocations of one segment: entries of the image's table, checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Relocations<'a> {
+    table: &'a [u8],
+    /// The segment's address as linked, and the bytes of the file in it.
+    start: u64,
+    length: u64,
+    slide: u64,
+}
+
+impl<'a> Relocations<'a> {
+    /// No relocations.
+    pub const NONE: Relocations<'static> = Relocations { table: &[], start: 0, length: 0, slide: 0 };
+
+    /// Each as where in the segment's `data` eight bytes go, and their value,
+    /// little-endian.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + use<'a> {
+        let Relocations { table, start, length, slide } = *self;
+        // The table is in ascending order of target, so the segment's are one
+        // run of it.
+        let first = lower_bound(table, start);
+        table[first * RELA..]
+            .chunks_exact(RELA)
+            .map_while(move |entry| {
+                let (target, value) = (word(entry, 0), word(entry, 16));
+                let at = target.checked_sub(start).filter(|&at| at < length)?;
+                Some((at, value.wrapping_add(slide)))
+            })
+    }
+}
+
+/// The index of the first entry of `table` whose target is not below `address`.
+fn lower_bound(table: &[u8], address: u64) -> usize {
+    let (mut low, mut high) = (0, table.len() / RELA);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if word(table, middle * RELA) < address {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// The eight bytes at `at`, or zero past the end.
+fn word(bytes: &[u8], at: usize) -> u64 {
+    u64_at(bytes, at).unwrap_or(0)
 }
 
 impl Segment<'_> {
@@ -139,11 +252,67 @@ pub struct Image<'a> {
     image: &'a [u8],
     table: &'a [u8],
     limits: Limits,
+    moving: Moving<'a>,
+    slide: u64,
+}
+
+/// What a position independent image says of being moved.
+#[derive(Clone, Copy, Debug)]
+struct Moving<'a> {
+    position_independent: bool,
+    relocations: &'a [u8],
+    /// The address of the segment that is read-only once relocated.
+    relro: Option<u64>,
 }
 
 impl<'a> Image<'a> {
+    /// The entry point, at the slide.
     pub fn entry(&self) -> u64 {
-        self.entry
+        self.entry.wrapping_add(self.slide)
+    }
+
+    /// Whether the image may be loaded at a slide other than 0.
+    pub fn position_independent(&self) -> bool {
+        self.moving.position_independent
+    }
+
+    /// The pages from the first of the lowest segment to the end of the
+    /// highest, as linked: what a slide moves together.
+    pub fn span(&self) -> (u64, u64) {
+        let mut segments = Image { slide: 0, ..*self }.segments();
+        // An image that was parsed has a segment, the one with the entry.
+        let Some(first) = segments.next() else { return (0, 0) };
+        let (start, mut end) = first.page_range();
+        for segment in segments {
+            end = segment.page_range().1;
+        }
+        (start, end)
+    }
+
+    /// The image moved up by `slide` from where it was linked.
+    pub fn slid(&self, slide: u64) -> Result<Image<'a>, ElfError> {
+        if slide == 0 {
+            return Ok(Image { slide, ..*self });
+        }
+        if !self.moving.position_independent || !slide.is_multiple_of(PAGE) {
+            return Err(ElfError::Slide);
+        }
+        let (start, end) = self.span();
+        let moved = |at: u64| at.checked_add(slide);
+        match (moved(start), moved(end)) {
+            (Some(from), Some(to)) if self.limits.holds(from, to) => {}
+            _ => return Err(ElfError::Slide),
+        }
+        // The addresses the image holds may point just past it, not anywhere.
+        if self
+            .moving
+            .relocations
+            .chunks_exact(RELA)
+            .any(|entry| moved(word(entry, 16)).is_none_or(|value| value > self.limits.user_end))
+        {
+            return Err(ElfError::Slide);
+        }
+        Ok(Image { slide, ..*self })
     }
 
     /// The loadable segments of non-zero size, in the order of the program
@@ -153,6 +322,8 @@ impl<'a> Image<'a> {
             image: self.image,
             headers: self.table.chunks_exact(PROGRAM_HEADER),
             limits: self.limits,
+            moving: self.moving,
+            slide: self.slide,
         }
     }
 }
@@ -163,6 +334,8 @@ pub struct Segments<'a> {
     image: &'a [u8],
     headers: core::slice::ChunksExact<'a, u8>,
     limits: Limits,
+    moving: Moving<'a>,
+    slide: u64,
 }
 
 impl<'a> Iterator for Segments<'a> {
@@ -172,7 +345,19 @@ impl<'a> Iterator for Segments<'a> {
         loop {
             let header = self.headers.next()?;
             // `parse` accepted every header, so none fails here.
-            if let Ok(Some(segment)) = segment(self.image, header, &self.limits) {
+            if let Ok(Some(mut segment)) = segment(self.image, header, &self.limits) {
+                if !self.moving.relocations.is_empty() {
+                    segment.relocations = Relocations {
+                        table: self.moving.relocations,
+                        start: segment.address,
+                        length: segment.data.len() as u64,
+                        slide: self.slide,
+                    };
+                }
+                if self.moving.relro == Some(segment.address) {
+                    segment.access = Access::ReadOnly;
+                }
+                segment.address = segment.address.wrapping_add(self.slide);
                 return Some(segment);
             }
         }
@@ -220,7 +405,8 @@ pub fn parse<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image
     if image[6] != 1 || u32_at(image, 20)? != 1 {
         return Err(ElfError::Version);
     }
-    if u16_at(image, 16)? != 2 {
+    let kind = u16_at(image, 16)?;
+    if kind != ET_EXEC && kind != ET_DYN {
         return Err(ElfError::NotExecutable);
     }
     if u16_at(image, 18)? != machine {
@@ -267,12 +453,135 @@ pub fn parse<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image
     if !entry_is_code {
         return Err(ElfError::Entry);
     }
+    let moving = if kind == ET_DYN {
+        moving(image, table, machine, limits)?
+    } else {
+        Moving {
+            position_independent: false,
+            relocations: &[],
+            relro: None,
+        }
+    };
     Ok(Image {
         entry,
         image,
         table,
         limits: *limits,
+        moving,
+        slide: 0,
     })
+}
+
+/// The relocations and the read-only-once-relocated segment of a position
+/// independent image whose `PT_LOAD` headers, in `headers`, have been checked.
+fn moving<'a>(
+    image: &'a [u8],
+    headers: &'a [u8],
+    machine: u16,
+    limits: &Limits,
+) -> Result<Moving<'a>, ElfError> {
+    let mut dynamic = None;
+    let mut relro = None;
+    for header in headers.chunks_exact(PROGRAM_HEADER) {
+        match u32_at(header, 0)? {
+            DYNAMIC => {
+                let section = range(image, u64_at(header, 8)?, u64_at(header, 32)?);
+                if dynamic.replace(section.ok_or(ElfError::RelocationTable)?).is_some() {
+                    return Err(ElfError::RelocationTable);
+                }
+            }
+            // One of no size covers nothing.
+            GNU_RELRO if u64_at(header, 40)? != 0 => {
+                let covered = (u64_at(header, 16)?, u64_at(header, 40)?);
+                if relro.replace(covered).is_some() {
+                    return Err(ElfError::Relro);
+                }
+            }
+            _ => {}
+        }
+    }
+    let segments = || {
+        headers
+            .chunks_exact(PROGRAM_HEADER)
+            .filter_map(|header| segment(image, header, limits).ok().flatten())
+    };
+    // Whole segments only: the pages of one are one object with one access.
+    let relro = match relro {
+        None => None,
+        Some((address, size)) => {
+            let covered = segments().find(|s| s.address == address && s.access == Access::ReadWrite);
+            let end = address.checked_add(size).ok_or(ElfError::Relro)?;
+            match covered {
+                // From its first byte to its last, and not past its pages.
+                Some(s) if end >= s.address + s.memory_size && end <= s.page_range().1 => Some(address),
+                _ => return Err(ElfError::Relro),
+            }
+        }
+    };
+
+    let (mut at, mut size, mut entry) = (None, None, None);
+    for pair in dynamic.unwrap_or(&[]).chunks_exact(16) {
+        let value = word(pair, 8);
+        let kept = match word(pair, 0) {
+            tag::NULL => break,
+            tag::RELA => &mut at,
+            tag::RELASZ => &mut size,
+            tag::RELAENT => &mut entry,
+            tag::REL | tag::RELSZ | tag::JMPREL | tag::PLTRELSZ | tag::TEXTREL | tag::RELR | tag::RELRSZ => {
+                return Err(ElfError::RelocationKind);
+            }
+            tag::FLAGS if value & tag::DF_TEXTREL != 0 => return Err(ElfError::RelocationKind),
+            _ => continue,
+        };
+        if kept.replace(value).is_some() {
+            return Err(ElfError::RelocationTable);
+        }
+    }
+    let mut found = Moving {
+        position_independent: true,
+        relocations: &[],
+        relro,
+    };
+    let (at, size) = match (at, size, entry) {
+        (None, None, None) => return Ok(found),
+        (Some(at), Some(size), Some(entry)) if entry == RELA as u64 => (at, size),
+        _ => return Err(ElfError::RelocationTable),
+    };
+    if !at.is_multiple_of(WORD) || !size.is_multiple_of(RELA as u64) {
+        return Err(ElfError::RelocationTable);
+    }
+    let end = at.checked_add(size).ok_or(ElfError::RelocationTable)?;
+    // Inside the file bytes of one segment that is only read.
+    let holder = segments()
+        .find(|s| s.access == Access::ReadOnly && at >= s.address && end <= s.address + s.data.len() as u64)
+        .ok_or(ElfError::RelocationTable)?;
+    let from = (at - holder.address) as usize;
+    found.relocations = &holder.data[from..from + size as usize];
+
+    let kind = relative(machine).ok_or(ElfError::RelocationKind)?;
+    // Both ascend, so one pass over each.
+    let mut writable = segments().filter(|s| s.access == Access::ReadWrite);
+    let mut under = writable.next();
+    // The end of the target before.
+    let mut above = 0;
+    for entry in found.relocations.chunks_exact(RELA) {
+        if word(entry, 8) != kind {
+            return Err(ElfError::RelocationKind);
+        }
+        let target = word(entry, 0);
+        let end = target.checked_add(WORD).ok_or(ElfError::RelocationTarget)?;
+        if !target.is_multiple_of(WORD) || target < above {
+            return Err(ElfError::RelocationTarget);
+        }
+        above = end;
+        while under.is_some_and(|s| s.address + s.data.len() as u64 <= target) {
+            under = writable.next();
+        }
+        if !under.is_some_and(|s| target >= s.address && end <= s.address + s.data.len() as u64) {
+            return Err(ElfError::RelocationTarget);
+        }
+    }
+    Ok(found)
 }
 
 /// The segment program header `header` of `image` describes: `None` if it is
@@ -316,6 +625,7 @@ fn segment<'a>(
         address,
         memory_size,
         data,
+        relocations: Relocations::NONE,
         access,
     }))
 }

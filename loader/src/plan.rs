@@ -1,7 +1,7 @@
 //! The steps a parent performs to build a child from an image. Plain data:
 //! nothing here makes a system call.
 
-use crate::elf::{Access, Image, Limits, Segments};
+use crate::elf::{Access, Image, Limits, Relocations, Segments};
 use crate::PAGE;
 
 /// Where the child's first stack goes. The caller chooses its size.
@@ -42,6 +42,9 @@ pub struct Step<'a> {
     /// Where in the object `data` goes. 0 if there is no data.
     pub offset: u64,
     pub data: &'a [u8],
+    /// Addresses in `data` to be rewritten as it is copied: offsets from
+    /// where `data` goes.
+    pub relocations: Relocations<'a>,
     pub access: Access,
 }
 
@@ -165,6 +168,7 @@ impl<'a> Iterator for Steps<'a> {
                 pages: (end - start) / PAGE,
                 offset: segment.address - start,
                 data: segment.data,
+                relocations: segment.relocations,
                 access: segment.access,
             });
         }
@@ -176,6 +180,7 @@ impl<'a> Iterator for Steps<'a> {
             pages: stack.pages,
             offset: 0,
             data: &[],
+            relocations: Relocations::NONE,
             access: Access::ReadWrite,
         })
     }

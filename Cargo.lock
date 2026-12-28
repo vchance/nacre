@@ -277,6 +277,7 @@ dependencies = [
  "fdt",
  "font",
  "iommu",
+ "loader",
  "nacre-core",
  "nacre-klog",
  "pci",
