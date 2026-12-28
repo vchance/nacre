@@ -121,9 +121,10 @@ impl Random {
         if self.next() % 16 == 0 {
             return self.next() % PLACES;
         }
-        match self.next() % 32 {
+        // 0 to 15, the highest 16, and one in 33 the budget's.
+        match self.next() % 33 {
             low @ 0..16 => low,
-            16 => BUDGET,
+            32 => BUDGET,
             high => PLACES - 32 + high,
         }
     }

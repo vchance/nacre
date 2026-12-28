@@ -19,8 +19,9 @@
 //! A program that is given capabilities in slots it will receive into calls
 //! `reserve` for them first.
 //!
-//! Slots are handed out from the top down, below the budget's: parents place
-//! what they give from slot 0 up, so the two meet last.
+//! Slots are handed out from the top down, 63 to 32 and then 30 down (31 is
+//! the budget's): parents place what they give from slot 0 up, so the two
+//! meet last.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 

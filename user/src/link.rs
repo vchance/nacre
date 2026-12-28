@@ -444,7 +444,8 @@ pub mod usb {
     pub const FULL: u32 = 5;
 
     /// Sessions `xhci` serves at once. The design (6.2) hoped for 4; a program
-    /// has 32 capability places, and a session takes 4 of them.
+    /// had 32 capability places when this was set (64 since ABI 4.5), and a
+    /// session takes 4 of them.
     pub const SESSIONS: usize = 3;
     /// The least limit of a `CLEAR`: one that does not end in its limit resets
     /// the device, so the last moment of a caller's budget is not its limit.

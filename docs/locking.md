@@ -1143,7 +1143,7 @@ listed in the order taken; "then" means nested.
   and the first thing `scale` case 2 will show.
 - NUMA. The per-core cursor is where a node preference would go.
 - Shortening the holds docs/realtime.md marks "remains".
-- Growing the fixed tables (16 domains, 32 slots, 64 threads). Section 5 notes
+- Growing the fixed tables (16 domains, 64 slots, 64 threads). Section 5 notes
   the one place this design depends on them.
 
 ## 16. Decisions (owner, 2026-12-14)

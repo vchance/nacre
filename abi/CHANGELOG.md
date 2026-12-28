@@ -20,6 +20,9 @@ both. Call numbers are never reused.
   hands out; its receive windows still valid. One that reads the boot
   information refuses a list of more than the 18 images it knows
   (`user::boot::Boot::read`).
+- Its library also cannot `reserve` or `release` a place from 32 up that a
+  parent gives it. That is harmless; a parent of such a program should give
+  it places below 31.
 - `VERSION` reports 4.5. A program built for 4.5 takes places from the top,
   so on an older kernel it could not work: it ends at once
   (`user::check_version`).

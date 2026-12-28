@@ -19,7 +19,8 @@ kernel still does not map sandbox memory.
 As it was before L2. Since L2 (4.4) one memory object is as large as its
 budget pays for, a domain maps as much as its budget pays the records and
 tables of, and the matrix's `large` program holds a quarter of a 16 GiB
-machine in one object. The slots, domains and threads below are unchanged.
+machine in one object. The slots, domains and threads below are as they were
+then; a table has 64 places since ABI 4.5.
 
 A memory object is at most 512 pages (2 MiB, one frame of addresses,
 `PageList`). A domain has 32 slots (31 free beside its budget) and 16
@@ -499,8 +500,8 @@ at 3.2").
 - **Images.** The kernel copies a boot image into one object of its size
   (`Object::memory_holding`, any size since step 3); `user::boot` maps each
   in 1 GiB of addresses of its own.
-- **What still limits a program**, beside its budget: 32 capability slots
-  (section 5; each heap growth and each mapped object holds one), 16 boot
+- **What still limits a program**, beside its budget: 64 capability slots
+  (section 5; each heap growth and each mapped object holds one), 24 boot
   images (one slot each), 16 domains and 64 threads (section 6), and 509
   GiB an object, which is also all the addresses a program has.
 

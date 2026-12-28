@@ -38,7 +38,7 @@ What is deliberately not here is section 11.
 
 | The kernel (ABI 3.6) | What F3 does |
 |---|---|
-| 31 capability slots a domain (F-2) | A stated number of sessions; two slots a session; the heap in one memory object (section 9) |
+| 31 capability slots a domain (F-2; 63 since ABI 4.5) | A stated number of sessions; two slots a session; the heap in one memory object (section 9) |
 | No `BIND`: one thread cannot wait for calls and for doorbells (F-3) | There are no doorbells. Every request is a call, so the one thread waits in `RECEIVE` alone, with a deadline for its periodic work. No receiver thread, no rings |
 | Memory a client pays for goes when the client does (F-1). The `ring` crate is on guarded access (`docs/ipc.md` decision 52); this service does not use it | The service allocates every session's buffer **from its own budget** and derives the client a capability. It maps no memory that anyone else pays for, and gives no such memory to `ring::Region`: it does not use the `ring` crate at all |
 | A client can change shared memory at any moment | The service copies a request's bytes out once, with `user::guarded::copy_in`, into memory of its own, and looks only at the copy. The answer's bytes are written with `copy_out`. No reference or slice is ever made to a session's buffer |
@@ -357,11 +357,11 @@ space.
 
 ## 9. Slots and memory
 
-Of 31 slots: the budget; `E`; the wall clock; one reply object; one
+Of 31 slots (63 since ABI 4.5): the budget; `E`; the wall clock; one reply object; one
 notification that is never signalled (waiting on it with a deadline is the
 service's sleep); the pool's memory; eight buffers; eight tokens: 22. Two
 more while an `OPEN` is answered, one for the window a token arrives in.
-That leaves about six, and the heap would take more than that if it grew
+That left about six of 31, and the heap would take more than that if it grew
 an object at a time, so the service maps its heap as one object of 12 MiB
 at start (`user::heap::reserve`, new with this stage). Its budget is 6144
 pages: the pool, the buffers, the heap and their tables.
