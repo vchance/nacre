@@ -1092,3 +1092,47 @@ fn pager_a_fault_with_a_waiting_pager_takes_no_exclusive_hold() {
     assert_eq!(s.rig.scheduler.metrics().region_fallbacks(why), 1);
     s.rig.check();
 }
+
+/// The supervisor is the pager of a client whose only thread has a recovery
+/// address, and holds `fillers` more capabilities than it needs for that.
+/// A pager that exits tells its client in the hold that ends it, whether the
+/// fault waits for an answer or for the pager to receive it, and whatever else
+/// the pager held; and nobody who was waiting on that client is given up.
+#[test]
+fn a_pager_that_exits_is_lost_to_its_client_at_once_whatever_it_held() {
+    // One case under Miri, where each is a minute.
+    let cases: &[usize] = if cfg!(miri) { &[24] } else { &[2, 16, 17, 24] };
+    for &fillers in cases {
+        for received in [false, true] {
+            let (mut s, a, _, _, child) = pager_parts(NEVER);
+            s.rig.ok(a.t, call::RECOVER, [CODE, CODE + 32, CODE + 128, 0]);
+            // Another domain's thread, its fault queued at an endpoint that
+            // only the client receives from.
+            let endpoint = s.rig.ok(s.s, call::CREATE, [B, 0, 0, 0])[1];
+            let send = s.rig.ok(s.s, call::DERIVE, [endpoint, rights::SEND, 0, 0])[1];
+            let args = [child, endpoint, 0, rights::RECEIVE, 0, 0, 0, 0];
+            assert_eq!(s.rig.call8(s.s, call::DOMAIN_GIVE, args), Outcome::Reply(OK));
+            s.rig.ok(s.s, call::DELETE, [endpoint, 0, 0, 0]);
+            let other = s.child();
+            let b = s.thread(other);
+            assert_eq!(s.handle(b.cap, send, BADGE), Outcome::Reply(OK));
+            assert_eq!(s.write_fault(b.t, 0x1234), Outcome::Blocked);
+            // Room in the table: none of these is needed again.
+            for slot in [send, child, a.cap, other, b.cap] {
+                s.rig.ok(s.s, call::DELETE, [slot, 0, 0, 0]);
+            }
+            for _ in 0..fillers {
+                s.rig.ok(s.s, call::ALLOCATE, [B, 1, 0, 0]);
+            }
+            assert_eq!(s.write_fault(a.t, CLIENT_ADDRESS), Outcome::Blocked);
+            if received {
+                assert!(matches!(s.receive(), Outcome::Reply(_)));
+            }
+            assert_eq!(s.rig.call(s.s, call::EXIT, [0; 4]), Outcome::Ended);
+            assert_eq!(s.resumed(a.t), Some(CODE + 128), "{fillers} {received}");
+            assert!(s.rig.alive(b.t), "{fillers} {received}");
+            assert!(matches!(s.rig.state(b.t), State::Sending(_)), "{fillers} {received}");
+            s.rig.check();
+        }
+    }
+}

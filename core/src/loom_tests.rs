@@ -1492,10 +1492,13 @@ fn loom_a_call_racing_the_deletion_of_an_endpoint_nobody_receives_from() {
 /// `GONE` exactly once: at once if the endpoint was closed, by the close if it
 /// had queued, and by the death of the reply object if the server had taken
 /// the call. It is never left waiting, and later calls fail at once.
-fn call_against_server_end(server_waits: bool) {
+fn call_against_server_end(server_waits: bool, a_few_a_hold: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(move || {
         let (s, budget, endpoint) = world();
+        if a_few_a_hold {
+            s.global().drop_step = (1, 1);
+        }
         let reply = s.create_unowned(Object::reply());
         let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
@@ -1513,6 +1516,11 @@ fn call_against_server_end(server_waits: bool) {
             spawn_big(move || syscall(&s, c, 0, call::CALL, message(7, NEVER)))
         };
         s.end(srv, format_args!("killed"));
+        // What one hold did not remove, by the thread made for it, while the
+        // call goes on.
+        if a_few_a_hold {
+            assert_eq!(free_endings(&s, 1), 1);
+        }
         let called = caller.join().unwrap();
         s.check_waits();
         let woken = queued(c);
@@ -1536,12 +1544,19 @@ fn call_against_server_end(server_waits: bool) {
 
 #[test]
 fn loom_a_call_racing_the_end_of_a_server_that_waits() {
-    call_against_server_end(true);
+    call_against_server_end(true, false);
 }
 
 #[test]
 fn loom_a_call_racing_the_end_of_a_server_that_does_not() {
-    call_against_server_end(false);
+    call_against_server_end(false, false);
+}
+
+/// The same, with the server's capabilities removed one a hold: the call may
+/// find its endpoint still open in between, and is told `GONE` all the same.
+#[test]
+fn loom_a_call_racing_the_steps_of_a_servers_end() {
+    call_against_server_end(false, true);
 }
 
 /// A caller queued with a deadline, whose deadline comes on one core while
@@ -2261,6 +2276,77 @@ fn loom_the_steps_of_a_domains_end_racing_a_destroy_of_its_budget() {
         assert_eq!((0..crate::scheduler::MAX_THREADS).filter(|&i| s.alive(i)).count(), 1);
         assert_eq!(s.global().objects.left(budget), left, "all of it given back, once");
     });
+}
+
+/// A `DOMAIN_END` in steps, of a child that holds three capabilities, one a
+/// hold: the caller's steps race those of the thread made to free the child,
+/// or a `DESTROY` of its budget. The caller is answered, the domain goes once,
+/// and everything is given back.
+fn strip_against(destroy: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(move || {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let left = s.global().objects.left(budget);
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let child = made(&s, m, call::DOMAIN_CREATE, [sub, 0, 0, 0]);
+        let d = s.domain_of(m);
+        let e = (0..crate::scheduler::MAX_DOMAINS)
+            .find(|&e| e != d && s.global().domains[e].is_some())
+            .expect("the child");
+        for _ in 0..3 {
+            s.give(d, 0, e, rights::SIGNAL);
+        }
+        s.global().drop_step = (1, 1);
+        RUNS.lock().unwrap().clear();
+        // The first hold, and no step yet.
+        CORE.with(|c| c.set(0));
+        let event = Event::Syscall { number: call::DOMAIN_END, args: args([child, 0, 0, 0]) };
+        let After::Work(mut context, _) = s.finish(s.id(m), FakeContext::default(), event, 0) else {
+            panic!("an end in one hold");
+        };
+        let other = {
+            let s = s.clone();
+            spawn_big(move || {
+                if destroy {
+                    let destroyed = syscall(&s, t, 1, call::DESTROY, args([sub, 0, 0, 0]));
+                    assert_eq!(destroyed, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+                } else {
+                    free_endings(&s, 1);
+                }
+            })
+        };
+        loop {
+            match s.finish(s.id(m), context, Event::Work, 0) {
+                After::Work(next, _) => context = next,
+                After::Continue(context) => {
+                    assert_eq!(context.result.expect("answered")[0], status::OK);
+                    break;
+                }
+                _ => panic!("the caller was not answered"),
+            }
+        }
+        other.join().unwrap();
+        // What the other had not got to when the caller was done.
+        free_endings(&s, 0);
+        s.check_waits();
+        assert!(s.global().domains[e].is_none());
+        if destroy {
+            assert_eq!(s.global().objects.left(budget), left, "all of it given back, once");
+        }
+    });
+}
+
+#[test]
+fn loom_the_steps_of_a_domain_end_call_racing_the_domains_own() {
+    strip_against(false);
+}
+
+#[test]
+fn loom_the_steps_of_a_domain_end_call_racing_a_destroy() {
+    strip_against(true);
 }
 
 /// `DOMAIN_END` of a child on one core racing a second call into the child on

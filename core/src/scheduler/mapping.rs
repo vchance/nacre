@@ -67,6 +67,30 @@ pub const UNMAP_PAGES: usize = PAGE / 8;
 /// How many pages one hold of a `MAP` maps at most.
 pub const MAP_PAGES: usize = PAGE / 8;
 
+/// How many capabilities of an ending domain one hold removes, and how many
+/// capabilities derived from them it hands to their parents. A model or a test
+/// that is about the steps makes it less (`Global::drop_step`).
+pub const DROP_STEP: (usize, usize) = (16, 128);
+
+/// What one hold may still do of removing an ending domain's capabilities:
+/// `Global::drop_step`.
+pub(super) struct Drops {
+    capabilities: usize,
+    children: usize,
+    /// Pages of memory objects that removals may still free.
+    pages: usize,
+}
+
+impl Drops {
+    pub(super) fn new((capabilities, children): (usize, usize)) -> Self {
+        Drops {
+            capabilities,
+            children,
+            pages: UNMAP_PAGES,
+        }
+    }
+}
+
 /// What one hold of the lock may still unmap and free: pages, of at most
 /// `UNMAP_BATCH` mappings. A mapping larger than what is left is unmapped
 /// in part (`Record::mapped`) and found again by the next hold; freeing the
@@ -693,6 +717,16 @@ impl<H: Host> Locked<'_, '_, H> {
         if self.tables[d].peek(slot).is_none() {
             return true;
         }
+        if !self.unblock_within(d, slot, allowance) {
+            return false;
+        }
+        self.delete_finish(d, slot);
+        true
+    }
+
+    /// The first part of `delete_within`, of the capability in `slot`, which
+    /// is there: true once nothing stands in the way of removing it.
+    fn unblock_within(&mut self, d: usize, slot: usize, allowance: &mut Allowance) -> bool {
         self.set_deleting(d, slot);
         while let Some(record) = self.blocking(d, slot) {
             if allowance.spent() {
@@ -713,8 +747,149 @@ impl<H: Host> Locked<'_, '_, H> {
             self.close_blocking_pager(d, slot, endpoint);
             allowance.took(0);
         }
+        true
+    }
+
+    /// Whether the capability in `slot` of the ending domain `d` can be
+    /// removed with no step before it: there is one, nothing mapped, attached
+    /// or paged stands in its way, and it is not to a large memory object,
+    /// whose pages are freed by the steps that free the domain.
+    pub(super) fn droppable(&self, d: usize, slot: usize) -> bool {
+        let Some(capability) = self.tables[d].peek(slot) else {
+            return false;
+        };
+        let large = matches!(
+            self.g.objects.get(capability.object),
+            Some(Object::Memory { pages, .. }) if pages.is_large()
+        );
+        !large
+            && self.blocking(d, slot).is_none()
+            && !self.dma_blocks(d, slot)
+            && self.pagers_block(d, slot).is_none()
+    }
+
+    /// `delete_finish` for an ending domain, as far as `drops` lets it: what
+    /// was derived from the capability is first handed to its parent, a number
+    /// at a time, while the capability stays, being deleted. True if it is
+    /// gone.
+    pub(super) fn drop_finish(&mut self, d: usize, slot: usize, drops: &mut Drops) -> bool {
+        if drops.capabilities == 0 {
+            self.domain(d).stripping = true;
+            return false;
+        }
+        let (moved, left) = self.g.tree.shed_children(slot_place(d, slot), drops.children);
+        drops.children -= moved;
+        if left {
+            self.domain(d).stripping = true;
+            return false;
+        }
+        // Memory that goes with its last capability is freed there and then
+        // (a large object is left to the steps): a hold frees `UNMAP_PAGES`
+        // pages of such, or one object more than that.
+        let pages = self.tables[d].peek(slot).map_or(0, |c| {
+            match self.g.objects.get(c.object) {
+                Some(object @ Object::Memory { pages, .. })
+                    if !pages.is_large() && self.g.objects.references(c.object) == 1 =>
+                {
+                    object.page_count()
+                }
+                _ => 0,
+            }
+        });
+        if pages > drops.pages && drops.pages < UNMAP_PAGES {
+            self.domain(d).stripping = true;
+            return false;
+        }
+        drops.pages = drops.pages.saturating_sub(pages);
+        drops.capabilities -= 1;
         self.delete_finish(d, slot);
         true
+    }
+
+    /// `delete_within` for an ending domain, within `drops` too.
+    pub(super) fn drop_within(
+        &mut self,
+        d: usize,
+        slot: usize,
+        allowance: &mut Allowance,
+        drops: &mut Drops,
+    ) -> bool {
+        if self.tables[d].peek(slot).is_none() {
+            return true;
+        }
+        if drops.capabilities == 0 {
+            self.domain(d).stripping = true;
+            return false;
+        }
+        self.unblock_within(d, slot, allowance) && self.drop_finish(d, slot, drops)
+    }
+
+    /// The capability of the ending domain `d` to remove next.
+    pub(super) fn next_to_drop(&self, d: usize) -> Option<usize> {
+        (0..cap::SLOTS).find(|&slot| self.tables[d].peek(slot).is_some())
+    }
+
+    /// Does at once what others are told by the removal of the ending domain
+    /// `d`'s capabilities, which may wait for a later hold: an endpoint that
+    /// only it receives from closes, and a reply object that nobody else can
+    /// use is dropped. A caller queued there is answered `GONE` in the hold that ends
+    /// the domain, and `settle` finds no receiver or holder that is not one.
+    /// At most `cap::SLOTS` of either, and each thread woken once. An endpoint
+    /// that pagers name closes them first, within `allowance`, and stays open
+    /// if that is spent. Every capability is marked as being deleted.
+    pub(super) fn close_ending(&mut self, d: usize, allowance: &mut Allowance) {
+        for slot in 0..cap::SLOTS {
+            let Some(capability) = self.tables[d].peek(slot) else {
+                continue;
+            };
+            match capability.kind {
+                Kind::Endpoint if capability.rights & rights::RECEIVE != 0 => {
+                    while let Some(endpoint) = self.pagers_block(d, slot) {
+                        if allowance.spent() {
+                            break;
+                        }
+                        self.close_blocking_pager(d, slot, endpoint);
+                        allowance.took(0);
+                    }
+                    if self.pagers_block(d, slot).is_none() {
+                        self.note_unreceived(&capability);
+                        // So that its removal does not count it again.
+                        self.tables[d].narrow(slot, rights::RECEIVE);
+                    }
+                }
+                // None that can be used is left, in any table (this domain's
+                // are marked). Dropping it again finds it idle.
+                Kind::Reply if self.g.objects.held(capability.object).0 == 0 => {
+                    self.drop_reply(capability.slot);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Marks every capability of the ending domain `d` as being deleted, so
+    /// that none can be used from now on, closes what they keep open
+    /// (`close_ending`, pagers aside), and removes what of them is
+    /// `droppable`, as far as `drops` lets it.
+    pub(super) fn drop_capabilities(&mut self, d: usize, drops: &mut Drops) {
+        for slot in 0..cap::SLOTS {
+            if self.tables[d].peek(slot).is_some() {
+                self.set_deleting(d, slot);
+            }
+        }
+        self.close_ending(d, &mut Allowance::new((0, 0)));
+        for slot in 0..cap::SLOTS {
+            if self.droppable(d, slot) && !self.drop_finish(d, slot, drops) {
+                return;
+            }
+        }
+    }
+
+    /// Whether domain `d` is ending, one hold could not remove what it was to
+    /// of its capabilities, and some of those are still `droppable`.
+    pub(super) fn unstripped(&self, d: usize) -> bool {
+        self.g.domains[d].as_ref().is_some_and(|domain| domain.ending && domain.stripping)
+            && (0..cap::SLOTS).any(|slot| self.droppable(d, slot))
     }
 
     /// `DELETE` by thread `t` of domain `d`: drops the capability in `slot`.

@@ -448,10 +448,10 @@ pub enum State {
     Stopping(ThreadId),
 }
 
-pub use mapping::{HANDLER_BATCH, MAP_PAGES, UNMAP_BATCH, UNMAP_PAGES};
+pub use mapping::{DROP_STEP, HANDLER_BATCH, MAP_PAGES, UNMAP_BATCH, UNMAP_PAGES};
 #[cfg(any(test, feature = "fake"))]
 pub use mapping::{Mapping, Tie};
-use mapping::{Allowance, Bond, Deletion, Notice};
+use mapping::{Allowance, Bond, Deletion, Drops, Notice};
 
 /// A domain's recovery range (`abi::call::RECOVER`): a data fault of one of
 /// its threads at an instruction in `start..end` goes on at `resume`.
@@ -477,8 +477,12 @@ pub struct DomainState<H: Host> {
     pub records: Pool<H>,
     /// It has been ended, but a thread of it still runs on some core, so its
     /// address space stays until the last of them has stopped (see
-    /// `Locked::end`). Its capabilities are gone and no new thread is made.
+    /// `Locked::end`). Its capabilities are of no use, though some may still
+    /// be in its table, and no new thread is made.
     pub ending: bool,
+    /// Ending, and its capabilities take more than one hold to remove
+    /// (`Global::drop_step`): a `DOMAIN_END` of it waits until they are gone.
+    pub stripping: bool,
     /// A budget whose `DESTROY` is finished once this domain is freed: a
     /// thread of the domain destroyed a budget that pays for it, and ended
     /// with it. Holds a reference. Whoever takes the last step of freeing
@@ -923,6 +927,9 @@ pub struct Global<H: Host> {
     /// before it begins no further mapping: `(UNMAP_BATCH, UNMAP_PAGES)`. A
     /// test or a fuzzer may make it small.
     pub unmap_step: (usize, usize),
+    /// How much one hold removes of an ending domain's capabilities:
+    /// `DROP_STEP`, which a test makes less.
+    pub drop_step: (usize, usize),
     /// How many pages one hold of a `MAP` maps: `MAP_PAGES`, or fewer for a
     /// test.
     pub map_step: usize,
@@ -1147,6 +1154,7 @@ macro_rules! scheduler_body {
                 orphans: false,
                 table_step: TABLE_STEP,
                 unmap_step: (UNMAP_BATCH, UNMAP_PAGES),
+                drop_step: DROP_STEP,
                 map_step: MAP_PAGES,
                 tree_fan: PageTree::<H>::FAN_LOG,
                 queued: None,
@@ -2137,6 +2145,14 @@ impl<H: Host> Scheduler<H> {
     /// The capability in slot `slot` of domain `d`, if there is one.
     pub fn capability_of(&self, d: usize, slot: u64) -> Option<Capability> {
         self.table(d).peek(usize::try_from(slot).ok()?)
+    }
+
+    /// Which slots of domain `d`'s capability table hold a capability that can
+    /// be used, one not being deleted: bit `i` for slot `i`.
+    #[cfg(test)]
+    pub fn usable(&self, d: usize) -> u64 {
+        let table = self.table(d);
+        (0..cap::SLOTS).filter(|&slot| table.get(slot as u64).is_ok()).fold(0, |held, slot| held | 1 << slot)
     }
 
     /// Which slots of domain `d`'s capability table hold nothing, bit `i` for
@@ -3621,6 +3637,7 @@ impl<H: Host> Locked<'_, '_, H> {
             ),
             records: Pool::new(),
             ending: false,
+            stripping: false,
             finish: None,
             owed: None,
             swept: false,
@@ -3694,11 +3711,11 @@ impl<H: Host> Locked<'_, '_, H> {
     ///    thread is ended, and `free_domain_step` does nothing while a thread
     ///    that ran the domain's program is left.
     ///
-    /// The capabilities go at once, in step with this call and before any
-    /// other thread of the domain can make one more call: a call a thread has
-    /// begun on another core finds its table empty. (Its table's lock is held
-    /// by this call now, so such a call either finished before, or finds the
-    /// empty table.)
+    /// The capabilities are of no use from this call on, before any other
+    /// thread of the domain can make one more call: a call a thread has begun
+    /// on another core finds them gone or being deleted. (Its table's lock is
+    /// held by this call now, so such a call either finished before, or finds
+    /// them so.)
     ///
     /// What this hold costs is fixed by the tables of threads and
     /// capabilities; the mappings and page tables, of which there may be any
@@ -3761,28 +3778,15 @@ impl<H: Host> Locked<'_, '_, H> {
         if let Some(handler) = self.g.domains[d].as_mut().and_then(|d| d.handler.take()) {
             self.drop_handler(domain_handler_place(d), handler);
         }
-        // Its capabilities are of no use from here on, and those with nothing
-        // mapped that stands in their way go now. The others are being
-        // deleted, and go in the steps that free the domain
-        // (`free_domain_step`), which remove its mappings first.
+        // Its capabilities are of no use from here on, what only it received
+        // from or could answer through closes now (`close_ending`), and those
+        // with nothing mapped that stands in their way go, `Global::drop_step`
+        // of them. The others are being deleted, and go in the steps that free
+        // the domain (`free_domain_step`), which remove its mappings first.
         // So do those to a large memory object, which this may be the last
         // to hold: its pages are freed by those steps, not by this hold.
-        for slot in 0..cap::SLOTS {
-            if let Some(capability) = self.tables[d].peek(slot) {
-                self.set_deleting(d, slot);
-                let large = matches!(
-                    self.g.objects.get(capability.object),
-                    Some(Object::Memory { pages, .. }) if pages.is_large()
-                );
-                if self.blocking(d, slot).is_none()
-                    && !large
-                    && !self.dma_blocks(d, slot)
-                    && self.pagers_block(d, slot).is_none()
-                {
-                    self.delete_finish(d, slot);
-                }
-            }
-        }
+        let mut drops = Drops::new(self.g.drop_step);
+        self.drop_capabilities(d, &mut drops);
 
         // What still lives is held by a core. Step 3.
         let mut others = false;
@@ -3799,7 +3803,7 @@ impl<H: Host> Locked<'_, '_, H> {
             self.retire_thread(caller);
         }
         if !others && !nothing_runs {
-            self.free_or_undertake(d);
+            self.free_or_undertake(d, &mut drops);
         }
     }
 
@@ -3811,7 +3815,9 @@ impl<H: Host> Locked<'_, '_, H> {
     ///    stack were loaded into) and then its capabilities: at most
     ///    `UNMAP_PAGES` pages unmapped or freed in this step, a mapping or
     ///    memory object larger than what is left of that being taken up
-    ///    again by the next step (`Record::mapped`, `DomainState::owed`);
+    ///    again by the next step (`Record::mapped`, `DomainState::owed`), and
+    ///    at most `Global::drop_step` capabilities removed and children of
+    ///    theirs handed up;
     /// 2. its page tables, `Global::table_step` entries looked at and tables
     ///    freed (`TABLE_STEP`: 2 048 and 128, within three), each given back
     ///    to its budget at once;
@@ -3825,7 +3831,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// held by a core, which may have its tables active, or if a thread made
     /// to free it is held by another core, which then takes the last step
     /// itself: the slot is not free while any thread but the caller names it.
-    fn free_domain_step(&mut self, d: usize) -> Freed {
+    fn free_domain_step(&mut self, d: usize, drops: &mut Drops) -> Freed {
         let s = self.s;
         if self.g.domains[d].is_none() {
             return Freed::Done(None);
@@ -3849,7 +3855,6 @@ impl<H: Host> Locked<'_, '_, H> {
         // freed before the next is begun (`drain`), within the same
         // allowance: one thing is owed at a time.
         let mut allowance = Allowance::new(self.g.unmap_step);
-        let mut slot = 0;
         loop {
             if let Some(owed) = self.domain(d).owed {
                 if !self.drain(owed, &mut allowance) {
@@ -3864,10 +3869,11 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
                 // Out of every core's reach before the memory can be freed.
                 self.unmap_within(record, &mut allowance);
-            } else if slot < cap::SLOTS {
-                let gone = self.delete_within(d, slot, &mut allowance);
-                slot += usize::from(gone);
-                if !gone {
+            } else if let Some(slot) = self.next_to_drop(d) {
+                // Endpoints that pagers kept open at the start, whatever
+                // `drops` has left.
+                self.close_ending(d, &mut allowance);
+                if !self.drop_within(d, slot, &mut allowance, drops) {
                     let queued = self.g.queued.take();
                     self.domain(d).owed = queued;
                     return Freed::More;
@@ -3960,8 +3966,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// takes the first step of freeing it, which is all there is to do for a
     /// domain that held little, and otherwise leaves the rest to a thread
     /// made for it.
-    fn free_or_undertake(&mut self, d: usize) {
-        match self.free_domain_step(d) {
+    fn free_or_undertake(&mut self, d: usize, drops: &mut Drops) {
+        match self.free_domain_step(d, drops) {
             Freed::Done(finish) => {
                 if let Some(root) = finish {
                     self.release(root);
@@ -3977,7 +3983,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// loaded), and no core holds a thread of it.
     fn free_domain_now(&mut self, d: usize) {
         loop {
-            match self.free_domain_step(d) {
+            match self.free_domain_step(d, &mut Drops::new(self.g.drop_step)) {
                 Freed::More => {}
                 Freed::Wait => unreachable!("a core holds a thread of a domain freed in one go"),
                 // The budget goes with everything else, or never had a
@@ -4107,7 +4113,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.retire_thread(t);
         let ending = self.g.domains[d].as_ref().is_some_and(|domain| domain.ending);
         if ending && threads_of(s, d).next().is_none() {
-            self.free_or_undertake(d);
+            self.free_or_undertake(d, &mut Drops::new(self.g.drop_step));
         }
         // The last thread that could answer a fault may be gone.
         self.settle();
@@ -4139,7 +4145,16 @@ impl<H: Host> Locked<'_, '_, H> {
                 // Ending its own domain is `EXIT`.
                 Ok(e) if e == d => break 'call Err(self.exit(t, d, domain::how::EXIT)),
                 Ok(e) => {
+                    let generation = self.g.domain_generation[e];
                     self.end(e, domain::how::ENDED, format_args!("ended by another"));
+                    // What one hold could not remove of its capabilities
+                    // goes before the call is answered, but for what waits
+                    // for a step of freeing the domain.
+                    if self.unstripped(e) && !self.s.thread(t).dying {
+                        self.s.working.fetch_or(1 << t, Relaxed);
+                        self.s.thread(t).work = Some(Work::Strip(End { domain: e, generation }));
+                        break 'call Err(Flow::Working(false));
+                    }
                     DONE
                 }
                 Err(status) => Err(status),

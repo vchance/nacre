@@ -10,7 +10,8 @@
 //! Nothing here knows what a capability is, and nothing is allocated: there are
 //! `N` nodes for `N` locations, so there is always one for a location that has
 //! none. Every operation is constant time but `remove`, which takes time in the
-//! number of the removed node's children, `leaf_below`, in the depth, and
+//! number of the removed node's children, `shed_children`, in the number it
+//! moves, `leaf_below`, in the depth, and
 //! `insert_root`'s and `insert`'s search for a free node, in the words of the
 //! pool.
 //!
@@ -182,6 +183,26 @@ impl<const N: usize, const W: usize> Tree<N, W> {
         assert!(get(&self.of[to]) == NIL, "a location has one capability");
         set(&self.of[to], n);
         set(&self.nodes[usize::from(n)].at, to as u16);
+    }
+
+    /// Makes up to `most` of the children of the node at `at`, which stays,
+    /// its parent's, as `remove` would all of them: how many moved, and
+    /// whether any are left.
+    pub fn shed_children(&mut self, at: usize, most: usize) -> (usize, bool) {
+        let n = get(&self.of[at]);
+        assert!(n != NIL, "a capability sheds its children");
+        let parent = get(&self.nodes[usize::from(n)].parent);
+        let mut moved = 0;
+        while moved < most {
+            let child = get(&self.nodes[usize::from(n)].child);
+            if child == NIL {
+                break;
+            }
+            self.unlink(child);
+            self.link(child, parent);
+            moved += 1;
+        }
+        (moved, get(&self.nodes[usize::from(n)].child) != NIL)
     }
 
     /// Takes the node at `at` out. Its children become its parent's.
