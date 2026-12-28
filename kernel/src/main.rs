@@ -8,6 +8,7 @@ mod bench;
 mod fault;
 mod frames;
 mod irq;
+mod klog;
 mod kmain;
 mod linear;
 mod machine;

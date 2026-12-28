@@ -13,6 +13,9 @@ shell = []
 # only. Not combined with `shell`, `scale`, `block`, `net`, `net-service`,
 # `nvme-report` or `nvme-zero`.
 usb = []
+# Test only: a log ring of 512 bytes, so that boot alone writes over it
+# (`x86-full-log-lost`, `arm-shell-log-lost`).
+log-wrap-test = ["shell"]
 # The `usb` kernel with the boot options as an image, for the tests that end,
 # hang and halt the USB programs (docs/design-usb.md U6; matrix lines
 # `x86-usb-kill`, `-hang`, `-halt`, `-off`). A test kernel only.
@@ -184,6 +187,8 @@ bench = false
 abi = { path = "../abi" }
 nacre-core = { path = "../core" }
 fdt = { path = "../fdt" }
+# The ring of the kernel's own lines, for the shell's `log`.
+nacre-klog = { path = "../klog" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 font = { path = "../font" }

@@ -25,7 +25,8 @@
 //! A queued fault can only be answered if some thread can still receive it: a
 //! thread of a domain that holds `RECEIVE` on the endpoint which is not itself
 //! waiting for a handler, or one that is and whose own fault can still be
-//! answered. `hopeful` computes that from the capability tables; a fault that
+//! answered. `Search::hopeful` computes that from what one sweep of the
+//! capability tables found; a fault that
 //! nobody can answer (a thread that is its own handler, or a ring of faulted
 //! handlers) has no handler. It is checked when a fault is raised and again
 //! whenever something is taken away.
@@ -33,6 +34,59 @@
 use super::*;
 use crate::metrics::RegionFallback;
 use crate::pager;
+
+/// The search as it was before it read the tables once, which every search
+/// of the tests is compared with.
+#[cfg(all(test, not(loom)))]
+#[path = "../tests/fault_search.rs"]
+mod reference;
+
+/// A bit for each domain.
+type Domains = u32;
+const _: () = assert!(MAX_DOMAINS <= Domains::BITS as usize);
+
+/// What a search for answerable faults needs of the tables and the threads,
+/// read once, so that its passes read neither. It holds only while neither
+/// changes: one search, and no further.
+struct Search {
+    /// The faulted threads that wait, in a queue of senders or for a reply.
+    waiting: u64,
+    /// For each of those, the domains that hold what answers its wait.
+    holders: [Domains; MAX_THREADS],
+    /// The domains that hold `RECEIVE` on the endpoint that was asked about.
+    asked: Domains,
+    /// The threads of each domain that are not ending.
+    threads: [u64; MAX_DOMAINS],
+    /// The faulted threads.
+    faulted: u64,
+}
+
+impl Search {
+    /// Whether one of `holders` could answer: it has no thread yet, or one
+    /// that is not waiting for a handler or is among `good`.
+    fn answerable(&self, holders: Domains, good: u64) -> bool {
+        let stuck = self.faulted & !good;
+        self.threads.iter().enumerate().any(|(d, &threads)| {
+            holders & 1 << d != 0 && (threads == 0 || threads & !stuck != 0)
+        })
+    }
+
+    /// The faulted threads whose faults can still be answered, a bit each.
+    fn hopeful(&self) -> u64 {
+        let mut good = 0;
+        loop {
+            let before = good;
+            for t in bits(self.waiting & !good) {
+                if self.answerable(self.holders[t], good) {
+                    good |= 1 << t;
+                }
+            }
+            if good == before {
+                return good;
+            }
+        }
+    }
+}
 
 /// What a fault handler is told: `abi::fault` says what the fields mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -559,13 +613,8 @@ impl<H: Host> Locked<'_, '_, H> {
             // A receiver that waits is one that can answer.
             if endpoint.receiver(&s.threads).is_none() {
                 drop(endpoint);
-                // More hopeful threads only make more answerable, so a yes
-                // with none is final, and the fixpoint is not run.
-                if !self.answerable(handler.slot, Kind::Endpoint, 0) {
-                    let good = self.hopeful();
-                    if !self.answerable(handler.slot, Kind::Endpoint, good) {
-                        return false;
-                    }
+                if !self.could_be_received(handler.slot) {
+                    return false;
                 }
             }
         }
@@ -588,60 +637,98 @@ impl<H: Host> Locked<'_, '_, H> {
         true
     }
 
-    /// The faulted threads whose faults can still be answered, a bit each.
-    fn hopeful(&self) -> u64 {
+    /// Reads, in one sweep of the tables and one of the threads, what a search
+    /// needs: who can answer each fault that waits (`RECEIVE` for an endpoint,
+    /// the reply object itself otherwise), and who can receive on `asked`. A
+    /// capability that is being deleted answers nothing.
+    fn search(&self, asked: Option<Slot>) -> Search {
         let s = self.s;
-        let mut good = 0;
-        loop {
-            let before = good;
-            for t in bits(s.faulted.load(Relaxed) & !good) {
-                let Some(wait) = s.threads.wait(t) else {
-                    continue;
-                };
-                let kind = match wait.on {
-                    Queued::Senders => Kind::Endpoint,
-                    Queued::Reply => Kind::Reply,
+        let mut search = Search {
+            waiting: 0,
+            holders: [0; MAX_THREADS],
+            asked: 0,
+            threads: [0; MAX_DOMAINS],
+            faulted: s.faulted.load(Relaxed),
+        };
+        let mut wanted = [(Kind::Endpoint, 0); MAX_THREADS];
+        for t in bits(search.faulted) {
+            let Some(wait) = s.threads.wait(t) else {
+                continue;
+            };
+            let kind = match wait.on {
+                Queued::Senders => Kind::Endpoint,
+                Queued::Reply => Kind::Reply,
+                _ => continue,
+            };
+            wanted[t] = (kind, wait.slot);
+            search.waiting |= 1 << t;
+        }
+        for (d, table) in self.tables.iter().enumerate() {
+            for (_, c) in table.iter() {
+                match c.kind {
+                    Kind::Endpoint if c.rights & rights::RECEIVE != 0 => {
+                        if asked == Some(c.slot) {
+                            search.asked |= 1 << d;
+                        }
+                    }
+                    Kind::Reply => {}
                     _ => continue,
-                };
-                if self.answerable(wait.slot, kind, good) {
-                    good |= 1 << t;
                 }
-            }
-            if good == before {
-                return good;
+                for t in bits(search.waiting) {
+                    if wanted[t] == (c.kind, c.slot) {
+                        search.holders[t] |= 1 << d;
+                    }
+                }
             }
         }
+        for t in 0..MAX_THREADS {
+            let thread = s.thread(t);
+            if thread.alive && !thread.dying {
+                search.threads[thread.domain] |= 1 << t;
+            }
+        }
+        #[cfg(all(test, not(loom)))]
+        self.check_search(&search, asked);
+        search
     }
 
-    /// Whether some domain holds what it takes to answer through the object of
-    /// `kind` in `slot` (`RECEIVE` for an endpoint, the reply object itself
-    /// otherwise) and could do it: it has no thread yet, or one that is not
-    /// waiting for a handler or is among `good`.
-    fn answerable(&self, slot: Slot, kind: Kind, good: u64) -> bool {
-        let needed = if kind == Kind::Endpoint {
-            rights::RECEIVE
-        } else {
-            0
+    /// Whether anything could ever receive on the endpoint in `slot`.
+    ///
+    /// Never inlined, as `lost_fault`: the search's masks are then on the
+    /// stack only while it runs, not under what `settle` and `deliver` call.
+    #[inline(never)]
+    fn could_be_received(&self, slot: Slot) -> bool {
+        let search = self.search(Some(slot));
+        // More hopeful threads only make more answerable, so a yes with none
+        // is final, and the fixpoint is not run.
+        search.answerable(search.asked, 0) || search.answerable(search.asked, search.hopeful())
+    }
+
+    /// The first thread whose queued fault nothing can answer any more.
+    #[inline(never)]
+    fn lost_fault(&self) -> Option<usize> {
+        let s = self.s;
+        let queued = |t: usize| {
+            !s.thread(t).dying
+                && s.threads.wait(t).is_some_and(|wait| wait.on == Queued::Senders)
         };
-        (0..MAX_DOMAINS).any(|d| {
-            let holds = self.tables[d]
-                .iter()
-                .any(|(_, c)| c.kind == kind && c.slot == slot && c.rights & needed == needed);
-            if !holds {
-                return false;
-            }
-            let mut threads = 0;
-            for t in threads_of(self.s, d) {
-                if self.s.thread(t).dying {
-                    continue;
-                }
-                threads += 1;
-                if self.s.faulted.load(Relaxed) & !good & 1 << t == 0 {
-                    return true;
-                }
-            }
-            threads == 0
-        })
+        // `settle` ends nearly every call that is not plain IPC: with no fault
+        // queued, no table is read.
+        if !bits(s.faulted.load(Relaxed)).any(queued) {
+            return None;
+        }
+        // Read again for each search: what was done for the last thread that
+        // was lost may have ended a domain and emptied its table.
+        let search = self.search(None);
+        // As in `could_be_received`: the fixpoint only if some queued fault is
+        // not answerable without it.
+        let doubtful = bits(search.faulted)
+            .any(|t| queued(t) && !search.answerable(search.holders[t], 0));
+        if !doubtful {
+            return None;
+        }
+        let good = search.hopeful();
+        bits(search.faulted & !good).find(|&t| queued(t))
     }
 
     /// Does what is pending about faults, and finds the queued faults that
@@ -688,22 +775,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
                 continue;
             }
-            // As in `deliver`: the fixpoint only if some queued fault is
-            // not answerable without it.
-            let queued = |t: usize| {
-                if s.thread(t).dying {
-                    return None;
-                }
-                s.threads.wait(t).filter(|wait| wait.on == Queued::Senders)
-            };
-            let doubtful = bits(s.faulted.load(Relaxed)).any(|t| {
-                queued(t).is_some_and(|wait| !self.answerable(wait.slot, Kind::Endpoint, 0))
-            });
-            if !doubtful {
-                return;
-            }
-            let good = self.hopeful();
-            let lost = bits(s.faulted.load(Relaxed) & !good).find(|&t| queued(t).is_some());
+            let lost = self.lost_fault();
+            #[cfg(all(test, not(loom)))]
+            self.check_lost(lost);
             let Some(t) = lost else {
                 return;
             };

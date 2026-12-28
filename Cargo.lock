@@ -278,6 +278,7 @@ dependencies = [
  "font",
  "iommu",
  "nacre-core",
+ "nacre-klog",
  "pci",
 ]
 
@@ -397,6 +398,13 @@ name = "nacre-igb"
 version = "0.1.0"
 dependencies = [
  "nacre-virtio",
+]
+
+[[package]]
+name = "nacre-klog"
+version = "0.1.0"
+dependencies = [
+ "loom",
 ]
 
 [[package]]
@@ -879,6 +887,7 @@ dependencies = [
  "nacre-fs",
  "nacre-gpt",
  "nacre-igb",
+ "nacre-klog",
  "nacre-net",
  "nacre-nvme",
  "nacre-report",
