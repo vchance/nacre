@@ -115,11 +115,25 @@ impl Random {
         from[(self.next() % from.len() as u64) as usize]
     }
 
+    /// A place of a table. Nearly always one of the 32 where something is
+    /// likely to be: the lowest and the highest 16, and its budget's.
+    fn place(&mut self) -> u64 {
+        if self.next() % 16 == 0 {
+            return self.next() % PLACES;
+        }
+        match self.next() % 32 {
+            low @ 0..16 => low,
+            16 => BUDGET,
+            high => PLACES - 32 + high,
+        }
+    }
+
     fn argument(&mut self) -> u64 {
         match self.next() % 4 {
             0 => self.pick(&AWKWARD),
             // A slot, or a small count.
-            1 => self.next() % (PLACES + 8),
+            1 if self.next() % 8 == 0 => PLACES + self.next() % 8,
+            1 => self.place(),
             // Somewhere in program memory, page aligned.
             2 => USER_BASE + (self.next() % (1 << 39) & !0xfff),
             _ => self.next(),
@@ -158,7 +172,7 @@ fn aim(random: &mut Random, number: u64, kid: Option<u64>, args: &mut [u64; 8]) 
         && random.next() % 4 != 0
     {
         args[0] = kid;
-        let endpoint = random.next() % PLACES;
+        let endpoint = random.place();
         args[1] = random.pick(&[endpoint, abi::NO_SLOT]);
         args[2] = random.next() % 3;
     }
@@ -184,13 +198,13 @@ fn aim(random: &mut Random, number: u64, kid: Option<u64>, args: &mut [u64; 8]) 
         }
         DOMAIN_GIVE => {
             args[0] = kid;
-            args[1] = random.next() % PLACES;
-            args[2] = random.next() % (PLACES + 1);
+            args[1] = random.place();
+            args[2] = random.place();
             args[4] = random.next() % 3;
         }
         MAP_INTO => {
             args[0] = kid;
-            args[1] = random.next() % PLACES;
+            args[1] = random.place();
             args[2] = USER_BASE + (random.next() % 64) * 4096;
             args[3] = random.pick(&[
                 abi::access::READ_ONLY,
@@ -210,6 +224,12 @@ fn aim(random: &mut Random, number: u64, kid: Option<u64>, args: &mut [u64; 8]) 
 fn main(seed: usize) {
     println!("fuzzer: making {CALLS} system calls with random arguments");
     let mut random = Random(seed as u64 | 1);
+    // It keeps to 32 places, the lowest 16 and the highest: the library hands
+    // out no others. Spread over the whole table, what it holds would be named
+    // too seldom, and more of it would use up its budget.
+    for slot in 16..PLACES - 16 {
+        user::slots::reserve(slot);
+    }
     let mut answered = [0u32; 8];
     // Slots holding endpoints and notifications it made itself. Nobody else
     // can send, receive or signal on them, so sending, receiving or waiting
@@ -242,7 +262,7 @@ fn main(seed: usize) {
             0 => {}
             // Its budget, so memory and budget calls get past the first check.
             1 => args[0] = BUDGET,
-            _ => args[0] = random.next() % PLACES,
+            _ => args[0] = random.place(),
         }
         // Keep its budget, which the check at the end needs; deleting anything
         // else, and revoking, is fair game.
