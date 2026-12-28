@@ -231,6 +231,17 @@ pub mod shell {
     pub const NOTE_NOT_OPENED: u64 = 2;
     pub const NOTE_CUT: u64 = 3;
     pub const NOTE_UNKNOWN: u64 = 4;
+    /// The shell may ask the root task to finish the files (`off`): the
+    /// capability that signals it, and the notification it answers on
+    /// (`nacre_supervise::off`). It may do nothing else with either.
+    pub const WITH_OFF: u64 = 1 << 10;
+    pub const OFF_ASK: u64 = 32;
+    pub const OFF_ANSWER: u64 = 33;
+    const _: () = assert!(OFF_ASK as usize > abi::boot::IMAGE_SLOTS + abi::boot::MAX_IMAGES);
+    const _: () = assert!(NOTE_MASK << NOTE_SHIFT < WITH_OFF);
+    /// There are no files although there is a disk, whose driver ran and did
+    /// not confirm that it is ready for the power to go.
+    pub const DISK_IN_DOUBT: u64 = 1 << 11;
     /// Where a program the shell runs finds the console it was lent.
     pub const LENT_CONSOLE: u64 = 0;
 }

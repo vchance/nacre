@@ -107,7 +107,8 @@ missing.
 | Plug in a USB keyboard | it types nothing, and a kernel line under the rule names its port: `port N: a keyboard or adapter on a port that is not named ... (usb-keyboard=N ...)` |
 | Put `usb-keyboard=N` in `NACRE.CFG`, start again, keyboard in the same port | `root: usb: port N: the keyboard types`, and it types |
 | `network` | `there is no network` (see below) |
-| Hold the power button | off. Nothing was written, so nothing is lost |
+| `off` | `safe to power off`. With `files: none`, `there are no files to finish` before it; with files, `nothing was written to the drive; it is not told`. Files are off until the next start |
+| Hold the power button | off: Nacre does not switch the PC off. Nothing was written, so nothing is lost |
 
 **The drive.** Where it has no Nacre partition, as with Windows on it, the kernel
 resets and identifies the drive and reads its partition table, and no file of

@@ -18,6 +18,7 @@ use core::cell::Cell;
 use abi::boot::CONTROL_SLOT;
 use nacre_blk::{answer, driver, info_flag, op};
 use nacre_supervise::netkill::Rewire;
+use nacre_supervise::off::{Asked, Disk, Report};
 use nacre_supervise::{Action, FILES_MAX_INSTANCE, Latch, Pending, Spec, Supervisor, kills};
 use user::boot::Boot;
 use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT};
@@ -27,7 +28,7 @@ use user::{
     revoke, wait_until,
 };
 
-use super::{FILES_GRANT, FILES_PAGES, PAGES, VIRTIO_PATIENCE, give, sleep_until, start, start_on_kept, start_shell, Terminal};
+use super::{FILES_GRANT, FILES_PAGES, PAGES, SHELL_GRANT, VIRTIO_PATIENCE, give, sleep_until, start, start_on_kept, start_shell, Terminal};
 
 /// What wakes the supervisor: bits of one notification.
 mod ev {
@@ -49,6 +50,46 @@ mod ev {
     /// driver to be ended.
     #[cfg(feature = "usb-crash-test")]
     pub const END_DRIVER: u64 = 128;
+    /// The shell asks for the files to be finished, before the power goes.
+    pub const OFF: u64 = 256;
+}
+
+/// What the shell's capability to ask is badged with.
+pub const ASK_OFF: u64 = ev::OFF;
+
+/// What `start_shell` gives the shell for `off`: the notification it may
+/// signal [`ASK_OFF`] on, and the one that is answered on.
+#[derive(Clone, Copy)]
+pub struct Off {
+    pub ask: u64,
+    pub answer: u64,
+}
+
+/// How long the file service may take to finish: a checkpoint is a few calls to the
+/// driver, each of which may be slow (`docs/storage-waits.md`).
+const FINISH_PATIENCE: u64 = 3 * nacre_blk::DRIVER_CALL_WAIT_NS;
+/// How long one of the questions it is asked with waits: between two, it is
+/// seen whether the service or its driver has ended, which would answer none.
+const FINISH_ONE: u64 = 5_000_000_000;
+
+/// Test build only: where the driver ends in an `off` (`nacre_supervise::off::Fault`).
+#[cfg(feature = "usb-crash-test")]
+static OFF_FAULT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "usb-crash-test")]
+pub fn set_off_fault(options: &[u8]) {
+    let fault = nacre_supervise::off::Fault::parse(options).map_or(0, |fault| fault as u8);
+    OFF_FAULT.store(fault, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ends the driver and waits for its end, if the test names this place.
+#[cfg(feature = "usb-crash-test")]
+fn end_driver_at(st: &State<'_>, place: nacre_supervise::off::Fault) {
+    if OFF_FAULT.load(core::sync::atomic::Ordering::Relaxed) == place as u8 && let Some(running) = &st.driver {
+        let _ = domain_end(running.domain);
+        wait_end(running.domain);
+        println!("root: ended the storage driver in an off, as the test asks");
+    }
 }
 
 /// How long the root waits for a traced driver to be in the middle of a request
@@ -338,14 +379,19 @@ fn reap_files_instance(dead: FilesInstance, driver_ep: Option<u64>, pending: &mu
     }
 }
 
-/// Ends an instance that may be running, waits (bounded) for the end, and
-/// reaps it. For the paths that give up.
-fn end_and_reap(instance: FilesInstance, driver_ep: Option<u64>, pending: &mut Pending) {
-    let _ = domain_end(instance.domain);
+/// Waits for the end of a domain, ten seconds at most.
+fn wait_end(domain: u64) {
     let until = clock().saturating_add(10_000_000_000);
-    while domain_info(instance.domain).is_ok_and(|info| info.state != abi::domain::state::ENDED) && clock() < until {
+    while domain_info(domain).is_ok_and(|info| info.state != abi::domain::state::ENDED) && clock() < until {
         sleep_until(clock().saturating_add(1_000_000));
     }
+}
+
+/// Ends an instance that may be running, waits (bounded) for the end, and
+/// reaps it. For the paths that give up, and for `off`.
+fn end_and_reap(instance: FilesInstance, driver_ep: Option<u64>, pending: &mut Pending) {
+    let _ = domain_end(instance.domain);
+    wait_end(instance.domain);
     reap_files_instance(instance, driver_ep, pending);
 }
 
@@ -578,8 +624,12 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
     // The shell, where there is a terminal for it (`docs/design-shell-files.md`),
     // is the client that never ends.
     let shell = terminal.take();
+    let answers = match shell {
+        Some(_) => Some(create_notification(BUDGET).map_err(|_| "could not make a notification")?),
+        None => None,
+    };
     let client = match shell {
-        Some(terminal) => start_shell(boot, terminal, Some(grants))?,
+        Some(terminal) => start_shell(boot, terminal, Some(grants), answers.map(|answer| Off { ask: events, answer }))?,
         None => start(boot, "files", argument, caps, PAGES).ok_or("the second reader did not start")?,
     };
     st.client = Some(client);
@@ -640,6 +690,10 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
             let _ = domain_end(running.domain);
             println!("root: ended the storage driver, as the test asks");
         }
+        #[cfg(feature = "usb-crash-test")]
+        if bits & ev::OFF != 0 {
+            end_driver_at(st, nacre_supervise::off::Fault::Restart);
+        }
         let driver_dead = st.driver.as_ref().is_some_and(|d| ended(d.domain));
         let files_dead = st.files.as_ref().is_some_and(|f| ended(f.domain));
         if driver_dead {
@@ -655,9 +709,26 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
         if driver_dead || files_dead {
             println!("root: {} slots are free after the restart", user::slots::free());
         }
+        // After what had ended before was started again: what the file service
+        // had taken is finished on the new driver. Nothing is started from here on.
+        if bits & ev::OFF != 0 && let Some(answers) = answers {
+            let report = finish_all(st, grants);
+            println!("root: off: {}; {}", report.lines()[0], report.lines()[1]);
+            // The bits go with a badge of their own.
+            match derive(answers, SIGNAL, report.bits()) {
+                Ok(answer) => {
+                    let _ = user::signal(answer);
+                    let _ = delete(answer);
+                }
+                Err(error) => println!("root: WRONG, off could not be answered: {error:?}"),
+            }
+        }
         if bits & ev::CLIENT_ENDED != 0 {
             break;
         }
+    }
+    if let Some(answers) = answers {
+        let _ = delete(answers);
     }
     if restarts != 0 {
         println!("root: the file service was restarted {restarts} times");
@@ -749,6 +820,79 @@ fn files_died(st: &mut State<'_>, policy: &mut Supervisor<2>, restarts: &mut u32
     let action = policy.died(1, clock())[1];
     restart_files(st, policy, action, Cause::Own(how), restarts, given_up);
     true
+}
+
+/// `off`: the file service finishes and is ended, then the driver makes the
+/// disk ready for the power to go and is ended. Both are out of `st` when this
+/// returns, whatever became of them, so that their ends are nobody's death and
+/// nothing is started again; and asked again there is nothing left to do.
+fn finish_all(st: &mut State<'_>, grants: u64) -> Report {
+    #[cfg(feature = "usb-crash-test")]
+    end_driver_at(st, nacre_supervise::off::Fault::Files);
+    let finished = finish_files(st, grants);
+    let alive = st.driver.as_ref().is_some_and(|d| !ended(d.domain));
+    if let Some(running) = st.files.take() {
+        end_and_reap(running, alive.then_some(st.driver_ep), &mut st.pending);
+    }
+    close_files(st);
+    #[cfg(feature = "usb-crash-test")]
+    end_driver_at(st, nacre_supervise::off::Fault::Shutdown);
+    let asked = match &st.driver {
+        Some(driver) if !ended(driver.domain) => ask_shutdown(st.driver_ep),
+        _ => Asked::Failed,
+    };
+    if let Some(running) = st.driver.take() {
+        // One that shut its drive down ends by itself.
+        if asked != Asked::Done {
+            let _ = domain_end(running.domain);
+        }
+        wait_end(running.domain);
+        if !ended(running.domain) {
+            let _ = domain_end(running.domain);
+            wait_end(running.domain);
+        }
+        reap_driver(running, st.function);
+    }
+    Report { finished, disk: Disk::after(asked, st.nvme, cfg!(feature = "nvme-write")) }
+}
+
+/// Whether the file service made all it had accepted durable. Its one client
+/// that can change anything, the shell, sends nothing more.
+fn finish_files(st: &State<'_>, grants: u64) -> bool {
+    let (Some(files), Some(driver)) = (&st.files, &st.driver) else { return false };
+    let Ok(grant) = derive(grants, SEND | GRANT, SHELL_GRANT) else { return false };
+    let give_up = clock().saturating_add(FINISH_PATIENCE);
+    let finished = loop {
+        // Without its driver the service waits for a new one, and there will be none.
+        if ended(files.domain) || ended(driver.domain) || clock() >= give_up {
+            break false;
+        }
+        match user::files::finish(grant, clock().saturating_add(FINISH_ONE)) {
+            Ok(()) => break true,
+            Err(user::files::Error::Call(user::Error::TimedOut)) => {}
+            // It is without its driver, or has no session free yet.
+            Err(user::files::Error::Status(nacre_files::proto::status::FULL)) => sleep_until(clock().saturating_add(100_000_000)),
+            Err(error) => {
+                println!("root: off: the file service did not finish: {error:?}");
+                break false;
+            }
+        }
+    };
+    let _ = delete(grant);
+    finished
+}
+
+/// Asks the driver to make the disk ready for the power to go. The badge that
+/// may is this task's alone.
+fn ask_shutdown(driver_ep: u64) -> Asked {
+    let Ok(sender) = derive(driver_ep, SEND, nacre_blk::SHUTDOWN_BADGE) else { return Asked::Failed };
+    let answer = call(sender, &Message::new(op::SHUTDOWN, [0; 4]), 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS));
+    let _ = delete(sender);
+    match answer {
+        Ok(a) if a.label == answer::OK => Asked::Done,
+        Ok(a) if a.label == answer::UNSUPPORTED => Asked::Unsupported,
+        _ => Asked::Failed,
+    }
 }
 
 fn drop_probe(probe: &mut Option<u64>) {

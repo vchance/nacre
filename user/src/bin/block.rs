@@ -339,7 +339,7 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         let _ = user::signal(SERVING);
     }
     let logical = info.logical;
-    let mut device = Virtio { lane, requests, logical };
+    let mut device = Virtio { lane, requests, logical, flushes: info.flush };
     let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
     serve(&mut device, CLIENTS, buffers, info, Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None })
 }
@@ -349,6 +349,8 @@ struct Virtio {
     lane: Bar,
     requests: Requests,
     logical: u32,
+    /// The disk takes a flush.
+    flushes: bool,
 }
 
 impl Virtio {
@@ -428,6 +430,20 @@ impl Device for Virtio {
             end_stuck();
         }
         self.one(Some(FLUSH))
+    }
+
+    /// There is no shutdown to tell the disk of: it is flushed, and says that
+    /// there is no more to do. A disk with no cache to flush has nothing even of that.
+    fn shutdown(&mut self) -> Outcome {
+        if !self.flushes {
+            return Outcome::Unsupported;
+        }
+        match self.flush() {
+            Outcome::Ok => Outcome::Unsupported,
+            // It said that it has a flush: this is a failure, not "no more to do".
+            Outcome::Unsupported => Outcome::Medium,
+            failed => failed,
+        }
     }
 }
 

@@ -338,6 +338,34 @@ impl Drop for VersionMapping<'_> {
     }
 }
 
+/// Has the service behind `grant` make everything it has accepted durable,
+/// through a session of its own that needs none of its memory mapped. Gives up
+/// at `until`; asking again is then safe. A pool that takes no writes has nothing
+/// to make durable.
+pub fn finish(grant: u64, until: u64) -> Result<(), Error> {
+    let alive = token().and_then(|token| derive(token, SEND, 0)).map_err(Error::Call)?;
+    let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
+    let answer = call(grant, &asked, 2, until).map_err(|error| {
+        // It may not have been sent, and is then still here.
+        let _ = delete(alive);
+        Error::Call(error)
+    })?;
+    if answer.label != status::OK {
+        return Err(Error::Status(answer.label));
+    }
+    let [endpoint, memory, ..] = answer.slots.map(u64::from);
+    let done = call(endpoint, &Message::new(op::SYNC, [0; 4]), 0, until);
+    if done.is_ok() {
+        let _ = call(endpoint, &Message::new(op::CLOSE, [0; 4]), 0, until);
+    }
+    let _ = delete(memory);
+    let _ = delete(endpoint);
+    match done.map_err(Error::Call)?.label {
+        status::OK | status::READ_ONLY => Ok(()),
+        other => Err(Error::Status(other)),
+    }
+}
+
 impl Session {
     /// Map a snapshot in the unused part of this session's address span.
     pub fn version_mapping(&mut self, file: u64, offset: u64, length: usize) -> Result<VersionMapping<'_>, Error> {

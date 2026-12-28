@@ -11,15 +11,18 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::shell::{EndError, Failure as Refusal, FileCommand, NetCommand, RunError, Shell, System};
+use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
-use user::link::shell::{CONSOLE, FILES, LENT_CONSOLE, NETWORK, WITH_FILES, WITH_NETWORK, WITH_STICK, WITH_USB};
+use user::link::shell::{
+    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_USB,
+};
 use user::rights::{GRANT, SEND, SPEND};
 use user::spawn::{Failure, Give, Program, spawn_then};
 use user::terminal::{Client, Input, LENT};
 use user::{
     BUDGET, Error, Fault, NEVER, allocate, clock, create_endpoint, create_notification,
     create_reply, delete, derive, destroy, domain_info, end_faulted_program, fault_handler, map,
-    println, receive, reply, revoke, split, thread_create, thread_start, wait_until,
+    println, receive, reply, revoke, signal, split, thread_create, thread_start, wait_until,
 };
 
 #[path = "shell/storage.rs"]
@@ -40,6 +43,8 @@ const RUNNING_WITH_USB: usize = 2;
 /// How often the shell looks whether its foreground program has ended: there
 /// is no way to wait for that and for the attention key at once.
 const LOOK_NS: u64 = 20_000_000;
+/// What a command on files is answered once `off` was typed.
+const FILES_OFF: &str = "files are off until the next start";
 /// How long after a take-back the shell waits to say whether the program ended.
 const SETTLE_NS: u64 = 100_000_000;
 
@@ -157,6 +162,8 @@ struct Jobs {
     taken_back: u64,
     /// Whether `FILES` holds a grant.
     files: bool,
+    /// Where `off` is.
+    off: State,
     /// What the shell was started with.
     argument: u64,
     /// Whether `NETWORK` holds one.
@@ -241,6 +248,55 @@ impl Jobs {
         let _ = self.console.reset();
         let _ = wait_until(self.interrupt, 0, 0);
         done
+    }
+
+    /// Whether a command on files may be begun.
+    fn files_there(&self) -> Result<(), Refusal> {
+        if self.off.files_off() {
+            Err(Refusal::Said(FILES_OFF))
+        } else if !self.files {
+            Err(Refusal::Said("there is no file system"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Waits for the root task's answer to `off`. Ctrl-C ends the wait alone:
+    /// what was asked goes on.
+    fn off_answer(&mut self) -> Result<Report, Refusal> {
+        writeln!(self, "finishing the files; no more are changed until the next start")?;
+        let interrupt = self.interrupt;
+        let report = self.attended(|_| {
+            loop {
+                match wait_until(OFF_ANSWER, 0, clock() + LOOK_NS) {
+                    Ok(bits) => {
+                        if let Some(report) = Report::of(bits) {
+                            return Ok(report);
+                        }
+                    }
+                    Err(Error::TimedOut) => {}
+                    Err(_) => return Err(Refusal::Said("nobody can say whether it is safe to power off")),
+                }
+                if wait_until(interrupt, 0, 0).is_ok() {
+                    return Err(Refusal::Said("still finishing, NOT safe to power off yet; type off to wait again"));
+                }
+            }
+        })?;
+        self.off = State::Answered(report);
+        Ok(report)
+    }
+
+    /// Says what the root task answered.
+    fn say_off(&mut self, report: Report) -> Result<(), Refusal> {
+        for line in report.lines() {
+            writeln!(self, "{line}")?;
+        }
+        if report.safe() {
+            writeln!(self, "safe to power off")?;
+            return Ok(());
+        }
+        writeln!(self, "what a command said it wrote, copied, fetched or removed was on the disk by then, and is safe")?;
+        Err(Refusal::Said("the end was NOT confirmed"))
     }
 
     /// Takes back what was lent, if anything is, and returns the console to
@@ -358,8 +414,35 @@ impl System for Jobs {
 
     // Said again, for whoever has scrolled it away.
     fn after_help(&mut self) -> fmt::Result {
+        if self.off.files_off() {
+            return writeln!(self, "{FILES_OFF}");
+        }
         let argument = self.argument;
         say_files(self, argument)
+    }
+
+    fn off(&mut self) -> Result<(), Refusal> {
+        if self.argument & WITH_OFF == 0 {
+            writeln!(self, "there are no files to finish")?;
+            if self.argument & DISK_IN_DOUBT != 0 {
+                return Err(Refusal::Said("the disk did NOT confirm that it is ready for the power to go"));
+            }
+            writeln!(self, "safe to power off")?;
+            return Ok(());
+        }
+        let report = match self.off.step() {
+            Step::Ask => {
+                signal(OFF_ASK).map_err(|_| Refusal::Said("the files cannot be finished: nobody can be asked"))?;
+                self.off = State::Asked;
+                self.off_answer()?
+            }
+            Step::Wait => self.off_answer()?,
+            Step::Again(report) => {
+                writeln!(self, "{FILES_OFF}")?;
+                report
+            }
+        };
+        self.say_off(report)
     }
 
     fn program(&self, index: usize) -> Option<&str> {
@@ -460,9 +543,7 @@ impl System for Jobs {
     }
 
     fn file(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
-        if !self.files {
-            return Err(Refusal::Said("there is no file system"));
-        }
+        self.files_there()?;
         let interrupt = self.interrupt;
         self.attended(|shell| storage::run(command, FILES, interrupt, shell))
     }
@@ -483,9 +564,7 @@ impl System for Jobs {
         if !self.stick {
             return Err(Refusal::Said("there is no USB"));
         }
-        if !self.files {
-            return Err(Refusal::Said("there is no file system"));
-        }
+        self.files_there()?;
         let interrupt = self.interrupt;
         self.attended(|shell| stick::copy(from, to, STICK, FILES, interrupt, shell))
     }
@@ -497,6 +576,9 @@ impl System for Jobs {
     fn net(&mut self, command: NetCommand<'_>) -> Result<(), Refusal> {
         if !self.network {
             return Err(Refusal::Said("there is no network"));
+        }
+        if matches!(command, NetCommand::Fetch(..)) && self.off.files_off() {
+            return Err(Refusal::Said(FILES_OFF));
         }
         let (files, interrupt) = (self.files.then_some(FILES), self.interrupt);
         self.attended(|shell| network::run(command, NETWORK, files, interrupt, shell))
@@ -537,7 +619,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
@@ -566,6 +648,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         taken_back: 0,
         argument,
         files: argument & WITH_FILES != 0,
+        off: State::On,
         network: argument & WITH_NETWORK != 0,
         stick: argument & WITH_STICK != 0,
         log: None,

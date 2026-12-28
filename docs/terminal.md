@@ -243,6 +243,45 @@ agreed.
 **Not built.** Bulk rings, the size change, more than one console. `size`
 answers the screen's size, or 0 by 0 where there is only a serial port.
 
+### Before the power goes (`off`)
+
+`off` finishes the files for good and says whether the power may go. Nacre does
+not switch the machine off. The shell stays, for what needs no files.
+
+1. The shell takes no command on files from here on, whatever comes of the rest:
+   `files`, `show`, `write`, `remove`, `copy` and `fetch` say `files are off until
+   the next start`. A command that runs has the terminal, so an `off` typed behind
+   a `copy` waits until all of it is there; Ctrl-C gives the copy up instead (the
+   old file is whole), and then `off` can be typed.
+2. It signals the root task's supervisor of the storage, and waits. That is all it
+   can do: it holds a capability that sets one bit, and one to wait on for the
+   answer (`user/src/link.rs`, `OFF_ASK` and `OFF_ANSWER`), and nothing of the driver.
+3. The supervisor first starts again what had ended before, as ever. Then it has
+   the file service make durable all it had accepted (`SYNC`, on a session of its
+   own), and ends it.
+4. It sends the driver `SHUTDOWN`, on the badge that only it can make, and ends the
+   driver. Nothing is started again after that, also if one of the two ended in the
+   middle of it: `off` then says what was not confirmed.
+
+| The disk | What is done | The shell says |
+|---|---|---|
+| virtio-blk | a flush: it knows no shutdown | `the disk is flushed` |
+| NVMe, a build that writes | Flush, then the shutdown notification, until the drive says it is done | `the drive is flushed and shut down` |
+| NVMe, plain `full` | nothing: it cannot write | `nothing was written to the drive; it is not told` |
+| none, one with no files, `nvme=off` | nothing | `there are no files to finish` |
+
+**`safe to power off`** is said only when the file service and the disk both
+confirmed. Else the shell says which did not. What a command had said it wrote,
+copied, fetched or removed is on the disk all the same: each says so only after a
+flush. Where there are no files and a virtio disk, or a drive that this build
+could write and that did not take the shutdown, that is said too, and not that it is
+safe.
+
+Ctrl-C ends the wait and not the work; `off` then waits again. Typed again after
+the answer, it says the answer again. The wait is long only where the driver was
+being restarted. What the answers come to is `nacre_supervise::off`, tested on the
+host.
+
 ### The kernel's log (`log`)
 
 The kernel's lines scroll away, on a PC's screen out of a strip of five. So a

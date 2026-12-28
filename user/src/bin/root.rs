@@ -879,8 +879,9 @@ const SHELL_GRANT: u64 = 0x2_0000 | 0b111_1011;
 
 /// Starts the shell on the console's endpoint and gives it the images, in the
 /// slots the boot information names, and with `files` a grant of the file
-/// service (`docs/design-shell-files.md`): its domain.
-fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u64, &'static str> {
+/// service (`docs/design-shell-files.md`): its domain. With `off`, the way to
+/// ask the storage supervisor to finish the files, and to hear its answer.
+fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<supervise_storage::Off>) -> Result<u64, &'static str> {
     // The information, the console and the images.
     let mut capabilities = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); abi::SLOTS - 1];
     capabilities[1] = give(terminal.console, user::link::shell::CONSOLE, SEND | GRANT, 0);
@@ -890,6 +891,12 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
         capabilities[count] = give(grants, user::link::shell::FILES, SEND | GRANT, SHELL_GRANT);
         argument |= user::link::shell::WITH_FILES;
         count += 1;
+    }
+    if let Some(off) = off {
+        capabilities[count] = give(off.ask, user::link::shell::OFF_ASK, SIGNAL, supervise_storage::ASK_OFF);
+        capabilities[count + 1] = give(off.answer, user::link::shell::OFF_ANSWER, WAIT, 0);
+        argument |= user::link::shell::WITH_OFF;
+        count += 2;
     }
     if let Some(network) = terminal.network {
         capabilities[count] = give(network, user::link::shell::NETWORK, SEND | GRANT, 0);
@@ -1207,6 +1214,8 @@ fn choose_disk_driver(boot: &Boot) -> Result<(), &'static str> {
 /// service on it and the shell as its client, for as long as the shell runs. A
 /// disk that cannot be used leaves a shell without files.
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
+    #[cfg(feature = "usb-crash-test")]
+    supervise_storage::set_off_fault(boot.image("options"));
     // Before the console starts: that is when this program's slots are fewest.
     choose_disk_driver(boot)?;
     let adapter = adapter_port(boot);
@@ -1286,7 +1295,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     }
     if let Some(terminal) = terminal.take() {
         println!("root: no file system; the shell starts without one");
-        start_shell(boot, terminal, None)?;
+        start_shell(boot, terminal, None, None)?;
     }
     Ok(())
 }
@@ -1486,7 +1495,13 @@ fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static
     if let Some(endpoint) = asked
         && result.is_err()
     {
-        let _ = nvme_shutdown(endpoint);
+        // A driver that cannot write leaves nothing to shut down.
+        if nvme_shutdown(endpoint).is_err() && cfg!(feature = "nvme-write") {
+            SHELL_SAYS.fetch_or(user::link::shell::DISK_IN_DOUBT, Relaxed);
+        }
+    } else if result.is_err() && virtio_blk_there() {
+        // Its driver, or the file service, may have begun to write.
+        SHELL_SAYS.fetch_or(user::link::shell::DISK_IN_DOUBT, Relaxed);
     }
     result
 }

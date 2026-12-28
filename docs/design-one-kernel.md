@@ -774,11 +774,17 @@ read-only.
 
 **Restart.** The supervisor is `block`'s and virtio-blk's: a driver that ends is
 reaped and started again on the function root keeps, and the file service goes
-on. Nothing shuts the drive down (`full`'s shell runs until the power goes):
-what a command reported written was flushed, and a drive with a volatile cache
+on. Without `off` nothing shuts the drive down (`full`'s shell runs until the power
+goes): what a command reported written was flushed, and a drive with a volatile cache
 is left as for a power cut.
 
-So plain `full` sends the drive **no shutdown notification** (`CC.SHN`). The
+**`off`** in the shell (`docs/terminal.md`) finishes the files; `full-nvme-write`
+then flushes the drive and sends it the shutdown notification, with the `SHUTDOWN`
+request that only the root task can make, and says `safe to power off` once the drive
+has said that it is done.
+
+Plain `full` sends the drive **no shutdown notification** (`CC.SHN`), also at `off`,
+which says so. The
 drive is not told that power is about to go: it counts the next start as after
 an unsafe shutdown and may take longer to come ready. That build has nothing of
 the owner's to lose by it, as it writes no block. It may send **Flush**, which
@@ -797,6 +803,9 @@ beside the shell are as before.
 | Boot | Does |
 |---|---|
 | `x86-full-nvme-serve` | A blank pool: formatted, written, `copy` from a stick, `fetch`; after a reboot the files are there; the host reads them. Then `full`, which cannot write: reads them, `write` and `copy` refused, the whole drive unchanged byte for byte |
+| `x86-full-off` | On virtio-blk: `off` typed behind a copy, and after one given up with Ctrl-C; the files are there after a restart; no disk; a disk with no table |
+| `x86-full-off-nvme` | `full-nvme-write`: QEMU's drive is told once and is done with it, the files are there after a restart; a drive with no pool; then `full`, and `nvme=off`: the drive is not told and not changed |
+| `x86-full-off-kill` | The disk's driver ends as `off` is typed (restarted, then finished), as the files finish, and before the shutdown: nothing is started again, and it is not said to be safe |
 | `x86-full-nvme-kill` | `full-nvme-crash`: the driver ended in the middle of four copies; restarted, the old file whole |
 | `x86-full-nvme-both` | A virtio-blk disk and an NVMe drive, under each build: the virtio disk used, the drive unchanged |
 | `x86-full-nvme-foreign`, `-foreign-ro` | A Windows-like drive with no pool, under each build: unchanged |
