@@ -520,7 +520,13 @@ fn a_full_table_refuses_a_capability_and_leaves_the_receiver_waiting() {
 
 /// Endpoints in every free place of `p`'s table.
 fn fill(rig: &mut Rig, p: usize) {
-    while rig.call(p, call::CREATE, args(BUDGET_SLOT as u64, 0)) != failed(status::OCCUPIED) {}
+    // Any other answer, such as no endpoint left, would come for ever.
+    loop {
+        match rig.call(p, call::CREATE, args(BUDGET_SLOT as u64, 0)) {
+            Outcome::Reply([status::OK, ..]) => {}
+            other => break assert_eq!(other, failed(status::OCCUPIED)),
+        }
+    }
 }
 
 #[test]
