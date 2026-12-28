@@ -335,6 +335,7 @@ def check_full_image(image, matrix, nvme_off=False):
     held = [mark.decode() for mark in (b"nacre-gate: serial=", WRITE_MARK, ZERO_MARK, *matrix.USB_WRITE_MARKS,
                                        matrix.USB_STOR_WRITE_MARK, *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK,
                                        matrix.PORTS_MARK.encode(), matrix.AP_PANIC.encode(), matrix.AP_STACK.encode(),
+                                       matrix.FIXED_MARK,
                                        b"NACRE TEST: the machine is stopped here") if mark in image]
     if held:
         raise Refused(f"the image holds {held}")

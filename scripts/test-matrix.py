@@ -692,6 +692,9 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} panics on purpose")
     if AP_STACK.encode() in data and kernel != in_nvme_target(X86_KERNEL, "apstack"):
         raise SystemExit(f"{kernel} overflows a stack on purpose")
+    fixed = os.path.join(log_target(ASLR_FIXED), X86_TARGET, "debug", "kernel.efi")
+    if FIXED_MARK in data and kernel != fixed:
+        raise SystemExit(f"{kernel} places programs at fixed addresses")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
     if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL,
@@ -6090,6 +6093,9 @@ CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
 # What the USB programs say of their test hooks: only in the kernels
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
+# What only a kernel built with `fixed-layout` says (user/src/aslr.rs): its
+# programs are at the same addresses every boot. No stick has it.
+FIXED_MARK = b"fixed layout build"
 # What the `qemu-port-bars-test` build says, and no other.
 PORTS_MARK = "pci: PORTS TEST: the BARs of QEMU's root ports are cleared"
 # What the `ap-panic-test` build panics with, and no other.
@@ -10784,16 +10790,21 @@ def screen_script(monitor, process, log, timeout):
             monitor.type(typed)
         for name in typed if isinstance(typed, list) else []:
             monitor.key(name)
+        # The kernel's part of the screen holds a few lines, and what programs
+        # say while the shell starts can push one off it before the prompt is
+        # there: a line counts if it was on any of the screens looked at.
+        no_serial = False
         while True:
             console, kernel, inks, kernel_inks = monitor.screen()
+            no_serial |= "console: no serial port" in kernel
             with open(log, "a") as f:
                 f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
             if all(want in console + "\n" for want in expected):
                 break
             if process.poll() is not None or time.monotonic() - start > timeout:
                 return f"no '{expected}' on the screen after {typed!r}"
-            time.sleep(0.2)
-        if typed is None and "console: no serial port" not in kernel:
+            time.sleep(0.05 if typed is None else 0.2)
+        if typed is None and not no_serial:
             return "the console did not say there is no serial port"
     # The kernel's lines stay in its strip, and the console's above it. The
     # shell's prompt follows the program's end by a moment.
@@ -11223,7 +11234,6 @@ def check(text, cores, arm=False, machine=None, window=None):
         # Its guarded copy fails first and it is told why (docs/ipc.md 4.15);
         # the plain read after that ends it, as it always did.
         "consumer: access revoked, told",
-        "[kernel] consumer killed: Memory { address: 400010000000",
         "[kernel] intruder killed",
         "[kernel] spinner exited",
         # The heap grows by one object of any size (docs/limits.md 4.4 step 4).
@@ -11355,6 +11365,12 @@ def check(text, cores, arm=False, machine=None, window=None):
     for line in expected:
         if line not in text:
             problems.append(f"missing '{line}'")
+    # Its ring is at a place of this boot (docs/design-aslr.md): the kernel
+    # ended it for reading exactly there.
+    ring = re.search(r"root: consumer's ring is at ([0-9a-f]+)", text)
+    killed = re.search(r"\[kernel\] consumer killed: Memory \{ address: ([0-9a-f]+)", text)
+    if not ring or not killed or ring.group(1) != killed.group(1):
+        problems.append(f"the consumer was not ended at its ring: {ring and ring.group(1)}, {killed and killed.group(1)}")
     # Doorbell suppression: 12 messages must cost fewer than 12 wake-ups.
     doorbells = re.search(r"consumer: 12 messages, (\d+) doorbells", text)
     if not doorbells:
@@ -12110,7 +12126,7 @@ def main():
     everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -12333,6 +12349,139 @@ def log_machines():
         log_machine("arm-shell-log", "shell", "`log` on AArch64, in the kernel with the shell"),
         log_machine("arm-shell-log-lost", LOG_WRAP, "the same with a ring that boot fills"),
     ]
+
+
+# The `aslr` lines (docs/design-aslr.md): the kernel with the shell, and the
+# same built to place nothing.
+ASLR = "shell"
+ASLR_FIXED = "fixed-layout,shell"
+
+
+def aslr_machine(name, fixed, note):
+    machine = log_machine(name, ASLR_FIXED if fixed else ASLR, note)
+    return dict(machine, runner=run_aslr)
+
+
+def aslr_machines():
+    return [
+        # QEMU's PC with no CPU model named has no random source: addresses are
+        # weak, and the machine says so once and runs.
+        aslr_machine("x86-aslr-weak", False, "one program twice, two layouts; no random source, said once; read-only data"),
+        aslr_machine("arm-aslr", False, "one program twice, two layouts, and others in a second boot; read-only data"),
+        aslr_machine("x86-aslr-fixed", True, "`fixed-layout`: one program twice at the same addresses"),
+        aslr_machine("arm-aslr-fixed", True, "the same on AArch64"),
+    ]
+
+
+def aslr_problems(text, fixed):
+    """What is wrong with the output of a shell that ran `demo` twice and then
+    had it write to its read-only data, and the places of the two."""
+    problems = []
+    # The kernel says whether the machine has a source; the root task must then
+    # say that addresses are weak, once, and otherwise not at all.
+    weak = "entropy: NOT SEEDED" in text
+    said = len(re.findall(r"^root: no good random number source: programs' addresses are weak", text, re.MULTILINE))
+    if said != int(weak and not fixed):
+        problems.append(f"weak addresses were said {said} times")
+    lines = re.findall(r"^loaded demo at (0x[0-9a-f]+) \(([^)\r\n]*)\)", text, re.MULTILINE)
+    own = re.findall(r"demo: at code (0x[0-9a-f]+) stack (0x[0-9a-f]+) heap (0x[0-9a-f]+) windows (0x[0-9a-f]+)", text)
+    if len(lines) != 3 or len(own) != 3:
+        return problems + [f"wanted `demo` loaded three times, and each to say where it is: {lines}, {own}"], []
+    places = []
+    for address, rest in lines:
+        more = re.fullmatch(r"stack (0x[0-9a-f]+), heap (0x[0-9a-f]+)", rest)
+        if fixed:
+            if (address, rest) != ("0x400000000000", "fixed layout build"):
+                problems.append(f"a fixed layout moved: {address} ({rest})")
+            places.append([0x4000_0000_0000, 0x4000_4000_0000, 0x4040_0000_0000])
+        elif more:
+            places.append([int(x, 16) for x in (address, *more.groups())])
+        else:
+            return problems + [f"`demo` was not placed: {lines}"], []
+    # What the program sees of itself is where its parent said: it took what it
+    # was told at its start.
+    for (image, top, heap), said_there in zip(places, own):
+        code, stack, held, _ = (int(x, 16) for x in said_there)
+        if not (image <= code < image + (16 << 20) and top - 16384 <= stack < top and heap <= held < heap + (1 << 20)):
+            problems.append(f"`demo` is at {said_there}, its parent said {image:#x}, {top:#x}, {heap:#x}")
+    # Where its mapping windows start, which its parent does not say.
+    places = [place + [int(said_there[3], 16)] for place, said_there in zip(places, own)][:2]
+    if fixed:
+        if any(int(x[3], 16) != 0x4060_0000_0000 for x in own):
+            problems.append(f"a fixed layout's mapping windows moved: {own}")
+    else:
+        for what, one, two, low in zip(("image", "stack", "heap", "windows' base"), *places, (64, 128, 192, 384)):
+            one, two = one - 0x4000_0000_0000, two - 0x4000_0000_0000
+            if one == two:
+                problems.append(f"the {what} is at the same place twice: {one:#x}")
+            # A stack's top may be its range's.
+            if not all(low << 30 <= x <= (low + 64) << 30 and x % 4096 == 0 for x in (one, two)):
+                problems.append(f"the {what} is outside its range: {one:#x}, {two:#x}")
+    refused = re.search(r"demo: writing read-only data at (0x[0-9a-f]+)", text)
+    crashed = re.search(r"demo crashed: write of (0x[0-9a-f]+)", text)
+    if not refused or not crashed or refused.group(1) != crashed.group(1) or "demo: WRONG" in text:
+        problems.append("a write to relocated read-only data was not refused")
+    return problems, places
+
+
+def run_aslr(machine, name, log, timeout):
+    """One boot of the shell: `demo` run twice and then made to write its
+    read-only data. On Arm with a seeded generator, a second boot: its places
+    are not the first's."""
+    triple, features = machine["log"]
+    kernel = os.path.join(log_target(features), triple, "debug", "kernel")
+    os.makedirs(OUT, exist_ok=True)
+    made = os.path.join(OUT, name + "-aslr.img")
+    if triple == ARM_TARGET:
+        subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"), kernel, made], check=True)
+        command = [a.replace(ARM_IMAGE, made) for a in machine["command"]]
+    else:
+        make_stick(kernel + ".efi", made)
+        command = [a.replace(STICK, made) for a in machine["command"]]
+    assert command != machine["command"]
+    fixed = features == ASLR_FIXED
+
+    def boot():
+        problems = []
+        deadline = time.monotonic() + timeout
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                def wait(wanted, mark=0):
+                    while not all(w in plain_serial(log)[mark:] for w in wanted):
+                        if PANIC.search(plain_serial(log)) or process.poll() is not None or time.monotonic() > deadline:
+                            raise OSError(f"no {wanted}: {plain_serial(log)[-500:]!r}")
+                        time.sleep(0.05)
+
+                def enter(line, *wanted):
+                    mark = len(plain_serial(log))
+                    process.stdin.write((line + "\r").encode())
+                    process.stdin.flush()
+                    wait(wanted, mark)
+                    time.sleep(0.3)
+
+                wait(("nacre shell; type help", "> "))
+                time.sleep(2)
+                for _ in range(2):
+                    enter("run demo", "type a line")
+                    enter("x", "demo exited", "> ")
+                enter("run demo", "type a line")
+                enter("relro", "demo crashed: write of", "> ")
+            except OSError as error:
+                problems.append(str(error))
+            finally:
+                process.kill()
+                process.wait()
+        return (problems, []) if problems else aslr_problems(plain_serial(log), fixed)
+
+    problems, places = boot()
+    if not problems and not fixed and triple == ARM_TARGET:
+        first = log_text(log)
+        problems, again = boot()
+        if not problems and any(one == two for one, two in zip(places[0], again[0])):
+            problems.append(f"the same place in two boots, as with a seed that never changes: {places[0]}, {again[0]}")
+        return first + log_text(log), problems
+    return log_text(log), problems
 
 
 def run_log(machine, name, log, timeout):

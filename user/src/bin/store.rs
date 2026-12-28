@@ -16,6 +16,7 @@
 extern crate alloc;
 
 
+use user::mapping::Spot;
 use nacre_blk::{answer, info_flag, op};
 use nacre_store::{choose, partitions_from, Range, INFO_NACRE};
 use user::{
@@ -32,7 +33,9 @@ const READY: u64 = 2;
 /// The driver endpoint badged `RANGE_BADGE`: `RANGE` and nothing else.
 const RANGES: u64 = 3;
 /// The buffer the device writes and reads, `MAX_PAGES` pages.
-const BUFFER_AT: usize = 0x4000_b000_0000;
+const BUFFER_AT: Spot = Spot::new(0xb000_0000, 16 << 20);
+/// Where its windows are, one after another.
+const WINDOWS_AT: Spot = Spot::new(0xe000_0000, 512 << 20);
 /// The most pages one client's buffer, and so one transfer, may be.
 const MAX_PAGES: u64 = nacre_blk::SESSION_PAGES;
 /// From one partition's buffer to the next.
@@ -77,7 +80,7 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     let flags = info.words[3] & FLAGS_PASSED;
     let buffer = allocate(MAX_PAGES as usize).map_err(|_| "could not allocate the buffer")?;
     let slot = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
-    map(buffer, BUFFER_AT).map_err(|_| "could not map the buffer")?;
+    map(buffer, BUFFER_AT.at()).map_err(|_| "could not map the buffer")?;
     let open = Message::new(op::OPEN, [MAX_PAGES, 0, 0, 0]).with_capabilities(&[slot], false);
     call_ok(&open, "virtio-blk open failed")?;
 
@@ -92,7 +95,7 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             // SAFETY: the driver just wrote `page.len()` bytes at `BUFFER_AT`, inside
             // the `MAX_PAGES` pages mapped there, and `page` is this program's own.
-            unsafe { core::ptr::copy_nonoverlapping(BUFFER_AT as *const u8, page.as_mut_ptr(), page.len()) };
+            unsafe { core::ptr::copy_nonoverlapping(BUFFER_AT.here() as *const u8, page.as_mut_ptr(), page.len()) };
         }
         Ok(())
     })
@@ -246,10 +249,11 @@ fn open_client(
     if let Some(old) = session.take() {
         let _ = delete(old.slot);
     }
-    let at = 0x4000_e000_0000 + index * WINDOW_STRIDE;
+    let window = WINDOWS_AT.at() + index * WINDOW_STRIDE;
+    let at = window.get();
     // SAFETY: after this partition's window nothing is mapped but the rest of
     // this object, if it has one.
-    if map(slot, at).is_err() || unsafe { guarded::reaches_past(at, WINDOW) } {
+    if map(slot, window).is_err() || unsafe { guarded::reaches_past(at, WINDOW) } {
         let _ = delete(slot);
         return (answer::INVALID, [0; 4]);
     }
@@ -279,7 +283,7 @@ fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64
         // `MAX_PAGES` pages and `bytes` is at most that (checked above), so the
         // two do not overlap and the device buffer is the one place the payload
         // is staged.
-        if unsafe { guarded::copy(BUFFER_AT as *mut u8, session.at as *const u8, bytes) }.is_err() {
+        if unsafe { guarded::copy(BUFFER_AT.here() as *mut u8, session.at as *const u8, bytes) }.is_err() {
             return (answer::GONE, [0; 4]);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
@@ -293,7 +297,7 @@ fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         // SAFETY: the same client buffer as the write path, and the device's
         // buffer holds the `bytes` just read.
-        if unsafe { guarded::copy(session.at as *mut u8, BUFFER_AT as *const u8, bytes) }.is_err() {
+        if unsafe { guarded::copy(session.at as *mut u8, BUFFER_AT.here() as *const u8, bytes) }.is_err() {
             return (answer::GONE, [0; 4]);
         }
     }
@@ -332,3 +336,5 @@ fn call_ok(message: &Message, what: &'static str) -> Result<Message, &'static st
 fn deadline() -> u64 {
     clock().saturating_add(PATIENCE_NS)
 }
+
+const _: () = assert!(user::mapping::apart(&[BUFFER_AT, WINDOWS_AT]));

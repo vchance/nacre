@@ -3,14 +3,15 @@
 //! under threads that run on other cores. Each run is bracketed by marks, for
 //! which the kernel prints its counters.
 
+use user::mapping::Spot;
 use super::*;
 use user::pager::{self, Request};
 use user::{map as map_memory, reply_receive, syscall, version};
 
 /// Where samples, a region and a source of many mappings go.
-const SAMPLES_AT: usize = 0x4005_0000_0000;
-const REGION_AT: usize = 0x4004_0000_0000;
-const MAPPINGS_AT: usize = 0x4006_0000_0000;
+const SAMPLES_AT: Spot = Spot::new(0x5_0000_0000, SAMPLE_PAGES * PAGE);
+const REGION_AT: Spot = Spot::new(0x4_0000_0000, REGION_PAGES as usize * PAGE);
+const MAPPINGS_AT: Spot = Spot::new(0x6_0000_0000, MAPPINGS * PAGE);
 const SAMPLE_PAGES: usize = 16;
 const SAMPLES: usize = SAMPLE_PAGES * PAGE / 8;
 const REGION_PAGES: u64 = 512;
@@ -40,11 +41,11 @@ struct Samples {
 
 impl Samples {
     fn new() -> Result<Samples, Error> {
-        map_memory(allocate(SAMPLE_PAGES)?, SAMPLES_AT)?;
+        map_memory(allocate(SAMPLE_PAGES)?, SAMPLES_AT.at())?;
         // SAFETY: the object of `SAMPLE_PAGES` pages was just mapped writable
         // at `SAMPLES_AT`, where nothing else is, and stays; this is the one
         // reference to it, and a program makes one `Samples`.
-        let at = unsafe { core::slice::from_raw_parts_mut(SAMPLES_AT as *mut u64, SAMPLES) };
+        let at = unsafe { core::slice::from_raw_parts_mut(SAMPLES_AT.here() as *mut u64, SAMPLES) };
         Ok(Samples { at, used: 0 })
     }
 
@@ -93,6 +94,7 @@ fn start_child(
         image: image(length)?,
         argument: what as u64,
         capabilities: &capabilities,
+        starts_programs: false,
     };
     let mut ceiling = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
@@ -113,7 +115,7 @@ fn start_child(
 fn region(child: u64, source: u64, endpoint: u64) -> Result<u64, Error> {
     let region = pager::create(
         child,
-        REGION_AT as u64,
+        REGION_AT.in_child(user::spawn::child_base()),
         REGION_PAGES,
         abi::access::READ_WRITE,
         DEADLINE,
@@ -178,7 +180,7 @@ pub fn client() -> Result<(), Error> {
     let mut count = 0;
     loop {
         for page in 0..REGION_PAGES as usize {
-            let at = (REGION_AT + page * PAGE) as *mut u64;
+            let at = (REGION_AT.here() + page * PAGE) as *mut u64;
             let before = clock();
             // SAFETY: the address is in the region the parent reserved for
             // this program's pager, where nothing else of this program's is;
@@ -276,7 +278,7 @@ pub fn deleter(cores: usize) -> Result<(), Error> {
     while clock() < stop {
         let through = derive(memory, ALL, 0)?;
         for n in 0..MAPPINGS {
-            map_memory(through, MAPPINGS_AT + n * PAGE)?;
+            map_memory(through, MAPPINGS_AT.at() + n * PAGE)?;
         }
         let before = clock();
         delete(through)?;
@@ -495,3 +497,5 @@ fn suite(parent: &Parent, cores: usize, round: usize) -> Result<(), Error> {
     }
     Ok(())
 }
+
+const _: () = assert!(user::mapping::apart(&[SAMPLES_AT, REGION_AT, MAPPINGS_AT]));

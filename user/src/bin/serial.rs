@@ -28,9 +28,10 @@ const PATIENCE_NS: u64 = 5_000_000_000;
 
 #[cfg(target_arch = "aarch64")]
 mod port {
+    use user::mapping::Spot;
     use user::{Error, delete, map};
 
-    const AT: usize = 0x4000_2000_0000;
+    const AT: Spot = Spot::new(0x2000_0000, 4096);
     const DR: usize = 0x00;
     const IMSC: usize = 0x38;
     const ICR: usize = 0x44;
@@ -42,7 +43,7 @@ mod port {
 
     fn write(register: usize, value: u32) {
         // SAFETY: a register of the PL011, mapped at `AT` as device memory.
-        unsafe { ((AT + register) as *mut u32).write_volatile(value) };
+        unsafe { ((AT.here() + register) as *mut u32).write_volatile(value) };
     }
 
     /// The first PL011 and its interrupt: on QEMU `virt`, and on a
@@ -54,7 +55,7 @@ mod port {
         for (base, line) in PORTS {
             match super::device_memory(control, base, 1) {
                 Ok(memory) => {
-                    map(memory, AT)?;
+                    map(memory, AT.at())?;
                     write(IMSC, 0);
                     return Ok((memory, line));
                 }
@@ -166,15 +167,16 @@ user::program!(main);
 #[cfg(target_arch = "x86_64")]
 mod dma {
     use abi::dma::quality;
+    use user::mapping::Spot;
     use user::{
         BUDGET, Error, allocate, clock, delete, device_memory, dma_attach, dma_create, dma_info,
         dma_map, dma_physical, dma_unmap, map, pci_claim, pci_info, println,
     };
 
     /// Where its registers and the page it transfers are mapped.
-    const REGISTERS: usize = 0x4000_3000_0000;
-    const PAGE_AT: usize = 0x4000_3800_0000;
-    const COPY_AT: usize = PAGE_AT + BYTES;
+    const REGISTERS: Spot = Spot::new(0x3000_0000, 1 << 20);
+    const PAGE_AT: Spot = Spot::new(0x3800_0000, BYTES);
+    const COPY_AT: Spot = PAGE_AT.after(BYTES);
     /// The window's address in the device's space, and one outside it: both
     /// below the 256 MiB the device can address.
     const WINDOW: u64 = 0x10_0000;
@@ -188,16 +190,16 @@ mod dma {
 
     fn read(register: usize) -> u32 {
         // SAFETY: a register of the device, in its BAR mapped at `REGISTERS`.
-        unsafe { ((REGISTERS + register) as *const u32).read_volatile() }
+        unsafe { ((REGISTERS.here() + register) as *const u32).read_volatile() }
     }
 
     fn write(register: usize, value: u64) {
         // SAFETY: as in `read`; the registers from 0x80 on are 8 bytes wide.
         unsafe {
             if register >= 0x80 {
-                ((REGISTERS + register) as *mut u64).write_volatile(value);
+                ((REGISTERS.here() + register) as *mut u64).write_volatile(value);
             } else {
-                ((REGISTERS + register) as *mut u32).write_volatile(value as u32);
+                ((REGISTERS.here() + register) as *mut u32).write_volatile(value as u32);
             }
         }
     }
@@ -216,7 +218,7 @@ mod dma {
     }
 
     fn fill(value: impl Fn(usize) -> u8) {
-        fill_at(PAGE_AT, value);
+        fill_at(PAGE_AT.here(), value);
     }
 
     fn holds_at(at: usize, value: impl Fn(usize) -> u8) -> bool {
@@ -227,7 +229,7 @@ mod dma {
     }
 
     fn holds(value: impl Fn(usize) -> u8) -> bool {
-        holds_at(PAGE_AT, value)
+        holds_at(PAGE_AT.here(), value)
     }
 
     /// One transfer between memory at `address`, as the device addresses it,
@@ -284,12 +286,12 @@ mod dma {
             .ok_or(Error::Invalid)?
             .bar;
         let registers = device_memory(control, base, pages)?;
-        map(registers, REGISTERS)?;
+        map(registers, REGISTERS.at())?;
         if read(0) != 0x0100_00ed {
             println!("dma: WRONG, the device does not answer as edu does");
         }
         let memory = allocate(1)?;
-        map(memory, PAGE_AT)?;
+        map(memory, PAGE_AT.at())?;
 
         if mark & quality::TRUSTED != 0 {
             println!("dma: test device handed out TRUSTED: no IOMMU confines it");
@@ -336,19 +338,19 @@ mod dma {
         // A read of the first is copied onto the second; a write to the first
         // is refused and the page keeps what the processor stored.
         let copy = allocate(1)?;
-        map(copy, COPY_AT)?;
+        map(copy, COPY_AT.at())?;
         dma_unmap(space, WINDOW)?;
         dma_map(space, memory, WINDOW, false)?;
         dma_map(space, copy, COPY_WINDOW, true)?;
         fill(pattern);
-        fill_at(COPY_AT, |_| 0);
+        fill_at(COPY_AT.here(), |_| 0);
         let read = transfer(WINDOW, false);
         let copied = transfer(COPY_WINDOW, true);
         let (_, read_faults, windows) = dma_info(device)?;
         // Read before the processor stores over the source: that store is
         // what a refused write must leave in place.
         let source = holds(pattern);
-        let destination = holds_at(COPY_AT, pattern);
+        let destination = holds_at(COPY_AT.here(), pattern);
         fill(|_| 0xa5);
         // QEMU 11 fills its IOTLB on the read and, on a write that hits it,
         // drops the write in the memory layer without recording a fault

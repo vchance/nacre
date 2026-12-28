@@ -202,6 +202,9 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         if: strategy.job-index == 0
         run: python3 scripts/unsafe-lines.py --max 10.0
+      - name: No program names an address it maps at
+        if: strategy.job-index == 0
+        run: python3 scripts/check-addresses.py --self-test && python3 scripts/check-addresses.py
       - name: The kernel in every build, the programs and the host crates
         run: python3 scripts/ci-parts.py unsafe ${{ matrix.part }}
 
@@ -240,7 +243,7 @@ jobs:
       - name: boot it
         run: >
           python3 scripts/test-laptop-stick.py
-          target/laptop/nacre-bench-$(git rev-parse --short HEAD).img
+          target/laptop/nacre-bench-$(git rev-parse HEAD | cut -c1-7).img
           --cores 4 --threads 1 --kvm --max-call-cycles 6000 --timeout 900
       - name: keep the serial log
         if: failure()
@@ -281,7 +284,7 @@ jobs:
         run: python3 scripts/laptop-stick.py --hardware-report HEAD
       - name: boot it, from USB and not
         run: |
-          image=target/laptop/nacre-hwreport-$(git rev-parse --short HEAD).img
+          image=target/laptop/nacre-hwreport-$(git rev-parse HEAD | cut -c1-7).img
           python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G
           python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G --not-usb
           python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G --hot-plug-port
@@ -310,7 +313,7 @@ jobs:
         run: python3 scripts/laptop-stick.py --nvme-report HEAD
       - name: boot it from USB, not from USB, and with a drive that is not handed out
         run: |
-          image=target/laptop/nacre-nvmereport-$(git rev-parse --short HEAD).img
+          image=target/laptop/nacre-nvmereport-$(git rev-parse HEAD | cut -c1-7).img
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --not-usb
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --no-iommu
@@ -320,7 +323,7 @@ jobs:
         run: python3 scripts/laptop-stick.py --usb-report HEAD
       - name: boot it from USB, and not from USB
         run: |
-          image=target/laptop/nacre-usbreport-$(git rev-parse --short=7 HEAD).img
+          image=target/laptop/nacre-usbreport-$(git rev-parse HEAD | cut -c1-7).img
           python3 scripts/test-laptop-stick.py "$image" --usb-report --cores 2 --threads 1 --memory 1G
           python3 scripts/test-laptop-stick.py "$image" --usb-report --cores 2 --threads 1 --memory 1G --not-usb
 

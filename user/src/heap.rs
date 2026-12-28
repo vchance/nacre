@@ -1,7 +1,7 @@
 //! The program's heap, so `Box`, `Vec`, `String` and the rest of `alloc` work.
 //!
 //! Memory comes from the kernel in memory objects, mapped one after another
-//! from `BASE` up, each twice the size of the last, or as large as the
+//! from 256 GiB into program memory, or a random place (`aslr.rs`), up, each twice the size of the last, or as large as the
 //! request that needs it: one object whatever the size, so a heap of any
 //! size takes few of the program's capability slots (the 2 MiB an object
 //! could have, and the 1 GiB the heap could reach, are gone: `docs/limits.md`
@@ -16,16 +16,31 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
+use crate::mapping::Addr;
 use crate::{allocate, delete, map};
 
-/// Where the heap starts: 256 GiB into program memory, clear of everything
-/// else a program maps (its image at the bottom, its stack below 1 GiB, what
-/// `spawn` and `boot` map from 384 GiB up).
-pub const BASE: usize = 0x4040_0000_0000;
+/// Where the heap of a program that is not placed starts: 256 GiB into
+/// program memory, clear of its image at the bottom, its stack below 1 GiB and
+/// its mapping windows from 384 GiB up (`mapping.rs`).
+const BASE: usize = 0x4040_0000_0000;
 /// The addresses kept for it, not a limit on memory: 128 GiB.
-const LIMIT: usize = BASE + (128 << 30);
+const ROOM: usize = loader::place::HEAP_MOST as usize;
+/// Where the heap starts: `BASE`, or where this program's parent said
+/// (`aslr.rs`).
+static START: AtomicUsize = AtomicUsize::new(BASE);
+
+/// Starts the heap at `base` instead, before anything is allocated.
+pub(crate) fn set_base(base: usize) {
+    HEAP.with(|state| {
+        if state.end == BASE {
+            START.store(base, Relaxed);
+            state.next = base;
+            state.end = base;
+        }
+    })
+}
 const PAGE: usize = 4096;
 /// The largest small block; larger ones are whole pages.
 const SMALL: usize = 2048;
@@ -70,7 +85,7 @@ static HEAP: Heap = Heap {
 
 /// How many bytes of heap are mapped.
 pub fn mapped() -> usize {
-    HEAP.with(|state| state.end - BASE)
+    HEAP.with(|state| state.end - START.load(Relaxed))
 }
 
 /// Maps at least `bytes` more of heap now, as one memory object, whatever
@@ -113,7 +128,7 @@ impl State {
     fn grow(&mut self, bytes: usize) -> bool {
         let needed = bytes.div_ceil(PAGE);
         let mut pages = self.growth.max(needed);
-        let fits = |pages: usize| pages <= (LIMIT - self.end) / PAGE;
+        let fits = |pages: usize| pages <= (START.load(Relaxed) + ROOM - self.end) / PAGE;
         if !fits(needed) {
             return false;
         }
@@ -132,7 +147,7 @@ impl State {
             }
             Err(_) => return false,
         };
-        if map(slot, self.end).is_err() {
+        if map(slot, Addr::fixed(self.end)).is_err() {
             // The budget paid for the pages and cannot pay for their page
             // tables: the pages go back.
             let _ = delete(slot);

@@ -7,9 +7,9 @@ use loader::{Limits, Stack};
 /// the whole. For a program's first thread, on its first stack, which the
 /// kernel and `spawn` give zeroed and ending at one place.
 pub fn used(pages: u64) -> u64 {
-    let stack = Stack::at_default(&Limits::NACRE, pages);
+    let top = crate::aslr::stack_top().unwrap_or(Stack::at_default(&Limits::NACRE, pages).top);
     let size = pages * 4096;
-    let bottom = stack.top - size;
+    let bottom = top - size;
     let untouched = (0..size / 8).take_while(|i| {
         let at = (bottom + i * 8) as usize as *const u64;
         // SAFETY: the whole stack is mapped, readable and aligned for as long

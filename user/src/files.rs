@@ -13,6 +13,7 @@
 //! alone. A copy that fails closes the session ([`Error::Gone`]), by the
 //! rule of `guarded`: the capability is deleted and nothing is waited for.
 
+use crate::mapping::{Addr, Spot};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 pub use nacre_files::proto;
@@ -25,6 +26,8 @@ use nacre_files::service::group::CHECKPOINT_GAP_NS;
 /// Where the root task puts things in the table of the file service and of
 /// its test (`user/src/bin/root.rs`, `user/src/bin/files.rs`).
 pub mod wiring {
+    use crate::mapping::Spot;
+
     /// The service's endpoint: all of it for the service, and for a client
     /// the right to send and to give, badged with the client's grant.
     pub const SERVICE: u64 = 0;
@@ -34,7 +37,7 @@ pub mod wiring {
     pub const REPORT: u64 = 1;
     /// In the test client only, a PAGE-only capability for a single file page.
     pub const REGION: u64 = 1;
-    pub const REGION_AT: usize = 0x4000_a400_0000;
+    pub const REGION_AT: Spot = Spot::new(0xa400_0000, 4096);
     /// What it says.
     pub const READY: u32 = 0x4649_4c45;
     /// The program's argument: which of the four it is.
@@ -129,7 +132,7 @@ fn pause(then: u64) {
 }
 
 /// Where sessions' buffers are mapped: one megabyte of addresses each.
-const AT: usize = 0x4000_c000_0000;
+const AT: Spot = Spot::new(0xc000_0000, 256 << 20);
 const SPAN: usize = 1 << 20;
 /// The places at `AT` that are taken: a bit each.
 static PLACES: AtomicU32 = AtomicU32::new(0);
@@ -289,7 +292,12 @@ impl VersionMapping<'_> {
 
     /// The service can revoke the pages at any time. Use guarded access.
     pub fn address(&self) -> usize {
-        self.session.base() + BUFFER
+        self.mapped_at().get()
+    }
+
+    /// The same, to map at again once it is released.
+    pub fn mapped_at(&self) -> Addr {
+        AT.at() + self.session.place * SPAN + BUFFER
     }
 
     /// Copy the valid prefix that fits in the destination.
@@ -395,7 +403,7 @@ impl Session {
         if len == 0 || len > length.min(BUFFER) {
             return Err(Error::Status(status::INVALID));
         }
-        map(slot, mapping.address()).map_err(Error::Call)?;
+        map(slot, mapping.mapped_at()).map_err(Error::Call)?;
         Ok(mapping)
     }
 
@@ -450,7 +458,7 @@ impl Session {
             error
         };
         let place = take_place().ok_or_else(|| give_back(Error::Status(status::FULL)))?;
-        if let Err(error) = map(memory as u64, AT + place * SPAN) {
+        if let Err(error) = map(memory as u64, AT.at() + place * SPAN) {
             PLACES.fetch_and(!(1 << place), Relaxed);
             return Err(give_back(Error::Call(error)));
         }
@@ -495,7 +503,7 @@ impl Session {
     }
 
     fn base(&self) -> usize {
-        AT + self.place * SPAN
+        AT.here() + self.place * SPAN
     }
 
     /// Gives up this program's side of the session.
@@ -877,3 +885,5 @@ impl Drop for DemandMapping<'_> {
         let _ = self.finish();
     }
 }
+
+const _: () = assert!(crate::mapping::apart(&[wiring::REGION_AT, AT]));

@@ -3,9 +3,13 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
 use core::fmt::Write;
 
 use user::link::shell::LENT_CONSOLE;
+use user::println;
 use user::terminal::{Client, Input};
 
 /// The longest line it keeps.
@@ -13,7 +17,37 @@ const LINE: usize = 256;
 
 user::program!(main);
 
+/// Text with its addresses: constants that are relocated, and read only once
+/// they are.
+static WORDS: [&str; 2] = ["read", "only"];
+
+/// Says where this program's code, first stack and heap are, for the matrix to
+/// hold against what its parent said (`aslr-` lines).
+fn where_it_is() {
+    let stack = 0u8;
+    let heap = Box::new(0u8);
+    println!(
+        "demo: at code {:#x} stack {:p} heap {:p} windows {:#x}",
+        main as fn(usize) as usize,
+        core::hint::black_box(&stack),
+        core::hint::black_box(&*heap),
+        user::mapping::Spot::new(0, 1).here(),
+    );
+}
+
+/// Writes to a relocated constant, which is to be refused: the shell then says
+/// that this program crashed (`aslr-` lines).
+fn write_read_only() {
+    let at = core::hint::black_box(&WORDS).as_ptr().cast::<usize>().cast_mut();
+    println!("demo: writing read-only data at {at:p}");
+    // SAFETY: none: the page is read only and the write faults, which is what
+    // is tested. Were it writable, nothing reads `WORDS` again.
+    unsafe { at.write_volatile(0) };
+    println!("demo: WRONG, read-only data was written");
+}
+
 fn main(_: usize) {
+    where_it_is();
     let mut console = Client {
         endpoint: LENT_CONSOLE,
     };
@@ -29,6 +63,9 @@ fn main(_: usize) {
                 for &byte in data.as_bytes() {
                     if byte == b'\n' {
                         let text = core::str::from_utf8(&line[..length]).unwrap_or("(not text)");
+                        if text == "relro" {
+                            write_read_only();
+                        }
                         let _ = writeln!(console, "demo: you typed: {text}");
                         return;
                     }

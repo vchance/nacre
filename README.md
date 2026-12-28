@@ -66,8 +66,8 @@ on its disk (`docs/storage-bench-laptop.md`). USB has run there twice: Nacre too
 over the laptop's controller, listed its devices, read 64 MiB of a stick without
 an error, and the second time wrote its report to that stick
 (`docs/design-usb.md` 10.6 and 10.7). The all-in-one kernel `full` has run there
-once, with the NVMe drive switched off: shell, kernel log and stick
-(`docs/hardware.md`). The USB keyboard, the network cards and
+twice: shell, kernel log and stick, and the second time with the NVMe drive on,
+which it can only read (`docs/hardware.md`). The USB keyboard, the network cards and
 signed boot have run only in QEMU, and nothing has run on a real AArch64 board.
 
 Planned: the batched call queue, deadline-scheduled CPU reservations, protections
