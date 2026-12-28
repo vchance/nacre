@@ -721,8 +721,8 @@ def local_checksum_problems():
 # the client *uses* a primitive: the known-answer runner (`nacre_tls_provider::kat`, which the program calls)
 # pulls in every primitive by itself, so a client that stopped calling one would still pass this. That the
 # client uses each is shown by the host tests (tls-host): every suite and group is negotiated, and ECDSA P-256 and
-# P-384 and RSA certificate chains and CertificateVerify are on paths of handshakes. RSA-PSS is not: it is run by the
-# known answers only, and a client that stopped calling it would pass this check and the host tests.
+# P-384 and RSA certificate chains and CertificateVerify are on paths of handshakes (with an RSA end certificate the
+# CertificateVerify is RSA-PSS, as TLS 1.3 asks). PSS signatures *on certificates* are not in those chains.
 EXPECTED_SYMBOLS = {
     "RSA-PSS verification": ["3rsa3pss16decode_signature", "emsa_pss_verify_pre"],
     "RSA PKCS#1 verification": ["nacre_tls_provider6verify3rsa"],
