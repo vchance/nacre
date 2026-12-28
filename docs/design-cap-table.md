@@ -1,11 +1,25 @@
 # The 32-place capability table and the 18 boot images
 
 Status: **the recommended build order (section 5) was approved by the owner on 2026-12-27**, with 64 places,
-24 images and ABI 4.5; written against master `41f80bc`. Of the build order in section 5, step 1 is built (`docs/revocation.md`, "A domain's end"); nothing else is. Question 5 of section 6 is open. It adds to `docs/limits.md`
+24 images and ABI 4.5; written against master `41f80bc`. Of the build order in section 5, steps 1 to 5 are built (ABI 4.5; steps 3 to 5 on 2026-12-27, "As built" below). Question 5 of section 6 is open. It adds to `docs/limits.md`
 section 5 and does not replace it.
 
 Marks used: **code** was read in this tree; **doc** is what another document or the test script records;
 **estimate** was derived here and not measured. Nothing here was built, booted or measured.
+
+**As built (steps 3 to 5).** Sections 1 to 4 describe the tables of 32 that were. Where the code differed
+from the text:
+
+- The fuzzer program needed more than to follow `SLOTS`. Picking among 64 places named what it holds half as
+  often, and what the library handed out filled its budget, so `REVOKE`, `MAP` and `DELETE` succeeded less often.
+  It now reserves places 16 to 47 from the library and picks mostly among the lowest and highest 16 and the
+  budget's. Over eight seeds each, the calls succeed about as often as before.
+- More core tests took the budget to be the last place than 4.2 names: `dma.rs`, `large.rs`, `mapping.rs`,
+  `faults.rs`, `slots.rs` and `revoke.rs`. The system-call fuzz target now reaches the highest places too.
+- Kernel static data grew by 34 to 36 KiB (release builds, Arm and x86), as estimated.
+- Root's first stack: 10 120 bytes at the deepest, of 16 384 (7 608 before).
+- Fewest places free: root 1 to 33, `usbroot` 1 to 33, `netroot` 6 to 38, the shell 1 to 33. `crash` would fit in
+  `full` again; the program lists are unchanged.
 
 ## 1. In short
 

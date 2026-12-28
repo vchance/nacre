@@ -238,7 +238,7 @@ pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     // The function and its BAR stay with the root task for the whole boot
     // (design 3.2).
     let (function, memory, pages) = claim(control)?;
-    // Nothing here uses these again, and the root task's slots are few (32):
+    // Nothing here uses these again, and the root task's slots are few:
     // a kernel with a `usbfat` needs the places.
     #[cfg(all(feature = "usb-write", not(feature = "usb-write-test")))]
     for slot in [control, abi::boot::ENTROPY_SLOT as u64, abi::boot::CLOCK_SLOT as u64] {

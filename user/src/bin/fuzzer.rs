@@ -62,13 +62,15 @@ const STACK_EACH: usize = 512;
 const USER_BASE: u64 = 0x4000_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 39);
 /// Values that tend to break arithmetic and bounds checks.
-const AWKWARD: [u64; 18] = [
+const AWKWARD: [u64; 20] = [
     0,
     1,
     30,
     31,
     32,
     33,
+    PLACES - 1,
+    PLACES,
     511,
     512,
     513,
@@ -94,6 +96,10 @@ const UNREADABLE: [u64; 7] = [
     1 << 63,
 ];
 
+/// How many places its table has; the masks of its own objects are one word.
+const PLACES: u64 = abi::SLOTS as u64;
+const _: () = assert!(PLACES <= 64);
+
 struct Random(u64);
 
 impl Random {
@@ -109,11 +115,26 @@ impl Random {
         from[(self.next() % from.len() as u64) as usize]
     }
 
+    /// A place of a table. Nearly always one of the 32 where something is
+    /// likely to be: the lowest and the highest 16, and its budget's.
+    fn place(&mut self) -> u64 {
+        if self.next() % 16 == 0 {
+            return self.next() % PLACES;
+        }
+        // 0 to 15, the highest 16, and one in 33 the budget's.
+        match self.next() % 33 {
+            low @ 0..16 => low,
+            32 => BUDGET,
+            high => PLACES - 32 + high,
+        }
+    }
+
     fn argument(&mut self) -> u64 {
         match self.next() % 4 {
             0 => self.pick(&AWKWARD),
             // A slot, or a small count.
-            1 => self.next() % 40,
+            1 if self.next() % 8 == 0 => PLACES + self.next() % 8,
+            1 => self.place(),
             // Somewhere in program memory, page aligned.
             2 => USER_BASE + (self.next() % (1 << 39) & !0xfff),
             _ => self.next(),
@@ -152,7 +173,7 @@ fn aim(random: &mut Random, number: u64, kid: Option<u64>, args: &mut [u64; 8]) 
         && random.next() % 4 != 0
     {
         args[0] = kid;
-        let endpoint = random.next() % 32;
+        let endpoint = random.place();
         args[1] = random.pick(&[endpoint, abi::NO_SLOT]);
         args[2] = random.next() % 3;
     }
@@ -178,13 +199,13 @@ fn aim(random: &mut Random, number: u64, kid: Option<u64>, args: &mut [u64; 8]) 
         }
         DOMAIN_GIVE => {
             args[0] = kid;
-            args[1] = random.next() % 32;
-            args[2] = random.next() % 33;
+            args[1] = random.place();
+            args[2] = random.place();
             args[4] = random.next() % 3;
         }
         MAP_INTO => {
             args[0] = kid;
-            args[1] = random.next() % 32;
+            args[1] = random.place();
             args[2] = USER_BASE + (random.next() % 64) * 4096;
             args[3] = random.pick(&[
                 abi::access::READ_ONLY,
@@ -204,14 +225,20 @@ fn aim(random: &mut Random, number: u64, kid: Option<u64>, args: &mut [u64; 8]) 
 fn main(seed: usize) {
     println!("fuzzer: making {CALLS} system calls with random arguments");
     let mut random = Random(seed as u64 | 1);
+    // It keeps to 32 places, the lowest 16 and the highest: the library hands
+    // out no others. Spread over the whole table, what it holds would be named
+    // too seldom, and more of it would use up its budget.
+    for slot in 16..PLACES - 16 {
+        user::slots::reserve(slot);
+    }
     let mut answered = [0u32; 8];
     // Slots holding endpoints and notifications it made itself. Nobody else
     // can send, receive or signal on them, so sending, receiving or waiting
     // there would wait for ever: its own mistake, which the kernel reports,
     // but not a test.
-    let mut own = 0u32;
+    let mut own = 0u64;
     // Notifications among `own`. `MAP`'s notice has to be one of these.
-    let mut notes = 0u32;
+    let mut notes = 0u64;
     // Calls that returned something in a result word no call gives.
     let mut stray = 0u32;
     // Threads made, and started. A thread it starts must run something that
@@ -236,7 +263,7 @@ fn main(seed: usize) {
             0 => {}
             // Its budget, so memory and budget calls get past the first check.
             1 => args[0] = BUDGET,
-            _ => args[0] = random.next() % 32,
+            _ => args[0] = random.place(),
         }
         // Keep its budget, which the check at the end needs; deleting anything
         // else, and revoking, is fair game.
@@ -262,15 +289,15 @@ fn main(seed: usize) {
         if number == DOMAIN_CREATE && live(kid) {
             continue;
         }
-        let slot = 1u32
+        let slot = 1u64
             .checked_shl(args[0] as u32)
-            .filter(|_| args[0] < 32)
+            .filter(|_| args[0] < PLACES)
             .unwrap_or(0);
         // These calls name their endpoint in the low 16 bits of the first word,
         // with more after it, which the fuzzer leaves random.
-        let endpoint = 1u32
+        let endpoint = 1u64
             .checked_shl(args[0] as u32 & 0xffff)
-            .filter(|_| args[0] & 0xffff < 32)
+            .filter(|_| args[0] & 0xffff < PLACES)
             .unwrap_or(0);
         if matches!(number, 14 | 15 | 16 | 18) && own & endpoint != 0 {
             continue;
@@ -346,7 +373,7 @@ fn main(seed: usize) {
             (THREAD_START, Ok(())) => started += 1,
             (DOMAIN_CREATE, Ok(())) => kid = Some(args[3]),
             (10, Ok(())) => {
-                let made = 1u32.checked_shl(args[2] as u32).unwrap_or(0);
+                let made = 1u64.checked_shl(args[2] as u32).unwrap_or(0);
                 own |= made;
                 if args[1] == abi::kind::NOTIFICATION {
                     notes |= made;
@@ -358,7 +385,7 @@ fn main(seed: usize) {
             }
             // Whatever is derived from an object of its own is as unreachable.
             (12, Ok(())) if own & slot != 0 => {
-                let made = 1u32.checked_shl(args[3] as u32).unwrap_or(0);
+                let made = 1u64.checked_shl(args[3] as u32).unwrap_or(0);
                 own |= made;
                 if notes & slot != 0 {
                     notes |= made;

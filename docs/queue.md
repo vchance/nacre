@@ -1630,7 +1630,7 @@ not edited by this note; the stage that builds each part edits its rows.
 | `MAP`, `MAP_INTO`, one hold | 512 pages | **unchanged** |
 | `DELETE`, one hold | 16 mappings, 512 pages | as `REVOKE` for one capability. Deleting a queue's last capability: one store; then **one record ended a hold**, the caller preemptible between |
 | A capability moved by a message | a splice of two records | **unchanged**; the queue's use record goes with the splice |
-| A domain's end | 64 threads; 32 capabilities | **64 more stores** (each thread's queue marked dead). No record is ended in this hold |
+| A domain's end | 64 threads; 64 capabilities | **64 more stores** (each thread's queue marked dead). No record is ended in this hold |
 | A step of freeing an ended domain | 16 mappings, 512 pages, ... | **or one record of a dead queue ended** in place of the mappings; then, with no record left, the queue's last step (at most 193 frames of its memory and 18 of its own marked free) |
 | A `DESTROY` step | one of: a domain's end; a thread stopped; an allocation dropped; an object destroyed; ... | the same list, **plus: one record of a dead queue ended; a queue's last step.** A half-made allocation to drop is the first of the budget's list, not found by scanning 64 threads. A thread stopped: one more store |
 | `DESTROY` of what pays for the caller | the last of it in one go | **unchanged**: the caller's own queue's records are ended in steps before the last part; the last part adds one store |

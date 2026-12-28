@@ -68,9 +68,9 @@ impl World {
     /// A free slot of the program's table, from the top.
     fn free_slot(&self) -> u64 {
         let d = self.rig.domain(self.p);
-        (8..BUDGET_SLOT as u64)
+        (8..crate::cap::SLOTS as u64)
             .rev()
-            .find(|&slot| self.rig.scheduler.capability_of(d, slot).is_none())
+            .find(|&slot| slot != B && self.rig.scheduler.capability_of(d, slot).is_none())
             .expect("a free slot")
     }
 

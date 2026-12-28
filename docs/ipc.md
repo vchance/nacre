@@ -980,8 +980,8 @@ Where this document was silent or ambiguous, the code chose as follows.
     lock. `Object::Endpoint(slot)` and its kin say which. A capability carries
     the kind and slot of its object, set when it is made and copied by every
     derivation and transfer, so the IPC path never reads the object table. Each
-    table has 1024 slots (4 under loom): more than the 16 tables of 32
-    capabilities can name, plus the kernel's own. A slot is taken when the
+    table has 1024 slots (4 under loom), about as many as the places of the 16
+    tables of 64; the kernel's own are counted among them. A slot is taken when the
     object is made (`NO_MEMORY` if none) and freed, checked idle, when the
     last reference goes.
 31. **Two paths.** A call runs `Fast`, holding only its caller's table, or

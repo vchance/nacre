@@ -28,9 +28,10 @@ pub const MESSAGE_WORDS: usize = 4;
 /// Capabilities in a message.
 pub const CAPS: usize = 4;
 /// Slots in a capability table.
-pub const SLOTS: usize = 32;
+pub const SLOTS: usize = 64;
 /// The slot every program starts with its budget in.
-pub const BUDGET_SLOT: usize = SLOTS - 1;
+pub const BUDGET_SLOT: usize = 31;
+const _: () = assert!(BUDGET_SLOT < SLOTS);
 
 /// System call numbers.
 pub mod call {
@@ -233,11 +234,14 @@ pub mod call {
     /// when mapped, so write them before.
     pub const MAP_INTO: u64 = 26;
     /// (domain): ends the domain, as `EXIT` by one of its threads would: its
-    /// capabilities go at once, its threads are ended, and its address space
-    /// goes when the last of them has stopped running. Needs
+    /// capabilities are of no use at once, its threads are ended, and its
+    /// address space goes when the last of them has stopped running. Needs
     /// `rights::CONTROL`. Ending the caller's own domain is `EXIT`, and does
-    /// not return. Otherwise it returns at once, and `DOMAIN_INFO` says when
-    /// the domain has gone. `GONE` if it is ending or has ended.
+    /// not return. Otherwise it returns when the capabilities that nothing is
+    /// mapped or attached through are gone, but for those to memory of more
+    /// than 512 pages and those to endpoints that regions still name, which
+    /// may go later; `DOMAIN_INFO` says when the domain has gone. `GONE` if
+    /// it is ending or has ended.
     pub const DOMAIN_END: u64 = 27;
     /// (domain) -> (state: `super::domain::state`, threads, how:
     /// `super::domain::how`): needs `rights::READ`. `threads` counts those
@@ -945,7 +949,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 4;
-pub const VERSION_MINOR: u64 = 4;
+pub const VERSION_MINOR: u64 = 5;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -1353,5 +1357,5 @@ pub mod boot {
     pub const ENTRY_WORDS: usize = 4;
     /// The most images: one capability each, leaving room in the root task's
     /// table for what it makes.
-    pub const MAX_IMAGES: usize = 18;
+    pub const MAX_IMAGES: usize = 24;
 }

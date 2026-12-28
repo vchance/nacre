@@ -286,7 +286,7 @@ fn what_give_gives_and_refuses() {
     assert_eq!(t.give(child, 1, 2, 0, 0), failed(status::NOT_PERMITTED));
     assert_eq!(t.give(child, 20, 2, 0, 0), failed(status::NO_CAPABILITY));
     assert_eq!(t.give(child, 0, 5, 0, 0), failed(status::OCCUPIED));
-    assert_eq!(t.give(child, 0, 32, 0, 0), failed(status::INVALID));
+    assert_eq!(t.give(child, 0, abi::SLOTS as u64, 0, 0), failed(status::INVALID));
     assert_eq!(t.give(child, 0, NO_SLOT, 0, 0), failed(status::INVALID));
     assert_eq!(t.rig.scheduler.metrics().domain_setup(e), (0, 3));
     // What was given descends from the source: revoking takes it back.

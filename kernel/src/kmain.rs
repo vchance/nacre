@@ -485,6 +485,8 @@ fn start_root(scheduler: &Scheduler) {
     #[cfg(feature = "shell")]
     let log_slot = IMAGE_SLOTS + count;
     const _: () = assert!(COUNT + LOG <= MAX_IMAGES);
+    // The images' places end below the budget's, whatever the list holds.
+    const _: () = assert!(IMAGE_SLOTS + MAX_IMAGES < abi::BUDGET_SLOT);
     const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 5);
     const _: () = assert!(ENTROPY_SLOT == 2 && CLOCK_SLOT == 3 && SEED_SLOT == 4);
 

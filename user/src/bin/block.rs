@@ -1,5 +1,5 @@
 //! One virtio-blk function (`docs/virtio-blk.md`). The test kernel's image
-//! table holds 17 of the `boot::MAX_IMAGES`, 18. The kernel built with the
+//! table holds 17 of the `boot::MAX_IMAGES`, 24. The kernel built with the
 //! `block` feature carries this program and `store`, and the root task starts them.
 //!
 //! Regions `PCI_INFO` can name are checked before `PCI_CLAIM`. A missing
@@ -512,6 +512,7 @@ fn retire(regs: &mut Mmio) {
         end_stuck();
     }
     fail(regs);
+    println!("block: a request did not finish in time, or its completion was wrong: the device was reset, and is not used again");
 }
 
 /// The device's DMA space, plus one (zero: none yet).

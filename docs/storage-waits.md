@@ -19,6 +19,7 @@ ends a call with `TIMEOUT` is always heard and a failed call ends as an error.
 | NVMe retire (`NVME_RETIRE_PATIENCE_NS`) | 3 s (or `CAP.TO` if less) | after `CC.EN` = 0, until `CSTS.RDY` = 0; added to every call that ends in a retire |
 | vectored call budget (`VECTOR_BUDGET_NS`) | 5 s for the extents of one `READV`/`WRITEV` | the driver (NVMe `Controller::transfer`, virtio-blk `nacre_blk::Requests`): no extent is started after it; answers `AGAIN` with the index of the first extent not posted; nothing in flight, the device healthy; the client sends the rest (at most 16 resumes, then `Timeout`) |
 | virtio-blk completion (`VIRTIO_PATIENCE_NS`) | 2 s | `nacre_blk::Requests`: until the next request completes, with up to 16 in flight |
+| virtio-blk flush (`VIRTIO_FLUSH_PATIENCE_NS`) | 30 s | `nacre_blk::Requests`: a flush, alone in flight |
 | virtio-blk retire (`VIRTIO_RETIRE_PATIENCE_NS`) | 1 s | the reset after a request that did not finish, until status 0 |
 | `DRIVER_CALL_WAIT_NS` | 45 s | `store`, `bound` calling a driver |
 | `STORE_CALL_WAIT_NS` | 60 s | `files`, calling `store` or the driver |
@@ -28,7 +29,7 @@ Worst cases of a call that ends in a retire, each under `DRIVER_CALL_WAIT_NS`
 (45 s): Flush 30 + 3 = 33 s; the transfer budget 30 + 3 = 33 s (a command's
 5 s is cut to what is left of the budget); shutdown, a Flush then `SHST` then
 a retire, 30 + 10 + 3 = 43 s (the caller's wait, `DRIVER_CALL_WAIT_NS`, is 2 s
-more); virtio 2 + 1 = 3 s. If the controller does not stop within the retire
+more); virtio 2 + 1 = 3 s, its flush 30 + 1 = 31 s. If the controller does not stop within the retire
 wait the driver ends itself and answers nothing, so no client reuses a
 buffer the controller may still master (the clients' wait is never reached
 by a retire). `clients_outwait_the_driver` (`nacre-nvme`) and
