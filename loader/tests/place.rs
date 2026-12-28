@@ -20,7 +20,7 @@ fn hash(bytes: &[u8]) -> Seed {
 fn check(random: [u64; 4], image: u64, stack_pages: u64) {
     let span = (BASE, BASE + image);
     let Some(at) = place(random, &L, span, stack_pages) else {
-        assert!(image > IMAGES.1 - IMAGES.0 || stack_pages > (STACKS.1 - STACKS.0) / PAGE);
+        assert!(image >= IMAGES.1 - IMAGES.0 || stack_pages >= (STACKS.1 - STACKS.0) / PAGE);
         return;
     };
     let image_at = (BASE + at.slide, BASE + at.slide + image);
@@ -32,7 +32,8 @@ fn check(random: [u64; 4], image: u64, stack_pages: u64) {
     assert!(image_at.0 >= BASE + IMAGES.0 && image_at.1 <= BASE + IMAGES.1);
     assert!(stack.0 >= BASE + STACKS.0 && stack.1 <= BASE + STACKS.1);
     assert!(heap.0 >= BASE + HEAPS.0 && heap.0 < BASE + HEAPS.1 && heap.1 <= BASE + WINDOWS.0);
-    assert!(image_at.1 <= stack.0 && stack.1 <= heap.0);
+    // A page at least is left between one and the next.
+    assert!(image_at.1 < stack.0 && stack.1 < heap.0 && heap.1 < at.windows);
     assert_eq!(at.windows % PAGE, 0);
     assert!(at.windows >= BASE + WINDOWS.0 && at.windows < BASE + WINDOWS.1);
     assert!(heap.1 <= at.windows && at.windows + WINDOWS_SPAN <= BASE + 512 * GIB);
@@ -109,4 +110,28 @@ fn a_note_is_at_the_top_of_the_stack_and_above_its_pointer() {
     for wrong in [&[0; 8][..], &[0; 2 * PAGE as usize]] {
         assert!(loader::Plan::new(&image, stack, &L).unwrap().with_note(wrong).is_err());
     }
+}
+
+/// The tables a mapping needs beyond those of its first page, counted one
+/// page at a time.
+fn counted(at: u64, pages: u64) -> u64 {
+    let of = |shift: u32| (0..pages).map(|i| (at + i * PAGE) >> shift).collect::<std::collections::BTreeSet<_>>().len() as u64;
+    (of(21) - 1) + (of(30) - 1)
+}
+
+#[test]
+fn a_mapping_needs_the_tables_that_were_counted_wherever_it_starts() {
+    // The image of `large` among them, 769 pages, at every page of a table,
+    // and about a table of tables' edge.
+    for pages in [1, 2, 511, 512, 513, 769, 1024, 1025] {
+        for offset in 0..512 {
+            for from in [BASE, BASE + GIB - 512 * PAGE, BASE + GIB - 1536 * PAGE] {
+                let at = from + offset * PAGE;
+                assert_eq!(new_tables(at, pages), counted(at, pages), "{at:#x} {pages}");
+            }
+        }
+    }
+    // From a table's start it is one more; from most pages it is two.
+    assert_eq!(new_tables(BASE, 769), 1);
+    assert_eq!(new_tables(BASE + 300 * PAGE, 769), 2);
 }

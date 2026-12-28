@@ -350,6 +350,20 @@ fn stubborn(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The most page tables that filling `image`'s largest segment can cost the
+/// parent: where the window is, and how many pages the segment has in memory.
+fn window_tables(image: &[u8]) -> Result<u64, &'static str> {
+    #[cfg(target_arch = "aarch64")]
+    let machine = loader::machine::AARCH64;
+    #[cfg(target_arch = "x86_64")]
+    let machine = loader::machine::X86_64;
+    let limits = loader::Limits::NACRE;
+    let image = loader::parse(image, machine, &limits).map_err(|_| "not an image")?;
+    let plan = loader::Plan::new(&image, loader::Stack::at_default(&limits, 1), &limits).map_err(|_| "no plan")?;
+    let pages = plan.steps().map(|step| step.pages).max().unwrap_or(0);
+    Ok(loader::place::new_tables(user::spawn::fill_address() as u64, pages))
+}
+
 /// Starts `large` on a budget that pays for one object of a quarter of the
 /// machine's free memory, or of `LARGE_MOST` pages if that is less, and
 /// little more (`docs/limits.md` 4.4 step 3), waits
@@ -393,7 +407,7 @@ fn large(boot: &Boot) -> Result<(), &'static str> {
     // domain (`docs/limits.md` 4.4 step 4). No more than the segment needs.
     let started = left(BUDGET);
     let own = before - budget_pages - started;
-    if own > program.image.len() / (512 * 4096) + 1 {
+    if own as u64 > window_tables(program.image)? {
         println!("root: WRONG, starting large cost root {own} pages of its own");
         return Err("the window cost too much");
     }
@@ -2507,6 +2521,11 @@ fn main(argument: usize) {
         // The heap test takes a block of 2.7 MiB beside the rest.
         let pages = if name == "heap" { 2 * PAGES } else { PAGES };
         if let Some(child) = start_then(&boot, name, argument, capabilities, pages, &mut ceiling) {
+            // It is ended by reading there, and the test compares what the
+            // kernel says of that with this.
+            if name == "consumer" {
+                println!("root: consumer's ring is at {:x}", user::RING.in_child(user::spawn::child_base()));
+            }
             // The program runs on without it.
             let _ = delete(child);
             started += 1;

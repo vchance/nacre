@@ -24,6 +24,15 @@ use crate::{aslr, println};
 /// Two threads of a program must not spawn at once: the second would find the
 /// address taken.
 const WINDOW: Spot = Spot::new(32 << 30);
+
+/// The address a child's objects are filled through: `WINDOW`, at the start of
+/// a table of pages. So an object of up to 2 MiB needs no page table that an
+/// earlier one did not, wherever this program's windows are, and what starting
+/// a child costs the parent is the same from one child to the next. The window
+/// is there only while an object is copied.
+pub fn fill_address() -> usize {
+    WINDOW.here().next_multiple_of(512 * 4096)
+}
 /// The base of the windows of the child started last.
 static CHILD: AtomicU64 = AtomicU64::new(0);
 
@@ -181,7 +190,7 @@ impl Builder for Spawner<'_> {
         // Mapped through a capability of its own, which is then deleted: that
         // removes the mapping, and there is no other way to.
         let through = derive(memory, rights::READ | rights::WRITE, 0)?;
-        let window = WINDOW.here();
+        let window = fill_address();
         let mapped = map(through, window);
         if mapped.is_ok() {
             // SAFETY: the object was just mapped writable at `window`, where

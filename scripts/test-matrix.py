@@ -10871,8 +10871,6 @@ def check(text, cores, arm=False, machine=None, window=None):
         # Its guarded copy fails first and it is told why (docs/ipc.md 4.15);
         # the plain read after that ends it, as it always did.
         "consumer: access revoked, told",
-        # Its ring is at a place of this boot (docs/design-aslr.md).
-        "[kernel] consumer killed: Memory { address: 40",
         "[kernel] intruder killed",
         "[kernel] spinner exited",
         # The heap grows by one object of any size (docs/limits.md 4.4 step 4).
@@ -11004,6 +11002,12 @@ def check(text, cores, arm=False, machine=None, window=None):
     for line in expected:
         if line not in text:
             problems.append(f"missing '{line}'")
+    # Its ring is at a place of this boot (docs/design-aslr.md): the kernel
+    # ended it for reading exactly there.
+    ring = re.search(r"root: consumer's ring is at ([0-9a-f]+)", text)
+    killed = re.search(r"\[kernel\] consumer killed: Memory \{ address: ([0-9a-f]+)", text)
+    if not ring or not killed or ring.group(1) != killed.group(1):
+        problems.append(f"the consumer was not ended at its ring: {ring and ring.group(1)}, {killed and killed.group(1)}")
     # Doorbell suppression: 12 messages must cost fewer than 12 wake-ups.
     doorbells = re.search(r"consumer: 12 messages, (\d+) doorbells", text)
     if not doorbells:

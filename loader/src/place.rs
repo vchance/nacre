@@ -55,13 +55,30 @@ pub fn windows(random: u64, limits: &Limits) -> u64 {
     limits.user_base + WINDOWS.0 + pick(random, (WINDOWS.1 - WINDOWS.0) / PAGE) * PAGE
 }
 
+/// The bytes a table of pages maps, and a table of those: 4 KiB pages, 512
+/// entries, on both machines.
+const TABLE: u64 = 512 * PAGE;
+
+/// The most page tables that mapping `pages` pages at `at` can add to a domain
+/// that has mapped the page at `at` before, or one beside it in the same
+/// tables: those the range needs beyond that page's own.
+pub fn new_tables(at: u64, pages: u64) -> u64 {
+    let last = at + pages.max(1) * PAGE - 1;
+    (last / TABLE - at / TABLE) + (last / (512 * TABLE) - at / (512 * TABLE))
+}
+
 /// Chooses, from four random words, where an image whose pages are
 /// `span` as linked, with a first stack of `stack_pages`, goes. `None` if
 /// either is too large for its range.
 pub fn place(random: [u64; 4], limits: &Limits, span: (u64, u64), stack_pages: u64) -> Option<Place> {
-    let image = within(random[0], IMAGES, span.1.checked_sub(span.0)?)?;
+    // Each of image and stack leaves the page at its range's end alone, so
+    // that nothing of one range ever lies against the next. A heap has that
+    // already: it starts below its range's end and grows a page short of the
+    // windows at most.
+    let below = |range: (u64, u64)| (range.0, range.1 - PAGE);
+    let image = within(random[0], below(IMAGES), span.1.checked_sub(span.0)?)?;
     let stack_size = stack_pages.checked_mul(PAGE)?;
-    let stack = within(random[1], STACKS, stack_size)?;
+    let stack = within(random[1], below(STACKS), stack_size)?;
     let heap = HEAPS.0 + pick(random[2], (HEAPS.1 - HEAPS.0) / PAGE) * PAGE;
     Some(Place {
         slide: limits.user_base.checked_add(image)?.checked_sub(span.0)?,
