@@ -103,6 +103,9 @@ jobs:
         profile: [debug, release]
     steps:
       - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -168,6 +171,9 @@ jobs:
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     steps:
       - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -196,6 +202,9 @@ jobs:
         with:
           # The advisories step asks what the change touched.
           fetch-depth: 0
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       # The compiler of `tls/` (tls/rust-toolchain.toml, with the three bare targets) is
       # installed by rustup on the first cargo call, as the repository's own is.
       - name: Every file is the one crates.io has, and the notices are current
@@ -261,6 +270,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -294,6 +306,9 @@ jobs:
         part: [1/5, 2/5, 3/5, 4/5, 5/5]
     steps:
       - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -331,6 +346,9 @@ jobs:
         with:
           # laptop-stick.py reads the history.
           fetch-depth: 0
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -373,6 +391,9 @@ jobs:
         with:
           # laptop-stick.py reads the history.
           fetch-depth: 0
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -408,6 +429,9 @@ jobs:
         with:
           # laptop-stick.py reads the history.
           fetch-depth: 0
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -446,6 +470,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
