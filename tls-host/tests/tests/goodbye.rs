@@ -60,11 +60,9 @@ impl Io for Staged {
     fn read(&mut self, buf: &mut [u8], _: u64) -> Result<usize, IoError> {
         if self.pending.is_empty() {
             // Stage 0 at once; stage n after the n-th write beyond the hello (the request is the third write).
-            if self.next == 0 || self.sizes.len() >= self.next + 2 {
-                if let Some(s) = self.stages.get(self.next) {
-                    self.pending = s.clone();
-                    self.next += 1;
-                }
+            if (self.next == 0 || self.sizes.len() >= self.next + 2) && self.next < self.stages.len() {
+                self.pending = self.stages[self.next].clone();
+                self.next += 1;
             }
         }
         let n = buf.len().min(self.pending.len());

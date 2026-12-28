@@ -97,7 +97,7 @@ fn a_handshake_that_is_too_big_is_refused() {
     let r = rig("normal", Alg::Rsa, 1000);
     let got = fetch(&r.config, HOST, r.server.port, &small(|l| l.handshake_bytes = 1024));
     assert_eq!(got.result, Err(Refusal::TooLarge(Size::Handshake)));
-    assert_eq!(got.written > 0, true);
+    assert!(got.written > 0);
     assert!(got.body.is_empty());
 }
 
@@ -107,7 +107,7 @@ fn a_record_that_claims_more_than_the_protocol_allows_is_refused() {
         let mut b = [0u8; 4096];
         let _ = s.read(&mut b);
         let mut rec = vec![0x16, 3, 3, 0xff, 0xff];
-        rec.extend(std::iter::repeat(0u8).take(70_000));
+        rec.extend(std::iter::repeat_n(0u8, 70_000));
         let _ = s.write_all(&rec);
         std::thread::sleep(Duration::from_millis(500));
     });
@@ -247,7 +247,7 @@ fn the_sink_can_stop_the_answer() {
         seen < 50_000
     });
     assert_eq!(out, Err(Refusal::Stopped));
-    assert!(seen >= 50_000 && seen < 50_000 + 20_000);
+    assert!((50_000..70_000).contains(&seen));
 }
 
 // ---- nothing panics ----
