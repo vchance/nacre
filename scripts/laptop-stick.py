@@ -135,6 +135,10 @@ def check_source(source, revision):
     head = git("rev-parse", "HEAD", cwd=source)
     if head != revision:
         raise Refused(f"{source} holds {head}, not {revision}")
+    # The files themselves, which HEAD says nothing of.
+    changed = git("status", "--porcelain", cwd=source)
+    if changed:
+        raise Refused(f"{source} is not as {revision} has it: {changed.splitlines()[0]!r}")
 
 
 def make_source(revision):
@@ -404,7 +408,7 @@ def never_in_full(matrix):
     fixed addresses (`fixed-layout`)."""
     return (*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK,
             matrix.PORTS_MARK.encode(), matrix.AP_PANIC.encode(), matrix.AP_STACK.encode(), matrix.FIXED_MARK,
-            b"NACRE TEST: the machine is stopped here")
+            matrix.INFO_MUTE_MARK, b"NACRE TEST: the machine is stopped here")
 
 
 def refuse_marks(image, marks):

@@ -432,6 +432,12 @@ class Source(unittest.TestCase):
         source = stick.make_source(self.revision)
         with self.assertRaisesRegex(stick.Refused, "holds .*, not "):
             stick.check_source(source, self.other)
+        for name, text in (("Cargo.toml", "changed"), ("added.rs", "added")):
+            with open(os.path.join(source, name), "w") as f:
+                f.write(text)
+            with self.assertRaisesRegex(stick.Refused, "is not as .* has it"):
+                stick.check_source(source, self.revision)
+            source = stick.make_source(self.revision)
         os.remove(os.path.join(source, "Cargo.toml"))
         with self.assertRaisesRegex(stick.Refused, "no Cargo.toml of its own"):
             stick.check_source(source, self.revision)
