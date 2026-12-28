@@ -30,7 +30,8 @@ pub const CAPS: usize = 4;
 /// Slots in a capability table.
 pub const SLOTS: usize = 32;
 /// The slot every program starts with its budget in.
-pub const BUDGET_SLOT: usize = SLOTS - 1;
+pub const BUDGET_SLOT: usize = 31;
+const _: () = assert!(BUDGET_SLOT < SLOTS);
 
 /// System call numbers.
 pub mod call {
