@@ -150,6 +150,18 @@ fn every_other_kind_of_relocation_is_refused() {
     let mut image = good();
     image.tags.push((30, 4));
     assert_eq!(image.refused(), ElfError::RelocationKind);
+    // Android's packed tables.
+    for tag in [0x6000_000f, 0x6000_0010, 0x6000_0011, 0x6000_0012, 0x6fff_e000, 0x6fff_e001] {
+        let mut image = good();
+        image.tags.push((tag, 8));
+        assert_eq!(image.refused(), ElfError::RelocationKind, "tag {tag:#x}");
+    }
+    // A library, and what would be run before or after the program.
+    for tag in [1, 12, 13, 25, 26, 32] {
+        let mut image = good();
+        image.tags.push((tag, 8));
+        assert_eq!(image.refused(), ElfError::Needs, "tag {tag}");
+    }
 }
 
 #[test]

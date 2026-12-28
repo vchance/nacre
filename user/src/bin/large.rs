@@ -22,10 +22,12 @@ use user::{
 
 const PAGE: usize = 4096;
 const GIB: usize = 1 << 30;
-/// Where the object is mapped, here and in the child: 128 GiB up, with room
-/// for one of 128 GiB (the heap's addresses begin at 256 GiB).
-const AT: usize = 0x4000_0000_0000 + 128 * GIB;
-const STACK: usize = 0x4000_0000_0000 + 100 * GIB;
+/// Where the object is mapped, here and in the child: 384 GiB up, with room
+/// for one of 64 GiB. It, and the second thread's stack, are clear of where
+/// an image, a stack or a heap may be placed (`loader::place`). `spawn`'s
+/// window is here too, and this program spawns nothing.
+const AT: usize = 0x4000_0000_0000 + 384 * GIB;
+const STACK: usize = 0x4000_0000_0000 + 50 * GIB;
 const STACK_PAGES: usize = 4;
 const MAGIC: u64 = 0x6e61_6372_6500_0000;
 

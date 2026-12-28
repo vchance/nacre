@@ -17,10 +17,6 @@ use crate::println;
 
 const PAGE: usize = 4096;
 
-/// The programs that start programs, by the names they are started under. Any
-/// other is given no seed, and places what it starts where it was linked.
-const PARENTS: [&str; 4] = ["netroot", "usbroot", "shell", "scale"];
-
 /// The top of the first stack, 0 where it is the one the loader's default
 /// gives.
 static STACK_TOP: AtomicU64 = AtomicU64::new(0);
@@ -69,10 +65,14 @@ pub unsafe fn adopt(stack: *mut u8) {
     }
 }
 
-pub(crate) fn wipe(bytes: &mut [u8]) {
-    for byte in bytes {
-        // SAFETY: a byte of ours.
-        unsafe { core::ptr::write_volatile(byte, 0) }
+/// Zeroes `secret` where it is. What is wiped with it: the arrays that hold a
+/// child's note, the root task's copy of the boot seed. What stays, in a
+/// program that holds a seed anyway: copies in dead frames that the compiler,
+/// the hash and `loader::place` made on the way.
+pub fn wipe<T: Copy + Default>(secret: &mut [T]) {
+    for word in secret {
+        // SAFETY: a value of ours.
+        unsafe { core::ptr::write_volatile(word, T::default()) }
     }
 }
 
@@ -118,9 +118,10 @@ fn hash(bytes: &[u8]) -> Seed {
     hasher.finish()
 }
 
-/// Where the next child, `name`, goes, and what it is told: `None` for the
-/// addresses it was linked at, with nothing said to it.
-pub(crate) fn child(name: &str, span: (u64, u64), stack_pages: u64) -> Option<(Place, [u8; BLOCK])> {
+/// Where the next child goes; what it is told is written to `note`, a seed of
+/// its own with it if it `starts_programs`. `None` for the addresses it was
+/// linked at, with nothing said to it and `note` as it was.
+pub(crate) fn child(starts_programs: bool, span: (u64, u64), stack_pages: u64, note: &mut [u8; BLOCK]) -> Option<Place> {
     if cfg!(feature = "fixed-layout") || !SEEDED.load(Relaxed) {
         return None;
     }
@@ -133,11 +134,11 @@ pub(crate) fn child(name: &str, span: (u64, u64), stack_pages: u64) -> Option<(P
     let place = place::place(random, &Limits::NACRE, span, stack_pages)?;
     let block = Block {
         heap: place.heap,
-        seed: PARENTS.contains(&name).then_some(given),
+        seed: starts_programs.then_some(given),
     };
-    let bytes = block.bytes();
+    *note = block.bytes();
     wipe(&mut given);
-    Some((place, bytes))
+    Some(place)
 }
 
 /// Why a program is where it was linked.

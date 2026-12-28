@@ -146,7 +146,9 @@ never written.
   a table that is misaligned, not whole, named twice or not inside a segment
   that is only read; a slide that is not of whole pages or takes anything, a
   relocated address among them, out of program memory or past the end of the
-  numbers.
+  numbers. An image that asks for an interpreter, thread-local storage, a
+  library or initialisation functions, or has Android's packed tables, is
+  refused too.
 - **Read-only once relocated:** the constants that hold addresses (vtables,
   tables of `&str`: `.data.rel.ro`, `.got`, `.dynamic`) are in a segment of
   their own, marked writable in the file, as a target must be, and covered by

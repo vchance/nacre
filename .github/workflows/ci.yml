@@ -219,6 +219,8 @@ jobs:
           fi
       - name: Unsafe lines under 10% of kernel lines
         run: python3 scripts/unsafe-lines.py --max 10.0
+      - name: No program names an address where programs are placed
+        run: python3 scripts/check-addresses.py --self-test && python3 scripts/check-addresses.py
       - name: Host crates
         run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-usb -p nacre-xhci -p nacre-usbstor -p nacre-usbnic -p nacre-report -p nacre-stick -p nacre-klog --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets

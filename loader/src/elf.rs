@@ -25,6 +25,10 @@ const PROGRAM_HEADER: usize = 56;
 const LOAD: u32 = 1;
 const DYNAMIC: u32 = 2;
 const GNU_RELRO: u32 = 0x6474_e552;
+/// Program headers a position independent image may not have: an interpreter
+/// or thread-local storage, which nothing here provides.
+const INTERP: u32 = 3;
+const TLS: u32 = 7;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 /// An `Elf64_Rela`: where, what kind, what value.
@@ -54,6 +58,20 @@ mod tag {
     pub const TEXTREL: u64 = 22;
     pub const JMPREL: u64 = 23;
     pub const FLAGS: u64 = 30;
+    pub const NEEDED: u64 = 1;
+    pub const INIT: u64 = 12;
+    pub const FINI: u64 = 13;
+    pub const INIT_ARRAY: u64 = 25;
+    pub const FINI_ARRAY: u64 = 26;
+    pub const PREINIT_ARRAY: u64 = 32;
+    /// Android's packed tables: `REL`, its size, `RELA`, its size, and `RELR`
+    /// and its size.
+    pub const ANDROID_REL: u64 = 0x6000_000f;
+    pub const ANDROID_RELSZ: u64 = 0x6000_0010;
+    pub const ANDROID_RELA: u64 = 0x6000_0011;
+    pub const ANDROID_RELASZ: u64 = 0x6000_0012;
+    pub const ANDROID_RELR: u64 = 0x6fff_e000;
+    pub const ANDROID_RELRSZ: u64 = 0x6fff_e001;
     pub const RELRSZ: u64 = 35;
     pub const RELR: u64 = 36;
     /// The bit of `FLAGS` that says code is relocated.
@@ -155,6 +173,10 @@ pub enum ElfError {
     /// writable nor executable), is misaligned or not a whole number of
     /// entries, or there are two.
     RelocationTable,
+    /// A position independent image that asks for something no loader here
+    /// does: an interpreter, thread-local storage, a library, or functions
+    /// run before or after it.
+    Needs,
     /// A relocation of another kind than the relative one.
     RelocationKind,
     /// A relocation of something other than eight aligned bytes of a writable
@@ -497,6 +519,7 @@ fn moving<'a>(
                     return Err(ElfError::Relro);
                 }
             }
+            INTERP | TLS => return Err(ElfError::Needs),
             _ => {}
         }
     }
@@ -527,6 +550,11 @@ fn moving<'a>(
             tag::RELA => &mut at,
             tag::RELASZ => &mut size,
             tag::RELAENT => &mut entry,
+            tag::NEEDED | tag::INIT | tag::FINI | tag::INIT_ARRAY | tag::FINI_ARRAY | tag::PREINIT_ARRAY => {
+                return Err(ElfError::Needs);
+            }
+            tag::ANDROID_REL | tag::ANDROID_RELSZ | tag::ANDROID_RELA | tag::ANDROID_RELASZ | tag::ANDROID_RELR
+            | tag::ANDROID_RELRSZ => return Err(ElfError::RelocationKind),
             tag::REL | tag::RELSZ | tag::JMPREL | tag::PLTRELSZ | tag::TEXTREL | tag::RELR | tag::RELRSZ => {
                 return Err(ElfError::RelocationKind);
             }

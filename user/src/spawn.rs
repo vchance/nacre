@@ -59,6 +59,10 @@ pub struct Program<'a> {
     /// What goes in its table. Its budget, if it is to have one, is one of
     /// these, at `abi::BUDGET_SLOT`.
     pub capabilities: &'a [Give],
+    /// Whether it starts programs itself, and so is handed a seed to place
+    /// them with (`aslr.rs`). Without one its children are where they were
+    /// linked, and their lines say so.
+    pub starts_programs: bool,
 }
 
 /// Starts `program`, paid for by the budget in `budget`: the domain, its
@@ -91,15 +95,17 @@ pub fn spawn_with(
     let mut stack = Stack::at_default(&Limits::NACRE, stack_pages);
     // Where the child goes: somewhere of its own if this program has a seed
     // and the image can move, or where it was linked (`aslr.rs`).
-    let placed = image
-        .position_independent()
-        .then(|| aslr::child(program.name, image.span(), stack_pages))
-        .flatten();
+    // The child's note is written here alone, its seed with it, and wiped
+    // below.
     let mut note = [0; BLOCK];
-    if let Some((place, block)) = placed {
+    let placed = if image.position_independent() {
+        aslr::child(program.starts_programs, image.span(), stack_pages, &mut note)
+    } else {
+        None
+    };
+    if let Some(place) = placed {
         image = image.slid(place.slide).map_err(Failure::Image)?;
         stack.top = place.stack_top;
-        note = block;
     }
     let mut plan = Plan::new(&image, stack, &Limits::NACRE).map_err(Failure::Plan)?;
     if placed.is_some() {
@@ -115,8 +121,8 @@ pub fn spawn_with(
         ready,
         child: 0,
         // `span` is of the image as linked.
-        address: image.span().0 + placed.map_or(0, |(place, _)| place.slide),
-        place: placed.map(|(place, _)| place),
+        address: image.span().0 + placed.map_or(0, |place| place.slide),
+        place: placed,
     };
     let spawned = execute(&mut spawner, &plan, &request).map_err(Failure::Call);
     // It held the child's seed.

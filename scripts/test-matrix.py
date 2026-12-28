@@ -11851,43 +11851,64 @@ def aslr_machines():
     return [
         # QEMU's PC with no CPU model named has no random source: addresses are
         # weak, and the machine says so once and runs.
-        aslr_machine("x86-aslr-weak", False, "one program twice, two layouts; no random source, said once"),
-        aslr_machine("arm-aslr", False, "one program twice, two layouts, from a seeded generator"),
+        aslr_machine("x86-aslr-weak", False, "one program twice, two layouts; no random source, said once; read-only data"),
+        aslr_machine("arm-aslr", False, "one program twice, two layouts, and others in a second boot; read-only data"),
         aslr_machine("x86-aslr-fixed", True, "`fixed-layout`: one program twice at the same addresses"),
         aslr_machine("arm-aslr-fixed", True, "the same on AArch64"),
     ]
 
 
-def aslr_problems(text, fixed, weak):
-    """What is wrong with the output of a shell that ran `demo` twice."""
+def aslr_problems(text, fixed):
+    """What is wrong with the output of a shell that ran `demo` twice and then
+    had it write to its read-only data, and the places of the two."""
     problems = []
+    # The kernel says whether the machine has a source; the root task must then
+    # say that addresses are weak, once, and otherwise not at all.
+    weak = "entropy: NOT SEEDED" in text
     said = len(re.findall(r"^root: no good random number source: programs' addresses are weak", text, re.MULTILINE))
     if said != int(weak and not fixed):
         problems.append(f"weak addresses were said {said} times")
     lines = re.findall(r"^loaded demo at (0x[0-9a-f]+) \(([^)\r\n]*)\)", text, re.MULTILINE)
-    if len(lines) != 2:
-        return problems + [f"wanted two lines of `demo` loaded, found {lines}"]
-    if fixed:
-        if lines != [("0x400000000000", "fixed layout build")] * 2:
-            problems.append(f"a fixed layout moved: {lines}")
-        return problems
+    own = re.findall(r"demo: at code (0x[0-9a-f]+) stack (0x[0-9a-f]+) heap (0x[0-9a-f]+)", text)
+    if len(lines) != 3 or len(own) != 3:
+        return problems + [f"wanted `demo` loaded three times, and each to say where it is: {lines}, {own}"], []
     places = []
     for address, rest in lines:
         more = re.fullmatch(r"stack (0x[0-9a-f]+), heap (0x[0-9a-f]+)", rest)
-        if not more:
-            return problems + [f"`demo` was not placed: {lines}"]
-        places.append([int(x, 16) - 0x4000_0000_0000 for x in (address, *more.groups())])
-    for what, one, two, low in zip(("image", "stack", "heap"), *places, (64, 128, 192)):
-        if one == two:
-            problems.append(f"the {what} is at the same place twice: {one:#x}")
-        # A stack's top may be its range's.
-        if not all(low << 30 <= x <= (low + 64) << 30 and x % 4096 == 0 for x in (one, two)):
-            problems.append(f"the {what} is outside its range: {one:#x}, {two:#x}")
-    return problems
+        if fixed:
+            if (address, rest) != ("0x400000000000", "fixed layout build"):
+                problems.append(f"a fixed layout moved: {address} ({rest})")
+            places.append([0x4000_0000_0000, 0x4000_4000_0000, 0x4040_0000_0000])
+        elif more:
+            places.append([int(x, 16) for x in (address, *more.groups())])
+        else:
+            return problems + [f"`demo` was not placed: {lines}"], []
+    # What the program sees of itself is where its parent said: it took what it
+    # was told at its start.
+    for (image, top, heap), said_there in zip(places, own):
+        code, stack, held = (int(x, 16) for x in said_there)
+        if not (image <= code < image + (16 << 20) and top - 16384 <= stack < top and heap <= held < heap + (1 << 20)):
+            problems.append(f"`demo` is at {said_there}, its parent said {image:#x}, {top:#x}, {heap:#x}")
+    places = places[:2]
+    if not fixed:
+        for what, one, two, low in zip(("image", "stack", "heap"), *places, (64, 128, 192)):
+            one, two = one - 0x4000_0000_0000, two - 0x4000_0000_0000
+            if one == two:
+                problems.append(f"the {what} is at the same place twice: {one:#x}")
+            # A stack's top may be its range's.
+            if not all(low << 30 <= x <= (low + 64) << 30 and x % 4096 == 0 for x in (one, two)):
+                problems.append(f"the {what} is outside its range: {one:#x}, {two:#x}")
+    refused = re.search(r"demo: writing read-only data at (0x[0-9a-f]+)", text)
+    crashed = re.search(r"demo crashed: write of (0x[0-9a-f]+)", text)
+    if not refused or not crashed or refused.group(1) != crashed.group(1) or "demo: WRONG" in text:
+        problems.append("a write to relocated read-only data was not refused")
+    return problems, places
 
 
 def run_aslr(machine, name, log, timeout):
-    """One boot of the shell: `demo` run twice, and where it was put."""
+    """One boot of the shell: `demo` run twice and then made to write its
+    read-only data. On Arm with a seeded generator, a second boot: its places
+    are not the first's."""
     triple, features = machine["log"]
     kernel = os.path.join(log_target(features), triple, "debug", "kernel")
     os.makedirs(OUT, exist_ok=True)
@@ -11899,37 +11920,48 @@ def run_aslr(machine, name, log, timeout):
         make_stick(kernel + ".efi", made)
         command = [a.replace(STICK, made) for a in machine["command"]]
     assert command != machine["command"]
-    problems = []
-    deadline = time.monotonic() + timeout
-    with open(log, "wb") as out:
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
-        try:
-            def wait(wanted, mark=0):
-                while not all(w in plain_serial(log)[mark:] for w in wanted):
-                    if PANIC.search(plain_serial(log)) or process.poll() is not None or time.monotonic() > deadline:
-                        raise OSError(f"no {wanted}: {plain_serial(log)[-500:]!r}")
-                    time.sleep(0.05)
+    fixed = features == ASLR_FIXED
 
-            def enter(line, *wanted):
-                mark = len(plain_serial(log))
-                process.stdin.write((line + "\r").encode())
-                process.stdin.flush()
-                wait(wanted, mark)
-                time.sleep(0.3)
+    def boot():
+        problems = []
+        deadline = time.monotonic() + timeout
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                def wait(wanted, mark=0):
+                    while not all(w in plain_serial(log)[mark:] for w in wanted):
+                        if PANIC.search(plain_serial(log)) or process.poll() is not None or time.monotonic() > deadline:
+                            raise OSError(f"no {wanted}: {plain_serial(log)[-500:]!r}")
+                        time.sleep(0.05)
 
-            wait(("nacre shell; type help", "> "))
-            time.sleep(2)
-            for _ in range(2):
+                def enter(line, *wanted):
+                    mark = len(plain_serial(log))
+                    process.stdin.write((line + "\r").encode())
+                    process.stdin.flush()
+                    wait(wanted, mark)
+                    time.sleep(0.3)
+
+                wait(("nacre shell; type help", "> "))
+                time.sleep(2)
+                for _ in range(2):
+                    enter("run demo", "type a line")
+                    enter("x", "demo exited", "> ")
                 enter("run demo", "type a line")
-                enter("x", "demo exited", "> ")
-        except OSError as error:
-            problems.append(str(error))
-        finally:
-            process.kill()
-            process.wait()
-    if not problems:
-        weak = machine["name"].startswith("x86")
-        problems = aslr_problems(plain_serial(log), features == ASLR_FIXED, weak)
+                enter("relro", "demo crashed: write of", "> ")
+            except OSError as error:
+                problems.append(str(error))
+            finally:
+                process.kill()
+                process.wait()
+        return (problems, []) if problems else aslr_problems(plain_serial(log), fixed)
+
+    problems, places = boot()
+    if not problems and not fixed and triple == ARM_TARGET:
+        first = log_text(log)
+        problems, again = boot()
+        if not problems and any(one == two for one, two in zip(places[0], again[0])):
+            problems.append(f"the same place in two boots, as with a seed that never changes: {places[0]}, {again[0]}")
+        return first + log_text(log), problems
     return log_text(log), problems
 
 

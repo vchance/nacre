@@ -321,3 +321,39 @@ proptest! {
         prop_assert_eq!(world.free_count(), world.total());
     }
 }
+
+/// How the page at `address` is mapped, without where it is.
+fn mapped_as(space: &Loaded, address: usize) -> u64 {
+    use crate::arch::Arch;
+    let entry = space.entry(address).expect("mapped");
+    entry ^ Fake::table_address(entry) as u64
+}
+
+#[test]
+fn what_is_read_only_after_relocation_is_mapped_read_only() {
+    let (relro, data, plain) = (USER_BASE + PAGE, USER_BASE + 2 * PAGE, USER_BASE + 3 * PAGE);
+    let segments = [
+        load_segment(EXECUTE, USER_BASE, 8, 8),
+        load_segment(WRITE, relro, 8, 8),
+        load_segment(WRITE, data, 8, 8),
+        // Read only as the file has it, to compare with.
+        load_segment(0, plain, 8, 8),
+        Segment {
+            kind: 0x6474_e552,
+            ..load_segment(0, relro, 8, 8)
+        },
+    ];
+    let mut bytes = image(USER_BASE as u64, 183, &segments, b"nacre!!!");
+    for position_independent in [false, true] {
+        put(&mut bytes, 16, &(2 + u16::from(position_independent)).to_le_bytes());
+        let world = World::new(64);
+        let mut space = space();
+        load(&bytes, &mut space).unwrap();
+        assert_ne!(mapped_as(&space, data), mapped_as(&space, plain));
+        // Only a position independent image has relocations to be read only after.
+        let like = if position_independent { plain } else { data };
+        assert_eq!(mapped_as(&space, relro), mapped_as(&space, like), "{position_independent}");
+        drop(space);
+        assert_eq!(world.free_count(), world.total());
+    }
+}

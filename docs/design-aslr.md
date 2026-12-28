@@ -169,20 +169,25 @@ thread stacks and the other fixed addresses of section 1 are not random until st
 | First stack | 128 to 192 GiB | 24 |
 | Heap's start | 192 to 256 GiB; it grows at most 128 GiB, below the spawner's window at 384 GiB | 24 |
 
-Every address a program maps by number, the `NOWHERE` ones among them, is below 64 GiB or from 256 GiB up.
+Every address a program maps by number, the `NOWHERE` ones among them, is below 64 GiB or from 384 GiB up, but
+for where the heap of a program that is not placed starts (256 GiB). `scripts/check-addresses.py` reads
+`user/src` and fails on one in between; CI runs it.
 
 **The seed.** The root task hashes its boot seed (`abi::boot::SEED_SLOT`; it uses no capability or call for
 this) into a seed of its own. For child number *n* of a parent, the places are `SHA-256(seed, n, "p")` and the
 child's seed, if it is one that starts programs, `SHA-256(seed, n, "s")`: a child cannot work back to its
 parent's seed, to a sibling's, or to where a sibling was put. *n* only counts up, so a restarted program has new
 addresses. Seeds are held by the root task, `netroot`, `usbroot`, the shell and `scale`, and by nothing else: no
-other program is sent one (`user/src/aslr.rs`, `PARENTS`). A new program that starts programs has to be added
-there; until it is, its children are where they were linked, and their lines say so.
+other program is sent one: `spawn::Program` has a field, `starts_programs`, with no default, which each parent
+sets for each child (`scale`'s workers have it in the churn case alone). A program started without it places
+nothing, and its children's lines say so. **What stays in memory:** the arrays that hold a child's note and the
+root task's copy of the boot seed are wiped; copies in dead frames of a program that holds a seed are not.
 
 **Hand-over.** 64 bytes at the top of the child's first stack, with the stack pointer at them: the heap's start,
 and the seed or zeros. A stack pointer at a page's edge (the kernel's programs) means there are none. The entry
 code of `program!` takes them before anything else runs and writes zeros over them; the parent writes over its
-copy once the child is made. No ABI change.
+copy once the child is made. No ABI change. A start costs one more derive, map and delete than before: the
+stack's object is now written through the window too.
 
 **The line.** The parent, not the kernel, prints `loaded <name> at <address> (stack <top>, heap <start>)` before
 the child starts, as program output: it is on the screen and serial port and **not** in the kernel's log ring,
@@ -195,5 +200,8 @@ guessed`, and places programs all the same.
 **`fixed-layout`.** A kernel feature, for tests: nothing is placed. No option in a file does this. Its programs
 say `fixed layout build`, and `make_stick` refuses a kernel that holds those words, but for the one test line's.
 
-**Boots.** `x86-aslr-weak`, `arm-aslr`: one program twice, two layouts, in range; the weak line once or never.
-`x86-aslr-fixed`, `arm-aslr-fixed`: the same layout twice.
+**Boots.** `x86-aslr-weak`, `arm-aslr`, one boot of the shell each: `demo` twice, two layouts, each part in its
+range; `demo` says where its own code, stack and heap are, which must be where its parent said; a write to its
+relocated read-only data must be refused; the weak line once where the kernel says `entropy: NOT SEEDED` and
+otherwise never. `arm-aslr` boots twice, and the two boots' places must differ. `x86-aslr-fixed`,
+`arm-aslr-fixed`: the same layout each time, and the same checks of `demo`.
