@@ -998,6 +998,37 @@ fn a_range_names_its_origin_and_cannot_leave_its_parent() {
 }
 
 #[test]
+fn a_range_takes_no_writes_only_by_being_derived_so_not_by_a_copy_with_fewer_rights() {
+    let (mut rig, p, _) = one(&[]);
+    let budget = BUDGET_SLOT as u64;
+    let Outcome::Reply([status::OK, root, 0]) =
+        rig.call8(p, call::RANGE_CREATE, [budget, 100, 50, 1, 0, 0, 0, 0])
+    else {
+        panic!("range was not created");
+    };
+    // Whether a range takes writes is a field of the object, which a driver
+    // goes by: a capability with `READ` alone names the same object.
+    let Outcome::Reply([status::OK, copy, _]) = rig.call(p, call::DERIVE, [root, rights::READ, 0, 0]) else {
+        panic!("capability was not derived");
+    };
+    assert_eq!(rig.call(p, call::RANGE_INFO, [copy, 0, 0, 0]), Outcome::Reply([status::OK, 100, 50]));
+    assert_eq!(rig.answer(p)[3], 1);
+    let Outcome::Reply([status::OK, reading, _]) =
+        rig.call8(p, call::RANGE_DERIVE, [copy, 100, 50, 0, 0, 0, 0, 0])
+    else {
+        panic!("range was not derived");
+    };
+    assert_eq!(rig.call(p, call::RANGE_INFO, [reading, 0, 0, 0]), Outcome::Reply([status::OK, 100, 50]));
+    assert_eq!(rig.answer(p)[3], 0);
+    // And none that takes them comes from it.
+    assert_eq!(
+        rig.call8(p, call::RANGE_DERIVE, [reading, 100, 50, 1, 0, 0, 0, 0]),
+        failed(status::NOT_PERMITTED)
+    );
+    rig.check();
+}
+
+#[test]
 fn a_wait_with_a_deadline_that_has_come_does_not_block_but_still_collects() {
     let (mut rig, p, q) = timed();
     let now = rig.world.now();

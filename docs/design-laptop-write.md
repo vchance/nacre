@@ -41,7 +41,7 @@ None of this is new, and none of it may be loosened for this work.
 | The IOMMU confines the drive's own memory access | `docs/design-nvme.md` 12 |
 
 Nacre writes no partition table and no EFI partition of this drive. The partition is not formatted again: it holds a pool,
-and only a partition of zeros is ever formatted.
+and the kernel that writes it formats nothing, a partition of zeros neither.
 
 **What remains.** A fault inside the drive itself, or in the code of the first two lines at the same time. Both were
 open to the test sticks too. A backup of what matters on the laptop is the only answer to the first.

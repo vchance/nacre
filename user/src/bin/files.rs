@@ -799,6 +799,22 @@ fn serve(instance: u32) -> Error {
     }
 }
 
+/// Whether a blank partition of the Nacre type, `nacre`, may be made a pool:
+/// never in the laptop's writing build (`never-format`), whose image is told
+/// by the line it says.
+fn may_format(nacre: bool) -> bool {
+    #[cfg(feature = "never-format")]
+    {
+        let _ = nacre;
+        // Opaque to the optimiser, which would else write a short line byte
+        // by byte and leave no text in the image to check.
+        println!("{}", core::hint::black_box("files: this kernel formats no disk"));
+        false
+    }
+    #[cfg(not(feature = "never-format"))]
+    nacre
+}
+
 fn serve_disk(instance: u32) -> Error {
     let device = match DiskDevice::open_first() {
         Ok(device) => device,
@@ -808,7 +824,7 @@ fn serve_disk(instance: u32) -> Error {
         }
     };
     let blocks = device.fs_blocks;
-    match run_service(device, blocks, "on the data partition", Some(device.nacre), instance, false) {
+    match run_service(device, blocks, "on the data partition", Some(may_format(device.nacre)), instance, false) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -824,7 +840,10 @@ fn serve_disk_range(instance: u32) -> Error {
     // instance does is a flush, so that whatever did land is stable before the
     // pool is opened on top of it (`docs/design-restart.md` 5.4). The first
     // start of this role (instance 1) follows an orderly end and has nothing
-    // to flush; a drive that takes no writes has nothing in its cache.
+    // to flush. A drive that takes no writes is sent none either. Where it was
+    // latched so after earlier writes, its cache may still hold what was
+    // written and never flushed, and a power cut can take that: changes not yet
+    // made durable. What was answered as durable had been flushed.
     if instance >= 2 && device.flush && !device.read_only {
         match device.flush() {
             Ok(()) => println!("files: instance {instance} flushed the device before it opened the pool"),

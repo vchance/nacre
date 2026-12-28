@@ -585,6 +585,10 @@ pub fn serve_copying(
     run(Copied { device, lost: false }, clients, at, info, roots)
 }
 
+/// Whether the one unanswered `INFO` of `mute-info-test` has been.
+#[cfg(feature = "mute-info-test")]
+static MUTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn run(mut backing: impl Backing, clients: u64, at: Addr, info: Info, roots: Roots) -> Result<Ended, &'static str> {
     // A fault in the client's buffer is recovered. Without that, `INFO`
     // still answers in the four words and does not write the record.
@@ -617,6 +621,16 @@ fn run(mut backing: impl Backing, clients: u64, at: Addr, info: Info, roots: Roo
             continue;
         }
         let asked = incoming.message.label;
+        // Test only (`full-nvme-mute-test`): the first `INFO` through the
+        // endpoint unbadged, which is the root task's alone, gets no facts: it
+        // is turned down, which the root task counts as no answer.
+        #[cfg(feature = "mute-info-test")]
+        if incoming.badge == 0 && asked == op::INFO && !MUTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            crate::println!("{}", core::hint::black_box("driver: INFO-MUTE TEST: the root task's INFO is not answered"));
+            drop_slot(brought);
+            finish(answer_slot, answer::INVALID, [0; 4], None);
+            continue;
+        }
         // The storage manager's range badge makes `RANGE` and nothing else.
         if !nacre_blk::badge_allows(incoming.badge, asked) {
             drop_slot(brought);
