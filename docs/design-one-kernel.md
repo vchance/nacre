@@ -803,9 +803,10 @@ beside the shell are as before.
 | Boot | Does |
 |---|---|
 | `x86-full-nvme-serve` | A blank pool: formatted, written, `copy` from a stick, `fetch`; after a reboot the files are there; the host reads them. Then `full`, which cannot write: reads them, `write` and `copy` refused, the whole drive unchanged byte for byte |
-| `x86-full-off` | On virtio-blk: `off` typed behind a copy, and after one given up with Ctrl-C; the files are there after a restart; no disk; a disk with no table |
+| `x86-full-off` | On virtio-blk: `off` typed behind a copy, and after one given up with Ctrl-C; the files are there after a restart; a disk with no flush; no disk; a disk with no table. The copy given up fails the test if `off` makes no `SYNC`: its removal is then not on the disk |
 | `x86-full-off-nvme` | `full-nvme-write`: QEMU's drive is told once and is done with it, the files are there after a restart; a drive with no pool; then `full`, and `nvme=off`: the drive is not told and not changed |
-| `x86-full-off-kill` | The disk's driver ends as `off` is typed (restarted, then finished), as the files finish, and before the shutdown: nothing is started again, and it is not said to be safe |
+| `x86-full-off-kill` | The disk's driver ends as `off` is typed (restarted, then what is left is finished, and a change may be lost), as the files finish, before the shutdown and in it: nothing is started again, and it is not said to be safe. Root cannot answer: the shell says that nobody knows |
+| `x86-full-off-flush` | One flush of the disk, on virtio-blk and NVMe, is slow, fails or does not end, under the file service's checkpoint, before `off` or in it, or under the shutdown; the file service, or the driver, is ended under a checkpoint: it is not said to be safe, and answered in the time that `docs/terminal.md` states. Ctrl-C in the wait, then `off` again |
 | `x86-full-nvme-kill` | `full-nvme-crash`: the driver ended in the middle of four copies; restarted, the old file whole |
 | `x86-full-nvme-both` | A virtio-blk disk and an NVMe drive, under each build: the virtio disk used, the drive unchanged |
 | `x86-full-nvme-foreign`, `-foreign-ro` | A Windows-like drive with no pool, under each build: unchanged |
