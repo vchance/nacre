@@ -1,26 +1,42 @@
-//! A program that calls what the `tls` program will call, and nothing else
-//! (docs/third-party.md, "build-check"): ChaCha20-Poly1305, AES-GCM, X25519, ECDSA
-//! verification on P-256 and P-384, RSA verification, and SHA-2. It is linked for
-//! the three bare targets with the repository's release profile, so that machine
-//! code is made of the crates; `scripts/third-party.py build-check` then looks at
-//! that code. It is never run: the known-answer tests of each primitive are
-//! T1's, and run again inside a boot on the same build.
-//!
-//! The inputs are not valid keys or signatures and the results are only used to
-//! make the calls stay in the program: what the calls do is not the question.
+//! The program `scripts/third-party.py build-check` builds for the three bare targets with the
+//! repository's release profile, then reads the machine code of. It is made of our own
+//! libraries and calls what the `tls` program will call: every known-answer test of the
+//! provider (which runs SHA-2, HMAC, HKDF, AES-GCM, ChaCha20-Poly1305, X25519, ECDH and ECDSA
+//! on P-256 and P-384, RSA PKCS#1 and PSS), and a whole `nacre_tls::get` with the real
+//! authorities (rustls, webpki, webpki-roots) against a transport that has nothing at the
+//! other end. It is never run here: T2 runs the same calls inside a boot.
 #![no_std]
 #![no_main]
+// A program that is never run has nothing to wait for, and nothing to wake it.
+#![allow(clippy::empty_loop)]
+// The three bare targets are built with the portable backends (docs/third-party.md); a
+// program built without them is a program with vector code in it, and that is refused here
+// as it is in the provider.
+#![allow(unexpected_cfgs)]
+#[cfg(all(
+    target_os = "none",
+    not(all(
+        poly1305_backend = "soft",
+        aes_backend = "soft",
+        polyval_backend = "soft",
+        chacha20_backend = "soft",
+        sha2_backend = "soft",
+        curve25519_dalek_backend = "serial"
+    ))
+))]
+compile_error!(
+    "the portable-backend cfgs of tls/.cargo/config.toml are not all set (a RUSTFLAGS in the environment replaces them): \
+     the build would have vector code in it"
+);
 extern crate alloc;
 
-use aead::{Aead, KeyInit};
-use alloc::vec::Vec;
+use alloc::sync::Arc;
 use core::alloc::{GlobalAlloc, Layout};
-use core::hint::black_box;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use digest::Digest;
-use signature::{Verifier, hazmat::PrehashVerifier};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-const ARENA: usize = 1 << 21;
+use nacre_tls::{Clock, Config, Io, IoError, Limits};
+
+const ARENA: usize = 1 << 22;
 
 struct Bump;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -48,70 +64,69 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     loop {}
 }
 
-fn aead_calls(sink: &mut u8) {
-    let key = black_box([7u8; 32]);
-    let nonce = black_box([9u8; 12]);
-    let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key).unwrap();
-    let ct = c.encrypt((&nonce).into(), black_box(&b"hello"[..])).unwrap();
-    *sink ^= c.decrypt((&nonce).into(), &ct[..]).unwrap()[0];
-    let g = aes_gcm::Aes256Gcm::new_from_slice(&key).unwrap();
-    let ct = g.encrypt((&nonce).into(), black_box(&b"hello"[..])).unwrap();
-    *sink ^= g.decrypt((&nonce).into(), &ct[..]).unwrap()[0];
-    let g = aes_gcm::Aes128Gcm::new_from_slice(&key[..16]).unwrap();
-    *sink ^= g.encrypt((&nonce).into(), black_box(&b"hello"[..])).unwrap()[0];
-}
+static SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
-fn x25519_calls(sink: &mut u8) {
-    let secret = x25519_dalek::StaticSecret::from(black_box([5u8; 32]));
-    let public = x25519_dalek::PublicKey::from(&secret);
-    *sink ^= secret.diffie_hellman(&public).as_bytes()[0];
-}
-
-fn ecdsa_calls(sink: &mut u8) {
-    let key = black_box([4u8; 65]);
-    let sig = black_box([0x30u8, 6, 2, 1, 1, 2, 1, 1]);
-    let digest = black_box([1u8; 32]);
-    if let (Ok(k), Ok(s)) = (p256::ecdsa::VerifyingKey::from_sec1_bytes(&key), p256::ecdsa::DerSignature::from_bytes(&sig)) {
-        *sink ^= k.verify_prehash(&digest, &s).is_ok() as u8;
+/// Not random numbers: this program is never run on a network.
+fn fill(buf: &mut [u8]) -> bool {
+    for b in buf {
+        let mut x = SEED.load(Relaxed);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        SEED.store(x, Relaxed);
+        *b = x as u8;
     }
-    let key = black_box([4u8; 97]);
-    let digest = black_box([1u8; 48]);
-    if let (Ok(k), Ok(s)) = (p384::ecdsa::VerifyingKey::from_sec1_bytes(&key), p384::ecdsa::DerSignature::from_bytes(&sig)) {
-        *sink ^= k.verify_prehash(&digest, &s).is_ok() as u8;
+    true
+}
+
+struct Fixed;
+impl Clock for Fixed {
+    fn unix_time(&self) -> Option<u64> {
+        Some(1_900_000_000)
+    }
+    fn source(&self) -> &str {
+        "link"
     }
 }
 
-fn rsa_calls(sink: &mut u8) {
-    use rsa::pkcs1::DecodeRsaPublicKey;
-    let der = black_box([0x30u8, 3, 2, 1, 1]);
-    let sig = black_box([1u8; 256]);
-    if let Ok(public) = rsa::PublicKey::from_pkcs1_der(&der) {
-        let v = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public);
-        if let Ok(s) = rsa::pkcs1v15::Signature::try_from(&sig[..]) {
-            *sink ^= v.verify(black_box(b"message"), &s).is_ok() as u8;
-        }
+/// A transport with nothing at the other end.
+struct Dead(u64);
+impl Io for Dead {
+    fn now_ms(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+    fn read(&mut self, _: &mut [u8], _: u64) -> Result<usize, IoError> {
+        Err(IoError::Failed)
+    }
+    fn write_all(&mut self, _: &[u8], _: u64) -> Result<(), IoError> {
+        Err(IoError::Failed)
     }
 }
 
-fn sha_calls(sink: &mut u8) {
-    let m = black_box([3u8; 100]);
-    *sink ^= sha2::Sha256::digest(m)[0] ^ sha2::Sha384::digest(m)[0] ^ sha2::Sha512::digest(m)[0];
+#[inline(never)]
+fn link_known_answers() -> u32 {
+    match nacre_tls::known_answers::run_embedded() {
+        Ok(r) => r.cases,
+        Err(_) => 0,
+    }
 }
 
-fn roots(sink: &mut u8) {
-    *sink ^= webpki_roots::TLS_SERVER_ROOTS.len() as u8;
+#[inline(never)]
+fn link_fetch() -> u32 {
+    let Ok(config) = Config::new(fill, Arc::new(Fixed)) else { return 0 };
+    let mut io = Dead(0);
+    let mut got = 0u32;
+    let r = nacre_tls::get(&config, "example.com", &mut io, b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", &Limits::DEFAULT, &mut |b| {
+        got += b.len() as u32;
+        true
+    });
+    got + r.is_err() as u32
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    let mut sink = 0u8;
-    aead_calls(&mut sink);
-    x25519_calls(&mut sink);
-    ecdsa_calls(&mut sink);
-    rsa_calls(&mut sink);
-    sha_calls(&mut sink);
-    roots(&mut sink);
-    let _: Vec<u8> = black_box(Vec::new());
-    NEXT.store(sink as usize, Relaxed);
+    let n = link_known_answers() + link_fetch();
+    core::hint::black_box(n);
     loop {}
 }

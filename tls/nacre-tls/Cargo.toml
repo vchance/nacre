@@ -1,0 +1,22 @@
+[package]
+name = "nacre-tls"
+version = "0.1.0"
+edition.workspace = true
+workspace = ".."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nacre-tls-provider.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+webpki-roots.workspace = true
+
+[features]
+# The roots a test builds with (a test PKI's), and only that: see src/lib.rs "Test roots".
+# No feature, cfg or variable makes the shipped configuration verify less.
+test-roots = []
+# A cryptography provider a test builds with, for the fuzz target `tls_records` (records with no
+# encryption). The verification of certificates is the same either way; and like `test-roots`, it
+# is turned on by tests only and `scripts/check-tls.py` proves the program does not have it.
+test-provider = []

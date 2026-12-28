@@ -7,7 +7,7 @@ replace-with = "nacre-third-party"
 
 [source.nacre-third-party]
 # Relative to the folder that holds `.cargo`.
-directory = "../crates"
+directory = "../third_party/crates"
 
 [net]
 offline = true

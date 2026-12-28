@@ -1,0 +1,53 @@
+# The `tls` workspace (docs/third-party.md, "Where the crates are used from"): the TLS
+# client library, the crypto provider, and a program that links them for the bare targets.
+# Its own workspace and lock file; every crate comes from `../third_party/crates` (see
+# `.cargo/config.toml`). The repository's workspace does not see it. Host tests, the test
+# server and the fuzz targets are in `host/`, a workspace of its own that uses crates.io.
+#
+# Every outside dependency is pinned with `=`, here and nowhere else; the members say
+# `workspace = true`. The versions are those of the design's trial (docs/design-tls.md 12).
+[workspace]
+resolver = "3"
+members = ["nacre-tls-provider", "nacre-tls", "link"]
+
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+aead = { version = "=0.6.1", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+crypto-common = { version = "=0.2.2", default-features = false }
+der = { version = "=0.8.3", default-features = false }
+digest = { version = "=0.11.3", default-features = false }
+ecdsa = { version = "=0.17.1", default-features = false, features = ["alloc", "der", "digest"] }
+hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "ecdh"] }
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "ecdh"] }
+rand_core = { version = "=0.10.1", default-features = false }
+rsa = { version = "=0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["hashbrown"] }
+rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["alloc"] }
+pki-types = { package = "rustls-pki-types", version = "=1.16.0", default-features = false, features = ["alloc"] }
+sha2 = { version = "=0.11.3", default-features = false }
+signature = { version = "=3.0.0", default-features = false }
+webpki-roots = "=1.0.12"
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
+
+nacre-tls = { path = "nacre-tls" }
+nacre-tls-provider = { path = "nacre-tls-provider" }
+
+# The repository's release profile (Cargo.toml in the root), because programs are built
+# with it. `lto = true` matters for more than size: without it rustc 1.97.1 crashes in LLVM
+# (SIGTRAP) generating code for `poly1305` and `curve25519-dalek` on x86_64-unknown-none unless
+# the portable backends are forced (.cargo/config.toml).
+[profile.release]
+panic = "abort"
+lto = true
+overflow-checks = true
+
+[profile.dev]
+panic = "abort"

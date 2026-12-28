@@ -23,6 +23,21 @@ impl SupportedKxGroup for X25519 {
     }
 }
 
+/// The shared secret of `priv_key` and the peer's share. Used by the key exchange and by the
+/// known-answer tests, so that what is tested is what runs.
+pub(crate) fn x25519_shared(priv_key: &x25519_dalek::StaticSecret, peer: &[u8]) -> Result<SharedSecret, rustls::Error> {
+    let peer_array: [u8; 32] = peer
+        .try_into()
+        .map_err(|_| rustls::Error::from(rustls::PeerMisbehaved::InvalidKeyShare))?;
+    let secret = priv_key.diffie_hellman(&peer_array.into());
+    // RFC 7748 section 6.1 makes a check for the all-zero output a MAY, RFC 8446 section 7.4.2 says
+    // it SHOULD be done (a peer's share of low order gives a secret anyone can compute).
+    if secret.as_bytes().iter().all(|b| *b == 0) {
+        return Err(rustls::PeerMisbehaved::InvalidKeyShare.into());
+    }
+    Ok(secret.as_ref().into())
+}
+
 struct X25519KeyExchange {
     priv_key: x25519_dalek::StaticSecret,
     pub_key: x25519_dalek::PublicKey,
@@ -30,16 +45,7 @@ struct X25519KeyExchange {
 
 impl ActiveKeyExchange for X25519KeyExchange {
     fn complete(self: Box<X25519KeyExchange>, peer: &[u8]) -> Result<SharedSecret, rustls::Error> {
-        let peer_array: [u8; 32] = peer
-            .try_into()
-            .map_err(|_| rustls::Error::from(rustls::PeerMisbehaved::InvalidKeyShare))?;
-        let secret = self.priv_key.diffie_hellman(&peer_array.into());
-        // RFC 7748 section 6.1: a check for the all-zero output is a MAY; RFC 8446 section 7.4.2
-        // says it SHOULD be done. rustls-webpki-level callers cannot, so it is here.
-        if secret.as_bytes().iter().all(|b| *b == 0) {
-            return Err(rustls::PeerMisbehaved::InvalidKeyShare.into());
-        }
-        Ok(secret.as_ref().into())
+        x25519_shared(&self.priv_key, peer)
     }
 
     fn pub_key(&self) -> &[u8] {
@@ -69,6 +75,12 @@ impl SupportedKxGroup for SecP256R1 {
     }
 }
 
+/// The peer's share: an uncompressed or compressed point that is on the curve (and not the point
+/// at infinity), else an error. Used by the key exchange and the known-answer tests.
+pub(crate) fn p256_peer(peer: &[u8]) -> Result<p256::PublicKey, rustls::Error> {
+    p256::PublicKey::from_sec1_bytes(peer).map_err(|_| rustls::Error::from(rustls::PeerMisbehaved::InvalidKeyShare))
+}
+
 struct P256KeyExchange {
     priv_key: p256::ecdh::EphemeralSecret,
     pub_key: Box<[u8]>,
@@ -76,8 +88,7 @@ struct P256KeyExchange {
 
 impl ActiveKeyExchange for P256KeyExchange {
     fn complete(self: Box<P256KeyExchange>, peer: &[u8]) -> Result<SharedSecret, rustls::Error> {
-        let their_pub = p256::PublicKey::from_sec1_bytes(peer)
-            .map_err(|_| rustls::Error::from(rustls::PeerMisbehaved::InvalidKeyShare))?;
+        let their_pub = p256_peer(peer)?;
         Ok(self.priv_key.diffie_hellman(&their_pub).raw_secret_bytes().as_slice().into())
     }
 

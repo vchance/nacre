@@ -188,6 +188,11 @@ impl<'a> Case<'a> {
             (Res::Valid, false) => Err("a valid case was refused"),
             (Res::Invalid, false) => Ok(Outcome::Refused),
             (Res::Invalid, true) => Err("an invalid case was accepted"),
+            // X25519 shares of low order are "acceptable" to Wycheproof (they give the all-zero secret). Ours
+            // refuses them (RFC 8446 section 7.4.2), and that counts as a refusal.
+            (Res::Acceptable, false) if self.kind == "x25519" && self.hex("shared").is_some_and(|s| s.iter().all(|b| *b == 0)) => {
+                Ok(Outcome::Refused)
+            }
             (Res::Acceptable, _) => Ok(Outcome::Skipped),
         }
     }
@@ -217,7 +222,11 @@ impl<'a> Case<'a> {
             ($cipher:ty) => {{
                 let Ok(c) = <$cipher>::new_from_slice(&key) else { return Ok(None) };
                 let nonce = aead::Nonce::<$cipher>::try_from(&iv[..]).map_err(|_| "nonce")?;
-                let Ok(tag) = aead::Tag::<$cipher>::try_from(&tag[..]) else { return Ok(Some(false)) };
+                // A tag of another size than the 16 bytes TLS uses: a case we cannot run if it is a valid one,
+                // and one that must be refused if it is not.
+                let Ok(tag) = aead::Tag::<$cipher>::try_from(&tag[..]) else {
+                    return Ok(if self.res == Res::Valid { None } else { Some(false) });
+                };
                 let mut buf = ct.clone();
                 let opened = c.decrypt_inout_detached(&nonce, &aad, (&mut buf[..]).into(), &tag).is_ok();
                 let mut sealed = msg.clone();
@@ -242,26 +251,33 @@ impl<'a> Case<'a> {
         }
     }
 
+    /// X25519 through the key exchange's own function; a zero result must be refused.
     fn x25519(&self) -> Result<bool, &'static str> {
         let private: [u8; 32] = self.hex("private").ok_or("private")?.try_into().map_err(|_| "private size")?;
-        let Ok(public) = <[u8; 32]>::try_from(self.hex("public").ok_or("public")?) else { return Ok(false) };
+        let public = self.hex("public").ok_or("public")?;
         let shared = self.hex("shared").ok_or("shared")?;
         let secret = x25519_dalek::StaticSecret::from(private);
-        let got = secret.diffie_hellman(&x25519_dalek::PublicKey::from(public));
-        Ok(got.as_bytes()[..] == shared[..])
+        match crate::kx::x25519_shared(&secret, &public) {
+            Ok(got) => Ok(got.secret_bytes() == &shared[..]),
+            // The provider refuses the all-zero secret (low-order points): the case must say zero.
+            Err(_) => {
+                if !shared.iter().all(|b| *b == 0) && public.len() == 32 {
+                    return Err("a share that gives a secret was refused");
+                }
+                Ok(false)
+            }
+        }
     }
 
     fn ecdh_p256(&self) -> Result<bool, &'static str> {
-        let mut private = self.hex("private").ok_or("private")?;
-        while private.len() > 32 && private.first() == Some(&0) {
-            private.remove(0);
-        }
+        let private = self.hex("private").ok_or("private")?;
         let shared = self.hex("shared").ok_or("shared")?;
         let public = self.hex("public").ok_or("public")?;
-        let (Ok(secret), Ok(public)) = (p256::SecretKey::from_slice(&private), p256::PublicKey::from_sec1_bytes(&public))
-        else {
-            return Ok(false);
-        };
+        // Wycheproof writes the private key as a big-endian integer of whatever length it has.
+        let mut padded = alloc::vec![0u8; 32usize.saturating_sub(private.len())];
+        padded.extend(private.iter().skip(private.len().saturating_sub(32)));
+        let Ok(secret) = p256::SecretKey::from_slice(&padded) else { return Ok(false) };
+        let Ok(public) = crate::kx::p256_peer(&public) else { return Ok(false) };
         let got = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
         Ok(got.raw_secret_bytes().as_slice() == &shared[..])
     }
@@ -287,7 +303,7 @@ impl<'a> Case<'a> {
         let alg = if self.kind == "hmac-sha256" { crate::hmac::SHA256 } else { crate::hmac::SHA384 };
         let got = alg.with_key(&key).sign(&[&msg]);
         let got = got.as_ref();
-        Ok(n <= got.len() && tag.len() == n && got[..n] == tag[..])
+        Ok(tag.len() == n && got.get(..n) == Some(&tag[..]))
     }
 
     fn hkdf(&self) -> Result<bool, &'static str> {
@@ -339,7 +355,7 @@ impl<'a> Case<'a> {
             info.push(context.len() as u8);
             info.extend_from_slice(context);
             info.push(1);
-            hmac.with_key(prk).sign(&[&info]).as_ref()[..len].to_vec()
+            hmac.with_key(prk).sign(&[&info]).as_ref().get(..len).unwrap_or_default().to_vec()
         };
         let empty_hash = crate::hash::SHA256.hash(&[]);
         let early = extract(&[0; 32], &[0; 32]);
@@ -380,7 +396,7 @@ impl<'a> Case<'a> {
             .map_err(|_| "the RFC's record does not open")?;
         // TLSInnerPlaintext: the payload, then the real content type (22, handshake), no padding.
         let payload = h("payload")?;
-        if plain.last() != Some(&22) || plain[..plain.len() - 1] != payload[..] {
+        if plain.last() != Some(&22) || plain.get(..plain.len() - 1) != Some(&payload[..]) {
             return Err("the RFC's record opens to something else");
         }
         // And the same record must be refused when one bit of it is changed.
@@ -396,7 +412,7 @@ impl<'a> Case<'a> {
 }
 
 fn decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let nib = |c: u8| match c {
@@ -404,5 +420,5 @@ fn decode(s: &str) -> Option<Vec<u8>> {
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    s.as_bytes().chunks(2).map(|p| Some(nib(p[0])? << 4 | nib(p[1])?)).collect()
+    s.as_bytes().chunks(2).map(|p| Some(nib(*p.first()?)? << 4 | nib(*p.get(1)?)?)).collect()
 }
