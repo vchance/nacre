@@ -75,6 +75,11 @@ impl<H: Host> Locked<'_, '_, H> {
             let before = good;
             for t in bits(s.faulted.load(Relaxed) & !good) {
                 let Some(wait) = s.threads.wait(t) else {
+                    if self.g.pending[t] == Some(Pending::Redeliver)
+                        && self.old_redeliverable(t, good)
+                    {
+                        good |= 1 << t;
+                    }
                     continue;
                 };
                 let kind = match wait.on {
@@ -90,6 +95,21 @@ impl<H: Host> Locked<'_, '_, H> {
                 return good;
             }
         }
+    }
+
+    /// Whether one of the handlers of thread `t`, which is to be delivered
+    /// again, could be answered.
+    fn old_redeliverable(&self, t: usize, good: u64) -> bool {
+        let (d, own, pager) = {
+            let thread = self.s.thread(t);
+            (thread.domain, thread.handler, thread.pager)
+        };
+        let default = self.g.domains[d].as_ref().and_then(|d| d.handler);
+        pager.is_none()
+            && [own, default].into_iter().flatten().any(|handler| {
+                !self.g.closed[usize::from(handler.slot)].load(Relaxed)
+                    && self.old_answerable(handler.slot, Kind::Endpoint, good)
+            })
     }
 
     fn old_answerable(&self, slot: Slot, kind: Kind, good: u64) -> bool {
@@ -130,6 +150,8 @@ enum Wait {
     Send(u16),
     /// Bound to a reply object.
     Reply(u16),
+    /// Waiting for nothing: to be delivered again, to the handler it names.
+    Again(u16),
     /// Queued as a receiver, which a search is to pass over.
     Receive(u16),
 }
@@ -197,6 +219,17 @@ fn fabricate(threads: &[ThreadState], held: &[Held]) -> Rig {
             Wait::Reply(slot) => {
                 s.threads.begin_hold(t, slot);
             }
+            Wait::Again(slot) => {
+                s.thread(t).handler = Some(Capability {
+                    object: cap::DEAD,
+                    rights: rights::SEND,
+                    id: u64::MAX,
+                    badge: 0,
+                    kind: Kind::Endpoint,
+                    slot,
+                });
+                locked.g.pending[t] = Some(Pending::Redeliver);
+            }
         }
     }
     drop(lock);
@@ -228,6 +261,7 @@ fn thread_state() -> impl Strategy<Value = ThreadState> {
         4 => (0..OBJECTS).prop_map(Wait::Send),
         2 => (0..OBJECTS).prop_map(Wait::Reply),
         1 => (0..OBJECTS).prop_map(Wait::Receive),
+        1 => (0..OBJECTS).prop_map(Wait::Again),
     ];
     (
         prop::bool::weighted(0.9),

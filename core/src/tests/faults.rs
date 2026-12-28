@@ -1258,3 +1258,100 @@ fn a_pager_of_many_regions_that_exits_closes_its_endpoint_at_once() {
         s.rig.check();
     }
 }
+
+/// What `settle_order` leaves to be settled together.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Order {
+    /// `x` has a recovery range and waits for the pager; `y`'s own fault is
+    /// queued at the pager's endpoint.
+    ClientAndOwn,
+    /// Both faults are their own, queued at the pager's endpoint.
+    TwoOwn,
+    /// `y` waits for the pager and has no recovery range; `x`'s own fault is
+    /// queued at the pager's endpoint.
+    Reverse,
+}
+
+/// Two faults lose their handler when a pager exits, and `y`'s can go only to
+/// what `x`'s domain receives on: both threads are kept, whichever of the two
+/// has the lower number.
+#[test]
+fn faults_left_together_are_kept_in_either_thread_order() {
+    let cases: &[u64] = if cfg!(miri) { &[20] } else { &[0, 2, 17, 40] };
+    for &mappings in cases {
+        for order in [Order::ClientAndOwn, Order::TwoOwn, Order::Reverse] {
+            for x_first in [false, true] {
+                settle_order(mappings, order, x_first);
+            }
+        }
+    }
+}
+
+fn settle_order(mappings: u64, order: Order, x_first: bool) {
+    let case = (mappings, order, x_first);
+    let mut s = sup();
+    let (dx, dy, dz) = (s.child(), s.child(), s.child());
+    let (x, y) = if x_first {
+        let x = s.thread(dx);
+        (x, s.thread(dy))
+    } else {
+        let y = s.thread(dy);
+        (s.thread(dx), y)
+    };
+    // The one made first has the higher number.
+    assert_eq!(x.t > y.t, x_first, "{case:?}");
+    let _z = s.thread(dz);
+    // `only` is received by `x`'s domain, `kept` by one that nothing touches.
+    let [only, kept] = [dx, dz].map(|domain| {
+        let endpoint = s.rig.ok(s.s, call::CREATE, [B, 0, 0, 0])[1];
+        let send = s.rig.ok(s.s, call::DERIVE, [endpoint, rights::SEND, 0, 0])[1];
+        let args = [domain, endpoint, 0, rights::RECEIVE, 0, 0, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::DOMAIN_GIVE, args), Outcome::Reply(OK));
+        s.rig.ok(s.s, call::DELETE, [endpoint, 0, 0, 0]);
+        send
+    });
+    assert_eq!(s.handle(dy, only, BADGE), Outcome::Reply(OK), "{case:?}");
+    let client = match order {
+        Order::ClientAndOwn => Some((dx, x.t)),
+        Order::Reverse => Some((dy, y.t)),
+        Order::TwoOwn => None,
+    };
+    if order != Order::ClientAndOwn {
+        assert_eq!(s.handle(x.cap, EP, BADGE), Outcome::Reply(OK));
+        assert_eq!(s.handle(dx, kept, BADGE), Outcome::Reply(OK));
+    }
+    if order != Order::Reverse {
+        assert_eq!(s.handle(y.cap, EP, BADGE), Outcome::Reply(OK));
+    }
+    if let Some((domain, t)) = client {
+        let source = s.rig.ok(s.s, call::ALLOCATE, [B, 2, 0, 0])[1];
+        let args = [domain, REGION_BASE, 2, abi::access::READ_WRITE, NEVER, 0, 0, 0];
+        let made = s.rig.call8(s.s, call::REGION_CREATE, args);
+        let Outcome::Reply([status::OK, region, _]) = made else { panic!("region create: {made:?}") };
+        let args = [region, source, NO_SLOT, EP, 123, 0, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+        if order == Order::ClientAndOwn {
+            s.rig.ok(t, call::RECOVER, [CODE, CODE + 32, CODE + 128, 0]);
+        }
+        assert_eq!(s.write_fault(t, CLIENT_ADDRESS), Outcome::Blocked);
+        assert!(matches!(s.receive(), Outcome::Reply(_)));
+    }
+    for (t, own) in [(x.t, order != Order::ClientAndOwn), (y.t, order != Order::Reverse)] {
+        if own {
+            assert_eq!(s.write_fault(t, 0x1234), Outcome::Blocked);
+        }
+    }
+    s.map_own(mappings);
+    assert_eq!(s.rig.call(s.s, call::EXIT, [0; 4]), Outcome::Ended);
+    if let Some(u) = s.rig.undertaker() {
+        s.rig.finish_work(u);
+    }
+    assert!(s.rig.alive(y.t), "{case:?}");
+    assert!(matches!(s.rig.state(y.t), State::Sending(_)), "{case:?}");
+    assert!(s.rig.alive(x.t), "{case:?}");
+    match order {
+        Order::ClientAndOwn => assert_eq!(s.resumed(x.t), Some(CODE + 128), "{case:?}"),
+        _ => assert!(matches!(s.rig.state(x.t), State::Sending(_)), "{case:?}"),
+    }
+    s.rig.check();
+}
