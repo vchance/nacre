@@ -133,6 +133,10 @@ from it.
 - put a short text file `NOTE.TXT` at the top of the stick;
 - see that the stick has no `EFI/BOOT/NACRE.CFG` left from an earlier build.
 
+**At each exchange of `EFI`,** on the Mac: take the old folder away and copy the new one, do not merge the two, look for
+`NACRE.CFG` again, and eject the stick. `NOTE.TXT` and the reports stay at its top. At the first exchange also copy the
+"before" report to the Mac: it is the only one while the drive is written.
+
 **At every start:** the stick in a USB port that is **not** a Thunderbolt one (`docs/hardware.md`, those are refused), and
 **F12** to pick the stick, or Windows starts.
 
@@ -144,6 +148,8 @@ new "before" report and begin again at step 2.
 2. **The "before" report**, two starts, with the report build's `EFI` on the stick. The first start reads the drive,
    shows pages, says `SAVED in firmware memory` and restarts by itself. **F12 again** and pick the stick: it now says
    `written: NVMEREPORT-<rev>.TXT`. Only then hold the power button. A report is not on the stick until that line.
+   If the first start already says `is waiting: writing it to this stick`, that is an older report: make the two starts
+   again.
 3. **The writing stick** (copy its `EFI` on, on the Mac), F12. Type each command and see its answer:
 
    | Type | Expected |
@@ -172,7 +178,15 @@ new "before" report and begin again at step 2.
 - **At the start** the shell does not say `files: on the NVMe drive; files on it can be written` (it says `read-only`, or
   `files: none`): nothing was written. Type `off`, power off, and stop. The shell's line is the thing to go by: the
   driver's own lines, `WRITE GATE WITHDRAWN` among them, are not kept by `log`.
-- **Any command on files fails:** type `off` and stop.
+- **Any command on files fails:** type `off`, go on with the report (step 5) before Windows starts, and stop there.
+- **A report is not saved** (`NOT SAVED`, `NOT WRITTEN`, `NOT RUN`, `NOT written` or `status: STOPPED`). In step 2: stop;
+  nothing was written to the drive. In step 5: do not start Windows, start the report stick again; if it fails again,
+  write down the `sha256 of` lines from the pages, which repeat. The firmware's free space decides: twice the report and
+  64 KiB must be free. The laptop had 79,840 bytes free when it was last read, which is room for a report of 7,152; its
+  largest so far was 5,497, and the two new lines add about 400.
+- **Only the line of the EFI system partition differs.** The firmware may write there by itself. Before Windows starts,
+  make one more "after" report. If the line changes again, with no start of the writing stick between, something other
+  than Nacre writes there. If it does not, take it as a real difference and stop. Any other line that differs: stop.
 - **What `off` answers** (`docs/terminal.md`, "Before the power goes"):
 
 | The shell says | Then |
