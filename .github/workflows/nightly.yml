@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nightly
+  group: nightly-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -146,6 +146,10 @@ jobs:
       # frames they give back themselves.
       # Through the sanitizer, not libFuzzer's flag, which leaves the check
       # made as the process ends.
+      # What they leak, about 2.5 KB a run, passes libFuzzer's 2 GB after some
+      # 700 000 runs, which a fast night reaches: they may have 5 GB in all. One
+      # allocation may still not pass 2 GB.
+      LIMITS: ${{ contains(fromJSON('["elf", "loader", "syscall"]'), matrix.target) && '-rss_limit_mb=5120 -malloc_limit_mb=2048' || '' }}
       ASAN_OPTIONS: ${{ contains(fromJSON('["elf", "loader", "syscall"]'), matrix.target) && 'detect_leaks=0' || '' }}
     steps:
       - uses: actions/checkout@v4
@@ -174,7 +178,7 @@ jobs:
       - name: Fuzz
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
-          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS
+          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS $LIMITS
       - name: A crash
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4

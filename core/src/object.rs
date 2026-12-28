@@ -1404,7 +1404,7 @@ impl<A: Arch> Objects<A> {
         if !pool.is_tagged(number) {
             return None;
         }
-        let at = A::kernel_virt(pool.address_of(number)) as *const Chunk<A>;
+        let at = A::kernel_ptr(pool.address_of(number)).cast_const().cast::<Chunk<A>>();
         // SAFETY: a tagged frame of the pool is a chunk, initialized before it
         // was tagged, and it is untagged before the frame is freed, which is
         // only when it has no object, so no caller with a live id, and no
@@ -1554,7 +1554,7 @@ impl<A: Arch> Objects<A> {
             }
             return None;
         }
-        let at = A::kernel_virt(frame.address()) as *mut Chunk<A>;
+        let at = A::kernel_ptr(frame.address()).cast::<Chunk<A>>();
         // SAFETY: the frame is ours alone, mapped at `at`, zeroed, and large and
         // aligned enough for a chunk (checked above). The places need no
         // value: they are `MaybeUninit`. The tag, set after, is what lets
@@ -1581,7 +1581,7 @@ impl<A: Arch> Objects<A> {
         let pool = Self::pool();
         let address = pool.address_of(number);
         pool.untag(number);
-        let at = A::kernel_virt(address) as *mut Chunk<A>;
+        let at = A::kernel_ptr(address).cast::<Chunk<A>>();
         // SAFETY: the chunk is empty and untagged, so it is the caller's alone.
         unsafe { core::ptr::drop_in_place(&raw mut (*at).occupied) };
         crate::frames::release_kernel::<A>(address);
