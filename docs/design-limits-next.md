@@ -8,6 +8,8 @@ specifies the next stage. Nothing here has been measured. Fault-path locking is
 being designed separately (`docs/design-fault-locking.md`); where this note
 depends on it, it says so and does not choose locks.
 
+The capability table and the boot image list: `docs/design-cap-table.md`.
+
 Built 2026-12-19: 3.1, 3.2, 3.4 and section 5's region index. 3.3 waits for
 the fault-locking design (owner). Where the code differs from the text below:
 the rings' heads and links are tables in `Global`, by endpoint slot and by

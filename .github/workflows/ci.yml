@@ -113,6 +113,8 @@ jobs:
         run: cargo test -p nacre-core --release --target-dir target/loom loom
       - name: ring
         run: cargo test -p ring --release --target-dir target/loom loom
+      - name: the kernel's log ring
+        run: cargo test -p nacre-klog --release --target-dir target/loom loom
 
   kernel:
     name: Kernel ${{ matrix.target }} ${{ matrix.profile }}
@@ -218,14 +220,14 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         run: python3 scripts/unsafe-lines.py --max 10.0
       - name: Host crates
-        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-usb -p nacre-xhci -p nacre-usbstor -p nacre-usbnic -p nacre-report -p nacre-stick --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-usb -p nacre-xhci -p nacre-usbstor -p nacre-usbnic -p nacre-report -p nacre-stick -p nacre-klog --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets
         run: |
           for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do
             cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
-          for feature in block ramdisk-test restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb bench hw-report nvme-report usb usb-restart-test usb-report usb,usb-write usb-save usb-write-test usb-report-test full full-crash full-nvme-write; do
+          for feature in block ramdisk-test restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb bench hw-report nvme-report usb usb-restart-test usb-report usb,usb-write usb-save usb-write-test usb-report-test full full-crash full-nvme-write log-wrap-test; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
           # The write build of the USB stack (docs/design-usb.md stage U8).

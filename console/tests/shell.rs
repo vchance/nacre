@@ -378,3 +378,67 @@ fn a_listed_name_of_a_stick_is_ascii_and_can_be_told_apart() {
     let hostile = line(b"\x1b[2J", Some("a\x1b[2J\nb\\u{e9}\u{202e}\"/"), false, false);
     assert_eq!(hostile, "  a\\u{1b}[2J\\u{a}b\\u{5c}u{e9}\\u{202e}\\u{22}\\u{2f} [\\x1b[2J]  7 bytes\n");
 }
+
+/// Three screenfuls of a log.
+#[derive(Default)]
+struct Logged {
+    out: String,
+    shown: u32,
+}
+
+impl Write for Logged {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.out.push_str(s);
+        Ok(())
+    }
+}
+
+impl System for Logged {
+    fn program(&self, _: usize) -> Option<&str> {
+        None
+    }
+    fn running(&mut self, _: &mut dyn FnMut(u32, &str)) {}
+    fn run(&mut self, _: &str) -> Result<u32, RunError> {
+        Err(RunError::NoSuchProgram)
+    }
+    fn end(&mut self, _: u32) -> Result<(), EndError> {
+        Err(EndError::NoSuchProgram)
+    }
+    fn stats(&mut self) -> core::fmt::Result {
+        Ok(())
+    }
+    fn has_log(&self) -> bool {
+        true
+    }
+    fn log(&mut self, first: bool) -> Result<bool, Failure> {
+        self.shown = if first { 1 } else { self.shown + 1 };
+        let shown = self.shown;
+        writeln!(self, "screen {shown}")?;
+        Ok(self.shown < 3)
+    }
+}
+
+#[test]
+fn the_log_is_paged_and_can_be_left() {
+    use console::shell::{MORE, PROMPT, Shell};
+    let (mut shell, mut system) = (Shell::new(), Logged::default());
+    let mut typed = |shell: &mut Shell, text: &[u8]| {
+        system.out.clear();
+        shell.input(text, &mut system).unwrap();
+        system.out.clone()
+    };
+    assert_eq!(typed(&mut shell, b"log\n"), format!("screen 1\n{MORE}"));
+    assert_eq!(typed(&mut shell, b"\n"), format!("screen 2\n{MORE}"));
+    assert_eq!(typed(&mut shell, b"\n"), format!("screen 3\n{PROMPT}"));
+    // Left early: what stopped it is not carried out, and the next line is.
+    assert_eq!(typed(&mut shell, b"log\n"), format!("screen 1\n{MORE}"));
+    assert_eq!(typed(&mut shell, b"q\n"), PROMPT);
+    assert!(typed(&mut shell, b"help\n").contains("kernel's own messages"));
+    assert_eq!(typed(&mut shell, b"log\n"), format!("screen 1\n{MORE}"));
+    system.out.clear();
+    shell.interrupted(&mut system).unwrap();
+    assert_eq!(system.out, PROMPT);
+    system.out.clear();
+    shell.input(b"\n", &mut system).unwrap();
+    assert_eq!(system.out, PROMPT);
+}

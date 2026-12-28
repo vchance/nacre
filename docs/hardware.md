@@ -93,7 +93,8 @@ missing.
 |---|---|
 | Wait for the prompt | `nacre shell; type help`, then `files: none` (a PC with no Nacre partition). A `note:` line under it means `NACRE.CFG` was not taken as meant. `help` says these lines again |
 | Type on the built-in keyboard | the letters appear |
-| `help` | the commands, `stick` among them |
+| `help` | the commands, `stick` and `log` among them |
+| `log` | the kernel's lines from `hello from nacre`; Enter for the next screen, `q` to stop |
 | `stick` | the files of the stick you started from: an `EFI` folder |
 | Pull that stick (Nacre is in memory), `stick` | `there is no stick` |
 | Put in a second FAT32 stick, wait a few seconds, `stick` | its files. `show` and `write` are for the disk, so they fail while there is no file system |
@@ -111,9 +112,14 @@ drive, read-only`: `files` and `show` work and `write` is refused. To leave the
 drive untouched, use `nvme=off` or `--nvme-off`; the shell then says `files:
 none; nvme=off is set, so no NVMe drive is used`.
 
+**The kernel's lines.** `log` shows what the kernel itself printed, a screenful
+at a time: Enter for more, `q` and Enter to stop. It holds the last 16 KiB and
+says when older lines were lost. It does not hold the lines of programs
+(`root:`, `files:`, the drivers'): note those as they appear under the grey
+rule.
+
 **Scrolling back.** Shift with Page Up and Page Down scrolls what the shell and
-its programs wrote through the console. The kernel's lines, the five under the
-rule, are not kept: note them as they appear.
+its programs wrote through the console, `log`'s screens among it.
 
 **On the owner's laptop**, going by runs of other Nacre kernels there, not of
 `full` (`docs/design-laptop-network.md`, `docs/design-usb.md` 10.6):

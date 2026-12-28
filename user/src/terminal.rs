@@ -106,6 +106,14 @@ impl Client {
         }
     }
 
+    /// The terminal's rows and columns; 0 by 0 where it cannot say.
+    pub fn size(&self) -> Result<(u16, u16), Failed> {
+        match self.ask(Request::Size, None)? {
+            Reply::Size(size) => Ok((size.rows, size.columns)),
+            _ => Err(Failed::Refused(protocol::Error::Malformed)),
+        }
+    }
+
     /// Registers the notification in `notification` for the interrupt key,
     /// with `bits`.
     pub fn watch(&self, notification: u64, bits: u64) -> Result<(), Failed> {
