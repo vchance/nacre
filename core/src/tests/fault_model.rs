@@ -5,7 +5,8 @@
 //! rule, or the order in which `settle` does things, is wrong. The model here
 //! knows neither. It is worked out from the drawing of a world alone: who
 //! receives where, who has which handler, who can recover. It asks the kernel
-//! only who is still there before the change that is checked.
+//! only who is there and who waits, before each fault is taken and before the
+//! change, and compares what is left after each.
 //!
 //! The rule, in plain words:
 //!
@@ -31,9 +32,6 @@
 //! Left out:
 //!
 //! - at which of two good handlers a fault waits, and in which order;
-//! - what a fault does when it is taken. `raise` then counts a queued fault
-//!   only at the endpoint it waits at, not at its other handler, and so gives
-//!   up a few that the rule keeps. The model starts from what the faults left;
 //! - answers to faults, `REVOKE`, `DESTROY`, `THREAD_STOP`, and handlers set
 //!   anew;
 //! - handlers that are there and never receive, a second pager, a second core.
@@ -280,10 +278,14 @@ impl Played {
     }
 }
 
-/// What the kernel and the model left: after the first hold of the change, and
-/// when all is done.
+/// Whose fault was taken, and what the kernel and the model then left.
+type Taken = (usize, Vec<Fate>, Vec<Fate>);
+
+/// What the kernel and the model left: after each fault taken where they
+/// differ, after the first hold of the change, and when all is done.
 #[derive(PartialEq, Debug)]
 struct Outcomes {
+    taking: Vec<Taken>,
     first: Vec<Fate>,
     end: Vec<Fate>,
     model: Vec<Fate>,
@@ -291,7 +293,7 @@ struct Outcomes {
 
 impl Outcomes {
     fn agree(&self) -> bool {
-        self.first == self.model && self.end == self.model
+        self.taking.is_empty() && self.first == self.model && self.end == self.model
     }
 }
 
@@ -366,10 +368,11 @@ impl World {
         }
 
         let mut played = Played { rig, ids };
-        self.take_faults(&mut played);
+        let taking = self.take_faults(&mut played);
         let held = self.received.then(|| self.receive(&mut played, p, endpoint)).flatten();
 
-        // Read here, so that the model starts from what the faults left.
+        // Read here, so that the model starts from what the faults left, and a
+        // difference in taking one is not counted again for the change.
         let mut model = self.model(&played.fates(), held);
 
         // One hold, where a call takes several.
@@ -410,7 +413,7 @@ impl World {
         }
         played.rig.check();
         model.change();
-        Some(Outcomes { first, end: played.fates(), model: model.fates() })
+        Some(Outcomes { taking, first, end: played.fates(), model: model.fates() })
     }
 
     /// The model of this world as `fates` found it, the pager having received
@@ -438,17 +441,20 @@ impl World {
         }
     }
 
-    fn take_faults(&self, played: &mut Played) {
+    /// Lets the threads fault, one at a time: those after which the kernel and
+    /// the model differ.
+    fn take_faults(&self, played: &mut Played) -> Vec<Taken> {
+        let mut differ = Vec::new();
         for &t in &self.order {
             let id = played.ids[t];
             if !played.rig.scheduler.interrupted(id) {
                 continue;
             }
             // Only the instruction of a fault in the region can be recovered.
-            let (instruction, address) = match self.threads[t].fault {
+            let (instruction, address, waits) = match self.threads[t].fault {
                 None => continue,
-                Some(Fault::Ordinary) => (CODE + 64, 0x1234),
-                Some(Fault::Paged) => (CODE + 8, REGION + 11),
+                Some(Fault::Ordinary) => (CODE + 64, 0x1234, Now::Ordinary),
+                Some(Fault::Paged) => (CODE + 8, REGION + 11, Now::Paged),
             };
             let context = FakeContext {
                 entry: instruction as usize,
@@ -456,8 +462,17 @@ impl World {
                 argument: address as usize,
                 result: None,
             };
+            let before = played.fates();
+            let mut model = self.model(&before, None);
+            model.now[t] = waits;
+            model.settle();
             played.rig.fault_as(id.slot, "write", context);
+            let after = played.fates();
+            if after != model.fates() {
+                differ.push((t, after, model.fates()));
+            }
         }
+        differ
     }
 
     /// The pager receives a fault, if one waits for it: whose.
