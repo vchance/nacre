@@ -568,22 +568,39 @@ can give it). If the owner wants either, it is a separate yes.
 ### T1 as built (2026-12-28)
 
 `tls/` (workspace of its own: `nacre-tls`, `nacre-tls-provider`, `link`), `tls-host/` (test server, host tests; a
-workspace of its own on crates.io, its lock file checked against `tls/Cargo.lock` by `scripts/check-tls.py`), the
-fuzz targets `tls_chain` and `tls_records` in `fuzz/`, the known-answer files in `tls/vectors/` (every case) and
-`tls/nacre-tls-provider/kat/` (the selection in every image), `scripts/{check-tls,make-vectors,mutate-tls}.py`.
-Where it differs from the text above:
+workspace of its own on crates.io, its lock file checked against `tls/Cargo.lock` by `scripts/check-tls.py`, its
+compiler the same as `tls/`'s), the fuzz targets `tls_chain`, `tls_records` and `tls_session` in `fuzz/`, the
+known-answer files in `tls/vectors/` (every case) and `tls/nacre-tls-provider/kat/` (the selection in every
+image), `scripts/{check-tls,make-vectors,mutate-tls}.py`. Where it differs from the text above:
 
 - `tls_wire` (the shell's channel) is T2's, not built.
 - The provider's statics are made with `Box::leak` once per provider, from a `Fill` function the program gives; no
   `unsafe`, no global to set.
 - Without `std`, rustls does not say which webpki error a bad chain is: a leaf used as an authority, a path length,
   a depth, a name constraint are all `Refusal::BadChain`.
-- Two features, `test-roots` and `test-provider`, exist for tests; `scripts/check-tls.py` proves where they are named and
-  that `cargo tree -e features` of the program does not have them. The shipped configuration has no switch.
-- RSA keys outside 2048 to 8192 bits and an all-zero X25519 secret are refused (upstream accepts both); AES-GCM's
-  confidentiality limit is 2^24 records.
-- The known-answer runner is `nacre_tls::known_answers::{run_embedded, run}`; T2 calls `run_embedded` in a boot.
-- Mutation checking: `scripts/mutate-tls.py` (32 mutants; the result is in the T1 report).
+- Two features, `test-roots` and `test-provider`, exist for tests; `scripts/check-tls.py` proves where they are named,
+  that `cargo tree -e features` of the program does not have them, and that a call to each `with_test_*` function
+  does not compile in the program's build. The shipped configuration has no switch.
+- RSA keys outside 2048 to 8192 bits (the `rsa` crate itself takes 1024 to 8192), an all-zero X25519 secret and a
+  P-256 key share that is not one uncompressed point are refused (upstream accepts them); AES-GCM's confidentiality
+  limit is 2^24 records.
+- The known-answer runner is `nacre_tls::known_answers::{run_embedded, run}`; T2 calls `run_embedded` in a boot. Each
+  file has fixed counts of accepted, refused and skipped cases. `ECDSA_P256_SHA384` has no published case.
+- **The input buffer is 97.5 KiB** (six records), not the two records first built: rustls joins the records of a
+  handshake message in the buffer, and the design's 65 535 bytes (section 8) need five of them. A fixed cost: the
+  steady state of a transfer is 111 KB above the start in the host test, a handshake with a message of 65 535 bytes
+  238 KB (the figures of section 12, 22.6 KB of heap, were for small chains and did not count the input buffer, which
+  the trial held as a stack array). Both are inside the 512 pages (2 MiB) of budget for `tls`.
+- `get` ends a connection politely, best effort and inside the limits: a close_notify after an answer, the queued alert
+  after a refusal. Data that comes before the request was sent, and a close before it, are refusals.
+- Mutation checking: `scripts/mutate-tls.py` (48 mutants; three survive on purpose and are listed in the script with
+  the reason; the result is in the T1 report).
+- **Not done:** a test of the timing of the secret-dependent operations (no timing harness was built; CUT.md says which
+  are not constant time), and a look at the disassembly of the AES, ChaCha20, X25519, P-256 and RSA code for
+  secret-dependent branches and table reads (build-check scans for vector instructions and nothing else). Both are
+  in T3 if wanted.
+- The resumption mutant survives because a `no_std` rustls has no session store; the client does not resume and a
+  test says so.
 
 **Total**: about 2 100 lines of code and 2 150 of tests and scripts of our own over T0 to T3, plus the vendored tree.
 

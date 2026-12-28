@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """Checks on the TLS client that no test of it can make (docs/design-tls.md 8, 9).
 
-    python3 -I scripts/check-tls.py
+    python3 -I scripts/check-tls.py [--program PACKAGE] [--manifest-dir DIR] [--source FILE] [--target TRIPLE] [--crate NAME]
+
+The program that is checked is a parameter (point it at the real one when there is one): PACKAGE of the workspace
+in DIR (default `nacre-tls-link` in `tls/`), SOURCE its file the probe of check 2 is added to (default
+`tls/link/src/main.rs`), built for TRIPLE, and naming the library as CRATE.
 
 1. There is no way to verify less: no word that names one (`dangerous`, `NoVerify`, ...) in
    `tls/` or `tls-host/`, no environment variable read in `tls/`.
 2. The test roots reach test builds only: the feature `test-roots` and `test-provider` are declared in
    `tls/nacre-tls/Cargo.toml`, used by `cfg` in `tls/nacre-tls/src/`, and turned on by
-   `tls-host/tests/Cargo.toml`; nowhere else; and `cargo tree -e features` of the `tls` program
-   (`nacre-tls-link`, which becomes the program of T2) does not have it.
+   `tls-host/tests/Cargo.toml`; nowhere else; `cargo tree -e features` of the `tls` program
+   (`nacre-tls-link`, which becomes the program of T2) does not have it; and a call to each function
+   named `with_test_*` does not compile in the program's build: the check appends the calls to the program's
+   source for the length of one `cargo check`, and wants an error E0599 (no function or associated item named it) for each
+   and no other error (so a function that is there without its `cfg` is found, which a look at the features is not).
 3. The known-answer files that go into an image are cases of the full files, line for line.
 4. `tls-host/Cargo.lock` and `fuzz/Cargo.lock` have, for every crate of `tls/Cargo.lock`, the same version and
    checksum (the host tests and the fuzz targets test the code that is shipped, not a neighbour of it).
 """
+import argparse
 import re
 import subprocess
 import sys
@@ -55,7 +63,44 @@ def lock_packages(path):
     return out
 
 
+def probe(program, manifest_dir, source, target, crate, problems):
+    """A call to each `with_test_*` function of the library must not compile in the program's build."""
+    names = sorted({m for p in (TLS / "nacre-tls" / "src").glob("*.rs") for m in re.findall(r"pub fn (with_test_\w+)", p.read_text())})
+    if not names:
+        problems.append("no function named with_test_* found in tls/nacre-tls/src: the probe has nothing to call (renamed?)")
+        return
+    check = ["cargo", "check", "--locked", "-p", program, "--target", target, "--message-format", "short"]
+    base = subprocess.run(check, cwd=manifest_dir, capture_output=True, text=True)
+    if base.returncode != 0:
+        problems.append(f"cargo check of {program} failed before the probe: " + (base.stdout + base.stderr).strip()[-400:])
+        return
+    original = source.read_bytes()
+    calls = "\n".join(f"#[allow(dead_code)]\nfn __probe_{n}() {{ let _ = {crate}::Config::{n}((), (), ()); }}" for n in names)
+    try:
+        source.write_bytes(original + b"\n" + calls.encode() + b"\n")
+        r = subprocess.run(check, cwd=manifest_dir, capture_output=True, text=True)
+    finally:
+        source.write_bytes(original)
+    out = r.stdout + r.stderr
+    errors = [l for l in out.splitlines() if re.search(r"\berror(\[E\d+\])?:", l) and "could not compile" not in l and "aborting" not in l]
+    if r.returncode == 0:
+        problems.append(f"a call to {', '.join(names)} compiles in the build of {program}: a test function is in the program")
+    for n in names:
+        if not any("E0599" in l and f"named `{n}`" in l for l in errors):
+            problems.append(f"the call to {n} did not fail because the function is missing from the build of {program}: {errors[:3]}")
+    others = [l for l in errors if "E0599" not in l]
+    if others:
+        problems.append("the probe failed for another reason than a missing function: " + "; ".join(others[:3]))
+
+
 def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--program", default="nacre-tls-link")
+    ap.add_argument("--manifest-dir", default="tls")
+    ap.add_argument("--source", default="tls/link/src/main.rs")
+    ap.add_argument("--target", default="x86_64-unknown-none")
+    ap.add_argument("--crate", default="nacre_tls")
+    args = ap.parse_args()
     problems = []
     # 1
     for base, extra in ((TLS, FORBIDDEN_SHIPPED), (HOST, []), (ROOT / "fuzz", [])):
@@ -77,7 +122,7 @@ def main():
             rel = p.relative_to(ROOT).as_posix()
             if any(n in p.read_text(errors="replace") for n in names):
                 ok = (rel in allowed or (rel.startswith("tls/nacre-tls/src/") and p.suffix == ".rs") or p.suffix == ".md"
-                      or (rel.startswith("fuzz/fuzz_targets/") and p.suffix == ".rs"))
+                      or (rel.startswith("fuzz/fuzz_targets/") and p.suffix == ".rs") or rel == "fuzz/tls_support.rs")
                 if not ok:
                     problems.append(f"{rel}: names a test feature (allowed: {sorted(allowed)}, and cfgs in tls/nacre-tls/src/)")
     for p in (TLS / "nacre-tls" / "src").glob("*.rs"):
@@ -87,12 +132,14 @@ def main():
     for m in (TLS / "nacre-tls-provider" / "Cargo.toml", TLS / "link" / "Cargo.toml", TLS / "Cargo.toml"):
         if any(n in m.read_text() for n in names):
             problems.append(f"{m.relative_to(ROOT)}: turns on or names a test feature")
-    tree = subprocess.run(["cargo", "tree", "--locked", "-p", "nacre-tls-link", "-e", "features", "--target", "all"], cwd=TLS,
+    manifest_dir = ROOT / args.manifest_dir
+    tree = subprocess.run(["cargo", "tree", "--locked", "-p", args.program, "-e", "features", "--target", "all"], cwd=manifest_dir,
                           capture_output=True, text=True)
     if tree.returncode != 0:
         problems.append("cargo tree of the tls program failed: " + tree.stderr.strip()[-300:])
     elif any(n in tree.stdout for n in names):
         problems.append("the tls program is built with a test feature")
+    probe(args.program, manifest_dir, ROOT / args.source, args.target, args.crate, problems)
     # 3
     for emb in sorted((TLS / "nacre-tls-provider" / "kat").glob("*.kat")):
         full = TLS / "vectors" / emb.name
@@ -127,7 +174,7 @@ def main():
     if problems:
         print("\n".join("PROBLEM: " + p for p in problems))
         sys.exit(1)
-    print("check-tls: no way to check less; the test features only where allowed and not in the program; "
+    print("check-tls: no way to check less; the test features only where allowed and not in the program (and a call to each test function does not compile there); "
           "image vectors are cases of the full files; the host lock has the shipped crates")
 
 

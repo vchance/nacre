@@ -226,3 +226,10 @@ path = "fuzz_targets/tls_records.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tls_session"
+path = "fuzz_targets/tls_session.rs"
+test = false
+doc = false
+bench = false

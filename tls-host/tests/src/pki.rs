@@ -102,6 +102,40 @@ impl Node {
         Node::new(p, alg, Some(self))
     }
 
+    /// An authority signed by `self` whose DER is `len` bytes (padding, as in `leaf_of_len`).
+    pub fn ca_of_len(&self, name: &str, alg: Alg, len: usize) -> Node {
+        use rcgen::CustomExtension;
+        let mut pad = len.saturating_sub(800);
+        for _ in 0..12 {
+            let ca = self.ca(name, alg, |p| {
+                p.custom_extensions.push(CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 99999, 1], vec![0x5a; pad]));
+            });
+            if ca.der.len() == len {
+                return ca;
+            }
+            pad = (pad as i64 + len as i64 - ca.der.len() as i64).max(0) as usize;
+        }
+        panic!("no authority of {len} bytes");
+    }
+
+    /// A server certificate whose DER is exactly `len` bytes long, made so by an extension of no meaning
+    /// that carries padding (for the tests of the size of a handshake message). `self` signs with a key of
+    /// a fixed signature length (RSA) so that the size does not move from one signature to the next.
+    pub fn leaf_of_len(&self, names: &[&str], alg: Alg, len: usize) -> Node {
+        use rcgen::CustomExtension;
+        let mut pad = len.saturating_sub(800);
+        for _ in 0..12 {
+            let leaf = self.leaf(names, alg, |p| {
+                p.custom_extensions.push(CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 99999, 1], vec![0x5a; pad]));
+            });
+            if leaf.der.len() == len {
+                return leaf;
+            }
+            pad = (pad as i64 + len as i64 - leaf.der.len() as i64).max(0) as usize;
+        }
+        panic!("no certificate of {len} bytes");
+    }
+
     /// A server certificate that signed itself.
     pub fn self_signed_leaf(names: &[&str], alg: Alg) -> Node {
         Node::new(leaf_params(names), alg, None)

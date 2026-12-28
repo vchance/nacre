@@ -48,6 +48,7 @@ TLS = ROOT / "tls"
 LOCK = TLS / "Cargo.lock"
 CONFIG = TLS / ".cargo" / "config.toml"
 TOOLCHAIN = TLS / "rust-toolchain.toml"
+HOST_TOOLCHAIN = ROOT / "tls-host" / "rust-toolchain.toml"
 PROGRAM = "link"
 MANIFEST = TP / "MANIFEST.txt"
 NOTICES = ROOT / "THIRD-PARTY-NOTICES"
@@ -137,12 +138,17 @@ def pinned_compiler():
 
 def check_compiler(env):
     """The compiler a build of tls/ gets is the one tls/rust-toolchain.toml names: `rustc -V` from
-    the folder of the build, in the environment of the build, says that version."""
+    the folder of the build, in the environment of the build, says that version. The same for tls-host/,
+    whose file must name the same version (the tests run the code as the shipped compiler builds it)."""
     want = pinned_compiler()
-    r = subprocess.run(["rustc", "-V"], cwd=TLS, env=env, capture_output=True, text=True)
-    got = r.stdout.strip()
-    if r.returncode != 0 or not got.startswith(f"rustc {want} "):
-        sys.exit(f"the compiler of a build of tls/ is {got or r.stderr.strip()!r}; tls/rust-toolchain.toml says {want}")
+    host_want = tomllib.loads((HOST_TOOLCHAIN).read_text())["toolchain"]["channel"]
+    if host_want != want:
+        sys.exit(f"tls-host/rust-toolchain.toml says {host_want}; tls/rust-toolchain.toml says {want}: they must be the same")
+    for folder, name in ((TLS, "tls/"), (TLS.parent / "tls-host", "tls-host/")):
+        r = subprocess.run(["rustc", "-V"], cwd=folder, env=env, capture_output=True, text=True)
+        got = r.stdout.strip()
+        if r.returncode != 0 or not got.startswith(f"rustc {want} "):
+            sys.exit(f"the compiler of a build of {name} is {got or r.stderr.strip()!r}; tls/rust-toolchain.toml says {want}")
     return got
 
 
@@ -287,6 +293,12 @@ def workspace_problems():
     (the root's [workspace.dependencies]), no build script, no patch, no dev-dependencies (the host
     tests are a workspace of their own, tls-host/), no feature that names another source."""
     problems = []
+    try:
+        host = tomllib.loads(HOST_TOOLCHAIN.read_text())["toolchain"]["channel"]
+        if host != pinned_compiler():
+            problems.append(f"tls-host/rust-toolchain.toml says {host}, tls/rust-toolchain.toml says {pinned_compiler()}: the same compiler for both")
+    except (OSError, KeyError, ValueError):
+        problems.append("tls-host/rust-toolchain.toml is missing or has no channel")
     root = tomllib.loads((TLS / "Cargo.toml").read_text())
     for key in ("patch", "replace", "dependencies", "build-dependencies", "dev-dependencies", "target"):
         if key in root:
@@ -703,6 +715,13 @@ def local_checksum_problems():
 # do not change with the optimiser's choices of names for the same functions: one or more for
 # each primitive and each library the `tls` program is made of. A count of symbols would not say
 # that a primitive had gone; this does.
+#
+# What it proves, and what it does not: that the *program* has the code of each primitive and library, and
+# that a build which loses one (a cfg, a feature, a dependency that is cut) is noticed. It does not prove that
+# the client *uses* a primitive: the known-answer runner (`nacre_tls_provider::kat`, which the program calls)
+# pulls in every primitive by itself, so a client that stopped calling one would still pass this. That the
+# client uses each is shown by the host tests (tls-host: every suite and group is negotiated, every
+# ECDSA P-256 and P-384 and RSA chain and CertificateVerify is on a path of a handshake; RSA-PSS only by the known answers).
 EXPECTED_SYMBOLS = {
     "RSA-PSS verification": ["3rsa3pss16decode_signature", "emsa_pss_verify_pre"],
     "RSA PKCS#1 verification": ["nacre_tls_provider6verify3rsa"],

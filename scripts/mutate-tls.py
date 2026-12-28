@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 TLS = "tls/nacre-tls/src/"
 PROV = "tls/nacre-tls-provider/src/"
 
-# (name, file, old text, new text). `old` must occur exactly once.
+# (name, file, old text, new text[, how many times `old` occurs]). `old` must occur exactly that often (once if
+# not said), and all of them are replaced.
 MUTANTS = [
     ("name-check-lost", TLS + "refusal.rs", "C::NotValidForName | C::NotValidForNameContext { .. } => Refusal::WrongName,",
      "C::NotValidForName | C::NotValidForNameContext { .. } => Refusal::BadCertificate,"),
@@ -62,9 +63,44 @@ MUTANTS = [
     ("resumption-on", TLS + "config.rs", "config.resumption = Resumption::disabled();", ""),
     ("weak-randomness-accepted", PROV + "lib.rs", "if (self.0)(dst) { Ok(()) } else { Err(NoEntropy) }", "{ let _ = (self.0)(dst); Ok(()) }"),
     ("ecdsa-accepts-anything", PROV + "verify/ecdsa.rs", "verifying_key.verify_prehash(digest, &signature).map_err(|_| InvalidSignature)", "{ let _ = verifying_key.verify_prehash(digest, &signature); Ok(()) }"),
+    # The four faults a review put in by hand, which every test passed while only AES-128-GCM with X25519 was negotiated:
+    ("chacha20-wrong-nonce", PROV + "aead/chacha20.rs", "cipher::Nonce::new(&self.1, seq)", "cipher::Nonce::new(&self.1, 0)", 2),
+    ("aes256-built-on-aes128", PROV + "aead/gcm.rs", "gcm_tls13!(Tls13Aes256Gcm, Tls13CipherAes256Gcm, aes_gcm::Aes256Gcm, Aes256Gcm);",
+     "gcm_tls13!(Tls13Aes256Gcm, Tls13CipherAes256Gcm, aes_gcm::Aes128Gcm, Aes256Gcm);"),
+    ("p256-exchange-always-fails", PROV + "kx.rs", "let their_pub = p256_peer(peer)?;", "let their_pub = p256_peer(&[])?;"),
+    ("hkdf-of-sha384-suite-uses-sha256", PROV + "lib.rs", "HkdfUsingHmac(hmac::SHA384)", "HkdfUsingHmac(hmac::SHA256)"),
+    ("aes-gcm-record-limit-lost", PROV + "lib.rs", "const AES_GCM_LIMIT: u64 = 1 << 24;", "const AES_GCM_LIMIT: u64 = u64::MAX;"),
+    ("p256-share-any-encoding", PROV + "kx.rs", "if peer.len() != 65 || peer.first() != Some(&4) {", "if false {"),
+    ("known-answer-count-changed", PROV + "kat.rs", "cases: 16, accepted: 5, refused: 11", "cases: 16, accepted: 6, refused: 10"),
+    # The end before the request, the size of a handshake message, the goodbye:
+    ("close-before-the-request-is-success", TLS + "driver.rs", "return if self.sent { Ok(Step::Done(Outcome { bytes: self.content })) } else { Err(Refusal::Closed) };",
+     "return Ok(Step::Done(Outcome { bytes: self.content }));"),
+    ("data-before-the-request-is-taken", TLS + "driver.rs", "if !self.sent && !record.payload.is_empty() {", "if false && !self.sent && !record.payload.is_empty() {"),
+    ("input-buffer-of-two-records", TLS + "limits.rs", "pub const INCOMING_BYTES: usize = 6 * (5 + 16_384 + 256);", "pub const INCOMING_BYTES: usize = 2 * (5 + 16_384 + 256);"),
+    ("oversized-message-not-reported", TLS + "refusal.rs", "E::InvalidMessage(rustls::InvalidMessage::HandshakePayloadTooLarge) => Refusal::TooLarge(Size::Message),",
+     "E::InvalidMessage(rustls::InvalidMessage::HandshakePayloadTooLarge) => Refusal::BadEncoding,"),
+    ("no-goodbye", TLS + "driver.rs", "        d.farewell(&mut conn, &mut buf, io);\n", ""),
+    ("no-close-notify", TLS + "driver.rs", "Ok(ConnectionState::WriteTraffic(mut st)) if !closed => {", "Ok(ConnectionState::WriteTraffic(mut st)) if false && !closed => {"),
+    ("no-alert-after-a-refusal", TLS + "driver.rs", "Ok(ConnectionState::EncodeTlsData(mut st)) => match st.encode(self.outgoing.get_mut(self.used..).unwrap_or_default()) {\n                    Ok(n) => {\n                        self.used += n;\n                        let data",
+     "Ok(ConnectionState::EncodeTlsData(mut st)) if false => match st.encode(self.outgoing.get_mut(self.used..).unwrap_or_default()) {\n                    Ok(n) => {\n                        self.used += n;\n                        let data"),
+    ("progress-guard-lost", TLS + "driver.rs", "if idle > 8 {", "if false && idle > 8 {"),
+    ("rsa-upper-check-lost", PROV + "verify/rsa.rs", "if !(MIN_BITS..=MAX_BITS).contains(&bits) {", "if bits < MIN_BITS {"),
     ("rsa-size-check-lost", PROV + "verify/rsa.rs", "if !(MIN_BITS..=MAX_BITS).contains(&bits) {", "if false && !(MIN_BITS..=MAX_BITS).contains(&bits) {"),
     ("x25519-zero-secret-accepted", PROV + "kx.rs", "if secret.as_bytes().iter().all(|b| *b == 0) {", "if false && secret.as_bytes().iter().all(|b| *b == 0) {"),
 ]
+
+
+# Mutants no test can kill, because the changed code does the same as the original; each says why. The script
+# exits 0 when these and no others survive, and fails if one of them is killed (then it is no longer equivalent).
+EXPECTED_SURVIVORS = {
+    # Without `std` rustls has no session store, so resumption is off whatever this line says.
+    "resumption-on": "no session store in a no_std rustls",
+    # The `rsa` crate refuses a modulus above 8192 bits when it reads the key; the check here repeats it (CUT.md).
+    "rsa-upper-check-lost": "the rsa crate has the same upper limit",
+    # A safety net for a state a newer rustls might add; with this rustls no input reaches it, and the fuzz target
+    # `tls_session` asserts that no connection ever ends in it.
+    "progress-guard-lost": "unreachable with this rustls (fuzz: tls_session)",
+}
 
 
 def run(cmd, cwd, timeout=None):
@@ -93,13 +129,14 @@ def main():
     if dirty:
         sys.exit("the sources are not as git has them (commit or revert first):\n" + dirty)
     survivors = []
-    for name, rel, old, new in MUTANTS:
+    for name, rel, old, new, *count in MUTANTS:
         if a.only and a.only != name:
             continue
         path = ROOT / rel
         text = path.read_text()
-        if text.count(old) != 1:
-            sys.exit(f"{name}: the text to change occurs {text.count(old)} times in {rel}")
+        times = count[0] if count else 1
+        if text.count(old) != times:
+            sys.exit(f"{name}: the text to change occurs {text.count(old)} times in {rel}, not {times}")
         path.write_text(text.replace(old, new))
         try:
             r = run(["cargo", "test", "--locked", "-p", "nacre-tls-host-tests", "--no-fail-fast"], ROOT / "tls-host", timeout=900)
@@ -118,8 +155,15 @@ def main():
         else:
             print(f"SURVIVED {name}", flush=True)
             survivors.append(name)
-    print(f"{len(survivors)} survived" + (": " + ", ".join(survivors) if survivors else ""))
-    sys.exit(1 if survivors else 0)
+    expected = [m for m in EXPECTED_SURVIVORS if not a.only or m == a.only]
+    unexpected = [s for s in survivors if s not in EXPECTED_SURVIVORS]
+    killed_equivalent = [e for e in expected if e not in survivors]
+    print(f"{len(survivors)} survived: " + (", ".join(survivors) or "none"))
+    if unexpected:
+        print("NOT EXPECTED to survive: " + ", ".join(unexpected))
+    if killed_equivalent:
+        print("EXPECTED to survive and did not (it is no longer an equivalent mutant: take it off EXPECTED_SURVIVORS): " + ", ".join(killed_equivalent))
+    sys.exit(1 if unexpected or killed_equivalent else 0)
 
 
 if __name__ == "__main__":

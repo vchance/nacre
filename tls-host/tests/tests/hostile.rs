@@ -160,7 +160,7 @@ fn a_flood_of_warning_alerts_ends() {
         }
     });
     let got = fetch(&raw_config(), HOST, port, &small(|l| l.handshake_ms = 3000));
-    assert!(got.result.is_err(), "{:?}", got.result);
+    assert_eq!(got.result, Err(Refusal::Protocol("peer misbehaved: TooManyWarningAlertsReceived".into())));
     assert!(got.millis < 5000, "{} ms", got.millis);
 }
 
@@ -173,7 +173,7 @@ fn a_close_notify_before_the_handshake_is_an_error_not_an_answer() {
         std::thread::sleep(Duration::from_millis(500));
     });
     let got = fetch(&raw_config(), HOST, port, &Limits::DEFAULT);
-    assert!(got.result.is_err(), "{:?}", got.result);
+    assert_eq!(got.result, Err(Refusal::Closed));
     assert!(got.body.is_empty());
 }
 

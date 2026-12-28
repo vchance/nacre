@@ -600,6 +600,7 @@ version = "0.0.0"
 dependencies = [
  "nacre-tls",
  "nacre-tls-provider",
+ "num-bigint-dig",
  "rand",
  "rcgen",
  "rsa 0.9.10",
@@ -674,6 +675,7 @@ dependencies = [
  "num-iter",
  "num-traits",
  "rand",
+ "serde",
  "smallvec",
  "zeroize",
 ]

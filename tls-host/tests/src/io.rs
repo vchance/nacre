@@ -39,13 +39,15 @@ pub struct TcpIo {
     pub tcp: TcpStream,
     start: Instant,
     pub written: usize,
+    /// The size of each write, in order.
+    pub writes: Vec<usize>,
 }
 
 impl TcpIo {
     pub fn connect(port: u16) -> TcpIo {
         let tcp = TcpStream::connect(("127.0.0.1", port)).expect("the test server is listening");
         tcp.set_nodelay(true).unwrap();
-        TcpIo { tcp, start: Instant::now(), written: 0 }
+        TcpIo { tcp, start: Instant::now(), written: 0, writes: Vec::new() }
     }
 }
 
@@ -66,6 +68,7 @@ impl Io for TcpIo {
     fn write_all(&mut self, buf: &[u8], wait_ms: u64) -> Result<(), IoError> {
         self.tcp.set_write_timeout(Some(Duration::from_millis(wait_ms.max(1)))).unwrap();
         self.written += buf.len();
+        self.writes.push(buf.len());
         self.tcp.write_all(buf).map_err(|_| IoError::Failed)
     }
 }
@@ -77,6 +80,8 @@ pub struct Run {
     pub body: Vec<u8>,
     /// Bytes our side wrote to the connection.
     pub written: usize,
+    /// The size of each write our side made.
+    pub writes: Vec<usize>,
     pub millis: u128,
 }
 
@@ -94,7 +99,7 @@ pub fn fetch(config: &Config, host: &str, port: u16, limits: &Limits) -> Run {
         body.len() < (64 << 20) && t.elapsed() < Duration::from_secs(10)
     })
     .map(|o| o.bytes);
-    Run { result, body, written: io.written, millis: t.elapsed().as_millis() }
+    Run { result, body, written: io.written, writes: io.writes.clone(), millis: t.elapsed().as_millis() }
 }
 
 pub fn config_with(roots: &[&[u8]], now: Option<u64>) -> Config {

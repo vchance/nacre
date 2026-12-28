@@ -36,11 +36,15 @@ pub struct Setup<'a> {
     pub tls12: bool,
     pub flip_sig: bool,
     pub accept: usize,
+    pub suite: Option<&'a str>,
+    pub group: Option<&'a str>,
+    pub unchecked: bool,
+    pub report: bool,
 }
 
 impl<'a> Setup<'a> {
     pub fn new(chain: &'a [Vec<u8>], key_pkcs8: &'a [u8]) -> Setup<'a> {
-        Setup { chain, key_pkcs8, mode: "normal", body: 1000, tls12: false, flip_sig: false, accept: 1 }
+        Setup { chain, key_pkcs8, mode: "normal", body: 1000, tls12: false, flip_sig: false, accept: 1, suite: None, group: None, unchecked: false, report: false }
     }
     pub fn mode(mut self, m: &'a str) -> Self {
         self.mode = m;
@@ -48,6 +52,26 @@ impl<'a> Setup<'a> {
     }
     pub fn body(mut self, n: usize) -> Self {
         self.body = n;
+        self
+    }
+    /// The server offers only this suite (`TLS13_AES_256_GCM_SHA384`, ...).
+    pub fn suite(mut self, s: &'a str) -> Self {
+        self.suite = Some(s);
+        self
+    }
+    /// The server offers only this group (`X25519`, `secp256r1`).
+    pub fn group(mut self, g: &'a str) -> Self {
+        self.group = Some(g);
+        self
+    }
+    /// Serve the certificate with whatever key is given, even if it is not the certificate's.
+    pub fn unchecked(mut self) -> Self {
+        self.unchecked = true;
+        self
+    }
+    /// Have the server write what it saw of the client's end of the connection (`Server::report`).
+    pub fn report(mut self) -> Self {
+        self.report = true;
         self
     }
     pub fn tls12(mut self) -> Self {
@@ -72,17 +96,42 @@ impl<'a> Setup<'a> {
         let mut cmd = Command::new(binary());
         cmd.arg("--chain").arg(dir.join("chain")).arg("--key").arg(dir.join("key"));
         cmd.args(["--mode", self.mode, "--body", &self.body.to_string(), "--accept", &self.accept.to_string()]);
+        if let Some(s) = self.suite {
+            cmd.args(["--suite", s]);
+        }
+        if let Some(g) = self.group {
+            cmd.args(["--group", g]);
+        }
         if self.tls12 {
             cmd.arg("--tls12");
         }
         if self.flip_sig {
             cmd.arg("--flip-sig");
         }
+        if self.unchecked {
+            cmd.arg("--unchecked");
+        }
+        if self.report {
+            cmd.arg("--report").arg(dir.join("report"));
+        }
         let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("the test server starts");
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
         let port = line.trim().strip_prefix("port ").unwrap_or_else(|| panic!("the server said {line:?}")).parse().unwrap();
         Server { child, dir, port }
+    }
+}
+
+impl Server {
+    /// What the server wrote about the client's end (`--report`), waiting up to five seconds for it.
+    pub fn report(&self) -> String {
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(self.dir.join("report")) {
+                return s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        "no report".into()
     }
 }
 

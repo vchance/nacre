@@ -20,7 +20,37 @@ const FILES: &[(&str, &str)] = &[
     ("rsa-pkcs1-sha256-3072", include_str!("../../../tls/vectors/rsa-pkcs1-sha256-3072.kat")),
     ("rsa-pss-sha256", include_str!("../../../tls/vectors/rsa-pss-sha256.kat")),
     ("rsa-pss-sha384", include_str!("../../../tls/vectors/rsa-pss-sha384.kat")),
+    ("rsa-pkcs1-sha512", include_str!("../../../tls/vectors/rsa-pkcs1-sha512.kat")),
+    ("rsa-pss-sha512", include_str!("../../../tls/vectors/rsa-pss-sha512.kat")),
     ("rfc8448", include_str!("../../../tls/vectors/rfc8448.kat")),
+];
+
+/// What every file must come to in a run: (name, cases, accepted, refused, skipped). Skipped are the cases the
+/// provider does not offer: an AES-GCM nonce that is not 12 bytes or a 192-bit key, a ChaCha20 nonce that is not
+/// 12 bytes (invalid ones), and the one "acceptable" PKCS#1 case of each RSA file (a missing NULL in the algorithm
+/// identifier). Nothing else is skipped: X25519 shares of low order are refused (their secret is all zero), and P-256
+/// shares that are not uncompressed points are refused (RFC 8446 4.2.8.2) and counted as refused.
+const COUNTS: &[(&str, u32, u32, u32, u32)] = &[
+    ("sha2", 5, 5, 0, 0),
+    ("hmac-sha256", 174, 66, 108, 0),
+    ("hmac-sha384", 174, 66, 108, 0),
+    ("hkdf-sha256", 86, 83, 3, 0),
+    ("hkdf-sha384", 83, 80, 3, 0),
+    ("aes-gcm", 316, 79, 54, 183),
+    ("chacha20-poly1305", 325, 256, 60, 9),
+    ("x25519", 518, 487, 31, 0),
+    ("ecdh-p256", 355, 330, 25, 0),
+    ("ecdsa-p256-sha256", 484, 174, 310, 0),
+    ("ecdsa-p384-sha256", 472, 162, 310, 0),
+    ("ecdsa-p384-sha384", 504, 194, 310, 0),
+    ("rsa-pkcs1-sha256", 259, 9, 249, 1),
+    ("rsa-pkcs1-sha384", 258, 7, 250, 1),
+    ("rsa-pkcs1-sha256-3072", 259, 8, 250, 1),
+    ("rsa-pss-sha256", 108, 63, 45, 0),
+    ("rsa-pss-sha384", 141, 95, 46, 0),
+    ("rsa-pkcs1-sha512", 259, 8, 250, 1),
+    ("rsa-pss-sha512", 179, 132, 47, 0),
+    ("rfc8448", 1, 1, 0, 0),
 ];
 
 fn cases(text: &str) -> u32 {
@@ -34,8 +64,10 @@ fn every_case_of_every_file_comes_out_as_published() {
         assert_eq!(r.cases, cases(text), "{name}: every line is a case");
         assert_eq!(r.cases, r.accepted + r.refused + r.skipped, "{name}");
         assert!(r.accepted > 0, "{name}: nothing was accepted");
-        eprintln!("{name}: {} cases, {} accepted, {} refused, {} skipped", r.cases, r.accepted, r.refused, r.skipped);
+        let want = COUNTS.iter().find(|c| c.0 == *name).unwrap_or_else(|| panic!("{name}: no expected counts"));
+        assert_eq!((r.cases, r.accepted, r.refused, r.skipped), (want.1, want.2, want.3, want.4), "{name}: cases, accepted, refused, skipped");
     }
+    assert_eq!(COUNTS.len(), FILES.len());
 }
 
 #[test]
@@ -43,7 +75,7 @@ fn the_invalid_cases_are_in_and_are_refused() {
     // Wycheproof's invalid cases are what this is for: a primitive that accepts what it must not.
     for name in [
         "aes-gcm", "chacha20-poly1305", "x25519", "ecdh-p256", "ecdsa-p256-sha256", "ecdsa-p384-sha256", "ecdsa-p384-sha384", "rsa-pkcs1-sha256",
-        "rsa-pkcs1-sha384", "rsa-pss-sha256", "rsa-pss-sha384", "hmac-sha256", "hmac-sha384", "hkdf-sha256", "hkdf-sha384",
+        "rsa-pkcs1-sha384", "rsa-pkcs1-sha512", "rsa-pss-sha256", "rsa-pss-sha384", "rsa-pss-sha512", "hmac-sha256", "hmac-sha384", "hkdf-sha256", "hkdf-sha384",
     ] {
         let text = FILES.iter().find(|(n, _)| *n == name).unwrap().1;
         let r = kat::run(name, text).unwrap();
@@ -53,9 +85,14 @@ fn the_invalid_cases_are_in_and_are_refused() {
 
 #[test]
 fn the_selection_of_an_image_runs_and_has_invalid_cases() {
+    // `run_embedded` itself holds every file to its counts (kat::EMBEDDED); the sum is checked here too.
     let r = kat::run_embedded().unwrap();
-    assert!(r.cases > 200, "{r:?}");
+    let sum = |f: fn(&nacre_tls_provider::kat::Report) -> u32| kat::EMBEDDED.iter().map(|e| f(&e.2)).sum::<u32>();
+    assert_eq!((r.cases, r.accepted, r.refused, r.skipped), (sum(|r| r.cases), sum(|r| r.accepted), sum(|r| r.refused), sum(|r| r.skipped)));
     assert!(r.refused > 50, "{r:?}");
+    // And a count that is not what it was made to be is a failure, not a pass.
+    let (name, text, _) = kat::EMBEDDED[0];
+    assert!(kat::run(name, text).is_ok());
 }
 
 /// `line` with the first hex digit of its field `field` changed.

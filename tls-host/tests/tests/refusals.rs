@@ -277,20 +277,17 @@ fn a_proof_of_the_key_that_is_wrong_is_refused_for_each_key_kind() {
 }
 
 #[test]
-fn a_certificate_for_a_key_the_server_does_not_have_is_refused() {
+fn a_certificate_whose_key_the_server_does_not_have_is_refused() {
+    // The server has `leaf`'s certificate and the key of another certificate of the same kind: its
+    // CertificateVerify is made by a key that is not the certificate's.
     let root = Node::root("root", Alg::P256);
     let leaf = root.leaf(&[HOST], Alg::P256, |_| {});
-    let other = Node::self_signed_leaf(&["x.test"], Alg::P256);
-    // The server has `leaf`'s certificate and another key: rustls' server refuses to start with it, so
-    // build the case with the certificate's key swapped *after* the certificate is made: same names,
-    // a different key signs CertificateVerify.
-    let swapped = chain(&[&leaf]);
-    let other_key = other.key_der();
-    let setup = Setup::new(&swapped, &other_key);
-    // The test server checks that the key goes with the certificate (rustls does), so this
-    // setup fails to start: say so rather than pass quietly.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| setup.start()));
-    assert!(result.is_err(), "the server must not start with a key that does not go with its certificate");
+    let other = root.leaf(&[HOST], Alg::P256, |_| {});
+    let got = run_with(Setup::new(&chain(&[&leaf]), &other.key_der()).unchecked(), &[&root.der], HOST, now());
+    assert_eq!(got.result, Err(Refusal::BadSignature));
+    assert!(got.body.is_empty());
+    // The same server with the right key is accepted: the one difference is the key.
+    assert_good(&run_with(Setup::new(&chain(&[&leaf]), &leaf.key_der()).unchecked(), &[&root.der], HOST, now()));
 }
 
 // ---- the protocol ----

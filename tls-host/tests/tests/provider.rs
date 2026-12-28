@@ -90,3 +90,98 @@ fn rsa_keys_outside_2048_to_8192_bits_are_refused() {
         assert_eq!(got.is_ok(), ok, "a {bits}-bit key: {got:?}");
     }
 }
+
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match content.len() {
+        n if n < 128 => out.push(n as u8),
+        n if n < 256 => out.extend([0x81, n as u8]),
+        n if n < 65_536 => out.extend([0x82, (n >> 8) as u8, n as u8]),
+        _ => unreachable!(),
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn der_uint(bytes: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    if bytes.first().is_some_and(|b| b & 0x80 != 0) {
+        v.push(0);
+    }
+    v.extend_from_slice(bytes);
+    der(2, &v)
+}
+
+/// A key whose modulus is a prime: 2^bits - 1 for a Mersenne exponent (so the private exponent is easy to find, with no
+/// search for primes), and a good PKCS#1 v1.5 signature with it. The size check is then the only thing that tells these
+/// keys apart: the signature is right for each.
+fn mersenne_key_and_signature(bits: u32, msg: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    use num_bigint_dig::{BigInt, BigUint, ModInverse};
+    use sha2::{Digest, Sha256};
+    let n = (BigUint::from(1u8) << bits as usize) - 1u8;
+    let e = BigUint::from(65_537u32);
+    let phi = &n - 1u8;
+    let d: BigInt = e.clone().mod_inverse(&phi).expect("65537 is prime and does not divide n - 1");
+    let d = d.to_biguint().expect("positive");
+    let k = (bits as usize).div_ceil(8);
+    let mut em = vec![0u8, 1];
+    let info = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
+    em.resize(k - info.len() - 32 - 1, 0xff);
+    em.push(0);
+    em.extend_from_slice(&info);
+    em.extend_from_slice(&Sha256::digest(msg));
+    assert_eq!(em.len(), k);
+    let s = BigUint::from_bytes_be(&em).modpow(&d, &n);
+    let mut sig = s.to_bytes_be();
+    while sig.len() < k {
+        sig.insert(0, 0);
+    }
+    let public = der(0x30, &[der_uint(&n.to_bytes_be()), der_uint(&[1, 0, 1])].concat());
+    (public, sig)
+}
+
+#[test]
+fn the_size_of_an_rsa_key_decides_with_a_good_signature_on_both_sides_of_each_limit() {
+    let alg = verify::rsa::RSA_PKCS1_SHA256;
+    let msg = b"a message to sign";
+    // 1279 bits: the rsa crate takes it (it takes from 1024), we do not. 2203 and 4423: inside. 9689: above
+    // 8192, which the rsa crate does not take either (see CUT.md: the two limits cannot be told apart).
+    for (bits, ok) in [(1279u32, false), (2203, true), (4423, true), (9689, false)] {
+        let (public, sig) = mersenne_key_and_signature(bits, msg);
+        let got = alg.verify_signature(&public, msg, &sig);
+        assert_eq!(got.is_ok(), ok, "a key of {bits} bits: {got:?}");
+        // The signature is for this message and no other.
+        assert!(alg.verify_signature(&public, b"another message", &sig).is_err(), "{bits}");
+    }
+}
+
+#[test]
+fn a_p256_key_share_is_one_uncompressed_point_and_nothing_else() {
+    use rustls::crypto::SupportedKxGroup;
+    let p = provider(fill);
+    let group: &dyn SupportedKxGroup = p.kx_groups.iter().copied().find(|g| g.name() == rustls::NamedGroup::secp256r1).unwrap();
+    // A peer's key: ours, from another exchange.
+    let peer = group.start().unwrap();
+    let share = peer.pub_key().to_vec();
+    assert_eq!(share.len(), 65);
+    assert_eq!(share[0], 4);
+    let ours = || group.start().unwrap();
+    assert!(ours().complete(&share).is_ok(), "an uncompressed point is taken");
+    // The same point compressed (33 bytes, 02 or 03) and "hybrid" (06 or 07): refused, though they are the same point.
+    let mut compressed = vec![if share[64] & 1 == 0 { 2 } else { 3 }];
+    compressed.extend_from_slice(&share[1..33]);
+    assert!(ours().complete(&compressed).is_err(), "a compressed point");
+    for lead in [6u8, 7] {
+        let mut hybrid = share.clone();
+        hybrid[0] = lead;
+        assert!(ours().complete(&hybrid).is_err(), "a hybrid point {lead}");
+    }
+    let mut zero_lead = share.clone();
+    zero_lead[0] = 0;
+    assert!(ours().complete(&zero_lead).is_err());
+    assert!(ours().complete(&share[..64]).is_err());
+    assert!(ours().complete(&[]).is_err());
+    let mut off_curve = share.clone();
+    off_curve[64] ^= 1;
+    assert!(ours().complete(&off_curve).is_err(), "a point that is not on the curve");
+}

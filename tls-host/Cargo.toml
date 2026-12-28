@@ -1,8 +1,9 @@
 # Host tests of the `tls` workspace: the test server (rustls with ring, a real TLS 1.3
 # server with a test PKI of its own) and the tests that run `nacre-tls` against it, with the
 # known-answer files and the hostile-peer cases. A workspace of its own that uses crates.io:
-# it is a test tool, in no image, and `scripts/third-party.py verify` checks that every crate it
-# shares with `../Cargo.lock` has the same version and checksum there.
+# it is a test tool, in no image, and `scripts/check-tls.py` checks that every crate of `../tls/Cargo.lock`
+# that is shipped has the same version and checksum in this lock file. Its compiler is the one of `../tls/`
+# (rust-toolchain.toml, compared by `scripts/third-party.py verify`).
 #
 # The server is a program of its own that the tests start, so that its rustls (with `std`
 # and `ring`) is not unified with the one `nacre-tls` is built with (no_std).

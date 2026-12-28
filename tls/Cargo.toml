@@ -2,7 +2,7 @@
 # client library, the crypto provider, and a program that links them for the bare targets.
 # Its own workspace and lock file; every crate comes from `../third_party/crates` (see
 # `.cargo/config.toml`). The repository's workspace does not see it. Host tests, the test
-# server and the fuzz targets are in `host/`, a workspace of its own that uses crates.io.
+# server and the fuzz targets are in `../tls-host/` and `../fuzz/`, workspaces of their own that use crates.io.
 #
 # Every outside dependency is pinned with `=`, here and nowhere else; the members say
 # `workspace = true`. The versions are those of the design's trial (docs/design-tls.md 12).
