@@ -123,10 +123,16 @@ It is made with `scripts/laptop-stick.py --full-write` from a report of this PC'
 drive (`docs/laptop-write-setup.md` 8), for that drive and that partition only,
 and the owner approved it for the laptop (`docs/design-laptop-write.md`, which
 says what keeps the rest of the disk safe). **It has not run on a PC.** Its shell
-says `files: on the NVMe drive; files on it can be written`. If it says
-`read-only`, or a line `nvme: WRITE GATE WITHDRAWN` appears, nothing was written:
-hold the power button. `nvme=off` in `NACRE.CFG` turns the drive off in this
-kernel too, where the file is read.
+says `files: on the NVMe drive; files on it can be written`, or `read-only` where
+the file service was not given the right to write. A line `nvme: WRITE GATE
+WITHDRAWN` can come at any start of the drive's driver, a restart among them:
+**from then on** nothing is written, and what was written before it stays written.
+The shell's line is the one of its start and does not change. The kernel formats
+nothing: a partition that holds no pool gives `files: none`. An idle machine is
+not one that writes nothing: once the clock is confirmed, the file service may
+drop old history every 60 seconds and write that, with no command typed.
+`nvme=off` in `NACRE.CFG` turns the drive off in this kernel too, where the file
+is read.
 
 **The kernel's lines.** `log` shows what the kernel itself printed, a screenful
 at a time: Enter for more, `q` and Enter to stop. It holds the last 16 KiB and

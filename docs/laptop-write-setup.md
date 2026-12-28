@@ -87,8 +87,9 @@ drive. It then checks that what it built holds those numbers and nothing else's
   window it was built with is the one partition of Nacre's type, to the
   block, with both tables' checksums right and nothing else overlapping it.
   If anything differs, it serves the disk read-only and says on the screen
-  `nvme: WRITE GATE WITHDRAWN: <why>`. If you see that line, nothing was
-  written; stop and send the screen.
+  `nvme: WRITE GATE WITHDRAWN: <why>`. The tables are read at every start of the
+  driver, so the line can come after earlier writes: nothing is written from then
+  on. Stop and send the screen.
 - Its kernel range of the disk is read-only; writes go through a second
   range that covers the window alone. The driver also checks every write, from any
   client, against the window before it builds a command, and no client can ask the driver to shut down.
@@ -199,11 +200,17 @@ nothing in it is typed. The script refuses:
 - a report whose partition table's CRCs are not right, or that does not show
   exactly one Nacre partition, as for the write stick;
 - a report that does not say `pearl: formatted pool`: the partition must hold a
-  pool already. Plain use formats nothing, and this kernel would format a
-  partition of zeros (section 5 is how the pool's partition was made ready);
-- an image that is not `full-nvme-write` with the report's gate exactly once, or
-  that holds code that writes a USB stick, a test's hooks or stop, or a
-  compiled-in `nvme=off`; `--nvme-off` with it is refused.
+  pool already (section 5 is how the pool's partition was made ready). The kernel
+  formats nothing either: a partition that holds no pool by the time it starts
+  gives `files: none` and `files: refusing the data partition: it holds no pool,
+  and it is not to be formatted this way`;
+- a partition line of the report that does not parse;
+- a source folder that is not a copy of exactly the revision asked for (`GIT_DIR`
+  and the other `GIT_*` variables are not passed to git);
+- an image that is not `full-nvme-write` of that revision with the report's gate
+  exactly once, whose file service could format, or that holds another gate text,
+  any compiled-in boot options (`nvme=off` among them), code that writes a USB
+  stick or a test's hooks or stop; `--nvme-off` with it is refused.
 
 Variables of the caller's that change the build are not passed to it, and a
 cargo configuration that would change it refuses the build. It prints the drive's
@@ -211,8 +218,13 @@ serial number, the partition and its size, and leaves
 `target/laptop/fullwrite-<rev>/EFI` and `target/laptop/nacre-fullwrite-<rev>.img`.
 **Both hold the serial number: they are not published or committed.**
 
-At its start the shell says `files: on the NVMe drive; files on it can be
-written`. `read-only`, or `nvme: WRITE GATE WITHDRAWN: <why>`, means that nothing
-was written. A file that a command reported done is on the drive whenever the
-power goes. The first run on the laptop, with the report stick before and after
+At its start the shell prints `built from revision <rev>;` and `files: on the
+NVMe drive; files on it can be written`. `read-only` means that the file service
+was not given the right to write. `nvme: WRITE GATE WITHDRAWN: <why>` means that
+nothing is written from then on; it can come when the driver is started again,
+after files were written, and the shell's line does not change then. A file that a
+command reported done is on the drive whenever the power goes. The file service
+may also write with no command typed: once the clock is confirmed it looks every
+60 seconds for history old enough to drop, and writes what it dropped. A machine
+left idle is not one that writes nothing. The first run on the laptop, with the report stick before and after
 it, is `docs/design-laptop-write.md` section 5.
