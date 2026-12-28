@@ -933,4 +933,5 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
 const _: () = assert!(user::mapping::apart(&[
     &[BAR_AT, SHARED_AT, SCRATCH_AT],
     sessions::SPOTS,
+    user::netserve::SPOTS,
 ]));

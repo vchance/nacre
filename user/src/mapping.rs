@@ -100,7 +100,9 @@ impl Spot {
 
     #[track_caller]
     fn in_child_part(self, base: Base, offset: usize, bytes: usize) -> Addr {
-        assert!(offset <= self.size && bytes <= self.size - offset, "a mapping past its spot");
+        // What is mapped is whole pages.
+        let inside = bytes.checked_next_multiple_of(4096).is_some_and(|pages| offset <= self.size && pages <= self.size - offset);
+        assert!(inside, "a mapping past its spot");
         Addr(base.0 as usize + self.offset + offset)
     }
 }

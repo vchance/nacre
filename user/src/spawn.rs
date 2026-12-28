@@ -35,7 +35,6 @@ pub fn fill_address() -> usize {
     WINDOW.here().next_multiple_of(512 * 4096)
 }
 
-/// The same, to map at.
 /// `bytes` of the window from there, to map: the room is that much less than
 /// the window's 8 GiB.
 fn fill_at(bytes: usize) -> Addr {

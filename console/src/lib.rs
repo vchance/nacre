@@ -25,6 +25,12 @@ pub mod terminal;
 mod transmit;
 pub mod uart;
 
+/// The bytes of a screen of `height` lines of `stride` pixels of four bytes,
+/// if a program can map that much (`most`). The firmware sets both numbers.
+pub fn screen_bytes(stride: usize, height: usize, most: usize) -> Option<usize> {
+    stride.checked_mul(height)?.checked_mul(4).filter(|&bytes| bytes <= most)
+}
+
 pub use line::{LINE, LineDiscipline, LineEvent, QUEUE, Read};
 pub use transmit::{Sent, Transmit};
 pub use ring::Ring;

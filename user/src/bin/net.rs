@@ -302,6 +302,19 @@ fn attach_vnet(note: u64, memories: [u64; 3], wait_ns: u64) -> Result<Attached, 
     Ok(Attached { bell: u64::from(answer.slots[0]), mac: Mac(bytes), up: answer.words[1] != 0 })
 }
 
+/// An `ATTACH` with a ring of one page more than it claims.
+#[cfg(feature = "net-crash-test")]
+fn lend_too_long(note: u64, rx_pool: u64, tx_pool: u64) -> Result<(), &'static str> {
+    let ring = allocate(RING_PAGES + 1).map_err(|_| "no memory for the long ring")?;
+    let answer = attach_vnet(note, [ring, rx_pool, tx_pool], ATTACH_NS);
+    delete(ring).map_err(|_| "could not delete the long ring")?;
+    match answer {
+        Err("vnet refused ATTACH") => println!("net: a ring longer than claimed was refused"),
+        _ => println!("net: WRONG, a ring longer than claimed was not refused"),
+    }
+    Ok(())
+}
+
 fn run(argument: u64) -> Result<(), &'static str> {
     let (ip, gateway, instance) = split(argument);
     let (ip, gateway) = (Ipv4Addr(ip), Ipv4Addr(gateway));
@@ -342,6 +355,13 @@ fn run(argument: u64) -> Result<(), &'static str> {
         )
     };
     ring::init(ring_region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the driver ring")?;
+
+    // The test kernel: the first instance first lends a ring a page longer
+    // than it claims, which the driver must refuse.
+    #[cfg(feature = "net-crash-test")]
+    if instance == 0 {
+        lend_too_long(note, rx_pool, tx_pool)?;
+    }
 
     // `ATTACH` (4.4).
     let attached = attach_vnet(note, [ring_memory, rx_pool, tx_pool], ATTACH_NS)?;

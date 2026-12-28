@@ -159,7 +159,7 @@ pub fn wait_attach(name: &str, note: u64, attaches: &mut Attaches) -> Result<Opt
                 && !unsafe { guarded::reaches_past(at.here(), bytes) }
         };
         if !(whole(ring, RING_AT, RING_PAGES) && whole(rx, RX_POOL_AT, POOL_PAGES) && whole(tx, TX_POOL_AT, POOL_PAGES)) {
-            refuse("could not map the stack's memory");
+            refuse("the stack's memory is longer than claimed, or could not be mapped");
             continue;
         }
         return Ok(Some((answer, (ring, rx, tx), bell)));

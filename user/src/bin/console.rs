@@ -218,12 +218,15 @@ struct Screen {
     layout: font::Layout,
 }
 
-const FRAMEBUFFER: Spot = user::spot!(0x3000_0000, 512 << 20);
+/// The most of a screen that is mapped: a larger one is left alone.
+const SCREEN_MOST: usize = 512 << 20;
+const FRAMEBUFFER: Spot = user::spot!(0x3000_0000, SCREEN_MOST);
 
 impl Screen {
     /// Maps and blanks it, and says how many columns and lines it holds.
     fn open(to: Argument) -> Result<(Screen, usize, usize), Error> {
-        map(SCREEN, FRAMEBUFFER.at(to.stride * to.height * 4))?;
+        let bytes = console::screen_bytes(to.stride, to.height, SCREEN_MOST).ok_or(Error::Invalid)?;
+        map(SCREEN, FRAMEBUFFER.at(bytes))?;
         let screen = Screen {
             stride: to.stride,
             // As the kernel's strip below.

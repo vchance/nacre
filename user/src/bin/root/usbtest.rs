@@ -127,6 +127,8 @@ pub(super) struct Where<'a> {
     pub disk: Option<u64>,
     /// The controller's BAR.
     pub memory: u64,
+    /// And its pages.
+    pub pages: usize,
 }
 
 pub(super) struct Test {
@@ -344,7 +346,7 @@ impl Test {
                     // finds a controller that stopped.
                     PAUSE.store(true, SeqCst);
                     disk::sleep(IDLE_NS);
-                    halt(at.memory)?;
+                    halt(at.memory, at.pages)?;
                 } else if self.n == 1 && recovered && reads >= 5 {
                     // A port that is off gives the next one a call to be
                     // under way when it says that the controller did not halt.
@@ -456,8 +458,8 @@ fn two_sessions(xhci: &Xhci) -> Result<(), &'static str> {
 }
 
 /// Stops the controller behind `xhci`'s back: `USBCMD`'s run bit, cleared.
-fn halt(memory: u64) -> Result<(), &'static str> {
-    map(memory, BAR_AT.at(4096)).map_err(|_| "the registers could not be mapped")?;
+fn halt(memory: u64, pages: usize) -> Result<(), &'static str> {
+    map(memory, BAR_AT.at(pages * 4096)).map_err(|_| "the registers could not be mapped")?;
     // SAFETY: the capability registers begin the BAR, mapped above; their first
     // byte is the offset of the operational registers, whose first word is
     // `USBCMD`. Both are read and written whole, as registers are.

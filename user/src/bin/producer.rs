@@ -96,3 +96,5 @@ fn main(_: usize) {
     let revoked = revoke(MEMORY).expect("revoke");
     println!("producer: all {MESSAGES} delivered; revoked {revoked} capability to the shared page");
 }
+
+const _: () = assert!(user::mapping::apart(&[user::SPOTS]));

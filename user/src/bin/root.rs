@@ -2581,4 +2581,5 @@ const _: () = assert!(user::mapping::apart(&[
     user::files::SPOTS,
     user::spawn::SPOTS,
     user::stick::SPOTS,
+    user::SPOTS,
 ]));

@@ -444,3 +444,5 @@ fn main(seed: usize) {
         other => println!("fuzzer: a call that does not exist gave {other:?}"),
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[&[STACKS]]));

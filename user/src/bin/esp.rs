@@ -133,3 +133,5 @@ fn write_byte(at: usize, value: u8) {
     // SAFETY: the same page as `read_byte`.
     unsafe { (at as *mut u8).write_volatile(value) }
 }
+
+const _: () = assert!(user::mapping::apart(&[&[AT]]));

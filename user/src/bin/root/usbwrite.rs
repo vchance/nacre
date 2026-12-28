@@ -10,7 +10,7 @@
 //! stick whose flush fails shows at the first flush, and a disk of
 //! [`PULL_BLOCKS`] blocks is written without pause until it is pulled.
 
-use crate::spots::LOST_AT as LOST_AT;
+use crate::spots::LOST_AT;
 use nacre_blk::{answer, info_flag, op, WRITER_BADGE};
 use user::{allocate, call, clock, map, println, revoke, Error, Message};
 

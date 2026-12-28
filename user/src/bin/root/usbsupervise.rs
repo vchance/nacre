@@ -24,7 +24,7 @@
 //! Every stick gets an endpoint of its own, and only its driver can receive on
 //! it, so a client of one that is gone is told at once.
 
-use crate::spots::CHECK_AT as CHECK_AT;
+use crate::spots::CHECK_AT;
 use abi::dma::quality::ATTACHED;
 use nacre_supervise::usbstick::{Bound, Choice, Device, Faults, Listed, OffPlaces, LostSlots, Next, Signals, Stick, PLACES};
 use nacre_supervise::{Action, Spec, Supervisor};
@@ -965,7 +965,7 @@ impl Held<'_> {
                     Disk::Starting(starting) => Some(starting.running.domain),
                     Disk::Running(running) => Some(running.domain),
                 };
-                test.tick(&Where { xhci, xhci_domain: domain, disk, memory: self.memory })?;
+                test.tick(&Where { xhci, xhci_domain: domain, disk, memory: self.memory, pages: self.pages })?;
             }
         }
     }

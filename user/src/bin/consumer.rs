@@ -111,3 +111,5 @@ fn main(_: usize) {
         unsafe { (RING.here() as *const u32).read_volatile() };
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[user::SPOTS]));

@@ -147,3 +147,5 @@ fn run() -> Result<(), &'static str> {
         }
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[&[AT]]));

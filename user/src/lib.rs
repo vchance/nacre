@@ -43,6 +43,8 @@ pub mod simd;
 
 /// Where the producer and consumer map their shared page of ring and buffers.
 pub const RING: mapping::Spot = crate::spot!(0x1000_0000, 4096);
+/// For `mapping::apart`.
+pub const SPOTS: &[mapping::Spot] = &[RING];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

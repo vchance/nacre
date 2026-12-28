@@ -187,8 +187,12 @@ program is not mapped at by mistake. A `Spot` is written `spot!(offset, size)`, 
 text, and the build fails if it ends past the 64 GiB. An address is taken from it with the number of bytes mapped
 (`at(bytes)`, `part(offset, bytes)`, `in_child(base, bytes)`), and the program ends if they do not lie inside it.
 That number is what the program allocated, or for another's memory what it accepts, which it checks
-(`guarded::reaches_past`); of a device's registers it is what the program uses. Each program names in one
-`mapping::apart` every spot it maps at, its own and the library's (`SPOTS`), and the build fails if two meet. What a parent maps into a child is at the child's base
+(`guarded::reaches_past`). Where the program does not know the object's size it is what it uses: a device's
+registers in `igb`, the consoles and `serial`, and in the window a child is filled through the end of the copy.
+Each program names in one `mapping::apart` every spot it maps at, its own and the library's (`SPOTS`), and the
+build fails if two meet. CI's `check-addresses.py` fails a `Spot` that is in no list and a program that does not
+name the list of a module it uses. It does not follow a library module that maps through another, nor see that a
+`#[cfg]` leaves an entry out, and it lets the root task not name `lazy`'s spots, which are addresses of `lazy`'s. What a parent maps into a child is at the child's base
 (`spawn::child_base`, `Spot::in_child`). A program that is not placed has the base at 384 GiB, the same for both.
 The root task takes its boot seed before it maps anything, and draws its own base from it.
 
