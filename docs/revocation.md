@@ -138,9 +138,15 @@ does at once what others are told by their removal: an endpoint that only this
 domain receives from closes, so every queued caller and sender is told `GONE`
 and later ones are too (docs/ipc.md 4.16), and a reply object that nobody else
 can use is dropped, before anything looks for faults that can no longer be
-answered. That is at most 32 closes and drops together and 64 threads woken. An
-endpoint that pagers name closes them first, within the hold's allowance of
-mappings, in the first step of freeing the domain, as before.
+answered. That is at most 32 closes and drops together and 64 threads woken.
+
+An endpoint that pagers name is one of these: it closes in the first hold, with
+no pager closed yet. The pagers are closed by the steps of freeing the domain,
+within their allowance of mappings (so after the domain's own mappings are
+gone), and until the last has gone the endpoint is counted as received from, as
+a `DESTROY` of an endpoint leaves it closed while it works through them. A
+fault at a region whose pager is still attached finds the endpoint closed, and
+ends as it would with no pager (`GONE`).
 
 Removal is what is spread. One hold removes at most 16 capabilities and hands at
 most 128 capabilities derived from them to their parents (`DROP_STEP`), and
