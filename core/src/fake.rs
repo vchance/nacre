@@ -75,7 +75,7 @@ pub fn on_unmapped(f: impl FnMut(usize) + 'static) {
 /// the sandbox frames the kernel has mapped (`kernel_map`), shared by every
 /// thread on the machine.
 type MachineParts = (
-    usize,
+    Base,
     &'static FrameAllocator,
     &'static FrameAllocator,
     &'static Mapped,
@@ -84,6 +84,15 @@ type MachineParts = (
 /// The sandbox frames mapped in the kernel's half, as the real kernel's tables
 /// say it: `kernel_virt` reaches them, the window refuses them.
 struct Mapped(std::sync::Mutex<BTreeSet<usize>>);
+
+/// The machine's memory: a pointer to physical address 0, with the whole of
+/// the memory's provenance, which every pointer the kernel uses is made from.
+#[derive(Clone, Copy)]
+struct Base(*mut u8);
+
+// SAFETY: the memory is the `World`'s, which outlives every thread attached to
+// it; what the kernel does with it from several threads is its own to order.
+unsafe impl Send for Base {}
 
 /// The fake machine's windows: the kernel reaches a sandbox frame only through
 /// one, one frame per slot at a time.
@@ -96,7 +105,7 @@ struct WindowLog {
 /// model of what the kernel can reach: for a test to put bytes in a frame or
 /// check them, as a program would. The portable code never calls it.
 pub fn host(physical: usize) -> usize {
-    MACHINE.get().expect("no machine on this thread").0 + physical
+    MACHINE.get().expect("no machine on this thread").0.0.addr() + physical
 }
 
 /// Takes thread `thread`'s entry off the fake run queue, if it is there.
@@ -236,13 +245,15 @@ impl World {
     /// As `new`, with `pool` frames of kernel pool.
     pub fn with_pool(frames: usize, pool: usize) -> World {
         assert!(MACHINE.get().is_none(), "one machine per thread");
-        let memory: Vec<Page> = (0..frames + pool).map(|_| Page([0xa5; PAGE])).collect();
+        let mut memory: Vec<Page> = (0..frames + pool).map(|_| Page([0xa5; PAGE])).collect();
         let sandbox = allocator(0, frames, Class::Sandbox);
         // The kernel's bitmap covers all memory: it takes sandbox frames when
         // its own pool is out. Page 0 is never a frame (`Extents::add`), so
         // the sandbox's first frame is not the kernel's to take either.
         let kernel = covering(0, frames + pool, frames * PAGE, pool, Class::Kernel);
-        let base = memory.as_ptr() as usize;
+        let base = Base(memory.as_mut_ptr().cast::<u8>());
+        // For the pointers tests make from the numbers `host` and `linear` give.
+        let _ = base.0.expose_provenance();
         let mapped: &'static Mapped =
             Box::leak(Box::new(Mapped(std::sync::Mutex::new(BTreeSet::new()))));
         MACHINE.set(Some((base, sandbox, kernel, mapped)));
@@ -264,7 +275,7 @@ impl World {
     /// This machine, for another thread to stand on: see `Machine::attach`.
     pub fn machine(&self) -> Machine {
         Machine {
-            base: self._memory.as_ptr() as usize,
+            base: MACHINE.get().expect("no machine on this thread").0,
             sandbox: self.frames,
             kernel: self.kernel,
             mapped: MACHINE.get().expect("no machine on this thread").3,
@@ -471,7 +482,7 @@ impl World {
 /// A `World`'s machine, which other threads can be put on.
 #[derive(Clone, Copy)]
 pub struct Machine {
-    base: usize,
+    base: Base,
     sandbox: &'static FrameAllocator,
     kernel: &'static FrameAllocator,
     mapped: &'static Mapped,
@@ -549,7 +560,7 @@ impl Arch for Fake {
             w.in_use[slot] = true;
             w.maps += 1;
         });
-        let result = f((base + physical) as *mut u8);
+        let result = f(base.0.wrapping_add(physical));
         WINDOW.with(|w| w.borrow_mut().in_use[slot] = false);
         result
     }
@@ -560,7 +571,12 @@ impl Arch for Fake {
             kernel.contains(physical) || mapped.0.lock().unwrap().contains(&physical),
             "kernel touched frame {physical:#x}, which it does not have mapped"
         );
-        base + physical
+        base.0.addr() + physical
+    }
+
+    fn kernel_ptr(physical: usize) -> *mut u8 {
+        let at = Self::kernel_virt(physical);
+        MACHINE.get().expect("no machine on this thread").0.0.with_addr(at)
     }
 
     fn kernel_map(physical: usize) {
@@ -580,7 +596,7 @@ impl Arch for Fake {
     }
 
     fn linear(physical: usize) -> usize {
-        MACHINE.get().expect("no machine on this thread").0 + physical
+        MACHINE.get().expect("no machine on this thread").0.0.addr() + physical
     }
 
     fn core() -> usize {

@@ -756,7 +756,7 @@ impl FrameAllocator {
             // SAFETY: the frame was free, so nothing refers to it, and the
             // kernel pool is mapped, writable memory.
             Class::Kernel => unsafe {
-                core::ptr::write_bytes(A::kernel_virt(address) as *mut u8, 0, PAGE)
+                core::ptr::write_bytes(A::kernel_ptr(address), 0, PAGE)
             },
             // SAFETY: the frame was free, so nothing refers to it; the window
             // maps all of it, writable.
@@ -995,7 +995,7 @@ fn word<A: Arch>(frame: usize, index: usize) -> usize {
     assert!(index < WORDS && frame % PAGE == 0);
     // SAFETY: a frame of a tree is a kernel frame that the tree owns, mapped
     // at its linear address, and `index` is inside it (checked).
-    unsafe { (A::kernel_virt(frame) as *const usize).add(index).read() }
+    unsafe { A::kernel_ptr(frame).cast_const().cast::<usize>().add(index).read() }
 }
 
 /// Writes word `index` of the kernel frame at `frame`, which a tree owns.
@@ -1003,7 +1003,7 @@ fn set_word<A: Arch>(frame: usize, index: usize, value: usize) {
     assert!(index < WORDS && frame % PAGE == 0);
     // SAFETY: as in `word`; whoever holds the tree (by `&mut`, or by the lock
     // of the list it is on) is the only one to write it.
-    unsafe { (A::kernel_virt(frame) as *mut usize).add(index).write(value) }
+    unsafe { A::kernel_ptr(frame).cast::<usize>().add(index).write(value) }
 }
 
 /// Sandbox frames, listed in a tree of kernel frames (`docs/limits.md` 4.1).
@@ -1454,7 +1454,7 @@ impl<A: Arch, T> FrameBox<A, T> {
             );
         }
         let frame = A::kernel_frames().allocate::<A>()?;
-        Some(A::kernel_virt(frame.address()) as *mut T)
+        Some(A::kernel_ptr(frame.address()).cast::<T>())
     }
 
     fn physical(&self) -> usize {
