@@ -116,7 +116,12 @@ Moving the stack out of the image's gigabyte adds one page, and an image or stac
 more: a few pages a program, charged to its budget (computed from the table layout, not measured).
 
 **Speed.** At most 465 additions when a program starts. No cost afterwards on x86. On AArch64 the change from
-`static` to position-independent code is **not measured**; stage 1 runs the IPC benchmarks before and after.
+`static` to position-independent code was measured on 2026-12-28, by the instructions counted in QEMU (`scale`,
+AArch64, one core, `-icount shift=0`; master de6a6da against 7714d4f; two runs of one kernel agree within
+0.1 %): a call and its answer, allocating, mapping and passing a capability on cost the same within 0.3 %.
+Creating, starting and destroying a small program takes 860 000 instructions, was 670 000: the relocations, the
+seed, and page tables for three places instead of one. Caches and TLB misses are not in that count. Under
+Apple's hypervisor the machine was too busy for a figure.
 
 **Reproducing.** Each spawn logs `loaded <name> at <address>`, so a fault's address can be turned back into a
 line with the program's file. The log is on the screen and serial port only, which no program reads. A kernel
