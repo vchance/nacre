@@ -348,8 +348,18 @@ impl Drop for VersionMapping<'_> {
 /// failed was the checkpoint that an earlier try waited for. A pool at that
 /// generation that takes no writes never took one. `None`: this build has no way to
 /// write the disk, so nothing can have been lost, and only `READ_ONLY` is believed.
+///
+/// The token is one of this call's own: a caller that has few places keeps none, and
+/// with it goes the session of a call that was given up on.
 pub fn finish(grant: u64, generation: Option<u64>, until: u64) -> Result<(), Error> {
-    let alive = token().and_then(|token| derive(token, SEND, 0)).map_err(Error::Call)?;
+    let token = create_endpoint(BUDGET).map_err(Error::Call)?;
+    let done = finish_with(grant, token, generation, until);
+    let _ = delete(token);
+    done
+}
+
+fn finish_with(grant: u64, token: u64, generation: Option<u64>, until: u64) -> Result<(), Error> {
+    let alive = derive(token, SEND, 0).map_err(Error::Call)?;
     let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
     let answer = call(grant, &asked, 2, until).map_err(|error| {
         // It may not have been sent, and is then still here.
