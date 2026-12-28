@@ -400,9 +400,10 @@ def check_full_image(image, matrix, nvme_off=False):
 
 def never_in_full(matrix):
     """What no `full` that is used holds, whether or not it writes the drive:
-    code that writes a USB stick, and a test's hooks and stops."""
+    code that writes a USB stick, a test's hooks and stops, and programs at
+    fixed addresses (`fixed-layout`)."""
     return (*matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK,
-            matrix.PORTS_MARK.encode(), matrix.AP_PANIC.encode(), matrix.AP_STACK.encode(),
+            matrix.PORTS_MARK.encode(), matrix.AP_PANIC.encode(), matrix.AP_STACK.encode(), matrix.FIXED_MARK,
             b"NACRE TEST: the machine is stopped here")
 
 

@@ -1,6 +1,6 @@
 //! Performs a [`Plan`] through a [`Builder`].
 
-use crate::elf::Access;
+use crate::elf::{Access, Relocations};
 use crate::plan::Plan;
 
 /// What a parent can do to build a child. The `user` library implements this
@@ -22,11 +22,19 @@ pub trait Builder {
     /// `ALLOCATE (budget, pages)`: a new zeroed memory object.
     fn allocate(&mut self, budget: u64, pages: u64) -> Result<Self::Memory, Self::Error>;
 
-    /// Writes `bytes` into `memory` from `offset`, through a mapping in the
-    /// parent, and leaves no such mapping behind. There is no unmap call:
+    /// Writes `bytes` into `memory` from `offset`, then each of `relocations`
+    /// (offsets from `offset`, eight bytes each, little-endian, inside
+    /// `bytes`), through a mapping in the parent, and leaves no such mapping
+    /// behind. There is no unmap call:
     /// mapping through a capability made by `DERIVE` and then deleting that
     /// capability removes the mapping.
-    fn copy(&mut self, memory: Self::Memory, offset: u64, bytes: &[u8]) -> Result<(), Self::Error>;
+    fn copy(
+        &mut self,
+        memory: Self::Memory,
+        offset: u64,
+        bytes: &[u8],
+        relocations: Relocations<'_>,
+    ) -> Result<(), Self::Error>;
 
     /// `MAP_INTO (child, memory, address, rights)` (call 26).
     fn map_into(
@@ -192,7 +200,7 @@ fn fill<B: Builder>(
     step: &crate::plan::Step<'_>,
 ) -> Result<(), SpawnError<B::Error>> {
     if !step.data.is_empty() {
-        at(Stage::Copy(i), builder.copy(memory, step.offset, step.data))?;
+        at(Stage::Copy(i), builder.copy(memory, step.offset, step.data, step.relocations))?;
     }
     at(
         Stage::MapInto(i),

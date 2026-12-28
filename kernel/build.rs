@@ -10,6 +10,8 @@ const PROGRAMS: [&str; 38] = [
     "usbread", "usbnet",
 ];
 
+const PIE: &str = "-Crelocation-model=pic\x1f-Clink-arg=-pie\x1f-Clink-arg=--no-dynamic-linker\x1f-Clink-arg=--apply-dynamic-relocs";
+
 fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
@@ -34,19 +36,18 @@ fn main() {
     build_programs(&arch, &dir);
 }
 
-/// Builds the `user` crate for the kernel's architecture, as static executables
-/// that `kmain.rs` embeds.
+/// Builds the `user` crate for the kernel's architecture, as position
+/// independent executables that `kmain.rs` embeds.
 fn build_programs(arch: &str, dir: &std::path::Path) {
-    // Programs live above 2 GiB, beyond x86's default absolute addressing, so
-    // x86 uses position-independent code, linked at a fixed address.
+    // Programs are position independent executables, so that a parent can load
+    // one anywhere (docs/design-aslr.md). The linker writes into the bytes what
+    // each relocation gives where it was linked, which is where the kernel
+    // loads the root task.
     let (target, flags) = match arch {
         // Hard float: programs may use FP and SIMD; the kernel saves their
         // registers when it switches programs, and never uses them itself.
-        "aarch64" => ("aarch64-unknown-none", "-Crelocation-model=static"),
-        "x86_64" => (
-            "x86_64-unknown-none",
-            "-Crelocation-model=pic\x1f-Clink-arg=--no-pie",
-        ),
+        "aarch64" => ("aarch64-unknown-none", PIE),
+        "x86_64" => ("x86_64-unknown-none", PIE),
         other => panic!("no program target for {other}"),
     };
     // Which features the kernel has is asked of `cfg!` alone: cargo sets
@@ -136,6 +137,10 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     for sources in ["user/src", "report/src"] {
         only_esp_replaces_files(&root.join(sources), &root.join("user/src/bin/esp.rs"));
     }
+    // The test kernel whose programs are at the same addresses every boot.
+    if cfg!(feature = "fixed-layout") {
+        features.extend(["--features", "fixed-layout"]);
+    }
     // The test kernel of the copying block session: in no other build.
     if cfg!(feature = "ramdisk-test") {
         features.extend(["--features", "ramdisk-test"]);
@@ -162,6 +167,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     check_what_writes(&target_dir.join(target).join("release"), zero, write, usb_write);
     for name in PROGRAMS.into_iter().chain(usb_write.then_some("usbfat")) {
         let built = target_dir.join(target).join("release").join(name);
+        check_loads(&built, arch);
         std::fs::copy(&built, out.join(name)).expect("missing user program");
     }
     println!("cargo:rerun-if-changed={}", root.join("user").display());
@@ -196,6 +202,27 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // What else decides what the programs are built from, and with.
     for file in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
         println!("cargo:rerun-if-changed={}", root.join(file).display());
+    }
+}
+
+/// Fails the build unless `program` is one the loader takes, position
+/// independent, with every relocated address already in its bytes: the kernel
+/// loads the root task with none applied.
+fn check_loads(program: &std::path::Path, arch: &str) {
+    let bytes = std::fs::read(program).expect("missing user program");
+    let machine = match arch {
+        "aarch64" => loader::machine::AARCH64,
+        _ => loader::machine::X86_64,
+    };
+    let name = program.display();
+    let image = loader::parse(&bytes, machine, &loader::Limits::NACRE)
+        .unwrap_or_else(|error| panic!("{name}: the loader refuses it: {error:?}"));
+    assert!(image.position_independent(), "{name} is not position independent");
+    for segment in image.segments() {
+        for (at, value) in segment.relocations.iter() {
+            let at = at as usize;
+            assert_eq!(segment.data[at..at + 8], value.to_le_bytes(), "{name}: a relocation is not applied");
+        }
     }
 }
 

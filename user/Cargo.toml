@@ -61,6 +61,10 @@ usb-report = []
 # The same look, whose lines are then saved to a stick marked with NACRE.RPT,
 # through `usbfat` (10.7). The kernel's `usb-save` turns it on.
 usb-save = ["usb-report", "usb-write"]
+# Test only: every program at the address it was linked at, the same each
+# boot, so that a failure's addresses can be had again (docs/design-aslr.md).
+# The kernel's `fixed-layout` turns it on. Never on a stick.
+fixed-layout = []
 # Test only: the root task's storage code reads its test options out of the
 # `options` image. The kernel's `restart-test` turns it on.
 restart-test = []

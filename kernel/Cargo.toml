@@ -4,7 +4,15 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
+[build-dependencies]
+# Every program is checked as it is built (`build.rs`).
+loader = { path = "../loader" }
+
 [features]
+# Test only: programs are not placed at random addresses
+# (docs/design-aslr.md). No option in a file does this, and no kernel for a
+# stick has it.
+fixed-layout = []
 # Start the interactive shell on the serial port instead of the test programs
 # (docs/terminal.md): `cargo arm-shell` or `cargo x86-shell`.
 shell = []
