@@ -45,12 +45,12 @@ MUTANTS = [
     ("clock-floor-lost-in-time-provider", TLS + "clock.rs", "        if now < self.floor {\n            return None;\n        }\n", ""),
     ("clock-off-by-a-day", TLS + "clock.rs", "core::time::Duration::from_secs(now)", "core::time::Duration::from_secs(now + 86_400 * 700)"),
     ("floor-is-only-2024", TLS + "clock.rs", "if ROOTS_PUBLISHED > EARLIEST { ROOTS_PUBLISHED } else { EARLIEST }", "EARLIEST"),
-    ("truncation-taken-for-the-end", TLS + "driver.rs", "Ok(0) => return Err(if sent { Refusal::Truncated } else { Refusal::Closed }),",
-     "Ok(0) => return if sent { Ok(Outcome { bytes: content }) } else { Err(Refusal::Closed) },"),
-    ("content-limit-lost", TLS + "driver.rs", "if content > limits.content_bytes {", "if false && content > limits.content_bytes {"),
+    ("truncation-taken-for-the-end", TLS + "driver.rs", "Ok(0) => return Err(if self.sent { Refusal::Truncated } else { Refusal::Closed }),",
+     "Ok(0) => return if self.sent { Ok(Outcome { bytes: self.content }) } else { Err(Refusal::Closed) },"),
+    ("content-limit-lost", TLS + "driver.rs", "if self.content > limits.content_bytes {", "if false && self.content > limits.content_bytes {"),
     ("handshake-size-limit-lost", TLS + "driver.rs", "if received > limits.handshake_bytes {", "if false && received > limits.handshake_bytes {"),
     ("total-time-limit-lost", TLS + "driver.rs", "if elapsed >= limits.total_ms {", "if false && elapsed >= limits.total_ms {"),
-    ("handshake-time-limit-lost", TLS + "driver.rs", "if !established && elapsed >= limits.handshake_ms {", "if false && !established && elapsed >= limits.handshake_ms {"),
+    ("handshake-time-limit-lost", TLS + "driver.rs", "if !self.established && elapsed >= limits.handshake_ms {", "if false && !self.established && elapsed >= limits.handshake_ms {"),
     ("silence-limit-lost", TLS + "driver.rs", "let mut wait = limits.silence_ms;", "let mut wait = limits.total_ms;"),
     ("request-size-limit-lost", TLS + "driver.rs", "if request.len() > limits.request_bytes {", "if false && request.len() > limits.request_bytes {"),
     ("clock-not-checked-before-sending", TLS + "driver.rs", "    config.check_clock()?;\n", ""),
@@ -128,6 +128,11 @@ def main():
     dirty = run(["git", "status", "--porcelain", "--", TLS, PROV], ROOT).stdout.strip()
     if dirty:
         sys.exit("the sources are not as git has them (commit or revert first):\n" + dirty)
+    # Every text to change is where it was said to be, before the first (slow) run.
+    for name, rel, old, _new, *count in MUTANTS:
+        n = (ROOT / rel).read_text().count(old)
+        if n != (count[0] if count else 1):
+            sys.exit(f"{name}: the text to change occurs {n} times in {rel}, not {count[0] if count else 1}")
     survivors = []
     for name, rel, old, new, *count in MUTANTS:
         if a.only and a.only != name:
