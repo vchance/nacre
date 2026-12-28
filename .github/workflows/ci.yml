@@ -196,8 +196,8 @@ jobs:
         with:
           # The advisories step asks what the change touched.
           fetch-depth: 0
-      # The closure's compiler (third_party/closure/rust-toolchain.toml) is installed by
-      # rustup on the first cargo call, as the repository's own is.
+      # The compiler of `tls/` (tls/rust-toolchain.toml, with the three bare targets) is
+      # installed by rustup on the first cargo call, as the repository's own is.
       - name: Every file is the one crates.io has, and the notices are current
         run: |
           python3 -I scripts/third-party.py --self-test
@@ -214,7 +214,7 @@ jobs:
           tar -xzf "$dir/cargo-deny.tar.gz" -C "$dir" --strip-components=1
           echo "$dir" >> "$GITHUB_PATH"
       - name: Licences, bans and sources
-        run: cargo-deny --manifest-path third_party/closure/Cargo.toml check bans licenses sources
+        run: cargo-deny --manifest-path tls/Cargo.toml check bans licenses sources
       - name: Advisories, when the change is to the tree (otherwise daily.yml has them)
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -223,19 +223,22 @@ jobs:
           if [ -n "$BASE" ]; then
             files=$(git diff --name-only "$BASE" HEAD)
             case "$files" in
-              *third_party/*|*deny.toml*|*scripts/third-party.py*) changed=yes ;;
+              *third_party/*|*tls/*|*deny.toml*|*scripts/third-party.py*) changed=yes ;;
               *) changed=no ;;
             esac
           fi
           if [ "$changed" = yes ]; then
-            cargo-deny --manifest-path third_party/closure/Cargo.toml check advisories
+            cargo-deny --manifest-path tls/Cargo.toml check advisories
           else
             echo "the change does not touch third_party/ or deny.toml: advisories are daily"
           fi
-      - name: The program links for the bare targets, from the tree alone, with no vector code
+      - name: A disassembler for x86-64 and AArch64 (GNU objdump reads only its own machine)
         run: |
-          command -v objdump
-          python3 -I scripts/third-party.py build-check
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends llvm
+          command -v llvm-objdump
+      - name: The program links for the bare targets, from the tree alone, with no vector code
+        run: python3 -I scripts/third-party.py build-check
       - name: The existing checks do not see third_party/
         run: |
           # Not a workspace member, so no -p list, clippy part or test run names it.
@@ -243,6 +246,39 @@ jobs:
           case "$meta" in
             *third_party*) echo "::error::a workspace package is under third_party/" >&2; exit 1 ;;
           esac
+
+  # docs/design-tls.md 9: the TLS client and its provider, tested on the host in a job of
+  # their own (the second workspace, tls-host/, with a real TLS 1.3 server): every refusal,
+  # the known answers of every primitive (the whole of each file), a hostile server. The shipped
+  # configuration trusts only webpki-roots, and nothing can switch a check off (check-tls.py).
+  tls:
+    name: TLS client, host tests
+    needs: placement
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: |
+            tls-host
+            tls
+      - name: No switch, no test root in the shipped build, the known-answer files are current
+        run: python3 -I scripts/check-tls.py
+      - name: The libraries for a bare target, as the program is built (clippy, no warnings)
+        run: |
+          rustup component add clippy
+          cd tls
+          cargo clippy --locked --release --target x86_64-unknown-none -p nacre-tls-provider -p nacre-tls -p nacre-tls-link -- -D warnings
+      - name: Host tests (the test server first, on its own, because its rustls has std and ring)
+        run: |
+          cd tls-host
+          cargo build --locked -p nacre-tls-test-server
+          cargo test --locked -p nacre-tls-host-tests
 
   # ARCHITECTURE.md section 14: every unsafe block states its safety argument.
   # Only that lint is enforced; clippy's style lints are not.

@@ -1,0 +1,15 @@
+# Wycheproof, C2SP/wycheproof testvectors_v1/hkdf_sha384_test.json (version 0.9), converted by scripts/make-vectors.py.
+# Copyright Google LLC and the Wycheproof authors. Licensed under the Apache License, Version 2.0
+# (tls/vectors/LICENSE-WYCHEPROOF). Converted to one line a case, hex; nothing else changed.
+# res is Wycheproof's `result`: valid, invalid, acceptable. flags are its flags, joined by +.
+# Selection: 10 of 83 cases.
+hkdf-sha384 id=1 res=valid flags=Normal+EmptySalt ikm=24aeff2645e3e0f5494a9a102778c43a salt= info= size=20 okm=4b7045423d9156424b0b85d95a7d602fba3924b1
+hkdf-sha384 id=7 res=valid flags=Normal ikm=c27718560fae2515acb17a874991d357 salt=4487f538b65c9058625057b4bbdd93e7 info= size=20 okm=836712c8a9a1c2402ca222d450c20c4101a89d80
+hkdf-sha384 id=11 res=valid flags=Normal ikm=0cbd136d66d15a4ffefde1303b430821 salt=2614d80275b08a1cf90bae0eb607d4d5 info=ee991de21aeb6baa6a5f683dbb755e6f80db1c1d size=42 okm=e618b91d9f3d10c007958d025841a3347947eb41b23ec35a3d7927aad74f293c50405a56911d8158e74f
+hkdf-sha384 id=22 res=invalid flags=SizeTooLarge ikm=2ea7f38feeb05b81dcae938af2f8e5ab salt=519ba8ec8bbccca06a7dbb54ea2dd6fc7074a7caa700101092272ec85113d0fff39a32d960d4ccc4990a3467ec935bd8 info=7bd521a6fc9c4e24 size=12241 okm=
+hkdf-sha384 id=32 res=valid flags=Normal ikm=1e242658cbd889dcc0096092311e9311b94c5bf6 salt=7318740eb205a76ee4ed0df45d0dac47 info= size=64 okm=66a7abac286123f062957ed659176fc667de1668668c8975de32ad82509375e310c1a6e0a7db7642771b34b3742bd40e7e864fd1d194bb78abefc02cd0eead2a
+hkdf-sha384 id=42 res=valid flags=Normal ikm=8759ccbb7c28d95d8f6cd65c3f5fb517451f3768 salt=bd76fd163a2bea5c840730b4870d168d097cba61ab3aa060a38816a007117dbc245d288c671b6ae1d2d1182a6c6765b13ff2910565660f853d0d871d0baffda3 info= size=42 okm=e763dadcea82058b35832be4803de58974291dd8c75c5ff842e738bed150d9b4b24f3843dadc4623e95f
+hkdf-sha384 id=53 res=valid flags=Normal ikm=583bb04b870b4b176e58257b67ffa3b8d4e339248fb0c38105673fe7097ce47c salt=aef10b993ba2f9c390d429441bd6612f info= size=20 okm=a343a3108435e72ba0d911c801bc7f5f967ddaf8
+hkdf-sha384 id=63 res=valid flags=Normal ikm=5ad1ac7eb76fa7cc05a30a6f6236e25d906bb0160cbf5f89350887523cb3f7fe salt=91840321a9a3030285df668afec60a46579b7095f3c357bfa3e403eb2080 info=7da7c7a79c9d94bee3b561e532766f8cb329a11e size=42 okm=53df926524a4f0b341e45beaa0a588a4a5d462b647dd459e24fc1788237b161377f5b8a561234d78732c
+hkdf-sha384 id=73 res=valid flags=OutputCollision+EmptySalt ikm=b77c1b4a865339d78c8e3ed7454ac6823b678d81126ce613c9e82ffab9e38ea88328d9eab8e88b409c1cedba7a74e8d7 salt= info=6a5253cb802bf83c3b3941aabc08d524beedf003 size=32 okm=e376973755ee66c610613b236f3e1f999ed724d5651c79fdbd0389180be39cda
+hkdf-sha384 id=74 res=valid flags=OutputCollision ikm=b77c1b4a865339d78c8e3ed7454ac6823b678d81126ce613c9e82ffab9e38ea88328d9eab8e88b409c1cedba7a74e8d7 salt=000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 info=6a5253cb802bf83c3b3941aabc08d524beedf003 size=32 okm=e376973755ee66c610613b236f3e1f999ed724d5651c79fdbd0389180be39cda

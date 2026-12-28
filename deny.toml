@@ -1,14 +1,14 @@
 # cargo-deny for the crates of the `tls` program (docs/third-party.md, design-tls.md 11).
 # Run from the repository root:
-#   cargo deny --manifest-path third_party/closure/Cargo.toml check
+#   cargo deny --manifest-path tls/Cargo.toml check
 # CI does so on every change (ci.yml) and every day against the latest advisories
 # (daily.yml). The version of cargo-deny and its checksum are in those files.
 #
-# T1 makes the same check cover the lock file of the real build.
+# The lock file is that of `tls/`, which is what is built.
 
 [graph]
 # What is built: the three bare targets of the `tls` program and the CI's Linux, which
-# runs the host tests of what T1 adds.
+# runs the host tests (those use `tls-host/`'s own lock file, which is not checked here).
 targets = [
     "x86_64-unknown-none",
     "aarch64-unknown-none",
@@ -43,6 +43,8 @@ confidence-threshold = 0.93
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Our own crates name each other by path alone (workspace.dependencies); nothing here is published.
+allow-wildcard-paths = true
 # Crates that must not be in the tree, whichever crate asks for them (design 11).
 # `cc` and `getrandom` are named with `wrappers = []`: no crate may depend on them.
 deny = [
@@ -58,7 +60,7 @@ deny = [
 
 [sources]
 # Only crates.io; cargo's source replacement then takes them from third_party/crates/
-# (third_party/config.toml), which scripts/third-party.py verify proves is crates.io's.
+# (tls/.cargo/config.toml), which scripts/third-party.py verify proves is crates.io's.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,9 @@
+# The one compiler this workspace is built with, exactly. Cryptographic code must
+# not change compiler unnoticed: a new release can change what is generated for
+# constant-time code (and did, in 1.97.1, break the x86-64 build of the vector
+# backends). It is raised by hand: docs/third-party.md, "The compiler".
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"
+components = ["clippy"]
+targets = ["x86_64-unknown-none", "aarch64-unknown-none", "aarch64-unknown-none-softfloat"]

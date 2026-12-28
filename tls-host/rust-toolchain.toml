@@ -1,0 +1,7 @@
+# The same compiler as tls/ (tls/rust-toolchain.toml), exactly: the tests must run the code that is
+# shipped as that compiler builds it, not as a neighbouring release would. `scripts/third-party.py verify`
+# compares the two files and `build-check` compares `rustc -V` from each folder. Raised by hand, together:
+# docs/third-party.md, "The compiler". No bare targets: these tests run on the host.
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"

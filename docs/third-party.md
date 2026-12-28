@@ -1,8 +1,8 @@
 # Outside code in the tree
 
-Status: in force from stage T0 of `docs/design-tls.md` (approved 2026-12-28).
-Nothing in the kernel or in a program builds from `third_party/` yet; T1 is the
-first stage that does.
+Status: in force from stage T0 of `docs/design-tls.md` (approved 2026-12-28);
+T1 added the `tls/` workspace that builds from it. Nothing in the kernel or in a
+program of the repository's workspace uses it yet (T2).
 
 The owner's decision of 2026-12-28: an established outside library may be used
 for TLS, and for TLS only, as the first third-party code in Nacre's programs,
@@ -14,7 +14,8 @@ stay our own. This file is how that code is held and how it is changed.
 | Path | What |
 | --- | --- |
 | `third_party/crates/` | The crates, one folder each, as cargo's directory source wants them. **Never edited by hand.** |
-| `third_party/closure/` | A workspace of its own, which nothing depends on and the repository's workspace does not see. Its `Cargo.toml` pins, with `=`, the direct dependencies of the `tls` program; its `Cargo.lock` names every crate with its checksum; `src/main.rs` is a program that calls each primitive, so that something is compiled and linked; `rust-toolchain.toml` names one exact compiler; `.cargo/config.toml` replaces crates.io by `third_party/crates/` and sets the portable-code cfgs. |
+| `tls/` | A workspace of its own, which the repository's workspace does not see: `nacre-tls` (the client), `nacre-tls-provider` (the cut of `rustls-rustcrypto`), and `link`, a program that calls both so that everything is compiled and linked. Its `Cargo.toml` pins, with `=`, every outside crate (once, in `[workspace.dependencies]`); its `Cargo.lock` names every crate with its checksum; `rust-toolchain.toml` names one exact compiler; `.cargo/config.toml` replaces crates.io by `third_party/crates/` and sets the portable-code cfgs. |
+| `tls-host/` | The host tests, the test server and the known-answer runs: a workspace of its own that uses crates.io (a test tool, in no image). `scripts/check-tls.py` proves that every crate it shares with `tls/` has the same version and checksum. |
 | `third_party/MANIFEST.txt` | Each crate: its archive's SHA-256, full or stub, files kept of files in the archive, and a hash of the kept files. |
 | `third_party/ROOTS_DATE` | Which `webpki-roots` this is, when it was published, and when somebody last looked at it. |
 | `THIRD-PARTY-NOTICES` | The licence of each crate, the licence texts, and the copyright notices that stand only in source files. Made by `scripts/third-party.py notices`; CI fails if it is not what the tree gives. |
@@ -23,23 +24,25 @@ stay our own. This file is how that code is held and how it is changed.
 | `scripts/update-roots` | The root certificates (below). |
 
 Nothing else may be in `third_party/`: `verify` refuses a loose file, a link, an
-executable bit, a build script in the closure, a dependency of the closure that is
-not pinned with `=` or not from crates.io, and a `[patch]`.
+executable bit, a build script in a crate of `tls/`, a dependency of `tls/` that is
+not pinned with `=` or not from crates.io, a dev-dependency, and a `[patch]`.
 
 ### Full crates and stubs
 
 A **full** crate is the crates.io archive with these left out: `tests/`,
 `benches/`, `examples/`, `fuzz/`, `.github/`, `.gitignore`, `.gitattributes`,
 `Cargo.lock`, `Cargo.toml.orig`. Everything else, `build.rs` and every licence
-file included, is as the archive has it. A crate is full if a build of the closure
+file included, is as the archive has it. A crate is full if a build of `tls/`
 needs it for one of the three bare targets or for Linux on x86-64 (the host tests).
 
 A **stub** is a crate that cargo has to *find* in order to resolve the lock file
 offline but that no such build compiles (an optional dependency that is off; a
 Windows crate; `libc`, which only Apple's targets use). It has its own
 `Cargo.toml`, its licence files, and one added `src/lib.rs` that is a
-`compile_error!`: a build that reaches a stub fails at once and says so, and
-cannot use something that looks like the crate. `verify` lists the stubs.
+`compile_error!`, and, if its `Cargo.toml` names a build script (`libc`, `ring`,
+`serde`, `serde_core` do), a `build.rs` that is the same `compile_error!`: a build that
+reaches a stub fails at once and says so (without the `build.rs` cargo would say only that a
+file is missing), and cannot use something that looks like the crate. `verify` lists the stubs.
 
 ## Proving the tree is what crates.io has
 
@@ -47,13 +50,13 @@ cannot use something that looks like the crate. `verify` lists the stubs.
 
 For every folder in `third_party/crates/` it downloads the `.crate` from
 `static.crates.io`, checks that its SHA-256 is the one in
-`third_party/closure/Cargo.lock`, and compares file by file: each file there is
+`tls/Cargo.lock`, and compares file by file: each file there is
 byte-for-byte the archive's, nothing is there that the archive lacks, and each
 file the archive has and the tree lacks is one the rules above allow (it prints
 how many, by kind; `--list-pruned` prints every file). It checks the
 `.cargo-checksum.json` of each crate and `MANIFEST.txt` (hashes and counts), that
-the set of full crates is exactly what `cargo tree` gives for the closure, that
-cargo can resolve the closure from the tree alone, the layout of `third_party/`
+the set of full crates is exactly what `cargo tree --workspace` gives for `tls/`, that
+cargo can resolve `tls/` from the tree alone, the layout of `third_party/`
 (above), and that every copyright holder a vendored source names is in
 `THIRD-PARTY-NOTICES`. CI runs it on every change.
 
@@ -67,39 +70,43 @@ the replacement with `--config third_party/config.toml` from the root does not w
 either (tried: the relative path does not resolve for the root workspace).
 
 **Decision (2026-12-28): the `tls` program and its two libraries are a workspace of
-their own, with their own lock file, and every crate comes from the tree.** In T1
-the closure's job passes to that workspace, at `tls/`:
+their own, with their own lock file, and every crate comes from the tree.** It is at `tls/`
+(made in T1; in T0 a stand-in, `third_party/closure/`, played the part, and is gone):
 
-- `tls/Cargo.toml` (`[workspace]`, members: the `tls` program, `nacre-tls-provider`,
-  `nacre-tls`), `tls/Cargo.lock`, `tls/.cargo/config.toml` (source replacement
-  pointing at `../third_party/crates`, the portable-code cfgs, the position
-  independent flags), `tls/rust-toolchain.toml` (the exact compiler). The
-  closure is deleted and `scripts/third-party.py` reads the lock file of `tls/`;
-  `verify` and the daily checks then cover what is built, not a stand-in.
+- `tls/Cargo.toml` (`[workspace]`, members `nacre-tls`, `nacre-tls-provider`, `link`),
+  `tls/Cargo.lock`, `tls/.cargo/config.toml` (source replacement pointing at
+  `../third_party/crates`, the portable-code cfgs, the position independent flags),
+  `tls/rust-toolchain.toml` (the exact compiler).
+- cargo reads `.cargo/config.toml` from the current directory **and every folder above it**, and
+  merges them; so the repository root's config is read too. `tls/.cargo/config.toml` says
+  everything it needs itself, and the target tables replace the root's `[build]` flags.
 - `ring` is banned from the crates.io side by `deny.toml`; with the lock files
   apart, our own `ring` crate (the kernel's ring buffer) and crates.io's never meet.
-- `kernel/build.rs` builds it as it builds `user/` (it already runs a second cargo for
-  that): `cargo build --release --locked --target <target> --manifest-path tls/Cargo.toml`
-  with **its current directory set to `tls/`**, so that cargo reads `tls/.cargo/config.toml`
-  and rustup reads `tls/rust-toolchain.toml`; `RUSTUP_TOOLCHAIN` removed from the
-  environment (the outer cargo's value would override the file), and `RUSTFLAGS`,
-  `CARGO_ENCODED_RUSTFLAGS` and `CARGO_BUILD_TARGET` removed. A target folder of its own under `OUT_DIR`. If a flag has to be
-  passed from the environment, it is passed together with the cfgs of the config, because
-  a rustflags environment variable replaces the config's, cfgs included (`build-check` is
-  the one place that does this, and says why).
+- `kernel/build.rs` (T2) builds it as it builds `user/` (it already runs a second cargo for
+  that): `cargo build --release --locked --target <target>` (no `--manifest-path`: the manifest is
+  the one in the current directory) with **its current directory set to `tls/`**, so that cargo
+  reads `tls/.cargo/config.toml` and rustup reads `tls/rust-toolchain.toml`. The environment is
+  `clean_env()` of `scripts/third-party.py`: `RUSTUP_TOOLCHAIN` **removed** (the outer
+  cargo's value would override the file), `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
+  `CARGO_BUILD_TARGET`, `CARGO_BUILD_RUSTFLAGS`, `RUSTC`, `RUSTC_WRAPPER` removed. **The cargo it
+  runs is the pinned one, not `env!("CARGO")`**: `env!("CARGO")` is the outer toolchain's cargo
+  (a path inside that toolchain), and with it the file would not pick the compiler; the command is
+  `cargo` found through rustup's proxy, which reads the file. And before it builds, `build.rs`
+  runs `rustc -V` in the same folder and environment and refuses to go on unless it is the version
+  `tls/rust-toolchain.toml` names (`check_compiler` does this in `build-check`). A target folder
+  of its own under `OUT_DIR`. A flag that has to come from the environment is passed together
+  with the cfgs of the config, because a rustflags environment variable replaces the config's,
+  cfgs included; and since a build that loses the cfgs must not succeed, `nacre-tls`,
+  `nacre-tls-provider` and `link` carry a `compile_error!` for a bare target without all six (below).
 - The repository's two compilers (the stable of `rust-toolchain.toml` for the kernel and
   programs, the pinned one for `tls/`) are both needed for a full build; the second
   is installed by rustup the first time.
 
-In T0 the closure plays that part: `cargo` is run **from `third_party/closure/`**,
-nowhere else.
-
 ### The compiler
 
-`third_party/closure/rust-toolchain.toml` (and `tls/rust-toolchain.toml` after T1)
-names one exact version, not `stable`: cryptographic code must not change compiler
+`tls/rust-toolchain.toml` names one exact version, not `stable`: cryptographic code must not change compiler
 unnoticed. A new release can change what is generated for constant-time code, and
-rustc 1.97.1 itself crashes on the vector backends of two crates (below).
+rustc 1.97.1 itself crashes on the vector backends of some crates (below).
 
 It is raised by hand, in a change of its own to that one file, with: the release
 notes read for changes to code generation, `scripts/third-party.py build-check` (no
@@ -110,29 +117,46 @@ raises it as a side effect of `rustup update` or of the repository's `stable`.
 ### The portable code
 
 Several crates have a vector backend chosen by `cfg`: AVX2 or SSE2 for x86-64,
-NEON for aarch64. They use `#[target_feature(enable = "avx2")]` functions, which
-on a soft-float bare target make rustc 1.97.1 crash (SIGTRAP in LLVM) when LTO
-is off; under LTO the vector code is merely dead. The portable code is constant time
-without any CPU feature, and `cpufeatures` finds none on a bare target. So the
-config forces it by `cfg`, not by luck:
+NEON and the crypto extensions for aarch64. They use `#[target_feature(enable = "avx2")]`
+functions, which on a soft-float bare target make rustc 1.97.1 crash (SIGTRAP in LLVM)
+when LTO is off; under LTO the vector code is merely dead. (Of the six crates, the crash
+was seen with two of them; the others are forced all the same, because a bare target must not
+have the code, crash or not.) The portable code is constant time without any CPU feature,
+and `cpufeatures` finds none on a bare target. So the config forces it by `cfg`, not by luck:
 
     poly1305_backend, aes_backend, polyval_backend, chacha20_backend, sha2_backend = "soft"
     curve25519_dalek_backend = "serial"
 
-(The names are those in each crate's source.) `scripts/third-party.py build-check`
-builds the closure's program for the three bare targets with the repository's
-release profile, without LTO, and in debug, and then reads the x86-64 machine code
-with `objdump`: no `xmm`, `ymm` or `zmm` register, no `cpuid`, no `xgetbv`. Without
-the cfgs and without LTO the build crashes, which is the test that they are what
-makes the difference. The program is never run in T0; the known-answer tests are
-T1's, and they also run inside a boot, on the same LTO build.
+The names are those in each crate's source: `build-check` compares each table of the config,
+as a whole list, with the one it expects, and looks for each name and each value in the source
+of the crate it is for, so that a misspelling does nothing quietly. A `RUSTFLAGS` in the
+environment replaces the config's flags, cfgs included; a lost cfg is noticed by nothing in the
+crypto crates for `aes`, `polyval`, `chacha20` and `sha2` (they pick the portable code on
+their own when the CPU feature is not there, but the day they do not, nothing says so). So
+**our own crates** (`nacre-tls-provider`, `nacre-tls`, `link`) have
+`#[cfg(all(target_os = "none", not(all(poly1305_backend = "soft", ...))))] compile_error!`: a bare-target
+build that lost any of the six does not compile, and `build-check` builds once with a `RUSTFLAGS`
+that replaces the config's to prove the build is refused.
+
+`scripts/third-party.py build-check` builds `link` for the three bare targets with the
+repository's release profile, without LTO, and in debug, and then reads the machine code with
+`objdump`, by the machine type in the ELF header: x86-64, no `xmm`, `ymm` or `zmm` register, no
+`cpuid`, no `xgetbv`; AArch64 `softfloat`, no `v`, `q`, `d`, `s`, `h` or `b` register at all;
+AArch64 with floating point, no `aes*`, `pmull*`, `sha*` or `sm*` instruction. It looks in the
+symbols of each program for each of `EXPECTED_SYMBOLS` (RSA-PSS and PKCS#1, P-256 ECDH, ECDSA,
+X25519, AES-GCM, ChaCha20-Poly1305, HMAC, HKDF, rustls, webpki, our driver) and in its bytes for
+the names of some real roots, so that a primitive that is not linked fails the check; a count
+of symbols would not. `link` calls every known-answer test of the provider and a whole fetch
+with the real roots against a transport with nothing at the other end. Without the cfgs and
+without LTO a build crashes, which is the test that they are what makes the difference. The
+known-answer tests also run inside a boot (T2), on the same LTO build.
 
 ## Changing it: the checklist
 
-Every change to `third_party/` or to the closure's `Cargo.toml` goes through all
+Every change to `third_party/` or to the `Cargo.toml` of `tls/` goes through all
 of these, in the pull request's description, each with its answer.
 
-1. **Advisories.** `cargo deny --manifest-path third_party/closure/Cargo.toml check`
+1. **Advisories.** `cargo deny --manifest-path tls/Cargo.toml check`
    with a fresh database (CI runs it on a change to `third_party/`, and daily). A new
    advisory on a crate in the tree is a reason to update that crate; an entry in
    `deny.toml`'s `ignore` needs the advisory, the reason, and the stage by which it goes.
@@ -151,11 +175,11 @@ of these, in the pull request's description, each with its answer.
 7. **Roots.** If `webpki-roots` changed: the anchors that came and went, by name,
    and `third_party/ROOTS_DATE` (below).
 
-How to update one crate: change its pin in `third_party/closure/Cargo.toml` if it
-is a direct dependency; `cargo update --precise VERSION -p CRATE` in a copy of the
-closure outside the repository (`scripts/update-roots` does this for `webpki-roots`),
+How to update one crate: change its pin in `tls/Cargo.toml` if it
+is a direct dependency; `cargo update --precise VERSION -p CRATE` in a copy of
+`tls/` outside the repository (`scripts/update-roots` does this for `webpki-roots`),
 never `cargo generate-lockfile`, which moves every crate to the newest version, and
-never in `third_party/closure/` itself, whose config only knows the tree; then
+never in `tls/` itself, whose config only knows the tree; then
 `python3 -I scripts/third-party.py vendor`, `notices`, `verify`, `build-check`; then
 the checklist. The vendored tree goes in a commit of its own, without other
 changes, so that it can be checked by machine; our own edits to a vendored crate
@@ -204,8 +228,9 @@ checks above instead, and is not counted in ours.
   `scripts/ci-parts.py` name workspace packages; the crates in `third_party/` are
   not members, so they are not linted. Cargo builds a crate from a replaced source
   with `--cap-lints allow`, so nothing in them is a warning of ours.
-  `third_party/closure/src/main.rs` is ours (a test program) and its `unsafe` has a
-  safety comment, but it is not a workspace package and clippy does not see it.
+  `tls/link/src/main.rs` is ours (a test program) and its `unsafe` has a
+  safety comment, but `tls/` is not a package of the repository's workspace and its clippy
+  is run by its own CI step (`cd tls && cargo clippy`).
 - There is no `cargo fmt` check in CI; nothing formats `third_party/`.
 - `scripts/check-addresses.py` reads `user/src` only.
 - `.gitattributes` is untouched; the files are stored exactly as the archive has them.

@@ -15,7 +15,7 @@ What it does, in this order, and stops at the first thing that is wrong:
     the day it was published from crates.io's API;
  2. downloads the .crate from static.crates.io, and checks that its SHA-256 is the
     index's;
- 3. pins `webpki-roots = "=VERSION"` in third_party/closure/Cargo.toml and lets cargo
+ 3. pins `webpki-roots = "=VERSION"` in tls/Cargo.toml and lets cargo
     change that one entry of the lock file (`cargo update --precise`), which then
     has the same checksum;
  4. `scripts/third-party.py vendor`, `notices` and `verify`;
@@ -38,9 +38,11 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CLOSURE = ROOT / "third_party" / "closure"
+TLS = ROOT / "tls"
 DATE_FILE = ROOT / "third_party" / "ROOTS_DATE"
 MAX_AGE_DAYS = 90
+# `webpki-roots = "=1.0.12"` in [workspace.dependencies] of tls/Cargo.toml
+PIN = r'^webpki-roots = "=([0-9.]+)"'
 UA = {"User-Agent": "nacre-update-roots"}
 
 
@@ -49,9 +51,9 @@ def get(url):
 
 
 def pinned():
-    m = re.search(r'^webpki-roots = "=([0-9.]+)"', (CLOSURE / "Cargo.toml").read_text(), re.M)
+    m = re.search(PIN, (TLS / "Cargo.toml").read_text(), re.M)
     if not m:
-        sys.exit("third_party/closure/Cargo.toml does not pin webpki-roots with =")
+        sys.exit("tls/Cargo.toml does not pin webpki-roots with =")
     return m.group(1)
 
 
@@ -88,7 +90,13 @@ def main():
                     help="with --check: also fail if `checked` in ROOTS_DATE is older than this many days (default %d)" % MAX_AGE_DAYS)
     a = ap.parse_args()
     if a.newer:
-        rows = [json.loads(l) for l in get("https://index.crates.io/we/bp/webpki-roots").decode().splitlines() if l]
+        # A question about the network: when crates.io cannot be reached, say so and succeed (the
+        # daily job must not fail for that; `--check --max-age` is the one that fails, and does not ask).
+        try:
+            rows = [json.loads(l) for l in get("https://index.crates.io/we/bp/webpki-roots").decode().splitlines() if l]
+        except (OSError, ValueError) as e:  # URLError, HTTPError, timeouts, a page that is not the index
+            print(f"could not ask crates.io whether a newer webpki-roots is published ({type(e).__name__}: {e})")
+            return
         key = lambda v: tuple(int(x) for x in v.split("."))
         have = pinned()
         later = sorted((r["vers"] for r in rows if not r.get("yanked") and re.fullmatch(r"\d+\.\d+\.\d+", r["vers"])
@@ -116,17 +124,15 @@ def main():
         sys.exit(f"the archive's SHA-256 is {hashlib.sha256(data).hexdigest()}, the index says {row['cksum']}")
     print(f"webpki-roots {a.version}: index and archive agree on {row['cksum']}, published {published}")
     # 3
-    before = (CLOSURE / "Cargo.toml").read_text()
-    (CLOSURE / "Cargo.toml").write_text(re.sub(r'^webpki-roots = "=[0-9.]+"', f'webpki-roots = "={a.version}"', before, flags=re.M))
+    manifest = (TLS / "Cargo.toml").read_text()
+    (TLS / "Cargo.toml").write_text(re.sub(PIN, f'webpki-roots = "={a.version}"', manifest, flags=re.M))
     # Against crates.io, not the tree (which has the old version only): in a copy outside the
-    # repository, whose manifest and lock file then replace the closure's.
-    with tempfile.TemporaryDirectory(prefix="closure-") as tmp:
-        tmp = Path(tmp)
-        for f in ("Cargo.toml", "Cargo.lock"):
-            shutil.copy(CLOSURE / f, tmp / f)
-        shutil.copytree(CLOSURE / "src", tmp / "src")
+    # repository, whose lock file then replaces that of tls/.
+    with tempfile.TemporaryDirectory(prefix="tls-") as tmp:
+        tmp = Path(tmp) / "tls"
+        shutil.copytree(TLS, tmp, ignore=shutil.ignore_patterns(".cargo", "target"))
         subprocess.run(["cargo", "update", "-p", "webpki-roots", "--precise", a.version], cwd=tmp, check=True)
-        shutil.copy(tmp / "Cargo.lock", CLOSURE / "Cargo.lock")
+        shutil.copy(tmp / "Cargo.lock", TLS / "Cargo.lock")
     # 4
     for cmd in (["vendor"], ["notices"], ["verify"]):
         subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "third-party.py")] + cmd, cwd=ROOT, check=True)

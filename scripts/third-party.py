@@ -5,11 +5,11 @@
     scripts/third-party.py verify [--cache DIR] [--list-pruned]
                                                       prove it: every file is the crates.io file
     scripts/third-party.py notices [--check]          THIRD-PARTY-NOTICES from the vendored licences
-    scripts/third-party.py build-check [--scan ELF]   build the closure's program, look at its code
+    scripts/third-party.py build-check [--scan ELF]   build the `link` program of tls/, look at its code
     scripts/third-party.py --self-test
 
-What is vendored is what `third_party/closure/Cargo.lock` names. Of that, the crates
-that a build of the closure for TARGETS needs are **full**: the `.crate` archive from
+What is vendored is what `tls/Cargo.lock` names. Of that, the crates
+that a build of the `tls` workspace for TARGETS needs are **full**: the `.crate` archive from
 crates.io whose SHA-256 is the lock file's `checksum`, written **unmodified** except
 that the files PRUNE says (tests, benches, examples, fuzz targets, CI files, the
 crate's own lock file) are left out, and that a `.cargo-checksum.json` is added, which
@@ -24,7 +24,7 @@ archive's, nothing may be there that the archive lacks, and every file the archi
 has and the tree lacks must be one PRUNE allows. It prints what was left out, by
 class, and with --list-pruned every file. It also refuses anything else in
 third_party/ (a loose file, a link, an executable bit, a build script or a patch in
-the closure) and compares MANIFEST.txt with what it found.
+the `tls` workspace) and compares MANIFEST.txt with what it found.
 """
 import argparse
 import hashlib
@@ -44,33 +44,37 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TP = ROOT / "third_party"
 CRATES = TP / "crates"
-CLOSURE = TP / "closure"
-LOCK = CLOSURE / "Cargo.lock"
-CONFIG = CLOSURE / ".cargo" / "config.toml"
+TLS = ROOT / "tls"
+LOCK = TLS / "Cargo.lock"
+CONFIG = TLS / ".cargo" / "config.toml"
+TOOLCHAIN = TLS / "rust-toolchain.toml"
+HOST_TOOLCHAIN = ROOT / "tls-host" / "rust-toolchain.toml"
+PROGRAM = "link"
 MANIFEST = TP / "MANIFEST.txt"
 NOTICES = ROOT / "THIRD-PARTY-NOTICES"
 URL = "https://static.crates.io/crates/{n}/{n}-{v}.crate"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 # The three bare targets of the `tls` program, and the CI's Linux, which runs the
-# host tests of what T1 adds. A crate that no build of the closure for any of them
+# host tests of what T1 adds. A crate that no build of the `tls` workspace for any of them
 # needs (`libc`, only for Apple's) is a stub.
 BARE = ["x86_64-unknown-none", "aarch64-unknown-none", "aarch64-unknown-none-softfloat"]
 TARGETS = BARE + ["x86_64-unknown-linux-gnu"]
 
 # Everything that may be in third_party/ besides crates/ and what the script writes
 # into it. Anything else is refused.
-EXPECTED = {
-    "MANIFEST.txt", "ROOTS_DATE",
-    "closure/Cargo.toml", "closure/Cargo.lock", "closure/rust-toolchain.toml",
-    "closure/.cargo/config.toml", "closure/src/main.rs",
-}
+EXPECTED = {"MANIFEST.txt", "ROOTS_DATE"}
 
 # A stub is a crate cargo has to find and no build compiles (see above).
 STUB_FILES = ("LICENSE", "COPYING", "UNLICENSE", "COPYRIGHT")
 STUB_LIB = ('compile_error!("A stub, not the crate: scripts/third-party.py wrote it so that cargo can resolve '
-            'the lock file offline, and no build of third_party/closure needs the crate (docs/third-party.md). '
+            'the lock file offline, and no build of tls/ needs the crate (docs/third-party.md). '
             'A build that reaches this needs the crate vendored in full.");\n')
+
+# The same, for a stub whose Cargo.toml names a build script: without it cargo says only that a file is
+# missing, and the promise that a build which reaches a stub says what it is would not hold.
+STUB_BUILD = STUB_LIB
+STUB_NAMES_BUILD = re.compile(r'^build\s*=\s*"build\.rs"', re.M)
 
 # What is left out of a crate, and nothing else. Names at the top of the crate.
 PRUNE_DIRS = {"tests", "benches", "examples", "fuzz", ".github"}
@@ -112,37 +116,64 @@ def read_lock():
     return out
 
 
+TOOLCHAIN_OVERRIDE = None  # --toolchain NAME: a local build with another rustup toolchain of the same compiler
+
+
 def clean_env():
+    """The environment of a build of tls/: nothing from outside decides the flags, the target or
+    the compiler. RUSTUP_TOOLCHAIN is dropped so that tls/rust-toolchain.toml, which cargo finds
+    from the folder it runs in, picks the compiler; `check_compiler` then looks at what it picked."""
     env = dict(os.environ)
-    for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR"):
+    for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN",
+              "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC", "CARGO_BUILD_RUSTFLAGS"):
         env.pop(k, None)
+    if TOOLCHAIN_OVERRIDE:
+        env["RUSTUP_TOOLCHAIN"] = TOOLCHAIN_OVERRIDE
     return env
 
 
-def needed(from_tree):
-    """The (name, version) a build of the closure needs on some TARGET.
+def pinned_compiler():
+    return tomllib.loads(TOOLCHAIN.read_text())["toolchain"]["channel"]
 
-    from_tree: resolve with the vendored tree (the closure's own `.cargo/config.toml`, no
-    network). Otherwise resolve against crates.io from a copy of the closure's manifest and
-    lock file in a folder of its own, which is how the tree is first made."""
+
+def check_compiler(env):
+    """The compiler a build of tls/ gets is the one tls/rust-toolchain.toml names: `rustc -V` from
+    the folder of the build, in the environment of the build, says that version. The same for tls-host/,
+    whose file must name the same version (the tests run the code as the shipped compiler builds it)."""
+    want = pinned_compiler()
+    host_want = tomllib.loads((HOST_TOOLCHAIN).read_text())["toolchain"]["channel"]
+    if host_want != want:
+        sys.exit(f"tls-host/rust-toolchain.toml says {host_want}; tls/rust-toolchain.toml says {want}: they must be the same")
+    for folder, name in ((TLS, "tls/"), (TLS.parent / "tls-host", "tls-host/")):
+        r = subprocess.run(["rustc", "-V"], cwd=folder, env=env, capture_output=True, text=True)
+        got = r.stdout.strip()
+        if r.returncode != 0 or not got.startswith(f"rustc {want} "):
+            sys.exit(f"the compiler of a build of {name} is {got or r.stderr.strip()!r}; tls/rust-toolchain.toml says {want}")
+    return got
+
+
+def needed(from_tree):
+    """The (name, version) a build of the `tls` workspace needs on some TARGET.
+
+    from_tree: resolve with the vendored tree (tls/.cargo/config.toml, no network). Otherwise
+    resolve against crates.io from a copy of the workspace (without its config and its
+    lock file's sources) in a folder of its own, which is how the tree is first made."""
     seen = set()
     tmp = None
     try:
         if from_tree:
-            cwd = CLOSURE
+            cwd = TLS
         else:
-            tmp = Path(tempfile.mkdtemp(prefix="closure-"))
-            for f in ("Cargo.toml", "Cargo.lock"):
-                shutil.copy(CLOSURE / f, tmp / f)
-            shutil.copytree(CLOSURE / "src", tmp / "src")
-            cwd = tmp
+            tmp = Path(tempfile.mkdtemp(prefix="tls-"))
+            shutil.copytree(TLS, tmp / "tls", ignore=shutil.ignore_patterns(".cargo", "target", "vectors", "kat"))
+            cwd = tmp / "tls"
         for target in TARGETS:
-            cmd = ["cargo", "tree", "--locked", "--target", target, "-e", "normal,build", "--prefix", "none",
-                   "--format", "{p}"]
+            cmd = ["cargo", "tree", "--workspace", "--locked", "--target", target, "-e", "normal,build",
+                   "--prefix", "none", "--format", "{p}"]
             out = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, env=clean_env()).stdout
             for line in out.splitlines():
                 m = re.match(r"(\S+) v(\S+)", line)
-                if m and m.group(1) != "nacre-third-party-closure":
+                if m and "(/" not in line:  # a package of the workspace has its path in the line
                     seen.add((m.group(1), m.group(2)))
     finally:
         if tmp:
@@ -215,6 +246,8 @@ def vendor(cache):
         else:
             kept = {rel: b for rel, b in files.items() if stub_keeps(rel)}
             kept["src/lib.rs"] = STUB_LIB.encode()
+            if STUB_NAMES_BUILD.search(kept["Cargo.toml"].decode()):
+                kept["build.rs"] = STUB_BUILD.encode()
             kind = "stub"
         write_crate(dest, kept, lock[(name, version)])
         lines.append(f"{name} {version} {lock[(name, version)]} {kind} {len(kept)} {len(files)} {tree_hash(kept)}")
@@ -239,7 +272,7 @@ def layout_problems():
         if path.is_symlink():
             problems.append(f"{rel}: a link")
         elif path.is_dir():
-            if rel not in ("crates", "closure", "closure/src", "closure/.cargo"):
+            if rel != "crates":
                 problems.append(f"{rel}/: a folder that is not expected")
         elif rel not in EXPECTED:
             problems.append(f"{rel}: a file that is not expected (EXPECTED in scripts/third-party.py)")
@@ -251,20 +284,51 @@ def layout_problems():
     for path in TP.glob("crates/*"):
         if not path.is_dir():
             problems.append(f"crates/{path.name}: not a crate folder")
-    toml = tomllib.loads((CLOSURE / "Cargo.toml").read_text())
-    for key in ("build-dependencies", "dev-dependencies", "patch", "replace", "target"):
-        if key in toml:
-            problems.append(f"closure/Cargo.toml has [{key}]")
-    if "build" in toml.get("package", {}):
-        problems.append("closure/Cargo.toml names a build script")
-    if (CLOSURE / "build.rs").exists():
-        problems.append("closure/build.rs")
-    for name, spec in toml.get("dependencies", {}).items():
-        version = spec if isinstance(spec, str) else spec.get("version", "")
-        if not isinstance(spec, str) and ({"path", "git", "registry"} & set(spec)):
-            problems.append(f"closure/Cargo.toml: {name} is not from crates.io")
-        if not version.startswith("="):
-            problems.append(f"closure/Cargo.toml: {name} = {version!r} is not pinned with =")
+    problems += workspace_problems()
+    return problems
+
+
+def workspace_problems():
+    """What the tls/ workspace may be: nothing but crates.io crates pinned with `=`, in one place
+    (the root's [workspace.dependencies]), no build script, no patch, no dev-dependencies (the host
+    tests are a workspace of their own, tls-host/), no feature that names another source."""
+    problems = []
+    try:
+        host = tomllib.loads(HOST_TOOLCHAIN.read_text())["toolchain"]["channel"]
+        if host != pinned_compiler():
+            problems.append(f"tls-host/rust-toolchain.toml says {host}, tls/rust-toolchain.toml says {pinned_compiler()}: the same compiler for both")
+    except (OSError, KeyError, ValueError):
+        problems.append("tls-host/rust-toolchain.toml is missing or has no channel")
+    root = tomllib.loads((TLS / "Cargo.toml").read_text())
+    for key in ("patch", "replace", "dependencies", "build-dependencies", "dev-dependencies", "target"):
+        if key in root:
+            problems.append(f"tls/Cargo.toml has [{key}]")
+    for name, spec in root.get("workspace", {}).get("dependencies", {}).items():
+        spec = {"version": spec} if isinstance(spec, str) else spec
+        if "path" in spec:
+            if not (TLS / spec["path"] / "Cargo.toml").is_file():
+                problems.append(f"tls/Cargo.toml: {name}: no package at {spec['path']}")
+            continue
+        if {"git", "registry"} & set(spec):
+            problems.append(f"tls/Cargo.toml: {name} is not from crates.io")
+        if not spec.get("version", "").startswith("="):
+            problems.append(f"tls/Cargo.toml: {name} = {spec.get('version')!r} is not pinned with =")
+    members = root.get("workspace", {}).get("members", [])
+    if not members:
+        problems.append("tls/Cargo.toml: no members")
+    for m in members:
+        d = TLS / m
+        mt = tomllib.loads((d / "Cargo.toml").read_text())
+        for key in ("build-dependencies", "dev-dependencies", "patch", "replace", "target"):
+            if key in mt:
+                problems.append(f"tls/{m}/Cargo.toml has [{key}]")
+        if "build" in mt.get("package", {}) or (d / "build.rs").exists():
+            problems.append(f"tls/{m}: a build script")
+        for name, spec in mt.get("dependencies", {}).items():
+            if not (isinstance(spec, dict) and spec.get("workspace") is True):
+                problems.append(f"tls/{m}/Cargo.toml: {name} is not `workspace = true` (versions are pinned in tls/Cargo.toml)")
+            elif {"path", "git", "registry", "version"} & set(spec):
+                problems.append(f"tls/{m}/Cargo.toml: {name} says more than `workspace = true`")
     return problems
 
 
@@ -303,6 +367,10 @@ def verify(cache, list_pruned):
             stubs.add((name, version))
         for rel, b in ours.items():
             if is_stub and rel == "src/lib.rs":
+                continue
+            if is_stub and rel == "build.rs" and b == STUB_BUILD.encode():
+                if not STUB_NAMES_BUILD.search(ours["Cargo.toml"].decode()):
+                    problems.append(f"{d.name}: a stub build.rs that Cargo.toml does not name")
                 continue
             if rel not in archive:
                 problems.append(f"{d.name}: {rel} is not in the archive")
@@ -360,7 +428,7 @@ def verify(cache, list_pruned):
         else:
             crate_sum, kind, kept, total, tree = listed[k]
             kind2, kept2, total2, tree2 = found[k]
-            if (crate_sum, kind, kept, total, tree) != (lock.get(k), kind2, kept2 - 0, total2, tree2):
+            if (crate_sum, kind, kept, total, tree) != (lock.get(k), kind2, kept2, total2, tree2):
                 problems.append(f"MANIFEST.txt: {k[0]} {k[1]} says {listed[k]}, the tree and the lock file say "
                                 f"{(lock.get(k), kind2, kept2, total2, tree2)}")
     missing_notice = uncarried_notices()
@@ -370,7 +438,7 @@ def verify(cache, list_pruned):
         print("\n".join("PROBLEM: " + p for p in problems))
         sys.exit(1)
     print("verified: every kept file equals the one in the crates.io archive whose SHA-256 is the lock file's")
-    print("(the one added file of a stub, src/lib.rs, is the text in STUB_LIB); MANIFEST.txt and the layout agree")
+    print("(the added files of a stub, src/lib.rs and a build.rs its Cargo.toml names, are the text in STUB_LIB); MANIFEST.txt and the layout agree")
 
 
 LICENSE_NAMES = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT|ACKNOWLEDG)", re.I)
@@ -518,6 +586,18 @@ def notices(check):
 
 VECTOR = re.compile(r"\b[xyz]mm\d{1,2}\b")
 FORBIDDEN_MNEMONICS = {"cpuid", "xgetbv"}
+# AArch64: a floating-point or vector register (v0-v31, q, d, s, and the half and byte views),
+# and the instructions of the crypto extensions and the SHA-3 / SM family.
+A64_FP_REG = re.compile(r"\b[vqdshb]\d{1,2}\b")
+A64_CRYPTO = re.compile(r"^(aes[a-z]*|pmull2?|sha[0-9a-z]*|sm3[a-z0-9]*|sm4[a-z]*|eor3|rax1|xar|bcax)$")
+EM_X86_64, EM_AARCH64 = 62, 183
+
+
+def elf_machine(elf):
+    head = Path(elf).read_bytes()[:20]
+    if head[:4] != b"\x7fELF" or len(head) < 20:
+        sys.exit(f"{elf}: not an ELF file")
+    return int.from_bytes(head[18:20], "little")
 
 
 def find_objdump():
@@ -529,9 +609,17 @@ def find_objdump():
     return str(brew) if brew.exists() else None
 
 
-def scan_x86(elf):
-    """The instructions in an x86-64 ELF that use a vector register or ask the CPU what it is:
-    [(address, text)]. Fails if the disassembler gave nothing to look at."""
+def scan(elf, softfloat=False):
+    """The instructions in an ELF that must not be there, by its machine type: [(address, text)].
+
+    x86-64: a vector register, cpuid, xgetbv. AArch64: with softfloat=True (the target has no
+    floating point) any v, q, d, s, h or b register at all; without it, any instruction of the AES,
+    PMULL, SHA or SM extensions (the hard-float target has the registers, and the portable code may
+    use them for moves; what must not appear is an instruction that only a CPU with the extension
+    can run). Fails if the disassembler gave nothing to look at, or the machine is neither."""
+    machine = elf_machine(elf)
+    if machine not in (EM_X86_64, EM_AARCH64):
+        sys.exit(f"{elf}: machine {machine} is neither x86-64 nor AArch64")
     tool = find_objdump()
     if not tool:
         sys.exit("no objdump or llvm-objdump to look at the machine code with")
@@ -543,30 +631,66 @@ def scan_x86(elf):
         if not m:
             continue
         count += 1
-        ins = m.group(2)
-        if VECTOR.search(ins) or ins.split()[0] in FORBIDDEN_MNEMONICS:
-            hits.append((m.group(1), ins.strip()))
+        ins = m.group(2).strip()
+        mnemonic = ins.split()[0]
+        if machine == EM_X86_64:
+            if VECTOR.search(ins) or mnemonic in FORBIDDEN_MNEMONICS:
+                hits.append((m.group(1), ins))
+        elif softfloat:
+            if A64_FP_REG.search(re.sub(r"<[^>]*>", "", ins.split(None, 1)[1] if " " in ins else "")):
+                hits.append((m.group(1), ins))
+        elif A64_CRYPTO.match(mnemonic):
+            hits.append((m.group(1), ins))
     if count < 1000:
         sys.exit(f"{elf}: only {count} instructions disassembled; the check proves nothing")
-    print(f"  {elf.name}: {count} instructions, {len(hits)} with a vector register, cpuid or xgetbv")
+    what = {(EM_X86_64, False): "a vector register, cpuid or xgetbv",
+            (EM_AARCH64, False): "an AES, PMULL, SHA or SM instruction",
+            (EM_AARCH64, True): "a floating-point or vector register"}[(machine, softfloat if machine == EM_AARCH64 else False)]
+    print(f"  {Path(elf).name}: {count} instructions, {len(hits)} with {what}")
     return hits
 
 
+# The portable-backend cfgs (docs/third-party.md): exactly these, in this order, in each of
+# the three target tables, and each is a name and a value that the crate it is for reads.
+PORTABLE = [
+    ("poly1305_backend", "soft", "poly1305"), ("aes_backend", "soft", "aes"), ("polyval_backend", "soft", "polyval"),
+    ("chacha20_backend", "soft", "chacha20"), ("sha2_backend", "soft", "sha2"),
+    ("curve25519_dalek_backend", "serial", "curve25519-dalek"),
+]
+PIE = ["-Crelocation-model=pic", "-Clink-arg=-pie", "-Clink-arg=--no-dynamic-linker", "-Clink-arg=--apply-dynamic-relocs"]
+
+
+def crate_dir(name):
+    found = [d for d in CRATES.iterdir() if re.fullmatch(re.escape(name) + r"-\d+\.\d+\.\d+.*", d.name)]
+    return found[0] if len(found) == 1 else None
+
+
 def config_problems():
-    """The three target tables of the closure's config must be the same list, and carry the
-    portable-backend cfgs."""
+    """The three target tables of tls/.cargo/config.toml must each be exactly PIE and the portable
+    cfgs; the name and the value of each cfg must occur in the source of the crate it is for (a
+    typo would otherwise do nothing, and nothing would notice); and the crates of ours that
+    refuse a build without them must say the same list."""
     cfg = tomllib.loads(CONFIG.read_text())
-    tables = {t: cfg["target"][t]["rustflags"] for t in BARE}
+    want = PIE + [f'--cfg={n}="{v}"' for n, v, _ in PORTABLE]
     problems = []
-    first = tables[BARE[0]]
-    for t, flags in tables.items():
-        if flags != first:
-            problems.append(f"{CONFIG.name}: rustflags of {t} differ from those of {BARE[0]}")
-    want = ["poly1305_backend", "aes_backend", "polyval_backend", "chacha20_backend", "sha2_backend",
-            "curve25519_dalek_backend"]
-    for w in want:
-        if not any(f.startswith(f"--cfg={w}=") for f in first):
-            problems.append(f"{CONFIG.name}: no --cfg={w}=")
+    for t in BARE:
+        got = cfg.get("target", {}).get(t, {}).get("rustflags")
+        if got != want:
+            problems.append(f"{CONFIG.relative_to(ROOT)}: rustflags of {t} are {got}, not {want}")
+    for n, v, crate in PORTABLE:
+        d = crate_dir(crate)
+        if d is None:
+            problems.append(f"{crate}: not in the tree, so {n} cannot be checked")
+            continue
+        src = "\n".join(p.read_text(errors="replace") for p in d.rglob("*.rs"))
+        if n not in src or f'"{v}"' not in src:
+            problems.append(f"{n} = {v!r}: not found in the source of {d.name}")
+    # The compile_error of our own crates.
+    guard = " ".join(f'{n} = "{v}"' for n, v, _ in PORTABLE)
+    for rel in ("nacre-tls-provider/src/lib.rs", "nacre-tls/src/lib.rs", "link/src/main.rs"):
+        text = re.sub(r"\s+", " ", re.sub(r",\s*", " ", (TLS / rel).read_text()))
+        if guard not in text or "compile_error!" not in text:
+            problems.append(f"tls/{rel}: no compile_error! for a build without {guard}")
     return problems
 
 
@@ -587,9 +711,57 @@ def local_checksum_problems():
     return problems
 
 
-def build_check(scan):
-    if scan:
-        hits = scan_x86(Path(scan))
+# What the program must contain, as pieces of the symbol names of its (v0-mangled) code, which
+# do not change with the optimiser's choices of names for the same functions: one or more for
+# each primitive and each library the `tls` program is made of. A count of symbols would not say
+# that a primitive had gone; this does.
+#
+# What it proves, and what it does not: that the *program* has the code of each primitive and library, and
+# that a build which loses one (a cfg, a feature, a dependency that is cut) is noticed. It does not prove that
+# the client *uses* a primitive: the known-answer runner (`nacre_tls_provider::kat`, which the program calls)
+# pulls in every primitive by itself, so a client that stopped calling one would still pass this. That the
+# client uses each is shown by the host tests (tls-host): every suite and group is negotiated, and ECDSA P-256 and
+# P-384 and RSA certificate chains and CertificateVerify are on paths of handshakes (with an RSA end certificate the
+# CertificateVerify is RSA-PSS, as TLS 1.3 asks). PSS signatures *on certificates* are not in those chains.
+EXPECTED_SYMBOLS = {
+    "RSA-PSS verification": ["3rsa3pss16decode_signature", "emsa_pss_verify_pre"],
+    "RSA PKCS#1 verification": ["nacre_tls_provider6verify3rsa"],
+    "P-256 ECDH": ["elliptic_curve4ecdh14diffie_hellman"],
+    "ECDSA P-256 and P-384 verification": ["5ecdsa17ECDSA_P256_SHA256", "5ecdsa17ECDSA_P384_SHA384"],
+    "X25519": ["x25519_dalek"],
+    "AES-GCM": ["Aes256Gcm"],
+    "ChaCha20-Poly1305": ["chacha20poly1305"],
+    "SHA-2 and HMAC": ["nacre_tls_provider4hmac3Key"],
+    "HKDF (rustls)": ["HkdfExpanderUsingHmac16expand_unchecked"],
+    "rustls": ["rustls6client", "rustls6crypto5tls13"],
+    "webpki (path building, name check)": ["6webpki3der14nested_limited"],
+    "our driver and our refusals": ["6driver3get", "5Drive3map"],
+    "the known-answer runner": ["nacre_tls_provider3kat"],
+}
+# Text that is in the program because the real authorities are (webpki-roots): subjects of a few
+# of them, as DER holds them.
+EXPECTED_ROOTS = [b"ISRG Root X1", b"DigiCert Global Root G2", b"GlobalSign", b"Amazon Root CA 1"]
+
+
+def program_problems(elf, label):
+    """The program has every symbol of EXPECTED_SYMBOLS and carries the roots."""
+    tool = shutil.which("llvm-nm") or shutil.which("nm")
+    out = subprocess.run([tool, str(elf)], capture_output=True, text=True).stdout
+    problems = []
+    for what, pieces in EXPECTED_SYMBOLS.items():
+        for piece in pieces:
+            if piece not in out:
+                problems.append(f"{label}: no symbol with {piece!r} ({what}); the program no longer calls it")
+    blob = Path(elf).read_bytes()
+    for name in EXPECTED_ROOTS:
+        if name not in blob:
+            problems.append(f"{label}: the roots are not in the program ({name.decode()})")
+    return problems
+
+
+def build_check(scan_elf, softfloat):
+    if scan_elf:
+        hits = scan(Path(scan_elf), softfloat)
         for h in hits[:20]:
             print("  ", *h)
         sys.exit(1 if hits else 0)
@@ -597,6 +769,7 @@ def build_check(scan):
     if problems:
         print("\n".join("PROBLEM: " + p for p in problems))
         sys.exit(1)
+    print("compiler:", check_compiler(clean_env()))
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target" / "third-party")
     # Without LTO the precompiled `core` is linked as it is, and it is not position independent, so
     # a PIE link of it fails on aarch64 whatever the crates do; those two builds are about what
@@ -611,26 +784,44 @@ def build_check(scan):
             env = clean_env()
             env.update(extra)
             env["CARGO_TARGET_DIR"] = str(target_dir)
-            print(f"{target}, {title}")
-            r = subprocess.run(["cargo", "build", "--locked", "--target", target] + flags, cwd=CLOSURE, env=env,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            label = f"{target}, {title}"
+            print(label)
+            r = subprocess.run(["cargo", "build", "--locked", "--target", target, "-p", "nacre-tls-link"] + flags, cwd=TLS,
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if r.returncode != 0:
                 print(r.stdout[-3000:])
-                problems.append(f"{target}, {title}: the build failed")
+                problems.append(f"{label}: the build failed")
                 continue
             if re.search(r"Downloading|Downloaded|Updating (crates\.io|git)", r.stdout):
-                problems.append(f"{target}, {title}: the build fetched something")
-            elf = target_dir / target / ("release" if "--release" in flags else "debug") / "closure"
+                problems.append(f"{label}: the build fetched something")
+            elf = target_dir / target / ("release" if "--release" in flags else "debug") / PROGRAM
             if not elf.is_file():
-                problems.append(f"{target}, {title}: no program at {elf}")
-            elif target == "x86_64-unknown-none":
-                for addr, ins in scan_x86(elf)[:10]:
-                    problems.append(f"{target}, {title}: {addr}: {ins}")
+                problems.append(f"{label}: no program at {elf}")
+                continue
+            want = EM_X86_64 if target.startswith("x86_64") else EM_AARCH64
+            if elf_machine(elf) != want:
+                problems.append(f"{label}: the program is for another machine")
+            for addr, ins in scan(elf, softfloat=target.endswith("softfloat"))[:10]:
+                problems.append(f"{label}: {addr}: {ins}")
+            problems += program_problems(elf, label)
+        # A build that loses the cfgs (a RUSTFLAGS in the environment replaces the config's) must not build.
+        env = clean_env()
+        env["RUSTFLAGS"] = "-Cpanic=abort"
+        env["CARGO_TARGET_DIR"] = str(target_dir / "lost-cfgs")
+        r = subprocess.run(["cargo", "build", "--locked", "--release", "--target", target, "-p", "nacre-tls-link"], cwd=TLS,
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if r.returncode == 0 or "portable-backend cfgs" not in r.stdout:
+            problems.append(f"{target}: a build with a RUSTFLAGS that replaces the config's was not refused by our compile_error!")
+        else:
+            print(f"{target}: a build that lost the cfgs is refused")
     if problems:
         print("\n".join("PROBLEM: " + p for p in problems))
         sys.exit(1)
-    print("build-check: the program links for the three bare targets, three ways each, from the tree alone,")
-    print("and the x86-64 code has no vector register, no cpuid, no xgetbv")
+    print("build-check: the program links for the three bare targets, three ways each, from the tree alone;")
+    print("x86-64 has no vector register, no cpuid, no xgetbv; AArch64 softfloat has no floating-point or vector")
+    print("register, AArch64 with floating point has no AES, PMULL, SHA or SM instruction;")
+    print("every primitive and library of EXPECTED_SYMBOLS is in the program, with the roots;")
+    print("a build that loses a portable-backend cfg is refused")
 
 
 def self_test():
@@ -656,6 +847,9 @@ def self_test():
     except SystemExit as e:
         assert "not a regular file" in str(e)
     assert VECTOR.search("vmovdqu ymm0, ymmword ptr [rax]") and not VECTOR.search("mov rax, qword ptr [rbx]")
+    assert A64_FP_REG.search("fmov d0, x1") and A64_FP_REG.search("ldr q3, [x0]") and A64_FP_REG.search("add v1.4s, v2.4s, v3.4s")
+    assert not A64_FP_REG.search("add x0, x1, #0x1d") and not A64_FP_REG.search("ldr x0, [sp, #16]")
+    assert A64_CRYPTO.match("aese") and A64_CRYPTO.match("pmull2") and A64_CRYPTO.match("sha256h") and not A64_CRYPTO.match("add")
     print("self-test ok")
 
 
@@ -665,9 +859,14 @@ def main():
     ap.add_argument("--cache", type=Path, default=None, help="a folder of .crate files, filled as they are fetched")
     ap.add_argument("--list-pruned", action="store_true")
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--scan", help="build-check: only look at this x86-64 ELF for vector registers and cpuid")
+    ap.add_argument("--scan", help="build-check: only look at this ELF (x86-64 or AArch64, by its machine type)")
+    ap.add_argument("--softfloat", action="store_true", help="with --scan, an AArch64 ELF for the softfloat target")
+    ap.add_argument("--toolchain", help="a rustup toolchain NAME for a local build, of the compiler tls/rust-toolchain.toml names "
+                    "(the compiler is checked either way)")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
+    global TOOLCHAIN_OVERRIDE
+    TOOLCHAIN_OVERRIDE = a.toolchain
     if a.self_test:
         return self_test()
     if a.command == "vendor":
@@ -677,7 +876,7 @@ def main():
     elif a.command == "notices":
         notices(a.check)
     elif a.command == "build-check":
-        build_check(a.scan)
+        build_check(a.scan, a.softfloat)
     else:
         ap.print_help()
         sys.exit(2)

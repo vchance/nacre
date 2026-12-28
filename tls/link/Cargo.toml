@@ -1,0 +1,15 @@
+[package]
+name = "nacre-tls-link"
+version = "0.0.0"
+edition.workspace = true
+workspace = ".."
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "link"
+path = "src/main.rs"
+
+[dependencies]
+nacre-tls.workspace = true
+nacre-tls-provider.workspace = true

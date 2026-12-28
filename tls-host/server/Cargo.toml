@@ -1,0 +1,13 @@
+[package]
+name = "nacre-tls-test-server"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rsa = "0.9"
+rand = "0.8"
+pkcs8 = "0.10"
