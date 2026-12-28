@@ -9165,16 +9165,22 @@ def run_full_nvme(machine, name, log, timeout):
             boot("read-only", "full", [nvme], read)
             if image(disk) != before:
                 problems.append("THE DRIVE CHANGED under the kernel that cannot write")
-            # The kernel that can write, once the backup table no longer bears
-            # its gate out: it withdraws the gate, and the shell says what is,
-            # not what the build is.
-            with open(disk, "r+b") as f:
-                f.seek(-512, os.SEEK_END)
-                f.write(bytes(512))
+            # The kernel that can write, once the Nacre partition is one pool
+            # block longer than its window, in both tables: the driver
+            # withdraws the gate, the pool is still there to be read, and the
+            # shell says what is so, not what the build is.
+            with open(disk, "rb") as f:
+                longer = bytearray(f.read())
+            write_gpt(longer, (
+                (ESP_TYPE, bytes([0x22]) * 16, 34, 161, 0, "efi"),
+                (NACRE_TYPE, bytes([0x23]) * 16, POOL_FIRST, POOL_FIRST + POOL_SECTORS + 7, 0, "data"),
+            ))
+            with open(disk, "wb") as f:
+                f.write(longer)
             before = image(disk)
 
             def withdrawn(b):
-                b.until(r"nvme: WRITE GATE WITHDRAWN: .*$")
+                b.until(r"nvme: WRITE GATE WITHDRAWN: the Nacre partition is not the window.*$")
                 shell_said(b, "files: on the NVMe drive, read-only")
                 b.answered("show keep.bin", "keep me")
                 b.answered("write keep.bin changed", "takes no writes")
