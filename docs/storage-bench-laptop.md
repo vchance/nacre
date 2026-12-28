@@ -2,7 +2,7 @@
 
 Drive: Toshiba KXG6AZNV1T02 (NVMe 1.3, volatile write cache), Pearl window of
 20 GiB, `files` on the user-space `nvme` driver, one queue, queue depth 1.
-Build `be7c76c`; raw report: `docs/bench-results/laptop-nvme-be7c76c.txt`
+Build `be7c76c`; raw report, without the drive's serial number: `docs/bench-results/laptop-nvme-be7c76c.txt`
 (written by the stick itself). A first run (`45a9d34`, report not kept in the
 repository) gave the same three size figures within about 7%; it stopped at
 the commit phase because of the bug fixed in #44. **Two runs on one machine:

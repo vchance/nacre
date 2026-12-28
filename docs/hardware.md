@@ -61,12 +61,14 @@ stick, and no firmware variable. Nothing is written, but switching the PC off
 without a shutdown may add one to the drive's count of unsafe shutdowns. Read
 "Check first" below before you start.
 
-**`full` has run on one PC**, the owner's laptop, once: on 2026-12-27, revision
-`cbade45` built with `--nvme-off`. The owner reports that everything worked: the
+**`full` has run on one PC**, the owner's laptop, twice. On 2026-12-27, revision
+`cbade45` built with `--nvme-off`: the owner reports that everything worked: the
 built-in keyboard, the line `nvme=off is set`, `log`, and `stick` before and after
 the stick was pulled and put back; and Wi-Fi, Bluetooth and USB in Windows
-afterwards. Nothing was measured or saved. Not tried on a PC: the NVMe drive with
-`full`, a USB keyboard and a USB network adapter. For those, "You should see",
+afterwards. On 2026-12-28, revision `6ffa9ac` with the NVMe drive on, which this
+kernel can only read: the owner reports that everything worked. Nothing was
+measured or saved, nor written down which files were listed. Not tried on a PC: a
+USB keyboard and a USB network adapter. For those, "You should see",
 below, is what QEMU and the code say.
 
 1. Build:
