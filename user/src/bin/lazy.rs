@@ -83,3 +83,7 @@ fn main(argument: usize) {
     unsafe { core::ptr::write_volatile(NOWHERE as *mut u64, 1) };
     println!("lazy: WRONG, the second write went through");
 }
+
+const _: () = assert!(user::mapping::apart(&[
+    user::link::lazy::SPOTS,
+]));

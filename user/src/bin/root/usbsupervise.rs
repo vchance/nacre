@@ -24,7 +24,7 @@
 //! Every stick gets an endpoint of its own, and only its driver can receive on
 //! it, so a client of one that is gone is told at once.
 
-use user::mapping::Spot;
+use crate::spots::CHECK_AT;
 use abi::dma::quality::ATTACHED;
 use nacre_supervise::usbstick::{Bound, Choice, Device, Faults, Listed, OffPlaces, LostSlots, Next, Signals, Stick, PLACES};
 use nacre_supervise::{Action, Spec, Supervisor};
@@ -65,8 +65,6 @@ const LEFT_NS: u64 = 500_000_000;
 /// How long a new `xhci` is given to say that it is there, before it is asked
 /// anything.
 const FIRST_SIGN_NS: u64 = 10_000_000_000;
-/// The clients' buffer for the check of a stick that is served again.
-const CHECK_AT: Spot = Spot::new(0xd700_0000, 16 << 20);
 /// The bit of an instance's notification that `usbkbd`'s end sets, beside the
 /// bits of `link::usb`.
 const BIT_KEYBOARD: u64 = 16;
@@ -967,7 +965,7 @@ impl Held<'_> {
                     Disk::Starting(starting) => Some(starting.running.domain),
                     Disk::Running(running) => Some(running.domain),
                 };
-                test.tick(&Where { xhci, xhci_domain: domain, disk, memory: self.memory })?;
+                test.tick(&Where { xhci, xhci_domain: domain, disk, memory: self.memory, pages: self.pages })?;
             }
         }
     }
@@ -1012,7 +1010,7 @@ impl Held<'_> {
             Some(buffer) => buffer,
             None => {
                 let buffer = allocate(disk::CLIENT_PAGES).map_err(|_| "no buffer")?;
-                map(buffer, CHECK_AT.at()).map_err(|_| "the buffer could not be mapped")?;
+                map(buffer, CHECK_AT.at(disk::CLIENT_PAGES * 4096)).map_err(|_| "the buffer could not be mapped")?;
                 *self.check.insert(buffer)
             }
         };

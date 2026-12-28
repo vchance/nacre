@@ -7,8 +7,14 @@
 //! a read at any place is checked here, and the CRC-32 of the whole disk is
 //! compared with the file's by the script.
 
+use crate::spots::DISK_RAW_LARGE_AT as RAW_LARGE_AT;
+use crate::spots::DISK_RAW_AT as RAW_AT;
+use crate::spots::DISK_STACK_AT as STACK_AT;
+use crate::spots::STACK_BYTES;
+use crate::spots::DISK_LARGE_AT as LARGE_AT;
+use crate::spots::DISK_OTHER_AT as OTHER_AT;
+use crate::spots::DISK_FIRST_AT as FIRST_AT;
 use user::mapping::Addr;
-use user::mapping::Spot;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 
 use nacre_blk::info_flag;
@@ -40,8 +46,6 @@ const PAGES: usize = 1024;
 /// A client's buffer: 16 pages, the most one request moves.
 pub(super) const CLIENT_PAGES: usize = 16;
 const BUFFER: usize = CLIENT_PAGES * 4096;
-const FIRST_AT: Spot = Spot::new(0xd000_0000, 16 << 20);
-const OTHER_AT: Spot = Spot::new(0xd100_0000, 16 << 20);
 /// How long a call to the disk may take, and `usbdisk` to start.
 pub(super) const CALL_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 const START_NS: u64 = 60_000_000_000;
@@ -62,11 +66,7 @@ const OTHER: u64 = nacre_blk::PROBE_BADGE;
 const PROGRESS: u64 = 4 << 20;
 /// The one request of the largest size, its buffer, and its client.
 const LARGE_PAGES: usize = 512;
-const LARGE_AT: Spot = Spot::new(0xe000_0000, 64 << 20);
 const LARGE: u64 = nacre_blk::client_badge(1);
-/// The other client's thread and its stack.
-const STACK_AT: Spot = Spot::new(0xd200_0000, STACK_BYTES);
-const STACK_BYTES: usize = 4 * 4096;
 /// Its requests, in blocks.
 const OTHER_BLOCKS: u64 = 64;
 /// How far apart two clients may learn that the disk is gone.
@@ -683,7 +683,7 @@ struct Other {
 impl Other {
     fn start(client: u64) -> Result<Other, &'static str> {
         let stack = allocate(STACK_BYTES / 4096).map_err(|_| "no stack")?;
-        map(stack, STACK_AT.at()).map_err(|_| "the stack could not be mapped")?;
+        map(stack, STACK_AT.at(STACK_BYTES)).map_err(|_| "the stack could not be mapped")?;
         let done = create_notification(BUDGET).map_err(|_| "no notification")?;
         STOP.store(false, SeqCst);
         OTHERS.store(0, SeqCst);
@@ -868,9 +868,6 @@ fn checks(running: &Running, first: u64, other_buffer: u64) -> Result<(), &'stat
     Ok(())
 }
 
-/// Where the pipe session the root task lays out itself has its ring.
-const RAW_AT: Spot = Spot::new(0xd300_0000, 16 << 20);
-const RAW_LARGE_AT: Spot = Spot::new(0xd400_0000, 16 << 20);
 
 struct RawBell(u64);
 
@@ -953,7 +950,7 @@ impl Raw {
         let note = create_notification(BUDGET).map_err(|_| "no notification")?;
         let wake = derive(note, SIGNAL, 1).map_err(|_| "no signal")?;
         let ring = allocate(RING_PAGES).map_err(|_| "no memory")?;
-        let region = ring_at(ring, RAW_AT.at())?;
+        let region = ring_at(ring, RAW_AT.at(RING_PAGES * 4096))?;
         let pools = [u64::from(user::NO_SLOT); 2];
         Ok((Raw { badge, session, doorbell, note, wake, ring, region, pools }, place))
     }
@@ -1006,7 +1003,7 @@ fn wrong(raw: &mut Raw, xhci: &Xhci, record: &Record, badge: u64) -> Result<(), 
     expect(twice.label == BAD, "one interface was bound twice")?;
     let large = allocate(abi::dma::WINDOW_PAGES + 1).map_err(|_| "no memory")?;
     // The large object holds a good ring too: only its size is wrong.
-    ring_at(large, RAW_LARGE_AT.at())?;
+    ring_at(large, RAW_LARGE_AT.at((abi::dma::WINDOW_PAGES + 1) * 4096))?;
     let ring = raw.ring;
     expect(raw.attach(ring, false)? == BAD, "an ATTACH without a signal was taken")?;
     expect(raw.attach(large, true)? == BAD, "a ring larger than a window was taken")?;
@@ -1104,10 +1101,10 @@ fn free(buffers: &[u64]) -> Result<(), &'static str> {
 pub(super) fn test(boot: &Boot, xhci: &Xhci) -> Result<Option<Running>, &'static str> {
     let first = allocate(CLIENT_PAGES).map_err(|_| "no buffer")?;
     let other = allocate(CLIENT_PAGES).map_err(|_| "no buffer")?;
-    map(first, FIRST_AT.at()).map_err(|_| "the buffer could not be mapped")?;
-    map(other, OTHER_AT.at()).map_err(|_| "the buffer could not be mapped")?;
+    map(first, FIRST_AT.at(CLIENT_PAGES * 4096)).map_err(|_| "the buffer could not be mapped")?;
+    map(other, OTHER_AT.at(CLIENT_PAGES * 4096)).map_err(|_| "the buffer could not be mapped")?;
     let big = allocate(LARGE_PAGES).map_err(|_| "no buffer")?;
-    map(big, LARGE_AT.at()).map_err(|_| "the buffer could not be mapped")?;
+    map(big, LARGE_AT.at(LARGE_PAGES * 4096)).map_err(|_| "the buffer could not be mapped")?;
     let mut left = None;
     let checked = tests(boot, xhci, [first, other, big], &mut left);
     said(checked);
@@ -1164,5 +1161,3 @@ fn tests(boot: &Boot, xhci: &Xhci, buffers: [u64; 3], left: &mut Option<Running>
     println!("root: usbdisk: done");
     Ok(())
 }
-
-const _: () = assert!(user::mapping::apart(&[FIRST_AT, OTHER_AT, LARGE_AT, STACK_AT, RAW_AT, RAW_LARGE_AT]));

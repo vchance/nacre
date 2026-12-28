@@ -37,7 +37,7 @@ pub mod wiring {
     pub const REPORT: u64 = 1;
     /// In the test client only, a PAGE-only capability for a single file page.
     pub const REGION: u64 = 1;
-    pub const REGION_AT: Spot = Spot::new(0xa400_0000, 4096);
+    pub const REGION_AT: Spot = crate::spot!(0xa400_0000, 4096);
     /// What it says.
     pub const READY: u32 = 0x4649_4c45;
     /// The program's argument: which of the four it is.
@@ -132,7 +132,7 @@ fn pause(then: u64) {
 }
 
 /// Where sessions' buffers are mapped: one megabyte of addresses each.
-const AT: Spot = Spot::new(0xc000_0000, 256 << 20);
+const AT: Spot = crate::spot!(0xc000_0000, 256 << 20);
 const SPAN: usize = 1 << 20;
 /// The places at `AT` that are taken: a bit each.
 static PLACES: AtomicU32 = AtomicU32::new(0);
@@ -297,7 +297,7 @@ impl VersionMapping<'_> {
 
     /// The same, to map at again once it is released.
     pub fn mapped_at(&self) -> Addr {
-        AT.at() + self.session.place * SPAN + BUFFER
+        AT.part(self.session.place * SPAN + BUFFER, self.len)
     }
 
     /// Copy the valid prefix that fits in the destination.
@@ -462,7 +462,7 @@ impl Session {
             error
         };
         let place = take_place().ok_or_else(|| give_back(Error::Status(status::FULL)))?;
-        if let Err(error) = map(memory as u64, AT.at() + place * SPAN) {
+        if let Err(error) = map(memory as u64, AT.part(place * SPAN, BUFFER)) {
             PLACES.fetch_and(!(1 << place), Relaxed);
             return Err(give_back(Error::Call(error)));
         }
@@ -890,4 +890,5 @@ impl Drop for DemandMapping<'_> {
     }
 }
 
-const _: () = assert!(crate::mapping::apart(&[wiring::REGION_AT, AT]));
+/// Where this module maps (`mapping::apart`).
+pub const SPOTS: &[crate::mapping::Spot] = &[wiring::REGION_AT, AT];

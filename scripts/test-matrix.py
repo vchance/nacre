@@ -10623,6 +10623,8 @@ def run_shell_restart(machine, name, log, timeout):
     other = "the network service was restarted" if case == "giveup" else "the network is gone"
     if other in text:
         problems.append(f"saw '{other}'")
+    if text.count("net: a ring longer than claimed was refused") != 1:
+        problems.append("the first `net` did not have a ring longer than claimed refused")
     restarts = {"net": 3, "vnet": 2, "giveup": 5}[case]
     # The doorbell of a session says that its instance is gone.
     if case == "net" and text.count("net client: TEST BUILD: the doorbell answers Gone") < 2:

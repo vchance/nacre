@@ -60,7 +60,7 @@ fn send(link: &mut Link, pool: &Pool, free: &mut u32, opcode: u32, message: &[u8
 
 fn main(_: usize) {
     println!("producer: started");
-    map(MEMORY, RING.at()).expect("map");
+    map(MEMORY, RING.at(4096)).expect("map");
     // Ring accesses on this machine are guarded. Arm before the first one.
     guarded::arm().expect("set the recovery range");
     // SAFETY: RING is the zeroed page just mapped, shared only with the consumer.
@@ -96,3 +96,5 @@ fn main(_: usize) {
     let revoked = revoke(MEMORY).expect("revoke");
     println!("producer: all {MESSAGES} delivered; revoked {revoked} capability to the shared page");
 }
+
+const _: () = assert!(user::mapping::apart(&[user::SPOTS]));

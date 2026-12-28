@@ -10,6 +10,8 @@ pub(super) struct Where<'a> {
     pub xhci_domain: u64,
     pub disk: Option<u64>,
     pub memory: u64,
+    /// And its pages.
+    pub pages: usize,
 }
 
 pub(super) enum Test {}

@@ -75,12 +75,12 @@ const BUFFERS: usize = 256;
 const FRAME_HEADER: usize = 12;
 const MAX_FRAME: usize = 1514;
 /// Where things are mapped in this program.
-const RING_AT: Spot = Spot::new(0x6000_0000, 16 << 20);
-const RX_POOL_AT: Spot = Spot::new(0x6100_0000, 16 << 20);
-const TX_POOL_AT: Spot = Spot::new(0x6200_0000, 16 << 20);
+const RING_AT: Spot = user::spot!(0x6000_0000, 16 << 20);
+const RX_POOL_AT: Spot = user::spot!(0x6100_0000, 16 << 20);
+const TX_POOL_AT: Spot = user::spot!(0x6200_0000, 16 << 20);
 /// Session memory: one GiB of addresses each, so one client's large object
 /// cannot spill into the next session's place.
-const SESSION_AT: Spot = Spot::new(0x1_0000_0000, SESSIONS * SESSION_SPAN);
+const SESSION_AT: Spot = user::spot!(0x1_0000_0000, SESSIONS * SESSION_SPAN);
 const SESSION_SPAN: usize = 1 << 30;
 /// The most of its span a session's memory may take: its ring and the largest
 /// pool. Nothing is ever mapped after that, so that a larger object is found
@@ -302,6 +302,19 @@ fn attach_vnet(note: u64, memories: [u64; 3], wait_ns: u64) -> Result<Attached, 
     Ok(Attached { bell: u64::from(answer.slots[0]), mac: Mac(bytes), up: answer.words[1] != 0 })
 }
 
+/// An `ATTACH` with a ring of one page more than it claims.
+#[cfg(feature = "net-crash-test")]
+fn lend_too_long(note: u64, rx_pool: u64, tx_pool: u64) -> Result<(), &'static str> {
+    let ring = allocate(RING_PAGES + 1).map_err(|_| "no memory for the long ring")?;
+    let answer = attach_vnet(note, [ring, rx_pool, tx_pool], ATTACH_NS);
+    delete(ring).map_err(|_| "could not delete the long ring")?;
+    match answer {
+        Err("vnet refused ATTACH") => println!("net: a ring longer than claimed was refused"),
+        _ => println!("net: WRONG, a ring longer than claimed was not refused"),
+    }
+    Ok(())
+}
+
 fn run(argument: u64) -> Result<(), &'static str> {
     let (ip, gateway, instance) = split(argument);
     let (ip, gateway) = (Ipv4Addr(ip), Ipv4Addr(gateway));
@@ -326,9 +339,9 @@ fn run(argument: u64) -> Result<(), &'static str> {
     let ring_memory = allocate(RING_PAGES).map_err(|_| "could not allocate the driver ring")?;
     let rx_pool = allocate(POOL_PAGES).map_err(|_| "could not allocate the RX pool")?;
     let tx_pool = allocate(POOL_PAGES).map_err(|_| "could not allocate the TX pool")?;
-    map(ring_memory, RING_AT.at()).map_err(|_| "could not map the driver ring")?;
-    map(rx_pool, RX_POOL_AT.at()).map_err(|_| "could not map the RX pool")?;
-    map(tx_pool, TX_POOL_AT.at()).map_err(|_| "could not map the TX pool")?;
+    map(ring_memory, RING_AT.at(RING_PAGES * PAGE)).map_err(|_| "could not map the driver ring")?;
+    map(rx_pool, RX_POOL_AT.at(POOL_PAGES * PAGE)).map_err(|_| "could not map the RX pool")?;
+    map(tx_pool, TX_POOL_AT.at(POOL_PAGES * PAGE)).map_err(|_| "could not map the TX pool")?;
     // SAFETY: each is a memory object allocated above with that many pages,
     // mapped writable at that address and kept mapped until this program
     // ends. The driver maps them too, and the device reaches the pools; the
@@ -342,6 +355,13 @@ fn run(argument: u64) -> Result<(), &'static str> {
         )
     };
     ring::init(ring_region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the driver ring")?;
+
+    // The test kernel: the first instance first lends a ring a page longer
+    // than it claims, which the driver must refuse.
+    #[cfg(feature = "net-crash-test")]
+    if instance == 0 {
+        lend_too_long(note, rx_pool, tx_pool)?;
+    }
 
     // `ATTACH` (4.4).
     let attached = attach_vnet(note, [ring_memory, rx_pool, tx_pool], ATTACH_NS)?;
@@ -823,7 +843,7 @@ impl Net {
             let _ = wait_until(this.note, unmap(n), 0);
             refuse(s)
         };
-        let window = SESSION_AT.at() + n * SESSION_SPAN;
+        let window = SESSION_AT.part(n * SESSION_SPAN, SESSION_WINDOW);
         let base = window.get();
         if map_with_notice(memory, window, self.note, unmap(n)).is_err() {
             return undo(self, Status::Invalid);
@@ -1365,4 +1385,6 @@ impl Net {
     }
 }
 
-const _: () = assert!(user::mapping::apart(&[RING_AT, RX_POOL_AT, TX_POOL_AT, SESSION_AT]));
+const _: () = assert!(user::mapping::apart(&[
+    &[RING_AT, RX_POOL_AT, TX_POOL_AT, SESSION_AT],
+]));

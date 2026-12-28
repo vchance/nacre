@@ -20,10 +20,11 @@ use crate::mapping::{Addr, Base, Spot};
 use crate::{aslr, println};
 
 /// Where a memory object is mapped while the parent fills it, and no longer,
-/// with room for one of 8 GiB (a segment is one object whatever its size).
+/// with room for one of 8 GiB less the 2 MiB that rounding up to a table may
+/// take (a segment is one object whatever its size).
 /// Two threads of a program must not spawn at once: the second would find the
 /// address taken.
-const WINDOW: Spot = Spot::new(32 << 30, 8 << 30);
+const WINDOW: Spot = crate::spot!(32 << 30, 8 << 30);
 
 /// The address a child's objects are filled through: `WINDOW`, at the start of
 /// a table of pages. So an object of up to 2 MiB needs no page table that an
@@ -34,9 +35,10 @@ pub fn fill_address() -> usize {
     WINDOW.here().next_multiple_of(512 * 4096)
 }
 
-/// The same, to map at.
-fn fill_at() -> Addr {
-    Addr::fixed(fill_address())
+/// `bytes` of the window from there, to map: the room is that much less than
+/// the window's 8 GiB.
+fn fill_at(bytes: usize) -> Addr {
+    WINDOW.part(fill_address() - WINDOW.here(), bytes)
 }
 /// The base of the windows of the child started last.
 static CHILD: AtomicU64 = AtomicU64::new(0);
@@ -196,7 +198,7 @@ impl Builder for Spawner<'_> {
         // removes the mapping, and there is no other way to.
         let through = derive(memory, rights::READ | rights::WRITE, 0)?;
         let window = fill_address();
-        let mapped = map(through, fill_at());
+        let mapped = map(through, fill_at(offset as usize + bytes.len()));
         if mapped.is_ok() {
             // SAFETY: the object was just mapped writable at `window`, where
             // nothing else of this program's is, and the plan keeps `offset`
@@ -282,3 +284,6 @@ impl Builder for Spawner<'_> {
         let _ = delete(child);
     }
 }
+
+/// Where this module maps (`mapping::apart`).
+pub const SPOTS: &[crate::mapping::Spot] = &[WINDOW];

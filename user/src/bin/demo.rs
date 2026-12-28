@@ -15,6 +15,10 @@ use user::terminal::{Client, Input};
 /// The longest line it keeps.
 const LINE: usize = 256;
 
+/// Only its address is looked at: where this program's windows are.
+const WINDOW: user::mapping::Spot = user::spot!(0, 1);
+const _: () = assert!(user::mapping::apart(&[&[WINDOW]]));
+
 user::program!(main);
 
 /// Text with its addresses: constants that are relocated, and read only once
@@ -31,7 +35,7 @@ fn where_it_is() {
         main as fn(usize) as usize,
         core::hint::black_box(&stack),
         core::hint::black_box(&*heap),
-        user::mapping::Spot::new(0, 1).here(),
+        WINDOW.here(),
     );
 }
 

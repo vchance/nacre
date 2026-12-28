@@ -41,7 +41,7 @@ const ATTENTION: u8 = 0x1d;
 /// Output not yet in the port.
 const OUTPUT: usize = 4096;
 /// The interrupt thread's stack.
-const STACK: Spot = Spot::new(0x2100_0000, STACK_PAGES * 4096);
+const STACK: Spot = user::spot!(0x2100_0000, STACK_PAGES * 4096);
 const STACK_PAGES: usize = 4;
 /// The screen's cells: more than any screen up to 5120 by 2880 pixels has at
 /// the size the font is drawn there (1919 by 1200, at one pixel a dot, has
@@ -65,7 +65,8 @@ mod port {
     use user::mapping::Spot;
     use user::{Error, map};
 
-    const AT: Spot = Spot::new(0x2000_0000, 4096);
+    const AT: Spot = user::spot!(0x2000_0000, 4096);
+    pub(super) const SPOTS: &[Spot] = &[AT];
 
     pub struct Mmio;
 
@@ -85,7 +86,7 @@ mod port {
 
     /// Maps the registers. The kernel's settings and the firmware's stay.
     pub fn open(device: u64, _first: u16) -> Result<Option<Port>, Error> {
-        map(device, AT.at())?;
+        map(device, AT.at(4096))?;
         Ok(Some(Pl011::new(Mmio)))
     }
 }
@@ -217,12 +218,15 @@ struct Screen {
     layout: font::Layout,
 }
 
-const FRAMEBUFFER: Spot = Spot::new(0x3000_0000, 512 << 20);
+/// The most of a screen that is mapped: a larger one is left alone.
+const SCREEN_MOST: usize = 512 << 20;
+const FRAMEBUFFER: Spot = user::spot!(0x3000_0000, SCREEN_MOST);
 
 impl Screen {
     /// Maps and blanks it, and says how many columns and lines it holds.
     fn open(to: Argument) -> Result<(Screen, usize, usize), Error> {
-        map(SCREEN, FRAMEBUFFER.at())?;
+        let bytes = console::screen_bytes(to.stride, to.height, SCREEN_MOST).ok_or(Error::Invalid)?;
+        map(SCREEN, FRAMEBUFFER.at(bytes))?;
         let screen = Screen {
             stride: to.stride,
             // As the kernel's strip below.
@@ -572,7 +576,7 @@ fn setup(to: Argument) -> Result<Setup, Error> {
         interrupt_bind(KEYBOARD_INTERRUPT, fired, KEYBOARD_FIRED)?;
     }
     let stack = allocate(STACK_PAGES)?;
-    map(stack, STACK.at())?;
+    map(stack, STACK.at(STACK_PAGES * 4096))?;
     let thread = thread_create(BUDGET)?;
     let packed = (fired | lock << 16) as usize;
     thread_start(thread, interrupts, STACK.here() + STACK_PAGES * 4096, packed)?;
@@ -620,4 +624,8 @@ fn main(argument: usize) {
     }
 }
 
-const _: () = assert!(user::mapping::apart(&[STACK, FRAMEBUFFER]));
+const _: () = assert!(user::mapping::apart(&[
+    &[STACK, FRAMEBUFFER],
+    #[cfg(target_arch = "aarch64")]
+    port::SPOTS,
+]));
