@@ -41,6 +41,7 @@ import functools
 import hashlib
 import glob
 import importlib.util
+import itertools
 import os
 import random
 import re
@@ -217,6 +218,8 @@ LAPTOP_NACRE = (1955739648, 2 * 1024 * 1024)
 # The zeroing stick's window: the laptop's Nacre partition cut to 32 MiB, so
 # that the line writes and reads back 32 MiB and not 20 GiB.
 ZERO_WINDOW = (LAPTOP_NACRE[0], 65536)
+# The laptop's Nacre partition as it is, 20 GiB (first block, blocks of 512).
+LAPTOP_WRITE_WINDOW = (LAPTOP_NACRE[0], 1997682688 - LAPTOP_NACRE[0])
 # The revision the bench kernels name in the report file they write.
 BENCH_REV = "matrix"
 NVME_KERNELS = {
@@ -246,6 +249,10 @@ NVME_KERNELS = {
     # `full-nvme-write` whose driver leaves root's first `INFO` unanswered
     # (`x86-full-nvme-mute`).
     "fullnvmemute": ("full-nvme-mute-test", NVME_GATE),
+    # `full-nvme-write` with the gate of the laptop's whole Nacre partition, its
+    # real size (`x86-full-nvme-laptop-*`, docs/design-laptop-write.md stage 3).
+    "fullnvmelaptop": ("full-nvme-write", dict(NVME_GATE, NACRE_NVME_FIRST=str(LAPTOP_WRITE_WINDOW[0]),
+                                               NACRE_NVME_COUNT=str(LAPTOP_WRITE_WINDOW[1]))),
     # `full-nvme-write` with `nvme=off` compiled in (`x86-full-nvme-built-in`).
     "fullnvmeoff": ("full-nvme-write", dict(NVME_GATE, NACRE_BOOT_OPTIONS="nvme=off")),
     # The test programs and three of the above where QEMU's root ports have
@@ -8970,8 +8977,8 @@ def full_nvme_boot(machine, name, log, timeout, kind, drives, script, options=b"
         "-blockdev", f"driver=file,node-name=main,filename={main}",
         "-device", "usb-storage,id=main,drive=main,bus=usb.0,port=1,removable=on",
     ]
-    for ident, path, device in drives:
-        command += ["-drive", f"if=none,id={ident},format=raw,file={path}", "-device", device]
+    for ident, path, device, *more in drives:
+        command += ["-drive", f"if=none,id={ident},format=raw,file={path}" + "".join(more), "-device", device]
     deadline = time.monotonic() + timeout
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
@@ -9292,6 +9299,402 @@ def run_full_nvme(machine, name, log, timeout):
     return text, problems
 
 
+# docs/design-laptop-write.md stage 3: `full-nvme-write` on a drive laid out as
+# the laptop's is, at its real size, a sparse file. The names, identifiers and
+# serial are made up. The pool is one that build be7c76c would have made, the
+# build whose test sticks wrote to the laptop's partition first.
+OLD_POOL_COMMIT = "be7c76ccfb7f63ffd5be04b1d5cb4bf2fc6dfae9"
+OLD_POOL_DIR = os.path.join(ROOT, "target", "old-pool")
+# What is written outside the Nacre partition before the first boot (first
+# block, blocks): the ends of every partition, the reserved one whole, places
+# across C:, and what lies before the first and after the last. Not all of the
+# drive's 930 GiB: the rest are holes, which read as zeros.
+LAPTOP_PATTERN = (
+    (34, 2048 - 34), (2048 + 128, 16384), (534528 - 16384, 16384), (534528, 32768), (567296, 16384),
+    *((567296 + i * 200_000_000, 128) for i in range(1, 10)), (LAPTOP_WRITE_WINDOW[0] - 16384, 16384),
+    (1997682688, 16384), (2000408576 - 16384, 16384), (2000408576, LAPTOP_SECTORS - 33 - 2000408576),
+)
+
+
+def pattern_blocks(first, count):
+    """Blocks that each say which block they are, so that one written elsewhere shows too."""
+    return b"".join((b"outside Nacre %012x\n" % lba * 19)[:512] for lba in range(first, first + count))
+
+
+def laptop_disk(path):
+    """The drive, with no pool yet."""
+    nacre = LAPTOP_WRITE_WINDOW[0]
+    parts = (
+        (ESP_TYPE, 2048, 534527, "EFI system partition", 1 << 63),
+        (uuid.UUID("e3c9e316-0b5c-4db8-817d-f92df00215ae"), 534528, 567295, "Microsoft reserved", 1 << 63),
+        (BASIC_DATA_TYPE, 567296, nacre - 1, "Basic data", 0),
+        (NACRE_TYPE, nacre, nacre + LAPTOP_WRITE_WINDOW[1] - 1, "nacre", 0),
+        (uuid.UUID("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), 1997682688, 2000408575, "Windows RE", 1 << 63 | 1),
+    )
+    with open(path, "wb") as f:
+        f.truncate(LAPTOP_SECTORS * 512)
+        for first, count in LAPTOP_PATTERN:
+            f.seek(first * 512)
+            f.write(pattern_blocks(first, count))
+        for at, data in gpt_blocks(LAPTOP_SECTORS, [(kind, bytes([0x40 + i]) * 16, a, b, attributes, name)
+                                                    for i, (kind, a, b, name, attributes) in enumerate(parts)]):
+            f.seek(at)
+            f.write(data)
+        f.seek(2048 * 512)
+        f.write(fat_esp(b"windows-boot"))
+
+
+def data_extents(path, first, end):
+    """The parts of the blocks `first..end` of a sparse file that may not be zeros, as byte ranges."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        at = first * 512
+        while at < end * 512:
+            try:
+                start = os.lseek(fd, at, os.SEEK_DATA)
+            except OSError:
+                break
+            stop = os.lseek(fd, start, os.SEEK_HOLE)
+            start -= start % 512
+            if start >= end * 512:
+                break
+            yield start, min(stop, end * 512)
+            at = stop
+    finally:
+        os.close(fd)
+
+
+def nonzero_blocks(path, ranges):
+    """Every block of `ranges` (first, end) that is not zeros, by number."""
+    found = {}
+    with open(path, "rb") as f:
+        for first, end in ranges:
+            for start, stop in data_extents(path, first, end):
+                for piece in range(start, stop, 1 << 20):
+                    f.seek(piece)
+                    chunk = f.read(min(1 << 20, stop - piece))
+                    for i in range(0, len(chunk), 512):
+                        block = chunk[i:i + 512]
+                        if block.count(0) != len(block):
+                            found[(piece + i) // 512] = block
+    return found
+
+
+def laptop_outside(disk):
+    """Every block of the drive outside the Nacre partition, tables included
+    (the ones that are not here are zeros)."""
+    if os.path.getsize(disk) != LAPTOP_SECTORS * 512:
+        raise OSError(f"the drive is {os.path.getsize(disk)} bytes, not the laptop's")
+    first, count = LAPTOP_WRITE_WINDOW
+    return nonzero_blocks(disk, ((0, first), (first + count, LAPTOP_SECTORS)))
+
+
+def changed_blocks(before, after):
+    return sorted(lba for lba in before.keys() | after.keys() if before.get(lba) != after.get(lba))
+
+
+OLD_POOL_LOCK = threading.Lock()
+
+
+@functools.cache
+def old_pool_maker():
+    """`scripts/old-pool/main.rs` built against build be7c76c's `fs/`. Called
+    under `OLD_POOL_LOCK`: machines run at once, and they share the build."""
+    built = os.path.join(OLD_POOL_DIR, "fs", "target", "release", "old-pool")
+    shutil.rmtree(os.path.join(OLD_POOL_DIR, "fs", "src"), ignore_errors=True)
+    os.makedirs(OLD_POOL_DIR, exist_ok=True)
+    have = subprocess.run(["git", "cat-file", "-e", OLD_POOL_COMMIT + "^{commit}"], cwd=ROOT, capture_output=True)
+    if have.returncode != 0:  # a shallow checkout
+        subprocess.run(["git", "fetch", "-q", "--depth=1", "origin", OLD_POOL_COMMIT], cwd=ROOT, check=True)
+    archive = subprocess.run(["git", "archive", OLD_POOL_COMMIT, "fs"], cwd=ROOT, check=True, capture_output=True)
+    subprocess.run(["tar", "-x", "-C", OLD_POOL_DIR], input=archive.stdout, check=True)
+    manifest = os.path.join(OLD_POOL_DIR, "fs", "Cargo.toml")
+    with open(manifest) as f:
+        text = f.read()
+    # Alone: no tests' dependencies to fetch, and not a part of this tree's workspace.
+    text = text[:text.index("[dev-dependencies]")] + text[text.index("[lints.rust]"):]
+    with open(manifest, "w") as f:
+        f.write(text + '\n[[bin]]\nname = "old-pool"\npath = "src/bin/old-pool.rs"\n'
+                'required-features = ["std"]\n\n[workspace]\n')
+    shutil.copy(os.path.join(ROOT, "scripts", "old-pool", "main.rs"),
+                os.path.join(OLD_POOL_DIR, "fs", "src", "bin", "old-pool.rs"))
+    environment = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+    subprocess.run(["cargo", "build", "--release", "--quiet", "--bin", "old-pool"],
+                   cwd=os.path.join(OLD_POOL_DIR, "fs"), env=environment, check=True)
+    return built
+
+
+def make_old_pool(disk, files):
+    """The pool, with `files` in it, in the Nacre partition of `disk`."""
+    with OLD_POOL_LOCK:
+        maker = old_pool_maker()
+    image = disk + ".pool"
+    with tempfile.TemporaryDirectory() as held:
+        arguments = []
+        for i, (path, data) in enumerate(files.items()):
+            source = os.path.join(held, str(i))
+            with open(source, "wb") as f:
+                f.write(data)
+            arguments.append(f"{path}={source}")
+        subprocess.run([maker, image, str(LAPTOP_WRITE_WINDOW[1] // 8), *arguments], check=True)
+    with open(image, "rb") as source, open(disk, "r+b") as to:
+        for start, stop in data_extents(image, 0, LAPTOP_WRITE_WINDOW[1]):
+            source.seek(start)
+            to.seek(LAPTOP_WRITE_WINDOW[0] * 512 + start)
+            to.write(source.read(stop - start))
+    os.remove(image)
+
+
+def laptop_pool(disk):
+    """The files of the pool on `disk` as `nacre-fs` reads them on the host,
+    by path, and what is wrong with the pool."""
+    image, problems, files = disk + ".pool", [], {}
+    first, count = LAPTOP_WRITE_WINDOW
+    with open(disk, "rb") as source, open(image, "wb") as to:
+        to.truncate(count * 512)
+        for start, stop in data_extents(disk, first, first + count):
+            source.seek(start)
+            to.seek(start - first * 512)
+            to.write(source.read(stop - start))
+    checked = subprocess.run([NACRE_FS, "check", image], capture_output=True, text=True)
+    if checked.returncode != 0:
+        problems.append("nacre-fs check: " + (checked.stdout + checked.stderr).strip().replace("\n", "; "))
+    with tempfile.TemporaryDirectory() as held:
+        out = os.path.join(held, "tree")
+        exported = subprocess.run([NACRE_FS, "export", image, out], capture_output=True, text=True)
+        if exported.returncode != 0:
+            problems.append(f"nacre-fs export: {exported.stderr.strip()}")
+        for folder, _, names in os.walk(out):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    files[os.path.relpath(os.path.join(folder, name), out)] = f.read()
+    os.remove(image)
+    return files, problems
+
+
+def pool_differs(found, wanted):
+    return [f"{path}: " + ("not there" if path not in found else "should not be there" if path not in wanted
+                           else f"{len(found[path])} bytes that are not the {len(wanted[path])} wanted")
+            for path in sorted(found.keys() | wanted.keys()) if found.get(path) != wanted.get(path)]
+
+
+def drive_writes(monitor):
+    """Writes and flushes the NVMe drive has completed. QEMU has printed them
+    on the drive's own line, or as a table under it."""
+    said = monitor.command("info blockstats").replace("\r", "")
+    section = re.search(r"(?m)^disk\b.*(?:\n(?![^ \n]+(?: \(#\w+\))?:(?: |$)).*|\n(?:Read|Write|Flush):.*)*", said)
+    text = section.group(0) if section else ""
+    found = (re.search(r"\bwr_operations=(\d+)", text), re.search(r"\bflush_operations=(\d+)", text))
+    if not all(found):
+        found = (re.search(r"(?m)^Write:\s+\d+\s+(\d+)", text), re.search(r"(?m)^Flush:\s+(\d+)", text))
+    if not all(found):
+        raise OSError(f"the monitor shows no writes of the drive `disk`: {said[:600]!r}")
+    return sum(int(one.group(1)) for one in found)
+
+
+# The files of the pool that build made, and how many moments each cut is tried at.
+MOMENTS = 6
+LAPTOP_OLD_FILES = {
+    "old.txt": b"written before this build\n",
+    "keep/notes.txt": b"in a folder, from before\n",
+    "big.bin": bytes(random.Random(11).randbytes(3 << 20)),
+    **{f"{kind}{i}": b"the old file %s%d\n" % (kind.encode(), i) for kind in ("w", "c", "gone") for i in range(MOMENTS)},
+}
+
+
+def run_laptop_write(machine, name, log, timeout):
+    """One case of stage 3. After every boot, every block outside the Nacre
+    partition is compared with what it was before the first."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    case, kind = machine["case"].removeprefix("laptop-"), machine["kernel"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    texts, problems, notes = [], [], []
+    laptop_disk(disk)
+    wanted = dict(LAPTOP_OLD_FILES)
+    make_old_pool(disk, wanted)
+    before = laptop_outside(disk)
+
+    def compare(step):
+        changed = changed_blocks(before, laptop_outside(disk))
+        if changed:
+            raise OSError(f"{step}: THE DRIVE CHANGED OUTSIDE THE NACRE PARTITION: {len(changed)} blocks, "
+                          f"from {changed[:8]}")
+
+    def boot(step, script, throttle=""):
+        def started(b):
+            b.until(r"files: opened a pool .* sessions at most.*$")
+            b.until(r"nvme: partition table: both GPTs agree, and the one Nacre partition is the window$")
+            shell_said(b, "files: on the NVMe drive; files on it can be written")
+            script(b)
+
+        nvme = ("disk", disk, f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11", throttle)
+        try:
+            said = full_nvme_boot(machine, name, log, timeout, kind, [nvme], started)
+        except OSError as error:
+            problems.append(f"{step}: {error}")
+            said = log_text(log)
+        texts.append(f"===== {step} =====\n{said}")
+        # Whatever became of the boot.
+        compare(step)
+
+    def read_back(step):
+        found, wrong = laptop_pool(disk)
+        problems.extend(f"{step}: {one}" for one in wrong)
+        return found
+
+    try:
+        compare("made")
+        problems += pool_differs(read_back("made"), wanted)
+        if case == "use":
+            big = copy_files()["BIG.BIN"]
+
+            def first(b):
+                b.answered("files", "old.txt", "keep", "big.bin")
+                b.answered("show old.txt", "written before this build")
+                b.answered("show keep/notes.txt", "in a folder, from before")
+                b.answered("write note hello", "wrote 6 bytes to note")
+                b.answered("write old.txt changed", "wrote 8 bytes to old.txt")
+                b.answered("copy SMALL.TXT keep/small", f"copied {len(COPY_SMALL)} bytes")
+                b.answered("copy BIG.BIN big.bin", f"copied {len(big)} bytes")
+                b.ended(b.start("remove gone0"))
+                b.answered("show gone0", "no such file or folder")
+                # `off` goes here when the shell has it (stage 1): the boot then
+                # ends with it, and not with the machine killed.
+
+            boot("write", first)
+            wanted.update({"note": b"hello\n", "old.txt": b"changed\n", "keep/small": COPY_SMALL, "big.bin": big})
+            del wanted["gone0"]
+            problems += pool_differs(read_back("write"), wanted)
+
+            def second(b):
+                b.answered("files", "note", "old.txt", "keep", "big.bin", "w0")
+                b.answered("show note", "hello")
+                b.answered("show old.txt", "changed")
+                b.answered("show keep/notes.txt", "in a folder, from before")
+                b.answered("show gone0", "no such file or folder")
+                b.answered("write after restarted", "wrote 10 bytes to after")
+
+            boot("again", second)
+            wanted["after"] = b"restarted\n"
+            problems += pool_differs(read_back("again"), wanted)
+            # That the comparison sees a change: a block at each side of the
+            # partition, one of the backup table and one that was zeros.
+            compare("the end")
+            first_block, count = LAPTOP_WRITE_WINDOW
+            spoiled = [first_block - 1, first_block + count, LAPTOP_SECTORS - 1, 300_000_000]
+            with open(disk, "r+b") as f:
+                for lba in spoiled:
+                    f.seek(lba * 512 + 7)
+                    f.write(b"!")
+            seen = changed_blocks(before, laptop_outside(disk))
+            if seen != sorted(spoiled):
+                problems.append(f"the comparison is blind: blocks {sorted(spoiled)} were changed, it saw {seen}")
+            else:
+                notes.append(f"the comparison caught the blocks changed on purpose: {seen}")
+        else:
+            prefix = {"write-cut": "w", "copy-cut": "c", "remove-cut": "gone"}[case]
+            big = copy_files()["BIG.BIN"]
+            total, ends, moments = None, [], [None]
+            for i in itertools.count():
+                if i >= len(moments):
+                    break
+                after, target = moments[i], f"{prefix}{i}"
+                line, done, new = {
+                    "write-cut": (f"write {target} new {i}", f"wrote {len(f'new {i}') + 1} bytes to {target}",
+                                  f"new {i}\n".encode()),
+                    "copy-cut": (f"copy BIG.BIN {target}", f"copied {len(big)} bytes", big),
+                    "remove-cut": (f"remove {target}", "removed", None),
+                }[case]
+                seen = {}
+
+                def cut(b):
+                    base = drive_writes(b.monitor)
+                    started = b.start(line)
+                    finished = lambda: said_in(done, b.output()[started[1]:])
+                    if after is None:
+                        b.wait(finished, f"'{done}'")
+                        b.ended(started)
+                    else:
+                        b.wait(lambda: drive_writes(b.monitor) - base >= after or finished(), f"write {after} of the drive")
+                    seen["writes"] = drive_writes(b.monitor) - base
+                    b.process.kill()
+                    b.process.wait()
+                    seen["done"] = finished()
+
+                # Each write of the drive takes a tenth of a second, so that the
+                # machine can be killed between two.
+                boot(f"{line}, killed " + ("after it said so" if after is None else f"after write {after}"), cut,
+                     ",throttling.iops-write=10")
+                if "done" not in seen:
+                    break
+                found = read_back(line)
+                left = {path: data for path, data in found.items() if os.path.basename(path).startswith(".incoming-")}
+                if left and case != "copy-cut":
+                    problems.append(f"{line}: left on the disk: {sorted(left)}")
+                now = found.get(target)
+                if now == new and now != wanted[target]:
+                    end = "new"
+                elif now == wanted[target]:
+                    end = "old"
+                else:
+                    end = "neither"
+                    problems.append(f"{line}: {target} is neither the old file nor the new one")
+                if seen["done"] and end != "new":
+                    problems.append(f"{line}: it said it was done, and the drive holds the {end} file")
+                ends.append((after, seen["writes"], seen["done"], end))
+                if now is None:
+                    wanted.pop(target, None)
+                else:
+                    wanted[target] = now
+                wanted = {path: data for path, data in wanted.items() if not os.path.basename(path).startswith(".incoming-")}
+                problems += [f"{line}: {one}" for one in pool_differs(
+                    {path: data for path, data in found.items() if path not in left}, wanted)]
+                wanted.update(left)
+                if total is None:
+                    total = seen["writes"]
+                    # At once, after the first, a third and two thirds in, and at the last but one.
+                    moments += sorted({0, 1, total // 3, 2 * total // 3, total - 1})[:MOMENTS - 1]
+            notes.append(f"{total} writes and flushes to the whole command; (killed after, writes seen, said done, "
+                         f"file): {ends}")
+            if {end for *_, end in ends} < {"old", "new"}:
+                problems.append(f"the kills never found both the old file and the new: {ends}")
+            if not any(writes > 0 and not done for _, writes, done, _ in ends):
+                problems.append(f"no kill fell between the first write and the answer: {ends}")
+            # A copy cut short may leave its file on the way: the next copy to
+            # that name takes it away.
+            left = sorted(path for path in wanted if os.path.basename(path).startswith(".incoming-"))
+            if left:
+                notes.append(f"left by a cut copy, until the next copy to that name: {left}")
+
+            def last(b):
+                b.answered("show old.txt", "written before this build")
+                for path in left:
+                    b.answered(f"copy SMALL.TXT {path.removeprefix('.incoming-')}", f"copied {len(COPY_SMALL)} bytes")
+                b.answered("write after restarted", "wrote 10 bytes to after")
+
+            boot("the last start", last)
+            for path in left:
+                del wanted[path]
+                wanted[path.removeprefix(".incoming-")] = COPY_SMALL
+            wanted["after"] = b"restarted\n"
+            problems += pool_differs(read_back("the last start"), wanted)
+    except OSError as error:
+        problems.append(str(error))
+        texts.append(log_text(log))
+    text = "\n".join(texts + [f"laptop: {note}" for note in notes]) + "\n"
+    with open(log, "w") as f:
+        f.write(text)
+    for note in notes:
+        print(f"{name}: {note}", flush=True)
+    machine["bench_note"] = "; ".join(notes)
+    problems += check_full_nvme(text)
+    if not problems and os.path.exists(disk):
+        os.remove(disk)
+    return text, problems
+
+
 def check_full_nvme(text):
     problems = [f"saw '{found.group(0)}'" for found in [PANIC.search(text)] if found]
     problems += [f"saw '{line}'" for line in re.findall(r"(?:root|shell|console|files): WRONG[^\n]*", text)]
@@ -9325,7 +9728,16 @@ def full_nvme_machines():
     kinds = {"serve": "fullnvme", "both": "fullnvme", "kill": "fullnvmecrash", "off": "fullnvme", "built-in": "fullnvmeoff", "typo": "fullnvme",
              "mute": "fullnvmemute",
              **{case: row[0] for case, row in FULL_NVME_UNTOUCHED.items()}}
-    return [full_nvme_machine(f"x86-full-nvme-{case}", kinds[case], case, note) for case, note in notes.items()]
+    laptop = {
+        "use": "old files listed and shown, write, copy from a stick, remove, and all of it there after a start",
+        "write-cut": "power cut at several moments of a `write`",
+        "copy-cut": "power cut at several moments of a `copy` from a stick",
+        "remove-cut": "power cut at several moments of a `remove`",
+    }
+    return [full_nvme_machine(f"x86-full-nvme-{case}", kinds[case], case, note) for case, note in notes.items()] + [
+        dict(full_nvme_machine(f"x86-full-nvme-laptop-{case}", "fullnvmelaptop", f"laptop-{case}",
+                               f"a drive laid out as the laptop's, at its size: {note}"), runner=run_laptop_write)
+        for case, note in laptop.items()]
 
 
 def full_machines():

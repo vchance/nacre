@@ -79,6 +79,31 @@ Each of 1 to 3 is merged when it passes. Nothing touches the laptop before stage
 | 3 | The laptop's layout in QEMU: `x86-nvme-laptop`'s partitions with `full-nvme-write` | `write`, `copy`, `remove`, `off`, restart, read back; power cut during each; **every block outside the partition compared** |
 | 4 | The laptop, with the owner's go (question 1) | Section 5 |
 
+### Stage 3 as built
+
+`x86-full-nvme-laptop-use`, `-write-cut`, `-copy-cut` and `-remove-cut` in `scripts/test-matrix.py`. The drive is a sparse
+file of the laptop's size with its partitions; the Nacre partition is all 20 GiB of it, and the gate of the kernel is
+that. The other partitions, both tables among them, are made with made-up identifiers and names, and the serial is the
+test drive's. The pool is made on the host by `scripts/old-pool/main.rs` against the file system of build be7c76c, the
+build whose test stick wrote to the partition first, with the options its file service formatted with. After every boot
+every block outside the Nacre partition is compared with what it was before the first; `-use` ends by changing four such
+blocks itself and requiring the comparison to name them.
+
+A power cut is QEMU killed, at once after the command is entered or after a chosen number of the drive's writes and
+flushes, each write slowed to a tenth of a second, and once after the command has said it is done. The host then checks
+the pool, and the file must be the old one or the new one, and the new one if the command had said so.
+
+What this does not show:
+
+- **A cache that loses what was not flushed.** What QEMU has taken stays in the file when it is killed. The order of
+  writes and flushes is what is tested, not a drive's cache.
+- **Every block of the 930 GiB.** The ends of each partition, the reserved partition and places across `C:` hold a
+  pattern; the rest are holes. A write there of anything but zeros is seen, a write of zeros into a hole is not.
+- **`off`**, which the shell does not have yet: `-use` ends with the machine killed.
+
+**Left by a cut `copy`.** The file that was on its way can stay, as `.incoming-<name>`, and `files` shows it. The next
+`copy` to that name removes it.
+
 ## 5. The run on the laptop
 
 1. Windows: shut down fully (not sleep or hibernate), with a backup of what matters and the BitLocker recovery key at

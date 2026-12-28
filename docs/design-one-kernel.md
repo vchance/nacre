@@ -819,6 +819,7 @@ beside the shell are as before.
 | `x86-full-nvme-off` | `nvme=off`, after a byte order mark and in capitals, with a blank partition of the pool type: never claimed, unchanged |
 | `x86-full-nvme-built-in` | `nvme=off` compiled in and an options file without it: the same |
 | `x86-full-nvme-typo` | `nmve=off`: the drive is used, and the shell says the word was not understood |
+| `x86-full-nvme-laptop-*` | A drive laid out as the laptop's, at its size (`docs/design-laptop-write.md` stage 3) |
 
 In the boots with no files, `files` and `write` say so, `ping` answers and
 `stick` lists the stick.
