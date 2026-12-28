@@ -271,6 +271,7 @@ impl Task {
                 delete(through)
             }
             CHURN => {
+                user::spawn::quiet();
                 let budget = split(BUDGET, LEAF_PAGES)?;
                 let leaf = Program {
                     name: "leaf",
@@ -282,6 +283,7 @@ impl Task {
                         rights: ALL,
                         badge: 0,
                     }],
+                    starts_programs: false,
                 };
                 let started =
                     spawn_then(&leaf, budget, &mut |_| {}).map_err(|_| Error::Refused)?;
@@ -456,6 +458,8 @@ impl Parent {
             image: self.image,
             argument: what as u64,
             capabilities: &capabilities,
+            // The workers of the churn case start their leaves.
+            starts_programs: what & 0xf == WORKER && what >> 4 & 0xf == CHURN,
         };
         let mut ceiling = Ok(());
         let started = spawn_then(&program, budget, &mut |child| {

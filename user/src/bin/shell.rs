@@ -290,6 +290,7 @@ impl Jobs {
             image,
             argument: 0,
             capabilities: &capabilities,
+            starts_programs: false,
         };
         // Typed before the program had the console: not for it to act on. The
         // reset forgets an interrupt key the console kept for the next read.

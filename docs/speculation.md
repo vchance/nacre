@@ -152,7 +152,7 @@ note it touches. **None of the users is built.**
 
 | Use | State |
 |---|---|
-| Address-space randomisation of programs | Not built. The loader is `user::spawn`; it would draw from the spawner's entropy capability. It hinders an attacker who must guess addresses; it is no speculation barrier |
+| Address-space randomisation of programs | Built for image, stack and heap (`docs/design-aslr.md`, "As built"); mapping windows are still fixed. It hinders an attacker who must guess addresses; it is no speculation barrier |
 | Randomisation of the kernel's own addresses | Not built. Less to gain with no kernel map of RAM |
 | Pointer-authentication keys (Arm) | Not built: the kernel does not enable pointer authentication (section 4.3). The five keys of each domain would come from the generator, and must not be made while it is unseeded |
 | Stack canaries, hash seeds | Not built; programs can draw their own |

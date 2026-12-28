@@ -33,6 +33,8 @@ const READY: u64 = 2;
 const RANGES: u64 = 3;
 /// The buffer the device writes and reads, `MAX_PAGES` pages.
 const BUFFER_AT: usize = 0x4000_b000_0000;
+/// Where its windows are, one after another.
+const WINDOWS_AT: usize = 0x4000_e000_0000;
 /// The most pages one client's buffer, and so one transfer, may be.
 const MAX_PAGES: u64 = nacre_blk::SESSION_PAGES;
 /// From one partition's buffer to the next.
@@ -246,7 +248,7 @@ fn open_client(
     if let Some(old) = session.take() {
         let _ = delete(old.slot);
     }
-    let at = 0x4000_e000_0000 + index * WINDOW_STRIDE;
+    let at = WINDOWS_AT + index * WINDOW_STRIDE;
     // SAFETY: after this partition's window nothing is mapped but the rest of
     // this object, if it has one.
     if map(slot, at).is_err() || unsafe { guarded::reaches_past(at, WINDOW) } {

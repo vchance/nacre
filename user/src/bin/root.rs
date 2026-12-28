@@ -150,7 +150,17 @@ fn start_on_kept(
     stack_pages: u64,
     ready: &mut dyn FnMut(u64),
 ) -> Option<(u64, u64)> {
-    start_image_kept(boot.image(name), name, argument, capabilities, pages, stack_pages, ready)
+    start_image_kept(boot.image(name), name, argument, capabilities, pages, stack_pages, false, ready)
+}
+
+/// [`start_on`], on a deep stack, for a program that starts programs itself
+/// and so is handed a seed to place them with.
+fn start_parent(boot: &Boot, name: &str, argument: u64, capabilities: &[Give], pages: usize) -> Option<u64> {
+    let image = boot.image(name);
+    let (child, budget) =
+        start_image_kept(image, name, argument, capabilities, pages, DEEP_STACK_PAGES, true, &mut |_| {})?;
+    let _ = delete(budget);
+    Some(child)
 }
 
 /// As [`start_on_kept`], for a program whose image has another name.
@@ -161,6 +171,7 @@ fn start_image_kept(
     capabilities: &[Give],
     pages: usize,
     stack_pages: u64,
+    starts_programs: bool,
     ready: &mut dyn FnMut(u64),
 ) -> Option<(u64, u64)> {
     let budget = match split(BUDGET, pages) {
@@ -177,6 +188,7 @@ fn start_image_kept(
         image,
         argument,
         capabilities: &gives[..capabilities.len() + 1],
+        starts_programs,
     };
     match spawn_with(&program, budget, stack_pages, ready) {
         Ok(spawned) => {
@@ -311,6 +323,7 @@ fn stubborn(boot: &Boot) -> Result<(), &'static str> {
         image: boot.image("stubborn"),
         argument: 0,
         capabilities: &capabilities,
+        starts_programs: false,
     };
     let spawned = spawn_then(&program, budget, &mut |_| {}).map_err(|_| "could not start it")?;
     let got = receive(report, answer, 0, clock() + PATIENCE);
@@ -371,6 +384,7 @@ fn large(boot: &Boot) -> Result<(), &'static str> {
         image: boot.image("large"),
         argument: pages as u64,
         capabilities: &capabilities,
+        starts_programs: false,
     };
     let spawned = spawn_then(&program, budget, &mut |_| {}).map_err(|_| "could not start it")?;
     // What starting it cost root itself: the page tables of the window it
@@ -439,19 +453,22 @@ const SEED_AT: usize = 0x4000_a000_0000;
 
 /// Takes the boot seed (docs/entropy-and-time.md): 32 bytes from the kernel's
 /// generator and their quality, in a page of this program's alone, which it
-/// then gives up. A root task that randomised anything of its own would key
-/// that with these bytes; this one only says what it was given.
+/// then gives up. The addresses of the programs it starts come from a hash of
+/// them (`user/src/aslr.rs`).
 fn boot_seed() -> Result<(), &'static str> {
     user::map(SEED_SLOT as u64, SEED_AT).map_err(|_| "could not map the boot seed")?;
     // SAFETY: the page was just mapped, read only, and nothing writes it.
     let words = unsafe { core::slice::from_raw_parts(SEED_AT as *const u64, abi::boot::SEED_WORDS) };
-    let (seed, quality) = (&words[..4], user::entropy::Quality(words[4]));
+    let mut seed = [words[0], words[1], words[2], words[3]];
+    let quality = user::entropy::Quality(words[4]);
     let distinct = seed.iter().all(|&w| w != 0) && (1..4).all(|i| seed[i] != seed[0]);
     // The mapping goes with the capability, and the page with both.
     delete(SEED_SLOT as u64).map_err(|_| "could not delete the boot seed")?;
     if !distinct {
         return Err("the boot seed is not random bytes");
     }
+    user::aslr::root(&seed, quality.seeded());
+    user::aslr::wipe(&mut seed);
     if quality.seeded() {
         println!("root: boot seed of 32 bytes, from a seeded generator");
     } else {
@@ -630,6 +647,7 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
         image: boot.image("lazy"),
         argument: RUN_CODE,
         capabilities: &[give(budget, abi::BUDGET_SLOT as u64, SPEND, 0)],
+        starts_programs: false,
     };
     let mut ready = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
@@ -733,6 +751,7 @@ fn scale(boot: &Boot) -> Result<(), &'static str> {
         // Its case field asks for the measurement cases.
         argument: (bytes.len() << 24 | usize::from(!boot.image("bench").is_empty()) << 4) as u64,
         capabilities: &capabilities,
+        starts_programs: true,
     };
     let mut ceiling = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
@@ -914,7 +933,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>) -> Result<u6
         count += 1;
     }
     // Its commands on files and the network go deeper than most programs do.
-    let shell = start_on(boot, "shell", argument, &capabilities[..count], SHELL_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    let shell = start_parent(boot, "shell", argument, &capabilities[..count], SHELL_PAGES)
         .ok_or("no shell")?;
     for held in [Some(terminal.console), terminal.network, terminal.stick].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
@@ -1060,7 +1079,7 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<Option<u64>
     }
     // The root task's program is in the image named for the network's supervisor.
     let program = boot.image("netroot");
-    let started = start_image_kept(program, "usbroot", argument, &gives[..count], USBROOT_PAGES, DEEP_STACK_PAGES, &mut |_| {});
+    let started = start_image_kept(program, "usbroot", argument, &gives[..count], USBROOT_PAGES, DEEP_STACK_PAGES, true, &mut |_| {});
     for held in [function, memory, endpoint] {
         delete(held).map_err(|_| "could not delete")?;
     }
@@ -1316,6 +1335,7 @@ fn start_kept_then(boot: &Boot, name: &str, image: &str, argument: u64, capabili
         image: boot.image(image),
         argument,
         capabilities: &gives[..capabilities.len() + 1],
+        starts_programs: false,
     };
     let spawned = spawn_then(&program, budget, ready).map_err(|_| "could not start it")?;
     let _ = delete(spawned.thread);
@@ -2099,7 +2119,7 @@ fn start_supervisor(
         gives[count] = give(slot, slot, READ, 0);
         count += 1;
     }
-    let child = start_on(boot, "netroot", argument, &gives[..count], NETROOT_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    let child = start_parent(boot, "netroot", argument, &gives[..count], NETROOT_PAGES)
         .ok_or("the network's supervisor did not start")?;
     let hello = Message::new(user::link::vnet::CONFIG, words);
     // This program could receive there too, so the end of the other does not end
