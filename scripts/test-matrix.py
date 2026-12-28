@@ -243,6 +243,9 @@ NVME_KERNELS = {
     # programs end the driver when asked (`x86-full-nvme*`).
     "fullnvme": ("full-nvme-write", NVME_GATE),
     "fullnvmecrash": ("full-nvme-crash", NVME_GATE),
+    # `full-nvme-write` whose driver leaves root's first `INFO` unanswered
+    # (`x86-full-nvme-mute`).
+    "fullnvmemute": ("full-nvme-mute-test", NVME_GATE),
     # `full-nvme-write` with `nvme=off` compiled in (`x86-full-nvme-built-in`).
     "fullnvmeoff": ("full-nvme-write", dict(NVME_GATE, NACRE_BOOT_OPTIONS="nvme=off")),
     # The test programs and three of the above where QEMU's root ports have
@@ -670,12 +673,17 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("portscrash", "fullcrash")):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
     # Only the test kernels built for it hold an NVMe driver that can write.
-    writers = ("nvme-write", "nvme-zero", "nvme-restart-test", "full-nvme-write", "full-nvme-crash")
+    writers = ("nvme-write", "nvme-zero", "nvme-restart-test", "full-nvme-write", "full-nvme-crash",
+               "full-nvme-mute-test")
     nvme = [mark for mark in ("driver build: write", "driver build: zero (") if mark.encode() in data]
     if nvme and not may_nvme and kernel not in (in_nvme_target(X86_KERNEL, k)
                                                 for k, (features, _) in NVME_KERNELS.items()
                                                 if set(features.split(",")) & set(writers)):
         raise SystemExit(f"{kernel} carries an NVMe driver that can write: {nvme}")
+    mute = in_nvme_target(X86_KERNEL, "fullnvmemute")
+    if (INFO_MUTE_MARK in data) != (kernel == mute):
+        raise SystemExit(f"{kernel}: the driver that leaves an INFO unanswered is there where it must not be, or not "
+                         "where it must")
     # And the USB programs' hooks only the test kernels that have them.
     usb_hooks = (in_nvme_target(X86_KERNEL, "fullcrash"), in_nvme_target(X86_KERNEL, "fullnvmecrash"),
                  in_nvme_target(X86_KERNEL, "portscrash"),
@@ -5699,6 +5707,18 @@ def write_pool_partition(disk, data):
         f.write(data.ljust(POOL_SECTORS * 512, b"\0"))
 
 
+def format_pool(disk):
+    """An empty pool in the data partition of `disk`, made on the host: the
+    kernel that writes an NVMe drive formats nothing."""
+    image = disk + ".pool"
+    if os.path.exists(image):
+        os.remove(image)
+    subprocess.run([NACRE_FS, "mkfs", image, str(POOL_SECTORS * 512 >> 20)], check=True, capture_output=True)
+    with open(image, "rb") as f:
+        write_pool_partition(disk, f.read())
+    os.remove(image)
+
+
 def host_check(disk, boot=None):
     """`nacre-fs check` on the pool partition of `disk`, on the host: an oracle
     that does not share the boot's way to the disk. With `boot`, the pool's
@@ -6090,6 +6110,8 @@ NO_WAIT_S = 5
 
 # What only the test build `full-crash` may hold.
 CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
+# Only `full-nvme-mute-test`'s disk driver says it (user/src/blockserve.rs).
+INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # What the USB programs say of their test hooks: only in the kernels
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
@@ -8902,7 +8924,13 @@ FULL_NVME_UNTOUCHED = {
                    (FULL_NVME_SAYS_READ_ONLY, "store: the disk has no partition of the Nacre pool type"), NO_FILES),
     "no-table": ("fullnvme", lambda: bytearray(34 << 20), NVME_SERIAL, ("nvme: WRITE GATE WITHDRAWN:",), NO_FILES),
     "nonzero": ("fullnvme", nonzero_pool_disk, NVME_SERIAL,
-                ("files: refusing the data partition: it holds data and no Nacre label",), NO_FILES),
+                ("files: refusing the data partition: it holds no pool, and it is not to be formatted this way",),
+                NO_FILES),
+    # The writing kernel formats nothing, a partition that is all zero neither.
+    "blank": ("fullnvme", virtio_gpt, NVME_SERIAL,
+              ("files: this kernel formats no disk",
+               "files: refusing the data partition: it holds no pool, and it is not to be formatted this way"),
+              NO_FILES),
     "outside": ("fullnvme", outside_window_disk, NVME_SERIAL, ("nvme: WRITE GATE WITHDRAWN:",), NO_FILES),
     "blank-ro": ("full", virtio_gpt, NVME_SERIAL,
                  (FULL_NVME_SAYS_READ_ONLY, "files: refusing the data partition: it takes no writes, and holds no pool"),
@@ -9086,12 +9114,15 @@ def run_full_nvme(machine, name, log, timeout):
             def script(b):
                 b.answered("write note on the virtio disk", "wrote")
                 b.answered("show note", "on the virtio disk")
-                shell_said(b, "files: on the virtio disk")
+                shell_said(b, "files: on the virtio disk\n")
                 full_nvme_works(b)
 
             for one in (kind, "full"):
                 with open(virtio, "wb") as f:
                     f.write(virtio_gpt())
+                # `full-nvme-write` formats no disk, the virtio disk neither.
+                if one == kind:
+                    format_pool(virtio)
                 before = bytes(virtio_gpt())
                 with open(disk, "wb") as f:
                     f.write(before)
@@ -9104,7 +9135,7 @@ def run_full_nvme(machine, name, log, timeout):
                     problems.append(f"the NVMe driver ran under {one}")
             os.remove(virtio)
         elif case in ("off", "built-in"):
-            # A blank pool in the window, which this kernel would format.
+            # A blank partition of the pool type in the window: not to be touched.
             before = bytes(virtio_gpt())
             with open(disk, "wb") as f:
                 f.write(before)
@@ -9125,9 +9156,30 @@ def run_full_nvme(machine, name, log, timeout):
                 problems.append("THE DRIVE CHANGED")
             problems += [f"saw '{word}'" for word in ("nvme: serial", "root: the disk is the NVMe drive", "root: the NVMe drive is claimed")
                          if word in texts[-1]]
+        elif case == "mute":
+            # Root's first INFO is not answered, the file service's is: only
+            # the range it is given keeps it from writing.
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            format_pool(disk)
+            before = image(disk)
+
+            def script(b):
+                b.until(r"driver: INFO-MUTE TEST: the root task's INFO is not answered$")
+                b.until(r"root: the driver takes no writes, or did not say: read-only for the rest of the boot$")
+                b.until(r"files: opened a pool .* sessions at most.*$")
+                shell_said(b, "files: on the NVMe drive, read-only")
+                b.answered("write note hello", "takes no writes")
+                b.answered("copy SMALL.TXT small", "takes no writes")
+                full_nvme_works(b)
+
+            boot(case, kind, [nvme], script)
+            if image(disk) != before:
+                problems.append("THE DRIVE CHANGED")
         elif case == "typo":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
+            format_pool(disk)
 
             def script(b):
                 shell_said(b, "note: NACRE.CFG has words not understood; the NVMe drive is NOT off")
@@ -9137,14 +9189,15 @@ def run_full_nvme(machine, name, log, timeout):
         elif case == "serve":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
+            format_pool(disk)
             before = outside(disk)
             web_data = pattern_bytes(1 << 20, 7)
             web = Web({"/one": b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(web_data) + web_data})
             big = copy_files()["BIG.BIN"]
             try:
                 def first(b):
-                    b.until(r"files: formatted a blank partition.*$")
-                    shell_said(b, "files: on the NVMe drive\n")
+                    b.until(r"files: opened a pool .* sessions at most.*$")
+                    shell_said(b, "files: on the NVMe drive; files on it can be written")
                     # What `x86-full-nvme-off` must not see is seen here.
                     b.until(r"root: the NVMe drive is claimed$")
                     if not nacres_queue(b.monitor):
@@ -9188,10 +9241,35 @@ def run_full_nvme(machine, name, log, timeout):
             boot("read-only", "full", [nvme], read)
             if image(disk) != before:
                 problems.append("THE DRIVE CHANGED under the kernel that cannot write")
+            # The kernel that can write, once the Nacre partition is one pool
+            # block longer than its window, in both tables: the driver
+            # withdraws the gate, the pool is still there to be read, and the
+            # shell says what is so, not what the build is.
+            with open(disk, "rb") as f:
+                longer = bytearray(f.read())
+            write_gpt(longer, (
+                (ESP_TYPE, bytes([0x22]) * 16, 34, 161, 0, "efi"),
+                (NACRE_TYPE, bytes([0x23]) * 16, POOL_FIRST, POOL_FIRST + POOL_SECTORS + 7, 0, "data"),
+            ))
+            with open(disk, "wb") as f:
+                f.write(longer)
+            before = image(disk)
+
+            def withdrawn(b):
+                b.until(r"nvme: WRITE GATE WITHDRAWN: the Nacre partition is not the window.*$")
+                shell_said(b, "files: on the NVMe drive, read-only")
+                b.answered("show keep.bin", "keep me")
+                b.answered("write keep.bin changed", "takes no writes")
+                full_nvme_works(b)
+
+            boot("withdrawn", kind, [nvme], withdrawn)
+            if image(disk) != before:
+                problems.append("THE DRIVE CHANGED with the gate withdrawn")
         else:
             assert case == "kill"
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
+            format_pool(disk)
             before = outside(disk)
             wanted = {"keep.bin": b"keep me\n"}
 
@@ -9584,13 +9662,14 @@ def check_full_nvme(text):
 def full_nvme_machines():
     notes = {
         "serve": "an NVMe drive: a pool made, files written, copied and fetched, there after a reboot; then read by "
-                 "`full`, which cannot write it",
+                 "`full`, which cannot write it, and by the writing kernel with its gate withdrawn",
         "kill": "the NVMe driver ended in the middle of copies, and restarted",
         "both": "a virtio disk and an NVMe drive: the virtio disk is used",
         "foreign": "a Windows-like drive with no pool: not a byte changed",
         "foreign-ro": "the same under the kernel that cannot write",
         "no-table": "a drive with no partition table",
         "nonzero": "a partition of the pool type that is not blank",
+        "blank": "a blank partition of the pool type under the writing kernel, which formats nothing",
         "outside": "a blank partition of the pool type outside the gate's window",
         "blank-ro": "a blank partition of the pool type under the kernel that cannot write",
         "serial": "a drive the gate does not name",
@@ -9598,8 +9677,11 @@ def full_nvme_machines():
         "off": "`nvme=off`, after a byte order mark and in capitals: a drive that is never claimed",
         "built-in": "`nvme=off` compiled in holds although the stick has an options file without it",
         "typo": "a mistyped option: the drive is used, and the shell says so",
+        "mute": "the root task's first INFO of the driver is not answered: the file service gets a range that takes no "
+                "writes",
     }
     kinds = {"serve": "fullnvme", "both": "fullnvme", "kill": "fullnvmecrash", "off": "fullnvme", "built-in": "fullnvmeoff", "typo": "fullnvme",
+             "mute": "fullnvmemute",
              **{case: row[0] for case, row in FULL_NVME_UNTOUCHED.items()}}
     return [full_nvme_machine(f"x86-full-nvme-{case}", kinds[case], case, note) for case, note in notes.items()]
 

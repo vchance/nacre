@@ -742,14 +742,21 @@ are on and whether they are read-only.
 a test that faults, nor with anything `full` does not build with.
 `full-nvme-crash` is its test kernel, whose driver ends at a marked block; its
 build refuses a serial that does not begin with `NACRE-QEMU-`.
-`scripts/laptop-stick.py` makes no stick of either: the owner has not approved
-one.
+On 2026-12-28 the owner approved a stick of `full-nvme-write` that writes the
+laptop's Nacre partition and nothing else (`docs/design-laptop-write.md`), made
+when the owner says so: `scripts/laptop-stick.py --full-write`
+(`docs/laptop-write-setup.md` 8). Its shell says `files: on the NVMe drive;
+files on it can be written`; with the gate withdrawn it says `read-only`, as
+`full` does; the file service may also write with no command typed (retention,
+every 60 s once the clock is confirmed). No stick is made of
+`full-nvme-crash`.
 
 **Formatting.** Nothing is initialised: no partition table is written, and no
 partition is made. One thing is formatted, as by `block` and by `full` on
 virtio-blk: a partition of the Nacre pool type whose every byte is zero, by
-`files`. On an NVMe drive that is the write build alone, and only where the
-partition is the window.
+`files`. On an NVMe drive none is: the write build (`full-nvme-write`, and
+`full-nvme-crash` with it) opens a pool that is there and formats nothing, on a
+virtio disk beside the drive neither.
 
 **When there are no files.** The shell, the network and USB work; `files` says
 `there is no file system`, and the log says why:
@@ -761,6 +768,7 @@ partition is the window.
 | No partition table, or one the gate cannot check | `nvme: WRITE GATE WITHDRAWN: ...`, `store: WRONG, the partition table was refused` |
 | A pool-type partition that holds other data | `files: refusing the data partition: it holds data and no Nacre label` |
 | A blank one, under `full` | `files: refusing the data partition: it takes no writes, and holds no pool` |
+| A blank one, under the write build | `files: this kernel formats no disk`, `files: refusing the data partition: it holds no pool, and it is not to be formatted this way` |
 | Not confined by the IOMMU | `root: there is an NVMe drive that is not confined by the IOMMU: it is not driven` |
 | None | `root: no file system; the shell starts without one` |
 
@@ -802,7 +810,7 @@ beside the shell are as before.
 
 | Boot | Does |
 |---|---|
-| `x86-full-nvme-serve` | A blank pool: formatted, written, `copy` from a stick, `fetch`; after a reboot the files are there; the host reads them. Then `full`, which cannot write: reads them, `write` and `copy` refused, the whole drive unchanged byte for byte |
+| `x86-full-nvme-serve` | A pool made on the host (the writing kernel formats none): written, `copy` from a stick, `fetch`; after a reboot the files are there; the host reads them. Then `full`, which cannot write: reads them, `write` and `copy` refused, the whole drive unchanged byte for byte. Then the writing kernel with the Nacre partition made one pool block longer than its window: it withdraws its gate, the shell says `read-only`, `write` is refused, the drive unchanged |
 | `x86-full-off` | On virtio-blk: `off` typed behind a copy, and after one given up with Ctrl-C; the files are there after a restart; a disk with no flush; no disk; a disk with no table. The copy given up fails the test if `off` makes no `SYNC`: its removal is then not on the disk |
 | `x86-full-off-nvme` | `full-nvme-write`: QEMU's drive is told once and is done with it, the files are there after a restart; a drive with no pool; then `full`, and `nvme=off`: the drive is not told and not changed |
 | `x86-full-off-kill` | The disk's driver ends as `off` is typed (restarted, then what is left is finished, and a change may be lost), as the files finish, before the shutdown and in it: nothing is started again, and it is not said to be safe. Root cannot answer: the shell says that nobody knows |
@@ -811,12 +819,14 @@ beside the shell are as before.
 | `x86-full-nvme-both` | A virtio-blk disk and an NVMe drive, under each build: the virtio disk used, the drive unchanged |
 | `x86-full-nvme-foreign`, `-foreign-ro` | A Windows-like drive with no pool, under each build: unchanged |
 | `x86-full-nvme-no-table` | A drive of zeros: unchanged |
-| `x86-full-nvme-nonzero` | A pool-type partition with one byte that is not zero: unchanged |
+| `x86-full-nvme-nonzero` | A pool-type partition with one byte that is not zero, under the writing kernel: unchanged |
 | `x86-full-nvme-outside` | A blank pool-type partition one block off the window: unchanged |
+| `x86-full-nvme-mute` | `full-nvme-mute-test`: the root task's first `INFO` of the driver is not answered, the file service's is: the shell says `read-only`, `write` and `copy` are refused, the drive unchanged |
+| `x86-full-nvme-blank` | A blank pool-type partition under the writing kernel, which formats nothing: unchanged |
 | `x86-full-nvme-blank-ro` | A blank pool-type partition under `full`: unchanged |
 | `x86-full-nvme-serial` | Another serial number: unchanged |
 | `x86-full-nvme-none` | No drive |
-| `x86-full-nvme-off` | `nvme=off`, after a byte order mark and in capitals, with a blank pool that the kernel would format: never claimed, unchanged |
+| `x86-full-nvme-off` | `nvme=off`, after a byte order mark and in capitals, with a blank partition of the pool type: never claimed, unchanged |
 | `x86-full-nvme-built-in` | `nvme=off` compiled in and an options file without it: the same |
 | `x86-full-nvme-typo` | `nmve=off`: the drive is used, and the shell says the word was not understood |
 

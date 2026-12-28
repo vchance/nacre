@@ -668,10 +668,16 @@ fn say_files(out: &mut impl Write, argument: u64) -> core::fmt::Result {
         return Ok(());
     }
     let note = argument >> NOTE_SHIFT & NOTE_MASK;
-    let read_only = if argument & READ_ONLY != 0 { ", read-only" } else { "" };
+    // Of the laptop's drive, or any NVMe drive, writing is said outright: it
+    // is not the drive's ordinary state in this kernel.
+    let access = match (argument & READ_ONLY != 0, argument & ON_NVME != 0) {
+        (true, _) => ", read-only",
+        (false, true) => "; files on it can be written",
+        (false, false) => "",
+    };
     let disk = if argument & ON_NVME != 0 { "the NVMe drive" } else { "the virtio disk" };
     if argument & WITH_FILES != 0 {
-        writeln!(out, "files: on {disk}{read_only}")?;
+        writeln!(out, "files: on {disk}{access}")?;
     } else if note == NOTE_OFF {
         writeln!(out, "files: none; nvme=off is set, so no NVMe drive is used")?;
     } else {
@@ -697,7 +703,9 @@ fn main(argument: usize) {
     };
     let console = jobs.console;
     let mut shell = Shell::new();
+    const BUILD: &str = env!("NACRE_BUILD_LINE");
     let mut said = writeln!(jobs, "nacre shell; type help")
+        .and_then(|()| if BUILD.is_empty() { Ok(()) } else { writeln!(jobs, "{}", core::hint::black_box(BUILD)) })
         .and_then(|()| say_files(&mut jobs, argument as u64))
         .and_then(|()| shell.start(&mut jobs));
     loop {

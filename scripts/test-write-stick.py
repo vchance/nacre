@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests of what `scripts/laptop-stick.py --nvme-write` and `--nvme-zero` decide
-without building anything: which report they will make a stick from, which
+"""Tests of what `scripts/laptop-stick.py --nvme-write`, `--nvme-zero` and
+`--full-write` decide without building anything: which report they will make a stick from, which
 features and environment, and which kernel image they accept
 (docs/laptop-write-setup.md).
 
@@ -9,6 +9,7 @@ Usage: scripts/test-write-stick.py
 import tempfile
 import importlib.util
 import os
+import subprocess
 import sys
 import unittest
 
@@ -61,7 +62,7 @@ class Parse(unittest.TestCase):
     def test_the_laptops_report(self):
         window = stick.parse_report(report())
         self.assertEqual(window, dict(serial="S6XYNX0T123456A", nsid=1, block=512, first=1955739648,
-                                      count=41943040, blocks=BLOCKS, pearl=None))
+                                      count=41943040, blocks=BLOCKS, pearl=None, partition=4))
         self.assertEqual(stick.gate_text(window),
                          "nacre-gate: serial=S6XYNX0T123456A nsid=1 block=512 first=1955739648 count=41943040;")
 
@@ -284,6 +285,169 @@ class Build(unittest.TestCase):
         self.refused(self.image(False, stick.gate_text(self.window).encode()))
         self.refused(self.image(False, stick.gate_text(dict(self.window, count=1)).encode()))
         self.refused(b"nothing")
+
+
+class FullWrite(unittest.TestCase):
+    """`--full-write`: the everyday kernel that writes the drive."""
+
+    window = Build.window
+    matrix = stick.load_matrix()
+    revision = "abc1234"
+    built = b"built from revision abc1234;"
+
+    def image(self, *more, gate=None, marks=stick.FULL_MARKS, built=built, options=stick.NO_BUILT_IN):
+        return b"\0".join((b"junk", stick.WRITE_MARK + b" (a Write command exists in this build)",
+                           gate or stick.gate_text(self.window).encode(), built, options, *marks, *more))
+
+    def pool(self, **kind):
+        return report(extra=("pearl: formatted pool",), **kind)
+
+    def refused(self, image, reason, window=None):
+        with self.assertRaisesRegex(stick.Refused, reason):
+            stick.check_full_write_image(image, self.matrix, window or self.window, self.revision)
+
+    def refused_report(self, text, reason):
+        with self.assertRaisesRegex(stick.Refused, reason):
+            stick.full_window(text)
+
+    def test_the_right_report_and_image_pass(self):
+        window = stick.full_window(self.pool())
+        self.assertEqual((window["first"], window["count"], window["partition"]), (1955739648, 41943040, 4))
+        stick.check_full_write_image(self.image(), self.matrix, window, self.revision)
+
+    def test_a_report_that_is_not_good_or_not_of_one_partition(self):
+        two = PARTITIONS + ((NACRE, "Nacre pool", 2000408576, 2000408700),)
+        self.refused_report(self.pool(partitions=two), "shows 2 partitions of the Nacre type")
+        self.refused_report(self.pool(partitions=PARTITIONS[:3] + PARTITIONS[4:]), "shows 0 partitions")
+        self.refused_report(self.pool().replace("header CRC ok", "header CRC WRONG"), "CRCs are right")
+        self.refused_report(self.pool(drop=("gpt: entries CRC",)), "CRCs are right")
+
+    def test_a_partition_line_that_does_not_parse_is_refused(self):
+        # One stray space would hide a second Nacre partition, or one over the
+        # window.
+        second = (f"gpt: partition 6 type {NACRE} (Nacre pool), id 30303030-3030-3030-3030-303030303030, "
+                  "LBA 2000408576 to 2000408700, attributes 0x0000000000000000, name \"x\"")
+        for line in (second.replace("partition 6", "partition  6"), second.replace("gpt: ", "gpt:  "),
+                     second.replace(", LBA", ",  LBA"), second.replace("gpt: ", "gpt : "),
+                     second.replace("gpt: partition", "GPT: Partition"),
+                     "gpt: partition 6 type something else"):
+            self.refused_report(report(extra=("pearl: formatted pool", line)), "partition line that does not parse")
+
+    def test_a_partition_without_a_formatted_pool_is_refused(self):
+        for extra in ((), ("pearl: window is zero",), ("pearl: window holds unknown data",),
+                      ("pearl: window not checked",),
+                      ("pearl: formatted pool, but the label at one end is not valid",),
+                      ("pearl: formatted pool", "pearl: window is zero")):
+            self.refused_report(report(extra=extra), "not 'formatted pool'")
+
+    def test_an_image_of_another_report_or_a_wrong_number_is_refused(self):
+        for change in (dict(serial="S0ANOTHER000000"), dict(first=self.window["first"] + 1),
+                       dict(count=self.window["count"] - 1), dict(nsid=2), dict(block=4096)):
+            self.refused(self.image(gate=stick.gate_text(dict(self.window, **change)).encode()),
+                         "gate text .* is not in the image exactly once")
+        # The image is right for its own report, and not for another.
+        other = stick.full_window(self.pool(serial="S0ANOTHER000000"))
+        self.refused(self.image(), "gate text .* is not in the image exactly once", window=other)
+
+    def test_the_reading_build_and_the_nvme_write_test_build_are_refused(self):
+        self.refused(b"\0".join((b"junk", stick.READ_ONLY_MARK, b"nacre-gate: none;", *stick.FULL_MARKS)),
+                     "driver build line .* is not in the image exactly once")
+        self.refused(self.image(stick.READ_ONLY_MARK), "another build of the driver")
+        self.refused(self.image(stick.ZERO_MARK), "another build of the driver")
+        self.refused(self.image(marks=()), "not a `full` that says it writes")
+        for mark in stick.FULL_MARKS:
+            others = tuple(m for m in stick.FULL_MARKS if m != mark)
+            self.refused(self.image(marks=others), "not a `full` that says it writes and formats nothing")
+
+    def test_a_second_gate_however_spelled_is_refused(self):
+        for second in (stick.gate_text(self.window).encode(), b"nacre-gate: none;", b"nacre-gate:serial=x;",
+                       b"NACRE-GATE: none;", b"nacre-gate = none"):
+            self.refused(self.image(second), "gate text")
+
+    def test_an_image_of_another_revision_is_refused(self):
+        for built in (b"", b"built from revision abc1235;", b"built from revision abc1234",
+                      self.built + b"\0" + self.built, self.built + b"\0built from revision def5678;"):
+            self.refused(self.image(built=built), "does not say exactly once that it was")
+
+    def test_compiled_in_options_are_refused(self):
+        for options in (b"", b"nacre-built-in-options: set;", stick.NO_BUILT_IN + b"\0nacre-built-in-options: set;"):
+            self.refused(self.image(options=options), "no options, nvme=off among them")
+        self.refused(self.image(stick.NVME_OFF_OPTIONS.encode()), "nvme=off is compiled in")
+
+    def test_a_usb_writer_or_test_hooks_are_refused(self):
+        for mark in stick.never_in_full(self.matrix):
+            self.refused(self.image(mark), "the image holds")
+
+    def test_a_dirty_environment_does_not_reach_the_build(self):
+        dirty = {"RUSTFLAGS": "x", "CARGO_BUILD_RUSTFLAGS": "y", "CARGO_FEATURE_USB_WRITE": "1", "RUSTC_WRAPPER": "w",
+                 "NACRE_NVME_FIRST": "1", "NACRE_NVME_EXPECT_SERIAL": "x", "NACRE_BOOT_OPTIONS": "nvme=off",
+                 "NACRE_TEST_USB_STOP": "z", "NACRE_USB_SAVE_REV": "abc", "CARGO_HOME": "/h", "PATH": "/bin"}
+        self.assertEqual(stick.full_write_environment(dirty, self.window),
+                         {"CARGO_HOME": "/h", "PATH": "/bin", "NACRE_NVME_SERIAL": "S6XYNX0T123456A",
+                          "NACRE_NVME_NSID": "1", "NACRE_NVME_BLOCK": "512", "NACRE_NVME_FIRST": "1955739648",
+                          "NACRE_NVME_COUNT": "41943040"})
+
+    def test_nvme_off_is_not_taken_with_it(self):
+        for arguments in (["--full-write", "--nvme-off", "R", "HEAD"], ["--full-write", "R", "--nvme-off", "HEAD"]):
+            done = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "laptop-stick.py"), *arguments],
+                                  capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("--nvme-off is for --full", done.stderr)
+
+
+class Source(unittest.TestCase):
+    """The private copy a stick is built from is of the revision asked for."""
+
+    def repository(self, path, text):
+        os.makedirs(path)
+        with open(os.path.join(path, "Cargo.toml"), "w") as f:
+            f.write(text)
+        for arguments in (["init", "-q"], ["add", "Cargo.toml"],
+                          ["-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false",
+                           "commit", "-q", "-m", text]):
+            stick.git(*arguments, cwd=path)
+        return stick.git("rev-parse", "HEAD", cwd=path)
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = os.path.realpath(folder.name)
+        for name, value in (("ROOT", os.path.join(self.folder, "asked")), ("OUT", os.path.join(self.folder, "out"))):
+            self.addCleanup(setattr, stick, name, getattr(stick, name))
+            setattr(stick, name, value)
+        self.revision = self.repository(stick.ROOT, "asked")
+        other = os.path.join(self.folder, "other")
+        self.other = self.repository(other, "other")
+        saved = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+        os.environ.update(GIT_DIR=os.path.join(other, ".git"), GIT_WORK_TREE=other)
+
+    def test_the_callers_git_variables_are_not_followed(self):
+        source = stick.make_source(self.revision)
+        with open(os.path.join(source, "Cargo.toml")) as f:
+            self.assertEqual(f.read(), "asked")
+        self.assertEqual(stick.git_environment({"GIT_DIR": "a", "GIT_INDEX_FILE": "b", "PATH": "c"}), {"PATH": "c"})
+
+    def test_a_folder_without_its_own_manifest_or_of_another_commit_is_refused(self):
+        source = stick.make_source(self.revision)
+        with self.assertRaisesRegex(stick.Refused, "holds .*, not "):
+            stick.check_source(source, self.other)
+        for name, text in (("Cargo.toml", "changed"), ("added.rs", "added")):
+            with open(os.path.join(source, name), "w") as f:
+                f.write(text)
+            with self.assertRaisesRegex(stick.Refused, "is not as .* has it"):
+                stick.check_source(source, self.revision)
+            source = stick.make_source(self.revision)
+        os.remove(os.path.join(source, "Cargo.toml"))
+        with self.assertRaisesRegex(stick.Refused, "no Cargo.toml of its own"):
+            stick.check_source(source, self.revision)
+        # A folder inside another repository is not a copy of its own.
+        inside = os.path.join(stick.ROOT, "inside")
+        os.makedirs(inside)
+        with open(os.path.join(inside, "Cargo.toml"), "w") as f:
+            f.write("asked")
+        with self.assertRaisesRegex(stick.Refused, "not a checkout of its own"):
+            stick.check_source(inside, self.revision)
 
 
 if __name__ == "__main__":

@@ -1193,18 +1193,6 @@ fn virtio_blk_there() -> bool {
 /// other kernel.
 static SHELL_SAYS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the driver behind `driver_ep` says that its disk takes no writes.
-fn takes_no_writes(driver_ep: u64) -> bool {
-    use nacre_blk::info_flag::{READ_ONLY, WRITES_REFUSED};
-    let Ok(ask) = derive(driver_ep, SEND | GRANT, nacre_blk::CLIENT_BADGE) else {
-        return false;
-    };
-    let info = Message::new(nacre_blk::op::INFO, [0; 4]);
-    let answer = call(ask, &info, 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS));
-    let _ = delete(ask);
-    answer.is_ok_and(|a| a.label == nacre_blk::answer::OK && a.words[3] & (READ_ONLY | WRITES_REFUSED) != 0)
-}
-
 /// Where a kernel carries both disk drivers beside the shell (`full`), the one
 /// that is not to run is given up. virtio-blk's is kept where there is such a
 /// disk, whatever NVMe drive is beside it, and where there is no disk, so that
@@ -1659,11 +1647,10 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
         for held in [store, client_ep, data_cap] {
             delete(held).map_err(|_| "virtio-blk could not delete")?;
         }
-        if SHELL_SAYS.load(Relaxed) != 0 {
-            use user::link::shell::{ON_NVME, READ_ONLY};
-            let on = if nvme { ON_NVME } else { 0 };
-            let read_only = takes_no_writes(driver_ep) || nvme && !cfg!(feature = "nvme-write");
-            SHELL_SAYS.fetch_or(on | if read_only { READ_ONLY } else { 0 }, Relaxed);
+        // Whether it takes writes is the supervisor's to say: it knows what
+        // the file service's range carries.
+        if SHELL_SAYS.load(Relaxed) != 0 && nvme {
+            SHELL_SAYS.fetch_or(user::link::shell::ON_NVME, Relaxed);
         }
         // Nothing here hands the driver back: this program ends when the shell
         // does, which is never, and what a commit made durable stays so.

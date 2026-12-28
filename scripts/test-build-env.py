@@ -4,7 +4,9 @@ the image: what may write is decided by the kernel's features alone
 (kernel/build.rs), never by a variable of the caller's.
 
 Also builds `full-nvme-write` and sees `laptop-stick.py --full`'s check refuse
-it, so that the check is known to tell the two apart. Writes no device."""
+it, so that the check is known to tell the two apart; and, built in a dirty
+environment as `--full-write` builds it, sees that option's check pass it and
+refuse the reading `full` and the `nvme-write` test build. Writes no device."""
 
 import importlib.util
 import os
@@ -21,6 +23,10 @@ DIRTY = {f"CARGO_FEATURE_{name}": "1" for name in (
     "USB_REPORT_TEST", "RAMDISK_TEST")}
 GATE = dict(NACRE_NVME_SERIAL="NACRE-QEMU-0001", NACRE_NVME_NSID="1", NACRE_NVME_BLOCK="512",
             NACRE_NVME_FIRST="2048", NACRE_NVME_COUNT="65536")
+
+
+# Stands for the revision the stick is made from.
+REVISION = "abc1234"
 
 
 def load(name, file):
@@ -41,16 +47,31 @@ def build(feature, environment):
 def main():
     stick, matrix = load("stick", "laptop-stick.py"), load("matrix", "test-matrix.py")
     environment = dict(os.environ, **DIRTY, **GATE)
+    reading = build("full", environment)
     try:
-        stick.check_full_image(build("full", environment), matrix)
+        stick.check_full_image(reading, matrix)
     except stick.Refused as why:
         sys.exit(f"test-build-env: `full` built in a dirty environment: {why}")
+    window = dict(serial=GATE["NACRE_NVME_SERIAL"], nsid=1, block=512, first=2048, count=65536)
+    writing = build("full-nvme-write", dict(stick.full_write_environment(environment, window), NACRE_FULL_REV=REVISION))
     try:
-        stick.check_full_image(build("full-nvme-write", dict(os.environ, **GATE)), matrix)
-    except stick.Refused:
-        print("test-build-env: passed")
-        return
-    sys.exit("test-build-env: the check did not refuse `full-nvme-write`")
+        stick.check_full_write_image(writing, matrix, window, REVISION)
+    except stick.Refused as why:
+        sys.exit(f"test-build-env: `full-nvme-write` built as --full-write builds it: {why}")
+    for name, check in (("`--full` passed `full-nvme-write`", lambda: stick.check_full_image(writing, matrix)),
+                        ("`--full-write` passed the reading `full`",
+                         lambda: stick.check_full_write_image(reading, matrix, window, REVISION)),
+                        ("`--full-write` passed it as another revision",
+                         lambda: stick.check_full_write_image(writing, matrix, window, "def5678")),
+                        ("`--full-write` passed the `nvme-write` test build", lambda: stick.check_full_write_image(
+                            build("nvme-write", stick.full_write_environment(os.environ, window)), matrix, window,
+                            REVISION))):
+        try:
+            check()
+        except stick.Refused:
+            continue
+        sys.exit(f"test-build-env: {name}")
+    print("test-build-env: passed")
 
 
 if __name__ == "__main__":
