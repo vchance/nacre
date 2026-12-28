@@ -46,6 +46,9 @@ def report(partitions=PARTITIONS, serial="S6XYNX0T123456A", blocks=BLOCKS, block
     # What the report stick prints after the first blocks.
     hashes = [f"sha256 of backup GPT, LBA {blocks - 33} to {blocks - 1} (33 blocks, 16896 bytes): " + "0" * 64]
     for n, (kind, name, first, last) in enumerate(partitions, 1):
+        if what := stick.WHOLE_TYPES.get(kind):
+            hashes.append(f"sha256 of {what} (partition {n}), LBA {first} to {last} "
+                          f"({last - first + 1} blocks, {(last - first + 1) * 512} bytes): " + "4" * 64)
         if kind == NACRE:
             hashes += [f"sha256 of blocks before the Nacre partition (partition {n}), LBA {first - 64} to {first - 1} "
                        f"(64 blocks, 32768 bytes): " + "1" * 64,
@@ -142,6 +145,12 @@ class OldReport(unittest.TestCase):
             self.assertIn("built from this branch", str(caught.exception))
             self.assertIn("lacks the hash lines", str(caught.exception))
 
+    def test_an_older_report_without_the_system_partitions_parses_and_is_named(self):
+        self.assertEqual(stick.unhashed(report()), [])
+        older = report(drop=("sha256 of EFI system", "sha256 of reserved"))
+        self.assertEqual(stick.parse_report(older), stick.parse_report(report()))
+        self.assertEqual(stick.unhashed(older), ["EFI system partition (partition 1)", "reserved partition (partition 2)"])
+
     def test_a_recovery_partition_too_large_to_read_is_said_so(self):
         text = report().replace("sha256 of recovery partition", "not read, larger than 8 GiB: recovery partition")
         stick.parse_report(text)
@@ -173,6 +182,12 @@ class Build(unittest.TestCase):
         self.assertEqual(stick.read_only_environment(dirty), {"CARGO_HOME": "/h", "PATH": "/bin"})
         self.assertEqual(stick.read_only_environment(dirty, keep=("NACRE_USB_REPORT_REV",))["NACRE_USB_REPORT_REV"],
                          "abc")
+
+    def test_a_write_stick_with_the_muting_driver_is_refused(self):
+        self.assertEqual(stick.INFO_MUTE_MARK, stick.load_matrix().INFO_MUTE_MARK)
+        stick.check_write_image(self.image(), self.window, zero=False)
+        with self.assertRaisesRegex(stick.Refused, "a test's driver"):
+            stick.check_write_image(self.image(False, stick.INFO_MUTE_MARK), self.window, zero=False)
 
     def test_a_full_that_can_write_is_refused(self):
         matrix = stick.load_matrix()

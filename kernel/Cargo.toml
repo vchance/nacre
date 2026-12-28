@@ -53,8 +53,9 @@ full-nvme-write = ["full"]
 # blocks and have the other hooks of the USB crash test. Its build refuses a
 # serial that is not QEMU's test drive's: never a stick for a real drive.
 full-nvme-crash = ["full-nvme-write"]
-# Test only: `full-nvme-write` whose disk driver leaves the root task's first
-# `INFO` unanswered (`x86-full-nvme-mute`). For QEMU's test drive alone.
+# Test only: `full-nvme-write` whose disk driver answers the root task's first
+# `INFO` with `INVALID` (`x86-full-nvme-mute`); a time-out is not tested. For
+# QEMU's test drive alone.
 full-nvme-mute-test = ["full-nvme-write"]
 # Test only (docs/design-net-supervisor.md section 7): `full` whose `net` and
 # `vnet` fault when a reserved name is looked up and whose USB programs fault

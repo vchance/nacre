@@ -86,10 +86,11 @@ pub fn chunk_range(at: u64, end: u64, block_bytes: u32, buffer_bytes: u64, max_t
 pub const NEIGHBOUR: u64 = 64;
 /// Blocks of the backup GPT hashed: its entry array and its header.
 pub const BACKUP_BLOCKS: u64 = 33;
-/// The largest recovery partition read whole, in bytes.
-pub const RECOVERY_MOST: u64 = 8 << 30;
+/// The largest partition read whole, in bytes: a recovery partition, the EFI
+/// system partition or the reserved partition.
+pub const WHOLE_MOST: u64 = 8 << 30;
 /// The most ranges a plan holds.
-pub const MOST_RANGES: usize = 12;
+pub const MOST_RANGES: usize = 16;
 
 /// What a range of the drive is, for the report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +103,10 @@ pub enum Kind {
     After,
     /// A Windows recovery partition, whole.
     Recovery,
+    /// An EFI system partition, whole.
+    System,
+    /// A Microsoft reserved partition, whole.
+    Reserved,
 }
 
 impl Kind {
@@ -112,6 +117,8 @@ impl Kind {
             Kind::Before => "blocks before the Nacre partition",
             Kind::After => "blocks after the Nacre partition",
             Kind::Recovery => "recovery partition",
+            Kind::System => "EFI system partition",
+            Kind::Reserved => "reserved partition",
         }
     }
 }
@@ -127,8 +134,8 @@ pub struct Range {
     pub first: u64,
     /// How many blocks.
     pub count: u64,
-    /// Whether it is read: a recovery partition over [`RECOVERY_MOST`] is
-    /// named and not read.
+    /// Whether it is read: a partition over [`WHOLE_MOST`] is named and not
+    /// read.
     pub read: bool,
 }
 
@@ -259,11 +266,14 @@ impl Plan {
 
 const NACRE_POOL: [u8; 16] = guid_of(0x48b6bc8e, 0x8ee2, 0x4916, [0x8b, 0x74, 0xdc, 0xfd, 0x94, 0x4a, 0xab, 0xca]);
 const WINDOWS_RECOVERY: [u8; 16] = guid_of(0xde94bba4, 0x06d1, 0x4d40, [0xa1, 0x6a, 0xbf, 0xd5, 0x01, 0x79, 0xd6, 0xac]);
+const EFI_SYSTEM: [u8; 16] = guid_of(0xc12a7328, 0xf81f, 0x11d2, [0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b]);
+const MS_RESERVED: [u8; 16] = guid_of(0xe3c9e316, 0x0b5c, 0x4db8, [0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15, 0xae]);
 
 /// What to read besides LBA 0 to 33, from those blocks (`head`): the backup
 /// GPT (the last [`BACKUP_BLOCKS`] blocks), [`NEIGHBOUR`] blocks on each side of
-/// every Nacre-type partition and every Windows recovery partition whole. The
-/// partitions are taken from the primary table only if its header and entry
+/// every Nacre-type partition, and whole every Windows recovery partition, EFI
+/// system partition and Microsoft reserved partition: what Windows needs to
+/// start. The partitions are taken from the primary table only if its header and entry
 /// array CRCs are right; otherwise only the backup GPT is planned. Reads
 /// only, and only what this names.
 pub fn plan(head: &[u8], block_bytes: u32, disk_blocks: u64) -> Plan {
@@ -314,10 +324,13 @@ pub fn plan(head: &[u8], block_bytes: u32, disk_blocks: u64) -> Plan {
             plan.push(Range { kind: Kind::Before, partition, first: first - before, count: before, read: before != 0 });
             let after = (disk_blocks - 1 - last).min(NEIGHBOUR);
             plan.push(Range { kind: Kind::After, partition, first: last + 1, count: after, read: after != 0 });
-        } else if entry[..16] == WINDOWS_RECOVERY {
+        } else if let Some(kind) = [(WINDOWS_RECOVERY, Kind::Recovery), (EFI_SYSTEM, Kind::System), (MS_RESERVED, Kind::Reserved)]
+            .into_iter()
+            .find_map(|(guid, kind)| (entry[..16] == guid).then_some(kind))
+        {
             let blocks = last - first + 1;
-            let read = u128::from(blocks) * u128::from(block_bytes) <= u128::from(RECOVERY_MOST);
-            plan.push(Range { kind: Kind::Recovery, partition, first, count: blocks, read });
+            let read = u128::from(blocks) * u128::from(block_bytes) <= u128::from(WHOLE_MOST);
+            plan.push(Range { kind, partition, first, count: blocks, read });
         }
     }
     plan
@@ -647,8 +660,8 @@ impl fmt::Display for Guid<'_> {
 /// What a partition type GUID is known as.
 fn kind(guid: &[u8]) -> &'static str {
     const KNOWN: [(&str, [u8; 16]); 9] = [
-        ("EFI system partition", guid_of(0xc12a7328, 0xf81f, 0x11d2, [0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b])),
-        ("Microsoft reserved", guid_of(0xe3c9e316, 0x0b5c, 0x4db8, [0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15, 0xae])),
+        ("EFI system partition", EFI_SYSTEM),
+        ("Microsoft reserved", MS_RESERVED),
         ("Windows basic data", guid_of(0xebd0a0a2, 0xb9e5, 0x4433, [0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7])),
         ("Windows recovery", guid_of(0xde94bba4, 0x06d1, 0x4d40, [0xa1, 0x6a, 0xbf, 0xd5, 0x01, 0x79, 0xd6, 0xac])),
         ("Windows storage spaces", guid_of(0xe75caf8f, 0xf680, 0x4cee, [0xaf, 0xa3, 0xb0, 0x01, 0xe5, 0x6e, 0xfc, 0x2d])),
@@ -1010,7 +1023,7 @@ mod tests {
 
     #[test]
     fn a_recovery_partition_over_the_limit_is_named_and_not_read() {
-        let blocks = RECOVERY_MOST / 512;
+        let blocks = WHOLE_MOST / 512;
         let d = disk_with(&[(WINDOWS_RECOVERY, 4096, 4096 + blocks)]);
         let p = plan(&d, 512, 1 << 40);
         let recovery = p.ranges().iter().find(|r| r.kind == Kind::Recovery).unwrap();
@@ -1018,6 +1031,23 @@ mod tests {
         assert_eq!(p.blocks(), 33);
         let d = disk_with(&[(WINDOWS_RECOVERY, 4096, 4095 + blocks)]);
         assert!(plan(&d, 512, 1 << 40).ranges().iter().any(|r| r.kind == Kind::Recovery && r.read));
+    }
+
+    #[test]
+    fn the_efi_system_and_reserved_partitions_are_hashed_whole() {
+        let blocks = WHOLE_MOST / 512;
+        let d = disk_with(&[(EFI_SYSTEM, 2048, 4095), (MS_RESERVED, 4096, 4127)]);
+        let p = plan(&d, 512, 100_000);
+        let found: Vec<_> = p.ranges().iter().map(|r| (r.kind.name(), r.partition, r.first, r.count, r.read)).collect();
+        assert_eq!(
+            found[1..],
+            [("EFI system partition", 1, 2048, 2048, true), ("reserved partition", 2, 4096, 32, true)]
+        );
+        assert_eq!(p.blocks(), 33 + 2048 + 32);
+        // Over the limit: named, not read.
+        let d = disk_with(&[(EFI_SYSTEM, 4096, 4096 + blocks), (MS_RESERVED, 4096, 4096 + blocks)]);
+        let p = plan(&d, 512, 1 << 40);
+        assert_eq!((p.blocks(), p.ranges().iter().filter(|r| !r.read).count()), (33, 2));
     }
 
     #[test]

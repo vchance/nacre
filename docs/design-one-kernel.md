@@ -821,7 +821,7 @@ beside the shell are as before.
 | `x86-full-nvme-no-table` | A drive of zeros: unchanged |
 | `x86-full-nvme-nonzero` | A pool-type partition with one byte that is not zero, under the writing kernel: unchanged |
 | `x86-full-nvme-outside` | A blank pool-type partition one block off the window: unchanged |
-| `x86-full-nvme-mute` | `full-nvme-mute-test`: the root task's first `INFO` of the driver is not answered, the file service's is: the shell says `read-only`, `write` and `copy` are refused, `off` says that it is safe, the drive unchanged |
+| `x86-full-nvme-mute` | `full-nvme-mute-test`: the root task's first `INFO` of the driver is answered `INVALID`, which counts as no answer (a time-out is not tested), the file service's is answered: the shell says `read-only`, `write` and `copy` are refused, `off` says that it is safe, the drive unchanged. What refuses them is the range the file service presents with each write: the driver lets a session write without presenting one, inside the gate's window (the test programs of the RAM disk and of `usbdisk` do) |
 | `x86-full-nvme-blank` | A blank pool-type partition under the writing kernel, which formats nothing: unchanged |
 | `x86-full-nvme-blank-ro` | A blank pool-type partition under `full`: unchanged |
 | `x86-full-nvme-serial` | Another serial number: unchanged |
@@ -829,6 +829,7 @@ beside the shell are as before.
 | `x86-full-nvme-off` | `nvme=off`, after a byte order mark and in capitals, with a blank partition of the pool type: never claimed, unchanged |
 | `x86-full-nvme-built-in` | `nvme=off` compiled in and an options file without it: the same |
 | `x86-full-nvme-typo` | `nmve=off`: the drive is used, and the shell says the word was not understood |
+| `x86-full-nvme-laptop-*` | A drive laid out as the laptop's, at its size (`docs/design-laptop-write.md` stage 3) |
 
 In the boots with no files, `files` and `write` say so, `ping` answers and
 `stick` lists the stick.

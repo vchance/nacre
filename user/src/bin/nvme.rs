@@ -851,7 +851,7 @@ fn read_only_report() {
     );
     // The kernel keeps 240 bytes of a line.
     println!(
-        "nvr: reads: the first and last {} KiB of it, a recovery partition whole, and the first {} MiB of the Nacre partition \
+        "nvr: reads: the first and last {} KiB of it, the recovery, EFI system and reserved partitions whole, and the first {} MiB of the Nacre partition \
          again and again to time reads; no Flush, no Write, no other LBA",
         report::SAMPLE_BYTES >> 10,
         report::PROBE_SHAPES[0].most >> 20,
@@ -981,7 +981,8 @@ fn steps_on(machine: &mut Machine, function: u64) -> Result<(), &'static str> {
         report::Hex(&hash.finish())
     );
     // What else is read, named by what those blocks said: the backup GPT, the
-    // blocks on both sides of a Nacre partition, a recovery partition whole.
+    // blocks on both sides of a Nacre partition, and whole the recovery, EFI
+    // system and reserved partitions.
     // Reads only, each counted against the cap the plan raises.
     let plan = plan.unwrap_or_else(|| report::plan(&[], drive.block_bytes, drive.blocks));
     budget = budget.allowing(plan.blocks() + plan.pool.map_or(0, |p| p.blocks(drive.block_bytes) + report::probe_blocks(&p, drive.block_bytes)));
@@ -996,7 +997,7 @@ fn steps_on(machine: &mut Machine, function: u64) -> Result<(), &'static str> {
             }
         };
         if !range.read {
-            place(&mut |a| println!("nvr: not read, larger than {} GiB: {a}", report::RECOVERY_MOST >> 30));
+            place(&mut |a| println!("nvr: not read, larger than {} GiB: {a}", report::WHOLE_MOST >> 30));
             continue;
         }
         let (mut at, mut hash) = (range.first, Sha256::new());

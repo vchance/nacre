@@ -492,7 +492,8 @@ def nvme_report(work, image, args):
     print(f"on the stick: {name}, {len(content)} bytes\n{text}")
     before = machine.before
     # The ranges read after LBA 0 to 33: the backup GPT, 64 blocks each side of
-    # the Nacre partition, the recovery partition whole (Windows-like disk:
+    # the Nacre partition, and the EFI system, reserved and recovery partitions
+    # whole (Windows-like disk:
     # the Nacre partition is blocks 2048 up to the recovery partition, which is
     # 2048 blocks and then 4096 blocks of room).
     disk_blocks = len(before) // 512
@@ -500,6 +501,8 @@ def nvme_report(work, image, args):
     ranges = []
     for what, first, count in (
             ("backup GPT", disk_blocks - 33, 33),
+            ("EFI system partition (partition 1)", 34, 128),
+            ("reserved partition (partition 2)", 162, 32),
             ("blocks before the Nacre partition (partition 4)", 2048 - 64, 64),
             ("blocks after the Nacre partition (partition 4)", recovery, 64),
             ("recovery partition (partition 5)", recovery, 2048)):
@@ -530,7 +533,7 @@ def nvme_report(work, image, args):
     for shape in ("64 KiB in order", "64 KiB scattered", "4 KiB in order", "4 KiB scattered"):
         if not re.search(rf"depth probe: {shape}: (\d+ \(\d+\), ){{5}}\d+ \(\d+\); \d+ reads a pass, \d+ all zero, passes agree", text):
             problems.append(f"no depth probe line for {shape}")
-    total = 34 + 33 + 64 + 64 + 2048 + 256 + probe
+    total = 34 + 33 + 128 + 32 + 64 + 64 + 2048 + 256 + probe
     wanted = (
         "nacre NVMe read-only report, revision",
         "no Write, no Flush, no other command was sent to the drive",

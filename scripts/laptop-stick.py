@@ -136,7 +136,7 @@ def check_source(source, revision):
     if head != revision:
         raise Refused(f"{source} holds {head}, not {revision}")
     # The files themselves, which HEAD says nothing of.
-    changed = git("status", "--porcelain", cwd=source)
+    changed = git("status", "--porcelain", "--untracked-files=all", cwd=source)
     if changed:
         raise Refused(f"{source} is not as {revision} has it: {changed.splitlines()[0]!r}")
 
@@ -160,11 +160,18 @@ READ_ONLY_MARK = b"driver build: read-only (no Write command exists in this buil
 WRITE_MARK = b"driver build: write"
 # The zeroing stick's, which is a write build that serves nobody.
 ZERO_MARK = b"driver build: zero ("
+# Only a test's driver says it, one that turns down a call of the root task's
+# (user/src/blockserve.rs).
+INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # The build-time window of the write build (docs/design-nvme.md section 5.2).
 GATE_VARIABLES = ("SERIAL", "NSID", "BLOCK", "FIRST", "COUNT")
 # The type of a Nacre pool partition, as the report prints it.
 NACRE_TYPE = "48b6bc8e-8ee2-4916-8b74-dcfd944aabca"
 RECOVERY_TYPE = "de94bba4-06d1-4d40-a16a-bfd50179d6ac"
+# What a report stick has hashed whole since this: an older report has no such
+# line and parses all the same.
+WHOLE_TYPES = {"c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "EFI system partition",
+               "e3c9e316-0b5c-4db8-817d-f92df00215ae": "reserved partition"}
 # The backup GPT: its 32 blocks of entries and its header, at the end of the
 # drive, on 512-byte blocks. A window may not reach them
 # (nacre_nvme::guard).
@@ -247,6 +254,16 @@ def parse_report(text):
     pearl = verdicts[-1][len("pearl: "):] if len(verdicts) == 1 else None
     return dict(serial=serial, nsid=nsid, block=block, first=first, count=count, blocks=blocks, pearl=pearl,
                 partition=number)
+
+
+def unhashed(text):
+    """The EFI system and reserved partitions of a report's table that it has
+    no hash line of."""
+    lines = [line.strip() for line in text.replace("\r", "").split("\n")]
+    found = (re.fullmatch(r"gpt: partition (\d+) type ([0-9a-f-]{36}) .*", line) for line in lines)
+    wanted = [f"{WHOLE_TYPES[m.group(2)]} (partition {m.group(1)})" for m in found if m and m.group(2) in WHOLE_TYPES]
+    return [w for w in wanted
+            if not any(re.match(rf"(sha256 of|not read, larger than \d+ GiB:) {re.escape(w)},", line) for line in lines)]
 
 
 # The verdict lines of the report's Pearl check (nvme/src/report.rs `verdict`),
@@ -361,6 +378,8 @@ def check_write_image(image, window, zero, bench=False, revision=None):
         tag = b"nacre storage bench report, revision " + (revision or "").encode()
         if not revision or image.count(tag) != 1:
             raise Refused(f"the bench's report header with revision {revision!r} is not in the image exactly once")
+    if INFO_MUTE_MARK in image:
+        raise Refused("the image holds a test's driver, which turns down a call of the root task's")
     if not zero and b"nvz: nacre NVMe zeroing stick" in image:
         raise Refused("the serving stick holds the zeroing stick's text")
     text = gate_text(window).encode()
@@ -574,7 +593,11 @@ def main():
             sys.exit(__doc__)
         try:
             with open(arguments[0], "rb") as f:
-                window = (full_window if full_write else parse_report)(f.read().decode("ascii"))
+                text = f.read().decode("ascii")
+            window = (full_window if full_write else parse_report)(text)
+            if missing := unhashed(text):
+                print("note: this report has no hash of the " + ", the ".join(missing) + ". For the comparison of "
+                      "before and after, make one with a report stick built from this revision.")
             features = ["full-nvme-write"] if full_write else write_features(zero, bench)
         except (Refused, UnicodeDecodeError, OSError) as why:
             sys.exit(f"refusing to make a write stick from {arguments[0]}: {why}")
