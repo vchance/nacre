@@ -37,6 +37,7 @@ import argparse
 import binascii
 import concurrent.futures
 import contextlib
+import errno
 import functools
 import hashlib
 import glob
@@ -8966,26 +8967,40 @@ def full_nvme_machine(name, kind, case, note):
 
 
 def full_nvme_boot(machine, name, log, timeout, kind, drives, script, options=b"", slow=False, trace=None,
-                   more_files=None, commands=None):
+                   more_files=None, commands=None, sticks=None):
     """One boot: `drives` are (id, path, device), `options` more of the boot
     options and `script` is given the `Boot`. `more_files`: what else is on the stick. `slow`: the stick gives 1 MiB a
     second. `trace`: a file for what QEMU's NVMe drive says of a shutdown. `commands`: a file for QEMU's trace of
-    the NVMe commands, a shutdown among them; not with `trace`."""
+    the NVMe commands, a shutdown among them; not with `trace`.
+
+    `sticks`: `None`, and the computer is started from a stick on the controller Nacre does not drive, with a data
+    stick on port 1. Else the stick it is started from is on the controller Nacre drives, as on the laptop, and
+    `more_files` is all that the stick to be read holds: `copied` is one ordinary FAT32 stick with those files and
+    EFI/ on port 1; `img-lower` and `img-higher` are the image with its EFI system partition on one port and an
+    ordinary stick on the lower or the higher other one."""
     make = os.path.join(OUT, f"usb-stick-{name}.img")
-    make_stick(in_nvme_target(X86_KERNEL, kind), make, options + KBD_OPTIONS)
+    boot_port, port = {None: (None, 1), "copied": (1, None), "img-lower": (3, 1), "img-higher": (1, 3)}[sticks]
+    if sticks == "copied":
+        with open(in_nvme_target(X86_KERNEL, kind), "rb") as f:
+            efi = {"BOOT": {"BOOTX64.EFI": f.read(), "NACRE.CFG": options + KBD_OPTIONS}}
+        with open(make, "wb") as f:
+            f.write(stick_disk(usb_volume({**more_files, "EFI": efi})))
+    else:
+        make_stick(in_nvme_target(X86_KERNEL, kind), make, options + KBD_OPTIONS)
     main = os.path.join(OUT, f"stick-main-{name}.img")
     files = copy_kill_files() if kind == "fullnvmecrash" else copy_files()
-    files = {**files, **(more_files or {})}
+    files = {**files, **(more_files or {})} if sticks is None else more_files
     with open(main, "wb") as f:
         f.write(stick_disk(usb_volume(files)))
+    where = f"bus=usb.0,port={boot_port}" if boot_port else "bus=boot.0"
+    data = f"usb-storage,id=main,drive=main,bus=usb.0,port={port},removable=on"
     command = machine["command"] + [
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={make}",
-        "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+        "-device", f"usb-storage,{where},drive=stick,removable=on,bootindex=0",
         "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
-        "-device", "usb-storage,id=main,drive=main,bus=usb.0,port=1,removable=on",
-    ]
-    at = command.index("usb-storage,id=main,drive=main,bus=usb.0,port=1,removable=on") - 1
-    command[at:at] = [
+    ] + (["-device", data] if port else [])
+    at = command.index(data) - 1 if port else len(command)
+    command[at:at] = [] if not port else [
         "-object", "throttle-group,id=oneMiB,x-bps-total=1048576",
         "-blockdev", f"driver=file,node-name=mainfile,filename={main}",
         "-blockdev", "driver=throttle,node-name=main,throttle-group=oneMiB,file=mainfile",
@@ -9012,7 +9027,8 @@ def full_nvme_boot(machine, name, log, timeout, kind, drives, script, options=b"
             # then waits for its prompt.
             boot.wait(lambda: any(said_in(line, boot.output()) for line in
                                   ("nacre shell; type help", "slots are free beside the shell")), "a shell")
-            boot.until(FULL_NVME_SERVED)
+            served = port or boot_port
+            boot.until(FULL_NVME_SERVED.replace("port 1:", f"port {served}:"))
             time.sleep(3.5)
             boot.idle()
             script(boot)
@@ -9741,7 +9757,10 @@ def data_extents(path, first, end):
         while at < end * 512:
             try:
                 start = os.lseek(fd, at, os.SEEK_DATA)
-            except OSError:
+            except OSError as error:
+                # Only this says that no data follows: anything else would be taken for zeros.
+                if error.errno != errno.ENXIO:
+                    raise
                 break
             stop = os.lseek(fd, start, os.SEEK_HOLE)
             start -= start % 512
@@ -9880,10 +9899,12 @@ NVME_ADMIN_ALLOWED = {0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x09, 0x0A}
 NVME_IO_ALLOWED = {0x00: "flush", 0x01: "write", 0x02: "read"}
 
 
-def nvme_trace(text, window):
+def nvme_trace(text, window, killed=False):
     """What is wrong with the commands of a trace, for a drive on which only the
     blocks of `window` (first, count) may be written, and how many came. Nothing
-    is written after the drive is told of a shutdown."""
+    is written after the drive is told of a shutdown. `killed`: the machine was
+    stopped in the middle of a command, so that the last write may be without
+    the line that says its blocks."""
     first, count = window
     problems, seen = [], {"admin": 0, "read": 0, "write": 0, "flush": 0, "shutdown": 0}
     unranged = False
@@ -9893,11 +9914,14 @@ def nvme_trace(text, window):
             continue
         if "pci_nvme_mmio_shutdown_" in line:
             seen["shutdown"] += "shutdown_set" in line
-        elif found := re.search(r"pci_nvme_(admin|io)_cmd .*\bopc 0x([0-9a-f]+) opname '([^']*)'", line):
+        elif found := re.search(r"pci_nvme_(admin|io)_cmd .*\bopc 0x([0-9a-f]+) opname '([^']*)'$", line):
             queue, opcode, what = found.group(1), int(found.group(2), 16), found.group(3)
             if unranged:
                 problems.append("a write came without its blocks in the trace")
             unranged = queue == "io" and opcode == 0x01
+            # The window is of the one namespace.
+            if queue == "io" and not re.search(r"\bnsid (?:0x)?1 ", line):
+                problems.append(f"an I/O command for another namespace: {line!r}")
             if queue == "admin":
                 seen["admin"] += 1
                 if opcode not in NVME_ADMIN_ALLOWED:
@@ -9908,7 +9932,7 @@ def nvme_trace(text, window):
                     problems.append("a write came after the drive was told of a shutdown")
             else:
                 problems.append(f"the drive was sent the I/O command {opcode:#04x}, {what}")
-        elif found := re.search(r"pci_nvme_write cid \d+ opname '([^']*)' nsid \d+ nlb (\d+) count (\d+) "
+        elif found := re.search(r"pci_nvme_write cid \d+ opname '([^']*)' nsid 1 nlb (\d+) count (\d+) "
                                 r"lba 0x([0-9a-f]+)$", line):
             what, blocks, size, lba = found.group(1), int(found.group(2)), int(found.group(3)), int(found.group(4), 16)
             unranged = False
@@ -9922,6 +9946,8 @@ def nvme_trace(text, window):
             problems.append(f"blocks were discarded {where} the Nacre partition: {blocks} at {lba}")
         else:
             problems.append(f"a line of the trace is not understood: {line!r}")
+    if unranged and not killed:
+        problems.append("a write came without its blocks in the trace")
     return problems, seen
 
 
@@ -9953,9 +9979,9 @@ def nvme_trace_self_test():
     def admin(opcode, name):
         return f"pci_nvme_admin_cmd cid 1 sqid 0 opc {opcode:#x} opname '{name}'\n"
 
-    def write(lba, blocks, name="NVME_NVM_CMD_WRITE", size=None):
+    def write(lba, blocks, name="NVME_NVM_CMD_WRITE", size=None, nsid=1):
         size = blocks * 512 if size is None else size
-        return f"pci_nvme_write cid 1 opname '{name}' nsid 1 nlb {blocks} count {size} lba {lba:#x}\n"
+        return f"pci_nvme_write cid 1 opname '{name}' nsid {nsid} nlb {blocks} count {size} lba {lba:#x}\n"
 
     good = (admin(6, "Identify") + io(2, "Read") + io(1, "Write") + write(1000, 8) + io(1, "Write") + write(1092, 8)
             + io(0, "Flush"))
@@ -9979,9 +10005,14 @@ def nvme_trace_self_test():
         (admin(0x84, "Sanitize"), "admin command 0x84"),
         (io(1, "Write") + io(0, "Flush"), "without its blocks"),
         ("pci_nvme_write something else\n", "not understood"),
+        (io(1, "Write"), "without its blocks"),
+        (io(1, "Write") + write(1000, 8, nsid=2), "not understood"),
+        (io(2, "Read").replace("nsid 0x1", "nsid 0x2"), "another namespace"),
+        (io(2, "Read").rstrip() + " and more\n", "not understood"),
     ):
         problems = nvme_trace(good + bad, window)[0]
         assert any(said in one for one in problems), (bad, problems)
+    assert not nvme_trace(good + io(1, "Write"), window, killed=True)[0]
     assert new_extents([(0, 10), (20, 30)], [(0, 10), (12, 14), (18, 32)]) == [(12, 14), (18, 20), (30, 32)]
 
 
@@ -10058,32 +10089,42 @@ def run_laptop_write(machine, name, log, timeout):
             raise OSError(f"{step}: THE DRIVE WAS WRITTEN OUTSIDE THE NACRE PARTITION, blocks (first, end): "
                           f"{[(a // 512, b // 512) for a, b in new[:8]]}")
 
-    def boot(step, script, throttle="", off=False):
-        """With `off`, the script ends with it, and the trace must show it."""
+    def boot(step, script, throttle="", off=False, killed=False, sticks=None, note=None):
+        """With `off`, the script ends with it, and the trace must show it.
+        `killed`: the script stops the machine in the middle of a command.
+        `sticks` as `full_nvme_boot`'s, with `note` as the file NOTE.TXT."""
+        completed = []
+
         def started(b):
             b.until(r"files: opened a pool .* sessions at most.*$")
             b.until(r"nvme: partition table: both GPTs agree, and the one Nacre partition is the window$")
             shell_said(b, "files: on the NVMe drive; files on it can be written")
             script(b)
+            if off:
+                completed.append(drive_writes(b.monitor))
 
         nvme = ("disk", disk, f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11", throttle)
         if os.path.exists(trace):
             os.remove(trace)
         try:
-            said = full_nvme_boot(machine, name, log, timeout, kind, [nvme], started, commands=trace)
+            said = full_nvme_boot(machine, name, log, timeout, kind, [nvme], started, commands=trace, sticks=sticks,
+                                  more_files={"NOTE.TXT": note} if note else None)
         except OSError as error:
             problems.append(f"{step}: {error}")
             said = log_text(log)
         texts.append(f"===== {step} =====\n{said}")
         # Whatever became of the boot.
         last_boot["trace"] = log_text(trace) if os.path.exists(trace) else ""
-        wrong, seen = nvme_trace(last_boot["trace"], LAPTOP_WRITE_WINDOW)
+        wrong, seen = nvme_trace(last_boot["trace"], LAPTOP_WRITE_WINDOW, killed)
         problems.extend(f"{step}: {one}" for one in wrong[:8])
         # Every boot reads the pool: a trace with nothing in it shows nothing.
         if not (seen["admin"] and seen["read"]):
             problems.append(f"{step}: QEMU's trace holds no commands: {seen}")
         if off:
             problems.extend(f"{step}: {one}" for one in nvme_ended_by_off(last_boot["trace"]))
+            # Nothing reached the drive's file that the trace does not have.
+            if completed and seen["write"] + seen["flush"] < completed[0]:
+                problems.append(f"{step}: the drive completed {completed[0]} writes and flushes, the trace has {seen}")
         for command, times in seen.items():
             traced[command] += times
         last_boot["seen"] = seen
@@ -10094,20 +10135,40 @@ def run_laptop_write(machine, name, log, timeout):
         problems.extend(f"{step}: {one}" for one in wrong)
         return found
 
+    def ended(b):
+        said = b.answered("off", "the files are finished", "the drive is flushed and shut down", OFF_SAFE)
+        if "NOT " in said or "LOST" in said:
+            raise OSError(f"`off` did not confirm: {said[-600:]!r}")
+        # `CSTS.SHST`, bits 3:2, is 10b: the drive is done with it.
+        if nvme_register(b.monitor, 0x1c) >> 2 & 3 != 2:
+            raise OSError("the drive does not say that its shutdown is complete")
+        b.answered("files", OFF_FILES)
+
     try:
+        # What the comparison is made with must hold the pattern, or it shows nothing.
+        for first, count in LAPTOP_PATTERN:
+            data = pattern_blocks(first, count)
+            if any(before.get(first + i) != data[i * 512:(i + 1) * 512] for i in range(count)):
+                raise OSError(f"the drive as made does not hold the pattern at blocks {first} to {first + count - 1}")
         compare("made")
         problems += pool_differs(read_back("made"), wanted)
-        if case == "use":
-            big = copy_files()["BIG.BIN"]
+        if case.startswith("boot-"):
+            sticks, data = case.removeprefix("boot-"), b"a note from the stick\n"
 
-            def ended(b):
-                said = b.answered("off", "the files are finished", "the drive is flushed and shut down", OFF_SAFE)
-                if "NOT " in said or "LOST" in said:
-                    raise OSError(f"`off` did not confirm: {said[-600:]!r}")
-                # `CSTS.SHST`, bits 3:2, is 10b: the drive is done with it.
-                if nvme_register(b.monitor, 0x1c) >> 2 & 3 != 2:
-                    raise OSError("the drive does not say that its shutdown is complete")
-                b.answered("files", OFF_FILES)
+            def copy_note(b):
+                listed = b.answered("stick", "NOTE.TXT")
+                # The stick the computer was started from, or the other one.
+                if ("EFI/" in listed) != (sticks == "copied"):
+                    raise OSError(f"`stick` lists another stick than the one meant: {listed[-600:]!r}")
+                b.answered("copy NOTE.TXT note.txt", f"copied {len(data)} bytes")
+                b.answered("show note.txt", "a note from the stick")
+                ended(b)
+
+            boot("copy and off", copy_note, off=True, sticks=sticks, note=data)
+            wanted["note.txt"] = data
+            problems += pool_differs(read_back("copy and off"), wanted)
+        elif case == "use":
+            big = copy_files()["BIG.BIN"]
 
             def first(b):
                 b.answered("files", "old.txt", "keep", "big.bin")
@@ -10207,7 +10268,7 @@ def run_laptop_write(machine, name, log, timeout):
                 # Each write of the drive takes a tenth of a second, so that the
                 # machine can be killed between two.
                 boot(f"{line}, killed " + ("after it said so" if after is None else f"after write {after}"), cut,
-                     ",throttling.iops-write=10")
+                     ",throttling.iops-write=10", killed=True)
                 if "done" not in seen:
                     break
                 # Nothing reached the drive's file that the trace does not have.
@@ -10291,6 +10352,19 @@ def check_full_nvme(text):
     if any(faults):
         problems.append(f"DMA faults: {faults}")
     return problems
+
+
+def full_stick_boot_machines():
+    """The computer started from a stick on the controller Nacre drives, on the
+    laptop's drive: `copy` from the stick to be read, then `off`."""
+    cases = {
+        "copied": "one ordinary FAT32 stick with EFI/ and NOTE.TXT, started from and read",
+        "img-lower": "started from the image, with an ordinary stick on a lower port, which is read",
+        "img-higher": "started from the image, listed first, which makes way for an ordinary stick on a higher port",
+    }
+    return [dict(full_nvme_machine(f"x86-full-stick-boot-{case}", "fullnvmelaptop", f"laptop-boot-{case}", note),
+                 runner=run_laptop_write)
+            for case, note in cases.items()]
 
 
 def full_nvme_machines():
@@ -10379,6 +10453,7 @@ def full_machines():
                           slow=True),
         full_faults_machine(),
         full_faults_machine(usbnet=True),
+        *full_stick_boot_machines(),
         *full_nvme_machines(),
         *full_off_machines(),
     ]
