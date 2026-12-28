@@ -78,8 +78,8 @@ unchanged.
 ### Where this differs from the design above
 
 - **Links name nodes, not slots.** There is a fixed pool of nodes, one for each
-  place a capability can be (16 tables of 32 slots, 16 domain fault handlers, 64
-  thread fault handlers: 592 when this was written, and 1 616 now, with the
+  place a capability can be (16 tables of 64 slots, 16 domain fault handlers, 64
+  thread fault handlers: 592 when this was written, with tables of 32, and 2 128 now, with tables of 64 and the
   1 024 pager places), and each node records where its capability is.
   With links that named slots, moving a capability would have to rewrite the
   parent link of each of its children. Now a move repoints one node: constant
@@ -138,7 +138,7 @@ does at once what others are told by their removal: an endpoint that only this
 domain receives from closes, so every queued caller and sender is told `GONE`
 and later ones are too (docs/ipc.md 4.16), and a reply object that nobody else
 can use is dropped, before anything looks for faults that can no longer be
-answered. That is at most 32 closes and drops together and 64 threads woken. An
+answered. That is at most 64 closes and drops together and 64 threads woken. An
 endpoint that pagers name closes them first, within the hold's allowance of
 mappings, in the first step of freeing the domain, as before.
 
@@ -194,11 +194,11 @@ capability itself, so `GONE` then means only that the work was done by another.
 
 | Step | Bounded by |
 |---|---|
-| Finding a leaf | 1 616 links at worst; over a walk, about one a capability |
+| Finding a leaf | 2 128 links at worst; over a walk, about one a capability |
 | Deleting it | no children; nothing mapped (the walk removed it first); 64 threads and their wake-ups, at most one endpoint closed (64 queued), one object released (513 frames, if the last reference; `REVOKE` never drops the last reference to memory, which the capability revoked through holds) |
 | Removing a mapping | the head of a ring; one shootdown, and at most what the hold has left of its 512 pages: a larger mapping, of memory or of a device, is unmapped in part and is the head again for the next hold (docs/limits.md 4.4 step 3) |
-| `DELETE` | its mappings 16 a hold (docs/realtime.md section 7), then the above, and one link for each child (at most 1 615) |
-| A domain's end, one hold | 32 capabilities marked; at most 16 deleted and at most 128 of their children handed up (below); their mappings in the steps that free the domain |
+| `DELETE` | its mappings 16 a hold (docs/realtime.md section 7), then the above, and one link for each child (at most 2 127) |
+| A domain's end, one hold | 64 capabilities marked; at most 16 deleted and at most 128 of their children handed up (below); their mappings in the steps that free the domain |
 
 A hold is at most 16 of the middle two rows, so at worst 16 shootdowns, and
 512 pages unmapped in all whatever the mappings' sizes (docs/limits.md 4.4

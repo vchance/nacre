@@ -220,6 +220,10 @@ interface bound only on the named port, and there its storage is not driven.
 
 ## 4. The counts
 
+These counts are of capability tables of 32 places, which every program had
+until ABI 4.5 (2026-12-27). A table has 64 now: what was measured with the
+change is in 10.4.
+
 ### 4.1 Root's 32 places
 
 Held before anything starts: information, control, entropy, clock (the seed is
@@ -665,14 +669,15 @@ no instance number left.
 
 | What | With the adapter |
 |---|---|
-| Images (17 at most then, `abi/src/lib.rs`) | **17: full.** 18 of 18 with the NVMe driver (section 11) |
+| Images (17 at most then, `abi/src/lib.rs`) | **17: full.** 18 of 18 with the NVMe driver (section 11); at most 24 since ABI 4.5 |
 | Domains (16) | 15 with two programs of the shell's, by count: `usbnet` takes the card driver's place |
 | `xhci` sessions (3) | **3: full** (keyboard, stick, adapter) |
-| Root's places (32), fewest free | **1**, measured; as before. The link endpoint is one more only between `netroot`'s start and `usbroot`'s |
-| `usbroot`'s places (32), fewest free | **1**, measured, with an empty card reader, a keyboard and the adapter and then a card in the reader; 2 with a keyboard and a stick, 6 with the adapter and a keyboard. Nothing is left for a further program or capability |
-| `netroot`'s places (32), fewest free | 6, measured |
+| Root's places (64), fewest free | **33**, measured (1 of 32 before ABI 4.5). The link endpoint is one more only between `netroot`'s start and `usbroot`'s |
+| `usbroot`'s places (64), fewest free | **33**, measured, with an empty card reader, a keyboard and the adapter and then a card in the reader; 34 with a keyboard and a stick, 38 with the adapter and a keyboard (1, 2 and 6 of 32) |
+| `netroot`'s places (64), fewest free | 38, measured (6 of 32) |
+| The shell's places (64), fewest free | 33, measured in the `shell` kernel (1 of 32) |
 | Pages | `netroot` 3 072, `xhci` 2 560, unchanged: `usbnet` in the card driver's 1 024 |
-| First stack, deepest use measured | `root` 7 480 of 16 384 bytes; `usbroot` 9 192 and `netroot` 5 624 of 65 536 |
+| First stack, deepest use measured | `root` 10 120 of 16 384 bytes; `usbroot` 11 000 and `netroot` 7 288 of 65 536 (7 608, 9 464 and 5 784 with tables of 32: the arrays of what a new domain is given have an entry a place) |
 
 A create or derive that fails ends USB, the keyboard with it, so no place may be counted on that is not there.
 `usbroot` keeps `xhci`'s notification and not also a doorbell of its own, deriving one for the length of each

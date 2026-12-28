@@ -116,7 +116,7 @@ pub const MAX_THREADS: usize = if cfg!(loom) {
 pub const WORDS: usize = 8;
 /// Where every domain finds a capability to its own budget, which pays for
 /// its address space and anything it allocates.
-pub const BUDGET_SLOT: usize = cap::SLOTS - 1;
+pub const BUDGET_SLOT: usize = abi::BUDGET_SLOT;
 const STACK_PAGES: usize = 4;
 const STACK_TOP: usize = USER_BASE + (1 << 30);
 const MAX_WRITE: usize = 256;
@@ -377,7 +377,6 @@ const _: () = {
     assert!(WORDS == abi::ARGS);
     assert!(CAPS == abi::CAPS);
     assert!(crate::ipc::WORDS == abi::MESSAGE_WORDS);
-    assert!(BUDGET_SLOT == abi::BUDGET_SLOT);
     assert!(crate::timer::NEVER == abi::NEVER);
 };
 

@@ -103,7 +103,7 @@ remains refers to its number, which may be used again at once: a stale
 capability cannot name the newcomer, because it names nothing. There are no
 generation counts and nothing to compare. A dead capability answers `GONE` to
 every call but `DELETE` and `REVOKE`; sent in a message, or queued in one, it
-arrives dead. The price is a sweep of at most 16 tables of 32 slots for each
+arrives dead. The price is a sweep of at most 16 tables of 64 slots for each
 object destroyed.
 
 ### Dying budgets
@@ -126,7 +126,7 @@ kernel's own chunks, goes with the budget of the domain that made it.
 
 The calling thread does the work without returning to its program. Each step
 runs under the global lock with every table, and does one of: end one domain
-(at most 64 threads and 32 capabilities, as `DOMAIN_END`) or take one step of
+(at most 64 threads and 64 capabilities, as `DOMAIN_END`) or take one step of
 freeing a domain that has ended (see below); stop one thread; destroy one
 device; unmap at most 512 pages of one mapping (the first on the object's
 ring of mapping records, in whatever domain: nothing is searched; a larger

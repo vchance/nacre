@@ -7,6 +7,26 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 4.5 (2026-12-27): 64 places in a capability table, 24 boot images
+
+- `SLOTS` goes from 32 to 64. `BUDGET_SLOT` stays **31**: it is its own
+  number now, not the last place. `boot::MAX_IMAGES` goes from 18 to 24.
+- No call, argument or status is added or changed. A place from 32 to 63,
+  refused until now (`INVALID` as a destination, `NO_CAPABILITY` as a
+  source), is accepted. This is read as a minor version: no correct program
+  depends on the refusal.
+- What a program built for 4.4 or earlier sees: its budget where it was;
+  places from 32 up, which its `user` library takes to be in use and never
+  hands out; its receive windows still valid. One that reads the boot
+  information refuses a list of more than the 18 images it knows
+  (`user::boot::Boot::read`).
+- Its library also cannot `reserve` or `release` a place from 32 up that a
+  parent gives it. That is harmless; a parent of such a program should give
+  it places below 31.
+- `VERSION` reports 4.5. A program built for 4.5 takes places from the top,
+  so on an older kernel it could not work: it ends at once
+  (`user::check_version`).
+
 ## 4.4 (2026-12-27): console output in turn with the kernel
 
 - `CONSOLE_WRITE` (66) `(serial port capability, length, bytes, bytes)` ->

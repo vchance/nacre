@@ -28,9 +28,10 @@ pub const MESSAGE_WORDS: usize = 4;
 /// Capabilities in a message.
 pub const CAPS: usize = 4;
 /// Slots in a capability table.
-pub const SLOTS: usize = 32;
+pub const SLOTS: usize = 64;
 /// The slot every program starts with its budget in.
-pub const BUDGET_SLOT: usize = SLOTS - 1;
+pub const BUDGET_SLOT: usize = 31;
+const _: () = assert!(BUDGET_SLOT < SLOTS);
 
 /// System call numbers.
 pub mod call {
@@ -945,7 +946,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 4;
-pub const VERSION_MINOR: u64 = 4;
+pub const VERSION_MINOR: u64 = 5;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -1353,5 +1354,5 @@ pub mod boot {
     pub const ENTRY_WORDS: usize = 4;
     /// The most images: one capability each, leaving room in the root task's
     /// table for what it makes.
-    pub const MAX_IMAGES: usize = 18;
+    pub const MAX_IMAGES: usize = 24;
 }

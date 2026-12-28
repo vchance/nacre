@@ -406,9 +406,15 @@ impl Driver {
             return;
         }
         let domain = self.scheduler.domain_of(p);
-        args[word] = (0..SLOTS as u64)
-            .find(|&slot| self.scheduler.capability_of(domain, slot).is_none())
-            .unwrap_or(args[word] % SLOTS as u64);
+        let free = |&slot: &u64| self.scheduler.capability_of(domain, slot).is_none();
+        // One in three from the top, where the user library takes from, so that
+        // the places above the budget's are used in every run.
+        let found = if (args[5] >> 30) & 3 == 1 {
+            (0..SLOTS as u64).rev().find(free)
+        } else {
+            (0..SLOTS as u64).find(free)
+        };
+        args[word] = found.unwrap_or(args[word] % SLOTS as u64);
     }
 
     /// Points the arguments of a call on domains at things `p` holds.

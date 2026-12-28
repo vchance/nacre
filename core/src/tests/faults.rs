@@ -691,7 +691,7 @@ fn a_handler_is_not_in_the_programs_table_and_is_let_go_with_it() {
     let (child, a) = s.handled();
     s.handle(child, EP, 0);
     assert_eq!(s.rig.scheduler.global().objects.references(s.endpoint), before + 2);
-    for slot in 0..32 {
+    for slot in 0..crate::cap::SLOTS as u64 {
         assert!(s.rig.scheduler.capability_of(s.rig.domain(a.t), slot).is_none());
     }
     s.rig.ok(s.s, call::DOMAIN_END, [child, 0, 0, 0]);
@@ -1101,7 +1101,8 @@ fn pager_a_fault_with_a_waiting_pager_takes_no_exclusive_hold() {
 #[test]
 fn a_pager_that_exits_is_lost_to_its_client_at_once_whatever_it_held() {
     // One case under Miri, where each is a minute.
-    let cases: &[usize] = if cfg!(miri) { &[24] } else { &[2, 16, 17, 24] };
+    // 54 leaves the table all but full.
+    let cases: &[usize] = if cfg!(miri) { &[24] } else { &[2, 16, 17, 24, 54] };
     for &fillers in cases {
         for received in [false, true] {
             let (mut s, a, _, _, child) = pager_parts(NEVER);
