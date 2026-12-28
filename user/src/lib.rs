@@ -21,6 +21,7 @@ pub mod files;
 pub mod guarded;
 pub mod heap;
 pub mod link;
+pub mod mapping;
 pub mod latency;
 pub mod net;
 pub mod netserve;
@@ -41,7 +42,7 @@ pub mod window;
 pub mod simd;
 
 /// Where the producer and consumer map their shared page of ring and buffers.
-pub const RING: usize = 0x4000_1000_0000;
+pub const RING: mapping::Spot = mapping::Spot::new(0x1000_0000, 4096);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -234,8 +235,8 @@ pub fn domain_give(
 
 /// Maps the memory in slot `memory` into `domain` at `address`, as `access`
 /// (one of `abi::access`) says.
-pub fn map_into(domain: u64, memory: u64, address: u64, access: u64) -> Result<(), Error> {
-    syscall(call::MAP_INTO, [domain, memory, address, access]).map(drop)
+pub fn map_into(domain: u64, memory: u64, address: mapping::Addr, access: u64) -> Result<(), Error> {
+    syscall(call::MAP_INTO, [domain, memory, address.get() as u64, access]).map(drop)
 }
 
 /// Ends the domain `domain` names, as `exit` by one of its threads would.
@@ -653,8 +654,8 @@ pub fn check_version() {
 }
 
 /// Maps a memory object at `address`, writable if the capability allows it.
-pub fn map(memory: u64, address: usize) -> Result<(), Error> {
-    syscall(call::MAP, [memory, address as u64, 0, 0]).map(drop)
+pub fn map(memory: u64, address: mapping::Addr) -> Result<(), Error> {
+    syscall(call::MAP, [memory, address.get() as u64, 0, 0]).map(drop)
 }
 
 /// Whether the kernel has unmap notices and `RECOVER` (`feature::RECOVERY`),
@@ -689,11 +690,11 @@ pub fn has_recovery() -> bool {
 /// with a client's budget for instance, is not signalled.
 ///
 /// `Invalid` with no bits, and on a kernel that has no notices.
-pub fn map_with_notice(memory: u64, address: usize, notification: u64, bits: u64) -> Result<(), Error> {
+pub fn map_with_notice(memory: u64, address: mapping::Addr, notification: u64, bits: u64) -> Result<(), Error> {
     if bits == 0 || !has_recovery() {
         return Err(Error::Invalid);
     }
-    syscall(call::MAP, [memory, address as u64, notification, bits]).map(drop)
+    syscall(call::MAP, [memory, address.get() as u64, notification, bits]).map(drop)
 }
 
 /// Sets this program's recovery range, of which it has one: a thread that

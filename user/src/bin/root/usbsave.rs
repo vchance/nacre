@@ -6,6 +6,7 @@
 //! The last line says what happened, and after it this program only sleeps, so
 //! that it stays on the screen.
 
+use user::mapping::Spot;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use user::link::usb::At as Place;
@@ -27,7 +28,7 @@ const NAME: &str = "USBSAVE.TXT";
 /// The whole of the saving, and one call to `usbfat` (7.5).
 const SAVE_NS: u64 = 200_000_000_000;
 const CALL_NS_MOST: u64 = 150_000_000_000;
-const TEXT_AT: usize = 0x4000_d900_0000;
+const TEXT_AT: Spot = Spot::new(0xd900_0000, 16 << 20);
 const TEXT_PAGES: usize = 8;
 const TEXT: usize = TEXT_PAGES * 4096;
 
@@ -39,11 +40,11 @@ static USED: AtomicUsize = AtomicUsize::new(usize::MAX);
 fn text() -> &'static mut [u8] {
     // SAFETY: `begin` mapped `TEXT` writable bytes there for the program's
     // life; every caller drops the slice before the next is made.
-    unsafe { core::slice::from_raw_parts_mut(TEXT_AT as *mut u8, TEXT) }
+    unsafe { core::slice::from_raw_parts_mut(TEXT_AT.here() as *mut u8, TEXT) }
 }
 
 pub(super) fn begin() {
-    if allocate(TEXT_PAGES).is_ok_and(|memory| map(memory, TEXT_AT).is_ok()) {
+    if allocate(TEXT_PAGES).is_ok_and(|memory| map(memory, TEXT_AT.at()).is_ok()) {
         USED.store(0, Relaxed);
     }
     say!("nacre USB report, revision {REVISION}");

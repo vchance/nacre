@@ -7,6 +7,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -349,6 +350,20 @@ fn stubborn(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The most page tables that filling `image`'s largest segment can cost the
+/// parent: where the window is, and how many pages the segment has in memory.
+fn window_tables(image: &[u8]) -> Result<u64, &'static str> {
+    #[cfg(target_arch = "aarch64")]
+    let machine = loader::machine::AARCH64;
+    #[cfg(target_arch = "x86_64")]
+    let machine = loader::machine::X86_64;
+    let limits = loader::Limits::NACRE;
+    let image = loader::parse(image, machine, &limits).map_err(|_| "not an image")?;
+    let plan = loader::Plan::new(&image, loader::Stack::at_default(&limits, 1), &limits).map_err(|_| "no plan")?;
+    let pages = plan.steps().map(|step| step.pages).max().unwrap_or(0);
+    Ok(loader::place::new_tables(user::spawn::fill_address() as u64, pages))
+}
+
 /// Starts `large` on a budget that pays for one object of a quarter of the
 /// machine's free memory, or of `LARGE_MOST` pages if that is less, and
 /// little more (`docs/limits.md` 4.4 step 3), waits
@@ -392,7 +407,7 @@ fn large(boot: &Boot) -> Result<(), &'static str> {
     // domain (`docs/limits.md` 4.4 step 4). No more than the segment needs.
     let started = left(BUDGET);
     let own = before - budget_pages - started;
-    if own > program.image.len() / (512 * 4096) + 1 {
+    if own as u64 > window_tables(program.image)? {
         println!("root: WRONG, starting large cost root {own} pages of its own");
         return Err("the window cost too much");
     }
@@ -449,16 +464,19 @@ fn serial(boot: &Boot) -> Result<(), &'static str> {
 }
 
 /// Where the boot seed is mapped while it is read.
-const SEED_AT: usize = 0x4000_a000_0000;
+const SEED_AT: Spot = Spot::new(0xa000_0000, 4096);
 
 /// Takes the boot seed (docs/entropy-and-time.md): 32 bytes from the kernel's
 /// generator and their quality, in a page of this program's alone, which it
 /// then gives up. The addresses of the programs it starts come from a hash of
 /// them (`user/src/aslr.rs`).
 fn boot_seed() -> Result<(), &'static str> {
-    user::map(SEED_SLOT as u64, SEED_AT).map_err(|_| "could not map the boot seed")?;
+    // At the default base: there is nothing random yet, and the page is given
+    // up before the base is drawn.
+    let at = SEED_AT.in_child(user::mapping::Base::DEFAULT);
+    user::map(SEED_SLOT as u64, at).map_err(|_| "could not map the boot seed")?;
     // SAFETY: the page was just mapped, read only, and nothing writes it.
-    let words = unsafe { core::slice::from_raw_parts(SEED_AT as *const u64, abi::boot::SEED_WORDS) };
+    let words = unsafe { core::slice::from_raw_parts(at.get() as *const u64, abi::boot::SEED_WORDS) };
     let mut seed = [words[0], words[1], words[2], words[3]];
     let quality = user::entropy::Quality(words[4]);
     let distinct = seed.iter().all(|&w| w != 0) && (1..4).all(|i| seed[i] != seed[0]);
@@ -556,6 +574,8 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
     })
     .ok_or("no lazy")?;
     handled.map_err(|_| "could not set the fault handler")?;
+    // Where `lazy`'s own places are, in its addresses.
+    let windows = user::spawn::child_base();
     let next = || {
         let got = receive(faults, answer, 0, clock() + PATIENCE).map_err(|_| "no fault")?;
         let fault = Fault::of(&got.message).ok_or("not a fault message")?;
@@ -564,15 +584,15 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
             && fault.access == abi::fault::access::WRITE;
         if ours { Ok(fault) } else { Err("not the fault expected") }
     };
-    if next()?.address != PAGE_AT as u64 {
+    if next()?.address != PAGE_AT.in_child(windows).get() as u64 {
         return Err("the first fault was elsewhere");
     }
     let memory = allocate(1).map_err(|_| "no memory")?;
-    map_into(child, memory, PAGE_AT as u64, abi::access::READ_WRITE)
+    map_into(child, memory, PAGE_AT.in_child(windows), abi::access::READ_WRITE)
         .map_err(|_| "could not map the page")?;
     // Reserve a distinct page while the child is stopped on PAGE_AT.
     let source = allocate(1).map_err(|_| "no pager frame")?;
-    let region = user::pager::create(child, user::link::lazy::REGION_AT as u64, 1, abi::access::READ_WRITE, PATIENCE)
+    let region = user::pager::create(child, user::link::lazy::REGION_AT.in_child(windows), 1, abi::access::READ_WRITE, PATIENCE)
         .map_err(|_| "could not reserve a region")?;
     user::pager::attach(region, [Some(source), None], faults, WHO).map_err(|_| "could not attach pager")?;
     reply(answer, &resume(0)).map_err(|_| "could not resume it")?;
@@ -603,8 +623,8 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
 const CODE_PRIORITY: u64 = 4;
 /// Where `root` writes the code: the frame mapped with `MAP_INTO`, the frame
 /// mapped by `REGION_MAP`, and the mailbox.
-const WRITE_CODE_AT: usize = 0x4000_c000_0000;
-const WRITE_MAILBOX_AT: usize = WRITE_CODE_AT + 2 * 4096;
+const WRITE_CODE_AT: Spot = Spot::new(0xc000_0000, 2 * 4096);
+const WRITE_MAILBOX_AT: Spot = WRITE_CODE_AT.after(4096);
 
 /// Writes at `at` a function that returns `value`.
 fn write_code(at: usize, value: u16) {
@@ -633,13 +653,13 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
     use user::link::lazy::{AT, CODE_AT, CODE_REGION_AT, DONE, GO, MAILBOX, RUN_CODE, STOP};
 
     let mail_memory = allocate(1).map_err(|_| "code: no mailbox")?;
-    user::map(mail_memory, WRITE_MAILBOX_AT).map_err(|_| "code: no mailbox")?;
+    user::map(mail_memory, WRITE_MAILBOX_AT.at()).map_err(|_| "code: no mailbox")?;
     let frames = [
         allocate(1).map_err(|_| "code: no frame")?,
         allocate(1).map_err(|_| "code: no frame")?,
     ];
     for (n, &frame) in frames.iter().enumerate() {
-        user::map(frame, WRITE_CODE_AT + n * 4096).map_err(|_| "code: could not map the frame")?;
+        user::map(frame, WRITE_CODE_AT.at() + n * 4096).map_err(|_| "code: could not map the frame")?;
     }
     let budget = split(BUDGET, LODGER_PAGES).map_err(|_| "code: no budget")?;
     let program = Program {
@@ -652,11 +672,12 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
     let mut ready = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
         ready = domain_ceiling(child, CODE_PRIORITY)
-            .and_then(|()| map_into(child, mail_memory, MAILBOX as u64, abi::access::READ_WRITE));
+            .and_then(|()| map_into(child, mail_memory, MAILBOX.in_child(user::spawn::child_base()), abi::access::READ_WRITE));
     })
     .map_err(|_| "code: could not start lazy")?;
     ready.map_err(|_| "code: could not set lazy up")?;
     let child = started.child;
+    let windows = user::spawn::child_base();
     // Pinned to core 1 above everything, where there is a core 1.
     let context = create_context(BUDGET).map_err(|_| "code: no context")?;
     let pinned = context_set(context, CODE_PRIORITY, 1).is_ok();
@@ -664,12 +685,12 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
         context_bind(context, started.thread).map_err(|_| "code: not bound")?;
     }
     let endpoint = create_endpoint(BUDGET).map_err(|_| "code: no endpoint")?;
-    let region = user::pager::create(child, CODE_REGION_AT as u64, 1, abi::access::READ_EXECUTE, PATIENCE)
+    let region = user::pager::create(child, CODE_REGION_AT.in_child(windows), 1, abi::access::READ_EXECUTE, PATIENCE)
         .map_err(|_| "code: could not reserve a region")?;
     user::pager::attach(region, [Some(frames[1]), None], endpoint, 1).map_err(|_| "code: could not attach")?;
 
     // SAFETY: the mailbox is mapped there, and used only atomically.
-    let mail = unsafe { &*(WRITE_MAILBOX_AT as *const [AtomicU64; 3]) };
+    let mail = unsafe { &*(WRITE_MAILBOX_AT.here() as *const [AtomicU64; 3]) };
     // One core takes turns by time slices: fewer of them there.
     let rounds: u16 = if pinned { 200 } else { 8 };
     let (mut turn, mut stale) = (0u64, [0u32; 2]);
@@ -677,10 +698,10 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
         for (way, at) in [CODE_AT, CODE_REGION_AT].into_iter().enumerate() {
             turn += 1;
             let value = round * 2 + way as u16 + 1;
-            write_code(WRITE_CODE_AT + way * 4096, value);
+            write_code(WRITE_CODE_AT.here() + way * 4096, value);
             let through = if way == 0 {
                 let through = derive(frames[0], READ | EXECUTE, 0).map_err(|_| "code: could not derive")?;
-                map_into(child, through, CODE_AT as u64, abi::access::READ_EXECUTE)
+                map_into(child, through, CODE_AT.in_child(windows), abi::access::READ_EXECUTE)
                     .map_err(|_| "code: could not map the code")?;
                 Some(through)
             } else {
@@ -688,7 +709,7 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
                     .map_err(|_| "code: REGION_MAP failed")?;
                 None
             };
-            mail[AT].store(at as u64, Relaxed);
+            mail[AT].store(at.in_child(windows).get() as u64, Relaxed);
             mail[GO].store(turn, Release);
             let give_up = clock() + PATIENCE;
             let answer = loop {
@@ -1406,7 +1427,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     let mut reservation = None;
     let (test, test_budget) = start_kept_then(boot, "filetest", "files", wiring::ROLE_TEST as u64,
         &client[..1], PAGES, &mut |child| {
-            reservation = Some(user::pager::create(child, wiring::REGION_AT as u64, 1,
+            reservation = Some(user::pager::create(child, wiring::REGION_AT.in_child(user::spawn::child_base()), 1,
                 abi::access::READ_ONLY, FILES_PATIENCE).and_then(|region| {
                 domain_give(child, region, wiring::REGION, user::rights::PAGE, 0)?;
                 Ok(region)
@@ -2281,6 +2302,15 @@ fn main(argument: usize) {
         usb::sender();
         return;
     }
+    // The seed is this program's alone: taken and given up before any other
+    // program exists, and before anything is mapped, as where this program
+    // maps comes from it. The supervisors, which the kernel did not start,
+    // were told where theirs are.
+    if argument == 0
+        && let Err(what) = boot_seed()
+    {
+        println!("root: WRONG, {what}");
+    }
     let boot = match Boot::read() {
         Ok(boot) => boot,
         Err(error) => {
@@ -2327,11 +2357,6 @@ fn main(argument: usize) {
     // (`Boot::read` reserves the information's and the images').
     for slot in [CONTROL_SLOT, ENTROPY_SLOT, CLOCK_SLOT] {
         user::slots::reserve(slot as u64);
-    }
-    // The seed is this program's alone: taken and given up before any other
-    // program exists.
-    if let Err(what) = boot_seed() {
-        println!("root: WRONG, {what}");
     }
     // A kernel built with the shell has a shell image and none of the tests'.
     if !boot.image("shell").is_empty() {
@@ -2483,6 +2508,11 @@ fn main(argument: usize) {
         // The heap test takes a block of 2.7 MiB beside the rest.
         let pages = if name == "heap" { 2 * PAGES } else { PAGES };
         if let Some(child) = start_then(&boot, name, argument, capabilities, pages, &mut ceiling) {
+            // It is ended by reading there, and the test compares what the
+            // kernel says of that with this.
+            if name == "consumer" {
+                println!("root: consumer's ring is at {:x}", user::RING.in_child(user::spawn::child_base()).get());
+            }
             // The program runs on without it.
             let _ = delete(child);
             started += 1;
@@ -2495,3 +2525,5 @@ fn main(argument: usize) {
     );
     // Exiting drops this program's capabilities; the children keep theirs.
 }
+
+const _: () = assert!(user::mapping::apart(&[WRITE_CODE_AT, WRITE_MAILBOX_AT]));

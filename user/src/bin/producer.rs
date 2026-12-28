@@ -60,7 +60,7 @@ fn send(link: &mut Link, pool: &Pool, free: &mut u32, opcode: u32, message: &[u8
 
 fn main(_: usize) {
     println!("producer: started");
-    map(MEMORY, RING).expect("map");
+    map(MEMORY, RING.at()).expect("map");
     // Ring accesses on this machine are guarded. Arm before the first one.
     guarded::arm().expect("set the recovery range");
     // SAFETY: RING is the zeroed page just mapped, shared only with the consumer.

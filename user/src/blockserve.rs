@@ -5,6 +5,7 @@
 //! copies ([`serve_copying`], `docs/design-usb.md` 4.1). Ranges, the client's
 //! buffer and the admission of each call are here, the same for both.
 
+use crate::mapping::Addr;
 use nacre_blk::{
     admit, answer, info_record, info_words, op, reply_of, supervisor_only, window_offset, Action, Info, Limits, Sessions,
     Status, MAX_SESSIONS, MAX_TRANSFER, STRIDE,
@@ -528,7 +529,7 @@ impl Roots {
 #[derive(Clone, Copy)]
 pub struct Buffers {
     pub space: u64,
-    pub at: usize,
+    pub at: Addr,
     pub iova: u64,
 }
 
@@ -577,7 +578,7 @@ pub fn serve(
 pub fn serve_copying(
     device: &mut impl CopyDevice,
     clients: u64,
-    at: usize,
+    at: Addr,
     info: Info,
     roots: Roots,
 ) -> Result<Ended, &'static str> {
@@ -588,7 +589,7 @@ pub fn serve_copying(
 #[cfg(feature = "mute-info-test")]
 static MUTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Roots) -> Result<Ended, &'static str> {
+fn run(mut backing: impl Backing, clients: u64, at: Addr, info: Info, roots: Roots) -> Result<Ended, &'static str> {
     // A fault in the client's buffer is recovered. Without that, `INFO`
     // still answers in the four words and does not write the record.
     let guarded_copy = guarded::arm().is_ok();
@@ -940,7 +941,7 @@ fn close_session(backing: &mut impl Backing, session: &mut Option<Session>) {
 #[allow(clippy::too_many_arguments)]
 fn open_session(
     backing: &mut impl Backing,
-    base: usize,
+    base: Addr,
     session: &mut Option<Session>,
     place: usize,
     brought: u16,
@@ -957,11 +958,12 @@ fn open_session(
         return reply_of(Status::Invalid);
     }
     // This session's own window, which no other session's reaches.
-    let at = base + place * backing.stride();
-    if map(slot, at).is_err() {
+    let window = base + place * backing.stride();
+    if map(slot, window).is_err() {
         let _ = delete(slot);
         return reply_of(Status::Invalid);
     }
+    let at = window.get();
     // The object must hold the pages the client claims: a transfer past its end
     // would be a DMA the window does not cover, and a device fault that retires
     // the driver for every client (a copying driver would lose the session in
