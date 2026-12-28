@@ -183,3 +183,36 @@ the `sha256 of ...` lines:
 Every line must be identical. A difference in any of them is a write outside
 the window: stop, keep both files, and do not boot Windows. (The partition
 table and `sha256 of LBA 0 to 33` line should be identical too.)
+
+## 8. The everyday kernel that writes the partition
+
+`full`, the kernel with the shell, built so that its NVMe driver can write
+(`docs/design-laptop-write.md`, approved 2026-12-28). **This stick writes to the
+drive**, inside the Nacre partition and nowhere else, under the limits of section
+4. It is made when the owner says so, not before.
+
+    python3 scripts/laptop-stick.py --full-write NVMEREPORT-<rev>.TXT <revision>
+
+The report is one the read-only report stick wrote on this laptop (section 3);
+nothing in it is typed. The script refuses:
+
+- a report whose partition table's CRCs are not right, or that does not show
+  exactly one Nacre partition, as for the write stick;
+- a report that does not say `pearl: formatted pool`: the partition must hold a
+  pool already. Plain use formats nothing, and this kernel would format a
+  partition of zeros (section 5 is how the pool's partition was made ready);
+- an image that is not `full-nvme-write` with the report's gate exactly once, or
+  that holds code that writes a USB stick, a test's hooks or stop, or a
+  compiled-in `nvme=off`; `--nvme-off` with it is refused.
+
+Variables of the caller's that change the build are not passed to it, and a
+cargo configuration that would change it refuses the build. It prints the drive's
+serial number, the partition and its size, and leaves
+`target/laptop/fullwrite-<rev>/EFI` and `target/laptop/nacre-fullwrite-<rev>.img`.
+**Both hold the serial number: they are not published or committed.**
+
+At its start the shell says `files: on the NVMe drive; files on it can be
+written`. `read-only`, or `nvme: WRITE GATE WITHDRAWN: <why>`, means that nothing
+was written. A file that a command reported done is on the drive whenever the
+power goes. The first run on the laptop, with the report stick before and after
+it, is `docs/design-laptop-write.md` section 5.

@@ -742,8 +742,12 @@ are on and whether they are read-only.
 a test that faults, nor with anything `full` does not build with.
 `full-nvme-crash` is its test kernel, whose driver ends at a marked block; its
 build refuses a serial that does not begin with `NACRE-QEMU-`.
-`scripts/laptop-stick.py` makes no stick of either: the owner has not approved
-one.
+On 2026-12-28 the owner approved a stick of `full-nvme-write` that writes the
+laptop's Nacre partition and nothing else (`docs/design-laptop-write.md`), made
+when the owner says so: `scripts/laptop-stick.py --full-write`
+(`docs/laptop-write-setup.md` 8). Its shell says `files: on the NVMe drive;
+files on it can be written`; with the gate withdrawn it says `read-only`, as
+`full` does. No stick is made of `full-nvme-crash`.
 
 **Formatting.** Nothing is initialised: no partition table is written, and no
 partition is made. One thing is formatted, as by `block` and by `full` on
@@ -796,7 +800,7 @@ beside the shell are as before.
 
 | Boot | Does |
 |---|---|
-| `x86-full-nvme-serve` | A blank pool: formatted, written, `copy` from a stick, `fetch`; after a reboot the files are there; the host reads them. Then `full`, which cannot write: reads them, `write` and `copy` refused, the whole drive unchanged byte for byte |
+| `x86-full-nvme-serve` | A blank pool: formatted, written, `copy` from a stick, `fetch`; after a reboot the files are there; the host reads them. Then `full`, which cannot write: reads them, `write` and `copy` refused, the whole drive unchanged byte for byte. Then the writing kernel with the backup partition table zeroed: it withdraws its gate, the shell says `read-only`, `write` is refused, the drive unchanged |
 | `x86-full-nvme-kill` | `full-nvme-crash`: the driver ended in the middle of four copies; restarted, the old file whole |
 | `x86-full-nvme-both` | A virtio-blk disk and an NVMe drive, under each build: the virtio disk used, the drive unchanged |
 | `x86-full-nvme-foreign`, `-foreign-ro` | A Windows-like drive with no pool, under each build: unchanged |

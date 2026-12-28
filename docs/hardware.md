@@ -117,6 +117,17 @@ drive, read-only`: `files` and `show` work and `write` is refused. To leave the
 drive untouched, use `nvme=off` or `--nvme-off`; the shell then says `files:
 none; nvme=off is set, so no NVMe drive is used`.
 
+**The stick that writes the drive.** Another kernel, `full-nvme-write`, writes
+files on the drive's Nacre partition: `write`, `copy` from a stick and `remove`.
+It is made with `scripts/laptop-stick.py --full-write` from a report of this PC's
+drive (`docs/laptop-write-setup.md` 8), for that drive and that partition only,
+and the owner approved it for the laptop (`docs/design-laptop-write.md`, which
+says what keeps the rest of the disk safe). **It has not run on a PC.** Its shell
+says `files: on the NVMe drive; files on it can be written`. If it says
+`read-only`, or a line `nvme: WRITE GATE WITHDRAWN` appears, nothing was written:
+hold the power button. `nvme=off` in `NACRE.CFG` turns the drive off in this
+kernel too, where the file is read.
+
 **The kernel's lines.** `log` shows what the kernel itself printed, a screenful
 at a time: Enter for more, `q` and Enter to stop. It holds the last 16 KiB and
 says when older lines were lost. It does not hold the lines of programs
