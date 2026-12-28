@@ -10305,16 +10305,21 @@ def screen_script(monitor, process, log, timeout):
             monitor.type(typed)
         for name in typed if isinstance(typed, list) else []:
             monitor.key(name)
+        # The kernel's part of the screen holds a few lines, and what programs
+        # say while the shell starts can push one off it before the prompt is
+        # there: a line counts if it was on any of the screens looked at.
+        no_serial = False
         while True:
             console, kernel, inks, kernel_inks = monitor.screen()
+            no_serial |= "console: no serial port" in kernel
             with open(log, "a") as f:
                 f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
             if all(want in console + "\n" for want in expected):
                 break
             if process.poll() is not None or time.monotonic() - start > timeout:
                 return f"no '{expected}' on the screen after {typed!r}"
-            time.sleep(0.2)
-        if typed is None and "console: no serial port" not in kernel:
+            time.sleep(0.05 if typed is None else 0.2)
+        if typed is None and not no_serial:
             return "the console did not say there is no serial port"
     # The kernel's lines stay in its strip, and the console's above it. The
     # shell's prompt follows the program's end by a moment.
