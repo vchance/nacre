@@ -5823,7 +5823,7 @@ NO_FILES_SCRIPT = [
 
 # Root's places beside the shell with a disk, of its 64 (`check_places`): free
 # once the shell has files.
-SHELL_FREE = 44
+SHELL_FREE = 43
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 17 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
@@ -8920,9 +8920,10 @@ def full_nvme_machine(name, kind, case, note):
     return dict(machine, command=command, runner=run_full_nvme, case=case, also=also)
 
 
-def full_nvme_boot(machine, name, log, timeout, kind, drives, script, options=b""):
+def full_nvme_boot(machine, name, log, timeout, kind, drives, script, options=b"", slow=False, trace=None):
     """One boot: `drives` are (id, path, device), `options` more of the boot
-    options and `script` is given the `Boot`."""
+    options and `script` is given the `Boot`. `slow`: the stick gives 1 MiB a
+    second. `trace`: a file for what QEMU's NVMe drive says of a shutdown."""
     make = os.path.join(OUT, f"usb-stick-{name}.img")
     make_stick(in_nvme_target(X86_KERNEL, kind), make, options + KBD_OPTIONS)
     main = os.path.join(OUT, f"stick-main-{name}.img")
@@ -8933,9 +8934,16 @@ def full_nvme_boot(machine, name, log, timeout, kind, drives, script, options=b"
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={make}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
         "-device", "usb-kbd,id=k1,bus=usb.0,port=2",
-        "-blockdev", f"driver=file,node-name=main,filename={main}",
         "-device", "usb-storage,id=main,drive=main,bus=usb.0,port=1,removable=on",
     ]
+    at = command.index("usb-storage,id=main,drive=main,bus=usb.0,port=1,removable=on") - 1
+    command[at:at] = [
+        "-object", "throttle-group,id=oneMiB,x-bps-total=1048576",
+        "-blockdev", f"driver=file,node-name=mainfile,filename={main}",
+        "-blockdev", "driver=throttle,node-name=main,throttle-group=oneMiB,file=mainfile",
+    ] if slow else ["-blockdev", f"driver=file,node-name=main,filename={main}"]
+    if trace:
+        command += ["-D", trace, "-trace", "enable=pci_nvme_mmio_shutdown_*"]
     for ident, path, device in drives:
         command += ["-drive", f"if=none,id={ident},format=raw,file={path}", "-device", device]
     deadline = time.monotonic() + timeout
@@ -9203,6 +9211,225 @@ def run_full_nvme(machine, name, log, timeout):
     return text, problems
 
 
+# What `off` ends with, by the disk (`nacre_supervise::off`).
+OFF_SAFE = "safe to power off"
+OFF_FILES = "files are off until the next start"
+
+
+def full_off_machines():
+    return [dict(full_nvme_machine(name, kind, case, note), runner=run_full_off, also=also) for name, kind, case, also, note in (
+        ("x86-full-off", "full", "virtio", (),
+         "`off` on a virtio disk: typed behind a copy, and after one that Ctrl-C gave up; files are there after a "
+         "restart; no disk, and one with no files"),
+        ("x86-full-off-nvme", "fullnvme", "nvme", ("full",),
+         "`off` on an NVMe drive, which says that it was told; then `full`, which does not tell it; `nvme=off`"),
+        ("x86-full-off-kill", "fullcrash", "kill", ("fullnvmecrash",),
+         "the disk's driver ends as `off` is typed, as the files finish and before the shutdown"),
+    )]
+
+
+def run_full_off(machine, name, log, timeout):
+    """`off` in the shell of `full`."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    case, kind = machine["case"], machine["kernel"]
+    disk, trace = os.path.join(OUT, name + "-disk.img"), os.path.join(OUT, name + ".trace")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    nvme = ("disk", disk, f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11")
+    texts, problems, small = [], [], COPY_SMALL
+
+    def blank(data=None):
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt() if data is None else data)
+
+    def boot(step, script, drives, kind=kind, **more):
+        try:
+            said = full_nvme_boot(machine, name, log, timeout, kind, drives, script, **more)
+        except OSError as error:
+            problems.append(f"{step}: {error}")
+            said = log_text(log)
+        texts.append(f"===== {step} =====\n{said}")
+        return said
+
+    def told():
+        """What the drive's model in QEMU saw since the file was last read: `CC.SHN` set, and
+        its own `CSTS.SHST` done with it."""
+        with open(trace) as f:
+            return [("set" if "shutdown_set" in line else "cleared") for line in f if "shutdown_" in line]
+
+    def is_off(b, *lines):
+        """After an `off` that ended: files are refused, the rest works, and
+        another `off` says the same."""
+        b.answered("files", OFF_FILES)
+        b.answered("show keep.bin", OFF_FILES)
+        b.answered("write late.txt too late", OFF_FILES)
+        b.answered("remove keep.bin", OFF_FILES)
+        b.answered("copy SMALL.TXT late.txt", OFF_FILES)
+        b.answered("fetch http://10.0.2.2:9/x late.txt", OFF_FILES)
+        shell_said(b, OFF_FILES)
+        full_nvme_works(b)
+        b.answered("off", OFF_FILES, *lines)
+        # Longer than the first restart's wait: nothing was started again.
+        time.sleep(3)
+
+    def alone(said, most=0):
+        """Nothing of the disk was started after `off` had been answered."""
+        after = said.split("root: off: ", 1)[-1]
+        started = re.findall(r"^.*(?:root: (?:driver|files) re(?:started|wired)|(?:block|nvme): serving).*$", after, re.MULTILINE)
+        if len(started) > most:
+            problems.append(f"started again after `off`: {started}")
+
+    flushed = ("the files are finished", "the disk is flushed", OFF_SAFE)
+    unsure = ("the disk did NOT confirm that it is ready", "is safe", "the end was NOT confirmed")
+    try:
+        if case == "virtio":
+            blank()
+            big = copy_files()["BIG.BIN"]
+
+            def behind(b):
+                b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
+                # Typed while the copy runs: it is finished first.
+                b.serial("copy BIG.BIN big\roff\r")
+                b.wait(lambda: said_in(OFF_SAFE, b.output()), "the answer to `off`")
+                b.idle()
+                for line in (f"copied {len(big)} bytes", *flushed):
+                    if not said_in(line, b.output()):
+                        raise OSError(f"no {line!r}")
+                is_off(b, *flushed)
+
+            alone(boot("behind a copy", behind, [virtio]))
+            problems += host_copy(disk, "keep.bin", b"keep me\n") + host_copy(disk, "big", big)
+            problems += host_parts(disk) + host_check(disk)
+
+            def given_up(b):
+                b.answered("files", "keep.bin", "big")
+                b.start("copy BIG.BIN keep.bin")
+                b.wait(lambda: re.search(r" of \d+ KiB\n", b.output()), "progress of the copy")
+                b.serial("\x03")
+                b.wait(lambda: said_in("interrupted", b.output()), "the end of the copy")
+                b.idle()
+                b.answered("off", *flushed)
+                is_off(b, *flushed)
+
+            alone(boot("after a restart, a copy given up", given_up, [virtio], slow=True))
+            # The old file, and on the disk nothing of the new one: `off` made
+            # its removal durable too.
+            problems += host_copy(disk, "keep.bin", b"keep me\n") + host_copy(disk, "big", big)
+            problems += host_parts(disk) + host_check(disk)
+
+            def none(b):
+                b.answered("off", "there are no files to finish", OFF_SAFE)
+                b.answered("off", "there are no files to finish", OFF_SAFE)
+                b.answered("files", "there is no file system")
+                full_nvme_works(b)
+
+            boot("no disk", none, [])
+
+            def refused(b):
+                b.answered("files", "there is no file system")
+                said = b.answered("off", "there are no files to finish", "the disk did NOT confirm")
+                if said_in(OFF_SAFE, said):
+                    raise OSError("a disk that confirmed nothing is said to be safe")
+
+            blank(bytes(4 << 20))
+            boot("a disk with no table", refused, [virtio])
+        elif case == "nvme":
+            blank()
+            done = ("the files are finished", "the drive is flushed and shut down", OFF_SAFE)
+
+            def script(b):
+                b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
+                b.answered("copy SMALL.TXT small", f"copied {len(small)} bytes")
+                before = told()
+                b.answered("off", *done)
+                if told()[len(before):] != ["set", "cleared"]:
+                    raise OSError(f"the drive was not told once, and done: {told()}, before `off` {before}")
+                is_off(b, *done)
+                if len(told()) != len(before) + 2:
+                    raise OSError(f"the drive was told again: {told()}")
+
+            alone(boot("write", script, [nvme], trace=trace))
+            for file, data in (("keep.bin", b"keep me\n"), ("small", small)):
+                problems += host_copy(disk, file, data)
+            problems += host_parts(disk) + host_check(disk)
+
+            def again(b):
+                b.answered("show keep.bin", "keep me")
+                b.answered("remove small", "removed")
+                b.answered("off", *done)
+
+            boot("again", again, [nvme])
+            problems += host_check(disk)
+            with open(disk, "rb") as f:
+                image = f.read()
+
+            def reads(b):
+                b.answered("show keep.bin", "keep me")
+                before = told()
+                b.answered("off", "the files are finished", "nothing was written to the drive; it is not told", OFF_SAFE)
+                b.answered("files", OFF_FILES)
+                if told() != before:
+                    raise OSError(f"the kernel that cannot write told the drive: {told()}")
+
+            alone(boot("read-only", reads, [nvme], kind="full", trace=trace))
+
+            def unused(b):
+                before = told()
+                b.answered("off", "there are no files to finish", OFF_SAFE)
+                if told() != before:
+                    raise OSError(f"a drive that is not used was told: {told()}")
+
+            boot("nvme=off", unused, [nvme], options=b"nvme=off\n", trace=trace)
+            with open(disk, "rb") as f:
+                if f.read() != image:
+                    problems.append("THE DRIVE CHANGED where it was not to be written")
+            # A drive whose partition is not blank and no pool.
+            blank(FULL_NVME_UNTOUCHED["nonzero"][1]())
+
+            def refused(b):
+                b.answered("files", "there is no file system")
+                b.answered("off", "there are no files to finish", OFF_SAFE)
+                b.until(r"nvme: shut down: flushed, and the drive reports shutdown complete.*$")
+
+            boot("files refused", refused, [nvme])
+        else:
+            assert case == "kill"
+            ended = r"root: ended the storage driver in an off, as the test asks$"
+            for fault, kind_, drive, lines, restarts in (
+                    ("restart", "fullcrash", virtio, flushed, 1),
+                    ("files", "fullcrash", virtio, unsure, 0),
+                    ("shutdown", "fullcrash", virtio, ("the files are finished", *unsure), 0),
+                    ("shutdown", "fullnvmecrash", nvme, ("the files are finished", *unsure), 0)):
+                blank()
+
+                def script(b):
+                    b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
+                    said = b.answered("off", *lines)
+                    b.until(ended)
+                    if OFF_SAFE not in lines and said_in(OFF_SAFE, said):
+                        raise OSError("an end that was not confirmed is said to be safe")
+                    is_off(b, *lines)
+
+                said = boot(f"{fault}, {kind_}", script, [drive], kind=kind_, options=f"off-ends={fault}\n".encode())
+                alone(said)
+                if (count := len(re.findall(r"root: driver restarted", said))) != restarts:
+                    problems.append(f"{fault}: the driver was started again {count} times, wanted {restarts}")
+                problems += host_copy(disk, "keep.bin", b"keep me\n") + host_parts(disk) + host_check(disk)
+    except OSError as error:
+        problems.append(str(error))
+        texts.append(log_text(log))
+    text = "\n".join(texts)
+    with open(log, "w") as f:
+        f.write(text)
+    problems += check_full_nvme(text)
+    if not problems:
+        for path in (disk, trace):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+    return text, problems
+
+
 def check_full_nvme(text):
     problems = [f"saw '{found.group(0)}'" for found in [PANIC.search(text)] if found]
     problems += [f"saw '{line}'" for line in re.findall(r"(?:root|shell|console|files): WRONG[^\n]*", text)]
@@ -9286,6 +9513,7 @@ def full_machines():
         full_faults_machine(),
         full_faults_machine(usbnet=True),
         *full_nvme_machines(),
+        *full_off_machines(),
     ]
 
 
