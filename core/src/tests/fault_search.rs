@@ -150,8 +150,12 @@ enum Wait {
     Send(u16),
     /// Bound to a reply object.
     Reply(u16),
-    /// Waiting for nothing: to be delivered again, to the handler it names.
-    Again(u16),
+    /// Waiting for nothing: to be delivered again, with this handler of its
+    /// own; `paged` while its pager has yet to fail it.
+    Again {
+        own: Option<u16>,
+        paged: bool,
+    },
     /// Queued as a receiver, which a search is to pass over.
     Receive(u16),
 }
@@ -176,7 +180,49 @@ struct Held {
 }
 
 fn fabricate(threads: &[ThreadState], held: &[Held]) -> Rig {
-    let rig = Rig::new(64);
+    fabricate_with(Rig::new(64), threads, held)
+}
+
+/// As `fabricate`, with domains that have the default handlers `defaults`, and
+/// with those of the endpoints in `closed`, a bit each, closed.
+fn fabricate_domains(
+    threads: &[ThreadState],
+    held: &[Held],
+    defaults: &[Option<u16>],
+    closed: u64,
+) -> Rig {
+    let mut rig = Rig::new(4096);
+    let budget = rig.budget(2000);
+    for _ in 0..MAX_DOMAINS {
+        rig.spawn(&[], budget);
+    }
+    {
+        let mut lock = rig.scheduler.lock_slow(None);
+        let locked = lock.view();
+        for (domain, default) in locked.g.domains.iter_mut().zip(defaults) {
+            domain.as_mut().expect("spawned").handler = default.map(handler);
+        }
+        for (slot, flag) in locked.g.closed.iter().enumerate().take(64) {
+            flag.store(closed & 1 << slot != 0, Relaxed);
+        }
+    }
+    fabricate_with(rig, threads, held)
+}
+
+fn handler(slot: u16) -> Capability {
+    Capability {
+        object: cap::DEAD,
+        rights: rights::SEND,
+        id: u64::MAX,
+        badge: 0,
+        kind: Kind::Endpoint,
+        slot,
+    }
+}
+
+fn fabricate_with(mut rig: Rig, threads: &[ThreadState], held: &[Held]) -> Rig {
+    // Any object: that there is one is what says a pager has yet to fail it.
+    let region = rig.endpoint();
     let s = &*rig.scheduler;
     let mut lock = s.lock_slow(None);
     let locked = lock.view();
@@ -219,15 +265,10 @@ fn fabricate(threads: &[ThreadState], held: &[Held]) -> Rig {
             Wait::Reply(slot) => {
                 s.threads.begin_hold(t, slot);
             }
-            Wait::Again(slot) => {
-                s.thread(t).handler = Some(Capability {
-                    object: cap::DEAD,
-                    rights: rights::SEND,
-                    id: u64::MAX,
-                    badge: 0,
-                    kind: Kind::Endpoint,
-                    slot,
-                });
+            Wait::Again { own, paged } => {
+                let mut thread = s.thread(t);
+                thread.handler = own.map(handler);
+                thread.pager = paged.then_some(region);
                 locked.g.pending[t] = Some(Pending::Redeliver);
             }
         }
@@ -261,7 +302,8 @@ fn thread_state() -> impl Strategy<Value = ThreadState> {
         4 => (0..OBJECTS).prop_map(Wait::Send),
         2 => (0..OBJECTS).prop_map(Wait::Reply),
         1 => (0..OBJECTS).prop_map(Wait::Receive),
-        1 => (0..OBJECTS).prop_map(Wait::Again),
+        2 => (prop::option::of(0..OBJECTS), prop::bool::weighted(0.2))
+            .prop_map(|(own, paged)| Wait::Again { own, paged }),
     ];
     (
         prop::bool::weighted(0.9),
@@ -417,6 +459,21 @@ proptest! {
         asked in 0..OBJECTS,
     ) {
         compare(&fabricate(&threads, &held), &[asked]);
+    }
+
+    /// Faults yet to be delivered again, whose domains have default handlers
+    /// too, some of the endpoints closed.
+    #[test]
+    fn faults_to_be_delivered_again_are_decided_as_before(
+        threads in prop::collection::vec(thread_state(), 1..=MAX_THREADS),
+        held in prop::collection::vec(held(), 0..3 * MAX_DOMAINS),
+        defaults in prop::collection::vec(prop::option::of(0..OBJECTS), MAX_DOMAINS),
+        closed in any::<u64>(),
+        // Few closed: most bits of two words are not set in both.
+        also in any::<u64>(),
+        asked in 0..OBJECTS,
+    ) {
+        compare(&fabricate_domains(&threads, &held, &defaults, closed & also), &[asked]);
     }
 
     /// Chains with some of them broken: links deleted, marked or without
