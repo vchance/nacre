@@ -94,6 +94,11 @@ three things are checked, and `-use` ends by breaking each on purpose:
 | The sparse file holds no new data extent outside the partition | A write onto a place that already holds data, which the first sees | Zeros are written into a hole, and it must be named |
 | QEMU's trace of the drive's commands: every write lies inside the partition; no command comes but read, write, flush and the admin commands that find the drive and make its queues, so no write zeroes, discard, format or sanitize | Nothing the drive was sent; it trusts QEMU's trace | The boot's own trace is read again with the window moved, and every write must be named; `--self-test` gives the check made-up lines, a write of zeros outside among them, which no build of the driver sends |
 
+Both sessions of `-use` end with `off`: the shell must say that the files are finished, that the drive is flushed and
+shut down and `safe to power off`, the drive must say that its shutdown is complete, and the trace must show one shutdown
+notification, a flush between the last write and it, and no write after it. Then the host checks the pool and reads every
+file. The cut machines have no `off`: there the machine is killed.
+
 A power cut is QEMU killed, at once after the command is entered or after a chosen number of the drive's writes and
 flushes, each write slowed to a tenth of a second, and once after the command has said it is done. The host then checks
 the pool, and the file must be the old one or the new one, and the new one if the command had said so.
@@ -102,7 +107,6 @@ What this does not show:
 
 - **A cache that loses what was not flushed.** What QEMU has taken stays in the file when it is killed: these boots
   test what is left when writing stops, not a drive's cache. The file system's host tests do that (below).
-- **`off`**, which the shell does not have yet: `-use` ends with the machine killed.
 
 **Left by a cut `copy`.** The file that was on its way can stay, as `.incoming-<name>`, and `files` shows it. The next
 `copy` to that name removes it. Nothing clears it at start.
@@ -118,16 +122,42 @@ what they show.
 
 ## 5. The run on the laptop
 
+Two sticks besides the report stick: the **writing stick** (`scripts/laptop-stick.py --full-write`,
+`docs/laptop-write-setup.md` 8), which the laptop starts from, and a **data stick**, an ordinary one with one FAT32 volume
+holding a short text file, here `NOTE.TXT`. `copy` reads that one: the writing stick itself cannot be copied from, as its
+volume is an EFI system partition. The commands are those of `docs/terminal.md`.
+
 1. Windows: shut down fully (not sleep or hibernate), with a backup of what matters and the BitLocker recovery key at
    hand.
 2. The report stick (question 3). It only reads, and saves its report to the stick.
-3. The writing stick: `files`; `write` a small file; `show` it; `copy` one from the stick; `off`; hold the power button.
-4. The same stick again: both files are there; `remove` one; `files`; `off`.
-5. The report stick again. The Mac compares the two reports: the partition tables, the Windows recovery partition and
-   the blocks on each side of Nacre's must be the same.
+3. The writing stick, with the data stick in another port. The shell says `files: on the NVMe drive; files on it can be
+   written`. Type:
+
+        files
+        write hello.txt written on the laptop
+        show hello.txt
+        stick
+        copy NOTE.TXT note.txt
+        show note.txt
+        off
+
+   Wait for `safe to power off`, then hold the power button.
+4. The writing stick again: `files`, `show hello.txt` and `show note.txt` (both are there), `remove note.txt`, `files`,
+   `off`. Wait for `safe to power off`, then hold the power button.
+5. The report stick again. The Mac compares the two reports (`docs/laptop-write-setup.md` 7): the partition tables, the
+   Windows recovery partition and the blocks on each side of Nacre's must be the same.
 6. Windows starts as usual.
 
-If the shell says `read-only`, or `WRITE GATE WITHDRAWN`, nothing was written: stop there.
+**At the start:** if the shell says `read-only` or `files: none`, or the log says `WRITE GATE WITHDRAWN`, nothing was
+written: stop there.
+
+**What `off` answers**, and what to do next (`docs/terminal.md`, "Before the power goes"):
+
+| The shell says | Then |
+|---|---|
+| `the files are finished`, `the drive is flushed and shut down`, `safe to power off` | Power off and go on |
+| `still finishing, NOT safe to power off yet` | Do not power off. Type `off` again to wait |
+| `did NOT confirm`, or `a change may be LOST`, or `nobody can say whether it is safe to power off` | **The run is not clean.** Write the lines down, power off, and make the report (step 5) before anything else: no more starts of the writing stick |
 
 The report does not cover the whole Windows partition: comparing it would mean reading about 930 GiB twice, and Windows
 changes it at every start. What covers it is section 1.

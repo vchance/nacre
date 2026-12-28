@@ -243,6 +243,22 @@ agreed.
 **Not built.** Bulk rings, the size change, more than one console. `size`
 answers the screen's size, or 0 by 0 where there is only a serial port.
 
+### Commands on files and on a USB stick
+
+What `help` shows where there are files and USB (`console/src/shell.rs`):
+
+| Command | Does |
+|---|---|
+| `files [folder]` | The files of a folder |
+| `show <file>` | What is in a file |
+| `write <file> <text>` | Makes a file of one line, or replaces it. The name ends at the first blank |
+| `remove <file>` | Removes a file, or an empty folder |
+| `stick [folder]` | The files of a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
+| `copy <on stick> <file>` | Copies a file of the stick; a name with blanks goes in quotes |
+
+The stick that `stick` and `copy` read has one FAT32 volume that is not an EFI system partition: the stick the computer
+was started from is not read.
+
 ### Before the power goes (`off`)
 
 `off` finishes the files for good and says whether the power may go. Nacre does
