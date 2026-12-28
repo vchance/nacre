@@ -46,56 +46,32 @@ jobs:
           fi
           echo "placed on $PLACEMENT"
 
+  # In parts at once: together they took a quarter of an hour. What is in which
+  # part, and that nothing is left out, is scripts/ci-parts.py.
+  #
+  # The file system's part has its model-based tests, its power-cut tests over
+  # every prefix of the write log (bounded here; NACRE_FS_CRASH=full removes the
+  # bounds), its damage tests and its golden image (docs/filesystem-format.md
+  # section 11), and the file service's engine (docs/filesystem-service.md
+  # section 12).
   host-tests:
-    name: Host tests (core, fs, ring, loader, console, fdt, pci, iommu, net, igb, xhci)
+    name: Host tests, ${{ matrix.part }}
     needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, fs, usb, rest]
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-      # The file system's are in the same alias: its model-based tests, its
-      # power-cut tests over every prefix of the write log (bounded here;
-      # NACRE_FS_CRASH=full removes the bounds), its damage tests and its
-      # golden image (docs/filesystem-format.md section 11).
-      # And the file service's engine (docs/filesystem-service.md section 12).
-      - name: nacre-core, nacre-fs and nacre-files unit, property and power-cut tests
-        run: cargo host-test
-      - name: nacre-fs builds without std
-        run: cargo build -p nacre-fs --lib --no-default-features
-      - name: nacre-files builds without std
-        run: cargo build -p nacre-files --lib
-      # docs/design-nvme.md section 5.2: the command gate is tested in both
-      # builds; the line above has the read-only one.
-      - name: NVMe command gate, write build
-        run: cargo test -p nacre-nvme --features write
-      # docs/design-usb.md stage U5: a fake stick and a hostile one. The line
-      # above has the read-only build.
-      - name: USB mass storage, write build
-        run: cargo test -p nacre-usbstor --features write
-      - name: ring unit and property tests
-        run: cargo ring-test
-      - name: virtio transport and queue tests
-        run: cargo test -p nacre-virtio
-      - name: igb register and ring tests (a fake chip and a hostile one)
-        run: cargo test -p nacre-igb
-      - name: xhci register, ring and port tests (a fake controller and a hostile one)
-        run: cargo test -p nacre-xhci
-      - name: loader tests (builds the programs for both targets)
-        run: cargo test -p loader
-      - name: console unit and property tests
-        run: cargo test -p console
-      - name: font and colour tests
-        run: cargo test -p font
-      - name: device tree parser tests
-        run: cargo test -p fdt
-      - name: PCI enumeration tests
-        run: cargo test -p pci
-      - name: IOMMU tests (DMAR parser, boot options, VT-d sequences against a model unit)
-        run: cargo test -p iommu
-      - name: network wire format tests (round trips, hostile tables, properties)
-        run: cargo test -p nacre-net
+          key: ${{ matrix.part }}
+      - name: The parts are everything, once
+        run: python3 scripts/ci-parts.py --self-test
+      - name: Tests
+        run: python3 scripts/ci-parts.py host ${{ matrix.part }}
 
   loom:
     name: Loom models
@@ -201,58 +177,33 @@ jobs:
   # ARCHITECTURE.md section 14: every unsafe block states its safety argument.
   # Only that lint is enforced; clippy's style lints are not.
   safety-comments:
-    name: Safety comments on unsafe blocks
+    name: Safety comments on unsafe blocks, ${{ matrix.part }}
     needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/5, 2/5, 3/5, 4/5, 5/5]
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          key: ${{ strategy.job-index }}
       - name: Install clippy
         run: rustup component add clippy
       - name: No static mut in the kernel
+        if: strategy.job-index == 0
         run: |
           if grep -rn --include='*.rs' 'static mut' kernel/src core/src | grep -v '^core/src/tests/'; then
             echo "static mut is not allowed: use atomics, a lock, or RawCell" >&2
             exit 1
           fi
       - name: Unsafe lines under 10% of kernel lines
+        if: strategy.job-index == 0
         run: python3 scripts/unsafe-lines.py --max 10.0
-      - name: Host crates
-        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-usb -p nacre-xhci -p nacre-usbstor -p nacre-usbnic -p nacre-report -p nacre-stick -p nacre-klog --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-      - name: Kernel, both targets
-        run: |
-          for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do
-            cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-            cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-          done
-          for feature in block ramdisk-test restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test net-service,igb net-restart-test,igb bench hw-report nvme-report usb usb-restart-test usb-report usb,usb-write usb-save usb-write-test usb-report-test full full-crash full-nvme-write log-wrap-test; do
-            cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-          done
-          # The write build of the USB stack (docs/design-usb.md stage U8).
-          cargo clippy -p kernel --features usb-write --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-          cargo clippy -p user --bins --features usb-write --target x86_64-unknown-none -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-          cargo clippy -p user --bins --features usb-write-test --target x86_64-unknown-none -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-          cargo clippy -p user --bins --features usb-report-test --target x86_64-unknown-none -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-          # The test kernel that ends its NVMe driver: its build wants QEMU's test drive's gate.
-          NACRE_NVME_SERIAL=NACRE-QEMU-0001 NACRE_NVME_NSID=1 NACRE_NVME_BLOCK=512 NACRE_NVME_FIRST=2048 NACRE_NVME_COUNT=65536 \
-            cargo clippy -p kernel --features nvme-restart-test --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-          NACRE_NVME_SERIAL=NACRE-QEMU-0001 NACRE_NVME_NSID=1 NACRE_NVME_BLOCK=512 NACRE_NVME_FIRST=2048 NACRE_NVME_COUNT=65536 \
-            cargo clippy -p kernel --features full-nvme-crash --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-      - name: Programs, both targets
-        run: |
-          for target in aarch64-unknown-none x86_64-unknown-none; do
-            cargo clippy -p user --bins --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-            cargo clippy -p user --bins --features nvme-write --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-            cargo clippy -p user --bins --features nvme-write,usb-crash-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-            cargo clippy -p user --bins --features nvme-zero --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-            cargo clippy -p user --bins --features net-crash-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-            cargo clippy -p user --bins --features ramdisk-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-            cargo clippy -p user --bins --features usb-crash-test --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-            cargo clippy -p user --bins --features usb-report --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-            cargo clippy -p user --bins --features usb-save --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
-          done
+      - name: The kernel in every build, the programs and the host crates
+        run: python3 scripts/ci-parts.py unsafe ${{ matrix.part }}
 
   # Miri runs nightly, not here: see nightly.yml and scripts/miri.sh.
 
