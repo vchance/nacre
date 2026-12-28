@@ -14,11 +14,15 @@ fn binary() -> PathBuf {
     if let Some(p) = std::env::var_os("NACRE_TLS_TEST_SERVER") {
         return p.into();
     }
-    // target/debug/deps/<test> -> target/debug/nacre-tls-test-server
+    // The server is in target/debug. Where the test itself is depends on the cargo:
+    // target/debug/deps/<test>, or a deeper folder below target/debug/build in newer ones.
+    // A folder there can have the server's name too, so only a file counts.
     let exe = std::env::current_exe().unwrap();
-    let bin = exe.parent().unwrap().parent().unwrap().join("nacre-tls-test-server");
-    assert!(bin.exists(), "build the test server first: cargo build -p nacre-tls-test-server ({})", bin.display());
-    bin
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join("nacre-tls-test-server"))
+        .find(|bin| bin.is_file())
+        .unwrap_or_else(|| panic!("build the test server first: cargo build -p nacre-tls-test-server (looked above {})", exe.display()))
 }
 
 static N: AtomicU32 = AtomicU32::new(0);
