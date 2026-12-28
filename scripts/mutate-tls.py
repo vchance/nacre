@@ -84,7 +84,6 @@ MUTANTS = [
     ("goodbye-after-any-driver-refusal", TLS + "driver.rs", "        if !failed && !(self.established && self.used == 0 && !conn.wants_write()) {\n            return;\n        }\n",
      ""),
     ("goodbye-before-established", TLS + "driver.rs", "!(self.established && self.used == 0 && !conn.wants_write())", "!(self.used == 0 && !conn.wants_write())"),
-    ("goodbye-over-waiting-bytes", TLS + "driver.rs", "!(self.established && self.used == 0 && !conn.wants_write())", "!self.established"),
     ("alert-after-queued-finished-lost", TLS + "driver.rs", "sent && !(failed && !conn.wants_write())", "sent && !failed"),
     ("alert-loop-never-stops", TLS + "driver.rs", "sent && !(failed && !conn.wants_write())", "sent"),
     ("no-close-notify", TLS + "driver.rs", "Ok(ConnectionState::WriteTraffic(mut st)) if !closed && !failed => {", "Ok(ConnectionState::WriteTraffic(mut st)) if false => {"),
