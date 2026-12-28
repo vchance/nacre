@@ -1,62 +1,57 @@
-#[cfg(feature = "alloc")]
+//! SHA-256 and SHA-384 for rustls. Upstream wrote one macro with `paste` to make the names;
+//! here one generic type does it.
 use alloc::boxed::Box;
+use core::marker::PhantomData;
 
 use digest::{Digest, OutputSizeUser};
-use paste::paste;
-use rustls::crypto::{self, hash};
+use rustls::crypto::hash;
 use sha2::{Sha256, Sha384};
 
-macro_rules! impl_hash {
-    ($name:ident, $ty:ty, $algo:ty) => {
-        paste! {
-            #[allow(non_camel_case_types)]
-            struct [<Hash_ $ty>];
+struct Alg<D>(PhantomData<fn() -> D>, hash::HashAlgorithm);
 
-            impl hash::Hash for [<Hash_ $ty>] {
-                fn start(&self) -> Box<dyn hash::Context> {
-                    Box::new([<HashContent_ $ty>]($ty::new()))
-                }
+struct Ctx<D>(D);
 
-                fn hash(&self, data: &[u8]) -> hash::Output {
-                    hash::Output::new(&$ty::digest(data)[..])
-                }
+impl<D> hash::Hash for Alg<D>
+where
+    D: Digest + Clone + Send + Sync + 'static,
+{
+    fn start(&self) -> Box<dyn hash::Context> {
+        Box::new(Ctx(D::new()))
+    }
 
-                fn output_len(&self) -> usize {
-                    <$ty as OutputSizeUser>::output_size()
-                }
+    fn hash(&self, data: &[u8]) -> hash::Output {
+        hash::Output::new(&D::digest(data)[..])
+    }
 
-                fn algorithm(&self) -> hash::HashAlgorithm {
-                    $algo
-                }
-            }
+    fn output_len(&self) -> usize {
+        <D as OutputSizeUser>::output_size()
+    }
 
-            #[allow(non_camel_case_types)]
-            struct [<HashContent_ $ty>]($ty);
-
-            impl hash::Context for [<HashContent_ $ty>] {
-                fn fork_finish(&self) -> hash::Output {
-                    hash::Output::new(&self.0.clone().finalize()[..])
-                }
-
-                fn fork(&self) -> Box<dyn hash::Context> {
-                    Box::new([<HashContent_ $ty>](self.0.clone()))
-                }
-
-                fn finish(self: Box<Self>) -> hash::Output {
-                    hash::Output::new(&self.0.finalize()[..])
-                }
-
-                fn update(&mut self, data: &[u8]) {
-                    self.0.update(data);
-                }
-            }
-
-            pub const $name: &dyn crypto::hash::Hash = &[<Hash_ $ty>];
-        }
-    };
+    fn algorithm(&self) -> hash::HashAlgorithm {
+        self.1
+    }
 }
 
-// impl_hash! {SHA224, Sha224, hash::HashAlgorithm::SHA224}
-impl_hash! {SHA256, Sha256, hash::HashAlgorithm::SHA256}
-impl_hash! {SHA384, Sha384, hash::HashAlgorithm::SHA384}
-// impl_hash! {SHA512, Sha512, hash::HashAlgorithm::SHA512}
+impl<D> hash::Context for Ctx<D>
+where
+    D: Digest + Clone + Send + Sync + 'static,
+{
+    fn fork_finish(&self) -> hash::Output {
+        hash::Output::new(&self.0.clone().finalize()[..])
+    }
+
+    fn fork(&self) -> Box<dyn hash::Context> {
+        Box::new(Ctx(self.0.clone()))
+    }
+
+    fn finish(self: Box<Self>) -> hash::Output {
+        hash::Output::new(&self.0.finalize()[..])
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+}
+
+pub const SHA256: &dyn hash::Hash = &Alg::<Sha256>(PhantomData, hash::HashAlgorithm::SHA256);
+pub const SHA384: &dyn hash::Hash = &Alg::<Sha384>(PhantomData, hash::HashAlgorithm::SHA384);

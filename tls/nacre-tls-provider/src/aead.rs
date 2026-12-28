@@ -45,10 +45,22 @@ impl AsMut<[u8]> for DecryptBufferAdapter<'_, '_> {
 
 impl Buffer for DecryptBufferAdapter<'_, '_> {
     fn extend_from_slice(&mut self, _: &[u8]) -> aead::Result<()> {
-        unreachable!("not used by `AeadInPlace::decrypt_in_place`")
+        // Decryption only shortens the buffer; upstream said `unreachable!`.
+        Err(aead::Error)
     }
 
     fn truncate(&mut self, len: usize) {
         self.0.truncate(len)
     }
 }
+
+/// rustls gives a key of the length `key_len` says, so this cannot fail; upstream unwrapped.
+/// If it ever did, the cipher would be built from a zero key of the right size, and every
+/// record would then fail to authenticate: no panic, and no use of a wrong key.
+pub(crate) fn new_aead<C: crypto_common::KeyInit>(key: &[u8]) -> C {
+    match C::new_from_slice(key) {
+        Ok(c) => c,
+        Err(_) => C::new(&Default::default()),
+    }
+}
+

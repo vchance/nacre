@@ -1,24 +1,17 @@
+//! ECDSA verification. Upstream built the type names with `paste`; each algorithm is a
+//! block-local type here, so the macro has nothing to concatenate.
 use der::Decode;
 use digest::Digest;
-use paste::paste;
 use pki_types::{AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm, alg_id};
 use signature::hazmat::PrehashVerifier;
 
-macro_rules! impl_generic_ecdsa_verifer {
-    (
-        $name:ident,
-        $public_key_algo:expr,
-        $signature_alg_id:expr,
-        $verifying_key:ty,
-        $signature:ty,
-        $hash:ty
-    ) => {
-        paste! {
-            #[allow(non_camel_case_types)]
+macro_rules! ecdsa_verifier {
+    ($name:ident, $public_key_algo:expr, $signature_alg_id:expr, $verifying_key:ty, $signature:ty, $hash:ty) => {
+        pub const $name: &dyn SignatureVerificationAlgorithm = {
             #[derive(Debug)]
-            struct [<EcdsaVerifier_ $name>];
+            struct Verifier;
 
-            impl SignatureVerificationAlgorithm for [<EcdsaVerifier_ $name>] {
+            impl SignatureVerificationAlgorithm for Verifier {
                 fn public_key_alg_id(&self) -> AlgorithmIdentifier {
                     $public_key_algo
                 }
@@ -35,19 +28,16 @@ macro_rules! impl_generic_ecdsa_verifer {
                 ) -> Result<(), InvalidSignature> {
                     let signature = <$signature>::from_der(signature).map_err(|_| InvalidSignature)?;
                     let verifying_key = <$verifying_key>::from_sec1_bytes(public_key).map_err(|_| InvalidSignature)?;
-                    let digest = &<$hash>::digest(&message);
-                    verifying_key
-                        .verify_prehash(digest, &signature)
-                        .map_err(|_| InvalidSignature)
+                    let digest = &<$hash>::digest(message);
+                    verifying_key.verify_prehash(digest, &signature).map_err(|_| InvalidSignature)
                 }
             }
-
-            pub const $name: &dyn SignatureVerificationAlgorithm = &[<EcdsaVerifier_ $name>];
-        }
+            &Verifier
+        };
     };
 }
 
-impl_generic_ecdsa_verifer! {ECDSA_P256_SHA256, alg_id::ECDSA_P256, alg_id::ECDSA_SHA256, p256::ecdsa::VerifyingKey, p256::ecdsa::DerSignature, sha2::Sha256}
-impl_generic_ecdsa_verifer! {ECDSA_P256_SHA384, alg_id::ECDSA_P256, alg_id::ECDSA_SHA384, p256::ecdsa::VerifyingKey, p256::ecdsa::DerSignature, sha2::Sha384}
-impl_generic_ecdsa_verifer! {ECDSA_P384_SHA256, alg_id::ECDSA_P384, alg_id::ECDSA_SHA256, p384::ecdsa::VerifyingKey, p384::ecdsa::DerSignature, sha2::Sha256}
-impl_generic_ecdsa_verifer! {ECDSA_P384_SHA384, alg_id::ECDSA_P384, alg_id::ECDSA_SHA384, p384::ecdsa::VerifyingKey, p384::ecdsa::DerSignature, sha2::Sha384}
+ecdsa_verifier! {ECDSA_P256_SHA256, alg_id::ECDSA_P256, alg_id::ECDSA_SHA256, p256::ecdsa::VerifyingKey, p256::ecdsa::DerSignature, sha2::Sha256}
+ecdsa_verifier! {ECDSA_P256_SHA384, alg_id::ECDSA_P256, alg_id::ECDSA_SHA384, p256::ecdsa::VerifyingKey, p256::ecdsa::DerSignature, sha2::Sha384}
+ecdsa_verifier! {ECDSA_P384_SHA256, alg_id::ECDSA_P384, alg_id::ECDSA_SHA256, p384::ecdsa::VerifyingKey, p384::ecdsa::DerSignature, sha2::Sha256}
+ecdsa_verifier! {ECDSA_P384_SHA384, alg_id::ECDSA_P384, alg_id::ECDSA_SHA384, p384::ecdsa::VerifyingKey, p384::ecdsa::DerSignature, sha2::Sha384}

@@ -1,43 +1,45 @@
-#[cfg(feature = "alloc")]
+//! Key exchange: X25519 and secp256r1. Changes from upstream: the private key is made from
+//! the caller's random function (an error, not a panic, when there is none); secp384r1 is
+//! not offered; no `paste`.
 use alloc::boxed::Box;
 
-use crypto::{SharedSecret, SupportedKxGroup};
-use crypto_common::Generate;
-use getrandom::rand_core::UnwrapErr;
-use paste::paste;
-use rustls::crypto;
+use crate::Entropy;
+use rustls::crypto::{ActiveKeyExchange, SharedSecret, SupportedKxGroup};
 
 #[derive(Debug)]
-pub struct X25519;
+pub struct X25519(pub(crate) Entropy);
 
-impl crypto::SupportedKxGroup for X25519 {
+impl SupportedKxGroup for X25519 {
     fn name(&self) -> rustls::NamedGroup {
         rustls::NamedGroup::X25519
     }
 
-    fn start(&self) -> Result<Box<dyn crypto::ActiveKeyExchange>, rustls::Error> {
-        let mut rng = UnwrapErr(getrandom::SysRng);
-        let priv_key = x25519_dalek::EphemeralSecret::random_from_rng(&mut rng);
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        let mut seed = [0u8; 32];
+        self.0.fill(&mut seed).map_err(|_| rustls::Error::FailedToGetRandomBytes)?;
+        let priv_key = x25519_dalek::StaticSecret::from(seed);
         let pub_key = (&priv_key).into();
         Ok(Box::new(X25519KeyExchange { priv_key, pub_key }))
     }
 }
 
-pub struct X25519KeyExchange {
-    priv_key: x25519_dalek::EphemeralSecret,
+struct X25519KeyExchange {
+    priv_key: x25519_dalek::StaticSecret,
     pub_key: x25519_dalek::PublicKey,
 }
 
-impl crypto::ActiveKeyExchange for X25519KeyExchange {
+impl ActiveKeyExchange for X25519KeyExchange {
     fn complete(self: Box<X25519KeyExchange>, peer: &[u8]) -> Result<SharedSecret, rustls::Error> {
         let peer_array: [u8; 32] = peer
             .try_into()
             .map_err(|_| rustls::Error::from(rustls::PeerMisbehaved::InvalidKeyShare))?;
-        Ok(self
-            .priv_key
-            .diffie_hellman(&peer_array.into())
-            .as_ref()
-            .into())
+        let secret = self.priv_key.diffie_hellman(&peer_array.into());
+        // RFC 7748 section 6.1: a check for the all-zero output is a MAY; RFC 8446 section 7.4.2
+        // says it SHOULD be done. rustls-webpki-level callers cannot, so it is here.
+        if secret.as_bytes().iter().all(|b| *b == 0) {
+            return Err(rustls::PeerMisbehaved::InvalidKeyShare.into());
+        }
+        Ok(secret.as_ref().into())
     }
 
     fn pub_key(&self) -> &[u8] {
@@ -45,68 +47,46 @@ impl crypto::ActiveKeyExchange for X25519KeyExchange {
     }
 
     fn group(&self) -> rustls::NamedGroup {
-        X25519.name()
+        rustls::NamedGroup::X25519
     }
 }
 
-macro_rules! impl_kx {
-    ($name:ident, $kx_name:ty, $secret:ty, $public_key:ty) => {
-        paste! {
+#[derive(Debug)]
+pub struct SecP256R1(pub(crate) Entropy);
 
-            #[derive(Debug)]
-            #[allow(non_camel_case_types)]
-            pub struct $name;
+impl SupportedKxGroup for SecP256R1 {
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp256r1
+    }
 
-            impl crypto::SupportedKxGroup for $name {
-                fn name(&self) -> rustls::NamedGroup {
-                    $kx_name
-                }
-
-                fn start(&self) -> Result<Box<dyn crypto::ActiveKeyExchange>, rustls::Error> {
-                    let mut rng = UnwrapErr(getrandom::SysRng);
-                    let priv_key = <$secret>::try_generate_from_rng(&mut rng).map_err(|_| rustls::Error::from(rustls::PeerMisbehaved::InvalidKeyShare))?;
-                    let pub_key: $public_key = (&priv_key).into();
-                    Ok(Box::new([<$name KeyExchange>] {
-                        priv_key,
-                        pub_key: pub_key.to_sec1_bytes(),
-                    }))
-                }
-            }
-
-            #[allow(non_camel_case_types)]
-            pub struct [<$name KeyExchange>] {
-                priv_key: $secret,
-                pub_key:  Box<[u8]>,
-            }
-
-            impl crypto::ActiveKeyExchange for [<$name KeyExchange>] {
-                fn complete(
-                    self: Box<[<$name KeyExchange>]>,
-                    peer: &[u8],
-                ) -> Result<SharedSecret, rustls::Error> {
-                    let their_pub = $public_key::from_sec1_bytes(peer)
-                        .map_err(|_| rustls::Error::from(rustls::PeerMisbehaved::InvalidKeyShare))?;
-                    Ok(self
-                        .priv_key
-                        .diffie_hellman(&their_pub)
-                        .raw_secret_bytes()
-                        .as_slice()
-                        .into())
-                }
-
-                fn pub_key(&self) -> &[u8] {
-                    &self.pub_key
-                }
-
-                fn group(&self) -> rustls::NamedGroup {
-                    $name.name()
-                }
-            }
-        }
-    };
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        use crypto_common::Generate;
+        let mut rng = self.0;
+        let priv_key = p256::ecdh::EphemeralSecret::try_generate_from_rng(&mut rng)
+            .map_err(|_| rustls::Error::FailedToGetRandomBytes)?;
+        let pub_key: p256::PublicKey = (&priv_key).into();
+        Ok(Box::new(P256KeyExchange { priv_key, pub_key: pub_key.to_sec1_bytes() }))
+    }
 }
 
-impl_kx! {SecP256R1, rustls::NamedGroup::secp256r1, p256::ecdh::EphemeralSecret, p256::PublicKey}
-impl_kx! {SecP384R1, rustls::NamedGroup::secp384r1, p384::ecdh::EphemeralSecret, p384::PublicKey}
+struct P256KeyExchange {
+    priv_key: p256::ecdh::EphemeralSecret,
+    pub_key: Box<[u8]>,
+}
 
-pub const ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[&X25519, &SecP256R1, &SecP384R1];
+impl ActiveKeyExchange for P256KeyExchange {
+    fn complete(self: Box<P256KeyExchange>, peer: &[u8]) -> Result<SharedSecret, rustls::Error> {
+        let their_pub = p256::PublicKey::from_sec1_bytes(peer)
+            .map_err(|_| rustls::Error::from(rustls::PeerMisbehaved::InvalidKeyShare))?;
+        Ok(self.priv_key.diffie_hellman(&their_pub).raw_secret_bytes().as_slice().into())
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.pub_key
+    }
+
+    fn group(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp256r1
+    }
+}
+

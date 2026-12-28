@@ -1,0 +1,21 @@
+# Wycheproof, C2SP/wycheproof testvectors_v1/hmac_sha256_test.json (version 0.9), converted by scripts/make-vectors.py.
+# Copyright Google LLC and the Wycheproof authors. Licensed under the Apache License, Version 2.0
+# (tls/vectors/LICENSE-WYCHEPROOF). Converted to one line a case, hex; nothing else changed.
+# res is Wycheproof's `result`: valid, invalid, acceptable. flags are its flags, joined by +.
+# Selection: 16 of 174 cases.
+hmac-sha256 id=1 res=valid flags=Pseudorandom key=1e225cafb90339bba1b24076d4206c3e79c355805d851682bc818baa4f5a7779 msg= tag=b175b57d89ea6cb606fb3363f2538abd73a4c00b4a1386905bac809004cf1933 tagbits=256
+hmac-sha256 id=12 res=valid flags=Pseudorandom key=835bc8241ed817735ec9d3d0e2df4c173ee4dded4a8ef0c04a96c48f11820463 msg=26f8083e944bacf04e9a4d tag=e0e46cd7d1a75b3d102893da64def46e455308761f1d908786628ca7ee22a0eb tagbits=256
+hmac-sha256 id=23 res=valid flags=Pseudorandom key=69c50d5274358188cff4c0fae742243d4e8a5e5ba55d94ff40edd90f6a43dd10 msg=1ac5255aff052828d8ea21b376f1ebdd4bb879949913900405aebce83e48feb6813b5e9c89f94501a8ade41b26b815c521 tag=4b0b4d0416fa2e11586fbfa7fb11261e69991dfa34019b9893d69a2be8c1fc80 tagbits=256
+hmac-sha256 id=28 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg= tag=d28b42096d80f45f826b44a9d5607de72496a415d3f4a1a8c88e3bb9da8dc1cb tagbits=256
+hmac-sha256 id=34 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg= tag=d38a42096d80f45f826b44a9d5607de72496a415d3f4a1a8c88e3bb9da8dc1cb tagbits=256
+hmac-sha256 id=45 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg=000102030405060708090a0b0c0d0e0f tag=d8b99f2709a3ca74162cbe93824c1f29b23a0c1e9c21bd851ff2d2c39dbef14e tagbits=256
+hmac-sha256 id=56 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg= tag=d38b42096d80f45f826b44a955607de72496a415d3f4a1a8c88e3bb9da8dc1cb tagbits=256
+hmac-sha256 id=67 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg=000102030405060708090a0b0c0d0e0f tag=d9b99f2709a3ca74162cbe93824c1f29b23a0c1e9c21bd851ff2d2c39dbef14e tagbits=256
+hmac-sha256 id=78 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg= tag=530bc289ed0074df02ebc42955e0fd67a416249553742128480ebb395a0d414b tagbits=256
+hmac-sha256 id=89 res=valid flags=Pseudorandom key=facd75b22221380047305bc981f570e2a1af38928ea7e2059e3af5fc6b82b493 msg=57bb86beed156f tag=0bde0d0c756df09d4f6da81b299a3adf tagbits=128
+hmac-sha256 id=100 res=valid flags=Pseudorandom key=0427a70e257528f3ab70640bba1a5de12cf3885dd4c8e284fbbb55feb35294a5 msg=13937f8544f44270d01175a011f7670e93fa6ba7ef02336e tag=f731aaf2f04023d621f10495344679a0 tagbits=128
+hmac-sha256 id=111 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg= tag=d18b42096d80f45f826b44a9d5607de7 tagbits=128
+hmac-sha256 id=122 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg=000102030405060708090a0b0c0d0e0f tag=d8b99f270ba3ca74172cbe93824c1f29 tagbits=128
+hmac-sha256 id=133 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg= tag=d38b42096d80f45f826b44a9d4607de7 tagbits=128
+hmac-sha256 id=144 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg=000102030405060708090a0b0c0d0e0f tag=d8b99f2709a3ca74172cbe93824c1f69 tagbits=128
+hmac-sha256 id=155 res=invalid flags=ModifiedTag key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f msg= tag=00000000000000000000000000000000 tagbits=128
