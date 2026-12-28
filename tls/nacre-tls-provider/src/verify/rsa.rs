@@ -1,6 +1,8 @@
 //! RSA verification (PKCS#1 v1.5 and PSS). Changes from upstream: no `paste`; and the key's
-//! size is checked, 2048 to 8192 bits as `ring` does, because webpki leaves it to the provider
-//! and the `rsa` crate would verify with a 512-bit key or spend a long time on a huge one.
+//! size is checked, 2048 to 8192 bits as `ring` does, because webpki leaves it to the provider and
+//! the `rsa` crate itself takes keys from 1024 bits (so the lower bound is ours). The crate also
+//! refuses a modulus above 8192 bits when it reads the key, so the upper bound here is a second
+//! check of the same number, kept so that this file says what it accepts without the crate's help.
 use pki_types::{AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm, alg_id};
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::traits::PublicKeyParts;

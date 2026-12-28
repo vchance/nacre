@@ -75,9 +75,14 @@ impl SupportedKxGroup for SecP256R1 {
     }
 }
 
-/// The peer's share: an uncompressed or compressed point that is on the curve (and not the point
-/// at infinity), else an error. Used by the key exchange and the known-answer tests.
+/// The peer's share: RFC 8446 section 4.2.8.2 says an uncompressed point and nothing else, so 65 bytes
+/// that start with 0x04 (not a compressed point of 33 bytes, not the "hybrid" 0x06 and 0x07), and a
+/// point on the curve (not the point at infinity), else an error. Upstream took any SEC1 encoding.
+/// Used by the key exchange and the known-answer tests.
 pub(crate) fn p256_peer(peer: &[u8]) -> Result<p256::PublicKey, rustls::Error> {
+    if peer.len() != 65 || peer.first() != Some(&4) {
+        return Err(rustls::PeerMisbehaved::InvalidKeyShare.into());
+    }
     p256::PublicKey::from_sec1_bytes(peer).map_err(|_| rustls::Error::from(rustls::PeerMisbehaved::InvalidKeyShare))
 }
 

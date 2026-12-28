@@ -11,7 +11,12 @@ It writes, for every primitive, a file of lines `kind field=hex ...`:
   tls/nacre-tls-provider/kat/NAME.kat      a selection (what `known_answers::run` runs in a boot):
                                            the first case of every set of flags, then evenly
                                            spread up to a cap. All kinds of result are in it.
-Nothing is edited by hand: run it again and the files must not change (CI does).
+Nothing is edited by hand: run again on the same sources (Wycheproof at the revision named in the
+headers of the files), it writes the same files. That is not checked in CI: the sources are not in the
+repository, and a person who changes a file runs this and looks at the difference.
+
+No published case exists for ECDSA_P256_SHA384 (Wycheproof has secp256r1 with SHA-256, SHA-512 and SHA-3,
+not SHA-384), so that one algorithm of the provider runs only in handshakes (docs: CUT.md).
 """
 import json
 import re
@@ -42,6 +47,9 @@ WYCHEPROOF = [
     ("rsa-pkcs1-sha256-3072", "rsa_signature_3072_sha256_test", 6),
     ("rsa-pss-sha256", "rsa_pss_2048_sha256_mgf1_32_test", 10),
     ("rsa-pss-sha384", "rsa_pss_2048_sha384_mgf1_48_test", 6),
+    ("rsa-pkcs1-sha512", "rsa_signature_2048_sha512_test", 6),
+    # The only SHA-512 set with MGF1 of SHA-512 and a salt of the hash's length (64): what RSA_PSS_SHA512 is.
+    ("rsa-pss-sha512", "rsa_pss_4096_sha512_mgf1_64_test", 6),
     ("hmac-sha256", "hmac_sha256_test", 16),
     ("hmac-sha384", "hmac_sha384_test", 12),
     ("hkdf-sha256", "hkdf_sha256_test", 16),

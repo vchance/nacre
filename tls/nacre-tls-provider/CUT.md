@@ -37,8 +37,13 @@ the deletions are whole files, and what is left of each file keeps upstream's na
   on a path data can reach (`DecryptBufferAdapter::extend_from_slice`, key construction) return an error instead; the one `unwrap` left (an HMAC key of any
   length) cannot fail and says so. The crate warns on `unwrap`, `expect`, `panic` and indexing, and
   `#![forbid(unsafe_code)]`.
-- **RSA** (`verify/rsa.rs`): a public key must have a modulus of 2048 to 8192 bits (webpki wants
-  2048 as well; upstream checks nothing, and a 16-kilobit key is a way to spend a client's time).
+- **RSA** (`verify/rsa.rs`): a public key must have a modulus of 2048 to 8192 bits. The `rsa` crate itself
+  takes only 1024 to 8192 bits when it reads a key, so the lower bound (2048, what `ring` takes and CAs
+  issue) is ours and the upper bound is the crate's as well; ours repeats it, and no test can tell the two
+  apart (`scripts/mutate-tls.py` lists the mutant that takes ours out as one that survives, on purpose).
+  Upstream checks nothing of its own.
+- **P-256 key shares** (`kx.rs`): only an uncompressed point (65 bytes starting 0x04, RFC 8446 4.2.8.2);
+  upstream took any SEC1 encoding.
 - **Added**: `kat.rs` and `kat/`, the known-answer tests (below); the `compile_error!` for a bare-target
   build without the portable-backend cfgs (`docs/third-party.md`); the `zeroize` features of the crates
   below (upstream has only X25519's).
@@ -86,3 +91,20 @@ ECDH P-256, ECDSA P-256/P-384, RSA PKCS#1 v1.5 and PSS, **with its invalid cases
 case that should be refused and is accepted fails the test); RFC 8448 §3 for the key exchange, the key
 schedule and the opening of a real record. `scripts/make-vectors.py` makes the files from the published
 sources; the headers of the files say where each came from and under what licence.
+
+**What is skipped, and what has no published case.** Every file has fixed counts of cases accepted, refused and
+skipped (`EMBEDDED` in `kat.rs` for the images, `COUNTS` in `tls-host/tests/tests/known_answers.rs` for the whole
+files), so a case that moves from one to another is a failure. Skipped are only the cases the provider does not
+offer: an AES-GCM nonce that is not 12 bytes (113 valid and 6 invalid cases of the full file) or a 192-bit key (64),
+a ChaCha20-Poly1305 nonce that is not 12 bytes (9, all invalid), and the one PKCS#1 case in each RSA file that
+Wycheproof marks "acceptable" (a NULL missing in the algorithm identifier). X25519 shares of low order, which
+Wycheproof calls acceptable, are run: the secret each has is all zero, and the provider refuses it (RFC 8446
+7.4.2), which counts as refused. P-256 shares that are not 65 bytes starting 0x04 (compressed points are among
+Wycheproof's valid cases) are refused as RFC 8446 4.2.8.2 says, and counted as refused.
+
+Signature algorithms with **no published case** in the Wycheproof revision used (`cb2308fa`): `ECDSA_P256_SHA384`
+(it has secp256r1 with SHA-256, SHA-512 and SHA-3, and secp384r1 with SHA-256 and SHA-384, but no P-256 with
+SHA-384). That algorithm is run only in handshakes, and only if a certificate chain uses it (the host tests'
+chains do not: rcgen signs P-256 keys with SHA-256). `RSA_PKCS1_SHA512` and `RSA_PSS_SHA512` have cases
+(`rsa_signature_2048_sha512_test`, `rsa_pss_4096_sha512_mgf1_64_test`) and are run; the PSS set is the only one with
+SHA-512 and MGF1 of SHA-512 with a salt of the length of the hash, which is what `RSA_PSS_SHA512` verifies.

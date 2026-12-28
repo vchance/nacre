@@ -19,26 +19,32 @@ use digest::Digest;
 use pki_types::SignatureVerificationAlgorithm;
 use rustls::crypto::tls13::Hkdf;
 
-/// The selection that is part of every image: (name, text).
-pub const EMBEDDED: &[(&str, &str)] = &[
-    ("sha2", include_str!("../kat/sha2.kat")),
-    ("hmac-sha256", include_str!("../kat/hmac-sha256.kat")),
-    ("hmac-sha384", include_str!("../kat/hmac-sha384.kat")),
-    ("hkdf-sha256", include_str!("../kat/hkdf-sha256.kat")),
-    ("hkdf-sha384", include_str!("../kat/hkdf-sha384.kat")),
-    ("aes-gcm", include_str!("../kat/aes-gcm.kat")),
-    ("chacha20-poly1305", include_str!("../kat/chacha20-poly1305.kat")),
-    ("x25519", include_str!("../kat/x25519.kat")),
-    ("ecdh-p256", include_str!("../kat/ecdh-p256.kat")),
-    ("ecdsa-p256-sha256", include_str!("../kat/ecdsa-p256-sha256.kat")),
-    ("ecdsa-p384-sha256", include_str!("../kat/ecdsa-p384-sha256.kat")),
-    ("ecdsa-p384-sha384", include_str!("../kat/ecdsa-p384-sha384.kat")),
-    ("rsa-pkcs1-sha256", include_str!("../kat/rsa-pkcs1-sha256.kat")),
-    ("rsa-pkcs1-sha384", include_str!("../kat/rsa-pkcs1-sha384.kat")),
-    ("rsa-pkcs1-sha256-3072", include_str!("../kat/rsa-pkcs1-sha256-3072.kat")),
-    ("rsa-pss-sha256", include_str!("../kat/rsa-pss-sha256.kat")),
-    ("rsa-pss-sha384", include_str!("../kat/rsa-pss-sha384.kat")),
-    ("rfc8448", include_str!("../kat/rfc8448.kat")),
+/// The selection that is part of every image: (name, text, what a run of it must come to). The counts are
+/// fixed so that a case that starts or stops being skipped, accepted or refused is noticed: of the skipped
+/// ones, an AES-GCM case with a nonce that is not 12 bytes or a 192-bit key (TLS has neither), a ChaCha20 case with a nonce
+/// that is not 12 bytes (all invalid), and the one PKCS#1 case per RSA file that Wycheproof marks "acceptable"
+/// (a missing NULL in the algorithm identifier).
+pub const EMBEDDED: &[(&str, &str, Report)] = &[
+    ("sha2", include_str!("../kat/sha2.kat"), Report { cases: 5, accepted: 5, refused: 0, skipped: 0 }),
+    ("hmac-sha256", include_str!("../kat/hmac-sha256.kat"), Report { cases: 16, accepted: 5, refused: 11, skipped: 0 }),
+    ("hmac-sha384", include_str!("../kat/hmac-sha384.kat"), Report { cases: 12, accepted: 4, refused: 8, skipped: 0 }),
+    ("hkdf-sha256", include_str!("../kat/hkdf-sha256.kat"), Report { cases: 16, accepted: 15, refused: 1, skipped: 0 }),
+    ("hkdf-sha384", include_str!("../kat/hkdf-sha384.kat"), Report { cases: 10, accepted: 9, refused: 1, skipped: 0 }),
+    ("aes-gcm", include_str!("../kat/aes-gcm.kat"), Report { cases: 30, accepted: 9, refused: 5, skipped: 16 }),
+    ("chacha20-poly1305", include_str!("../kat/chacha20-poly1305.kat"), Report { cases: 30, accepted: 24, refused: 5, skipped: 1 }),
+    ("x25519", include_str!("../kat/x25519.kat"), Report { cases: 24, accepted: 13, refused: 11, skipped: 0 }),
+    ("ecdh-p256", include_str!("../kat/ecdh-p256.kat"), Report { cases: 24, accepted: 19, refused: 5, skipped: 0 }),
+    ("ecdsa-p256-sha256", include_str!("../kat/ecdsa-p256-sha256.kat"), Report { cases: 20, accepted: 8, refused: 12, skipped: 0 }),
+    ("ecdsa-p384-sha256", include_str!("../kat/ecdsa-p384-sha256.kat"), Report { cases: 16, accepted: 6, refused: 10, skipped: 0 }),
+    ("ecdsa-p384-sha384", include_str!("../kat/ecdsa-p384-sha384.kat"), Report { cases: 20, accepted: 8, refused: 12, skipped: 0 }),
+    ("rsa-pkcs1-sha256", include_str!("../kat/rsa-pkcs1-sha256.kat"), Report { cases: 10, accepted: 1, refused: 8, skipped: 1 }),
+    ("rsa-pkcs1-sha384", include_str!("../kat/rsa-pkcs1-sha384.kat"), Report { cases: 6, accepted: 1, refused: 4, skipped: 1 }),
+    ("rsa-pkcs1-sha256-3072", include_str!("../kat/rsa-pkcs1-sha256-3072.kat"), Report { cases: 6, accepted: 1, refused: 4, skipped: 1 }),
+    ("rsa-pss-sha256", include_str!("../kat/rsa-pss-sha256.kat"), Report { cases: 9, accepted: 6, refused: 3, skipped: 0 }),
+    ("rsa-pss-sha384", include_str!("../kat/rsa-pss-sha384.kat"), Report { cases: 6, accepted: 4, refused: 2, skipped: 0 }),
+    ("rsa-pkcs1-sha512", include_str!("../kat/rsa-pkcs1-sha512.kat"), Report { cases: 6, accepted: 1, refused: 4, skipped: 1 }),
+    ("rsa-pss-sha512", include_str!("../kat/rsa-pss-sha512.kat"), Report { cases: 6, accepted: 4, refused: 2, skipped: 0 }),
+    ("rfc8448", include_str!("../kat/rfc8448.kat"), Report { cases: 1, accepted: 1, refused: 0, skipped: 0 }),
 ];
 
 /// What a run did.
@@ -80,8 +86,12 @@ impl core::fmt::Display for Failure {
 /// Every embedded file.
 pub fn run_embedded() -> Result<Report, Failure> {
     let mut all = Report::default();
-    for (name, text) in EMBEDDED {
-        all.add(run(name, text)?);
+    for (name, text, want) in EMBEDDED {
+        let got = run(name, text)?;
+        if got != *want {
+            return Err(fail(name, 0, "the counts of accepted, refused and skipped are not what they were made to be"));
+        }
+        all.add(got);
     }
     Ok(all)
 }
@@ -178,21 +188,33 @@ impl<'a> Case<'a> {
             "x25519" => self.x25519()?,
             "ecdh-p256" => self.ecdh_p256()?,
             "ecdsa-p256-sha256" | "ecdsa-p384-sha256" | "ecdsa-p384-sha384" | "rsa-pkcs1-sha256" | "rsa-pkcs1-sha384"
-            | "rsa-pkcs1-sha256-3072" | "rsa-pss-sha256" | "rsa-pss-sha384" => self.verify()?,
+            | "rsa-pkcs1-sha256-3072" | "rsa-pss-sha256" | "rsa-pss-sha384" | "rsa-pkcs1-sha512" | "rsa-pss-sha512" => self.verify()?,
             "hmac-sha256" | "hmac-sha384" => self.hmac()?,
             "hkdf-sha256" | "hkdf-sha384" => self.hkdf()?,
             _ => return Err("an unknown kind"),
         };
+        // Key shares: RFC 8446 4.2.8.2 wants P-256 shares uncompressed and nothing else, and Wycheproof has
+        // compressed points among its valid and acceptable cases. Ours refuse them, and that is the rule here.
+        if self.kind == "ecdh-p256" && !self.hex("public").is_some_and(|p| p.len() == 65 && p.first() == Some(&4)) {
+            return if ok { Err("a share that is not an uncompressed point was taken") } else { Ok(Outcome::Refused) };
+        }
         match (self.res, ok) {
             (Res::Valid, true) => Ok(Outcome::Accepted),
             (Res::Valid, false) => Err("a valid case was refused"),
             (Res::Invalid, false) => Ok(Outcome::Refused),
             (Res::Invalid, true) => Err("an invalid case was accepted"),
-            // X25519 shares of low order are "acceptable" to Wycheproof (they give the all-zero secret). Ours
-            // refuses them (RFC 8446 section 7.4.2), and that counts as a refusal.
-            (Res::Acceptable, false) if self.kind == "x25519" && self.hex("shared").is_some_and(|s| s.iter().all(|b| *b == 0)) => {
-                Ok(Outcome::Refused)
+            // X25519 shares of low order are "acceptable" to Wycheproof and have a published secret: either we
+            // give that secret, or the secret is all zero and we refuse it (RFC 8446 section 7.4.2). Nothing else.
+            (Res::Acceptable, true) if self.kind == "x25519" => Ok(Outcome::Accepted),
+            (Res::Acceptable, false) if self.kind == "x25519" => {
+                if self.hex("shared").is_some_and(|s| s.iter().all(|b| *b == 0)) {
+                    Ok(Outcome::Refused)
+                } else {
+                    Err("an acceptable share with a secret was refused")
+                }
             }
+            // Every other acceptable case is counted as skipped: the count of each file is fixed (EXPECTED), so a
+            // case that starts or stops being skipped is noticed.
             (Res::Acceptable, _) => Ok(Outcome::Skipped),
         }
     }
@@ -290,7 +312,9 @@ impl<'a> Case<'a> {
             "ecdsa-p384-sha384" => crate::verify::ecdsa::ECDSA_P384_SHA384,
             "rsa-pkcs1-sha256" | "rsa-pkcs1-sha256-3072" => crate::verify::rsa::RSA_PKCS1_SHA256,
             "rsa-pkcs1-sha384" => crate::verify::rsa::RSA_PKCS1_SHA384,
+            "rsa-pkcs1-sha512" => crate::verify::rsa::RSA_PKCS1_SHA512,
             "rsa-pss-sha256" => crate::verify::rsa::RSA_PSS_SHA256,
+            "rsa-pss-sha512" => crate::verify::rsa::RSA_PSS_SHA512,
             _ => crate::verify::rsa::RSA_PSS_SHA384,
         };
         Ok(alg.verify_signature(&key, &msg, &sig).is_ok())
