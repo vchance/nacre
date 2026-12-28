@@ -210,6 +210,10 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         "usbnic",
         "xhci",
         "stick",
+        "klog",
+        "rt",
+        "sha256",
+        "tlswire",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
     }
