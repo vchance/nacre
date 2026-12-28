@@ -158,8 +158,8 @@ Each is one pull request.
 ## 8. As built (stages 1 and 2)
 
 **Who is placed.** Every program that a parent starts with `user::spawn`. **The kernel and the root task are
-not**: the root task has the image, stack and heap it was linked with (stage 4 is not approved). Mapping windows,
-thread stacks and the other fixed addresses of section 1 are not random until stage 3.
+not**: the root task has the image, stack and heap it was linked with (stage 4 is not approved). Its mapping
+windows are random like every program's.
 
 **Where**, as offsets into program memory (`loader/src/place.rs`), each drawn on its own, at a 4 KiB page:
 
@@ -167,11 +167,26 @@ thread stacks and the other fixed addresses of section 1 are not random until st
 |---|---|---|
 | Image (all segments together) | 64 to 128 GiB | 24 (the programs are far smaller than the range) |
 | First stack | 128 to 192 GiB | 24 |
-| Heap's start | 192 to 256 GiB; it grows at most 128 GiB, below the spawner's window at 384 GiB | 24 |
+| Heap's start | 192 to 256 GiB; it grows at most 128 GiB, below the windows at 384 GiB | 24 |
+| Mapping windows' base | 384 to 448 GiB; the windows are within 64 GiB of it | 24 |
 
-Every address a program maps by number, the `NOWHERE` ones among them, is below 64 GiB or from 384 GiB up, but
-for where the heap of a program that is not placed starts (256 GiB). `scripts/check-addresses.py` reads
-`user/src` and fails on one in between; CI runs it.
+**Mapping windows** (stage 3, `user/src/mapping.rs`). Every address a program chooses for itself (queues,
+registers, buffers, more threads' stacks, the window `spawn` fills a child through) is a `Spot`: a constant
+offset from the program's base. Section 2 said "one small allocator"; what was built is one random base and the
+offsets as they were. An allocator would have to hand an address back on every unmap, or a restarted session would
+spend new page tables each time, and it would hide no more: it too hands out addresses in order from a random
+start. So **the windows of one program are at fixed distances from each other**: one that is found gives the
+others. The type makes a forgotten one a compile error. What a parent maps into a child is at the child's base
+(`spawn::child_base`, `Spot::in_child`). A program that is not placed has the base at 384 GiB, the same for both.
+The root task takes its boot seed before it maps anything, and draws its own base from it.
+
+What is left at a fixed address: the `NOWHERE` ones, below 64 GiB, where nothing is ever placed; the boot seed's
+page, at the default base for the moment before there is anything random; where the heap of a program that is not
+placed starts (256 GiB); and test programs' maps into empty domains. `scripts/check-addresses.py` reads
+`user/src` and fails on any other; CI runs it.
+
+**Cost.** A base at any page means a window of several pages may cross a 2 MiB line, or two windows that shared a
+table may fall in two: a few table pages more for a program, from its budget, and not the same every boot.
 
 **The seed.** The root task hashes its boot seed (`abi::boot::SEED_SLOT`; it uses no capability or call for
 this) into a seed of its own. For child number *n* of a parent, the places are `SHA-256(seed, n, "p")` and the

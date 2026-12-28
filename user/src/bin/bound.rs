@@ -10,6 +10,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use nacre_blk::{answer, op};
 use user::rights::SEND;
 use user::{
@@ -22,11 +23,11 @@ const READY: u64 = 2;
 const GO: u64 = 3;
 const SECOND: u64 = 4;
 const DATA: u64 = 5;
-const AT: usize = 0x4000_b000_0000;
+const AT: Spot = Spot::new(0xb000_0000);
 /// The second session's buffer.
-const AT_SECOND: usize = AT + 0x20_0000;
+const AT_SECOND: Spot = AT.plus(0x20_0000);
 /// The second session's buffer for vectored calls: a list page and data.
-const AT_VECTOR: usize = AT + 0x40_0000;
+const AT_VECTOR: Spot = AT.plus(0x40_0000);
 /// Longer than any wait the driver makes in one call, a shutdown's flush and
 /// drive wait included.
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
@@ -68,7 +69,7 @@ fn run(probe: bool, expect_data: bool) -> Result<(), &'static str> {
     wait_until(GO, 0, deadline()).map_err(|_| "the storage manager was not ended")?;
 
     let buffer = allocate(1).map_err(|_| "could not allocate the buffer")?;
-    map(buffer, AT).map_err(|_| "could not map the buffer")?;
+    map(buffer, AT.here()).map_err(|_| "could not map the buffer")?;
     let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
     let opened = call(DRIVER, &open, 0, deadline()).map_err(|_| "virtio-blk open failed")?;
     if opened.label != answer::OK {
@@ -165,7 +166,7 @@ fn mark(at: usize, value: u8) {
 /// partition's, when the disk has one.
 fn two_sessions(range: u64, data: Option<u64>) -> Result<(), &'static str> {
     let buffer = allocate(1).map_err(|_| "could not allocate the second buffer")?;
-    map(buffer, AT_SECOND).map_err(|_| "could not map the second buffer")?;
+    map(buffer, AT_SECOND.here()).map_err(|_| "could not map the second buffer")?;
     let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
     if call(SECOND, &open, 0, deadline()).map_err(|_| "second open failed")?.label != answer::OK {
         return Err("a second session was not opened beside the first");
@@ -175,18 +176,18 @@ fn two_sessions(range: u64, data: Option<u64>) -> Result<(), &'static str> {
     // alone. (The two partitions' first blocks may well be alike, so the marks
     // are what tell whose read reached which page.)
     if let Some(data) = data {
-        mark(AT, 0xaa);
-        mark(AT_SECOND, 0x55);
+        mark(AT.here(), 0xaa);
+        mark(AT_SECOND.here(), 0x55);
         call_at(range, 0)?;
-        let first = prefix(AT);
-        if first == [0xaa; 32] || prefix(AT_SECOND) != [0x55; 32] {
+        let first = prefix(AT.here());
+        if first == [0xaa; 32] || prefix(AT_SECOND.here()) != [0x55; 32] {
             return Err("the first session's read did not land in its own buffer alone");
         }
         let message = Message::new(op::READ, [0, 1, 0, 0]).with_capabilities(&[data as u16], false);
         if call(SECOND, &message, 0, deadline()).map_err(|_| "second read failed")?.label != answer::OK {
             return Err("the second session could not read its range");
         }
-        if prefix(AT_SECOND) == [0x55; 32] || prefix(AT) != first {
+        if prefix(AT_SECOND.here()) == [0x55; 32] || prefix(AT.here()) != first {
             return Err("the second session's read did not land in its own buffer alone");
         }
         println!("bound: two sessions at once, neither saw the other's buffer");
@@ -244,14 +245,14 @@ fn vector_byte(offset: usize) -> u8 {
     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     // SAFETY: `AT_VECTOR` is the buffer mapped for the second session, 4 pages, and
     // `offset` is inside it; no call of the driver is in flight.
-    unsafe { ((AT_VECTOR + offset) as *const u8).read_volatile() }
+    unsafe { ((AT_VECTOR.here() + offset) as *const u8).read_volatile() }
 }
 
 /// Puts `bytes` at `offset` of the vector buffer.
 fn vector_put(offset: usize, bytes: &[u8]) {
     for (i, byte) in bytes.iter().enumerate() {
         // SAFETY: as `vector_byte`, and the call that follows is made after this returns.
-        unsafe { ((AT_VECTOR + offset + i) as *mut u8).write_volatile(*byte) };
+        unsafe { ((AT_VECTOR.here() + offset + i) as *mut u8).write_volatile(*byte) };
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
 }
@@ -262,7 +263,7 @@ fn vector_put(offset: usize, bytes: &[u8]) {
 /// through a range that takes none is refused.
 fn vectored(range: u64) -> Result<(), &'static str> {
     let buffer = allocate(4).map_err(|_| "could not allocate the vector buffer")?;
-    map(buffer, AT_VECTOR).map_err(|_| "could not map the vector buffer")?;
+    map(buffer, AT_VECTOR.here()).map_err(|_| "could not map the vector buffer")?;
     let open = Message::new(op::OPEN, [4, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
     if call(SECOND, &open, 0, deadline()).map_err(|_| "vector open failed")?.label != answer::OK {
         return Err("the second session did not take a four-page buffer");
@@ -346,7 +347,7 @@ fn refused_writes(range: u64) -> Result<(), &'static str> {
     for (i, byte) in record.iter_mut().enumerate() {
         // SAFETY: the page mapped for the session, which the driver wrote the
         // `INFO` record at the start of.
-        *byte = unsafe { ((AT + i) as *const u8).read_volatile() };
+        *byte = unsafe { ((AT.here() + i) as *const u8).read_volatile() };
     }
     if info.label != answer::OK || !record[32..].starts_with(TEST_SERIAL) {
         println!("bound: not a test disk: no write is tried");
@@ -397,7 +398,7 @@ fn read_at(range: u64, block: u64) -> Result<u8, &'static str> {
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     // SAFETY: `AT` is the page mapped for this read, and the device wrote it.
-    Ok(unsafe { (AT as *const u8).read_volatile() })
+    Ok(unsafe { (AT.here() as *const u8).read_volatile() })
 }
 
 fn call_at(range: u64, block: u64) -> Result<u32, &'static str> {

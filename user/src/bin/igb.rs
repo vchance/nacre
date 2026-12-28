@@ -24,6 +24,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use core::sync::atomic::{fence, Ordering::SeqCst};
 
 use nacre_igb::device::{self, Chip, Rings, StaleSemaphore, Stopped};
@@ -52,10 +53,10 @@ user::program!(main);
 const PAGE: usize = 4096;
 /// Where things are mapped in this program, and where the card sees them. The
 /// pools and the stack's ring are where `user::netserve` puts them.
-const BAR_AT: usize = 0x4000_5000_0000;
-const RXR_AT: usize = 0x4000_5800_0000;
-const TXR_AT: usize = 0x4000_5801_0000;
-const _: () = assert!(RXR_AT - BAR_AT >= REGISTER_BYTES);
+const BAR_AT: Spot = Spot::new(0x5000_0000);
+const RXR_AT: Spot = Spot::new(0x5800_0000);
+const TXR_AT: Spot = Spot::new(0x5801_0000);
+const _: () = assert!(RXR_AT.offset() - BAR_AT.offset() >= REGISTER_BYTES);
 const RXR_IOVA: u64 = 0x1000_0000;
 const TXR_IOVA: u64 = 0x1001_0000;
 const RX_POOL_IOVA: u64 = 0x2000_0000;
@@ -188,11 +189,11 @@ fn run(argument: u64) -> Result<(), &'static str> {
         return Err("the BAR is not the 128 KiB of registers; refused");
     }
     let chip = hand_over()?;
-    map(BAR, BAR_AT).map_err(|_| "could not map the BAR")?;
+    map(BAR, BAR_AT.here()).map_err(|_| "could not map the BAR")?;
     // SAFETY: `BAR` is the device's BAR, `REGISTER_BYTES` long (checked by the
     // root task against the function), mapped at `BAR_AT` just above, uncached,
     // and not unmapped while this program runs.
-    let bar = unsafe { Mapped::new(BAR_AT, REGISTER_BYTES) };
+    let bar = unsafe { Mapped::new(BAR_AT.here(), REGISTER_BYTES) };
     // The mark now, from the kernel, not from the root task.
     let (quality, _, _) = dma_info(FUNCTION).map_err(|_| "no function")?;
     let mark = match mark_of(quality) {
@@ -200,8 +201,8 @@ fn run(argument: u64) -> Result<(), &'static str> {
         _ => return Err("the card is not confined; refused"),
     };
     // The rings' memory, mapped here only: the card gets it after the stop.
-    let (rx_memory, rx) = queue_memory(RING_BYTES, RXR_AT)?;
-    let (tx_memory, tx) = queue_memory(RING_BYTES, TXR_AT)?;
+    let (rx_memory, rx) = queue_memory(RING_BYTES, RXR_AT.here())?;
+    let (tx_memory, tx) = queue_memory(RING_BYTES, TXR_AT.here())?;
     let never = create_notification(BUDGET).map_err(|_| "no notification")?;
     let mut card = Card { bar, rx, tx, never };
 
@@ -313,9 +314,9 @@ fn cycle(fixed: &mut Fixed, attaches: &mut Attaches) -> Result<Next, &'static st
     // once and treats everything in them as hostile.
     let (region, rx_region, tx_region) = unsafe {
         (
-            Region::new(RING_AT as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
-            Region::new(RX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
-            Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
+            Region::new(RING_AT.here() as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
+            Region::new(RX_POOL_AT.here() as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
+            Region::new(TX_POOL_AT.here() as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
         )
     };
     // The stack laid the ring out; `attach` checks its header like any peer's.

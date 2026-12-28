@@ -10744,7 +10744,8 @@ def check(text, cores, arm=False, machine=None, window=None):
         # Its guarded copy fails first and it is told why (docs/ipc.md 4.15);
         # the plain read after that ends it, as it always did.
         "consumer: access revoked, told",
-        "[kernel] consumer killed: Memory { address: 400010000000",
+        # Its ring is at a place of this boot (docs/design-aslr.md).
+        "[kernel] consumer killed: Memory { address: 40",
         "[kernel] intruder killed",
         "[kernel] spinner exited",
         # The heap grows by one object of any size (docs/limits.md 4.4 step 4).
@@ -11869,7 +11870,7 @@ def aslr_problems(text, fixed):
     if said != int(weak and not fixed):
         problems.append(f"weak addresses were said {said} times")
     lines = re.findall(r"^loaded demo at (0x[0-9a-f]+) \(([^)\r\n]*)\)", text, re.MULTILINE)
-    own = re.findall(r"demo: at code (0x[0-9a-f]+) stack (0x[0-9a-f]+) heap (0x[0-9a-f]+)", text)
+    own = re.findall(r"demo: at code (0x[0-9a-f]+) stack (0x[0-9a-f]+) heap (0x[0-9a-f]+) windows (0x[0-9a-f]+)", text)
     if len(lines) != 3 or len(own) != 3:
         return problems + [f"wanted `demo` loaded three times, and each to say where it is: {lines}, {own}"], []
     places = []
@@ -11886,12 +11887,16 @@ def aslr_problems(text, fixed):
     # What the program sees of itself is where its parent said: it took what it
     # was told at its start.
     for (image, top, heap), said_there in zip(places, own):
-        code, stack, held = (int(x, 16) for x in said_there)
+        code, stack, held, _ = (int(x, 16) for x in said_there)
         if not (image <= code < image + (16 << 20) and top - 16384 <= stack < top and heap <= held < heap + (1 << 20)):
             problems.append(f"`demo` is at {said_there}, its parent said {image:#x}, {top:#x}, {heap:#x}")
-    places = places[:2]
-    if not fixed:
-        for what, one, two, low in zip(("image", "stack", "heap"), *places, (64, 128, 192)):
+    # Where its mapping windows start, which its parent does not say.
+    places = [place + [int(said_there[3], 16)] for place, said_there in zip(places, own)][:2]
+    if fixed:
+        if any(int(x[3], 16) != 0x4060_0000_0000 for x in own):
+            problems.append(f"a fixed layout's mapping windows moved: {own}")
+    else:
+        for what, one, two, low in zip(("image", "stack", "heap", "windows' base"), *places, (64, 128, 192, 384)):
             one, two = one - 0x4000_0000_0000, two - 0x4000_0000_0000
             if one == two:
                 problems.append(f"the {what} is at the same place twice: {one:#x}")

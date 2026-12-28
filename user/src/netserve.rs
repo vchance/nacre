@@ -4,6 +4,7 @@
 //! loop that serves it with its sleep, and the unmap notice. `vnet` and `igb`
 //! use it; what touches the device is theirs ([`Served`]).
 
+use crate::mapping::Spot;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
 use nacre_virtio::net::{mac_word, Action, Attaches, Backlog, Event, Misuse, Passes, BUFFER, POLL_NS};
@@ -21,9 +22,9 @@ use crate::{
 /// claimed reaches over what follows it; with one peer, the stack, that is only
 /// its own other windows (the `ATTACH` is then refused) or unused addresses, so
 /// there is no guard as `guarded::reaches_past` is for.
-pub const RING_AT: usize = 0x4000_6000_0000;
-pub const RX_POOL_AT: usize = 0x4000_6100_0000;
-pub const TX_POOL_AT: usize = 0x4000_6200_0000;
+pub const RING_AT: Spot = Spot::new(0x6000_0000);
+pub const RX_POOL_AT: Spot = Spot::new(0x6100_0000);
+pub const TX_POOL_AT: Spot = Spot::new(0x6200_0000);
 /// With an interrupt, a driver still wakes this often for its timers.
 pub const TICK_NS: u64 = 20_000_000;
 /// How long the stack may take to send `ATTACH` after the hand-over.
@@ -148,9 +149,9 @@ pub fn wait_attach(name: &str, note: u64, attaches: &mut Attaches) -> Result<Opt
         // end this stack's round.
         let _ = wait_until(note, BIT_UNMAP, 0);
         // The unmap notice from each: any of the three going is the stack's end.
-        if map_with_notice(ring, RING_AT, note, BIT_UNMAP).is_err()
-            || map_with_notice(rx, RX_POOL_AT, note, BIT_UNMAP).is_err()
-            || map_with_notice(tx, TX_POOL_AT, note, BIT_UNMAP).is_err()
+        if map_with_notice(ring, RING_AT.here(), note, BIT_UNMAP).is_err()
+            || map_with_notice(rx, RX_POOL_AT.here(), note, BIT_UNMAP).is_err()
+            || map_with_notice(tx, TX_POOL_AT.here(), note, BIT_UNMAP).is_err()
         {
             refuse("could not map the stack's memory");
             continue;

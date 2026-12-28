@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+use user::mapping::Spot;
 use core::cell::RefCell;
 use core::sync::atomic::{fence, Ordering};
 
@@ -30,9 +31,9 @@ use user::{
 };
 
 /// The block session's buffer.
-const AT: usize = 0x4000_b000_0000;
+const AT: Spot = Spot::new(0xb000_0000);
 /// The caller's buffer.
-const CALLER: usize = 0x4000_b800_0000;
+const CALLER: Spot = Spot::new(0xb800_0000);
 /// The block session's buffer: one transfer of the FAT code.
 const PAGES: usize = MAX_TRANSFER / 4096;
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
@@ -87,7 +88,7 @@ impl Wire for Driver {
         let len = into.len().min(MAX_TRANSFER);
         // SAFETY: the buffer is `MAX_TRANSFER` bytes mapped at `AT`, which
         // `len` is no more than; the driver answered, so it writes it no more.
-        unsafe { core::ptr::copy_nonoverlapping(AT as *const u8, into.as_mut_ptr(), len) };
+        unsafe { core::ptr::copy_nonoverlapping(AT.here() as *const u8, into.as_mut_ptr(), len) };
     }
 
     fn unanswered(&mut self) -> bool {
@@ -103,14 +104,14 @@ struct Theirs {
 /// A copy that found the buffer gone. One that faulted elsewhere is this
 /// program's own fault, which would have ended it.
 fn lost(lost: guarded::Lost) {
-    assert!(lost.within(CALLER, BUFFER), "usbread: a copy went outside the caller's buffer");
+    assert!(lost.within(CALLER.here(), BUFFER), "usbread: a copy went outside the caller's buffer");
 }
 
 impl Theirs {
     /// Maps the memory in `slot`, if it is 16 pages of memory; else the
     /// capability is given up.
     fn map(slot: u64) -> Option<Theirs> {
-        if map(slot, CALLER).is_err() {
+        if map(slot, CALLER.here()).is_err() {
             let _ = delete(slot);
             return None;
         }
@@ -118,10 +119,10 @@ impl Theirs {
         let mut last = [0];
         // SAFETY: what is mapped at `CALLER` is the caller's object, and
         // nothing is past it: the copies are the guarded ones.
-        let whole = unsafe { guarded::copy_in((CALLER + BUFFER - 1) as *const u8, &mut last) }.is_ok();
+        let whole = unsafe { guarded::copy_in((CALLER.here() + BUFFER - 1) as *const u8, &mut last) }.is_ok();
         // A longer one would take more of this program's address space.
         // SAFETY: as above.
-        let longer = unsafe { guarded::reaches_past(CALLER, BUFFER) };
+        let longer = unsafe { guarded::reaches_past(CALLER.here(), BUFFER) };
         (whole && !longer).then_some(())?;
         Some(theirs)
     }
@@ -132,13 +133,13 @@ impl Buffer for Theirs {
         let len = into.len().min(BUFFER);
         // SAFETY: `len` bytes of the caller's buffer at `CALLER`, or gone,
         // which the copy answers; `into` is this program's own.
-        unsafe { guarded::copy_in(CALLER as *const u8, &mut into[..len]) }.map_err(lost)
+        unsafe { guarded::copy_in(CALLER.here() as *const u8, &mut into[..len]) }.map_err(lost)
     }
 
     fn copy_out(&mut self, from: &[u8]) -> Result<(), ()> {
         let len = from.len().min(BUFFER);
         // SAFETY: as in `copy_in`, written this time.
-        unsafe { guarded::copy_out(&from[..len], CALLER as *mut u8) }.map_err(lost)
+        unsafe { guarded::copy_out(&from[..len], CALLER.here() as *mut u8) }.map_err(lost)
     }
 }
 
@@ -186,7 +187,7 @@ fn named(length: u64) -> Option<([u8; 16], usize)> {
     let length = usize::try_from(length).ok().filter(|&length| length <= path.len())?;
     // SAFETY: the caller's buffer at `CALLER`, or nothing, which the copy
     // answers.
-    unsafe { guarded::copy_in(CALLER as *const u8, &mut path[..length]) }.ok()?;
+    unsafe { guarded::copy_in(CALLER.here() as *const u8, &mut path[..length]) }.ok()?;
     Some((path, length))
 }
 
@@ -210,7 +211,7 @@ fn ask(slot: u64, what: &str) {
 fn run() -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "could not arm the guarded copies")?;
     let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
-    map(buffer, AT).map_err(|_| "could not map the buffer")?;
+    map(buffer, AT.here()).map_err(|_| "could not map the buffer")?;
     let buffer = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
     let disk = RefCell::new(Disk::new(Driver { buffer, late: false })?);
     // The time it started at: no earlier one of this boot had it.

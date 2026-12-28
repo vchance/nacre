@@ -1,5 +1,5 @@
-//! Where children go: in their ranges, apart from each other and from every
-//! fixed address, at the largest sizes; and what a child is told.
+//! Where children go: in their ranges, apart from each other and from
+//! `NOWHERE`, at the largest sizes; and what a child is told.
 
 mod common;
 
@@ -17,7 +17,7 @@ fn hash(bytes: &[u8]) -> Seed {
     hasher.finish()
 }
 
-fn check(random: [u64; 3], image: u64, stack_pages: u64) {
+fn check(random: [u64; 4], image: u64, stack_pages: u64) {
     let span = (BASE, BASE + image);
     let Some(at) = place(random, &L, span, stack_pages) else {
         assert!(image > IMAGES.1 - IMAGES.0 || stack_pages > (STACKS.1 - STACKS.0) / PAGE);
@@ -31,8 +31,11 @@ fn check(random: [u64; 3], image: u64, stack_pages: u64) {
     }
     assert!(image_at.0 >= BASE + IMAGES.0 && image_at.1 <= BASE + IMAGES.1);
     assert!(stack.0 >= BASE + STACKS.0 && stack.1 <= BASE + STACKS.1);
-    assert!(heap.0 >= BASE + HEAPS.0 && heap.0 < BASE + HEAPS.1 && heap.1 <= BASE + ABOVE_HEAPS);
+    assert!(heap.0 >= BASE + HEAPS.0 && heap.0 < BASE + HEAPS.1 && heap.1 <= BASE + WINDOWS.0);
     assert!(image_at.1 <= stack.0 && stack.1 <= heap.0);
+    assert_eq!(at.windows % PAGE, 0);
+    assert!(at.windows >= BASE + WINDOWS.0 && at.windows < BASE + WINDOWS.1);
+    assert!(heap.1 <= at.windows && at.windows + WINDOWS_SPAN <= BASE + 512 * GIB);
     // The addresses the tests expect nothing at.
     for nowhere in [0x4000_bad0_0000, 0x4000_dead_0000] {
         assert!(nowhere < image_at.0);
@@ -42,7 +45,7 @@ fn check(random: [u64; 3], image: u64, stack_pages: u64) {
 #[test]
 fn the_ends_of_the_ranges_and_the_largest_sizes() {
     let whole = IMAGES.1 - IMAGES.0;
-    for random in [[0; 3], [u64::MAX; 3]] {
+    for random in [[0; 4], [u64::MAX; 4]] {
         for image in [PAGE, GIB, whole, whole + PAGE] {
             for stack in [1, 4, 16, (STACKS.1 - STACKS.0) / PAGE, (STACKS.1 - STACKS.0) / PAGE + 1] {
                 check(random, image, stack);
@@ -71,11 +74,11 @@ fn a_seed_says_where_each_child_goes_and_gives_each_another() {
 #[test]
 fn a_block_is_read_as_it_was_written() {
     for seed in [None, Some([9; 32])] {
-        let block = Block { heap: BASE + HEAPS.0, seed };
+        let block = Block { heap: BASE + HEAPS.0, windows: BASE + WINDOWS.0, seed };
         assert_eq!(Block::read(&block.bytes()), Some(block));
     }
     // Without a seed there is none of one in the bytes.
-    assert!(Block { heap: 0, seed: None }.bytes()[16..].iter().all(|&b| b == 0));
+    assert!(Block { heap: 0, windows: 0, seed: None }.bytes()[16..].iter().all(|&b| b == 0));
     assert_eq!(Block::read(&[0; BLOCK]), None);
 }
 
@@ -84,7 +87,7 @@ proptest! {
 
     #[test]
     fn children_go_where_they_may(
-        random in any::<[u64; 3]>(),
+        random in any::<[u64; 4]>(),
         pages in prop_oneof![1..1000u64, 1..(1u64 << 25)],
         stack in prop_oneof![1..64u64, 1..(1u64 << 25)],
     ) {

@@ -2,7 +2,7 @@
 //! crate parses the image and says what to do, and `Spawner` does it with
 //! system calls.
 
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, AtomicBool, Ordering::Relaxed};
 
 use loader::place::{BLOCK, Place};
 use loader::{
@@ -16,13 +16,25 @@ use crate::{
     Error, allocate_from, delete, derive, domain_create, domain_end, domain_give, map, map_into,
     rights, thread_create_in, thread_start_at,
 };
+use crate::mapping::{Base, Spot};
 use crate::{aslr, println};
 
-/// Where a memory object is mapped while the parent fills it, and no longer:
-/// 384 GiB into program memory, above the heap, with room for one of 64 GiB
-/// (a segment is one object whatever its size). Two threads of a program
-/// must not spawn at once: the second would find the address taken.
-const WINDOW: usize = 0x4060_0000_0000;
+/// Where a memory object is mapped while the parent fills it, and no longer,
+/// with room for one of 8 GiB (a segment is one object whatever its size).
+/// Two threads of a program must not spawn at once: the second would find the
+/// address taken.
+const WINDOW: Spot = Spot::new(32 << 30);
+/// The base of the windows of the child started last.
+static CHILD: AtomicU64 = AtomicU64::new(0);
+
+/// Where the windows of the child that was started last, or is being started,
+/// are: for what the parent maps into it (`mapping::Spot::in_child`).
+pub fn child_base() -> Base {
+    match CHILD.load(Relaxed) {
+        0 => Base::DEFAULT,
+        address => Base::new(address),
+    }
+}
 
 /// The pages of a child's first stack, as the kernel gives the root task.
 pub const STACK_PAGES: u64 = 4;
@@ -111,6 +123,7 @@ pub fn spawn_with(
     if placed.is_some() {
         plan = plan.with_note(&note).map_err(Failure::Plan)?;
     }
+    CHILD.store(placed.map_or(0, |place| place.windows), Relaxed);
     let request = SpawnRequest {
         budget,
         capabilities: program.capabilities,
@@ -168,15 +181,16 @@ impl Builder for Spawner<'_> {
         // Mapped through a capability of its own, which is then deleted: that
         // removes the mapping, and there is no other way to.
         let through = derive(memory, rights::READ | rights::WRITE, 0)?;
-        let mapped = map(through, WINDOW);
+        let window = WINDOW.here();
+        let mapped = map(through, window);
         if mapped.is_ok() {
-            // SAFETY: the object was just mapped writable at `WINDOW`, where
+            // SAFETY: the object was just mapped writable at `window`, where
             // nothing else of this program's is, and the plan keeps `offset`
             // and `bytes` inside it; `bytes` is memory of ours mapped
             // elsewhere. The child does not run yet, so nothing else touches
             // the object.
             unsafe {
-                let to = (WINDOW + offset as usize) as *mut u8;
+                let to = (window + offset as usize) as *mut u8;
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
                 // Each is eight of the bytes just copied: the loader checked.
                 for (at, value) in relocations.iter() {

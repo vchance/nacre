@@ -6,6 +6,7 @@
 //! of a capability revoked, and now and then a budget with a domain in it
 //! destroyed.
 
+use crate::mapping::Spot;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -31,9 +32,9 @@ const PATIENCE_NS: u64 = 5_000_000_000;
 const PAGES: usize = 512;
 const COPIES: usize = 6;
 
-const STACKS: usize = 0x4000_a000_0000;
+const STACKS: Spot = Spot::new(0xa000_0000);
 /// Where the lower thread maps what it allocates.
-const AT: usize = 0x4000_b000_0000;
+const AT: Spot = Spot::new(0xb000_0000);
 const STACK_PAGES: usize = 8;
 const PAGE: usize = 4096;
 
@@ -78,7 +79,7 @@ fn note(what: &str, result: Result<(), Error>) {
 
 fn large() -> Result<(), Error> {
     let memory = allocate(PAGES)?;
-    let mapped = map(memory, AT);
+    let mapped = map(memory, AT.here());
     delete(memory)?;
     mapped
 }
@@ -106,7 +107,7 @@ fn teardown() -> Result<(), Error> {
         domain_give(child, COPIED.load(SeqCst), there, ALL, 0)?;
     }
     let memory = allocate_from(budget, 32)?;
-    map_into(child, memory, AT as u64, abi::access::READ_WRITE)?;
+    map_into(child, memory, AT.here() as u64, abi::access::READ_WRITE)?;
     let destroyed = destroy(budget);
     // What destruction took leaves its slot empty: each is given back whether
     // or not the capability was still there.
@@ -137,14 +138,14 @@ fn start(n: usize, priority: u64, entry: extern "C" fn(usize) -> !) -> Result<u6
     let context = create_context(BUDGET)?;
     context_set(context, priority, 0)?;
     context_bind(context, thread)?;
-    thread_start(thread, entry, STACKS + (n + 1) * STACK_PAGES * PAGE, 0)?;
+    thread_start(thread, entry, STACKS.here() + (n + 1) * STACK_PAGES * PAGE, 0)?;
     delete(thread)?;
     Ok(context)
 }
 
 fn test() -> Result<(), Error> {
     let stacks = allocate(2 * STACK_PAGES)?;
-    map(stacks, STACKS)?;
+    map(stacks, STACKS.here())?;
     let timer = create_notification(BUDGET)?;
     TIMER.store(timer, SeqCst);
     let copied = create_notification(BUDGET)?;

@@ -16,6 +16,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 
@@ -36,7 +37,7 @@ const CALLS: u64 = 250;
 /// Increments each thread adds to the shared counter, for each call.
 const PER_CALL: u64 = 4;
 /// Where the threads' stacks go: one region each, with room between.
-const STACKS: usize = 0x4000_8000_0000;
+const STACKS: Spot = Spot::new(0x8000_0000);
 const STACK_SPACING: usize = 0x10_0000;
 const STACK_PAGES: usize = 4;
 const PAGE: usize = 4096;
@@ -55,7 +56,7 @@ user::program!(main);
 /// A stack of `STACK_PAGES` pages for thread `n`: returns its top.
 fn stack(n: usize) -> Result<usize, Error> {
     let memory = allocate(STACK_PAGES)?;
-    let base = STACKS + n * STACK_SPACING;
+    let base = STACKS.here() + n * STACK_SPACING;
     map(memory, base)?;
     Ok(base + STACK_PAGES * PAGE)
 }

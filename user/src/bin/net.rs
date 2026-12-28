@@ -37,6 +37,7 @@
 
 extern crate alloc;
 
+use user::mapping::Spot;
 use alloc::boxed::Box;
 use alloc::vec;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
@@ -74,12 +75,12 @@ const BUFFERS: usize = 256;
 const FRAME_HEADER: usize = 12;
 const MAX_FRAME: usize = 1514;
 /// Where things are mapped in this program.
-const RING_AT: usize = 0x4000_6000_0000;
-const RX_POOL_AT: usize = 0x4000_6100_0000;
-const TX_POOL_AT: usize = 0x4000_6200_0000;
+const RING_AT: Spot = Spot::new(0x6000_0000);
+const RX_POOL_AT: Spot = Spot::new(0x6100_0000);
+const TX_POOL_AT: Spot = Spot::new(0x6200_0000);
 /// Session memory: one GiB of addresses each, so one client's large object
 /// cannot spill into the next session's place.
-const SESSION_AT: usize = 0x4001_0000_0000;
+const SESSION_AT: Spot = Spot::new(0x1_0000_0000);
 const SESSION_SPAN: usize = 1 << 30;
 /// The most of its span a session's memory may take: its ring and the largest
 /// pool. Nothing is ever mapped after that, so that a larger object is found
@@ -325,9 +326,9 @@ fn run(argument: u64) -> Result<(), &'static str> {
     let ring_memory = allocate(RING_PAGES).map_err(|_| "could not allocate the driver ring")?;
     let rx_pool = allocate(POOL_PAGES).map_err(|_| "could not allocate the RX pool")?;
     let tx_pool = allocate(POOL_PAGES).map_err(|_| "could not allocate the TX pool")?;
-    map(ring_memory, RING_AT).map_err(|_| "could not map the driver ring")?;
-    map(rx_pool, RX_POOL_AT).map_err(|_| "could not map the RX pool")?;
-    map(tx_pool, TX_POOL_AT).map_err(|_| "could not map the TX pool")?;
+    map(ring_memory, RING_AT.here()).map_err(|_| "could not map the driver ring")?;
+    map(rx_pool, RX_POOL_AT.here()).map_err(|_| "could not map the RX pool")?;
+    map(tx_pool, TX_POOL_AT.here()).map_err(|_| "could not map the TX pool")?;
     // SAFETY: each is a memory object allocated above with that many pages,
     // mapped writable at that address and kept mapped until this program
     // ends. The driver maps them too, and the device reaches the pools; the
@@ -335,9 +336,9 @@ fn run(argument: u64) -> Result<(), &'static str> {
     // ran above.
     let (ring_region, rx_region, tx_region) = unsafe {
         (
-            Region::new(RING_AT as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
-            Region::new(RX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
-            Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
+            Region::new(RING_AT.here() as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
+            Region::new(RX_POOL_AT.here() as *mut u8, POOL_PAGES * PAGE).map_err(|_| "RX pool region")?,
+            Region::new(TX_POOL_AT.here() as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
         )
     };
     ring::init(ring_region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the driver ring")?;
@@ -822,7 +823,7 @@ impl Net {
             let _ = wait_until(this.note, unmap(n), 0);
             refuse(s)
         };
-        let base = SESSION_AT + n * SESSION_SPAN;
+        let base = SESSION_AT.here() + n * SESSION_SPAN;
         if map_with_notice(memory, base, self.note, unmap(n)).is_err() {
             return undo(self, Status::Invalid);
         }

@@ -7,6 +7,7 @@
 //! a read at any place is checked here, and the CRC-32 of the whole disk is
 //! compared with the file's by the script.
 
+use user::mapping::Spot;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 
 use nacre_blk::info_flag;
@@ -38,8 +39,8 @@ const PAGES: usize = 1024;
 /// A client's buffer: 16 pages, the most one request moves.
 pub(super) const CLIENT_PAGES: usize = 16;
 const BUFFER: usize = CLIENT_PAGES * 4096;
-const FIRST_AT: usize = 0x4000_d000_0000;
-const OTHER_AT: usize = 0x4000_d100_0000;
+const FIRST_AT: Spot = Spot::new(0xd000_0000);
+const OTHER_AT: Spot = Spot::new(0xd100_0000);
 /// How long a call to the disk may take, and `usbdisk` to start.
 pub(super) const CALL_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 const START_NS: u64 = 60_000_000_000;
@@ -60,10 +61,10 @@ const OTHER: u64 = nacre_blk::PROBE_BADGE;
 const PROGRESS: u64 = 4 << 20;
 /// The one request of the largest size, its buffer, and its client.
 const LARGE_PAGES: usize = 512;
-const LARGE_AT: usize = 0x4000_e000_0000;
+const LARGE_AT: Spot = Spot::new(0xe000_0000);
 const LARGE: u64 = nacre_blk::client_badge(1);
 /// The other client's thread and its stack.
-const STACK_AT: usize = 0x4000_d200_0000;
+const STACK_AT: Spot = Spot::new(0xd200_0000);
 const STACK_BYTES: usize = 4 * 4096;
 /// Its requests, in blocks.
 const OTHER_BLOCKS: u64 = 64;
@@ -681,13 +682,13 @@ struct Other {
 impl Other {
     fn start(client: u64) -> Result<Other, &'static str> {
         let stack = allocate(STACK_BYTES / 4096).map_err(|_| "no stack")?;
-        map(stack, STACK_AT).map_err(|_| "the stack could not be mapped")?;
+        map(stack, STACK_AT.here()).map_err(|_| "the stack could not be mapped")?;
         let done = create_notification(BUDGET).map_err(|_| "no notification")?;
         STOP.store(false, SeqCst);
         OTHERS.store(0, SeqCst);
         OTHER_DONE.store(done, SeqCst);
         let thread = thread_create(BUDGET).map_err(|_| "no thread")?;
-        thread_start(thread, other_client, STACK_AT + STACK_BYTES, client as usize)
+        thread_start(thread, other_client, STACK_AT.here() + STACK_BYTES, client as usize)
             .map_err(|_| "the thread did not start")?;
         Ok(Other { thread, stack, done })
     }
@@ -781,18 +782,18 @@ fn large(running: &Running, buffer: u64) -> Result<(), &'static str> {
     let per = (LARGE_PAGES * 4096) as u64 / block_size;
     expect(open(large, LARGE_PAGES as u64, buffer) == answer::OK, "OPEN of 2 MiB was refused")?;
     let is = |at: usize, block: u64, count: u64| holds(at, block, (count * block_size) as usize, block_size);
-    expect(ask(large, op::READ, [3, per, 0, 0]) == answer::OK && is(LARGE_AT, 3, per), "a read of 2 MiB")?;
+    expect(ask(large, op::READ, [3, per, 0, 0]) == answer::OK && is(LARGE_AT.here(), 3, per), "a read of 2 MiB")?;
     let half = per / 2 - 8 * (512 / block_size).max(1);
     let list = [(4096, per, half), (4096 + half * block_size, 1, half)];
     for (i, (offset, block, count)) in list.into_iter().enumerate() {
         for (k, byte) in nacre_blk::entry(offset, block, count).into_iter().enumerate() {
             // SAFETY: the list page of the client's own buffer.
-            unsafe { ((LARGE_AT + i * nacre_blk::EXTENT_BYTES + k) as *mut u8).write_volatile(byte) };
+            unsafe { ((LARGE_AT.here() + i * nacre_blk::EXTENT_BYTES + k) as *mut u8).write_volatile(byte) };
         }
     }
     expect(ask(large, op::READV, [2, 0, 0, 0]) == answer::OK, "a vectored read of 2 MiB")?;
     for (offset, block, count) in list {
-        expect(is(LARGE_AT + offset as usize, block, count), "a large vectored read's data")?;
+        expect(is(LARGE_AT.here() + offset as usize, block, count), "a large vectored read's data")?;
     }
     expect(ask(supervisor, op::RELEASE, [LARGE, 0, 0, 0]) == answer::OK, "RELEASE failed")?;
     println!("root: usbdisk: reads of 2 MiB in one request are the file's");
@@ -815,18 +816,18 @@ fn checks(running: &Running, first: u64, other_buffer: u64) -> Result<(), &'stat
     expect(words[1] == blocks && words[2] == MAX_TRANSFER && words[3] & refused == refused, "INFO is not the stick's")?;
     let odd = [(1, 1), (3, 5), (7, 13), (100, per - 1), (per - 1, 2), (blocks - 1, 1), (blocks - 3, 3), (blocks - per, per)];
     for (block, count) in odd {
-        expect(read(client, FIRST_AT, block, count), "a read of an odd size or at the end")?;
+        expect(read(client, FIRST_AT.here(), block, count), "a read of an odd size or at the end")?;
     }
     let list = [(4096, 5, 3), (16384, blocks - 2, 2), (32768, 1000, 9)];
     for (i, (offset, block, count)) in list.into_iter().enumerate() {
         for (k, byte) in nacre_blk::entry(offset, block, count).into_iter().enumerate() {
             // SAFETY: the list page of the client's own buffer.
-            unsafe { ((FIRST_AT + i * nacre_blk::EXTENT_BYTES + k) as *mut u8).write_volatile(byte) };
+            unsafe { ((FIRST_AT.here() + i * nacre_blk::EXTENT_BYTES + k) as *mut u8).write_volatile(byte) };
         }
     }
     expect(ask(client, op::READV, [3, 0, 0, 0]) == answer::OK, "a vectored read")?;
     for (offset, block, count) in list {
-        expect(holds(FIRST_AT + offset as usize, block, (count * block_size) as usize, block_size), "a vectored read's data")?;
+        expect(holds(FIRST_AT.here() + offset as usize, block, (count * block_size) as usize, block_size), "a vectored read's data")?;
     }
     println!("root: usbdisk: reads of odd sizes, at the end and vectored are the file's");
 
@@ -835,28 +836,28 @@ fn checks(running: &Running, first: u64, other_buffer: u64) -> Result<(), &'stat
         let label = ask(client, op::READ, [block, count, 0, 0]);
         expect(label == answer::INVALID, "a read past the end or over the most was not refused")?;
     }
-    expect(read(client, FIRST_AT, blocks - 1, 1), "no read after the refused ones")?;
+    expect(read(client, FIRST_AT.here(), blocks - 1, 1), "no read after the refused ones")?;
     println!("root: usbdisk: reads past the end are refused");
 
     expect(ask(client, op::WRITE, [0, 1, 0, 0]) == answer::READ_ONLY, "a WRITE was not refused")?;
     expect(ask(client, op::WRITE, [blocks - 1, 1, 0, 0]) == answer::READ_ONLY, "a WRITE at the end was not refused")?;
     for (k, byte) in nacre_blk::entry(4096, 0, 1).into_iter().enumerate() {
         // SAFETY: as above.
-        unsafe { ((FIRST_AT + k) as *mut u8).write_volatile(byte) };
+        unsafe { ((FIRST_AT.here() + k) as *mut u8).write_volatile(byte) };
     }
     expect(ask(client, op::WRITEV, [1, 0, 0, 0]) != answer::OK, "a WRITEV was not refused")?;
     expect(ask(client, op::FLUSH, [0; 4]) != answer::OK, "a FLUSH said it was done")?;
     expect(ask(client, op::DERIVE, [0, 1, 1, 0]) != answer::OK, "a range that may write was given")?;
-    expect(read(client, FIRST_AT, 0, 8), "block 0 is not what it was")?;
+    expect(read(client, FIRST_AT.here(), 0, 8), "block 0 is not what it was")?;
     println!("root: usbdisk: writes are refused");
 
     expect(open(other, CLIENT_PAGES as u64, other_buffer) == answer::OK, "a second client's OPEN")?;
     for round in 0..32 {
         let count = 1 + round % 17;
         let (a, b) = (round * 37 % (blocks - per), blocks - per - round * 61 % (blocks - per));
-        expect(read(client, FIRST_AT, a, count), "the first of two clients")?;
-        expect(read(other, OTHER_AT, b, 18 - count), "the second of two clients")?;
-        expect(holds(FIRST_AT, a, (count * block_size) as usize, block_size), "one client's read reached the other")?;
+        expect(read(client, FIRST_AT.here(), a, count), "the first of two clients")?;
+        expect(read(other, OTHER_AT.here(), b, 18 - count), "the second of two clients")?;
+        expect(holds(FIRST_AT.here(), a, (count * block_size) as usize, block_size), "one client's read reached the other")?;
     }
     for badge in [OTHER, CLIENT] {
         expect(ask(running.supervisor, op::RELEASE, [badge, 0, 0, 0]) == answer::OK, "RELEASE failed")?;
@@ -867,8 +868,8 @@ fn checks(running: &Running, first: u64, other_buffer: u64) -> Result<(), &'stat
 }
 
 /// Where the pipe session the root task lays out itself has its ring.
-const RAW_AT: usize = 0x4000_d300_0000;
-const RAW_LARGE_AT: usize = 0x4000_d400_0000;
+const RAW_AT: Spot = Spot::new(0xd300_0000);
+const RAW_LARGE_AT: Spot = Spot::new(0xd400_0000);
 
 struct RawBell(u64);
 
@@ -951,7 +952,7 @@ impl Raw {
         let note = create_notification(BUDGET).map_err(|_| "no notification")?;
         let wake = derive(note, SIGNAL, 1).map_err(|_| "no signal")?;
         let ring = allocate(RING_PAGES).map_err(|_| "no memory")?;
-        let region = ring_at(ring, RAW_AT)?;
+        let region = ring_at(ring, RAW_AT.here())?;
         let pools = [u64::from(user::NO_SLOT); 2];
         Ok((Raw { badge, session, doorbell, note, wake, ring, region, pools }, place))
     }
@@ -1004,7 +1005,7 @@ fn wrong(raw: &mut Raw, xhci: &Xhci, record: &Record, badge: u64) -> Result<(), 
     expect(twice.label == BAD, "one interface was bound twice")?;
     let large = allocate(abi::dma::WINDOW_PAGES + 1).map_err(|_| "no memory")?;
     // The large object holds a good ring too: only its size is wrong.
-    ring_at(large, RAW_LARGE_AT)?;
+    ring_at(large, RAW_LARGE_AT.here())?;
     let ring = raw.ring;
     expect(raw.attach(ring, false)? == BAD, "an ATTACH without a signal was taken")?;
     expect(raw.attach(large, true)? == BAD, "a ring larger than a window was taken")?;
@@ -1102,10 +1103,10 @@ fn free(buffers: &[u64]) -> Result<(), &'static str> {
 pub(super) fn test(boot: &Boot, xhci: &Xhci) -> Result<Option<Running>, &'static str> {
     let first = allocate(CLIENT_PAGES).map_err(|_| "no buffer")?;
     let other = allocate(CLIENT_PAGES).map_err(|_| "no buffer")?;
-    map(first, FIRST_AT).map_err(|_| "the buffer could not be mapped")?;
-    map(other, OTHER_AT).map_err(|_| "the buffer could not be mapped")?;
+    map(first, FIRST_AT.here()).map_err(|_| "the buffer could not be mapped")?;
+    map(other, OTHER_AT.here()).map_err(|_| "the buffer could not be mapped")?;
     let big = allocate(LARGE_PAGES).map_err(|_| "no buffer")?;
-    map(big, LARGE_AT).map_err(|_| "the buffer could not be mapped")?;
+    map(big, LARGE_AT.here()).map_err(|_| "the buffer could not be mapped")?;
     let mut left = None;
     let checked = tests(boot, xhci, [first, other, big], &mut left);
     said(checked);
@@ -1125,7 +1126,7 @@ fn tests(boot: &Boot, xhci: &Xhci, buffers: [u64; 3], left: &mut Option<Running>
     };
     let running = left.insert(served);
     expect(open(running.client, CLIENT_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
-    if !whole(running, FIRST_AT, other)? {
+    if !whole(running, FIRST_AT.here(), other)? {
         return Ok(());
     }
 
@@ -1151,7 +1152,7 @@ fn tests(boot: &Boot, xhci: &Xhci, buffers: [u64; 3], left: &mut Option<Running>
     expect(tries > 1 && again.generation != generation, "a used grant was opened without a reset")?;
     expect(open(again.client, CLIENT_PAGES as u64, first) == answer::OK, "OPEN was refused by the second driver")?;
     expect(
-        ask(again.client, op::READ, [9, 7, 0, 0]) == answer::OK && holds(FIRST_AT, 9, (7 * again.block_size) as usize, again.block_size),
+        ask(again.client, op::READ, [9, 7, 0, 0]) == answer::OK && holds(FIRST_AT.here(), 9, (7 * again.block_size) as usize, again.block_size),
         "the second driver's read",
     )?;
     println!("root: usbdisk: a second driver was told to ask again ({tries} tries), and reads the reset stick");

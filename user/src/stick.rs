@@ -7,6 +7,7 @@
 //! takes nothing from under it. `usbread` may write to it at any time: what is
 //! in it is copied out once, and then looked at.
 
+use crate::mapping::Spot;
 use core::sync::atomic::{fence, Ordering};
 
 use nacre_stick::client::give_back;
@@ -38,7 +39,7 @@ pub mod wiring {
 }
 
 /// Where the buffer is mapped: a program has one session at a time.
-const AT: usize = 0x4000_e900_0000;
+const AT: Spot = Spot::new(0xe900_0000);
 
 /// An open session's calls and buffer.
 pub struct Shared {
@@ -53,7 +54,7 @@ pub type Session = Client<Shared>;
 pub fn open(endpoint: u64) -> Result<Session, Error> {
     let memory = allocate(PAGES).map_err(|_| Error::Call(Failed::Other))?;
     let shared = Shared { endpoint, memory };
-    map(memory, AT).map_err(|_| Error::Call(Failed::Other))?;
+    map(memory, AT.here()).map_err(|_| Error::Call(Failed::Other))?;
     Client::open(shared)
 }
 
@@ -78,14 +79,14 @@ impl Link for Shared {
         let len = from.len().min(BUFFER);
         // SAFETY: the buffer is `BUFFER` bytes of this program's own memory,
         // mapped at `AT` as long as `self` is, and `from` is not part of it.
-        unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), AT as *mut u8, len) };
+        unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), AT.here() as *mut u8, len) };
     }
 
     fn take(&mut self, into: &mut [u8]) {
         fence(Ordering::Acquire);
         let len = into.len().min(BUFFER);
         // SAFETY: as in `put`, read this time.
-        unsafe { core::ptr::copy_nonoverlapping(AT as *const u8, into.as_mut_ptr(), len) };
+        unsafe { core::ptr::copy_nonoverlapping(AT.here() as *const u8, into.as_mut_ptr(), len) };
     }
 }
 

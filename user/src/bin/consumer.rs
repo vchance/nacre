@@ -41,7 +41,7 @@ fn main(_: usize) {
     // it then fails where a plain read would be the end of this program.
     let gone = create_notification(BUDGET).expect("create a notification");
     guarded::arm().expect("set the recovery range");
-    map_with_notice(memory, RING, gone, 1).expect("map");
+    map_with_notice(memory, RING.here(), gone, 1).expect("map");
     // SAFETY: RING is the shared page just mapped; the producer wrote the
     // header before it handed over the capability.
     let (page, pool) = unsafe { (link::page(), link::pool()) };
@@ -88,7 +88,7 @@ fn main(_: usize) {
     let mut word = [0u8; 4];
     let lost = loop {
         // SAFETY: the shared page while it is mapped, and nothing after.
-        if let Err(lost) = unsafe { guarded::copy_in(RING as *const u8, &mut word) } {
+        if let Err(lost) = unsafe { guarded::copy_in(RING.here() as *const u8, &mut word) } {
             break lost;
         }
     };
@@ -96,7 +96,7 @@ fn main(_: usize) {
     // not why. Inside the mapping, the session is closed by deleting the
     // capability, and only then is the notice looked for, without waiting:
     // a mapping that was still there would never have sent one otherwise.
-    if !lost.within(RING, PAGE) {
+    if !lost.within(RING.here(), PAGE) {
         println!("consumer: WRONG, a copy failed at {:#x}, outside the page", lost.address);
         return;
     }
@@ -108,6 +108,6 @@ fn main(_: usize) {
     // And without the guard, as before: the kernel ends it.
     loop {
         // SAFETY: none once access is revoked; that is the point.
-        unsafe { (RING as *const u32).read_volatile() };
+        unsafe { (RING.here() as *const u32).read_volatile() };
     }
 }

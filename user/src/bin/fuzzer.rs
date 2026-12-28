@@ -16,6 +16,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use user::{
     BUDGET, Error, allocate, check, clock, map, println, syscall, syscall8, thread_exit,
 };
@@ -57,7 +58,7 @@ const THREAD_START: u64 = 21;
 const MAX_THREADS: u32 = 4;
 /// Where a page for its threads' stacks is mapped, and how much of it each
 /// thread may use.
-const STACKS: usize = 0x4000_8000_0000;
+const STACKS: Spot = Spot::new(0x8000_0000);
 const STACK_EACH: usize = 512;
 const USER_BASE: u64 = 0x4000_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 39);
@@ -245,7 +246,7 @@ fn main(seed: usize) {
     // is safe, or the fault would end the program: a mapped stack of its own
     // and `child`. Without the page, none is started.
     let (mut made, mut started) = (0u32, 0usize);
-    let stacks = allocate(1).ok().filter(|&memory| map(memory, STACKS).is_ok());
+    let stacks = allocate(1).ok().filter(|&memory| map(memory, STACKS.here()).is_ok());
     // The slot of the capability to its latest child. Domain slots are shared
     // by every program, so it has one live child at most.
     let mut kid: Option<u64> = None;
@@ -308,7 +309,7 @@ fn main(seed: usize) {
         if number == THREAD_START {
             // Half the starts name an address that is not a stack, which must
             // be refused; the others are safe ones, which start the thread.
-            let top = STACKS + STACK_EACH * (started + 1);
+            let top = STACKS.here() + STACK_EACH * (started + 1);
             match stacks {
                 Some(_) if random.next() % 2 == 0 && started < 7 => {
                     args[1] = child as *const () as usize as u64;

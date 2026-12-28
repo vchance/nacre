@@ -8,12 +8,13 @@
 
 extern crate alloc;
 
+use user::mapping::Spot;
 use nacre_blk::{answer, op};
 use nacre_fat::{Device, Fault, Volume};
 use user::{allocate, call, clock, map, println, Message};
 
 const ENDPOINT: u64 = 0;
-const AT: usize = 0x4000_b000_0000;
+const AT: Spot = Spot::new(0xb000_0000);
 /// Longer than `store`'s own wait on the driver.
 const PATIENCE_NS: u64 = nacre_blk::ESP_CALL_WAIT_NS;
 const PAGE: usize = 4096;
@@ -53,7 +54,7 @@ impl Device for Partition {
             ask(op::READ, [at, count, 0, 0])?;
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             for (i, byte) in page.iter_mut().enumerate() {
-                *byte = read_byte(AT + i);
+                *byte = read_byte(AT.here() + i);
             }
             at += count;
         }
@@ -65,7 +66,7 @@ impl Device for Partition {
         for page in from.chunks(PAGE) {
             let count = (page.len() / self.block) as u64;
             for (i, &byte) in page.iter().enumerate() {
-                write_byte(AT + i, byte);
+                write_byte(AT.here() + i, byte);
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
             ask(op::WRITE, [at, count, 0, 0])?;
@@ -90,7 +91,7 @@ fn run() -> Result<(), &'static str> {
     }
     let buffer = allocate(1).map_err(|_| "could not allocate the buffer")?;
     let slot = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
-    map(buffer, AT).map_err(|_| "could not map the buffer")?;
+    map(buffer, AT.here()).map_err(|_| "could not map the buffer")?;
     let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
     call_ok(&open, "open failed")?;
     let mut partition = Partition { blocks, block };

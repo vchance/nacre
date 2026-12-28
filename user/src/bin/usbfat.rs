@@ -19,6 +19,7 @@
 
 extern crate alloc;
 
+use user::mapping::Spot;
 use core::sync::atomic::{fence, Ordering};
 
 use nacre_blk::{answer, op};
@@ -28,7 +29,7 @@ use user::{allocate, call, clock, create_reply, map, println, receive, reply, si
 
 const DRIVER: u64 = 0;
 const SENDERS: u64 = 1;
-const AT: usize = 0x4000_b000_0000;
+const AT: Spot = Spot::new(0xb000_0000);
 const PAGE: usize = 4096;
 /// The session's buffer: one transfer of the FAT code.
 const PAGES: usize = MAX_TRANSFER / PAGE;
@@ -75,13 +76,13 @@ impl Wire for Driver {
         // SAFETY: the buffer is `MAX_TRANSFER` bytes mapped at `AT`, which
         // `len` is no more than; the driver answered, so the device writes it
         // no more.
-        unsafe { core::ptr::copy_nonoverlapping(AT as *const u8, into.as_mut_ptr(), len) };
+        unsafe { core::ptr::copy_nonoverlapping(AT.here() as *const u8, into.as_mut_ptr(), len) };
     }
 
     fn copy_out(&mut self, from: &[u8]) {
         let len = from.len().min(MAX_TRANSFER);
         // SAFETY: as in `copy_in`; no request of this session is in flight.
-        unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), AT as *mut u8, len) };
+        unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), AT.here() as *mut u8, len) };
         fence(Ordering::Release);
     }
 
@@ -112,7 +113,7 @@ impl Driver {
 
 fn run() -> Result<(), &'static str> {
     let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
-    map(buffer, AT).map_err(|_| "could not map the buffer")?;
+    map(buffer, AT.here()).map_err(|_| "could not map the buffer")?;
     let buffer = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
     let mut session = Session::new(Driver { buffer, late: false, unsupported: false })?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;

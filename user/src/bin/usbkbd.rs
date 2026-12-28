@@ -15,6 +15,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
 use console::protocol::{Chunk, Reply, Request, DATA};
@@ -33,9 +34,9 @@ use user::{allocate, call, clock, create_notification, derive, map, println, sig
 user::program!(main);
 
 const PAGE: usize = 4096;
-const RING_AT: usize = 0x4000_5000_0000;
-const IN_AT: usize = 0x4000_5100_0000;
-const OUT_AT: usize = 0x4000_5200_0000;
+const RING_AT: Spot = Spot::new(0x5000_0000);
+const IN_AT: Spot = Spot::new(0x5100_0000);
+const OUT_AT: Spot = Spot::new(0x5200_0000);
 /// Where the reports arrive in the pool the controller writes, and where the
 /// lamps' byte is in the other.
 const REPORT_AT: usize = 0;
@@ -223,7 +224,7 @@ impl Served {
         let lamps = NUM_LAMP | if self.caps { CAPS_LAMP } else { 0 };
         // SAFETY: the first byte of the pool only this program writes, mapped
         // at `OUT_AT` for its whole life; no transfer is reading it.
-        unsafe { ((OUT_AT + LAMPS_AT) as *mut u8).write_volatile(lamps) };
+        unsafe { ((OUT_AT.here() + LAMPS_AT) as *mut u8).write_volatile(lamps) };
         let setup = Setup::set_lamps(self.interface);
         self.lamps = Some(self.session.submit(Descriptor {
             opcode: CONTROL,
@@ -293,7 +294,7 @@ impl Served {
                             // this program's own.
                             unsafe {
                                 core::ptr::copy_nonoverlapping(
-                                    (IN_AT + REPORT_AT) as *const u8,
+                                    (IN_AT.here() + REPORT_AT) as *const u8,
                                     report.as_mut_ptr(),
                                     length,
                                 )
@@ -367,7 +368,7 @@ impl Served {
         // SAFETY: the report's bytes of the pool the controller writes, after
         // the transfer's `DONE`, to memory of this program's own.
         unsafe {
-            core::ptr::copy_nonoverlapping((IN_AT + REPORT_AT) as *const u8, report.as_mut_ptr(), REPORT_BYTES)
+            core::ptr::copy_nonoverlapping((IN_AT.here() + REPORT_AT) as *const u8, report.as_mut_ptr(), REPORT_BYTES)
         };
         let other = report[2..].iter().any(|&usage| usage != 0 && usage != LOSE_USAGE);
         match self.drill.lose {
@@ -437,12 +438,12 @@ fn memory(pages: usize, at: usize) -> Result<u64, Stop> {
 
 /// Lays the ring out and attaches it: the session.
 fn attach() -> Result<Session, Stop> {
-    let ring = memory(RING_PAGES, RING_AT)?;
+    let ring = memory(RING_PAGES, RING_AT.here())?;
     let note = create_notification(BUDGET).map_err(|_| Stop::Failed("no notification"))?;
     let wake = derive(note, SIGNAL, 1).map_err(|_| Stop::Failed("no signal"))?;
     // SAFETY: the ring's pages, mapped writable above for this program's whole
     // life and shared only with `xhci`, which the ring crate treats as hostile.
-    let region = unsafe { Region::new(RING_AT as *mut u8, RING_PAGES * PAGE) }.map_err(|_| Stop::Failed("no ring"))?;
+    let region = unsafe { Region::new(RING_AT.here() as *mut u8, RING_PAGES * PAGE) }.map_err(|_| Stop::Failed("no ring"))?;
     ring::init(region, SUBMIT, COMPLETE).map_err(|_| Stop::Failed("the ring could not be laid out"))?;
     let message = Message::new(ATTACH, [RING_PAGES as u64, POOL_PAGES as u64, POOL_PAGES as u64, 0])
         .with_capabilities(&[ring as u16, wake as u16], false);
@@ -456,7 +457,7 @@ fn attach() -> Result<Session, Stop> {
         _ => return Err(Stop::Failed("xhci refused the session")),
     }
     // The pools are `xhci`'s memory, lent with the answer.
-    for (slot, at) in answer.slots.into_iter().zip([IN_AT, OUT_AT]) {
+    for (slot, at) in answer.slots.into_iter().zip([IN_AT.here(), OUT_AT.here()]) {
         map(u64::from(slot), at).map_err(|_| Stop::Failed("could not map a pool"))?;
     }
     let endpoint = (answer.words[0] >> 8) as u8;

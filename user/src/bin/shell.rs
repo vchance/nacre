@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+use user::mapping::Spot;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -44,7 +45,7 @@ const LOOK_NS: u64 = 20_000_000;
 const SETTLE_NS: u64 = 100_000_000;
 
 /// Where the stack of the thread that hears of crashes goes.
-const STACK: usize = 0x4000_8000_0000;
+const STACK: Spot = Spot::new(0x8000_0000);
 const STACK_PAGES: usize = 4;
 
 /// The names of the images, by their place in the boot information, for that
@@ -118,10 +119,10 @@ fn hear_crashes(boot: &Boot) -> Result<u64, Error> {
     let faults = create_endpoint(BUDGET)?;
     let answer = create_reply(BUDGET)?;
     let stack = allocate(STACK_PAGES)?;
-    map(stack, STACK)?;
+    map(stack, STACK.here())?;
     let thread = thread_create(BUDGET)?;
     let packed = (faults | answer << 16) as usize;
-    thread_start(thread, crashes, STACK + STACK_PAGES * 4096, packed)?;
+    thread_start(thread, crashes, STACK.here() + STACK_PAGES * 4096, packed)?;
     // It runs on; a slot is worth more than naming it.
     delete(thread)?;
     Ok(faults)

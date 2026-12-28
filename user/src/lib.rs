@@ -21,6 +21,7 @@ pub mod files;
 pub mod guarded;
 pub mod heap;
 pub mod link;
+pub mod mapping;
 pub mod latency;
 pub mod net;
 pub mod netserve;
@@ -41,7 +42,7 @@ pub mod window;
 pub mod simd;
 
 /// Where the producer and consumer map their shared page of ring and buffers.
-pub const RING: usize = 0x4000_1000_0000;
+pub const RING: mapping::Spot = mapping::Spot::new(0x1000_0000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

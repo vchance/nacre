@@ -25,6 +25,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use nacre_usb::bind::{Kind, Named, Outcome, PortPath, Why};
@@ -72,9 +73,9 @@ macro_rules! report {
 
 const PAGE: usize = PAGE_BYTES as usize;
 /// Where things are mapped in this program.
-const BAR_AT: usize = 0x4000_5000_0000;
-const SHARED_AT: usize = 0x4000_5800_0000;
-const SCRATCH_AT: usize = 0x4000_5900_0000;
+const BAR_AT: Spot = Spot::new(0x5000_0000);
+const SHARED_AT: Spot = Spot::new(0x5800_0000);
+const SCRATCH_AT: Spot = Spot::new(0x5900_0000);
 /// Where the controller sees them: below 4 GiB, whatever it says it can
 /// address, and the shared memory at a multiple of 64 KiB.
 const SHARED_IOVA: u64 = 0x1000_0000;
@@ -244,11 +245,11 @@ fn run(argument: usize) -> Result<(), &'static str> {
     #[cfg(feature = "usb-crash-test")]
     let refuse = argument as u64 & user::link::usb::PRETEND_REFUSE != 0;
     let bytes = pages.checked_mul(PAGE).filter(|&n| n != 0 && n <= BAR_MOST).ok_or("the BAR's size is refused")?;
-    map(BAR, BAR_AT).map_err(|_| "could not map the BAR")?;
+    map(BAR, BAR_AT.here()).map_err(|_| "could not map the BAR")?;
     // SAFETY: `BAR` is the function's whole BAR of `bytes` (the root task takes
     // it at the size the kernel measured), mapped at `BAR_AT` just above,
     // uncached, and not unmapped while this program runs.
-    let bar = unsafe { Mapped::new(BAR_AT, bytes) };
+    let bar = unsafe { Mapped::new(BAR_AT.here(), bytes) };
     let (quality, _, _) = dma_info(FUNCTION).map_err(|_| "no function")?;
     // A class driver's memory may go while it is read.
     guarded::arm().map_err(|_| "this kernel cannot recover a fault")?;
@@ -329,7 +330,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
         }
     );
 
-    let shared = own_memory(BUS_MEMORY_BYTES.div_ceil(PAGE), SHARED_AT)?;
+    let shared = own_memory(BUS_MEMORY_BYTES.div_ceil(PAGE), SHARED_AT.here())?;
     machine.shared = shared.1;
     // Scratchpads in pieces of one window each (at most 1 023 pages: two).
     let mut scratch = [None; 2];
@@ -340,7 +341,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
         if pages == 0 {
             break;
         }
-        *piece = Some(own_memory(pages, SCRATCH_AT + done * PAGE)?);
+        *piece = Some(own_memory(pages, SCRATCH_AT.here() + done * PAGE)?);
         done += pages;
     }
     if done != wanted {
@@ -349,7 +350,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
     if wanted > 0 {
         // SAFETY: the pieces above are mapped one after the other from
         // `SCRATCH_AT`, `wanted` pages in all, writable, until the program ends.
-        machine.scratch = Some(unsafe { Mapped::new(SCRATCH_AT, wanted * PAGE) });
+        machine.scratch = Some(unsafe { Mapped::new(SCRATCH_AT.here(), wanted * PAGE) });
     }
 
     let space = dma_create(BUDGET).map_err(|_| "could not make a DMA space")?;

@@ -14,6 +14,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use nacre_blk::{Info, Mark, ID_BYTES};
 #[cfg(feature = "nvme-write")]
 use nacre_nvme::gate::Drive;
@@ -44,13 +45,13 @@ const INFLIGHT: u64 = 4;
 /// The notification that arms a `driver-stuck=N` end (given to the first instance only).
 const STUCK_ARM: u64 = 5;
 /// BAR0, at most 64 MiB.
-const BAR_AT: usize = 0x4000_5000_0000;
+const BAR_AT: Spot = Spot::new(0x5000_0000);
 const BAR_MOST: usize = 64 << 20;
 /// The queue memory, in this program and in the device's DMA space.
-const QUEUE_AT: usize = 0x4000_5800_0000;
+const QUEUE_AT: Spot = Spot::new(0x5800_0000);
 const QUEUE_IOVA: u64 = 0x1000_0000;
 /// The client's buffer.
-const CLIENT_AT: usize = 0x4000_c000_0000;
+const CLIENT_AT: Spot = Spot::new(0xc000_0000);
 const CLIENT_IOVA: u64 = 0x2000_0000;
 /// Base class 01, subclass 08, interface 02: NVM Express.
 const CLASS: u32 = 0x01_0802;
@@ -64,12 +65,12 @@ const REPORT: usize = 2;
 const ZERO: usize = 3;
 /// Memory the driver reads the partition table and labels into before it
 /// serves: in this program and in the device's DMA space, never the client's.
-const SCRATCH_AT: usize = 0x4000_c800_0000;
+const SCRATCH_AT: Spot = Spot::new(0xc800_0000);
 const SCRATCH_IOVA: u64 = 0x3000_0000;
 const SCRATCH_PAGES: usize = 12;
 /// The zeroing stick's buffer of zeros.
 #[cfg(feature = "nvme-zero")]
-const ZEROS_AT: usize = 0x4000_d000_0000;
+const ZEROS_AT: Spot = Spot::new(0xd000_0000);
 #[cfg(feature = "nvme-zero")]
 const ZEROS_IOVA: u64 = 0x4000_0000;
 #[cfg(feature = "nvme-zero")]
@@ -139,7 +140,7 @@ impl Machine {
 
     fn queue(at: usize, length: usize) -> *mut u8 {
         assert!(at.checked_add(length).is_some_and(|end| end <= QUEUE_PAGES * PAGE));
-        (QUEUE_AT + at) as *mut u8
+        (QUEUE_AT.here() + at) as *mut u8
     }
 }
 
@@ -267,19 +268,19 @@ fn bring_up(given: bool) -> Result<Up, &'static str> {
         .bar;
     let length = pages.checked_mul(PAGE).filter(|&n| n != 0 && n <= BAR_MOST).ok_or("BAR0 was not measured or is too large")?;
     let bar = device_memory(CONTROL, base, pages).map_err(|_| "BAR0 could not be taken")?;
-    map(bar, BAR_AT).map_err(|_| "BAR0 could not be mapped")?;
+    map(bar, BAR_AT.here()).map_err(|_| "BAR0 could not be mapped")?;
     // A doorbell stride that put a register past the BAR would fail the
     // assertion in `register`, which ends the program, having written nothing
     // there.
     let never = create_notification(BUDGET).map_err(|_| "no notification")?;
-    let mut machine = Machine { registers: BAR_AT, length, interrupt: None, never };
+    let mut machine = Machine { registers: BAR_AT.here(), length, interrupt: None, never };
 
     // Before the device can master the bus: whatever queues firmware left are
     // at addresses this program is about to give a meaning.
     let cold = disable(&mut machine).map_err(describe)?;
 
     let memory = allocate(QUEUE_PAGES).map_err(|_| "no memory for the queues")?;
-    map(memory, QUEUE_AT).map_err(|_| "the queues could not be mapped")?;
+    map(memory, QUEUE_AT.here()).map_err(|_| "the queues could not be mapped")?;
     let space = dma_create(BUDGET).map_err(|_| "no DMA space")?;
     dma_attach(space, function).map_err(|_| "the DMA space could not be attached")?;
     SPACE.store(space + 1, Ordering::Relaxed);
@@ -414,7 +415,7 @@ fn run(asked: nacre_blk::driver::Parsed) -> Result<(), &'static str> {
         let _ = user::signal(SERVING);
     }
     let mut disk = Disk { controller, block: u64::from(drive.block_bytes) };
-    let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
+    let buffers = Buffers { space, at: CLIENT_AT.here(), iova: CLIENT_IOVA };
     serve(&mut disk, CLIENTS, buffers, info, roots)
 }
 
@@ -425,7 +426,7 @@ fn scratch_begin(space: u64) -> Result<(), &'static str> {
     let mut memory = SCRATCH_MEMORY.load(Ordering::Relaxed);
     if memory == 0 {
         memory = allocate(SCRATCH_PAGES).map_err(|_| "no memory to read the partition table into")?;
-        map(memory, SCRATCH_AT).map_err(|_| "the table's memory could not be mapped")?;
+        map(memory, SCRATCH_AT.here()).map_err(|_| "the table's memory could not be mapped")?;
         SCRATCH_MEMORY.store(memory, Ordering::Relaxed);
     }
     dma_map(space, memory, SCRATCH_IOVA, true).map_err(|_| "the table's memory could not be mapped for the device")
@@ -446,7 +447,7 @@ fn scratch(offset: usize, length: usize) -> &'static [u8] {
     // the program runs, and the range is inside them. The read that filled
     // them has completed, and the device is sent nothing that writes them
     // until the next read, after this slice is no longer used.
-    unsafe { core::slice::from_raw_parts((SCRATCH_AT + offset) as *const u8, length) }
+    unsafe { core::slice::from_raw_parts((SCRATCH_AT.here() + offset) as *const u8, length) }
 }
 
 /// Where the second table is read to, in the scratch memory: past the first.
@@ -546,7 +547,7 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
     println!("nvz: no Pearl label at either end of the window");
 
     let memory = allocate(ZEROS_PAGES).map_err(|_| "no memory for the zeros")?;
-    map(memory, ZEROS_AT).map_err(|_| "the zeros could not be mapped")?;
+    map(memory, ZEROS_AT.here()).map_err(|_| "the zeros could not be mapped")?;
     dma_map(up.space, memory, ZEROS_IOVA, true).map_err(|_| "the zeros could not be mapped for the device")?;
 
     struct Zeros;
@@ -561,20 +562,20 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
             assert!(bytes <= self.bytes());
             // SAFETY: `ZEROS_PAGES` pages are mapped at `ZEROS_AT` for as long
             // as the program runs, and `bytes` is inside them.
-            unsafe { core::ptr::write_bytes(ZEROS_AT as *mut u8, 0, bytes as usize) };
+            unsafe { core::ptr::write_bytes(ZEROS_AT.here() as *mut u8, 0, bytes as usize) };
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         }
         fn fill(&mut self, bytes: u64) {
             assert!(bytes <= self.bytes());
             // SAFETY: as in `zero`.
-            unsafe { core::ptr::write_bytes(ZEROS_AT as *mut u8, nacre_nvme::zero::PATTERN, bytes as usize) };
+            unsafe { core::ptr::write_bytes(ZEROS_AT.here() as *mut u8, nacre_nvme::zero::PATTERN, bytes as usize) };
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         }
         fn is_zero(&mut self, bytes: u64) -> bool {
             assert!(bytes <= self.bytes());
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             // SAFETY: as in `zero`; the read that filled them has completed.
-            let seen = unsafe { core::slice::from_raw_parts(ZEROS_AT as *const u8, bytes as usize) };
+            let seen = unsafe { core::slice::from_raw_parts(ZEROS_AT.here() as *const u8, bytes as usize) };
             seen.iter().all(|&b| b == 0)
         }
     }
@@ -722,7 +723,7 @@ impl Device for Disk {
 fn end_if_asked(parts: &[Part]) {
     for part in parts {
         for block in (0..u64::from(part.bytes)).step_by(4096) {
-            let at = CLIENT_AT + (part.iova - CLIENT_IOVA + block) as usize;
+            let at = CLIENT_AT.here() + (part.iova - CLIENT_IOVA + block) as usize;
             // SAFETY: an admitted write lies in its client's buffer, mapped at
             // the same offset from `CLIENT_AT` as its address for the device
             // is from `CLIENT_IOVA`, and holds whole blocks. Read once, as
@@ -861,9 +862,9 @@ fn report_steps(touched: &mut bool) -> Result<(), &'static str> {
         .bar;
     let length = pages.checked_mul(PAGE).filter(|&n| n != 0 && n <= BAR_MOST).ok_or("BAR0 was not measured or is too large")?;
     let bar = device_memory(CONTROL, base, pages).map_err(|_| "BAR0 could not be taken")?;
-    map(bar, BAR_AT).map_err(|_| "BAR0 could not be mapped")?;
+    map(bar, BAR_AT.here()).map_err(|_| "BAR0 could not be mapped")?;
     let never = create_notification(BUDGET).map_err(|_| "no notification")?;
-    let mut machine = Machine { registers: BAR_AT, length, interrupt: None, never };
+    let mut machine = Machine { registers: BAR_AT.here(), length, interrupt: None, never };
     // From the first register access on, whatever happens ends with the
     // controller disabled.
     *touched = true;
@@ -886,9 +887,9 @@ fn steps_on(machine: &mut Machine, function: u64) -> Result<(), &'static str> {
     println!("nvr: {}", Capabilities(cap));
     let cold = disable(machine).map_err(describe)?;
     let memory = allocate(QUEUE_PAGES).map_err(|_| "no memory for the queues")?;
-    map(memory, QUEUE_AT).map_err(|_| "the queues could not be mapped")?;
+    map(memory, QUEUE_AT.here()).map_err(|_| "the queues could not be mapped")?;
     let buffer = allocate(REPORT_PAGES).map_err(|_| "no memory for the blocks")?;
-    map(buffer, CLIENT_AT).map_err(|_| "the buffer could not be mapped")?;
+    map(buffer, CLIENT_AT.here()).map_err(|_| "the buffer could not be mapped")?;
     let space = dma_create(BUDGET).map_err(|_| "no DMA space")?;
     dma_attach(space, function).map_err(|_| "the DMA space could not be attached")?;
     SPACE.store(space + 1, Ordering::Relaxed);
@@ -1050,7 +1051,7 @@ fn depth_probe(
     const { assert!(PROBE_PAGES % PART == 0) };
     for at in (0..PROBE_PAGES).step_by(PART).map(|page| page * PAGE) {
         let memory = allocate(PART).map_err(|_| "no memory for the depth probe")?;
-        map(memory, SCRATCH_AT + at).map_err(|_| "the probe's buffer could not be mapped")?;
+        map(memory, SCRATCH_AT.here() + at).map_err(|_| "the probe's buffer could not be mapped")?;
         dma_map(space, memory, SCRATCH_IOVA + at as u64, true)
             .map_err(|_| "the probe's buffer could not be mapped for the device")?;
     }
@@ -1093,7 +1094,7 @@ fn depth_probe(
                     // completed, and the device writes nothing until another
                     // command is sent, after this slice is gone.
                     let bytes = unsafe {
-                        core::slice::from_raw_parts((SCRATCH_AT + i * shape.bytes as usize) as *const u8, shape.bytes as usize)
+                        core::slice::from_raw_parts((SCRATCH_AT.here() + i * shape.bytes as usize) as *const u8, shape.bytes as usize)
                     };
                     let mut hash = Sha256::new();
                     hash.update(&extent.lba.to_le_bytes());
@@ -1144,7 +1145,7 @@ fn in_buffer(length: usize) -> &'static [u8] {
     // SAFETY: `CLIENT_AT` holds `REPORT_PAGES` pages mapped for this program
     // for as long as it runs, and the read that filled them has completed:
     // the device writes nothing until another command is sent.
-    unsafe { core::slice::from_raw_parts(CLIENT_AT as *const u8, length) }
+    unsafe { core::slice::from_raw_parts(CLIENT_AT.here() as *const u8, length) }
 }
 
 /// A line of Identify text, which is at most 40 bytes.

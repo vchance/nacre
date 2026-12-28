@@ -3,6 +3,7 @@
 //! that is too small, or may not be written, is refused; a buffer that goes
 //! takes its session and nothing else; a read-only disk takes no write.
 
+use user::mapping::Spot;
 use nacre_blk::{answer, op};
 
 use super::*;
@@ -18,7 +19,7 @@ const GO_SLOT: u64 = 3;
 /// A window of the copying session, in pages.
 const WINDOW_PAGES: usize = 512;
 /// Where this program maps a buffer larger than a window.
-const BIG_AT: usize = 0x4000_e000_0000;
+const BIG_AT: Spot = Spot::new(0xe000_0000);
 /// Long enough for the RAM disk, idle, to take a call.
 const PAUSE_CALL_NS: u64 = 1_000_000_000;
 
@@ -27,8 +28,8 @@ const SERVICE: u64 = 1;
 /// The other client's badge (the first is `nacre_blk::CLIENT_BADGE`).
 const OTHER: u64 = nacre_blk::PROBE_BADGE;
 /// Where the two clients' buffers are mapped here.
-const FIRST_AT: usize = 0x4000_d000_0000;
-const OTHER_AT: usize = 0x4000_d100_0000;
+const FIRST_AT: Spot = Spot::new(0xd000_0000);
+const OTHER_AT: Spot = Spot::new(0xd100_0000);
 /// The first client's pages: the list of a vectored call, and two of data.
 const BUFFER_PAGES: usize = 3;
 const BLOCKS: u64 = 128;
@@ -128,7 +129,7 @@ fn buffer(budget: u64, pages: usize, at: usize) -> Result<u64, &'static str> {
 }
 
 pub(super) fn run(boot: &Boot) -> Result<(), &'static str> {
-    let first = buffer(BUDGET, BUFFER_PAGES, FIRST_AT)?;
+    let first = buffer(BUDGET, BUFFER_PAGES, FIRST_AT.here())?;
     let server = start(boot, RAM)?;
     writable(&server, first)?;
     most(&server, first)?;
@@ -151,14 +152,14 @@ pub(super) fn run(boot: &Boot) -> Result<(), &'static str> {
 fn most(server: &Server, first: u64) -> Result<(), &'static str> {
     let to = server.other;
     let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-    let mine = buffer(budget, 6, OTHER_AT)?;
+    let mine = buffer(budget, 6, OTHER_AT.here())?;
     expect(open(to, 6, mine) == answer::OK, "OPEN was refused")?;
     // The place before a live neighbour's opens again.
     expect(open(server.client, BUFFER_PAGES as u64, first) == answer::OK, "a neighbour's session refused an OPEN")?;
     expect(ask(to, op::READ, [0, MOST_BLOCKS, 0, 0]) == answer::OK, "the most a request moves was refused")?;
     expect(ask(to, op::READ, [0, MOST_BLOCKS + 1, 0, 0]) == answer::INVALID, "a READ past the most")?;
     expect(ask(to, op::WRITE, [0, MOST_BLOCKS + 1, 0, 0]) == answer::INVALID, "a WRITE past the most")?;
-    put(OTHER_AT, &nacre_blk::entry(4096, 0, MOST_BLOCKS + 1));
+    put(OTHER_AT.here(), &nacre_blk::entry(4096, 0, MOST_BLOCKS + 1));
     expect(ask(to, op::READV, [1, 0, 0, 0]) == answer::BAD_LIST, "an extent past the most")?;
     expect(ask(server.supervisor, op::RELEASE, [OTHER, 0, 0, 0]) == answer::OK, "RELEASE failed")?;
     destroy(budget).map_err(|_| "could not destroy")?;
@@ -175,11 +176,11 @@ fn too_large(server: &Server, first: u64) -> Result<(), &'static str> {
     // which the kernel lets the object lie over its window.
     expect(open(a, BUFFER_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
     let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-    let mine = buffer(budget, 2, OTHER_AT)?;
+    let mine = buffer(budget, 2, OTHER_AT.here())?;
     expect(open(b, 2, mine) == answer::OK, "OPEN was refused")?;
     revoke(mine).map_err(|_| "could not revoke")?;
-    let big = buffer(BUDGET, 2 * WINDOW_PAGES, BIG_AT)?;
-    let past = BIG_AT + WINDOW_PAGES * 4096;
+    let big = buffer(BUDGET, 2 * WINDOW_PAGES, BIG_AT.here())?;
+    let past = BIG_AT.here() + WINDOW_PAGES * 4096;
     fill(past, 4096, 77);
     expect(open(a, 1, big) == answer::INVALID, "an object over two windows was taken")?;
     expect(ask(b, op::WRITE, [48, 8, 0, 0]) == answer::GONE, "a gone buffer read another's memory")?;
@@ -213,14 +214,14 @@ fn half_copied(server: &Server, first: u64) -> Result<(), &'static str> {
     expect(open(to, BUFFER_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
     for vectored in [false, true] {
         let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-        let mine = buffer(budget, 2, OTHER_AT)?;
+        let mine = buffer(budget, 2, OTHER_AT.here())?;
         expect(open(other, 2, mine) == answer::OK, "OPEN was refused")?;
-        fill(OTHER_AT + 4096, 4096, 21);
-        put(OTHER_AT, &nacre_blk::entry(4096, PAUSE_BLOCK, 8));
+        fill(OTHER_AT.here() + 4096, 4096, 21);
+        put(OTHER_AT.here(), &nacre_blk::entry(4096, PAUSE_BLOCK, 8));
         let message = if vectored {
             Message::new(op::WRITEV, [1, 0, 0, 0])
         } else {
-            fill(OTHER_AT, 4096, 21);
+            fill(OTHER_AT.here(), 4096, 21);
             Message::new(op::WRITE, [PAUSE_BLOCK, 8, 0, 0])
         };
         // Given up on while the disk holds it half way.
@@ -230,10 +231,10 @@ fn half_copied(server: &Server, first: u64) -> Result<(), &'static str> {
         revoke(mine).map_err(|_| "could not revoke")?;
         signal(server.go).map_err(|_| "could not signal")?;
         expect(ask(other, op::READ, [0, 1, 0, 0]) == answer::INVALID, "the session outlived its buffer")?;
-        fill(FIRST_AT, 4096, 9);
+        fill(FIRST_AT.here(), 4096, 9);
         expect(ask(to, op::READ, [PAUSE_BLOCK, 8, 0, 0]) == answer::OK, "READ failed")?;
         // SAFETY: as in `holds`: the disk was never written there.
-        let zero = (0..4096).all(|i| unsafe { ((FIRST_AT + i) as *const u8).read_volatile() } == 0);
+        let zero = (0..4096).all(|i| unsafe { ((FIRST_AT.here() + i) as *const u8).read_volatile() } == 0);
         expect(zero, "half a write reached the disk")?;
         delete(mine).map_err(|_| "could not delete")?;
         destroy(budget).map_err(|_| "could not destroy")?;
@@ -252,7 +253,7 @@ fn leaving(boot: &Boot, first: u64) -> Result<(), &'static str> {
     for vectored in [false, true] {
         let server = start(boot, RAM | MORTAL)?;
         expect(open(server.client, BUFFER_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
-        put(FIRST_AT, &nacre_blk::entry(4096, BLOCKS - 1, 1));
+        put(FIRST_AT.here(), &nacre_blk::entry(4096, BLOCKS - 1, 1));
         let (label, words) = if vectored { (op::READV, [1, 0, 0, 0]) } else { (op::READ, [BLOCKS - 1, 1, 0, 0]) };
         expect(ask(server.client, label, words) == answer::GONE, "a disk that left was not GONE")?;
         reap(server)?;
@@ -272,32 +273,32 @@ fn writable(server: &Server, first: u64) -> Result<(), &'static str> {
 
     expect(ask(to, op::INFO, [0; 4]) == answer::OK, "INFO failed")?;
     // SAFETY: as in `fill`: the capacity in the record.
-    let blocks = unsafe { ((FIRST_AT + 8) as *const u64).read_volatile() };
+    let blocks = unsafe { ((FIRST_AT.here() + 8) as *const u64).read_volatile() };
     expect(blocks == BLOCKS, "INFO wrote no record")?;
 
-    fill(FIRST_AT, 4096, 1);
+    fill(FIRST_AT.here(), 4096, 1);
     expect(ask(to, op::WRITE, [8, 8, 0, 0]) == answer::OK, "WRITE failed")?;
-    expect(holds(FIRST_AT, 4096, 1), "WRITE changed the buffer")?;
-    fill(FIRST_AT, BUFFER_PAGES * 4096, 2);
+    expect(holds(FIRST_AT.here(), 4096, 1), "WRITE changed the buffer")?;
+    fill(FIRST_AT.here(), BUFFER_PAGES * 4096, 2);
     expect(ask(to, op::READ, [8, 8, 0, 0]) == answer::OK, "READ failed")?;
-    expect(holds(FIRST_AT, 4096, 1), "READ did not give what was written")?;
+    expect(holds(FIRST_AT.here(), 4096, 1), "READ did not give what was written")?;
     // Nothing past the bytes asked for.
-    expect(holds(FIRST_AT + 4096, 1, 2u8.wrapping_add((4096 % 251) as u8)), "READ went past its bytes")?;
+    expect(holds(FIRST_AT.here() + 4096, 1, 2u8.wrapping_add((4096 % 251) as u8)), "READ went past its bytes")?;
     expect(ask(to, op::FLUSH, [0; 4]) == answer::OK, "FLUSH failed")?;
     expect(ask(to, op::READ, [BLOCKS - 1, 2, 0, 0]) != answer::OK, "a read past the disk")?;
     expect(ask(to, op::READ, [0, BUFFER_PAGES as u64 * 8 + 1, 0, 0]) != answer::OK, "a read past the buffer")?;
 
     // Two extents: the second page of data out to blocks 32.., the first to 40..
-    fill(FIRST_AT + 4096, 4096, 3);
-    fill(FIRST_AT + 8192, 4096, 4);
-    put(FIRST_AT, &nacre_blk::entry(8192, 32, 8));
-    put(FIRST_AT + nacre_blk::EXTENT_BYTES, &nacre_blk::entry(4096, 40, 8));
+    fill(FIRST_AT.here() + 4096, 4096, 3);
+    fill(FIRST_AT.here() + 8192, 4096, 4);
+    put(FIRST_AT.here(), &nacre_blk::entry(8192, 32, 8));
+    put(FIRST_AT.here() + nacre_blk::EXTENT_BYTES, &nacre_blk::entry(4096, 40, 8));
     expect(ask(to, op::WRITEV, [2, 0, 0, 0]) == answer::OK, "WRITEV failed")?;
-    fill(FIRST_AT + 4096, 8192, 5);
-    put(FIRST_AT, &nacre_blk::entry(4096, 32, 8));
-    put(FIRST_AT + nacre_blk::EXTENT_BYTES, &nacre_blk::entry(8192, 40, 8));
+    fill(FIRST_AT.here() + 4096, 8192, 5);
+    put(FIRST_AT.here(), &nacre_blk::entry(4096, 32, 8));
+    put(FIRST_AT.here() + nacre_blk::EXTENT_BYTES, &nacre_blk::entry(8192, 40, 8));
     expect(ask(to, op::READV, [2, 0, 0, 0]) == answer::OK, "READV failed")?;
-    expect(holds(FIRST_AT + 4096, 4096, 4) && holds(FIRST_AT + 8192, 4096, 3), "the extents came back wrong")
+    expect(holds(FIRST_AT.here() + 4096, 4096, 4) && holds(FIRST_AT.here() + 8192, 4096, 3), "the extents came back wrong")
 }
 
 /// A buffer that goes: revoked by its owner, and with its budget.
@@ -305,7 +306,7 @@ fn gone(server: &Server) -> Result<(), &'static str> {
     let to = server.other;
     for destroyed in [false, true] {
         let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-        let mine = buffer(budget, 2, OTHER_AT)?;
+        let mine = buffer(budget, 2, OTHER_AT.here())?;
         for (label, words) in [(op::READ, [8, 8, 0, 0]), (op::WRITE, [48, 8, 0, 0]), (op::READV, [1, 0, 0, 0])] {
             expect(open(to, 2, mine) == answer::OK, "OPEN after a lost buffer")?;
             if destroyed {
@@ -332,7 +333,7 @@ fn gone(server: &Server) -> Result<(), &'static str> {
     // The lost sessions hold no place: every one beside the first client's is
     // free for another badge.
     let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-    let mine = buffer(budget, 2, OTHER_AT)?;
+    let mine = buffer(budget, 2, OTHER_AT.here())?;
     for &another in &server.more {
         expect(open(another, 2, mine) == answer::OK, "a lost session kept its place")?;
     }
@@ -346,7 +347,7 @@ fn gone(server: &Server) -> Result<(), &'static str> {
 
     // The badge opens again, and RELEASE ends it.
     let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-    let mine = buffer(budget, 2, OTHER_AT)?;
+    let mine = buffer(budget, 2, OTHER_AT.here())?;
     expect(open(to, 2, mine) == answer::OK, "OPEN after the lost buffers")?;
     expect(ask(server.supervisor, op::RELEASE, [OTHER, 0, 0, 0]) == answer::OK, "RELEASE failed")?;
     expect(ask(to, op::READ, [0, 1, 0, 0]) == answer::INVALID, "a released session still served")?;
@@ -357,11 +358,11 @@ fn gone(server: &Server) -> Result<(), &'static str> {
 fn read_only(server: &Server, first: u64) -> Result<(), &'static str> {
     let to = server.client;
     expect(open(to, BUFFER_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
-    fill(FIRST_AT, 4096, 6);
+    fill(FIRST_AT.here(), 4096, 6);
     expect(ask(to, op::WRITE, [8, 8, 0, 0]) == answer::READ_ONLY, "a read-only disk took a WRITE")?;
-    put(FIRST_AT, &nacre_blk::entry(4096, 8, 8));
+    put(FIRST_AT.here(), &nacre_blk::entry(4096, 8, 8));
     expect(ask(to, op::WRITEV, [1, 0, 0, 0]) == answer::READ_ONLY, "a read-only disk took a WRITEV")?;
     expect(ask(to, op::FLUSH, [0; 4]) == answer::READ_ONLY, "a read-only disk took a FLUSH")?;
-    fill(FIRST_AT, 4096, 7);
+    fill(FIRST_AT.here(), 4096, 7);
     expect(ask(to, op::READ, [8, 8, 0, 0]) == answer::OK, "READ of a read-only disk failed")
 }

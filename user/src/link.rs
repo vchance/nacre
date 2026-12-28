@@ -66,7 +66,7 @@ pub const fn poll() -> u32 {
 /// mapped for as long as the region or anything made from it is used.
 pub unsafe fn page() -> Region {
     // SAFETY: promised by the caller.
-    unsafe { Region::new(RING as *mut u8, PAGE).expect("ring page") }
+    unsafe { Region::new(RING.here() as *mut u8, PAGE).expect("ring page") }
 }
 
 /// The end of the page, past the rings, as the buffer pool.
@@ -75,7 +75,7 @@ pub unsafe fn page() -> Region {
 /// As `page`.
 pub unsafe fn pool() -> Pool {
     // SAFETY: promised by the caller.
-    let region = unsafe { Region::new((RING + POOL_AT) as *mut u8, PAGE - POOL_AT).expect("pool") };
+    let region = unsafe { Region::new((RING.here() + POOL_AT) as *mut u8, PAGE - POOL_AT).expect("pool") };
     Pool::new(region)
 }
 
@@ -121,10 +121,12 @@ pub mod large {
 
 /// Where `lazy` touches memory.
 pub mod lazy {
+    use crate::mapping::Spot;
+
     /// Where it finds nothing at first, and root maps a page.
-    pub const PAGE_AT: usize = 0x4000_a000_0000;
+    pub const PAGE_AT: Spot = Spot::new(0xa000_0000);
     /// Where nothing is ever mapped.
-    pub const REGION_AT: usize = PAGE_AT + 4096;
+    pub const REGION_AT: Spot = PAGE_AT.plus(4096);
     pub const NOWHERE: usize = 0x4000_bad0_0000;
 
     /// `lazy`'s argument when it runs code `root` maps for it instead.
@@ -133,14 +135,14 @@ pub mod lazy {
     /// `AtomicU64`. `GO` is the number of the turn, or `STOP`; `AT` the
     /// address to call; `DONE` the last turn taken, shifted up by 32, with
     /// what the call returned below.
-    pub const MAILBOX: usize = 0x4000_d000_0000;
+    pub const MAILBOX: Spot = Spot::new(0xd000_0000);
     pub const GO: usize = 0;
     pub const AT: usize = 1;
     pub const DONE: usize = 2;
     pub const STOP: u64 = u64::MAX;
     /// Where the code is: mapped with `MAP_INTO`, and by `REGION_MAP`.
-    pub const CODE_AT: usize = 0x4000_d100_0000;
-    pub const CODE_REGION_AT: usize = 0x4000_d200_0000;
+    pub const CODE_AT: Spot = Spot::new(0xd100_0000);
+    pub const CODE_REGION_AT: Spot = Spot::new(0xd200_0000);
 }
 
 /// The slots of the console server's table, as `root` fills it: the serial

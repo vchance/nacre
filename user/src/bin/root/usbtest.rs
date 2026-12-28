@@ -5,6 +5,7 @@
 //! capability to whichever driver serves it now; [`Test::tick`] does the harm.
 //! Without the word nothing here runs.
 
+use user::mapping::Spot;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 
 use nacre_blk::answer;
@@ -22,8 +23,8 @@ use super::{Boot, Xhci};
 
 /// The client's buffer, and the controller's registers for
 /// [`usbtest::Test::Halt`].
-const BUFFER_AT: usize = 0x4000_d900_0000;
-const BAR_AT: usize = 0x4000_da00_0000;
+const BUFFER_AT: Spot = Spot::new(0xd900_0000);
+const BAR_AT: Spot = Spot::new(0xda00_0000);
 const PAGES: usize = 16;
 /// How long the reads under way are given to end, before the controller is
 /// halted with nothing to do.
@@ -86,7 +87,7 @@ extern "C" fn client(_: usize) -> ! {
                 let block = (round % 64) * 8;
                 let label = disk::how(to, [block, 8, 0, 0]);
                 if label == answer::OK {
-                    if !disk::holds(BUFFER_AT, block, 4096, 512) && !zero() {
+                    if !disk::holds(BUFFER_AT.here(), block, 4096, 512) && !zero() {
                         WRONG.store(1, SeqCst);
                     }
                     // The time first: a reader of `GOOD` finds it.
@@ -118,7 +119,7 @@ extern "C" fn client(_: usize) -> ! {
 
 fn zero() -> bool {
     // SAFETY: the first 4096 bytes of the client's own mapped buffer.
-    (0..1024).all(|i| unsafe { ((BUFFER_AT + 4 * i) as *const u32).read_volatile() } == 0)
+    (0..1024).all(|i| unsafe { ((BUFFER_AT.here() + 4 * i) as *const u32).read_volatile() } == 0)
 }
 
 /// What the supervisor shows the test.
@@ -164,7 +165,7 @@ impl Test {
         };
         let options = kills::parse_options(text)?.ok_or("usb-test needs a kill-seed")?;
         let buffer = allocate(PAGES).map_err(|_| "no buffer")?;
-        map(buffer, BUFFER_AT).map_err(|_| "the buffer could not be mapped")?;
+        map(buffer, BUFFER_AT.here()).map_err(|_| "the buffer could not be mapped")?;
         BUFFER.store(buffer, SeqCst);
         let thread = thread_create(BUDGET).map_err(|_| "no thread")?;
         let top = (&raw mut STACK) as usize + size_of::<Stack>();
@@ -459,13 +460,13 @@ fn two_sessions(xhci: &Xhci) -> Result<(), &'static str> {
 
 /// Stops the controller behind `xhci`'s back: `USBCMD`'s run bit, cleared.
 fn halt(memory: u64) -> Result<(), &'static str> {
-    map(memory, BAR_AT).map_err(|_| "the registers could not be mapped")?;
+    map(memory, BAR_AT.here()).map_err(|_| "the registers could not be mapped")?;
     // SAFETY: the capability registers begin the BAR, mapped above; their first
     // byte is the offset of the operational registers, whose first word is
     // `USBCMD`. Both are read and written whole, as registers are.
     unsafe {
-        let offset = usize::from((BAR_AT as *const u32).read_volatile() as u8);
-        let command = (BAR_AT + offset) as *mut u32;
+        let offset = usize::from((BAR_AT.here() as *const u32).read_volatile() as u8);
+        let command = (BAR_AT.here() + offset) as *mut u32;
         command.write_volatile(command.read_volatile() & !1);
     }
     Ok(())
