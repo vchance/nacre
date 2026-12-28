@@ -834,9 +834,11 @@ impl<H: Host> Locked<'_, '_, H> {
     /// only it receives from closes, and a reply object that nobody else can
     /// use is dropped. A caller queued there is answered `GONE` in the hold that ends
     /// the domain, and `settle` finds no receiver or holder that is not one.
-    /// At most `cap::SLOTS` of either, and each thread woken once. An endpoint
-    /// that pagers name closes them first, within `allowance`, and stays open
-    /// if that is spent. Every capability is marked as being deleted.
+    /// At most `cap::SLOTS` of either, and each thread woken once. The pagers
+    /// that name such an endpoint are closed first, within `allowance`; if any
+    /// are left the endpoint closes all the same, and is counted as received
+    /// from until the last of them has gone. Every capability is marked as
+    /// being deleted.
     pub(super) fn close_ending(&mut self, d: usize, allowance: &mut Allowance) {
         for slot in 0..cap::SLOTS {
             let Some(capability) = self.tables[d].peek(slot) else {
@@ -855,6 +857,10 @@ impl<H: Host> Locked<'_, '_, H> {
                         self.note_unreceived(&capability);
                         // So that its removal does not count it again.
                         self.tables[d].narrow(slot, rights::RECEIVE);
+                    } else {
+                        // The pagers that are left go in later steps, as in
+                        // a `DESTROY`; nobody waits for them to.
+                        self.shut_endpoint(capability.slot);
                     }
                 }
                 // None that can be used is left, in any table (this domain's

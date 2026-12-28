@@ -545,7 +545,9 @@ impl<H: Host> Locked<'_, '_, H> {
             thread.fault = None;
             s.run_again(t, &mut thread);
         } else {
-            self.raise(t, report, None);
+            // Not at once: the others that have failed are to be counted as
+            // on their way to a handler too.
+            self.g.pending[t] = Some(Pending::Redeliver);
         }
     }
 
@@ -650,17 +652,19 @@ impl<H: Host> Locked<'_, '_, H> {
             threads: [0; MAX_DOMAINS],
             faulted: s.faulted.load(Relaxed),
         };
-        let mut wanted = [(Kind::Endpoint, 0); MAX_THREADS];
+        let mut wanted = [(Kind::Endpoint, [None; 2]); MAX_THREADS];
         for t in bits(search.faulted) {
-            let Some(wait) = s.threads.wait(t) else {
-                continue;
-            };
-            let kind = match wait.on {
-                Queued::Senders => Kind::Endpoint,
-                Queued::Reply => Kind::Reply,
+            wanted[t] = match s.threads.wait(t).map(|wait| (wait.on, wait.slot)) {
+                Some((Queued::Senders, slot)) => (Kind::Endpoint, [Some(slot), None]),
+                Some((Queued::Reply, slot)) => (Kind::Reply, [Some(slot), None]),
+                // One that `settle` has yet to deliver again is as good as
+                // queued at its handlers, or whichever of two such was done
+                // first would find the other stuck.
+                None if self.g.pending[t] == Some(Pending::Redeliver) => {
+                    (Kind::Endpoint, self.open_handlers(t))
+                }
                 _ => continue,
             };
-            wanted[t] = (kind, wait.slot);
             search.waiting |= 1 << t;
         }
         for (d, table) in self.tables.iter().enumerate() {
@@ -675,7 +679,7 @@ impl<H: Host> Locked<'_, '_, H> {
                     _ => continue,
                 }
                 for t in bits(search.waiting) {
-                    if wanted[t] == (c.kind, c.slot) {
+                    if wanted[t].0 == c.kind && wanted[t].1.contains(&Some(c.slot)) {
                         search.holders[t] |= 1 << d;
                     }
                 }
@@ -690,6 +694,25 @@ impl<H: Host> Locked<'_, '_, H> {
         #[cfg(all(test, not(loom)))]
         self.check_search(&search, asked);
         search
+    }
+
+    /// The endpoints that `raise` would try for thread `t`'s fault, those
+    /// that are closed left out. None for a region fault, which its pager
+    /// has not failed yet.
+    fn open_handlers(&self, t: usize) -> [Option<Slot>; 2] {
+        let (d, own) = {
+            let thread = self.s.thread(t);
+            if thread.pager.is_some() {
+                return [None; 2];
+            }
+            (thread.domain, thread.handler)
+        };
+        let default = self.g.domains[d].as_ref().and_then(|d| d.handler);
+        [own, default].map(|handler| {
+            handler
+                .map(|handler| handler.slot)
+                .filter(|&slot| !self.g.closed[usize::from(slot)].load(Relaxed))
+        })
     }
 
     /// Whether anything could ever receive on the endpoint in `slot`.
@@ -738,48 +761,70 @@ impl<H: Host> Locked<'_, '_, H> {
     pub(super) fn settle(&mut self) {
         let s = self.s;
         self.adopt_orphans();
-        loop {
-            if let Some(t) = (0..MAX_THREADS).find(|&t| self.g.pending[t].is_some()) {
-                let pending = self.g.pending[t].take().expect("found above");
-                let (report, d) = {
-                    let thread = s.thread(t);
-                    match thread.fault {
-                        Some(report) if thread.alive && !thread.dying => (report, thread.domain),
-                        // It is ending anyway.
-                        _ => continue,
-                    }
+        while let Some(t) = self.next_to_settle() {
+            let pending = self.g.pending[t].take().expect("it was chosen for it");
+            let (report, d) = {
+                let thread = s.thread(t);
+                match thread.fault {
+                    Some(report) if thread.alive && !thread.dying => (report, thread.domain),
+                    // It is ending anyway.
+                    _ => continue,
+                }
+            };
+            if s.thread(t).pager.is_some() {
+                let cause = match pending {
+                    Pending::PagerFailed(cause) => cause,
+                    _ => pager::GONE,
                 };
-                if s.thread(t).pager.is_some() {
-                    let cause = match pending {
-                        Pending::PagerFailed(cause) => cause,
-                        _ => pager::GONE,
-                    };
-                    self.failed_pager(t, report, cause);
-                    continue;
-                }
-                match pending {
-                    Pending::PagerFailed(_) => unreachable!("pager wait already ended"),
-                    Pending::Redeliver => self.raise(t, report, None),
-                    Pending::EndThread => {
-                        s.metrics.fault_ended(d);
-                        self.end_faulted(t, d, report);
-                    }
-                    Pending::EndDomain => {
-                        s.metrics.fault_ended(d);
-                        self.end(
-                            d,
-                            domain::how::FAULT,
-                            format_args!("killed by its fault handler: {report}"),
-                        );
-                    }
-                }
+                self.failed_pager(t, report, cause);
                 continue;
+            }
+            match pending {
+                Pending::PagerFailed(_) => unreachable!("pager wait already ended"),
+                Pending::Redeliver => self.raise(t, report, None),
+                Pending::EndThread => {
+                    s.metrics.fault_ended(d);
+                    self.end_faulted(t, d, report);
+                }
+                Pending::EndDomain => {
+                    s.metrics.fault_ended(d);
+                    self.end(
+                        d,
+                        domain::how::FAULT,
+                        format_args!("killed by its fault handler: {report}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The thread `settle` deals with next, which has something pending; none
+    /// once nothing is left. A fault is delivered again only when every other
+    /// that has lost its handler is pending too, so that the search counts
+    /// each as on its way to one. So, in this order: those that wait for a
+    /// pager, of which the ones that recover run again and can answer; what a
+    /// handler has decided; queued faults that nothing can answer, which are
+    /// taken back; and only then the deliveries.
+    fn next_to_settle(&mut self) -> Option<usize> {
+        let s = self.s;
+        loop {
+            let due = |t: &usize| self.g.pending[*t].is_some();
+            let first = (0..MAX_THREADS)
+                .filter(due)
+                .find(|&t| s.thread(t).pager.is_some())
+                .or_else(|| {
+                    (0..MAX_THREADS)
+                        .filter(due)
+                        .find(|&t| self.g.pending[t] != Some(Pending::Redeliver))
+                });
+            if first.is_some() {
+                return first;
             }
             let lost = self.lost_fault();
             #[cfg(all(test, not(loom)))]
             self.check_lost(lost);
             let Some(t) = lost else {
-                return;
+                return (0..MAX_THREADS).find(|&t| self.g.pending[t].is_some());
             };
             s.cancel(t, None, Filter::Any, &How::Quiet);
             self.g.pending[t] = Some(Pending::Redeliver);

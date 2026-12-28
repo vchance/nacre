@@ -1137,3 +1137,222 @@ fn a_pager_that_exits_is_lost_to_its_client_at_once_whatever_it_held() {
         }
     }
 }
+
+/// Where the pager maps pages of its own.
+const OWN_PAGES: u64 = USER_BASE as u64 + 0x40_0000;
+
+impl Sup {
+    /// Thread `t` writes to `address` and is made to run again within the
+    /// call: where from.
+    fn faults_and_runs_at(&mut self, t: usize, address: u64) -> u64 {
+        let id = self.rig.scheduler.id(t);
+        let context = registers(CODE + 8, STACK_TOP - 24, address);
+        match self.rig.scheduler.finish(id, context, Event::Fault("write"), 0) {
+            After::Continue(context) => context.entry as u64,
+            After::Stop => self.rig.scheduler.park(id).expect("run again").context.entry as u64,
+            _ => panic!("it did not run again"),
+        }
+    }
+
+    /// Maps `n` pages of its own, which the steps that end its domain unmap
+    /// before anything else.
+    fn map_own(&mut self, n: u64) {
+        let memory = self.rig.ok(self.s, call::ALLOCATE, [B, 1, 0, 0])[1];
+        for k in 0..n {
+            self.rig.ok(self.s, call::MAP, [memory, OWN_PAGES + k * 0x1000, 0, 0]);
+        }
+    }
+}
+
+/// A pager with mappings of its own, which use up what a step may unmap before
+/// it gets to its pagers: its endpoint closes in the hold that ends it all the
+/// same. The client, whose fault waits to be received, recovers, and so the
+/// thread whose fault only the client can answer is not given up.
+#[test]
+fn a_pager_with_many_mappings_that_exits_is_lost_to_its_client_at_once() {
+    let cases: &[u64] = if cfg!(miri) { &[20] } else { &[0, 10, 16, 17, 20, 40] };
+    for &mappings in cases {
+        let (mut s, a, _, _, child) = pager_parts(NEVER);
+        s.rig.ok(a.t, call::RECOVER, [CODE, CODE + 32, CODE + 128, 0]);
+        let endpoint = s.rig.ok(s.s, call::CREATE, [B, 0, 0, 0])[1];
+        let send = s.rig.ok(s.s, call::DERIVE, [endpoint, rights::SEND, 0, 0])[1];
+        let args = [child, endpoint, 0, rights::RECEIVE, 0, 0, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::DOMAIN_GIVE, args), Outcome::Reply(OK));
+        s.rig.ok(s.s, call::DELETE, [endpoint, 0, 0, 0]);
+        // A plain caller of the pager's endpoint, from another domain.
+        let third = s.child();
+        let args = [third, EP, 0, rights::SEND, 0, 0, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::DOMAIN_GIVE, args), Outcome::Reply(OK));
+        let caller = s.thread(third);
+        let other = s.child();
+        let b = s.thread(other);
+        assert_eq!(s.handle(b.cap, send, BADGE), Outcome::Reply(OK));
+        // The client's fault first, so that `b` asks about it.
+        assert_eq!(s.write_fault(a.t, CLIENT_ADDRESS), Outcome::Blocked);
+        assert_eq!(s.write_fault(b.t, 0x1234), Outcome::Blocked);
+        let message = [0, 1, NONE, NEVER, 0, 0, 0, 0];
+        assert_eq!(s.rig.call8(caller.t, call::SEND, message), Outcome::Blocked);
+        for slot in [send, child, a.cap, third, caller.cap, other, b.cap] {
+            s.rig.ok(s.s, call::DELETE, [slot, 0, 0, 0]);
+        }
+        s.map_own(mappings);
+        assert_eq!(s.rig.call(s.s, call::EXIT, [0; 4]), Outcome::Ended);
+        assert_eq!(s.resumed(a.t), Some(CODE + 128), "{mappings}");
+        assert!(s.rig.alive(b.t), "{mappings}");
+        assert!(matches!(s.rig.state(b.t), State::Sending(_)), "{mappings}");
+        assert_eq!(s.rig.woken(caller.t), Some([status::GONE, 0, 0]), "{mappings}");
+        s.rig.check();
+        if let Some(u) = s.rig.undertaker() {
+            s.rig.finish_work(u);
+        }
+        s.rig.check();
+    }
+}
+
+/// More pagers name the endpoint than a hold closes: it closes at once, every
+/// client that waits recovers, and one that faults at a pager not yet closed
+/// is told there is none.
+#[test]
+fn a_pager_of_many_regions_that_exits_closes_its_endpoint_at_once() {
+    const REGIONS: u64 = 20;
+    const APART: u64 = 0x1_0000;
+    for received in [false, true] {
+        let (mut s, first, _, source, child) = pager_parts(NEVER);
+        for k in 1..REGIONS {
+            let args = [child, REGION_BASE + k * APART, 2, abi::access::READ_WRITE, NEVER, 0, 0, 0];
+            let made = s.rig.call8(s.s, call::REGION_CREATE, args);
+            let Outcome::Reply([status::OK, region, _]) = made else { panic!("region create: {made:?}") };
+            let args = [region, source, NO_SLOT, EP, 123, 0, 0, 0];
+            assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+        }
+        // A plain caller of the pager's endpoint, from another domain.
+        let third = s.child();
+        let args = [third, EP, 0, rights::SEND, 0, 0, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::DOMAIN_GIVE, args), Outcome::Reply(OK));
+        let caller = s.thread(third);
+        // The oldest and the newest region's, and one kept for later.
+        let waiting = [first, s.thread(child)];
+        let later = s.thread(child);
+        for (thread, k) in [(waiting[0], 0), (waiting[1], REGIONS - 1), (later, 0)] {
+            s.rig.ok(thread.t, call::RECOVER, [CODE, CODE + 32, CODE + 128, 0]);
+            if k != 0 || thread.t != later.t {
+                assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS + k * APART), Outcome::Blocked);
+            }
+        }
+        if received {
+            assert!(matches!(s.receive(), Outcome::Reply(_)));
+        }
+        let message = [0, 1, NONE, NEVER, 0, 0, 0, 0];
+        let sent = s.rig.call8(caller.t, call::SEND, message);
+        // Taken at once by nobody: the pager has a fault, or none waits.
+        assert_eq!(sent, Outcome::Blocked);
+        assert_eq!(s.rig.call(s.s, call::EXIT, [0; 4]), Outcome::Ended);
+        assert_eq!(s.rig.woken(caller.t), Some([status::GONE, 0, 0]), "{received}");
+        for thread in waiting {
+            assert_eq!(s.resumed(thread.t), Some(CODE + 128), "{received}");
+        }
+        let u = s.rig.undertaker().expect("pagers are left to close");
+        // Its pager may still be there, and its endpoint is closed.
+        assert_eq!(s.faults_and_runs_at(later.t, CLIENT_ADDRESS), CODE + 128, "{received}");
+        s.rig.check();
+        s.rig.finish_work(u);
+        s.rig.check();
+    }
+}
+
+/// What `settle_order` leaves to be settled together.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Order {
+    /// `x` has a recovery range and waits for the pager; `y`'s own fault is
+    /// queued at the pager's endpoint.
+    ClientAndOwn,
+    /// Both faults are their own, queued at the pager's endpoint.
+    TwoOwn,
+    /// `y` waits for the pager and has no recovery range; `x`'s own fault is
+    /// queued at the pager's endpoint.
+    Reverse,
+}
+
+/// Two faults lose their handler when a pager exits, and `y`'s can go only to
+/// what `x`'s domain receives on: both threads are kept, whichever of the two
+/// has the lower number.
+#[test]
+fn faults_left_together_are_kept_in_either_thread_order() {
+    let cases: &[u64] = if cfg!(miri) { &[20] } else { &[0, 2, 17, 40] };
+    for &mappings in cases {
+        for order in [Order::ClientAndOwn, Order::TwoOwn, Order::Reverse] {
+            for x_first in [false, true] {
+                settle_order(mappings, order, x_first);
+            }
+        }
+    }
+}
+
+fn settle_order(mappings: u64, order: Order, x_first: bool) {
+    let case = (mappings, order, x_first);
+    let mut s = sup();
+    let (dx, dy, dz) = (s.child(), s.child(), s.child());
+    let (x, y) = if x_first {
+        let x = s.thread(dx);
+        (x, s.thread(dy))
+    } else {
+        let y = s.thread(dy);
+        (s.thread(dx), y)
+    };
+    // The one made first has the higher number.
+    assert_eq!(x.t > y.t, x_first, "{case:?}");
+    let _z = s.thread(dz);
+    // `only` is received by `x`'s domain, `kept` by one that nothing touches.
+    let [only, kept] = [dx, dz].map(|domain| {
+        let endpoint = s.rig.ok(s.s, call::CREATE, [B, 0, 0, 0])[1];
+        let send = s.rig.ok(s.s, call::DERIVE, [endpoint, rights::SEND, 0, 0])[1];
+        let args = [domain, endpoint, 0, rights::RECEIVE, 0, 0, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::DOMAIN_GIVE, args), Outcome::Reply(OK));
+        s.rig.ok(s.s, call::DELETE, [endpoint, 0, 0, 0]);
+        send
+    });
+    assert_eq!(s.handle(dy, only, BADGE), Outcome::Reply(OK), "{case:?}");
+    let client = match order {
+        Order::ClientAndOwn => Some((dx, x.t)),
+        Order::Reverse => Some((dy, y.t)),
+        Order::TwoOwn => None,
+    };
+    if order != Order::ClientAndOwn {
+        assert_eq!(s.handle(x.cap, EP, BADGE), Outcome::Reply(OK));
+        assert_eq!(s.handle(dx, kept, BADGE), Outcome::Reply(OK));
+    }
+    if order != Order::Reverse {
+        assert_eq!(s.handle(y.cap, EP, BADGE), Outcome::Reply(OK));
+    }
+    if let Some((domain, t)) = client {
+        let source = s.rig.ok(s.s, call::ALLOCATE, [B, 2, 0, 0])[1];
+        let args = [domain, REGION_BASE, 2, abi::access::READ_WRITE, NEVER, 0, 0, 0];
+        let made = s.rig.call8(s.s, call::REGION_CREATE, args);
+        let Outcome::Reply([status::OK, region, _]) = made else { panic!("region create: {made:?}") };
+        let args = [region, source, NO_SLOT, EP, 123, 0, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+        if order == Order::ClientAndOwn {
+            s.rig.ok(t, call::RECOVER, [CODE, CODE + 32, CODE + 128, 0]);
+        }
+        assert_eq!(s.write_fault(t, CLIENT_ADDRESS), Outcome::Blocked);
+        assert!(matches!(s.receive(), Outcome::Reply(_)));
+    }
+    for (t, own) in [(x.t, order != Order::ClientAndOwn), (y.t, order != Order::Reverse)] {
+        if own {
+            assert_eq!(s.write_fault(t, 0x1234), Outcome::Blocked);
+        }
+    }
+    s.map_own(mappings);
+    assert_eq!(s.rig.call(s.s, call::EXIT, [0; 4]), Outcome::Ended);
+    if let Some(u) = s.rig.undertaker() {
+        s.rig.finish_work(u);
+    }
+    assert!(s.rig.alive(y.t), "{case:?}");
+    assert!(matches!(s.rig.state(y.t), State::Sending(_)), "{case:?}");
+    assert!(s.rig.alive(x.t), "{case:?}");
+    match order {
+        Order::ClientAndOwn => assert_eq!(s.resumed(x.t), Some(CODE + 128), "{case:?}"),
+        _ => assert!(matches!(s.rig.state(x.t), State::Sending(_)), "{case:?}"),
+    }
+    s.rig.check();
+}
