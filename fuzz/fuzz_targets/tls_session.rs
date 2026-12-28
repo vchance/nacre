@@ -92,7 +92,15 @@ fuzz_target!(|data: &[u8]| {
             2 => record(&mut stream, 22, &handshake(24, &[payload.first().copied().unwrap_or(0) % 3])),
             3 => record(&mut stream, 21, payload),
             4 => record(&mut stream, 22, &handshake(payload.first().copied().unwrap_or(0), payload.get(1..).unwrap_or(&[]))),
-            5 => record(&mut stream, payload.first().copied().unwrap_or(0), payload.get(1..).unwrap_or(&[])),
+            5 => {
+                // Any inner type: one that happens to be 23 is application data too.
+                let kind = payload.first().copied().unwrap_or(0);
+                let body = payload.get(1..).unwrap_or(&[]);
+                if kind == 23 {
+                    app_bytes += body.len();
+                }
+                record(&mut stream, kind, body);
+            }
             6 => record(&mut stream, 21, &[1, 0]),
             _ => {
                 let (a, b) = payload.split_at(payload.len() / 2);
