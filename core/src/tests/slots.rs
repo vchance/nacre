@@ -224,3 +224,27 @@ fn a_reply_lands_in_the_window_of_the_call_that_waits() {
     assert_eq!(rig.object_in(c, 25), rig.object_in(s, 8));
     rig.check();
 }
+
+/// The places above the budget's are ordinary ones: made into, derived among,
+/// received into and deleted from.
+#[test]
+fn the_places_above_the_budgets_are_ordinary() {
+    let (mut rig, c, s) = pair();
+    let top = SLOTS as u64 - 1;
+    assert!(top > B + 1);
+    assert_eq!(rig.call_exact(c, call::CREATE, [B, kind::NOTIFICATION, B + 1, 0]), Outcome::Reply(OK));
+    assert_eq!(rig.call_exact(c, call::DERIVE, [B + 1, rights::ALL, 0, top]), Outcome::Reply(OK));
+    assert_eq!(rig.object_in(c, top), rig.object_in(c, B + 1));
+    // Given in a message, into a window that ends where the table does.
+    assert_eq!(rig.call_exact8(s, call::RECEIVE, receive(4, SLOTS as u64 - 4, NEVER)), Outcome::Blocked);
+    assert_eq!(rig.call_exact8(c, call::SEND, send([top, NO_SLOT, NO_SLOT, B + 1])), Outcome::Reply(OK));
+    assert_eq!(rig.object_in(s, SLOTS as u64 - 4), rig.object_in(c, top));
+    assert_eq!(rig.object_in(s, top), rig.object_in(c, B + 1));
+    rig.check();
+    assert!(matches!(rig.call(c, call::REVOKE, [B + 1, 0, 0, 0]), Outcome::Reply([status::OK, ..])));
+    for slot in [SLOTS as u64 - 4, top] {
+        assert!(rig.object_in(s, slot).is_none(), "{slot}");
+    }
+    assert_eq!(rig.call(c, call::DELETE, [B + 1, 0, 0, 0]), Outcome::Reply(OK));
+    rig.check();
+}
