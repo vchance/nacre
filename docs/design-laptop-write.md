@@ -1,6 +1,7 @@
 # Writing files to the laptop's Nacre partition
 
-Status: **proposed**, 2026-12-28. Nothing here is built, and no stick that can do it is approved.
+Status: **approved** by the owner, 2026-12-28, with the recommended answers below. Stages 1 to 3 are being built. The
+stick is made after they have passed, when the owner has plugged it in and says so.
 
 ## To decide
 
@@ -17,9 +18,9 @@ three starts of the laptop.
 
 **Recommendation.** Do it, in the order of section 4, with every limit as strong as it is now.
 
-**Questions for the owner.**
+**Questions for the owner, answered as recommended (2026-12-28).**
 
-| | Question | Recommended |
+| | Question | Answer |
 |---|---|---|
 | 1 | May a stick be made whose `full` writes to the laptop's drive, inside the Nacre partition only? | **Yes**, once stages 1 to 3 have passed. The stick is made when the owner plugs it in and says so |
 | 2 | Which commands may change files? | **`write`, `copy` and `remove`**, as on a virtual machine's disk. `fetch` has no network on the laptop |
