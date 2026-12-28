@@ -167,12 +167,15 @@ runs. If the run hangs there is no file: the figures are on the screen only.
 **Do not boot Windows between the before and the after report.** Windows may
 legitimately change C:'s tail and the recovery partitions on any boot, and the
 comparison could not tell that from a stray write. The before report must also
-come from a report stick built from this branch: an older one lacks the hash
-lines below, and `laptop-stick.py` refuses it.
+come from a report stick built from this branch: an older one lacks hash lines
+below. `laptop-stick.py` refuses one without the lines of the backup table, the
+recovery partitions or the blocks around the window, and notes one without those
+of the EFI system and reserved partitions.
 
 The report stick also hashes the parts of the drive that must not change: the
-backup partition table (the last 33 blocks), each Windows recovery partition
-whole (up to 8 GiB), and 64 blocks just before and just after the Nacre
+backup partition table (the last 33 blocks), each Windows recovery partition,
+the EFI system partition and the reserved partition whole (up to 8 GiB each:
+what Windows needs to start), and 64 blocks just before and just after the Nacre
 partition, besides LBA 0 to 33. After step 3 keep that file as `before`; after
 the zeroing and again after the write stick, run the report stick and compare
 the `sha256 of ...` lines:
@@ -183,7 +186,13 @@ the `sha256 of ...` lines:
 
 Every line must be identical. A difference in any of them is a write outside
 the window: stop, keep both files, and do not boot Windows. (The partition
-table and `sha256 of LBA 0 to 33` line should be identical too.)
+table and `sha256 of LBA 0 to 33` line should be identical too.) Make both
+reports with the same build, so that they hold the same lines. The laptop's
+firmware may itself write to the EFI system partition when it starts: a
+difference in that one line says only that something wrote there.
+
+On the laptop's layout the EFI system and reserved partitions are 276 MiB, which
+adds a few seconds at most to a report.
 
 ## 8. The everyday kernel that writes the partition
 

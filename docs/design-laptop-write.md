@@ -163,7 +163,8 @@ new "before" report and begin again at step 2.
    Hold the power button.
 5. **The "after" report** (copy the report build's `EFI` back on), two starts as in step 2, until
    `written: NVMEREPORT-<rev>-2.TXT`. The Mac compares the two (`docs/laptop-write-setup.md` 7): every `sha256 of` line
-   must be the same.
+   must be the same, those of the EFI system partition, the reserved partition, the recovery partition, the backup table
+   and the blocks beside the Nacre partition among them.
 6. Windows starts as usual.
 
 **When to stop.**
