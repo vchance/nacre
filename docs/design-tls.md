@@ -1,10 +1,9 @@
 # TLS for `fetch`
 
-Status: **proposal**, 2026-12-28. The owner has decided that an established outside library such as rustls may be used
-for TLS, as the first third-party code in Nacre's programs, with exact versions fixed (2026-12-28, as given to the
-author of this note). The exception is for TLS only: the network stack and everything else stay our own. Everything
-else here is open and goes to the owner in section 14. Not implemented; a trial build backs section 3 and is
-described in section 12.
+Status: **approved**, 2026-12-28, not built yet. The owner decided that an established outside library may be used
+for TLS, as the first third-party code in Nacre's programs, with exact versions fixed, and then approved this plan with
+the recommended answers of section 14, stages T0 to T3. The exception is for TLS only: the network stack and everything
+else stay our own. A trial build backs section 3 and is described in section 12.
 
 ## To decide
 
@@ -569,6 +568,8 @@ can give it). If the owner wants either, it is a separate yes.
 **Total**: about 2 100 lines of code and 2 150 of tests and scripts of our own over T0 to T3, plus the vendored tree.
 
 ## 14. Decisions for the owner
+
+Approved on 2026-12-28 as recommended here. T4 is not part of that.
 
 Recommended answers in the table at the top. In more words:
 
