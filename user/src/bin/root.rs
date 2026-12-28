@@ -1146,8 +1146,9 @@ fn virtio_blk_there() -> bool {
 /// other kernel.
 static SHELL_SAYS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the driver behind `driver_ep` says that its disk takes no writes.
-fn takes_no_writes(driver_ep: u64) -> bool {
+/// Whether the driver behind `driver_ep` says that its disk takes writes. No
+/// answer is no.
+fn takes_writes(driver_ep: u64) -> bool {
     use nacre_blk::info_flag::{READ_ONLY, WRITES_REFUSED};
     let Ok(ask) = derive(driver_ep, SEND | GRANT, nacre_blk::CLIENT_BADGE) else {
         return false;
@@ -1155,7 +1156,7 @@ fn takes_no_writes(driver_ep: u64) -> bool {
     let info = Message::new(nacre_blk::op::INFO, [0; 4]);
     let answer = call(ask, &info, 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS));
     let _ = delete(ask);
-    answer.is_ok_and(|a| a.label == nacre_blk::answer::OK && a.words[3] & (READ_ONLY | WRITES_REFUSED) != 0)
+    answer.is_ok_and(|a| a.label == nacre_blk::answer::OK && a.words[3] & (READ_ONLY | WRITES_REFUSED) == 0)
 }
 
 /// Where a kernel carries both disk drivers beside the shell (`full`), the one
@@ -1604,7 +1605,11 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
         if SHELL_SAYS.load(Relaxed) != 0 {
             use user::link::shell::{ON_NVME, READ_ONLY};
             let on = if nvme { ON_NVME } else { 0 };
-            let read_only = takes_no_writes(driver_ep) || nvme && !cfg!(feature = "nvme-write");
+            // As things are, not as the build is named: a driver that can
+            // write has withdrawn its gate on a drive whose tables do not
+            // bear it out, and the range is what the file service is given.
+            let range_writes = range.as_ref().ok().and_then(|&range| user::range_info(range).ok()).is_some_and(|view| view.write);
+            let read_only = !(takes_writes(driver_ep) && range_writes);
             SHELL_SAYS.fetch_or(on | if read_only { READ_ONLY } else { 0 }, Relaxed);
         }
         // Nothing here hands the driver back: this program ends when the shell

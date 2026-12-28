@@ -580,10 +580,16 @@ fn say_files(out: &mut impl Write, argument: u64) -> core::fmt::Result {
         return Ok(());
     }
     let note = argument >> NOTE_SHIFT & NOTE_MASK;
-    let read_only = if argument & READ_ONLY != 0 { ", read-only" } else { "" };
+    // Of the laptop's drive, or any NVMe drive, writing is said outright: it
+    // is not the drive's ordinary state in this kernel.
+    let access = match (argument & READ_ONLY != 0, argument & ON_NVME != 0) {
+        (true, _) => ", read-only",
+        (false, true) => "; files on it can be written",
+        (false, false) => "",
+    };
     let disk = if argument & ON_NVME != 0 { "the NVMe drive" } else { "the virtio disk" };
     if argument & WITH_FILES != 0 {
-        writeln!(out, "files: on {disk}{read_only}")?;
+        writeln!(out, "files: on {disk}{access}")?;
     } else if note == NOTE_OFF {
         writeln!(out, "files: none; nvme=off is set, so no NVMe drive is used")?;
     } else {
