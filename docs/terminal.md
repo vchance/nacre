@@ -257,7 +257,7 @@ not switch the machine off. The shell stays, for what needs no files.
    can do: it holds a capability that sets one bit, and one to wait on for the
    answer (`user/src/link.rs`, `OFF_ASK` and `OFF_ANSWER`), and nothing of the driver.
 3. The supervisor first starts again what had ended before, as ever. Then it has
-   the file service make durable all it had accepted (`SYNC`, on a session of its
+   the file service make durable all it still holds (`SYNC`, on a session of its
    own), and ends it.
 4. It sends the driver `SHUTDOWN`, on the badge that only it can make, and ends the
    driver. Nothing is started again after that, also if one of the two ended in the
@@ -266,20 +266,50 @@ not switch the machine off. The shell stays, for what needs no files.
 | The disk | What is done | The shell says |
 |---|---|---|
 | virtio-blk | a flush: it knows no shutdown | `the disk is flushed` |
+| virtio-blk that offers no flush and reports no cache | nothing | `the disk has no flush, and reports no cache that needs one` |
 | NVMe, a build that writes | Flush, then the shutdown notification, until the drive says it is done | `the drive is flushed and shut down` |
 | NVMe, plain `full` | nothing: it cannot write | `nothing was written to the drive; it is not told` |
 | none, one with no files, `nvme=off` | nothing | `there are no files to finish` |
 
-**`safe to power off`** is said only when the file service and the disk both
-confirmed. Else the shell says which did not. What a command had said it wrote,
-copied, fetched or removed is on the disk all the same: each says so only after a
-flush. Where there are no files and a virtio disk, or a drive that this build
-could write and that did not take the shutdown, that is said too, and not that it is
-safe.
+**`safe to power off`** is said only when, since the start, no change that the file
+service had accepted was dropped, no write and no flush of the disk failed, and the last
+flush and the shutdown succeeded. When in doubt it is not said:
+
+| What happened | The shell says |
+|---|---|
+| The pool failed and was opened again, the file service or the disk's driver was started again, or the first start (before the shell's) was not finished | `a change may be LOST: the files or the disk failed or restarted since the start` |
+| The file service did not answer in time, or ended | `the file system did NOT confirm that it finished` |
+| A write or a flush of the disk failed at any time, its driver was started again, or the shutdown failed | `the disk did NOT confirm that it is ready` |
+| The root task cannot give its answer (it then takes back the capability that the shell waits on) | `nobody can say whether it is safe to power off` |
+
+This holds until the next start, also if all went well since. The shell then says what
+is still true: what a command said it wrote, copied, fetched or removed was flushed to
+the disk by then, as each says so only after a flush that succeeded. Only what came
+after a write or a flush that failed is in doubt, as a later flush does not say that the
+earlier writes landed.
+
+How it is known: root's `SYNC` names the one generation at which nothing was dropped,
+that of the file service's first instance with its pool never opened again
+(`nacre_files::attach::first_generation`); any other is `LOST`, and what the pool holds
+is then made durable all the same. A `SYNC` that names none would be answered for the
+pool as it is now. A driver remembers a write or a flush that failed, and answers the
+shutdown as failed from then on (`nacre_blk::leaves_doubt`). A pool that takes no writes
+counts as finished only at that same generation, or under a build that cannot write
+the drive at all.
+
+Where there are no files and a virtio disk, or a drive that this build could write and
+that did not take the shutdown, that is said too, and not that it is safe.
 
 Ctrl-C ends the wait and not the work; `off` then waits again. Typed again after
-the answer, it says the answer again. The wait is long only where the driver was
-being restarted. What the answers come to is `nacre_supervise::off`, tested on the
+the answer, it says the answer again.
+
+**How long it takes.** With no restart under way it ends
+after 260 seconds at the most, whatever the disk does: 140 for the file service to finish and 10 for its end, 45 for the driver to let go of the
+service's session, 45 for the shutdown (30 for a flush, 10 for the drive to say that
+it is shut down, 3 to turn it off) and 20 for the driver's end. A restart that is
+under way is waited for first, for as long as restarts take (`docs/storage-waits.md`).
+
+What the answers come to is `nacre_supervise::off`, tested on the
 host.
 
 ### The kernel's log (`log`)

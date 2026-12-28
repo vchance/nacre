@@ -5,10 +5,25 @@
 
 /// The root task has answered: set in every answer, as no bits are no answer.
 const ANSWERED: u64 = 1;
-/// The file service made all it had accepted durable.
+/// The file service made all it still held durable, and nothing was lost before.
 const FINISHED: u64 = 2;
+/// Something it had accepted may be lost.
+const LOST: u64 = 1 << 5;
 const DISK_SHIFT: u32 = 2;
-const DISK_MASK: u64 = 3;
+const DISK_MASK: u64 = 7;
+
+/// What became of the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Files {
+    /// Nothing confirmed it.
+    Unconfirmed,
+    /// All that the file service accepted since the start is durable.
+    Finished,
+    /// What it holds may be durable, but it was opened again since the start: after a
+    /// failure, or because it or the disk's driver was started again. Something it had
+    /// accepted may have been dropped then.
+    Lost,
+}
 
 /// What the disk's driver answered when it was asked to shut down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,26 +47,46 @@ pub enum Disk {
     ShutDown,
     /// A drive whose driver has no way to write: it is left as it was found, and is not told.
     Unwritten,
+    /// A disk that offers no flush and reports no cache: there was nothing to ask it for.
+    NoFlush,
 }
 
 impl Disk {
-    /// `nvme`: the drive knows a shutdown; `writes`: its driver can write.
-    pub const fn after(asked: Asked, nvme: bool, writes: bool) -> Self {
+    /// `nvme`: the drive knows a shutdown; `writes`: its driver can write; `flushes`:
+    /// what the driver said of the disk ([`flushes`]); `first`: it is the driver that
+    /// was started first. A driver knows of a write or a flush that failed, and then
+    /// does not confirm; one that was started later knows nothing of those before it.
+    pub const fn after(asked: Asked, nvme: bool, writes: bool, flushes: Option<bool>, first: bool) -> Self {
         match (asked, nvme, writes) {
+            (Asked::Unsupported, true, false) => Disk::Unwritten,
+            _ if !first => Disk::Unconfirmed,
             (Asked::Done, true, _) => Disk::ShutDown,
             // `block` flushes before it says that there is no more to do.
-            (Asked::Unsupported, false, _) => Disk::Flushed,
-            (Asked::Unsupported, true, false) => Disk::Unwritten,
+            (Asked::Unsupported, false, _) => match flushes {
+                Some(true) => Disk::Flushed,
+                Some(false) => Disk::NoFlush,
+                None => Disk::Unconfirmed,
+            },
             _ => Disk::Unconfirmed,
         }
+    }
+}
+
+/// Whether the disk has a flush, from what its driver says of it. `None` is not
+/// known: the driver did not say, or the disk has a cache and no way to flush it.
+pub const fn flushes(said: Option<(bool, bool)>) -> Option<bool> {
+    match said {
+        Some((true, _)) => Some(true),
+        Some((false, false)) => Some(false),
+        Some((false, true)) | None => None,
     }
 }
 
 /// The answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
-    /// All the file service had accepted is durable.
-    pub finished: bool,
+    /// What became of the files.
+    pub files: Files,
     /// What became of the disk.
     pub disk: Disk,
 }
@@ -59,7 +94,12 @@ pub struct Report {
 impl Report {
     /// As the bits of a notification.
     pub const fn bits(self) -> u64 {
-        ANSWERED | if self.finished { FINISHED } else { 0 } | (self.disk as u64) << DISK_SHIFT
+        let files = match self.files {
+            Files::Unconfirmed => 0,
+            Files::Finished => FINISHED,
+            Files::Lost => LOST,
+        };
+        ANSWERED | files | (self.disk as u64) << DISK_SHIFT
     }
 
     /// From them; `None` if they are no answer.
@@ -71,25 +111,36 @@ impl Report {
             1 => Disk::Flushed,
             2 => Disk::ShutDown,
             3 => Disk::Unwritten,
+            4 => Disk::NoFlush,
             _ => Disk::Unconfirmed,
         };
-        Some(Self { finished: bits & FINISHED != 0, disk })
+        let files = match bits & (FINISHED | LOST) {
+            FINISHED => Files::Finished,
+            LOST => Files::Lost,
+            _ => Files::Unconfirmed,
+        };
+        Some(Self { files, disk })
     }
 
     /// Whether the power may go: only if every part was confirmed.
     pub const fn safe(self) -> bool {
-        self.finished && !matches!(self.disk, Disk::Unconfirmed)
+        matches!(self.files, Files::Finished) && !matches!(self.disk, Disk::Unconfirmed)
     }
 
     /// What is said of the files, and of the disk.
     pub const fn lines(self) -> [&'static str; 2] {
         [
-            if self.finished { "the files are finished" } else { "the file system did NOT confirm that it finished" },
+            match self.files {
+                Files::Unconfirmed => "the file system did NOT confirm that it finished",
+                Files::Finished => "the files are finished",
+                Files::Lost => "a change may be LOST: the files or the disk failed or restarted since the start",
+            },
             match self.disk {
                 Disk::Unconfirmed => "the disk did NOT confirm that it is ready",
                 Disk::Flushed => "the disk is flushed",
                 Disk::ShutDown => "the drive is flushed and shut down",
                 Disk::Unwritten => "nothing was written to the drive; it is not told",
+                Disk::NoFlush => "the disk has no flush, and reports no cache that needs one",
             },
         ]
     }
@@ -136,7 +187,7 @@ impl State {
 }
 
 /// A test's word in the boot options, in the test build alone: where the disk's
-/// driver ends.
+/// driver, or the file service, ends, or what else goes wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Fault {
@@ -146,6 +197,13 @@ pub enum Fault {
     Files = 2,
     /// Once the files are finished, before it is asked to shut down.
     Shutdown = 3,
+    /// The file service, once it has let the first question wait: in the middle
+    /// of its checkpoint, on a disk that is slow to flush.
+    Service = 4,
+    /// The driver, at the same place: under the file service's checkpoint.
+    Sync = 5,
+    /// Nothing ends: the root task cannot give its answer.
+    Answer = 6,
 }
 
 impl Fault {
@@ -155,6 +213,9 @@ impl Fault {
             b"off-ends=restart" => Some(Fault::Restart),
             b"off-ends=files" => Some(Fault::Files),
             b"off-ends=shutdown" => Some(Fault::Shutdown),
+            b"off-ends=service" => Some(Fault::Service),
+            b"off-ends=sync" => Some(Fault::Sync),
+            b"off-ends=answer" => Some(Fault::Answer),
             _ => None,
         })
     }
@@ -164,13 +225,14 @@ impl Fault {
 mod tests {
     use super::*;
 
-    const DISKS: [Disk; 4] = [Disk::Unconfirmed, Disk::Flushed, Disk::ShutDown, Disk::Unwritten];
+    const FILES: [Files; 3] = [Files::Unconfirmed, Files::Finished, Files::Lost];
+    const DISKS: [Disk; 5] = [Disk::Unconfirmed, Disk::Flushed, Disk::ShutDown, Disk::Unwritten, Disk::NoFlush];
 
     #[test]
     fn an_answer_comes_back_as_it_was_given() {
-        for finished in [false, true] {
+        for files in FILES {
             for disk in DISKS {
-                let report = Report { finished, disk };
+                let report = Report { files, disk };
                 assert_eq!(Report::of(report.bits()), Some(report));
             }
         }
@@ -181,28 +243,53 @@ mod tests {
     #[test]
     fn safe_only_when_both_parts_were_confirmed() {
         for disk in DISKS {
-            assert!(!Report { finished: false, disk }.safe());
-            assert_eq!(Report { finished: true, disk }.safe(), disk != Disk::Unconfirmed);
+            assert!(!Report { files: Files::Unconfirmed, disk }.safe());
+            assert!(!Report { files: Files::Lost, disk }.safe());
+            assert_eq!(Report { files: Files::Finished, disk }.safe(), disk != Disk::Unconfirmed);
         }
     }
 
     #[test]
     fn what_the_drivers_answers_come_to() {
         for (nvme, writes) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert_eq!(Disk::after(Asked::Failed, nvme, writes), Disk::Unconfirmed);
+            for flushes in [None, Some(false), Some(true)] {
+                assert_eq!(Disk::after(Asked::Failed, nvme, writes, flushes, true), Disk::Unconfirmed);
+            }
         }
-        assert_eq!(Disk::after(Asked::Done, true, true), Disk::ShutDown);
-        assert_eq!(Disk::after(Asked::Unsupported, false, true), Disk::Flushed);
-        assert_eq!(Disk::after(Asked::Unsupported, true, false), Disk::Unwritten);
+        assert_eq!(Disk::after(Asked::Done, true, true, Some(true), true), Disk::ShutDown);
+        assert_eq!(Disk::after(Asked::Unsupported, false, true, Some(true), true), Disk::Flushed);
+        // No flush was made: it is not said that one was.
+        assert_eq!(Disk::after(Asked::Unsupported, false, true, Some(false), true), Disk::NoFlush);
+        assert_eq!(Disk::after(Asked::Unsupported, false, true, None, true), Disk::Unconfirmed);
+        assert_eq!(Disk::after(Asked::Unsupported, true, false, Some(true), true), Disk::Unwritten);
         // A driver that writes and does not shut its drive down is not believed;
         // nor is virtio-blk's if it says that it did what it cannot.
-        assert_eq!(Disk::after(Asked::Unsupported, true, true), Disk::Unconfirmed);
-        assert_eq!(Disk::after(Asked::Done, false, true), Disk::Unconfirmed);
+        assert_eq!(Disk::after(Asked::Unsupported, true, true, Some(true), true), Disk::Unconfirmed);
+        assert_eq!(Disk::after(Asked::Done, false, true, Some(true), true), Disk::Unconfirmed);
+    }
+
+    #[test]
+    fn a_later_driver_does_not_speak_for_the_one_before() {
+        for (asked, nvme) in [(Asked::Done, true), (Asked::Unsupported, false)] {
+            assert_ne!(Disk::after(asked, nvme, true, Some(true), true), Disk::Unconfirmed);
+            assert_eq!(Disk::after(asked, nvme, true, Some(true), false), Disk::Unconfirmed);
+        }
+        // Nothing was ever written by a build that cannot.
+        assert_eq!(Disk::after(Asked::Unsupported, true, false, Some(true), false), Disk::Unwritten);
+    }
+
+    #[test]
+    fn a_cache_that_cannot_be_flushed_is_not_no_cache() {
+        assert_eq!(flushes(Some((true, true))), Some(true));
+        assert_eq!(flushes(Some((true, false))), Some(true));
+        assert_eq!(flushes(Some((false, false))), Some(false));
+        assert_eq!(flushes(Some((false, true))), None);
+        assert_eq!(flushes(None), None);
     }
 
     #[test]
     fn root_is_asked_once_and_files_stay_off() {
-        let report = Report { finished: false, disk: Disk::Unconfirmed };
+        let report = Report { files: Files::Unconfirmed, disk: Disk::Unconfirmed };
         assert_eq!((State::On.step(), State::On.files_off()), (Step::Ask, false));
         assert_eq!((State::Asked.step(), State::Asked.files_off()), (Step::Wait, true));
         let answered = State::Answered(report);
@@ -214,6 +301,9 @@ mod tests {
         assert_eq!(Fault::parse(b"usb-keyboard=2\r\noff-ends=files\n"), Some(Fault::Files));
         assert_eq!(Fault::parse(b"off-ends=restart"), Some(Fault::Restart));
         assert_eq!(Fault::parse(b"off-ends=shutdown"), Some(Fault::Shutdown));
+        assert_eq!(Fault::parse(b"off-ends=service"), Some(Fault::Service));
+        assert_eq!(Fault::parse(b"off-ends=sync"), Some(Fault::Sync));
+        assert_eq!(Fault::parse(b"off-ends=answer"), Some(Fault::Answer));
         for none in [&b""[..], b"off", b"off-ends=", b"xoff-ends=files", b"off-ends=filesx"] {
             assert_eq!(Fault::parse(none), None);
         }

@@ -93,6 +93,15 @@ fn hold() {
     }
 }
 
+/// A write or a flush of this driver failed (`nacre_blk::leaves_doubt`).
+static DOUBT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether what is on the disk is in doubt: a shutdown that succeeds is then
+/// answered as a failure, as nobody may be told that the power can go.
+pub fn in_doubt() -> bool {
+    DOUBT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// What the device made of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -687,6 +696,12 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
                 }
                 _ => (answer::TIMEOUT, [0; 4]),
             };
+            let (label, words) = if in_doubt() && matches!(label, answer::OK | answer::UNSUPPORTED) {
+                crate::println!("driver: a write or a flush failed before this shutdown: what is on the disk is in doubt");
+                (answer::TIMEOUT, [0; 4])
+            } else {
+                (label, words)
+            };
             finish(answer_slot, label, words, None);
             if outcome == Outcome::Ok {
                 return Ok(Ended::ShutDown);
@@ -855,6 +870,9 @@ fn run(mut backing: impl Backing, clients: u64, at: usize, info: Info, roots: Ro
             close_session(&mut backing, &mut sessions[n]);
             table.clear(n);
             (label, words) = (answer::GONE, [0; 4]);
+        }
+        if nacre_blk::leaves_doubt(asked, label) {
+            DOUBT.store(true, core::sync::atomic::Ordering::Relaxed);
         }
         finish(answer_slot, label, words, None);
     }

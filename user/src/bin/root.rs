@@ -1521,7 +1521,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     let function = supervise_storage::claim_function(nvme);
     // The NVMe driver's bring-up is deeper than the usual first stack allows
     // with any margin.
-    let first = supervise_storage::start_driver(boot, nvme, driver_ep, function, None, 0, false, nacre_blk::driver::SERVE)
+    let first = supervise_storage::start_driver(boot, nvme, driver_ep, function, None, supervise_storage::FIRST_INSTANCE[0], false, nacre_blk::driver::SERVE)
         .ok_or("the disk driver did not start")?;
     let driving = first.domain;
     let mut driver = Some(first);
@@ -1601,6 +1601,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     if shell {
         forget_images(boot, &["store"])?;
         first_open(grants)?;
+        supervise_storage::finish_first(grants, nvme);
         delete(esp_cap).map_err(|_| "virtio-blk could not delete")?;
         domain_end(files).map_err(|_| "the file service did not end")?;
         wait_ended(files, "the file service did not end")?;

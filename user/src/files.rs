@@ -338,11 +338,17 @@ impl Drop for VersionMapping<'_> {
     }
 }
 
-/// Has the service behind `grant` make everything it has accepted durable,
+/// Has the service behind `grant` make everything it still holds durable,
 /// through a session of its own that needs none of its memory mapped. Gives up
-/// at `until`; asking again is then safe. A pool that takes no writes has nothing
-/// to make durable.
-pub fn finish(grant: u64, until: u64) -> Result<(), Error> {
+/// at `until`; asking again is then safe.
+///
+/// `generation`: the only one at which nothing was lost
+/// (`nacre_files::attach::first_generation`). At any other the pool was opened again,
+/// and what it holds now is made durable, but the answer is `LOST`: also if what
+/// failed was the checkpoint that an earlier try waited for. A pool at that
+/// generation that takes no writes never took one. `None`: this build has no way to
+/// write the disk, so nothing can have been lost, and only `READ_ONLY` is believed.
+pub fn finish(grant: u64, generation: Option<u64>, until: u64) -> Result<(), Error> {
     let alive = token().and_then(|token| derive(token, SEND, 0)).map_err(Error::Call)?;
     let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
     let answer = call(grant, &asked, 2, until).map_err(|error| {
@@ -354,14 +360,19 @@ pub fn finish(grant: u64, until: u64) -> Result<(), Error> {
         return Err(Error::Status(answer.label));
     }
     let [endpoint, memory, ..] = answer.slots.map(u64::from);
-    let done = call(endpoint, &Message::new(op::SYNC, [0; 4]), 0, until);
+    let sync = |generation| call(endpoint, &Message::new(op::SYNC, [generation, 0, 0, 0]), 0, until);
+    let done = sync(generation.unwrap_or(0));
+    if matches!(&done, Ok(answer) if answer.label == status::LOST) {
+        let _ = sync(0);
+    }
     if done.is_ok() {
         let _ = call(endpoint, &Message::new(op::CLOSE, [0; 4]), 0, until);
     }
     let _ = delete(memory);
     let _ = delete(endpoint);
     match done.map_err(Error::Call)?.label {
-        status::OK | status::READ_ONLY => Ok(()),
+        status::OK if generation.is_some() => Ok(()),
+        status::READ_ONLY => Ok(()),
         other => Err(Error::Status(other)),
     }
 }

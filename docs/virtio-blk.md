@@ -229,7 +229,8 @@ storage manager's problem: two file services on one controller, or a
 file service and a GPT reader. This driver may refuse a second session
 with `FULL`. `SHUTDOWN`, the supervisor's alone, flushes a disk that has a flush and
 answers `UNSUPPORTED`: there is no more to do (`off`, `docs/terminal.md`). A flush that
-failed is answered as the failure. A timeout answers `TIMEOUT` and retires the device: later
+failed for whatever reason is answered `TIMEOUT` (`GONE` if the disk has left),
+and so is every `SHUTDOWN` after a write or a flush that failed. A timeout answers `TIMEOUT` and retires the device: later
 calls answer `GONE`.
 
 ## 6. Failure

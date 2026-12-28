@@ -18,7 +18,7 @@ use core::cell::Cell;
 use abi::boot::CONTROL_SLOT;
 use nacre_blk::{answer, driver, info_flag, op};
 use nacre_supervise::netkill::Rewire;
-use nacre_supervise::off::{Asked, Disk, Report};
+use nacre_supervise::off::{Asked, Disk, Files, Report};
 use nacre_supervise::{Action, FILES_MAX_INSTANCE, Latch, Pending, Spec, Supervisor, kills};
 use user::boot::Boot;
 use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT};
@@ -72,6 +72,28 @@ const FINISH_PATIENCE: u64 = 3 * nacre_blk::DRIVER_CALL_WAIT_NS;
 /// seen whether the service or its driver has ended, which would answer none.
 const FINISH_ONE: u64 = 5_000_000_000;
 
+/// The first start of the file service, before the shell's, did not end with all of
+/// its work durable and nothing failed.
+static DOUBT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Before the first start is ended: whether it made its work, a pool on an empty
+/// partition at the most, durable and met no failure. `off` says so if not.
+pub fn finish_first(grants: u64, nvme: bool) {
+    if nvme && !cfg!(feature = "nvme-write") {
+        return;
+    }
+    let until = clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS);
+    let done = derive(grants, SEND | GRANT, SHELL_GRANT).map_err(user::files::Error::Call).and_then(|grant| {
+        let done = user::files::finish(grant, Some(nacre_files::attach::first_generation(0)), until);
+        let _ = delete(grant);
+        done
+    });
+    if let Err(error) = done {
+        println!("root: the file service's first start was not finished: {error:?}");
+        DOUBT.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Test build only: where the driver ends in an `off` (`nacre_supervise::off::Fault`).
 #[cfg(feature = "usb-crash-test")]
 static OFF_FAULT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
@@ -82,10 +104,16 @@ pub fn set_off_fault(options: &[u8]) {
     OFF_FAULT.store(fault, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the test names this place.
+#[cfg(feature = "usb-crash-test")]
+fn ends_at(place: nacre_supervise::off::Fault) -> bool {
+    OFF_FAULT.load(core::sync::atomic::Ordering::Relaxed) == place as u8
+}
+
 /// Ends the driver and waits for its end, if the test names this place.
 #[cfg(feature = "usb-crash-test")]
 fn end_driver_at(st: &State<'_>, place: nacre_supervise::off::Fault) {
-    if OFF_FAULT.load(core::sync::atomic::Ordering::Relaxed) == place as u8 && let Some(running) = &st.driver {
+    if ends_at(place) && let Some(running) = &st.driver {
         let _ = domain_end(running.domain);
         wait_end(running.domain);
         println!("root: ended the storage driver in an off, as the test asks");
@@ -114,6 +142,10 @@ const _: () = {
 /// The policy's numbers for the two services (`Supervisor::<2>`).
 const DRIVER: usize = 0;
 const FILES: usize = 1;
+/// The instance numbers of the two that are started first: the driver, by
+/// `virtio_steps`, and the file service that the shell or the second reader has. A
+/// file service before it, the first start's, is 0.
+pub const FIRST_INSTANCE: [u32; 2] = [0, 1];
 
 /// The most instances of the driver in a boot (the policy gives up long before).
 const DRIVER_MAX_INSTANCE: u32 = 0xfffe;
@@ -451,6 +483,8 @@ struct State<'a> {
     /// The range slot given to the current files instance.
     range: u64,
     latch: Latch,
+    /// Whether the disk has a flush, as its driver says (`nacre_supervise::off::flushes`).
+    flushes: Option<bool>,
     /// Badges whose session at the driver could not be released yet.
     pending: Pending,
     /// The driver's endpoint was deleted (the pair was given up).
@@ -465,6 +499,15 @@ struct State<'a> {
     /// The files endpoint badged `REWIRE_BADGE`, which only this task holds,
     /// derived once; `None` if it could not be (no rewire is tried then).
     rewire_cap: Option<u64>,
+}
+
+impl State<'_> {
+    /// What a driver that has just started says of the disk.
+    fn observe(&mut self, info: Option<[u64; 4]>) {
+        let has = |flag| info.map(|words| words[3] & flag != 0);
+        self.latch.observe_report(has(info_flag::WRITES_REFUSED));
+        self.flushes = nacre_supervise::off::flushes(has(info_flag::FLUSH).zip(has(info_flag::VOLATILE)));
+    }
 }
 
 /// How the supervised run ended.
@@ -512,6 +555,7 @@ pub fn run(
         extent: Extent { start: 0, blocks: 0, write: false },
         range,
         latch: Latch::new(),
+        flushes: None,
         pending: Pending::new(),
         closed: false,
         driver: Some(first),
@@ -578,7 +622,7 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
     st.extent = Extent { start: info.start, blocks: info.blocks, write: info.write };
     // Whether the first instance takes writes: a refusal is sticky for the
     // boot, and no answer counts as a refusal (the latch fails closed).
-    st.latch.observe_report(driver_info(driver_ep).map(|words| words[3] & info_flag::WRITES_REFUSED != 0));
+    st.observe(driver_info(driver_ep));
     let driver_domain = st.driver.as_ref().map(|d| d.domain).ok_or("no driver")?;
     user::domain_notify(driver_domain, events, ev::DRIVER_ENDED).map_err(|_| "could not ask to be told of the driver's end")?;
     // Both drivers' pair: `files` depends on the driver, which is service 0.
@@ -586,7 +630,7 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
         Spec { max_instance: DRIVER_MAX_INSTANCE, depends_on: 0 },
         Spec { max_instance: FILES_MAX_INSTANCE, depends_on: 1 },
     ];
-    let mut policy = Supervisor::<2>::new_firsts(specs, [0, 1]).ok_or("no supervisor")?;
+    let mut policy = Supervisor::<2>::new_firsts(specs, FIRST_INSTANCE).ok_or("no supervisor")?;
     st.rewire = match kills::parse_files_rewire(test_options(boot)) {
         Ok(rewire) => rewire,
         Err(why) => {
@@ -600,7 +644,7 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
     if st.rewire != Rewire::Off && st.rewire_cap.is_some() {
         policy.set_rewirable(FILES, DRIVER);
     }
-    st.files = Some(start_files(st, 1).ok_or("the file service did not start again")?);
+    st.files = Some(start_files(st, FIRST_INSTANCE[FILES]).ok_or("the file service did not start again")?);
     let options = match kills::parse_options(test_options(boot)) {
         Ok(options) => options,
         Err(why) => {
@@ -714,13 +758,10 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
         if bits & ev::OFF != 0 && let Some(answers) = answers {
             let report = finish_all(st, grants);
             println!("root: off: {}; {}", report.lines()[0], report.lines()[1]);
-            // The bits go with a badge of their own.
-            match derive(answers, SIGNAL, report.bits()) {
-                Ok(answer) => {
-                    let _ = user::signal(answer);
-                    let _ = delete(answer);
-                }
-                Err(error) => println!("root: WRONG, off could not be answered: {error:?}"),
+            if let Err(error) = answer_off(answers, report) {
+                // The shell's wait ends with its capability, and it says that nobody knows.
+                println!("root: off could not be answered: {error:?}");
+                let _ = revoke(answers);
             }
         }
         if bits & ev::CLIENT_ENDED != 0 {
@@ -822,6 +863,18 @@ fn files_died(st: &mut State<'_>, policy: &mut Supervisor<2>, restarts: &mut u32
     true
 }
 
+/// Gives the shell its answer: the bits go with a badge of their own.
+fn answer_off(answers: u64, report: Report) -> Result<(), user::Error> {
+    #[cfg(feature = "usb-crash-test")]
+    if ends_at(nacre_supervise::off::Fault::Answer) {
+        return Err(user::Error::TimedOut);
+    }
+    let answer = derive(answers, SIGNAL, report.bits())?;
+    let given = user::signal(answer);
+    let _ = delete(answer);
+    given.map(drop)
+}
+
 /// `off`: the file service finishes and is ended, then the driver makes the
 /// disk ready for the power to go and is ended. Both are out of `st` when this
 /// returns, whatever became of them, so that their ends are nobody's death and
@@ -829,7 +882,7 @@ fn files_died(st: &mut State<'_>, policy: &mut Supervisor<2>, restarts: &mut u32
 fn finish_all(st: &mut State<'_>, grants: u64) -> Report {
     #[cfg(feature = "usb-crash-test")]
     end_driver_at(st, nacre_supervise::off::Fault::Files);
-    let finished = finish_files(st, grants);
+    let files = finish_files(st, grants);
     let alive = st.driver.as_ref().is_some_and(|d| !ended(d.domain));
     if let Some(running) = st.files.take() {
         end_and_reap(running, alive.then_some(st.driver_ep), &mut st.pending);
@@ -837,6 +890,7 @@ fn finish_all(st: &mut State<'_>, grants: u64) -> Report {
     close_files(st);
     #[cfg(feature = "usb-crash-test")]
     end_driver_at(st, nacre_supervise::off::Fault::Shutdown);
+    let first = st.driver.as_ref().is_some_and(|driver| driver.instance == FIRST_INSTANCE[DRIVER]);
     let asked = match &st.driver {
         Some(driver) if !ended(driver.domain) => ask_shutdown(st.driver_ep),
         _ => Asked::Failed,
@@ -853,28 +907,45 @@ fn finish_all(st: &mut State<'_>, grants: u64) -> Report {
         }
         reap_driver(running, st.function);
     }
-    Report { finished, disk: Disk::after(asked, st.nvme, cfg!(feature = "nvme-write")) }
+    Report { files, disk: Disk::after(asked, st.nvme, cfg!(feature = "nvme-write"), st.flushes, first) }
 }
 
-/// Whether the file service made all it had accepted durable. Its one client
-/// that can change anything, the shell, sends nothing more.
-fn finish_files(st: &State<'_>, grants: u64) -> bool {
-    let (Some(files), Some(driver)) = (&st.files, &st.driver) else { return false };
-    let Ok(grant) = derive(grants, SEND | GRANT, SHELL_GRANT) else { return false };
+/// Has the file service make all it still holds durable, and finds out whether
+/// anything it accepted since the start may be lost. Its one client
+/// that can change anything, the shell, sends nothing more. A question that was given
+/// up on leaves no session behind: the service closes it when it finds nobody to answer.
+fn finish_files(st: &State<'_>, grants: u64) -> Files {
+    let (Some(files), Some(driver)) = (&st.files, &st.driver) else { return Files::Unconfirmed };
+    let Ok(grant) = derive(grants, SEND | GRANT, SHELL_GRANT) else { return Files::Unconfirmed };
+    // The generation of a later instance, of one that was put on a new driver, and of a
+    // pool that failed is another.
+    let writes = !st.nvme || cfg!(feature = "nvme-write");
+    let generation = writes.then_some(nacre_files::attach::first_generation(FIRST_INSTANCE[FILES]));
     let give_up = clock().saturating_add(FINISH_PATIENCE);
     let finished = loop {
         // Without its driver the service waits for a new one, and there will be none.
         if ended(files.domain) || ended(driver.domain) || clock() >= give_up {
-            break false;
+            break Files::Unconfirmed;
         }
-        match user::files::finish(grant, clock().saturating_add(FINISH_ONE)) {
-            Ok(()) => break true,
-            Err(user::files::Error::Call(user::Error::TimedOut)) => {}
+        match user::files::finish(grant, generation, clock().saturating_add(FINISH_ONE)) {
+            Ok(()) if !writes => break Files::Finished,
+            Ok(()) if !DOUBT.load(core::sync::atomic::Ordering::Relaxed) => break Files::Finished,
+            Ok(()) | Err(user::files::Error::Status(nacre_files::proto::status::LOST)) => break Files::Lost,
+            Err(user::files::Error::Call(user::Error::TimedOut)) => {
+                #[cfg(feature = "usb-crash-test")]
+                end_driver_at(st, nacre_supervise::off::Fault::Sync);
+                #[cfg(feature = "usb-crash-test")]
+                if ends_at(nacre_supervise::off::Fault::Service) {
+                    let _ = domain_end(files.domain);
+                    wait_end(files.domain);
+                    println!("root: ended the file service in an off, as the test asks");
+                }
+            }
             // It is without its driver, or has no session free yet.
             Err(user::files::Error::Status(nacre_files::proto::status::FULL)) => sleep_until(clock().saturating_add(100_000_000)),
             Err(error) => {
                 println!("root: off: the file service did not finish: {error:?}");
-                break false;
+                break Files::Unconfirmed;
             }
         }
     };
@@ -1020,7 +1091,7 @@ fn driver_died(
                 println!("root: driver restarted (instance {instance})");
                 let before = st.latch.is_set();
                 // No answer counts as a refusal: read-only for the rest of the boot.
-                st.latch.observe_report(driver_info(st.driver_ep).map(|words| words[3] & info_flag::WRITES_REFUSED != 0));
+                st.observe(driver_info(st.driver_ep));
                 if st.latch.is_set() && !before {
                     println!("root: the driver takes no writes, or did not say: read-only for the rest of the boot");
                 }

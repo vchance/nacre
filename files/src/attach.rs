@@ -316,6 +316,14 @@ pub const fn may_rewire(old_blocks: u64, new_blocks: u64, old_start: u64, new_st
     old_blocks == new_blocks && old_start == new_start && new_blocks != 0 && (now_read_only || !was_read_only)
 }
 
+/// The generation of instance `instance` of the service while its pool was never
+/// opened again, after a failure or on a new driver. A `SYNC` that names it is `LOST`
+/// from the first time on that something accepted may have been dropped, where one
+/// that names none answers for the pool as it is now.
+pub const fn first_generation(instance: u32) -> u64 {
+    (instance as u64) << crate::proto::GENERATION_SHIFT | 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
