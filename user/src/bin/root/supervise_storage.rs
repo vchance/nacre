@@ -525,16 +525,26 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
     // Whether the first instance takes writes: a refusal is sticky for the
     // boot, and no answer counts as a refusal (the latch fails closed).
     st.latch.observe_report(driver_info(driver_ep).map(|words| words[3] & info_flag::WRITES_REFUSED != 0));
-    // A latch set takes the write right from the range itself.
+    // With the latch set the service is given a range that takes no writes.
+    // Whether it does is a field of the kernel's range object, which the driver
+    // goes by, and not a right of the capability: a copy with fewer rights is
+    // the same range. So a range of its own is derived, and if that fails none
+    // is handed out.
     if info.write && !st.latch.write_right(info.write) {
         println!("root: the driver takes no writes, or did not say: read-only for the rest of the boot");
-        let read = derive(st.range, READ, 0).map_err(|_| "could not take the write right from the partition's range")?;
+        let read = user::range_derive(st.range, info.start, info.blocks, 0)
+            .map_err(|_| "could not make a range that takes no writes")?;
         let _ = delete(st.range);
         st.range = read;
     }
-    // What the shell says is what the range allows: `read-only` only where the
-    // write right is not there.
-    if super::SHELL_SAYS.load(Relaxed) != 0 && !st.latch.write_right(info.write) {
+    // What the kernel says of the range that is handed out, which is what the
+    // shell and every later range go by.
+    let handed = user::range_info(st.range).map_err(|_| "could not look at the partition's range")?;
+    if handed.write && !st.latch.write_right(info.write) {
+        return Err("the partition's range still takes writes");
+    }
+    st.extent.write = handed.write;
+    if super::SHELL_SAYS.load(Relaxed) != 0 && !handed.write {
         super::SHELL_SAYS.fetch_or(user::link::shell::READ_ONLY, Relaxed);
     }
     let driver_domain = st.driver.as_ref().map(|d| d.domain).ok_or("no driver")?;
@@ -771,7 +781,8 @@ fn rewire_files(st: &State<'_>, driver_instance: u32) -> bool {
     if st.files.as_ref().is_none_or(|f| ended(f.domain)) {
         return false;
     }
-    // The range the service keeps is a copy that may be read, nothing more.
+    // The service's capability may be read, nothing more. Whether the range
+    // takes writes is the range's own field (`fresh_range`).
     let Ok(range) = derive(st.range, READ, 0) else { return false };
     let words = [u64::from(st.latch.is_set()), u64::from(driver_instance), 0, 0];
     let message = Message::new(nacre_files::proto::op::REWIRE, words).with_capabilities(&[range as u16], false);

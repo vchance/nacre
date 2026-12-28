@@ -243,6 +243,9 @@ NVME_KERNELS = {
     # programs end the driver when asked (`x86-full-nvme*`).
     "fullnvme": ("full-nvme-write", NVME_GATE),
     "fullnvmecrash": ("full-nvme-crash", NVME_GATE),
+    # `full-nvme-write` whose driver leaves root's first `INFO` unanswered
+    # (`x86-full-nvme-mute`).
+    "fullnvmemute": ("full-nvme-mute-test", NVME_GATE),
     # `full-nvme-write` with `nvme=off` compiled in (`x86-full-nvme-built-in`).
     "fullnvmeoff": ("full-nvme-write", dict(NVME_GATE, NACRE_BOOT_OPTIONS="nvme=off")),
     # The test programs and three of the above where QEMU's root ports have
@@ -670,12 +673,17 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("portscrash", "fullcrash")):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
     # Only the test kernels built for it hold an NVMe driver that can write.
-    writers = ("nvme-write", "nvme-zero", "nvme-restart-test", "full-nvme-write", "full-nvme-crash")
+    writers = ("nvme-write", "nvme-zero", "nvme-restart-test", "full-nvme-write", "full-nvme-crash",
+               "full-nvme-mute-test")
     nvme = [mark for mark in ("driver build: write", "driver build: zero (") if mark.encode() in data]
     if nvme and not may_nvme and kernel not in (in_nvme_target(X86_KERNEL, k)
                                                 for k, (features, _) in NVME_KERNELS.items()
                                                 if set(features.split(",")) & set(writers)):
         raise SystemExit(f"{kernel} carries an NVMe driver that can write: {nvme}")
+    mute = in_nvme_target(X86_KERNEL, "fullnvmemute")
+    if (INFO_MUTE_MARK in data) != (kernel == mute):
+        raise SystemExit(f"{kernel}: the driver that leaves an INFO unanswered is there where it must not be, or not "
+                         "where it must")
     # And the USB programs' hooks only the test kernels that have them.
     usb_hooks = (in_nvme_target(X86_KERNEL, "fullcrash"), in_nvme_target(X86_KERNEL, "fullnvmecrash"),
                  in_nvme_target(X86_KERNEL, "portscrash"),
@@ -6102,6 +6110,8 @@ NO_WAIT_S = 5
 
 # What only the test build `full-crash` may hold.
 CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
+# Only `full-nvme-mute-test`'s disk driver says it (user/src/blockserve.rs).
+INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # What the USB programs say of their test hooks: only in the kernels
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
@@ -9129,6 +9139,26 @@ def run_full_nvme(machine, name, log, timeout):
                 problems.append("THE DRIVE CHANGED")
             problems += [f"saw '{word}'" for word in ("nvme: serial", "root: the disk is the NVMe drive", "root: the NVMe drive is claimed")
                          if word in texts[-1]]
+        elif case == "mute":
+            # Root's first INFO is not answered, the file service's is: only
+            # the range it is given keeps it from writing.
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            format_pool(disk)
+            before = image(disk)
+
+            def script(b):
+                b.until(r"driver: INFO-MUTE TEST: the root task's INFO is not answered$")
+                b.until(r"root: the driver takes no writes, or did not say: read-only for the rest of the boot$")
+                b.until(r"files: opened a pool .* sessions at most.*$")
+                shell_said(b, "files: on the NVMe drive, read-only")
+                b.answered("write note hello", "takes no writes")
+                b.answered("copy SMALL.TXT small", "takes no writes")
+                full_nvme_works(b)
+
+            boot(case, kind, [nvme], script)
+            if image(disk) != before:
+                problems.append("THE DRIVE CHANGED")
         elif case == "typo":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
@@ -9284,8 +9314,11 @@ def full_nvme_machines():
         "off": "`nvme=off`, after a byte order mark and in capitals: a drive that is never claimed",
         "built-in": "`nvme=off` compiled in holds although the stick has an options file without it",
         "typo": "a mistyped option: the drive is used, and the shell says so",
+        "mute": "the root task's first INFO of the driver is not answered: the file service gets a range that takes no "
+                "writes",
     }
     kinds = {"serve": "fullnvme", "both": "fullnvme", "kill": "fullnvmecrash", "off": "fullnvme", "built-in": "fullnvmeoff", "typo": "fullnvme",
+             "mute": "fullnvmemute",
              **{case: row[0] for case, row in FULL_NVME_UNTOUCHED.items()}}
     return [full_nvme_machine(f"x86-full-nvme-{case}", kinds[case], case, note) for case, note in notes.items()]
 
