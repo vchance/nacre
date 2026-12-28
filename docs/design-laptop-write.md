@@ -86,8 +86,13 @@ file of the laptop's size with its partitions; the Nacre partition is all 20 GiB
 that. The other partitions, both tables among them, are made with made-up identifiers and names, and the serial is the
 test drive's. The pool is made on the host by `scripts/old-pool/main.rs` against the file system of build be7c76c, the
 build whose test stick wrote to the partition first, with the options its file service formatted with. After every boot
-every block outside the Nacre partition is compared with what it was before the first; `-use` ends by changing four such
-blocks itself and requiring the comparison to name them.
+three things are checked, and `-use` ends by breaking each on purpose:
+
+| After every boot | It would miss | Broken on purpose |
+|---|---|---|
+| Every block outside the Nacre partition is as it was before the first boot | Zeros written where there were zeros | Four blocks are changed, and the comparison must name them |
+| The sparse file holds no new data extent outside the partition | A write onto a place that already holds data, which the first sees | Zeros are written into a hole, and it must be named |
+| QEMU's trace of the drive's commands: every write lies inside the partition; no command comes but read, write, flush and the admin commands that find the drive and make its queues, so no write zeroes, discard, format or sanitize | Nothing the drive was sent; it trusts QEMU's trace | The boot's own trace is read again with the window moved, and every write must be named; `--self-test` gives the check made-up lines, a write of zeros outside among them, which no build of the driver sends |
 
 A power cut is QEMU killed, at once after the command is entered or after a chosen number of the drive's writes and
 flushes, each write slowed to a tenth of a second, and once after the command has said it is done. The host then checks
@@ -95,14 +100,21 @@ the pool, and the file must be the old one or the new one, and the new one if th
 
 What this does not show:
 
-- **A cache that loses what was not flushed.** What QEMU has taken stays in the file when it is killed. The order of
-  writes and flushes is what is tested, not a drive's cache.
-- **Every block of the 930 GiB.** The ends of each partition, the reserved partition and places across `C:` hold a
-  pattern; the rest are holes. A write there of anything but zeros is seen, a write of zeros into a hole is not.
+- **A cache that loses what was not flushed.** What QEMU has taken stays in the file when it is killed: these boots
+  test what is left when writing stops, not a drive's cache. The file system's host tests do that (below).
 - **`off`**, which the shell does not have yet: `-use` ends with the machine killed.
 
 **Left by a cut `copy`.** The file that was on its way can stay, as `.incoming-<name>`, and `files` shows it. The next
-`copy` to that name removes it.
+`copy` to that name removes it. Nothing clears it at start.
+
+**A cache that loses or reorders writes** is what `fs/tests/crash.rs` is about, on every pull request (the `fs` part of
+the host tests), with pools of the laptop's format version. At every point of the log of writes it builds disks on which
+the writes that no flush covered are all kept, all lost, each lost alone, each kept alone, every subset or a sample of
+them, and the write in flight is torn or partly noise. A checkpoint's batches are also completed last first, rotated and
+shuffled. Every such disk must open, pass the checker and hold the last acknowledged state or the one being made. The
+bounds are removed by `NACRE_FS_CRASH=full`, which no workflow sets. These tests stand on a model of the device in which
+a flush that has returned is durable; that Nacre's driver sends the flush, and that the laptop's drive keeps it, is not
+what they show.
 
 ## 5. The run on the laptop
 
