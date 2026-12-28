@@ -14,6 +14,7 @@
 //! DMA space. A files instance does not survive a driver's restart.
 
 use core::cell::Cell;
+use core::sync::atomic::Ordering::Relaxed;
 
 use abi::boot::CONTROL_SLOT;
 use nacre_blk::{answer, driver, info_flag, op};
@@ -368,25 +369,16 @@ struct Extent {
     write: bool,
 }
 
-/// A range of `extent` from the driver's current instance. A write range that
-/// the instance refuses (its gate is withdrawn, or the table changed) is asked
-/// again read-only when `fall_back`; the file service then serves read-only.
-fn fresh_range(sender: Option<u64>, extent: Extent, fall_back: bool) -> Result<u64, &'static str> {
-    let mut write = extent.write;
+/// A range of `extent` from the driver's current instance, with the write
+/// right if `write`.
+fn fresh_range(sender: Option<u64>, extent: Extent, write: bool) -> Result<u64, &'static str> {
     // `RANGE` is answered to the range badge (and the supervisor's): root asks
     // with the least privileged, a capability it derived once at the start.
     let driver_ep = sender.ok_or("no capability to ask the driver for a range")?;
-    let write = &mut write;
-    loop {
-        let message = Message::new(op::RANGE, [extent.start, extent.blocks, u64::from(*write), 0]);
-        match call(driver_ep, &message, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)) {
-            Ok(a) if a.label == answer::OK && a.slots[0] != user::NO_SLOT => return Ok(u64::from(a.slots[0])),
-            Ok(a) if a.label == answer::READ_ONLY && *write && fall_back => {
-                println!("root: the new driver instance gives no writable range: the partition is served read-only");
-                *write = false;
-            }
-            _ => return Err("the new driver instance gave no range"),
-        }
+    let message = Message::new(op::RANGE, [extent.start, extent.blocks, u64::from(write), 0]);
+    match call(driver_ep, &message, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)) {
+        Ok(a) if a.label == answer::OK && a.slots[0] != user::NO_SLOT => Ok(u64::from(a.slots[0])),
+        _ => Err("the new driver instance gave no range"),
     }
 }
 
@@ -533,6 +525,18 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
     // Whether the first instance takes writes: a refusal is sticky for the
     // boot, and no answer counts as a refusal (the latch fails closed).
     st.latch.observe_report(driver_info(driver_ep).map(|words| words[3] & info_flag::WRITES_REFUSED != 0));
+    // A latch set takes the write right from the range itself.
+    if info.write && !st.latch.write_right(info.write) {
+        println!("root: the driver takes no writes, or did not say: read-only for the rest of the boot");
+        let read = derive(st.range, READ, 0).map_err(|_| "could not take the write right from the partition's range")?;
+        let _ = delete(st.range);
+        st.range = read;
+    }
+    // What the shell says is what the range allows: `read-only` only where the
+    // write right is not there.
+    if super::SHELL_SAYS.load(Relaxed) != 0 && !st.latch.write_right(info.write) {
+        super::SHELL_SAYS.fetch_or(user::link::shell::READ_ONLY, Relaxed);
+    }
     let driver_domain = st.driver.as_ref().map(|d| d.domain).ok_or("no driver")?;
     user::domain_notify(driver_domain, events, ev::DRIVER_ENDED).map_err(|_| "could not ask to be told of the driver's end")?;
     // Both drivers' pair: `files` depends on the driver, which is service 0.
@@ -882,7 +886,7 @@ fn driver_died(
                 }
                 // A range from the new instance: the old one went with the old budget.
                 let _ = delete(st.range);
-                match fresh_range(st.range_sender, st.extent, st.latch.is_set()) {
+                match fresh_range(st.range_sender, st.extent, st.latch.write_right(st.extent.write)) {
                     Ok(range) => st.range = range,
                     Err(why) => {
                         println!("root: {why}");

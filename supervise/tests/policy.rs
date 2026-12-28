@@ -428,6 +428,25 @@ fn the_storage_pair_starts_at_its_own_instances_and_a_driver_death_cascades() {
 }
 
 #[test]
+fn the_write_right_goes_with_the_latch_whatever_set_it() {
+    use nacre_supervise::Latch;
+    // Answered, takes writes: the right the first range had is kept, and none
+    // is made where there was none.
+    let mut latch = Latch::new();
+    latch.observe_report(Some(false));
+    assert!(latch.write_right(true));
+    assert!(!latch.write_right(false));
+    // No answer, or a refusal: no later range has it, whatever answers later.
+    for report in [None, Some(true)] {
+        let mut latch = Latch::new();
+        latch.observe_report(report);
+        assert!(!latch.write_right(true), "{report:?}");
+        latch.observe_report(Some(false));
+        assert!(!latch.write_right(true), "{report:?}");
+    }
+}
+
+#[test]
 fn a_missing_report_sets_the_latch_and_unreleased_badges_are_retried() {
     use nacre_supervise::{Latch, Pending};
     let mut latch = Latch::new();
