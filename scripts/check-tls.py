@@ -69,7 +69,8 @@ def probe(program, manifest_dir, source, target, crate, problems):
     if not names:
         problems.append("no function named with_test_* found in tls/nacre-tls/src: the probe has nothing to call (renamed?)")
         return
-    check = ["cargo", "check", "--locked", "-p", program, "--target", target, "--message-format", "short"]
+    check = ["cargo", "check", "--locked", "-p", program, "--target", target, "--message-format", "short",
+             "--color", "never"]  # GitHub sets CARGO_TERM_COLOR=always, and colour codes would hide the errors looked for
     base = subprocess.run(check, cwd=manifest_dir, capture_output=True, text=True)
     if base.returncode != 0:
         problems.append(f"cargo check of {program} failed before the probe: " + (base.stdout + base.stderr).strip()[-400:])
