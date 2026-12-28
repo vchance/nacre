@@ -17,8 +17,6 @@ pub mod mem;
 mod pool;
 mod ring;
 
-#[cfg(all(test, loom))]
-mod loom_tests;
 #[cfg(test)]
 mod tests;
 

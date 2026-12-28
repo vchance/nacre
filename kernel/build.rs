@@ -222,6 +222,76 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
 /// The one marker text of the test image of `tls`, which no other kernel may hold, and the test authority's certificate.
 const TLS_TEST_MARKER: &str = "NACRE-TLS-TEST-IMAGE";
 
+/// The environment the `tls` build gets: these and nothing else. What compiles the program's cryptography must not depend on
+/// the caller (a `CARGO_TARGET_*_RUSTFLAGS`, a `CARGO_PROFILE_*`, a `RUSTC_WRAPPER` could put vector code or another compiler in it, and
+/// the result would stay in the kernels built after): so the list is of what finds the tools, and not of what is taken away.
+const TLS_ENV: [&str; 5] = ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR"];
+
+/// The cargo configuration files that apply in `tls/` and what in them changes what is compiled, or with what. The
+/// repository's own (`tls/.cargo/config.toml`, checked by `scripts/third-party.py verify`, and the `.cargo/config.toml` of a checkout) are the
+/// revision's; any other, above the repository or in `CARGO_HOME`, may not set flags, a linker, a compiler, a wrapper, `env`, `profile`, `patch`, `source`, `paths` or `include`.
+fn check_cargo_config(tls: &std::path::Path) {
+    let mut folders: Vec<PathBuf> = tls.ancestors().map(|a| a.join(".cargo")).collect();
+    if let Some(home) = env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo"))) {
+        folders.push(home);
+    }
+    for folder in folders {
+        for name in ["config.toml", "config"] {
+            let path = folder.join(name);
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            println!("cargo:rerun-if-changed={}", path.display());
+            // The repository's own (this checkout's, and the main checkout's that a worktree sits in) are its revisions' business.
+            if folder.parent().is_some_and(|p| p.join(".git").exists() || p == tls) {
+                continue;
+            }
+            let config: toml_lite::Config = toml_lite::read(&text);
+            assert!(
+                config.bad.is_empty(),
+                "the cargo configuration {} sets {}, which changes what the `tls` program is built with: take it out, or build where it does not apply",
+                path.display(),
+                config.bad.join(", ")
+            );
+        }
+    }
+}
+
+/// Just enough of TOML to find the tables and keys a configuration file must not have (no parser is a build dependency).
+mod toml_lite {
+    pub struct Config {
+        pub bad: Vec<String>,
+    }
+
+    pub fn read(text: &str) -> Config {
+        let mut bad = Vec::new();
+        let mut table = String::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(name) = line.strip_prefix('[') {
+                table = name.trim_start_matches('[').split(']').next().unwrap_or("").trim().to_string();
+                let top = table.split('.').next().unwrap_or("");
+                // Of the profiles only the release one is the program's.
+                let release = top == "profile" && (table == "profile" || table.split('.').nth(1) == Some("release"));
+                if release || ["env", "patch", "source", "paths", "include", "unstable", "replace"].contains(&top) {
+                    bad.push(format!("[{table}]"));
+                }
+                continue;
+            }
+            let key = line.split('=').next().unwrap_or("").trim();
+            let top = table.split('.').next().unwrap_or("");
+            let bad_key = match top {
+                "" => ["include", "paths", "patch", "source", "env"].contains(&key.split('.').next().unwrap_or("")),
+                "build" => ["rustflags", "rustc", "rustc-wrapper", "rustc-workspace-wrapper", "target", "target-dir", "rustdocflags"].contains(&key),
+                "target" => ["rustflags", "linker", "rustc", "rustc-wrapper"].contains(&key),
+                _ => false,
+            };
+            if bad_key {
+                bad.push(format!("{}{}{key}", table, if table.is_empty() { "" } else { "." }));
+            }
+        }
+        Config { bad }
+    }
+}
+
 /// Builds the `tls` program (docs/design-tls.md 4, 11) with the compiler `tls/rust-toolchain.toml` names and from the
 /// vendored crates, offline: the TLS client's cryptography is not built with whichever compiler built the kernel. Puts it in
 /// `out` as `tls`, and fails unless the kernel's features and the program agree about the test authority: the test image's
@@ -234,38 +304,52 @@ fn build_tls(target: &str, root: &std::path::Path, out: &std::path::Path) {
         .find_map(|l| l.trim().strip_prefix("channel").and_then(|r| r.split('"').nth(1)))
         .expect("tls/rust-toolchain.toml names no channel")
         .to_string();
-    // What the outer cargo set for this build script must not reach the pinned one: it would select the outer compiler.
+    let install = format!(
+        "the `tls` program is built with rustc {channel} (tls/rust-toolchain.toml), which this machine does not have; install it with\n    \
+         rustup toolchain install {channel} --profile minimal --component clippy --target x86_64-unknown-none --target aarch64-unknown-none --target aarch64-unknown-none-softfloat"
+    );
+    // The environment: the list above and nothing else, and no download of a compiler in the middle of a build (rustup's
+    // auto-install off, so that a machine without the compiler gets the message above and not a wait).
+    for name in TLS_ENV {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    check_cargo_config(&tls);
     let cargo = || {
         let mut c = Command::new("cargo");
-        c.current_dir(&tls);
-        for name in [
-            "RUSTUP_TOOLCHAIN", "CARGO", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC", "RUSTFLAGS",
-            "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "CARGO_MAKEFLAGS", "CARGO_PRIMARY_PACKAGE",
-            "CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", "CARGO_PKG_VERSION", "CARGO_CFG_TARGET_ARCH", "TARGET", "HOST", "PROFILE", "OPT_LEVEL",
-        ] {
-            c.env_remove(name);
+        c.current_dir(&tls).env_clear().env("RUSTUP_AUTO_INSTALL", "0");
+        for name in TLS_ENV {
+            if let Some(value) = env::var_os(name) {
+                c.env(name, value);
+            }
         }
         c
     };
-    let install = format!(
-        "the `tls` program is built with rustc {channel} (tls/rust-toolchain.toml), which this machine does not have; install it with\n    \
-         rustup toolchain install {channel} --profile minimal --component clippy --target x86_64-unknown-none --target aarch64-unknown-none"
-    );
-    let version = cargo().arg("--version").output();
-    let said = version.as_ref().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
-    assert!(said.as_deref().is_some_and(|v| v.contains(&format!("cargo {channel}"))), "{install}\n(cargo said: {said:?})");
+    // Exactly the compiler of the file: `1.97.1 (` and not `1.97.10`, for cargo and for rustc, as rustup picks them in `tls/`.
+    for tool in ["cargo", "rustc"] {
+        let said = Command::new(tool)
+            .arg("--version")
+            .current_dir(&tls)
+            .env_clear()
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .envs(TLS_ENV.iter().filter_map(|n| env::var_os(n).map(|v| (*n, v))))
+            .output();
+        let said = said.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+        assert!(said.as_deref().is_some_and(|v| v.starts_with(&format!("{tool} {channel} ("))), "{install}\n({tool} said: {said:?})");
+    }
     let test_image = cfg!(feature = "full-tls-test");
     // One folder for each, so that the test image and the other never take turns in one.
     let dir = if test_image { "tls-program-test" } else { "tls-program" };
     let mut command = cargo();
+    // `cargo rustc`: the linker script of the system's programs goes to the one program's link, and nothing else changes.
     command
-        .args(["build", "--release", "--locked", "--offline", "--package", "nacre-tls-program", "--target", target, "--target-dir"])
+        .args(["rustc", "--release", "--locked", "--offline", "--package", "nacre-tls-program", "--bin", "tls", "--target", target, "--target-dir"])
         .arg(root.join("target").join(dir));
     if test_image {
         command.args(["--features", "test-image"]);
     }
+    command.arg("--").arg(format!("-Clink-arg=-T{}", root.join("user").join("user.ld").display()));
     let status = command.status().expect("could not run cargo for the tls program");
-    assert!(status.success(), "building the tls program failed (the compiler is {channel}; targets: {target}): {install}");
+    assert!(status.success(), "building the tls program failed (rustc {channel}, target {target}; what cargo said is above; a missing target is installed with `rustup target add {target} --toolchain {channel}`)");
     let built = root.join("target").join(dir).join(target).join("release").join("tls");
     check_loads(&built, if target.starts_with("aarch64") { "aarch64" } else { "x86_64" });
     let bytes = std::fs::read(&built).expect("missing tls program");
@@ -281,11 +365,13 @@ fn build_tls(target: &str, root: &std::path::Path, out: &std::path::Path) {
         if test_image { "is" } else { "is not" }
     );
     std::fs::copy(&built, out.join("tls")).expect("could not copy the tls program");
-    // What the program is made of.
-    for name in ["tls", "tlswire", "net", "user", "abi", "ring", "loader"] {
-        println!("cargo:rerun-if-changed={}", root.join(name).join(if name == "tls" { "program" } else { "" }).display());
+    // What the program is made of: `tls/` and the repository's crates it names by path (`tls/Cargo.toml`).
+    for name in ["rt", "abi", "loader", "net", "ring", "sha256", "tlswire"] {
+        println!("cargo:rerun-if-changed={}", root.join(name).display());
     }
-    for part in ["nacre-tls", "nacre-tls-provider", "stubs", "vectors", ".cargo", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
+    println!("cargo:rerun-if-changed={}", root.join("user").join("user.ld").display());
+    println!("cargo:rerun-if-changed={}", tls.join("program").display());
+    for part in ["nacre-tls", "nacre-tls-provider", "vectors", ".cargo", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
         println!("cargo:rerun-if-changed={}", tls.join(part).display());
     }
     println!("cargo:rerun-if-changed={}", root.join("third_party").display());

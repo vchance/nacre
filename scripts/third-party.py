@@ -119,17 +119,48 @@ def read_lock():
 TOOLCHAIN_OVERRIDE = None  # --toolchain NAME: a local build with another rustup toolchain of the same compiler
 
 
+# What finds the tools; nothing else of the caller's environment reaches a build of tls/ (a `CARGO_TARGET_*_RUSTFLAGS`, a
+# `CARGO_PROFILE_*`, a `RUSTC_WRAPPER`, ... would change the code, and a list of what to take away is never complete).
+KEEP_ENV = ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR")
+
+
 def clean_env():
-    """The environment of a build of tls/: nothing from outside decides the flags, the target or
-    the compiler. RUSTUP_TOOLCHAIN is dropped so that tls/rust-toolchain.toml, which cargo finds
-    from the folder it runs in, picks the compiler; `check_compiler` then looks at what it picked."""
-    env = dict(os.environ)
-    for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN",
-              "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC", "CARGO_BUILD_RUSTFLAGS"):
-        env.pop(k, None)
+    """The environment of a build of tls/: the names of KEEP_ENV and nothing from outside decides the flags, the target or
+    the compiler, and rustup does not fetch one in the middle of a build. RUSTUP_TOOLCHAIN is not kept, so that
+    tls/rust-toolchain.toml, which cargo finds from the folder it runs in, picks the compiler; `check_compiler` then looks at what it picked."""
+    env = {k: v for k, v in os.environ.items() if k in KEEP_ENV}
+    env["RUSTUP_AUTO_INSTALL"] = "0"
     if TOOLCHAIN_OVERRIDE:
         env["RUSTUP_TOOLCHAIN"] = TOOLCHAIN_OVERRIDE
     return env
+
+
+def outside_config_problems():
+    """The cargo configuration files that apply in tls/ and are not the repository's (above it, or in CARGO_HOME) may not set
+    flags, a compiler, a wrapper, a linker, `env`, the release profile, `patch`, `source`, `paths` or `include`."""
+    problems = []
+    folders = [p / ".cargo" for p in TLS.resolve().parents]
+    folders.append(Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo"))
+    for folder in folders:
+        if (folder.parent / ".git").exists():
+            continue  # a checkout of this repository: its revision's own
+        for name in ("config.toml", "config"):
+            path = folder / name
+            if not path.is_file():
+                continue
+            try:
+                config = tomllib.loads(path.read_text())
+            except (OSError, tomllib.TOMLDecodeError) as why:
+                problems.append(f"{path}: cannot be read: {why}")
+                continue
+            build = config.get("build", {})
+            found = [f"build.{k}" for k in ("rustflags", "rustc", "rustc-wrapper", "rustc-workspace-wrapper", "target", "target-dir", "rustdocflags") if k in build]
+            found += [f"target.{t}.{k}" for t, tab in config.get("target", {}).items() for k in ("rustflags", "linker", "rustc", "rustc-wrapper") if k in tab]
+            found += [k for k in ("env", "patch", "source", "paths", "include", "unstable", "replace") if k in config]
+            found += ["profile.release"] if "release" in config.get("profile", {}) else []
+            if found:
+                problems.append(f"{path} sets {', '.join(found)}, which changes what a build of tls/ is made with")
+    return problems
 
 
 def pinned_compiler():
@@ -147,7 +178,7 @@ def check_compiler(env):
     for folder, name in ((TLS, "tls/"), (TLS.parent / "tls-host", "tls-host/")):
         r = subprocess.run(["rustc", "-V"], cwd=folder, env=env, capture_output=True, text=True)
         got = r.stdout.strip()
-        if r.returncode != 0 or not got.startswith(f"rustc {want} "):
+        if r.returncode != 0 or not got.startswith(f"rustc {want} ("):
             sys.exit(f"the compiler of a build of {name} is {got or r.stderr.strip()!r}; tls/rust-toolchain.toml says {want}")
     return got
 
@@ -288,31 +319,6 @@ def layout_problems():
     return problems
 
 
-# The one patch of tls/Cargo.toml: `ring` and `nacre-klog` (ours, through `user`) name `loom` for `cfg(loom)`, which no build of tls/ sets;
-# cargo must find a crate of that name to write the lock file offline, and finds an empty one of ours that fails if it is ever compiled.
-LOOM_PATCH = {"crates-io": {"loom": {"path": "stubs/loom"}}}
-
-
-def loom_stub_ok():
-    d = TLS / "stubs" / "loom"
-    try:
-        manifest = tomllib.loads((d / "Cargo.toml").read_text())
-        lib = (d / "src" / "lib.rs").read_text()
-    except OSError:
-        return False
-    code = "\n".join(l for l in lib.splitlines() if not l.lstrip().startswith("//"))
-    return (set(manifest) == {"package"} and "build" not in manifest["package"] and "compile_error!" in code
-            and sorted(p.name for p in d.rglob("*") if p.is_file()) == ["Cargo.toml", "lib.rs"])
-
-
-def program_build_script_ok(path):
-    """The program's build script only names the linker script of the system's programs: it prints `cargo:` lines
-    and runs, reads and writes nothing else."""
-    text = "\n".join(l for l in path.read_text().splitlines() if not l.lstrip().startswith("//"))
-    return not re.search(r"Command|process|std::fs|std::net|std::env|env::|include|write|read|unsafe|extern|mod ", text.replace("canonicalize", "")) \
-        and set(re.findall(r'println!\("cargo:([a-z-]+)', text)) <= {"rustc-link-arg-bins", "rerun-if-changed"}
-
-
 def workspace_problems():
     """What the tls/ workspace may be: nothing but crates.io crates pinned with `=`, in one place
     (the root's [workspace.dependencies]), no build script, no patch, no dev-dependencies (the host
@@ -326,8 +332,8 @@ def workspace_problems():
         problems.append("tls-host/rust-toolchain.toml is missing or has no channel")
     root = tomllib.loads((TLS / "Cargo.toml").read_text())
     for key in ("patch", "replace", "dependencies", "build-dependencies", "dev-dependencies", "target"):
-        if key in root and not (key == "patch" and root[key] == LOOM_PATCH and loom_stub_ok()):
-            problems.append(f"tls/Cargo.toml has [{key}]" + (" (the one allowed is the stub of `loom`: `[patch.crates-io] loom = { path = \"stubs/loom\" }`)" if key == "patch" else ""))
+        if key in root:
+            problems.append(f"tls/Cargo.toml has [{key}]")
     for name, spec in root.get("workspace", {}).get("dependencies", {}).items():
         spec = {"version": spec} if isinstance(spec, str) else spec
         if "path" in spec:
@@ -348,13 +354,70 @@ def workspace_problems():
             if key in mt:
                 problems.append(f"tls/{m}/Cargo.toml has [{key}]")
         if "build" in mt.get("package", {}) or (d / "build.rs").exists():
-            if not (m == "program" and program_build_script_ok(d / "build.rs")):
-                problems.append(f"tls/{m}: a build script")
+            problems.append(f"tls/{m}: a build script")
         for name, spec in mt.get("dependencies", {}).items():
             if not (isinstance(spec, dict) and spec.get("workspace") is True):
                 problems.append(f"tls/{m}/Cargo.toml: {name} is not `workspace = true` (versions are pinned in tls/Cargo.toml)")
             elif {"path", "git", "registry", "version"} & set(spec):
                 problems.append(f"tls/{m}/Cargo.toml: {name} says more than `workspace = true`")
+    return problems + path_crate_problems()
+
+
+def path_crate_problems():
+    """The repository's own crates that the `tls` program is made with (`path` dependencies of `tls/Cargo.toml`, and theirs): only
+    crates of that kind, so that no driver, no `loom`, no `ring` of the other kind comes in by them; and in each, no build script, no
+    patch, no build-dependency, no `[target]` table, no feature that names another crate, and `publish = false` (cargo-deny wants it of a
+    crate that names another by path)."""
+    problems = []
+    lock = tomllib.loads(LOCK.read_text())
+    own = {p["name"] for p in lock["package"] if "source" not in p}
+    seen, todo = set(), []
+    for name, spec in tomllib.loads((TLS / "Cargo.toml").read_text()).get("workspace", {}).get("dependencies", {}).items():
+        if isinstance(spec, dict) and "path" in spec:
+            todo.append((TLS / spec["path"]).resolve())
+    while todo:
+        d = todo.pop()
+        if d in seen:
+            continue
+        seen.add(d)
+        rel = d.relative_to(ROOT.resolve()) if d.is_relative_to(ROOT.resolve()) else d
+        try:
+            m = tomllib.loads((d / "Cargo.toml").read_text())
+        except OSError:
+            problems.append(f"{rel}: no Cargo.toml")
+            continue
+        if d.is_relative_to(TLS.resolve()):
+            continue  # a member of tls/: workspace_problems looked at it
+        # (Its dev-dependencies are the host tests' own: cargo does not resolve those of a crate that is not a member.)
+        for key in ("build-dependencies", "patch", "replace", "target"):
+            if key in m:
+                problems.append(f"{rel}/Cargo.toml has [{key}]")
+        if "build" in m.get("package", {}) or (d / "build.rs").exists():
+            problems.append(f"{rel}: a build script")
+        if m.get("package", {}).get("publish") is not False:
+            problems.append(f"{rel}/Cargo.toml: no `publish = false` (cargo-deny's rule for a crate that names another by path)")
+        if not m.get("package", {}).get("license"):
+            problems.append(f"{rel}/Cargo.toml: no license")
+        for name, spec in m.get("dependencies", {}).items():
+            if isinstance(spec, dict) and "path" in spec:
+                todo.append((d / spec["path"]).resolve())
+            else:
+                problems.append(f"{rel}/Cargo.toml: {name} is not a path dependency (the crates the `tls` program is made with take no outside crate by this way)")
+        for feature, items in m.get("features", {}).items():
+            for item in items:
+                if "/" in item and item.split("/")[0].removeprefix("dep:") not in {n for n in m.get("dependencies", {})}:
+                    problems.append(f"{rel}/Cargo.toml: feature {feature} names {item}")
+    names = set()
+    for member in tomllib.loads((TLS / "Cargo.toml").read_text()).get("workspace", {}).get("members", []):
+        names.add(tomllib.loads((TLS / member / "Cargo.toml").read_text())["package"]["name"])
+    for d in seen:
+        try:
+            names.add(tomllib.loads((d / "Cargo.toml").read_text())["package"]["name"])
+        except (OSError, KeyError):
+            pass
+    extra = own - names
+    if extra:
+        problems.append(f"tls/Cargo.lock has crates of ours that no path dependency of tls/Cargo.toml leads to: {sorted(extra)}")
     return problems
 
 
@@ -791,7 +854,7 @@ def build_check(scan_elf, softfloat):
         for h in hits[:20]:
             print("  ", *h)
         sys.exit(1 if hits else 0)
-    problems = config_problems() + local_checksum_problems()
+    problems = config_problems() + local_checksum_problems() + outside_config_problems()
     if problems:
         print("\n".join("PROBLEM: " + p for p in problems))
         sys.exit(1)

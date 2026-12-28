@@ -8,8 +8,8 @@ x86-shell = "run -p kernel --features shell --target x86_64-unknown-uefi"
 # The shell with a disk, a network and USB (docs/design-one-kernel.md), x86-64
 # only: DISK=<file> NET=1 cargo x86-full
 x86-full = "run -p kernel --features full --target x86_64-unknown-uefi"
-host-test = "test -p nacre-core -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-supervise -p nacre-usb -p nacre-xhci -p nacre-usbstor -p nacre-usbnic -p nacre-report -p nacre-stick -p nacre-klog -p nacre-tlswire"
-ring-test = "test -p ring"
+host-test = "test -p nacre-core -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-igb -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net -p nacre-supervise -p nacre-usb -p nacre-xhci -p nacre-usbstor -p nacre-usbnic -p nacre-report -p nacre-stick -p nacre-klog -p nacre-tlswire -p nacre-sha256"
+ring-test = "test -p nacre-ring"
 
 [target.aarch64-unknown-none-softfloat]
 runner = "scripts/run-aarch64.sh"

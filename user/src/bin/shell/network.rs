@@ -251,6 +251,9 @@ fn find(session: &mut Session, host: &str) -> Result<Ipv4Addr, Ended> {
     if let Some(address) = http::address(host) {
         return Ok(address);
     }
+    if !http::is_name(host) {
+        return Err(Failure::Said("that is not a name or an address").into());
+    }
     let found = session.resolve(BADGE, host)?;
     found.addresses().first().copied().ok_or(Ended::Net(Error::Refused(Status::NoName)))
 }
@@ -282,6 +285,7 @@ fn parse(url: &str) -> Result<Url<'_>, Failure> {
         Failure::Said(match error {
             UrlError::Malformed => "not a URL this understands; http://host/path",
             UrlError::TooLong => "too long a URL",
+            UrlError::Host => "that is not a name or an address",
         })
     })
 }
@@ -566,6 +570,7 @@ enum Served {
 fn serve<'a>(helper: &Helper<'_>, wire: u64, answer: u64, response: &mut Response, path: &'a str, files: u64, interrupt: u64, incoming: &mut Option<Incoming<'a>>) -> Result<Served, Ended> {
     let give_up = clock().saturating_add(FETCH_NS);
     let stop = |code: Answer| reply(answer, &user::Message::new(code as u32, [0; 4]));
+    let mut delivered = 0u64;
     loop {
         if wait_until(interrupt, 0, 0).is_ok() {
             return Err(Failure::Said("interrupted").into());
@@ -590,6 +595,7 @@ fn serve<'a>(helper: &Helper<'_>, wire: u64, answer: u64, response: &mut Respons
         };
         match message {
             Message::Data { len } => {
+                delivered += len as u64;
                 let mut taken = 0;
                 let mut piece = [0u8; 2048];
                 let mut result = Ok(false);
@@ -618,8 +624,12 @@ fn serve<'a>(helper: &Helper<'_>, wire: u64, answer: u64, response: &mut Respons
                 }
                 const _: () = assert!(DATA_AT + DATA_MOST <= TLS_POOL_PAGES * 4096);
             }
-            Message::Done { .. } => {
+            Message::Done { bytes } => {
                 let _ = stop(Answer::More);
+                // What it says it gave is what it gave, byte for byte.
+                if bytes != delivered {
+                    return Err(Failure::Said("the TLS helper said something that makes no sense; nothing was saved").into());
+                }
                 return end_of(response).map(|()| Served::Whole);
             }
             Message::End(refused) => {

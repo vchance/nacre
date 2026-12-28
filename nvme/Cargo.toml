@@ -15,4 +15,5 @@ write = []
 bench = false
 
 [dependencies]
+nacre-sha256 = { path = "../sha256" }
 nacre-blk = { path = "../blk" }

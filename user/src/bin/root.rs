@@ -467,7 +467,7 @@ fn serial(boot: &Boot) -> Result<(), &'static str> {
 /// Takes the boot seed (docs/entropy-and-time.md): 32 bytes from the kernel's
 /// generator and their quality, in a page of this program's alone, which it
 /// then gives up. The addresses of the programs it starts come from a hash of
-/// them (`user/src/aslr.rs`).
+/// them (`rt/src/aslr.rs`).
 fn boot_seed() -> Result<(), &'static str> {
     // At the default base: there is nothing random yet, and the page is given
     // up before the base is drawn.
@@ -1297,7 +1297,11 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     let tls = if network.is_some() && !boot.image("tls").is_empty() {
         match (derive(ENTROPY_SLOT as u64, READ, 0), derive(CLOCK_SLOT as u64, READ, 0)) {
             (Ok(entropy), Ok(wall)) => Some((entropy, wall)),
-            _ => {
+            (first, second) => {
+                // One copy that was made is not kept for nothing: its slot is freed.
+                for copy in [first, second].into_iter().flatten() {
+                    let _ = delete(copy);
+                }
                 println!("root: no https: could not derive the generator and the clock");
                 None
             }

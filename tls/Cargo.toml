@@ -39,8 +39,9 @@ x25519-dalek = { version = "=3.0.0", default-features = false, features = ["stat
 
 nacre-tls = { path = "nacre-tls" }
 # The repository's own crates the `tls` program is made with (docs/design-tls.md 4): the system call
-# library and the channel to the shell. Neither has an outside dependency.
-user = { path = "../user" }
+# and network library (`rt/`: entry point, calls, heap, printing, the network client; no driver, no outside
+# dependency) and the channel to the shell.
+nacre-rt = { path = "../rt" }
 nacre-tlswire = { path = "../tlswire" }
 nacre-net = { path = "../net" }
 nacre-tls-provider = { path = "nacre-tls-provider" }
@@ -56,9 +57,3 @@ overflow-checks = true
 
 [profile.dev]
 panic = "abort"
-
-# `ring` and `nacre-klog`, which the `tls` program reaches through `user`, name `loom` for builds with `--cfg loom`
-# (their loom tests, on the host, in the main workspace). Cargo writes the lock file for every cfg, so it must find
-# a crate of that name; this one is empty and fails to compile if anything ever asks for it.
-[patch.crates-io]
-loom = { path = "stubs/loom" }

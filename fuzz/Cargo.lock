@@ -564,6 +564,7 @@ dependencies = [
  "nacre-fs",
  "nacre-igb",
  "nacre-net",
+ "nacre-ring",
  "nacre-tls",
  "nacre-tls-provider",
  "nacre-usb",
@@ -572,7 +573,6 @@ dependencies = [
  "nacre-virtio",
  "nacre-xhci",
  "pci",
- "ring 0.1.0",
  "rustls",
 ]
 
@@ -589,6 +589,10 @@ dependencies = [
 
 [[package]]
 name = "nacre-net"
+version = "0.1.0"
+
+[[package]]
+name = "nacre-ring"
 version = "0.1.0"
 
 [[package]]
@@ -847,13 +851,6 @@ dependencies = [
 
 [[package]]
 name = "ring"
-version = "0.1.0"
-dependencies = [
- "loom",
-]
-
-[[package]]
-name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
@@ -925,7 +922,7 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
- "ring 0.17.14",
+ "ring",
  "rustls-pki-types",
  "untrusted",
 ]

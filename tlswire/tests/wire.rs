@@ -32,7 +32,7 @@ fn a_job_is_read_back_and_nothing_else_is_taken() {
 #[test]
 fn messages_pack_and_unpack_and_a_bad_number_is_nothing() {
     for message in [
-        Message::Data { len: 0 },
+        Message::Data { len: 1 },
         Message::Data { len: DATA_MOST },
         Message::Done { bytes: 5 },
         Message::End(Refused { code: Code::Expired, a: 9, b: 2, c: 0 }),
@@ -41,6 +41,8 @@ fn messages_pack_and_unpack_and_a_bad_number_is_nothing() {
         let (label, words) = message.pack();
         assert_eq!(Message::unpack(label, words), Some(message));
     }
+    // A call that brings nothing is not a message: the helper that makes one is refused.
+    assert_eq!(Message::unpack(label::DATA, [0, 0, 0, 0]), None);
     assert_eq!(Message::unpack(label::DATA, [DATA_MOST as u64 + 1, 0, 0, 0]), None);
     assert_eq!(Message::unpack(label::DATA, [u64::MAX, 0, 0, 0]), None);
     assert_eq!(Message::unpack(label::END, [999, 0, 0, 0]), None);

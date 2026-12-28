@@ -1,5 +1,5 @@
 [workspace]
-members = ["kernel", "user", "core", "ring", "abi", "loader", "console", "fdt", "font", "pci", "iommu", "fs", "files", "virtio", "blk", "nvme", "gpt", "store", "fat", "net", "supervise", "igb", "usb", "xhci", "usbstor", "usbnic", "report", "stick", "klog", "tlswire"]
+members = ["kernel", "user", "core", "ring", "rt", "sha256", "ringloom", "abi", "loader", "console", "fdt", "font", "pci", "iommu", "fs", "files", "virtio", "blk", "nvme", "gpt", "store", "fat", "net", "supervise", "igb", "usb", "xhci", "usbstor", "usbnic", "report", "stick", "klog", "tlswire"]
 default-members = ["kernel"]
 resolver = "3"
 

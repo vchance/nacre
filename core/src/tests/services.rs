@@ -498,7 +498,7 @@ proptest! {
 
 /// The loop of `user::entropy::fill` and `fill_weak`, as the library builds
 /// it: the file has no dependency but `abi`.
-#[path = "../../../user/src/entropy/fill.rs"]
+#[path = "../../../rt/src/entropy/fill.rs"]
 mod fill;
 
 #[test]

@@ -28,7 +28,7 @@
 //! * the address was never the mapping's: a bug of this program.
 //!
 //! The rule, which the two programs that use this module follow
-//! (`user/src/recover.rs`, `user/src/bin/consumer.rs`):
+//! (`rt/src/recover.rs`, `user/src/bin/consumer.rs`):
 //!
 //! 1. Check the address with `Lost::within`, against the mapping the copy
 //!    was for. Outside it, the program is wrong: end, as a fault would have.

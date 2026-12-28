@@ -2544,7 +2544,7 @@ def tls_machine(variant):
                "each leaving the file as it was; `run tls` checks the known answers",
         "noseed": "no CPU model: no seed, so the network service does not start (and with it no `https`); `run tls` still checks the known answers",
         "noclock": "a clock before the list of authorities: `https` is refused and says to set it",
-        "crash": "`tls` faults in the middle of an answer: the shell says so, the file is removed, the next fetch works",
+        "crash": "`tls` faults in the middle of an answer fetched over a file: the shell says the helper ended and nothing was saved, the file stays as it was (checked on the host), `crashed` is not listed, the next fetch works",
     }
     return dict(machine, name=names[variant], command=command, runner=run_tls, kernel="fulltls", tls=variant, note=notes[variant])
 
@@ -2576,7 +2576,7 @@ def run_tls(machine, name, log, timeout):
     expect_file = (("big", tls_pattern(big)),)
     try:
         if variant == "tls":
-            good, small = serve("good", body=big), serve("good", "normal", 1000)
+            good, small, small2 = serve("good", body=big), serve("good", "normal", 1000), serve("good", "normal", 1000)
             expired, early = serve("expired"), serve("notyet")
             wrong, stranger = serve("name"), serve("stranger")
             cut, moved = serve("good", "truncate", 30000), serve("good", "redirect")
@@ -2598,6 +2598,12 @@ def run_tls(machine, name, log, timeout):
             ):
                 # Over a file that is there, which stays as it is.
                 script += [([], f"fetch {what}/x big\r"), ([wanted, "> "], None)]
+            # Ctrl-C in the middle of an answer that comes a byte at a time: the file stays as it was, and the next fetch works.
+            slow = serve("good", "trickle")
+            script += [
+                ([], f"fetch {slow}/x big\r"), (["\n"], None), ([], ("wait", lambda: time.sleep(4) or True)), ([], "\x03"),
+                (["interrupted", "> "], f"fetch {small2}/small small\r"), (["fetched 1000 bytes", "> "], None),
+            ]
             script += [([], "run tls\r"), ([known, "all as published", "> "], "files\r"), (["  big  1500001 bytes", "  small  1000 bytes", "> "], None)]
         elif variant == "noseed":
             script = start + [([], "fetch https://10.0.2.2:1/ x\r"), (["the network is gone", "> "], "run tls\r"),
@@ -2605,16 +2611,18 @@ def run_tls(machine, name, log, timeout):
         elif variant == "noclock":
             early = serve("good")
             script = start + wait_address + [([], f"fetch {early}/x x\r"),
-                                             (["the clock is earlier than this system's list of authorities", "set it", "> "], None)]
+                                             (["the clock is earlier than this system's list of authorities", "set it", "> "], "files\r"),
+                                             (["> "], None)]
         else:
             crash, good = serve("good", body=2_000_000), serve("good", body=70_000)
-            script = start + wait_address + [
-                ([], f"fetch {good}/before before\r"), (["fetched 70000 bytes", "> "], f"fetch {crash}/crash.test crashed\r"),
-                (["tls: crashing on purpose"], None), (["> "], "files\r"), (["  before  70000 bytes", "> "], None),
-            ]
-            # One more server for the fetch after the crash (a second connection to `crash`'s would be its own).
             after = serve("good", body=4000)
-            script += [([], f"fetch {after}/after after\r"), (["fetched 4000 bytes", "> "], "files\r"), (["  after  4000 bytes", "> "], None)]
+            # The answer that is cut is fetched over a file that is there: it must stay as it was, and nothing of the fetch may be left.
+            script = start + wait_address + [
+                ([], f"fetch {good}/before before\r"), (["fetched 70000 bytes", "> "], f"fetch {crash}/crash.test before\r"),
+                (["tls: crashing on purpose"], None), (["the TLS helper ended; nothing was saved", "> "], "files\r"),
+                (["  before  70000 bytes", "> "], f"fetch {after}/after after\r"), (["fetched 4000 bytes", "> "], "files\r"),
+                (["  after  4000 bytes", "  before  70000 bytes", "> "], None),
+            ]
         with open(log, "wb") as out:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
             try:
@@ -2636,11 +2644,14 @@ def run_tls(machine, name, log, timeout):
     if variant == "tls":
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "big", tls_pattern(big))]
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "small", tls_pattern(1000))]
+    elif variant == "noclock":
+        if "  x  " in text:
+            problems.append("a file was made by the fetch that was refused")
     elif variant == "crash":
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "after", tls_pattern(4000))]
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "before", tls_pattern(70000))]
-        if "  crashed  " in text:
-            problems.append("the file of the answer that was cut is there")
+        if "  .incoming" in text:
+            problems.append("what the cut answer had begun is still there")
     problems += check_places(text, *machine["places"][0]) + check_memory(text, machine["ram"]) + host_check(disk)
     if not problems:
         os.remove(disk)

@@ -25,7 +25,8 @@ pub struct Base(u64);
 impl Base {
     pub const DEFAULT: Base = Base(Limits::NACRE.user_base + WINDOWS.0);
 
-    pub(crate) fn new(address: u64) -> Base {
+    #[doc(hidden)]
+    pub fn new(address: u64) -> Base {
         Base(address)
     }
 

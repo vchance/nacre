@@ -53,8 +53,8 @@ compile_error!("usb-save writes to a stick: never a kernel that faults on purpos
 compile_error!("the USB restart test kills and hangs its programs: never in the write build");
 #[cfg(all(feature = "full-crash", any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero")))]
 compile_error!("full-crash is a test kernel: never with nvme-write or nvme-zero");
-#[cfg(all(feature = "full-tls-test", any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero")))]
-compile_error!("full-tls-test trusts a test authority: never with nvme-write or nvme-zero");
+#[cfg(all(feature = "full-tls-test", any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero", feature = "usb-write", feature = "usb-save")))]
+compile_error!("full-tls-test trusts a test authority: never with nvme-write, nvme-zero, usb-write or usb-save (a build that writes a drive or a stick)");
 #[cfg(all(feature = "igb", any(not(target_arch = "x86_64"), not(feature = "net-service"))))]
 compile_error!("igb is x86-64 only, in place of vnet beside the network service: with net-service (or net-dhcp, net-tcp, net-restart-test)");
 #[cfg(all(feature = "igb", any(feature = "scale", feature = "block", feature = "restart-test", feature = "nvme-report", feature = "nvme-zero")))]

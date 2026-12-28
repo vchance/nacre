@@ -70,7 +70,7 @@ core="cargo +nightly miri nextest run -p nacre-core -j $jobs --no-fail-fast"
 modules='test(/^tests::(elf|frames|mm|object|queue|space|sync|tree|world|cores)::/)'
 if [[ $part == all || $part == ring ]]; then
   announce ring
-  cargo +nightly miri test -p ring
+  cargo +nightly miri test -p nacre-ring
 fi
 if [[ $part == all || $part == sb ]]; then
   announce "nacre-core, Stacked Borrows with the race detector"

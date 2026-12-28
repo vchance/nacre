@@ -162,7 +162,7 @@ impl Message {
     pub fn unpack(label: u32, words: [u64; 4]) -> Option<Message> {
         match label {
             label::DATA => {
-                let len = usize::try_from(words[0]).ok().filter(|&len| len <= DATA_MOST)?;
+                let len = usize::try_from(words[0]).ok().filter(|&len| (1..=DATA_MOST).contains(&len))?;
                 Some(Message::Data { len })
             }
             label::END => match Code::of(words[0])? {

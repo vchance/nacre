@@ -30,6 +30,21 @@ pub struct Url<'a> {
 pub enum UrlError {
     Malformed,
     TooLong,
+    /// The host is neither an address nor a name: `1.2.3`, `010.0.2.2` (an address in no form this takes), `a..b`.
+    Host,
+}
+
+/// Whether `text` can be a host name: labels of one to 63 letters, digits, `-` and `_`, no empty one, and a last label that is not
+/// all digits (so a dotted number that is not an address, `1.2.3`, is not taken for a name).
+pub fn is_name(text: &str) -> bool {
+    let mut last = "";
+    for label in text.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        last = label;
+    }
+    !last.is_empty() && !last.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The address `text` is, if it is four decimal numbers.
@@ -76,6 +91,9 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     }
     if !path.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(UrlError::Malformed);
+    }
+    if address(host).is_none() && !is_name(host) {
+        return Err(UrlError::Host);
     }
     Ok(Url { host, port, path, secure })
 }

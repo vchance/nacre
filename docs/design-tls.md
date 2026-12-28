@@ -621,7 +621,7 @@ and the boots. Where it differs from the text above:
   `port..port`, one socket. `tls` holds it, a copy of the generator (READ) and of the clock (READ), its own budget (512 pages),
   the channel and nothing else (no file, no console, no device). The shell has three slots more than before: the
   image of `tls`, and READ copies of the generator and the clock that the root task gives it (`link::shell::TLS_ENTROPY`,
-  `TLS_CLOCK`, flag `WITH_TLS`) only when it has a network. Places beside the shell: 43 now, 31 at the least (33 before).
+  `TLS_CLOCK`, flag `WITH_TLS`) only when it has a network. Places beside the shell: 43 now, as before; the lowest figure over the boot fell from 33 to 31, by two and not three: the low point is not the shell's start but the moment when root makes the two copies (the originals are deleted at once), and the image of `tls` is a slot that root held already, so what it added is the two copies. (That reading is from the code, not from a trace of the slots.)
 - **More refusals.** The codes are the design's 16 and `Closed`, `Connection` (with what the network service said: the
   server refused, no answer, the service did not allow it) and `Usage`; `BadCertificate` carries which fault.
 - **The stack.** The design said 8 pages, then measure. A known-answer run (`run tls`) needed more than 16 pages; the first
@@ -643,9 +643,24 @@ and the boots. Where it differs from the text above:
   program into the kernel. A machine without that toolchain gets a message that says what to install. The marker check:
   the test image's marker text and the test authority's certificate are in the program of `full-tls-test` and in no other kernel
   (`kernel/build.rs`), and `make_stick` in the matrix says the same of every kernel it writes to a stick.
-- **`tls` needs `user`**, which names `loom` for `cfg(loom)`; the `tls` workspace has an empty stub crate for it
-  (`tls/stubs/loom`, a `compile_error!` if it is ever compiled) so that cargo resolves the lock file offline.
-- **The test server** has three modes more (`redirect`, `empty`, `nostatus`); the boots are in `scripts/test-matrix.py`
+- **`tls` takes `nacre-rt`, not `user`.** A first build took all of `user` (drivers, `font`, `loom` by way of `ring` and `nacre-klog`), which put
+  25 crates of ours in `tls/Cargo.lock` and failed cargo-deny. `rt/` (package `nacre-rt`) holds what a program needs to run and nothing of the
+  drivers: the entry point and system calls, the heap, printing, the stack and time and entropy calls, and the network client with its slot
+  layout (`link::net`). `user` re-exports it (`pub use nacre_rt::*`), so no program of the system changed. For this, three
+  things moved: the package `ring` is `nacre-ring` (the library is still `ring`; a package called `ring` is the banned one), its
+  loom models are `ringloom/` (so `ring` names no `loom`), and the SHA-256 that `aslr` needs is `sha256/` (it was in `nacre-nvme`). `tls/Cargo.lock` has
+  six crates of ours more than before (`abi`, `loader`, `nacre-net`, `nacre-ring`, `nacre-rt`, `nacre-tlswire`) and no `loom`, no `font`, no patch.
+  `scripts/third-party.py verify` looks at each of them: no build script, no build-dependency, no outside dependency, `publish = false`.
+- **No build script in `tls/`.** The linker script of the system's programs is given to the one program's link by `cargo rustc ... -- -Clink-arg=-T...`
+  in `kernel/build.rs`.
+- **The build's environment is a list, not a clean-up.** `kernel/build.rs` runs cargo with `PATH`, `HOME`, `CARGO_HOME`, `RUSTUP_HOME` and `TMPDIR` and
+  nothing else of the caller's (and rustup's auto-install off), so that a `CARGO_TARGET_*_RUSTFLAGS`, a `CARGO_PROFILE_*`, a `RUSTC_WRAPPER` or a
+  `RUSTFLAGS` cannot change the cryptography (with them the reviewer's AVX2 build kept 11 000 vector instructions into later builds). It refuses a
+  cargo configuration above the repository or in `CARGO_HOME` that sets flags, a compiler, a wrapper, a linker, `env`, the release
+  profile, `patch`, `source`, `paths` or `include`, and compares `cargo -V` and `rustc -V` with the file's version exactly (`1.97.1 (`, not `1.97.10`).
+  `scripts/third-party.py` has the same list (`KEEP_ENV`) and the same refusal. The kernel build does not scan the program for vector code (it
+  would need a disassembler); `third-party.py build-check` does, in CI.
+- **The test server** has three modes more (`redirect`, `empty`, `nostatus`; the boot `x86-full-shell-tls` serves each); the boots are in `scripts/test-matrix.py`
   (`tls_machine`, `run_tls`): `x86-full-shell-tls`, `-noseed`, `-noclock`, `x86-full-tls-crash` (the test image faults when the request
   is for `/crash.test`, after the first of the answer), and the two known-answer boots.
 - **Not done:** the `tls_wire` fuzz target (the shell's checks are covered by the host tests of `nacre-tlswire` and by the boots); the

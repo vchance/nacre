@@ -20,6 +20,12 @@ fn urls() {
     ] {
         assert_eq!(ok(bad), Err(UrlError::Malformed), "{bad:?}");
     }
+    for bad in ["http://1.2.3/", "http://010.0.2.2/", "http://a..b/", "http://.a/", "http://a./", "https://256.1.1.1/", "http://1.2.3.4.5/"] {
+        assert_eq!(ok(bad), Err(UrlError::Host), "{bad:?}");
+    }
+    for good in ["http://a/", "http://a.b-c_d.example/", "http://1a/", "http://localhost:8080/", "http://10.0.2.2/", "http://a1.2b/"] {
+        assert!(parse_url(good).is_ok(), "{good:?}");
+    }
     assert_eq!(parse_url(&format!("http://{}/", "a".repeat(300))), Err(UrlError::TooLong));
     assert_eq!(parse_url(&format!("http://a/{}", "a".repeat(MAX_PATH))), Err(UrlError::TooLong));
 }
@@ -35,7 +41,10 @@ fn addresses() {
 
 #[test]
 fn the_longest_request_fits() {
-    let url = format!("http://{}:65535/{}", "h".repeat(253), "p".repeat(MAX_PATH - 1));
+    // 253 characters of host, in labels of at most 63.
+    let host = [&"h".repeat(63), &"h".repeat(63), &"h".repeat(63), &"h".repeat(61)].map(String::as_str).join(".");
+    assert_eq!(host.len(), 253);
+    let url = format!("http://{host}:65535/{}", "p".repeat(MAX_PATH - 1));
     let mut out = [0; MAX_REQUEST];
     let n = request(&parse_url(&url).unwrap(), &mut out).unwrap();
     assert!(out[..n].ends_with(b"\r\n\r\n"));

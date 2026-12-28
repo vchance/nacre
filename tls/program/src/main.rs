@@ -33,10 +33,10 @@ use alloc::sync::Arc;
 
 use nacre_tls::{Clock, Config, Io, IoError, Limits, Phase, Refusal, Size};
 use nacre_tlswire::{Answer, Code, DATA_AT, DATA_MOST, JobRead, Message, Refused, fault, largest, slot, timing};
-use user::mapping::Spot;
+use nacre_rt::mapping::Spot;
 use nacre_net::proto::Status;
-use user::net::{Error as NetError, Grant, Session};
-use user::{NEVER, call, clock, println};
+use nacre_rt::net::{Error as NetError, Grant, Session};
+use nacre_rt::{NEVER, call, clock, println};
 
 /// What the shell passes when it starts a fetch (`run tls` passes 0).
 const FETCH: usize = 1;
@@ -46,7 +46,7 @@ const SESSION_PAGES: usize = 16;
 const OPEN_MS: u64 = 10_000;
 const CONNECT_MS: u64 = 15_000;
 /// Where the shell's pool is mapped.
-const POOL: Spot = user::spot!(0xf000_0000, nacre_tlswire::POOL_PAGES * 4096);
+const POOL: Spot = nacre_rt::spot!(0xf000_0000, nacre_tlswire::POOL_PAGES * 4096);
 /// The pages of the first stack the shell gives (it measures what is used; `docs/design-tls.md` T2).
 const STACK_PAGES: u64 = nacre_tlswire::STACK_PAGES;
 
@@ -57,26 +57,26 @@ const TEST_ROOT: &[u8] = include_bytes!("../test-root.der");
 #[cfg(feature = "test-image")]
 static MARKER: &str = "NACRE-TLS-TEST-IMAGE: the only authority this image trusts is the test one";
 
-user::program!(main);
+nacre_rt::program!(main);
 
 /// The wall clock, through the capability the shell gave.
 struct Wall;
 
 impl Clock for Wall {
     fn unix_time(&self) -> Option<u64> {
-        user::time::now(slot::CLOCK).ok().map(|t| t.seconds())
+        nacre_rt::time::now(slot::CLOCK).ok().map(|t| t.seconds())
     }
     fn source(&self) -> &str {
-        match user::time::now(slot::CLOCK) {
+        match nacre_rt::time::now(slot::CLOCK) {
             Ok(t) => nacre_tlswire::source_name(t.source),
             Err(_) => "no clock",
         }
     }
 }
 
-/// Random bytes fit for keys, or none: never weak ones (the weak call of `user` is not used in this program).
+/// Random bytes fit for keys, or none: never weak ones (the weak call of `nacre-rt` is not used in this program).
 fn fill(buf: &mut [u8]) -> bool {
-    user::entropy::fill(slot::ENTROPY, buf).is_ok()
+    nacre_rt::entropy::fill(slot::ENTROPY, buf).is_ok()
 }
 
 /// One TCP connection through the network service.
@@ -168,22 +168,22 @@ fn config() -> Result<Config, Refusal> {
     }
 }
 
-fn say(wire: u64, message: Message) -> Result<user::Message, user::Error> {
+fn say(wire: u64, message: Message) -> Result<nacre_rt::Message, nacre_rt::Error> {
     let (l, words) = message.pack();
-    call(wire, &user::Message::new(l, words), 0, NEVER)
+    call(wire, &nacre_rt::Message::new(l, words), 0, NEVER)
 }
 
 /// Sends the end of the connection, and says how many bytes of stack were used.
 fn end(message: Message) {
     // What this program used, for the measuring of docs/design-tls.md (before the end is told: the shell then takes the budget back).
     #[cfg(feature = "test-image")]
-    println!("tls: stack used {} of {} bytes, heap mapped {} bytes", user::stack::used(STACK_PAGES), STACK_PAGES * 4096, user::heap::mapped());
+    println!("tls: stack used {} of {} bytes, heap mapped {} bytes", nacre_rt::stack::used(STACK_PAGES), STACK_PAGES * 4096, nacre_rt::heap::mapped());
     let _ = say(slot::WIRE, message);
 }
 
 fn fetch() {
     // The pool: the job, then the room for plaintext.
-    if user::map(slot::POOL, POOL.at(nacre_tlswire::POOL_PAGES * 4096)).is_err() {
+    if nacre_rt::map(slot::POOL, POOL.at(nacre_tlswire::POOL_PAGES * 4096)).is_err() {
         end(Message::End(Refused::of(Code::Usage)));
         return;
     }
@@ -238,15 +238,14 @@ fn connect_and_get(job: &JobRead, page: *mut u8) -> Result<u64, Refused> {
         }
         true
     };
-    let outcome = nacre_tls::get(&config, job.name(), &mut io, job.request(), &Limits::DEFAULT, &mut sink);
+    let outcome = nacre_tls::get(&config, job.name(), &mut io, job.request(), &LIMITS, &mut sink);
     let _ = io.session.close_socket(socket);
     outcome.map(|o| o.bytes).map_err(|r| refused(&r))
 }
 
-/// The address the grant is for: the one it names, which the service holds (`INFO`), as far as the job's
-/// badge goes. The shell derived it for one address and port; asking the grant says which.
-/// What went wrong with the network service, in numbers: `a` says what the shell prints (`Code::Connection`), `b` is the service's status or
-/// the call's error for the log of whoever reads the numbers, `c` where it happened.
+/// What went wrong with the network service, as numbers of a `Code::Connection` refusal: `a` says which words the shell prints (1 the server
+/// refused, 2 nobody answered, 3 the service did not allow it, 4 or 5 the service failed, 6 anything else), `b` is the service's status for 3,
+/// and `c` is where it happened (10: opening the session; 0: connecting).
 fn connection(error: &NetError, c: u64) -> Refused {
     let (a, b) = match error {
         NetError::Refused(Status::Refused) => (1, 0),
@@ -259,17 +258,23 @@ fn connection(error: &NetError, c: u64) -> Refused {
     Refused { a, b, c, ..Refused::of(Code::Connection) }
 }
 
+/// The address the grant is for: the one it names, which the service holds (`INFO`), as far as the job's
+/// badge goes. The shell derived it for one address and port; asking the grant says which.
 fn job_address(grant: &Grant) -> Result<(nacre_net::Ipv4Addr, u16), Refusal> {
     let info = grant.info().map_err(|_| Refusal::Io)?;
     Ok((info.spec.remote.addr, info.spec.remote_ports.lo))
 }
+
+/// The library's limits, with the content limit the shell's: the shell counts 16 MiB of content (what the file gets, for `http://` and
+/// `https://` alike), and the library counts everything it hands over, the head of the answer included, so it is given the head's room.
+const LIMITS: Limits = Limits { content_bytes: 16 * 1024 * 1024 + nacre_net::http::MAX_HEAD as u64, ..Limits::DEFAULT };
 
 fn self_test() {
     match nacre_tls::known_answers::run_embedded() {
         Ok(r) => println!("tls: known answers: {} cases, {} accepted, {} refused, {} skipped: all as published", r.cases, r.accepted, r.refused, r.skipped),
         Err(e) => println!("tls: WRONG, a known answer failed: {e:?}"),
     }
-    println!("tls: stack used {} of {} bytes, heap mapped {} bytes", user::stack::used(STACK_PAGES), STACK_PAGES * 4096, user::heap::mapped());
+    println!("tls: stack used {} of {} bytes, heap mapped {} bytes", nacre_rt::stack::used(STACK_PAGES), STACK_PAGES * 4096, nacre_rt::heap::mapped());
 }
 
 fn main(argument: usize) {
@@ -280,4 +285,4 @@ fn main(argument: usize) {
     fetch();
 }
 
-const _: () = assert!(user::mapping::apart(&[&[POOL], user::net::SPOTS]));
+const _: () = assert!(nacre_rt::mapping::apart(&[&[POOL], nacre_rt::net::SPOTS]));

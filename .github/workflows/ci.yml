@@ -88,7 +88,7 @@ jobs:
       - name: nacre-core
         run: cargo test -p nacre-core --release --target-dir target/loom loom
       - name: ring
-        run: cargo test -p ring --release --target-dir target/loom loom
+        run: cargo test -p nacre-ring-loom --release --target-dir target/loom loom
       - name: the kernel's log ring
         run: cargo test -p nacre-klog --release --target-dir target/loom loom
 

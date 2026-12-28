@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use loader::Limits;
 use loader::place::{self, BLOCK, Block, Place, Seed};
-use nacre_nvme::report::Sha256;
+use nacre_sha256::Sha256;
 
 use crate::mapping::{self, Base};
 use crate::println;
@@ -125,7 +125,8 @@ fn hash(bytes: &[u8]) -> Seed {
 /// Where the next child goes; what it is told is written to `note`, a seed of
 /// its own with it if it `starts_programs`. `None` for the addresses it was
 /// linked at, with nothing said to it and `note` as it was.
-pub(crate) fn child(starts_programs: bool, span: (u64, u64), stack_pages: u64, note: &mut [u8; BLOCK]) -> Option<Place> {
+#[doc(hidden)]
+pub fn child(starts_programs: bool, span: (u64, u64), stack_pages: u64, note: &mut [u8; BLOCK]) -> Option<Place> {
     if cfg!(feature = "fixed-layout") || !SEEDED.load(Relaxed) {
         return None;
     }
@@ -147,7 +148,8 @@ pub(crate) fn child(starts_programs: bool, span: (u64, u64), stack_pages: u64, n
 }
 
 /// Why a program is where it was linked.
-pub(crate) fn fixed_because() -> &'static str {
+#[doc(hidden)]
+pub fn fixed_because() -> &'static str {
     if cfg!(feature = "fixed-layout") {
         "fixed layout build"
     } else {

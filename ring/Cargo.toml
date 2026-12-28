@@ -1,5 +1,6 @@
 [package]
-name = "ring"
+name = "nacre-ring"
+publish = false
 version = "0.1.0"
 edition = "2024"
 description = "The shared-memory ring protocol of docs/ipc.md section 4.8, which builds for the host so cargo test can run it."
@@ -8,8 +9,7 @@ license = "Apache-2.0"
 [dev-dependencies]
 proptest = "1"
 
-[target.'cfg(loom)'.dependencies]
-loom = "0.7"
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+[lib]
+# The library keeps its name, `ring`: the package is `nacre-ring` because a package of that name is a crate that
+# `deny.toml` bans from the `tls` program's tree (the C and assembly one), and ours must be able to be in it.
+name = "ring"
