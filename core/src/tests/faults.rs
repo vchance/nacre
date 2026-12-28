@@ -1101,7 +1101,8 @@ fn pager_a_fault_with_a_waiting_pager_takes_no_exclusive_hold() {
 #[test]
 fn a_pager_that_exits_is_lost_to_its_client_at_once_whatever_it_held() {
     // One case under Miri, where each is a minute.
-    let cases: &[usize] = if cfg!(miri) { &[24] } else { &[2, 16, 17, 24] };
+    // 54 leaves the table all but full.
+    let cases: &[usize] = if cfg!(miri) { &[24] } else { &[2, 16, 17, 24, 54] };
     for &fillers in cases {
         for received in [false, true] {
             let (mut s, a, _, _, child) = pager_parts(NEVER);

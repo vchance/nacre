@@ -248,3 +248,69 @@ fn the_places_above_the_budgets_are_ordinary() {
     assert_eq!(rig.call(c, call::DELETE, [B + 1, 0, 0, 0]), Outcome::Reply(OK));
     rig.check();
 }
+
+/// A table with every place taken: nothing more goes in, and a number past
+/// the table is no place, whatever its low bits are.
+#[test]
+fn a_full_table_takes_no_more_and_gives_all_back_at_the_end() {
+    let (mut rig, p, budget) = one();
+    let whole = BUDGET;
+    let held = (0..SLOTS as u64).filter(|&s| rig.object_in(p, s).is_some()).count();
+    assert_eq!((held, SLOTS - held), (1, 63), "the budget alone");
+    for slot in (0..SLOTS as u64).filter(|&s| s != B) {
+        assert_eq!(rig.call_exact(p, call::CREATE, [B, kind::NOTIFICATION, slot, 0]), Outcome::Reply(OK), "{slot}");
+    }
+    assert!((0..SLOTS as u64).all(|s| rig.object_in(p, s).is_some()));
+    let left = rig.left(budget);
+    for slot in 0..SLOTS as u64 {
+        assert_eq!(rig.call_exact(p, call::CREATE, [B, kind::NOTIFICATION, slot, 0]), failed(status::OCCUPIED), "{slot}");
+    }
+    for destination in [64, 65, 95, 127, 1 << 16, 1 << 32, u64::MAX] {
+        assert_eq!(
+            rig.call_exact(p, call::CREATE, [B, kind::NOTIFICATION, destination, 0]),
+            failed(status::INVALID),
+            "{destination}"
+        );
+    }
+    assert_eq!(rig.left(budget), left, "nothing was charged");
+    rig.check();
+    let top = SLOTS as u64 - 1;
+    assert_eq!(rig.call_exact(p, call::DELETE, [top, 0, 0, 0]), Outcome::Reply(OK));
+    assert!((0..SLOTS as u64).all(|s| rig.object_in(p, s).is_some() == (s != top)));
+    assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
+    // More than a hold removes: a thread the kernel makes finishes.
+    if let Some(undertaker) = rig.undertaker() {
+        rig.finish_work(undertaker);
+    }
+    assert_eq!(rig.left(budget), whole);
+    rig.check();
+}
+
+/// A window may end where the table does, and may lie over the budget's
+/// place; a capability that would land there is refused and the budget stays.
+#[test]
+fn receive_windows_at_the_end_of_the_table_and_over_the_budgets_place() {
+    for (accept, base) in [(4, 60), (1, 63), (4, 32), (4, 28), (2, 30), (1, 31)] {
+        let (mut rig, _, s) = pair();
+        assert_eq!(rig.call_exact8(s, call::RECEIVE, receive(accept, base, NEVER)), Outcome::Blocked, "{base}+{accept}");
+        rig.check();
+    }
+    for (accept, base) in [(4, 61), (2, 63), (1, 64)] {
+        let (mut rig, _, s) = pair();
+        assert_eq!(rig.call_exact8(s, call::RECEIVE, receive(accept, base, NEVER)), failed(status::INVALID), "{base}+{accept}");
+        assert_eq!(rig.state(s), State::Ready);
+    }
+    for (accept, base) in [(4, 28), (2, 30), (1, 31)] {
+        let (mut rig, c, s) = pair();
+        let budget = rig.object_in(s, B);
+        assert!(budget.is_some());
+        assert_eq!(rig.call_exact8(s, call::RECEIVE, receive(accept, base, NEVER)), Outcome::Blocked);
+        // Only the position that falls on place 31 is filled.
+        let mut given = [NO_SLOT; 4];
+        given[(B - base) as usize] = 5;
+        assert_eq!(rig.call_exact8(c, call::SEND, send(given)), failed(status::REFUSED), "{base}+{accept}");
+        assert!(!rig.is_woken(s));
+        assert_eq!(rig.object_in(s, B), budget);
+        rig.check();
+    }
+}
