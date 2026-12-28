@@ -174,6 +174,12 @@ class Build(unittest.TestCase):
         self.assertEqual(stick.read_only_environment(dirty, keep=("NACRE_USB_REPORT_REV",))["NACRE_USB_REPORT_REV"],
                          "abc")
 
+    def test_a_write_stick_with_the_muting_driver_is_refused(self):
+        self.assertEqual(stick.INFO_MUTE_MARK, stick.load_matrix().INFO_MUTE_MARK)
+        stick.check_write_image(self.image(), self.window, zero=False)
+        with self.assertRaisesRegex(stick.Refused, "a test's driver"):
+            stick.check_write_image(self.image(False, stick.INFO_MUTE_MARK), self.window, zero=False)
+
     def test_a_full_that_can_write_is_refused(self):
         matrix = stick.load_matrix()
         good = b"\0".join((b"junk", stick.READ_ONLY_MARK, b"nacre-gate: none;", b"more"))

@@ -112,7 +112,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if cfg!(feature = "full-nvme-write") {
         features.extend(["--features", "never-format"]);
     }
-    // The test kernel whose disk driver is silent once: in no other build.
+    // The test kernel whose disk driver turns down one INFO: in no other build.
     if cfg!(feature = "full-nvme-mute-test") {
         features.extend(["--features", "mute-info-test"]);
     }

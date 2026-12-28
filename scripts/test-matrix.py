@@ -9140,15 +9140,20 @@ def run_full_nvme(machine, name, log, timeout):
             problems += [f"saw '{word}'" for word in ("nvme: serial", "root: the disk is the NVMe drive", "root: the NVMe drive is claimed")
                          if word in texts[-1]]
         elif case == "mute":
-            # Root's first INFO is not answered, the file service's is: only
-            # the range it is given keeps it from writing.
+            # Root's first INFO is turned down, which root takes for no
+            # answer, and the file service's is answered: it has only the range
+            # to tell it that it may not write, and the driver holds a write
+            # that presents the range to it. A file service that presented no
+            # range would still be held to the gate's window alone, as
+            # blockserve lets a session write without one. A time-out is not
+            # tested.
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
             format_pool(disk)
             before = image(disk)
 
             def script(b):
-                b.until(r"driver: INFO-MUTE TEST: the root task's INFO is not answered$")
+                b.until(r"driver: INFO-MUTE TEST: the root task's INFO is turned down$")
                 b.until(r"root: the driver takes no writes, or did not say: read-only for the rest of the boot$")
                 b.until(r"files: opened a pool .* sessions at most.*$")
                 shell_said(b, "files: on the NVMe drive, read-only")
@@ -9314,7 +9319,7 @@ def full_nvme_machines():
         "off": "`nvme=off`, after a byte order mark and in capitals: a drive that is never claimed",
         "built-in": "`nvme=off` compiled in holds although the stick has an options file without it",
         "typo": "a mistyped option: the drive is used, and the shell says so",
-        "mute": "the root task's first INFO of the driver is not answered: the file service gets a range that takes no "
+        "mute": "the root task's first INFO of the driver is turned down: the file service gets a range that takes no "
                 "writes",
     }
     kinds = {"serve": "fullnvme", "both": "fullnvme", "kill": "fullnvmecrash", "off": "fullnvme", "built-in": "fullnvmeoff", "typo": "fullnvme",

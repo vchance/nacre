@@ -136,7 +136,7 @@ def check_source(source, revision):
     if head != revision:
         raise Refused(f"{source} holds {head}, not {revision}")
     # The files themselves, which HEAD says nothing of.
-    changed = git("status", "--porcelain", cwd=source)
+    changed = git("status", "--porcelain", "--untracked-files=all", cwd=source)
     if changed:
         raise Refused(f"{source} is not as {revision} has it: {changed.splitlines()[0]!r}")
 
@@ -160,6 +160,9 @@ READ_ONLY_MARK = b"driver build: read-only (no Write command exists in this buil
 WRITE_MARK = b"driver build: write"
 # The zeroing stick's, which is a write build that serves nobody.
 ZERO_MARK = b"driver build: zero ("
+# Only a test's driver says it, one that turns down a call of the root task's
+# (user/src/blockserve.rs).
+INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # The build-time window of the write build (docs/design-nvme.md section 5.2).
 GATE_VARIABLES = ("SERIAL", "NSID", "BLOCK", "FIRST", "COUNT")
 # The type of a Nacre pool partition, as the report prints it.
@@ -361,6 +364,8 @@ def check_write_image(image, window, zero, bench=False, revision=None):
         tag = b"nacre storage bench report, revision " + (revision or "").encode()
         if not revision or image.count(tag) != 1:
             raise Refused(f"the bench's report header with revision {revision!r} is not in the image exactly once")
+    if INFO_MUTE_MARK in image:
+        raise Refused("the image holds a test's driver, which turns down a call of the root task's")
     if not zero and b"nvz: nacre NVMe zeroing stick" in image:
         raise Refused("the serving stick holds the zeroing stick's text")
     text = gate_text(window).encode()
