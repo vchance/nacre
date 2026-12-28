@@ -1202,109 +1202,123 @@ const PLACES: [u64; 8] = [
     0x7f_ffff_8000,
 ];
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 64 }))]
-
-    /// Whatever is done, each device reaches exactly what a plain model of
-    /// its space's windows says, through its cache or not; the budget pays
-    /// for exactly the frames in use; and at the end everything comes back.
-    #[test]
-    fn a_device_reaches_what_a_model_of_its_windows_says(ops in prop::collection::vec(op(), 1..80)) {
-        let mut w = world();
-        let (left, used) = (w.left(), w.rig.frames_used());
-        let devices = [EDU, WEAK];
-        let mut spaces = Vec::new();
-        for address in devices {
-            let space = w.space();
-            let (device, _) = w.claim(address);
-            w.ok(call::DMA_ATTACH, [space, device, 0, 0]);
-            spaces.push((space, device));
-        }
-        // Slot and pages of each object; per space, place to (object, write).
-        let mut objects: Vec<Option<(u64, u64)>> = vec![None; 6];
-        let mut model: [BTreeMap<usize, (usize, bool)>; 2] = [BTreeMap::new(), BTreeMap::new()];
-        for op in ops {
-            match op {
-                Op::Allocate(pages) => {
-                    if let Some(free) = objects.iter().position(Option::is_none) {
-                        objects[free] = Some((w.memory(pages), pages));
-                    }
-                }
-                Op::Map(object, place, space, write) => {
-                    let Some((slot, pages)) = objects[object] else { continue };
-                    let overlaps = model[space].iter().any(|(&other, &(o, _))| {
-                        let (a, b) = (PLACES[place], PLACES[other]);
-                        let length = objects[o].unwrap().1 * P;
-                        a < b + length && b < a + pages * P
-                    });
-                    let access = if write { WRITE } else { READ };
-                    let outcome = w.rig.call(w.p, call::DMA_MAP, [spaces[space].0, slot, PLACES[place], access]);
-                    if PLACES[place] + pages * P > 1 << 39 {
-                        prop_assert_eq!(outcome, failed(status::INVALID));
-                    } else if overlaps {
-                        prop_assert_eq!(outcome, failed(status::OCCUPIED));
-                    } else {
-                        prop_assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
-                        model[space].insert(place, (object, write));
-                    }
-                }
-                Op::Unmap(place, space) => {
-                    let outcome = w.rig.call(w.p, call::DMA_UNMAP, [spaces[space].0, PLACES[place], 0, 0]);
-                    if model[space].remove(&place).is_some() {
-                        prop_assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
-                    } else {
-                        prop_assert_eq!(outcome, failed(status::INVALID));
-                    }
-                }
-                Op::Delete(object) => {
-                    if let Some((slot, _)) = objects[object].take() {
-                        w.rig.ok(w.p, call::DELETE, [slot, 0, 0, 0]);
-                        for windows in &mut model {
-                            windows.retain(|_, &mut (o, _)| o != object);
-                        }
-                    }
-                }
-                Op::Touch(space, place, page, write) => {
-                    let at = PLACES[place] + page * P + 0x10;
-                    let expected = model[space].iter().find_map(|(&other, &(o, writable))| {
-                        let (slot, pages) = objects[o].unwrap();
-                        let base = PLACES[other];
-                        (at >= base && at < base + pages * P && (writable || !write))
-                            .then(|| w.frame(slot, ((at - base) / P) as usize) + 0x10)
-                    });
-                    prop_assert_eq!(fake_dma::device_access(devices[space], at, write), expected);
-                }
-                Op::Renew(space) => {
-                    w.rig.ok(w.p, call::DELETE, [spaces[space].0, 0, 0, 0]);
-                    model[space].clear();
-                    spaces[space].0 = w.space();
-                    w.rig.ok(w.p, call::DMA_ATTACH, [spaces[space].0, spaces[space].1, 0, 0]);
+/// Whatever is done, each device reaches exactly what a plain model of
+/// its space's windows says, through its cache or not; the budget pays
+/// for exactly the frames in use; and at the end everything comes back.
+fn model_of_the_windows(ops: Vec<Op>) -> Result<(), TestCaseError> {
+    let mut w = world();
+    let (left, used) = (w.left(), w.rig.frames_used());
+    let devices = [EDU, WEAK];
+    let mut spaces = Vec::new();
+    for address in devices {
+        let space = w.space();
+        let (device, _) = w.claim(address);
+        w.ok(call::DMA_ATTACH, [space, device, 0, 0]);
+        spaces.push((space, device));
+    }
+    // Slot and pages of each object; per space, place to (object, write).
+    let mut objects: Vec<Option<(u64, u64)>> = vec![None; 6];
+    let mut model: [BTreeMap<usize, (usize, bool)>; 2] = [BTreeMap::new(), BTreeMap::new()];
+    for op in ops {
+        match op {
+            Op::Allocate(pages) => {
+                if let Some(free) = objects.iter().position(Option::is_none) {
+                    objects[free] = Some((w.memory(pages), pages));
                 }
             }
-            w.rig.check();
-            // Whatever the device has cached, it reaches nothing but windows.
-            for (space, &device) in devices.iter().enumerate() {
-                for (place, &base) in PLACES.iter().enumerate() {
-                    let reached = fake_dma::device_access(device, base, false);
-                    prop_assert_eq!(reached.is_some(), model[space].contains_key(&place)
-                        || model[space].iter().any(|(&other, &(o, _))| {
-                            let b = PLACES[other];
-                            base >= b && base < b + objects[o].unwrap().1 * P
-                        }));
+            Op::Map(object, place, space, write) => {
+                let Some((slot, pages)) = objects[object] else { continue };
+                let overlaps = model[space].iter().any(|(&other, &(o, _))| {
+                    let (a, b) = (PLACES[place], PLACES[other]);
+                    let length = objects[o].unwrap().1 * P;
+                    a < b + length && b < a + pages * P
+                });
+                let access = if write { WRITE } else { READ };
+                let outcome = w.rig.call(w.p, call::DMA_MAP, [spaces[space].0, slot, PLACES[place], access]);
+                if PLACES[place] + pages * P > 1 << 39 {
+                    prop_assert_eq!(outcome, failed(status::INVALID));
+                } else if overlaps {
+                    prop_assert_eq!(outcome, failed(status::OCCUPIED));
+                } else {
+                    prop_assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+                    model[space].insert(place, (object, write));
                 }
             }
-        }
-        for (space, device) in spaces {
-            w.rig.ok(w.p, call::DELETE, [space, 0, 0, 0]);
-            w.rig.ok(w.p, call::DELETE, [device, 0, 0, 0]);
-        }
-        for (slot, _) in objects.into_iter().flatten() {
-            w.rig.ok(w.p, call::DELETE, [slot, 0, 0, 0]);
+            Op::Unmap(place, space) => {
+                let outcome = w.rig.call(w.p, call::DMA_UNMAP, [spaces[space].0, PLACES[place], 0, 0]);
+                if model[space].remove(&place).is_some() {
+                    prop_assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+                } else {
+                    prop_assert_eq!(outcome, failed(status::INVALID));
+                }
+            }
+            Op::Delete(object) => {
+                if let Some((slot, _)) = objects[object].take() {
+                    w.rig.ok(w.p, call::DELETE, [slot, 0, 0, 0]);
+                    for windows in &mut model {
+                        windows.retain(|_, &mut (o, _)| o != object);
+                    }
+                }
+            }
+            Op::Touch(space, place, page, write) => {
+                let at = PLACES[place] + page * P + 0x10;
+                let expected = model[space].iter().find_map(|(&other, &(o, writable))| {
+                    let (slot, pages) = objects[o].unwrap();
+                    let base = PLACES[other];
+                    (at >= base && at < base + pages * P && (writable || !write))
+                        .then(|| w.frame(slot, ((at - base) / P) as usize) + 0x10)
+                });
+                prop_assert_eq!(fake_dma::device_access(devices[space], at, write), expected);
+            }
+            Op::Renew(space) => {
+                w.rig.ok(w.p, call::DELETE, [spaces[space].0, 0, 0, 0]);
+                model[space].clear();
+                spaces[space].0 = w.space();
+                w.rig.ok(w.p, call::DMA_ATTACH, [spaces[space].0, spaces[space].1, 0, 0]);
+            }
         }
         w.rig.check();
-        prop_assert_eq!(w.left(), left);
-        prop_assert!(w.rig.frames_used() <= used + 1);
-        let _ = Fake;
+        // Whatever the device has cached, it reaches nothing but windows.
+        for (space, &device) in devices.iter().enumerate() {
+            for (place, &base) in PLACES.iter().enumerate() {
+                let reached = fake_dma::device_access(device, base, false);
+                prop_assert_eq!(reached.is_some(), model[space].contains_key(&place)
+                    || model[space].iter().any(|(&other, &(o, _))| {
+                        let b = PLACES[other];
+                        base >= b && base < b + objects[o].unwrap().1 * P
+                    }));
+            }
+        }
+    }
+    for (space, device) in spaces {
+        w.rig.ok(w.p, call::DELETE, [space, 0, 0, 0]);
+        w.rig.ok(w.p, call::DELETE, [device, 0, 0, 0]);
+    }
+    for (slot, _) in objects.into_iter().flatten() {
+        w.rig.ok(w.p, call::DELETE, [slot, 0, 0, 0]);
+    }
+    w.rig.check();
+    prop_assert_eq!(w.left(), left);
+    prop_assert!(w.rig.frames_used() <= used + 1);
+    let _ = Fake;
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 1 } else { 64 }))]
+
+    #[test]
+    fn a_device_reaches_what_a_model_of_its_windows_says(ops in prop::collection::vec(op(), 1..80)) {
+        model_of_the_windows(ops)?;
+    }
+
+    // Under Miri the two cases are two tests: one took an hour.
+    #[cfg(miri)]
+    #[test]
+    fn a_device_reaches_what_a_model_of_its_windows_says_a_second_case(
+        ops in prop::collection::vec(op(), 1..80)
+    ) {
+        model_of_the_windows(ops)?;
     }
 }
 

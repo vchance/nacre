@@ -1065,11 +1065,18 @@ fn paging() -> impl proptest::strategy::Strategy<Value = Vec<Paging>> {
 
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
-        if cfg!(miri) { 2 } else { 128 }
+        if cfg!(miri) { 1 } else { 128 }
     ))]
 
     #[test]
     fn pager_shared_faults_do_what_exclusive_ones_do(steps in paging()) {
+        proptest::prop_assert_eq!(paged(&steps, true), paged(&steps, false));
+    }
+
+    // Under Miri the two cases are two tests: one took an hour.
+    #[cfg(miri)]
+    #[test]
+    fn pager_shared_faults_do_what_exclusive_ones_do_a_second_case(steps in paging()) {
         proptest::prop_assert_eq!(paged(&steps, true), paged(&steps, false));
     }
 }

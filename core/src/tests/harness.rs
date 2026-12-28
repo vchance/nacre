@@ -33,6 +33,61 @@ pub fn failed(status: u64) -> Outcome {
     Outcome::Reply([status, 0, 0])
 }
 
+/// Which of a walk's checks a test makes: those whose number, from 0, is
+/// `this` more than a multiple of `of`.
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub this: usize,
+    pub of: usize,
+}
+
+impl Part {
+    pub const WHOLE: Part = Part { this: 0, of: 1 };
+}
+
+/// The test `$name` of a walk, `$walk(part)`, too long for one test under
+/// Miri, where there are four in its place (`$name::checks_1_of_4` and so
+/// on). Each does every step and, of the checks of the whole walk that
+/// `check_step` makes, every fourth, so that together they make each once.
+/// Natively one test makes every check.
+macro_rules! in_parts {
+    ($(#[$about:meta])* $name:ident, $walk:ident) => {
+        $(#[$about])*
+        #[cfg(not(miri))]
+        #[test]
+        fn $name() {
+            $walk($crate::tests::harness::Part::WHOLE);
+        }
+
+        $(#[$about])*
+        #[cfg(miri)]
+        mod $name {
+            use $crate::tests::harness::Part;
+
+            #[test]
+            fn checks_1_of_4() {
+                super::$walk(Part { this: 0, of: 4 });
+            }
+
+            #[test]
+            fn checks_2_of_4() {
+                super::$walk(Part { this: 1, of: 4 });
+            }
+
+            #[test]
+            fn checks_3_of_4() {
+                super::$walk(Part { this: 2, of: 4 });
+            }
+
+            #[test]
+            fn checks_4_of_4() {
+                super::$walk(Part { this: 3, of: 4 });
+            }
+        }
+    };
+}
+pub(crate) use in_parts;
+
 pub struct Rig {
     /// First, so it is dropped before the machine it frees its frames to.
     /// Shared, so that what a test has run in an `ALLOCATE` window can hold it
@@ -531,7 +586,16 @@ impl Rig {
     /// of them (the check is a read of everything, and the steps are what
     /// Miri is there to run); natively, every one.
     pub fn check_step(&self, step: usize) {
-        if !cfg!(miri) || step < 3 || step % 8 == 0 {
+        self.check_part(step, Part::WHOLE);
+    }
+
+    /// `check_step` for one part of a walk (`in_parts!`): under Miri, of the
+    /// checks it would make, those that are this part's.
+    pub fn check_part(&self, step: usize, part: Part) {
+        let selected = step < 3 || step % 8 == 0;
+        // Which of the selected steps (0, 1, 2, then every eighth) `step` is.
+        let nth = if step < 3 { step } else { step / 8 + 2 };
+        if !cfg!(miri) || (selected && nth % part.of == part.this) {
             self.check();
         }
     }
