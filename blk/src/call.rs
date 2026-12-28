@@ -341,6 +341,10 @@ pub const VECTOR_RESUMES: usize = 16;
 /// The longest the virtio-blk driver waits for the next request to complete, with
 /// up to [`crate::DEPTH_WANT`] of them in flight.
 pub const VIRTIO_PATIENCE_NS: u64 = 2_000_000_000;
+/// The longest the virtio-blk driver waits for a flush, which is alone in flight:
+/// the host's own flush is behind it, and takes seconds when others write there
+/// (as [`NVME_FLUSH_PATIENCE_NS`]).
+pub const VIRTIO_FLUSH_PATIENCE_NS: u64 = NVME_FLUSH_PATIENCE_NS;
 /// The longest the virtio-blk driver waits for the reset that retires the
 /// device after a request that did not finish.
 pub const VIRTIO_RETIRE_PATIENCE_NS: u64 = 1_000_000_000;
@@ -898,6 +902,7 @@ mod wait_order_tests {
         assert!(DRIVER_CALL_WAIT_NS > NVME_TRANSFER_BUDGET_NS + NVME_COMMAND_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
         assert!(DRIVER_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
         assert!(DRIVER_CALL_WAIT_NS > VIRTIO_PATIENCE_NS + VIRTIO_RETIRE_PATIENCE_NS);
+        assert!(DRIVER_CALL_WAIT_NS > VIRTIO_FLUSH_PATIENCE_NS + VIRTIO_RETIRE_PATIENCE_NS);
         // A vectored call starts no extent after its budget, and the one it
         // started may take its own worst, retire included.
         assert!(DRIVER_CALL_WAIT_NS > VECTOR_BUDGET_NS + NVME_TRANSFER_BUDGET_NS + NVME_COMMAND_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);

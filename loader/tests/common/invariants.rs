@@ -28,6 +28,13 @@ fn check_plan(plan: &Plan<'_>, limits: &Limits) {
         assert!(step.address >= limits.user_base && end <= limits.user_end);
         assert!(step.offset + step.data.len() as u64 <= step.size());
         assert!(!(step.access.write() && step.access.execute()));
+        // Only bytes that are copied are rewritten, and never code.
+        let mut above = 0;
+        for (at, _) in step.relocations.iter() {
+            assert!(!step.access.execute());
+            assert!(at >= above && at + 8 <= step.data.len() as u64);
+            above = at + 8;
+        }
         // Segments ascend; the stack, last, is clear of them all.
         if step.kind == StepKind::Segment {
             assert!(i == 0 || steps[i - 1].address + steps[i - 1].size() <= step.address);
@@ -52,6 +59,14 @@ pub fn check(bytes: &[u8]) {
     let plan = Plan::new(&image, Stack::at_default(&limits, 4), &limits);
     if let Ok(plan) = &plan {
         check_plan(plan, &limits);
+    }
+    // Wherever it may be moved, the same holds of it there.
+    for slide in [PAGE, 1 << 21, 1 << 36, limits.user_end - limits.user_base - PAGE, 1 << 63] {
+        if let Ok(moved) = image.slid(slide) {
+            if let Ok(plan) = Plan::new(&moved, Stack::at_default(&limits, 4), &limits) {
+                check_plan(&plan, &limits);
+            }
+        }
     }
     if has_empty_unaligned_segment(bytes) {
         return;

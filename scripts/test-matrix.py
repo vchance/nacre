@@ -692,6 +692,9 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} panics on purpose")
     if AP_STACK.encode() in data and kernel != in_nvme_target(X86_KERNEL, "apstack"):
         raise SystemExit(f"{kernel} overflows a stack on purpose")
+    fixed = os.path.join(log_target(ASLR_FIXED), X86_TARGET, "debug", "kernel.efi")
+    if FIXED_MARK in data and kernel != fixed:
+        raise SystemExit(f"{kernel} places programs at fixed addresses")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
     if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL,
@@ -3048,6 +3051,18 @@ def said_in(text, said):
 
 def self_test():
     """Checks of this script's own checks, with no machine. Raises."""
+    # The parts of the daily run are together every machine, once.
+    for size in (0, 1, 5, 6, 7, 240):
+        for count in (1, 6):
+            parts = [part(list(range(size)), i, count) for i in range(1, count + 1)]
+            assert sorted(m for p in parts for m in p) == list(range(size)), (size, count)
+    assert shard_of("2/6") == (2, 6)
+    for bad in ("0/6", "7/6", "6", "a/6", "1/0", "-1/6"):
+        try:
+            shard_of(bad)
+        except argparse.ArgumentTypeError:
+            continue
+        raise AssertionError(bad)
     for text, said in (("the stick is gone", "root: starthe stick is gotneing it again"),
                        ("the stick is gone", "root: usb: xhthe stick is gocnei ended; start\ning > it again"),
                        ("there is no stick", "there is [kernel] usbread ended\nno stick")):
@@ -6078,6 +6093,9 @@ CRASH_MARKS = (b"crash-net-", b"crash-vnet-", b"TEST BUILD")
 # What the USB programs say of their test hooks: only in the kernels
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
+# What only a kernel built with `fixed-layout` says (user/src/aslr.rs): its
+# programs are at the same addresses every boot. No stick has it.
+FIXED_MARK = b"fixed layout build"
 # What the `qemu-port-bars-test` build says, and no other.
 PORTS_MARK = "pci: PORTS TEST: the BARs of QEMU's root ports are cleared"
 # What the `ap-panic-test` build panics with, and no other.
@@ -7063,9 +7081,88 @@ def disk_marked(size, at, seed):
     return bytes(data)
 
 
-def full_copy_machine(name, kind, note):
+def full_copy_machine(name, kind, note, slow=False):
+    """`slow`: a flush of the disk takes longer than any other request may."""
     machine = usb_keyboard_machine(name, kind, note)
-    return dict(machine, runner=run_full_copy)
+    return dict(machine, runner=run_full_copy, slow=slow)
+
+
+class SlowDisk:
+    """A disk image served to QEMU over NBD, so that a flush can be made to take
+    `SECONDS`: what QEMU's own block drivers cannot do. A flush of a virtio disk
+    is an `fsync` on the host, which takes seconds there when others write."""
+
+    SECONDS = 4
+    OPTION, REPLY = 0x49484156454F5054, 0x3E889045565A9
+    REQUEST, ANSWER = 0x25609513, 0x67446698
+
+    def __init__(self, image, path):
+        self.image, self.armed, self.held = image, threading.Event(), threading.Event()
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(path)
+        self.listener.listen(1)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def close(self):
+        self.listener.close()
+
+    def serve(self):
+        with contextlib.suppress(OSError), self.listener.accept()[0] as peer, open(self.image, "r+b") as disk:
+            if self.agree(peer):
+                self.answer(peer, disk)
+
+    @staticmethod
+    def take(peer, count):
+        data = b""
+        while len(data) < count:
+            more = peer.recv(count - len(data))
+            if not more:
+                raise OSError("QEMU closed the disk")
+            data += more
+        return data
+
+    def agree(self, peer):
+        """The handshake, in the fixed newstyle."""
+        peer.sendall(struct.pack(">8sQH", b"NBDMAGIC", self.OPTION, 1))
+        self.take(peer, 4)
+        while True:
+            _, option, length = struct.unpack(">QII", self.take(peer, 16))
+            self.take(peer, length)
+
+            def said(kind, data=b""):
+                peer.sendall(struct.pack(">QIII", self.REPLY, option, kind, len(data)) + data)
+
+            if option == 7:  # NBD_OPT_GO: the size, and that it takes flushes.
+                said(3, struct.pack(">HQH", 0, os.path.getsize(self.image), 1 | 4))
+                said(1)
+                return True
+            if option == 2:  # NBD_OPT_ABORT
+                said(1)
+                return False
+            said(1 << 31 | 1)
+
+    def answer(self, peer, disk):
+        while True:
+            _, _, kind, cookie, at, length = struct.unpack(">IHHQQI", self.take(peer, 28))
+            data, error = b"", 0
+            if kind == 0:
+                disk.seek(at)
+                data = disk.read(length)
+            elif kind == 1:
+                written = self.take(peer, length)
+                disk.seek(at)
+                disk.write(written)
+            elif kind == 2:
+                return
+            elif kind == 3:
+                disk.flush()
+                if self.armed.is_set():
+                    self.armed.clear()
+                    time.sleep(self.SECONDS)
+                    self.held.set()
+            else:
+                error = 22
+            peer.sendall(struct.pack(">IIQ", self.ANSWER, error, cookie) + data)
 
 
 def run_full_copy(machine, name, log, timeout):
@@ -7082,6 +7179,7 @@ def run_full_copy(machine, name, log, timeout):
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
+    slow = None
     command = on_disk(machine, disk) + [
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
         "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
@@ -7128,6 +7226,11 @@ def run_full_copy(machine, name, log, timeout):
     wanted = {}
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
+        if machine["slow"]:
+            slow = SlowDisk(disk, os.path.join(sockets, "disk"))
+            here = f"if=none,id=disk,format=raw,file={disk}"
+            assert here in command
+            command[command.index(here)] = f"if=none,id=disk,format=raw,file=nbd+unix:///?socket={sockets}/disk"
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
                                    stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
@@ -7317,6 +7420,26 @@ def run_full_copy(machine, name, log, timeout):
                     keep()
                     copied("SMALL.TXT", f"after-disk-{instance}", COPY_SMALL)
                 keyboard_types()
+            elif slow:
+                plug("slow")
+
+                def interrupt():
+                    slow.armed.set()
+                    serial("\x03")
+
+                # The first flush after it: the checkpoint that takes away what
+                # the copy had written.
+                stopped("copy BIG.BIN keep.bin", ("interrupted",), interrupt)
+                wait(slow.held.is_set, "a slow flush")
+                keep()
+                slow.held.clear()
+                # A change that waits for one itself is on the disk.
+                slow.armed.set()
+                answered("write slow.txt it took a while", ["wrote 16 bytes to slow.txt"])
+                if not slow.held.is_set():
+                    raise OSError("no flush was slow")
+                wanted["slow.txt"] = b"it took a while\n"
+                copied("SMALL.TXT", "last", COPY_SMALL)
             else:
                 answered("help", ["copy <on stick> <file>"])
                 answered("copy a b", ["there is no stick"])
@@ -7391,6 +7514,8 @@ def run_full_copy(machine, name, log, timeout):
             process.kill()
             process.wait()
             web.close()
+            if slow:
+                slow.close()
     if not problems:
         for file, data in wanted.items():
             problems += host_copy(disk, file, data)
@@ -9161,6 +9286,9 @@ def full_machines():
                           "host reads the disk and compares"),
         full_copy_machine("x86-full-copy-kill", "fullcrash",
                           "usbread, usbdisk, xhci and the file service each ended in the middle of a copy"),
+        full_copy_machine("x86-full-copy-slow", "full",
+                          "a flush of the disk takes 4 s after a copy is interrupted, and under a durable change",
+                          slow=True),
         full_faults_machine(),
         full_faults_machine(usbnet=True),
         *full_nvme_machines(),
@@ -10299,16 +10427,21 @@ def screen_script(monitor, process, log, timeout):
             monitor.type(typed)
         for name in typed if isinstance(typed, list) else []:
             monitor.key(name)
+        # The kernel's part of the screen holds a few lines, and what programs
+        # say while the shell starts can push one off it before the prompt is
+        # there: a line counts if it was on any of the screens looked at.
+        no_serial = False
         while True:
             console, kernel, inks, kernel_inks = monitor.screen()
+            no_serial |= "console: no serial port" in kernel
             with open(log, "a") as f:
                 f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
             if all(want in console + "\n" for want in expected):
                 break
             if process.poll() is not None or time.monotonic() - start > timeout:
                 return f"no '{expected}' on the screen after {typed!r}"
-            time.sleep(0.2)
-        if typed is None and "console: no serial port" not in kernel:
+            time.sleep(0.05 if typed is None else 0.2)
+        if typed is None and not no_serial:
             return "the console did not say there is no serial port"
     # The kernel's lines stay in its strip, and the console's above it. The
     # shell's prompt follows the program's end by a moment.
@@ -11568,6 +11701,20 @@ def run(machine, attempt, timeout):
     return dict(name=name, machine=machine, problems=problems, seconds=seconds, log=log)
 
 
+def shard_of(text):
+    """`I/N` as two numbers, I from 1 to N."""
+    index, _, count = text.partition("/")
+    if not (index.isdecimal() and count.isdecimal() and 1 <= int(index) <= int(count)):
+        raise argparse.ArgumentTypeError(f"{text!r} is not I/N with I from 1 to N")
+    return int(index), int(count)
+
+
+def part(machines, index, count):
+    """Every `count`-th machine, from the `index`-th on: slow neighbours are
+    spread over the parts, and the parts together are all of them."""
+    return machines[index - 1::count]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repeat", type=int, default=1)
@@ -11576,6 +11723,8 @@ def main():
     parser.add_argument("--only")
     parser.add_argument("--min-cores", type=int, default=0, help="only machines with at least this many cores")
     parser.add_argument("--max-cores", type=int, help="only machines with at most this many cores")
+    parser.add_argument("--shard", type=shard_of, metavar="I/N",
+                        help="only the I-th of N equal parts of the machines chosen (I from 1), every N-th of them")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--kills", type=int, default=3, help="times x86-virtio-blk-crash kills QEMU")
     parser.add_argument("--service-kills", type=int, default=3, help="times x86-files-restart ends the file service")
@@ -11609,7 +11758,7 @@ def main():
     everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -11706,6 +11855,10 @@ def main():
     chosen = [m for m in everything if (not args.only or args.only in m["name"])
               and m["cores"] >= args.min_cores
               and (args.max_cores is None or m["cores"] <= args.max_cores)]
+    if args.shard:
+        chosen = part(chosen, *args.shard)
+        if not chosen:
+            sys.exit("test-matrix: this part of the machines is empty")
     # A run of only the machines with a disk needs one kernel and no Arm tool.
     # `usbfat`'s have a kernel of their own and need nothing else.
     usb = any(m.get("usbfat") for m in chosen)
@@ -11828,6 +11981,135 @@ def log_machines():
         log_machine("arm-shell-log", "shell", "`log` on AArch64, in the kernel with the shell"),
         log_machine("arm-shell-log-lost", LOG_WRAP, "the same with a ring that boot fills"),
     ]
+
+
+# The `aslr` lines (docs/design-aslr.md): the kernel with the shell, and the
+# same built to place nothing.
+ASLR = "shell"
+ASLR_FIXED = "fixed-layout,shell"
+
+
+def aslr_machine(name, fixed, note):
+    machine = log_machine(name, ASLR_FIXED if fixed else ASLR, note)
+    return dict(machine, runner=run_aslr)
+
+
+def aslr_machines():
+    return [
+        # QEMU's PC with no CPU model named has no random source: addresses are
+        # weak, and the machine says so once and runs.
+        aslr_machine("x86-aslr-weak", False, "one program twice, two layouts; no random source, said once; read-only data"),
+        aslr_machine("arm-aslr", False, "one program twice, two layouts, and others in a second boot; read-only data"),
+        aslr_machine("x86-aslr-fixed", True, "`fixed-layout`: one program twice at the same addresses"),
+        aslr_machine("arm-aslr-fixed", True, "the same on AArch64"),
+    ]
+
+
+def aslr_problems(text, fixed):
+    """What is wrong with the output of a shell that ran `demo` twice and then
+    had it write to its read-only data, and the places of the two."""
+    problems = []
+    # The kernel says whether the machine has a source; the root task must then
+    # say that addresses are weak, once, and otherwise not at all.
+    weak = "entropy: NOT SEEDED" in text
+    said = len(re.findall(r"^root: no good random number source: programs' addresses are weak", text, re.MULTILINE))
+    if said != int(weak and not fixed):
+        problems.append(f"weak addresses were said {said} times")
+    lines = re.findall(r"^loaded demo at (0x[0-9a-f]+) \(([^)\r\n]*)\)", text, re.MULTILINE)
+    own = re.findall(r"demo: at code (0x[0-9a-f]+) stack (0x[0-9a-f]+) heap (0x[0-9a-f]+)", text)
+    if len(lines) != 3 or len(own) != 3:
+        return problems + [f"wanted `demo` loaded three times, and each to say where it is: {lines}, {own}"], []
+    places = []
+    for address, rest in lines:
+        more = re.fullmatch(r"stack (0x[0-9a-f]+), heap (0x[0-9a-f]+)", rest)
+        if fixed:
+            if (address, rest) != ("0x400000000000", "fixed layout build"):
+                problems.append(f"a fixed layout moved: {address} ({rest})")
+            places.append([0x4000_0000_0000, 0x4000_4000_0000, 0x4040_0000_0000])
+        elif more:
+            places.append([int(x, 16) for x in (address, *more.groups())])
+        else:
+            return problems + [f"`demo` was not placed: {lines}"], []
+    # What the program sees of itself is where its parent said: it took what it
+    # was told at its start.
+    for (image, top, heap), said_there in zip(places, own):
+        code, stack, held = (int(x, 16) for x in said_there)
+        if not (image <= code < image + (16 << 20) and top - 16384 <= stack < top and heap <= held < heap + (1 << 20)):
+            problems.append(f"`demo` is at {said_there}, its parent said {image:#x}, {top:#x}, {heap:#x}")
+    places = places[:2]
+    if not fixed:
+        for what, one, two, low in zip(("image", "stack", "heap"), *places, (64, 128, 192)):
+            one, two = one - 0x4000_0000_0000, two - 0x4000_0000_0000
+            if one == two:
+                problems.append(f"the {what} is at the same place twice: {one:#x}")
+            # A stack's top may be its range's.
+            if not all(low << 30 <= x <= (low + 64) << 30 and x % 4096 == 0 for x in (one, two)):
+                problems.append(f"the {what} is outside its range: {one:#x}, {two:#x}")
+    refused = re.search(r"demo: writing read-only data at (0x[0-9a-f]+)", text)
+    crashed = re.search(r"demo crashed: write of (0x[0-9a-f]+)", text)
+    if not refused or not crashed or refused.group(1) != crashed.group(1) or "demo: WRONG" in text:
+        problems.append("a write to relocated read-only data was not refused")
+    return problems, places
+
+
+def run_aslr(machine, name, log, timeout):
+    """One boot of the shell: `demo` run twice and then made to write its
+    read-only data. On Arm with a seeded generator, a second boot: its places
+    are not the first's."""
+    triple, features = machine["log"]
+    kernel = os.path.join(log_target(features), triple, "debug", "kernel")
+    os.makedirs(OUT, exist_ok=True)
+    made = os.path.join(OUT, name + "-aslr.img")
+    if triple == ARM_TARGET:
+        subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"), kernel, made], check=True)
+        command = [a.replace(ARM_IMAGE, made) for a in machine["command"]]
+    else:
+        make_stick(kernel + ".efi", made)
+        command = [a.replace(STICK, made) for a in machine["command"]]
+    assert command != machine["command"]
+    fixed = features == ASLR_FIXED
+
+    def boot():
+        problems = []
+        deadline = time.monotonic() + timeout
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                def wait(wanted, mark=0):
+                    while not all(w in plain_serial(log)[mark:] for w in wanted):
+                        if PANIC.search(plain_serial(log)) or process.poll() is not None or time.monotonic() > deadline:
+                            raise OSError(f"no {wanted}: {plain_serial(log)[-500:]!r}")
+                        time.sleep(0.05)
+
+                def enter(line, *wanted):
+                    mark = len(plain_serial(log))
+                    process.stdin.write((line + "\r").encode())
+                    process.stdin.flush()
+                    wait(wanted, mark)
+                    time.sleep(0.3)
+
+                wait(("nacre shell; type help", "> "))
+                time.sleep(2)
+                for _ in range(2):
+                    enter("run demo", "type a line")
+                    enter("x", "demo exited", "> ")
+                enter("run demo", "type a line")
+                enter("relro", "demo crashed: write of", "> ")
+            except OSError as error:
+                problems.append(str(error))
+            finally:
+                process.kill()
+                process.wait()
+        return (problems, []) if problems else aslr_problems(plain_serial(log), fixed)
+
+    problems, places = boot()
+    if not problems and not fixed and triple == ARM_TARGET:
+        first = log_text(log)
+        problems, again = boot()
+        if not problems and any(one == two for one, two in zip(places[0], again[0])):
+            problems.append(f"the same place in two boots, as with a seed that never changes: {places[0]}, {again[0]}")
+        return first + log_text(log), problems
+    return log_text(log), problems
 
 
 def run_log(machine, name, log, timeout):

@@ -1,6 +1,7 @@
 # Random addresses for programs, and whether for the kernel
 
-Status: **proposed**, 2026-12-27. Nothing here is built. `docs/speculation.md:155-156` lists both as not built.
+Status: **stages 1 to 3 approved** by the owner with the recommended answers, 2026-12-27; **stages 1 and 2 are
+built** (section 8, and `docs/domains.md`, "Loader (as built)"). Sections 1 to 7 are the proposal.
 
 ## To decide
 
@@ -115,7 +116,12 @@ Moving the stack out of the image's gigabyte adds one page, and an image or stac
 more: a few pages a program, charged to its budget (computed from the table layout, not measured).
 
 **Speed.** At most 465 additions when a program starts. No cost afterwards on x86. On AArch64 the change from
-`static` to position-independent code is **not measured**; stage 1 runs the IPC benchmarks before and after.
+`static` to position-independent code was measured on 2026-12-28, by the instructions counted in QEMU (`scale`,
+AArch64, one core, `-icount shift=0`; master de6a6da against 7714d4f; two runs of one kernel agree within
+0.1 %): a call and its answer, allocating, mapping and passing a capability on cost the same within 0.3 %.
+Creating, starting and destroying a small program takes 860 000 instructions, was 670 000: the relocations, the
+seed, and page tables for three places instead of one. Caches and TLB misses are not in that count. Under
+Apple's hypervisor the machine was too busy for a figure.
 
 **Reproducing.** Each spawn logs `loaded <name> at <address>`, so a fault's address can be turned back into a
 line with the program's file. The log is on the screen and serial port only, which no program reads. A kernel
@@ -153,3 +159,54 @@ Each is one pull request.
 | 3 | The address allocator; no fixed mapping addresses left but `NOWHERE` | 400 + 100 | All boots that map devices |
 | 4 | If wanted: the root task's image and stack, slid by the kernel | 100 + 100 | |
 | 5 | Not recommended: the kernel | Not sized | |
+
+## 8. As built (stages 1 and 2)
+
+**Who is placed.** Every program that a parent starts with `user::spawn`. **The kernel and the root task are
+not**: the root task has the image, stack and heap it was linked with (stage 4 is not approved). Mapping windows,
+thread stacks and the other fixed addresses of section 1 are not random until stage 3.
+
+**Where**, as offsets into program memory (`loader/src/place.rs`), each drawn on its own, at a 4 KiB page:
+
+| Part | Range | Bits |
+|---|---|---|
+| Image (all segments together) | 64 to 128 GiB | 24 (the programs are far smaller than the range) |
+| First stack | 128 to 192 GiB | 24 |
+| Heap's start | 192 to 256 GiB; it grows at most 128 GiB, below the spawner's window at 384 GiB | 24 |
+
+Every address a program maps by number, the `NOWHERE` ones among them, is below 64 GiB or from 384 GiB up, but
+for where the heap of a program that is not placed starts (256 GiB). `scripts/check-addresses.py` reads
+`user/src` and fails on one in between; CI runs it.
+
+**The seed.** The root task hashes its boot seed (`abi::boot::SEED_SLOT`; it uses no capability or call for
+this) into a seed of its own. For child number *n* of a parent, the places are `SHA-256(seed, n, "p")` and the
+child's seed, if it is one that starts programs, `SHA-256(seed, n, "s")`: a child cannot work back to its
+parent's seed, to a sibling's, or to where a sibling was put. *n* only counts up, so a restarted program has new
+addresses. Seeds are held by the root task, `netroot`, `usbroot`, the shell and `scale`, and by nothing else: no
+other program is sent one: `spawn::Program` has a field, `starts_programs`, with no default, which each parent
+sets for each child (`scale`'s workers have it in the churn case alone). A program started without it places
+nothing, and its children's lines say so. **What stays in memory:** the arrays that hold a child's note and the
+root task's copy of the boot seed are wiped; copies in dead frames of a program that holds a seed are not.
+
+**Hand-over.** 64 bytes at the top of the child's first stack, with the stack pointer at them: the heap's start,
+and the seed or zeros. A stack pointer at a page's edge (the kernel's programs) means there are none. The entry
+code of `program!` takes them before anything else runs and writes zeros over them; the parent writes over its
+copy once the child is made. No ABI change. A start costs one more derive, map and delete than before: the
+stack's object is now written through the window too.
+
+**The line.** The parent, not the kernel, prints `loaded <name> at <address> (stack <top>, heap <start>)` before
+the child starts, as program output: it is on the screen and serial port and **not** in the kernel's log ring,
+so `log` does not show it. A program that was not placed says `(no seed)` or `(fixed layout build)`. `scale`'s
+leaves, started in a loop that is measured, print none.
+
+**Weak source.** The root task says once `no good random number source: programs' addresses are weak and can be
+guessed`, and places programs all the same.
+
+**`fixed-layout`.** A kernel feature, for tests: nothing is placed. No option in a file does this. Its programs
+say `fixed layout build`, and `make_stick` refuses a kernel that holds those words, but for the one test line's.
+
+**Boots.** `x86-aslr-weak`, `arm-aslr`, one boot of the shell each: `demo` twice, two layouts, each part in its
+range; `demo` says where its own code, stack and heap are, which must be where its parent said; a write to its
+relocated read-only data must be refused; the weak line once where the kernel says `entropy: NOT SEEDED` and
+otherwise never. `arm-aslr` boots twice, and the two boots' places must differ. `x86-aslr-fixed`,
+`arm-aslr-fixed`: the same layout each time, and the same checks of `demo`.
