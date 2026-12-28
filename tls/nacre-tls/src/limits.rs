@@ -38,7 +38,9 @@ impl Default for Limits {
     }
 }
 
-/// The input buffer: one whole TLS record is 5 bytes of header and at most 16 384 + 256 of
-/// ciphertext (RFC 8446 section 5.2); rustls needs the whole record. Twice that is the buffer,
-/// and it never grows. A peer cannot make us hold more.
-pub const INCOMING_BYTES: usize = 2 * (5 + 16_384 + 256);
+/// The input buffer. rustls joins the records of one handshake message *in this buffer*, and a message
+/// may be 65 535 bytes (its own limit; the design's 8 and 9): up to five records of 5 bytes of header and
+/// at most 16 384 + 256 of ciphertext (RFC 8446 section 5.2), and the one that follows. Six whole
+/// records are the buffer (97.5 KiB), it never grows, and a peer cannot make us hold more. (It was
+/// two records, and a message above about 33 000 bytes was refused although the design allows it.)
+pub const INCOMING_BYTES: usize = 6 * (5 + 16_384 + 256);

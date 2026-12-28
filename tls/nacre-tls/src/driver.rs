@@ -3,7 +3,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustls::client::UnbufferedClientConnection;
+use rustls::client::{ClientConnectionData, UnbufferedClientConnection};
 use rustls::pki_types::ServerName;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedStatus};
 
@@ -60,37 +60,158 @@ pub fn get(
     let map = |e: rustls::Error| Refusal::from_rustls(e, || config.reading());
     let mut conn = UnbufferedClientConnection::new(config.rustls.clone(), name).map_err(map)?;
 
-    let start = io.now_ms();
-    let mut incoming = vec![0u8; INCOMING_BYTES];
-    let mut filled = 0usize;
-    let mut outgoing: Vec<u8> = vec![0u8; 4096];
-    let mut used = 0usize;
-    let mut sent = false;
-    let mut established = false;
-    let mut received = 0usize;
-    let mut content = 0u64;
-    let mut idle = 0u32;
+    let mut d = Drive {
+        config,
+        limits,
+        request,
+        start: io.now_ms(),
+        outgoing: vec![0u8; 4096],
+        used: 0,
+        sent: false,
+        established: false,
+        content: 0,
+        rustls_failed: core::cell::Cell::new(false),
+    };
+    let mut buf = Buffers { incoming: vec![0u8; INCOMING_BYTES], filled: 0 };
+    let result = d.run(&mut conn, &mut buf, io, sink);
+    // Tell the peer how it ended, if it can be done at once: the close_notify of a clean end, or the
+    // alert rustls queued for what it refused. It never changes the result.
+    if !matches!(result, Err(Refusal::Io | Refusal::Timeout(_) | Refusal::Usage(_))) {
+        d.farewell(&mut conn, &mut buf, io);
+    }
+    result
+}
 
-    loop {
-        // The clock, whatever the peer does.
-        let elapsed = io.now_ms().saturating_sub(start);
-        if elapsed >= limits.total_ms {
-            return Err(Refusal::Timeout(Phase::Total));
-        }
-        if !established && elapsed >= limits.handshake_ms {
-            return Err(Refusal::Timeout(Phase::Handshake));
-        }
+/// The bytes read and not yet used up. rustls keeps positions in this buffer between calls, so the
+/// same buffer, with the `discard` of every call applied, goes to every call, up to the goodbye.
+struct Buffers {
+    incoming: Vec<u8>,
+    filled: usize,
+}
 
-        let UnbufferedStatus { discard, state } = conn.process_tls_records(incoming.get_mut(..filled).unwrap_or_default());
+impl Buffers {
+    fn discard(&mut self, n: usize) {
+        if n > 0 {
+            self.incoming.copy_within(n..self.filled, 0);
+            self.filled -= n;
+        }
+    }
+}
+
+/// What one state asks of the loop.
+enum Step {
+    /// More to do; whether a read is next, and whether anything moved.
+    Go { want_read: bool, progressed: bool },
+    /// The answer is complete.
+    Done(Outcome),
+}
+
+/// Everything about one connection that is not rustls' own state or the transport.
+struct Drive<'a> {
+    config: &'a Config,
+    limits: &'a Limits,
+    request: &'a [u8],
+    start: u64,
+    outgoing: Vec<u8>,
+    used: usize,
+    sent: bool,
+    established: bool,
+    content: u64,
+    /// rustls said no (and queued the alert for it): then the goodbye is that one alert and nothing more.
+    rustls_failed: core::cell::Cell<bool>,
+}
+
+impl Drive<'_> {
+    fn map(&self, e: rustls::Error) -> Refusal {
+        self.rustls_failed.set(true);
+        Refusal::from_rustls(e, || self.config.reading())
+    }
+
+    /// The handshake, the request, the answer.
+    fn run(
+        &mut self,
+        conn: &mut UnbufferedClientConnection,
+        buf: &mut Buffers,
+        io: &mut impl Io,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Outcome, Refusal> {
+        let limits = self.limits;
+        let mut received = 0usize;
+        let mut idle = 0u32;
+
+        loop {
+            // The clock, whatever the peer does.
+            let elapsed = io.now_ms().saturating_sub(self.start);
+            if elapsed >= limits.total_ms {
+                return Err(Refusal::Timeout(Phase::Total));
+            }
+            if !self.established && elapsed >= limits.handshake_ms {
+                return Err(Refusal::Timeout(Phase::Handshake));
+            }
+
+            let UnbufferedStatus { discard, state } = conn.process_tls_records(buf.incoming.get_mut(..buf.filled).unwrap_or_default());
+            let step = match state {
+                Ok(state) => self.step(state, io, sink),
+                Err(e) => Err(self.map(e)),
+            };
+            // Applied whatever the step came to: the goodbye calls rustls once more with this buffer.
+            buf.discard(discard);
+            let (want_read, mut progressed) = match step? {
+                Step::Done(o) => return Ok(o),
+                Step::Go { want_read, progressed } => (want_read, progressed || discard > 0),
+            };
+
+            if want_read {
+                if buf.filled >= buf.incoming.len() {
+                    return Err(Refusal::TooLarge(Size::Record));
+                }
+                let (wait, phase) = wait_for(io.now_ms().saturating_sub(self.start), self.established, limits);
+                let filled = buf.filled;
+                let room = buf.incoming.get_mut(filled..).unwrap_or_default();
+                match io.read(room, wait) {
+                    Ok(0) => return Err(if self.sent { Refusal::Truncated } else { Refusal::Closed }),
+                    Ok(n) => {
+                        buf.filled += n.min(room.len());
+                        if !self.established {
+                            received += n;
+                            if received > limits.handshake_bytes {
+                                return Err(Refusal::TooLarge(Size::Handshake));
+                            }
+                        }
+                        progressed = true;
+                    }
+                    Err(IoError::Timeout) => return Err(Refusal::Timeout(phase)),
+                    Err(IoError::Failed) => return Err(Refusal::Io),
+                }
+            }
+
+            // A loop that neither reads, writes nor consumes anything has nothing to wait for. This is a
+            // safety net: with the rustls of this build every state above either does one of those things or
+            // asks for a read (which does, or ends the loop), so no input reaches it. It stays because a
+            // newer rustls that gained a state would otherwise make this a loop without end.
+            idle = if progressed { 0 } else { idle + 1 };
+            if idle > 8 {
+                return Err(Refusal::Protocol("no progress".into()));
+            }
+        }
+    }
+
+    fn step(&mut self, state: ConnectionState<'_, '_, ClientConnectionData>, io: &mut impl Io, sink: &mut dyn FnMut(&[u8]) -> bool) -> Result<Step, Refusal> {
+        let limits = self.limits;
         let mut want_read = false;
-        let mut progressed = discard > 0;
-        match state.map_err(map)? {
+        let mut progressed = false;
+        match state {
             ConnectionState::ReadTraffic(mut st) => {
-                established = true;
+                self.established = true;
                 while let Some(record) = st.next_record() {
-                    let record = record.map_err(map)?;
-                    content += record.payload.len() as u64;
-                    if content > limits.content_bytes {
+                    let record = record.map_err(|e| self.map(e))?;
+                    if !self.sent && !record.payload.is_empty() {
+                        // Data from a server nobody has asked anything (0.5-RTT data, which TLS allows): an
+                        // answer to no request is not an answer.
+                        return Err(Refusal::Protocol("the server sent data before it was asked".into()));
+                    }
+                    self.content += record.payload.len() as u64;
+                    if self.content > limits.content_bytes {
                         return Err(Refusal::TooLarge(Size::Content));
                     }
                     if !record.payload.is_empty() {
@@ -102,86 +223,127 @@ pub fn get(
                 }
             }
             ConnectionState::EncodeTlsData(mut st) => loop {
-                match st.encode(outgoing.get_mut(used..).unwrap_or_default()) {
+                match st.encode(self.outgoing.get_mut(self.used..).unwrap_or_default()) {
                     Ok(n) => {
-                        used += n;
+                        self.used += n;
                         progressed = true;
                         break;
                     }
-                    Err(EncodeError::InsufficientSize(e)) => grow(&mut outgoing, used + e.required_size)?,
+                    Err(EncodeError::InsufficientSize(e)) => grow(&mut self.outgoing, self.used + e.required_size)?,
                     Err(EncodeError::AlreadyEncoded) => return Err(Refusal::Protocol("encoded twice".into())),
                 }
             },
             ConnectionState::TransmitTlsData(st) => {
-                send(io, &outgoing, &mut used, start, established, limits)?;
+                self.send(io)?;
                 st.done();
                 progressed = true;
             }
             ConnectionState::BlockedHandshake => want_read = true,
             ConnectionState::WriteTraffic(mut st) => {
-                established = true;
-                if sent {
+                self.established = true;
+                if self.sent {
                     want_read = true;
                 } else {
                     loop {
-                        match st.encrypt(request, outgoing.get_mut(used..).unwrap_or_default()) {
+                        match st.encrypt(self.request, self.outgoing.get_mut(self.used..).unwrap_or_default()) {
                             Ok(n) => {
-                                used += n;
+                                self.used += n;
                                 break;
                             }
-                            Err(EncryptError::InsufficientSize(e)) => grow(&mut outgoing, used + e.required_size)?,
+                            Err(EncryptError::InsufficientSize(e)) => grow(&mut self.outgoing, self.used + e.required_size)?,
                             Err(EncryptError::EncryptExhausted) => return Err(Refusal::Protocol("keys exhausted".into())),
                         }
                     }
-                    send(io, &outgoing, &mut used, start, established, limits)?;
-                    sent = true;
+                    self.send(io)?;
+                    self.sent = true;
                     progressed = true;
                 }
             }
-            ConnectionState::PeerClosed | ConnectionState::Closed => return Ok(Outcome { bytes: content }),
+            ConnectionState::PeerClosed | ConnectionState::Closed => {
+                // A close_notify that comes before our request went out ends nothing we asked for.
+                return if self.sent { Ok(Step::Done(Outcome { bytes: self.content })) } else { Err(Refusal::Closed) };
+            }
             _ => return Err(Refusal::Protocol("a state we do not use".into())),
         }
+        Ok(Step::Go { want_read, progressed })
+    }
 
-        if discard > 0 {
-            incoming.copy_within(discard..filled, 0);
-            filled -= discard;
+    fn send(&mut self, io: &mut impl Io) -> Result<(), Refusal> {
+        let (wait, phase) = wait_for(io.now_ms().saturating_sub(self.start), self.established, self.limits);
+        let data = self.outgoing.get(..self.used).unwrap_or_default();
+        let r = io.write_all(data, wait);
+        self.used = 0;
+        match r {
+            Ok(()) => Ok(()),
+            Err(IoError::Timeout) => Err(Refusal::Timeout(phase)),
+            Err(IoError::Failed) => Err(Refusal::Io),
         }
+    }
 
-        if want_read {
-            if filled >= incoming.len() {
-                return Err(Refusal::TooLarge(Size::Record));
+    /// Best effort, after the result is known: send what rustls has queued (the alert of a refusal) or, if
+    /// the connection is open, a close_notify. Errors, a slow peer and anything else are ignored: the result
+    /// is already what it is. At most four steps and one second (and never past the limit of the whole
+    /// connection), whatever the peer does.
+    fn farewell(&mut self, conn: &mut UnbufferedClientConnection, buf: &mut Buffers, io: &mut impl Io) {
+        let end = io.now_ms().saturating_add(FAREWELL_MS).min(self.start.saturating_add(self.limits.total_ms.max(FAREWELL_MS)));
+        self.used = 0;
+        let mut closed = false;
+        // After a refusal by rustls the alert is the one thing queued, and it is the first thing `process_tls_records`
+        // gives. A second call would find the rest of the peer's bytes in the buffer, fail on them again and send
+        // a second fatal alert, which rustls forbids (a debug assertion): so one call, and the alert goes.
+        let steps = if self.rustls_failed.get() { 1 } else { 4 };
+        for _ in 0..steps {
+            let left = end.saturating_sub(io.now_ms());
+            if left == 0 {
+                return;
             }
-            let (wait, phase) = wait_for(io.now_ms().saturating_sub(start), established, limits);
-            let buf = incoming.get_mut(filled..).unwrap_or_default();
-            match io.read(buf, wait) {
-                Ok(0) => return Err(if sent { Refusal::Truncated } else { Refusal::Closed }),
-                Ok(n) => {
-                    let n = n.min(buf_len(&incoming, filled));
-                    filled += n;
-                    if !established {
-                        received += n;
-                        if received > limits.handshake_bytes {
-                            return Err(Refusal::TooLarge(Size::Handshake));
-                        }
+            let UnbufferedStatus { discard, state } = conn.process_tls_records(buf.incoming.get_mut(..buf.filled).unwrap_or_default());
+            let go = match state {
+                // What rustls queued (the alert of a refusal): encoded and written at once, because the next call
+                // would find the rest of the peer's flight in the buffer and say the connection has failed.
+                Ok(ConnectionState::EncodeTlsData(mut st)) => match st.encode(self.outgoing.get_mut(self.used..).unwrap_or_default()) {
+                    Ok(n) => {
+                        self.used += n;
+                        let data = self.outgoing.get(..self.used).unwrap_or_default();
+                        let sent = io.write_all(data, left).is_ok();
+                        self.used = 0;
+                        sent
                     }
-                    progressed = true;
+                    Err(_) => false,
+                },
+                Ok(ConnectionState::TransmitTlsData(st)) => {
+                    let data = self.outgoing.get(..self.used).unwrap_or_default();
+                    let sent = io.write_all(data, left).is_ok();
+                    self.used = 0;
+                    st.done();
+                    sent
                 }
-                Err(IoError::Timeout) => return Err(Refusal::Timeout(phase)),
-                Err(IoError::Failed) => return Err(Refusal::Io),
+                Ok(ConnectionState::WriteTraffic(mut st)) if !closed => {
+                    closed = true;
+                    match st.queue_close_notify(self.outgoing.get_mut(self.used..).unwrap_or_default()) {
+                        // The bytes of the close_notify are ready in `outgoing`: they go as they are.
+                        Ok(n) => {
+                            self.used += n;
+                            let data = self.outgoing.get(..self.used).unwrap_or_default();
+                            let sent = io.write_all(data, left).is_ok();
+                            self.used = 0;
+                            sent
+                        }
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            buf.discard(discard);
+            if !go {
+                return;
             }
-        }
-
-        // A loop that neither reads, writes nor consumes anything has nothing to wait for.
-        idle = if progressed { 0 } else { idle + 1 };
-        if idle > 8 {
-            return Err(Refusal::Protocol("no progress".into()));
         }
     }
 }
 
-fn buf_len(incoming: &[u8], filled: usize) -> usize {
-    incoming.len() - filled
-}
+/// How long the goodbye may take: a close_notify is a few bytes, and the answer is already ours.
+const FAREWELL_MS: u64 = 1_000;
 
 /// How long one read may wait, and which limit that is.
 fn wait_for(elapsed: u64, established: bool, limits: &Limits) -> (u64, Phase) {
@@ -200,25 +362,6 @@ fn wait_for(elapsed: u64, established: bool, limits: &Limits) -> (u64, Phase) {
         }
     }
     (wait.max(1), phase)
-}
-
-fn send(
-    io: &mut impl Io,
-    outgoing: &[u8],
-    used: &mut usize,
-    start: u64,
-    established: bool,
-    limits: &Limits,
-) -> Result<(), Refusal> {
-    let (wait, phase) = wait_for(io.now_ms().saturating_sub(start), established, limits);
-    let data = outgoing.get(..*used).unwrap_or_default();
-    let r = io.write_all(data, wait);
-    *used = 0;
-    match r {
-        Ok(()) => Ok(()),
-        Err(IoError::Timeout) => Err(Refusal::Timeout(phase)),
-        Err(IoError::Failed) => Err(Refusal::Io),
-    }
 }
 
 fn grow(outgoing: &mut Vec<u8>, need: usize) -> Result<(), Refusal> {

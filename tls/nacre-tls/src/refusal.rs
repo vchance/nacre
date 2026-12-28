@@ -10,7 +10,8 @@ use rustls::{AlertDescription, Error as E};
 pub enum Refusal {
     /// The system has no good source of random numbers: nothing was sent.
     NoRandom,
-    /// The system has no clock: nothing was sent.
+    /// The system has no clock (nothing was sent), or its clock went back to before the roots'
+    /// date during the handshake.
     NoClock,
     /// The clock is earlier than the list of authorities in this build (or than 2024): a dead
     /// battery or a default. Nothing was sent.
@@ -76,8 +77,10 @@ pub enum Size {
     Content,
     /// More than the limit of bytes before the handshake was done.
     Handshake,
-    /// A record or message larger than the buffer or than rustls' limit.
+    /// A record larger than the protocol allows, or than the buffer.
     Record,
+    /// A handshake message larger than 65 535 bytes (rustls' limit).
+    Message,
 }
 
 impl Refusal {
@@ -107,6 +110,7 @@ impl Refusal {
             }
             E::AlertReceived(a) => Refusal::Alert(alloc::format!("{a:?}")),
             E::PeerSentOversizedRecord | E::InvalidMessage(rustls::InvalidMessage::MessageTooLarge) => Refusal::TooLarge(Size::Record),
+            E::InvalidMessage(rustls::InvalidMessage::HandshakePayloadTooLarge) => Refusal::TooLarge(Size::Message),
             other => Refusal::Protocol(other.to_string()),
         }
     }
@@ -116,7 +120,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Refusal::NoRandom => f.write_str("no good random source on this machine"),
-            Refusal::NoClock => f.write_str("this machine has no clock set, so certificates cannot be checked"),
+            Refusal::NoClock => f.write_str("this machine has no clock set, or its clock went wrong, so certificates cannot be checked"),
             Refusal::ClockTooEarly { reading, floor } => {
                 write!(f, "the clock is too early to be right: {reading}; this build's authorities are from ")?;
                 crate::clock::date(*floor, f)
@@ -143,6 +147,7 @@ impl fmt::Display for Refusal {
             Refusal::TooLarge(Size::Content) => f.write_str("the answer is larger than the limit"),
             Refusal::TooLarge(Size::Handshake) => f.write_str("the server sent too much before the handshake was done"),
             Refusal::TooLarge(Size::Record) => f.write_str("the server sent a record that is too large"),
+            Refusal::TooLarge(Size::Message) => f.write_str("the server sent a handshake message that is too large"),
             Refusal::Usage(s) => write!(f, "{s}"),
             Refusal::Stopped => f.write_str("stopped"),
         }
