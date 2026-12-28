@@ -112,8 +112,41 @@ TARGET = "x86_64-unknown-uefi"
 MARK = "^Bench-Overlay: laptop$"
 
 
-def git(*args, cwd=ROOT):
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+def git_environment(environment):
+    """Without the caller's GIT_DIR, GIT_WORK_TREE and the rest, which would
+    have git work on another repository than the folder it is run in."""
+    return {k: v for k, v in environment.items() if not k.startswith("GIT_")}
+
+
+def git(*args, cwd=None):
+    return subprocess.run(["git", *args], cwd=cwd or ROOT, check=True, capture_output=True, text=True,
+                          env=git_environment(os.environ)).stdout.strip()
+
+
+def check_source(source, revision):
+    """Raises `Refused` unless `source` holds its own checkout of exactly
+    `revision`: without its own Cargo.toml cargo builds whatever workspace is
+    above the folder."""
+    if not os.path.isfile(os.path.join(source, "Cargo.toml")):
+        raise Refused(f"{source} has no Cargo.toml of its own")
+    top = git("rev-parse", "--show-toplevel", cwd=source)
+    if os.path.realpath(top) != os.path.realpath(source):
+        raise Refused(f"{source} is not a checkout of its own (git says {top})")
+    head = git("rev-parse", "HEAD", cwd=source)
+    if head != revision:
+        raise Refused(f"{source} holds {head}, not {revision}")
+
+
+def make_source(revision):
+    """A private copy of the repository at `revision`, under `OUT`."""
+    source = os.path.join(OUT, "source-" + revision[:7])
+    shutil.rmtree(source, ignore_errors=True)
+    os.makedirs(OUT, exist_ok=True)
+    common = os.path.join(ROOT, git("rev-parse", "--git-common-dir"))
+    git("clone", "-q", "--shared", "--no-checkout", common, source)
+    git("checkout", "-q", "--detach", revision, cwd=source)
+    check_source(source, revision)
+    return source
 
 
 # What the NVMe driver says of its build, in the binary, as the program's
@@ -175,6 +208,10 @@ def parse_report(text):
         m = re.fullmatch(r"gpt: partition (\d+) type ([0-9a-f-]{36}) \(.*?\), id \S+, LBA (\d+) to (\d+), .*", line)
         if m:
             parts.append((int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4))))
+        elif NACRE_TYPE in line.lower() or re.match(r"(?i)\W*gpt\W*partition\b", line):
+            # A partition that is not counted could be a second Nacre one, or
+            # one over the window.
+            raise Refused(f"the report has a partition line that does not parse: {line!r}")
     ours = [p for p in parts if p[1] == NACRE_TYPE]
     if len(ours) != 1:
         raise Refused(f"the report shows {len(ours)} partitions of the Nacre type; a stick is made for exactly one")
@@ -325,7 +362,8 @@ def check_write_image(image, window, zero, bench=False, revision=None):
     text = gate_text(window).encode()
     if image.count(text) != 1:
         raise Refused(f"the gate text {text.decode()!r} is not in the image exactly once")
-    if image.count(b"nacre-gate: ") != 1:
+    # However a second one is spelled.
+    if image.lower().count(b"nacre-gate") != 1:
         raise Refused("the image holds another gate text")
 
 
@@ -376,18 +414,31 @@ def refuse_marks(image, marks):
 
 # What only a kernel with the shell of `full` holds: the `nvme-write` test build
 # has the same driver and gate and no shell. The second is also what a revision
-# says on the screen of a drive it can write.
-FULL_MARKS = (b"nacre shell; type help", b"; files on it can be written")
+# says on the screen of a drive it can write, the third that its file service
+# makes no pool.
+FULL_MARKS = (b"nacre shell; type help", b"; files on it can be written", b"files: this kernel formats no disk")
+# What the kernel holds of the options compiled into it
+# (kernel/src/arch/x86_64/options.rs).
+NO_BUILT_IN = b"nacre-built-in-options: none;"
 
 
-def check_full_write_image(image, matrix, window):
-    """Raises `Refused` unless the kernel image is `full-nvme-write` with the
-    report's gate: the driver and gate as `check_write_image` asks for them, the
-    shell's marks, no `nvme=off`, and nothing that `never_in_full` names."""
+def check_full_write_image(image, matrix, window, revision):
+    """Raises `Refused` unless the kernel image is `full-nvme-write` of
+    `revision` (as the shell prints it) with the report's gate: the driver and
+    gate as `check_write_image` asks for them, the shell's marks, a file service
+    that formats nothing, no options compiled in (`nvme=off` among them), and
+    nothing that `never_in_full` names."""
     check_write_image(image, window, zero=False)
     for mark in FULL_MARKS:
         if image.count(mark) != 1:
-            raise Refused(f"{mark.decode()!r} is not in the image exactly once: not a `full` that says it writes")
+            raise Refused(f"{mark.decode()!r} is not in the image exactly once: not a `full` that says it writes "
+                          "and formats nothing")
+    # Another build in the same folder at the same time would leave its kernel.
+    built = f"built from revision {revision};".encode()
+    if image.count(built) != 1 or image.count(b"built from revision ") != 1:
+        raise Refused(f"the image does not say exactly once that it was {built.decode()!r}")
+    if image.count(NO_BUILT_IN) != 1 or image.count(b"nacre-built-in-options:") != 1:
+        raise Refused("the image does not say that no options, nvme=off among them, are compiled in")
     if NVME_OFF_OPTIONS.encode() in image:
         raise Refused("nvme=off is compiled in")
     refuse_marks(image, never_in_full(matrix))
@@ -535,13 +586,13 @@ def main():
     overlay = [] if report or nvme or usb or save or write or full or full_write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
                                     "^" + revision).split()
 
-    source = os.path.join(OUT, "source-" + short)
-    shutil.rmtree(source, ignore_errors=True)
-    os.makedirs(OUT, exist_ok=True)
-    git("clone", "-q", "--shared", "--no-checkout", git("rev-parse", "--git-common-dir"), source)
-    git("checkout", "-q", "--detach", revision, cwd=source)
+    try:
+        source = make_source(revision)
+    except Refused as why:
+        sys.exit(f"refusing to build: {why}")
     if overlay:
-        applied = subprocess.run(["git", "cherry-pick", "--no-commit", *overlay], cwd=source)
+        applied = subprocess.run(["git", "cherry-pick", "--no-commit", *overlay], cwd=source,
+                                 env=git_environment(os.environ))
         if applied.returncode:
             sys.exit(f"the measuring code does not apply to {short}: resolve it in {source}")
     what = "reporting with" if report or nvme or usb or save else "writing with" if write else \
@@ -599,7 +650,7 @@ def main():
     matrix = load_matrix()
     if full_write:
         try:
-            check_full_write_image(data, matrix, window)
+            check_full_write_image(data, matrix, window, short)
         except Refused as why:
             sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
     if full:

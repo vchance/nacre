@@ -25,6 +25,10 @@ GATE = dict(NACRE_NVME_SERIAL="NACRE-QEMU-0001", NACRE_NVME_NSID="1", NACRE_NVME
             NACRE_NVME_FIRST="2048", NACRE_NVME_COUNT="65536")
 
 
+# Stands for the revision the stick is made from.
+REVISION = "abc1234"
+
+
 def load(name, file):
     spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, "scripts", file))
     module = importlib.util.module_from_spec(spec)
@@ -49,16 +53,19 @@ def main():
     except stick.Refused as why:
         sys.exit(f"test-build-env: `full` built in a dirty environment: {why}")
     window = dict(serial=GATE["NACRE_NVME_SERIAL"], nsid=1, block=512, first=2048, count=65536)
-    writing = build("full-nvme-write", stick.full_write_environment(environment, window))
+    writing = build("full-nvme-write", dict(stick.full_write_environment(environment, window), NACRE_FULL_REV=REVISION))
     try:
-        stick.check_full_write_image(writing, matrix, window)
+        stick.check_full_write_image(writing, matrix, window, REVISION)
     except stick.Refused as why:
         sys.exit(f"test-build-env: `full-nvme-write` built as --full-write builds it: {why}")
     for name, check in (("`--full` passed `full-nvme-write`", lambda: stick.check_full_image(writing, matrix)),
                         ("`--full-write` passed the reading `full`",
-                         lambda: stick.check_full_write_image(reading, matrix, window)),
+                         lambda: stick.check_full_write_image(reading, matrix, window, REVISION)),
+                        ("`--full-write` passed it as another revision",
+                         lambda: stick.check_full_write_image(writing, matrix, window, "def5678")),
                         ("`--full-write` passed the `nvme-write` test build", lambda: stick.check_full_write_image(
-                            build("nvme-write", stick.full_write_environment(os.environ, window)), matrix, window))):
+                            build("nvme-write", stick.full_write_environment(os.environ, window)), matrix, window,
+                            REVISION))):
         try:
             check()
         except stick.Refused:

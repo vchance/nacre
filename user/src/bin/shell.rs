@@ -615,7 +615,9 @@ fn main(argument: usize) {
     };
     let console = jobs.console;
     let mut shell = Shell::new();
+    const BUILD: &str = env!("NACRE_BUILD_LINE");
     let mut said = writeln!(jobs, "nacre shell; type help")
+        .and_then(|()| if BUILD.is_empty() { Ok(()) } else { writeln!(jobs, "{}", core::hint::black_box(BUILD)) })
         .and_then(|()| say_files(&mut jobs, argument as u64))
         .and_then(|()| shell.start(&mut jobs));
     loop {
