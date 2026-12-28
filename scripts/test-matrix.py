@@ -4958,8 +4958,9 @@ def window_bytes(path, layout):
         return f.read(layout.count * 512)
 
 
-def nvme_lines(window, layout=SMALL):
-    """What the driver says of the matrix's drive."""
+def nvme_lines(window, layout=SMALL, restarted=False):
+    """What the driver says of the matrix's drive. `restarted`: the driver that
+    is shut down is not the first, and cannot vouch for the one before it."""
     return (
         "nvme: the completion interrupt is the device's message",
         "nvme: serving",
@@ -4975,7 +4976,8 @@ def nvme_lines(window, layout=SMALL):
           "nvme: driver build: write (a Write command exists in this build)",
           "nvme: DMA mark: confined, interrupts remapped",
           # The last thing: flushed and shut down, so that power may go.
-          "nvme: shut down: flushed, and the drive reports shutdown complete: safe to power off",
+          "nvme: shut down: flushed, and the drive reports shutdown complete" + (
+              "; of writes before this start it knows nothing" if restarted else ": safe to power off"),
           ) if window else ())
 
 
@@ -5197,7 +5199,9 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True, second=CHUR
     """One boot of the machine with a disk, the `boot`th of its pool."""
     opened = "serving" if boot == 1 else "opened"
     size = layout.kib
-    driver = nvme_lines(True, layout) if nvme else (
+    # The root task names the driver that ended.
+    restarted = "root: the storage driver (instance 0) ended" in text
+    driver = nvme_lines(True, layout, restarted) if nvme else (
         "block: serving",
         "block: the queue interrupt is the device's message",
         "esp: the boot file is unchanged and the other copy is installed",

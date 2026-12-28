@@ -716,7 +716,13 @@ impl Device for Disk {
         }
         match self.controller.shutdown() {
             Ok(()) => {
-                let end = if self.controller.in_doubt() || !self.first { "" } else { ": safe to power off" };
+                let end = if self.controller.in_doubt() {
+                    ", but a write or a flush before it failed"
+                } else if !self.first {
+                    "; of writes before this start it knows nothing"
+                } else {
+                    ": safe to power off"
+                };
                 println!("nvme: shut down: flushed, and the drive reports shutdown complete{end}");
                 Outcome::Ok
             }
