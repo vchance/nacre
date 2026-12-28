@@ -1,0 +1,57 @@
+# What the `tls` program is built from (docs/design-tls.md 3 and 11), and nothing
+# else, as a workspace of its own: the repository's workspace does not see it and
+# nothing depends on it. Its `Cargo.lock` records which versions the vendored tree
+# holds, with which checksums; `src/main.rs` calls each primitive so that machine
+# code is made of the crates (scripts/third-party.py build-check). T1 takes the same
+# direct dependencies, with the same features, into `nacre-tls-provider` and
+# `nacre-tls`, in a workspace at `tls/` that replaces this one (docs/third-party.md).
+#
+# Every direct dependency is pinned with `=`. The versions are those of the design's
+# trial, checked against the RustSec database on the day of vendoring. `paste` of the
+# trial's provider is not here: only the provider used it, and T1 writes out the
+# few macros it brought.
+[package]
+name = "nacre-third-party-closure"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[workspace]
+
+[[bin]]
+name = "closure"
+path = "src/main.rs"
+
+[dependencies]
+aead = { version = "=0.6.1", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
+chacha20poly1305 = { version = "=0.11.0", default-features = false }
+crypto-common = { version = "=0.2.2", default-features = false }
+der = { version = "=0.8.3", default-features = false }
+digest = { version = "=0.11.3", default-features = false }
+ecdsa = { version = "=0.17.1", default-features = false, features = ["alloc", "der", "digest"] }
+hmac = { version = "=0.13.0", default-features = false }
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "ecdh"] }
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "ecdh"] }
+rand_core = { version = "=0.10.1", default-features = false }
+rsa = { version = "=0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["hashbrown"] }
+rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["alloc"] }
+sha2 = { version = "=0.11.3", default-features = false }
+signature = { version = "=3.0.0", default-features = false }
+webpki-roots = "=1.0.12"
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets"] }
+
+# `cargo build` without --release: the portable code only, no LTO.
+[profile.dev]
+panic = "abort"
+
+# The repository's release profile (Cargo.toml in the root), because the `tls`
+# program is built with it. `lto = true` matters for more than size: without it
+# rustc 1.97.1 crashes in LLVM (SIGTRAP) generating code for `poly1305` and
+# `curve25519-dalek` on x86_64-unknown-none, which the trial's builds never hit.
+[profile.release]
+panic = "abort"
+lto = true
+overflow-checks = true

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Move the trusted roots to a named version of webpki-roots (docs/third-party.md, item 7).
+
+    scripts/update-roots 1.0.13          fetch it, check it, pin it, vendor it, write third_party/ROOTS_DATE
+    scripts/update-roots 1.0.12 --check  only check that the tree is that version and ROOTS_DATE says so
+    scripts/update-roots --newer         say whether a newer version is published (the daily check)
+
+The roots are the one part of the tree that goes stale without any bug: a CA that
+is distrusted stays in a pinned copy until somebody looks (design-tls.md 11). So
+the date is a file, and the daily check (daily.yml) fails when it is older than
+MAX_AGE_DAYS.
+
+What it does, in this order, and stops at the first thing that is wrong:
+ 1. reads the version's SHA-256 from the crates.io index (index.crates.io), and
+    the day it was published from crates.io's API;
+ 2. downloads the .crate from static.crates.io, and checks that its SHA-256 is the
+    index's;
+ 3. pins `webpki-roots = "=VERSION"` in third_party/closure/Cargo.toml and lets cargo
+    change that one entry of the lock file (`cargo update --precise`), which then
+    has the same checksum;
+ 4. `scripts/third-party.py vendor`, `notices` and `verify`;
+ 5. writes third_party/ROOTS_DATE.
+It changes files and commits nothing. The review of what changed (the anchors that
+came and went) is the person's: it prints how to see them.
+
+Nothing but the version is taken from the command line, and it must look like one.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CLOSURE = ROOT / "third_party" / "closure"
+DATE_FILE = ROOT / "third_party" / "ROOTS_DATE"
+MAX_AGE_DAYS = 90
+UA = {"User-Agent": "nacre-update-roots"}
+
+
+def get(url):
+    return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60).read()
+
+
+def pinned():
+    m = re.search(r'^webpki-roots = "=([0-9.]+)"', (CLOSURE / "Cargo.toml").read_text(), re.M)
+    if not m:
+        sys.exit("third_party/closure/Cargo.toml does not pin webpki-roots with =")
+    return m.group(1)
+
+
+def date_file():
+    out = {}
+    if DATE_FILE.exists():
+        for line in DATE_FILE.read_text().splitlines():
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+    return out
+
+
+def check(version, max_age=None):
+    if pinned() != version:
+        sys.exit(f"the tree pins webpki-roots {pinned()}, not {version}")
+    d = date_file()
+    if d.get("version") != version:
+        sys.exit(f"ROOTS_DATE is for {d.get('version')}, not {version}")
+    if max_age is not None:
+        age = (datetime.date.today() - datetime.date.fromisoformat(d["checked"])).days
+        if age > max_age:
+            sys.exit(f"the roots were last looked at {age} days ago (checked={d['checked']}); "
+                     f"the limit is {max_age}: run scripts/update-roots (same version if nothing is newer) after reading the list")
+    print(f"webpki-roots {version}, published {d['published']}, looked at {d['checked']}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("version", nargs="?")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--newer", action="store_true", help="say whether a newer version than the pinned one is published (no version needed)")
+    ap.add_argument("--max-age", type=int, nargs="?", const=MAX_AGE_DAYS,
+                    help="with --check: also fail if `checked` in ROOTS_DATE is older than this many days (default %d)" % MAX_AGE_DAYS)
+    a = ap.parse_args()
+    if a.newer:
+        rows = [json.loads(l) for l in get("https://index.crates.io/we/bp/webpki-roots").decode().splitlines() if l]
+        key = lambda v: tuple(int(x) for x in v.split("."))
+        have = pinned()
+        later = sorted((r["vers"] for r in rows if not r.get("yanked") and re.fullmatch(r"\d+\.\d+\.\d+", r["vers"])
+                        and key(r["vers"]) > key(have)), key=key)
+        print(f"a newer webpki-roots is published: {later[-1]} (the tree has {have})" if later
+              else f"webpki-roots {have} is the newest")
+        return
+    if not a.version or not re.fullmatch(r"\d+\.\d+\.\d+", a.version):
+        ap.error("give a version such as 1.0.12")
+    if a.check:
+        return check(a.version, a.max_age)
+    # 1
+    index = get("https://index.crates.io/we/bp/webpki-roots").decode().splitlines()
+    rows = [json.loads(l) for l in index if l]
+    row = next((r for r in rows if r["vers"] == a.version), None)
+    if not row:
+        sys.exit(f"webpki-roots {a.version} is not in the index")
+    if row.get("yanked"):
+        sys.exit(f"webpki-roots {a.version} is yanked")
+    meta = json.loads(get(f"https://crates.io/api/v1/crates/webpki-roots/{a.version}"))
+    published = meta["version"]["created_at"][:10]
+    # 2
+    data = get(f"https://static.crates.io/crates/webpki-roots/webpki-roots-{a.version}.crate")
+    if hashlib.sha256(data).hexdigest() != row["cksum"]:
+        sys.exit(f"the archive's SHA-256 is {hashlib.sha256(data).hexdigest()}, the index says {row['cksum']}")
+    print(f"webpki-roots {a.version}: index and archive agree on {row['cksum']}, published {published}")
+    # 3
+    before = (CLOSURE / "Cargo.toml").read_text()
+    (CLOSURE / "Cargo.toml").write_text(re.sub(r'^webpki-roots = "=[0-9.]+"', f'webpki-roots = "={a.version}"', before, flags=re.M))
+    # Against crates.io, not the tree (which has the old version only): in a copy outside the
+    # repository, whose manifest and lock file then replace the closure's.
+    with tempfile.TemporaryDirectory(prefix="closure-") as tmp:
+        tmp = Path(tmp)
+        for f in ("Cargo.toml", "Cargo.lock"):
+            shutil.copy(CLOSURE / f, tmp / f)
+        shutil.copytree(CLOSURE / "src", tmp / "src")
+        subprocess.run(["cargo", "update", "-p", "webpki-roots", "--precise", a.version], cwd=tmp, check=True)
+        shutil.copy(tmp / "Cargo.lock", CLOSURE / "Cargo.lock")
+    # 4
+    for cmd in (["vendor"], ["notices"], ["verify"]):
+        subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "third-party.py")] + cmd, cwd=ROOT, check=True)
+    # 5
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    DATE_FILE.write_text("# Written by scripts/update-roots. `checked` is the day it was fetched and checked.\n"
+                         f"version={a.version}\npublished={published}\nchecked={today}\nsha256={row['cksum']}\n")
+    print("Now read what changed in the anchors, and say so in the commit:")
+    print("  git diff --stat -- third_party/crates/webpki-roots-*")
+
+
+if __name__ == "__main__":
+    main()
