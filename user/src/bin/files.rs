@@ -796,6 +796,22 @@ fn serve(instance: u32) -> Error {
     }
 }
 
+/// Whether a blank partition of the Nacre type, `nacre`, may be made a pool:
+/// never in the laptop's writing build (`never-format`), whose image is told
+/// by the line it says.
+fn may_format(nacre: bool) -> bool {
+    #[cfg(feature = "never-format")]
+    {
+        let _ = nacre;
+        // Opaque to the optimiser, which would else write a short line byte
+        // by byte and leave no text in the image to check.
+        println!("{}", core::hint::black_box("files: this kernel formats no disk"));
+        false
+    }
+    #[cfg(not(feature = "never-format"))]
+    nacre
+}
+
 fn serve_disk(instance: u32) -> Error {
     let device = match DiskDevice::open_first() {
         Ok(device) => device,
@@ -805,7 +821,7 @@ fn serve_disk(instance: u32) -> Error {
         }
     };
     let blocks = device.fs_blocks;
-    match run_service(device, blocks, "on the data partition", Some(device.nacre), instance, false) {
+    match run_service(device, blocks, "on the data partition", Some(may_format(device.nacre)), instance, false) {
         Ok(never) => match never {},
         Err(error) => error,
     }

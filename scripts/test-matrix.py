@@ -5696,6 +5696,18 @@ def write_pool_partition(disk, data):
         f.write(data.ljust(POOL_SECTORS * 512, b"\0"))
 
 
+def format_pool(disk):
+    """An empty pool in the data partition of `disk`, made on the host: the
+    kernel that writes an NVMe drive formats nothing."""
+    image = disk + ".pool"
+    if os.path.exists(image):
+        os.remove(image)
+    subprocess.run([NACRE_FS, "mkfs", image, str(POOL_SECTORS * 512 >> 20)], check=True, capture_output=True)
+    with open(image, "rb") as f:
+        write_pool_partition(disk, f.read())
+    os.remove(image)
+
+
 def host_check(disk, boot=None):
     """`nacre-fs check` on the pool partition of `disk`, on the host: an oracle
     that does not share the boot's way to the disk. With `boot`, the pool's
@@ -8893,7 +8905,13 @@ FULL_NVME_UNTOUCHED = {
                    (FULL_NVME_SAYS_READ_ONLY, "store: the disk has no partition of the Nacre pool type"), NO_FILES),
     "no-table": ("fullnvme", lambda: bytearray(34 << 20), NVME_SERIAL, ("nvme: WRITE GATE WITHDRAWN:",), NO_FILES),
     "nonzero": ("fullnvme", nonzero_pool_disk, NVME_SERIAL,
-                ("files: refusing the data partition: it holds data and no Nacre label",), NO_FILES),
+                ("files: refusing the data partition: it holds no pool, and it is not to be formatted this way",),
+                NO_FILES),
+    # The writing kernel formats nothing, a partition that is all zero neither.
+    "blank": ("fullnvme", virtio_gpt, NVME_SERIAL,
+              ("files: this kernel formats no disk",
+               "files: refusing the data partition: it holds no pool, and it is not to be formatted this way"),
+              NO_FILES),
     "outside": ("fullnvme", outside_window_disk, NVME_SERIAL, ("nvme: WRITE GATE WITHDRAWN:",), NO_FILES),
     "blank-ro": ("full", virtio_gpt, NVME_SERIAL,
                  (FULL_NVME_SAYS_READ_ONLY, "files: refusing the data partition: it takes no writes, and holds no pool"),
@@ -9069,6 +9087,9 @@ def run_full_nvme(machine, name, log, timeout):
             for one in (kind, "full"):
                 with open(virtio, "wb") as f:
                     f.write(virtio_gpt())
+                # `full-nvme-write` formats no disk, the virtio disk neither.
+                if one == kind:
+                    format_pool(virtio)
                 before = bytes(virtio_gpt())
                 with open(disk, "wb") as f:
                     f.write(before)
@@ -9081,7 +9102,7 @@ def run_full_nvme(machine, name, log, timeout):
                     problems.append(f"the NVMe driver ran under {one}")
             os.remove(virtio)
         elif case in ("off", "built-in"):
-            # A blank pool in the window, which this kernel would format.
+            # A blank partition of the pool type in the window: not to be touched.
             before = bytes(virtio_gpt())
             with open(disk, "wb") as f:
                 f.write(before)
@@ -9105,6 +9126,7 @@ def run_full_nvme(machine, name, log, timeout):
         elif case == "typo":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
+            format_pool(disk)
 
             def script(b):
                 shell_said(b, "note: NACRE.CFG has words not understood; the NVMe drive is NOT off")
@@ -9114,13 +9136,14 @@ def run_full_nvme(machine, name, log, timeout):
         elif case == "serve":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
+            format_pool(disk)
             before = outside(disk)
             web_data = pattern_bytes(1 << 20, 7)
             web = Web({"/one": b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(web_data) + web_data})
             big = copy_files()["BIG.BIN"]
             try:
                 def first(b):
-                    b.until(r"files: formatted a blank partition.*$")
+                    b.until(r"files: opened a pool .* sessions at most.*$")
                     shell_said(b, "files: on the NVMe drive; files on it can be written")
                     # What `x86-full-nvme-off` must not see is seen here.
                     b.until(r"root: the NVMe drive is claimed$")
@@ -9193,6 +9216,7 @@ def run_full_nvme(machine, name, log, timeout):
             assert case == "kill"
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
+            format_pool(disk)
             before = outside(disk)
             wanted = {"keep.bin": b"keep me\n"}
 
@@ -9246,6 +9270,7 @@ def full_nvme_machines():
         "foreign-ro": "the same under the kernel that cannot write",
         "no-table": "a drive with no partition table",
         "nonzero": "a partition of the pool type that is not blank",
+        "blank": "a blank partition of the pool type under the writing kernel, which formats nothing",
         "outside": "a blank partition of the pool type outside the gate's window",
         "blank-ro": "a blank partition of the pool type under the kernel that cannot write",
         "serial": "a drive the gate does not name",

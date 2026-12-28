@@ -99,6 +99,11 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if cfg!(feature = "full-crash") {
         features.extend(["--features", "net-crash-test"]);
     }
+    // The laptop's writing build formats nothing: plain use must never make a
+    // pool over whatever its partition holds by then.
+    if cfg!(feature = "full-nvme-write") {
+        features.extend(["--features", "never-format"]);
+    }
     // The test kernel whose USB programs hang when asked: in no other build.
     if cfg!(feature = "usb-restart-test") || cfg!(feature = "full-crash") || cfg!(feature = "full-nvme-crash") {
         features.extend(["--features", "usb-crash-test"]);
@@ -109,6 +114,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     }
     // The same look, saved to a marked stick (10.7).
     println!("cargo:rerun-if-env-changed=NACRE_USB_SAVE_REV");
+    println!("cargo:rerun-if-env-changed=NACRE_FULL_REV");
     if cfg!(feature = "usb-save") {
         features.extend(["--features", "usb-save"]);
     }
