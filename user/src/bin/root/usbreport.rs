@@ -93,7 +93,7 @@ pub fn run(boot: &Boot) -> Result<(), &'static str> {
 
     let pages = (LINES * 40).div_ceil(4096);
     let memory = user::allocate(pages).map_err(|_| "could not allocate the report")?;
-    user::map(memory, TEXT_AT.here()).map_err(|_| "could not map the report")?;
+    user::map(memory, TEXT_AT.at()).map_err(|_| "could not map the report")?;
     // SAFETY: `pages` pages were just mapped writable at `TEXT_AT`, and only
     // this thread uses them.
     let text = unsafe { core::slice::from_raw_parts_mut(TEXT_AT.here() as *mut u8, LINES * 40) };
@@ -111,4 +111,4 @@ pub fn run(boot: &Boot) -> Result<(), &'static str> {
 }
 
 /// Where the report's text is made.
-const TEXT_AT: Spot = Spot::new(0xb000_0000);
+const TEXT_AT: Spot = Spot::new(0xb000_0000, 16 << 20);

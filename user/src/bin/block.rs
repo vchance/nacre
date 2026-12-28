@@ -53,13 +53,13 @@ const INFLIGHT: u64 = 4;
 /// The notification that arms a `driver-stuck=N` end (given to the first instance only).
 const STUCK_ARM: u64 = 5;
 /// One BAR is mapped here. The next BAR is 256 MiB on, so two do not meet.
-const BARS: Spot = Spot::new(0x5000_0000);
+const BARS: Spot = Spot::new(0x1_0000_0000, 6 * BAR_STRIDE);
 const BAR_STRIDE: usize = 256 << 20;
 /// The queue, in this program and in the device's DMA space.
-const QUEUE_AT: Spot = Spot::new(0x5800_0000);
+const QUEUE_AT: Spot = Spot::new(0x5800_0000, 16 << 20);
 const QUEUE_IOVA: u64 = 0x1000_0000;
 /// The client's buffer, past every BAR stride.
-const CLIENT_AT: Spot = Spot::new(0xc000_0000);
+const CLIENT_AT: Spot = Spot::new(0xc000_0000, 16 << 20);
 const CLIENT_IOVA: u64 = 0x2000_0000;
 const PAGE: usize = 4096;
 /// How long a reset may take before the device is not used.
@@ -237,7 +237,7 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         return Err("virtio-blk queue is not a size this driver can use");
     }
     let memory = allocate(1).map_err(|_| "virtio-blk could not allocate its queue")?;
-    map(memory, QUEUE_AT.here()).map_err(|_| "virtio-blk could not map its queue")?;
+    map(memory, QUEUE_AT.at()).map_err(|_| "virtio-blk could not map its queue")?;
     zero(QUEUE_AT.here(), PAGE);
     let space = dma_create(BUDGET).map_err(|_| "virtio-blk could not make a DMA space")?;
     dma_attach(space, function).map_err(|_| "virtio-blk could not attach its DMA space")?;
@@ -341,7 +341,7 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
     }
     let logical = info.logical;
     let mut device = Virtio { lane, requests, logical };
-    let buffers = Buffers { space, at: CLIENT_AT.here(), iova: CLIENT_IOVA };
+    let buffers = Buffers { space, at: CLIENT_AT.at(), iova: CLIENT_IOVA };
     serve(&mut device, CLIENTS, buffers, info, Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None })
 }
 
@@ -662,9 +662,10 @@ fn map_bar(index: usize, bar: u8) -> Result<usize, &'static str> {
     if bytes > BAR_STRIDE {
         return Err("virtio-blk BAR is too large");
     }
-    let at = BARS.here() + usize::from(bar) * BAR_STRIDE;
+    let window = BARS.at() + usize::from(bar) * BAR_STRIDE;
+    let at = window.get();
     let memory = device_memory(CONTROL, base, pages).map_err(|_| "virtio-blk could not take its BAR")?;
-    map(memory, at).map_err(|_| "virtio-blk could not map its BAR")?;
+    map(memory, window).map_err(|_| "virtio-blk could not map its BAR")?;
     Ok(at)
 }
 
@@ -761,3 +762,5 @@ fn zero(at: usize, bytes: usize) {
     // is not `DRIVER_OK`, so it is not using the queue yet.
     unsafe { core::ptr::write_bytes(at as *mut u8, 0, bytes) }
 }
+
+const _: () = assert!(user::mapping::apart(&[BARS, QUEUE_AT, CLIENT_AT]));

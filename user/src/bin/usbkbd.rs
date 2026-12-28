@@ -15,6 +15,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Addr;
 use user::mapping::Spot;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
@@ -34,9 +35,9 @@ use user::{allocate, call, clock, create_notification, derive, map, println, sig
 user::program!(main);
 
 const PAGE: usize = 4096;
-const RING_AT: Spot = Spot::new(0x5000_0000);
-const IN_AT: Spot = Spot::new(0x5100_0000);
-const OUT_AT: Spot = Spot::new(0x5200_0000);
+const RING_AT: Spot = Spot::new(0x5000_0000, 16 << 20);
+const IN_AT: Spot = Spot::new(0x5100_0000, 16 << 20);
+const OUT_AT: Spot = Spot::new(0x5200_0000, 16 << 20);
 /// Where the reports arrive in the pool the controller writes, and where the
 /// lamps' byte is in the other.
 const REPORT_AT: usize = 0;
@@ -430,7 +431,7 @@ enum Stop {
 }
 
 /// `pages` pages of this program's budget, mapped at `at`: the capability.
-fn memory(pages: usize, at: usize) -> Result<u64, Stop> {
+fn memory(pages: usize, at: Addr) -> Result<u64, Stop> {
     let memory = allocate(pages).map_err(|_| Stop::Failed("no memory"))?;
     map(memory, at).map_err(|_| Stop::Failed("could not map its memory"))?;
     Ok(memory)
@@ -438,7 +439,7 @@ fn memory(pages: usize, at: usize) -> Result<u64, Stop> {
 
 /// Lays the ring out and attaches it: the session.
 fn attach() -> Result<Session, Stop> {
-    let ring = memory(RING_PAGES, RING_AT.here())?;
+    let ring = memory(RING_PAGES, RING_AT.at())?;
     let note = create_notification(BUDGET).map_err(|_| Stop::Failed("no notification"))?;
     let wake = derive(note, SIGNAL, 1).map_err(|_| Stop::Failed("no signal"))?;
     // SAFETY: the ring's pages, mapped writable above for this program's whole
@@ -457,7 +458,7 @@ fn attach() -> Result<Session, Stop> {
         _ => return Err(Stop::Failed("xhci refused the session")),
     }
     // The pools are `xhci`'s memory, lent with the answer.
-    for (slot, at) in answer.slots.into_iter().zip([IN_AT.here(), OUT_AT.here()]) {
+    for (slot, at) in answer.slots.into_iter().zip([IN_AT.at(), OUT_AT.at()]) {
         map(u64::from(slot), at).map_err(|_| Stop::Failed("could not map a pool"))?;
     }
     let endpoint = (answer.words[0] >> 8) as u8;
@@ -530,3 +531,5 @@ fn main(argument: usize) {
         }
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[RING_AT, IN_AT, OUT_AT]));

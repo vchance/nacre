@@ -11,6 +11,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Addr;
 use user::mapping::Spot;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
@@ -45,9 +46,9 @@ user::program!(main);
 const PAGE: usize = 4096;
 /// Where `xhci`'s side is mapped: its ring, the pool the controller writes and
 /// the one it reads. The stack's are where `netserve` puts them.
-const USB_RING_AT: Spot = Spot::new(0x5000_0000);
-const IN_AT: Spot = Spot::new(0x5100_0000);
-const OUT_AT: Spot = Spot::new(0x5200_0000);
+const USB_RING_AT: Spot = Spot::new(0x5000_0000, 16 << 20);
+const IN_AT: Spot = Spot::new(0x5100_0000, 16 << 20);
+const OUT_AT: Spot = Spot::new(0x5200_0000, 16 << 20);
 const _: () = assert!(POOL_USED <= POOL_BYTES);
 /// The bit of the notification that `xhci` signals: `netserve`'s bit of a
 /// device's message.
@@ -463,7 +464,7 @@ enum Refused {
 }
 
 /// `pages` pages of this program's budget, mapped at `at`: the capability.
-fn memory(pages: usize, at: usize) -> Result<u64, Refused> {
+fn memory(pages: usize, at: Addr) -> Result<u64, Refused> {
     let memory = allocate(pages).map_err(|_| Refused::Failed("no memory"))?;
     map(memory, at).map_err(|_| Refused::Failed("could not map its memory"))?;
     Ok(memory)
@@ -472,7 +473,7 @@ fn memory(pages: usize, at: usize) -> Result<u64, Refused> {
 /// Lays the ring out and attaches it: the session and what it is of.
 fn attach(note: u64) -> Result<(Session, Target), Refused> {
     let interface_of = |word: u64| word as u8;
-    let ring = memory(USB_RING_PAGES, USB_RING_AT.here())?;
+    let ring = memory(USB_RING_PAGES, USB_RING_AT.at())?;
     let wake = derive(note, SIGNAL, BIT_XHCI).map_err(|_| Refused::Failed("no signal"))?;
     // SAFETY: the ring's pages, mapped writable above for this program's whole
     // life and shared only with `xhci`, which the ring crate treats as hostile.
@@ -490,7 +491,7 @@ fn attach(note: u64) -> Result<(Session, Target), Refused> {
         _ => return Err(Refused::Failed("xhci refused the session")),
     }
     // The pools are `xhci`'s memory, lent with the answer.
-    for (slot, at) in answer.slots.into_iter().zip([IN_AT.here(), OUT_AT.here()]) {
+    for (slot, at) in answer.slots.into_iter().zip([IN_AT.at(), OUT_AT.at()]) {
         map(u64::from(slot), at).map_err(|_| Refused::Failed("could not map a pool"))?;
     }
     let what = answer.words[0];
@@ -640,3 +641,5 @@ fn main(argument: usize) {
         }
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[USB_RING_AT, IN_AT, OUT_AT, user::netserve::RING_AT, user::netserve::RX_POOL_AT, user::netserve::TX_POOL_AT]));

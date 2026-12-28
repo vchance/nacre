@@ -1,6 +1,7 @@
 //! A driver's windows: memory or registers that a device shares, reached by
 //! one volatile access at a time. `vnet`, `igb` and `xhci` use it.
 
+use crate::mapping::Addr;
 use crate::{allocate, map};
 
 const PAGE: usize = 4096;
@@ -95,14 +96,14 @@ impl Mapped {
 }
 
 /// One queue's memory: allocated, mapped here and zeroed.
-pub fn queue_memory(bytes: usize, at: usize) -> Result<(u64, Mapped), &'static str> {
+pub fn queue_memory(bytes: usize, at: Addr) -> Result<(u64, Mapped), &'static str> {
     let pages = bytes.div_ceil(PAGE);
     let memory = allocate(pages).map_err(|_| "could not allocate a queue")?;
     map(memory, at).map_err(|_| "could not map a queue")?;
     // SAFETY: `memory` is `pages` pages, mapped writable at `at` just above and
     // kept mapped until this program ends. The device reaches it only once
     // `dma_map` gives it a window, after this zeroing.
-    let mapped = unsafe { Mapped::new(at, pages * PAGE) };
+    let mapped = unsafe { Mapped::new(at.get(), pages * PAGE) };
     mapped.zero(0, pages * PAGE);
     Ok((memory, mapped))
 }

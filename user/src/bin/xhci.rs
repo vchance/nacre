@@ -25,6 +25,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Addr;
 use user::mapping::Spot;
 use core::sync::atomic::{compiler_fence, Ordering};
 
@@ -73,9 +74,9 @@ macro_rules! report {
 
 const PAGE: usize = PAGE_BYTES as usize;
 /// Where things are mapped in this program.
-const BAR_AT: Spot = Spot::new(0x5000_0000);
-const SHARED_AT: Spot = Spot::new(0x5800_0000);
-const SCRATCH_AT: Spot = Spot::new(0x5900_0000);
+const BAR_AT: Spot = Spot::new(0x5000_0000, BAR_MOST);
+const SHARED_AT: Spot = Spot::new(0x5800_0000, 16 << 20);
+const SCRATCH_AT: Spot = Spot::new(0x5900_0000, 128 << 20);
 /// Where the controller sees them: below 4 GiB, whatever it says it can
 /// address, and the shared memory at a multiple of 64 KiB.
 const SHARED_IOVA: u64 = 0x1000_0000;
@@ -245,7 +246,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
     #[cfg(feature = "usb-crash-test")]
     let refuse = argument as u64 & user::link::usb::PRETEND_REFUSE != 0;
     let bytes = pages.checked_mul(PAGE).filter(|&n| n != 0 && n <= BAR_MOST).ok_or("the BAR's size is refused")?;
-    map(BAR, BAR_AT.here()).map_err(|_| "could not map the BAR")?;
+    map(BAR, BAR_AT.at()).map_err(|_| "could not map the BAR")?;
     // SAFETY: `BAR` is the function's whole BAR of `bytes` (the root task takes
     // it at the size the kernel measured), mapped at `BAR_AT` just above,
     // uncached, and not unmapped while this program runs.
@@ -330,7 +331,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
         }
     );
 
-    let shared = own_memory(BUS_MEMORY_BYTES.div_ceil(PAGE), SHARED_AT.here())?;
+    let shared = own_memory(BUS_MEMORY_BYTES.div_ceil(PAGE), SHARED_AT.at())?;
     machine.shared = shared.1;
     // Scratchpads in pieces of one window each (at most 1 023 pages: two).
     let mut scratch = [None; 2];
@@ -341,7 +342,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
         if pages == 0 {
             break;
         }
-        *piece = Some(own_memory(pages, SCRATCH_AT.here() + done * PAGE)?);
+        *piece = Some(own_memory(pages, SCRATCH_AT.at() + done * PAGE)?);
         done += pages;
     }
     if done != wanted {
@@ -421,13 +422,13 @@ fn capabilities(caps: &Caps) -> About {
 }
 
 /// `pages` pages of this program's budget, mapped here at `at` and zeroed.
-fn own_memory(pages: usize, at: usize) -> Result<(u64, Mapped), &'static str> {
+fn own_memory(pages: usize, at: Addr) -> Result<(u64, Mapped), &'static str> {
     let memory = allocate(pages).map_err(|_| "no memory for the controller")?;
     map(memory, at).map_err(|_| "could not map the controller's memory")?;
     // SAFETY: `memory` is `pages` pages, mapped writable at `at` just above and
     // kept mapped until this program ends; the controller reaches it only once
     // it has a window, after this zeroing.
-    let mapped = unsafe { Mapped::new(at, pages * PAGE) };
+    let mapped = unsafe { Mapped::new(at.get(), pages * PAGE) };
     mapped.zero(0, pages * PAGE);
     Ok((memory, mapped))
 }
@@ -928,3 +929,5 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
     }
     None
 }
+
+const _: () = assert!(user::mapping::apart(&[BAR_AT, SHARED_AT, SCRATCH_AT]));

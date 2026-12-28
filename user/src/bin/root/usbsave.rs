@@ -28,7 +28,7 @@ const NAME: &str = "USBSAVE.TXT";
 /// The whole of the saving, and one call to `usbfat` (7.5).
 const SAVE_NS: u64 = 200_000_000_000;
 const CALL_NS_MOST: u64 = 150_000_000_000;
-const TEXT_AT: Spot = Spot::new(0xd900_0000);
+const TEXT_AT: Spot = Spot::new(0xd900_0000, 16 << 20);
 const TEXT_PAGES: usize = 8;
 const TEXT: usize = TEXT_PAGES * 4096;
 
@@ -44,7 +44,7 @@ fn text() -> &'static mut [u8] {
 }
 
 pub(super) fn begin() {
-    if allocate(TEXT_PAGES).is_ok_and(|memory| map(memory, TEXT_AT.here()).is_ok()) {
+    if allocate(TEXT_PAGES).is_ok_and(|memory| map(memory, TEXT_AT.at()).is_ok()) {
         USED.store(0, Relaxed);
     }
     say!("nacre USB report, revision {REVISION}");

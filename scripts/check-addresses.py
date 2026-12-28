@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""No program names an address it maps at (docs/design-aslr.md): what it maps
-by choice of its own is a `Spot`, an offset from a base drawn at random for
-each program (user/src/mapping.rs). The addresses left are the `NOWHERE` ones,
-where nothing may ever be, which therefore lie below every place that is drawn
-at random, and the few listed here.
+"""No program names an address it maps at (docs/design-aslr.md).
 
-It reads every Rust file under user/src: each `const` whose value is in program
-memory, and each other line with such a number in it.
+What holds that is the type: `map`, `map_into`, `map_with_notice` and
+`pager::create` take a `mapping::Addr`, which is made by a `Spot`, an offset
+from a base drawn at random for each program, or by `Addr::fixed`, which says
+it is none. This script keeps the second to the files listed here.
+
+It also reads every Rust file under user/src for numbers in program memory,
+for pointers made from them without mapping. That part is a net with holes: it
+knows hexadecimal numbers and `1 << 46` written out, in a `const` of `u64` or
+`usize` or in a line of code, and no address worked out any other way (a shift
+of a smaller number, a decimal, `user_base +`, a `static` or `let` built from
+parts). `NOWHERE` addresses may be there, below every random place.
 
 Usage: check-addresses.py [--self-test]
 """
@@ -28,6 +33,13 @@ ALLOWED = [
     # Addresses a fuzzer hands the kernel to have refused, or not, anywhere.
     ("bin/fuzzer.rs", "const USER_BASE: u64 = 0x4000_0000_0000;"),
 ]
+# Who may say `Addr::fixed`, and why.
+FIXED = {
+    "mapping.rs": "where it is defined",
+    "spawn.rs": "what the loader worked out, and the window rounded to a table",
+    "heap.rs": "the heap goes on from where it got to",
+    "bin/heap.rs": "tests of the kernel's limits, at addresses of their own choosing",
+}
 NUMBER = r"0x[0-9a-fA-F_]+|\b1(?:u64|usize)?\s*<<\s*46\b"
 CONST = re.compile(r"\bconst\s+(\w+)\s*:\s*(?:u64|usize)\s*=\s*([^;]+);")
 
@@ -72,7 +84,10 @@ def problems_of(name, text, low):
         if any(name == file and held == line for file, held in ALLOWED):
             continue
         constant = CONST.search(line)
-        inside = any(USER_BASE <= work_out(x, {}) < USER_END for x in re.findall(NUMBER, line))
+        if "Addr::fixed" in line and name not in FIXED:
+            found.append(f"{name}:{number}: an address that is no `Spot`, in a file not listed for it: {line}")
+        numbers = (work_out(x.rstrip("_"), {}) for x in re.findall(NUMBER, line))
+        inside = any(x is not None and USER_BASE <= x < USER_END for x in numbers)
         value = names.get(constant.group(1)) if constant else None
         if constant and "NOWHERE" in constant.group(1):
             if value is None or not USER_BASE <= value < low:
@@ -94,13 +109,15 @@ def self_test():
         "const NOWHERE: usize = 0x4018_0000_0000;",
         "map(memory, 0x4000_b000_0000)?;",
         "map(memory, 0x4000_0000_0000 + 80 * GIB)?;",
+        "let at = 0x4000_0000_0000_usize;",
+        "map(memory, Addr::fixed(where_from))?;",
     ]
     for line in bad:
         assert problems_of("x.rs", line, low), line
     good = [
         "const AT: Spot = Spot::new(0xb000_0000);",
         "const NOWHERE: usize = 0x4000_dead_0000;",
-        "map(memory, AT.here())?; // and not at 0x4020_0000_0000",
+        "map(memory, AT.at())?; // and not at 0x4020_0000_0000",
         "const MAGIC: u64 = 0x6e61_6372_6500_0000;",
     ]
     for line in good:

@@ -18,6 +18,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
+use crate::mapping::Addr;
 use crate::{allocate, delete, map};
 
 /// Where the heap of a program that is not placed starts: 256 GiB into
@@ -146,7 +147,7 @@ impl State {
             }
             Err(_) => return false,
         };
-        if map(slot, self.end).is_err() {
+        if map(slot, Addr::fixed(self.end)).is_err() {
             // The budget paid for the pages and cannot pay for their page
             // tables: the pages go back.
             let _ = delete(slot);

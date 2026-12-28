@@ -39,7 +39,7 @@ pub mod wiring {
 }
 
 /// Where the buffer is mapped: a program has one session at a time.
-const AT: Spot = Spot::new(0xe900_0000);
+const AT: Spot = Spot::new(0xe900_0000, 16 << 20);
 
 /// An open session's calls and buffer.
 pub struct Shared {
@@ -54,7 +54,7 @@ pub type Session = Client<Shared>;
 pub fn open(endpoint: u64) -> Result<Session, Error> {
     let memory = allocate(PAGES).map_err(|_| Error::Call(Failed::Other))?;
     let shared = Shared { endpoint, memory };
-    map(memory, AT.here()).map_err(|_| Error::Call(Failed::Other))?;
+    map(memory, AT.at()).map_err(|_| Error::Call(Failed::Other))?;
     Client::open(shared)
 }
 

@@ -28,14 +28,14 @@ const AGAIN_NS: u64 = 1_500_000_000;
 const TRIES: u32 = 200;
 /// The lines of a report, of 40 bytes each.
 const LINES: usize = 3000;
-const TEXT_AT: Spot = Spot::new(0xb000_0000);
+const TEXT_AT: Spot = Spot::new(0xb000_0000, 16 << 20);
 /// How long after the sender begins to finish a report the harm is done.
 const KILL_AFTER_NS: u64 = 700_000_000;
 
 /// The copy: two reports. It has no boot information to read.
 pub fn sender() {
     let pages = (LINES * 40).div_ceil(4096);
-    let text = allocate(pages).map_err(drop).and_then(|memory| map(memory, TEXT_AT.here()).map_err(drop));
+    let text = allocate(pages).map_err(drop).and_then(|memory| map(memory, TEXT_AT.at()).map_err(drop));
     let (Ok(()), Ok(never)) = (text, create_notification(BUDGET)) else {
         println!("sender: WRONG, no memory");
         return;

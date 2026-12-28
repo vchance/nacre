@@ -22,11 +22,11 @@ use user::{
 };
 
 const PAGE: usize = 4096;
-/// Where the object is mapped, here and in the child, with room for one of
-/// 4 GiB before the window `spawn` fills through (`mapping.rs`); and the
-/// second thread's stack.
-const AT: Spot = Spot::new(0x7_0000_0000);
-const STACK: Spot = Spot::new(0xc_8000_0000);
+/// Where the object is mapped, here and in the child, with 4 GiB set aside
+/// (it is 1.14 GiB at most: `root`'s `LARGE_MOST`); and the second thread's
+/// stack.
+const AT: Spot = Spot::new(0x7_0000_0000, 4 << 30);
+const STACK: Spot = Spot::new(0xc_8000_0000, STACK_PAGES * PAGE);
 const STACK_PAGES: usize = 4;
 const MAGIC: u64 = 0x6e61_6372_6500_0000;
 
@@ -75,7 +75,7 @@ fn run(pages: usize) -> Result<(), Error> {
     let memory = allocate(pages)?;
     let made = milliseconds(from);
     let from = clock();
-    map(memory, AT.here())?;
+    map(memory, AT.at())?;
     let mapped = milliseconds(from);
     for page in touched(pages) {
         let at = (AT.here() + page * PAGE) as *mut u64;
@@ -98,7 +98,7 @@ fn run(pages: usize) -> Result<(), Error> {
 
     // A second thread, which counts while this one is in the kernel.
     let stack = allocate(STACK_PAGES)?;
-    map(stack, STACK.here())?;
+    map(stack, STACK.at())?;
     let thread = thread_create(BUDGET)?;
     thread_start(thread, counter, STACK.here() + STACK_PAGES * PAGE, 0)?;
     let never = create_notification(BUDGET)?;
@@ -109,7 +109,7 @@ fn run(pages: usize) -> Result<(), Error> {
     // Shared with a child domain, which is given a capability of its own.
     let child = domain_create(BUDGET, "sharer")?;
     domain_give(child, memory, 0, abi::rights::ALL, 0)?;
-    map_into(child, memory, AT.here() as u64, abi::access::READ_ONLY)?;
+    map_into(child, memory, AT.at(), abi::access::READ_ONLY)?;
     // Unmapped here, in steps; the child still holds the object, and the
     // budget its pages.
     let (from, count) = (clock(), COUNTER.load(Relaxed));
@@ -149,7 +149,7 @@ fn run(pages: usize) -> Result<(), Error> {
     let freed = milliseconds(from);
     let counted = COUNTER.load(Relaxed) - count;
     let memory = allocate(pages)?;
-    map(memory, AT.here())?;
+    map(memory, AT.at())?;
     for page in touched(pages) {
         // SAFETY: mapped just above, `pages` pages from `AT`.
         let found = unsafe { ((AT.here() + page * PAGE) as *const u64).read_volatile() };
@@ -190,3 +190,5 @@ fn main(pages: usize) {
         core::hint::spin_loop();
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[AT, STACK]));

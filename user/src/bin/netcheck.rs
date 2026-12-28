@@ -219,10 +219,10 @@ fn run_dhcp() -> Result<(), &'static str> {
 /// leaving its place as it was.
 fn session_memory(root: &Grant) -> Result<(), &'static str> {
     const PAGE: usize = 4096;
-    const AT: Spot = Spot::new(0xd000_0000);
+    const AT: Spot = Spot::new(0xd000_0000, 256 << 20);
     root.open(MAX_POOL_PAGES).and_then(|s| s.close(root)).map_err(|_| "a session of the largest pool")?;
     let memory = allocate(RING_PAGES + MAX_POOL_PAGES + 1).map_err(|_| "no memory for an oversized session")?;
-    map(memory, AT.here()).map_err(|_| "could not map the oversized memory")?;
+    map(memory, AT.at()).map_err(|_| "could not map the oversized memory")?;
     // A good ring, so that only the size is wrong.
     // SAFETY: the pages just mapped writable at `AT`.
     let region = unsafe { ring::Region::new(AT.here() as *mut u8, RING_PAGES * PAGE) }.map_err(|_| "no ring region")?;

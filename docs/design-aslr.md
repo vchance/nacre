@@ -176,14 +176,26 @@ offset from the program's base. Section 2 said "one small allocator"; what was b
 offsets as they were. An allocator would have to hand an address back on every unmap, or a restarted session would
 spend new page tables each time, and it would hide no more: it too hands out addresses in order from a random
 start. So **the windows of one program are at fixed distances from each other**: one that is found gives the
-others. The type makes a forgotten one a compile error. What a parent maps into a child is at the child's base
+others. `map`, `map_into`, `map_with_notice` and `pager::create` take a
+`mapping::Addr`, which only a `Spot` makes, or `Addr::fixed`, which says that it is none: so a number written in a
+program is not mapped at by mistake. A `Spot` has a size, the addresses set aside for it: the build fails if it
+ends past the 64 GiB, or if two that one program names together overlap. The size is not checked against what is
+mapped there. What a parent maps into a child is at the child's base
 (`spawn::child_base`, `Spot::in_child`). A program that is not placed has the base at 384 GiB, the same for both.
 The root task takes its boot seed before it maps anything, and draws its own base from it.
 
 What is left at a fixed address: the `NOWHERE` ones, below 64 GiB, where nothing is ever placed; the boot seed's
 page, at the default base for the moment before there is anything random; where the heap of a program that is not
-placed starts (256 GiB); and test programs' maps into empty domains. `scripts/check-addresses.py` reads
-`user/src` and fails on any other; CI runs it.
+placed starts (256 GiB); and test programs' maps into empty domains. `scripts/check-addresses.py` keeps
+`Addr::fixed` to the files it lists, and looks for numbers in program memory written out; it does not find an
+address worked out some other way. CI runs it.
+
+A page is left free at the end of the image and stack ranges, so nothing of one range lies against the next.
+
+**The window a child is filled through** starts at a table's start (2 MiB), not at any page: an object of up to
+that size then needs no table of the parent's that an earlier one did not. The root task compares what its
+budget holds before and after starting a child, and computes what starting `large` may cost from the address and
+the segment's pages (`loader::place::new_tables`).
 
 **Cost.** A base at any page means a window of several pages may cross a 2 MiB line, or two windows that shared a
 table may fall in two: a few table pages more for a program, from its budget, and not the same every boot.

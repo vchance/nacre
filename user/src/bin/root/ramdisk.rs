@@ -3,6 +3,7 @@
 //! that is too small, or may not be written, is refused; a buffer that goes
 //! takes its session and nothing else; a read-only disk takes no write.
 
+use user::mapping::Addr;
 use user::mapping::Spot;
 use nacre_blk::{answer, op};
 
@@ -19,7 +20,7 @@ const GO_SLOT: u64 = 3;
 /// A window of the copying session, in pages.
 const WINDOW_PAGES: usize = 512;
 /// Where this program maps a buffer larger than a window.
-const BIG_AT: Spot = Spot::new(0xe000_0000);
+const BIG_AT: Spot = Spot::new(0xe000_0000, 64 << 20);
 /// Long enough for the RAM disk, idle, to take a call.
 const PAUSE_CALL_NS: u64 = 1_000_000_000;
 
@@ -28,8 +29,8 @@ const SERVICE: u64 = 1;
 /// The other client's badge (the first is `nacre_blk::CLIENT_BADGE`).
 const OTHER: u64 = nacre_blk::PROBE_BADGE;
 /// Where the two clients' buffers are mapped here.
-const FIRST_AT: Spot = Spot::new(0xd000_0000);
-const OTHER_AT: Spot = Spot::new(0xd100_0000);
+const FIRST_AT: Spot = Spot::new(0xd000_0000, 16 << 20);
+const OTHER_AT: Spot = Spot::new(0xd100_0000, 16 << 20);
 /// The first client's pages: the list of a vectored call, and two of data.
 const BUFFER_PAGES: usize = 3;
 const BLOCKS: u64 = 128;
@@ -122,14 +123,14 @@ fn reap(server: Server) -> Result<(), &'static str> {
     delete(server.budget).map_err(|_| "could not delete")
 }
 
-fn buffer(budget: u64, pages: usize, at: usize) -> Result<u64, &'static str> {
+fn buffer(budget: u64, pages: usize, at: Addr) -> Result<u64, &'static str> {
     let slot = user::allocate_from(budget, pages).map_err(|_| "no buffer")?;
     user::map(slot, at).map_err(|_| "the buffer could not be mapped")?;
     Ok(slot)
 }
 
 pub(super) fn run(boot: &Boot) -> Result<(), &'static str> {
-    let first = buffer(BUDGET, BUFFER_PAGES, FIRST_AT.here())?;
+    let first = buffer(BUDGET, BUFFER_PAGES, FIRST_AT.at())?;
     let server = start(boot, RAM)?;
     writable(&server, first)?;
     most(&server, first)?;
@@ -152,7 +153,7 @@ pub(super) fn run(boot: &Boot) -> Result<(), &'static str> {
 fn most(server: &Server, first: u64) -> Result<(), &'static str> {
     let to = server.other;
     let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-    let mine = buffer(budget, 6, OTHER_AT.here())?;
+    let mine = buffer(budget, 6, OTHER_AT.at())?;
     expect(open(to, 6, mine) == answer::OK, "OPEN was refused")?;
     // The place before a live neighbour's opens again.
     expect(open(server.client, BUFFER_PAGES as u64, first) == answer::OK, "a neighbour's session refused an OPEN")?;
@@ -176,10 +177,10 @@ fn too_large(server: &Server, first: u64) -> Result<(), &'static str> {
     // which the kernel lets the object lie over its window.
     expect(open(a, BUFFER_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
     let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-    let mine = buffer(budget, 2, OTHER_AT.here())?;
+    let mine = buffer(budget, 2, OTHER_AT.at())?;
     expect(open(b, 2, mine) == answer::OK, "OPEN was refused")?;
     revoke(mine).map_err(|_| "could not revoke")?;
-    let big = buffer(BUDGET, 2 * WINDOW_PAGES, BIG_AT.here())?;
+    let big = buffer(BUDGET, 2 * WINDOW_PAGES, BIG_AT.at())?;
     let past = BIG_AT.here() + WINDOW_PAGES * 4096;
     fill(past, 4096, 77);
     expect(open(a, 1, big) == answer::INVALID, "an object over two windows was taken")?;
@@ -214,7 +215,7 @@ fn half_copied(server: &Server, first: u64) -> Result<(), &'static str> {
     expect(open(to, BUFFER_PAGES as u64, first) == answer::OK, "OPEN was refused")?;
     for vectored in [false, true] {
         let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-        let mine = buffer(budget, 2, OTHER_AT.here())?;
+        let mine = buffer(budget, 2, OTHER_AT.at())?;
         expect(open(other, 2, mine) == answer::OK, "OPEN was refused")?;
         fill(OTHER_AT.here() + 4096, 4096, 21);
         put(OTHER_AT.here(), &nacre_blk::entry(4096, PAUSE_BLOCK, 8));
@@ -306,7 +307,7 @@ fn gone(server: &Server) -> Result<(), &'static str> {
     let to = server.other;
     for destroyed in [false, true] {
         let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-        let mine = buffer(budget, 2, OTHER_AT.here())?;
+        let mine = buffer(budget, 2, OTHER_AT.at())?;
         for (label, words) in [(op::READ, [8, 8, 0, 0]), (op::WRITE, [48, 8, 0, 0]), (op::READV, [1, 0, 0, 0])] {
             expect(open(to, 2, mine) == answer::OK, "OPEN after a lost buffer")?;
             if destroyed {
@@ -333,7 +334,7 @@ fn gone(server: &Server) -> Result<(), &'static str> {
     // The lost sessions hold no place: every one beside the first client's is
     // free for another badge.
     let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-    let mine = buffer(budget, 2, OTHER_AT.here())?;
+    let mine = buffer(budget, 2, OTHER_AT.at())?;
     for &another in &server.more {
         expect(open(another, 2, mine) == answer::OK, "a lost session kept its place")?;
     }
@@ -347,7 +348,7 @@ fn gone(server: &Server) -> Result<(), &'static str> {
 
     // The badge opens again, and RELEASE ends it.
     let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
-    let mine = buffer(budget, 2, OTHER_AT.here())?;
+    let mine = buffer(budget, 2, OTHER_AT.at())?;
     expect(open(to, 2, mine) == answer::OK, "OPEN after the lost buffers")?;
     expect(ask(server.supervisor, op::RELEASE, [OTHER, 0, 0, 0]) == answer::OK, "RELEASE failed")?;
     expect(ask(to, op::READ, [0, 1, 0, 0]) == answer::INVALID, "a released session still served")?;
@@ -366,3 +367,5 @@ fn read_only(server: &Server, first: u64) -> Result<(), &'static str> {
     fill(FIRST_AT.here(), 4096, 7);
     expect(ask(to, op::READ, [8, 8, 0, 0]) == answer::OK, "READ of a read-only disk failed")
 }
+
+const _: () = assert!(user::mapping::apart(&[BIG_AT, FIRST_AT, OTHER_AT]));

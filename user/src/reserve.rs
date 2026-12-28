@@ -23,7 +23,7 @@ const PERIOD_NS: u64 = 20_000_000;
 const OVERRUNS: u64 = 3;
 /// No thread spins longer than this, whatever goes wrong.
 const PATIENCE_NS: u64 = 4_000_000_000;
-const STACKS: Spot = Spot::new(0xa800_0000);
+const STACKS: Spot = Spot::new(0xa800_0000, 2 * STACK_PAGES * PAGE);
 const STACK_PAGES: usize = 4;
 const PAGE: usize = 4096;
 
@@ -55,7 +55,7 @@ extern "C" fn lower(_: usize) -> ! {
 
 fn test() -> Result<(), Error> {
     let stacks = allocate(2 * STACK_PAGES)?;
-    map(stacks, STACKS.here())?;
+    map(stacks, STACKS.at())?;
     let over = create_notification(BUDGET)?;
     let done = [create_notification(BUDGET)?, create_notification(BUDGET)?];
     for (slot, done) in DONE.iter().zip(done) {

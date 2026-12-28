@@ -58,7 +58,7 @@ const THREAD_START: u64 = 21;
 const MAX_THREADS: u32 = 4;
 /// Where a page for its threads' stacks is mapped, and how much of it each
 /// thread may use.
-const STACKS: Spot = Spot::new(0x8000_0000);
+const STACKS: Spot = Spot::new(0x8000_0000, 1 << 20);
 const STACK_EACH: usize = 512;
 const USER_BASE: u64 = 0x4000_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 39);
@@ -246,7 +246,7 @@ fn main(seed: usize) {
     // is safe, or the fault would end the program: a mapped stack of its own
     // and `child`. Without the page, none is started.
     let (mut made, mut started) = (0u32, 0usize);
-    let stacks = allocate(1).ok().filter(|&memory| map(memory, STACKS.here()).is_ok());
+    let stacks = allocate(1).ok().filter(|&memory| map(memory, STACKS.at()).is_ok());
     // The slot of the capability to its latest child. Domain slots are shared
     // by every program, so it has one live child at most.
     let mut kid: Option<u64> = None;

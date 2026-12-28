@@ -13,8 +13,8 @@ use crate::{Error, delete, map, slots};
 /// memory object of whatever size (it was at most 2 MiB while an object was);
 /// the region is addresses set aside, 24 GiB for the 24 images the
 /// information lists at most.
-const INFO: Spot = Spot::new(0x9000_0000);
-const IMAGES: Spot = Spot::new(0xa_0000_0000);
+const INFO: Spot = Spot::new(0x9000_0000, 4096);
+const IMAGES: Spot = Spot::new(0xa_0000_0000, MAX_IMAGES * REGION);
 const REGION: usize = 1 << 30;
 const _: () = assert!(MAX_IMAGES <= 32, "the images given up are one word");
 
@@ -59,7 +59,7 @@ impl Boot {
     /// Maps the information in slot `INFO_SLOT` and the images it lists, which
     /// are in the slots it says. Once only.
     pub fn read() -> Result<Boot, Error> {
-        map(INFO_SLOT as u64, INFO.here())?;
+        map(INFO_SLOT as u64, INFO.at())?;
         // SAFETY: the page was just mapped read-only, and nothing writes it
         // while this program holds it.
         let info = unsafe { core::slice::from_raw_parts(INFO.here() as *const u64, 4096 / 8) };
@@ -90,10 +90,11 @@ impl Boot {
             if length > REGION {
                 return Err(Error::Invalid);
             }
-            let at = IMAGES.here() + i * REGION;
+            let window = IMAGES.at() + i * REGION;
+            let at = window.get();
             // A program that was not given the image, as the shell is not given
             // the ones it does not run, has it as empty.
-            let mapped = match map(slot, at) {
+            let mapped = match map(slot, window) {
                 Ok(()) => {
                     slots::reserve(slot);
                     true
@@ -205,3 +206,5 @@ impl Boot {
         unsafe { core::slice::from_raw_parts((IMAGES.here() + i * REGION) as *const u8, self.entry(i)[2] as usize) }
     }
 }
+
+const _: () = assert!(crate::mapping::apart(&[INFO, IMAGES]));

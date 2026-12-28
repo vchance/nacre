@@ -22,9 +22,9 @@ use crate::{
 /// claimed reaches over what follows it; with one peer, the stack, that is only
 /// its own other windows (the `ATTACH` is then refused) or unused addresses, so
 /// there is no guard as `guarded::reaches_past` is for.
-pub const RING_AT: Spot = Spot::new(0x6000_0000);
-pub const RX_POOL_AT: Spot = Spot::new(0x6100_0000);
-pub const TX_POOL_AT: Spot = Spot::new(0x6200_0000);
+pub const RING_AT: Spot = Spot::new(0x6000_0000, 16 << 20);
+pub const RX_POOL_AT: Spot = Spot::new(0x6100_0000, 16 << 20);
+pub const TX_POOL_AT: Spot = Spot::new(0x6200_0000, 16 << 20);
 /// With an interrupt, a driver still wakes this often for its timers.
 pub const TICK_NS: u64 = 20_000_000;
 /// How long the stack may take to send `ATTACH` after the hand-over.
@@ -149,9 +149,9 @@ pub fn wait_attach(name: &str, note: u64, attaches: &mut Attaches) -> Result<Opt
         // end this stack's round.
         let _ = wait_until(note, BIT_UNMAP, 0);
         // The unmap notice from each: any of the three going is the stack's end.
-        if map_with_notice(ring, RING_AT.here(), note, BIT_UNMAP).is_err()
-            || map_with_notice(rx, RX_POOL_AT.here(), note, BIT_UNMAP).is_err()
-            || map_with_notice(tx, TX_POOL_AT.here(), note, BIT_UNMAP).is_err()
+        if map_with_notice(ring, RING_AT.at(), note, BIT_UNMAP).is_err()
+            || map_with_notice(rx, RX_POOL_AT.at(), note, BIT_UNMAP).is_err()
+            || map_with_notice(tx, TX_POOL_AT.at(), note, BIT_UNMAP).is_err()
         {
             refuse("could not map the stack's memory");
             continue;
@@ -316,3 +316,5 @@ pub fn stopped_with(name: &str, stop: Stop) -> &'static str {
         }
     }
 }
+
+const _: () = assert!(crate::mapping::apart(&[RING_AT, RX_POOL_AT, TX_POOL_AT]));

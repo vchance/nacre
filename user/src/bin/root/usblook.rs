@@ -65,7 +65,7 @@ const TIMED_NS: u64 = 30_000_000_000;
 const TWICE: u64 = 1 << 20;
 /// Reads that fail before the timed read is given up.
 const ERRORS: u32 = 3;
-const BUFFER_AT: Spot = Spot::new(0xd800_0000);
+const BUFFER_AT: Spot = Spot::new(0xd800_0000, 16 << 20);
 const PAGES: usize = 16;
 const CHUNK: usize = PAGES * 4096;
 
@@ -264,7 +264,7 @@ fn look(
 ) -> Result<(), &'static str> {
     controllers(control);
     let buffer = allocate(PAGES).map_err(|_| "no buffer")?;
-    map(buffer, BUFFER_AT.here()).map_err(|_| "the buffer could not be mapped")?;
+    map(buffer, BUFFER_AT.at()).map_err(|_| "the buffer could not be mapped")?;
     let mut look = Look {
         #[cfg(feature = "usb-save")]
         saving,

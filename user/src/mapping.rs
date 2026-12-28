@@ -44,34 +44,88 @@ pub(crate) fn set_base(base: Base) {
     BASE.store(base.0, Relaxed);
 }
 
-/// A place in a program's windows.
+/// A place in a program's windows: where it starts, and the bytes set aside
+/// from there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Spot(usize);
+pub struct Spot {
+    offset: usize,
+    size: usize,
+}
 
 impl Spot {
-    pub const fn new(offset: usize) -> Spot {
-        assert!((offset as u64) < WINDOWS_SPAN);
-        Spot(offset)
+    pub const fn new(offset: usize, size: usize) -> Spot {
+        assert!(size > 0 && offset as u64 + size as u64 <= WINDOWS_SPAN, "a spot past the windows");
+        Spot { offset, size }
     }
 
-    /// The place `bytes` after this one.
-    pub const fn plus(self, bytes: usize) -> Spot {
-        Spot::new(self.0 + bytes)
+    /// `size` bytes just after this one.
+    pub const fn after(self, size: usize) -> Spot {
+        Spot::new(self.offset + self.size, size)
     }
 
     /// From the base: for what is checked when the program is built.
     pub const fn offset(self) -> usize {
+        self.offset
+    }
+
+    /// Where it is in this program, to map there.
+    pub fn at(self) -> Addr {
+        Addr(Base::own().0 as usize + self.offset)
+    }
+
+    /// The same, as a number: for pointers into what is mapped there.
+    pub fn here(self) -> usize {
+        self.at().get()
+    }
+
+    /// Where it is in a program whose base is `base`: for what a parent maps
+    /// into a child (`spawn::child_base`).
+    pub fn in_child(self, base: Base) -> Addr {
+        Addr(base.0 as usize + self.offset)
+    }
+}
+
+/// Whether no two of `spots` share an address.
+pub const fn apart(spots: &[Spot]) -> bool {
+    let mut i = 0;
+    while i < spots.len() {
+        let mut j = i + 1;
+        while j < spots.len() {
+            let (a, b) = (spots[i], spots[j]);
+            if a.offset < b.offset + b.size && b.offset < a.offset + a.size {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// An address to map at. `map`, `map_into`, `map_with_notice` and
+/// `pager::create` take nothing else, so a number written in a program is not
+/// one by mistake: it comes from a [`Spot`], or says that it does not with
+/// [`Addr::fixed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Addr(usize);
+
+impl Addr {
+    /// An address that is no spot: what a loader worked out, what a heap goes
+    /// on from, a test of the kernel's limits. `scripts/check-addresses.py`
+    /// lists the files that may say this.
+    pub const fn fixed(address: usize) -> Addr {
+        Addr(address)
+    }
+
+    pub const fn get(self) -> usize {
         self.0
     }
+}
 
-    /// The address here, in this program.
-    pub fn here(self) -> usize {
-        Base::own().0 as usize + self.0
-    }
+impl core::ops::Add<usize> for Addr {
+    type Output = Addr;
 
-    /// The address this place has in a program whose base is `base`: for what
-    /// a parent maps into a child (`spawn::child_base`).
-    pub fn in_child(self, base: Base) -> usize {
-        base.0 as usize + self.0
+    fn add(self, bytes: usize) -> Addr {
+        Addr(self.0 + bytes)
     }
 }

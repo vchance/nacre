@@ -34,7 +34,7 @@ use super::{Log, PAGE};
 /// Where session `n`'s ring is mapped here, in 2 MiB of its own: a window's
 /// worth, which is the most `DMA_MAP` takes, so an object larger than claimed
 /// lies over nothing else.
-const RING_AT: Spot = Spot::new(0x6000_0000);
+const RING_AT: Spot = Spot::new(0x6000_0000, 256 << 20);
 /// Where the controller sees session `n`'s pools: the one it writes, and 2 MiB
 /// above it the one it reads.
 const IOVA: u64 = 0x3000_0000;
@@ -325,8 +325,9 @@ impl Sessions {
         // Only memory of a window's size at most passes this.
         dma_map(self.space, ring, PROBE_IOVA, false).ok()?;
         dma_unmap(self.space, PROBE_IOVA).ok()?;
-        let ring_at = RING_AT.here() + n * APART;
-        map_with_notice(ring, ring_at, self.note, unmapped_bit(n)).ok()?;
+        let window = RING_AT.at() + n * APART;
+        let ring_at = window.get();
+        map_with_notice(ring, window, self.note, unmapped_bit(n)).ok()?;
         let last = RING_PAGES * PAGE - 1;
         let mut byte = [0];
         // SAFETY: each address is inside the 2 MiB kept for one object of this

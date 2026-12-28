@@ -50,7 +50,7 @@ const CEILING_NS: u64 = 7_000_000;
 const PATIENCE_NS: u64 = 2_000_000_000;
 const SPINNERS: usize = 4;
 /// One region holds every stack, mapped once: a domain has few mappings.
-const STACKS: Spot = Spot::new(0x9000_0000);
+const STACKS: Spot = Spot::new(0x9000_0000, THREADS * STACK_PAGES * PAGE);
 const THREADS: usize = SPINNERS + 5;
 const STACK_PAGES: usize = 4;
 const PAGE: usize = 4096;
@@ -234,7 +234,7 @@ fn bound(n: usize, priority: u64, core: u64) -> Result<(u64, usize), Error> {
 }
 
 fn test() -> Result<(), Error> {
-    map(allocate(THREADS * STACK_PAGES)?, STACKS.here())?;
+    map(allocate(THREADS * STACK_PAGES)?, STACKS.at())?;
     let done = held(create_notification(BUDGET)?);
     DONE.store(done, SeqCst);
     // Two slots one after the other, one bit each: `finish` adds its number.
