@@ -14,6 +14,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 use core::sync::atomic::{fence, AtomicU64};
 
@@ -52,13 +53,13 @@ const INFLIGHT: u64 = 4;
 /// The notification that arms a `driver-stuck=N` end (given to the first instance only).
 const STUCK_ARM: u64 = 5;
 /// One BAR is mapped here. The next BAR is 256 MiB on, so two do not meet.
-const BARS: usize = 0x4000_5000_0000;
+const BARS: Spot = Spot::new(0x1_0000_0000, 6 * BAR_STRIDE);
 const BAR_STRIDE: usize = 256 << 20;
 /// The queue, in this program and in the device's DMA space.
-const QUEUE_AT: usize = 0x4000_5800_0000;
+const QUEUE_AT: Spot = Spot::new(0x5800_0000, 16 << 20);
 const QUEUE_IOVA: u64 = 0x1000_0000;
 /// The client's buffer, past every BAR stride.
-const CLIENT_AT: usize = 0x4000_c000_0000;
+const CLIENT_AT: Spot = Spot::new(0xc000_0000, 16 << 20);
 const CLIENT_IOVA: u64 = 0x2000_0000;
 const PAGE: usize = 4096;
 /// How long a reset may take before the device is not used.
@@ -236,8 +237,8 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         return Err("virtio-blk queue is not a size this driver can use");
     }
     let memory = allocate(1).map_err(|_| "virtio-blk could not allocate its queue")?;
-    map(memory, QUEUE_AT).map_err(|_| "virtio-blk could not map its queue")?;
-    zero(QUEUE_AT, PAGE);
+    map(memory, QUEUE_AT.at()).map_err(|_| "virtio-blk could not map its queue")?;
+    zero(QUEUE_AT.here(), PAGE);
     let space = dma_create(BUDGET).map_err(|_| "virtio-blk could not make a DMA space")?;
     dma_attach(space, function).map_err(|_| "virtio-blk could not attach its DMA space")?;
     SPACE.store(space + 1, Relaxed);
@@ -311,7 +312,7 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         // A device may write only as much as its name is long.
         Ok(_) | Err(Why::Short) => {
             for (i, byte) in identity.iter_mut().enumerate() {
-                *byte = read8(QUEUE_AT + id_at + i);
+                *byte = read8(QUEUE_AT.here() + id_at + i);
             }
         }
         Err(Why::Gone) => return Err("virtio-blk request timed out"),
@@ -340,7 +341,7 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
     }
     let logical = info.logical;
     let mut device = Virtio { lane, requests, logical };
-    let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
+    let buffers = Buffers { space, at: CLIENT_AT.at(), iova: CLIENT_IOVA };
     serve(&mut device, CLIENTS, buffers, info, Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None })
 }
 
@@ -438,7 +439,7 @@ impl Device for Virtio {
 fn end_if_asked(parts: &[Part]) {
     for part in parts {
         for block in (0..u64::from(part.bytes)).step_by(PAGE) {
-            let at = CLIENT_AT + (part.iova - CLIENT_IOVA + block) as usize;
+            let at = CLIENT_AT.here() + (part.iova - CLIENT_IOVA + block) as usize;
             // SAFETY: an admitted write lies in its client's buffer, mapped at
             // the same offset from `CLIENT_AT` as its address for the device
             // is from `CLIENT_IOVA`, and holds whole blocks. Read once, as
@@ -460,34 +461,34 @@ struct Bar {
 
 impl Lane for Bar {
     fn write(&mut self, at: usize, bytes: &[u8]) {
-        write_at(QUEUE_AT + at, bytes);
+        write_at(QUEUE_AT.here() + at, bytes);
     }
 
     fn read8(&mut self, at: usize) -> u8 {
-        read8(QUEUE_AT + at)
+        read8(QUEUE_AT.here() + at)
     }
 
     fn read16(&mut self, at: usize) -> u16 {
-        let value = read16_ram(QUEUE_AT + at);
+        let value = read16_ram(QUEUE_AT.here() + at);
         // An index is read before the elements it covers.
         fence(Acquire);
         value
     }
 
     fn read32(&mut self, at: usize) -> u32 {
-        read32(QUEUE_AT + at)
+        read32(QUEUE_AT.here() + at)
     }
 
     fn publish(&mut self, at: usize, index: u16) {
         fence(Release);
-        write16_ram(QUEUE_AT + at, index);
+        write16_ram(QUEUE_AT.here() + at, index);
         // The index before the notify, which is a store to device memory.
         fence(SeqCst);
         write16(self.notify, 0);
     }
 
     fn wait(&mut self, at: usize, seen: u16, deadline: u64) -> bool {
-        wait_used(&mut self.regs, QUEUE_AT + at, seen, deadline)
+        wait_used(&mut self.regs, QUEUE_AT.here() + at, seen, deadline)
     }
 
     fn now(&mut self) -> u64 {
@@ -661,9 +662,10 @@ fn map_bar(index: usize, bar: u8) -> Result<usize, &'static str> {
     if bytes > BAR_STRIDE {
         return Err("virtio-blk BAR is too large");
     }
-    let at = BARS + usize::from(bar) * BAR_STRIDE;
+    let window = BARS.at() + usize::from(bar) * BAR_STRIDE;
+    let at = window.get();
     let memory = device_memory(CONTROL, base, pages).map_err(|_| "virtio-blk could not take its BAR")?;
-    map(memory, at).map_err(|_| "virtio-blk could not map its BAR")?;
+    map(memory, window).map_err(|_| "virtio-blk could not map its BAR")?;
     Ok(at)
 }
 
@@ -760,3 +762,5 @@ fn zero(at: usize, bytes: usize) {
     // is not `DRIVER_OK`, so it is not using the queue yet.
     unsafe { core::ptr::write_bytes(at as *mut u8, 0, bytes) }
 }
+
+const _: () = assert!(user::mapping::apart(&[BARS, QUEUE_AT, CLIENT_AT]));

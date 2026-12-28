@@ -18,11 +18,12 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
+use crate::mapping::Addr;
 use crate::{allocate, delete, map};
 
-/// Where the heap starts: 256 GiB into program memory, clear of everything
-/// else a program maps (its image at the bottom, its stack below 1 GiB, what
-/// `spawn` and `boot` map from 384 GiB up).
+/// Where the heap of a program that is not placed starts: 256 GiB into
+/// program memory, clear of its image at the bottom, its stack below 1 GiB and
+/// its mapping windows from 384 GiB up (`mapping.rs`).
 const BASE: usize = 0x4040_0000_0000;
 /// The addresses kept for it, not a limit on memory: 128 GiB.
 const ROOM: usize = loader::place::HEAP_MOST as usize;
@@ -146,7 +147,7 @@ impl State {
             }
             Err(_) => return false,
         };
-        if map(slot, self.end).is_err() {
+        if map(slot, Addr::fixed(self.end)).is_err() {
             // The budget paid for the pages and cannot pay for their page
             // tables: the pages go back.
             let _ = delete(slot);

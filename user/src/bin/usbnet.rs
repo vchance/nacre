@@ -11,6 +11,8 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Addr;
+use user::mapping::Spot;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
 use nacre_usb::request::Setup;
@@ -44,9 +46,9 @@ user::program!(main);
 const PAGE: usize = 4096;
 /// Where `xhci`'s side is mapped: its ring, the pool the controller writes and
 /// the one it reads. The stack's are where `netserve` puts them.
-const USB_RING_AT: usize = 0x4000_5000_0000;
-const IN_AT: usize = 0x4000_5100_0000;
-const OUT_AT: usize = 0x4000_5200_0000;
+const USB_RING_AT: Spot = Spot::new(0x5000_0000, 16 << 20);
+const IN_AT: Spot = Spot::new(0x5100_0000, 16 << 20);
+const OUT_AT: Spot = Spot::new(0x5200_0000, 16 << 20);
 const _: () = assert!(POOL_USED <= POOL_BYTES);
 /// The bit of the notification that `xhci` signals: `netserve`'s bit of a
 /// device's message.
@@ -161,14 +163,14 @@ fn from_pool(at: usize, to: &mut [u8]) {
     // `POOL_BYTES` long, and `to` is its own memory, apart from it. The
     // controller does not write this range once `xhci` has answered; a
     // controller that does anyway changes only what is copied.
-    unsafe { core::ptr::copy_nonoverlapping((IN_AT + at) as *const u8, to.as_mut_ptr(), to.len()) }
+    unsafe { core::ptr::copy_nonoverlapping((IN_AT.here() + at) as *const u8, to.as_mut_ptr(), to.len()) }
 }
 
 fn to_pool(at: usize, from: &[u8]) {
     assert!(at + from.len() <= POOL_BYTES);
     // SAFETY: as in `from_pool`, the pool at `OUT_AT`, which no one writes but
     // this program.
-    unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), (OUT_AT + at) as *mut u8, from.len()) }
+    unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), (OUT_AT.here() + at) as *mut u8, from.len()) }
 }
 
 impl Pipe for Session {
@@ -462,7 +464,7 @@ enum Refused {
 }
 
 /// `pages` pages of this program's budget, mapped at `at`: the capability.
-fn memory(pages: usize, at: usize) -> Result<u64, Refused> {
+fn memory(pages: usize, at: Addr) -> Result<u64, Refused> {
     let memory = allocate(pages).map_err(|_| Refused::Failed("no memory"))?;
     map(memory, at).map_err(|_| Refused::Failed("could not map its memory"))?;
     Ok(memory)
@@ -471,11 +473,11 @@ fn memory(pages: usize, at: usize) -> Result<u64, Refused> {
 /// Lays the ring out and attaches it: the session and what it is of.
 fn attach(note: u64) -> Result<(Session, Target), Refused> {
     let interface_of = |word: u64| word as u8;
-    let ring = memory(USB_RING_PAGES, USB_RING_AT)?;
+    let ring = memory(USB_RING_PAGES, USB_RING_AT.at())?;
     let wake = derive(note, SIGNAL, BIT_XHCI).map_err(|_| Refused::Failed("no signal"))?;
     // SAFETY: the ring's pages, mapped writable above for this program's whole
     // life and shared only with `xhci`, which the ring crate treats as hostile.
-    let region = unsafe { Region::new(USB_RING_AT as *mut u8, USB_RING_PAGES * PAGE) }
+    let region = unsafe { Region::new(USB_RING_AT.here() as *mut u8, USB_RING_PAGES * PAGE) }
         .map_err(|_| Refused::Failed("no ring"))?;
     ring::init(region, SUBMIT, COMPLETE).map_err(|_| Refused::Failed("the ring could not be laid out"))?;
     let message = Message::new(ATTACH, [USB_RING_PAGES as u64, USB_POOL_PAGES as u64, USB_POOL_PAGES as u64, 0])
@@ -489,7 +491,7 @@ fn attach(note: u64) -> Result<(Session, Target), Refused> {
         _ => return Err(Refused::Failed("xhci refused the session")),
     }
     // The pools are `xhci`'s memory, lent with the answer.
-    for (slot, at) in answer.slots.into_iter().zip([IN_AT, OUT_AT]) {
+    for (slot, at) in answer.slots.into_iter().zip([IN_AT.at(), OUT_AT.at()]) {
         map(u64::from(slot), at).map_err(|_| Refused::Failed("could not map a pool"))?;
     }
     let what = answer.words[0];
@@ -536,9 +538,9 @@ fn serve(
         // is in them as hostile.
         let regions = unsafe {
             (
-                Region::new(RING_AT as *mut u8, RING_PAGES * PAGE),
-                Region::new(RX_POOL_AT as *mut u8, POOL_PAGES * PAGE),
-                Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE),
+                Region::new(RING_AT.here() as *mut u8, RING_PAGES * PAGE),
+                Region::new(RX_POOL_AT.here() as *mut u8, POOL_PAGES * PAGE),
+                Region::new(TX_POOL_AT.here() as *mut u8, POOL_PAGES * PAGE),
             )
         };
         let (Ok(region), Ok(rx), Ok(tx)) = regions else {
@@ -639,3 +641,5 @@ fn main(argument: usize) {
         }
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[USB_RING_AT, IN_AT, OUT_AT, user::netserve::RING_AT, user::netserve::RX_POOL_AT, user::netserve::TX_POOL_AT]));

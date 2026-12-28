@@ -5,6 +5,7 @@
 #![no_std]
 #![no_main]
 
+use user::mapping::Spot;
 use user::link::stubborn::{REPORT, READY};
 use user::{
     BUDGET, Error, Message, NEVER, allocate, allocate_from, create_endpoint, create_notification,
@@ -12,8 +13,8 @@ use user::{
 };
 
 /// Where it maps a page of its own, and the stack of its second thread.
-const PAGE_AT: usize = 0x4000_a000_0000;
-const STACK: usize = 0x4000_b000_0000;
+const PAGE_AT: Spot = Spot::new(0xa000_0000, 4096);
+const STACK: Spot = Spot::new(0xb000_0000, STACK_PAGES * 4096);
 const STACK_PAGES: usize = 2;
 
 extern "C" fn waiter(never: usize) -> ! {
@@ -24,15 +25,15 @@ extern "C" fn waiter(never: usize) -> ! {
 
 fn hoard() -> Result<(), Error> {
     let page = allocate(1)?;
-    map(page, PAGE_AT)?;
+    map(page, PAGE_AT.at())?;
     let sub = split(BUDGET, 16)?;
     let _ = allocate_from(sub, 4)?;
     let _ = create_endpoint(sub)?;
     let never = create_notification(BUDGET)?;
     let stack = allocate(STACK_PAGES)?;
-    map(stack, STACK)?;
+    map(stack, STACK.at())?;
     let thread = thread_create(BUDGET)?;
-    thread_start(thread, waiter, STACK + STACK_PAGES * 4096, never as usize)
+    thread_start(thread, waiter, STACK.here() + STACK_PAGES * 4096, never as usize)
 }
 
 user::program!(main);
@@ -49,3 +50,5 @@ fn main(_: usize) {
         core::hint::spin_loop();
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[PAGE_AT, STACK]));

@@ -20,6 +20,7 @@
 #[path = "scale/bench.rs"]
 mod bench;
 
+use user::mapping::{Addr, Spot};
 use user::rights::{ALL, READ, SEND};
 use user::spawn::{Give, Program, spawn_then};
 use user::{
@@ -93,9 +94,9 @@ const LEAF_PAGES: usize = 96;
 
 const PAGE: usize = 4096;
 /// Where things are mapped, one region a thread.
-const IMAGE_AT: usize = 0x4001_0000_0000;
-const STACKS: usize = 0x4002_0000_0000;
-const WINDOWS: usize = 0x4003_0000_0000;
+const IMAGE_AT: Spot = Spot::new(0x1_0000_0000, 4 << 30);
+const STACKS: Spot = Spot::new(0x2_0000_0000, 4 << 30);
+const WINDOWS: Spot = Spot::new(0x3_0000_0000, 4 << 30);
 const SPACING: usize = 0x10_0000;
 const STACK_PAGES: usize = 8;
 
@@ -160,8 +161,8 @@ fn start_thread(
 /// slot of the table: the top of stack `n` is at `n + 1` stacks from the start.
 fn stacks(count: usize) -> Result<impl Fn(usize) -> usize, Error> {
     let memory = allocate(count * STACK_PAGES)?;
-    map(memory, STACKS)?;
-    Ok(|n| STACKS + (n + 1) * STACK_PAGES * PAGE)
+    map(memory, STACKS.at())?;
+    Ok(|n| STACKS.here() + (n + 1) * STACK_PAGES * PAGE)
 }
 
 /// Says this thread is ready, and returns when to stop: it waits for the time
@@ -198,10 +199,10 @@ extern "C" fn server(slots: usize) -> ! {
 
 /// The image, mapped, for a worker that starts programs from it.
 fn image(length: usize) -> Result<&'static [u8], Error> {
-    map(IMAGE, IMAGE_AT)?;
+    map(IMAGE, IMAGE_AT.at())?;
     // SAFETY: the object holds this program's image, of this length, and was
     // just mapped readable at `IMAGE_AT`, where it stays.
-    Ok(unsafe { core::slice::from_raw_parts(IMAGE_AT as *const u8, length) })
+    Ok(unsafe { core::slice::from_raw_parts(IMAGE_AT.here() as *const u8, length) })
 }
 
 /// What one thread of a worker needs for its case.
@@ -209,7 +210,7 @@ struct Task {
     case: usize,
     /// `MAP`: the memory. `SESSIONS` and `IPC`: the server's endpoint.
     object: u64,
-    at: usize,
+    at: Addr,
     image: &'static [u8],
 }
 
@@ -242,7 +243,7 @@ impl Task {
         Ok(Task {
             case,
             object,
-            at: WINDOWS + n * SPACING,
+            at: WINDOWS.at() + n * SPACING,
             image,
         })
     }
@@ -593,3 +594,5 @@ fn parent(length: usize) -> Result<(), Error> {
     println!("scale: done");
     Ok(())
 }
+
+const _: () = assert!(user::mapping::apart(&[IMAGE_AT, STACKS, WINDOWS]));

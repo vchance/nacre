@@ -19,6 +19,7 @@
 //!   must run on, see the copy fail, close the session, find the notice,
 //!   and say so; were the fault not recovered, the kernel would end the
 //!   whole program, and none of the lines after would be printed.
+use crate::mapping::Spot;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -31,11 +32,11 @@ use crate::{
 };
 
 const PAGE: usize = 4096;
-const STACKS: usize = 0x4000_ac00_0000;
+const STACKS: Spot = Spot::new(0xac00_0000, 16 << 20);
 const STACK_PAGES: usize = 4;
 /// Where the memory that is taken away is mapped.
-const ALONE: usize = 0x4000_ad00_0000;
-const SESSION: usize = 0x4000_ad10_0000;
+const ALONE: Spot = Spot::new(0xad00_0000, 1 << 20);
+const SESSION: Spot = Spot::new(0xad10_0000, SESSION_PAGES * PAGE);
 const SESSION_PAGES: usize = 2;
 /// The bits of the notices: one for each mapping.
 const REVOKED: u64 = 1;
@@ -69,7 +70,7 @@ extern "C" fn reader(_: usize) -> ! {
     let mut buffer = [0u8; 64];
     let mut turns = 0u64;
     loop {
-        let from = SESSION + (turns as usize % SESSION_PAGES) * PAGE + 128;
+        let from = SESSION.here() + (turns as usize % SESSION_PAGES) * PAGE + 128;
         // SAFETY: the session's pages, mapped readable, or gone.
         match unsafe { guarded::copy_in(from as *const u8, &mut buffer) } {
             Ok(()) => {
@@ -79,7 +80,7 @@ extern "C" fn reader(_: usize) -> ! {
                 LOST_AT.store(lost.address as u64 + 1, SeqCst);
                 // Outside the session it would be this program's bug, and
                 // there is nothing to close: the main thread reports it.
-                if lost.within(SESSION, SESSION_PAGES * PAGE) {
+                if lost.within(SESSION.here(), SESSION_PAGES * PAGE) {
                     // Whatever took the pages may not be done; the delete
                     // takes out what is left, and then the notice is there.
                     let _ = delete(SESSION_SLOT.load(SeqCst));
@@ -101,24 +102,24 @@ extern "C" fn reader(_: usize) -> ! {
 /// The service alone: a mapping that is revoked, and one it may not write.
 fn alone(notices: u64) -> Result<(), Error> {
     let memory = allocate(1)?;
-    map(memory, ALONE + PAGE)?;
+    map(memory, ALONE.at() + PAGE)?;
     // SAFETY: the page just mapped, this program's own.
-    unsafe { ((ALONE + PAGE) as *mut u8).write_bytes(0x5a, 64) };
+    unsafe { ((ALONE.here() + PAGE) as *mut u8).write_bytes(0x5a, 64) };
     let lent = derive(memory, READ | WRITE, 0)?;
-    map_with_notice(lent, ALONE, notices, REVOKED)?;
+    map_with_notice(lent, ALONE.at(), notices, REVOKED)?;
     let mut buffer = [0u8; 64];
     // SAFETY: the same page through the second mapping, or nothing.
-    let before = unsafe { guarded::copy_in(ALONE as *const u8, &mut buffer) };
+    let before = unsafe { guarded::copy_in(ALONE.here() as *const u8, &mut buffer) };
     let early = wait_until(notices, 0, 0);
     revoke(memory)?;
     // SAFETY: as above; it is nothing now.
-    let after = unsafe { guarded::copy_in((ALONE + 8) as *const u8, &mut buffer[..16]) };
-    let inside = after.is_err_and(|lost| lost.within(ALONE, PAGE));
+    let after = unsafe { guarded::copy_in((ALONE.here() + 8) as *const u8, &mut buffer[..16]) };
+    let inside = after.is_err_and(|lost| lost.within(ALONE.here(), PAGE));
     // Closing the session: the revoked capability is gone from its slot
     // already, and this frees the slot. Then the notice, without waiting.
     let _ = delete(lent);
     let told = wait_until(notices, 0, 0);
-    let lost = Lost { address: ALONE + 8, left: 16 };
+    let lost = Lost { address: ALONE.here() + 8, left: 16 };
     if (before, early, after, told) == (Ok(()), Err(Error::TimedOut), Err(lost), Ok(REVOKED))
         && inside
         && buffer[16..] == [0x5a; 48]
@@ -131,15 +132,15 @@ fn alone(notices: u64) -> Result<(), Error> {
     // though the mapping is there, so no notice comes by itself: the
     // service closes the session, and that brings it.
     let reading = derive(memory, READ, 0)?;
-    map_with_notice(reading, ALONE, notices, READ_ONLY)?;
+    map_with_notice(reading, ALONE.at(), notices, READ_ONLY)?;
     // SAFETY: the page mapped read-only: the write is refused, not made.
-    let written = unsafe { guarded::copy_out(&buffer[..8], ALONE as *mut u8) };
+    let written = unsafe { guarded::copy_out(&buffer[..8], ALONE.here() as *mut u8) };
     let silent = wait_until(notices, 0, 0);
     // SAFETY: it can still be read.
-    let read = unsafe { guarded::copy_in(ALONE as *const u8, &mut buffer[..8]) };
+    let read = unsafe { guarded::copy_in(ALONE.here() as *const u8, &mut buffer[..8]) };
     delete(reading)?;
     let closed = wait_until(notices, 0, 0);
-    let refused = Lost { address: ALONE, left: 8 };
+    let refused = Lost { address: ALONE.here(), left: 8 };
     if (written, silent, read, closed) == (Err(refused), Err(Error::TimedOut), Ok(()), Ok(READ_ONLY)) {
         println!("recover: a write to memory handed over read-only failed; closing the session brought the notice");
     } else {
@@ -151,13 +152,13 @@ fn alone(notices: u64) -> Result<(), Error> {
 /// The service with a thread, and a client that ends.
 fn with_a_client(notices: u64, done: u64) -> Result<(), Error> {
     let stacks = allocate(STACK_PAGES)?;
-    map(stacks, STACKS)?;
+    map(stacks, STACKS.at())?;
     let client = split(BUDGET, 16)?;
     let session = allocate_from(client, SESSION_PAGES)?;
     SESSION_SLOT.store(session, SeqCst);
-    map_with_notice(session, SESSION, notices, CLIENT_GONE)?;
+    map_with_notice(session, SESSION.at(), notices, CLIENT_GONE)?;
     let thread = thread_create(BUDGET)?;
-    thread_start(thread, reader, STACKS + STACK_PAGES * PAGE, 0)?;
+    thread_start(thread, reader, STACKS.here() + STACK_PAGES * PAGE, 0)?;
     delete(thread)?;
     // It reads for a while first, whichever core it is on: this thread
     // sleeps meanwhile, on a bit nobody sets, so that one core is enough.
@@ -171,7 +172,7 @@ fn with_a_client(notices: u64, done: u64) -> Result<(), Error> {
     destroy(client)?;
     wait(done)?;
     let (copies, lost, noticed) = (COPIES.load(SeqCst), LOST_AT.load(SeqCst), NOTICED.load(SeqCst));
-    let within = (SESSION + 1..SESSION + SESSION_PAGES * PAGE + 1).contains(&(lost as usize));
+    let within = (SESSION.here() + 1..SESSION.here() + SESSION_PAGES * PAGE + 1).contains(&(lost as usize));
     if early == 0 && copies >= WARM && within && noticed == CLIENT_GONE {
         println!("recover: a service thread reading a client's memory outlived the client");
         println!("recover: its copy failed, it closed the session and found the notice, after {copies} copies");
@@ -182,7 +183,7 @@ fn with_a_client(notices: u64, done: u64) -> Result<(), Error> {
     }
     // The thread deleted the session's capability; the budget's is dead,
     // and its slot comes back.
-    let again = map(session, SESSION);
+    let again = map(session, SESSION.at());
     if again.is_ok() {
         println!("recover: WRONG, the session's memory could be mapped again");
     }
@@ -212,3 +213,5 @@ pub fn run() {
         println!("recover: WRONG, {error:?}");
     }
 }
+
+const _: () = assert!(crate::mapping::apart(&[STACKS, ALONE, SESSION]));

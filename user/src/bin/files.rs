@@ -16,6 +16,8 @@
 
 extern crate alloc;
 
+use user::mapping::Addr;
+use user::mapping::Spot;
 use alloc::format;
 use alloc::vec;
 
@@ -120,8 +122,8 @@ fn main(argument: usize) {
 const POOL_BLOCKS: u64 = 1024;
 /// Where the pool's memory is mapped, and the sessions' buffers after it,
 /// a megabyte of addresses each.
-const POOL_AT: usize = 0x4000_d000_0000;
-const BUFFERS_AT: usize = 0x4000_e000_0000;
+const POOL_AT: Spot = Spot::new(0xd000_0000, 256 << 20);
+const BUFFERS_AT: Spot = Spot::new(0xe000_0000, 256 << 20);
 const BUFFER_SPAN: usize = 1 << 20;
 const PAGE: usize = 4096;
 /// What the service's heap is given at the start: the pool's nodes in
@@ -195,7 +197,7 @@ const DISK: u64 = 2;
 const RANGE: u64 = 3;
 /// In the first start, the storage manager's endpoint for the data partition.
 const STORE: u64 = 3;
-const DISK_AT: usize = 0x4000_b000_0000;
+const DISK_AT: Spot = Spot::new(0xb000_0000, 64 << 20);
 /// The pages of the buffer the disk is read and written through: as many
 /// filesystem blocks go in one request. One block a request made the check
 /// that a partition is blank, which reads all of it, take thousands of calls.
@@ -318,7 +320,7 @@ impl DiskDevice {
             let _ = delete(buffer);
             return Err(Error::Invalid);
         };
-        if let Err(error) = map(buffer, DISK_AT) {
+        if let Err(error) = map(buffer, DISK_AT.at()) {
             let _ = delete(buffer);
             return Err(error);
         }
@@ -531,7 +533,7 @@ impl BlockDevice for DiskDevice {
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             // SAFETY: `DISK_AT` holds `DISK_PAGES` pages, and the part just
             // read is no longer. `part` is the caller's.
-            unsafe { core::ptr::copy_nonoverlapping(DISK_AT as *const u8, part.as_mut_ptr(), part.len()) };
+            unsafe { core::ptr::copy_nonoverlapping(DISK_AT.here() as *const u8, part.as_mut_ptr(), part.len()) };
         }
         Ok(())
     }
@@ -543,7 +545,7 @@ impl BlockDevice for DiskDevice {
             // SAFETY: `DISK_AT` is the `DISK_PAGES` pages mapped for this
             // device, and `part` is no longer. `part` is the caller's, so the two
             // do not overlap. The fence and the call that follow publish the copy.
-            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), DISK_AT as *mut u8, part.len()) };
+            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), DISK_AT.here() as *mut u8, part.len()) };
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
             self.exchange(at * self.factor, (part.len() / BLOCK) as u64 * self.factor, true)?;
         }
@@ -640,14 +642,14 @@ fn buffer_put(offset: usize, bytes: &[u8]) {
     // the callers keep `offset + bytes.len()` inside them (`DISK_DATA` and the
     // list page); `bytes` is the caller's, so the two do not overlap. The
     // fence and the call that follow publish the copy.
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (DISK_AT + offset) as *mut u8, bytes.len()) };
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (DISK_AT.here() + offset) as *mut u8, bytes.len()) };
 }
 
 /// Copies from the session buffer at `offset` into `into`.
 fn buffer_get(offset: usize, into: &mut [u8]) {
     debug_assert!(offset + into.len() <= DISK_PAGES as usize * BLOCK);
     // SAFETY: as `buffer_put`; the driver has answered, so it does not write it.
-    unsafe { core::ptr::copy_nonoverlapping((DISK_AT + offset) as *const u8, into.as_mut_ptr(), into.len()) };
+    unsafe { core::ptr::copy_nonoverlapping((DISK_AT.here() + offset) as *const u8, into.as_mut_ptr(), into.len()) };
 }
 
 impl DiskDevice {
@@ -723,7 +725,7 @@ struct Shared {
     /// The capability the memory is mapped through, and that each client's
     /// is derived from.
     memory: u64,
-    at: usize,
+    at: Addr,
     /// The right to send to an endpoint of the client's that nobody
     /// receives on: `GONE` once the client has ended (`user::files`).
     token: Option<u64>,
@@ -747,8 +749,9 @@ impl Shared {
         let pages = bytes.len().div_ceil(PAGE);
         let memory = allocate(pages)?;
         // The session buffer occupies only the first BUFFER bytes of its span.
-        let at = self.at + BUFFER;
-        let result = map(memory, at).and_then(|()| {
+        let window = self.at + BUFFER;
+        let at = window.get();
+        let result = map(memory, window).and_then(|()| {
             // SAFETY: fresh zeroed pages mapped exclusively by the service.
             // No capability leaves until the copy is complete.
             unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
@@ -779,7 +782,7 @@ impl Shared {
         // SAFETY: the buffer is this program's own memory, mapped writable
         // for as long as it runs. The copy is guarded all the same: it is
         // the one way this program touches memory another may be writing.
-        if let Err(lost) = unsafe { guarded::copy_out(&ZEROS, self.at as *mut u8) } {
+        if let Err(lost) = unsafe { guarded::copy_out(&ZEROS, self.at.get() as *mut u8) } {
             panic!("the service lost its own memory at {:#x}", lost.address);
         }
     }
@@ -860,8 +863,8 @@ fn serve_disk_range(instance: u32) -> Error {
 
 fn ram_device() -> Result<RamDevice, Error> {
     let memory = allocate(POOL_BLOCKS as usize)?;
-    map(memory, POOL_AT)?;
-    Ok(RamDevice { base: POOL_AT, blocks: POOL_BLOCKS })
+    map(memory, POOL_AT.at())?;
+    Ok(RamDevice { base: POOL_AT.here(), blocks: POOL_BLOCKS })
 }
 
 /// A device a supervisor may put a new driver under: the pool in memory and
@@ -984,7 +987,7 @@ impl<D: BlockDevice + Clone> Server<D> {
                 // is looked at: the client can change its buffer at any time.
                 // SAFETY: the buffer is the service's own memory, `BUFFER`
                 // bytes mapped at `place.at`; `private` is as long.
-                let copied = unsafe { guarded::copy_in(place.at as *const u8, &mut self.private[..input]) };
+                let copied = unsafe { guarded::copy_in(place.at.get() as *const u8, &mut self.private[..input]) };
                 if let Err(lost) = copied {
                     panic!("the service lost its own memory at {:#x}", lost.address);
                 }
@@ -1052,7 +1055,7 @@ impl<D: BlockDevice + Clone> Server<D> {
         } else {
             // SAFETY: the session's buffer is the service's own memory,
             // `BUFFER` bytes mapped at `place.at`; `private` is as long.
-            if let Err(lost) = unsafe { guarded::copy_out(&self.private[..done.out], place.at as *mut u8) } {
+            if let Err(lost) = unsafe { guarded::copy_out(&self.private[..done.out], place.at.get() as *mut u8) } {
                 panic!("the service lost its own memory at {:#x}", lost.address);
             }
             Message::new(done.status, done.words)
@@ -1084,7 +1087,7 @@ impl<D: BlockDevice + Clone> Server<D> {
             if one.reply.out != 0 {
                 // SAFETY: the buffer is the service's own memory, `BUFFER` bytes
                 // mapped at `place.at`; `out` is at most `ID_BYTES`.
-                if let Err(lost) = unsafe { guarded::copy_out(&one.bytes[..one.reply.out], place.at as *mut u8) } {
+                if let Err(lost) = unsafe { guarded::copy_out(&one.bytes[..one.reply.out], place.at.get() as *mut u8) } {
                     panic!("the service lost its own memory at {:#x}", lost.address);
                 }
             }
@@ -1148,9 +1151,9 @@ fn run_service<D: Rewirable>(
     // Never signalled: waiting on it with a deadline is how the service
     // waits for the checkpoint a group of commits shares.
     let sleep = create_notification(BUDGET)?;
-    let mut shared = [Shared { snapshot: None, memory: 0, at: 0, token: None }; SESSIONS];
+    let mut shared = [Shared { snapshot: None, memory: 0, at: BUFFERS_AT.at(), token: None }; SESSIONS];
     for (n, slot) in shared.iter_mut().enumerate() {
-        *slot = Shared { snapshot: None, memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT + n * BUFFER_SPAN, token: None };
+        *slot = Shared { snapshot: None, memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT.at() + n * BUFFER_SPAN, token: None };
         map(slot.memory, slot.at)?;
     }
     // The table has `abi::SLOTS` slots (docs/ipc.md): what a full set of
@@ -1635,7 +1638,7 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
                 // The request's bytes again, as for any request: copied out once.
                 let input = proto::input_len(waiting.label, waiting.words).unwrap_or(0);
                 // SAFETY: as in `Server::serve`.
-                let copied = unsafe { guarded::copy_in(place.at as *const u8, &mut server.private[..input]) };
+                let copied = unsafe { guarded::copy_in(place.at.get() as *const u8, &mut server.private[..input]) };
                 if let Err(lost) = copied {
                     panic!("the service lost its own memory at {:#x}", lost.address);
                 }
@@ -1726,7 +1729,7 @@ fn note(argument: usize) -> Result<(), &'static str> {
 /// The notification the second churning client signals when it ends.
 static SECOND_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Where its stack is mapped, and how many pages it has.
-const SECOND_STACK_AT: usize = 0x4000_a800_0000;
+const SECOND_STACK_AT: Spot = Spot::new(0xa800_0000, SECOND_STACK_PAGES * PAGE);
 const SECOND_STACK_PAGES: usize = 16;
 
 extern "C" fn second_churn(_: usize) -> ! {
@@ -1749,9 +1752,9 @@ fn start_second_churn() -> Option<u64> {
         let done = create_notification(BUDGET)?;
         SECOND_DONE.store(done, core::sync::atomic::Ordering::SeqCst);
         let stack = allocate(SECOND_STACK_PAGES)?;
-        map(stack, SECOND_STACK_AT)?;
+        map(stack, SECOND_STACK_AT.at())?;
         let thread = user::thread_create(BUDGET)?;
-        user::thread_start(thread, second_churn, SECOND_STACK_AT + SECOND_STACK_PAGES * PAGE, 0)?;
+        user::thread_start(thread, second_churn, SECOND_STACK_AT.here() + SECOND_STACK_PAGES * PAGE, 0)?;
         delete(thread)?;
         Ok(done)
     })();
@@ -2500,7 +2503,7 @@ fn open_refused(what: &str, message: &Message) -> bool {
 // A reader takes a real hardware fault. The original thread can still
 // make file-service calls while that reader is stopped in the kernel.
 extern "C" fn read_version(done: usize) -> ! {
-    let address = wiring::REGION_AT as *const u8;
+    let address = wiring::REGION_AT.here() as *const u8;
     // SAFETY: the parent reserved one page here. The pager publishes a
     // read-only frame before retrying the load and waits for our signal.
     let valid = unsafe {
@@ -2513,26 +2516,26 @@ extern "C" fn read_version(done: usize) -> ! {
 }
 
 fn demand_version(session: &mut Session, version: u64) -> Result<(), Refused> {
-    const FRAME: usize = 0x4000_a500_0000;
-    const STACK: usize = 0x4000_a600_0000;
+    const FRAME: Spot = Spot::new(0xa500_0000, 1 << 20);
+    const STACK: Spot = Spot::new(0xa600_0000, 8 * PAGE);
     const BADGE: u64 = 73;
     let mut file = session.demand_mapping(version, 0, PAGE as u64, false)?;
     let source = allocate(1).map_err(Refused::Call)?;
-    map(source, FRAME).map_err(Refused::Call)?;
+    map(source, FRAME.at()).map_err(Refused::Call)?;
     let endpoint = create_endpoint(BUDGET).map_err(Refused::Call)?;
     let answer = create_reply(BUDGET).map_err(Refused::Call)?;
     let done = create_notification(BUDGET).map_err(Refused::Call)?;
     user::pager::attach(wiring::REGION, [Some(source), None], endpoint, BADGE).map_err(Refused::Call)?;
     let stack = allocate(8).map_err(Refused::Call)?;
-    map(stack, STACK).map_err(Refused::Call)?;
+    map(stack, STACK.at()).map_err(Refused::Call)?;
     let thread = user::thread_create(BUDGET).map_err(Refused::Call)?;
-    user::thread_start(thread, read_version, STACK + 8 * PAGE, done as usize).map_err(Refused::Call)?;
+    user::thread_start(thread, read_version, STACK.here() + 8 * PAGE, done as usize).map_err(Refused::Call)?;
     let deadline = clock() + 10_000_000_000;
     let got = receive(endpoint, answer, 0, deadline).map_err(Refused::Call)?;
     // SAFETY: FRAME maps the sole fresh source page. Only the waiting
     // reader will see it after publication. We never write it again.
     let retry = unsafe {
-        file.serve_read(&got.message, BADGE, wiring::REGION, 0, &mut *(FRAME as *mut [u8; PAGE]))?
+        file.serve_read(&got.message, BADGE, wiring::REGION, 0, &mut *(FRAME.here() as *mut [u8; PAGE]))?
     };
     reply(answer, &retry).map_err(Refused::Call)?;
     wait_until(done, 0, deadline).map_err(Refused::Call)?;
@@ -2622,7 +2625,8 @@ fn test() -> Result<(), Refused> {
     demand_version(&mut a, then)?;
     let free = slots::free();
     let mut snapshot = a.version_mapping(then, 0, 64)?;
-    let at = snapshot.address();
+    let window = snapshot.mapped_at();
+    let at = window.get();
     let mut page = [0u8; 64];
     fine &= slots::free() + 1 == free && snapshot.len() == 11;
     fine &= snapshot.read(&mut page)? == 11 && &page[..11] == b"version one";
@@ -2647,7 +2651,7 @@ fn test() -> Result<(), Refused> {
     let version = reader.open_at(live, first.commit)?;
     let (second, _) = reader.map_version(version, 0, 1)?;
     fine &= expect("a second eager mapping", reader.map_version(version, 0, 1).map(drop), status::FULL);
-    map(second, at).map_err(Refused::Call)?;
+    map(second, window).map_err(Refused::Call)?;
     reader.close()?;
     // SAFETY: recovery is armed for this previously mapped page.
     fine &= unsafe { guarded::copy_in(at as *const u8, &mut page) }.is_err();
@@ -2900,3 +2904,5 @@ fn victim() -> Refused {
         Err(error) => error,
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[POOL_AT, BUFFERS_AT, DISK_AT, SECOND_STACK_AT]));
