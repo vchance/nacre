@@ -337,9 +337,15 @@ impl Rig {
             }
             After::Stop => {
                 // Its core has switched away from its tables. Nothing else
-                // runs meanwhile in a test, so nobody woke it before. A thread
-                // that ended is ended by this (or was, by the call).
-                assert!(self.scheduler.park(id).is_none());
+                // runs meanwhile in a test, so nobody else woke it. A thread
+                // that ended is ended by this (or was, by the call). One
+                // whose fault failed and was recovered while it was taken was
+                // woken, and runs on.
+                if let Some(run) = self.scheduler.park(id) {
+                    // It has no result: it runs the instruction again.
+                    assert!(faulted, "only its own fault wakes it here");
+                    self.switches.push(run.thread);
+                }
                 // The slot may hold another thread already: one the kernel
                 // made to free the domain this one ended.
                 if self.scheduler.alive(p) && self.scheduler.id(p) == id {
