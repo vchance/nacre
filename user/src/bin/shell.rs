@@ -18,7 +18,7 @@ use user::link::shell::{
     CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
 use user::rights::{GRANT, SEND, SPEND};
-use user::spawn::{Failure, Give, Program, spawn_then};
+use user::spawn::{Failure, Give, Program, spawn_with};
 use user::terminal::{Client, Input, LENT};
 use user::{
     BUDGET, Error, Fault, NEVER, allocate, clock, create_endpoint, create_notification,
@@ -357,7 +357,9 @@ impl Jobs {
         let _ = wait_until(self.interrupt, 0, 0);
         let _ = self.console.reset();
         let (mut console, number, faults) = (self.console, self.number + 1, self.faults);
-        let started = spawn_then(&program, budget, &mut |child| {
+        // `tls` does big-number arithmetic, whose frames are deeper than 16 KiB (the stack of a fetch is the same: network.rs).
+        let stack = if name == "tls" { nacre_tlswire::STACK_PAGES } else { user::spawn::STACK_PAGES };
+        let started = spawn_with(&program, budget, stack, &mut |child| {
             let badge = u64::from(number) << 8 | index as u64;
             if let Err(error) = fault_handler(child, faults, badge) {
                 println!("shell: WRONG, could not handle its faults: {error:?}");

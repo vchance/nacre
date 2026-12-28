@@ -243,6 +243,9 @@ NVME_KERNELS = {
     # they have no gate.
     "full": ("full", {}),
     "fullcrash": ("full-crash", {}),
+    # `full` whose `tls` program trusts the test authority and nothing else, and faults when asked
+    # (docs/design-tls.md 10; `x86-full-shell-tls*`, `x86-full-tls-crash`). `kernel/build.rs` and `make_stick` keep it from any other boot.
+    "fulltls": ("full-tls-test", {}),
     # `full` whose NVMe driver writes inside the gate, and the same whose
     # programs end the driver when asked (`x86-full-nvme*`).
     "fullnvme": ("full-nvme-write", NVME_GATE),
@@ -708,6 +711,11 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} panics on purpose")
     if AP_STACK.encode() in data and kernel != in_nvme_target(X86_KERNEL, "apstack"):
         raise SystemExit(f"{kernel} overflows a stack on purpose")
+    # The `tls` program of every kernel but this one trusts the real authorities only (kernel/build.rs checks it too; this is the
+    # check of what is booted, or written to a stick).
+    tls_test = in_nvme_target(X86_KERNEL, "fulltls")
+    if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
+        raise SystemExit(f"{kernel}: the test image of `tls` (which trusts a test authority) is there where it must not be, or not where it must")
     fixed = os.path.join(log_target(ASLR_FIXED), X86_TARGET, "debug", "kernel.efi")
     if FIXED_MARK in data and kernel != fixed:
         raise SystemExit(f"{kernel} places programs at fixed addresses")
@@ -2475,6 +2483,168 @@ USB_SIGNATURE_SECTOR, USB_SIGNATURE = 12600, b"NACRE usbwrite: this test stick m
 def build_usbwrite():
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "usb-write-test", "--target-dir", USBWRITE_TARGET], cwd=ROOT, check=True)
+
+
+# docs/design-tls.md 10: `fetch https://` on `full`, against a TLS server on the host (rustls, a test authority of its own). The guest
+# reaches the host at 10.0.2.2 (QEMU's user network), and the certificates are for that address; the test image of `tls` trusts the
+# test authority of tls/program/test-root.der and nothing else, so no boot needs the internet. The clock is set by `-rtc base=`.
+TLS_HOST = os.path.join(ROOT, "tls-host")
+TLS_HOST_TARGET = os.path.join(ROOT, "target", "tls-host")
+TLS_SERVER = os.path.join(TLS_HOST_TARGET, "debug", "nacre-tls-test-server")
+TLS_PKI = os.path.join(TLS_HOST_TARGET, "debug", "nacre-tls-test-pki")
+TLS_ROOT_KEY = os.path.join(TLS_HOST, "pki", "test-root-key.der")
+# The boots' date: after the list of authorities (third_party/ROOTS_DATE) and inside the test certificates' dates.
+TLS_CLOCK = "2027-03-01T12:00:00"
+TLS_TOO_EARLY = "2026-01-01T00:00:00"
+
+
+def tls_pattern(n):
+    """What the test server sends as a body of `n` bytes (tls-host/server `pattern`)."""
+    return bytes(ord("a") + i % 26 for i in range(n))
+
+
+def build_tls_host():
+    subprocess.run(["cargo", "build", "-q", "-p", "nacre-tls-test-server", "-p", "nacre-tls-test-pki", "--target-dir", TLS_HOST_TARGET],
+                   cwd=TLS_HOST, check=True)
+
+
+class TlsServer:
+    """A test server of the host (docs/design-tls.md 9) for one scenario: `kind` of certificate, `mode` of answer. `port` is its port."""
+
+    def __init__(self, folder, kind, mode="normal", body=1000, accept=1):
+        os.makedirs(folder, exist_ok=True)
+        subprocess.run([TLS_PKI, "issue", TLS_ROOT_KEY, folder, kind], check=True)
+        self.process = subprocess.Popen(
+            [TLS_SERVER, "--chain", os.path.join(folder, "chain.bin"), "--key", os.path.join(folder, "key.der"), "--mode", mode,
+             "--body", str(body), "--accept", str(accept)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        said = self.process.stdout.readline().split()
+        if said[:1] != ["port"]:
+            raise SystemExit(f"the test server of {kind}/{mode} said {said!r}")
+        self.port = int(said[1])
+
+    def close(self):
+        self.process.kill()
+        self.process.wait()
+
+
+def tls_machine(variant):
+    """`shell_net_machine` on the test image of `tls`, with the clock and the CPU the variant needs: `tls` (a seeded generator, a clock
+    after the list of authorities), `noseed` (no CPU model: no seed, and so no network), `noclock` (a clock before the list), `crash`."""
+    machine = shell_net_machine()
+    command = [a.replace(nvme_file(STICK, "full"), nvme_file(STICK, "fulltls")) for a in machine["command"]]
+    if variant == "noseed":
+        at = command.index("-cpu")
+        del command[at:at + 2]
+    command += ["-rtc", f"base={TLS_TOO_EARLY if variant == 'noclock' else TLS_CLOCK}"]
+    names = {"tls": "x86-full-shell-tls", "noseed": "x86-full-shell-tls-noseed", "noclock": "x86-full-shell-tls-noclock",
+             "crash": "x86-full-tls-crash"}
+    notes = {
+        "tls": "`fetch https://` against a TLS server on the host: files of several sizes arrive whole; an expired, a not yet valid, "
+               "a wrong-name and an unknown-authority certificate, a cut answer, a redirect, no status line, an empty answer are refused, "
+               "each leaving the file as it was; `run tls` checks the known answers",
+        "noseed": "no CPU model: no seed, so the network service does not start (and with it no `https`); `run tls` still checks the known answers",
+        "noclock": "a clock before the list of authorities: `https` is refused and says to set it",
+        "crash": "`tls` faults in the middle of an answer: the shell says so, the file is removed, the next fetch works",
+    }
+    return dict(machine, name=names[variant], command=command, runner=run_tls, kernel="fulltls", tls=variant, note=notes[variant])
+
+
+def run_tls(machine, name, log, timeout):
+    """The boots of `tls_machine`."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    variant = machine["tls"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    known = "tls: known answers: "
+    servers, problems = [], []
+    folder = os.path.join(OUT, name + "-pki")
+
+    def serve(kind, mode="normal", body=1000, accept=1):
+        servers.append(TlsServer(os.path.join(folder, f"{len(servers)}-{kind}-{mode}"), kind, mode, body, accept))
+        return f"https://10.0.2.2:{servers[-1].port}"
+
+    def files_ready():
+        with open(log, "rb") as f:
+            return re.search(rb"files: opened a pool [^\n]* sessions at most", f.read())
+
+    start = [(["nacre shell; type help", "> "], ("wait", files_ready))]
+    wait_address = [([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], None)]
+    big = 1_500_001
+    expect_file = (("big", tls_pattern(big)),)
+    try:
+        if variant == "tls":
+            good, small = serve("good", body=big), serve("good", "normal", 1000)
+            expired, early = serve("expired"), serve("notyet")
+            wrong, stranger = serve("name"), serve("stranger")
+            cut, moved = serve("good", "truncate", 30000), serve("good", "redirect")
+            nothing, nostatus = serve("good", "empty"), serve("good", "nostatus")
+            says = "https://10.0.2.2:{}"
+            script = start + wait_address + [
+                ([], f"fetch {good}/big big\r"), (["fetched 1500001 bytes", "> "], f"fetch {small}/small small\r"),
+                (["fetched 1000 bytes", "> "], None),
+            ]
+            for what, wanted in (
+                (expired, "the certificate has expired (the clock says 2027-03-01"),
+                (early, "the certificate is not valid yet (the clock says 2027-03-01"),
+                (wrong, "the certificate is for another name"),
+                (stranger, "no known authority signed the certificate"),
+                (cut, "the connection ended with no close_notify: the answer may be cut"),
+                (moved, "the server answered with status 302; it points to https://10.0.2.2/elsewhere, which is not followed"),
+                (nothing, "the connection ended before all of it came"),
+                (nostatus, "the server's answer makes no sense"),
+            ):
+                # Over a file that is there, which stays as it is.
+                script += [([], f"fetch {what}/x big\r"), ([wanted, "> "], None)]
+            script += [([], "run tls\r"), ([known, "all as published", "> "], "files\r"), (["  big  1500001 bytes", "  small  1000 bytes", "> "], None)]
+        elif variant == "noseed":
+            script = start + [([], "fetch https://10.0.2.2:1/ x\r"), (["the network is gone", "> "], "run tls\r"),
+                              ([known, "all as published", "> "], None)]
+        elif variant == "noclock":
+            early = serve("good")
+            script = start + wait_address + [([], f"fetch {early}/x x\r"),
+                                             (["the clock is earlier than this system's list of authorities", "set it", "> "], None)]
+        else:
+            crash, good = serve("good", body=2_000_000), serve("good", body=70_000)
+            script = start + wait_address + [
+                ([], f"fetch {good}/before before\r"), (["fetched 70000 bytes", "> "], f"fetch {crash}/crash.test crashed\r"),
+                (["tls: crashing on purpose"], None), (["> "], "files\r"), (["  before  70000 bytes", "> "], None),
+            ]
+            # One more server for the fetch after the crash (a second connection to `crash`'s would be its own).
+            after = serve("good", body=4000)
+            script += [([], f"fetch {after}/after after\r"), (["fetched 4000 bytes", "> "], "files\r"), (["  after  4000 bytes", "> "], None)]
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+    finally:
+        for server in servers:
+            server.close()
+    problems += [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    # `WRONG` is the known-answer program's word for a case that is not as published.
+    problems += [f"saw '{wrong}'" for wrong in ("WRONG",) if wrong in text]
+    if variant != "noseed" and "NACRE-TLS-TEST-IMAGE" not in text:
+        problems.append("the test image does not say that it is one")
+    if variant == "tls":
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "big", tls_pattern(big))]
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "small", tls_pattern(1000))]
+    elif variant == "crash":
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "after", tls_pattern(4000))]
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "before", tls_pattern(70000))]
+        if "  crashed  " in text:
+            problems.append("the file of the answer that was cut is there")
+    problems += check_places(text, *machine["places"][0]) + check_memory(text, machine["ram"]) + host_check(disk)
+    if not problems:
+        os.remove(disk)
+    return text, problems
 
 
 # docs/design-usb.md stage U8: `usbfat` beside `usbdisk` on a stick that is an
@@ -5863,7 +6033,7 @@ SHELL_FREE = 43
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 17 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
-FULL_PLACES = ((33, SHELL_FREE), (33, SHELL_FREE))
+FULL_PLACES = ((31, SHELL_FREE), (31, SHELL_FREE))
 
 
 def shell_files_machine():
@@ -10412,6 +10582,10 @@ def full_machines():
     return [
         full_net_machine("virtio-net"),
         full_net_machine("igb"),
+        tls_machine("tls"),
+        tls_machine("noseed"),
+        tls_machine("noclock"),
+        tls_machine("crash"),
         full_cards_machine(),
         full_usbnet_machine("", "no card: DHCP and fetches over the USB network adapter, compared on the host"),
         full_usbnet_machine("card", "usb-net= leaves a network card alone; without it the card is used and the adapter is not bound"),
@@ -10680,7 +10854,7 @@ def run_no_address(machine, command, log, timeout):
             monitor = Monitor(path, process)
             script = [(["nacre shell; type help", "> "], None)]
             # A URL that cannot be fetched, with no address to wait for.
-            script += timed("fetch https://10.0.2.2/ target", "https is not supported", 0, NO_WAIT_S)
+            script += timed("fetch ftp://10.0.2.2/ target", "not a URL this understands", 0, NO_WAIT_S)
             # There is none: the wait is there.
             script += timed("network", "this machine has no address yet", 9, 15)
             script += [([], ("wait", lambda: monitor.command("set_link n0 off") or True)),
@@ -10768,8 +10942,8 @@ def run_shell_net(machine, name, log, timeout):
         (["fetched 70000 bytes", "> "], f"fetch {at}/empty empty\r"),
         (["fetched 0 bytes", "> "], f"fetch {at}/escape escape\r"),
         (["fetched 19 bytes", "> "], "show escape\r"),
-        (["\\x1b[2J\\x1b]0;mine\\x07 seen", "> "], "fetch https://10.0.2.2/ target\r"),
-        (["https is not supported", "> "], "fetch http://10.0.2.2:1/ target\r"),
+        (["\\x1b[2J\\x1b]0;mine\\x07 seen", "> "], "fetch https://10.0.2.2:1/ target\r"),
+        (["fetch: https://10.0.2.2:1 refused: the server refused the connection", "> "], "fetch http://10.0.2.2:1/ target\r"),
         (["the server refused the connection", "> "], None),
     ]
     for path, said in refusals:
@@ -11382,6 +11556,36 @@ def shell_machine(machine):
         command = [a.replace(path, shell_file(path)) for a in command]
     return dict(machine, name=machine["name"] + "-shell", command=command, shell=True,
                 note="types at the shell")
+
+
+def known_answer_machines(everything):
+    """`run tls` in the kernel with the shell, on each architecture (docs/design-tls.md 8, 10): the known answers of the TLS
+    client's cryptography, run by the program that will do the handshakes, on a machine where no handshake is made. x86-64 has the
+    CPU that has no AES or carry-less multiply (the default model) and AArch64 the one that has them, and the portable code of
+    the program is what both run."""
+    pick = {m["name"]: m for m in everything}
+    return [dict(shell_machine(pick[source]), name=name, runner=run_known_answers, shell=False,
+                 note=f"`run tls` in the kernel with the shell: the known answers of the TLS client's cryptography")
+            for name, source in (("x86-shell-tls-answers", "x86-usb-q35-4"), ("arm-shell-tls-answers", "arm-virt-4"))]
+
+
+def run_known_answers(machine, name, log, timeout):
+    with open(log, "wb") as out:
+        process = subprocess.Popen(machine["command"], stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=[
+                (["nacre shell; type help", "> "], "run tls\r"),
+                (["tls: known answers: ", "all as published", "> "], None),
+            ])
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"saw '{wrong}'" for wrong in ("WRONG",) if wrong in text]
+    return text, problems + check_memory(text, machine["ram"])
 
 
 # What is typed into the serial port, each after what it waits for has been
@@ -12930,7 +13134,7 @@ def main():
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
     everything += [console_lines_machine(m) for m in everything if m["name"] == "arm-virt-4"]
-    everything += shells + keyboard_machines(shells) + scale_machines() + shared_machines() + [
+    everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
         block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
@@ -13073,6 +13277,8 @@ def main():
             build(block_only, net_only, services, kernels if block_only else None,
                   restart=any(m.get("restart") for m in chosen))
         build_logs(chosen)
+        if any(m.get("tls") for m in chosen):
+            build_tls_host()
     if not args.list:
         os.makedirs(OUT, exist_ok=True)
         if usb_only:

@@ -633,6 +633,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacre-tls-test-pki"
+version = "0.0.0"
+dependencies = [
+ "rcgen",
+]
+
+[[package]]
 name = "nacre-tls-test-server"
 version = "0.0.0"
 dependencies = [

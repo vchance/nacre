@@ -1,0 +1,10 @@
+[package]
+name = "nacre-tls-test-pki"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "The test authority of the QEMU boots (docs/design-tls.md 9, 10): its certificate is the one root the test image of `tls` trusts, and this makes the chains the test server serves with it."
+
+[dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

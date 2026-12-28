@@ -401,7 +401,7 @@ const TLS_POOL: Spot = user::spot!(0xf000_0000, TLS_POOL_PAGES * 4096);
 /// What `tls` may have the kernel use for it: 2 MiB, as every program the shell runs (docs/design-tls.md 4: 512 pages).
 const TLS_PAGES: usize = 512;
 /// Its first stack (docs/design-tls.md: 8 pages first, then measured: the handshake with an RSA chain wants more).
-const TLS_STACK_PAGES: u64 = 16;
+const TLS_STACK_PAGES: u64 = nacre_tlswire::STACK_PAGES;
 pub const SPOTS: &[Spot] = &[TLS_POOL];
 
 /// Whether the program in `domain` has ended.
@@ -528,7 +528,7 @@ fn fetch_secure(session: &mut Session, root: &Grant, url: &Url<'_>, path: &str, 
             written
         });
         let more = if refused.code == Code::Truncated { format!(" ({kept} bytes came and were not kept)") } else { String::new() };
-        match writeln!(out, "{ERROR}fetch: {}{} refused: {refused}{more}{PLAIN}", if url.secure { "https://" } else { "" }, url.host) {
+        match writeln!(out, "{ERROR}fetch: https://{}{}{} refused: {refused}{more}{PLAIN}", url.host, if url.port == 443 { String::new() } else { format!(":{}", url.port) }, url.path) {
             Ok(()) => Ended::Said(Failure::Reported),
             Err(_) => Ended::Said(Failure::Print),
         }

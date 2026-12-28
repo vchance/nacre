@@ -22,6 +22,7 @@
 //!
 //! Modes (what it does after the handshake, once it has read a request up to a blank line):
 //!   normal     `HTTP/1.1 200`, `body` bytes (default 1000) of a known pattern, close_notify
+//!   redirect   `HTTP/1.1 302` with a `Location` of an https address, no body; `empty`: nothing at all, a close_notify; `nostatus`: headers and a body with no status line
 //!   truncate   half of the body, then the TCP connection is closed with no close_notify
 //!   endless    body forever
 //!   drip       the body, a byte per write
@@ -207,6 +208,22 @@ fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &st
         "normal" => {
             w.head(body)?;
             w.body(0, body, usize::MAX)?;
+            w.close()?;
+            *said = w.await_client_close();
+            Ok(())
+        }
+        // What the shell's HTTP layer must refuse or report (docs/design-tls.md 7), said over a good connection:
+        // a redirect (to an https address; it is reported and not followed), an answer of no bytes, an answer that is not HTTP.
+        "redirect" | "empty" | "nostatus" => {
+            let text: &[u8] = match mode {
+                "redirect" => b"HTTP/1.1 302 Found\r\nLocation: https://10.0.2.2/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "nostatus" => b"Content-Length: 5\r\n\r\nhello",
+                _ => b"",
+            };
+            if !text.is_empty() {
+                w.conn.writer().write_all(text)?;
+                w.conn.complete_io(w.tcp)?;
+            }
             w.close()?;
             *said = w.await_client_close();
             Ok(())

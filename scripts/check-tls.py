@@ -3,16 +3,16 @@
 
     python3 -I scripts/check-tls.py [--program PACKAGE] [--manifest-dir DIR] [--source FILE] [--target TRIPLE] [--crate NAME]
 
-The program that is checked is a parameter (point it at the real one when there is one): PACKAGE of the workspace
-in DIR (default `nacre-tls-link` in `tls/`), SOURCE its file the probe of check 2 is added to (default
-`tls/link/src/main.rs`), built for TRIPLE, and naming the library as CRATE.
+The program that is checked is a parameter (the default is the real one): PACKAGE of the workspace
+in DIR (default `nacre-tls-program` in `tls/`), SOURCE its file the probe of check 2 is added to (default
+`tls/program/src/main.rs`), built for TRIPLE, and naming the library as CRATE.
 
 1. There is no way to verify less: no word that names one (`dangerous`, `NoVerify`, ...) in
    `tls/` or `tls-host/`, no environment variable read in `tls/`.
 2. The test roots reach test builds only: the feature `test-roots` and `test-provider` are declared in
    `tls/nacre-tls/Cargo.toml`, used by `cfg` in `tls/nacre-tls/src/`, and turned on by
    `tls-host/tests/Cargo.toml`; nowhere else; `cargo tree -e features` of the `tls` program
-   (`nacre-tls-link`, which becomes the program of T2) does not have it; and a call to each function
+   (`nacre-tls-program`: its own feature `test-image`, which `kernel/build.rs` turns on for the test kernel only, is the one way in and is off by default) does not have it; and a call to each function
    named `with_test_*` does not compile in the program's build: the check appends the calls to the program's
    source in a temporary copy of the workspace (the repository is not changed), runs one `cargo check` there, and wants an error E0599 (no function or associated item named it) for each
    and no other error (so a function that is there without its `cfg` is found, which a look at the features is not).
@@ -115,6 +115,10 @@ def probe(program, manifest_dir, source, target, crate, problems):
         # What the workspace reads from outside itself (`../third_party`) is linked, the rest is copied.
         rel = manifest_dir.relative_to(ROOT)
         (tmp / "third_party").symlink_to(ROOT / "third_party")
+        # The program also uses crates of the main workspace by path (`../user`, `../net`, ...): linked, the same way.
+        for other in ROOT.iterdir():
+            if other.is_dir() and not other.name.startswith(".") and other.name not in ("tls", "target", "third_party", "fuzz", "tls-host"):
+                (tmp / other.name).symlink_to(other)
         copy = tmp / rel
         shutil.copytree(manifest_dir, copy, ignore=shutil.ignore_patterns("target"), symlinks=True)
         env = dict(os.environ, CARGO_TARGET_DIR=str(tmp / "target"))
@@ -140,9 +144,9 @@ def probe(program, manifest_dir, source, target, crate, problems):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--program", default="nacre-tls-link")
+    ap.add_argument("--program", default="nacre-tls-program")
     ap.add_argument("--manifest-dir", default="tls")
-    ap.add_argument("--source", default="tls/link/src/main.rs")
+    ap.add_argument("--source", default="tls/program/src/main.rs")
     ap.add_argument("--target", default="x86_64-unknown-none")
     ap.add_argument("--crate", default="nacre_tls")
     args = ap.parse_args()
@@ -160,7 +164,8 @@ def main():
                     line = text.count("\n", 0, m.start()) + 1
                     problems.append(f"{p.relative_to(ROOT)}:{line}: `{m.group(0)}`: a way to check less, or to be changed from outside")
     # 2
-    allowed = {"tls/nacre-tls/Cargo.toml", "tls-host/tests/Cargo.toml", "fuzz/Cargo.toml", "scripts/check-tls.py"}
+    # `tls/program/Cargo.toml` names `test-roots` once, under its feature `test-image`; the program's source is looked at below.
+    allowed = {"tls/nacre-tls/Cargo.toml", "tls-host/tests/Cargo.toml", "fuzz/Cargo.toml", "scripts/check-tls.py", "tls/program/Cargo.toml"}
     names = ("test-roots", "test-provider")
     for base in (TLS, HOST, ROOT / "fuzz", ROOT / "kernel", ROOT / "user", ROOT / ".github", ROOT / "scripts"):
         for p in files(base) if base.exists() else []:
@@ -174,9 +179,23 @@ def main():
         for i, line in enumerate(p.read_text().splitlines(), 1):
             if any(n in line for n in names) and not re.search(r'cfg\(feature = "test-(roots|provider)"\)|^\s*(//|///|//!)', line):
                 problems.append(f"{p.relative_to(ROOT)}:{i}: a test feature outside a cfg or a comment")
-    for m in (TLS / "nacre-tls-provider" / "Cargo.toml", TLS / "link" / "Cargo.toml", TLS / "Cargo.toml"):
+    for m in (TLS / "nacre-tls-provider" / "Cargo.toml", TLS / "Cargo.toml"):
         if any(n in m.read_text() for n in names):
             problems.append(f"{m.relative_to(ROOT)}: turns on or names a test feature")
+    # The program: `test-roots` is named in its manifest under `test-image` and nowhere else, and its source uses the test authority
+    # only in items with `cfg(feature = "test-image")`.
+    manifest = (TLS / "program" / "Cargo.toml").read_text()
+    for line in manifest.splitlines():
+        if "test-roots" in line and not re.match(r'\s*test-image\s*=\s*\["nacre-tls/test-roots"\]\s*$', line):
+            problems.append(f"tls/program/Cargo.toml: `{line.strip()}`: the test roots are named outside the feature `test-image`")
+    if re.search(r"^\s*default\s*=.*test-image", manifest, re.M):
+        problems.append("tls/program/Cargo.toml: `test-image` is a default feature")
+    source = (TLS / "program" / "src" / "main.rs").read_text().splitlines()
+    for i, line in enumerate(source):
+        if re.search(r"with_test_|TEST_ROOT|test-root\.der", line) and not line.lstrip().startswith("//"):
+            gated = any('cfg(feature = "test-image")' in l or 'cfg(not(feature = "test-image"))' in l for l in source[max(0, i - 6):i + 1])
+            if not gated:
+                problems.append(f"tls/program/src/main.rs:{i + 1}: a use of the test authority outside a cfg of `test-image`")
     manifest_dir = ROOT / args.manifest_dir
     tree = subprocess.run(["cargo", "tree", "--locked", "-p", args.program, "-e", "features", "--target", "all"], cwd=manifest_dir,
                           capture_output=True, text=True)

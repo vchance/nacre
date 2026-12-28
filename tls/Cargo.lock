@@ -511,14 +511,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nacre-tls-link"
-version = "0.0.0"
-dependencies = [
- "nacre-tls",
- "nacre-tls-provider",
-]
-
-[[package]]
 name = "nacre-tls-program"
 version = "0.0.0"
 dependencies = [
@@ -993,6 +985,7 @@ dependencies = [
  "nacre-stick",
  "nacre-store",
  "nacre-supervise",
+ "nacre-tlswire",
  "nacre-usb",
  "nacre-usbnic",
  "nacre-usbstor",

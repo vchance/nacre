@@ -207,8 +207,11 @@ impl Response {
         let value = value.get(1..).unwrap_or(&[]).trim_ascii();
         let is = |what: &str| name.eq_ignore_ascii_case(what.as_bytes());
         if is("location") && whole {
-            self.location_len = value.len().min(LINE);
-            self.location[..self.location_len].copy_from_slice(&value[..self.location_len]);
+            let kept = value.get(..LINE).unwrap_or(value);
+            if let Some(to) = self.location.get_mut(..kept.len()) {
+                to.copy_from_slice(kept);
+                self.location_len = kept.len();
+            }
         }
         if is("content-length") {
             let length = number(value).filter(|_| whole).ok_or(HttpError::Malformed)?;

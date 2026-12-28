@@ -573,7 +573,7 @@ compiler the same as `tls/`'s), the fuzz targets `tls_chain`, `tls_records` and 
 known-answer files in `tls/vectors/` (every case) and `tls/nacre-tls-provider/kat/` (the selection in every
 image), `scripts/{check-tls,make-vectors,mutate-tls}.py`. Where it differs from the text above:
 
-- `tls_wire` (the shell's channel) is T2's, not built.
+- `tls_wire` (the shell's channel) is T2's (see "T2 as built").
 - The provider's statics are made with `Box::leak` once per provider, from a `Fill` function the program gives; no
   `unsafe`, no global to set.
 - Without `std`, rustls does not say which webpki error a bad chain is: a leaf used as an authority, a path length,
@@ -601,6 +601,55 @@ image), `scripts/{check-tls,make-vectors,mutate-tls}.py`. Where it differs from 
   in T3 if wanted.
 - The resumption mutant survives because a `no_std` rustls has no session store; the client does not resume and a
   test says so.
+
+### T2 as built (2026-12-28)
+
+`tlswire/` (crate `nacre-tlswire`: the channel's numbers, the job page, the refusal codes and the words the shell prints for
+them; host tests in `tlswire/tests/wire.rs`), `tls/program/` (package `nacre-tls-program`, the program `tls`; it replaces
+`tls/link`, which is gone), `tls-host/pki/` (the test authority and the tool that issues the test certificates, with the
+authority's key in the open: it is trusted by the test image only), the shell's `fetch https://` (`user/src/bin/shell/network.rs`),
+the image in `full` and in the kernel with the shell (`kernel/build.rs`, `kernel/src/kmain.rs`), the feature `full-tls-test`,
+and the boots. Where it differs from the text above:
+
+- **The channel.** Not the `ring` protocol of other sessions: the shell lends `tls` a pool of 5 pages (page 0 the job, a
+  magic and lengths the program checks; pages 1 to 4 plaintext) and an endpoint. `tls` calls it with `Data{len}` (the shell copies
+  the bytes out of the pool once, in pieces, into the file, and answers `More` or `Stop`), `End(refusal)` or `Done{bytes}`. The
+  shell treats every number from `tls` as hostile: a length over the pool, a label it does not know, a second `End`, are
+  "the TLS helper said something that makes no sense; nothing was saved". There is no "connected" message: the first
+  message is data or an end (TLS cannot say "connected" before the first plaintext is there).
+- **The grant.** The shell derives it from its own for one fetch: role `connect`, remote address `addr/32`, remote ports
+  `port..port`, one socket. `tls` holds it, a copy of the generator (READ) and of the clock (READ), its own budget (512 pages),
+  the channel and nothing else (no file, no console, no device). The shell has three slots more than before: the
+  image of `tls`, and READ copies of the generator and the clock that the root task gives it (`link::shell::TLS_ENTROPY`,
+  `TLS_CLOCK`, flag `WITH_TLS`) only when it has a network. Places beside the shell: 43 now, 31 at the least (33 before).
+- **More refusals.** The codes are the design's 16 and `Closed`, `Connection` (with what the network service said: the
+  server refused, no answer, the service did not allow it) and `Usage`; `BadCertificate` carries which fault.
+- **The stack.** The design said 8 pages, then measure. A known-answer run (`run tls`) needed more than 16 pages; the first
+  stack is 32 pages (128 KiB) for both. Measured by the program itself (`tls: stack used N of M bytes, heap mapped K bytes`):
+  a fetch used 20 to 33.5 KB of stack (the largest: a handshake and 1.5 MB of data) and the known-answer run 69.5 KB (x86-64) and 71.7 KB (AArch64); the heap mapped was 192 KiB for a fetch and 64 KiB for the known answers.
+- **Budget and image.** The image (x86-64) is 1 405 120 bytes in the file, 1 251 361 loaded (306 pages: code 937 KB, rodata 287 KB): more than the 0.5 to 0.8 MB that section 12 said, because `user` and the network client are in it too. Budget
+  512 pages = image 306 + stack 32 + heap 48 + the session's pool 16 and the shell's 5, with about 100 pages to spare (it is the budget that went unused, not a limit that was reached). (`full` is 1.4 MB bigger, the kernel with the shell too.)
+- **`run tls`** is the known-answer run (`run_embedded`: 273 cases, 144 accepted, 108 refused, 21 skipped), in the kernel with the
+  shell on both architectures (`x86-shell-tls-answers`, `arm-shell-tls-answers`) and in the boots of `full`.
+- **The network service does not start without a seed**, so on the default `qemu64` there is no network at all, not "https
+  refused and http works" as the table of section 6 said. `x86-full-shell-tls-noseed` therefore checks "the network is gone" and `run tls`;
+  `NoRandom` stays a defence in depth (the generator's quality is read at each draw) that the host tests cover.
+- **The shell's HTTP layer** accepts `https://` (port 443 by default, `Host` without the port when it is the default); a
+  `Location` is kept, and printed only if it is an `https://` address of visible ASCII up to 200 bytes: "the server answered with status
+  302; it points to <address>, which is not followed: type it to fetch it". An answer with no bytes or no status line is refused
+  (`Short` or `Malformed`), as `http://` did already for the first.
+- **The build.** `kernel/build.rs` runs the `cargo` that `tls/rust-toolchain.toml` selects (the environment of the outer cargo
+  removed), `--locked --offline --release`, into `target/tls-program` (the test image: `target/tls-program-test`), and copies the
+  program into the kernel. A machine without that toolchain gets a message that says what to install. The marker check:
+  the test image's marker text and the test authority's certificate are in the program of `full-tls-test` and in no other kernel
+  (`kernel/build.rs`), and `make_stick` in the matrix says the same of every kernel it writes to a stick.
+- **`tls` needs `user`**, which names `loom` for `cfg(loom)`; the `tls` workspace has an empty stub crate for it
+  (`tls/stubs/loom`, a `compile_error!` if it is ever compiled) so that cargo resolves the lock file offline.
+- **The test server** has three modes more (`redirect`, `empty`, `nostatus`); the boots are in `scripts/test-matrix.py`
+  (`tls_machine`, `run_tls`): `x86-full-shell-tls`, `-noseed`, `-noclock`, `x86-full-tls-crash` (the test image faults when the request
+  is for `/crash.test`, after the first of the answer), and the two known-answer boots.
+- **Not done:** the `tls_wire` fuzz target (the shell's checks are covered by the host tests of `nacre-tlswire` and by the boots); the
+  `-hostile` boot of section 9 (T3).
 
 **Total**: about 2 100 lines of code and 2 150 of tests and scripts of our own over T0 to T3, plus the vendored tree.
 

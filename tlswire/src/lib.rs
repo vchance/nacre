@@ -19,6 +19,8 @@
 
 use core::fmt;
 
+/// The pages of the first stack the shell gives `tls`, for a fetch and for `run tls` alike; the program prints what it used.
+pub const STACK_PAGES: u64 = 32;
 /// Pages of the pool: the job, then the plaintext.
 pub const POOL_PAGES: usize = 5;
 /// The bytes of one page.
@@ -360,7 +362,13 @@ impl fmt::Display for Refused {
             }),
             Code::Interrupted => f.write_str("interrupted"),
             Code::Closed => f.write_str("the server closed the connection before it answered"),
-            Code::Connection => f.write_str("the connection failed"),
+            Code::Connection => match self.a {
+                1 => f.write_str("the server refused the connection"),
+                2 => f.write_str("no answer from the server"),
+                3 => write!(f, "the network service did not allow the connection (status {})", self.b),
+                4 | 5 => write!(f, "the network service failed (step {})", self.c),
+                _ => write!(f, "the connection failed (step {})", self.c),
+            },
             Code::Usage => f.write_str("the TLS helper could not start the connection"),
         }
     }

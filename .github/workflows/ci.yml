@@ -273,7 +273,9 @@ jobs:
         run: |
           rustup component add clippy
           cd tls
-          cargo clippy --locked --release --target x86_64-unknown-none -p nacre-tls-provider -p nacre-tls -p nacre-tls-link -- -D warnings
+          cargo clippy --locked --release --target x86_64-unknown-none -p nacre-tls-provider -p nacre-tls -p nacre-tls-program -- -D warnings
+          cargo clippy --locked --release --target x86_64-unknown-none -p nacre-tls-program --features test-image -- -D warnings
+          cargo clippy --locked --release --target aarch64-unknown-none -p nacre-tls-program -- -D warnings
       - name: Host tests (the test server first, on its own, because its rustls has std and ring)
         run: |
           cd tls-host

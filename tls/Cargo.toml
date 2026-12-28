@@ -8,7 +8,7 @@
 # `workspace = true`. The versions are those of the design's trial (docs/design-tls.md 12).
 [workspace]
 resolver = "3"
-members = ["nacre-tls-provider", "nacre-tls", "link", "program"]
+members = ["nacre-tls-provider", "nacre-tls", "program"]
 
 
 [workspace.package]

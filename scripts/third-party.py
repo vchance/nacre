@@ -5,7 +5,7 @@
     scripts/third-party.py verify [--cache DIR] [--list-pruned]
                                                       prove it: every file is the crates.io file
     scripts/third-party.py notices [--check]          THIRD-PARTY-NOTICES from the vendored licences
-    scripts/third-party.py build-check [--scan ELF]   build the `link` program of tls/, look at its code
+    scripts/third-party.py build-check [--scan ELF]   build the `tls` program of tls/ (package nacre-tls-program), look at its code
     scripts/third-party.py --self-test
 
 What is vendored is what `tls/Cargo.lock` names. Of that, the crates
@@ -49,7 +49,7 @@ LOCK = TLS / "Cargo.lock"
 CONFIG = TLS / ".cargo" / "config.toml"
 TOOLCHAIN = TLS / "rust-toolchain.toml"
 HOST_TOOLCHAIN = ROOT / "tls-host" / "rust-toolchain.toml"
-PROGRAM = "link"
+PROGRAM = "tls"
 MANIFEST = TP / "MANIFEST.txt"
 NOTICES = ROOT / "THIRD-PARTY-NOTICES"
 URL = "https://static.crates.io/crates/{n}/{n}-{v}.crate"
@@ -288,6 +288,31 @@ def layout_problems():
     return problems
 
 
+# The one patch of tls/Cargo.toml: `ring` and `nacre-klog` (ours, through `user`) name `loom` for `cfg(loom)`, which no build of tls/ sets;
+# cargo must find a crate of that name to write the lock file offline, and finds an empty one of ours that fails if it is ever compiled.
+LOOM_PATCH = {"crates-io": {"loom": {"path": "stubs/loom"}}}
+
+
+def loom_stub_ok():
+    d = TLS / "stubs" / "loom"
+    try:
+        manifest = tomllib.loads((d / "Cargo.toml").read_text())
+        lib = (d / "src" / "lib.rs").read_text()
+    except OSError:
+        return False
+    code = "\n".join(l for l in lib.splitlines() if not l.lstrip().startswith("//"))
+    return (set(manifest) == {"package"} and "build" not in manifest["package"] and "compile_error!" in code
+            and sorted(p.name for p in d.rglob("*") if p.is_file()) == ["Cargo.toml", "lib.rs"])
+
+
+def program_build_script_ok(path):
+    """The program's build script only names the linker script of the system's programs: it prints `cargo:` lines
+    and runs, reads and writes nothing else."""
+    text = "\n".join(l for l in path.read_text().splitlines() if not l.lstrip().startswith("//"))
+    return not re.search(r"Command|process|std::fs|std::net|std::env|env::|include|write|read|unsafe|extern|mod ", text.replace("canonicalize", "")) \
+        and set(re.findall(r'println!\("cargo:([a-z-]+)', text)) <= {"rustc-link-arg-bins", "rerun-if-changed"}
+
+
 def workspace_problems():
     """What the tls/ workspace may be: nothing but crates.io crates pinned with `=`, in one place
     (the root's [workspace.dependencies]), no build script, no patch, no dev-dependencies (the host
@@ -301,8 +326,8 @@ def workspace_problems():
         problems.append("tls-host/rust-toolchain.toml is missing or has no channel")
     root = tomllib.loads((TLS / "Cargo.toml").read_text())
     for key in ("patch", "replace", "dependencies", "build-dependencies", "dev-dependencies", "target"):
-        if key in root:
-            problems.append(f"tls/Cargo.toml has [{key}]")
+        if key in root and not (key == "patch" and root[key] == LOOM_PATCH and loom_stub_ok()):
+            problems.append(f"tls/Cargo.toml has [{key}]" + (" (the one allowed is the stub of `loom`: `[patch.crates-io] loom = { path = \"stubs/loom\" }`)" if key == "patch" else ""))
     for name, spec in root.get("workspace", {}).get("dependencies", {}).items():
         spec = {"version": spec} if isinstance(spec, str) else spec
         if "path" in spec:
@@ -323,7 +348,8 @@ def workspace_problems():
             if key in mt:
                 problems.append(f"tls/{m}/Cargo.toml has [{key}]")
         if "build" in mt.get("package", {}) or (d / "build.rs").exists():
-            problems.append(f"tls/{m}: a build script")
+            if not (m == "program" and program_build_script_ok(d / "build.rs")):
+                problems.append(f"tls/{m}: a build script")
         for name, spec in mt.get("dependencies", {}).items():
             if not (isinstance(spec, dict) and spec.get("workspace") is True):
                 problems.append(f"tls/{m}/Cargo.toml: {name} is not `workspace = true` (versions are pinned in tls/Cargo.toml)")
@@ -687,7 +713,7 @@ def config_problems():
             problems.append(f"{n} = {v!r}: not found in the source of {d.name}")
     # The compile_error of our own crates.
     guard = " ".join(f'{n} = "{v}"' for n, v, _ in PORTABLE)
-    for rel in ("nacre-tls-provider/src/lib.rs", "nacre-tls/src/lib.rs", "link/src/main.rs"):
+    for rel in ("nacre-tls-provider/src/lib.rs", "nacre-tls/src/lib.rs", "program/src/main.rs"):
         text = re.sub(r"\s+", " ", re.sub(r",\s*", " ", (TLS / rel).read_text()))
         if guard not in text or "compile_error!" not in text:
             problems.append(f"tls/{rel}: no compile_error! for a build without {guard}")
@@ -786,7 +812,7 @@ def build_check(scan_elf, softfloat):
             env["CARGO_TARGET_DIR"] = str(target_dir)
             label = f"{target}, {title}"
             print(label)
-            r = subprocess.run(["cargo", "build", "--locked", "--target", target, "-p", "nacre-tls-link"] + flags, cwd=TLS,
+            r = subprocess.run(["cargo", "build", "--locked", "--target", target, "-p", "nacre-tls-program"] + flags, cwd=TLS,
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if r.returncode != 0:
                 print(r.stdout[-3000:])
@@ -808,7 +834,7 @@ def build_check(scan_elf, softfloat):
         env = clean_env()
         env["RUSTFLAGS"] = "-Cpanic=abort"
         env["CARGO_TARGET_DIR"] = str(target_dir / "lost-cfgs")
-        r = subprocess.run(["cargo", "build", "--locked", "--release", "--target", target, "-p", "nacre-tls-link"], cwd=TLS,
+        r = subprocess.run(["cargo", "build", "--locked", "--release", "--target", target, "-p", "nacre-tls-program"], cwd=TLS,
                            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if r.returncode == 0 or "portable-backend cfgs" not in r.stdout:
             problems.append(f"{target}: a build with a RUSTFLAGS that replaces the config's was not refused by our compile_error!")

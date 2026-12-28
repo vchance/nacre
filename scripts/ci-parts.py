@@ -53,7 +53,7 @@ HOST_CRATES = """nacre-core ring abi loader console fdt font pci iommu nacre-fs 
     nacre-usbstor nacre-usbnic nacre-report nacre-stick nacre-klog""".split()
 KERNEL_X86 = """block ramdisk-test restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp
     net-tcp net-restart-test net-service,igb net-restart-test,igb bench hw-report nvme-report usb
-    usb-restart-test usb-report usb,usb-write usb-save usb-write-test usb-report-test full full-crash
+    usb-restart-test usb-report usb,usb-write usb-save usb-write-test usb-report-test full full-crash full-tls-test
     full-nvme-write log-wrap-test usb-write""".split()
 # Their builds want the gate of QEMU's test drive.
 KERNEL_NVME = ["nvme-restart-test", "full-nvme-crash"]

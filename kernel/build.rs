@@ -176,6 +176,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         .expect("could not run cargo");
     assert!(status.success(), "building the user programs failed");
     check_what_writes(&target_dir.join(target).join("release"), zero, write, usb_write);
+    if cfg!(feature = "shell") {
+        build_tls(target, &root, &out);
+    }
     for name in PROGRAMS.into_iter().chain(usb_write.then_some("usbfat")) {
         let built = target_dir.join(target).join("release").join(name);
         check_loads(&built, arch);
@@ -214,6 +217,78 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     for file in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
         println!("cargo:rerun-if-changed={}", root.join(file).display());
     }
+}
+
+/// The one marker text of the test image of `tls`, which no other kernel may hold, and the test authority's certificate.
+const TLS_TEST_MARKER: &str = "NACRE-TLS-TEST-IMAGE";
+
+/// Builds the `tls` program (docs/design-tls.md 4, 11) with the compiler `tls/rust-toolchain.toml` names and from the
+/// vendored crates, offline: the TLS client's cryptography is not built with whichever compiler built the kernel. Puts it in
+/// `out` as `tls`, and fails unless the kernel's features and the program agree about the test authority: the test image's
+/// marker is in `full-tls-test` and in no other kernel, a laptop stick and `full` included.
+fn build_tls(target: &str, root: &std::path::Path, out: &std::path::Path) {
+    let tls = root.join("tls");
+    let toolchain = std::fs::read_to_string(tls.join("rust-toolchain.toml")).expect("tls/rust-toolchain.toml");
+    let channel = toolchain
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("channel").and_then(|r| r.split('"').nth(1)))
+        .expect("tls/rust-toolchain.toml names no channel")
+        .to_string();
+    // What the outer cargo set for this build script must not reach the pinned one: it would select the outer compiler.
+    let cargo = || {
+        let mut c = Command::new("cargo");
+        c.current_dir(&tls);
+        for name in [
+            "RUSTUP_TOOLCHAIN", "CARGO", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC", "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "CARGO_MAKEFLAGS", "CARGO_PRIMARY_PACKAGE",
+            "CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", "CARGO_PKG_VERSION", "CARGO_CFG_TARGET_ARCH", "TARGET", "HOST", "PROFILE", "OPT_LEVEL",
+        ] {
+            c.env_remove(name);
+        }
+        c
+    };
+    let install = format!(
+        "the `tls` program is built with rustc {channel} (tls/rust-toolchain.toml), which this machine does not have; install it with\n    \
+         rustup toolchain install {channel} --profile minimal --component clippy --target x86_64-unknown-none --target aarch64-unknown-none"
+    );
+    let version = cargo().arg("--version").output();
+    let said = version.as_ref().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    assert!(said.as_deref().is_some_and(|v| v.contains(&format!("cargo {channel}"))), "{install}\n(cargo said: {said:?})");
+    let test_image = cfg!(feature = "full-tls-test");
+    // One folder for each, so that the test image and the other never take turns in one.
+    let dir = if test_image { "tls-program-test" } else { "tls-program" };
+    let mut command = cargo();
+    command
+        .args(["build", "--release", "--locked", "--offline", "--package", "nacre-tls-program", "--target", target, "--target-dir"])
+        .arg(root.join("target").join(dir));
+    if test_image {
+        command.args(["--features", "test-image"]);
+    }
+    let status = command.status().expect("could not run cargo for the tls program");
+    assert!(status.success(), "building the tls program failed (the compiler is {channel}; targets: {target}): {install}");
+    let built = root.join("target").join(dir).join(target).join("release").join("tls");
+    check_loads(&built, if target.starts_with("aarch64") { "aarch64" } else { "x86_64" });
+    let bytes = std::fs::read(&built).expect("missing tls program");
+    let marks = bytes.windows(TLS_TEST_MARKER.len()).filter(|at| *at == TLS_TEST_MARKER.as_bytes()).count();
+    // The certificate of the test authority, by its bytes: a kernel that holds it trusts it.
+    let root_der = std::fs::read(tls.join("program").join("test-root.der")).expect("tls/program/test-root.der");
+    let roots = bytes.windows(root_der.len()).filter(|at| *at == root_der.as_slice()).count();
+    let agrees = if test_image { marks > 0 && roots == 1 } else { marks == 0 && roots == 0 };
+    assert!(
+        agrees,
+        "the tls program and the kernel disagree about the test authority: the test image's marker is in the program {marks} times and the \
+         test authority's certificate {roots} times, and this kernel {} a test image (full-tls-test)",
+        if test_image { "is" } else { "is not" }
+    );
+    std::fs::copy(&built, out.join("tls")).expect("could not copy the tls program");
+    // What the program is made of.
+    for name in ["tls", "tlswire", "net", "user", "abi", "ring", "loader"] {
+        println!("cargo:rerun-if-changed={}", root.join(name).join(if name == "tls" { "program" } else { "" }).display());
+    }
+    for part in ["nacre-tls", "nacre-tls-provider", "stubs", "vectors", ".cargo", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
+        println!("cargo:rerun-if-changed={}", tls.join(part).display());
+    }
+    println!("cargo:rerun-if-changed={}", root.join("third_party").display());
 }
 
 /// Fails the build unless `program` is one the loader takes, position

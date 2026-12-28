@@ -32,8 +32,9 @@ extern crate alloc;
 use alloc::sync::Arc;
 
 use nacre_tls::{Clock, Config, Io, IoError, Limits, Phase, Refusal, Size};
-use nacre_tlswire::{Answer, Code, DATA_AT, DATA_MOST, Job, JobRead, Message, Refused, fault, label, largest, slot, timing};
+use nacre_tlswire::{Answer, Code, DATA_AT, DATA_MOST, JobRead, Message, Refused, fault, largest, slot, timing};
 use user::mapping::Spot;
+use nacre_net::proto::Status;
 use user::net::{Error as NetError, Grant, Session};
 use user::{NEVER, call, clock, println};
 
@@ -47,7 +48,7 @@ const CONNECT_MS: u64 = 15_000;
 /// Where the shell's pool is mapped.
 const POOL: Spot = user::spot!(0xf000_0000, nacre_tlswire::POOL_PAGES * 4096);
 /// The pages of the first stack the shell gives (it measures what is used; `docs/design-tls.md` T2).
-const STACK_PAGES: u64 = 16;
+const STACK_PAGES: u64 = nacre_tlswire::STACK_PAGES;
 
 /// The test image says so, and holds its marker: `kernel/build.rs` looks for the marker in every kernel and
 /// refuses a normal one that has it (the same device as `check_what_writes`).
@@ -73,7 +74,7 @@ impl Clock for Wall {
     }
 }
 
-/// Random bytes fit for keys, or none: never weak ones (`ALLOW_WEAK` is not in this program).
+/// Random bytes fit for keys, or none: never weak ones (the weak call of `user` is not used in this program).
 fn fill(buf: &mut [u8]) -> bool {
     user::entropy::fill(slot::ENTROPY, buf).is_ok()
 }
@@ -174,6 +175,9 @@ fn say(wire: u64, message: Message) -> Result<user::Message, user::Error> {
 
 /// Sends the end of the connection, and says how many bytes of stack were used.
 fn end(message: Message) {
+    // What this program used, for the measuring of docs/design-tls.md (before the end is told: the shell then takes the budget back).
+    #[cfg(feature = "test-image")]
+    println!("tls: stack used {} of {} bytes, heap mapped {} bytes", user::stack::used(STACK_PAGES), STACK_PAGES * 4096, user::heap::mapped());
     let _ = say(slot::WIRE, message);
 }
 
@@ -192,31 +196,26 @@ fn fetch() {
         end(Message::End(Refused::of(Code::Usage)));
         return;
     };
-    #[cfg(feature = "test-image")]
-    if job.name() == "crash.test" {
-        // The hook of the crash boot: this program faults, and the shell must say so, remove what it
-        // had begun and carry on.
-        println!("tls: crashing on purpose (test image)");
-        // SAFETY: none; it is to fault.
-        unsafe { core::ptr::null_mut::<u8>().write_volatile(1) };
-    }
-    let result = connect_and_get(&job, page);
-    match result {
+    match connect_and_get(&job, page) {
         Ok(bytes) => end(Message::Done { bytes }),
-        Err(r) => end(Message::End(refused(&r))),
+        Err(r) => end(Message::End(r)),
     }
 }
 
-fn connect_and_get(job: &JobRead, page: *mut u8) -> Result<u64, Refusal> {
-    let config = config()?;
+fn connect_and_get(job: &JobRead, page: *mut u8) -> Result<u64, Refused> {
+    let config = config().map_err(|r| refused(&r))?;
     let grant = Grant::new(slot::GRANT);
-    let mut session = grant.open_within(SESSION_PAGES, OPEN_MS).map_err(|_| Refusal::Io)?;
-    let address = job_address(&grant)?;
+    let mut session = grant.open_within(SESSION_PAGES, OPEN_MS).map_err(|e| connection(&e, 10))?;
+    let address = job_address(&grant).map_err(|r| refused(&r))?;
     let (socket, _) = session.connect_within(job.badge, address, CONNECT_MS).map_err(|e| match e {
-        NetError::TimedOut => Refusal::Timeout(Phase::Handshake),
-        _ => Refusal::Io,
+        NetError::TimedOut => Refused { a: timing::HANDSHAKE, ..Refused::of(Code::Timeout) },
+        other => connection(&other, 0),
     })?;
     let mut io = Wire { session: &mut session, socket };
+    // The hook of the crash boot (the test image only): a request for `/crash.test` makes this program fault once the
+    // first of the answer is with the shell, which must say so, remove what it had begun and carry on.
+    #[cfg(feature = "test-image")]
+    let crash = job.request().windows(11).any(|w| w == b"/crash.test");
     let mut sink = |bytes: &[u8]| -> bool {
         for chunk in bytes.chunks(DATA_MOST) {
             // SAFETY: the pool is mapped (see `fetch`); the data pages start at `DATA_AT` and hold
@@ -230,16 +229,36 @@ fn connect_and_get(job: &JobRead, page: *mut u8) -> Result<u64, Refusal> {
                 Ok(answer) if answer.label == Answer::More as u32 => {}
                 _ => return false,
             }
+            #[cfg(feature = "test-image")]
+            if crash {
+                println!("tls: crashing on purpose (test image)");
+                // SAFETY: none; it is to fault.
+                unsafe { core::ptr::null_mut::<u8>().write_volatile(1) };
+            }
         }
         true
     };
     let outcome = nacre_tls::get(&config, job.name(), &mut io, job.request(), &Limits::DEFAULT, &mut sink);
     let _ = io.session.close_socket(socket);
-    outcome.map(|o| o.bytes)
+    outcome.map(|o| o.bytes).map_err(|r| refused(&r))
 }
 
 /// The address the grant is for: the one it names, which the service holds (`INFO`), as far as the job's
 /// badge goes. The shell derived it for one address and port; asking the grant says which.
+/// What went wrong with the network service, in numbers: `a` says what the shell prints (`Code::Connection`), `b` is the service's status or
+/// the call's error for the log of whoever reads the numbers, `c` where it happened.
+fn connection(error: &NetError, c: u64) -> Refused {
+    let (a, b) = match error {
+        NetError::Refused(Status::Refused) => (1, 0),
+        NetError::Refused(Status::Timeout | Status::Unreachable) => (2, 0),
+        NetError::Refused(status) => (3, *status as u64),
+        NetError::Call(_) => (4, 0),
+        NetError::Ring => (5, 0),
+        _ => (6, 0),
+    };
+    Refused { a, b, c, ..Refused::of(Code::Connection) }
+}
+
 fn job_address(grant: &Grant) -> Result<(nacre_net::Ipv4Addr, u16), Refusal> {
     let info = grant.info().map_err(|_| Refusal::Io)?;
     Ok((info.spec.remote.addr, info.spec.remote_ports.lo))
@@ -250,6 +269,7 @@ fn self_test() {
         Ok(r) => println!("tls: known answers: {} cases, {} accepted, {} refused, {} skipped: all as published", r.cases, r.accepted, r.refused, r.skipped),
         Err(e) => println!("tls: WRONG, a known answer failed: {e:?}"),
     }
+    println!("tls: stack used {} of {} bytes, heap mapped {} bytes", user::stack::used(STACK_PAGES), STACK_PAGES * 4096, user::heap::mapped());
 }
 
 fn main(argument: usize) {
@@ -258,7 +278,6 @@ fn main(argument: usize) {
         return;
     }
     fetch();
-    println!("tls: stack used {} of {} bytes", user::stack::used(STACK_PAGES), STACK_PAGES * 4096);
 }
 
 const _: () = assert!(user::mapping::apart(&[&[POOL], user::net::SPOTS]));
