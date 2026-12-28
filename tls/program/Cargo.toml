@@ -1,0 +1,25 @@
+[package]
+name = "nacre-tls-program"
+version = "0.0.0"
+edition.workspace = true
+workspace = ".."
+license.workspace = true
+publish.workspace = true
+description = "The `tls` program (docs/design-tls.md 4): one TLS 1.3 connection for the shell's `fetch https://`, and the known-answer self-test."
+
+[[bin]]
+name = "tls"
+path = "src/main.rs"
+
+[features]
+# The test image (docs/design-tls.md 10): trusts the test authority of `test-root.der` and nothing else, says so
+# when it starts, and has the hook that ends it when asked (`crash.test`). `kernel/build.rs` turns it on for
+# `full-tls-test` and refuses it in any other kernel by the marker text it holds.
+test-image = ["nacre-tls/test-roots"]
+
+[dependencies]
+nacre-tls.workspace = true
+nacre-tls-provider.workspace = true
+nacre-tlswire.workspace = true
+user.workspace = true
+nacre-net.workspace = true

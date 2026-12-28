@@ -8,7 +8,7 @@
 # `workspace = true`. The versions are those of the design's trial (docs/design-tls.md 12).
 [workspace]
 resolver = "3"
-members = ["nacre-tls-provider", "nacre-tls", "link"]
+members = ["nacre-tls-provider", "nacre-tls", "link", "program"]
 
 
 [workspace.package]
@@ -38,6 +38,11 @@ webpki-roots = "=1.0.12"
 x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 
 nacre-tls = { path = "nacre-tls" }
+# The repository's own crates the `tls` program is made with (docs/design-tls.md 4): the system call
+# library and the channel to the shell. Neither has an outside dependency.
+user = { path = "../user" }
+nacre-tlswire = { path = "../tlswire" }
+nacre-net = { path = "../net" }
 nacre-tls-provider = { path = "nacre-tls-provider" }
 
 # The repository's release profile (Cargo.toml in the root), because programs are built
@@ -51,3 +56,9 @@ overflow-checks = true
 
 [profile.dev]
 panic = "abort"
+
+# `ring` and `nacre-klog`, which the `tls` program reaches through `user`, name `loom` for builds with `--cfg loom`
+# (their loom tests, on the host, in the main workspace). Cargo writes the lock file for every cfg, so it must find
+# a crate of that name; this one is empty and fails to compile if anything ever asks for it.
+[patch.crates-io]
+loom = { path = "stubs/loom" }

@@ -246,6 +246,13 @@ pub mod shell {
     /// There are no files although there is a disk, whose driver ran and did
     /// not confirm that it is ready for the power to go.
     pub const DISK_IN_DOUBT: u64 = 1 << 11;
+    /// `fetch https://` is possible: the shell holds the generator and the wall clock, read only, in
+    /// [`TLS_ENTROPY`] and [`TLS_CLOCK`], to hand to the `tls` program for one fetch
+    /// (`docs/design-tls.md` 4). It holds them only in a kernel that has both a network and the image.
+    pub const WITH_TLS: u64 = 1 << 12;
+    pub const TLS_ENTROPY: u64 = 34;
+    pub const TLS_CLOCK: u64 = 35;
+    const _: () = assert!(TLS_CLOCK < abi::BUDGET_SLOT as u64 + 5 && TLS_ENTROPY > OFF_ANSWER);
     /// Where a program the shell runs finds the console it was lent.
     pub const LENT_CONSOLE: u64 = 0;
 }

@@ -51,7 +51,7 @@ pub const MORE: &str = "-- Enter for more, q and Enter to stop -- ";
 const NET_HELP: &str = "network              this machine's address
 lookup <name>        the addresses of a name
 ping <host>          whether a machine answers
-fetch <url> <file>   get a file over HTTP
+fetch <url> <file>   get a file over HTTP or HTTPS
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,6 +390,8 @@ pub enum Failure {
     /// of its path: the controller's port in the low byte, then four bits for
     /// each hub.
     NoAdapter(u32),
+    /// The command has said what went wrong itself, in a line of its own (a refusal with the clock's words in it).
+    Reported,
 }
 
 impl From<core::fmt::Error> for Failure {
@@ -585,6 +587,7 @@ fn outcome(system: &mut impl System, done: Result<(), Failure>) -> core::fmt::Re
         Err(Failure::Said(what)) => complain(system, format_args!("{what}")),
         Err(Failure::Number(what, number)) => complain(system, format_args!("{what} {number}")),
         Err(Failure::NoAdapter(port)) => complain(system, format_args!("there is no network adapter on port {}", Port(port))),
+        Err(Failure::Reported) => Ok(()),
     }
 }
 

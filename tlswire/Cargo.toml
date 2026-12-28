@@ -1,0 +1,9 @@
+[package]
+name = "nacre-tlswire"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "What the shell and the `tls` program say to each other (docs/design-tls.md 4): the job, the messages, the refusal numbers and their words. No unsafe, no system calls, no_std."
+
+[lib]
+bench = false

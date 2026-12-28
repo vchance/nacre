@@ -15,7 +15,7 @@ use console::shell::{EndError, Failure as Refusal, FileCommand, NetCommand, RunE
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
-    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_USB,
+    CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
 use user::rights::{GRANT, SEND, SPEND};
 use user::spawn::{Failure, Give, Program, spawn_then};
@@ -586,7 +586,11 @@ impl System for Jobs {
             return Err(Refusal::Said(FILES_OFF));
         }
         let (files, interrupt) = (self.files.then_some(FILES), self.interrupt);
-        self.attended(|shell| network::run(command, NETWORK, files, interrupt, shell))
+        // `fetch https://` needs the image, the generator and the clock; not every kernel has them.
+        let image = self.boot.image("tls");
+        let index = self.boot.entries().position(|(n, _)| n == "tls").unwrap_or(0);
+        let tls = (self.argument & WITH_TLS != 0 && !image.is_empty()).then_some(network::Tls { image, faults: self.faults, badge: index as u64 });
+        self.attended(|shell| network::run(command, NETWORK, files, interrupt, tls, shell))
     }
 
     fn stats(&mut self) -> fmt::Result {
@@ -624,7 +628,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), (WITH_TLS, TLS_ENTROPY), (WITH_TLS, TLS_CLOCK)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
@@ -731,6 +735,7 @@ const _: () = assert!(user::mapping::apart(&[
     user::boot::SPOTS,
     user::files::SPOTS,
     user::net::SPOTS,
+    network::SPOTS,
     user::spawn::SPOTS,
     user::stick::SPOTS,
 ]));

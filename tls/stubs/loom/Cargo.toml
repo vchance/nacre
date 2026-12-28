@@ -1,0 +1,7 @@
+[package]
+name = "loom"
+version = "0.7.99"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Empty. The repository's own crates (ring, nacre-klog) name loom for `cfg(loom)` builds; cargo must find a crate of that name to write the lock file of this workspace, which never sets that cfg. Nothing here is compiled (docs/third-party.md)."
