@@ -1,5 +1,7 @@
-//! Reads a static ELF executable: its loadable segments and entry point.
-//! Portable.
+//! Reads an ELF executable and loads it at the addresses it was linked at: its
+//! loadable segments and entry point. A position independent one is taken as
+//! it stands, with no slide: the linker has written what each relocation
+//! gives at none into the bytes (`kernel/build.rs` checks it). Portable.
 //!
 //! Only the kernel uses this, for the programs built into it. The design
 //! (ARCHITECTURE.md section 9) moves loading out to a parent program later.
@@ -11,6 +13,7 @@ use crate::mm::{Kind, PAGE};
 use crate::space::{AddressSpace, USER_BASE, USER_END};
 
 const LOAD: u32 = 1;
+const GNU_RELRO: u32 = 0x6474_e552;
 const EXECUTE: u32 = 1;
 const WRITE: u32 = 2;
 
@@ -72,7 +75,7 @@ pub fn segments<'a, A: Arch>(
     image: &'a [u8],
     mut each: impl FnMut(Segment<'a>) -> Result<(), &'static str>,
 ) -> Result<usize, &'static str> {
-    if image.get(..6) != Some(b"\x7fELF\x02\x01") || u16_at(image, 16)? != 2 {
+    if image.get(..6) != Some(b"\x7fELF\x02\x01") || !matches!(u16_at(image, 16)?, 2 | 3) {
         return Err("not a 64-bit little-endian executable");
     }
     if u16_at(image, 18)? != A::ELF_MACHINE {
@@ -81,7 +84,19 @@ pub fn segments<'a, A: Arch>(
     let entry = usize_at(image, 24)?;
     let table = usize_at(image, 32)?;
     let entry_size = usize::from(u16_at(image, 54)?);
-    for i in 0..usize::from(u16_at(image, 56)?) {
+    let count = usize::from(u16_at(image, 56)?);
+    // The segment that is read-only once relocated, as it is here.
+    let mut relro = None;
+    // A header that cannot be read is left to the loop below to refuse.
+    for i in 0..if u16_at(image, 16)? == 3 { count } else { 0 } {
+        let Some(header) = table.checked_add(i * entry_size) else {
+            break;
+        };
+        if u32_at(image, header).is_ok_and(|kind| kind == GNU_RELRO) && usize_at(image, header + 40)? != 0 {
+            relro = Some(usize_at(image, header + 16)?);
+        }
+    }
+    for i in 0..count {
         let header = table + i * entry_size;
         if u32_at(image, header)? != LOAD {
             continue;
@@ -101,6 +116,7 @@ pub fn segments<'a, A: Arch>(
         let kind = match (flags & EXECUTE != 0, flags & WRITE != 0) {
             (true, true) => return Err("segment both writable and executable"),
             (true, false) => Kind::Code,
+            (false, true) if relro == Some(start) => Kind::ReadOnly,
             (false, true) => Kind::Data,
             (false, false) => Kind::ReadOnly,
         };

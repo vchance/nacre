@@ -55,6 +55,19 @@ fn check_programs(target: &str, flags: &str, machine: u16) {
         let image = parse(&bytes, machine, &limits).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let plan = Plan::new(&image, Stack::at_default(&limits, 4), &limits)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(image.position_independent(), "{name}");
+        // Moved, every relocated address moves with it, and the entry.
+        let slide = 0x10_0000_3000;
+        let moved = image.slid(slide).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(moved.entry(), image.entry() + slide);
+        for (here, there) in image.segments().zip(moved.segments()) {
+            assert_eq!(there.address, here.address + slide);
+            assert_eq!(here.access, there.access);
+            let there: Vec<_> = there.relocations.iter().collect();
+            let here: Vec<_> = here.relocations.iter().map(|(at, value)| (at, value + slide)).collect();
+            assert_eq!(here, there, "{name}");
+        }
+
         let code = plan.steps().find(|s| s.access == Access::ReadExecute);
         assert_eq!(code.map(|s| s.address), Some(limits.user_base), "{name}");
         assert_eq!(plan.steps().last().unwrap().kind, StepKind::Stack);
@@ -78,20 +91,15 @@ fn check_programs(target: &str, flags: &str, machine: u16) {
     }
 }
 
+/// As `kernel/build.rs`.
+const PIE: &str = "-Crelocation-model=pic\x1f-Clink-arg=-pie\x1f-Clink-arg=--no-dynamic-linker\x1f-Clink-arg=--apply-dynamic-relocs";
+
 #[test]
 fn the_aarch64_programs() {
-    check_programs(
-        "aarch64-unknown-none",
-        "-Crelocation-model=static",
-        machine::AARCH64,
-    );
+    check_programs("aarch64-unknown-none", PIE, machine::AARCH64);
 }
 
 #[test]
 fn the_x86_64_programs() {
-    check_programs(
-        "x86_64-unknown-none",
-        "-Crelocation-model=pic\x1f-Clink-arg=--no-pie",
-        machine::X86_64,
-    );
+    check_programs("x86_64-unknown-none", PIE, machine::X86_64);
 }

@@ -4,6 +4,8 @@
 //! Three layers, each usable alone:
 //!
 //! 1. [`parse`] checks an ELF64 image strictly and returns its segments.
+//!    A position independent one can be moved ([`Image::slid`]): its steps
+//!    then carry the relocations the parent writes into its copy.
 //! 2. [`Plan`] turns them, and a stack, into the steps the parent performs.
 //!    It is plain data.
 //! 3. [`execute`] performs a plan through a [`Builder`], which the `user`
@@ -19,11 +21,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod place;
 mod elf;
 mod exec;
 mod plan;
 
-pub use elf::{Access, ElfError, Image, Limits, Segment, Segments, machine, parse};
+pub use elf::{Access, ElfError, Image, Limits, Relocations, Segment, Segments, machine, parse};
 pub use exec::{Builder, Give, SpawnError, SpawnRequest, Spawned, Stage, execute};
 pub use plan::{Plan, PlanError, Stack, Step, StepKind, Steps};
 

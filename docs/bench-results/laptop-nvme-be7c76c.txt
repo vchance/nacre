@@ -2,7 +2,7 @@ nacre storage bench report, revision be7c76c
 the bench wrote to the drive only inside the gate's window below; this report is written to the USB stick the kernel was loaded from, and nowhere else.
 
 == the gate ==
-nvme: nacre-gate: serial=916FC030FDS3 nsid=1 block=512 first=1955739648 count=41943040;
+nvme: nacre-gate: serial=(REMOVED) nsid=1 block=512 first=1955739648 count=41943040;
 nvme: partition table: both GPTs agree, and the one Nacre partition is the window
 
 == the verdicts ==

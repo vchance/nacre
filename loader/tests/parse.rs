@@ -62,7 +62,7 @@ fn the_header_is_checked() {
         (5, &[2], NotElf64Le),
         (6, &[0], Version),
         (20, &[2], Version),
-        (16, &[3], NotExecutable),
+        (16, &[4], NotExecutable),
         (18, &[62], WrongMachine),
         (52, &[63], HeaderSize),
         (54, &[57], HeaderSize),

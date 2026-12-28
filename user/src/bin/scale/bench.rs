@@ -93,6 +93,7 @@ fn start_child(
         image: image(length)?,
         argument: what as u64,
         capabilities: &capabilities,
+        starts_programs: false,
     };
     let mut ceiling = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
