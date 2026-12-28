@@ -467,3 +467,17 @@ fn patience_is_for_the_next_completion_and_the_call_stays_bounded() {
     device.each_ns = 0;
     assert_eq!(queue.run(&mut device, &wanted), Ok(1));
 }
+
+#[test]
+fn a_flush_may_take_longer_than_any_other_request() {
+    let (mut device, mut queue) = Device::new(64, 0);
+    device.each_ns = 2 * PATIENCE;
+    assert_eq!(queue.run(&mut device, &[FLUSH_REQUEST]), Ok(1));
+    assert_eq!(device.resets, 0);
+    // Not for ever.
+    device.each_ns = VIRTIO_FLUSH_PATIENCE_NS + 1000;
+    let began = device.clock;
+    assert_eq!(queue.run(&mut device, &[FLUSH_REQUEST]), Err(Failed { index: 0, why: Why::Gone }));
+    assert!(device.clock - began + VIRTIO_RETIRE_PATIENCE_NS < DRIVER_CALL_WAIT_NS);
+    assert_eq!(device.resets, 1);
+}
