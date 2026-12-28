@@ -303,6 +303,10 @@ struct Stick {
     /// A call used up its time and the disk was given up: this program ends,
     /// so that another starts from a reset.
     given_up: bool,
+    /// The stick was given a write or a flush that it did not report as done, or
+    /// may have lost writes that it did (`CopyDevice::in_doubt`).
+    #[cfg(feature = "usb-write")]
+    doubt: bool,
     /// Reads until this driver hangs, for the test; `None`: never.
     #[cfg(feature = "usb-crash-test")]
     hang_in: Option<u32>,
@@ -384,6 +388,8 @@ impl Stick {
             // SAFETY: `piece` is of the bounce buffer, this program's own.
             unsafe { buffer.copy_in(offset + at as u64, piece.as_mut_ptr(), piece.len()) }.is_ok()
         });
+        // Some of these errors come before anything was sent: they count too.
+        self.doubt |= matches!(wrote, Err(FromError::Write(_)));
         self.note_lost();
         match wrote {
             Ok(()) => Outcome::Ok,
@@ -419,6 +425,7 @@ impl Stick {
             return false;
         }
         self.given_up = true;
+        self.doubt = true;
         true
     }
 }
@@ -452,6 +459,7 @@ impl CopyDevice for Stick {
             Ok(Flushed::Unsupported) => Outcome::Unsupported,
             Err(error) => outcome(error),
         };
+        self.doubt |= done != Outcome::Ok;
         self.note_lost();
         done
     }
@@ -484,6 +492,17 @@ impl CopyDevice for Stick {
             }
         }
         Batch::Done
+    }
+
+    #[cfg(feature = "usb-write")]
+    fn in_doubt(&self) -> bool {
+        self.doubt
+    }
+
+    /// This build has no write command, and sends no flush.
+    #[cfg(not(feature = "usb-write"))]
+    fn in_doubt(&self) -> bool {
+        false
     }
 
     fn poll_ns(&self) -> Option<u64> {
@@ -632,6 +651,8 @@ fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
         disk,
         block_size: info.block_size,
         given_up: false,
+        #[cfg(feature = "usb-write")]
+        doubt: false,
         #[cfg(feature = "usb-crash-test")]
         hang_in: hang.then_some(HANG_AFTER),
     };

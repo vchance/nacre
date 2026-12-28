@@ -3,7 +3,7 @@
 //! a thread of the domain's own that the kernel makes for it, or by a
 //! `DESTROY` of its budget, whichever has the lock.
 
-use super::harness::{Outcome, Rig};
+use super::harness::{Outcome, Part, Rig, in_parts};
 use crate::cap::{ObjectId, rights};
 use crate::scheduler::{BUDGET_SLOT, MAX_THREADS, NO_SLOT, TABLE_STEP, call};
 use crate::space::USER_BASE;
@@ -43,11 +43,7 @@ fn ending(rig: &Rig, d: usize) -> bool {
     global.domains[d].as_ref().is_some_and(|domain| domain.ending)
 }
 
-/// The bound of a step, and that it holds: a step frees at most the tables
-/// it may and three, gives the budget each frame as it is freed, and the
-/// domain's slot is free only at the end.
-#[test]
-fn a_domain_with_many_tables_is_freed_in_steps_by_a_thread_of_its_own() {
+fn many_tables_walk(part: Part) {
     let mut rig = Rig::new(4096);
     let budget = rig.budget(BUDGET);
     let used = rig.frames_used();
@@ -79,10 +75,12 @@ fn a_domain_with_many_tables_is_freed_in_steps_by_a_thread_of_its_own() {
         }
         assert_eq!(outcome, Outcome::Blocked);
         assert!(ending(&rig, d));
-        rig.check_step(steps);
+        rig.check_part(steps, part);
         assert!(steps < 100_000, "the cursor moves on");
     }
     assert!(steps > before / 5, "{steps} steps for {before} tables");
+    // Else one of the four parts would check nothing on the way.
+    assert!(steps >= 16, "{steps} steps");
     assert!(!rig.alive(u), "it ends with the domain");
     assert!(rig.scheduler.global().domains[d].is_none());
     assert_eq!(rig.left(budget), BUDGET);
@@ -96,6 +94,14 @@ fn a_domain_with_many_tables_is_freed_in_steps_by_a_thread_of_its_own() {
     assert_eq!(rig.left(budget), BUDGET);
 }
 
+in_parts!(
+    /// The bound of a step, and that it holds: a step frees at most the tables
+    /// it may and three, gives the budget each frame as it is freed, and the
+    /// domain's slot is free only at the end.
+    a_domain_with_many_tables_is_freed_in_steps_by_a_thread_of_its_own,
+    many_tables_walk
+);
+
 /// A boss whose budget is split for a child: the boss, the child's budget's
 /// slot in the boss's table, and the budget.
 fn boss(rig: &mut Rig) -> (usize, ObjectId, u64, ObjectId) {
@@ -106,8 +112,7 @@ fn boss(rig: &mut Rig) -> (usize, ObjectId, u64, ObjectId) {
     (boss, top, slot, sub)
 }
 
-#[test]
-fn a_destroy_takes_the_steps_of_a_domain_half_freed() {
+fn half_freed_walk(part: Part) {
     let mut rig = Rig::new(4096);
     let (boss, top, slot, sub) = boss(&mut rig);
     let left = rig.left(top);
@@ -125,10 +130,11 @@ fn a_destroy_takes_the_steps_of_a_domain_half_freed() {
     while tables(&rig, d) > 0 {
         assert_eq!(rig.step(boss), Outcome::Blocked);
         steps += 1;
-        rig.check_step(steps);
+        rig.check_part(steps, part);
         assert!(steps < 100_000);
     }
-    assert!(steps > 5, "{steps} steps");
+    // Else one of the four parts would check nothing on the way.
+    assert!(steps >= 16, "{steps} steps");
     // The thread made to free the domain is held by its core (the harness
     // took it from the queue), so the slot is not freed under it: the
     // `DESTROY` waits, and that thread takes the last step and ends.
@@ -141,6 +147,11 @@ fn a_destroy_takes_the_steps_of_a_domain_half_freed() {
     assert_eq!(rig.left(top), left + 300);
     rig.check();
 }
+
+in_parts!(
+    a_destroy_takes_the_steps_of_a_domain_half_freed,
+    half_freed_walk
+);
 
 /// A program that destroys the budget it runs on ends, and the thread that
 /// frees its domain finishes the `DESTROY` it began.

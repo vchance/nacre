@@ -227,7 +227,11 @@ is refused there, as the DMA space refuses it.
 One session is enough for the first program. More than one is the
 storage manager's problem: two file services on one controller, or a
 file service and a GPT reader. This driver may refuse a second session
-with `FULL`. A timeout answers `TIMEOUT` and retires the device: later
+with `FULL`. `SHUTDOWN`, the supervisor's alone, flushes a disk that has a flush and
+answers `UNSUPPORTED`: there is no more to do (`off`, `docs/terminal.md`). A flush that
+failed for whatever reason is answered `TIMEOUT` (`GONE` if the disk has left),
+and so is every `SHUTDOWN` after a write or a flush that the disk was given and did
+not report as done. A timeout answers `TIMEOUT` and retires the device: later
 calls answer `GONE`.
 
 ## 6. Failure

@@ -28,6 +28,7 @@ pub mod adapter;
 pub mod netkill;
 #[cfg(any(test, feature = "crash-names"))]
 pub mod netcrash;
+pub mod off;
 pub mod usbstick;
 pub mod usbtest;
 
@@ -481,6 +482,14 @@ impl Latch {
     /// Whether later instances are to be started read-only.
     pub const fn is_set(&self) -> bool {
         self.0
+    }
+
+    /// Whether a partition's range handed out now may carry the write right,
+    /// `had` being whether the first one did: never once the latch is set. So
+    /// a driver whose answer is missing loses the right itself, and not only
+    /// what is said of it.
+    pub const fn write_right(&self, had: bool) -> bool {
+        had && !self.0
     }
 }
 

@@ -329,7 +329,7 @@ fn shutdown_only(asked: nacre_blk::driver::Parsed) -> Result<(), &'static str> {
     identity_line(&up.namespace);
     match up.controller.shutdown() {
         Ok(()) => {
-            println!("nvme: shutdown-only start: flushed, and the drive reports shutdown complete: safe to power off");
+            println!("nvme: shutdown-only start: flushed, and the drive reports shutdown complete; of writes before this start it knows nothing");
             Ok(())
         }
         Err(why) => {
@@ -414,7 +414,7 @@ fn run(asked: nacre_blk::driver::Parsed) -> Result<(), &'static str> {
     if asked.function_given {
         let _ = user::signal(SERVING);
     }
-    let mut disk = Disk { controller, block: u64::from(drive.block_bytes) };
+    let mut disk = Disk { controller, block: u64::from(drive.block_bytes), first: asked.instance == 0 };
     let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
     serve(&mut disk, CLIENTS, buffers, info, roots)
 }
@@ -606,6 +606,8 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
 struct Disk {
     controller: Controller<Machine>,
     block: u64,
+    /// The boot's first driver: a later one knows nothing of writes that failed before it.
+    first: bool,
 }
 
 fn outcome(result: Result<(), Error>) -> Outcome {
@@ -698,14 +700,24 @@ impl Device for Disk {
         outcome(self.controller.flush())
     }
 
+    fn in_doubt(&self) -> bool {
+        self.controller.in_doubt()
+    }
+
     fn shutdown(&mut self) -> Outcome {
+        #[cfg(all(feature = "usb-crash-test", feature = "nvme-write"))]
+        if END_AT_SHUTDOWN.load(core::sync::atomic::Ordering::Relaxed) {
+            println!("nvme: ending in the shutdown, as the test asks");
+            user::exit();
+        }
         // Only a build that can write has anything to make safe.
         if !gate::WRITE_BUILD {
             return Outcome::Unsupported;
         }
         match self.controller.shutdown() {
             Ok(()) => {
-                println!("nvme: shut down: flushed, and the drive reports shutdown complete: safe to power off");
+                let end = if self.controller.in_doubt() || !self.first { "" } else { ": safe to power off" };
+                println!("nvme: shut down: flushed, and the drive reports shutdown complete{end}");
                 Outcome::Ok
             }
             Err(why) => {
@@ -715,6 +727,11 @@ impl Device for Disk {
         }
     }
 }
+
+/// Test only: a block that begins with `END.OFF!` was written, and this driver ends
+/// when it is asked to shut down, with the call in hand.
+#[cfg(all(feature = "usb-crash-test", feature = "nvme-write"))]
+static END_AT_SHUTDOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Test only, in `full-nvme-crash`: as `block`'s, this driver ends before a
 /// write of a block that begins with `END.BLK!`, so that a test loses what the
@@ -732,6 +749,9 @@ fn end_if_asked(parts: &[Part]) {
             if first == *b"END.BLK!" {
                 println!("nvme: ending, as the test asks");
                 user::exit();
+            }
+            if first == *b"END.OFF!" {
+                END_AT_SHUTDOWN.store(true, core::sync::atomic::Ordering::Relaxed);
             }
         }
     }
