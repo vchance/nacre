@@ -827,14 +827,16 @@ fn checked_capability<H: Host>(
 const ENDPOINTS: usize = if cfg!(loom) {
     4
 } else if cfg!(miri) {
-    32
+    // A test fills a program's whole table with them.
+    crate::cap::SLOTS + 16
 } else {
     1024
 };
 const NOTIFICATIONS: usize = if cfg!(loom) {
     4
 } else if cfg!(miri) {
-    32
+    // A test fills a program's whole table with them.
+    crate::cap::SLOTS + 16
 } else {
     1024
 };

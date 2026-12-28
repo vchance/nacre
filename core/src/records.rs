@@ -246,7 +246,7 @@ impl<A: Arch> Records<A> {
     /// freed by `remove`, and no other reference to its header may be live.
     /// (References to its records may be: they do not overlap the header.)
     unsafe fn header<'a>(address: usize) -> &'a mut Header {
-        let page = A::kernel_virt(address) as *mut Page;
+        let page = A::kernel_ptr(address).cast::<Page>();
         // SAFETY: the caller's promise; kernel frames are mapped, page aligned.
         unsafe { &mut (*page).header }
     }
@@ -258,7 +258,7 @@ impl<A: Arch> Records<A> {
         // outlives the call that made it.
         let used = unsafe { Self::header(id.page()) }.used;
         assert!(used & (1 << id.index()) != 0, "no such mapping record");
-        let page = A::kernel_virt(id.page()) as *mut Page;
+        let page = A::kernel_ptr(id.page()).cast::<Page>();
         // SAFETY: as above; the place is inside the page, and no reference is
         // made here.
         unsafe { &raw mut (*page).records[id.index()] }
@@ -323,7 +323,7 @@ impl<A: Arch> Records<A> {
             tag: NO_TAG,
             links: [[id; 2]; 3],
         };
-        let page = A::kernel_virt(at) as *mut Page;
+        let page = A::kernel_ptr(at).cast::<Page>();
         // SAFETY: the place is in a page of this pool and holds no record
         // (its bit is clear), so nothing refers to it.
         unsafe { (&raw mut (*page).records[index]).write(MaybeUninit::new(record)) };
