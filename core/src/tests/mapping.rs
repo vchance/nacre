@@ -430,6 +430,8 @@ fn destroying_a_budget_walk(part: Part) {
         }
     }
     assert!(steps >= 2 * n);
+    // Else one of the four parts would check nothing on the way.
+    assert!(steps >= 16);
     assert!(!rig.exists(object));
     assert!(made(&rig, d).is_empty() && made(&rig, e).is_empty());
     // Its capability is dead, and deleting it is one hold.

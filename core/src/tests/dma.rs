@@ -1304,22 +1304,33 @@ fn model_of_the_windows(ops: Vec<Op>) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+#[cfg(not(miri))]
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 1 } else { 64 }))]
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
     fn a_device_reaches_what_a_model_of_its_windows_says(ops in prop::collection::vec(op(), 1..80)) {
         model_of_the_windows(ops)?;
     }
+}
 
-    // Under Miri the two cases are two tests: one took an hour.
-    #[cfg(miri)]
-    #[test]
-    fn a_device_reaches_what_a_model_of_its_windows_says_a_second_case(
-        ops in prop::collection::vec(op(), 1..80)
-    ) {
-        model_of_the_windows(ops)?;
-    }
+// Under Miri the two cases are two tests: one took an hour.
+#[cfg(miri)]
+fn a_case_of_the_windows(name: &'static str, replay: bool) {
+    let ops = prop::collection::vec(op(), 1..80);
+    super::harness::half_under_miri(file!(), name, 1, replay, ops, model_of_the_windows);
+}
+
+#[cfg(miri)]
+#[test]
+fn a_device_reaches_what_a_model_of_its_windows_says() {
+    a_case_of_the_windows(concat!(module_path!(), "::a_device_reaches_what_a_model_of_its_windows_says"), true);
+}
+
+#[cfg(miri)]
+#[test]
+fn a_device_reaches_what_a_model_of_its_windows_says_a_second_case() {
+    a_case_of_the_windows(concat!(module_path!(), "::a_device_reaches_what_a_model_of_its_windows_says"), false);
 }
 
 /// A refused attach may mean that others are no longer held up either (a port

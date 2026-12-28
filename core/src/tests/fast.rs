@@ -473,39 +473,44 @@ fn transcript(ops: &[(u8, u8, u8)], fast: bool) -> (Vec<String>, u64) {
     (log, rig.scheduler.fast_calls() + rig.scheduler.fast_replies())
 }
 
-/// As many cases as `PROPTEST_CASES` says; under Miri, in two tests of half
-/// each.
-fn halved_under_miri() -> ProptestConfig {
-    let mut config = ProptestConfig::default();
-    if cfg!(miri) {
-        config.cases = config.cases.div_ceil(2);
-    }
-    config
+fn fast_calls() -> impl Strategy<Value = Vec<(u8, u8, u8)>> {
+    proptest::collection::vec((0..3u8, 0..10u8, 0..8u8), 1..60)
 }
 
+fn seen_the_same(ops: Vec<(u8, u8, u8)>) -> Result<(), TestCaseError> {
+    let (with, _) = transcript(&ops, true);
+    let (without, none) = transcript(&ops, false);
+    prop_assert_eq!(none, 0);
+    prop_assert_eq!(with, without);
+    Ok(())
+}
+
+#[cfg(not(miri))]
 proptest! {
-    #![proptest_config(halved_under_miri())]
-
     #[test]
-    fn random_calls_see_the_same_with_or_without_the_fast_path(
-        ops in proptest::collection::vec((0..3u8, 0..10u8, 0..8u8), 1..60)
-    ) {
-        let (with, _) = transcript(&ops, true);
-        let (without, none) = transcript(&ops, false);
-        prop_assert_eq!(none, 0);
-        prop_assert_eq!(with, without);
+    fn random_calls_see_the_same_with_or_without_the_fast_path(ops in fast_calls()) {
+        seen_the_same(ops)?;
     }
+}
 
-    #[cfg(miri)]
-    #[test]
-    fn random_calls_see_the_same_with_or_without_the_fast_path_the_other_half(
-        ops in proptest::collection::vec((0..3u8, 0..10u8, 0..8u8), 1..60)
-    ) {
-        let (with, _) = transcript(&ops, true);
-        let (without, none) = transcript(&ops, false);
-        prop_assert_eq!(none, 0);
-        prop_assert_eq!(with, without);
-    }
+// Under Miri, two tests of half of what `PROPTEST_CASES` says each.
+#[cfg(miri)]
+fn half_of_the_fast_calls(replay: bool) {
+    let name = concat!(module_path!(), "::random_calls_see_the_same_with_or_without_the_fast_path");
+    let cases = ProptestConfig::default().cases.div_ceil(2);
+    super::harness::half_under_miri(file!(), name, cases, replay, fast_calls(), seen_the_same);
+}
+
+#[cfg(miri)]
+#[test]
+fn random_calls_see_the_same_with_or_without_the_fast_path() {
+    half_of_the_fast_calls(true);
+}
+
+#[cfg(miri)]
+#[test]
+fn random_calls_see_the_same_with_or_without_the_fast_path_the_other_half() {
+    half_of_the_fast_calls(false);
 }
 
 #[test]

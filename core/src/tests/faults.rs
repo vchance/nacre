@@ -1063,22 +1063,36 @@ fn paging() -> impl proptest::strategy::Strategy<Value = Vec<Paging>> {
     prop::collection::vec(step, 1..24)
 }
 
+#[cfg(not(miri))]
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
-        if cfg!(miri) { 1 } else { 128 }
-    ))]
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
 
     #[test]
     fn pager_shared_faults_do_what_exclusive_ones_do(steps in paging()) {
         proptest::prop_assert_eq!(paged(&steps, true), paged(&steps, false));
     }
+}
 
-    // Under Miri the two cases are two tests: one took an hour.
-    #[cfg(miri)]
-    #[test]
-    fn pager_shared_faults_do_what_exclusive_ones_do_a_second_case(steps in paging()) {
+// Under Miri the two cases are two tests: one took an hour.
+#[cfg(miri)]
+fn a_case_of_paging(replay: bool) {
+    let name = concat!(module_path!(), "::pager_shared_faults_do_what_exclusive_ones_do");
+    super::harness::half_under_miri(file!(), name, 1, replay, paging(), |steps| {
         proptest::prop_assert_eq!(paged(&steps, true), paged(&steps, false));
-    }
+        Ok(())
+    });
+}
+
+#[cfg(miri)]
+#[test]
+fn pager_shared_faults_do_what_exclusive_ones_do() {
+    a_case_of_paging(true);
+}
+
+#[cfg(miri)]
+#[test]
+fn pager_shared_faults_do_what_exclusive_ones_do_a_second_case() {
+    a_case_of_paging(false);
 }
 
 #[test]

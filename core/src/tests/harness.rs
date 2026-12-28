@@ -33,6 +33,31 @@ pub fn failed(status: u64) -> Outcome {
     Outcome::Reply([status, 0, 0])
 }
 
+/// One of the two tests a property test of few cases is made into under Miri,
+/// of `cases` cases; `replay` in one of the two, so that each saved seed runs
+/// once. Run by hand: `proptest!` puts `PROPTEST_CASES` (which `miri.sh` sets)
+/// over whatever number its own configuration says. `file` and `name` are what
+/// the macro would give, by which the saved seeds are found.
+#[cfg(miri)]
+pub(crate) fn half_under_miri<S: proptest::strategy::Strategy>(
+    file: &'static str,
+    name: &'static str,
+    cases: u32,
+    replay: bool,
+    strategy: S,
+    test: impl Fn(S::Value) -> proptest::test_runner::TestCaseResult,
+) {
+    let mut config = proptest::test_runner::Config { cases, ..Default::default() };
+    config.source_file = Some(file);
+    config.test_name = Some(name);
+    if !replay {
+        config.failure_persistence = None;
+    }
+    if let Err(failure) = proptest::test_runner::TestRunner::new(config).run(&strategy, test) {
+        panic!("{failure}");
+    }
+}
+
 /// Which of a walk's checks a test makes: those whose number, from 0, is
 /// `this` more than a multiple of `of`.
 #[derive(Clone, Copy)]

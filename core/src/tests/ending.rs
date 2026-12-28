@@ -79,6 +79,8 @@ fn many_tables_walk(part: Part) {
         assert!(steps < 100_000, "the cursor moves on");
     }
     assert!(steps > before / 5, "{steps} steps for {before} tables");
+    // Else one of the four parts would check nothing on the way.
+    assert!(steps >= 16, "{steps} steps");
     assert!(!rig.alive(u), "it ends with the domain");
     assert!(rig.scheduler.global().domains[d].is_none());
     assert_eq!(rig.left(budget), BUDGET);
@@ -131,7 +133,8 @@ fn half_freed_walk(part: Part) {
         rig.check_part(steps, part);
         assert!(steps < 100_000);
     }
-    assert!(steps > 5, "{steps} steps");
+    // Else one of the four parts would check nothing on the way.
+    assert!(steps >= 16, "{steps} steps");
     // The thread made to free the domain is held by its core (the harness
     // took it from the queue), so the slot is not freed under it: the
     // `DESTROY` waits, and that thread takes the last step and ends.
