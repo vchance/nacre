@@ -12,7 +12,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::shell::{EndError, Failure as Refusal, FileCommand, NetCommand, RunError, Shell, System};
-use nacre_supervise::off::{Files, Report, State, Step};
+use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
     CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_USB,
@@ -297,8 +297,8 @@ impl Jobs {
             return Ok(());
         }
         writeln!(self, "what a command said it wrote, copied, fetched or removed was flushed to the disk by then")?;
-        if report.files == Files::Lost {
-            writeln!(self, "that is in doubt for what came after a write or a flush of the disk that failed")?;
+        if report.in_doubt() {
+            writeln!(self, "that is in doubt for what came after a write or a flush of the disk that failed, if one did")?;
         }
         Err(Refusal::Said("the end was NOT confirmed"))
     }

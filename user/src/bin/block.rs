@@ -433,6 +433,10 @@ impl Device for Virtio {
         self.one(Some(FLUSH))
     }
 
+    fn in_doubt(&self) -> bool {
+        self.requests.in_doubt()
+    }
+
     /// There is no shutdown to tell the disk of: it is flushed, and says that
     /// there is no more to do. A disk with no cache to flush has nothing even of that.
     fn shutdown(&mut self) -> Outcome {

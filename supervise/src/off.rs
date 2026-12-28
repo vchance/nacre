@@ -127,6 +127,12 @@ impl Report {
         matches!(self.files, Files::Finished) && !matches!(self.disk, Disk::Unconfirmed)
     }
 
+    /// Whether a write or a flush of the disk may have failed: what a command said it
+    /// had done after that is in doubt.
+    pub const fn in_doubt(self) -> bool {
+        matches!(self.files, Files::Lost) || matches!(self.disk, Disk::Unconfirmed)
+    }
+
     /// What is said of the files, and of the disk.
     pub const fn lines(self) -> [&'static str; 2] {
         [
@@ -246,6 +252,17 @@ mod tests {
             assert!(!Report { files: Files::Unconfirmed, disk }.safe());
             assert!(!Report { files: Files::Lost, disk }.safe());
             assert_eq!(Report { files: Files::Finished, disk }.safe(), disk != Disk::Unconfirmed);
+        }
+    }
+
+    #[test]
+    fn in_doubt_if_a_flush_may_have_failed() {
+        for files in FILES {
+            for disk in DISKS {
+                let report = Report { files, disk };
+                assert_eq!(report.in_doubt(), files == Files::Lost || disk == Disk::Unconfirmed);
+                assert!(!(report.safe() && report.in_doubt()));
+            }
         }
     }
 

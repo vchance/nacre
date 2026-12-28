@@ -233,14 +233,6 @@ pub const fn retires_device(fault: Fault) -> bool {
     matches!(fault, Fault::Device)
 }
 
-/// Whether a call answered so leaves in doubt what is on the disk, for as long as
-/// the driver lives: a write or a flush that failed. A later flush that succeeds
-/// does not say that what was written before the failure landed. One that
-/// was refused before it reached the disk leaves none.
-pub const fn leaves_doubt(asked: u32, answered: u32) -> bool {
-    matches!(asked, op::WRITE | op::WRITEV | op::FLUSH) && matches!(answered, answer::MEDIUM | answer::GONE | answer::TIMEOUT)
-}
-
 /// The badge of the one capability to the driver that may send
 /// [`op::SHUTDOWN`]: the root task's.
 pub const SHUTDOWN_BADGE: u64 = 0x5348_5554;
@@ -1078,20 +1070,5 @@ mod table_tests {
         }
         // A shutdown ends the loop and no session's place is given to another.
         assert_eq!(table.place_for_open(badge(9)), Some(2));
-    }
-
-    #[test]
-    fn a_failed_write_or_flush_leaves_doubt_and_a_refused_one_does_not() {
-        for asked in [op::WRITE, op::WRITEV, op::FLUSH] {
-            for failed in [answer::MEDIUM, answer::GONE, answer::TIMEOUT] {
-                assert!(leaves_doubt(asked, failed));
-            }
-            for fine in [answer::OK, answer::INVALID, answer::UNSUPPORTED, answer::READ_ONLY, answer::AGAIN] {
-                assert!(!leaves_doubt(asked, fine));
-            }
-        }
-        for asked in [op::READ, op::READV, op::INFO, op::OPEN] {
-            assert!(!leaves_doubt(asked, answer::MEDIUM));
-        }
     }
 }

@@ -287,6 +287,9 @@ pub struct Controller<H> {
     admin_cid: u16,
     max_transfer: u64,
     gone: bool,
+    /// The commands of the last call change the drive, or make a change durable.
+    changing: bool,
+    doubt: bool,
 }
 
 impl<H: Hw> Controller<H> {
@@ -342,6 +345,8 @@ impl<H: Hw> Controller<H> {
             admin_cid: 0,
             max_transfer: PAGE as u64,
             gone: false,
+            changing: false,
+            doubt: false,
         };
         wait_ready(&mut this.hw, true, caps.timeout_ns, true)?;
 
@@ -432,6 +437,7 @@ impl<H: Hw> Controller<H> {
             return Err(Error::Gone);
         }
         self.expect_idle()?;
+        self.changing = entry.opcode() != crate::cmd::io::READ;
         let permitted = permit(Submission::Io(&entry), &self.context());
         let patience = if entry.opcode() == crate::cmd::io::FLUSH { FLUSH_PATIENCE_NS } else { PATIENCE_NS };
         let deadline = self.hw.now().saturating_add(patience);
@@ -554,6 +560,7 @@ impl<H: Hw> Controller<H> {
                 let Some(extent) = self.flight.free(done.cid) else {
                     return Err(self.retire(Error::Unusable("it completed a command that was not asked")));
                 };
+                self.doubt |= done.status != 0 && self.changing;
                 if done.status != 0 && failed.is_none_or(|f| extent < f.extent) {
                     *failed = Some(BatchError { extent, why: Error::Status(done.status) });
                 }
@@ -584,6 +591,7 @@ impl<H: Hw> Controller<H> {
     /// controller may still master memory, and the caller ends the program.
     fn retire(&mut self, why: Error) -> Error {
         self.gone = true;
+        self.doubt |= self.changing && !self.flight.is_empty();
         self.flight.clear();
         self.hw.write32(reg::CC, CC_SIZES);
         let patience = self.caps.timeout_ns.min(RETIRE_PATIENCE_MAX_NS);
@@ -714,6 +722,7 @@ impl<H: Hw> Controller<H> {
 
     /// Reads `bytes` bytes from block `lba` into the buffer.
     pub fn read(&mut self, lba: u64, bytes: u64, buffer: u64) -> Result<(), Error> {
+        self.changing = false;
         self.transfer(&[Extent { lba, bytes, buffer }], 1, IoEntry::read).map(drop).map_err(|e| e.why)
     }
 
@@ -728,6 +737,7 @@ impl<H: Hw> Controller<H> {
                 return Err(BatchError { extent: i, why: Error::Invalid });
             }
         }
+        self.changing = false;
         self.transfer(extents, depth, IoEntry::read)
     }
 
@@ -744,6 +754,7 @@ impl<H: Hw> Controller<H> {
         if !self.gate.is_some_and(|gate| gate.matches(&drive) && gate.covers(lba, bytes / block)) {
             return Err(Error::Refused);
         }
+        self.changing = true;
         self.transfer(&[Extent { lba, bytes, buffer }], 1, IoEntry::write).map(drop).map_err(|e| e.why)
     }
 
@@ -770,12 +781,22 @@ impl<H: Hw> Controller<H> {
                 return Err(at(i, Error::Invalid));
             }
         }
+        self.changing = true;
         self.transfer(extents, depth, IoEntry::write)
     }
 
     /// The most commands `read_many` and `write_many` have in flight here.
     pub fn depth(&self) -> usize {
         DEPTH_MAX.min(usize::from(self.io.entries) - 1)
+    }
+
+    /// Whether the drive was ever given a Write or a Flush that it did not report as
+    /// done: with whatever status it failed, or because it was retired under it. What
+    /// is on the drive is then in doubt for good, as a later Flush that succeeds does
+    /// not say that what came before the failure landed. A command that the gate or
+    /// this driver refused counts for nothing.
+    pub fn in_doubt(&self) -> bool {
+        self.doubt
     }
 
     /// Makes completed writes durable.
@@ -1395,6 +1416,61 @@ mod tests {
         let (mut c, _) = start(Fake::new(), None).unwrap();
         assert_eq!(c.write_many(&good, 16).unwrap_err().why, Error::Refused);
         assert!(c.hw().io.is_empty());
+    }
+
+    /// One status of each type, and of the generic ones those that say the drive did
+    /// not take the command as it was meant.
+    #[cfg(feature = "write")]
+    #[test]
+    fn every_failed_write_and_flush_leaves_doubt_and_nothing_else_does() {
+        let writer = || deep_writer(1);
+        for status in [0x002, 0x004, 0x006, 0x020, 0x080, 0x082, 0x180, 0x182, 0x280, 0x281, 0x287, 0x370, 0x700] {
+            let mut c = writer();
+            c.hw().status = status;
+            assert_eq!(c.read(100, 512, BUFFER), Err(Error::Status(status)));
+            assert!(!c.in_doubt(), "a read, {status:#x}");
+            assert_eq!(c.write(100, 512, BUFFER), Err(Error::Status(status)));
+            assert!(c.in_doubt(), "a write, {status:#x}");
+            // What succeeds later takes nothing back.
+            c.hw().status = 0;
+            c.write(100, 512, BUFFER).unwrap();
+            c.flush().unwrap();
+            assert!(c.in_doubt());
+
+            let mut c = writer();
+            c.hw().status = status;
+            assert_eq!(c.flush(), Err(Error::Status(status)));
+            assert!(c.in_doubt(), "a flush, {status:#x}");
+
+            // One of many, whichever is the one that is answered.
+            let mut c = writer();
+            c.hw().fault = Some((5, Fault::Status(status)));
+            assert!(c.write_many(&spread_inside(16, 1), 8).is_err());
+            assert!(c.in_doubt(), "one of many, {status:#x}");
+        }
+        // Retired under it.
+        for fault in [Fault::Drop, Fault::Id(0x7773)] {
+            let mut c = writer();
+            c.hw().fault = Some((3, fault));
+            assert!(c.read_many(&spread(16, 1), 8).is_err());
+            assert!(!c.in_doubt(), "{fault:?}");
+            // Not sent, as the controller is retired.
+            assert_eq!(c.flush(), Err(Error::Gone));
+            assert!(!c.in_doubt());
+            let mut c = writer();
+            c.hw().fault = Some((3, fault));
+            assert!(c.write_many(&spread_inside(16, 1), 8).is_err());
+            assert!(c.in_doubt(), "{fault:?}");
+        }
+        // Refused before it reached the drive.
+        let mut c = writer();
+        assert_eq!(c.write(0, 512, BUFFER), Err(Error::Refused));
+        assert_eq!(c.write(100, 511, BUFFER), Err(Error::Invalid));
+        c.write(100, 512, BUFFER).unwrap();
+        c.flush().unwrap();
+        assert!(!c.in_doubt());
+        c.shutdown().unwrap();
+        assert!(!c.in_doubt());
     }
 
     #[cfg(feature = "write")]

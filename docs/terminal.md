@@ -291,11 +291,18 @@ earlier writes landed.
 How it is known: root's `SYNC` names the one generation at which nothing was dropped,
 that of the file service's first instance with its pool never opened again
 (`nacre_files::attach::first_generation`); any other is `LOST`, and what the pool holds
-is then made durable all the same. A `SYNC` that names none would be answered for the
-pool as it is now. A driver remembers a write or a flush that failed, and answers the
-shutdown as failed from then on (`nacre_blk::leaves_doubt`). A pool that takes no writes
+is then made durable if it can be in the time there is. A `SYNC` that names none would be answered for the
+pool as it is now. A driver remembers that its disk was given a write
+or a flush and did not report it as done, whatever the status, and answers the shutdown
+as failed from then on (`in_doubt` of `nacre_blk::requests::Requests` and of
+`nacre_nvme::controller::Controller`). A request that never reached the disk, and a
+client that went away, count for nothing. A pool that takes no writes
 counts as finished only at that same generation, or under a build that cannot write
 the drive at all.
+
+**A limit.** A disk that reports a flush as done and has not made it durable is
+believed. Where such a disk lost the newest root of the pool between the two starts of
+the file service in one boot, the second opens an older one and nothing says so.
 
 Where there are no files and a virtio disk, or a drive that this build could write and
 that did not take the shutdown, that is said too, and not that it is safe.
@@ -303,9 +310,9 @@ that did not take the shutdown, that is said too, and not that it is safe.
 Ctrl-C ends the wait and not the work; `off` then waits again. Typed again after
 the answer, it says the answer again.
 
-**How long it takes.** With no restart under way it ends
-after 260 seconds at the most, whatever the disk does: 140 for the file service to finish and 10 for its end, 45 for the driver to let go of the
-service's session, 45 for the shutdown (30 for a flush, 10 for the drive to say that
+**How long it takes.** With no restart under way it ends after 260 seconds at the
+most, whatever the disk does: 140 for the file service to finish and 10 for its end, 45
+for the driver to let go of the service's session, 45 for the shutdown (30 for a flush, 10 for the drive to say that
 it is shut down, 3 to turn it off) and 20 for the driver's end. A restart that is
 under way is waited for first, for as long as restarts take (`docs/storage-waits.md`).
 

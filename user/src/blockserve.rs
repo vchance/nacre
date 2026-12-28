@@ -94,15 +94,6 @@ fn hold() {
     }
 }
 
-/// A write or a flush of this driver failed (`nacre_blk::leaves_doubt`).
-static DOUBT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// Whether what is on the disk is in doubt: a shutdown that succeeds is then
-/// answered as a failure, as nobody may be told that the power can go.
-pub fn in_doubt() -> bool {
-    DOUBT.load(core::sync::atomic::Ordering::Relaxed)
-}
-
 /// What the device made of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -180,6 +171,13 @@ pub trait Device {
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
     }
+    /// Whether the device was ever given a write or a flush that it did not report
+    /// as done. A shutdown that succeeds is then answered as a failure, as nobody may
+    /// be told that the power can go. What did not reach the device is not such a one,
+    /// nor is a client whose buffer went away.
+    fn in_doubt(&self) -> bool {
+        false
+    }
 }
 
 /// A block device that cannot reach a client's buffer itself: it gets its
@@ -201,6 +199,10 @@ pub trait CopyDevice {
     /// As [`Device::shutdown`].
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
+    }
+    /// As [`Device::in_doubt`].
+    fn in_doubt(&self) -> bool {
+        false
     }
     /// How often to ask [`CopyDevice::departed`] while no client calls; `None`,
     /// never. A driver whose device can leave says how long it may go unnoticed.
@@ -339,6 +341,8 @@ trait Backing {
     fn flush(&mut self) -> Outcome;
     fn many(&mut self, window: Window, write: bool, parts: &[Self::Part]) -> Batch;
     fn shutdown(&mut self) -> Outcome;
+    /// As [`Device::in_doubt`].
+    fn in_doubt(&self) -> bool;
     /// Whether the buffer was found gone since this was last asked.
     fn lost(&mut self) -> bool {
         false
@@ -404,6 +408,10 @@ impl<D: Device> Backing for Mapped<'_, D> {
 
     fn shutdown(&mut self) -> Outcome {
         self.device.shutdown()
+    }
+
+    fn in_doubt(&self) -> bool {
+        self.device.in_doubt()
     }
 }
 
@@ -489,6 +497,10 @@ impl<D: CopyDevice> Backing for Copied<'_, D> {
 
     fn shutdown(&mut self) -> Outcome {
         self.device.shutdown()
+    }
+
+    fn in_doubt(&self) -> bool {
+        self.device.in_doubt()
     }
 
     fn lost(&mut self) -> bool {
@@ -697,7 +709,7 @@ fn run(mut backing: impl Backing, clients: u64, at: Addr, info: Info, roots: Roo
                 }
                 _ => (answer::TIMEOUT, [0; 4]),
             };
-            let (label, words) = if in_doubt() && matches!(label, answer::OK | answer::UNSUPPORTED) {
+            let (label, words) = if backing.in_doubt() && matches!(label, answer::OK | answer::UNSUPPORTED) {
                 crate::println!("driver: a write or a flush failed before this shutdown: what is on the disk is in doubt");
                 (answer::TIMEOUT, [0; 4])
             } else {
@@ -871,9 +883,6 @@ fn run(mut backing: impl Backing, clients: u64, at: Addr, info: Info, roots: Roo
             close_session(&mut backing, &mut sessions[n]);
             table.clear(n);
             (label, words) = (answer::GONE, [0; 4]);
-        }
-        if nacre_blk::leaves_doubt(asked, label) {
-            DOUBT.store(true, core::sync::atomic::Ordering::Relaxed);
         }
         finish(answer_slot, label, words, None);
     }

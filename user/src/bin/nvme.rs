@@ -698,6 +698,10 @@ impl Device for Disk {
         outcome(self.controller.flush())
     }
 
+    fn in_doubt(&self) -> bool {
+        self.controller.in_doubt()
+    }
+
     fn shutdown(&mut self) -> Outcome {
         #[cfg(all(feature = "usb-crash-test", feature = "nvme-write"))]
         if END_AT_SHUTDOWN.load(core::sync::atomic::Ordering::Relaxed) {
@@ -710,7 +714,7 @@ impl Device for Disk {
         }
         match self.controller.shutdown() {
             Ok(()) => {
-                let end = if user::blockserve::in_doubt() { "" } else { ": safe to power off" };
+                let end = if self.controller.in_doubt() { "" } else { ": safe to power off" };
                 println!("nvme: shut down: flushed, and the drive reports shutdown complete{end}");
                 Outcome::Ok
             }

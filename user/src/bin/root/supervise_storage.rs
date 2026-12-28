@@ -76,6 +76,11 @@ const FINISH_ONE: u64 = 5_000_000_000;
 /// its work durable and nothing failed.
 static DOUBT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Whether [`finish_first`] found that it was not finished.
+pub fn first_in_doubt() -> bool {
+    DOUBT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Before the first start is ended: whether it made its work, a pool on an empty
 /// partition at the most, durable and met no failure. `off` says so if not.
 pub fn finish_first(grants: u64, nvme: bool) {
@@ -84,7 +89,7 @@ pub fn finish_first(grants: u64, nvme: bool) {
     }
     let until = clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS);
     let done = derive(grants, SEND | GRANT, SHELL_GRANT).map_err(user::files::Error::Call).and_then(|grant| {
-        let done = user::files::finish(grant, Some(nacre_files::attach::first_generation(0)), until);
+        let done = user::files::finish(grant, nacre_files::attach::first_generation(0), until);
         let _ = delete(grant);
         done
     });
@@ -920,7 +925,8 @@ fn finish_files(st: &State<'_>, grants: u64) -> Files {
     // The generation of a later instance, of one that was put on a new driver, and of a
     // pool that failed is another.
     let writes = !st.nvme || cfg!(feature = "nvme-write");
-    let generation = writes.then_some(nacre_files::attach::first_generation(FIRST_INSTANCE[FILES]));
+    let mut generation = if writes { nacre_files::attach::first_generation(FIRST_INSTANCE[FILES]) } else { 0 };
+    let mut lost = writes && first_in_doubt();
     let give_up = clock().saturating_add(FINISH_PATIENCE);
     let finished = loop {
         // Without its driver the service waits for a new one, and there will be none.
@@ -928,9 +934,11 @@ fn finish_files(st: &State<'_>, grants: u64) -> Files {
             break Files::Unconfirmed;
         }
         match user::files::finish(grant, generation, clock().saturating_add(FINISH_ONE)) {
-            Ok(()) if !writes => break Files::Finished,
-            Ok(()) if !DOUBT.load(core::sync::atomic::Ordering::Relaxed) => break Files::Finished,
-            Ok(()) | Err(user::files::Error::Status(nacre_files::proto::status::LOST)) => break Files::Lost,
+            // A build that has no way to write the disk cannot have lost anything.
+            Ok(user::files::Finished::Durable) if !writes => break Files::Unconfirmed,
+            Ok(_) => break Files::Finished,
+            // From here on: what is left, as the pool is now.
+            Err(user::files::Error::Status(nacre_files::proto::status::LOST)) if generation != 0 => (lost, generation) = (true, 0),
             Err(user::files::Error::Call(user::Error::TimedOut)) => {
                 #[cfg(feature = "usb-crash-test")]
                 end_driver_at(st, nacre_supervise::off::Fault::Sync);
@@ -950,7 +958,7 @@ fn finish_files(st: &State<'_>, grants: u64) -> Files {
         }
     };
     let _ = delete(grant);
-    finished
+    if lost { Files::Lost } else { finished }
 }
 
 /// Asks the driver to make the disk ready for the power to go. The badge that

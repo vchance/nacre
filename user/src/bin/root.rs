@@ -1536,8 +1536,9 @@ fn virtio(boot: &Boot, terminal: &Cell<Option<Terminal>>) -> Result<(), &'static
     if let Some(endpoint) = asked
         && result.is_err()
     {
-        // A driver that cannot write leaves nothing to shut down.
-        if nvme_shutdown(endpoint).is_err() && cfg!(feature = "nvme-write") {
+        // A driver that cannot write leaves nothing to shut down. The first start of
+        // the file service may have failed to finish, and no shell has the files to ask.
+        if (nvme_shutdown(endpoint).is_err() || supervise_storage::first_in_doubt()) && cfg!(feature = "nvme-write") {
             SHELL_SAYS.fetch_or(user::link::shell::DISK_IN_DOUBT, Relaxed);
         }
     } else if result.is_err() && virtio_blk_there() {
@@ -1790,8 +1791,12 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     let shut = nvme && nvme_shutdown(driver_ep).is_ok();
     *asked = None;
     let driver = driver.ok_or("no driver at the end")?;
+    // One that shut its drive down and answers that an earlier write failed ends too.
     if !shut {
-        domain_end(driver.domain).map_err(|_| "virtio-blk did not end")?;
+        match domain_end(driver.domain) {
+            Ok(()) | Err(Error::Gone) => {}
+            Err(_) => return Err("virtio-blk did not end"),
+        }
     }
     wait_ended(driver.domain, "virtio-blk did not end")?;
     // The driver's budget goes with it: its DMA space is emptied and the

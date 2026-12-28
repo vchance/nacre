@@ -230,7 +230,8 @@ file service and a GPT reader. This driver may refuse a second session
 with `FULL`. `SHUTDOWN`, the supervisor's alone, flushes a disk that has a flush and
 answers `UNSUPPORTED`: there is no more to do (`off`, `docs/terminal.md`). A flush that
 failed for whatever reason is answered `TIMEOUT` (`GONE` if the disk has left),
-and so is every `SHUTDOWN` after a write or a flush that failed. A timeout answers `TIMEOUT` and retires the device: later
+and so is every `SHUTDOWN` after a write or a flush that the disk was given and did
+not report as done. A timeout answers `TIMEOUT` and retires the device: later
 calls answer `GONE`.
 
 ## 6. Failure
