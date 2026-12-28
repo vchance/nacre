@@ -53,9 +53,9 @@ user::program!(main);
 const PAGE: usize = 4096;
 /// Where things are mapped in this program, and where the card sees them. The
 /// pools and the stack's ring are where `user::netserve` puts them.
-const BAR_AT: Spot = Spot::new(0x5000_0000, 128 << 20);
-const RXR_AT: Spot = Spot::new(0x5800_0000, 64 << 10);
-const TXR_AT: Spot = Spot::new(0x5801_0000, 64 << 10);
+const BAR_AT: Spot = user::spot!(0x5000_0000, 128 << 20);
+const RXR_AT: Spot = user::spot!(0x5800_0000, 64 << 10);
+const TXR_AT: Spot = user::spot!(0x5801_0000, 64 << 10);
 const _: () = assert!(RXR_AT.offset() - BAR_AT.offset() >= REGISTER_BYTES);
 const RXR_IOVA: u64 = 0x1000_0000;
 const TXR_IOVA: u64 = 0x1001_0000;
@@ -189,7 +189,7 @@ fn run(argument: u64) -> Result<(), &'static str> {
         return Err("the BAR is not the 128 KiB of registers; refused");
     }
     let chip = hand_over()?;
-    map(BAR, BAR_AT.at()).map_err(|_| "could not map the BAR")?;
+    map(BAR, BAR_AT.at(REGISTER_BYTES)).map_err(|_| "could not map the BAR")?;
     // SAFETY: `BAR` is the device's BAR, `REGISTER_BYTES` long (checked by the
     // root task against the function), mapped at `BAR_AT` just above, uncached,
     // and not unmapped while this program runs.
@@ -201,8 +201,8 @@ fn run(argument: u64) -> Result<(), &'static str> {
         _ => return Err("the card is not confined; refused"),
     };
     // The rings' memory, mapped here only: the card gets it after the stop.
-    let (rx_memory, rx) = queue_memory(RING_BYTES, RXR_AT.at())?;
-    let (tx_memory, tx) = queue_memory(RING_BYTES, TXR_AT.at())?;
+    let (rx_memory, rx) = queue_memory(RING_BYTES, RXR_AT.at(RING_BYTES))?;
+    let (tx_memory, tx) = queue_memory(RING_BYTES, TXR_AT.at(RING_BYTES))?;
     let never = create_notification(BUDGET).map_err(|_| "no notification")?;
     let mut card = Card { bar, rx, tx, never };
 
@@ -820,4 +820,7 @@ impl Served for Driver<'_> {
 // The tags are one for each buffer of the two pools.
 const _: () = assert!(BUFFERS == 256);
 
-const _: () = assert!(user::mapping::apart(&[BAR_AT, RXR_AT, TXR_AT, user::netserve::RING_AT, user::netserve::RX_POOL_AT, user::netserve::TX_POOL_AT]));
+const _: () = assert!(user::mapping::apart(&[
+    &[BAR_AT, RXR_AT, TXR_AT],
+    user::netserve::SPOTS,
+]));

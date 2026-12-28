@@ -27,7 +27,7 @@ use crate::{
 
 const PAGE: usize = 4096;
 /// Where sessions' memory is mapped in a client: four at 4 MiB each.
-const AT: Spot = Spot::new(0xe000_0000, 64 << 20);
+const AT: Spot = crate::spot!(0xe000_0000, 64 << 20);
 const SPAN: usize = 4 << 20;
 const PLACES: usize = 4;
 static TAKEN: AtomicU32 = AtomicU32::new(0);
@@ -270,7 +270,7 @@ impl Session {
     fn open_at(grant: &Grant, pool_pages: usize, place: usize, deadline: u64) -> Result<Session, Error> {
         let pages = RING_PAGES + pool_pages;
         let memory = allocate(pages).map_err(Error::Call)?;
-        let window = AT.at() + place * SPAN;
+        let window = AT.part(place * SPAN, pages * PAGE);
         let base = window.get();
         if let Err(e) = map(memory, window) {
             let _ = delete(memory);
@@ -833,3 +833,6 @@ impl Drop for Session {
         TAKEN.fetch_and(!(1 << self.place), Relaxed);
     }
 }
+
+/// Where this module maps (`mapping::apart`).
+pub const SPOTS: &[crate::mapping::Spot] = &[AT];

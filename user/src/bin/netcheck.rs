@@ -214,18 +214,20 @@ fn run_dhcp() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Where the oversized memory is mapped.
+const OVERSIZED: Spot = user::spot!(0xd000_0000, 256 << 20);
+
 /// The service takes a session's memory up to the largest a session can be
 /// (ring and pool), and refuses a page more, whatever pool is claimed of it,
 /// leaving its place as it was.
 fn session_memory(root: &Grant) -> Result<(), &'static str> {
     const PAGE: usize = 4096;
-    const AT: Spot = Spot::new(0xd000_0000, 256 << 20);
     root.open(MAX_POOL_PAGES).and_then(|s| s.close(root)).map_err(|_| "a session of the largest pool")?;
     let memory = allocate(RING_PAGES + MAX_POOL_PAGES + 1).map_err(|_| "no memory for an oversized session")?;
-    map(memory, AT.at()).map_err(|_| "could not map the oversized memory")?;
+    map(memory, OVERSIZED.at((RING_PAGES + MAX_POOL_PAGES + 1) * PAGE)).map_err(|_| "could not map the oversized memory")?;
     // A good ring, so that only the size is wrong.
     // SAFETY: the pages just mapped writable at `AT`.
-    let region = unsafe { ring::Region::new(AT.here() as *mut u8, RING_PAGES * PAGE) }.map_err(|_| "no ring region")?;
+    let region = unsafe { ring::Region::new(OVERSIZED.here() as *mut u8, RING_PAGES * PAGE) }.map_err(|_| "no ring region")?;
     ring::init(region, SUBMIT, COMPLETE).map_err(|_| "the ring could not be laid out")?;
     let note = create_notification(BUDGET).map_err(|_| "no notification")?;
     let wake = derive(note, SIGNAL, 1).map_err(|_| "no signal")?;
@@ -882,3 +884,8 @@ fn run_rewire(kills: u32, seed: u64) -> Result<(), &'static str> {
     root.revoke(&round.child).map_err(|_| "REVOKE the last grant")?;
     Ok(())
 }
+
+const _: () = assert!(user::mapping::apart(&[
+    &[OVERSIZED],
+    user::net::SPOTS,
+]));

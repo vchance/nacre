@@ -14,17 +14,19 @@ use crate::link::vnet::{ATTACH, BAD, GONE, LINK, OK, POOL_PAGES, RING_PAGES, SER
 use crate::link::net::VNET_BADGE;
 use crate::rights::SIGNAL;
 use crate::{
+    guarded,
     clock, create_reply, delete, derive, map_with_notice, println, receive, reply, signal, wait_until, Error,
     Message, BUDGET, NO_SLOT,
 };
 
-/// Where a driver maps the stack's ring and pools. An object larger than
-/// claimed reaches over what follows it; with one peer, the stack, that is only
-/// its own other windows (the `ATTACH` is then refused) or unused addresses, so
-/// there is no guard as `guarded::reaches_past` is for.
-pub const RING_AT: Spot = Spot::new(0x6000_0000, 16 << 20);
-pub const RX_POOL_AT: Spot = Spot::new(0x6100_0000, 16 << 20);
-pub const TX_POOL_AT: Spot = Spot::new(0x6200_0000, 16 << 20);
+/// Where a driver maps the stack's ring and pools. Each is refused if it is
+/// longer than what an `ATTACH` claims (`guarded::reaches_past`), so it does
+/// not reach over what follows: the driver has armed the guarded copies before
+/// it takes an `ATTACH`.
+pub const RING_AT: Spot = crate::spot!(0x6000_0000, 16 << 20);
+pub const RX_POOL_AT: Spot = crate::spot!(0x6100_0000, 16 << 20);
+pub const TX_POOL_AT: Spot = crate::spot!(0x6200_0000, 16 << 20);
+const PAGE: usize = 4096;
 /// With an interrupt, a driver still wakes this often for its timers.
 pub const TICK_NS: u64 = 20_000_000;
 /// How long the stack may take to send `ATTACH` after the hand-over.
@@ -149,11 +151,15 @@ pub fn wait_attach(name: &str, note: u64, attaches: &mut Attaches) -> Result<Opt
         // end this stack's round.
         let _ = wait_until(note, BIT_UNMAP, 0);
         // The unmap notice from each: any of the three going is the stack's end.
-        if map_with_notice(ring, RING_AT.at(), note, BIT_UNMAP).is_err()
-            || map_with_notice(rx, RX_POOL_AT.at(), note, BIT_UNMAP).is_err()
-            || map_with_notice(tx, TX_POOL_AT.at(), note, BIT_UNMAP).is_err()
-        {
-            refuse("could not map the stack's memory");
+        let whole = |memory, at: Spot, pages: usize| {
+            let bytes = pages * PAGE;
+            map_with_notice(memory, at.at(bytes), note, BIT_UNMAP).is_ok()
+                // SAFETY: after this object's window nothing is mapped yet but
+                // the rest of the object, if it has one.
+                && !unsafe { guarded::reaches_past(at.here(), bytes) }
+        };
+        if !(whole(ring, RING_AT, RING_PAGES) && whole(rx, RX_POOL_AT, POOL_PAGES) && whole(tx, TX_POOL_AT, POOL_PAGES)) {
+            refuse("the stack's memory is longer than claimed, or could not be mapped");
             continue;
         }
         return Ok(Some((answer, (ring, rx, tx), bell)));
@@ -317,4 +323,5 @@ pub fn stopped_with(name: &str, stop: Stop) -> &'static str {
     }
 }
 
-const _: () = assert!(crate::mapping::apart(&[RING_AT, RX_POOL_AT, TX_POOL_AT]));
+/// Where this module maps (`mapping::apart`).
+pub const SPOTS: &[crate::mapping::Spot] = &[RING_AT, RX_POOL_AT, TX_POOL_AT];

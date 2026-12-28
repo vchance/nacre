@@ -32,11 +32,11 @@ use crate::{
 };
 
 const PAGE: usize = 4096;
-const STACKS: Spot = Spot::new(0xac00_0000, 16 << 20);
+const STACKS: Spot = crate::spot!(0xac00_0000, 16 << 20);
 const STACK_PAGES: usize = 4;
 /// Where the memory that is taken away is mapped.
-const ALONE: Spot = Spot::new(0xad00_0000, 1 << 20);
-const SESSION: Spot = Spot::new(0xad10_0000, SESSION_PAGES * PAGE);
+const ALONE: Spot = crate::spot!(0xad00_0000, 1 << 20);
+const SESSION: Spot = crate::spot!(0xad10_0000, SESSION_PAGES * PAGE);
 const SESSION_PAGES: usize = 2;
 /// The bits of the notices: one for each mapping.
 const REVOKED: u64 = 1;
@@ -102,11 +102,11 @@ extern "C" fn reader(_: usize) -> ! {
 /// The service alone: a mapping that is revoked, and one it may not write.
 fn alone(notices: u64) -> Result<(), Error> {
     let memory = allocate(1)?;
-    map(memory, ALONE.at() + PAGE)?;
+    map(memory, ALONE.part(PAGE, PAGE))?;
     // SAFETY: the page just mapped, this program's own.
     unsafe { ((ALONE.here() + PAGE) as *mut u8).write_bytes(0x5a, 64) };
     let lent = derive(memory, READ | WRITE, 0)?;
-    map_with_notice(lent, ALONE.at(), notices, REVOKED)?;
+    map_with_notice(lent, ALONE.at(PAGE), notices, REVOKED)?;
     let mut buffer = [0u8; 64];
     // SAFETY: the same page through the second mapping, or nothing.
     let before = unsafe { guarded::copy_in(ALONE.here() as *const u8, &mut buffer) };
@@ -132,7 +132,7 @@ fn alone(notices: u64) -> Result<(), Error> {
     // though the mapping is there, so no notice comes by itself: the
     // service closes the session, and that brings it.
     let reading = derive(memory, READ, 0)?;
-    map_with_notice(reading, ALONE.at(), notices, READ_ONLY)?;
+    map_with_notice(reading, ALONE.at(PAGE), notices, READ_ONLY)?;
     // SAFETY: the page mapped read-only: the write is refused, not made.
     let written = unsafe { guarded::copy_out(&buffer[..8], ALONE.here() as *mut u8) };
     let silent = wait_until(notices, 0, 0);
@@ -152,11 +152,11 @@ fn alone(notices: u64) -> Result<(), Error> {
 /// The service with a thread, and a client that ends.
 fn with_a_client(notices: u64, done: u64) -> Result<(), Error> {
     let stacks = allocate(STACK_PAGES)?;
-    map(stacks, STACKS.at())?;
+    map(stacks, STACKS.at(STACK_PAGES * PAGE))?;
     let client = split(BUDGET, 16)?;
     let session = allocate_from(client, SESSION_PAGES)?;
     SESSION_SLOT.store(session, SeqCst);
-    map_with_notice(session, SESSION.at(), notices, CLIENT_GONE)?;
+    map_with_notice(session, SESSION.at(SESSION_PAGES * PAGE), notices, CLIENT_GONE)?;
     let thread = thread_create(BUDGET)?;
     thread_start(thread, reader, STACKS.here() + STACK_PAGES * PAGE, 0)?;
     delete(thread)?;
@@ -183,7 +183,7 @@ fn with_a_client(notices: u64, done: u64) -> Result<(), Error> {
     }
     // The thread deleted the session's capability; the budget's is dead,
     // and its slot comes back.
-    let again = map(session, SESSION.at());
+    let again = map(session, SESSION.at(SESSION_PAGES * PAGE));
     if again.is_ok() {
         println!("recover: WRONG, the session's memory could be mapped again");
     }
@@ -214,4 +214,5 @@ pub fn run() {
     }
 }
 
-const _: () = assert!(crate::mapping::apart(&[STACKS, ALONE, SESSION]));
+/// Where this module maps (`mapping::apart`).
+pub const SPOTS: &[crate::mapping::Spot] = &[STACKS, ALONE, SESSION];

@@ -29,7 +29,7 @@ use user::{allocate, call, clock, create_reply, map, println, receive, reply, si
 
 const DRIVER: u64 = 0;
 const SENDERS: u64 = 1;
-const AT: Spot = Spot::new(0xb000_0000, PAGES * PAGE);
+const AT: Spot = user::spot!(0xb000_0000, PAGES * PAGE);
 const PAGE: usize = 4096;
 /// The session's buffer: one transfer of the FAT code.
 const PAGES: usize = MAX_TRANSFER / PAGE;
@@ -113,7 +113,7 @@ impl Driver {
 
 fn run() -> Result<(), &'static str> {
     let buffer = allocate(PAGES).map_err(|_| "could not allocate the buffer")?;
-    map(buffer, AT.at()).map_err(|_| "could not map the buffer")?;
+    map(buffer, AT.at(PAGES * PAGE)).map_err(|_| "could not map the buffer")?;
     let buffer = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
     let mut session = Session::new(Driver { buffer, late: false, unsupported: false })?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
@@ -147,3 +147,5 @@ fn run() -> Result<(), &'static str> {
         }
     }
 }
+
+const _: () = assert!(user::mapping::apart(&[&[AT]]));

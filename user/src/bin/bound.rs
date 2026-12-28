@@ -23,11 +23,11 @@ const READY: u64 = 2;
 const GO: u64 = 3;
 const SECOND: u64 = 4;
 const DATA: u64 = 5;
-const AT: Spot = Spot::new(0xb000_0000, 2 << 20);
+const AT: Spot = user::spot!(0xb000_0000, 2 << 20);
 /// The second session's buffer.
-const AT_SECOND: Spot = AT.after(2 << 20);
+const AT_SECOND: Spot = AT.after::<{ 2 << 20 }>();
 /// The second session's buffer for vectored calls: a list page and data.
-const AT_VECTOR: Spot = AT_SECOND.after(2 << 20);
+const AT_VECTOR: Spot = AT_SECOND.after::<{ 2 << 20 }>();
 /// Longer than any wait the driver makes in one call, a shutdown's flush and
 /// drive wait included.
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
@@ -69,7 +69,7 @@ fn run(probe: bool, expect_data: bool) -> Result<(), &'static str> {
     wait_until(GO, 0, deadline()).map_err(|_| "the storage manager was not ended")?;
 
     let buffer = allocate(1).map_err(|_| "could not allocate the buffer")?;
-    map(buffer, AT.at()).map_err(|_| "could not map the buffer")?;
+    map(buffer, AT.at(4096)).map_err(|_| "could not map the buffer")?;
     let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
     let opened = call(DRIVER, &open, 0, deadline()).map_err(|_| "virtio-blk open failed")?;
     if opened.label != answer::OK {
@@ -166,7 +166,7 @@ fn mark(at: usize, value: u8) {
 /// partition's, when the disk has one.
 fn two_sessions(range: u64, data: Option<u64>) -> Result<(), &'static str> {
     let buffer = allocate(1).map_err(|_| "could not allocate the second buffer")?;
-    map(buffer, AT_SECOND.at()).map_err(|_| "could not map the second buffer")?;
+    map(buffer, AT_SECOND.at(4096)).map_err(|_| "could not map the second buffer")?;
     let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
     if call(SECOND, &open, 0, deadline()).map_err(|_| "second open failed")?.label != answer::OK {
         return Err("a second session was not opened beside the first");
@@ -263,7 +263,7 @@ fn vector_put(offset: usize, bytes: &[u8]) {
 /// through a range that takes none is refused.
 fn vectored(range: u64) -> Result<(), &'static str> {
     let buffer = allocate(4).map_err(|_| "could not allocate the vector buffer")?;
-    map(buffer, AT_VECTOR.at()).map_err(|_| "could not map the vector buffer")?;
+    map(buffer, AT_VECTOR.at(4 * 4096)).map_err(|_| "could not map the vector buffer")?;
     let open = Message::new(op::OPEN, [4, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
     if call(SECOND, &open, 0, deadline()).map_err(|_| "vector open failed")?.label != answer::OK {
         return Err("the second session did not take a four-page buffer");
@@ -413,4 +413,6 @@ fn deadline() -> u64 {
     clock().saturating_add(PATIENCE_NS)
 }
 
-const _: () = assert!(user::mapping::apart(&[AT, AT_SECOND, AT_VECTOR]));
+const _: () = assert!(user::mapping::apart(&[
+    &[AT, AT_SECOND, AT_VECTOR],
+]));
