@@ -9063,7 +9063,7 @@ def run_full_nvme(machine, name, log, timeout):
             def script(b):
                 b.answered("write note on the virtio disk", "wrote")
                 b.answered("show note", "on the virtio disk")
-                shell_said(b, "files: on the virtio disk")
+                shell_said(b, "files: on the virtio disk\n")
                 full_nvme_works(b)
 
             for one in (kind, "full"):
@@ -9121,7 +9121,7 @@ def run_full_nvme(machine, name, log, timeout):
             try:
                 def first(b):
                     b.until(r"files: formatted a blank partition.*$")
-                    shell_said(b, "files: on the NVMe drive\n")
+                    shell_said(b, "files: on the NVMe drive; files on it can be written")
                     # What `x86-full-nvme-off` must not see is seen here.
                     b.until(r"root: the NVMe drive is claimed$")
                     if not nacres_queue(b.monitor):
@@ -9165,6 +9165,24 @@ def run_full_nvme(machine, name, log, timeout):
             boot("read-only", "full", [nvme], read)
             if image(disk) != before:
                 problems.append("THE DRIVE CHANGED under the kernel that cannot write")
+            # The kernel that can write, once the backup table no longer bears
+            # its gate out: it withdraws the gate, and the shell says what is,
+            # not what the build is.
+            with open(disk, "r+b") as f:
+                f.seek(-512, os.SEEK_END)
+                f.write(bytes(512))
+            before = image(disk)
+
+            def withdrawn(b):
+                b.until(r"nvme: WRITE GATE WITHDRAWN: .*$")
+                shell_said(b, "files: on the NVMe drive, read-only")
+                b.answered("show keep.bin", "keep me")
+                b.answered("write keep.bin changed", "takes no writes")
+                full_nvme_works(b)
+
+            boot("withdrawn", kind, [nvme], withdrawn)
+            if image(disk) != before:
+                problems.append("THE DRIVE CHANGED with the gate withdrawn")
         else:
             assert case == "kill"
             with open(disk, "wb") as f:
@@ -9215,7 +9233,7 @@ def check_full_nvme(text):
 def full_nvme_machines():
     notes = {
         "serve": "an NVMe drive: a pool made, files written, copied and fetched, there after a reboot; then read by "
-                 "`full`, which cannot write it",
+                 "`full`, which cannot write it, and by the writing kernel with its gate withdrawn",
         "kill": "the NVMe driver ended in the middle of copies, and restarted",
         "both": "a virtio disk and an NVMe drive: the virtio disk is used",
         "foreign": "a Windows-like drive with no pool: not a byte changed",
