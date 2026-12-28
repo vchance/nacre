@@ -43,6 +43,8 @@ confidence-threshold = 0.93
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Our own crates name each other by path alone (workspace.dependencies); nothing here is published.
+allow-wildcard-paths = true
 # Crates that must not be in the tree, whichever crate asks for them (design 11).
 # `cc` and `getrandom` are named with `wrappers = []`: no crate may depend on them.
 deny = [
