@@ -565,6 +565,26 @@ AArch64 CPU features (for hardware AES there, a boot-information field or a call
 program other than the one root gives the right to (`TIME_SET` already exists with the `WRITE` right; the root task
 can give it). If the owner wants either, it is a separate yes.
 
+### T1 as built (2026-12-28)
+
+`tls/` (workspace of its own: `nacre-tls`, `nacre-tls-provider`, `link`), `tls-host/` (test server, host tests; a
+workspace of its own on crates.io, its lock file checked against `tls/Cargo.lock` by `scripts/check-tls.py`), the
+fuzz targets `tls_chain` and `tls_records` in `fuzz/`, the known-answer files in `tls/vectors/` (every case) and
+`tls/nacre-tls-provider/kat/` (the selection in every image), `scripts/{check-tls,make-vectors,mutate-tls}.py`.
+Where it differs from the text above:
+
+- `tls_wire` (the shell's channel) is T2's, not built.
+- The provider's statics are made with `Box::leak` once per provider, from a `Fill` function the program gives; no
+  `unsafe`, no global to set.
+- Without `std`, rustls does not say which webpki error a bad chain is: a leaf used as an authority, a path length,
+  a depth, a name constraint are all `Refusal::BadChain`.
+- Two features, `test-roots` and `test-provider`, exist for tests; `scripts/check-tls.py` proves where they are named and
+  that `cargo tree -e features` of the program does not have them. The shipped configuration has no switch.
+- RSA keys outside 2048 to 8192 bits and an all-zero X25519 secret are refused (upstream accepts both); AES-GCM's
+  confidentiality limit is 2^24 records.
+- The known-answer runner is `nacre_tls::known_answers::{run_embedded, run}`; T2 calls `run_embedded` in a boot.
+- Mutation checking: `scripts/mutate-tls.py` (32 mutants; the result is in the T1 report).
+
 **Total**: about 2 100 lines of code and 2 150 of tests and scripts of our own over T0 to T3, plus the vendored tree.
 
 ## 14. Decisions for the owner

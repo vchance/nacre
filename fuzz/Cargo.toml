@@ -27,6 +27,11 @@ nacre-usbnic = { path = "../usbnic" }
 nacre-xhci = { path = "../xhci" }
 nacre-fat = { path = "../fat", features = ["own-volume"] }
 nacre-usbstor = { path = "../usbstor", features = ["write"] }
+# The TLS client, the only place `test-roots` and `test-provider` are turned on besides the host tests
+# (scripts/check-tls.py).
+nacre-tls = { path = "../tls/nacre-tls", features = ["test-roots", "test-provider"] }
+nacre-tls-provider = { path = "../tls/nacre-tls-provider" }
+rustls = { version = "=0.23.49", default-features = false }
 
 [[bin]]
 name = "blk_vector"
@@ -202,6 +207,22 @@ bench = false
 [[bin]]
 name = "cdc_ncm"
 path = "fuzz_targets/cdc_ncm.rs"
+test = false
+doc = false
+bench = false
+
+# TLS (docs/design-tls.md 9): the client library with test roots and a test provider (records
+# with no encryption, which only these targets have), and the certificate checks on their own.
+[[bin]]
+name = "tls_chain"
+path = "fuzz_targets/tls_chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_records"
+path = "fuzz_targets/tls_records.rs"
 test = false
 doc = false
 bench = false

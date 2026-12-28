@@ -1,0 +1,18 @@
+[package]
+name = "nacre-tls-host-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+# `test-roots` is turned on here and nowhere else (scripts/check-tls.py): the test CA reaches test
+# builds only.
+[dependencies]
+nacre-tls = { path = "../../tls/nacre-tls", features = ["test-roots"] }
+nacre-tls-provider = { path = "../../tls/nacre-tls-provider" }
+rustls = { version = "=0.23.49", default-features = false }
+webpki-roots = "=1.0.12"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.10"
+rand = "0.8"
