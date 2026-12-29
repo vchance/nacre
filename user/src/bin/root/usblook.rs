@@ -86,6 +86,12 @@ pub(super) fn note(line: core::fmt::Arguments<'_>) {
     save::keep(line);
 }
 
+/// The kernel `nvme-save`: the drive's report is made before the look.
+#[cfg(feature = "nvme-save")]
+pub(super) fn nvme_collect(boot: &mut Boot) {
+    save::collect(boot);
+}
+
 /// Looks, says `usbr: done`, and returns. Never an error.
 pub(super) fn run(boot: &Boot, control: u64) {
     let deadline = clock().saturating_add(WHOLE_NS);

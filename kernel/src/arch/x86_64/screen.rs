@@ -278,6 +278,8 @@ pub fn put(byte: u8) {
     match byte {
         b'\n' => return new_line(),
         b'\r' => return COLUMN.store(0, Relaxed),
+        // `nvme-save`: each repeated page of the report starts a clear screen.
+        0x0c if cfg!(feature = "nvme-save") => return clear(),
         _ => {}
     }
     if (COLUMN.load(Relaxed) + 1) * cell_width() > WIDTH.load(Relaxed) {

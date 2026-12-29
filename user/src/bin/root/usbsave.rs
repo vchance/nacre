@@ -5,6 +5,12 @@
 //!
 //! The last line says what happened, and after it this program only sleeps, so
 //! that it stays on the screen.
+//!
+//! **The kernel `nvme-save`** (10.8) is this kernel with the read-only `nvme`
+//! driver before the look: what is saved is that driver's report, made from the
+//! lines the kernel kept, and of the look nothing. The driver has ended before
+//! a controller is claimed. The outcome is the banner of the report's pages,
+//! which then repeat.
 
 use crate::spots::SAVE_TEXT_AT as TEXT_AT;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -12,6 +18,10 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use user::link::usb::At as Place;
 use nacre_report::{marked, not_saved, send, Identity, Marked, Marks, Same};
 
+#[cfg(feature = "nvme-save")]
+use nacre_report::{nvme_report, Lines, Look};
+#[cfg(feature = "nvme-save")]
+use user::spawn::DEEP_STACK_PAGES;
 use nacre_usb::about::About;
 use user::link::usb::{ABOUT, OK};
 
@@ -19,12 +29,16 @@ use super::super::saver;
 use super::*;
 
 /// The revision the report says, set by the stick's build.
-const REVISION: &str = match option_env!("NACRE_USB_SAVE_REV") {
+const REVISION: &str = match REVISION_SET {
     Some(revision) => revision,
     None => "unknown",
 };
-/// The report's name, or the next free one after it.
-const NAME: &str = "USBSAVE.TXT";
+#[cfg(not(feature = "nvme-save"))]
+const REVISION_SET: Option<&str> = option_env!("NACRE_USB_SAVE_REV");
+#[cfg(feature = "nvme-save")]
+const REVISION_SET: Option<&str> = option_env!("NACRE_NVME_SAVE_REV");
+/// The report's name, or the next free one after it: `usbfat` makes 8.3 names.
+const NAME: &str = if cfg!(feature = "nvme-save") { "NVMEREP.TXT" } else { "USBSAVE.TXT" };
 /// The whole of the saving, and one call to `usbfat` (7.5).
 const SAVE_NS: u64 = 200_000_000_000;
 const CALL_NS_MOST: u64 = 150_000_000_000;
@@ -43,9 +57,21 @@ fn text() -> &'static mut [u8] {
 }
 
 pub(super) fn begin() {
+    #[cfg(not(feature = "nvme-save"))]
+    {
+        buffer_ready();
+        header();
+    }
+}
+
+fn buffer_ready() {
     if allocate(TEXT_PAGES).is_ok_and(|memory| map(memory, TEXT_AT.at(TEXT_PAGES * 4096)).is_ok()) {
         USED.store(0, Relaxed);
     }
+}
+
+#[cfg(not(feature = "nvme-save"))]
+fn header() {
     say!("nacre USB report, revision {REVISION}");
     say!("a look at the USB controllers and their sticks; nothing is written until it is over, and then only");
     say!("these lines, as a new file on the one stick that has NACRE.RPT in its root");
@@ -68,6 +94,10 @@ pub(super) fn details(xhci: &Xhci, registers: usize) {
 }
 
 pub(super) fn keep(line: core::fmt::Arguments<'_>) {
+    // The file of `nvme-save` is the NVMe report, made before the look.
+    if cfg!(feature = "nvme-save") {
+        return;
+    }
     let used = USED.load(Relaxed);
     if used != usize::MAX {
         USED.store(nacre_report::keep(text(), used, line), Relaxed);
@@ -138,43 +168,216 @@ impl Saving {
         for slot in [control, abi::boot::ENTROPY_SLOT as u64, abi::boot::CLOCK_SLOT as u64] {
             let _ = delete(slot);
         }
+        let text_used = USED.load(Relaxed);
+        let mut outcome = Outcome::new();
         match (self.marks.chosen(), self.kept) {
-            (Err(why), _) => say!("{}", why.say()),
-            (Ok(()), None) => say!("NOT SAVED: the marked stick's controller could not be kept"),
-            (Ok(()), Some(kept)) => write(boot, kept),
+            (Err(why), _) => outcome.last(format_args!("{}", why.say())),
+            (Ok(()), None) => outcome.last(format_args!("NOT SAVED: the marked stick's controller could not be kept")),
+            (Ok(()), Some(kept)) => write(boot, kept, &mut outcome),
         }
+        #[cfg(feature = "nvme-save")]
+        pages(text_used, &outcome);
+        #[cfg(not(feature = "nvme-save"))]
+        let _ = text_used;
         loop {
             disk::sleep(3_600_000_000_000);
         }
     }
 }
 
+/// The last line: said, and in `nvme-save` kept for the pages' banner.
+struct Outcome {
+    bytes: [u8; 768],
+    len: usize,
+}
+
+impl core::fmt::Write for Outcome {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = (self.len + s.len()).min(self.bytes.len());
+        self.bytes[self.len..end].copy_from_slice(&s.as_bytes()[..end - self.len]);
+        self.len = end;
+        Ok(())
+    }
+}
+
+impl Outcome {
+    fn new() -> Self {
+        Outcome { bytes: [0; 768], len: 0 }
+    }
+
+    fn last(&mut self, line: core::fmt::Arguments<'_>) {
+        #[cfg(not(feature = "nvme-save"))]
+        say!("{line}");
+        #[cfg(feature = "nvme-save")]
+        {
+            println!("nvmesave: {line}");
+            self.len = 0;
+            let _ = core::fmt::Write::write_fmt(self, line);
+        }
+    }
+}
+
+/// Lines of one page of the report on the screen.
+#[cfg(feature = "nvme-save")]
+const PAGE_LINES: usize = 24;
+
+/// Says that nothing was saved, and shows the pages all the same.
+#[cfg(feature = "nvme-save")]
+fn unsaved(what: &str) -> ! {
+    let mut outcome = Outcome::new();
+    outcome.last(format_args!("NOT SAVED: {what}. Hold the power button to stop."));
+    let used = USED.load(Relaxed);
+    pages(used, &outcome);
+    loop {
+        disk::sleep(3_600_000_000_000);
+    }
+}
+
+/// The report's pages again and again, each on a clear screen with the outcome
+/// at its top. Never returns if there is text.
+#[cfg(feature = "nvme-save")]
+fn pages(used: usize, outcome: &Outcome) {
+    if used == usize::MAX || used == 0 {
+        return;
+    }
+    let banner = core::str::from_utf8(&outcome.bytes[..outcome.len]).unwrap_or("?");
+    let report = core::str::from_utf8(&text()[..used]).unwrap_or("?");
+    loop {
+        let mut lines = report.lines().peekable();
+        while lines.peek().is_some() {
+            disk::sleep(PAGE_NS);
+            // A form feed clears the screen in this kernel.
+            println!("\x0cnvmesave: {banner}\n");
+            for line in lines.by_ref().take(PAGE_LINES) {
+                println!("{line}");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "nvme-save")]
+const PAGE_NS: u64 = 12_000_000_000;
+
+/// What the report says of the drive, for the last line.
+#[cfg(feature = "nvme-save")]
+static LOOK: AtomicUsize = AtomicUsize::new(2);
+
+/// Runs the read-only `nvme` driver to its end, and makes the report of what
+/// the kernel kept of it. Before any controller is claimed: the drive's driver
+/// has ended, or nothing goes on.
+#[cfg(feature = "nvme-save")]
+pub(super) fn collect(boot: &mut Boot) {
+    buffer_ready();
+    let driven = drive(boot);
+    let used = USED.load(Relaxed);
+    match (used != usize::MAX, boot.log()) {
+        (true, Some(view)) => {
+            let (from, end) = (view.oldest(), view.head());
+            let get = |i: usize| view.get(from + i as u64);
+            let lines = Lines { get: &get, len: (end - from) as usize, lost: from != 0 };
+            let (used, look) = nvme_report(&lines, REVISION, text());
+            USED.store(used, Relaxed);
+            LOOK.store(
+                match look {
+                    Look::Complete => 0,
+                    Look::NotRead => 1,
+                    Look::Incomplete(_) => 2,
+                    Look::Unusable(wrong) => 3 | usize::from(wrong.0) << 2,
+                },
+                Relaxed,
+            );
+        }
+        // No memory, or no lines from the kernel: nothing to save.
+        _ => USED.store(usize::MAX, Relaxed),
+    }
+    // A driver that could not be ended: nothing of USB is touched, and the
+    // report is still shown.
+    if let Err(what) = driven {
+        unsaved(what);
+    }
+    for name in ["nvme", "report", "log"] {
+        if boot.forget(name).is_err() {
+            println!("nvmesave: could not delete the image {name}");
+        }
+    }
+}
+
+/// The driver alone, as the report stick runs it, to its end.
+#[cfg(feature = "nvme-save")]
+fn drive(boot: &Boot) -> Result<(), &'static str> {
+    let unused = create_endpoint(BUDGET).map_err(|_| "could not make an endpoint")?;
+    let gives = [
+        give(abi::boot::CONTROL_SLOT as u64, 0, user::rights::CONTROL, 0),
+        give(unused, 1, RECEIVE, 0),
+    ];
+    let started = crate::start_on(boot, "nvme", 2, &gives, 2 * crate::PAGES, DEEP_STACK_PAGES, &mut |_| {});
+    let Some(driver) = started else {
+        let _ = delete(unused);
+        println!("nvr: status: STOPPED: the NVMe driver did not start");
+        return Ok(());
+    };
+    let patience = 6 * crate::VIRTIO_PATIENCE;
+    if crate::wait_ended_for(driver, "the NVMe report did not end", patience).is_err() {
+        let _ = domain_end(driver);
+        crate::wait_ended(driver, "the NVMe driver could not be ended")?;
+    }
+    let _ = (delete(driver), delete(unused));
+    Ok(())
+}
+
+/// What is wrong with the NVMe report that is saved, for the last line:
+/// `LOOK`'s value.
+#[cfg(feature = "nvme-save")]
+struct Cut(usize);
+
+#[cfg(feature = "nvme-save")]
+impl core::fmt::Display for Cut {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 & 3 {
+            0 => Ok(()),
+            1 => f.write_str("; BUT it says that the drive was not read: write nothing to the drive"),
+            2 => f.write_str("; BUT it is INCOMPLETE, and no stick is made from it: start this stick again"),
+            _ => {
+                f.write_str("; BUT DO NOT WRITE THE DRIVE ON IT")?;
+                nacre_report::Wrong((self.0 >> 2) as u8).say().try_for_each(|why| write!(f, "; {why}"))
+            }
+        }
+    }
+}
+
 /// Starts the controller's driver again, the stick's and `usbfat`, sends the
 /// text, ends them, and says the outcome.
-fn write(boot: &Boot, kept: Kept) {
+fn write(boot: &Boot, kept: Kept, outcome: &mut Outcome) {
     let port = kept.port;
     let used = USED.load(Relaxed);
     if used == usize::MAX {
-        say!("NOT SAVED: there was no memory to keep the report in");
+        outcome.last(format_args!("NOT SAVED: there was no memory to keep the report in. Hold the power button to stop."));
         return;
     }
     // Into the room that was kept for it, and nothing is kept after it: the
-    // text is the file now.
-    let used = nacre_report::end(text(), used);
+    // text is the file now. The NVMe report has its own end, or none.
+    #[cfg(not(feature = "nvme-save"))]
+    let used = {
+        let used = nacre_report::end(text(), used);
+        println!("usbr: {}", nacre_report::END.trim_end());
+        used
+    };
     USED.store(usize::MAX, Relaxed);
-    println!("usbr: {}", nacre_report::END.trim_end());
+    #[cfg(not(feature = "nvme-save"))]
     let cut = if nacre_report::left_out(&text()[..used]) {
         "; lines are missing from it, the report was full"
     } else {
         ""
     };
+    #[cfg(feature = "nvme-save")]
+    let cut = Cut(LOOK.load(Relaxed));
     let deadline = clock().saturating_add(SAVE_NS);
     say!("saving the report to the marked stick on port {port}");
     let at = At(kept.address);
     let running = match start(boot, kept.function, kept.memory, kept.pages) {
         Ok(running) => running,
         Err(what) => {
-            say!("NOT SAVED: {what}");
+            outcome.last(format_args!("NOT SAVED: {what}. Hold the power button to stop."));
             return;
         }
     };
@@ -182,21 +385,21 @@ fn write(boot: &Boot, kept: Kept) {
     // The outcome is said after everything else has ended, as the last line.
     finish(kept.function, &at, running);
     match sent {
-        Ok(name) => say!(
+        Ok(name) => outcome.last(format_args!(
             "SAVED as {} on the marked stick on port {port} ({used} bytes{cut}). Hold the power button, then take \
              the stick out.",
             name.as_str()
-        ),
-        Err(Unsaved::Before(what)) => say!("NOT SAVED: {what}. Hold the power button to stop."),
-        Err(Unsaved::Exchanged) => say!(
+        )),
+        Err(Unsaved::Before(what)) => outcome.last(format_args!("NOT SAVED: {what}. Hold the power button to stop.")),
+        Err(Unsaved::Exchanged) => outcome.last(format_args!(
             "NOT SAVED: the stick on port {port} is not the one that was looked at. Hold the power button to stop."
-        ),
-        Err(Unsaved::Unread) => say!(
+        )),
+        Err(Unsaved::Unread) => outcome.last(format_args!(
             "NOT SAVED: the stick on port {port} could not be read, to see that it is the one that was looked at. \
              Hold the power button to stop."
-        ),
+        )),
         Err(Unsaved::Told(status)) => {
-            say!("{}: {}{cut}. Hold the power button to stop.", not_saved(status), status.say());
+            outcome.last(format_args!("{}: {}{cut}. Hold the power button to stop.", not_saved(status), status.say()));
         }
     }
 }

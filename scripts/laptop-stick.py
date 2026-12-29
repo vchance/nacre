@@ -7,11 +7,17 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --nvme-report REVISION
        scripts/laptop-stick.py --usb-report REVISION
        scripts/laptop-stick.py --usb-save REVISION
+       scripts/laptop-stick.py --nvme-save REVISION
        scripts/laptop-stick.py --nvme-write NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --full [--nvme-off] REVISION
        scripts/laptop-stick.py --full-write NVMEREPORT-<rev>.TXT REVISION
+       scripts/laptop-stick.py --compare BEFORE AFTER
+
+With --compare nothing is built: two reports of one laptop, made by two runs of
+one build, are compared line by line (docs/laptop-write-setup.md section 7).
+Exit status 0 only if every hash and the partition table are equal.
 
 With --full nothing is measured: the kernel is REVISION's plain `full`
 (docs/design-one-kernel.md), built with nothing of the caller's environment that
@@ -64,6 +70,14 @@ With --usb-save the kernel is REVISION's `usb-save` build (docs/design-usb.md
 then saves what it saw as a new file on the one stick that has an empty file
 NACRE.RPT in its root. It writes no firmware variable and does not restart. It
 leaves target/laptop/usbsave-<rev>/EFI and target/laptop/nacre-usbsave-<rev>.img.
+
+With --nvme-save the kernel is REVISION's `nvme-save` build (docs/design-usb.md
+10.8). It looks at the drive as --nvme-report does, with the same READ-ONLY
+driver, and then saves that report as --usb-save saves its own: THIS STICK'S
+KERNEL WRITES TO A USB STICK, a new file NVMEREP.TXT (then NVMEREP1.TXT, ...)
+on the one stick that has NACRE.RPT in its root. One start, no firmware
+variable, no restart. It leaves target/laptop/nvmesave-<rev>/EFI and
+target/laptop/nacre-nvmesave-<rev>.img.
 
 NACRE_LAPTOP_OUT names another folder than target/laptop for everything made.
 
@@ -178,6 +192,33 @@ WHOLE_TYPES = {"c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "EFI system partition",
 BACKUP_BLOCKS = 33
 
 
+# A whole hash line: the name (none for the first blocks), the range, the digest.
+HASH_LINE = re.compile(r"sha256 of (?:(.+?), )?LBA (\d+) to (\d+) \((\d+) blocks, (\d+) bytes\): ([0-9a-f]{64})")
+# The name the hash line of LBA 0 to 33 is given here.
+FIRST_BLOCKS = "LBA 0 to 33"
+
+
+def report_lines(text):
+    return [line.strip() for line in text.replace("\r", "").split("\n")]
+
+
+def hash_lines(lines):
+    """The hash lines of a report by name. Raises `Refused` for a damaged one
+    or a name that is there twice."""
+    found = {}
+    for line in lines:
+        if not line.startswith("sha256 of"):
+            continue
+        m = HASH_LINE.fullmatch(line)
+        if not m:
+            raise Refused(f"the report has a damaged hash line: {line!r}")
+        name = m.group(1) or f"LBA {m.group(2)} to {m.group(3)}"
+        if name in found:
+            raise Refused(f"the report has two hash lines of {name}")
+        found[name] = line
+    return found
+
+
 class Refused(Exception):
     """The report or the build is not one a write stick may be made from."""
 
@@ -188,7 +229,7 @@ def parse_report(text):
     build, whose partition table checks, with exactly one partition of the
     Nacre type, which nothing else overlaps and which stays off the backup
     GPT."""
-    lines = [line.strip() for line in text.replace("\r", "").split("\n")]
+    lines = report_lines(text)
 
     def one(pattern, what):
         found = [m for m in (re.fullmatch(pattern, line) for line in lines) if m]
@@ -203,6 +244,9 @@ def parse_report(text):
         raise Refused("this is not the report of the read-only build")
     if "status: complete" not in lines or has("status: STOPPED") or "report: end" not in lines:
         raise Refused("the report does not say 'status: complete'")
+    # What a report that lost lines says of itself.
+    if has("(CUT SHORT") or has("INCOMPLETE") or has("lines left out"):
+        raise Refused("the report says it is not whole")
     if not any("header CRC ok" in line for line in lines) or "gpt: entries CRC ok" not in lines:
         raise Refused("the report does not show a partition table whose CRCs are right")
     if not has("controller reset: done"):
@@ -223,6 +267,10 @@ def parse_report(text):
             # A partition that is not counted could be a second Nacre one, or
             # one over the window.
             raise Refused(f"the report has a partition line that does not parse: {line!r}")
+    for line in lines:
+        m = re.fullmatch(r"found: mbr \w+, gpt \w+, (\d+) partitions", line)
+        if m and int(m.group(1)) != len(parts):
+            raise Refused(f"the report found {m.group(1)} partitions and lists {len(parts)}: lines are missing from it")
     ours = [p for p in parts if p[1] == NACRE_TYPE]
     if len(ours) != 1:
         raise Refused(f"the report shows {len(ours)} partitions of the Nacre type; a stick is made for exactly one")
@@ -240,8 +288,10 @@ def parse_report(text):
     # needs these lines, which only a report stick built from this branch prints.
     wanted = ["backup GPT", "blocks before the Nacre partition", "blocks after the Nacre partition"]
     wanted += [f"recovery partition (partition {n})" for n, kind, _, _ in parts if kind == RECOVERY_TYPE]
-    missing = [w for w in wanted
-               if not any(re.match(rf"(sha256 of|not read, larger than \d+ GiB:) {re.escape(w)}", line) for line in lines)]
+    hashes = hash_lines(lines)
+    missing = [w for w in [FIRST_BLOCKS, *wanted]
+               if not any(name == w or name.startswith(w + " (partition ") for name in hashes)
+               and not any(re.match(rf"not read, larger than \d+ GiB: {re.escape(w)},", line) for line in lines)]
     if missing:
         raise Refused("the report lacks the hash lines of " + ", ".join(missing) + ": the report must come from a "
                       "report stick built from this branch (the older ones do not hash the backup GPT, the "
@@ -259,11 +309,11 @@ def parse_report(text):
 def unhashed(text):
     """The EFI system and reserved partitions of a report's table that it has
     no hash line of."""
-    lines = [line.strip() for line in text.replace("\r", "").split("\n")]
+    lines = report_lines(text)
     found = (re.fullmatch(r"gpt: partition (\d+) type ([0-9a-f-]{36}) .*", line) for line in lines)
     wanted = [f"{WHOLE_TYPES[m.group(2)]} (partition {m.group(1)})" for m in found if m and m.group(2) in WHOLE_TYPES]
-    return [w for w in wanted
-            if not any(re.match(rf"(sha256 of|not read, larger than \d+ GiB:) {re.escape(w)},", line) for line in lines)]
+    hashes = hash_lines(lines)
+    return [w for w in wanted if w not in hashes]
 
 
 # The verdict lines of the report's Pearl check (nvme/src/report.rs `verdict`),
@@ -275,13 +325,119 @@ def full_window(text):
     """`parse_report`'s window, for a stick whose shell writes files: the
     report must also say that the partition holds a formatted pool, both of its
     labels valid. Plain use never formats the owner's partition, and the file
-    service would format one that is all zero."""
+    service would format one that is all zero. It must also hash the EFI system
+    and reserved partitions, or the comparison after the run would not see a
+    write to them."""
     window = parse_report(text)
+    if missing := unhashed(text):
+        raise Refused("the report has no hash line of the " + " and the ".join(missing) + ": make a new one with a "
+                      "report stick built from this revision")
     if window["pearl"] != "formatted pool":
         said = "nothing certain" if window["pearl"] is None else repr(window["pearl"])
         raise Refused(f"the report says {said} of the Nacre partition, not 'formatted pool': this stick formats "
                       "nothing and is made only for a partition that holds a pool")
     return window
+
+
+def expected_hashes(text):
+    """The names of the hash lines a report of this partition table has."""
+    parts = [m for m in (re.fullmatch(r"gpt: partition (\d+) type ([0-9a-f-]{36}) .*", line)
+                         for line in report_lines(text)) if m]
+    names = [FIRST_BLOCKS, "backup GPT"]
+    for m in parts:
+        number, kind = m.group(1), m.group(2)
+        if kind == NACRE_TYPE:
+            names += [f"blocks before the Nacre partition (partition {number})",
+                      f"blocks after the Nacre partition (partition {number})"]
+        elif kind == RECOVERY_TYPE:
+            names.append(f"recovery partition (partition {number})")
+        elif kind in WHOLE_TYPES:
+            names.append(f"{WHOLE_TYPES[kind]} (partition {number})")
+    return names
+
+
+def compare(before, after):
+    """Compares the texts of two reports of one laptop: (exit status, lines to
+    print). No line printed holds the serial number. Raises `Refused` for
+    reports that cannot be compared."""
+    reports = []
+    for label, text in (("the first report", before), ("the second report", after)):
+        try:
+            window = parse_report(text)
+            lines = report_lines(text)
+
+            def one(pattern, what):
+                found = [m.group(1) for m in (re.fullmatch(pattern, line) for line in lines) if m]
+                if len(found) != 1:
+                    raise Refused(f"the report has {len(found)} lines for {what}, not one")
+                return found[0]
+
+            reports.append(dict(
+                window=window, lines=lines, hashes=hash_lines(lines), expected=expected_hashes(text),
+                run=one(r"run: ([0-9a-f]{16})", "the run number"),
+                build=one(r"nacre NVMe read-only report, revision (\S+)", "the revision"),
+                model=one(r"model: (.*)", "the model"),
+                namespace=one(r"(namespace \d+: .*)", "the namespace"),
+                table=[line for line in lines if line.startswith("gpt:")]))
+        except Refused as why:
+            raise Refused(f"{label}: {why}")
+    a, b = reports
+    if a["run"] == b["run"]:
+        raise Refused("these are two copies of the report of one run")
+    if a["build"] != b["build"]:
+        raise Refused(f"the reports are of two builds ({a['build']} and {b['build']}): make both with one")
+    if (a["window"]["serial"], a["model"]) != (b["window"]["serial"], b["model"]):
+        raise Refused("the reports are not of the same drive")
+    said, differ = [], 0
+    if a["namespace"] != b["namespace"]:
+        said.append(f"DIFFERS: the namespace: {a['namespace']!r} and {b['namespace']!r}")
+        differ += 1
+    for line in dict.fromkeys(a["table"] + b["table"]):
+        if a["table"].count(line) != b["table"].count(line):
+            said.append(f"DIFFERS: a line of the partition table, in the {'first' if line in a['table'] else 'second'} "
+                        f"report only: {line}")
+            differ += 1
+    if (a["window"]["first"], a["window"]["count"]) != (b["window"]["first"], b["window"]["count"]):
+        said.append("DIFFERS: the window")
+        differ += 1
+    compared, unread = 0, []
+    for name in dict.fromkeys(a["expected"] + b["expected"] + list(a["hashes"]) + list(b["hashes"])):
+        first, second = a["hashes"].get(name), b["hashes"].get(name)
+        # A recovery partition too large to read says so, and is not compared.
+        skipped = [[line for line in r["lines"] if line.startswith("not read, ") and f": {name}," in line]
+                   for r in reports]
+        if first is None and second is None and name.startswith("recovery partition") and skipped[0] == skipped[1] != []:
+            unread.append(name)
+        elif first is None or second is None:
+            where = "both reports" if first is None and second is None else \
+                f"the {'first' if first is None else 'second'} report"
+            said.append(f"MISSING: no hash line of {name} in {where}")
+            differ += 1
+        else:
+            compared += 1
+            if first != second:
+                said.append(f"DIFFERS: {name}\n  first:  {first}\n  second: {second}")
+                differ += 1
+    said += [f"NOT COMPARED, too large to have been read: {name}" for name in unread]
+    said.append(f"compared {compared} hash lines of {len(a['expected'])} expected")
+    said.append(f"{differ} difference(s): STOP, keep both reports and do not start Windows" if differ else
+                "all equal: nothing that the reports hash has changed")
+    return (1 if differ else 0), said
+
+
+def compare_files(before, after):
+    try:
+        if os.path.samefile(before, after):
+            raise Refused("the same file was given twice")
+        texts = []
+        for path in (before, after):
+            with open(path, "rb") as f:
+                texts.append(f.read().decode("ascii"))
+        status, said = compare(*texts)
+    except (Refused, UnicodeDecodeError, OSError) as why:
+        sys.exit(f"refusing to compare: {why}")
+    print("\n".join(said))
+    sys.exit(status)
 
 
 def gate_text(window):
@@ -569,19 +725,57 @@ def check_usb_save(kernel, matrix, data=None):
         sys.exit(f"{kernel}: it lacks {lacks}; not the kernel that saves its report to a stick")
 
 
+# In the root task of the kernel that saves the NVMe report, and in no other.
+NVME_SAVE_MARK = b"nvmesave: "
+NVME_SAVE_INSTRUCTIONS = """
+THIS KERNEL WRITES TO A USB STICK: a new file, NVMEREP.TXT (or NVMEREP1.TXT and
+so on), on the one stick that has an empty file NACRE.RPT in its root. The NVMe
+drive is only read: there is no Write command for it in this kernel. Nothing is
+replaced, no other stick is written, and no firmware variable is.
+
+To have the report on the stick you start from: copy the EFI folder onto an
+ordinary FAT32 stick and make an empty file NACRE.RPT at its top. (A stick
+written from the image has an EFI system partition, which is never written.)
+
+Start the PC, press F12 and choose the stick. Once: it does not restart. It reads
+the drive, then looks at the sticks. Wait for the line that begins
+`nvmesave: SAVED`, `nvmesave: NOT SAVED` or `nvmesave: NOT CONFIRMED SAVED`; it
+stands under every page of the report that follows. Then hold the power button
+and take the stick out. No photographs are needed. If a red panic screen shows,
+or nothing moves for ten minutes, hold the power button."""
+
+
+def check_nvme_save(kernel, matrix, data=None):
+    """Exits unless the image is the one that saves the NVMe report to a stick:
+    the NVMe driver of the read-only build and no gate, the writer of a USB
+    stick, and no test's writer, sender or stop."""
+    image = contents(kernel) if data is None else data
+    check_read_only(kernel, image)
+    if b"nacre-gate: serial=" in image:
+        sys.exit(f"{kernel}: it holds a drive's window; not a stick for the owner's disk")
+    check_usb_save(kernel, matrix, image)
+    if NVME_SAVE_MARK not in image:
+        sys.exit(f"{kernel}: it is not the kernel that saves the NVMe report")
+
+
 def main():
     arguments = sys.argv[1:]
+    if arguments[:1] == ["--compare"]:
+        if len(arguments) != 3:
+            sys.exit(__doc__)
+        compare_files(*arguments[1:])
     nvme = arguments[:1] == ["--nvme-report"]
     report = arguments[:1] == ["--hardware-report"]
     usb = arguments[:1] == ["--usb-report"]
     save = arguments[:1] == ["--usb-save"]
+    nvme_save = arguments[:1] == ["--nvme-save"]
     write = arguments[:1] in (["--nvme-write"], ["--nvme-zero"], ["--nvme-bench"])
     zero = arguments[:1] == ["--nvme-zero"]
     bench = arguments[:1] == ["--nvme-bench"]
     full = arguments[:1] == ["--full"]
     full_write = arguments[:1] == ["--full-write"]
     window = None
-    if report or nvme or usb or save or write or full or full_write:
+    if report or nvme or usb or save or nvme_save or write or full or full_write:
         del arguments[0]
     nvme_off = full and arguments[:1] == ["--nvme-off"]
     if nvme_off:
@@ -611,7 +805,7 @@ def main():
     revision = git("rev-parse", "--verify", arguments[0] + "^{commit}")
     short = revision[:7]
     # The report is not added to a revision that lacks it.
-    overlay = [] if report or nvme or usb or save or write or full or full_write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
+    overlay = [] if report or nvme or usb or save or nvme_save or write or full or full_write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
                                     "^" + revision).split()
 
     try:
@@ -623,22 +817,23 @@ def main():
                                  env=git_environment(os.environ))
         if applied.returncode:
             sys.exit(f"the measuring code does not apply to {short}: resolve it in {source}")
-    what = "reporting with" if report or nvme or usb or save else "writing with" if write else \
+    what = "reporting with" if report or nvme or usb or save or nvme_save else "writing with" if write else \
         "building `full` of" if full else "building the `full` that writes the drive, of" if full_write else "measuring"
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
     kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else \
-        "usbreport" if usb else "usbsave" if save else "full" if full else "fullwrite" if full_write else "hwreport"
-    build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or write or full or full_write) else "build-hwreport" if report else "build")
+        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "full" if full else "fullwrite" if full_write else "hwreport"
+    build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or nvme_save or write or full or full_write) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("usb-report", "NACRE_USB_REPORT_REV") if usb else \
         ("usb-save", "NACRE_USB_SAVE_REV") if save else \
+        ("nvme-save", "NACRE_NVME_SAVE_REV") if nvme_save else \
         ("hw-report", "NACRE_REPORT_REV") if report else ("full", "NACRE_FULL_REV") if full else ("full-nvme-write", "NACRE_FULL_REV") if full_write else ("bench", "NACRE_BENCH_REV")
     environment = {k: v for k, v in os.environ.items() if not compiles(k)}
     environment[variable] = short
     # Options in the shell are not this stick's.
     environment.pop("NACRE_BOOT_OPTIONS", None)
-    if nvme:
+    if nvme or nvme_save:
         feature = ",".join(read_only_features([feature]))
         environment = read_only_environment(environment, keep=(variable,))
     if full:
@@ -647,7 +842,7 @@ def main():
             environment["NACRE_BOOT_OPTIONS"] = NVME_OFF_OPTIONS
     if full_write:
         environment = dict(full_write_environment(os.environ, window), NACRE_FULL_REV=short)
-    if usb or save:
+    if usb or save or nvme_save:
         # A test's build, which takes the report not to fit.
         environment.pop("NACRE_TEST_USB_REPORT_SHORT", None)
         environment.pop("NACRE_TEST_USB_STOP", None)
@@ -690,17 +885,19 @@ def main():
         check_usb_read_only(kernel, matrix, data)
     if save:
         check_usb_save(kernel, matrix, data)
+    if nvme_save:
+        check_nvme_save(kernel, matrix, data)
     if nvme_off:
         kind = "full-nvmeoff"
-    folder = f"{kind}-{short}" if report or nvme or usb or save or write or full or full_write else short
+    folder = f"{kind}-{short}" if report or nvme or usb or save or nvme_save or write or full or full_write else short
     boot = os.path.join(OUT, folder, "EFI", "BOOT")
     os.makedirs(boot, exist_ok=True)
-    image = os.path.join(OUT, f"nacre-{kind if report or nvme or usb or save or write or full or full_write else 'bench'}-{short}.img")
+    image = os.path.join(OUT, f"nacre-{kind if report or nvme or usb or save or nvme_save or write or full or full_write else 'bench'}-{short}.img")
     # First: it refuses a kernel that must not be on this stick, and then none
     # is left to copy to one.
     # `may_write` only for the one kernel `check_usb_save` has passed, and
     # `may_nvme` only for one `check_write_image` has.
-    matrix.make_stick(kernel, image, may_write=save, may_nvme=write or full_write, data=data)
+    matrix.make_stick(kernel, image, may_write=save or nvme_save, may_nvme=write or full_write, data=data)
     with open(os.path.join(boot, "BOOTX64.EFI"), "wb") as f:
         f.write(data)
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
@@ -719,6 +916,8 @@ def main():
         print(USB_INSTRUCTIONS)
     if save:
         print(USB_SAVE_INSTRUCTIONS)
+    if nvme_save:
+        print(NVME_SAVE_INSTRUCTIONS)
 
 
 if __name__ == "__main__":

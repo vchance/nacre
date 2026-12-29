@@ -360,7 +360,7 @@ pub fn finish() {
                 if USB {
                     show(text, format_args!("NOT SAVED ({why}): the report is only on this screen; the pages repeat. Hold the power button to stop."), &mut spin);
                 } else {
-                    show(text, format_args!("NOT SAVED: photograph every page; they repeat. Hold the power button to stop."), &mut spin);
+                    show(text, format_args!("NOT SAVED ({why}): photograph every page; they repeat. Hold the power button to stop."), &mut spin);
                 }
             }
         }
