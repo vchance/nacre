@@ -56,10 +56,13 @@ Without a network card the shell starts without a network and says so when asked
 - **An answer that can be read in two ways is refused**: two lengths that differ, a
   length that is not digits, a continued header line, anything before the status
   line. So is one in a transfer or content encoding, which was not asked for.
-- **Only status 200 is saved.** A redirect is reported and not followed: the new
-  place would be the server's choice.
+- **Only status 200 is saved.** Over `http://` a redirect is reported and not followed: the new
+  place would be the choice of whoever sat on the way. Over `https://` it is followed to `https`
+  only, at most 5 times, never from a public address into the local network, each hop checked as the first (`docs/design-tls.md`, "Redirects as built").
+- **A path is at most 2 048 bytes**; a typed line is at most 256, so a longer address comes only
+  from a redirect.
 - **Limits**: 32 KiB before the content, 16 MiB of content, 15 s to connect, 20 s
-  of silence, 10 minutes in all.
+  of silence, 10 minutes in all (redirects included).
 - **A file is replaced whole or not at all.** The content goes to
   `.incoming-<name>` beside it, in transactions of 512 KiB (the service takes 2 MiB
   at most). The last one, which is durable, removes the old file and renames the
@@ -69,8 +72,9 @@ Without a network card the shell starts without a network and says so when asked
   gives no length, a connection closed early looks like the end, as HTTP/1.0 has
   it.
 - **The server cannot drive the terminal**: nothing it sends is printed but the
-  number of its status and, for a redirect, an `https` address or a path of visible
-  ASCII, at most 200 bytes.
+  number of its status and, for a redirect over `http://`, an `https` address or a path of visible
+  ASCII, at most 200 bytes; over `https://`, the host name of each hop, which has been checked to be
+  one.
 
 ## 4. Tests
 

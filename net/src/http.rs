@@ -5,15 +5,24 @@
 
 use crate::Ipv4Addr;
 
-/// The longest path of a URL.
-pub const MAX_PATH: usize = 256;
+/// The longest path of a URL, its query included. A signed download address is 500 to 1 000 bytes, one with a
+/// session's token in it (AWS's) up to about 2 000; 2 048 is also what the oldest common clients and servers take.
+pub const MAX_PATH: usize = 2048;
+/// The longest `Location` of a redirect that is followed (`docs/design-shell-net.md`).
+pub const MAX_LOCATION: usize = 2048;
+/// Room for an address in the form [`canonical`] writes.
+pub const MAX_URL: usize = "https://".len() + crate::proto::MAX_NAME + ":65535".len() + MAX_PATH;
+/// The most redirects one fetch follows.
+pub const MAX_HOPS: usize = 5;
 /// Room for any request [`request`] makes.
 pub const MAX_REQUEST: usize = MAX_PATH + crate::proto::MAX_NAME + 128;
 /// The most bytes of an answer before its content.
 pub const MAX_HEAD: usize = 32 << 10;
-/// Bytes of a line that are kept. A longer one is an error only if it is one
-/// that is looked at.
+/// Bytes of a line that are looked at. A longer one is an error only if it is one
+/// that is looked at. A `Location` may be longer than this: see [`KEPT`].
 const LINE: usize = 256;
+/// Bytes of a line that are kept: a `Location` of [`MAX_LOCATION`], its name and blanks.
+const KEPT: usize = MAX_LOCATION + 64;
 
 /// `http://host[:port][/path]`, or `https://` (port 443 unless it says).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +155,7 @@ pub enum HttpError {
 
 /// An answer as it comes in.
 pub struct Response {
-    line: [u8; LINE],
+    line: [u8; KEPT],
     /// The length of the line so far, which may be more than is kept.
     line_len: usize,
     head: usize,
@@ -155,9 +164,25 @@ pub struct Response {
     in_content: bool,
     got: u64,
     failed: Option<HttpError>,
-    /// The value of a `Location` header that came whole, for a redirect to be told where it points.
-    location: [u8; LINE],
+    /// The value of a `Location` header that came whole, for a redirect to say where it points.
+    location: [u8; MAX_LOCATION],
     location_len: usize,
+    /// How many `Location` headers there were (no more than 2 are counted), and whether the first was too long to keep.
+    locations: u8,
+    location_long: bool,
+}
+
+/// What the head of an answer said of where it has moved to. The bytes are the server's: not for the terminal, and
+/// not an address until [`Chain::follow`] (or [`redirect`], to tell it) has looked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Location<'a> {
+    /// No `Location`, or an empty one.
+    Nowhere,
+    At(&'a [u8]),
+    /// More than [`MAX_LOCATION`] bytes.
+    TooLong,
+    /// Two `Location` headers: it can be read two ways.
+    Twice,
 }
 
 impl Default for Response {
@@ -168,7 +193,20 @@ impl Default for Response {
 
 impl Response {
     pub const fn new() -> Self {
-        Self { line: [0; LINE], line_len: 0, head: 0, status: None, length: None, in_content: false, got: 0, failed: None, location: [0; LINE], location_len: 0 }
+        Self {
+            line: [0; KEPT],
+            line_len: 0,
+            head: 0,
+            status: None,
+            length: None,
+            in_content: false,
+            got: 0,
+            failed: None,
+            location: [0; MAX_LOCATION],
+            location_len: 0,
+            locations: 0,
+            location_long: false,
+        }
     }
 
     /// Takes what came next: the part of it that is content. Once it has
@@ -209,8 +247,9 @@ impl Response {
 
     fn end_line(&mut self) -> Result<(), HttpError> {
         let whole = self.line_len <= LINE;
-        let line = self.line.get(..self.line_len.min(LINE)).unwrap_or(&[]);
-        let line = if whole { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
+        let kept = self.line_len <= KEPT;
+        let line = self.line.get(..self.line_len.min(KEPT)).unwrap_or(&[]);
+        let line = if kept { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
         let Some(status) = self.status else {
             self.status = Some(status_of(line).ok_or(HttpError::Malformed)?);
             return Ok(());
@@ -224,18 +263,21 @@ impl Response {
         }
         // A line that begins with a blank goes on from the one before in old
         // HTTP and not in new.
-        let colon = line.iter().position(|&b| b == b':').ok_or(HttpError::Malformed)?;
+        let colon = line.iter().take(LINE).position(|&b| b == b':').ok_or(HttpError::Malformed)?;
         let (name, value) = line.split_at(colon);
         if name.is_empty() || !name.iter().all(|&b| b.is_ascii_graphic()) {
             return Err(HttpError::Malformed);
         }
         let value = value.get(1..).unwrap_or(&[]).trim_ascii();
         let is = |what: &str| name.eq_ignore_ascii_case(what.as_bytes());
-        if is("location") && whole {
-            let kept = value.get(..LINE).unwrap_or(value);
-            if let Some(to) = self.location.get_mut(..kept.len()) {
-                to.copy_from_slice(kept);
-                self.location_len = kept.len();
+        if is("location") {
+            self.locations = self.locations.saturating_add(1).min(2);
+            match self.location.get_mut(..value.len()).filter(|_| kept && self.locations == 1) {
+                Some(to) => {
+                    to.copy_from_slice(value);
+                    self.location_len = value.len();
+                }
+                None => self.location_long |= self.locations == 1,
             }
         }
         if is("content-length") {
@@ -245,8 +287,11 @@ impl Response {
             }
             self.length = Some(length);
         } else if (is("transfer-encoding") || is("content-encoding")) && !(whole && value.eq_ignore_ascii_case(b"identity")) {
-            // An error page may be compressed: its status says more.
-            return Err(if status == 200 { HttpError::Encoded } else { HttpError::Status(status) });
+            // An error page may be compressed: its status says more. A redirect's content is not read at all, and
+            // where it points may come after this line.
+            if !is_redirect(status) {
+                return Err(if status == 200 { HttpError::Encoded } else { HttpError::Status(status) });
+            }
         }
         Ok(())
     }
@@ -256,10 +301,15 @@ impl Response {
         self.in_content && self.length == Some(self.got)
     }
 
-    /// Where a redirect says it points, if the header came whole. It is what the server wrote: not for the
-    /// terminal until [`printable`] has said so.
-    pub fn location(&self) -> &[u8] {
-        self.location.get(..self.location_len).unwrap_or(&[])
+    /// Where a redirect says it points.
+    pub fn location(&self) -> Location<'_> {
+        match self.locations {
+            0 => Location::Nowhere,
+            1 if self.location_long => Location::TooLong,
+            1 if self.location_len == 0 => Location::Nowhere,
+            1 => Location::At(self.location.get(..self.location_len).unwrap_or(&[])),
+            _ => Location::Twice,
+        }
     }
 
     /// How long the content says it is, once the head has come.
@@ -295,8 +345,13 @@ fn number(digits: &[u8]) -> Option<u64> {
     core::str::from_utf8(digits).ok()?.parse().ok()
 }
 
-/// Where a redirect points, as far as it is for the user to be told. A redirect is reported and never followed,
-/// and this is all of it that is said.
+/// Whether a status says that what was asked for is somewhere else, and where is in `Location`.
+pub fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Where a redirect points, as far as it is for the user to be told. This is for a fetch that follows nothing
+/// (one that began with `http://`), and all that it says of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Redirect<'a> {
     /// An `https` address.
@@ -326,5 +381,247 @@ pub fn redirect(target: &[u8]) -> Redirect<'_> {
         Redirect::Path(text)
     } else {
         Redirect::Unshown
+    }
+}
+
+/// Writes `url` in one form, for two addresses of one thing to be the same bytes: the scheme and the host in lower case,
+/// the port only when it is not the scheme's own, and a path of at least `/`. How long it is; `None` if it does not fit,
+/// which [`MAX_URL`] does.
+pub fn canonical(url: &Url<'_>, out: &mut [u8]) -> Option<usize> {
+    let mut len = 0usize;
+    let mut put = |bytes: &[u8], lower: bool| {
+        let to = out.get_mut(len..len.checked_add(bytes.len())?)?;
+        to.copy_from_slice(bytes);
+        if lower {
+            to.make_ascii_lowercase();
+        }
+        len += bytes.len();
+        Some(())
+    };
+    put(if url.secure { b"https://" } else { b"http://" }, false)?;
+    put(url.host.as_bytes(), true)?;
+    if url.port != if url.secure { 443 } else { 80 } {
+        let mut digits = [0; 6];
+        let mut at = digits.len();
+        let mut port = url.port;
+        while port != 0 {
+            at -= 1;
+            *digits.get_mut(at)? = b'0' + (port % 10) as u8;
+            port /= 10;
+        }
+        at -= 1;
+        *digits.get_mut(at)? = b':';
+        put(digits.get(at..)?, false)?;
+    }
+    // A redirect may give a query with no path (`https://host?q`); the path of it is `/`.
+    if url.path.is_empty() || url.path.starts_with('?') {
+        put(b"/", false)?;
+    }
+    put(url.path.as_bytes(), false)?;
+    Some(len)
+}
+
+/// Why a redirect of an `https` fetch is not followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// The one time limit of the whole chain has passed.
+    TooLate,
+    Nowhere,
+    TooLong,
+    Twice,
+    /// Bytes that are not visible ASCII.
+    Bytes,
+    /// To `http`.
+    Plain,
+    /// Another scheme.
+    Scheme,
+    /// `user@host` or `user:password@host`.
+    UserInfo,
+    /// A form that is relative to the path that was asked: `page`, `../page`, `?query`.
+    Relative,
+    /// Not an address this takes (the host, the port).
+    Address,
+    /// An address that was asked before.
+    Loop,
+    /// More than [`MAX_HOPS`] redirects.
+    TooMany,
+    /// To an address that is not public, after one that is ([`Chain::admit`]).
+    Local,
+}
+
+impl core::fmt::Display for Stop {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Stop::TooLong => return write!(f, "the address it points to is over {MAX_LOCATION} bytes"),
+            Stop::TooMany => return write!(f, "more than {MAX_HOPS} redirects"),
+            Stop::TooLate => "the redirects took too long",
+            Stop::Nowhere => "it has moved, and does not say where",
+            Stop::Twice => "it points two ways",
+            Stop::Bytes => "the address it points to has bytes that an address cannot have",
+            Stop::Plain => "it points to an address without https, which is not followed",
+            Stop::Scheme => "it points to an address that is not https, which is not followed",
+            Stop::UserInfo => "it points to an address with a user name in it, which is not followed",
+            Stop::Relative => "it points to an address relative to the one asked, which is not followed",
+            Stop::Address => "it points to an address that is not understood",
+            Stop::Loop => "the redirects go round in a circle",
+            Stop::Local => "the site points into the local network; type that address yourself to fetch it",
+        })
+    }
+}
+
+/// The blocks that are not of the open internet's unicast addresses (the IANA special-purpose registry, multicast and
+/// what is reserved): a network's address and the bits of it that count.
+const NOT_PUBLIC: [([u8; 4], u8); 13] = [
+    ([0, 0, 0, 0], 8),
+    ([10, 0, 0, 0], 8),
+    ([100, 64, 0, 0], 10),
+    ([127, 0, 0, 0], 8),
+    ([169, 254, 0, 0], 16),
+    ([172, 16, 0, 0], 12),
+    ([192, 0, 0, 0], 24),
+    ([192, 0, 2, 0], 24),
+    ([192, 168, 0, 0], 16),
+    ([198, 18, 0, 0], 15),
+    ([198, 51, 100, 0], 24),
+    ([203, 0, 113, 0], 24),
+    // 224.0.0.0/4, multicast, and 240.0.0.0/4, reserved, the broadcast address among it.
+    ([224, 0, 0, 0], 3),
+];
+
+/// Whether `address` is a public one: a global unicast address that is not in this machine's own subnet, given as the
+/// lease's address and prefix (a local network may use public addresses). A prefix of 0 names no subnet.
+pub fn is_public(address: Ipv4Addr, subnet: (Ipv4Addr, u8)) -> bool {
+    let number = u32::from_be_bytes(address.0);
+    let within = |base: [u8; 4], prefix: u8| prefix != 0 && (number ^ u32::from_be_bytes(base)) >> (32 - u32::from(prefix.min(32))) == 0;
+    !NOT_PUBLIC.iter().any(|&(base, prefix)| within(base, prefix)) && !within(subnet.0.0, subnet.1)
+}
+
+/// An address that a [`Chain`] let be connected to: there is no other way to make one, so a connection that wants one
+/// cannot miss the check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Admitted(Ipv4Addr);
+
+impl Admitted {
+    pub fn address(self) -> Ipv4Addr {
+        self.0
+    }
+}
+
+/// The redirects of one `https` fetch: how many there have been, where they have been, until when, and whether it has
+/// been to the open internet.
+pub struct Chain {
+    /// A number for each address asked: two that are the same address have the same number. Two that are not could by
+    /// chance (or by a server's work), and then the second is refused as a circle, which saves nothing.
+    seen: [u64; MAX_HOPS + 1],
+    asked: usize,
+    until: u64,
+    /// A public address was admitted.
+    public: bool,
+}
+
+/// FNV-1a.
+fn number_of(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+impl Chain {
+    /// The chain that begins at `first`, which ends (on whatever clock) at `until`.
+    pub fn new(first: &Url<'_>, until: u64) -> Chain {
+        let mut text = [0; MAX_URL];
+        let len = canonical(first, &mut text).unwrap_or(0);
+        let mut seen = [0; MAX_HOPS + 1];
+        seen[0] = number_of(text.get(..len).unwrap_or(&[]));
+        Chain { seen, asked: 1, until, public: false }
+    }
+
+    /// Whether `address`, which a host of the chain resolved to (the first one's too), may be connected to: once one of
+    /// them was public ([`is_public`]), no later one that is not. A site out there cannot send this machine into its
+    /// own network; a chain that stays inside it goes where it says.
+    pub fn admit(&mut self, address: Ipv4Addr, subnet: (Ipv4Addr, u8)) -> Result<Admitted, Stop> {
+        let public = is_public(address, subnet);
+        if self.public && !public {
+            return Err(Stop::Local);
+        }
+        self.public |= public;
+        Ok(Admitted(address))
+    }
+
+    /// The address to ask after `from` answered with `location`, written to `out` in the form of [`canonical`]: how
+    /// long it is, and [`parse_url`] takes it. Only ever an `https` address. A fragment is dropped.
+    ///
+    /// Taken: `https://...`, `//host/path` (which is `https`, as `from` is) and `/path` (at `from`'s host and port).
+    pub fn follow(&mut self, from: &Url<'_>, location: Location<'_>, now: u64, out: &mut [u8; MAX_URL]) -> Result<usize, Stop> {
+        if now >= self.until {
+            return Err(Stop::TooLate);
+        }
+        let target = match location {
+            Location::Nowhere => return Err(Stop::Nowhere),
+            Location::TooLong => return Err(Stop::TooLong),
+            Location::Twice => return Err(Stop::Twice),
+            Location::At(target) => target,
+        };
+        if target.len() > MAX_LOCATION {
+            return Err(Stop::TooLong);
+        }
+        if !target.iter().all(u8::is_ascii_graphic) {
+            return Err(Stop::Bytes);
+        }
+        let text = core::str::from_utf8(target).map_err(|_| Stop::Bytes)?;
+        let text = text.split('#').next().unwrap_or("");
+        if text.is_empty() {
+            return Err(Stop::Nowhere);
+        }
+        // The host and port, and what follows them; `None` for a path at the same server.
+        let elsewhere = match text.find([':', '/', '?']) {
+            Some(at) if text.as_bytes().get(at) == Some(&b':') => {
+                let (scheme, rest) = text.split_at(at);
+                if scheme.eq_ignore_ascii_case("http") {
+                    return Err(Stop::Plain);
+                }
+                if !scheme.eq_ignore_ascii_case("https") {
+                    return Err(Stop::Scheme);
+                }
+                Some(rest.strip_prefix("://").ok_or(Stop::Address)?)
+            }
+            _ => match text.strip_prefix("//") {
+                Some(rest) => Some(rest),
+                None if text.starts_with('/') => None,
+                None => return Err(Stop::Relative),
+            },
+        };
+        let url = match elsewhere {
+            None => Url { path: text, ..*from },
+            Some(rest) => {
+                let end = rest.find(['/', '?']).unwrap_or(rest.len());
+                let (authority, path) = rest.split_at(end);
+                if authority.contains('@') {
+                    return Err(Stop::UserInfo);
+                }
+                let (host, port) = match authority.split_once(':') {
+                    None => (authority, 443),
+                    Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                        (host, port.parse().ok().filter(|&p| p != 0).ok_or(Stop::Address)?)
+                    }
+                    Some(_) => return Err(Stop::Address),
+                };
+                if host.is_empty() || host.len() > crate::proto::MAX_NAME + 1 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) {
+                    return Err(Stop::Address);
+                }
+                let host = if address(host).is_some() { host } else { name(host).filter(|h| h.len() <= crate::proto::MAX_NAME).ok_or(Stop::Address)? };
+                Url { host, port, path, secure: true }
+            }
+        };
+        // The path is no longer than the `Location` it came from, so a request with it fits.
+        const _: () = assert!(MAX_LOCATION <= MAX_PATH);
+        // `from` is `https`: nothing else is followed from here, whatever the caller handed in.
+        let url = Url { secure: true, ..url };
+        let len = canonical(&url, out).ok_or(Stop::TooLong)?;
+        let number = number_of(out.get(..len).unwrap_or(&[]));
+        if self.seen.iter().take(self.asked).any(|&n| n == number) {
+            return Err(Stop::Loop);
+        }
+        *self.seen.get_mut(self.asked).ok_or(Stop::TooMany)? = number;
+        self.asked += 1;
+        Ok(len)
     }
 }

@@ -31,8 +31,9 @@ pub const DATA_AT: usize = PAGE;
 pub const DATA_MOST: usize = (POOL_PAGES - 1) * PAGE;
 /// The longest host name (the network service's).
 pub const NAME_MOST: usize = 253;
-/// The longest request the job carries.
-pub const REQUEST_MOST: usize = 1024;
+/// The longest request the job carries: a path of 2 048 bytes and a host name of 253 fit (`nacre_net::http::MAX_REQUEST`,
+/// which the shell checks against this). The job is one page of the pool.
+pub const REQUEST_MOST: usize = 2560;
 
 /// The slots `tls` is started with. Slot 0 is the console `run tls` lends and the program does not use
 /// in a fetch; `abi::BUDGET_SLOT` is its budget.
@@ -77,6 +78,7 @@ pub struct Job<'a> {
 const MAGIC: u32 = 0x544c_5331; // "TLS1"
 const NAME_AT: usize = 32;
 const REQUEST_AT: usize = NAME_AT + NAME_MOST + 3;
+const _: () = assert!(REQUEST_AT + REQUEST_MOST <= PAGE);
 
 impl Job<'_> {
     /// Writes the job into `page` (a page of the pool). `false` if it does not fit.

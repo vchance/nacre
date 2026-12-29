@@ -2511,12 +2511,13 @@ def build_tls_host():
 class TlsServer:
     """A test server of the host (docs/design-tls.md 9) for one scenario: `kind` of certificate, `mode` of answer. `port` is its port."""
 
-    def __init__(self, folder, kind, mode="normal", body=1000, accept=1, suite=None):
+    def __init__(self, folder, kind, mode="normal", body=1000, accept=1, suite=None, location=None):
         os.makedirs(folder, exist_ok=True)
         subprocess.run([TLS_PKI, "issue", TLS_ROOT_KEY, folder, kind], check=True)
         self.process = subprocess.Popen(
             [TLS_SERVER, "--chain", os.path.join(folder, "chain.bin"), "--key", os.path.join(folder, "key.der"), "--mode", mode,
-             "--body", str(body), "--accept", str(accept)] + (["--suite", suite] if suite else []),
+             "--body", str(body), "--accept", str(accept)] + (["--suite", suite] if suite else [])
+            + (["--location", location] if location else []),
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         said = self.process.stdout.readline().split()
         if said[:1] != ["port"]:
@@ -2546,10 +2547,10 @@ def tls_machine(variant):
     command += ["-rtc", f"base={TLS_TOO_EARLY if variant == 'noclock' else TLS_CLOCK}"]
     names = {"tls": "x86-full-shell-tls", "noseed": "x86-full-shell-tls-noseed", "noclock": "x86-full-shell-tls-noclock",
              "crash": "x86-full-tls-crash", "hostile": "x86-full-shell-tls-hostile", "speed": "x86-full-shell-tls-speed",
-             "history": "x86-full-shell-tls-history"}
+             "history": "x86-full-shell-tls-history", "redirect": "x86-full-shell-tls-redirect"}
     notes = {
         "tls": "`fetch https://` against a TLS server on the host: files of several sizes arrive whole; an expired, a not yet valid, "
-               "a wrong-name and an unknown-authority certificate, a cut answer, a redirect, no status line, an empty answer are refused, "
+               "a wrong-name and an unknown-authority certificate, a cut answer, no status line, an empty answer are refused, "
                "each leaving the file as it was; `run tls` checks the known answers",
         "noseed": "no CPU model: no seed, so the network service does not start (and with it no `https`); `run tls` still checks the known answers",
         "noclock": "a clock before the list of authorities: `https` is refused and says to set it",
@@ -2560,6 +2561,8 @@ def tls_machine(variant):
         "history": "files with history; `date set` forty years ahead, a wait of more than two retention passes, the date put back: the history is "
                    "as it was (commits counted on the host with `nacre-fs`), and again after a restart. The disk's file service holds no clock today, so this checks the whole path "
                    "and not the mapping of a clock to confirmation (that is `a_clock_set_by_hand_years_ahead_drops_nothing`, docs/filesystem-service.md 5)",
+        "redirect": "redirects of `https`: one, five and a sixth, a circle, to `http`, to a certificate for another name, to broken servers, addresses of 900 and "
+                    "2 048 bytes and one over that, hostile bytes, Ctrl-C in the second hop (handshake and body); each failure leaves the file as it was",
         "crash": "`tls` faults in the middle of an answer fetched over a file: the shell says the helper ended and nothing was saved, the file stays as it was (checked on the host), `crashed` is not listed, the next fetch works",
     }
     return dict(machine, name=names[variant], command=command, runner=run_tls_history if variant == "history" else run_tls, kernel="fulltls",
@@ -2678,8 +2681,8 @@ def run_tls(machine, name, log, timeout):
     servers, webs, problems = [], [], []
     folder = os.path.join(OUT, name + "-pki")
 
-    def serve(kind, mode="normal", body=1000, accept=1, suite=None):
-        servers.append(TlsServer(os.path.join(folder, f"{len(servers)}-{kind}-{mode}"), kind, mode, body, accept, suite))
+    def serve(kind, mode="normal", body=1000, accept=1, suite=None, location=None):
+        servers.append(TlsServer(os.path.join(folder, f"{len(servers)}-{kind}-{mode}"), kind, mode, body, accept, suite, location))
         return f"https://10.0.2.2:{servers[-1].port}"
 
     def files_ready():
@@ -2695,7 +2698,7 @@ def run_tls(machine, name, log, timeout):
             good, small, small2 = serve("good", body=big), serve("good", "normal", 1000), serve("good", "normal", 1000)
             expired, early = serve("expired"), serve("notyet")
             wrong, stranger = serve("name"), serve("stranger")
-            cut, moved = serve("good", "truncate", 30000), serve("good", "redirect")
+            cut = serve("good", "truncate", 30000)
             nothing, nostatus = serve("good", "empty"), serve("good", "nostatus")
             says = "https://10.0.2.2:{}"
             script = start + wait_address + [
@@ -2708,7 +2711,6 @@ def run_tls(machine, name, log, timeout):
                 (wrong, "the certificate is for another name"),
                 (stranger, "no known authority signed the certificate"),
                 (cut, "the connection ended with no close_notify: the answer may be cut"),
-                (moved, "the server answered with status 302; it points to https://10.0.2.2/elsewhere, which is not followed"),
                 (nothing, "the connection ended before all of it came"),
                 (nostatus, "the server's answer makes no sense"),
             ):
@@ -2788,6 +2790,59 @@ def run_tls(machine, name, log, timeout):
                 stamp("chacha0"), ([], f"fetch {chacha}/b speed\r"), ([f"fetched {size} bytes", "> "], None), stamp("chacha1"),
                 ([], "run tls\r"), ([known, "all as published", "> "], None),
             ]
+        elif variant == "redirect":
+            def to(location, accept=1):
+                return serve("good", "to", accept=accept, location=location)
+
+            # An address of `n` bytes, at a server that gives its file only to exactly the path in it.
+            def signed_address(n):
+                # The port is in the address and the address's length in the path: made again until the two agree.
+                length = n - len("https://10.0.2.2:65535")
+                for _ in range(3):
+                    path = ("/signed?k=" + "Sig" * 800)[:length]
+                    server = serve("good", "expect", body=1000, location=path)
+                    if len(server + path) == n:
+                        return server + path
+                    servers.pop().close()
+                    length = n - len(server)
+                raise SystemExit("no address of that length")
+
+            good = serve("good", body=big)
+            one = to(serve("good", "normal", 1000) + "/x")
+            hops = serve("good", "hops", 3000, accept=13)
+            long900, long2048 = to(signed_address(900)), to(signed_address(2048))
+            refused = (
+                (hops + "/h/6", "fetch: status 302: more than 5 redirects"),
+                (hops + "/again", "fetch: status 302: the redirects go round in a circle"),
+                (to("http://10.0.2.2/plain") + "/x", "fetch: status 302: it points to an address without https, which is not followed"),
+                (to(serve("name") + "/x") + "/x", "refused: the certificate is for another name"),
+                (to(serve("good", "truncate", 30000) + "/LongSecret") + "/x", "the connection ended with no close_notify: the answer may be cut"),
+                (to(serve("good", "nostatus") + "/x") + "/x", "the server's answer makes no sense"),
+                (to("https://10.0.2.2:1/LongSecret") + "/x", "fetch: https://10.0.2.2:1 refused: the server refused the connection"),
+                (to(serve("good", "expect", location="/other") + "/x") + "/x", "the server answered with status 404"),
+                (to("https://10.0.2.2/" + "a" * 2100) + "/x", "fetch: status 302: the address it points to is over 2048 bytes"),
+                (to("https://10.0.2.2:1/\x1b[2J") + "/x", "fetch: status 302: the address it points to has bytes that an address cannot have"),
+                (to("https://me:secret@10.0.2.2:1/") + "/x", "fetch: status 302: it points to an address with a user name in it, which is not followed"),
+                (to("elsewhere") + "/x", "fetch: status 302: it points to an address relative to the one asked, which is not followed"),
+            )
+            hang, trickle = serve("good", "hang"), serve("good", "trickle")
+            hang_server, trickle_server = servers[-2], servers[-1]
+            to_hang, to_trickle = to(hang + "/x"), to(trickle + "/x")
+            last = serve("good", "normal", 1000)
+            script = start + wait_address + [
+                ([], f"fetch {good}/big big\r"), (["fetched 1500001 bytes", "> "], f"fetch {one}/first small\r"),
+                (["fetch: status 302, on to 10.0.2.2:", "fetched 1000 bytes", "> "], f"fetch {hops}/h/5 five\r"),
+                (["status 301, on to", "status 308, on to", "status 307, on to", "status 303, on to", "status 302, on to", "fetched 3000 bytes", "> "], f"fetch {long900}/x nine\r"),
+                (["fetched 1000 bytes", "> "], f"fetch {long2048}/x most\r"), (["fetched 1000 bytes", "> "], None),
+            ]
+            for url, wanted in refused:
+                script += [([], f"fetch {url} big\r"), ([wanted, "> "], None)]
+            script += [
+                ([], f"fetch {to_hang}/x big\r"), (["on to 10.0.2.2:"], ("wait", hang_server.seen("accepted"))), ([], "\x03"),
+                (["interrupted", "> "], f"fetch {to_trickle}/x big\r"), (["on to 10.0.2.2:"], ("wait", trickle_server.seen("first-body"))), ([], "\x03"),
+                (["interrupted", "> "], f"fetch {last}/x after\r"), (["fetched 1000 bytes", "> "], "files\r"),
+                (["  after  1000 bytes", "  big  1500001 bytes", "  five  3000 bytes", "  most  1000 bytes", "  nine  1000 bytes", "  small  1000 bytes", "> "], None),
+            ]
         elif variant == "noseed":
             script = start + [([], "fetch https://10.0.2.2:1/ x\r"), (["the network is gone", "> "], "run tls\r"),
                               ([known, "all as published", "> "], None)]
@@ -2833,7 +2888,7 @@ def run_tls(machine, name, log, timeout):
             problems.append(f"tls used {used} of {total} bytes of its stack: more than three quarters")
     if variant == "tls" and text.count("the list of authorities in this image is from") != 1:
         problems.append("the line about an old list of authorities was not printed exactly once")
-    if variant in ("tls", "crash", "hostile") and ".incoming-" in text:
+    if variant in ("tls", "crash", "hostile", "redirect") and ".incoming-" in text:
         problems.append("a file of an answer on its way (.incoming-) is listed after the fetches were over")
     if variant == "tls":
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "big", tls_pattern(big))]
@@ -2852,6 +2907,13 @@ def run_tls(machine, name, log, timeout):
         heaps = [int(h) for h in re.findall(r"heap mapped (\d+) bytes", text)]
         if heaps and max(heaps) > 512 * 1024:
             problems.append(f"`tls` mapped {max(heaps)} bytes of heap in a boot of hostile servers")
+    elif variant == "redirect":
+        for path, wanted in (("big", tls_pattern(big)), ("small", tls_pattern(1000)), ("five", tls_pattern(3000)), ("nine", tls_pattern(1000)),
+                             ("most", tls_pattern(1000)), ("after", tls_pattern(1000))):
+            problems += [f"on the host: {p[:200]}" for p in host_reads(disk, path, wanted)]
+        # Where a redirect points is the server's: its host is said, and nothing else of it.
+        problems += [f"'{secret}' of a redirect's address is on the terminal" for secret in ("Sig", "LongSecret", "secret", "\x1b[2J", "elsewhere")
+                     if secret in text.partition("nacre shell; type help")[2]]
     elif variant == "speed":
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "speed", tls_pattern(size))]
         for key, what in (("http", "http://"), ("aes", "https, AES-128-GCM"), ("chacha", "https, ChaCha20-Poly1305")):
@@ -11144,6 +11206,7 @@ def full_machines():
         tls_machine("hostile"),
         tls_machine("speed"),
         tls_machine("history"),
+        tls_machine("redirect"),
         full_cards_machine(),
         full_usbnet_machine("", "no card: DHCP and fetches over the USB network adapter, compared on the host"),
         full_usbnet_machine("card", "usb-net= leaves a network card alone; without it the card is used and the adapter is not bound"),
@@ -11470,6 +11533,7 @@ def run_shell_net(machine, name, log, timeout):
         "/moved": b"HTTP/1.1 302 Found\r\nLocation: http://10.0.2.2/\r\n\r\n",
         "/along": b"HTTP/1.1 301 Moved\r\nLocation: /there/it-is\r\n\r\n",
         "/nowhere": b"HTTP/1.1 302 Found\r\nLocation: /\x1b[2J\r\n\r\n",
+        "/secure": b"HTTP/1.1 308 Moved\r\nLocation: https://10.0.2.2:1/there\r\n\r\n",
         "/noise": random_bytes(3000).replace(b"\n", b"") + b"\n",
         "/head": endless(b"X-More: of it\r\n" * 50), "/claims": ok + b"Content-Length: 99999999999\r\n\r\nx",
         "/endless": lambda: (p for p in [ok + b"\r\n", *[bytes(1 << 16)] * 300]), "/silent": silent,
@@ -11479,6 +11543,7 @@ def run_shell_net(machine, name, log, timeout):
         ("/nothere", "the server answered with status 404"), ("/moved", "the server answered with status 302; it points to an address without https, which is not followed"),
         ("/along", f"the server answered with status 301; it points to {at}/there/it-is, which is not followed: type it to fetch it"),
         ("/nowhere", "the server answered with status 302: it has moved, and redirects are not followed"),
+        ("/secure", "the server answered with status 308; it points to https://10.0.2.2:1/there, which is not followed: type it to fetch it"),
         ("/short", "the connection ended before all of it came"), ("/chunked", "the server sent it in a form that was not asked for"),
         ("/two", "the server's answer makes no sense"), ("/noise", "the server's answer makes no sense"),
         ("/head", "the server's answer does not come to the point"), ("/claims", "it is larger than 16 MiB"),

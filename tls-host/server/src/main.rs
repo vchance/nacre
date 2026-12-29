@@ -25,7 +25,10 @@
 //!
 //! Modes (what it does after the handshake, once it has read a request up to a blank line):
 //!   normal     `HTTP/1.1 200`, `body` bytes (default 1000) of a known pattern, close_notify
-//!   redirect   `HTTP/1.1 302` with a `Location` of an https address, no body; `empty`: nothing at all, a close_notify; `nostatus`: headers and a body with no status line
+//!   to         `HTTP/1.1 302` with the value of `--location` as its `Location`, no body; `empty`: nothing at all, a close_notify; `nostatus`: headers and a body with no status line
+//!   hops       by the path asked: `/h/N` is a redirect to `/h/N-1` (301, 302, 303, 307 or 308 by N, the odd ones with the whole address), `/h/0` is as
+//!              `normal`; `/again` is a redirect to itself
+//!   expect     as `normal` if the path asked is the value of `--location`, else `404`
 //!   truncate   half of the body, then the TCP connection is closed with no close_notify
 //!   endless    body forever
 //!   drip       the body, a byte per write
@@ -75,6 +78,7 @@ fn main() {
     let chain = read_chain(&arg(&args, "--chain").expect("--chain"));
     let key = std::fs::read(arg(&args, "--key").expect("--key")).expect("key file");
     let mode = arg(&args, "--mode").unwrap_or_else(|| "normal".into());
+    let location = arg(&args, "--location").unwrap_or_default();
     let body: usize = arg(&args, "--body").map(|s| s.parse().unwrap()).unwrap_or(1000);
     let accept: usize = arg(&args, "--accept").map(|s| s.parse().unwrap()).unwrap_or(1);
     let versions: &[&rustls::SupportedProtocolVersion] =
@@ -133,9 +137,9 @@ fn main() {
         let (tcp, _) = listener.accept().unwrap();
         // For a test that waits for the client to be there (the matrix's hostile boot): a line of its own on the standard output.
         announce("accepted");
-        let (config, mode, report) = (config.clone(), mode.clone(), arg(&args, "--report"));
+        let (config, mode, report, location) = (config.clone(), mode.clone(), arg(&args, "--report"), location.clone());
         threads.push(std::thread::spawn(move || {
-            let said = match serve(tcp, config, &mode, body) {
+            let said = match serve(tcp, config, &mode, body, &location) {
                 Ok(s) => s,
                 Err(e) => format!("error: {e}"),
             };
@@ -161,13 +165,14 @@ pub fn pattern(i: usize) -> u8 {
     b'a' + (i % 26) as u8
 }
 
-fn serve(mut tcp: TcpStream, config: Arc<rustls::ServerConfig>, mode: &str, body: usize) -> std::io::Result<String> {
+fn serve(mut tcp: TcpStream, config: Arc<rustls::ServerConfig>, mode: &str, body: usize, location: &str) -> std::io::Result<String> {
     let mut said = "done".to_string();
-    serve_inner(&mut tcp, config, mode, body, &mut said)?;
+    serve_inner(&mut tcp, config, mode, body, location, &mut said)?;
     Ok(said)
 }
 
-fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &str, body: usize, said: &mut String) -> std::io::Result<()> {
+fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &str, body: usize, location: &str, said: &mut String) -> std::io::Result<()> {
+    let port = tcp.local_addr()?.port();
     tcp.set_nodelay(true)?;
     if mode == "hang" {
         std::thread::sleep(Duration::from_secs(30));
@@ -279,7 +284,33 @@ fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &st
         conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name())).unwrap_or_default(),
         conn.handshake_kind().map(|k| format!("{k:?}")).unwrap_or_default()
     );
+    let asked = request.split(|&b| b == b' ').nth(1).map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
     let mut w = Out { conn: &mut conn, tcp: &mut *tcp };
+    // The modes that are a redirect for this request, and those that then are as `normal`.
+    let moved = match mode {
+        "to" => Some((302, location.to_string())),
+        "hops" if asked == "/again" => Some((302, asked.clone())),
+        "hops" => match asked.strip_prefix("/h/").and_then(|n| n.parse::<usize>().ok()) {
+            Some(n) if n > 0 => {
+                let next = if n % 2 == 1 { format!("https://10.0.2.2:{port}/h/{}", n - 1) } else { format!("/h/{}", n - 1) };
+                Some(([301, 302, 303, 307, 308][n % 5], next))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((status, to)) = moved {
+        write!(w.conn.writer(), "HTTP/1.1 {status} Moved\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        w.conn.complete_io(w.tcp)?;
+        w.close()?;
+        *said = w.await_client_close();
+        return Ok(());
+    }
+    if mode == "expect" && asked != location {
+        w.conn.writer().write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")?;
+        w.conn.complete_io(w.tcp)?;
+        return w.close();
+    }
     match mode {
         "negotiated" => {
             w.head(negotiated.len())?;
@@ -301,7 +332,7 @@ fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &st
             std::thread::sleep(Duration::from_secs(30));
             Ok(())
         }
-        "normal" => {
+        "normal" | "hops" | "expect" => {
             w.head(body)?;
             w.body(0, body, usize::MAX)?;
             w.close()?;
@@ -309,10 +340,9 @@ fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &st
             Ok(())
         }
         // What the shell's HTTP layer must refuse or report (docs/design-tls.md 7), said over a good connection:
-        // a redirect (to an https address; it is reported and not followed), an answer of no bytes, an answer that is not HTTP.
-        "redirect" | "empty" | "nostatus" => {
+        // an answer of no bytes, an answer that is not HTTP.
+        "empty" | "nostatus" => {
             let text: &[u8] = match mode {
-                "redirect" => b"HTTP/1.1 302 Found\r\nLocation: https://10.0.2.2/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 "nostatus" => b"Content-Length: 5\r\n\r\nhello",
                 _ => b"",
             };

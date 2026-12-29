@@ -116,7 +116,7 @@ under the shell (`docs/design-shell-files.md`): `files [folder]`, `show <file>`,
 A name with a blank goes in double quotes (`show "my notes"`). The disk file is made on the first run and
 kept. `NET=1 DISK=target/shell-disk.img cargo x86-full` adds a network
 (`docs/design-shell-net.md`): `network`, `lookup <name>`, `ping <host>` and
-`fetch <url> <file>`, over HTTP or HTTPS. HTTPS needs the right date: `date` shows
+`fetch <url> <file>`, over HTTP or HTTPS. Over HTTPS redirects to HTTPS are followed. HTTPS needs the right date: `date` shows
 it and `date set` corrects it.
 
 To see the fault handler work, add `--features fault-test` to either command.
