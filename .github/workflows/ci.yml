@@ -456,6 +456,13 @@ jobs:
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --no-iommu
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port --hot-plug-option
+      # docs/design-usb.md 10.8: the report saved to a marked stick.
+      - name: build the stick that saves the NVMe report, and check what is in it
+        run: python3 scripts/laptop-stick.py --nvme-save HEAD
+      - name: boot the saving kernel, with a drive laid out as the laptop's
+        run: |
+          python3 scripts/test-matrix.py --only x86-usb-save-nvme-saved --timeout 600
+          python3 scripts/test-matrix.py --only x86-usb-save-nvme-laptop --timeout 600
       - name: build the USB report stick
         run: python3 scripts/laptop-stick.py --usb-report HEAD
       - name: boot it from USB, and not from USB

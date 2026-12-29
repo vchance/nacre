@@ -340,8 +340,9 @@ host.
 ### The kernel's log (`log`)
 
 The kernel's lines scroll away, on a PC's screen out of a strip of five. So a
-kernel with the shell (`shell`, `full` and what is built on them; no other)
-keeps its own lines, and the shell's `log` shows them, a screenful at a time,
+kernel with the shell (`shell`, `full` and what is built on them; besides
+them only `nvme-save`, which has no shell and keeps the lines of its report
+alone, `docs/design-usb.md` 10.8) keeps its own lines, and the shell's `log` shows them, a screenful at a time,
 oldest first: Enter for the next, `q` and Enter (or Ctrl-C) to stop. It shows
 what had been logged when it was typed.
 

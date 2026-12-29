@@ -127,6 +127,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // The same look, saved to a marked stick (10.7).
     println!("cargo:rerun-if-env-changed=NACRE_USB_SAVE_REV");
     println!("cargo:rerun-if-env-changed=NACRE_FULL_REV");
+    if cfg!(feature = "nvme-save") {
+        features.extend(["--features", "nvme-save"]);
+    }
     if cfg!(feature = "usb-save") {
         features.extend(["--features", "usb-save"]);
     }

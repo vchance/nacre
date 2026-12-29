@@ -9,12 +9,12 @@
 
 /// Slots of the ring, and so bytes of log kept: two bytes of memory each, and
 /// a page for the header. The test's ring is one that boot fills.
-#[cfg(all(feature = "shell", not(feature = "log-wrap-test")))]
+#[cfg(all(any(feature = "shell", feature = "nvme-save"), not(feature = "log-wrap-test")))]
 const SLOTS: usize = 16 * 1024;
 #[cfg(feature = "log-wrap-test")]
 const SLOTS: usize = 512;
 
-#[cfg(feature = "shell")]
+#[cfg(any(feature = "shell", feature = "nvme-save"))]
 static RING: nacre_klog::Ring<SLOTS> = nacre_klog::Ring::new();
 
 /// Keeps `text`, a part of the kernel's log.
@@ -23,9 +23,17 @@ pub fn keep(_text: &str) {
     RING.push(_text.as_bytes());
 }
 
+/// The kernel `nvme-save`: the ring holds the lines of the NVMe report and
+/// nothing else, a whole line at a time (`arch::nvmesave`).
+#[cfg(feature = "nvme-save")]
+pub fn keep_line(line: &[u8]) {
+    RING.push(line);
+    RING.push(b"\n");
+}
+
 /// Where the ring is in the kernel's address space, and how many pages it is,
 /// for the object a program maps it by. Whole pages with nothing else in them.
-#[cfg(feature = "shell")]
+#[cfg(any(feature = "shell", feature = "nvme-save"))]
 pub fn pages() -> (usize, usize) {
     RING.publish();
     ((&raw const RING) as usize, size_of_val(&RING) / crate::mm::PAGE)

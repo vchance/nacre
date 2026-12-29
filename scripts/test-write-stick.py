@@ -31,10 +31,12 @@ PARTITIONS = (
 )
 
 
-def report(partitions=PARTITIONS, serial="S6XYNX0T123456A", blocks=BLOCKS, block=512, drop=(), extra=()):
+def report(partitions=PARTITIONS, serial="S6XYNX0T123456A", blocks=BLOCKS, block=512, drop=(), extra=(), run="0000000000000001"):
     lines = [
         "nacre NVMe read-only report, revision abc1234",
         "driver build: read-only (no Write command exists in this build)",
+        f"run: {run}",
+        "model: QEMU NVMe Ctrl",
         f"serial number: {serial}",
         f"namespace 1: {blocks} blocks of {block} bytes, {blocks * block >> 20} MiB",
         f"gpt: header at LBA 1, backup at LBA {blocks - 1}, revision 0x00010000, header size 92, header CRC ok",
@@ -44,7 +46,8 @@ def report(partitions=PARTITIONS, serial="S6XYNX0T123456A", blocks=BLOCKS, block
         lines.append(f"gpt: partition {n} type {kind} ({name}), id 30303030-3030-3030-3030-303030303030, "
                      f"LBA {first} to {last}, attributes 0x0000000000000000, name \"{name}\"")
     # What the report stick prints after the first blocks.
-    hashes = [f"sha256 of backup GPT, LBA {blocks - 33} to {blocks - 1} (33 blocks, 16896 bytes): " + "0" * 64]
+    hashes = ["sha256 of LBA 0 to 33 (34 blocks, 17408 bytes): " + "5" * 64,
+              f"sha256 of backup GPT, LBA {blocks - 33} to {blocks - 1} (33 blocks, 16896 bytes): " + "0" * 64]
     for n, (kind, name, first, last) in enumerate(partitions, 1):
         if what := stick.WHOLE_TYPES.get(kind):
             hashes.append(f"sha256 of {what} (partition {n}), LBA {first} to {last} "
@@ -150,6 +153,17 @@ class OldReport(unittest.TestCase):
         older = report(drop=("sha256 of EFI system", "sha256 of reserved"))
         self.assertEqual(stick.parse_report(older), stick.parse_report(report()))
         self.assertEqual(stick.unhashed(older), ["EFI system partition (partition 1)", "reserved partition (partition 2)"])
+
+    def test_a_report_that_says_it_is_not_whole_is_refused(self):
+        for line in ("(CUT SHORT: some lines were more than the report holds)", "lines left out: the report was full",
+                     "INCOMPLETE: the drive was not read to the end; no stick is made from this report"):
+            with self.assertRaises(stick.Refused):
+                stick.parse_report(report(extra=(line,)))
+
+    def test_fewer_partition_lines_than_were_found_are_refused(self):
+        stick.parse_report(report(extra=("found: mbr true, gpt true, 5 partitions",)))
+        with self.assertRaises(stick.Refused):
+            stick.parse_report(report(extra=("found: mbr true, gpt true, 6 partitions",)))
 
     def test_a_recovery_partition_too_large_to_read_is_said_so(self):
         text = report().replace("sha256 of recovery partition", "not read, larger than 8 GiB: recovery partition")
@@ -300,6 +314,81 @@ class Build(unittest.TestCase):
         self.refused(self.image(False, stick.gate_text(self.window).encode()))
         self.refused(self.image(False, stick.gate_text(dict(self.window, count=1)).encode()))
         self.refused(b"nothing")
+
+
+class Compare(unittest.TestCase):
+    FIRST, SECOND = report(), report(run="0000000000000002")
+
+    def test_equal_reports_compare_either_way_round(self):
+        for a, b in ((self.FIRST, self.SECOND), (self.SECOND, self.FIRST)):
+            status, said = stick.compare(a, b)
+            self.assertEqual(status, 0)
+            self.assertIn("compared 7 hash lines of 7 expected", said)
+
+    def test_one_changed_digit_is_named(self):
+        changed = self.SECOND.replace("4" * 64, "4" * 63 + "5", 1)
+        status, said = stick.compare(self.FIRST, changed)
+        self.assertEqual(status, 1)
+        self.assertEqual([line.split("\n")[0] for line in said if line.startswith("DIFFERS")],
+                         ["DIFFERS: EFI system partition (partition 1)"])
+
+    def test_a_missing_or_damaged_line(self):
+        for name in ("sha256 of LBA 0", "sha256 of backup GPT", "sha256 of EFI", "sha256 of reserved",
+                     "sha256 of blocks before"):
+            without = report(drop=(name,), run="0000000000000002")
+            for a, b in ((self.FIRST, without), (report(drop=(name,)), without)):
+                try:
+                    status, _ = stick.compare(a, b)
+                except stick.Refused:
+                    continue
+                self.assertEqual(status, 1, name)
+        for damaged in (self.SECOND.replace("5" * 64, "5" * 63), self.SECOND.replace("5" * 64, "5" * 63 + "g")):
+            with self.assertRaisesRegex(stick.Refused, "damaged hash line"):
+                stick.compare(self.FIRST, damaged)
+
+    def test_what_cannot_be_compared(self):
+        for a, b, why in (("", self.SECOND, "the first report"), (self.FIRST, "", "the second report"),
+                          (self.FIRST, self.FIRST, "one run"),
+                          (self.FIRST, self.SECOND.replace("abc1234", "def5678"), "two builds"),
+                          (self.FIRST, self.SECOND.replace("T123456A", "T000000B"), "same drive"),
+                          (self.FIRST, report(), "one run")):
+            with self.assertRaisesRegex(stick.Refused, why):
+                stick.compare(a, b)
+
+    def test_the_command(self):
+        script = os.path.join(ROOT, "scripts", "laptop-stick.py")
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [os.path.join(folder, name) for name in ("before", "after", "changed")]
+            for path, text in zip(paths, (self.FIRST, self.SECOND, self.SECOND.replace("2" * 64, "3" * 64))):
+                with open(path, "w", newline="") as f:
+                    f.write(text)
+            def run(a, b):
+                return subprocess.run([sys.executable, script, "--compare", a, b], capture_output=True, text=True)
+            for a, b, status in ((paths[0], paths[1], 0), (paths[0], paths[2], 1), (paths[0], paths[0], 1)):
+                done = run(a, b)
+                self.assertEqual(done.returncode, status, done.stderr)
+                self.assertNotIn("S6XYNX0T", done.stdout + done.stderr)
+            self.assertIn("the same file", run(paths[0], paths[0]).stderr)
+
+
+class NvmeSave(unittest.TestCase):
+    """What the image of the kernel that saves the NVMe report must hold."""
+
+    def test_only_a_read_only_driver_and_a_writer_of_sticks_pass(self):
+        matrix = stick.load_matrix()
+        good = b"\0".join((stick.READ_ONLY_MARK, stick.USB_SAVE_MARK, *matrix.USB_WRITE_MARKS,
+                           matrix.USB_STOR_WRITE_MARK, stick.NVME_SAVE_MARK))
+        stick.check_nvme_save("kernel", matrix, good)
+        for what, bad in (("the writing driver", good + stick.WRITE_MARK),
+                          ("the zeroing driver", good + stick.ZERO_MARK),
+                          ("two read-only drivers", good + stick.READ_ONLY_MARK),
+                          ("no read-only driver", good.replace(stick.READ_ONLY_MARK, b"")),
+                          ("a window", good + b"nacre-gate: serial=S nsid=1;"),
+                          ("a test's writer", good + matrix.USB_TEST_MARKS[0]),
+                          ("no writer of sticks", good.replace(matrix.USB_STOR_WRITE_MARK, b"")),
+                          ("another kernel", good.replace(stick.NVME_SAVE_MARK, b""))):
+            with self.subTest(what), self.assertRaises(SystemExit):
+                stick.check_nvme_save("kernel", matrix, bad)
 
 
 class FullWrite(unittest.TestCase):

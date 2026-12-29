@@ -843,6 +843,9 @@ const PROBE_PAGES: usize = report::PROBE_BATCH * (64 << 10) / PAGE;
 fn read_only_report() {
     println!("nvr: nacre NVMe read-only report");
     println!("nvr: {BUILD}");
+    // Tells two runs of one build apart (`laptop-stick.py --compare`): the
+    // nanoseconds since this start, which no clock setting changes.
+    println!("nvr: run: {:016x}", clock());
     println!(
         "nvr: reads: Identify, queue creation and Read of LBA 0 to {}, then only the ranges the partition table names: \
          the backup GPT, {} blocks on each side of a Nacre partition,",

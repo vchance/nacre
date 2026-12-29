@@ -198,6 +198,12 @@ fn ended(domain: u64) -> bool {
 }
 
 /// Looks at the controller and the first stick, and says what it saw.
+/// The kernel `nvme-save`: the drive's report is made before the look.
+#[cfg(feature = "nvme-save")]
+pub fn nvme_collect(boot: &mut Boot) {
+    report::nvme_collect(boot);
+}
+
 #[cfg(feature = "usb-report")]
 pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     report::run(boot, control);

@@ -158,6 +158,16 @@ the firmware's file system writes `NVMEREPORT-<rev>.TXT`, the variables are
 deleted and the screen says `written: ...`. Hold the power button and take the
 stick out.
 
+**The build that saves in one start** (`docs/design-usb.md` 10.8) needs no firmware variable, and is the one to use
+where `nvme-report` ends in `NOT SAVED`:
+
+    python3 scripts/laptop-stick.py --nvme-save <revision>
+
+Copy `target/laptop/nvmesave-<rev>/EFI` to the top of a FAT32 stick, make an empty file `NACRE.RPT` there, and start the
+laptop from it once. It reads the drive as below, with the same read-only driver, looks at the sticks, and writes
+`NVMEREP.TXT` (then `NVMEREP1.TXT`, ...) to the one stick with `NACRE.RPT`. The last line, and the line under every page,
+begins `nvmesave: SAVED as ...`, or says why not. Hold the power button and take the stick out.
+
 **What it reads.** The kernel hands the one NVMe function the IOMMU rule allows
 (K1, K2: behind a root port, alone in its group) to the `nvme` program in its
 report mode, which is the only program in the image. The program sends
@@ -173,7 +183,9 @@ the backup GPT alone. Reading is counted: every read asks the budget, which the
 plan raised by exactly what it names, and the report says `blocks read: N of at
 most N`. Each range has a `sha256 of ...` line, so that two reports of the
 drive, before and after anything that may write to it, can be compared line by
-line (`docs/laptop-write-setup.md`, section 7). Last, the **depth probe**
+line (`docs/laptop-write-setup.md`, section 7; `laptop-stick.py --compare`).
+The line `run:`, the nanoseconds since the start, tells two runs of one build
+apart. Last, the **depth probe**
 (`docs/design-s4-queue-depth.md`, section 11) reads the first 128 MiB of the
 Nacre partition many times over, with 1 to 16 reads in flight, to time them:
 about 2 GiB of reads, counted in the same budget. Nothing else on the drive

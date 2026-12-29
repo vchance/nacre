@@ -67,6 +67,9 @@ usb-report = []
 # The same look, whose lines are then saved to a stick marked with NACRE.RPT,
 # through `usbfat` (10.7). The kernel's `usb-save` turns it on.
 usb-save = ["usb-report", "usb-write"]
+# `usb-save` whose file is the read-only NVMe driver's report (10.8). The
+# kernel's `nvme-save` turns it on.
+nvme-save = ["usb-save"]
 # Test only: every program at the address it was linked at, the same each
 # boot, so that a failure's addresses can be had again (docs/design-aslr.md).
 # The kernel's `fixed-layout` turns it on. Never on a stick.

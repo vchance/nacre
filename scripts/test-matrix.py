@@ -721,12 +721,12 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} places programs at fixed addresses")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
-    if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL,
+    if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL,
                                                    *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     # Nor any but the one with `usbdisk` able to write hold code that can send
     # a `WRITE` to a stick.
-    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (USBWRITE_KERNEL, USBSAVE_KERNEL,
+    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL,
                                                                         *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
     if USB_STOR_WRITE_MARK not in data and kernel == USBWRITE_KERNEL:
@@ -3846,6 +3846,15 @@ USB_LOOK_KERNEL = os.path.join(USB_LOOK_TARGET, "x86_64-unknown-uefi", "debug", 
 USB_LOOK_BYTES, USB_BAD_SECTOR = 64 * 1024 * 1024, 5000
 
 
+def laptop_stick():
+    """`scripts/laptop-stick.py`, for what it takes a report to say and an
+    image to hold."""
+    spec = importlib.util.spec_from_file_location("laptop", os.path.join(ROOT, "scripts", "laptop-stick.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def laptop_stick_test():
     """`scripts/test-laptop-stick.py`, for the firmware's variables and the
     files of a boot stick."""
@@ -4115,6 +4124,79 @@ def build_usbsave():
                     "--target-dir", USBSAVE_TARGET], cwd=ROOT, check=True)
 
 
+# docs/design-usb.md 10.8: the same, with the read-only NVMe report before the
+# look, which is what is saved (the kernel `nvme-save`).
+NVMESAVE_TARGET = os.path.join(ROOT, "target", "nvmesave")
+NVMESAVE_KERNEL = os.path.join(NVMESAVE_TARGET, "x86_64-unknown-uefi", "debug", "kernel.efi")
+NVMESAVE_LAST = r"^nvmesave: (SAVED|NOT SAVED|NOT CONFIRMED SAVED)\b.*$"
+
+
+def build_nvmesave():
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET, "--features", "nvme-save",
+                    "--target-dir", NVMESAVE_TARGET], cwd=ROOT, check=True,
+                   env=dict(os.environ, NACRE_NVME_SAVE_REV="matrix"))
+
+
+def nvme_save_machine(case, what, note):
+    """A boot of the `nvme-save` kernel: the sticks as `usb_save_machine`'s of
+    `what`, and behind a root port, as on a PC, an NVMe drive laid out as the
+    laptop's, at its size, with a pool."""
+    machine = usb_save_machine("marked" if what == "no-iommu" else what, note)
+    command = list(machine["command"])
+    if what == "no-iommu":
+        at = command.index("intel-iommu,intremap=on")
+        del command[at - 1:at + 1]
+    command += ["-device", "pcie-root-port,id=nvme-port,addr=5,chassis=5,hotplug=off",
+                "-device", f"nvme,serial={NVME_SERIAL},drive=nvme,bus=nvme-port"]
+    machine.update(name=f"x86-usb-save-nvme-{case}", command=command, what=what, usbsave=False, nvmesave=True,
+                   timeout=600)
+    return machine
+
+
+def sparse_digest(path):
+    """What a sparse drive image holds, and where it holds anything."""
+    blocks = os.path.getsize(path) // 512
+    digest = hashlib.sha256()
+    for number, block in sorted(nonzero_blocks(path, ((0, blocks),)).items()):
+        digest.update(struct.pack("<Q", number) + block)
+    return digest.hexdigest(), list(data_extents(path, 0, blocks))
+
+
+def nvme_save_report(text, drive):
+    """The problems with the saved report `text` of the drive image `drive`: it
+    is one a writing stick is made from, and each hash in it is the drive's."""
+    stick = laptop_stick()
+    problems = []
+    try:
+        window = stick.full_window(text)
+        if (window["first"], window["count"]) != LAPTOP_WRITE_WINDOW:
+            problems.append(f"the report names the window {window['first']}, {window['count']}")
+        if missing := stick.unhashed(text):
+            problems.append(f"no hash of {missing}")
+        # And as the other of a before and after pair: the same file, but for
+        # the run number.
+        status, said = stick.compare(text, re.sub(r"run: [0-9a-f]{16}", "run: " + "0" * 16, text))
+        if status:
+            problems.append(f"laptop-stick.py --compare: {said}")
+    except stick.Refused as why:
+        problems.append(f"laptop-stick.py refuses the report: {why}")
+    ranges = re.findall(r"^sha256 of (?:(.*?), )?LBA (\d+) to (\d+) \((\d+) blocks, \d+ bytes\): ([0-9a-f]{64})\r?$",
+                        text, re.MULTILINE)
+    if len(ranges) != 7:
+        problems.append(f"{len(ranges)} hash lines, not 7")
+    with open(drive, "rb") as f:
+        for what, first, last, count, digest in ranges:
+            f.seek(int(first) * 512)
+            if hashlib.sha256(f.read(int(count) * 512)).hexdigest() != digest:
+                problems.append(f"the hash of {what or 'the first blocks'} (LBA {first} to {last}) is not the drive's")
+    for wanted in ("== the kernel's lines about PCI functions and the IOMMU ==", "handed out, confined",
+                   "driver build: read-only (no Write command exists in this build)", "controller reset: done",
+                   "status: complete", "pearl: formatted pool"):
+        if wanted not in text:
+            problems.append(f"no '{wanted}' in the report")
+    return problems
+
+
 def usb_boot_stick(kernel, marked, kind=0x0C):
     """A boot stick as one with the EFI folder copied onto it is: an MBR with
     one FAT32 partition of type `kind`, which holds the kernel and an older
@@ -4155,6 +4237,7 @@ def usb_save_stick(what):
     if what == "again":
         # The stick of a second run: it holds a saved report and an older one.
         return usb_disk(usb_volume(dict(usb_files(), **{"USBSAVE.TXT": b"an earlier save\n" * 40,
+                                                        "NVMEREP.TXT": b"an earlier report\n" * 40,
                                                         "USBREPORT-1a2b3c4.TXT": b"an older report\n" * 60})))
     return usb_disk(usb_volume(usb_files(), leave=15 if what == "full" else None))
 
@@ -4186,20 +4269,33 @@ def run_usb_save(machine, name, log, timeout):
     firmware's variables as they should be."""
     problems = []
     what = machine["what"]
+    nvme = machine.get("nvmesave", False)
     deadline = time.monotonic() + timeout
     os.makedirs(OUT, exist_ok=True)
-    with open(USBSAVE_KERNEL, "rb") as f:
+    built = NVMESAVE_KERNEL if nvme else USBSAVE_KERNEL
+    with open(built, "rb") as f:
         kernel = f.read()
-    problems += [f"the usb-save kernel lacks the mark {m}" for m in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK)
+    problems += [f"the kernel lacks the mark {m}" for m in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK)
                  if m not in kernel]
-    problems += [f"the usb-save kernel holds {m!r}" for m in USB_TEST_MARKS if m in kernel]
+    problems += [f"the kernel holds {m!r}" for m in USB_TEST_MARKS if m in kernel]
+    drive = os.path.join(OUT, f"nvmesave-{name}-drive.img")
+    trace = os.path.join(OUT, f"nvmesave-{name}-trace.txt")
+    if nvme:
+        stick = laptop_stick()
+        try:
+            stick.check_nvme_save(built, sys.modules[__name__], kernel)
+        except SystemExit as why:
+            problems.append(f"the image check refuses the kernel: {why}")
+        laptop_disk(drive)
+        make_old_pool(drive, {"old.txt": b"written before\n"})
+        drive_was = sparse_digest(drive)
 
     paths = {k: os.path.join(OUT, f"usbsave-{name}-{k}.img") for k in ("boot", "data", "other")}
     if what in ("boot", "boot-esp"):
         with open(paths["boot"], "wb") as f:
-            f.write(usb_boot_stick(USBSAVE_KERNEL, True, 0xEF if what == "boot-esp" else 0x0C))
+            f.write(usb_boot_stick(built, True, 0xEF if what == "boot-esp" else 0x0C))
     else:
-        make_stick(USBSAVE_KERNEL, paths["boot"])
+        make_stick(built, paths["boot"])
     with open(paths["data"], "wb") as f:
         f.write(usb_save_stick("unmarked" if what.startswith("boot") else what))
     with open(paths["other"], "wb") as f:
@@ -4221,6 +4317,10 @@ def run_usb_save(machine, name, log, timeout):
         read_only = ",read-only=on" if what == "protected" else ""
         command += ["-blockdev", f"driver=file,node-name=disk,filename={paths['data']}{read_only}"]
     command += ["-device", "usb-storage,id=s1,drive=disk,bus=usb.0,port=2"]
+    if nvme:
+        command += ["-blockdev", f"driver=file,node-name=nvme,filename={drive}"]
+        for event in NVME_TRACE_EVENTS:
+            command += ["-trace", f"enable={event}"]
     second = ["-blockdev", f"driver=file,node-name=second,filename={paths['other']}"]
     plugged = "usb-storage,id=s2,drive=second"
     if what == "two":
@@ -4243,10 +4343,19 @@ def run_usb_save(machine, name, log, timeout):
         return {k: usb_read_file(p) for k, p in [*paths.items(), ("vars", variables)]}
 
     before, last = None, None
-    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+    # The `-blockdev` of the drive must stand before the device that takes it.
+    if nvme:
+        at = command.index("pcie-root-port,id=nvme-port,addr=5,chassis=5,hotplug=off")
+        mine = command.index(f"driver=file,node-name=nvme,filename={drive}")
+        block = command[mine - 1:mine + 1]
+        del command[mine - 1:mine + 1]
+        command[at - 1:at - 1] = block
+    last_line = NVMESAVE_LAST if nvme else USBSAVE_LAST
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets, open(trace, "wb") as errors:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
-                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+                                   stdin=subprocess.DEVNULL, stdout=out,
+                                   stderr=errors if nvme else subprocess.STDOUT)
         try:
             def said():
                 text = log_text(log)
@@ -4260,7 +4369,7 @@ def run_usb_save(machine, name, log, timeout):
                     stop = PANIC.search(said()) or re.search(r"^(root|xhci|usbdisk|usbfat): WRONG.*$", said(), re.MULTILINE)
                     if stop or process.poll() is not None or time.monotonic() > deadline:
                         raise OSError(f"no {what_for} ({stop.group(0) if stop else 'ended or out of time'})")
-                    time.sleep(0.01)
+                    time.sleep(0.01 if not nvme else 0.05)
 
             monitor = Monitor(path, process)
             # The firmware is done with the disks and its variables once the
@@ -4278,7 +4387,10 @@ def run_usb_save(machine, name, log, timeout):
                 monitor.command("device_del s1")
                 time.sleep(0.3)
                 monitor.command(f"device_add {plugged},bus=usb.0,port=2")
-            last = wait(lambda: re.search(USBSAVE_LAST, said(), re.MULTILINE), "last line")
+            last = wait(lambda: re.search(last_line, said(), re.MULTILINE), "last line")
+            if nvme and (what != "no-iommu"):
+                # It stands under the report's pages, which repeat.
+                wait(lambda: said().count(last.group(0)) >= 2, "page with the last line under it")
             # It stays on the screen.
             time.sleep(4)
         except OSError as error:
@@ -4290,16 +4402,32 @@ def run_usb_save(machine, name, log, timeout):
     if last is None:
         return text, problems
     line = last.group(0)
-    if text[last.end():].strip():
+    if not nvme and text[last.end():].strip():
         problems.append(f"printed after the last line: {text[last.end():].strip()[:200]!r}")
     if "usbr: done\n" not in text:
         problems.append("the look did not end")
+    if nvme:
+        with open(trace, "rb") as f:
+            commands = f.read().decode("latin1")
+        # No block of the drive may be written: the window is empty.
+        wrong, seen = nvme_trace(commands, (0, 0))
+        problems += wrong[:4]
+        if seen["write"] or seen["flush"] or bool(seen["read"]) == (what == "no-iommu"):
+            problems.append(f"the drive's commands: {seen}")
+        if sparse_digest(drive) != drive_was:
+            problems.append("THE NVMe DRIVE CHANGED")
+        started, claimed = text.find("nvr: end"), text.find("usbr: controller ")
+        if what != "no-iommu" and not 0 <= started < text.find(": claimed, its registers"):
+            problems.append("a USB controller was claimed before the drive's driver had ended")
     after = disks()
     if after["vars"] != before["vars"]:
         problems.append("a firmware variable changed")
 
     written = {"marked": "data", "again": "data", "shared": "data", "boot": "boot"}.get(what)
-    new_name = "USBSAVE1.TXT" if what == "again" else "USBSAVE.TXT"
+    if what == "no-iommu":
+        written = None
+    base = "NVMEREP" if nvme else "USBSAVE"
+    new_name = f"{base}1.TXT" if what == "again" else f"{base}.TXT"
     expected = {
         "marked": "SAVED as USBSAVE.TXT on the marked stick on port 2",
         "shared": "SAVED as USBSAVE.TXT on the marked stick on port 2",
@@ -4316,8 +4444,9 @@ def run_usb_save(machine, name, log, timeout):
         "two-controllers": "NOT SAVED: more than one stick has NACRE.RPT",
         # The stick was pulled after its image had changed.
         "pull": "NOT CONFIRMED SAVED",
-    }[what]
-    if not line.startswith("usbr: " + expected):
+    }["unmarked" if what == "no-iommu" else what]
+    expected = expected.replace("USBSAVE", "NVMEREP") if nvme else expected
+    if not line.startswith(("nvmesave: " if nvme else "usbr: ") + expected):
         problems.append(f"the last line is: {line}")
     if what == "unread" and "usbr: port 1: could not be read for the mark (NACRE.RPT)\n" not in text:
         problems.append("the unread stick was not named")
@@ -4325,6 +4454,14 @@ def run_usb_save(machine, name, log, timeout):
         if k == written:
             found, report = usb_save_new(before[k], after[k], k, new_name)
             problems += found
+            if nvme:
+                problems += nvme_save_report(report.decode("latin1"), drive)
+                if f"({len(report)} bytes)" not in line:
+                    problems.append(f"the file has {len(report)} bytes: {line}")
+                if " BUT " in line:
+                    problems.append(f"a good report is not said to be one: {line}")
+                machine["bench_note"] = f"EMULATION (QEMU, TCG): a report of {len(report)} bytes"
+                continue
             kept = report.decode("latin1").splitlines()
             shown = {l[6:] for l in text.splitlines() if l.startswith("usbr: ")}
             wanted = ["nacre USB report, revision ", "handed out, confined", "a disk of", "read twice are the same",
@@ -4350,10 +4487,14 @@ def run_usb_save(machine, name, log, timeout):
             new, *_ = usb_read(usb_parts(after[k])[1])
             if usb_parts(after[k])[0] != usb_parts(before[k])[0] or any(new.get(p) != old[p] for p in old):
                 problems.append("pulled: what the stick held changed")
-            if set(new) - set(old) - {"USBSAVE.TXT"}:
+            if set(new) - set(old) - {new_name}:
                 problems.append(f"pulled: new files {sorted(set(new) - set(old))}")
         elif after[k] != before[k]:
             problems.append(f"the {k} stick changed")
+    if not problems:
+        for path in (drive, trace):
+            if os.path.exists(path):
+                os.remove(path)
     return text, problems
 
 
@@ -13423,6 +13564,16 @@ def main():
                   usb_save_machine("boot-esp", "a boot stick marked on an EFI system partition is not written"),
                   usb_save_machine("shared", "a controller that shares its device"),
                   usb_save_machine("refused", "a controller the kernel refuses: its marked stick is not written"),
+                  nvme_save_machine("saved", "marked", "the NVMe report saved to a marked stick; the drive unchanged"),
+                  nvme_save_machine("unmarked", "unmarked", "no marked stick"),
+                  nvme_save_machine("two", "two", "two marked sticks: neither is written"),
+                  nvme_save_machine("protected", "protected", "a write-protected stick"),
+                  nvme_save_machine("full", "full", "a marked stick with no room"),
+                  nvme_save_machine("taken", "again", "a stick that holds an earlier report: it stays"),
+                  nvme_save_machine("pull", "pull", "the marked stick pulled while it is written"),
+                  nvme_save_machine("no-iommu", "no-iommu", "no IOMMU: neither the drive nor a stick is touched"),
+                  nvme_save_machine("laptop", "boot", "the marked boot stick on the second controller, as on the laptop"),
+                  nvme_save_machine("shared", "shared", "a controller that shares its device"),
                   usb_write_machine("x86-usb-write", "write", "one client writes a stick, another may not; the image compared"),
                   usb_write_machine("x86-usb-write-protect", "protect", "a write-protected stick"),
                   usb_write_machine("x86-usb-write-unsigned", "unsigned",
@@ -13495,6 +13646,8 @@ def main():
             build_usbwrite()
         if any(m.get("usbsave") for m in chosen):
             build_usbsave()
+        if any(m.get("nvmesave") for m in chosen):
+            build_nvmesave()
         for kind in sorted({m["usbjoin"] for m in chosen if m.get("usbjoin")}):
             build_usbjoin(kind)
         if usb_only:
