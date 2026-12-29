@@ -62,6 +62,11 @@ full-nvme-mute-test = ["full-nvme-write"]
 # when keys ask. Never in a kernel that is used, nor in a build that writes a
 # drive.
 full-crash = ["full"]
+# Test only (docs/design-tls.md 10; matrix lines `x86-full-shell-tls*`, `x86-full-tls-crash`): `full` whose `tls`
+# program trusts the test authority of `tls/program/test-root.der` and nothing else, says so when it starts, and
+# faults when asked for `crash.test`. `build.rs` looks for its marker text in every kernel: only this one has it.
+# Never in a kernel that is used, nor in a build that writes a drive.
+full-tls-test = ["full"]
 # Test only: clears the BAR of QEMU's root ports (`1b36:000c`), which the rule
 # of ports that share a device refuses (docs/design-shared-ports.md 7.3; matrix
 # lines `x86-ports*`). Nothing else is written, and no real port has those IDs.

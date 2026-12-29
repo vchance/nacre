@@ -1,0 +1,24 @@
+[package]
+name = "nacre-rt"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "What a program needs to run on Nacre: entry point, system calls, heap, printing, and the network client. `user` re-exports it; the `tls` program takes it alone (docs/design-tls.md 4)."
+
+[dependencies]
+abi = { path = "../abi" }
+loader = { path = "../loader" }
+nacre-net = { path = "../net" }
+nacre-sha256 = { path = "../sha256" }
+ring = { package = "nacre-ring", path = "../ring" }
+
+[features]
+# Test only: every program at the address it was linked at (the kernel's `fixed-layout`, through `user`).
+fixed-layout = []
+# Test only: `net` faults when a reserved name is looked up (through `user`).
+net-crash-test = []
+
+[lib]
+test = false
+bench = false

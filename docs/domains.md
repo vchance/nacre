@@ -275,7 +275,7 @@ at `abi::BUDGET_SLOT`.
   (`docs/design-aslr.md`, "As built"), and otherwise ending 1 GiB into program
   memory, as the kernel's.
 - A memory object is filled through one of the parent's mapping windows
-  (`user/src/mapping.rs`, at a random place), mapped through a derived
+  (`rt/src/mapping.rs`, at a random place), mapped through a derived
   capability which is then deleted. So two
   threads of one program must not spawn at once.
 - A failure ends the child and releases what was made; the error says which

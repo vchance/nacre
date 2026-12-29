@@ -53,6 +53,8 @@ compile_error!("usb-save writes to a stick: never a kernel that faults on purpos
 compile_error!("the USB restart test kills and hangs its programs: never in the write build");
 #[cfg(all(feature = "full-crash", any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero")))]
 compile_error!("full-crash is a test kernel: never with nvme-write or nvme-zero");
+#[cfg(all(feature = "full-tls-test", any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero", feature = "usb-write", feature = "usb-save")))]
+compile_error!("full-tls-test trusts a test authority: never with nvme-write, nvme-zero, usb-write or usb-save (a build that writes a drive or a stick)");
 #[cfg(all(feature = "igb", any(not(target_arch = "x86_64"), not(feature = "net-service"))))]
 compile_error!("igb is x86-64 only, in place of vnet beside the network service: with net-service (or net-dhcp, net-tcp, net-restart-test)");
 #[cfg(all(feature = "igb", any(feature = "scale", feature = "block", feature = "restart-test", feature = "nvme-report", feature = "nvme-zero")))]
@@ -192,10 +194,13 @@ mod programs {
     /// both network drivers, both disk drivers, and the USB keyboard's, stick's
     /// and network adapter's.
     #[cfg(feature = "full")]
-    pub const IMAGES: [(&str, &[u8]); 16] = [
+    pub const IMAGES: [(&str, &[u8]); 17] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
+        // The TLS client, started by the shell for one `fetch https://` (docs/design-tls.md 4); `run tls` runs its
+        // known-answer self-test.
+        ("tls", program!("tls")),
         ("block", program!("block")),
         // Or this one: root keeps the one whose disk is there.
         ("nvme", program!("nvme")),
@@ -217,10 +222,12 @@ mod programs {
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
     #[cfg(all(feature = "shell", not(feature = "full")))]
-    pub const IMAGES: [(&str, &[u8]); 8] = [
+    pub const IMAGES: [(&str, &[u8]); 9] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
+        // `run tls`: the known answers of the TLS client's cryptography, on this machine.
+        ("tls", program!("tls")),
         ("hog", program!("hog")),
         ("clock", program!("clock")),
         ("heap", program!("heap")),

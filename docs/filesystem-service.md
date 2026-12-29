@@ -61,7 +61,7 @@ operations need not change then.
 **`user::guarded`.** The service calls `guarded::arm()` once, before it
 serves, and nothing else in it calls `recover`. Its guarded copies are all
 on its own memory, so a `Lost` there is its own bug: by the rule of
-`user/src/guarded.rs` it ends (it panics with the address). It waits on no
+`rt/src/guarded.rs` it ends (it panics with the address). It waits on no
 unmap notice and makes no notification for one, because it maps nothing
 that can be taken from it. The **client** follows the same rule from the
 other side: `user::files` arms once, and on `Lost` inside the session's

@@ -12,7 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 nacre-core = { path = "../core", features = ["fake"] }
 abi = { path = "../abi" }
-ring = { path = "../ring" }
+ring = { package = "nacre-ring", path = "../ring" }
 loader = { path = "../loader" }
 console = { path = "../console" }
 pci = { path = "../pci" }

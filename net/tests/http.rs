@@ -10,13 +10,32 @@ fn urls() {
     let ok = |text| parse_url(text).map(|u| (u.host, u.port, u.path));
     assert_eq!(ok("http://example.com"), Ok(("example.com", 80, "")));
     assert_eq!(ok("HTTP://10.0.2.2:8080/a/b?c=d#e"), Ok(("10.0.2.2", 8080, "/a/b?c=d")));
-    assert_eq!(ok("https://example.com/"), Err(UrlError::Secure));
+    assert_eq!(ok("https://example.com/"), Ok(("example.com", 443, "/")));
+    assert_eq!(ok("HTTPS://10.0.2.2:8443/a"), Ok(("10.0.2.2", 8443, "/a")));
+    assert!(parse_url("https://a/").unwrap().secure && !parse_url("http://a/").unwrap().secure);
     for bad in [
         "", "example.com", "ftp://a/", "http://", "http:///x", "http://a:/x", "http://a:0/", "http://a:65536/", "http://a:+1/",
         "http://user@a/", "http://a:b@c/", "http://[::1]/", "http://a b/", "http://a/b c", "http://a/\r\nX: y", "http://a\r\n/",
         "http://a?b", "http://\u{e9}/", "http://a/\u{e9}",
     ] {
         assert_eq!(ok(bad), Err(UrlError::Malformed), "{bad:?}");
+    }
+    for bad in ["http://1.2.3/", "http://010.0.2.2/", "http://a..b/", "http://.a/", "https://256.1.1.1/", "http://1.2.3.4.5/"] {
+        assert_eq!(ok(bad), Err(UrlError::Host), "{bad:?}");
+    }
+    // One final dot is a name's own, and is not part of what is used.
+    assert_eq!(ok("http://example.com./x"), Ok(("example.com", 80, "/x")));
+    assert_eq!(ok("https://localhost.:8443/"), Ok(("localhost", 8443, "/")));
+    for bad in ["http://example.com../", "http://./", "http://a.b../", "http://1.2.3./", "http://..a/"] {
+        assert!(parse_url(bad).is_err(), "{bad:?}");
+    }
+    // The `Host` line has the name without the dot.
+    let mut out = [0; MAX_REQUEST];
+    let n = request(&parse_url("http://example.com./x").unwrap(), &mut out).unwrap();
+    assert!(out[..n].starts_with(b"GET /x HTTP/1.0\r\nHost: example.com\r\n"));
+    assert_eq!((name("example.com."), name("example.com"), name("a.."), name("."), name("1.2.3."), name("")), (Some("example.com"), Some("example.com"), None, None, None, None));
+    for good in ["http://a/", "http://a.b-c_d.example/", "http://1a/", "http://localhost:8080/", "http://10.0.2.2/", "http://a1.2b/"] {
+        assert!(parse_url(good).is_ok(), "{good:?}");
     }
     assert_eq!(parse_url(&format!("http://{}/", "a".repeat(300))), Err(UrlError::TooLong));
     assert_eq!(parse_url(&format!("http://a/{}", "a".repeat(MAX_PATH))), Err(UrlError::TooLong));
@@ -33,13 +52,50 @@ fn addresses() {
 
 #[test]
 fn the_longest_request_fits() {
-    let url = format!("http://{}:65535/{}", "h".repeat(253), "p".repeat(MAX_PATH - 1));
+    // 253 characters of host, in labels of at most 63.
+    let host = [&"h".repeat(63), &"h".repeat(63), &"h".repeat(63), &"h".repeat(61)].map(String::as_str).join(".");
+    assert_eq!(host.len(), 253);
+    let url = format!("http://{host}:65535/{}", "p".repeat(MAX_PATH - 1));
     let mut out = [0; MAX_REQUEST];
     let n = request(&parse_url(&url).unwrap(), &mut out).unwrap();
     assert!(out[..n].ends_with(b"\r\n\r\n"));
     let n = request(&parse_url("http://a.test:81").unwrap(), &mut out).unwrap();
     assert!(out[..n].starts_with(b"GET / HTTP/1.0\r\nHost: a.test:81\r\n"));
     assert_eq!(request(&parse_url("http://a").unwrap(), &mut [0; 20]), None);
+    // The port is named in `Host` unless it is the scheme's own.
+    let mut host = |url: &str| {
+        let n = request(&parse_url(url).unwrap(), &mut out).unwrap();
+        String::from_utf8_lossy(&out[..n]).lines().nth(1).unwrap().to_string()
+    };
+    assert_eq!(host("https://a.test/"), "Host: a.test");
+    assert_eq!(host("https://a.test:80/"), "Host: a.test:80");
+    assert_eq!(host("https://a.test:8443/"), "Host: a.test:8443");
+    assert_eq!(host("http://a.test:443/"), "Host: a.test:443");
+    assert_eq!(host("http://a.test/"), "Host: a.test");
+}
+
+#[test]
+fn an_answer_with_no_status_line_is_nothing_and_an_empty_one_is_nothing() {
+    // TLS cannot tell an early close from an empty answer (docs/design-tls.md, T2): the shell asks the answer.
+    assert_eq!(read(b"", 1), Err(HttpError::Short));
+    for cut in [&b"H"[..], b"HTTP/1.1 200", b"HTTP/1.1 200 OK\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"] {
+        assert_eq!(read(cut, 3), Err(HttpError::Short), "{cut:?}");
+    }
+    assert_eq!(read(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 3), Ok(vec![]));
+    assert_eq!(read(b"hello\r\n\r\n", 3), Err(HttpError::Malformed));
+}
+
+#[test]
+fn a_redirect_says_where_and_only_an_https_address_is_for_the_terminal() {
+    let mut response = Response::new();
+    let got = response.take(b"HTTP/1.1 302 Found\r\nLocation: https://a.test/x\r\n\r\n");
+    assert_eq!(got, Err(HttpError::Status(302)));
+    assert_eq!(printable(response.location()), Some("https://a.test/x"));
+    for not in [&b"http://a.test/"[..], b"https://", b"/relative", b"https://a\x1b[2J", b"https://a b", b"HTTPS://A.TEST/\xff"] {
+        assert_eq!(printable(not), None, "{not:?}");
+    }
+    assert_eq!(printable(format!("https://{}", "a".repeat(200)).as_bytes()), None);
+    assert!(printable(b"HTTPS://A.test/").is_some());
 }
 
 /// The whole of an answer, a piece at a time.

@@ -1723,7 +1723,7 @@ serving, in the loop of section 10.
 **The `user` library** offers three layers: the synchronous functions it has
 now (unchanged); a batch builder (`Batch::new().create(..).derive(..)
 .submit()`) that takes destination slots from the library's slot allocator
-(`user/src/slots.rs`), writes the requests, enters and checks the
+(`rt/src/slots.rs`), writes the requests, enters and checks the
 completions; and, for runtimes, the raw queue with tags. The second is how
 `spawn` gets rewritten.
 

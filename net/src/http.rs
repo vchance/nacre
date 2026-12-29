@@ -15,21 +15,44 @@ pub const MAX_HEAD: usize = 32 << 10;
 /// that is looked at.
 const LINE: usize = 256;
 
-/// `http://host[:port][/path]`.
+/// `http://host[:port][/path]`, or `https://` (port 443 unless it says).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Url<'a> {
     pub host: &'a str,
     pub port: u16,
     /// With its first `/`; empty for `/`.
     pub path: &'a str,
+    /// `https`: the connection is TLS (`docs/design-tls.md`).
+    pub secure: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UrlError {
-    /// `https`: there is no TLS.
-    Secure,
     Malformed,
     TooLong,
+    /// The host is neither an address nor a name: `1.2.3`, `010.0.2.2` (an address in no form this takes), `a..b`.
+    Host,
+}
+
+/// The host name `text` is, without the one final dot a name may have (`example.com.` is `example.com`: the name the resolver,
+/// the certificate's check, the SNI and the `Host` line all use). `None` if it is not a name: labels of one to 63 letters, digits,
+/// `-` and `_`, none empty, and a last label that is not all digits (so a dotted number that is not an address, `1.2.3`, is
+/// not taken for a name).
+pub fn name(text: &str) -> Option<&str> {
+    let bare = text.strip_suffix('.').unwrap_or(text);
+    let mut last = "";
+    for label in bare.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        last = label;
+    }
+    (!last.bytes().all(|b| b.is_ascii_digit())).then_some(bare)
+}
+
+/// Whether `text` can be a host name, see [`name`].
+pub fn is_name(text: &str) -> bool {
+    name(text).is_some()
 }
 
 /// The address `text` is, if it is four decimal numbers.
@@ -49,10 +72,8 @@ pub fn address(text: &str) -> Option<Ipv4Addr> {
 
 pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     let (scheme, rest) = text.split_once("://").ok_or(UrlError::Malformed)?;
-    if scheme.eq_ignore_ascii_case("https") {
-        return Err(UrlError::Secure);
-    }
-    if !scheme.eq_ignore_ascii_case("http") {
+    let secure = scheme.eq_ignore_ascii_case("https");
+    if !secure && !scheme.eq_ignore_ascii_case("http") {
         return Err(UrlError::Malformed);
     }
     let rest = rest.split('#').next().unwrap_or("");
@@ -63,7 +84,7 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
         return Err(UrlError::Malformed);
     }
     let (host, port) = match authority.split_once(':') {
-        None => (authority, 80),
+        None => (authority, if secure { 443 } else { 80 }),
         Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
             (host, port.parse().ok().filter(|&p| p != 0).ok_or(UrlError::Malformed)?)
         }
@@ -79,7 +100,9 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     if !path.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(UrlError::Malformed);
     }
-    Ok(Url { host, port, path })
+    // The one final dot of a name is not part of it: what is used from here is the name without it.
+    let host = if address(host).is_some() { host } else { name(host).ok_or(UrlError::Host)? };
+    Ok(Url { host, port, path, secure })
 }
 
 /// Writes the request for `url` to `out`: how long it is. `None` if it does not
@@ -100,7 +123,7 @@ pub fn request(url: &Url<'_>, out: &mut [u8]) -> Option<usize> {
     let mut out = Into(out, 0);
     let path = if url.path.is_empty() { "/" } else { url.path };
     write!(out, "GET {path} HTTP/1.0\r\nHost: {}", url.host).ok()?;
-    if url.port != 80 {
+    if url.port != if url.secure { 443 } else { 80 } {
         write!(out, ":{}", url.port).ok()?;
     }
     out.write_str("\r\nUser-Agent: nacre\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n").ok()?;
@@ -132,6 +155,9 @@ pub struct Response {
     in_content: bool,
     got: u64,
     failed: Option<HttpError>,
+    /// The value of a `Location` header that came whole, for a redirect to be told where it points.
+    location: [u8; LINE],
+    location_len: usize,
 }
 
 impl Default for Response {
@@ -142,7 +168,7 @@ impl Default for Response {
 
 impl Response {
     pub const fn new() -> Self {
-        Self { line: [0; LINE], line_len: 0, head: 0, status: None, length: None, in_content: false, got: 0, failed: None }
+        Self { line: [0; LINE], line_len: 0, head: 0, status: None, length: None, in_content: false, got: 0, failed: None, location: [0; LINE], location_len: 0 }
     }
 
     /// Takes what came next: the part of it that is content. Once it has
@@ -205,6 +231,13 @@ impl Response {
         }
         let value = value.get(1..).unwrap_or(&[]).trim_ascii();
         let is = |what: &str| name.eq_ignore_ascii_case(what.as_bytes());
+        if is("location") && whole {
+            let kept = value.get(..LINE).unwrap_or(value);
+            if let Some(to) = self.location.get_mut(..kept.len()) {
+                to.copy_from_slice(kept);
+                self.location_len = kept.len();
+            }
+        }
         if is("content-length") {
             let length = number(value).filter(|_| whole).ok_or(HttpError::Malformed)?;
             if self.length.is_some_and(|before| before != length) {
@@ -221,6 +254,12 @@ impl Response {
     /// Whether all of the content its length names has come.
     pub fn complete(&self) -> bool {
         self.in_content && self.length == Some(self.got)
+    }
+
+    /// Where a redirect says it points, if the header came whole. It is what the server wrote: not for the
+    /// terminal until [`printable`] has said so.
+    pub fn location(&self) -> &[u8] {
+        self.location.get(..self.location_len).unwrap_or(&[])
     }
 
     /// How long the content says it is, once the head has come.
@@ -254,4 +293,12 @@ fn number(digits: &[u8]) -> Option<u64> {
         return None;
     }
     core::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// Whether `target` (a `Location`) is something to print: an `https` address of visible ASCII and not more than
+/// 200 bytes. A redirect is reported and never followed, and this is all of it that is said.
+pub fn printable(target: &[u8]) -> Option<&str> {
+    let text = core::str::from_utf8(target).ok()?;
+    let rest = text.get(..8).filter(|s| s.eq_ignore_ascii_case("https://"))?;
+    (text.len() <= 200 && text.len() > rest.len() && text.bytes().all(|b| b.is_ascii_graphic())).then_some(text)
 }

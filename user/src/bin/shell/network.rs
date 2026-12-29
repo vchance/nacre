@@ -2,14 +2,21 @@
 //! a session with the network service, does one thing and closes it. What the
 //! shell runs is given neither the session nor the grant.
 
+use alloc::format;
+use alloc::string::String;
 use core::fmt::Write;
 
-use console::shell::{Failure, NetCommand};
+use console::shell::{ERROR, Failure, NetCommand, PLAIN};
 use nacre_net::Ipv4Addr;
+use nacre_net::grant::{Prefix, Range, Spec, role};
 use nacre_net::http::{self, HttpError, Response, Url, UrlError};
 use nacre_net::proto::Status;
+use nacre_tlswire::{Answer, Code, DATA_AT, DATA_MOST, Job, Message, POOL_PAGES as TLS_POOL_PAGES, Refused, slot};
+use user::mapping::Spot;
 use user::net::{Error, Grant, Session};
-use user::{clock, wait_until};
+use user::rights::{GRANT, READ, SEND, SPEND, WRITE};
+use user::spawn::{Give, Program, spawn_with};
+use user::{BUDGET, clock, create_endpoint, create_reply, delete, derive, destroy, domain_info, fault_handler, map, receive as receive_call, reply, split, wait_until};
 
 use super::storage::Incoming;
 
@@ -91,6 +98,8 @@ fn said_of_answer(error: HttpError) -> Failure {
 enum Ended {
     Net(Error),
     Said(Failure),
+    /// A redirect to an `https` address, which is told and not followed: the status and the address.
+    Moved(u16, [u8; 200], usize),
 }
 
 impl From<Error> for Ended {
@@ -122,7 +131,7 @@ impl core::fmt::Display for Dotted {
 
 /// Carries out `command`, printing to `out`. `interrupt` is signalled when
 /// Ctrl-C is pressed; `files` is the file service's grant, if there is one.
-pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u64, tls: Option<Tls>, out: &mut impl Write) -> Result<(), Failure> {
     // What is wrong with the command itself is said before the network is
     // waited for.
     let url = match command {
@@ -130,6 +139,7 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
         _ => None,
     };
     let grant = Grant::new(grant);
+    let root = grant;
     // The service may be starting, or being started again. Asking whether it is
     // there changes nothing in it, so that can be given up on at any time.
     let give_up = clock().saturating_add(SERVICE_NS);
@@ -161,6 +171,10 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
         NetCommand::Lookup(name) => lookup(&mut session, name, out),
         NetCommand::Ping(host) => ping(&mut session, host, interrupt, out),
         NetCommand::Fetch(_, path) => match (files, &url) {
+            (Some(files), Some(url)) if url.secure => match tls {
+                Some(tls) => fetch_secure(&mut session, &root, url, path, files, interrupt, tls, out),
+                None => Err(Failure::Said("https is not available here: this system has no TLS").into()),
+            },
             (Some(files), Some(url)) => fetch(&mut session, url, path, files, interrupt, out),
             _ => Err(Failure::Said("there is no file system to put it on").into()),
         },
@@ -171,11 +185,17 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
     if !lost {
         let _ = session.close_within(&grant, SESSION_MS);
     }
+    if let Err(Ended::Moved(number, target, len)) = &done {
+        let target = core::str::from_utf8(target.get(..*len).unwrap_or(&[])).unwrap_or("");
+        writeln!(out, "{ERROR}the server answered with status {number}; it points to {target}, which is not followed: type it to fetch it{PLAIN}")?;
+        return Err(Failure::Reported);
+    }
     done.map_err(|ended| match ended {
         // Whatever the command made of the silence, this is why.
         Ended::Net(Error::Restarted | Error::TimedOut | Error::Ring) if lost => Failure::Said(if there(&grant) { LOST } else { GONE }),
         Ended::Net(error) => said(error),
         Ended::Said(failure) => failure,
+        Ended::Moved(..) => Failure::Reported,
     })
 }
 
@@ -231,6 +251,9 @@ fn find(session: &mut Session, host: &str) -> Result<Ipv4Addr, Ended> {
     if let Some(address) = http::address(host) {
         return Ok(address);
     }
+    let Some(host) = http::name(host) else {
+        return Err(Failure::Said("that is not a name or an address").into());
+    };
     let found = session.resolve(BADGE, host)?;
     found.addresses().first().copied().ok_or(Ended::Net(Error::Refused(Status::NoName)))
 }
@@ -260,9 +283,9 @@ fn ping(session: &mut Session, host: &str, interrupt: u64, out: &mut impl Write)
 fn parse(url: &str) -> Result<Url<'_>, Failure> {
     http::parse_url(url).map_err(|error| {
         Failure::Said(match error {
-            UrlError::Secure => "https is not supported",
             UrlError::Malformed => "not a URL this understands; http://host/path",
             UrlError::TooLong => "too long a URL",
+            UrlError::Host => "that is not a name or an address",
         })
     })
 }
@@ -294,6 +317,39 @@ fn fetch(session: &mut Session, url: &Url<'_>, path: &str, files: u64, interrupt
     Ok(())
 }
 
+/// What the answer's failure is, with a redirect to an `https` address told where.
+fn answer_failure(error: HttpError, response: &Response) -> Ended {
+    if let HttpError::Status(number @ (301 | 302 | 303 | 307 | 308)) = error
+        && let Some(target) = http::printable(response.location())
+    {
+        let mut kept = [0; 200];
+        kept[..target.len()].copy_from_slice(target.as_bytes());
+        return Ended::Moved(number, kept, target.len());
+    }
+    Ended::Said(said_of_answer(error))
+}
+
+/// Puts what came next of an answer in the file: whether all of the content has come. The file is begun when the
+/// first of the content is there, so that nothing is made on the disk for an answer that is none.
+fn absorb<'a>(response: &mut Response, piece: &[u8], path: &'a str, files: u64, incoming: &mut Option<Incoming<'a>>) -> Result<bool, Ended> {
+    let too_large = Failure::Said("it is larger than 16 MiB");
+    let content = response.take(piece).map_err(|error| answer_failure(error, response))?;
+    if response.length().is_some_and(|length| length > FETCH_MOST) {
+        return Err(too_large.into());
+    }
+    if !content.is_empty() {
+        let incoming = match incoming {
+            Some(incoming) => incoming,
+            None => incoming.insert(Incoming::start(path, files)?),
+        };
+        if incoming.written + content.len() as u64 > FETCH_MOST {
+            return Err(too_large.into());
+        }
+        incoming.write(content)?;
+    }
+    Ok(response.complete())
+}
+
 /// Takes the answer to its end, or to what is wrong with it. `Ok` only when
 /// all of the content came.
 fn receive<'a>(
@@ -305,7 +361,6 @@ fn receive<'a>(
     interrupt: u64,
     incoming: &mut Option<Incoming<'a>>,
 ) -> Result<(), Ended> {
-    let too_large = Failure::Said("it is larger than 16 MiB");
     let give_up = clock().saturating_add(FETCH_NS);
     let mut heard = clock();
     let mut piece = [0; 2048];
@@ -319,26 +374,273 @@ fn receive<'a>(
         }
         let got = match session.read(socket, &mut piece, LOOK_MS)? {
             None => continue,
-            Some(0) => return Ok(response.end().map_err(said_of_answer)?),
+            Some(0) => return end_of(response),
             Some(got) => got,
         };
         heard = clock();
-        let content = response.take(&piece[..got]).map_err(said_of_answer)?;
-        if response.length().is_some_and(|length| length > FETCH_MOST) {
-            return Err(too_large.into());
+        if absorb(response, &piece[..got], path, files, incoming)? {
+            return Ok(());
         }
-        if !content.is_empty() {
+    }
+}
+
+/// The connection ended: whether the answer was whole. One that never began (a status line, or nothing at all) is not
+/// an answer: TLS cannot tell an early close from an empty answer, and an HTTP answer that is empty is nothing.
+fn end_of(response: &Response) -> Result<(), Ended> {
+    response.end().map_err(|error| answer_failure(error, response))
+}
+
+/// What `fetch https://` needs beyond the network (docs/design-tls.md 4): the image of `tls` and where a crash of
+/// it is reported. The generator and the clock are in the slots `user::link::shell::TLS_ENTROPY` and `TLS_CLOCK`.
+#[derive(Clone, Copy)]
+pub struct Tls {
+    pub image: &'static [u8],
+    /// The shell's endpoint for the faults of what it starts, and the badge that names `tls` in its report.
+    pub faults: u64,
+    pub badge: u64,
+}
+
+/// Where the pool shared with `tls` is mapped, for as long as one fetch lasts.
+const TLS_POOL: Spot = user::spot!(0xf000_0000, TLS_POOL_PAGES * 4096);
+/// What `tls` may have the kernel use for it: 2 MiB, as every program the shell runs (docs/design-tls.md 4: 512 pages).
+const TLS_PAGES: usize = 512;
+/// Its first stack (docs/design-tls.md: 8 pages first, then measured: the handshake with an RSA chain wants more).
+const TLS_STACK_PAGES: u64 = nacre_tlswire::STACK_PAGES;
+pub const SPOTS: &[Spot] = &[TLS_POOL];
+
+/// Whether the program in `domain` has ended.
+fn domain_ended(domain: u64) -> bool {
+    match domain_info(domain) {
+        Ok(info) => info.state == abi::domain::state::ENDED,
+        Err(error) => error == user::Error::Gone,
+    }
+}
+
+/// What a fetch over TLS holds, all of it let go when it is dropped: the helper first (its budget is destroyed, so it ends and
+/// the network service resets what it had open), then the grant it was given and the memory it shared.
+struct Helper<'a> {
+    root: &'a Grant,
+    child: Option<user::net::Child>,
+    memory: Option<u64>,
+    mapped: Option<u64>,
+    wire: Option<u64>,
+    answer: Option<u64>,
+    lent: [Option<u64>; 2],
+    budget: Option<u64>,
+    domain: Option<u64>,
+}
+
+impl Drop for Helper<'_> {
+    fn drop(&mut self) {
+        if let Some(budget) = self.budget.take() {
+            let _ = destroy(budget);
+            let _ = delete(budget);
+        }
+        for slot in [self.domain.take(), self.lent[0].take(), self.lent[1].take(), self.wire.take(), self.answer.take(), self.mapped.take(), self.memory.take()].into_iter().flatten() {
+            let _ = delete(slot);
+        }
+        if let Some(child) = self.child.take() {
+            let _ = self.root.revoke(&child);
+            let _ = delete(child.grant.endpoint);
+        }
+    }
+}
+
+impl<'a> Helper<'a> {
+    fn start(root: &'a Grant, address: Ipv4Addr, url: &Url<'_>, request: &[u8], tls: Tls) -> Result<Helper<'a>, Ended> {
+        let mut helper = Helper { root, child: None, memory: None, mapped: None, wire: None, answer: None, lent: [None; 2], budget: None, domain: None };
+        // A grant for this one address and port, with one socket, and nothing else.
+        let spec = Spec {
+            roles: role::CONNECT,
+            remote: Prefix { addr: address, len: 32 },
+            remote_ports: Range { lo: url.port, hi: url.port },
+            local_ports: Range { lo: 1, hi: u16::MAX },
+            sockets: 1,
+            backlog: 0,
+        };
+        let child = root.derive(&spec)?;
+        let (badge, endpoint) = (child.badge, child.grant.endpoint);
+        helper.child = Some(child);
+        let no_room = || Ended::Said(Failure::Said("no room to start the TLS helper"));
+        let memory = user::allocate(TLS_POOL_PAGES).map_err(|_| no_room())?;
+        helper.memory = Some(memory);
+        let mine = derive(memory, READ | WRITE, 0).map_err(|_| no_room())?;
+        helper.mapped = Some(mine);
+        map(mine, TLS_POOL.at(TLS_POOL_PAGES * 4096)).map_err(|_| no_room())?;
+        // SAFETY: the pool was just mapped here, readable and writable, for `POOL_PAGES` pages that nothing else of this
+        // program uses; the helper does not run yet.
+        let page = unsafe { core::slice::from_raw_parts_mut(TLS_POOL.here() as *mut u8, 4096) };
+        if !(Job { name: url.host, port: url.port, badge, request }.write(page)) {
+            return Err(Failure::Said("too long a URL").into());
+        }
+        let wire = create_endpoint(BUDGET).map_err(|_| no_room())?;
+        helper.wire = Some(wire);
+        helper.answer = Some(create_reply(BUDGET).map_err(|_| no_room())?);
+        let call_wire = derive(wire, SEND, 0).map_err(|_| no_room())?;
+        let pool = derive(memory, READ | WRITE, 0).map_err(|_| no_room())?;
+        helper.lent = [Some(call_wire), Some(pool)];
+        let budget = split(BUDGET, TLS_PAGES).map_err(|_| no_room())?;
+        helper.budget = Some(budget);
+        let capabilities = [
+            Give { from: budget, to: abi::BUDGET_SLOT as u64, rights: SPEND, badge: 0 },
+            Give { from: call_wire, to: slot::WIRE, rights: SEND, badge: 0 },
+            Give { from: pool, to: slot::POOL, rights: READ | WRITE, badge: 0 },
+            Give { from: endpoint, to: slot::GRANT, rights: SEND | GRANT, badge: 0 },
+            Give { from: user::link::shell::TLS_ENTROPY, to: slot::ENTROPY, rights: READ, badge: 0 },
+            Give { from: user::link::shell::TLS_CLOCK, to: slot::CLOCK, rights: READ, badge: 0 },
+        ];
+        let program = Program { name: "tls", image: tls.image, argument: 1, capabilities: &capabilities, starts_programs: false };
+        let started = spawn_with(&program, budget, TLS_STACK_PAGES, &mut |child| {
+            if let Err(error) = fault_handler(child, tls.faults, tls.badge) {
+                user::println!("shell: WRONG, could not handle the faults of tls: {error:?}");
+            }
+        });
+        match started {
+            Ok(spawned) => {
+                let _ = delete(spawned.thread);
+                helper.domain = Some(spawned.child);
+                Ok(helper)
+            }
+            Err(user::spawn::Failure::Call(e)) if matches!(e.error, user::Error::OutOfMemory | user::Error::Full) => Err(no_room()),
+            Err(_) => Err(Failure::Said("the TLS helper could not be started").into()),
+        }
+    }
+
+    fn ended(&self) -> bool {
+        self.domain.is_none_or(domain_ended)
+    }
+}
+
+/// `fetch https://...`: the answer comes through the `tls` program, which holds the one connection and everything that parses what the
+/// server sends; the shell holds the file and the words. Whatever `tls` says is checked here and nothing a server chose is printed.
+#[allow(clippy::too_many_arguments)]
+fn fetch_secure(session: &mut Session, root: &Grant, url: &Url<'_>, path: &str, files: u64, interrupt: u64, tls: Tls, out: &mut impl Write) -> Result<(), Ended> {
+    let address = find(session, url.host)?;
+    let mut request = [0; http::MAX_REQUEST];
+    let len = http::request(url, &mut request).ok_or(Failure::Said("too long a URL"))?;
+    let helper = Helper::start(root, address, url, &request[..len], tls)?;
+    let (Some(wire), Some(answer)) = (helper.wire, helper.answer) else { return Err(Failure::Said("the TLS helper could not be started").into()) };
+    let mut response = Response::new();
+    let mut incoming: Option<Incoming<'_>> = None;
+    let outcome = serve(&helper, wire, answer, &mut response, path, files, interrupt, &mut incoming);
+    // Whatever the outcome, the helper goes now: its connection is reset and its memory is taken back.
+    drop(helper);
+    let said = |refused: Refused, incoming: Option<Incoming<'_>>, out: &mut dyn Write| -> Ended {
+        let kept = incoming.map_or(0, |i| {
+            let written = i.written;
+            i.abandon();
+            written
+        });
+        let more = if refused.code == Code::Truncated { format!(" ({kept} bytes came and were not kept)") } else { String::new() };
+        match writeln!(out, "{ERROR}fetch: https://{}{}{} refused: {refused}{more}{PLAIN}", url.host, if url.port == 443 { String::new() } else { format!(":{}", url.port) }, url.path) {
+            Ok(()) => Ended::Said(Failure::Reported),
+            Err(_) => Ended::Said(Failure::Print),
+        }
+    };
+    match outcome {
+        Ok(Served::Whole) => {
             let incoming = match incoming {
                 Some(incoming) => incoming,
-                None => incoming.insert(Incoming::start(path, files)?),
+                // The answer was good, and empty.
+                None => Incoming::start(path, files)?,
             };
-            if incoming.written + content.len() as u64 > FETCH_MOST {
-                return Err(too_large.into());
-            }
-            incoming.write(content)?;
+            let bytes = incoming.written;
+            incoming.finish()?;
+            writeln!(out, "fetched {bytes} bytes")?;
+            Ok(())
         }
-        if response.complete() {
-            return Ok(());
+        Ok(Served::Refused(refused)) => Err(said(refused, incoming, out)),
+        Err(ended) => {
+            if let Some(incoming) = incoming {
+                incoming.abandon();
+            }
+            Err(ended)
+        }
+    }
+}
+
+enum Served {
+    /// All of the answer came, and the helper ended well (or was cut after all of what the answer said it was).
+    Whole,
+    Refused(Refused),
+}
+
+/// Answers the helper's calls until it is done. `Err` is what ended the fetch on this side.
+#[allow(clippy::too_many_arguments)]
+fn serve<'a>(helper: &Helper<'_>, wire: u64, answer: u64, response: &mut Response, path: &'a str, files: u64, interrupt: u64, incoming: &mut Option<Incoming<'a>>) -> Result<Served, Ended> {
+    let give_up = clock().saturating_add(FETCH_NS);
+    let stop = |code: Answer| reply(answer, &user::Message::new(code as u32, [0; 4]));
+    let mut delivered = 0u64;
+    loop {
+        if wait_until(interrupt, 0, 0).is_ok() {
+            return Err(Failure::Said("interrupted").into());
+        }
+        if clock() > give_up {
+            return Err(Failure::Said("nothing more came for too long").into());
+        }
+        let received = match receive_call(wire, answer, 0, clock().saturating_add(LOOK_MS * 1_000_000)) {
+            Ok(received) => received,
+            Err(user::Error::TimedOut) => {
+                if helper.ended() {
+                    return Err(Failure::Said("the TLS helper ended; nothing was saved").into());
+                }
+                continue;
+            }
+            Err(_) => return Err(Failure::Said("the TLS helper ended; nothing was saved").into()),
+        };
+        // What it said is checked: a label or a number the protocol does not have is a helper gone wrong.
+        let Some(message) = received.message.called().then(|| Message::unpack(received.message.label, received.message.words)).flatten() else {
+            let _ = stop(Answer::Stop);
+            return Err(Failure::Said("the TLS helper said something that makes no sense; nothing was saved").into());
+        };
+        match message {
+            Message::Data { len } => {
+                delivered += len as u64;
+                let mut taken = 0;
+                let mut piece = [0u8; 2048];
+                let mut result = Ok(false);
+                while taken < len {
+                    let n = (len - taken).min(piece.len());
+                    // SAFETY: the pool is mapped at `TLS_POOL` for its whole length, and `DATA_AT + len` is within it (`len` is at
+                    // most `DATA_MOST`, checked by `unpack`). The helper may change it at any time: each byte is copied out once
+                    // and what is used is the copy.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping((TLS_POOL.here() + DATA_AT + taken) as *const u8, piece.as_mut_ptr(), n);
+                    }
+                    result = absorb(response, &piece[..n], path, files, incoming);
+                    if result.is_err() {
+                        break;
+                    }
+                    taken += n;
+                }
+                match result {
+                    Ok(_) => {
+                        let _ = stop(Answer::More);
+                    }
+                    Err(ended) => {
+                        let _ = stop(Answer::Stop);
+                        return Err(ended);
+                    }
+                }
+                const _: () = assert!(DATA_AT + DATA_MOST <= TLS_POOL_PAGES * 4096);
+            }
+            Message::Done { bytes } => {
+                let _ = stop(Answer::More);
+                // What it says it gave is what it gave, byte for byte.
+                if bytes != delivered {
+                    return Err(Failure::Said("the TLS helper said something that makes no sense; nothing was saved").into());
+                }
+                return end_of(response).map(|()| Served::Whole);
+            }
+            Message::End(refused) => {
+                let _ = stop(Answer::More);
+                // A server that does not say it is done, after all that its length said had come, has still given the file.
+                if refused.code == Code::Truncated && response.complete() {
+                    return Ok(Served::Whole);
+                }
+                // An answer that began and was wrong says what is wrong with it before it says what the connection did.
+                return Ok(Served::Refused(refused));
+            }
         }
     }
 }

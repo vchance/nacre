@@ -6,6 +6,8 @@
 //! The models are small on purpose: one or two entries, and no polling in the
 //! second model, since polling only adds interleavings of loads.
 
+#![cfg(loom)]
+
 extern crate std;
 
 use core::sync::atomic::Ordering;
@@ -14,7 +16,7 @@ use loom::sync::atomic::{AtomicU32, fence};
 use loom::sync::{Arc, Condvar, Mutex};
 use loom::thread;
 
-use crate::{Bell, Stats, Word, Words, publish, wait_until};
+use ring::{Bell, Stats, Word, Words, publish, wait_until};
 
 /// The six shared words, as loom atomics. With `locked_flags`, the two wake
 /// flags are instead behind a mutex, which makes every access to them

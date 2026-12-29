@@ -1,0 +1,17 @@
+[package]
+name = "nacre-ring-loom"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The loom models of the ring crate's doorbell protocol. They are a package of their own so that `ring`, which the `tls` program's tree holds, does not name `loom`. Run with RUSTFLAGS='--cfg loom' (ci.yml)."
+
+[lib]
+path = "src/lib.rs"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+ring = { package = "nacre-ring", path = "../ring" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

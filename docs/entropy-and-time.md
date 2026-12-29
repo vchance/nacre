@@ -557,7 +557,7 @@ changes the counter layout, which is left for the metrics pages.
   survives a reseed; monobit and chi-square over 64 KiB; the wipes, and a
   search of the stack after a read for the key and the output (E5); a boot
   seed of one value (E6); the library's `fill` loop against a generator
-  seeded half way (E2: the test includes `user/src/entropy/fill.rs` itself);
+  seeded half way (E2: the test includes `rt/src/entropy/fill.rs` itself);
   the four calls' rights, statuses and results, `ENTROPY_ADD`'s refusals bit
   by bit; the clock following the monotonic clock and stepping when set,
   20 000 sets against two reading threads (E7), the bound on `TIME_SET`;

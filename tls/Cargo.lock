@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
 name = "aead"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -401,6 +405,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "loader"
+version = "0.1.0"
+
+[[package]]
+name = "nacre-net"
+version = "0.1.0"
+
+[[package]]
+name = "nacre-ring"
+version = "0.1.0"
+
+[[package]]
+name = "nacre-rt"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "loader",
+ "nacre-net",
+ "nacre-ring",
+ "nacre-sha256",
+]
+
+[[package]]
+name = "nacre-sha256"
+version = "0.1.0"
+
+[[package]]
 name = "nacre-tls"
 version = "0.1.0"
 dependencies = [
@@ -411,11 +442,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "nacre-tls-link"
+name = "nacre-tls-program"
 version = "0.0.0"
 dependencies = [
+ "nacre-net",
+ "nacre-rt",
  "nacre-tls",
  "nacre-tls-provider",
+ "nacre-tlswire",
 ]
 
 [[package]]
@@ -440,6 +474,10 @@ dependencies = [
  "signature",
  "x25519-dalek",
 ]
+
+[[package]]
+name = "nacre-tlswire"
+version = "0.1.0"
 
 [[package]]
 name = "num-traits"

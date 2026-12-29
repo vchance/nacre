@@ -18,7 +18,7 @@ pub const HEAPS: (u64, u64) = (192 * GIB, 256 * GIB);
 pub const HEAP_MOST: u64 = 128 * GIB;
 /// Where a program's mapping windows may **start**: everything it maps by
 /// choice of its own is at a fixed offset from there, within
-/// [`WINDOWS_SPAN`] (`user/src/mapping.rs`).
+/// [`WINDOWS_SPAN`] (`rt/src/mapping.rs`).
 pub const WINDOWS: (u64, u64) = (384 * GIB, 448 * GIB);
 pub const WINDOWS_SPAN: u64 = 64 * GIB;
 const _: () = assert!(HEAPS.1 + HEAP_MOST <= WINDOWS.0);

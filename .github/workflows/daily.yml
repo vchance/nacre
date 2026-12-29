@@ -72,6 +72,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -122,6 +125,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -167,6 +173,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -212,6 +221,9 @@ jobs:
       CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
     steps:
       - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - name: Install cargo-deny (fixed version, checked SHA-256)
         run: |
           [ "$(uname -m)" = x86_64 ] || { echo "::error::the cargo-deny download below is for x86-64" >&2; exit 1; }
@@ -249,6 +261,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false

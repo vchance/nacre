@@ -35,7 +35,10 @@ nacre-report = { path = "../report", optional = true }
 nacre-stick = { path = "../stick" }
 nacre-supervise = { path = "../supervise" }
 nacre-fs = { path = "../fs", default-features = false }
-ring = { path = "../ring" }
+ring = { package = "nacre-ring", path = "../ring" }
+nacre-rt = { path = "../rt" }
+# What the shell and `tls` say to each other (docs/design-tls.md 4).
+nacre-tlswire = { path = "../tlswire" }
 
 [features]
 # The `nvme` driver can write, inside the window its build names
@@ -52,7 +55,7 @@ mute-info-test = []
 nvme-zero = ["nvme-write"]
 # Test only (docs/design-net-supervisor.md section 7): `net` and `vnet` fault
 # when a reserved name is looked up. The kernel's `full-crash` turns it on.
-net-crash-test = ["nacre-supervise/crash-names"]
+net-crash-test = ["nacre-supervise/crash-names", "nacre-rt/net-crash-test"]
 # Test only (docs/design-usb.md U6): `xhci` and `usbdisk` hang, or take the
 # controller for one that does not halt, when the root task asks. The kernel's
 # `usb-restart-test` turns it on.
@@ -67,7 +70,7 @@ usb-save = ["usb-report", "usb-write"]
 # Test only: every program at the address it was linked at, the same each
 # boot, so that a failure's addresses can be had again (docs/design-aslr.md).
 # The kernel's `fixed-layout` turns it on. Never on a stick.
-fixed-layout = []
+fixed-layout = ["nacre-rt/fixed-layout"]
 # Test only: the root task's storage code reads its test options out of the
 # `options` image. The kernel's `restart-test` turns it on.
 restart-test = []

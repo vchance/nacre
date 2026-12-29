@@ -467,7 +467,7 @@ fn serial(boot: &Boot) -> Result<(), &'static str> {
 /// Takes the boot seed (docs/entropy-and-time.md): 32 bytes from the kernel's
 /// generator and their quality, in a page of this program's alone, which it
 /// then gives up. The addresses of the programs it starts come from a hash of
-/// them (`user/src/aslr.rs`).
+/// them (`rt/src/aslr.rs`).
 fn boot_seed() -> Result<(), &'static str> {
     // At the default base: there is nothing random yet, and the page is given
     // up before the base is drawn.
@@ -940,6 +940,12 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     if terminal.usb {
         argument |= user::link::shell::WITH_USB;
     }
+    if let Some((entropy, wall)) = terminal.tls {
+        capabilities[count] = give(entropy, user::link::shell::TLS_ENTROPY, READ, 0);
+        capabilities[count + 1] = give(wall, user::link::shell::TLS_CLOCK, READ, 0);
+        argument |= user::link::shell::WITH_TLS;
+        count += 2;
+    }
     if let Some(stick) = terminal.stick {
         capabilities[count] = give(stick, user::stick::wiring::SHELL, SEND | GRANT, 0);
         argument |= user::link::shell::WITH_STICK;
@@ -957,11 +963,12 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     // Its commands on files and the network go deeper than most programs do.
     let shell = start_parent(boot, "shell", argument, &capabilities[..count], SHELL_PAGES)
         .ok_or("no shell")?;
-    for held in [Some(terminal.console), terminal.network, terminal.stick].into_iter().flatten() {
+    let tls = terminal.tls.into_iter().flat_map(|(entropy, wall)| [entropy, wall]);
+    for held in [Some(terminal.console), terminal.network, terminal.stick].into_iter().flatten().chain(tls) {
         delete(held).map_err(|_| "could not delete")?;
     }
-    // `log` is the shell's alone from here.
-    forget_images(boot, &["shell", "demo", "crash", "log"])?;
+    // `log` and `tls` are the shell's alone from here.
+    forget_images(boot, &["shell", "demo", "crash", "log", "tls"])?;
     println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
     check_stack();
     Ok(shell)
@@ -977,6 +984,9 @@ struct Terminal {
     usb: bool,
     /// The capability to call the stick endpoint, if USB was started.
     stick: Option<u64>,
+    /// Read-only copies of the generator and the wall clock, for the shell to hand to `tls`: made while this
+    /// program still holds the originals, only when there is a network and the image.
+    tls: Option<(u64, u64)>,
 }
 
 /// Starts the network of a `full` kernel: its root grant, which outlives
@@ -1283,6 +1293,22 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
             Err(what) => println!("root: no network: {what}"),
         }
     }
+    // `fetch https://`: the shell is given the generator and the clock to lend `tls`, one fetch at a time.
+    let tls = if network.is_some() && !boot.image("tls").is_empty() {
+        match (derive(ENTROPY_SLOT as u64, READ, 0), derive(CLOCK_SLOT as u64, READ, 0)) {
+            (Ok(entropy), Ok(wall)) => Some((entropy, wall)),
+            (first, second) => {
+                // One copy that was made is not kept for nothing: its slot is freed.
+                for copy in [first, second].into_iter().flatten() {
+                    let _ = delete(copy);
+                }
+                println!("root: no https: could not derive the generator and the clock");
+                None
+            }
+        }
+    } else {
+        None
+    };
     // The network's supervisor has its own capability to the generator, and
     // nothing here reads it or the clock again.
     for slot in [ENTROPY_SLOT, CLOCK_SLOT] {
@@ -1309,7 +1335,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     }
     // Both supervisors are this program's image.
     forget_images(boot, &["netroot"])?;
-    let terminal = Cell::new(Some(Terminal { console, network, usb, stick }));
+    let terminal = Cell::new(Some(Terminal { console, network, usb, stick, tls }));
     if !(boot.image("block").is_empty() && boot.image("nvme").is_empty())
         && let Err(what) = virtio(boot, &terminal)
     {
