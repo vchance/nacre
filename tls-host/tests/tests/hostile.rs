@@ -503,3 +503,23 @@ fn a_server_hello_for_tls_1_2_is_refused_as_not_1_3() {
     let got = fetch(&raw_config(), HOST, port, &Limits::DEFAULT);
     assert_eq!(got.result, Err(Refusal::NoTls13));
 }
+
+/// S1 of the second review of T3: the first record is a handshake record that starts with a ServerHello, whose length is the limit of the
+/// driver's (2 KiB with its header). One byte over is refused as too large a message, before rustls sees it; the limit itself is not
+/// refused for its size (the server then ends, and the fetch ends for that).
+#[test]
+fn a_server_hello_over_the_limit_is_refused_by_its_size_and_one_at_it_is_not() {
+    for (length, over) in [(2048 - 4, false), (2048 - 3, true), (60_000, true)] {
+        let port = raw(move |mut s| {
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let fragment = length.min(1000) + 4;
+            let mut rec = vec![0x16, 3, 3, (fragment >> 8) as u8, fragment as u8, 2, (length >> 16) as u8, (length >> 8) as u8, length as u8];
+            rec.extend(std::iter::repeat_n(0u8, fragment - 4));
+            let _ = s.write_all(&rec);
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let got = fetch(&raw_config(), HOST, port, &Limits::DEFAULT);
+        assert_eq!(got.result == Err(Refusal::TooLarge(Size::Message)), over, "{length}: {:?}", got.result);
+    }
+}
