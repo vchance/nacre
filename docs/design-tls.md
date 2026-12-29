@@ -42,7 +42,7 @@ good random source, no clock, or a clock earlier than the trust roots. No SNTP n
 | 3 | Trust roots | **The Mozilla list as `webpki-roots`, vendored, refreshed by a script**; a line on the screen when it is over a year old (5) |
 | 4 | The clock | **Refuse with no clock or one before the roots' date; no SNTP now; add a `date` command** (7) |
 | 5 | TLS 1.2 | **No.** It would add 58 KB and a second set of suites (8) |
-| 6 | Redirects | **Reported, not followed**, as today; an `https` target is shown (8) |
+| 6 | Redirects | **Reported, not followed** at first; `https` to `https` followed since 2026-12-29 (8) |
 | 7 | Post-quantum | **No** (3.5) |
 | 8 | Outside code | **In the tree, filtered and pruned, `cargo deny` in CI, a written checklist for an update** (11) |
 | 9 | Stages | **T0 to T3 now, T4 later** (13) |
@@ -357,7 +357,7 @@ until the Pi 4 is a target for `full`.
 | Name check | The host name of the URL is the name asked for and the name sent as SNI. webpki checks it against the DNS names in the certificate's subject alternative names; the common name is **not** used. A URL with an IP address works only if the certificate has that address as an address entry |
 | Chain | webpki's: at most 6 intermediates, a budget on signature checks and on name-constraint comparisons (so a hostile chain cannot burn CPU: RUSTSEC-2023-0053), key usage and basic constraints, dates, name constraints, and the distrust list in `webpki-roots` |
 | Revocation | **Not done.** No OCSP: rustls reads a stapled response and logs it "unvalidated" (`webpki/server_verifier.rs`), it does not use it. No CRL: webpki can check one, but nothing here would fetch or keep it. A certificate that was revoked and has not yet expired is accepted. Mitigations: short certificate lifetimes where servers use them, and the list refresh of section 5. This is the same position as most small clients, and it is a limit |
-| Redirects | As today: **a redirect is reported, not followed**. When the target is `https`, the message prints the address, so it can be typed. A redirect from `https` to `http` is **never** followed, in any later stage. A flag to follow up to 3 `https` redirects of the same or another host is possible in T4 (each hop fully verified, shown on the screen); real download URLs often redirect, and the owner may want it earlier |
+| Redirects | **`https` to `https` is followed** since 2026-12-29 ("Redirects as built"): at most 5, each hop a new connection with the whole of the checks. Never from `https` to `http`. A fetch that began with `http://` follows nothing and is told where the file is |
 | Sizes | One handshake message at most 65 535 bytes (rustls's own limit); the whole handshake at most 20 s (the same silence limit as now, and 15 s to connect); a record at most 16 KiB of plaintext; the content at most 16 MiB; the 10 minutes in all. A server that sends one-byte records is stopped by those limits, not by counting records |
 | Truncation | The end of the TCP connection **without** a `close_notify` is the error `Truncated`, not the end of the file. The trial caught this: its first version took the end for success and said "OK" to a cut answer (65 555 bytes of 100 000). With a `Content-Length` that is already complete, the shell may accept the early end; with none, it may not |
 | Other | No client certificates. No resumption, no 0-RTT, no session tickets kept. ALPN `http/1.1`. No certificate compression. No ECH. No logging of keys or of `Debug` of a session |
@@ -559,7 +559,7 @@ Each can be merged alone and leaves the tree working. Lines are our own code and
 | **T1** | `nacre-tls` (no_std, host-testable; one crate with the policy: the config, the refusal list, the clock rules, the limits, the driving loop) and `nacre-tls-provider` (the cut, with our edits); the test server; the host tests of section 9; the fuzz targets; the known-answer vectors | 900 + 1 500; the provider's 900 are the cut of upstream | none | none | T0 |
 | **T2** | The `tls` program and the shell (its HTTP layer must refuse an answer with no status line and no body: `nacre-tls` refuses data or a close before the request, but cannot tell an early close from an empty answer after it): `fetch https://`, the helper's channel, the refusals printed, the image into `full`, the entropy capability to the shell, the test image and its marker check; `x86-full-shell-tls`, `-noseed`, `-noclock`, `-crash` | 700 + 400 | **none**: the calls used (derive a grant, give capabilities in a spawn, `ENTROPY_READ`, `TIME_READ`) exist | 4 new | T1 |
 | **T3** | `date` and `date set`; the roots-age line; the hostile boots; the speed measurement under QEMU and the decision on the AES-NI patch; the stack and budget measured and set | 250 + 150 | none | 1 new | T2 |
-| T4 (later, only if wanted) | TLS 1.2 (+58 KB); following `https` redirects; X25519 out; a private CA by build setting; SNTP in its own design | 100 to 400 each | none | | |
+| T4 (later, only if wanted) | TLS 1.2 (+58 KB); X25519 out; a private CA by build setting; SNTP in its own design (following `https` redirects was in this row and is built) | 100 to 400 each | none | | |
 
 **ABI:** none of these needs a change of 4.5. Two things would, and neither is in the plan: telling programs the
 AArch64 CPU features (for hardware AES there, a boot-information field or a call), and a call to set the clock from a
@@ -636,8 +636,9 @@ and the boots. Where it differs from the text above:
   refused and http works" as the table of section 6 said. `x86-full-shell-tls-noseed` therefore checks "the network is gone" and `run tls`;
   `NoRandom` stays a defence in depth (the generator's quality is read at each draw) that the host tests cover.
 - **The shell's HTTP layer** accepts `https://` (port 443 by default, `Host` without the port when it is the default); a
-  `Location` is kept, and printed only if it is an `https://` address of visible ASCII up to 200 bytes: "the server answered with status
-  302; it points to <address>, which is not followed: type it to fetch it". An answer with no bytes or no status line is refused
+  redirect of `https` is followed ("Redirects as built"; until 2026-12-29 it was only printed). Over `http://` it is still only
+  printed: "the server answered with status 302; it points to <address>, which is not followed: type it to fetch it", for an `https`
+  address or a path of at most 200 bytes of visible ASCII. An answer with no bytes or no status line is refused
   (`Short` or `Malformed`), as `http://` did already for the first.
 - **The build.** `kernel/build.rs` runs the `cargo` that `tls/rust-toolchain.toml` selects (the environment of the outer cargo
   removed), `--locked --offline --release`, into `target/tls-program` (the test image: `target/tls-program-test`), and copies the
@@ -674,7 +675,8 @@ and the boots. Where it differs from the text above:
   `test` and `bench` (a `path`, `proc-macro`), a build script or any table but the few they have, in them and in the members of `tls/`.
 - **A name's final dot** (`example.com.`) is the name's own and is not part of what is used: the URL's host is `example.com`, which is what the
   resolver, the certificate's check, the server name sent and the `Host` line all get (`nacre_net::http::name`).
-- **The test server** has three modes more (`redirect`, `empty`, `nostatus`; the boot `x86-full-shell-tls` serves each); the boots are in `scripts/test-matrix.py`
+- **The test server** has two modes more (`empty`, `nostatus`; the boot `x86-full-shell-tls` serves each; the modes for redirects
+  are under "Redirects as built"); the boots are in `scripts/test-matrix.py`
   (`tls_machine`, `run_tls`): `x86-full-shell-tls`, `-noseed`, `-noclock`, `x86-full-tls-crash` (the test image faults when the request
   is for `/crash.test`, after the first of the answer), and the two known-answer boots.
 - **Done in T3:** the `tls_wire` fuzz target and the `-hostile` boot (below).
@@ -829,11 +831,64 @@ reads the host's clock. One run, from one network:
   the server name, ALPN `http/1.1` and nothing of the machine; the DHCP request (seen by the local network only) has the
   card's address and no name. A redirect to a path now says the whole address; one to `http` or to something that cannot be
   shown says that the file has moved, where before only the status was printed.
-- **Still true and not met here:** a redirect to an address over 200 bytes is not shown, and a path over 256 bytes cannot be
-  typed (`net/src/http.rs`, `MAX_PATH`), so signed download addresses of some hosts cannot be fetched.
+- **Since changed:** redirects are followed and long addresses taken (below); the `mozilla.org` row is of before. A second
+  run for them, one address each, on the same day:
+
+| Address | What the shell said | On the host |
+|---|---|---|
+| `mozilla.org/` | status 301, on to `www.mozilla.org`; fetched 48 533 bytes | |
+| `github.com/jqlang/jq/releases/download/jq-1.7.1/sha256sum.txt` | status 302, on to `release-assets.githubusercontent.com`; fetched 2 129 bytes (the `Location` is 910 bytes) | the same SHA-256 as `curl -L` gets: `f1f692fe…8635da4` |
 - **What this does not show:** real network cards or hardware; other networks (middleboxes, captive portals, a proxy that
   re-signs); IPv6, which the system does not have; a server that asks for P-256 (all of these took X25519; P-256 is covered
   by the host tests); a large file; other sites, or these on another day.
+
+### Redirects as built (2026-12-29)
+
+`fetch https://` follows 301, 302, 303, 307 and 308. A download of a release from github.com is a redirect to another
+host whose signed address is 500 to 1 000 bytes; before this it could not be fetched.
+
+- **Each hop is a fetch from the start** (`follow` and `fetch_secure`, `user/src/bin/shell/network.rs`): the name is looked
+  up again, a grant for that one address and port is derived and revoked before the next, a new `tls` with a new budget
+  checks the certificate for the new host name against the clock. No right is wider than for one fetch. One line is printed
+  for each hop, with the new host (and port, if not 443) and nothing else of the address.
+- **What is taken** (`Chain::follow`, `net/src/http.rs`, tested on the host): `https://...`; `//host/path`, which is `https`
+  to that host; `/path`, at the same host and port. An address with a query and no path (`https://host?q`) gets the path `/`.
+  A fragment is dropped. Refused, in words: `http` (never followed from
+  `https`), any other scheme, `user@` or `user:password@`, an address relative to the path (`page`, `../page`, `?query`),
+  anything with a byte that is not visible ASCII, a host or port that `parse_url` would not take, two `Location` headers,
+  none, one over 2 048 bytes. So a `Location` cannot add a line to the next request (that request is the six lines it always
+  is) and nothing of it but a checked host name reaches the terminal. A refusal at a later hop names the host and not the path.
+- **Nothing else goes to the next host:** no cookie (none is kept), no `Referer`, nothing of the address before. The request
+  is made from the new address alone.
+- **How many and how long:** 5 redirects; the sixth is refused, and so is an address that was asked before (compared in one
+  form: lower-case scheme and host, no default port). The 10 minutes of a fetch are now one limit for the whole chain,
+  names, connections and handshakes included, beside each hop's own limits (15 s to connect, 20 s of silence). It is checked
+  between steps and while `tls` runs: a name's lookup has its own 12 s and is not cut short, so a chain can end that much late.
+- **The file** is begun by the first content of an answer of status 200, so no redirect makes or changes one; the name is the
+  one typed.
+- **Lengths:** `MAX_PATH` is 2 048 (was 256) and so is `MAX_LOCATION`. A presigned address of object storage is 500 to
+  1 000 bytes, up to about 2 000 with a session token in it, and 2 048 is the length that old clients and servers have long
+  taken; a longer one is refused and not cut. A header line that is looked at still has to be 256 bytes or less, but for
+  `Location`. The job `tls` is handed takes a request of 2 560 bytes (was 1 024), still within its one page.
+- **A typed address is not longer:** the shell's line is 256 bytes, so `fetch <url> <file>` takes a URL of at most 248 (with a
+  file name of one byte). Longer addresses come only from a redirect.
+- **Memory:** an answer's state is about 4.4 KB (a line of 2 112 and a `Location` of 2 048) and a request 2.4 KB, on the
+  shell's first stack of 64 KiB; the address being followed is on the heap. The deepest the shell's stack was in the redirect boot, five hops and a 2 048-byte address among them: 19 424 bytes (measured once with a temporary line, `user::stack::used`; not checked by the boot).
+- **A fetch that began with `http://` follows nothing**, as before: it is told an `https` address or a path of at most 200
+  bytes, to type.
+- **The local network:** once any address of the chain, the first one's included, was public, a later hop whose host
+  **resolves** to an address that is not public is refused before there is a grant for it: "the site points into the local
+  network; type that address yourself to fetch it". Not public: everything that is not a global unicast address (`NOT_PUBLIC`,
+  `net/src/http.rs`: 10/8, 172.16/12, 192.168/16, 100.64/10, 127/8, 169.254/16, the test and benchmark blocks, multicast,
+  reserved) and the subnet of the DHCP lease. A chain that was never outside goes where it says, and public to public on any
+  port. The state is in `Chain`, and `Helper::start` takes only what `Chain::admit` gave. Covered by the host tests; no boot
+  shows the refusal, as the emulated network has no public address to begin at.
+- **Choice to know of:** the server chooses the next host and port. A public site can make this machine open a connection to
+  any public address and port; a chain that began inside the local network can be sent anywhere.
+- **Tests:** `net/tests/http.rs` (joining, hostile values, the count, the circle, the time limit, any bytes); the boot
+  `x86-full-shell-tls-redirect` (the test server's modes `to`, `hops`, `expect`); `x86-full-shell-net` (an `http` answer
+  that points to `https` is not followed). Not in a boot: the 10 minutes, and a name looked up at a hop (the boots have no
+  name server; the public sites do).
 
 ## 14. Decisions for the owner
 
@@ -854,7 +909,7 @@ Recommended answers in the table at the top. In more words:
    Do you want `date set` to exist at all (it lets the user move the clock, which also moves certificate checks)?
 6. **Random:** refuse always; the default QEMU boots will therefore refuse `https`, and the `https` boots run on
    `-cpu max`. Say yes to that.
-7. **Redirects:** reported and not followed; `https` target printed. Or follow `https` to `https` in T4.
+7. **Redirects:** reported and not followed; `https` target printed. Or follow `https` to `https` in T4. (Asked for and built on 2026-12-29.)
 8. **Post-quantum:** no.
 9. **Outside code:** in the tree, filtered and pruned, `cargo deny`, the checklist, a daily advisory check, no
    `cargo vet`. This is the first third-party code in a program; `ARCHITECTURE.md` 14 gets one sentence that names
