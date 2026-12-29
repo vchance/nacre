@@ -27,7 +27,9 @@ third_party/ (a loose file, a link, an executable bit, a build script or a patch
 the `tls` workspace) and compares MANIFEST.txt with what it found.
 """
 import argparse
+import contextlib
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -37,7 +39,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -237,6 +241,24 @@ def needed(from_tree):
     return seen
 
 
+def download(req, tries=4, wait=5):
+    """The bytes of an address. A connection that breaks off, and a server's own error, are tried again; an answer such as 404 is final."""
+    for left in range(tries - 1, -1, -1):
+        try:
+            return urllib.request.urlopen(req, timeout=60).read()
+        except urllib.error.HTTPError as e:
+            if left == 0 or (e.code < 500 and e.code != 429):
+                raise
+            why = e
+        except (OSError, http.client.HTTPException) as e:
+            if left == 0:
+                raise
+            why = e
+        print(f"{req.full_url}: {why}; trying again in {wait} s", file=sys.stderr)
+        time.sleep(wait)
+        wait *= 2
+
+
 def fetch(name, version, checksum, cache):
     """The bytes of the archive, checked against the lock file's hash."""
     cached = cache / f"{name}-{version}.crate" if cache else None
@@ -244,7 +266,7 @@ def fetch(name, version, checksum, cache):
         data = cached.read_bytes()
     else:
         req = urllib.request.Request(URL.format(n=name, v=version), headers={"User-Agent": "nacre-third-party-check"})
-        data = urllib.request.urlopen(req, timeout=60).read()
+        data = download(req)
         if cached:
             cached.parent.mkdir(parents=True, exist_ok=True)
             cached.write_bytes(data)
@@ -999,7 +1021,40 @@ def build_check(scan_elf, softfloat):
     print("a build that loses a portable-backend cfg is refused")
 
 
+def test_download():
+    """Breaks and a server's own errors are tried again, up to the limit; a 404 is not."""
+    real = urllib.request.urlopen, time.sleep
+    req = urllib.request.Request("https://example.invalid/x")
+    http_error = lambda code: urllib.error.HTTPError(req.full_url, code, "x", {}, None)
+    broken = urllib.error.URLError("EOF occurred in violation of protocol")
+
+    def run(answers):
+        """What comes of these answers in turn, and how many were used."""
+        used, waits = [], []
+
+        def urlopen(_req, timeout):
+            used.append(answers[len(used)])
+            if isinstance(used[-1], Exception):
+                raise used[-1]
+            return io.BytesIO(used[-1])
+        urllib.request.urlopen, time.sleep = urlopen, waits.append
+        try:
+            return download(req), len(used), waits
+        except (OSError, http.client.HTTPException) as e:
+            return e, len(used), waits
+        finally:
+            urllib.request.urlopen, time.sleep = real
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        assert run([b"a"]) == (b"a", 1, [])
+        assert run([broken, http_error(503), http.client.IncompleteRead(b""), b"a"]) == (b"a", 4, [5, 10, 20])
+        assert run([broken] * 9)[:2] == (broken, 4)
+        e, used, waits = run([http_error(404), b"a"])
+        assert e.code == 404 and used == 1 and not waits
+
+
 def self_test():
+    test_download()
     for text in ('[alias]\nx = "y"', '[build]\njobs = 2', '[target.aarch64-unknown-none-softfloat]\nrunner = "r"', '[profile.dev]\ndebug = 0',
                  '[net]\noffline = true', '[build]\nrustc-wrapper = "x"\ntarget-dir = "y"', '[registries.a]\nindex = "u"', '[registry]\ndefault = "a"'):
         assert not harmless_config(tomllib.loads(text)), text
