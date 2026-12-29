@@ -104,6 +104,8 @@ fn main() {
     let mut threads = Vec::new();
     for _ in 0..accept {
         let (tcp, _) = listener.accept().unwrap();
+        // For a test that waits for the client to be there (the matrix's hostile boot): a line of its own on the standard output.
+        announce("accepted");
         let (config, mode, report) = (config.clone(), mode.clone(), arg(&args, "--report"));
         threads.push(std::thread::spawn(move || {
             let said = match serve(tcp, config, &mode, body) {
@@ -118,6 +120,13 @@ fn main() {
     for t in threads {
         let _ = t.join();
     }
+}
+
+/// A line on the standard output for a test that listens, and nothing if it does not (a closed pipe is not an error of the server).
+fn announce(line: &str) {
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
 }
 
 /// The byte at `i` of every body: the tests check what arrived against it.
@@ -247,6 +256,9 @@ fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &st
             let mut at = 0;
             loop {
                 w.body(at, 1, 1)?;
+                if at == 0 {
+                    announce("first-body");
+                }
                 at += 1;
                 std::thread::sleep(Duration::from_millis(20));
             }

@@ -29,7 +29,7 @@ use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
 use nacre_files::service::group::{self, Replies, Submitted};
 use nacre_files::service::{Clock, Config, Interrupted, Service};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
-use nacre_fs::{FormatOptions, Fs, Retention, Stamp, WallClock};
+use nacre_fs::{FormatOptions, Fs, Retention};
 use user::files::{Error as Refused, Session, wiring};
 use user::rights::{READ, SEND, WRITE};
 use user::{
@@ -698,24 +698,12 @@ impl DiskDevice {
     }
 }
 
-/// The time as the engine wants it. The wall clock counts as confirmed only
-/// when something set it (`TIME_SET`, which a time service holds the right
-/// to): what the machine's own clock said at boot is nobody's word.
+/// The time as the engine wants it. The wall clock is **never** confirmed: `TIME_SET` (source `SET`) says that somebody set it, and the
+/// shell's `date set` lets whoever types set it to anything, so a year typed wrong would thin the history by age and not give it back
+/// (`Clock::from_wall`, docs/filesystem-service.md 5). The stamp is the time as read.
 fn now(boot: [u8; 16]) -> Clock {
-    let monotonic = clock();
-    let (wall, seconds) = match time::now(wiring::CLOCK) {
-        Ok(read) => {
-            let seconds = read.seconds() as i64;
-            let confirmed = read.source == time::source::SET;
-            (if confirmed { WallClock::Confirmed(seconds) } else { WallClock::Unconfirmed }, Some(seconds))
-        }
-        Err(_) => (WallClock::Unconfirmed, None),
-    };
-    Clock {
-        monotonic,
-        wall,
-        stamp: Stamp { boot, monotonic, wall: seconds },
-    }
+    let seconds = time::now(wiring::CLOCK).ok().map(|read| read.seconds() as i64);
+    Clock::from_wall(clock(), boot, seconds)
 }
 
 /// A session's buffer as the service holds it, and the client's token.

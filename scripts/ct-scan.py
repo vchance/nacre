@@ -24,8 +24,8 @@ from pathlib import Path
 CRATES = ["curve25519_dalek", "p256", "primeorder", "crypto_bigint", "elliptic_curve", "ecdsa", "rsa", "aes", "polyval", "ghash", "chacha20",
           "poly1305", "sha2", "subtle", "ctutils", "num_bigint_dig", "hmac", "hkdf"]
 JUMP = re.compile(r"^j(?!mp)\w+\b|^b\.\w+|^cb(n?z)\b|^tb(n?z)\b")  # x86-64 conditional jumps; AArch64 b.cond, cbz, tbz
-DIVIDE = re.compile(r"^(i?div|[us]div)\b")
-INDEXED = re.compile(r"\(%\w+,%\w+(,\d)?\)|\[x\d+, x\d+")  # x86-64 base,index; AArch64 register offset
+DIVIDE = re.compile(r"^(i?div[bwlq]?|[us]div)\b")  # x86-64 div, divl, divq, idivq...; AArch64 udiv, sdiv
+INDEXED = re.compile(r"\(%\w+,\s*%\w+(,\s*\d)?\)|\[x\d+,\s*x\d+")  # x86-64 base,index (a space after the comma or none); AArch64 register offset
 
 
 def objdump():
@@ -56,14 +56,35 @@ def crate_of(symbol):
     return None
 
 
+def self_test():
+    """The patterns on lines as the disassemblers print them: with and without the size suffix, with and without a space after the comma."""
+    lines = {
+        "divq\t%rcx": DIVIDE, "divl\t%ecx": DIVIDE, "div\t%rcx": DIVIDE, "idivq\t0x8(%rsp)": DIVIDE, "idivl\t%esi": DIVIDE, "udiv\tx0, x1, x2": DIVIDE,
+        "sdiv\tw0, w1, w2": DIVIDE, "movq\t(%rax,%rcx,8), %rdx": INDEXED, "movq\t(%rax, %rcx, 8), %rdx": INDEXED, "movzbl\t(%rdi,%rsi), %eax": INDEXED,
+        "ldr\tx0, [x1, x2]": INDEXED, "ldr\tx0, [x1,x2]": INDEXED,
+    }
+    for line, pattern in lines.items():
+        assert pattern.search(line) or pattern.match(line), f"{line!r} is not seen"
+    for line in ("divss\t%xmm0, %xmm1", "movq\t0x8(%rsp), %rax", "leaq\t(%rax,%rcx,8), %rdx", "ldr\tx0, [x1, #8]", "addq\t%rax, %rdx"):
+        assert not (DIVIDE.match(line) or (INDEXED.search(line) and not line.startswith(("lea", "nop")))), f"{line!r} is seen and is not one"
+    for line in ("jne\t0x40", "je\t0x10", "b.eq\t0x20", "cbz\tx0, 0x20", "tbnz\tx0, #3, 0x20"):
+        assert JUMP.match(line), f"{line!r} is not a conditional jump"
+    for line in ("jmp\t0x40", "jmpq\t*%rax", "b\t0x20", "callq\t0x10"):
+        assert not JUMP.match(line), f"{line!r} is not a conditional jump"
+    print("ct-scan: self-test passed")
+
+
 def main():
+    if "--self-test" in sys.argv:
+        return self_test()
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if len(args) != 1:
         sys.exit(__doc__)
     text = subprocess.run([objdump(), "-d", "--no-show-raw-insn", args[0]], check=True, capture_output=True, text=True).stdout
-    total, by_crate, details = 0, defaultdict(lambda: [0, 0, 0, 0, 0]), []
+    total, by_crate, details, everywhere = 0, defaultdict(lambda: [0, 0, 0, 0, 0]), [], []
     for symbol, body in functions(text):
         total += len(body)
+        everywhere += [(i, symbol) for i in body if DIVIDE.match(i)]
         crate = crate_of(symbol)
         if crate is None:
             continue
@@ -87,11 +108,12 @@ def main():
         if crate in by_crate:
             f, n, j, d, x = by_crate[crate]
             print(f"  {crate:18} {f:9} {n:12} {j:11} {d:9} {x:20}")
+    print(f"  divisions in the whole program, in any function: {len(everywhere)}")
+    if "--detail" in sys.argv:
+        for ins, symbol in everywhere:
+            print(f"    division  {ins}  in {symbol[:110]}")
     for jumps, symbol, divs in sorted(details, reverse=True)[:25]:
         print(f"    {jumps:5} jumps  {symbol[:110]}")
-    for jumps, symbol, divs in details:
-        for d in divs:
-            print(f"    division  {d}  in {symbol[:100]}")
 
 
 main()

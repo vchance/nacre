@@ -146,6 +146,7 @@ fn refused(r: &Refusal) -> Refused {
         Refusal::TooLarge(Size::Handshake) => Refused { a: largest::HANDSHAKE, ..Refused::of(Code::TooLarge) },
         Refusal::TooLarge(Size::Record) => Refused { a: largest::RECORD, ..Refused::of(Code::TooLarge) },
         Refusal::TooLarge(Size::Message) => Refused { a: largest::MESSAGE, ..Refused::of(Code::TooLarge) },
+        Refusal::TooLarge(Size::Chain) => Refused { a: largest::CHAIN, ..Refused::of(Code::TooLarge) },
         Refusal::Usage(_) => Refused::of(Code::Usage),
         Refusal::Stopped => Refused::of(Code::Interrupted),
         // `Refusal` may grow; what this does not know is a refusal all the same.

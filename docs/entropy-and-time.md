@@ -393,8 +393,10 @@ died, and is treated as no clock.
 
 **No clock.** `TIME_READ` answers `NOT_READY` until a program sets the time.
 
-**Setting.** `TIME_SET` needs `WRITE`, which the root task holds and gives to
-a time service when there is one. It replaces `boot`, so the clock steps, in
+**Setting.** `TIME_SET` needs `WRITE`, which the root task holds. It gives it to
+the shell (T3 of docs/design-tls.md), in the kernels that have `tls`, for the `date set` command that a person types; nothing
+else gets it (`tls` and the file service hold `READ`), and a time service would be given it as well. A time somebody
+set is **not** a confirmed one: the file service does not drop history by age on any clock (docs/filesystem-service.md 5). It replaces `boot`, so the clock steps, in
 either direction. `TIME_READ`'s info word counts the steps, and says the
 source is now `SET`: a reader that sees the count change knows that wall-clock
 differences across it mean nothing, and a reader that sees the same count in

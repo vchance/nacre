@@ -2,6 +2,7 @@ use aead::Buffer;
 use rustls::crypto::cipher::{BorrowedPayload, PrefixedPayload};
 
 pub mod chacha20;
+pub mod chain;
 pub mod gcm;
 
 pub(crate) struct EncryptBufferAdapter<'a>(&'a mut PrefixedPayload);

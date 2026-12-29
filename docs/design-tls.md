@@ -693,6 +693,26 @@ and the boots. Where it differs from the text above:
   before it asks, and the kernel refuses it too (`INVALID`). The upper limit is the year 2261 (2^63 nanoseconds). There is no other check: a date in
   the future is taken, and then certificates that are not yet valid are accepted as valid; `date set` says so ("certificate dates are checked against this
   time"). A time between 2024-01-01 and `ROOTS_PUBLISHED` is taken by `date set` and then makes `https` refuse with `ClockTooEarly` (the rule of section 7, item 2, is `tls`'s; the boot sets 2025-06-01 to see it): `date set` does not duplicate it, so that a clock can still be set to what it really is.
+- **Review of T3, M1: `date set` and the file history.** The file service read a clock whose source is `SET` as confirmed, which was written for a
+  time service that does not exist; with `date set` one wrong year typed would thin the history by age (the reviewer's host test: a year 40 ahead,
+  101 commits to 33 in ten passes, one after thirty) and the date put back did not restore it. Fixed in the program: `nacre_files::service::Clock::from_wall`
+  makes every reading unconfirmed and there is no way to confirm; the rule for a full disk and the explicit `RETAIN` stay. **What reaches whom (found
+  while testing the fix):** the file service that serves the disk (`ROLE_DISK_SERVICE`, `ROLE_DISK_RANGE`, the supervised starts) is given **no clock** at all (root gives
+  `wiring::CLOCK` only to the RAM service of its own test, `files()` at `root.rs:1400`, READ); there `time::now` fails, the stamps of commits are `None` and the
+  pass is refused as it was. So on a disk today age thins nothing, with or without this fix, and the reviewer's case is real for the engine, for the test
+  service (whose clock the root task sets at every boot, forward an hour and back, so it saw `SET` in every boot) and for **the day a clock is wired to the disk service**, when
+  the old mapping would have turned deletion on. "Nothing is thinned by age" is the state of the disk before and after; it is a change only for the RAM test service.
+  Tests: `a_clock_set_by_hand_years_ahead_drops_nothing` (history written under the right date, then 30 + 30 service passes with a clock 40 years
+  ahead and then back; with the mapping edited to confirmed it fails, shown by running it so; the control, a confirmed clock, loses more than half) and the boot
+  `x86-full-shell-tls-history` (three boots of one disk: 24 files; `date set` 2067 and 150 s, the date put back, 70 s and one more fetch so that a drop would be
+  checkpointed; a restart and 130 s; the commits counted on the host with `nacre-fs info`). **The boot has no teeth against the mapping**: with the mapping edited to confirmed it
+  passes too, for the reason above. It shows end to end that `date set` loses no history on a disk; the host test is the one that guards the mapping.
+  The other readers of the clock, its source and its steps: `tls` (the dates of certificates: meant), `random` (a check at boot that the steps count is 0, which
+  `date set` cannot reach: it runs before the shell), the boot's `entropy_and_time` (sets the clock itself), the boot identifier of a RAM pool (made from the wall time).
+  **Stamps.** A commit carries the wall time as read, right or wrong, where the service has a clock (today: the RAM test service): commits written during a wrong date have a wrong stamp for good, and the
+  newest stamp is what a *confirmed* clock must not be behind before age may drop anything (`clock_refused`). With no confirmation that
+  rule is dormant; the day a time service confirms a clock, a commit stamped 2067 would hold age-thinning off until 2067. Left as it is (a stamp is what was read,
+  and an honest one is worth keeping on a machine with no other clock); whoever builds confirmation must meet it.
 - **The roots-age line.** When the clock is more than 365 days after `ROOTS_PUBLISHED`, `tls` sends the shell a `Stale` note (wire label `NOTE`, one number: the publish date;
   the program has no console of its own) before the handshake, and the shell prints, once per boot, `fetch: note: the list of authorities in this image is from
   2026-11-10 (more than a year before the clock)`. No fetch is refused for its age. A second note in one fetch is a protocol fault.
@@ -704,8 +724,10 @@ and the boots. Where it differs from the text above:
   `date set`, a set clock, and a check that the roots-age line is printed once.
 - **Speed under QEMU** (`x86-full-shell-tls-speed`, TCG, `-cpu max`, on an Apple-silicon host, so the whole machine is emulated): the same 4 MiB file in one
   fetch, timed by the host's watch from the command to `fetched`: `http://` 8.3 s (496 KiB/s), `https` with AES-128-GCM 6.8 s (600 KiB/s), with ChaCha20-Poly1305
-  6.7 s (609 KiB/s); the program's own watch says 6.0 s. The `https` fetches are not slower than `http` because the cost is the emulated network path
-  (the NIC, the stack, the copy to the shell), not the crypto. The record layer alone (the test image runs it after each `run tls`, 4 MiB in records of 16 000 bytes, no
+  6.7 s (609 KiB/s); the program's own watch says 6.0 s. The `https` fetches are not slower than `http`; under QEMU's emulation the cryptography is not the bottleneck of a fetch, and that is all
+  this shows. Caveats: the two fetches come from two different server programs (a Python one for `http://`, the Rust test server for `https`), so `https` being faster is
+  the servers and not the protocol; the record-layer figures below are the speed of **encrypting**, which is what the test image measures, and a fetch **decrypts** (the same
+  order of work, not measured); and the network path (the NIC, the stack, the copy to the shell) is in every figure. The record layer alone (the test image runs it after each `run tls`, 4 MiB in records of 16 000 bytes, no
   network): AES-128-GCM 105 ms (38 MiB/s), AES-256-GCM 123 ms (33 MiB/s), ChaCha20-Poly1305 53 ms (75 MiB/s): the crypto is 2% of a fetch. One run each; the
   ratios between the three were the same in two runs, the absolute figures vary with the host's load.
   **The AES-NI patch: do not write it.** It would speed 38 MiB/s up to the host's speed on a real machine, in a fetch that spends 2% in AES even when emulated; on
@@ -717,21 +739,33 @@ and the boots. Where it differs from the text above:
   the boot checks that no line of any boot says more than 75%. Heap mapped: 192 KiB (48 pages) for a fetch, **448 KiB (112 pages) for the 60 529-byte
   certificate message**, 64 KiB for the known answers. The budget: 512 pages = image 306 + stack 32 + heap 112 at most + pools 16 and 5 = 471, **41 pages (8%) to spare** in
   the worst chain measured; the 100 pages of spare said in T2 was for the plain fetch. It stays 512: a larger chain than the limits take is refused (`TooLarge`)
-  and not one of the measured cases came near the end of the budget. What was not run: a chain at the very limit of every dimension together, a real
-  server's chain, the program running out of its budget (the design says that the shell sees the domain end).
+  and not one of the measured cases came near the end of the budget. **That sentence was wrong for one case, found in review (S1):** rustls has no limit
+  on the number of certificates, and its message limit of 65 535 bytes holds about 10 500 certificates of one byte; it allocates for each before anything is checked
+  (1 255 KiB of heap on the host: the budget's end with the image). Now a filter in the provider's decrypter (`nacre-tls-provider/src/aead/chain.rs`, no change to
+  rustls) follows the handshake messages across records, counts the entries of a `Certificate` and refuses the message at the eleventh (`MOST` = 10: the leaf, six
+  intermediates, a root and some room): `TooLarge`, "the server sent too many certificates", before rustls has the whole message. The hostile boot has such a chain (the leaf
+  and 10 500 entries of one byte; kind `many`): refused, nothing saved, the file as it was, the next fetch works. Host tests: counts of 0 to 10 500 certificates cut into records
+  of random sizes, one byte long ones among them, a stream of several messages, and noise. What was not run: a chain at the very limit of every dimension together, a real
+  server's chain (one with more than 10 certificates would be refused), the program running out of its budget (the design says that the shell sees the domain end).
 - **Fuzz:** `tls_wire` (`fuzz/fuzz_targets/tls_wire.rs`): `Message::unpack` and `pack` agree on anything, `Refused` always says something plain, `JobRead::read` and
   `Job::write` agree; in the nightly list. 34 million runs in 60 s, nothing found by the fuzzer; a million made-up cases of the same checks run in `tlswire/tests/smoke.rs` on
   every host test run, and **that found one fault in T2's code**: a job whose name was not UTF-8 passed `JobRead::read` (the check of the characters ran on `name()`, which is
   empty for such a name) and read as an empty name. It could not be reached (the shell checks the name first, and the pool page is the shell's), and `tls` would have failed to
   connect to ``; now refused in `read`, with a test.
 - **Constant time, as far as it shows.** `tls-host/tests/tests/timing.rs`: X25519 and P-256 key exchange with private keys of repeated `0x01` and `0x7e` bytes, 40 interleaved
-  batches of 20, the fastest of each compared: ratio 1.000 and 0.999 on the Mac host (the test fails outside 0.8 to 1.25). It shows that there is no gross dependence (a
-  square-and-multiply on the bits would show as 2x); it does not show constant time (a few percent are under the noise of a shared machine, a leak of a cycle a
-  bit is far under it, and it measures the host's build, not the guest's). `scripts/ct-scan.py` counts, per crypto crate in the x86-64 program, the conditional jumps, the divisions and the indexed
-  loads: no division in any (the x86 `div` has operand-dependent time), `curve25519_dalek` 143 conditional jumps in 10 functions and
-  `p256` 116 in 25, `aes` 402 indexed loads (software AES in the fixsliced form: those are on the stack's arrays and not on a table of the key, which a count cannot say). It cannot tell whether a jump is on a
-  secret: they are mostly on lengths and loop counters, and the largest counts are in RSA verification (public values) and `crypto-bigint`'s variable-time
-  public-key paths. No baseline: it is for looking at after a change, not a pass or fail. Neither is a proof; section 3.4's reasons for the choice stand.
+  batches of 20, the fastest of each compared: ratio 1.001 and 0.990 on the Mac host; the test passes when a run lands in 0.8 to 1.25, repeated up to three times
+  (a loaded machine makes a bad run, and one is not a finding). The same harness runs a **deliberately leaky control** (work for each set bit of the key) and must see it:
+  ratio 6.06, required above 3. So: no dependence of the size of that control, in those two groups, on that machine. It does not show constant time: a few percent are under
+  the noise of a shared machine, a leak of a cycle a bit is far under it, and it measures the host's build, not the guest's.
+  `scripts/ct-scan.py` (with a `--self-test` on lines of both disassemblers: it first missed `divl`/`divq` and a space after the comma of an index) counts, per crypto crate in the x86-64
+  program, the conditional jumps, the divisions and the indexed loads, and with `--detail` lists every division of the program. **There are 13 divisions in the program, none in a crate that
+  handles a secret** (`curve25519_dalek`, `p256`, `primeorder`, `crypto_bigint`, `aes`, `chacha20`, `poly1305`, `sha2`, `polyval`: 0): 4 in `rsa::pow_mod_params_vartime_exp_bits`
+  (the name says it: the public exponent of a *verification*; the program holds no RSA private key, and the values are the server's public key, signature and message), 2 in `nacre_rt`'s allocator
+  (size classes), 4 in rustls' `write traffic`, 2 in `ExpectFinished` and 1 in a sort (lengths, counts and times). Each pair is the compiler's `divq` with a `divl` fast path for operands
+  that fit 32 bits, so there are six or seven divisions, not 13. The x86 division takes a time that depends on its operands; none here has a secret operand. The counts of conditional jumps
+  (`curve25519_dalek` 143 in 10 functions, `p256` 115 in 27, `crypto_bigint` 763) and of indexed loads (`aes` 402) are for looking at after a change: a count cannot tell whether a jump or an index is
+  on a secret (they are mostly lengths and loop counters; the software AES is the fixsliced form, which has no table indexed by the key or the data, which I did not confirm in the disassembly),
+  and inlining puts one crate's code in another's function. No baseline: nothing passes or fails. It was run on x86-64 only. Neither this nor the timing test is a proof; section 3.4's reasons for the choice stand.
 
 **Total**: about 2 100 lines of code and 2 150 of tests and scripts of our own over T0 to T3, plus the vendored tree.
 

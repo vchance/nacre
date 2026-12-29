@@ -2522,6 +2522,13 @@ class TlsServer:
         if said[:1] != ["port"]:
             raise SystemExit(f"the test server of {kind}/{mode} said {said!r}")
         self.port = int(said[1])
+        # What the server says of itself after its port: `accepted` (a client connected), `first-body` (the first byte of a body is sent).
+        self.events = []
+        threading.Thread(target=lambda: self.events.extend(line.strip() for line in self.process.stdout), daemon=True).start()
+
+    def seen(self, event):
+        """A function for a script's `("wait", ...)`: whether the server has said `event`."""
+        return lambda: event in self.events
 
     def close(self):
         self.process.kill()
@@ -2538,7 +2545,8 @@ def tls_machine(variant):
         del command[at:at + 2]
     command += ["-rtc", f"base={TLS_TOO_EARLY if variant == 'noclock' else TLS_CLOCK}"]
     names = {"tls": "x86-full-shell-tls", "noseed": "x86-full-shell-tls-noseed", "noclock": "x86-full-shell-tls-noclock",
-             "crash": "x86-full-tls-crash", "hostile": "x86-full-shell-tls-hostile", "speed": "x86-full-shell-tls-speed"}
+             "crash": "x86-full-tls-crash", "hostile": "x86-full-shell-tls-hostile", "speed": "x86-full-shell-tls-speed",
+             "history": "x86-full-shell-tls-history"}
     notes = {
         "tls": "`fetch https://` against a TLS server on the host: files of several sizes arrive whole; an expired, a not yet valid, "
                "a wrong-name and an unknown-authority certificate, a cut answer, a redirect, no status line, an empty answer are refused, "
@@ -2549,9 +2557,112 @@ def tls_machine(variant):
                    "each is refused or stopped in the time the design says, leaves the file as it was, and the next fetch works",
         "speed": "how fast `https` is under QEMU's emulation (no KVM on the host that is not x86): 4 MiB over AES-128-GCM, over ChaCha20-Poly1305 and over `http://`, "
                  "with the stack and the heap `tls` used (docs/design-tls.md 3.4 and 4); it fails only if a byte is wrong",
+        "history": "files with history; `date set` forty years ahead, a wait of more than two retention passes, the date put back: the history is "
+                   "as it was (commits counted on the host with `nacre-fs`), and again after a restart. The disk's file service holds no clock today, so this checks the whole path "
+                   "and not the mapping of a clock to confirmation (that is `a_clock_set_by_hand_years_ahead_drops_nothing`, docs/filesystem-service.md 5)",
         "crash": "`tls` faults in the middle of an answer fetched over a file: the shell says the helper ended and nothing was saved, the file stays as it was (checked on the host), `crashed` is not listed, the next fetch works",
     }
-    return dict(machine, name=names[variant], command=command, runner=run_tls, kernel="fulltls", tls=variant, note=notes[variant])
+    return dict(machine, name=names[variant], command=command, runner=run_tls_history if variant == "history" else run_tls, kernel="fulltls",
+                tls=variant, note=notes[variant])
+
+
+def history_commits(disk):
+    """How many commits the pool on `disk` holds, as `nacre-fs info` lists them on the host; None if it cannot be read."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    info = subprocess.run([NACRE_FS, "info", image], capture_output=True, text=True)
+    os.remove(image)
+    return len(re.findall(r"^commit ", info.stdout, re.M)) if info.returncode == 0 else None
+
+
+def run_tls_history(machine, name, log, timeout):
+    """Three boots of one disk (`history` of `tls_machine`): the history of files, then a clock set forty years ahead and put back, then a
+    restart. The retention pass of the file service runs every minute of its own clock and judges by age only a clock that is confirmed; nothing
+    in the system confirms one, and `date set` is what sets it, so the count of commits must not change (design-tls.md, T3 review M1)."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    folder = os.path.join(OUT, name + "-pki")
+    problems, texts, servers = [], [], []
+    names = [f"f{n}" for n in range(25)]
+    first_files = names[:24]
+
+    def files_ready(path):
+        def ready():
+            with open(path, "rb") as f:
+                return re.search(rb"files: opened a pool [^\n]* sessions at most", f.read())
+        return ready
+
+    def sleep(seconds):
+        return ([], ("wait", lambda: time.sleep(seconds) or True))
+
+    def boot(label, script_for):
+        path = f"{log}.{label}"
+        with open(path, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, path, timeout, script=script_for(path))
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(path)
+        texts.append(text)
+        if problem:
+            problems.append(f"{label}: {problem}")
+        if PANIC.search(text):
+            problems.append(f"{label}: saw '{PANIC.search(text).group(0)}'")
+        return history_commits(disk)
+
+    try:
+        server = TlsServer(os.path.join(folder, "0"), "good", "normal", 1000, len(names))
+        servers.append(server)
+        at = f"https://10.0.2.2:{server.port}"
+
+        def first(path):
+            script = [(["nacre shell; type help", "> "], ("wait", files_ready(path))), ([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], None)]
+            for n in first_files:
+                script += [([], f"fetch {at}/{n} {n}\r"), (["fetched 1000 bytes", "> "], None)]
+            return script + [([], "files\r"), (["  f23  1000 bytes", "> "], None), sleep(20)]
+
+        def second(path):
+            return [(["nacre shell; type help", "> "], ("wait", files_ready(path))), ([], "date set 2067-03-01 12:00:00\r"),
+                    (["it is now 2067-03-01 12:00:00 UTC", "> "], None), sleep(150), ([], "files\r"), (["  f23  1000 bytes", "> "], None),
+                    ([], "date set 2027-03-01 12:30:00\r"), (["it is now 2027-03-01 12:30:00 UTC", "> "], None), sleep(70),
+                    ([], f"fetch {at}/f24 f24\r"), (["fetched 1000 bytes", "> "], None), ([], "files\r"),
+                    (["  f0  1000 bytes", "  f24  1000 bytes", "> "], None), sleep(10)]
+
+        def third(path):
+            return [(["nacre shell; type help", "> "], ("wait", files_ready(path))), sleep(130), ([], "files\r"),
+                    (["  f0  1000 bytes", "  f24  1000 bytes", "> "], None)]
+
+        made = boot("1-history", first)
+        shifted = boot("2-date-set", second)
+        again = boot("3-restart", third)
+    finally:
+        for server in servers:
+            server.close()
+    print(f"  history: commits on the disk after the files {made}, after 40 years ahead and back {shifted}, after a restart {again}")
+    if made is None or made < 25:
+        problems.append(f"the history was not made: {made} commits")
+    # A pass that drops commits is made durable by the next checkpoint, which the next write makes: the second boot ends with a fetch (one commit)
+    # after the date is back, so that what a wrong date had dropped would be on the disk and counted.
+    if shifted != made + 1:
+        problems.append(f"a clock set forty years ahead changed the history: {made} commits, then {shifted} after one more was made")
+    if again != shifted:
+        problems.append(f"the restart changed the history: {shifted} commits, then {again}")
+    for n in names:
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, n, tls_pattern(1000))]
+    text = "\n".join(texts)
+    if "NACRE-TLS-TEST-IMAGE" not in text:
+        problems.append("the test image does not say that it is one")
+    problems += host_check(disk)
+    if not problems:
+        os.remove(disk)
+    return text, problems
 
 
 def run_tls(machine, name, log, timeout):
@@ -2629,16 +2740,23 @@ def run_tls(machine, name, log, timeout):
             # (the limit is 16 MiB), and Ctrl-C in the middle of a handshake and in the middle of a body. Each leaves `big` as it was.
             ok, stall, nohello, endless = serve("good", body=big), serve("good", "hang-after"), serve("good", "hang"), serve("good", "endless")
             midway, inbody, last = serve("good", "hang"), serve("good", "trickle"), serve("good", "normal", 1000)
+            midway_server, inbody_server = servers[-3], servers[-2]
             # The most a handshake may cost (design 4): a chain of four P-384 certificates, and a certificate message of 60 000 bytes.
             deep, fat = serve("deep", body=2000), serve("fat", body=2000)
+            # A hostile chain: the leaf and 10 500 entries of one byte in one message of 63 000 bytes. The provider's decrypter refuses it at the
+            # eleventh certificate, before rustls allocates for the list (without it, over 1 MiB of heap, which is the budget's end).
+            many = serve("many", body=2000)
             pause = lambda seconds: ([], ("wait", lambda: time.sleep(seconds) or True))
             script = start + wait_address + [
                 ([], f"fetch {ok}/big big\r"), (["fetched 1500001 bytes", "> "], f"fetch {stall}/x big\r"),
                 (["the server was silent too long", "> "], f"fetch {nohello}/x big\r"),
                 (["the handshake took too long", "> "], f"fetch {endless}/x big\r"),
-                (["it is larger than 16 MiB", "> "], f"fetch {midway}/x big\r"),
-                (["\n"], None), pause(3), ([], "\x03"), (["interrupted", "> "], f"fetch {inbody}/x big\r"),
-                (["\n"], None), pause(6), ([], "\x03"), (["interrupted", "> "], "files\r"),
+                (["it is larger than 16 MiB", "> "], f"fetch {many}/x big\r"),
+                (["the server sent too many certificates", "> "], f"fetch {midway}/x big\r"),
+                # Ctrl-C when the server says that the client is there (in the handshake, which it never answers), and when it says that the first
+                # byte of a body is out (in the body, which then trickles).
+                ([], ("wait", midway_server.seen("accepted"))), ([], "\x03"), (["interrupted", "> "], f"fetch {inbody}/x big\r"),
+                ([], ("wait", inbody_server.seen("first-body"))), ([], "\x03"), (["interrupted", "> "], "files\r"),
                 (["  big  1500001 bytes", "> "], f"fetch {deep}/small small\r"), (["fetched 2000 bytes", "> "], f"fetch {fat}/small small\r"),
                 (["fetched 2000 bytes", "> "], f"fetch {last}/small small\r"), (["fetched 1000 bytes", "> "], "files\r"),
                 (["  big  1500001 bytes", "  small  1000 bytes", "> "], None),
@@ -2719,6 +2837,15 @@ def run_tls(machine, name, log, timeout):
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "small", tls_pattern(1000))]
         if "  x  " in text:
             problems.append("a file was made by a fetch that was refused")
+        # The endless body ends at the shell's limit of 16 MiB ("it is larger than 16 MiB") and not at `tls`'s own (16 MiB of content, "the answer is
+        # larger than the limit"): the two are the same number, and the shell counts the bytes it is given, so it is the one that speaks first.
+        # The boot therefore cannot show that the limit in `tls` works; the host test `an_answer_that_never_ends_ends_at_the_content_limit` does.
+        if "the answer is larger than the limit" in text:
+            problems.append("the limit of the content in `tls` spoke before the shell's: the boot's check of which limit it was needs a look")
+        # The hostile chain does not take the heap of its size: the line `tls` prints after it says what it mapped.
+        heaps = [int(h) for h in re.findall(r"heap mapped (\d+) bytes", text)]
+        if heaps and max(heaps) > 512 * 1024:
+            problems.append(f"`tls` mapped {max(heaps)} bytes of heap in a boot of hostile servers")
     elif variant == "speed":
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "speed", tls_pattern(size))]
         for key, what in (("http", "http://"), ("aes", "https, AES-128-GCM"), ("chacha", "https, ChaCha20-Poly1305")):
@@ -10680,6 +10807,7 @@ def full_machines():
         tls_machine("crash"),
         tls_machine("hostile"),
         tls_machine("speed"),
+        tls_machine("history"),
         full_cards_machine(),
         full_usbnet_machine("", "no card: DHCP and fetches over the USB network adapter, compared on the host"),
         full_usbnet_machine("card", "usb-net= leaves a network card alone; without it the card is used and the adapter is not bound"),

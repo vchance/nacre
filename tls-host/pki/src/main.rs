@@ -6,7 +6,7 @@
 //! KEY is `test-root-key.der`. KIND: `good` (valid on the boots' clock), `expired`, `notyet`, `name` (a good certificate for another
 //! address), `stranger` (good, signed by an authority the image does not trust), `deep` (good: a P-384 leaf under three P-384
 //! intermediates under the root, the chain sent whole) and `fat` (good: a leaf with 2 400 names in it, a certificate message of about
-//! 60 000 bytes, the most the design takes). The last two are for the measuring of the stack and the heap (design 4). The certificates are for the IP address
+//! 60 000 bytes, the most the design takes). `many` (good: the leaf and 10 500 more entries of one byte each, a certificate message of about 63 000 bytes: a hostile chain, for the limit on the number of certificates). The last three are for the measuring of the stack and the heap (design 4). The certificates are for the IP address
 //! the guest connects to (10.0.2.2 by default: QEMU's user network names the host so), because the boots need no name service.
 //! The clock of the boots is `CLOCK`: 2027-03-01 12:00 UTC.
 //!
@@ -68,10 +68,10 @@ fn main() {
                 "notyet" => (ip, (2028, 1, 1), (2038, 1, 1), root_key),
                 "name" => ("10.0.2.77".parse().unwrap(), (2027, 1, 1), (2037, 1, 1), root_key),
                 "stranger" => (ip, (2027, 1, 1), (2037, 1, 1), KeyPair::generate().unwrap()),
-                "deep" | "fat" => (ip, (2027, 1, 1), (2037, 1, 1), root_key),
+                "deep" | "fat" | "many" => (ip, (2027, 1, 1), (2037, 1, 1), root_key),
                 other => panic!("no kind {other}"),
             };
-            if kind == "deep" || kind == "fat" {
+            if kind == "deep" || kind == "fat" || kind == "many" {
                 let mut chain = Vec::new();
                 let mut add = |der: &[u8]| {
                     chain.extend_from_slice(&(der.len() as u32).to_be_bytes());
@@ -80,7 +80,13 @@ fn main() {
                 let root_p = root_params(ROOT_NAME);
                 let root_issuer = Issuer::from_params(&root_p, &root_key);
                 let leaf_key;
-                if kind == "fat" {
+                if kind == "many" {
+                    leaf_key = KeyPair::generate().unwrap();
+                    add(leaf_params(ip, from, to).signed_by(&leaf_key, &root_issuer).unwrap().der());
+                    for _ in 0..10_500 {
+                        add(&[0x30]);
+                    }
+                } else if kind == "fat" {
                     leaf_key = KeyPair::generate().unwrap();
                     let mut p = leaf_params(ip, from, to);
                     for n in 0..2400 {

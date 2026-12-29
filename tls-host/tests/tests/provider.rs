@@ -185,3 +185,81 @@ fn a_p256_key_share_is_one_uncompressed_point_and_nothing_else() {
     off_curve[64] ^= 1;
     assert!(ours().complete(&off_curve).is_err(), "a point that is not on the curve");
 }
+
+/// A `Certificate` message (handshake type 11) of `entries` certificates of the given sizes, with a request context and extensions.
+fn certificate_message(context: usize, entries: &[(usize, usize)]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for &(cert, ext) in entries {
+        list.extend([(cert >> 16) as u8, (cert >> 8) as u8, cert as u8]);
+        list.extend(std::iter::repeat_n(0x30u8, cert));
+        list.extend([(ext >> 8) as u8, ext as u8]);
+        list.extend(std::iter::repeat_n(0u8, ext));
+    }
+    let mut body = vec![context as u8];
+    body.extend(std::iter::repeat_n(7u8, context));
+    body.extend([(list.len() >> 16) as u8, (list.len() >> 8) as u8, list.len() as u8]);
+    body.extend(list);
+    let mut out = vec![11, (body.len() >> 16) as u8, (body.len() >> 8) as u8, body.len() as u8];
+    out.extend(body);
+    out
+}
+
+#[test]
+fn a_chain_is_limited_in_its_number_of_certificates_however_the_records_cut_it() {
+    use nacre_tls_provider::aead::chain::{Chain, MOST};
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    for count in [0, 1, 2, 5, MOST - 1, MOST, MOST + 1, MOST + 2, 200, 10_500] {
+        for round in 0..6 {
+            let entries: Vec<(usize, usize)> = (0..count).map(|_| ((rng.next() % 9) as usize + (round == 0) as usize, (rng.next() % 5) as usize)).collect();
+            let message = certificate_message((rng.next() % 4) as usize, &entries);
+            // Another message before it and one after it, as a record may hold several.
+            let mut stream = vec![8, 0, 0, 2, 0, 0];
+            stream.extend(&message);
+            stream.extend([20, 0, 0, 3, 1, 2, 3]);
+            // Cut into records of any size, one byte long ones among them.
+            let mut chain = Chain::new();
+            let (mut at, mut verdict) = (0, Ok(()));
+            while at < stream.len() && verdict.is_ok() {
+                let n = match rng.next() % 3 { 0 => 1, 1 => (rng.next() % 40) as usize + 1, _ => (rng.next() % 3000) as usize + 1 };
+                let end = (at + n).min(stream.len());
+                verdict = chain.feed(&stream[at..end]);
+                at = end;
+            }
+            assert_eq!(verdict.is_ok(), count <= MOST, "{count} certificates, records cut at random");
+        }
+    }
+}
+
+#[test]
+fn a_chain_of_the_most_is_followed_by_messages_that_are_not_counted_again() {
+    use nacre_tls_provider::aead::chain::{Chain, MOST};
+    let mut chain = Chain::new();
+    let entries = vec![(10usize, 3usize); MOST];
+    for _ in 0..5 {
+        assert!(chain.feed(&certificate_message(0, &entries)).is_ok());
+    }
+    // Other kinds of message, large and small, are only skipped.
+    let mut other = vec![15, 0, 0xff, 0xff];
+    other.extend(vec![0u8; 0xffff]);
+    assert!(chain.feed(&other).is_ok());
+    assert!(chain.feed(&[0, 0, 0, 0, 0, 0, 0, 0]).is_ok());
+    assert!(chain.feed(&certificate_message(0, &entries)).is_ok());
+    assert!(chain.feed(&certificate_message(0, &vec![(1, 0); MOST + 1])).is_err());
+}
+
+/// Bytes that are not a message at all: the filter does not panic, whatever it is fed.
+#[test]
+fn the_chain_filter_does_not_panic_on_noise() {
+    use nacre_tls_provider::aead::chain::Chain;
+    let mut rng = Rng(77);
+    for _ in 0..2000 {
+        let mut chain = Chain::new();
+        for _ in 0..8 {
+            let mut bytes = rng.upto(400);
+            if rng.next() % 2 == 0 && bytes.len() > 4 {
+                bytes[0] = 11;
+            }
+            let _ = chain.feed(&bytes);
+        }
+    }
+}

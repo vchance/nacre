@@ -101,6 +101,28 @@ fn a_handshake_that_is_too_big_is_refused() {
     assert!(got.body.is_empty());
 }
 
+/// S1 of the review of T3: a chain of one-byte entries after the leaf. Nothing is allocated for them: the filter in the decrypter refuses the
+/// message at the eleventh certificate, with a refusal of its own, and a chain of the most is not refused for its number.
+#[test]
+fn a_chain_of_thousands_of_tiny_certificates_is_refused_by_number() {
+    for (extra, refused) in [(10_500usize, true), (50, true), (9, false)] {
+        let root = Node::root("root", Alg::P256);
+        let leaf = root.leaf(&[HOST], Alg::P256, |_| {});
+        let mut certs = chain(&[&leaf]);
+        certs.extend(std::iter::repeat_n(vec![0x30u8], extra));
+        let server = Setup::new(&certs, &leaf.key_der()).mode("normal").body(1000).start();
+        let config = config_with(&[&root.der], now());
+        let got = fetch(&config, HOST, server.port, &Limits::DEFAULT);
+        if refused {
+            assert_eq!(got.result, Err(Refusal::TooLarge(Size::Chain)), "{extra} extra entries");
+            assert!(got.body.is_empty());
+        } else {
+            // Not refused for the number (webpki may still say what it thinks of entries that are not certificates, and does not look at them).
+            assert_ne!(got.result, Err(Refusal::TooLarge(Size::Chain)), "{extra} extra entries");
+        }
+    }
+}
+
 #[test]
 fn a_record_that_claims_more_than_the_protocol_allows_is_refused() {
     let port = raw(|mut s| {
