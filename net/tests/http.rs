@@ -74,6 +74,14 @@ fn the_longest_request_fits() {
     assert_eq!(host("http://a.test/"), "Host: a.test");
 }
 
+/// The whole request, so that nothing is added to it unnoticed: it goes to servers of others, and says nothing of the system or the machine.
+#[test]
+fn a_request_says_nothing_of_the_machine_that_sends_it() {
+    let mut out = [0; MAX_REQUEST];
+    let n = request(&parse_url("https://a.test/x").unwrap(), &mut out).unwrap();
+    assert_eq!(&out[..n], b"GET /x HTTP/1.0\r\nHost: a.test\r\nUser-Agent: fetch\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+}
+
 #[test]
 fn an_answer_with_no_status_line_is_nothing_and_an_empty_one_is_nothing() {
     // TLS cannot tell an early close from an empty answer (docs/design-tls.md, T2): the shell asks the answer.
@@ -86,16 +94,19 @@ fn an_answer_with_no_status_line_is_nothing_and_an_empty_one_is_nothing() {
 }
 
 #[test]
-fn a_redirect_says_where_and_only_an_https_address_is_for_the_terminal() {
+fn a_redirect_says_where_and_only_what_is_for_the_terminal() {
     let mut response = Response::new();
     let got = response.take(b"HTTP/1.1 302 Found\r\nLocation: https://a.test/x\r\n\r\n");
     assert_eq!(got, Err(HttpError::Status(302)));
-    assert_eq!(printable(response.location()), Some("https://a.test/x"));
-    for not in [&b"http://a.test/"[..], b"https://", b"/relative", b"https://a\x1b[2J", b"https://a b", b"HTTPS://A.TEST/\xff"] {
-        assert_eq!(printable(not), None, "{not:?}");
+    assert_eq!(redirect(response.location()), Redirect::Address("https://a.test/x"));
+    assert_eq!(redirect(b"HTTPS://A.test/"), Redirect::Address("HTTPS://A.test/"));
+    assert_eq!(redirect(b"/en-US/"), Redirect::Path("/en-US/"));
+    assert_eq!(redirect(b"http://a.test/"), Redirect::Plain);
+    for not in [&b""[..], b"https://", b"relative", b"//other.test/x", b"ftp://a.test/", b"/a\x1b[2J", b"https://a b", b"HTTPS://A.TEST/\xff"] {
+        assert_eq!(redirect(not), Redirect::Unshown, "{not:?}");
     }
-    assert_eq!(printable(format!("https://{}", "a".repeat(200)).as_bytes()), None);
-    assert!(printable(b"HTTPS://A.test/").is_some());
+    assert_eq!(redirect(format!("https://{}", "a".repeat(200)).as_bytes()), Redirect::Unshown);
+    assert_eq!(redirect(format!("/{}", "a".repeat(200)).as_bytes()), Redirect::Unshown);
 }
 
 /// The whole of an answer, a piece at a time.

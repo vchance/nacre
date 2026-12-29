@@ -11278,13 +11278,17 @@ def run_shell_net(machine, name, log, timeout):
         "/chunked": ok + b"Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
         "/two": ok + b"Content-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
         "/moved": b"HTTP/1.1 302 Found\r\nLocation: http://10.0.2.2/\r\n\r\n",
+        "/along": b"HTTP/1.1 301 Moved\r\nLocation: /there/it-is\r\n\r\n",
+        "/nowhere": b"HTTP/1.1 302 Found\r\nLocation: /\x1b[2J\r\n\r\n",
         "/noise": random_bytes(3000).replace(b"\n", b"") + b"\n",
         "/head": endless(b"X-More: of it\r\n" * 50), "/claims": ok + b"Content-Length: 99999999999\r\n\r\nx",
         "/endless": lambda: (p for p in [ok + b"\r\n", *[bytes(1 << 16)] * 300]), "/silent": silent,
     })
     at = f"http://10.0.2.2:{web.port}"
     refusals = [
-        ("/nothere", "the server answered with status 404"), ("/moved", "the server answered with status 302"),
+        ("/nothere", "the server answered with status 404"), ("/moved", "the server answered with status 302; it points to an address without https, which is not followed"),
+        ("/along", f"the server answered with status 301; it points to {at}/there/it-is, which is not followed: type it to fetch it"),
+        ("/nowhere", "the server answered with status 302: it has moved, and redirects are not followed"),
         ("/short", "the connection ended before all of it came"), ("/chunked", "the server sent it in a form that was not asked for"),
         ("/two", "the server's answer makes no sense"), ("/noise", "the server's answer makes no sense"),
         ("/head", "the server's answer does not come to the point"), ("/claims", "it is larger than 16 MiB"),
