@@ -161,9 +161,8 @@ shell. `usbread` touches it only through `user::guarded`.
 The shell splits a command at blanks. **A name with a blank goes in double quotes**
 (`stick "my dir"`, `copy "MY NOTES.TXT" notes`): a `"` that begins a word, to the next `"` that
 ends one, with a blank between them, around the whole path. Quotes with no blank between them are
-part of the name, as before, so no line that meant something means something else. The same for
-`files`, `show`, `remove` and the file `fetch` makes. **Not for `write`**, whose path ends at its
-first blank: `write "a b" text` already writes the file `"a`, and would change its meaning.
+part of the name. A quote that is not closed, or with more of a word after it, is refused. The same
+for every command that takes a name, `write` included (`docs/design-shell-files.md`).
 
 **No half file under the final name.** `copy` uses `Incoming`, which `fetch` has
 (`user/src/bin/shell/storage.rs:205-292`): the bytes go to `.incoming-<name>`, 512 KiB

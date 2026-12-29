@@ -111,9 +111,9 @@ then X.
 On x86-64 the kernel `full` (below) has the shell with a disk, a network and USB:
 `cargo x86-full`, in place of the former `cargo x86-shell-files` and `cargo
 x86-shell-net`. With `DISK=target/shell-disk.img cargo x86-full` there is a disk
-under the shell (`docs/design-shell-files.md`): `files`, `show <file>`, `write
-<file> <text>` and `remove <file>`. A name with a blank goes in double quotes
-(`show "my notes"`; not for `write`). The disk file is made on the first run and
+under the shell (`docs/design-shell-files.md`): `files [folder]`, `show <file>`,
+`write <file> <text>`, `remove <file>`, `folder <path>` and `rename <old> <new>`.
+A name with a blank goes in double quotes (`show "my notes"`). The disk file is made on the first run and
 kept. `NET=1 DISK=target/shell-disk.img cargo x86-full` adds a network
 (`docs/design-shell-net.md`): `network`, `lookup <name>`, `ping <host>` and
 `fetch <url> <file>`, over HTTP or HTTPS. HTTPS needs the right date: `date` shows
@@ -137,7 +137,8 @@ That machine has no USB controller. The test matrix boots `full` with one:
 `scripts/test-matrix.py --only x86-full-stick` and `--only x86-usb-kbd`.
 
 Beside the shell's commands above, `stick [folder]` lists the files of a USB
-stick, and `copy <file on the stick> <file>` copies one into Nacre's files. A
+stick, and `copy <file on the stick> <file>` copies one into Nacre's files
+(`<folder>/` as the second keeps its name). A
 file of that name is replaced whole, and a copy that stops half way leaves the
 old one. To run it on a PC, build it, and copy the kernel to
 `EFI/BOOT/BOOTX64.EFI` on a FAT32 USB stick:
@@ -167,8 +168,9 @@ Limits:
 - The network needs a virtio card, an Intel I210 or 82576, or a USB adapter.
 - A stick is only read, and only from the shell. One stick at a time, with one
   FAT32 volume that is not an EFI system partition.
-- `copy` needs files that may be written, so not on a PC yet. It takes files up to 64 MiB
-  and makes no folders.
+- `copy` needs files that may be written, so not on a PC yet. It takes files up to 64 MiB,
+  and one at a time: no folder is copied.
+- The build that writes an NVMe drive has no `folder` and `rename`.
 - A stick's long names are shown and can be typed. The screen shows ASCII only:
   another character shows as `\u{e9}`, which can be typed as it is shown. The
   short name is shown beside such a name, and where typing the long one might
@@ -176,7 +178,7 @@ Limits:
   not ASCII, which cannot be typed: the listing says which. Case is ignored for
   ASCII letters only. A name too long for a command line is copied by its short
   name. Nacre's own names keep their rules. A name with a space goes in double quotes:
-  `copy "Meeting notes.txt" notes`. `write` does not take them.
+  `copy "Meeting notes.txt" notes`. `write` takes them too.
 - The first xHCI controller that may be handed out is the only one used.
 - Two programs run at once.
 

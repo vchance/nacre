@@ -5,7 +5,7 @@
 
 use core::fmt::Write;
 
-use console::shell::{Failure, FileCommand, LINE, Unmade, print_bytes, unmade};
+use console::shell::{Destination, Failure, FileCommand, INCOMING as PREFIX, LINE, RESERVED_NAME, Unmade, print_bytes, split_path as split, unmade};
 use user::files::proto::{ROOT_HANDLE, kind, status};
 use user::files::{Error, Session};
 use user::wait_until;
@@ -83,11 +83,6 @@ fn explained(session: &mut Session, failure: Failure) -> Failure {
     failure
 }
 
-/// The folder a path is in, and its last name.
-fn split(path: &str) -> (&str, &str) {
-    path.rsplit_once('/').unwrap_or(("", path))
-}
-
 fn folder(session: &mut Session, txn: u64, path: &str) -> Result<u64, Error> {
     if path.is_empty() { Ok(ROOT_HANDLE) } else { session.lookup(ROOT_HANDLE, txn, path) }
 }
@@ -110,7 +105,9 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
         FileCommand::List(path) => list(&mut session, path, &mut stop, out),
         FileCommand::Show(path) => show(&mut session, path, &mut stop, out),
         FileCommand::Write(path, text) => write(&mut session, path, text, out),
-        FileCommand::Remove(path) => remove(&mut session, path, out),
+        FileCommand::Remove(path, is_folder) => remove(&mut session, path, is_folder, out),
+        FileCommand::Folder(path) => make_folder(&mut session, path, out),
+        FileCommand::Rename(from, is_folder, to) => rename(&mut session, from, is_folder, to, out),
     }
     .map_err(|failure| explained(&mut session, failure));
     // Whatever was begun and not committed goes with the session.
@@ -120,6 +117,9 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
 
 fn list(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
     let dir = folder(session, 0, path).map_err(said)?;
+    if dir != ROOT_HANDLE && session.stat(dir, 0).map_err(said)?.kind != kind::DIR {
+        return Err(Failure::Said("that is not a folder"));
+    }
     let mut last = [0u8; 255];
     let mut last_len = 0;
     let mut any = false;
@@ -199,9 +199,10 @@ fn show(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: 
     Ok(())
 }
 
-/// What the name of a file that is not all there yet begins with. One that a
-/// power cut left is replaced by the next of that name.
-const PREFIX: &str = ".incoming-";
+/// A name that [`PREFIX`] begins is that of a file which is not all there yet.
+/// One that a power cut left is replaced by the next of that name, so nothing
+/// else is to be given one.
+const RESERVED: Failure = Failure::Said(RESERVED_NAME);
 /// Bytes of one transaction, well below what the service takes
 /// (`proto::TXN_BYTES`).
 const TXN_BYTES: u64 = 512 << 10;
@@ -265,7 +266,8 @@ mod test {
 pub struct Incoming<'a> {
     session: Session,
     grant: u64,
-    path: &'a str,
+    /// The path of the folder it goes into.
+    parent: &'a str,
     dir: u64,
     name: &'a str,
     temporary: Temporary,
@@ -278,10 +280,16 @@ pub struct Incoming<'a> {
 
 impl<'a> Incoming<'a> {
     pub fn start(path: &'a str, grant: u64) -> Result<Self, Failure> {
+        let (parent, name) = split(path);
+        Self::start_in(parent, name, grant)
+    }
+
+    /// The same, as `name` in the folder `parent`.
+    pub fn start_in(parent: &'a str, name: &'a str, grant: u64) -> Result<Self, Failure> {
         let mut session = open(grant)?;
-        match Self::begin(&mut session, path) {
-            Ok((dir, name, temporary, file, txn)) => {
-                Ok(Incoming { session, grant, path, dir, name, temporary, file, txn, written: 0, in_txn: 0 })
+        match Self::begin(&mut session, parent, name) {
+            Ok((dir, temporary, file, txn)) => {
+                Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, in_txn: 0 })
             }
             // The service has few sessions, and nothing else closes this one.
             Err(failure) => {
@@ -292,12 +300,11 @@ impl<'a> Incoming<'a> {
         }
     }
 
-    /// The first transaction, with the file under its other name in it: the
-    /// folder, the name, the other name, the file and the transaction.
-    fn begin(session: &mut Session, path: &'a str) -> Result<(u64, &'a str, Temporary, u64, u64), Failure> {
-        let (parent, name) = split(path);
+    /// The first transaction, with the file under its other name in it. Answers
+    /// the folder, the other name, the file and the transaction.
+    fn begin(session: &mut Session, parent: &str, name: &str) -> Result<(u64, Temporary, u64, u64), Failure> {
         if name.starts_with(PREFIX) {
-            return Err(Failure::Said("names that begin with .incoming- are for files on their way"));
+            return Err(RESERVED);
         }
         let temporary = Temporary::of(name).ok_or(Failure::Said("too long a name"))?;
         let dir = folder(session, 0, parent).map_err(said)?;
@@ -312,7 +319,7 @@ impl<'a> Incoming<'a> {
         session.reopened = false;
         remove_if_there(session, dir, txn, temporary.name()).map_err(said)?;
         let file = session.create(dir, txn, temporary.name(), kind::FILE, 0, false).map_err(said)?;
-        Ok((dir, name, temporary, file, txn))
+        Ok((dir, temporary, file, txn))
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), Failure> {
@@ -374,7 +381,7 @@ impl<'a> Incoming<'a> {
         if removed.is_err_and(|error| error.session_lost())
             && let Ok(mut session) = open(self.grant)
         {
-            if let Ok(dir) = folder(&mut session, 0, split(self.path).0) {
+            if let Ok(dir) = folder(&mut session, 0, self.parent) {
                 let _ = remove_if_there(&mut session, dir, 0, self.temporary.name());
             }
             let _ = session.close();
@@ -414,17 +421,118 @@ fn write(session: &mut Session, path: &str, text: &str, out: &mut impl Write) ->
     };
     session.write(file, txn, 0, &line[..=len], false).map_err(said)?;
     session.commit(txn, true).map_err(said_of_change)?;
-    // The name is said: `write "my notes" hello` makes a file named `"my`.
+    // The name is said, so that a slip in typing it is seen.
     write!(out, "wrote {} bytes to ", len + 1)?;
     print_bytes(out, path.as_bytes(), false)?;
     writeln!(out)?;
     Ok(())
 }
 
-fn remove(session: &mut Session, path: &str, out: &mut impl Write) -> Result<(), Failure> {
+/// Refuses a path that was typed with a `/` at its end, `name` in `dir`, and
+/// is a file.
+fn must_be_folder(session: &mut Session, dir: u64, txn: u64, name: &str) -> Result<(), Failure> {
+    let found = session.lookup(dir, txn, name).map_err(said)?;
+    if session.stat(found, txn).map_err(said)?.kind != kind::DIR {
+        return Err(Failure::Said("that is not a folder"));
+    }
+    Ok(())
+}
+
+/// A transaction for a change that follows a look, so that it is made to what
+/// was looked at.
+fn looked(session: &mut Session) -> Result<u64, Failure> {
+    let txn = session.begin().map_err(said)?;
+    // Only an opening from here on can take this transaction.
+    session.reopened = false;
+    Ok(txn)
+}
+
+/// With `is_folder`, only a folder is removed: it is looked at and removed in
+/// one transaction. Without, one request.
+fn remove(session: &mut Session, path: &str, is_folder: bool, out: &mut impl Write) -> Result<(), Failure> {
     let (parent, name) = split(path);
-    let dir = folder(session, 0, parent).map_err(said)?;
-    session.remove(dir, 0, name, true).map_err(said_of_change)?;
+    let txn = if is_folder { looked(session)? } else { 0 };
+    let dir = folder(session, txn, parent).map_err(said)?;
+    if is_folder {
+        must_be_folder(session, dir, txn, name)?;
+        session.remove(dir, txn, name, false).map_err(said)?;
+        session.commit(txn, true).map_err(said_of_change)?;
+    } else {
+        session.remove(dir, 0, name, true).map_err(said_of_change)?;
+    }
     writeln!(out, "removed")?;
+    Ok(())
+}
+
+/// A folder, where there is nothing of its name: one request, which the
+/// service refuses otherwise, on the disk when this says so.
+fn make_folder(session: &mut Session, path: &str, out: &mut impl Write) -> Result<(), Failure> {
+    let (parent, name) = split(path);
+    if name.starts_with(PREFIX) {
+        return Err(RESERVED);
+    }
+    let bad = Failure::Said("not a name for a folder");
+    let dir = folder(session, 0, parent).map_err(|error| if error == Error::Status(status::BAD_NAME) { bad } else { said(error) })?;
+    session
+        .create(dir, 0, name, kind::DIR, 0, true)
+        .map_err(|error| if error == Error::Status(status::BAD_NAME) { bad } else { said_of_change(error) })?;
+    out.write_str("made the folder ")?;
+    print_bytes(out, path.as_bytes(), false)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+/// What `rename` says of a refusal: the names may be a folder's.
+fn said_of_names(error: Error, otherwise: fn(Error) -> Failure) -> Failure {
+    match error {
+        Error::Status(status::BAD_NAME) => Failure::Said("not a name for a file or folder"),
+        error => otherwise(error),
+    }
+}
+
+/// Whether `name` in `dir` is a folder, for what is then said of it. Nothing
+/// is changed after this look.
+fn is_a_folder(session: &mut Session, dir: u64, name: &str) -> bool {
+    session.lookup(dir, 0, name).and_then(|found| session.stat(found, 0)).is_ok_and(|stat| stat.kind == kind::DIR)
+}
+
+/// One request, so the name is the old one or the new one. The service looks
+/// for the new name and takes it in the same request, and replaces nothing.
+/// With `is_folder`, a `/` ended the old path: the look at it and the request
+/// are one transaction.
+fn rename(session: &mut Session, from: &str, is_folder: bool, to: Destination<'_>, out: &mut impl Write) -> Result<(), Failure> {
+    let (parent, name) = split(from);
+    let (to_parent, to_name) = to.place(from);
+    if to_name.starts_with(PREFIX) {
+        return Err(RESERVED);
+    }
+    let txn = if is_folder { looked(session)? } else { 0 };
+    let dir = folder(session, txn, parent).map_err(|error| said_of_names(error, said))?;
+    let to_dir = folder(session, txn, to_parent).map_err(|error| said_of_names(error, said))?;
+    if is_folder {
+        must_be_folder(session, dir, txn, name)?;
+    }
+    if let Err(error) = session.rename(dir, name, to_dir, to_name, txn, !is_folder) {
+        return Err(match error {
+            // The one thing the service finds invalid in a request made like this.
+            Error::Status(status::INVALID) => Failure::Said("a folder cannot be moved into itself"),
+            Error::Status(status::EXISTS) if !to.into && (parent, name) != (to_parent, to_name) && is_a_folder(session, to_dir, to_name) => {
+                Failure::Said("there is a folder of that name; to move into it, end it with /")
+            }
+            error => said_of_names(error, if is_folder { said } else { said_of_change }),
+        });
+    }
+    if is_folder {
+        session.commit(txn, true).map_err(said_of_change)?;
+    }
+    out.write_str("renamed ")?;
+    print_bytes(out, from.as_bytes(), false)?;
+    out.write_str(" to ")?;
+    if !to_parent.is_empty() {
+        print_bytes(out, to_parent.as_bytes(), false)?;
+        out.write_str("/")?;
+    }
+    print_bytes(out, to_name.as_bytes(), false)?;
+    writeln!(out)?;
     Ok(())
 }

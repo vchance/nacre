@@ -10,7 +10,7 @@
 use alloc::vec;
 use core::fmt::Write;
 
-use console::shell::{Failure, Short, print_listed};
+use console::shell::{Destination, Failure, Short, print_bytes, print_listed, split_path, typeable};
 use user::stick::{Error, Failed, Seen, Session, Status, typed};
 use user::{clock, wait_until};
 
@@ -47,27 +47,45 @@ fn named(path: &str) -> Result<alloc::string::String, Failure> {
     typed(path).ok_or(said(Error::Status(Status::BadName)))
 }
 
-/// Copies the file `from` of the stick into the file `to` of the grant
-/// `files`, which takes its place whole or not at all, as a fetched one does
+/// Copies the file `from` of the stick to `to` of the grant `files`: a file,
+/// which takes its place whole or not at all, as a fetched one does
 /// (`super::storage::Incoming`). Ctrl-C is heard between the calls.
 pub fn copy(
     from: &str,
-    to: &str,
+    to: Destination<'_>,
     endpoint: u64,
     files: u64,
     interrupt: u64,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
+    let source = named(from)?;
+    // Into a folder, the file keeps the name it was asked for by: not one that
+    // could then not be typed, to read the file or to remove it.
+    if to.into && !typeable(split_path(&source).1) {
+        return Err(Failure::Said("that name cannot be typed here; give one: copy <on stick> <folder>/<name>"));
+    }
     let mut session = open(endpoint, out)?;
     // Nothing is made on the disk before the stick's file is found.
-    let size = session.file(named(from)?.as_bytes()).map_err(said)?;
-    let mut incoming = Incoming::start(to, files)?;
+    let size = session.file(source.as_bytes()).map_err(said)?;
+    let (folder, name) = to.place(&source);
+    let mut incoming = Incoming::start_in(folder, name, files)?;
     if let Err(failure) = take(&mut session, size, &mut incoming, interrupt, out) {
         incoming.abandon();
         return Err(failure);
     }
     incoming.finish()?;
-    writeln!(out, "copied {size} bytes")?;
+    write!(out, "copied {size} bytes")?;
+    if to.into {
+        // Where it went, as the name was not typed.
+        let name = split_path(&source).1;
+        out.write_str(" to ")?;
+        if !to.path.is_empty() {
+            print_bytes(out, to.path.as_bytes(), false)?;
+            out.write_str("/")?;
+        }
+        print_bytes(out, name.as_bytes(), false)?;
+    }
+    writeln!(out)?;
     let _ = session.close();
     Ok(())
 }
