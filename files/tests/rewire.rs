@@ -79,6 +79,9 @@ struct Driver {
     subset: Option<u64>,
     /// Reads that fail with a medium error.
     fail_reads: Rc<Cell<usize>>,
+    /// Every write to the data area fails with a medium error; the labels and
+    /// the root slots take theirs.
+    bad_data: Rc<Cell<bool>>,
     /// Flushes that succeed before one that gives the cached writes up, and
     /// takes the driver with it.
     forget_after: Rc<Cell<Option<usize>>>,
@@ -99,6 +102,7 @@ impl Driver {
             subset: None,
             forget_after: Rc::default(),
             fail_reads: Rc::default(),
+            bad_data: Rc::default(),
         }
     }
 
@@ -158,6 +162,10 @@ impl BlockDevice for Driver {
     fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), DeviceError> {
         if self.fail_writes.get() > 0 && !self.lost.get() {
             self.fail_writes.set(self.fail_writes.get() - 1);
+            return Err(DeviceError::Medium(block));
+        }
+        let data_first = nacre_fs::format::DATA_FIRST;
+        if self.bad_data.get() && (data_first..self.info().blocks - data_first).contains(&block) {
             return Err(DeviceError::Medium(block));
         }
         let apply = self.apply && self.budget.get() == Some(0) && !self.lost.get();
@@ -1102,4 +1110,27 @@ fn a_recovery_that_opens_nothing_is_still_read_only_after_a_rewire() {
     replace(&mut rig, slot, big, false);
     let made = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0;
     assert_eq!(made, status::READ_ONLY);
+}
+
+/// A drive whose data area takes nothing and whose root slots work: the pool
+/// is opened again once and then read-only, whatever asked for the checkpoint.
+#[test]
+fn a_drive_that_takes_no_data_leaves_the_pool_read_only() {
+    for durable in [DURABLE, 0] {
+        let mut rig = Rig::new();
+        let slot = rig.open();
+        rig.file(slot, "a", b"data");
+        rig.driver.bad_data.set(true);
+        let mut statuses = Vec::new();
+        for n in 0..79u8 {
+            let name = [b'x', b'A' + n % 26, b'A' + n / 26];
+            let made = rig.call(slot, op::CREATE | durable, [ROOT_HANDLE, 0, 3, kind::FILE], &name).0;
+            statuses.push(match made {
+                status::OK => rig.call(slot, op::SYNC, [0; 4], &[]).0,
+                made => made,
+            });
+        }
+        assert_eq!(statuses[..2], [status::FAILED; 2], "durable {durable}");
+        assert!(statuses[2..].iter().all(|&s| s == status::READ_ONLY), "durable {durable}: {statuses:?}");
+    }
 }

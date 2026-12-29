@@ -538,7 +538,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let within = self.checkpoint_within();
         let Some(fs) = self.fs.as_mut() else { return };
         fs.set_time(clock.stamp);
-        let before = fs.info().sequence;
+        let before = fs.checkpointed();
         // What parked requests wait for is made and answered by `flush`, no later:
         // made here, they would wait for another gap.
         if self.parked.is_empty() && fs.unsaved() && now.saturating_sub(self.last_checkpoint) >= within {
@@ -552,12 +552,14 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.settle(before, now);
     }
 
-    /// After anything that may have made a checkpoint or failed the pool.
+    /// After anything that may have made a checkpoint or failed the pool;
+    /// `before` is [`Fs::checkpointed`] as it was. The copied root an opening
+    /// may owe does not count: it proves nothing of the data area.
     /// Says whether the pool had failed and was opened again.
     fn settle(&mut self, before: u64, now: u64) -> bool {
         let Some(fs) = self.fs.as_ref() else { return false };
         let info = fs.info();
-        if info.sequence != before {
+        if fs.checkpointed() != before {
             self.last_checkpoint = now;
             self.unproven = false;
         }
@@ -718,6 +720,9 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// or the pool fails again before a checkpoint has succeeded, it is
     /// opened read-only; if that fails too, every request answers `FAILED`
     /// until the service is started again.
+    // Out of line: it opens a pool, a large frame that the ordinary request
+    // path does not pay for.
+    #[inline(never)]
     fn recover(&mut self) {
         let Some(fs) = self.fs.take() else { return };
         let was_read_only = fs.info().read_only;
@@ -850,7 +855,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             Some(fs) => {
                 self.stamp = clock.stamp;
                 fs.set_time(clock.stamp);
-                let before = fs.info().sequence;
+                let before = fs.checkpointed();
                 let result = fs.checkpoint();
                 if self.settle(before, clock.monotonic) {
                     if self.detached {
@@ -928,7 +933,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     fn make_durable(&mut self) -> bool {
         let Some(fs) = self.fs.as_mut() else { return false };
         fs.set_time(self.stamp);
-        let before = fs.info().sequence;
+        let before = fs.checkpointed();
         let made = fs.checkpoint();
         !self.settle(before, self.last_checkpoint) && made.is_ok()
     }
@@ -1030,7 +1035,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         };
         fs.set_time(clock.stamp);
         fs.clear_commit_target();
-        let before = fs.info().sequence;
+        let (before, checkpointed) = (fs.info().sequence, fs.checkpointed());
         self.owed = None;
         let result = self.run(slot, label, words, input, buffer, clock, ticket.is_some());
         let owed = self.owed.take();
@@ -1043,7 +1048,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                 fs.fail();
             }
         }
-        if self.settle(before, clock.monotonic) {
+        if self.settle(checkpointed, clock.monotonic) {
             if self.detached {
                 // The driver went under it: the program keeps the request and
                 // answers it after the rewire.

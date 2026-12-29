@@ -445,21 +445,38 @@ cache and nowhere else: its writer was reset before the flush after it, or
 that flush failed and gave the write up while reads go on showing it (a later
 flush then succeeds and says nothing of it). No flush by the opener can tell.
 So until it has written a root of its own and had it flushed, nothing is said
-to be durable (`Fs::durable_pending`), no waiting run is made free (section
-8), and nothing is written but that root.
+to be durable (`Fs::durable_pending`) and no waiting run is made free (section
+8).
 
-**An instance's first root** is the record it read, under sequence `k + 1`,
-with the write epoch counted and the time now: the same trees, the same
-`free` and `waiting`. It is written before the first change (a commit, a pin,
-a conversion, before the writer judges whether there is room) and at the first
-checkpoint, also when nothing changed. It takes no block of the data area, so
-a full pool can always write it. It is written **ring A first, then `FLUSH`,
-then ring B and `FLUSH`** (with `FUA`: A, then B), not both at once as in step
-4. Its slot may be the one that holds the newest root on the medium, 64
-sequence numbers back, after that many roots were lost, and one copy of that
-record must stay whole until the new one is durable. A `FLUSH` comes before
-it, as before any root. No later root of the
-instance has the same need: the one before it is its own and durable.
+**An instance's first root** is as a rule a checkpoint like any other (steps 1
+to 4), written at the first one asked for, also when nothing changed: the pool
+tree is then written again, so the root has a tree of its own and damage to it
+leaves an older tree to step back to. It takes blocks only from what the
+tables of the root read call free, which the argument below shows to be safe.
+Two things differ. A `FLUSH` comes **before its first write**, since an
+instance before it may have written the same blocks and never flushed them.
+And the root record is written **ring A first, then `FLUSH`, then ring B and
+`FLUSH`** (with `FUA`: A, then B), not both at once as in step 4: its slot may
+be the one that holds the newest root on the medium, 64 sequence numbers back,
+after that many roots were lost, and one copy of that record must stay whole
+until the new one is durable. No later root of the instance has the same need:
+the one before it is its own and durable.
+
+**Before the first change** the writer does more where the pool needs it: where
+a transaction does not fit without the runs that wait, where little room is
+left without them, or where so many are past their time (more than 64 runs, or
+more blocks than the tables call free) that the tables would fall behind. It
+then writes two checkpoints: the first root, and one that records as free what
+the first made free. Instances that each write one root never record it, so
+without this the tables' free space would only shrink.
+
+**Where there is no room for a tree** the first root is a copy of the record
+read, under sequence `k + 1`, with the write epoch counted and the time now:
+the same trees, the same `free` and `waiting`. It takes no block of the data
+area, so a full pool can always write it. It is not a checkpoint of trees: it
+shows nothing about whether the data area takes writes (`Fs::checkpointed`).
+Only a pool with no room at all for a tree writes these, one an opening, and
+such a pool's ring can come to hold roots of one tree only.
 
 The engine writes nothing for an opening that is only read. A boot of the
 system does write: the root task sends `SYNC` to the file service's first
@@ -516,12 +533,12 @@ checkpoint `s` and may not be reused yet.
   the instance's next root on. So a block freed at `s` is first written again
   after a root `s + 3` or later is durable, and may wait longer. The checkpoints
   `s` to `s + 3` are not written over before that; where some of them are
-  first roots of an instance, which share the trees of the one before,
-  there are fewer distinct trees among them (note 5.5).
+  copied roots (section 7), which share the trees of the one before, there
+  are fewer distinct trees among them (note 5.5).
 - A read-only open shows the tables as they are: what is due stays counted as
   waiting. A writable one that has not written its first root counts what is
-  due as free in what it reports (`INFO`), since it frees it before the first
-  change.
+  due as free in what it reports (`INFO`): it can have it before any change
+  that needs it.
 - **So only an instance's first root, and a root that was never followed by
   another of its instance, holds runs older than three checkpoints.** A first
   root has a write epoch the root before it has not. A checker faults an older
@@ -563,6 +580,12 @@ failed by a checkpoint that finds blocks but no run (found by the
 measurement, not by a test). Nothing in version 1 moves data to join free
 space: a pool whose pinned history is scattered can refuse a large chunk
 while it has blocks. Moving segments is the note's stage F2.
+
+This also means that at one fill level a pool that was opened again can refuse
+an addition that one kept open takes, and the other way round: the two have
+freed and allocated in a different order, so the same number of free blocks
+lies in different runs. It goes both ways and nothing is lost by it: the tables
+are exact either way (measured over 74 levels of a 384-block pool).
 
 ## 9. The dead list
 

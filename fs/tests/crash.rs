@@ -109,6 +109,9 @@ struct Run {
     base: Vec<u8>,
     log: Vec<Event>,
     snapshots: Vec<(usize, Model)>,
+    /// A state that may be on the disk until the run's first state after it:
+    /// the one read from a root the medium did not have.
+    read: Option<Model>,
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -267,9 +270,13 @@ fn continued_in(name: String, image: Vec<u8>, fua: bool, order: BatchOrder, mode
     let device = FaultDevice::from_image(image).with_fua(fua).with_batch_order(order);
     let base = device.base().to_vec();
     let fs = Fs::open(device, OpenOptions::default()).map_err(|e| format!("{name}: open: {e:?}"))?;
+    // The disk's numbering, which may be behind the model's where a root that
+    // changed nothing was cut off: the content is the same.
+    let sequence = fs.info().sequence;
     let mut world = World::new(fs);
     let mut model = model.clone();
     model.crash();
+    model.seq = sequence;
     world.model = model.clone();
     world.durable = model.clone();
     world.snapshots = vec![(world.fs().device().mark(), model)];
@@ -291,6 +298,7 @@ fn continued_in(name: String, image: Vec<u8>, fua: bool, order: BatchOrder, mode
         base,
         log: device.log().to_vec(),
         snapshots,
+        read: None,
     })
 }
 
@@ -304,7 +312,10 @@ fn explore(run: &Run, depth: &Depth, fua: bool, stats: &mut Stats) -> Result<(),
         let window = &run.log[start..];
         let rel = upto - start;
         let last = run.snapshots.iter().rposition(|(mark, _)| *mark <= upto).expect("a state before the first request");
-        let allowed: Vec<&Model> = run.snapshots[last..].iter().take(2).map(|(_, model)| model).collect();
+        let mut allowed: Vec<&Model> = run.snapshots[last..].iter().take(2).map(|(_, model)| model).collect();
+        if last == 0 {
+            allowed.extend(&run.read);
+        }
         let pending = unflushed(window, rel).len();
         stats.widest = stats.widest.max(pending);
         if inner {
@@ -844,6 +855,9 @@ fn after_a_lost_root(name: String, blocks: u64, steps: &[Step], at: usize, then:
     assert_eq!(fs.info().sequence, before + 1, "{name}: root k is read");
     assert!(fs.durable_pending() && !fs.unsaved());
     let mut world = World::new(fs);
+    // The instance may write roots of what it read before it changes anything,
+    // where the step's own root is not the first.
+    let read = Some(newer.clone());
     let mut model = newer;
     model.crash();
     world.model = model.clone();
@@ -860,7 +874,7 @@ fn after_a_lost_root(name: String, blocks: u64, steps: &[Step], at: usize, then:
     sound(&mut fs).unwrap_or_else(|e| panic!("{name}: at the end: {e}"));
     let device = fs.into_device();
     assert_eq!(device.medium.overlaps, 0, "{name}");
-    Run { name, base, log: device.medium.log().to_vec(), snapshots }
+    Run { name, base, log: device.medium.log().to_vec(), snapshots, read }
 }
 
 /// An opening that reads a root the medium does not have, then a power cut
@@ -907,6 +921,8 @@ struct Flaky {
     /// Root records flushed before the one that is lost.
     lose_root: Option<u32>,
     root_cached: bool,
+    /// A write with `fua` is on the medium when it returns.
+    fua: bool,
 }
 
 impl Flaky {
@@ -930,11 +946,12 @@ impl Flaky {
     }
 
     /// The medium after the power went: each cached block is there, is not,
-    /// or is torn at a sector.
+    /// is torn at a sector, or (`fates` 2) holds nothing that was ever
+    /// written (rule 2 of the block service: it may hold anything).
     fn power_cut(&self, fates: u64) -> Vec<u8> {
         let mut image = self.stable.clone();
         for (&block, data) in &self.cache {
-            let dice = if fates < 2 { 0 } else { mix(fates ^ block.wrapping_mul(0x9E37_79B9)) };
+            let dice = if fates < 3 { 0 } else { mix(fates ^ block.wrapping_mul(0x9E37_79B9)) };
             let kept: u64 = match fates {
                 0 => 0xff,
                 1 => 0,
@@ -944,6 +961,10 @@ impl Flaky {
                     _ => dice >> 8,
                 },
             };
+            if fates == 2 {
+                image[block as usize * BLOCK..][..BLOCK].fill(0xa5);
+                continue;
+            }
             for sector in 0..BLOCK / SECTOR {
                 if kept >> sector & 1 == 1 {
                     let at = sector * SECTOR;
@@ -957,7 +978,7 @@ impl Flaky {
 
 impl BlockDevice for Flaky {
     fn info(&self) -> DeviceInfo {
-        DeviceInfo { fua: false, ..MemDevice::new((self.stable.len() / BLOCK) as u64).info() }
+        DeviceInfo { fua: self.fua, ..MemDevice::new((self.stable.len() / BLOCK) as u64).info() }
     }
 
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
@@ -974,7 +995,7 @@ impl BlockDevice for Flaky {
         Ok(())
     }
 
-    fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), DeviceError> {
+    fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError> {
         if self.gone {
             return Err(DeviceError::Gone);
         }
@@ -990,6 +1011,12 @@ impl BlockDevice for Flaky {
         if reset.is_some() {
             self.gone = true;
             return Err(DeviceError::Gone);
+        }
+        if fua {
+            for (n, part) in data.chunks(BLOCK).enumerate() {
+                self.cache.remove(&(block + n as u64));
+                self.stable[(block as usize + n) * BLOCK..][..BLOCK].copy_from_slice(part);
+            }
         }
         Ok(())
     }
@@ -1151,6 +1178,7 @@ fn roots_lost_in_a_row() {
     let (mut cuts, mut lost) = (0, 0);
     for seed in 0..seeds {
         let mut run = base.clone();
+        run.drive.fua = seed % 4 >= 2;
         let rounds = 6 + seed % 5;
         for round in 0..rounds {
             let dice = mix(seed * 1000 + round);
@@ -1169,7 +1197,7 @@ fn roots_lost_in_a_row() {
             })
             .unwrap_or_else(|e| panic!("seed {seed}, round {round}: {e}"));
             lost += 1;
-            for fates in [1, mix(dice) | 2] {
+            for fates in [1, mix(dice) | 4] {
                 run.after_power_cut(fates).unwrap_or_else(|e| panic!("seed {seed}, after round {round}: {e}"));
                 cuts += 1;
             }
@@ -1181,7 +1209,7 @@ fn roots_lost_in_a_row() {
             let files = (dice & 31).max(1);
             last.instance(dice >> 8 & 1 == 1, files, |drive| drive.reset = Some((at, at & 1 == 0, mix(dice ^ at))))
                 .unwrap_or_else(|e| panic!("seed {seed}, reset at {at}: {e}"));
-            for fates in [0, 1, mix(dice ^ at) | 2, mix(dice ^ at.wrapping_mul(7)) | 2] {
+            for fates in [0, 1, 2, mix(dice ^ at) | 4, mix(dice ^ at.wrapping_mul(7)) | 4] {
                 last.after_power_cut(fates).unwrap_or_else(|e| panic!("seed {seed}, reset at {at}: {e}"));
                 cuts += 1;
             }
@@ -1195,4 +1223,35 @@ fn roots_lost_in_a_row() {
         }
     }
     println!("{seeds} runs, {lost} instances lost, {cuts} power cuts");
+}
+
+/// More roots lost in a row than a ring has slots: the next one is written
+/// over the slot of the newest root on the medium. It goes to one ring, is
+/// flushed, and then to the other, so a power cut in the middle of it, or
+/// anywhere before, leaves that root or the new one.
+#[test]
+fn more_roots_lost_than_a_ring_holds() {
+    for fua in [false, true] {
+        let mut run = Lineage::new();
+        run.drive.fua = fua;
+        // With FUA a root that was written is on the medium, and only the
+        // flushes around it can be lost.
+        for n in 0..70 {
+            run.instance(false, 1, |drive| drive.lose_root = Some(0)).unwrap_or_else(|e| panic!("FUA {fua}, {n}: {e}"));
+            if n < 56 {
+                continue;
+            }
+            for at in 0.. {
+                let mut last = run.clone();
+                last.instance(false, 3, |drive| drive.reset = Some((at, true, 0)))
+                    .unwrap_or_else(|e| panic!("FUA {fua}, {n} lost, reset at {at}: {e}"));
+                for fates in [0, 1, 2] {
+                    last.after_power_cut(fates).unwrap_or_else(|e| panic!("FUA {fua}, {n} lost, reset at {at}: {e}"));
+                }
+                if !last.drive.gone {
+                    break;
+                }
+            }
+        }
+    }
 }

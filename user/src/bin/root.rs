@@ -1398,8 +1398,11 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
     let service = [give(endpoint, wiring::SERVICE, ALL, 0), give(CLOCK_SLOT as u64, wiring::CLOCK, READ, 0)];
-    let (served, service_budget) =
-        start_kept(boot, "files", "files", wiring::ROLE_SERVICE as u64, &service, FILES_PAGES)?;
+    // On the deep stack, as the service on a partition: opening a pool, which
+    // a failed request does, is deeper than 16 KiB.
+    let (served, service_budget) = start_on_kept(boot, "files", wiring::ROLE_SERVICE as u64, &service, FILES_PAGES,
+        DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the file service did not start")?;
     // This program has few slots left beside the images': nothing is kept
     // that is not needed again. The service's budget is what ends it.
     for slot in [endpoint, served] {

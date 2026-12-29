@@ -256,7 +256,9 @@ Found on the way, and changed:
   capability slots were full, and stopped with `Full`
   (`user/src/heap.rs` now merges them).
 - The file service on a partition overflowed its 16 KiB first stack; it has
-  64 KiB (`user::spawn::DEEP_STACK_PAGES`).
+  64 KiB (`user::spawn::DEEP_STACK_PAGES`). The service on a pool in memory
+  has the same since its test came within a page of 16 KiB and recovery of a
+  pool is deeper than that.
 - The root task spun while it waited for a program on the disk, on the one
   core; it sleeps.
 

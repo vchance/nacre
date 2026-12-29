@@ -9704,6 +9704,39 @@ def full_nvme_works(boot):
             raise OSError(f"'{line}' did not say {expected!r}: {said[-600:]!r}")
 
 
+def one_own_root(before, after):
+    """What is wrong unless the drive `after` differs from `before` by one
+    checkpoint of an unchanged pool in the Nacre partition: the two slots of
+    the next root (docs/filesystem-format.md 2 and 4) and the node of its pool
+    tree."""
+    block, node = 4096, 4
+    first, end = POOL_FIRST * 512, (POOL_FIRST + POOL_SECTORS) * 512
+    if before[:first] != after[:first] or before[end:] != after[end:]:
+        return ["THE DRIVE CHANGED outside the Nacre partition"]
+    blocks = (end - first) // block
+
+    def at(data, n):
+        return data[first + n * block:first + (n + 1) * block]
+
+    def sequence(record):
+        return struct.unpack_from("<Q", record, 56)[0] if record.startswith(b"NacreRT\0") else None
+
+    newest = max(filter(None, (sequence(at(before, n)) for n in range(1, 65))), default=None)
+    if newest is None:
+        return ["no root on the drive before the boot"]
+    slots = {1 + (newest + 1) % 64, blocks - 65 + (newest + 1) % 64}
+    changed = {n for n in range(blocks) if at(before, n) != at(after, n)}
+    records = {at(after, n) for n in slots}
+    record = records.pop()
+    if records or sequence(record) != newest + 1 or not slots <= changed:
+        return [f"THE DRIVE CHANGED, and not by root {newest + 1} in both rings: blocks {sorted(changed)[:12]}"]
+    address, length = struct.unpack_from("<QI", record, 72)
+    tree = set(range(65 + address, 65 + address + (length + block - 1) // block))
+    if length > node * block or 65 + address not in changed or not changed - slots <= tree:
+        return [f"THE DRIVE CHANGED beside root {newest + 1} and its tree: blocks {sorted(changed - slots)[:12]}"]
+    return []
+
+
 def run_full_nvme(machine, name, log, timeout):
     """One case of `full` on an NVMe drive."""
     if not slirp_present():
@@ -9816,10 +9849,12 @@ def run_full_nvme(machine, name, log, timeout):
                 f.write(virtio_gpt())
             format_pool(disk)
             before = image(disk)
+            muted = []
 
             def script(b):
                 b.until(r"driver: INFO-MUTE TEST: the root task's INFO is turned down$")
                 b.until(r"root: the driver takes no writes, or did not say: read-only for the rest of the boot$")
+                muted.append(image(disk))
                 b.until(r"files: opened a pool .* sessions at most.*$")
                 shell_said(b, "files: on the NVMe drive, read-only")
                 b.answered("write note hello", "takes no writes")
@@ -9829,8 +9864,15 @@ def run_full_nvme(machine, name, log, timeout):
                 b.answered("off", "the files are finished", "the drive is flushed and shut down", OFF_SAFE)
 
             boot(case, kind, [nvme], script)
-            if image(disk) != before:
-                problems.append("THE DRIVE CHANGED")
+            # Before the mute, the first instance of the file service was
+            # asked to make its opening durable, which is one root of its own
+            # (docs/filesystem-format.md 7). After it, nothing.
+            if not muted:
+                problems.append("the mute was not seen")
+            else:
+                problems += one_own_root(before, muted[0])
+                if image(disk) != muted[0]:
+                    problems.append("THE DRIVE CHANGED after the mute")
         elif case == "typo":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())

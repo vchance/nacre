@@ -181,6 +181,10 @@ pub struct World<D: Probe> {
     /// The store made checkpoints of its own to find space: the snapshots
     /// do not have every one of them.
     pub reclaimed: bool,
+    /// No transaction was committed since the pool was opened: an instance
+    /// may then write roots of its own, of the head as it was, before the
+    /// first ([`Fs::open`]).
+    opened: bool,
 }
 
 pub fn fail(message: String) -> TestCaseError {
@@ -197,6 +201,7 @@ impl<D: Probe> World<D> {
             clock: 1,
             snapshots: vec![(mark, Model::new())],
             reclaimed: false,
+            opened: true,
         }
     }
 
@@ -263,10 +268,12 @@ impl<D: Probe> World<D> {
             }
         }
         self.model.seq = if last { sequence - 1 } else { sequence };
-        if self.model.seq > before {
+        // The opening's own roots hold nothing a snapshot does not have.
+        if self.model.seq > before && !self.opened {
             self.reclaimed = true;
             self.saved();
         }
+        self.opened = false;
         if applied {
             let quiet = self.model.seq == before;
             for (op, got) in ops.iter().zip(answers) {
@@ -290,13 +297,6 @@ impl<D: Probe> World<D> {
         self.clock += 7;
         let now = stamp(self.clock);
         self.fs().set_time(now);
-        // An instance writes a root of its own before its first change
-        // (format note, section 7). Done here, so that the numbers below are
-        // the step's own.
-        if !matches!(step, Step::Reopen(_)) && self.fs().durable_pending() && !self.fs().unsaved() {
-            let sequence = self.fs().checkpoint().map_err(|e| fail(format!("the first root: {e:?}")))?;
-            self.checkpointed(sequence);
-        }
         let chosen;
         let step = match step {
             Step::Busy(raw, end) => {
@@ -410,6 +410,7 @@ impl<D: Probe> World<D> {
                 }
                 let device = self.fs.take().unwrap().into_device();
                 self.fs = Some(Fs::open(device, OpenOptions::default()).map_err(|e| fail(format!("open: {e:?}")))?);
+                self.opened = true;
                 self.model = self.durable.clone();
                 self.model.crash();
                 same(self.fs.as_mut().unwrap(), &self.model).map_err(fail)?;
