@@ -658,15 +658,15 @@ and the boots. Where it differs from the text above:
   `CARGO_PROFILE_*`, a `RUSTC_WRAPPER` or a `RUSTFLAGS` cannot change the cryptography (with them the reviewer's AVX2 build kept 11 000 vector
   instructions into later builds). What a configuration file could still say is set over it with variables, which cargo reads before any file:
   `CARGO_ENCODED_RUSTFLAGS` is the flags (the list `TLS_FLAGS`, which the build compares with `tls/.cargo/config.toml`), `RUSTC` is the compiler
-  that rustup names for `tls/` and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` are empty, and `CARGO_PROFILE_RELEASE_PANIC`, `_LTO` and
+  that rustup names for `tls/` and `RUSTC_WRAPPER` is empty (`RUSTC_WORKSPACE_WRAPPER` is not set, even empty: it gives the workspace's crates another `-C metadata` and so another file; only `[build] rustc-workspace-wrapper` can set it, and that is refused), and `CARGO_PROFILE_RELEASE_PANIC`, `_LTO` and
   `_OVERFLOW_CHECKS` are what `tls/Cargo.toml` says of the release profile (compared too). What no variable can set over (`patch`, `source`,
   `paths`, `include`, `env`, `unstable`, the other keys of the release profile, a linker) is kept out by refusing the file: every configuration
   file above `tls/` and in `CARGO_HOME` but `tls/.cargo/config.toml` must hold only `[alias]`, `[term]`, `[net]`, `[http]`, `[cargo-new]`,
-  `[future-incompat-report]`, `[build] jobs`, `runner` and `rustflags` of a target, and the dev, test and bench profiles, in a form read line
+  `[future-incompat-report]`, `[build] jobs`, `target-dir` and `rustc-wrapper` (this build gives its own folder and an empty wrapper), `[registry]`, `[registries]`, `runner` and `rustflags` of a target, and the dev, test and bench profiles, in a form read line
   by line (a bare key, a value of one line); a dotted or quoted key, an inline table or a list over several lines is refused, because it is not
   read with certainty. The folder's `.git` decides nothing, so a tree made by `git archive` builds. `cargo -V` and `rustc -V` are compared with
-  the file's version exactly (`1.97.1 (`, not `1.97.10`). `scripts/third-party.py` has the same list (`KEEP_ENV`) and the same refusal, read with a
-  TOML parser, and trusts by path only the repository's own files (this checkout's root config and, in a worktree, the main checkout's). The kernel
+  the file's version exactly (`1.97.1 (`, not `1.97.10`). The configuration files are read by their real path (a symlinked checkout has the files of the folders cargo finds). `scripts/third-party.py` has the same list (`KEEP_ENV`) and the same refusal, read with a
+  TOML parser, builds the program as plain cargo does and as `kernel/build.rs` does and requires the two files to be the same (`build-check`), and trusts by path only the repository's own files (this checkout's root config and, in a worktree, the main checkout's). The kernel
   build does not scan the program for vector code (it would need a disassembler); `third-party.py build-check` does, in CI.
 - **The crates of ours that `tls` is made with are a list.** `scripts/third-party.py verify` has the seven (`nacre-rt`, `nacre-net`,
   `nacre-tlswire`, `nacre-ring`, `nacre-sha256`, `abi`, `loader`) at their folders and refuses another path, a `[lib]` with more than a name,
