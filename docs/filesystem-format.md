@@ -391,7 +391,8 @@ Sequence number `k` = the last durable one plus one.
 
 A checkpoint in which the volume did not change (only pins, retention or
 policy) writes no commit record; the sequence number still advances. A
-checkpoint with nothing at all to write does nothing.
+checkpoint with nothing at all to write does nothing, except the first after
+an opening (below, "The root an opening reads is in doubt").
 
 The writer never issues two writes to the same block without a completed
 flush between them: every block it has written is reused only through table 6
@@ -438,6 +439,22 @@ its write.
 A root record of an unknown version, or the newest candidate carrying an
 `incompat` bit the reader does not know, ends the search with a refusal: an
 older root does not say what the pool uses now (section 13).
+
+**The root an opening reads is in doubt.** It may be in the drive's volatile
+cache and nowhere else: its writer was reset before the flush after it, or
+that flush failed and gave the write up while reads go on showing it (a later
+flush then succeeds and says nothing of it). No flush by the opener can tell.
+So until it has written a root of its own, sequence `k + 1`, and had it
+flushed, nothing is said to be durable. The engine writes that root at the
+first checkpoint after the opening, also when nothing changed
+(`Fs::durable_pending`), and not before: an opening that only reads writes
+nothing. The trees of `k` are not in doubt, since root `k` was written only
+after the flush that covers them succeeded (section 7, steps 3 and 4). Nor is
+the root before: an opening at root `k` makes free only the waiting runs with
+`s <= k - 3` (section 8), none of which `k - 1` names, and matures more only
+after a checkpoint of its own is durable. So whatever is written before root
+`k + 1` leaves `k - 1` whole (`fs/tests/crash.rs`,
+`a_root_the_opening_read_and_the_medium_lost`).
 
 A root record that only one ring holds is not an error: a power cut between
 the two writes leaves it, and so does damage to one copy. The checker notes

@@ -772,3 +772,120 @@ fn a_batch_of_nodes_torn_anywhere_leaves_the_old_state() {
     }
     assert!(images > 500, "{images}");
 }
+
+/// A drive whose failed flush gave writes up: reads still show them, the
+/// medium (and so every disk a later power cut leaves) does not have them.
+struct Doubtful {
+    medium: FaultDevice,
+    given_up: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+
+impl BlockDevice for Doubtful {
+    fn info(&self) -> DeviceInfo {
+        self.medium.info()
+    }
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.medium.read(block, buffer)?;
+        for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
+            if let Some(held) = self.given_up.get(&(block + n as u64)) {
+                part.copy_from_slice(held);
+            }
+        }
+        Ok(())
+    }
+    fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError> {
+        for n in 0..(data.len() / BLOCK) as u64 {
+            self.given_up.remove(&(block + n));
+        }
+        self.medium.write(block, data, fua)
+    }
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.medium.flush()
+    }
+}
+
+impl Probe for Doubtful {
+    fn mark(&self) -> usize {
+        self.medium.log().len()
+    }
+}
+
+/// The run that follows an opening in doubt: `steps[at]` made root `k`, which
+/// the drive gave up, so that the medium holds root `k - 1` while the opening
+/// reads `k`. Then `then` is run.
+fn after_a_lost_root(name: String, blocks: u64, steps: &[Step], at: usize, then: &[Step], fua: bool) -> Run {
+    let device = FaultDevice::from_image(formatted(blocks)).with_fua(fua);
+    let mut world = World::new(Fs::open(device, OpenOptions::default()).unwrap());
+    for step in steps[..at].iter().chain([&Step::Checkpoint]) {
+        world.run(step).unwrap_or_else(|e| panic!("{name}: {step:?}: {e}"));
+    }
+    let older = world.durable.clone();
+    let before = world.fs().info().sequence;
+    world.run(&steps[at]).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let newer = world.durable.clone();
+    assert_eq!(world.fs().info().sequence, before + 1, "{name}: the step must make one root");
+    let device = world.into_fs().into_device();
+    // The root records are the last writes: they, and the flush after them,
+    // never reached the medium.
+    let log = device.log();
+    let end = log.len() - usize::from(log.last() == Some(&Event::Flush));
+    let roots = end - 2;
+    let medium = crash_image(device.base(), &log[..roots], roots, &mut |_| Fate::Kept);
+    let mut given_up = std::collections::BTreeMap::new();
+    for event in &log[roots..end] {
+        let Event::Write { block, data, .. } = event else { panic!("{name}: not a root write") };
+        assert_eq!(data.len(), BLOCK);
+        given_up.insert(*block, data.clone());
+    }
+
+    let medium = FaultDevice::from_image(medium).with_fua(fua);
+    let base = medium.base().to_vec();
+    let fs = Fs::open(Doubtful { medium, given_up }, OpenOptions::default()).unwrap();
+    assert_eq!(fs.info().sequence, before + 1, "{name}: root k is read");
+    assert!(fs.durable_pending() && !fs.unsaved());
+    let mut world = World::new(fs);
+    let mut model = newer;
+    model.crash();
+    world.model = model.clone();
+    world.durable = model;
+    let mut older = older;
+    older.crash();
+    world.snapshots = vec![(0, older)];
+    for step in then.iter().chain([&Step::Checkpoint]) {
+        world.run(step).unwrap_or_else(|e| panic!("{name}: {step:?}: {e}"));
+    }
+    assert!(!world.reclaimed, "{name}: the device is too small");
+    let snapshots = std::mem::take(&mut world.snapshots);
+    let mut fs = world.into_fs();
+    sound(&mut fs).unwrap_or_else(|e| panic!("{name}: at the end: {e}"));
+    let device = fs.into_device();
+    assert_eq!(device.medium.overlaps, 0, "{name}");
+    Run { name, base, log: device.medium.log().to_vec(), snapshots }
+}
+
+/// An opening that reads a root the medium does not have, then a power cut
+/// at every write of what follows. Every disk holds the root before it, whole
+/// (none of its blocks written over too soon), or what this opening made: it
+/// writes its first root for a `SYNC`, or with its first change.
+#[test]
+fn a_root_the_opening_read_and_the_medium_lost() {
+    let depth = Depth::chosen();
+    let mut stats = Stats::default();
+    for (name, steps) in [("history", history()), ("marked", marked())] {
+        let durable: Vec<usize> = (1..steps.len()).filter(|&i| matches!(steps[i], Step::Txn(_, End::Durable))).collect();
+        for &at in durable.iter().step_by(3) {
+            let rest = &steps[at + 1..(at + 9).min(steps.len())];
+            for sync_first in [true, false] {
+                let then: Vec<Step> = sync_first.then_some(Step::Checkpoint).into_iter().chain(rest.iter().cloned()).collect();
+                for fua in [true, false] {
+                    let name = format!("{name} lost at {at} (sync first {sync_first}, FUA {fua})");
+                    let run = after_a_lost_root(name, 512, &steps, at, &then, fua);
+                    explore(&run, &depth, fua, &mut stats).unwrap_or_else(|e| panic!("{e}"));
+                    stats.scenarios += 1;
+                }
+            }
+        }
+    }
+    println!("{stats:?}");
+    assert!(stats.scenarios >= 16);
+}

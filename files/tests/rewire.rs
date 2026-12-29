@@ -24,11 +24,14 @@ static LOST_IN_BATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 struct Drive {
     stable: MemDevice,
     cache: BTreeMap<u64, Vec<u8>>,
+    /// Writes a failed flush gave up: readable until the power goes, and no
+    /// later flush puts them on the platter.
+    given_up: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Drive {
     fn new(blocks: u64) -> Rc<RefCell<Self>> {
-        Rc::new(RefCell::new(Self { stable: MemDevice::new(blocks), cache: BTreeMap::new() }))
+        Rc::new(RefCell::new(Self { stable: MemDevice::new(blocks), cache: BTreeMap::new(), given_up: BTreeMap::new() }))
     }
 
     /// A copy of the platter as it is, on a drive of its own: another disk
@@ -41,12 +44,13 @@ impl Drive {
             self.stable.read(at, &mut block).unwrap();
             other.write(at, &block, true).unwrap();
         }
-        Rc::new(RefCell::new(Self { stable: other, cache: BTreeMap::new() }))
+        Rc::new(RefCell::new(Self { stable: other, cache: BTreeMap::new(), given_up: BTreeMap::new() }))
     }
 
     /// The power goes: only what was flushed (or written through) is left.
     fn power_cut(&mut self) {
         self.cache.clear();
+        self.given_up.clear();
     }
 }
 
@@ -73,6 +77,9 @@ struct Driver {
     /// extents whose bit is set had landed in the drive's cache when the driver
     /// went in the middle of it (`BlockDevice::write_many`).
     subset: Option<u64>,
+    /// Flushes that succeed before one that gives the cached writes up, and
+    /// takes the driver with it.
+    forget_after: Rc<Cell<Option<usize>>>,
 }
 
 impl Driver {
@@ -88,6 +95,7 @@ impl Driver {
             timeout_then_lost: Rc::default(),
             gone_next: Rc::default(),
             subset: None,
+            forget_after: Rc::default(),
         }
     }
 
@@ -131,8 +139,9 @@ impl BlockDevice for Driver {
         let mut drive = self.disk.borrow_mut();
         for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
             let at = block + n as u64;
-            match drive.cache.get(&at) {
-                Some(held) => part.copy_from_slice(held),
+            let held = drive.cache.get(&at).or_else(|| drive.given_up.get(&at)).cloned();
+            match held {
+                Some(held) => part.copy_from_slice(&held),
                 None => drive.stable.read(at, part)?,
             }
         }
@@ -151,6 +160,7 @@ impl BlockDevice for Driver {
         {
             let mut drive = self.disk.borrow_mut();
             for (n, part) in data.chunks(BLOCK).enumerate() {
+                drive.given_up.remove(&(block + n as u64));
                 drive.cache.insert(block + n as u64, part.to_vec());
             }
         }
@@ -177,7 +187,8 @@ impl BlockDevice for Driver {
             for (at, (block, data)) in extents.iter().enumerate() {
                 if mask >> (at % 64) & 1 == 1 {
                     for (n, part) in data.chunks(BLOCK).enumerate() {
-                        drive.cache.insert(block + n as u64, part.to_vec());
+                        drive.given_up.remove(&(block + n as u64));
+                drive.cache.insert(block + n as u64, part.to_vec());
                     }
                 }
             }
@@ -186,6 +197,7 @@ impl BlockDevice for Driver {
         let mut drive = self.disk.borrow_mut();
         for (block, data) in extents {
             for (n, part) in data.chunks(BLOCK).enumerate() {
+                drive.given_up.remove(&(block + n as u64));
                 drive.cache.insert(block + n as u64, part.to_vec());
             }
         }
@@ -194,6 +206,15 @@ impl BlockDevice for Driver {
 
     fn flush(&mut self) -> Result<(), DeviceError> {
         self.step()?;
+        if let Some(n) = self.forget_after.get() {
+            if n == 0 {
+                let drive = &mut *self.disk.borrow_mut();
+                drive.given_up.append(&mut drive.cache);
+                self.lost.set(true);
+                return Err(DeviceError::Gone);
+            }
+            self.forget_after.set(Some(n - 1));
+        }
         let mut drive = self.disk.borrow_mut();
         let held = std::mem::take(&mut drive.cache);
         for (at, part) in held {
@@ -940,4 +961,47 @@ fn a_version_mapping_is_answered_the_same_when_it_is_run_after_a_rewire() {
     let clock = rig.clock();
     assert_eq!(rig.service.resolve(unmap(false), 0, &mut buffer, &clock).status, status::OK);
     assert_eq!(rig.service.resolve(unmap(true), 0, &mut buffer, &clock).status, status::FAILED);
+}
+
+/// The root record of a commit is given up by a flush that fails as the driver
+/// goes: the new driver reads it from the drive's cache and its flush succeeds.
+/// Neither the interrupted commit nor `SYNC` is `OK` from that.
+#[test]
+fn a_root_the_drive_gave_up_is_written_anew_before_a_rewired_pool_says_durable() {
+    for interrupted_is_resolved in [true, false] {
+        let mut rig = Rig::new();
+        let slot = rig.open();
+        let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+        let made = rig.ok(slot, op::CREATE, [ROOT_HANDLE, txn, 3, kind::FILE], b"new").0[0];
+        rig.ok(slot, op::WRITE, [made, txn, 0, 5], b"value");
+        rig.driver.forget_after.set(Some(1));
+        assert_eq!(rig.call(slot, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]).0, status::FAILED);
+        let interrupted = rig.service.take_interrupted().expect("the request is kept");
+        rig.rewire().unwrap();
+        if interrupted_is_resolved {
+            let mut buffer = vec![0; BUFFER];
+            let clock = rig.clock();
+            assert_eq!(rig.service.resolve(interrupted, 0, &mut buffer, &clock).status, status::OK);
+        } else {
+            rig.ok(slot, op::SYNC, [0; 4], &[]);
+        }
+        assert_eq!(after_power_cut(&rig.driver, "new"), Some(b"value".to_vec()));
+    }
+}
+
+/// A file made in a transaction that was open when the driver went has a number
+/// the pool gives again: the handle to it names nothing after the rewire.
+#[test]
+fn a_handle_to_a_file_lost_with_the_driver_never_names_the_next_one() {
+    let mut rig = Rig::new();
+    let (slot, other) = (rig.open(), rig.open());
+    let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+    let mine = rig.ok(slot, op::CREATE, [ROOT_HANDLE, txn, 4, kind::FILE], b"mine").0[0];
+    rig.lose_after(0);
+    assert_eq!(rig.call(other, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0, status::FAILED);
+    rig.service.take_interrupted();
+    rig.rewire().unwrap();
+    let theirs = rig.file(other, "theirs", b"theirs alone");
+    assert_eq!(rig.read(slot, mine, 64), Err(status::REMOVED));
+    assert_eq!(rig.read(other, theirs, 64).unwrap(), b"theirs alone");
 }

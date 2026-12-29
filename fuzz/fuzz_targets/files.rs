@@ -46,6 +46,11 @@ const IDLE: u64 = 60 * SECOND;
 struct Drive {
     stable: Vec<u8>,
     cache: BTreeMap<u64, Box<[u8]>>,
+    /// What a failed flush gave up: reads still show it, the medium never
+    /// gets it, and no later flush says so.
+    given_up: BTreeMap<u64, Box<[u8]>>,
+    /// Device calls that met a fault.
+    faults: u32,
 }
 
 #[derive(Default)]
@@ -56,6 +61,8 @@ struct Plan {
     fail: Cell<Option<(u32, bool)>>,
     /// A write the loss interrupts has landed.
     apply: Cell<bool>,
+    /// Which of the cached writes a failed flush gives up.
+    forget: Cell<u8>,
     gone: Cell<bool>,
     /// Set while the model looks at the pool: nothing is counted or injected.
     quiet: Cell<bool>,
@@ -76,6 +83,7 @@ impl Driver {
             return if plan.gone.get() { Err(DeviceError::Gone) } else { Ok(()) };
         }
         if plan.gone.get() {
+            self.drive.borrow_mut().faults += 1;
             plan.calls_after_loss.set(plan.calls_after_loss.get() + 1);
             return Err(DeviceError::Gone);
         }
@@ -83,6 +91,7 @@ impl Driver {
             Some(0) => {
                 plan.lose.set(None);
                 plan.gone.set(true);
+                self.drive.borrow_mut().faults += 1;
                 return Err(DeviceError::Gone);
             }
             Some(n) => plan.lose.set(Some(n - 1)),
@@ -91,6 +100,7 @@ impl Driver {
         match plan.fail.get() {
             Some((0, timeout)) => {
                 plan.fail.set(None);
+                self.drive.borrow_mut().faults += 1;
                 return Err(if timeout { DeviceError::Timeout } else { DeviceError::Medium(0) });
             }
             Some((n, t)) => plan.fail.set(Some((n - 1, t))),
@@ -102,6 +112,7 @@ impl Driver {
     fn put(&self, block: u64, data: &[u8]) {
         let mut drive = self.drive.borrow_mut();
         for (n, part) in data.chunks(BLOCK).enumerate() {
+            drive.given_up.remove(&(block + n as u64));
             drive.cache.insert(block + n as u64, part.into());
         }
     }
@@ -133,7 +144,7 @@ impl BlockDevice for Driver {
         let drive = self.drive.borrow();
         for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
             let at = block + n as u64;
-            match drive.cache.get(&at) {
+            match drive.cache.get(&at).or_else(|| drive.given_up.get(&at)) {
                 Some(held) => part.copy_from_slice(held),
                 None => part.copy_from_slice(&drive.stable[at as usize * BLOCK..][..BLOCK]),
             }
@@ -144,7 +155,9 @@ impl BlockDevice for Driver {
     fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), DeviceError> {
         self.range(block, data.len())?;
         assert!(!self.read_only, "a write to a read-only device");
-        let apply = self.plan.apply.get() && self.plan.lose.get() == Some(0) && !self.plan.gone.get();
+        // A write that fails, however, may have landed all the same.
+        let faulty = self.plan.lose.get() == Some(0) || matches!(self.plan.fail.get(), Some((0, _)));
+        let apply = self.plan.apply.get() && faulty && !self.plan.gone.get();
         if apply {
             self.put(block, data);
         }
@@ -154,7 +167,18 @@ impl BlockDevice for Driver {
     }
 
     fn flush(&mut self) -> Result<(), DeviceError> {
-        self.step()?;
+        if let Err(error) = self.step() {
+            // The drive answered that it failed, and may have given writes up.
+            if !matches!(error, DeviceError::Gone) {
+                let drive = &mut *self.drive.borrow_mut();
+                let mask = self.plan.forget.get();
+                for (n, (at, part)) in std::mem::take(&mut drive.cache).into_iter().enumerate() {
+                    let to = if mask >> (n % 8) & 1 == 1 { &mut drive.given_up } else { &mut drive.cache };
+                    to.insert(at, part);
+                }
+            }
+            return Err(error);
+        }
         let mut drive = self.drive.borrow_mut();
         let held = std::mem::take(&mut drive.cache);
         for (at, part) in held {
@@ -418,6 +442,8 @@ struct Parked {
     target: u64,
     /// The handle the create it is was given.
     handle: Option<u64>,
+    /// The opening of the pool it was applied to.
+    generation: u64,
 }
 
 /// A request as it was made.
@@ -460,13 +486,13 @@ struct Rig {
     next_ticket: u64,
     /// A request the driver's loss interrupted.
     interrupted: Option<Kept>,
-    /// A fault was ever injected: `FAILED` and reopening may happen.
-    faulted: bool,
+    /// The faults that have been answered for by a reopening.
+    seen: u32,
 }
 
 impl Rig {
     fn new(size: usize) -> Self {
-        let drive = Drive { stable: image(size).to_vec(), cache: BTreeMap::new() };
+        let drive = Drive { stable: image(size).to_vec(), cache: BTreeMap::new(), given_up: BTreeMap::new(), faults: 0 };
         let driver = Driver { drive: Rc::new(RefCell::new(drive)), plan: Rc::default(), read_only: false };
         let (fs, _) = open_pool(driver.clone(), None).unwrap();
         let durable = fs.info().sequence;
@@ -489,7 +515,7 @@ impl Rig {
             parked: BTreeMap::new(),
             next_ticket: 1,
             interrupted: None,
-            faulted: false,
+            seen: 0,
         }
     }
 
@@ -571,9 +597,20 @@ impl Rig {
         landed
     }
 
+    fn faults(&self) -> u32 {
+        self.driver.drive.borrow().faults
+    }
+
+    /// Whether what was asked since there were `before` faults met one, or
+    /// there is no pool to ask.
+    fn hit(&mut self, before: u32) -> bool {
+        self.faults() != before || self.service.detached() || self.service.fs().is_none()
+    }
+
     fn notice_reopen(&mut self, doubt: &[Change]) {
         if self.service.generation() != self.generation && !self.service.detached() {
-            assert!(self.faulted, "the pool failed by itself");
+            assert!(self.faults() > self.seen, "the pool failed by itself");
+            self.seen = self.faults();
             self.reopened(doubt);
         }
     }
@@ -636,6 +673,7 @@ impl Rig {
             return;
         }
         self.now += 1_000_000;
+        let faults = self.faults();
         // The request's own periodic work, done first, so that the model sees a
         // pool it reopens before it judges the answer. If it finds the driver
         // gone the request still goes in, as it would have.
@@ -664,18 +702,22 @@ impl Rig {
                 let out = self.judge(&call, None, target);
                 let client = self.clients[slot].as_mut().expect("a request with no session was parked");
                 client.waiting = Some(ticket);
-                self.parked.insert(ticket, Parked { target, handle: out });
+                let generation = self.service.generation();
+                self.parked.insert(ticket, Parked { target, handle: out, generation });
             }
-            Submitted::Done(reply) => self.done(&call, reply, was_detached),
+            Submitted::Done(reply) => {
+                let hit = self.hit(faults);
+                self.done(&call, reply, was_detached, hit);
+            }
         }
         self.orphans();
     }
 
     /// An answer given at once.
-    fn done(&mut self, call: &Call, reply: Reply, was_detached: bool) {
+    fn done(&mut self, call: &Call, reply: Reply, was_detached: bool, hit: bool) {
         let slot = call.slot;
         assert!(reply.out <= BUFFER);
-        assert!(self.faulted || !matches!(reply.status, status::FAILED), "{}: {}", call.label, reply.status);
+        assert!(hit || reply.status != status::FAILED, "{}: FAILED with nothing wrong", call.label);
         assert_ne!(reply.status, status::CORRUPT, "nothing was damaged");
         if reply.status != status::OK {
             assert_eq!(reply.out, 0);
@@ -702,18 +744,18 @@ impl Rig {
             self.interrupted = Some(Kept { request, call: call.clone(), badge: client.badge, doubt });
         }
         if reopening {
-            assert!(self.faulted, "the pool failed by itself");
+            assert!(hit, "the pool failed by itself");
             assert_eq!(reply.status, status::FAILED, "{}: the pool failed under it", call.label);
             self.notice_reopen(&doubt);
         } else {
-            self.settled(call, reply);
+            self.settled(call, reply, hit);
         }
     }
 
     /// An answer given at once, the pool not reopened under it.
-    fn settled(&mut self, call: &Call, reply: Reply) {
+    fn settled(&mut self, call: &Call, reply: Reply, hit: bool) {
         if reply.status != status::OK {
-            self.refused(call, reply.status);
+            self.refused(call, reply.status, hit);
             return;
         }
         let sequence = reply.words[2];
@@ -732,7 +774,7 @@ impl Rig {
 
     /// A refusal: nothing to apply. A plain read of what is there must not be
     /// refused when nothing was ever injected.
-    fn refused(&mut self, call: &Call, answered: u32) {
+    fn refused(&mut self, call: &Call, answered: u32, hit: bool) {
         let [a, b, c, d] = call.words;
         // Whether the service gave up the transaction with the refusal: a
         // commit it took, or a change that may have left it half done. Where
@@ -753,7 +795,13 @@ impl Rig {
             }
         }
         let Some(client) = &self.clients[call.slot] else { return };
-        if self.faulted || call.label & OP_MASK != op::READ || b != 0 || d > BUFFER as u64 {
+        // A handle of the head to what is there never says it is gone.
+        if answered == status::REMOVED && b == 0 && matches!(op, op::LOOKUP | op::CREATE | op::REMOVE | op::LIST..=op::TRUNCATE) {
+            if let Some(held) = client.handles.get(&a) {
+                assert!(held.at.is_some() || self.head.get(held.object).is_none(), "{op}: REMOVED on a handle to what is there");
+            }
+        }
+        if hit || op != op::READ || b != 0 || d > BUFFER as u64 {
             return;
         }
         let Some(held) = client.handles.get(&a) else { return };
@@ -1159,12 +1207,14 @@ impl Rig {
             return;
         }
         let clock = self.clock();
+        let faults = self.faults();
         let answered = self.service.flush(&clock);
-        self.answered(&answered);
+        let hit = self.hit(faults);
+        self.answered(&answered, hit);
         self.notice_reopen(&[]);
     }
 
-    fn answered(&mut self, answered: &[Flushed]) {
+    fn answered(&mut self, answered: &[Flushed], hit: bool) {
         for flushed in answered {
             let parked = self.parked.remove(&flushed.ticket).expect("answered twice, or never asked");
             let client = self.clients[flushed.slot].as_mut().expect("answered a session that is gone");
@@ -1177,7 +1227,8 @@ impl Rig {
                     assert_eq!(flushed.reply.words[0], handle, "the handle a create gave");
                 }
             } else {
-                assert!(self.faulted || flushed.reply.status == status::NO_SPACE, "flush: {}", flushed.reply.status);
+                let stale = parked.generation != self.service.generation();
+                assert!(hit || stale || flushed.reply.status == status::NO_SPACE, "flush: {}", flushed.reply.status);
                 if let Some(handle) = parked.handle {
                     client.handles.remove(&handle);
                 }
@@ -1200,10 +1251,17 @@ impl Rig {
         }
         driver.plan.lose.set(lose);
         self.driver = driver;
+        // A root this opening only read may be lost with the power: then the
+        // drive holds an older pool than the service had, and is refused.
+        let may_be_older = cut.is_some() && self.service.pool_sequence() > self.durable;
         match self.service.rewire(self.driver.clone(), flushed) {
             Ok(()) => {}
             Err(RewireError::Open(e)) => {
                 assert!(lose.is_some(), "the pool did not open on a new driver: {e:?}");
+                return;
+            }
+            Err(RewireError::NotThePool) if may_be_older => {
+                self.service.take_alarm();
                 return;
             }
             Err(e) => panic!("rewire: {e:?}"),
@@ -1214,7 +1272,7 @@ impl Rig {
         let landed = self.reopened(&doubt);
         // As the program does: the group first, then the interrupted request.
         let answered = self.service.resolve_parked();
-        self.answered(&answered);
+        self.answered(&answered, true);
         assert!(!self.service.take_alarm(), "a parked request was resolved against an older pool");
         if let Some(kept) = kept {
             self.resolve(kept, landed);
@@ -1259,11 +1317,12 @@ impl Rig {
             let _ = self.service.take_interrupted();
             return;
         }
-        self.done(&kept.call, reply, false);
+        self.done(&kept.call, reply, false, true);
     }
 
     fn power_cut(&mut self, mask: u8) {
         let mut drive = self.driver.drive.borrow_mut();
+        drive.given_up.clear();
         let cache = std::mem::take(&mut drive.cache);
         for (n, (at, part)) in cache.into_iter().enumerate() {
             if mask >> (n % 8) & 1 == 1 {
@@ -1273,13 +1332,17 @@ impl Rig {
     }
 
     /// A new instance of the service on the same drive.
-    fn restart(&mut self, cut: Option<u8>) {
+    fn restart(&mut self, cut: Option<u8>, flush: bool) {
         if let Some(mask) = cut {
             self.power_cut(mask);
         }
         self.driver = Driver { drive: self.driver.drive.clone(), plan: Rc::default(), read_only: false };
-        // As the program does before it opens the pool again.
-        self.driver.flush().unwrap();
+        // A later instance of the program flushes before it opens the pool; the
+        // first start of a machine that was reset does not, and the drive may
+        // have kept its cache.
+        if flush {
+            self.driver.flush().unwrap();
+        }
         let (fs, _) = open_pool(self.driver.clone(), None).unwrap_or_else(|e| panic!("the pool does not open again: {e}"));
         self.instance += 1;
         self.service = Service::new(fs, Config::F3).with_instance(self.instance).unwrap();
@@ -1289,6 +1352,15 @@ impl Rig {
         // have landed all the same.
         let doubt = self.interrupted.take().map_or_else(Vec::new, |k| k.doubt);
         self.reopened(&doubt);
+    }
+
+    /// A new session is told that everything is durable.
+    fn sync(&mut self) {
+        self.open(Rights::ALL.0, 0);
+        let slot = self.clients.iter().flatten().find(|c| c.waiting.is_none()).map(|c| c.slot);
+        if let Some(slot) = slot {
+            self.request(Call { slot, label: op::SYNC, words: [0; 4], input: Vec::new() }, false);
+        }
     }
 
     /// A volume with something in it: a file with a past, a folder, and the
@@ -1319,7 +1391,9 @@ impl Rig {
         }
         self.look(|fs| {
             if !fs.info().failed {
-                let _ = fs.checkpoint();
+                if fs.unsaved() {
+                    let _ = fs.checkpoint();
+                }
                 let report = fs.check().expect("the check runs");
                 assert!(report.ok(), "{:#?}", report.errors);
             }
@@ -1667,13 +1741,13 @@ fuzz_target!(|data: &[u8]| {
                 rig.tick();
             }
             229..=234 => {
-                rig.faulted = true;
                 rig.driver.plan.apply.set(input.byte() & 1 == 1);
                 rig.driver.plan.lose.set(Some(u32::from(input.byte() % 10)));
             }
             235..=240 => {
-                rig.faulted = true;
                 rig.driver.plan.fail.set(Some((u32::from(input.byte() % 10), input.byte() & 1 == 1)));
+                rig.driver.plan.apply.set(input.byte() & 1 == 1);
+                rig.driver.plan.forget.set(input.byte());
             }
             241..=248 => {
                 let how = input.byte();
@@ -1699,8 +1773,12 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             250..=252 => {
-                let cut = (input.byte() & 1 == 1).then(|| input.byte());
-                rig.restart(cut);
+                let how = input.byte();
+                let cut = (how & 1 == 1).then(|| input.byte());
+                rig.restart(cut, how & 2 == 0);
+                if how & 4 == 0 {
+                    rig.sync();
+                }
             }
             _ => rig.verify(),
         }
@@ -1714,7 +1792,9 @@ fuzz_target!(|data: &[u8]| {
     }
     rig.flush();
     assert!(rig.parked.is_empty(), "a request was never answered");
+    // What `SYNC` then says is durable survives the power.
+    rig.sync();
     rig.verify();
-    rig.restart(Some(0));
+    rig.restart(Some(0), true);
     rig.verify();
 });

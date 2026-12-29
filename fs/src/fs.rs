@@ -296,9 +296,9 @@ pub struct Fs<D: BlockDevice> {
     /// The checkpoint a durable commit is making, once it is the commit's own
     /// (after any space made for it): see [`Fs::commit_target`].
     target: Option<u64>,
-    /// A checkpoint began to write its root record and did not finish: see
-    /// [`Fs::root_in_doubt`].
-    root_in_doubt: bool,
+    /// The root in use was read at this opening, and none this instance wrote
+    /// has been flushed yet: see [`Fs::open`].
+    pub(crate) root_in_doubt: bool,
     stamp: Stamp,
     note: String,
     tick: u64,
@@ -441,6 +441,18 @@ impl<D: BlockDevice> Fs<D> {
     /// ([`OpenOptions::allow_rollback`]) erases the newer root records.
     /// Without that option an open for writing is refused when only an older
     /// root reads ([`Error::OlderRoot`]); a read-only open uses it.
+    ///
+    /// The root that was read may be in the drive's volatile cache and nowhere
+    /// else: its writer's flush may not have come, or may have failed, with a
+    /// later one succeeding all the same. No flush here can tell. So it is in
+    /// doubt until this instance has written a root of its own and had it
+    /// flushed: until then [`Fs::durable_pending`] holds, and the next
+    /// [`Fs::checkpoint`] writes one even when nothing changed. Nothing is
+    /// written for it before then. What the root *before* it names is not
+    /// written over either: of the waiting blocks only those freed at
+    /// `sequence - 3` or earlier are made free here, and the root before this
+    /// one names none of them; more are freed only after a checkpoint of this
+    /// instance's own is durable.
     pub fn open(mut dev: D, options: OpenOptions) -> Result<Self, Error> {
         let info = dev.info();
         if info.blocks == 0 {
@@ -562,7 +574,7 @@ impl<D: BlockDevice> Fs<D> {
                         rolled_back_from,
                         failed: false,
                         target: None,
-                        root_in_doubt: false,
+                        root_in_doubt: true,
                         stamp: Stamp::default(),
                         note: String::new(),
                         tick: 0,
@@ -710,12 +722,13 @@ impl<D: BlockDevice> Fs<D> {
         self.target
     }
 
-    /// Whether a checkpoint failed after it began to write its root record.
-    /// The record may then be in the device's volatile cache and nowhere else:
-    /// an opening would read it, and a power cut could still take it. A caller
-    /// that opens the pool again on the same device flushes it first.
-    pub const fn root_in_doubt(&self) -> bool {
-        self.root_in_doubt
+    /// Whether something the pool answers from is not known to be on the
+    /// medium: changes in no checkpoint ([`Fs::unsaved`]), or a root that was
+    /// read at the opening ([`Fs::open`]). A caller must not say that anything
+    /// is durable while this holds; [`Fs::checkpoint`] ends it, or fails. A
+    /// read-only pool that was opened stays so.
+    pub fn durable_pending(&self) -> bool {
+        self.unsaved() || self.root_in_doubt
     }
 
     /// Whether `handle`'s object is one this pool has given a number. A handle
@@ -1436,14 +1449,24 @@ impl<D: BlockDevice> Fs<D> {
     /// Makes everything committed durable (format note, section 7), and
     /// leaves a commit if the volume changed. Answers the sequence number of
     /// the last durable checkpoint: a new one, or the old one if there was
-    /// nothing to write.
+    /// nothing to write. The first after an opening always writes a new root
+    /// ([`Fs::open`]).
     ///
     /// If the device fails, the pool is failed: nothing more is done until
     /// it is opened again, which finds the last durable root.
     pub fn checkpoint(&mut self) -> Result<u64, Error> {
         self.writable()?;
         if !self.vol_dirty && !self.pool_dirty {
-            return Ok(self.seq);
+            if !self.root_in_doubt {
+                return Ok(self.seq);
+            }
+            // A root of this instance's own, of the same trees. Without room
+            // for the pool tree's nodes nothing is written, and the pool is
+            // not failed for it.
+            if !self.st.space.slots(NODE_BLOCKS, POOL_RUNS) {
+                return Err(Error::NoSpace);
+            }
+            self.pool_dirty = true;
         }
         self.mutate(Self::checkpoint_now)
     }
@@ -1542,7 +1565,6 @@ impl<D: BlockDevice> Fs<D> {
         // recovery takes the newest that is valid, so either, or both, may
         // have landed. Nothing is queued: the flush above emptied it.
         debug_assert!(self.st.queue_is_empty(), "writes queued behind the root records");
-        self.root_in_doubt = true;
         let slots = [self.st.geo.slot(0, k % SLOTS), self.st.geo.slot(1, k % SLOTS)];
         self.st.dev.write_many(&[(slots[0], &record[..]), (slots[1], &record[..])], fua).map_err(Error::Device)?;
         self.st.written.root_bytes += 2 * BLOCK as u64;
