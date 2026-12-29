@@ -363,7 +363,7 @@ impl fmt::Display for Refused {
                 largest::CONTENT => "the answer is larger than the limit",
                 largest::HANDSHAKE => "the server sent too much before the handshake was done",
                 largest::RECORD => "the server sent a record that is too large",
-                largest::CHAIN => "the server sent too many certificates",
+                largest::CHAIN => "the server sent more than 10 certificates",
                 _ => "the server sent a handshake message that is too large",
             }),
             Code::Timeout => f.write_str(match self.a {

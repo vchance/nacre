@@ -2563,7 +2563,7 @@ def tls_machine(variant):
         "crash": "`tls` faults in the middle of an answer fetched over a file: the shell says the helper ended and nothing was saved, the file stays as it was (checked on the host), `crashed` is not listed, the next fetch works",
     }
     return dict(machine, name=names[variant], command=command, runner=run_tls_history if variant == "history" else run_tls, kernel="fulltls",
-                tls=variant, note=notes[variant])
+                tls=variant, note=notes[variant], **({"timeout": 600} if variant == "history" else {}))
 
 
 def history_commits(disk):
@@ -2746,13 +2746,17 @@ def run_tls(machine, name, log, timeout):
             # A hostile chain: the leaf and 10 500 entries of one byte in one message of 63 000 bytes. The provider's decrypter refuses it at the
             # eleventh certificate, before rustls allocates for the list (without it, over 1 MiB of heap, which is the budget's end).
             many = serve("many", body=2000)
+            # And one in the clear, as the first handshake message: a `Certificate` of 13 000 empty entries instead of a ServerHello (S1 of the
+            # second review of T3): the driver refuses it on the raw record, before rustls allocates for it.
+            clear = serve("good", "clear-certificate")
             pause = lambda seconds: ([], ("wait", lambda: time.sleep(seconds) or True))
             script = start + wait_address + [
                 ([], f"fetch {ok}/big big\r"), (["fetched 1500001 bytes", "> "], f"fetch {stall}/x big\r"),
                 (["the server was silent too long", "> "], f"fetch {nohello}/x big\r"),
                 (["the handshake took too long", "> "], f"fetch {endless}/x big\r"),
                 (["it is larger than 16 MiB", "> "], f"fetch {many}/x big\r"),
-                (["the server sent too many certificates", "> "], f"fetch {midway}/x big\r"),
+                (["the server sent more than 10 certificates", "> "], f"fetch {clear}/x big\r"),
+                (["the server broke the protocol", "> "], f"fetch {midway}/x big\r"),
                 # Ctrl-C when the server says that the client is there (in the handshake, which it never answers), and when it says that the first
                 # byte of a body is out (in the body, which then trickles).
                 ([], ("wait", midway_server.seen("accepted"))), ([], "\x03"), (["interrupted", "> "], f"fetch {inbody}/x big\r"),

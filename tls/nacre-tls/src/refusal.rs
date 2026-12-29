@@ -81,7 +81,7 @@ pub enum Size {
     Record,
     /// A handshake message larger than 65 535 bytes (rustls' limit).
     Message,
-    /// More certificates in the chain than the limit (`nacre_tls_provider::aead::chain`).
+    /// More than ten certificates in the chain, the end certificate included (`nacre_tls_provider::aead::chain`).
     Chain,
 }
 
@@ -152,7 +152,7 @@ impl fmt::Display for Refusal {
             Refusal::TooLarge(Size::Handshake) => f.write_str("the server sent too much before the handshake was done"),
             Refusal::TooLarge(Size::Record) => f.write_str("the server sent a record that is too large"),
             Refusal::TooLarge(Size::Message) => f.write_str("the server sent a handshake message that is too large"),
-            Refusal::TooLarge(Size::Chain) => f.write_str("the server sent too many certificates"),
+            Refusal::TooLarge(Size::Chain) => f.write_str("the server sent more than 10 certificates"),
             Refusal::Usage(s) => write!(f, "{s}"),
             Refusal::Stopped => f.write_str("stopped"),
         }

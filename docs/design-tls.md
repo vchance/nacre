@@ -696,7 +696,7 @@ and the boots. Where it differs from the text above:
 - **Review of T3, M1: `date set` and the file history.** The file service read a clock whose source is `SET` as confirmed, which was written for a
   time service that does not exist; with `date set` one wrong year typed would thin the history by age (the reviewer's host test: a year 40 ahead,
   101 commits to 33 in ten passes, one after thirty) and the date put back did not restore it. Fixed in the program: `nacre_files::service::Clock::from_wall`
-  makes every reading unconfirmed and there is no way to confirm; the rule for a full disk and the explicit `RETAIN` stay. **What reaches whom (found
+  makes every reading unconfirmed and there is no way to confirm; with the default policy (aged tiers) `RETAIN` and the periodic pass both refuse on an unconfirmed clock (`apply_retention`, `fs/src/history.rs:405-412`), so nothing is dropped by age or by `RETAIN`; there is no separate rule for a full disk (it answers `NoSpace`, it drops nothing); only the explicit drop of a named commit stays. **What reaches whom (found
   while testing the fix):** the file service that serves the disk (`ROLE_DISK_SERVICE`, `ROLE_DISK_RANGE`, the supervised starts) is given **no clock** at all (root gives
   `wiring::CLOCK` only to the RAM service of its own test, `files()` at `root.rs:1400`, READ); there `time::now` fails, the stamps of commits are `None` and the
   pass is refused as it was. So on a disk today age thins nothing, with or without this fix, and the reviewer's case is real for the engine, for the test
@@ -738,15 +738,25 @@ and the boots. Where it differs from the text above:
   every verification algorithm, RSA up to 8192 bits included: the largest of all the code the program has) on x86-64, 71.7 KB on AArch64. That is 55% of the stack at most, and
   the boot checks that no line of any boot says more than 75%. Heap mapped: 192 KiB (48 pages) for a fetch, **448 KiB (112 pages) for the 60 529-byte
   certificate message**, 64 KiB for the known answers. The budget: 512 pages = image 306 + stack 32 + heap 112 at most + pools 16 and 5 = 471, **41 pages (8%) to spare** in
-  the worst chain measured; the 100 pages of spare said in T2 was for the plain fetch. It stays 512: a larger chain than the limits take is refused (`TooLarge`)
-  and not one of the measured cases came near the end of the budget. **That sentence was wrong for one case, found in review (S1):** rustls has no limit
-  on the number of certificates, and its message limit of 65 535 bytes holds about 10 500 certificates of one byte; it allocates for each before anything is checked
-  (1 255 KiB of heap on the host: the budget's end with the image). Now a filter in the provider's decrypter (`nacre-tls-provider/src/aead/chain.rs`, no change to
-  rustls) follows the handshake messages across records, counts the entries of a `Certificate` and refuses the message at the eleventh (`MOST` = 10: the leaf, six
-  intermediates, a root and some room): `TooLarge`, "the server sent too many certificates", before rustls has the whole message. The hostile boot has such a chain (the leaf
-  and 10 500 entries of one byte; kind `many`): refused, nothing saved, the file as it was, the next fetch works. Host tests: counts of 0 to 10 500 certificates cut into records
-  of random sizes, one byte long ones among them, a stream of several messages, and noise. What was not run: a chain at the very limit of every dimension together, a real
-  server's chain (one with more than 10 certificates would be refused), the program running out of its budget (the design says that the shell sees the domain end).
+  the worst chain measured; the 100 pages of spare said in T2 was for the plain fetch. It stays 512, and the statement that holds (after S1, found in two reviews) is this: **rustls allocates for each entry of a message
+  (a certificate, a name, an extension) before anything is checked, and its own limit of 65 535 bytes per message lets a hostile server make 1.2 to 1.3 MiB of heap of one; so
+  nothing reaches rustls that is larger than a sound server sends, by kind, and the heap of a connection stays at 106 to 113 KiB above its start in every hostile case measured
+  (memory.rs), and at 448 KiB (112 pages) for the fattest chain that is taken.** The limits, and why a sound server stays below each:
+  - *Before the first key* (`nacre-tls`, `driver.rs`, on the raw first record): a handshake record must start with a `ServerHello` (type 2; a `HelloRetryRequest` is one) of at most
+    **2 048 bytes** with its header. A sound one is 90 to 130 bytes (random, the session id sent back, a key share of 32 or 65 bytes, the version); a retry request adds a cookie, a few hundred bytes
+    at most. In TLS 1.3 every other handshake message is encrypted, so anything else in the clear is a hostile server (peaks without this: `Certificate` of empty entries 1 255 KiB,
+    `CertificateRequest` of one-byte names 1 271 KiB, anyone on the path can send them) or TLS 1.2 (refused anyway). Refusal: "protocol: a handshake message in the clear that is not a ServerHello", or `TooLarge(Message)`.
+  - *After it* (`aead/chain.rs`, in the decrypter, on the plaintext, whatever the record cuts): the size of the body by kind: `CertificateRequest` **8 KiB** (none, or a few authorities of
+    about 100 bytes; one of 40 names of 100 bytes, 4.3 KiB, works: a test), `EncryptedExtensions` **4 KiB** (under 100 bytes in practice: ALPN, groups, server name), `CertificateVerify` **2 KiB**
+    (a signature of 64 bytes to 1 KiB for RSA-8192), `Finished` **64** (32 or 48), `NewSessionTicket` **8 KiB** (200 to 1 000, a stateless one up to 2 000), `KeyUpdate` **16** (1),
+    any other kind **256** (rustls refuses them). `Certificate` keeps rustls' 65 535, since the fat chains (60 529 bytes) are a measured case, with **at most ten certificates in all, the leaf
+    included** (the leaf, up to six intermediates, a root some send, one more), and **in each entry at most 8 extensions and 16 KiB of extensions** (a sound entry has none, or an OCSP staple of 1 to 5 KiB and a few
+    SCTs; one of 13 000 extensions inside 64 KiB is an allocation each). A message over its limit is refused at its fourth byte, before rustls has it: `TooLarge(Message)`; a chain over the number, `TooLarge(Chain)`. The limits
+    are a risk that a server with something larger is refused: they were set at four times or more what is seen, and are constants in one file.
+  The hostile boot has such a chain (the leaf and 10 500 entries of one byte; kind `many`) and a server that answers in the clear with a `Certificate` (`clear-certificate`): refused, nothing saved, the file as it was, the next fetch works. Host tests (`memory.rs`
+  with an upper limit of 192 KiB above the start and a mutant for each limit in `scripts/mutate-tls.py`; `provider.rs` with counts of 0 to 10 500 certificates and sizes of every kind at, over and under the limit, cut into records of random
+  sizes, one byte long ones among them, and noise). What was not run: a chain at the very limit of every dimension together, a real
+  server's chain (one with more than 10 certificates, the leaf included, would be refused), the program running out of its budget (the design says that the shell sees the domain end).
 - **Fuzz:** `tls_wire` (`fuzz/fuzz_targets/tls_wire.rs`): `Message::unpack` and `pack` agree on anything, `Refused` always says something plain, `JobRead::read` and
   `Job::write` agree; in the nightly list. 34 million runs in 60 s, nothing found by the fuzzer; a million made-up cases of the same checks run in `tlswire/tests/smoke.rs` on
   every host test run, and **that found one fault in T2's code**: a job whose name was not UTF-8 passed `JobRead::read` (the check of the characters ran on `name()`, which is
