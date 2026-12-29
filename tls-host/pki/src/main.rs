@@ -4,7 +4,9 @@
 //!   nacre-tls-test-pki issue KEY OUT KIND [IP]  writes OUT/chain.bin and OUT/key.der for the test server (`--chain`, `--key`)
 //!
 //! KEY is `test-root-key.der`. KIND: `good` (valid on the boots' clock), `expired`, `notyet`, `name` (a good certificate for another
-//! address), `stranger` (good, signed by an authority the image does not trust). The certificates are for the IP address
+//! address), `stranger` (good, signed by an authority the image does not trust), `deep` (good: a P-384 leaf under three P-384
+//! intermediates under the root, the chain sent whole) and `fat` (good: a leaf with 2 400 names in it, a certificate message of about
+//! 60 000 bytes, the most the design takes). The last two are for the measuring of the stack and the heap (design 4). The certificates are for the IP address
 //! the guest connects to (10.0.2.2 by default: QEMU's user network names the host so), because the boots need no name service.
 //! The clock of the boots is `CLOCK`: 2027-03-01 12:00 UTC.
 //!
@@ -66,8 +68,52 @@ fn main() {
                 "notyet" => (ip, (2028, 1, 1), (2038, 1, 1), root_key),
                 "name" => ("10.0.2.77".parse().unwrap(), (2027, 1, 1), (2037, 1, 1), root_key),
                 "stranger" => (ip, (2027, 1, 1), (2037, 1, 1), KeyPair::generate().unwrap()),
+                "deep" | "fat" => (ip, (2027, 1, 1), (2037, 1, 1), root_key),
                 other => panic!("no kind {other}"),
             };
+            if kind == "deep" || kind == "fat" {
+                let mut chain = Vec::new();
+                let mut add = |der: &[u8]| {
+                    chain.extend_from_slice(&(der.len() as u32).to_be_bytes());
+                    chain.extend_from_slice(der);
+                };
+                let root_p = root_params(ROOT_NAME);
+                let root_issuer = Issuer::from_params(&root_p, &root_key);
+                let leaf_key;
+                if kind == "fat" {
+                    leaf_key = KeyPair::generate().unwrap();
+                    let mut p = leaf_params(ip, from, to);
+                    for n in 0..2400 {
+                        p.subject_alt_names.push(SanType::DnsName(format!("host-{n:05}.test.example").try_into().unwrap()));
+                    }
+                    add(p.signed_by(&leaf_key, &root_issuer).unwrap().der());
+                } else {
+                    // The intermediates, from the one under the root down; the chain goes out leaf first.
+                    let mut above = Vec::new();
+                    let mut keys = Vec::new();
+                    let mut issuer_params = root_params(ROOT_NAME);
+                    let mut issuer_key = root_key;
+                    for level in 1..=3 {
+                        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+                        let mut p = root_params(&format!("Nacre TLS test intermediate {level}"));
+                        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                        let cert = p.clone().signed_by(&key, &Issuer::from_params(&issuer_params, &issuer_key)).unwrap();
+                        above.push(cert.der().to_vec());
+                        keys.push((p.clone(), key.serialize_der()));
+                        issuer_params = p;
+                        issuer_key = key;
+                    }
+                    leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+                    let leaf = leaf_params(ip, from, to).signed_by(&leaf_key, &Issuer::from_params(&issuer_params, &issuer_key)).unwrap();
+                    add(leaf.der());
+                    for der in above.iter().rev() {
+                        add(der);
+                    }
+                }
+                std::fs::write(format!("{out}/chain.bin"), chain).unwrap();
+                std::fs::write(format!("{out}/key.der"), leaf_key.serialize_der()).unwrap();
+                return;
+            }
             let leaf_key = KeyPair::generate().unwrap();
             // The stranger is an authority of another name: a chain the image has no issuer for, not a wrong signature.
             let params = root_params(if kind == "stranger" { "Some other authority" } else { ROOT_NAME });

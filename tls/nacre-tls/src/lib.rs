@@ -58,7 +58,7 @@ mod driver;
 pub mod limits;
 mod refusal;
 
-pub use clock::{Clock, ROOTS_PUBLISHED};
+pub use clock::{Clock, ROOTS_PUBLISHED, stale_roots};
 pub use limits::Limits;
 pub use config::Config;
 pub use driver::{Io, IoError, Outcome, get};

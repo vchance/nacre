@@ -342,8 +342,7 @@ fails closed. Said here so that nobody believes the date check is stronger than 
 **SNTP: not now.** It is a second protocol, a second parser of hostile input, and a time source that is itself
 unauthenticated (anybody on the way can answer, which is the problem TLS is there to solve). Where it would help: a
 Pi that has no clock at all. The cheaper way is a **`date` command** that shows the clock, its source and how often it
-was set, and a `date set <time>` that sets it (the shell does not hold the right to set it today; the root task
-does, and could give it). T3. If the owner wants SNTP later it is a separate small design with its own trust
+was set, and a `date set <time>` that sets it (the shell did not hold the right to set it in T2; the root task did, and gave it in T3: see "T3 as built"). If the owner wants SNTP later it is a separate small design with its own trust
 statement (several servers, a limit on the step, only before the first `https` of a boot). I do not recommend it
 until the Pi 4 is a target for `full`.
 
@@ -410,7 +409,8 @@ answers each); tickets (ignored); a certificate for the wrong name (refused); an
 | `x86-full-shell-tls-noseed` | the default `qemu64` | `https` is refused with "no good random source"; `http` works |
 | `x86-full-shell-tls-noclock` | `-rtc base=` before `ROOTS_DATE` | `https` refused with `ClockTooEarly` |
 | `x86-full-tls-crash` | a test kernel | `tls` is ended (the seed's mechanism): the shell says so, the file is removed, the next fetch works |
-| `x86-full-shell-tls-hostile` | seeded | A server that stalls; one that sends a 100 MB body; Ctrl-C in the middle of a handshake |
+| `x86-full-shell-tls-hostile` | seeded | A server that is silent after the handshake, one that never answers the ClientHello, one that sends a 100 MB body, Ctrl-C in a handshake and in a body, a chain of four P-384 certificates and a 60 529-byte certificate message (T3, as built) |
+| `x86-full-shell-tls-speed` | seeded | 4 MiB over `http://`, AES-128-GCM and ChaCha20-Poly1305, timed; the record layer's own speed; the stack and heap lines (T3). Takes no part in the gate: it prints numbers, it fails only on a wrong byte |
 
 The daily boots (the long matrix) get the first two and the crash boot. The PR gate runs the host tests and the one
 boot a change touches (`feedback_long_ci_daily_only`).
@@ -597,8 +597,8 @@ image), `scripts/{check-tls,make-vectors,mutate-tls}.py`. Where it differs from 
   the reason; the result is in the T1 report).
 - **Not done:** a test of the timing of the secret-dependent operations (no timing harness was built; CUT.md says which
   are not constant time), and a look at the disassembly of the AES, ChaCha20, X25519, P-256 and RSA code for
-  secret-dependent branches and table reads (build-check scans for vector instructions and nothing else). Both are
-  in T3 if wanted.
+  secret-dependent branches and table reads (build-check scans for vector instructions and nothing else). Both
+  were done in T3, as far as they go (see "T3 as built").
 - The resumption mutant survives because a `no_std` rustls has no session store; the client does not resume and a
   test says so.
 
@@ -676,8 +676,62 @@ and the boots. Where it differs from the text above:
 - **The test server** has three modes more (`redirect`, `empty`, `nostatus`; the boot `x86-full-shell-tls` serves each); the boots are in `scripts/test-matrix.py`
   (`tls_machine`, `run_tls`): `x86-full-shell-tls`, `-noseed`, `-noclock`, `x86-full-tls-crash` (the test image faults when the request
   is for `/crash.test`, after the first of the answer), and the two known-answer boots.
-- **Not done:** the `tls_wire` fuzz target (the shell's checks are covered by the host tests of `nacre-tlswire` and by the boots); the
-  `-hostile` boot of section 9 (T3).
+- **Done in T3:** the `tls_wire` fuzz target and the `-hostile` boot (below).
+
+### T3 as built (2026-12-28)
+
+- **`date` and `date set`** (`console/src/date.rs` parses, `user/src/bin/shell/date.rs` runs). `date` prints the clock as `YYYY-MM-DD HH:MM:SS UTC`, where
+  it came from (firmware, the CMOS clock, the PL031, or set by hand) and how often the system set it; for a clock that was not set by hand it says that the
+  firmware's clock is often the local time, not UTC (the case on Windows machines). `date set 2027-03-01 12:00:00` (or `2027-03-01T12:00`, seconds and a
+  final `Z` optional, always UTC) sets it.
+  **Who may.** Only the shell, at its own console: the root task gives it its copy of the clock with `READ | WRITE` (it had `READ`), the kernel's own
+  `WRITE` right on the clock being the authority (`TIME_SET`: no ABI change). `tls` still gets a copy with `READ` only, and nothing that the shell lends
+  carries `WRITE`; no program the shell runs, no file, no network answer reaches `date set`. The command exists only in a kernel that has `tls` (the
+  one with the network): there is no clock grant in the others. A departure from the plan: the `shell` kernels with no network
+  (including the AArch64 `shell` kernel) have no `date` at all; the design asked for it for `https` only.
+  **The floor.** Nothing earlier than 2024-01-01 00:00:00 UTC (`abi::time::EARLIEST`, the lowest the kernel takes and the lowest `ROOTS_PUBLISHED` can be: the floor of section 7) is taken: the shell says so in words
+  before it asks, and the kernel refuses it too (`INVALID`). The upper limit is the year 2261 (2^63 nanoseconds). There is no other check: a date in
+  the future is taken, and then certificates that are not yet valid are accepted as valid; `date set` says so ("certificate dates are checked against this
+  time"). A time between 2024-01-01 and `ROOTS_PUBLISHED` is taken by `date set` and then makes `https` refuse with `ClockTooEarly` (the rule of section 7, item 2, is `tls`'s; the boot sets 2025-06-01 to see it): `date set` does not duplicate it, so that a clock can still be set to what it really is.
+- **The roots-age line.** When the clock is more than 365 days after `ROOTS_PUBLISHED`, `tls` sends the shell a `Stale` note (wire label `NOTE`, one number: the publish date;
+  the program has no console of its own) before the handshake, and the shell prints, once per boot, `fetch: note: the list of authorities in this image is from
+  2026-11-10 (more than a year before the clock)`. No fetch is refused for its age. A second note in one fetch is a protocol fault.
+- **The hostile boot** `x86-full-shell-tls-hostile` (seeded `-cpu max`, the clock of the `tls` boot): a server silent after the handshake ("the server was
+  silent too long", 20 s), one that never answers the ClientHello ("the handshake took too long"), one that sends an endless body ("it is larger than 16 MiB":
+  stopped at the limit, the 100 MB are not read), Ctrl-C in the middle of a handshake and in the middle of a slow body ("interrupted"), each fetched over a
+  file that is there: the file is as it was (compared on the host with `nacre-fs`), no `.incoming-` file is left; then a chain of four P-384 certificates and a
+  certificate message of 60 529 bytes (the most the limits take; the PKI makes them as kinds `deep` and `fat`), and a plain fetch still work. The `tls` boot also has `date`, a refused
+  `date set`, a set clock, and a check that the roots-age line is printed once.
+- **Speed under QEMU** (`x86-full-shell-tls-speed`, TCG, `-cpu max`, on an Apple-silicon host, so the whole machine is emulated): the same 4 MiB file in one
+  fetch, timed by the host's watch from the command to `fetched`: `http://` 8.3 s (496 KiB/s), `https` with AES-128-GCM 6.8 s (600 KiB/s), with ChaCha20-Poly1305
+  6.7 s (609 KiB/s); the program's own watch says 6.0 s. The `https` fetches are not slower than `http` because the cost is the emulated network path
+  (the NIC, the stack, the copy to the shell), not the crypto. The record layer alone (the test image runs it after each `run tls`, 4 MiB in records of 16 000 bytes, no
+  network): AES-128-GCM 105 ms (38 MiB/s), AES-256-GCM 123 ms (33 MiB/s), ChaCha20-Poly1305 53 ms (75 MiB/s): the crypto is 2% of a fetch. One run each; the
+  ratios between the three were the same in two runs, the absolute figures vary with the host's load.
+  **The AES-NI patch: do not write it.** It would speed 38 MiB/s up to the host's speed on a real machine, in a fetch that spends 2% in AES even when emulated; on
+  hardware a fetch over a network is limited by the network. The patch (a vendored `cpufeatures`, 3.4 (b)) costs a second fork of a crate and the proof that no
+  vector register is used outside it (the build-check scans for exactly that now). Not measured: real hardware (the laptop was not used), KVM.
+- **Stack and budget.** `STACK_PAGES` stays 32 (128 KiB). Measured with the program's own line at the end of each fetch and known-answer run: 11.6 to 36.8 KB for
+  fetches (the largest: the chain of four P-384 certificates and the 60 529-byte message, 36.8 KB; a plain fetch 33.4 KB), 69.6 KB for the known answers (which run
+  every verification algorithm, RSA up to 8192 bits included: the largest of all the code the program has) on x86-64, 71.7 KB on AArch64. That is 55% of the stack at most, and
+  the boot checks that no line of any boot says more than 75%. Heap mapped: 192 KiB (48 pages) for a fetch, **448 KiB (112 pages) for the 60 529-byte
+  certificate message**, 64 KiB for the known answers. The budget: 512 pages = image 306 + stack 32 + heap 112 at most + pools 16 and 5 = 471, **41 pages (8%) to spare** in
+  the worst chain measured; the 100 pages of spare said in T2 was for the plain fetch. It stays 512: a larger chain than the limits take is refused (`TooLarge`)
+  and not one of the measured cases came near the end of the budget. What was not run: a chain at the very limit of every dimension together, a real
+  server's chain, the program running out of its budget (the design says that the shell sees the domain end).
+- **Fuzz:** `tls_wire` (`fuzz/fuzz_targets/tls_wire.rs`): `Message::unpack` and `pack` agree on anything, `Refused` always says something plain, `JobRead::read` and
+  `Job::write` agree; in the nightly list. 34 million runs in 60 s, nothing found by the fuzzer; a million made-up cases of the same checks run in `tlswire/tests/smoke.rs` on
+  every host test run, and **that found one fault in T2's code**: a job whose name was not UTF-8 passed `JobRead::read` (the check of the characters ran on `name()`, which is
+  empty for such a name) and read as an empty name. It could not be reached (the shell checks the name first, and the pool page is the shell's), and `tls` would have failed to
+  connect to ``; now refused in `read`, with a test.
+- **Constant time, as far as it shows.** `tls-host/tests/tests/timing.rs`: X25519 and P-256 key exchange with private keys of repeated `0x01` and `0x7e` bytes, 40 interleaved
+  batches of 20, the fastest of each compared: ratio 1.000 and 0.999 on the Mac host (the test fails outside 0.8 to 1.25). It shows that there is no gross dependence (a
+  square-and-multiply on the bits would show as 2x); it does not show constant time (a few percent are under the noise of a shared machine, a leak of a cycle a
+  bit is far under it, and it measures the host's build, not the guest's). `scripts/ct-scan.py` counts, per crypto crate in the x86-64 program, the conditional jumps, the divisions and the indexed
+  loads: no division in any (the x86 `div` has operand-dependent time), `curve25519_dalek` 143 conditional jumps in 10 functions and
+  `p256` 116 in 25, `aes` 402 indexed loads (software AES in the fixsliced form: those are on the stack's arrays and not on a table of the key, which a count cannot say). It cannot tell whether a jump is on a
+  secret: they are mostly on lengths and loop counters, and the largest counts are in RSA verification (public values) and `crypto-bigint`'s variable-time
+  public-key paths. No baseline: it is for looking at after a change, not a pass or fail. Neither is a proof; section 3.4's reasons for the choice stand.
 
 **Total**: about 2 100 lines of code and 2 150 of tests and scripts of our own over T0 to T3, plus the vendored tree.
 

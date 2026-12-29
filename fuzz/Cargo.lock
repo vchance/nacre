@@ -567,6 +567,7 @@ dependencies = [
  "nacre-ring",
  "nacre-tls",
  "nacre-tls-provider",
+ "nacre-tlswire",
  "nacre-usb",
  "nacre-usbnic",
  "nacre-usbstor",
@@ -627,6 +628,10 @@ dependencies = [
  "signature",
  "x25519-dalek",
 ]
+
+[[package]]
+name = "nacre-tlswire"
+version = "0.1.0"
 
 [[package]]
 name = "nacre-usb"

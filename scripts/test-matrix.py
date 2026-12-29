@@ -2511,12 +2511,13 @@ def build_tls_host():
 class TlsServer:
     """A test server of the host (docs/design-tls.md 9) for one scenario: `kind` of certificate, `mode` of answer. `port` is its port."""
 
-    def __init__(self, folder, kind, mode="normal", body=1000, accept=1):
+    def __init__(self, folder, kind, mode="normal", body=1000, accept=1, suite=None):
         os.makedirs(folder, exist_ok=True)
         subprocess.run([TLS_PKI, "issue", TLS_ROOT_KEY, folder, kind], check=True)
         self.process = subprocess.Popen(
             [TLS_SERVER, "--chain", os.path.join(folder, "chain.bin"), "--key", os.path.join(folder, "key.der"), "--mode", mode,
-             "--body", str(body), "--accept", str(accept)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+             "--body", str(body), "--accept", str(accept)] + (["--suite", suite] if suite else []),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         said = self.process.stdout.readline().split()
         if said[:1] != ["port"]:
             raise SystemExit(f"the test server of {kind}/{mode} said {said!r}")
@@ -2537,13 +2538,17 @@ def tls_machine(variant):
         del command[at:at + 2]
     command += ["-rtc", f"base={TLS_TOO_EARLY if variant == 'noclock' else TLS_CLOCK}"]
     names = {"tls": "x86-full-shell-tls", "noseed": "x86-full-shell-tls-noseed", "noclock": "x86-full-shell-tls-noclock",
-             "crash": "x86-full-tls-crash"}
+             "crash": "x86-full-tls-crash", "hostile": "x86-full-shell-tls-hostile", "speed": "x86-full-shell-tls-speed"}
     notes = {
         "tls": "`fetch https://` against a TLS server on the host: files of several sizes arrive whole; an expired, a not yet valid, "
                "a wrong-name and an unknown-authority certificate, a cut answer, a redirect, no status line, an empty answer are refused, "
                "each leaving the file as it was; `run tls` checks the known answers",
         "noseed": "no CPU model: no seed, so the network service does not start (and with it no `https`); `run tls` still checks the known answers",
         "noclock": "a clock before the list of authorities: `https` is refused and says to set it",
+        "hostile": "a server that is silent after the handshake, one that never answers the ClientHello, one that sends an endless body, and Ctrl-C in the middle of a handshake and of a body: "
+                   "each is refused or stopped in the time the design says, leaves the file as it was, and the next fetch works",
+        "speed": "how fast `https` is under QEMU's emulation (no KVM on the host that is not x86): 4 MiB over AES-128-GCM, over ChaCha20-Poly1305 and over `http://`, "
+                 "with the stack and the heap `tls` used (docs/design-tls.md 3.4 and 4); it fails only if a byte is wrong",
         "crash": "`tls` faults in the middle of an answer fetched over a file: the shell says the helper ended and nothing was saved, the file stays as it was (checked on the host), `crashed` is not listed, the next fetch works",
     }
     return dict(machine, name=names[variant], command=command, runner=run_tls, kernel="fulltls", tls=variant, note=notes[variant])
@@ -2559,11 +2564,11 @@ def run_tls(machine, name, log, timeout):
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
     known = "tls: known answers: "
-    servers, problems = [], []
+    servers, webs, problems = [], [], []
     folder = os.path.join(OUT, name + "-pki")
 
-    def serve(kind, mode="normal", body=1000, accept=1):
-        servers.append(TlsServer(os.path.join(folder, f"{len(servers)}-{kind}-{mode}"), kind, mode, body, accept))
+    def serve(kind, mode="normal", body=1000, accept=1, suite=None):
+        servers.append(TlsServer(os.path.join(folder, f"{len(servers)}-{kind}-{mode}"), kind, mode, body, accept, suite))
         return f"https://10.0.2.2:{servers[-1].port}"
 
     def files_ready():
@@ -2604,7 +2609,61 @@ def run_tls(machine, name, log, timeout):
                 ([], f"fetch {slow}/x big\r"), (["\n"], None), ([], ("wait", lambda: time.sleep(4) or True)), ([], "\x03"),
                 (["interrupted", "> "], "files\r"), (["  big  1500001 bytes", "> "], f"fetch {small2}/small small\r"), (["fetched 1000 bytes", "> "], None),
             ]
+            # `date` and `date set` (design 7): the floor is the system's (2024-01-01), a time before the list of authorities is taken and then
+            # refused by `https`, and a list that is more than a year old is said once.
+            early, late1, late2 = serve("good", "normal", 1000), serve("good", "normal", 1000), serve("good", "normal", 1000)
+            script += [
+                ([], "date\r"), (["2027-03-01 12:", " UTC", "set 0 time(s) since the system started", "> "], "date set 2023-12-31 23:59:59\r"),
+                (["the system does not take a time before 2024-01-01 00:00:00 UTC", "> "], "date set 2027-02-30 12:00:00\r"),
+                (["not a time; date set 2027-03-01 12:00:00", "> "], "date set 2027-03-01\r"),
+                (["argument missing", "> "], "date set 2025-06-01 12:00:00\r"),
+                (["it is now 2025-06-01 12:00:00 UTC", "> "], f"fetch {early}/x small\r"),
+                (["the clock is earlier than this system's list of authorities", "> "], "date set 2027-12-15T12:00:00\r"),
+                (["it is now 2027-12-15 12:00:00 UTC", "> "], "date\r"), (["2027-12-15 12:0", "from set by hand", "set 2 time(s)", "> "], f"fetch {late1}/x small\r"),
+                (["the list of authorities in this image is from 2026-11-10 (more than a year before the clock)", "fetched 1000 bytes", "> "], f"fetch {late2}/x small\r"),
+                (["fetched 1000 bytes", "> "], None),
+            ]
             script += [([], "run tls\r"), ([known, "all as published", "> "], "files\r"), (["  big  1500001 bytes", "  small  1000 bytes", "> "], None)]
+        elif variant == "hostile":
+            # What a hostile server can do (design 9): say nothing after the handshake, say nothing to the ClientHello, send a body for ever
+            # (the limit is 16 MiB), and Ctrl-C in the middle of a handshake and in the middle of a body. Each leaves `big` as it was.
+            ok, stall, nohello, endless = serve("good", body=big), serve("good", "hang-after"), serve("good", "hang"), serve("good", "endless")
+            midway, inbody, last = serve("good", "hang"), serve("good", "trickle"), serve("good", "normal", 1000)
+            # The most a handshake may cost (design 4): a chain of four P-384 certificates, and a certificate message of 60 000 bytes.
+            deep, fat = serve("deep", body=2000), serve("fat", body=2000)
+            pause = lambda seconds: ([], ("wait", lambda: time.sleep(seconds) or True))
+            script = start + wait_address + [
+                ([], f"fetch {ok}/big big\r"), (["fetched 1500001 bytes", "> "], f"fetch {stall}/x big\r"),
+                (["the server was silent too long", "> "], f"fetch {nohello}/x big\r"),
+                (["the handshake took too long", "> "], f"fetch {endless}/x big\r"),
+                (["it is larger than 16 MiB", "> "], f"fetch {midway}/x big\r"),
+                (["\n"], None), pause(3), ([], "\x03"), (["interrupted", "> "], f"fetch {inbody}/x big\r"),
+                (["\n"], None), pause(6), ([], "\x03"), (["interrupted", "> "], "files\r"),
+                (["  big  1500001 bytes", "> "], f"fetch {deep}/small small\r"), (["fetched 2000 bytes", "> "], f"fetch {fat}/small small\r"),
+                (["fetched 2000 bytes", "> "], f"fetch {last}/small small\r"), (["fetched 1000 bytes", "> "], "files\r"),
+                (["  big  1500001 bytes", "  small  1000 bytes", "> "], None),
+            ]
+        elif variant == "speed":
+            # The speed of `https` under QEMU (design 3.4): the same 4 MiB over each suite and over `http://`, timed by the host, and by the
+            # program (its own lines of the test image, which the boot prints).
+            size = 4 << 20
+            aes = serve("good", body=size, suite="TLS13_AES_128_GCM_SHA256")
+            chacha = serve("good", body=size, suite="TLS13_CHACHA20_POLY1305_SHA256")
+            web = Web({"/b": b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + tls_pattern(size)})
+            webs.append(web)
+            marks = {}
+
+            def stamp(key):
+                def at():
+                    marks.setdefault(key, time.monotonic())
+                    return True
+                return ([], ("wait", at))
+            script = start + wait_address + [
+                stamp("http0"), ([], f"fetch http://10.0.2.2:{web.port}/b speed\r"), ([f"fetched {size} bytes", "> "], None), stamp("http1"),
+                stamp("aes0"), ([], f"fetch {aes}/b speed\r"), ([f"fetched {size} bytes", "> "], None), stamp("aes1"),
+                stamp("chacha0"), ([], f"fetch {chacha}/b speed\r"), ([f"fetched {size} bytes", "> "], None), stamp("chacha1"),
+                ([], "run tls\r"), ([known, "all as published", "> "], None),
+            ]
         elif variant == "noseed":
             script = start + [([], "fetch https://10.0.2.2:1/ x\r"), (["the network is gone", "> "], "run tls\r"),
                               ([known, "all as published", "> "], None)]
@@ -2634,6 +2693,8 @@ def run_tls(machine, name, log, timeout):
     finally:
         for server in servers:
             server.close()
+        for web in webs:
+            web.stop.set()
     problems += [problem] if problem else []
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
@@ -2641,11 +2702,31 @@ def run_tls(machine, name, log, timeout):
     problems += [f"saw '{wrong}'" for wrong in ("WRONG",) if wrong in text]
     if variant != "noseed" and "NACRE-TLS-TEST-IMAGE" not in text:
         problems.append("the test image does not say that it is one")
-    if variant in ("tls", "crash") and ".incoming-" in text:
+    # The stack `tls` is given must hold what it used with room to spare (a quarter of it at least): the figures are the program's own, from its
+    # last words before it ends (test image only).
+    for used, total in re.findall(r"tls: stack used (\d+) of (\d+) bytes", text):
+        if int(used) * 4 > int(total) * 3:
+            problems.append(f"tls used {used} of {total} bytes of its stack: more than three quarters")
+    if variant == "tls" and text.count("the list of authorities in this image is from") != 1:
+        problems.append("the line about an old list of authorities was not printed exactly once")
+    if variant in ("tls", "crash", "hostile") and ".incoming-" in text:
         problems.append("a file of an answer on its way (.incoming-) is listed after the fetches were over")
     if variant == "tls":
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "big", tls_pattern(big))]
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "small", tls_pattern(1000))]
+    elif variant == "hostile":
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "big", tls_pattern(big))]
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "small", tls_pattern(1000))]
+        if "  x  " in text:
+            problems.append("a file was made by a fetch that was refused")
+    elif variant == "speed":
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "speed", tls_pattern(size))]
+        for key, what in (("http", "http://"), ("aes", "https, AES-128-GCM"), ("chacha", "https, ChaCha20-Poly1305")):
+            if key + "1" in marks:
+                seconds = marks[key + "1"] - marks[key + "0"]
+                print(f"  speed: {what}: {size >> 20} MiB in {seconds:.1f} s by the host's watch, {size / seconds / 1024:.0f} KiB/s")
+        for line in re.findall(r"tls: (?:fetched|cipher speed|stack used)[^\n]*", text):
+            print("  speed:", line.strip())
     elif variant == "noclock":
         if "  x  " in text:
             problems.append("a file was made by the fetch that was refused")
@@ -10597,6 +10678,8 @@ def full_machines():
         tls_machine("noseed"),
         tls_machine("noclock"),
         tls_machine("crash"),
+        tls_machine("hostile"),
+        tls_machine("speed"),
         full_cards_machine(),
         full_usbnet_machine("", "no card: DHCP and fetches over the USB network adapter, compared on the host"),
         full_usbnet_machine("card", "usb-net= leaves a network card alone; without it the card is used and the adapter is not bound"),

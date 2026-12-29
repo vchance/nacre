@@ -35,6 +35,7 @@ fn messages_pack_and_unpack_and_a_bad_number_is_nothing() {
         Message::Data { len: 1 },
         Message::Data { len: DATA_MOST },
         Message::Done { bytes: 5 },
+        Message::Stale { published: 1_762_732_800 },
         Message::End(Refused { code: Code::Expired, a: 9, b: 2, c: 0 }),
         Message::End(Refused::of(Code::Usage)),
     ] {
@@ -47,6 +48,8 @@ fn messages_pack_and_unpack_and_a_bad_number_is_nothing() {
     assert_eq!(Message::unpack(label::DATA, [u64::MAX, 0, 0, 0]), None);
     assert_eq!(Message::unpack(label::END, [999, 0, 0, 0]), None);
     assert_eq!(Message::unpack(label::END, [u64::MAX, 0, 0, 0]), None);
+    assert_eq!(Message::unpack(label::NOTE, [PUBLISHED_LATEST, 0, 0, 0]), None);
+    assert_eq!(Message::unpack(label::NOTE, [1_762_732_800, 1, 0, 0]), None);
     assert_eq!(Message::unpack(1, [0; 4]), None);
 }
 
@@ -89,4 +92,15 @@ fn alerts_are_numbers() {
     assert_eq!(alert_number("Nonsense"), 255);
     assert!(Refused { code: Code::PeerAlert, a: 255, b: 0, c: 0 }.to_string().ends_with("an alert"));
     assert!(Refused { code: Code::PeerAlert, a: 13, b: 0, c: 0 }.to_string().ends_with("UnknownCA"));
+}
+
+#[test]
+fn a_name_that_is_not_text_is_refused_not_read_as_empty() {
+    let mut page = vec![0u8; 4096];
+    assert!(Job { name: "host.test", port: 443, badge: 1, request: b"GET / HTTP/1.0\r\n\r\n" }.write(&mut page));
+    assert!(JobRead::read(&page).is_some());
+    for bad in [0xffu8, 0x80, 0xc3, 0x00, b' ', b'/'] {
+        page[32 + 3] = bad;
+        assert!(JobRead::read(&page).is_none(), "byte {bad:#x}");
+    }
 }

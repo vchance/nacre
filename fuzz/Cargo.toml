@@ -19,6 +19,7 @@ pci = { path = "../pci" }
 iommu = { path = "../iommu" }
 nacre-fs = { path = "../fs" }
 nacre-net = { path = "../net" }
+nacre-tlswire = { path = "../tlswire" }
 nacre-virtio = { path = "../virtio" }
 nacre-blk = { path = "../blk" }
 nacre-igb = { path = "../igb" }
@@ -230,6 +231,13 @@ bench = false
 [[bin]]
 name = "tls_session"
 path = "fuzz_targets/tls_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_wire"
+path = "fuzz_targets/tls_wire.rs"
 test = false
 doc = false
 bench = false

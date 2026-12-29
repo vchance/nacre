@@ -53,6 +53,7 @@ pub mod slot {
 pub mod label {
     pub const DATA: u32 = 0x7501;
     pub const END: u32 = 0x7502;
+    pub const NOTE: u32 = 0x7503;
 }
 
 /// What the shell says back.
@@ -123,7 +124,7 @@ impl JobRead {
         job.name[..name_len].copy_from_slice(page.get(NAME_AT..NAME_AT + name_len)?);
         job.request[..request_len].copy_from_slice(page.get(REQUEST_AT..REQUEST_AT + request_len)?);
         // A host name is what the shell checked it to be; a name with anything else in it is refused here too.
-        if !job.name().bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) {
+        if !job.name.get(..name_len)?.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) {
             return None;
         }
         Some(job)
@@ -147,7 +148,13 @@ pub enum Message {
     End(Refused),
     /// It ended well.
     Done { bytes: u64 },
+    /// Before any data: the list of authorities in the image was published `published` (seconds since 1970, at 00:00 UTC) and is more than a
+    /// year older than the clock (docs/design-tls.md 5). The shell says so, once; the fetch goes on.
+    Stale { published: u64 },
 }
+
+/// The latest a list of authorities is said to be published: the year 2514. A larger number is not a date.
+pub const PUBLISHED_LATEST: u64 = 1 << 34;
 
 impl Message {
     pub fn pack(&self) -> (u32, [u64; 4]) {
@@ -155,6 +162,7 @@ impl Message {
             Message::Data { len } => (label::DATA, [len as u64, 0, 0, 0]),
             Message::Done { bytes } => (label::END, [Code::Ok as u64, bytes, 0, 0]),
             Message::End(r) => (label::END, [r.code as u64, r.a, r.b, r.c]),
+            Message::Stale { published } => (label::NOTE, [published, 0, 0, 0]),
         }
     }
 
@@ -169,6 +177,7 @@ impl Message {
                 Code::Ok => Some(Message::Done { bytes: words[1] }),
                 code => Some(Message::End(Refused { code, a: words[1], b: words[2], c: words[3] })),
             },
+            label::NOTE if words[0] < PUBLISHED_LATEST && words[1..].iter().all(|&w| w == 0) => Some(Message::Stale { published: words[0] }),
             _ => None,
         }
     }

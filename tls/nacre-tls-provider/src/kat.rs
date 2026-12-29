@@ -83,6 +83,32 @@ impl core::fmt::Display for Failure {
     }
 }
 
+/// How long, in the unit of `now`, each cipher suite takes to protect `bytes` bytes of application data in records of 16 000 bytes:
+/// the speed of the software record layer, for the measurement of docs/design-tls.md 3.4 (and no more: no network, no file, no handshake).
+pub fn cipher_speed(now: &dyn Fn() -> u64, bytes: usize) -> Vec<(&'static str, u64)> {
+    use rustls::crypto::cipher::{AeadKey, Iv, OutboundChunks, OutboundPlainMessage};
+    use rustls::{ContentType, ProtocolVersion};
+    let plain = alloc::vec![0x5au8; 16_000];
+    let mut out = Vec::new();
+    for (name, suite) in [
+        ("AES-128-GCM", crate::TLS13_AES_128_GCM_SHA256),
+        ("AES-256-GCM", crate::TLS13_AES_256_GCM_SHA384),
+        ("ChaCha20-Poly1305", crate::TLS13_CHACHA20_POLY1305_SHA256),
+    ] {
+        let Some(t13) = suite.tls13() else { continue };
+        let mut encrypter = t13.aead_alg.encrypter(AeadKey::from([7u8; 32]), Iv::from([9u8; 12]));
+        let started = now();
+        for seq in 0..(bytes / plain.len()) as u64 {
+            let message = OutboundPlainMessage { typ: ContentType::ApplicationData, version: ProtocolVersion::TLSv1_2, payload: OutboundChunks::Single(&plain) };
+            if encrypter.encrypt(message, seq).is_err() {
+                break;
+            }
+        }
+        out.push((name, now().saturating_sub(started)));
+    }
+    out
+}
+
 /// Every embedded file.
 pub fn run_embedded() -> Result<Report, Failure> {
     let mut all = Report::default();
