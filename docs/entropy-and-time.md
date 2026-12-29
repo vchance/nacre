@@ -207,6 +207,9 @@ Rules for the CPU instructions, and why:
   cause on purpose. After that the source gives what it got and the reseed
   goes on without the rest; a failure is counted. So a program draining
   `RDSEED` can delay fresh entropy and cannot stall the kernel.
+- **No credit where other cores can look on** (SRBDS, `docs/speculation.md`
+  4.4). On an affected Intel CPU whose microcode does not stop it, both
+  instructions are mixed in and credited nothing; the log says so.
 - **`RDRAND` and `RNDR` at half credit.** They are the output of a generator
   the CPU reseeds when it likes; `RDSEED` and `RNDRRS` are closer to the
   noise.
@@ -494,9 +497,6 @@ changes the counter layout, which is left for the metrics pages.
 - **Drivers that feed the pool**: virtio-rng (DMA, waits for the IOMMU), TPM,
   board generators (the Pi's `bcm2711-rng200`). `ENTROPY_ADD` is their door.
 - **A VM generation ID** (ACPI `VMGENID`), so snapshots and clones repeat.
-- **The SRBDS check** of `docs/speculation.md`: on affected Intel CPUs without
-  the microcode, do not seed from `RDRAND`/`RDSEED` alone. It needs the
-  affected-model list.
 - **Per-core probing** of the CPU instructions, and mixed core types.
 - **UEFI on AArch64**: `EFI_RNG_PROTOCOL` and `GetTime` there.
 - **Saving a seed across boots.** There is no storage.

@@ -19,9 +19,14 @@
 //!   carry flag set (AMD-SB-7055, CVE-2025-62626). Only the 64-bit forms are
 //!   used here, and zero is refused, as the bulletin advises.
 //!
-//! Not done: the check for SRBDS (`docs/speculation.md` section 5), where on
-//! some Intel CPUs without a microcode fix another core can sample the values
-//! these instructions returned. Nothing here can detect a CPU or hypervisor
+//! - On some Intel CPUs another core can sample the values these instructions
+//!   returned (SRBDS, `docs/speculation.md` section 5), unless microcode stops
+//!   it. The microcode that does shows as `SRBDS_CTRL` in CPUID, with a switch
+//!   to turn the remedy off, which is turned back before each use. On an
+//!   affected CPU without it the values are mixed in and credited nothing, so
+//!   they alone never make the generator count as seeded.
+//!
+//! Nothing here can detect a CPU or hypervisor
 //! that gives predictable values by design; the generator's other sources are
 //! the only defence, and a machine may have none.
 
@@ -29,11 +34,15 @@ use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
-use nacre_core::entropy::{Entropy, quality, wipe};
+use nacre_core::entropy::{Entropy, cpu_values_exposed, quality, wipe};
 
 const PROBED: u8 = 1;
 const RDRAND: u8 = 2;
 const RDSEED: u8 = 4;
+/// Another core may see what the instructions gave: no credit.
+const EXPOSED: u8 = 8;
+/// The CPU is affected, and has the switch that must not turn the remedy off.
+const SWITCH: u8 = 16;
 
 /// Which instructions the CPU has and `probe` did not refuse.
 static HAVE: AtomicU8 = AtomicU8::new(0);
@@ -82,6 +91,43 @@ fn rdrand(tries: usize) -> Option<u64> {
     None
 }
 
+/// `EXPOSED`, `SWITCH` or neither, for this CPU.
+fn exposure(leaves: u32) -> u8 {
+    let vendor = __cpuid_count(0, 0);
+    // "GenuineIntel".
+    if (vendor.ebx, vendor.edx, vendor.ecx) != (0x756e_6547, 0x4965_6e69, 0x6c65_746e) {
+        return 0;
+    }
+    let first = __cpuid_count(1, 0);
+    let family = first.eax >> 8 & 0xf;
+    let model = first.eax >> 4 & 0xf | (first.eax >> 16 & 0xf) << 4;
+    if !cpu_values_exposed(family, model, first.eax & 0xf) {
+        return 0;
+    }
+    if leaves < 7 || __cpuid_count(7, 0).edx & 1 << 9 == 0 {
+        return EXPOSED;
+    }
+    // Under a hypervisor the switch is the host's, and may not be there to
+    // write although CPUID lists it. The bit is then taken at its word.
+    if first.ecx & 1 << 31 != 0 { 0 } else { SWITCH }
+}
+
+/// Sees that this core's remedy is on (`IA32_MCU_OPT_CTRL`, bit 0 turns it
+/// off). It is on after a reset; firmware could have turned it off. Only for a
+/// CPU that `exposure` answered `SWITCH` for.
+fn remedy_on() {
+    const MCU_OPT_CTRL: u32 = 0x123;
+    // SAFETY: CPUID listed the register (`exposure`). Clearing the bit makes
+    // the two instructions slower and changes nothing else.
+    unsafe {
+        let (low, high): (u32, u32);
+        asm!("rdmsr", in("ecx") MCU_OPT_CTRL, out("eax") low, out("edx") high, options(nomem, nostack));
+        if low & 1 != 0 {
+            asm!("wrmsr", in("ecx") MCU_OPT_CTRL, in("eax") low & !1, in("edx") high, options(nomem, nostack));
+        }
+    }
+}
+
 /// Finds the instructions, and refuses one that fails or repeats itself.
 /// Once, on core 0; the other cores are taken to be the same CPU.
 pub fn probe() -> &'static str {
@@ -91,6 +137,10 @@ pub fn probe() -> &'static str {
         samples.iter().all(Option::is_some) && samples.windows(2).all(|pair| pair[0] != pair[1])
     };
     let leaves = __cpuid_count(0, 0).eax;
+    have |= exposure(leaves);
+    if have & SWITCH != 0 {
+        remedy_on();
+    }
     let has_rdrand = __cpuid_count(1, 0).ecx & 1 << 30 != 0;
     let has_rdseed = leaves >= 7 && __cpuid_count(7, 0).ebx & 1 << 18 != 0;
     if has_rdrand && changes(rdrand) {
@@ -100,6 +150,9 @@ pub fn probe() -> &'static str {
         have |= RDSEED;
     }
     HAVE.store(have, Relaxed);
+    if have & EXPOSED != 0 && have & (RDSEED | RDRAND) != 0 {
+        return "not counted: this CPU lets other cores see its random numbers (SRBDS), and its microcode does not stop that";
+    }
     match (have & RDSEED != 0, have & RDRAND != 0, has_rdseed || has_rdrand) {
         (true, true, _) => "RDSEED and RDRAND",
         (true, false, _) => "RDSEED",
@@ -111,9 +164,13 @@ pub fn probe() -> &'static str {
 
 /// Mixes in what the CPU gives now: 32 bytes of RDSEED, credited in full, and
 /// 32 of RDRAND, credited at half (its generator is no stronger than 128
-/// bits). Either alone seeds the generator. On any core.
+/// bits). Either alone seeds the generator, unless the CPU is `EXPOSED`: then
+/// both count for nothing. On any core.
 pub fn fresh(entropy: &Entropy) {
     let have = HAVE.load(Relaxed);
+    if have & SWITCH != 0 {
+        remedy_on();
+    }
     let gather = |read: fn(usize) -> Option<u64>, tries, source, bits_a_word: u64| {
         let mut bytes = [0u8; 32];
         let mut got = 0;
@@ -128,7 +185,8 @@ pub fn fresh(entropy: &Entropy) {
             got += 1;
         }
         if got != 0 {
-            entropy.mix(source, &bytes[..8 * got], bits_a_word * got as u64);
+            let bits = if have & EXPOSED != 0 { 0 } else { bits_a_word * got as u64 };
+            entropy.mix(source, &bytes[..8 * got], bits);
         }
         wipe(&mut bytes);
         got
