@@ -49,6 +49,12 @@ compile_error!("usb-save is not a test kernel: no test's writer is in it");
 #[cfg(all(feature = "usb-save", any(feature = "fault-test", feature = "stack-test", feature = "memory-test", feature = "pan-test", feature = "ap-panic-test", feature = "ap-stack-test")))]
 compile_error!("usb-save writes to a stick: never a kernel that faults on purpose");
 
+// `nvme-save` reads a real drive and writes a real stick: no shell, no test
+// hook, no program that can write a drive, and nothing that faults on purpose.
+// What `usb-save` and `usb` refuse, it refuses through them.
+#[cfg(all(feature = "nvme-save", any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero", feature = "full", feature = "full-crash", feature = "nvme-report", feature = "nvme-restart-test", feature = "restart-test", feature = "usb-restart-test", feature = "usb-write-test", feature = "usb-report-test", feature = "storage-bench", feature = "bench", feature = "hw-report", feature = "shell")))]
+compile_error!("nvme-save is the read-only NVMe report to a stick: no shell, no test kernel, no writing NVMe driver, no other report");
+
 #[cfg(all(feature = "usb-write", feature = "usb-restart-test"))]
 compile_error!("the USB restart test kills and hangs its programs: never in the write build");
 #[cfg(all(feature = "full-crash", any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero")))]
@@ -155,9 +161,19 @@ mod programs {
     pub const IMAGES: [(&str, &[u8]); 2] = [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk"))];
     /// With `usb-write` (stage U8): `usbfat` beside each `usbdisk`, which
     /// writes reports to a stick.
-    #[cfg(all(feature = "usb", feature = "usb-write", not(any(feature = "usb-write-test", feature = "usb-report-test")), not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    #[cfg(all(feature = "usb", feature = "usb-write", not(any(feature = "usb-write-test", feature = "usb-report-test", feature = "nvme-save")), not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
     pub const IMAGES: [(&str, &[u8]); 3] =
         [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk")), ("usbfat", program!("usbfat"))];
+    /// The kernel `nvme-save` (10.8): the look's programs, the NVMe driver,
+    /// which reads and reports only, and the report stick's marker.
+    #[cfg(all(feature = "nvme-save", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    pub const IMAGES: [(&str, &[u8]); 5] = [
+        ("xhci", program!("xhci")),
+        ("usbdisk", program!("usbdisk")),
+        ("usbfat", program!("usbfat")),
+        ("nvme", program!("nvme")),
+        ("report", b"1"),
+    ];
     /// The same, with the root task's program again as a sender of reports.
     #[cfg(all(feature = "usb-report-test", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
     pub const IMAGES: [(&str, &[u8]); 4] = [
@@ -488,8 +504,8 @@ fn start_root(scheduler: &Scheduler) {
     // lines, in pages the kernel goes on writing (`klog`). Its slot is after
     // the listed images': that of an image with nothing in it, which is last,
     // if there is one.
-    const LOG: usize = cfg!(feature = "shell") as usize;
-    #[cfg(feature = "shell")]
+    const LOG: usize = cfg!(any(feature = "shell", feature = "nvme-save")) as usize;
+    #[cfg(any(feature = "shell", feature = "nvme-save"))]
     let log_slot = IMAGE_SLOTS + count;
     const _: () = assert!(COUNT + LOG <= MAX_IMAGES);
     // The images' places end below the budget's, whatever the list holds.
@@ -516,7 +532,7 @@ fn start_root(scheduler: &Scheduler) {
             (IMAGE_SLOTS + i) as u64,
         ]);
     }
-    #[cfg(feature = "shell")]
+    #[cfg(any(feature = "shell", feature = "nvme-save"))]
     let log = {
         let (at, pages) = crate::klog::pages();
         let [low, high] = abi::pack_name("log");
@@ -531,7 +547,7 @@ fn start_root(scheduler: &Scheduler) {
     // The boot code's own references, given back once the program has counted
     // what it was given.
     let handles: [Handle; COUNT + LOG + IMAGE_SLOTS] = core::array::from_fn(|slot| {
-        #[cfg(feature = "shell")]
+        #[cfg(any(feature = "shell", feature = "nvme-save"))]
         if slot == log_slot {
             let object = Object::memory_over(log.0, log.1).expect("out of memory for the log");
             return scheduler.create(object);
@@ -582,7 +598,7 @@ fn start_root(scheduler: &Scheduler) {
     for (_slot, handle) in handles.into_iter().enumerate() {
         // The log's reference stays for ever: its pages are the kernel's, and
         // the kernel goes on writing them whoever has given theirs back.
-        #[cfg(feature = "shell")]
+        #[cfg(any(feature = "shell", feature = "nvme-save"))]
         if _slot == log_slot {
             core::mem::forget(handle);
             continue;

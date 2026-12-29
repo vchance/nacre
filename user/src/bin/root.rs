@@ -2352,7 +2352,8 @@ fn main(argument: usize) {
     {
         println!("root: WRONG, {what}");
     }
-    let boot = match Boot::read() {
+    #[cfg_attr(not(feature = "nvme-save"), allow(unused_mut))]
+    let mut boot = match Boot::read() {
         Ok(boot) => boot,
         Err(error) => {
             println!("root: could not start anything: boot information: {error:?}");
@@ -2414,6 +2415,10 @@ fn main(argument: usize) {
     }
     // A kernel built with the `usb` feature carries `xhci` alone.
     if !boot.image("xhci").is_empty() {
+        // The drive is looked at first, and its driver has ended before a
+        // USB controller is claimed (docs/design-usb.md 10.8).
+        #[cfg(feature = "nvme-save")]
+        usb::nvme_collect(&mut boot);
         if let Err(what) = usb::run(&boot, CONTROL_SLOT as u64) {
             println!("root: WRONG, usb: {what}");
         }
