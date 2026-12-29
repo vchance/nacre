@@ -341,7 +341,7 @@ Requests:
 |---|---|
 | `READ (block, count, buffer)` | |
 | `WRITE (block, count, buffer, FUA?)` | With `FUA`, durable when it completes |
-| `FLUSH` | Every write that **completed before this request was submitted** is durable when it completes |
+| `FLUSH` | Every write that **completed before this request was submitted** is durable when it completes successfully, subject to what a failed flush gave up (4.3, rule 6) |
 | `DISCARD (range)`, `WRITE_ZEROES (range)` | |
 | `ZONE_APPEND (zone, buffer)` → block; `ZONE_REPORT`, `ZONE_RESET`, `ZONE_FINISH` | Zoned devices only |
 | `EVENTS` | Removal, capacity change, error and wear counters |
@@ -369,6 +369,12 @@ and secure erase, and request types to match [R31]; and onto NVMe [M14].
    block, a timeout, or that the device is gone.
 5. A block capability names a range and rights. `derive` narrows the range
    or drops write. Bounds are enforced by the block service.
+6. **What the promise needs of a drive, after a failure.** A flush that
+   succeeds (or a write with `FUA`) is true for everything written **since the
+   last flush that failed**. It says nothing of what was written before that
+   one: the drive may have given it up and may go on showing it to reads.
+   Giving writes up is reported as a failure, at least once, to the client
+   that wrote them. What was once stable stays stable.
 
 Nothing in it mentions files, pools, checksums or keys. A FAT reader for the
 ESP, a raw image writer and this file system use the same interface.

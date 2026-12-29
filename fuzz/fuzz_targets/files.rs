@@ -33,6 +33,12 @@ use nacre_files::service::{Clock, Config, Interrupted, Reply, RewireError, Servi
 use nacre_fs::device::BLOCK;
 use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, FormatOptions, Fs, Kind, MemDevice, Retention, Rights, Stamp, WallClock};
 
+/// Steers the run into several roots lost in a row, each to a flush that gives
+/// it up, with a restart between. Off: the pool does not survive four (each
+/// opening frees what waited three roots back from a root that may not be on
+/// the medium), and the fix, a change to section 8 of the format, waits for
+/// the owner's decision. Turn it on with the fix.
+const LOST_ROOTS: bool = false;
 const SECOND: u64 = 1_000_000_000;
 const PAGE: u64 = 4096;
 /// Steps of one run at most.
@@ -61,8 +67,11 @@ struct Plan {
     fail: Cell<Option<(u32, bool)>>,
     /// A write the loss interrupts has landed.
     apply: Cell<bool>,
-    /// Which of the cached writes a failed flush gives up.
+    /// Which of the cached writes a failed flush gives up, also one that ends
+    /// with the driver.
     forget: Cell<u8>,
+    /// Flushes that succeed before one fails.
+    fail_flush: Cell<Option<u32>>,
     gone: Cell<bool>,
     /// Set while the model looks at the pool: nothing is counted or injected.
     quiet: Cell<bool>,
@@ -167,15 +176,26 @@ impl BlockDevice for Driver {
     }
 
     fn flush(&mut self) -> Result<(), DeviceError> {
-        if let Err(error) = self.step() {
-            // The drive answered that it failed, and may have given writes up.
-            if !matches!(error, DeviceError::Gone) {
-                let drive = &mut *self.drive.borrow_mut();
-                let mask = self.plan.forget.get();
-                for (n, (at, part)) in std::mem::take(&mut drive.cache).into_iter().enumerate() {
-                    let to = if mask >> (n % 8) & 1 == 1 { &mut drive.given_up } else { &mut drive.cache };
-                    to.insert(at, part);
+        let mut flushed = self.step();
+        if flushed.is_ok() && !self.plan.quiet.get() {
+            match self.plan.fail_flush.get() {
+                Some(0) => {
+                    self.plan.fail_flush.set(None);
+                    self.drive.borrow_mut().faults += 1;
+                    flushed = Err(DeviceError::Timeout);
                 }
+                Some(n) => self.plan.fail_flush.set(Some(n - 1)),
+                None => {}
+            }
+        }
+        if let Err(error) = flushed {
+            // A flush that failed, or whose driver went under it, may have
+            // given writes up.
+            let drive = &mut *self.drive.borrow_mut();
+            let mask = self.plan.forget.get();
+            for (n, (at, part)) in std::mem::take(&mut drive.cache).into_iter().enumerate() {
+                let to = if mask >> (n % 8) & 1 == 1 { &mut drive.given_up } else { &mut drive.cache };
+                to.insert(at, part);
             }
             return Err(error);
         }
@@ -1363,6 +1383,24 @@ impl Rig {
         }
     }
 
+    /// `times` roots in a row that are never on the medium, each written by a
+    /// new instance that read the one before. Then the power goes.
+    fn lost_roots(&mut self, times: u8) {
+        for round in 0..times {
+            self.restart(None, true);
+            self.open(Rights::ALL.0, 0);
+            let step = |label, words: [u64; 4], input: &[u8]| Call { slot: 0, label, words, input: input.to_vec() };
+            self.request(step(op::CREATE, [ROOT_HANDLE, 0, 1, kind::FILE], b"f"), false);
+            self.request(step(op::LOOKUP, [ROOT_HANDLE, 0, 1, 0], b"f"), false);
+            let Some(file) = self.clients[0].as_ref().and_then(|c| c.handles.keys().next_back().copied()) else { return };
+            self.driver.plan.forget.set(0xff);
+            self.driver.plan.fail_flush.set(Some(1));
+            let data = vec![round; BUFFER];
+            self.request(step(op::WRITE | DURABLE, [file, 0, 0, BUFFER as u64], &data), false);
+        }
+        self.restart(Some(0), true);
+    }
+
     /// A volume with something in it: a file with a past, a folder, and the
     /// second session's handle to the file.
     fn prologue(&mut self, input: &mut Input) {
@@ -1743,6 +1781,7 @@ fuzz_target!(|data: &[u8]| {
             229..=234 => {
                 rig.driver.plan.apply.set(input.byte() & 1 == 1);
                 rig.driver.plan.lose.set(Some(u32::from(input.byte() % 10)));
+                rig.driver.plan.forget.set(input.byte());
             }
             235..=240 => {
                 rig.driver.plan.fail.set(Some((u32::from(input.byte() % 10), input.byte() & 1 == 1)));
@@ -1780,6 +1819,7 @@ fuzz_target!(|data: &[u8]| {
                     rig.sync();
                 }
             }
+            255 if LOST_ROOTS => rig.lost_roots(3 + input.byte() % 6),
             _ => rig.verify(),
         }
     }

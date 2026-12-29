@@ -1133,6 +1133,31 @@ fn a_start_writes_nothing_until_something_must_be_durable() {
     assert!(device.0.borrow().writes > before);
 }
 
+/// M1, through restarts of the service: each new instance reads the root the
+/// last one's failed flush gave up, and frees what was waiting three roots
+/// back from it.
+#[test]
+#[ignore = "M1: four roots lost in a row overwrite the last durable one; the fix changes section 8 of the format and waits for the owner"]
+fn roots_lost_in_a_row_across_restarts_leave_the_durable_one_whole() {
+    let device = Forgetful::new();
+    let mut rig = Rig::new(device.clone());
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    rig.write(s, file, 0, &[1; 40_000]);
+    for round in 2..10u8 {
+        drop(rig);
+        rig = device.restarted(true);
+        let s = rig.open(Rights::ALL).unwrap();
+        let file = rig.lookup(s, ROOT_HANDLE, "f").unwrap();
+        device.fail_flush(1, true);
+        assert_eq!(rig.call(s, op::WRITE | DURABLE, [file, 0, 0, 40_000], &[round; 40_000]).0, status::FAILED);
+    }
+    let mut fs = device.after_power_cut();
+    let root = fs.root();
+    let found = fs.lookup(None, &root, "f").unwrap();
+    assert_eq!(fs.read(None, &found, 0, 40_000).unwrap(), [1; 40_000]);
+}
+
 /// A pool with no room left is opened and synced all the same.
 #[test]
 fn a_full_pool_opened_again_can_still_be_synced() {

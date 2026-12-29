@@ -77,6 +77,8 @@ struct Driver {
     /// extents whose bit is set had landed in the drive's cache when the driver
     /// went in the middle of it (`BlockDevice::write_many`).
     subset: Option<u64>,
+    /// Reads that fail with a medium error.
+    fail_reads: Rc<Cell<usize>>,
     /// Flushes that succeed before one that gives the cached writes up, and
     /// takes the driver with it.
     forget_after: Rc<Cell<Option<usize>>>,
@@ -96,6 +98,7 @@ impl Driver {
             gone_next: Rc::default(),
             subset: None,
             forget_after: Rc::default(),
+            fail_reads: Rc::default(),
         }
     }
 
@@ -135,6 +138,10 @@ impl BlockDevice for Driver {
     }
 
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        if self.fail_reads.get() > 0 && !self.lost.get() {
+            self.fail_reads.set(self.fail_reads.get() - 1);
+            return Err(DeviceError::Medium(block));
+        }
         self.step()?;
         let mut drive = self.disk.borrow_mut();
         for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
@@ -1004,4 +1011,96 @@ fn a_handle_to_a_file_lost_with_the_driver_never_names_the_next_one() {
     let theirs = rig.file(other, "theirs", b"theirs alone");
     assert_eq!(rig.read(slot, mine, 64), Err(status::REMOVED));
     assert_eq!(rig.read(other, theirs, 64).unwrap(), b"theirs alone");
+}
+
+/// The driver goes and the pool is put on a new one, which takes writes or not.
+fn replace(rig: &mut Rig, slot: usize, big: u64, read_only: bool) {
+    rig.lose_after(0);
+    assert_eq!(rig.read(slot, big, 4096), Err(status::FAILED));
+    rig.service.take_interrupted();
+    rig.driver = rig.driver.replaced();
+    rig.driver.read_only = read_only;
+    if !read_only {
+        rig.driver.flush().unwrap();
+    }
+    rig.service.rewire(rig.driver.clone(), !read_only).unwrap();
+}
+
+/// A pool that became read-only on a new device stays so on the next, which
+/// takes writes, and through a failure there that the pool is opened again for.
+#[test]
+fn a_read_only_pool_stays_read_only_through_recovery() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let big = rig.file(slot, "big", &[5; 40_000]);
+    replace(&mut rig, slot, big, true);
+    replace(&mut rig, slot, big, false);
+    let create = |rig: &mut Rig| rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0;
+    assert_eq!(create(&mut rig), status::READ_ONLY);
+    let generation = rig.service.generation();
+    rig.driver.fail_reads.set(1);
+    assert_eq!(rig.read(slot, big, 4096), Err(status::FAILED));
+    assert_eq!(rig.service.generation(), generation + 1, "the pool was opened again");
+    assert_eq!(create(&mut rig), status::READ_ONLY);
+    assert_eq!(rig.read(slot, big, 4).unwrap(), [5; 4]);
+}
+
+/// A handle to a file that was never written, where the pool opened again is
+/// read-only: its number is not taken back (nothing can be given it), and it
+/// names nothing on this device or the next. No pool of this instance is
+/// writable again, so no new file can come to have the number.
+#[test]
+fn a_handle_to_a_lost_file_names_nothing_while_the_pool_is_read_only() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let big = rig.file(slot, "big", &[5; 40_000]);
+    let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+    let mine = rig.ok(slot, op::CREATE, [ROOT_HANDLE, txn, 4, kind::FILE], b"mine").0[0];
+    for read_only in [true, false] {
+        replace(&mut rig, slot, big, read_only);
+        assert_eq!(rig.read(slot, mine, 64), Err(status::REMOVED), "read-only device {read_only}");
+        let made = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0;
+        assert_eq!(made, status::READ_ONLY);
+    }
+    rig.driver.fail_reads.set(1);
+    assert_eq!(rig.read(slot, big, 4096), Err(status::FAILED));
+    assert_eq!(rig.read(slot, mine, 64), Err(status::REMOVED));
+}
+
+/// M1: each opening at a root frees what was waiting three roots back, whether
+/// or not that root is on the medium.
+#[test]
+#[ignore = "M1: four roots lost in a row overwrite the last durable one; the fix changes section 8 of the format and waits for the owner"]
+fn roots_lost_in_a_row_under_rewires_leave_the_durable_one_whole() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let file = rig.file(slot, "f", &[1; 40_000]);
+    for round in 2..10u8 {
+        let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+        rig.ok(slot, op::WRITE, [file, txn, 0, 40_000], &[round; 40_000]);
+        rig.driver.forget_after.set(Some(1));
+        assert_eq!(rig.call(slot, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]).0, status::FAILED);
+        rig.service.take_interrupted();
+        rig.rewire().unwrap();
+    }
+    assert_eq!(after_power_cut(&rig.driver, "f"), Some(vec![1; 40_000]));
+}
+
+/// A recovery that could open nothing leaves no pool to ask what it was: the
+/// new device of a rewire gets it read-only all the same.
+#[test]
+fn a_recovery_that_opens_nothing_is_still_read_only_after_a_rewire() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let big = rig.file(slot, "big", &[5; 40_000]);
+    rig.driver.fail_reads.set(1);
+    assert_eq!(rig.read(slot, big, 4096), Err(status::FAILED));
+    // The pool opened again fails in its turn, and nothing reads.
+    rig.driver.fail_reads.set(1000);
+    assert_eq!(rig.read(slot, big, 4096), Err(status::FAILED));
+    assert!(rig.service.fs().is_none());
+    rig.driver.fail_reads.set(0);
+    replace(&mut rig, slot, big, false);
+    let made = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0;
+    assert_eq!(made, status::READ_ONLY);
 }

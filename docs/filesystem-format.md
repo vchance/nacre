@@ -447,8 +447,10 @@ flush then succeeds and says nothing of it). No flush by the opener can tell.
 So until it has written a root of its own, sequence `k + 1`, and had it
 flushed, nothing is said to be durable. The engine writes that root at the
 first checkpoint after the opening, also when nothing changed
-(`Fs::durable_pending`), and not before: an opening that only reads writes
-nothing. The trees of `k` are not in doubt, since root `k` was written only
+(`Fs::durable_pending`), and not before: the engine writes nothing for an
+opening that is only read. A boot of the system does write: the root task
+sends `SYNC` to the file service's first start before ending it
+(`finish_first`), and so does `off`. The trees of `k` are not in doubt, since root `k` was written only
 after the flush that covers them succeeded (section 7, steps 3 and 4). Nor is
 the root before: an opening at root `k` makes free only the waiting runs with
 `s <= k - 3` (section 8), none of which `k - 1` names, and matures more only

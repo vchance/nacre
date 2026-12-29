@@ -722,7 +722,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         let Some(fs) = self.fs.take() else { return };
         let was_read_only = fs.info().read_only;
         let at = (fs.info().pool, fs.info().sequence);
-        let read_only = self.unproven;
+        // A pool that was read-only stays so: the device under it may take
+        // writes again (a rewire), and that changes nothing.
+        let read_only = self.unproven || was_read_only;
         let (generation, unproven) = (self.generation, self.unproven);
         let device = fs.into_device();
         let spare = device.clone();
@@ -755,6 +757,9 @@ impl<D: BlockDevice + Clone> Service<D> {
             self.detached = true;
             self.loss_read_only = was_read_only;
             self.lost_at = Some(at);
+        } else if self.fs.is_none() {
+            // Nothing is left to ask what it was.
+            self.loss_read_only |= read_only;
         }
         self.forget_unmade();
     }
