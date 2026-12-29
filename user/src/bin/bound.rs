@@ -28,6 +28,8 @@ const AT: Spot = user::spot!(0xb000_0000, 2 << 20);
 const AT_SECOND: Spot = AT.after::<{ 2 << 20 }>();
 /// The second session's buffer for vectored calls: a list page and data.
 const AT_VECTOR: Spot = AT_SECOND.after::<{ 2 << 20 }>();
+/// The buffers of [`shared_flush`], a page each.
+const AT_SHARED: Spot = AT_VECTOR.after::<{ 2 << 20 }>();
 /// Longer than any wait the driver makes in one call, a shutdown's flush and
 /// drive wait included.
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
@@ -95,6 +97,7 @@ fn run(probe: bool, expect_data: bool) -> Result<(), &'static str> {
         "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere; store had refused a buffer larger than a session's"
     );
     two_sessions(range, data)?;
+    shared_flush()?;
     if probe {
         refused_writes(range)?;
     }
@@ -336,6 +339,58 @@ fn vectored(range: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The serial number of the matrix's disk on which a write of block
+/// [`FAULT_BLOCK`] fails (`x86-virtio-blk-flush-doubt`). No other disk is written.
+const FAULT_SERIAL: &[u8] = b"NACRE-QEMU-FAULT";
+/// Outside both partitions of the test disk, as are the two after it.
+const FAULT_BLOCK: u64 = 1000;
+
+/// Two clients on one disk, one of which has a write fail: the other's next
+/// `FLUSH` must fail, once (`docs/filesystem.md` 4.3). Opening its session
+/// again does not lose that.
+fn shared_flush() -> Result<(), &'static str> {
+    // Each session again: the whole disk, not what `two_sessions` narrowed to.
+    let mut record = [0u8; 52];
+    for (session, spot) in [(DRIVER, AT_SHARED), (SECOND, AT_SHARED.after::<4096>())] {
+        let buffer = allocate(1).map_err(|_| "could not allocate a buffer")?;
+        map(buffer, spot.at(4096)).map_err(|_| "could not map a buffer")?;
+        let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
+        if call(session, &open, 0, deadline()).map_err(|_| "open failed")?.label != answer::OK {
+            return Err("a session did not open again");
+        }
+    }
+    let ask = |session: u64, label: u32, block: u64| -> Result<u32, &'static str> {
+        let words = if label == op::WRITE { [block, 1, 0, 0] } else { [0; 4] };
+        call(session, &Message::new(label, words), 0, deadline()).map(|a| a.label).map_err(|_| "virtio-blk call failed")
+    };
+    let info = call(DRIVER, &Message::new(op::INFO, [0; 4]), 0, deadline()).map_err(|_| "info failed")?;
+    for (i, byte) in record.iter_mut().enumerate() {
+        // SAFETY: the page mapped for the session, which the driver wrote the
+        // `INFO` record at the start of.
+        *byte = unsafe { ((AT_SHARED.here() + i) as *const u8).read_volatile() };
+    }
+    if info.label != answer::OK || !record[32..].starts_with(FAULT_SERIAL) {
+        return Ok(());
+    }
+    if ask(DRIVER, op::WRITE, FAULT_BLOCK + 1)? != answer::OK || ask(SECOND, op::WRITE, FAULT_BLOCK + 2)? != answer::OK {
+        return Err("a write outside the partitions failed");
+    }
+    if ask(SECOND, op::WRITE, FAULT_BLOCK)? != answer::MEDIUM {
+        return Err("the write that was to fail did not");
+    }
+    if ask(SECOND, op::FLUSH, 0)? != answer::OK {
+        return Err("the client that had the failure was told twice");
+    }
+    if ask(DRIVER, op::FLUSH, 0)? != answer::MEDIUM {
+        return Err("a FLUSH after another client's failed write was answered OK");
+    }
+    if ask(DRIVER, op::FLUSH, 0)? != answer::OK {
+        return Err("the failure was answered a second time");
+    }
+    println!("bound: a write of one client failed; the other's next FLUSH failed once, and no other did");
+    Ok(())
+}
+
 /// The start of the serial number of the matrix's NVMe drives.
 const TEST_SERIAL: &[u8] = b"NACRE-QEMU-";
 
@@ -414,5 +469,5 @@ fn deadline() -> u64 {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[AT, AT_SECOND, AT_VECTOR],
+    &[AT, AT_SECOND, AT_VECTOR, AT_SHARED],
 ]));

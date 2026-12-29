@@ -1026,6 +1026,35 @@ def block_machine():
     return dict(machine, command=command, variants=False, block=True)
 
 
+def flush_doubt_machine():
+    """`block_machine` on a disk of its own, of which one write fails
+    (`blkdebug`): `bound` sees that the failure of one client's write reaches
+    the other's `FLUSH` (docs/filesystem.md section 4.3)."""
+    return dict(block_machine(), name="x86-virtio-blk-flush-doubt", runner=run_flush_doubt,
+                note="one client's write fails, the other's flush must")
+
+
+def run_flush_doubt(machine, name, log, timeout):
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    # `blkdebug` sees the requests of a node above it, so there is one.
+    at = next(i for i, a in enumerate(command) if a.startswith("if=none,id=disk,"))
+    command[at - 1:at + 1] = [
+        "-blockdev", f"driver=file,filename={disk},node-name=file",
+        "-blockdev", "driver=blkdebug,node-name=faulty,image=file,inject-error.0.event=none,"
+                     "inject-error.0.iotype=write,inject-error.0.sector=1000,inject-error.0.errno=5",
+        "-blockdev", "driver=raw,node-name=disk,file=faulty",
+    ]
+    command = [a + ",serial=NACRE-QEMU-FAULT" if a.startswith("virtio-blk-pci,") else a for a in command]
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    text = boot_once(command, log, timeout)
+    problems = check_block(text) + check_memory(text, machine["ram"]) + expect_lines(text, (
+        "bound: a write of one client failed; the other's next FLUSH failed once, and no other did",))
+    os.remove(disk)
+    return text, problems
+
+
 def ramdisk_machine():
     """`q35` with no disk: the `ramdisk-test` kernel, where the root task is the
     client of a RAM disk served by `blockserve::serve_copying`."""
@@ -13765,7 +13794,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),

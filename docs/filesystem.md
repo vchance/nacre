@@ -369,6 +369,31 @@ and secure erase, and request types to match [R31]; and onto NVMe [M14].
    block, a timeout, or that the device is gone.
 5. A block capability names a range and rights. `derive` narrows the range
    or drops write. Bounds are enforced by the block service.
+6. **A failure is every sharer's.** A `FLUSH` covers the whole drive,
+   whatever range a client holds. So when a `FLUSH` fails, or a `WRITE` or
+   `WRITEV` that the drive was given is not reported done, every *other*
+   client that has completed writes not yet covered by a successful `FLUSH`
+   has its next `FLUSH` answered with a failure, once. Its writes may be
+   lost although reads still show them and the drive would take its flush.
+   The client that had the failure is not told again, and a client with no
+   uncovered writes is not disturbed. There is no `FUA` to treat alike: no
+   service here takes one.
+
+   The block service keeps this by badge (`nacre_blk::Unflushed`), so it
+   outlasts a session that the same client opens again; `RELEASE`, the
+   supervisor's word that the client is dead, ends it. The status is the one
+   a failed flush has, `MEDIUM` at block 0, and the drive is not asked. The
+   storage manager is one client of the block service with two of its own,
+   and keeps the same record between those two (its failed flush is
+   `INVALID`, as before).
+
+   What this does not cover:
+   - a new driver instance knows nothing of the last one. A client whose
+     driver was replaced must take everything after its last successful
+     `FLUSH` as unknown (`docs/design-restart.md` 5.4);
+   - a client that dies before it was told takes the knowledge with it: its
+     successor has a new badge and reads what the drive then shows. So does
+     a client of the storage manager, which the manager does not hear of.
 
 Nothing in it mentions files, pools, checksums or keys. A FAT reader for the
 ESP, a raw image writer and this file system use the same interface.
