@@ -9,7 +9,8 @@ is written, and refuses another name for `Addr`. It also keeps the raw system
 calls that take an address (`MAP`, `MAP_INTO`, `REGION_CREATE`), which go round
 the type, to the files that make them.
 
-It also reads every Rust file under user/src for numbers in program memory,
+It reads the library as the two folders it is in, `rt/src` (`nacre_rt`, named `rt/<file>` below) and `user/src` (which
+re-exports it), and the programs of `user/src/bin` and `tls/program/src/main.rs` (as `bin/tls.rs`). It also reads every one of those files for numbers in program memory,
 for pointers made from them without mapping. That part is a net with holes: it
 knows hexadecimal numbers and `1 << 46` written out, in a `const` of `u64` or
 `usize` or in a line of code, and no address worked out any other way (a shift
@@ -35,7 +36,7 @@ COMMON = {"GIB": 1 << 30, "MIB": 1 << 20, "KIB": 1 << 10, "PAGE": 4096}
 # The only ones beside `NOWHERE`, each with why: (file, what the line holds).
 ALLOWED = [
     # Where the heap of a program that is not placed starts.
-    ("heap.rs", "const BASE: usize = 0x4040_0000_0000;"),
+    ("rt/heap.rs", "const BASE: usize = 0x4040_0000_0000;"),
     # Maps into a domain of no program, up to the kernel's limits of tables.
     ("bin/heap.rs", "let at = 0x4000_0000_0000 + (k + 8) * GIB;"),
     ("bin/heap.rs", "let at = 0x4000_0000_0000 + GIB + mapped * PAGE;"),
@@ -45,14 +46,20 @@ ALLOWED = [
 ]
 # Who may say `Addr::fixed`, and why.
 FIXED = {
-    "mapping.rs": "where it is defined",
+    "rt/mapping.rs": "where it is defined",
     "spawn.rs": "what the loader worked out",
-    "heap.rs": "the heap goes on from where it got to",
+    "rt/heap.rs": "the heap goes on from where it got to",
     "bin/heap.rs": "tests of the kernel's limits, at addresses of their own choosing",
+}
+# Who may make a `mapping::Base` from a number (the base the program's spots are offsets from; it is public for `spawn`, which
+# makes a child's, and for `aslr`, which draws a program's own).
+BASE = {
+    "rt/aslr.rs": "draws the program's own",
+    "spawn.rs": "the child's, from what the loader worked out",
 }
 # Who may name a system call that takes an address as a number.
 RAW = {
-    "lib.rs": "`map` and its relatives",
+    "rt/lib.rs": "`map` and its relatives",
     "pager.rs": "`pager::create`",
     "bin/fuzzer.rs": "hands the kernel whatever it can",
 }
@@ -60,6 +67,8 @@ RAW = {
 UNLISTED = [
     (FIXED, r"\bAddr\s*>?\s*::\s*fixed\b", "an address that is no `Spot`"),
     (FIXED, r"\bAddr\s+as\s+\w|\btype\s+\w+\s*=\s*(?:\w+\s*::\s*)*Addr\b", "another name for `Addr`"),
+    (BASE, r"\bBase\s*>?\s*::\s*new\b", "a `Base` made from a number"),
+    (BASE, r"\bBase\s+as\s+\w|\btype\s+\w+\s*=\s*(?:\w+\s*::\s*)*Base\b", "another name for `Base`"),
     (RAW, r"\bcall\s*::\s*(?:(?:MAP|MAP_INTO|REGION_CREATE)\b|\*|\{[^}]*\b(?:MAP|MAP_INTO|REGION_CREATE)\b)", "a raw call that takes an address"),
     (RAW, r"\babi\s*::\s*call\s+as\s+\w", "another name for the system calls' numbers"),
 ]
@@ -91,7 +100,7 @@ def work_out(expression, names):
 
 
 def problems_of(name, text, low):
-    """What is wrong in the file `name` of user/src; `low` is the lowest
+    """What is wrong in the file `name` (of user/src, or `rt/` and the name under rt/src); `low` is the lowest
     address anything is placed at."""
     lines = [re.sub(r"//.*", "", line).strip() for line in text.split("\n")]
     constants = dict(CONST.findall("\n".join(lines)))
@@ -158,8 +167,8 @@ def modules_of(text, at):
 
 
 def used(text):
-    """The paths under `user::` that `text` names, those of a `use` group too."""
-    paths = set(re.findall(r"\buser::((?:\w+::)*\w+)", text))
+    """The paths under `user::` or `nacre_rt::` that `text` names, those of a `use` group too."""
+    paths = set(re.findall(r"\b(?:user|nacre_rt)::((?:\w+::)*\w+)", text))
 
     def group(prefix, inside):
         depth, start, parts = 0, 0, []
@@ -177,7 +186,7 @@ def used(text):
             elif path:
                 paths.add(path)
 
-    for m in re.finditer(r"\buser::((?:\w+::)*)\{", text):
+    for m in re.finditer(r"\b(?:user|nacre_rt)::((?:\w+::)*)\{", text):
         group(m.group(1), text[m.end():closed(text, m.end() - 1)])
     return paths
 
@@ -195,7 +204,7 @@ def list_problems(files):
         for m in constants:
             if m.group(1) not in named:
                 found.append(f"{name}: `{m.group(1)}` is in no `SPOTS` and no `apart`")
-        if name != "mapping.rs":
+        if name not in ("rt/mapping.rs", "mapping.rs"):
             for m in re.finditer(r"\bspot!\s*\(", text):
                 if not re.search(DECLARED.pattern + r"\s*(?:\w+\s*::\s*)*$", text[:m.start()]):
                     found.append(f"{name}: a `spot!` that is no `const X: Spot`")
@@ -210,7 +219,8 @@ def list_problems(files):
                 elif stem != program:
                     own.setdefault(program, set()).add(stem)
         else:
-            module = [] if name == "lib.rs" else name.removesuffix(".rs").split("/")
+            own_name = name.removeprefix("rt/")
+            module = [] if own_name == "lib.rs" else own_name.removesuffix(".rs").split("/")
             for at, _ in spots:
                 library["::".join(module + modules_of(text, at))] = name
     for program, names in sorted(programs.items()):
@@ -220,13 +230,13 @@ def list_problems(files):
         for module, file in sorted(library.items()):
             if module:
                 uses = any(path == module or path.startswith(module + "::") for path in paths)
-                wanted = f"user::{module}::SPOTS"
+                wanted = rf"(?:user|nacre_rt)::{module}::SPOTS"
             else:
                 # The library's own root: the spots it declares, by name.
                 uses = bool(paths & set(DECLARED.findall(files[file])))
-                wanted = "user::SPOTS"
+                wanted = r"(?:user|nacre_rt)::SPOTS"
             if uses and (program, module) not in CHILD_ONLY and not re.search(rf"\b{wanted}\b", listed):
-                found.append(f"bin/{program}: uses `user::{module or '*'}` and its `apart` lacks `{wanted}`")
+                found.append(f"bin/{program}: uses `user::{module or '*'}` and its `apart` lacks `user::{module + '::' if module else ''}SPOTS`")
         for module in sorted(own.get(program, ())):
             if not re.search(rf"\b{module}::SPOTS\b", listed):
                 found.append(f"bin/{program}: its `apart` lacks `{module}::SPOTS`")
@@ -273,6 +283,8 @@ def self_test():
         "map(memory, 0x4000_0000_0000 + 80 * GIB)?;",
         "let at = 0x4000_0000_0000_usize;",
         "map(memory, Addr::fixed(where_from))?;",
+        "set_base(mapping::Base::new(x));",
+        "use user::mapping::Base as B;",
         "map(memory, Addr :: fixed(x))?;",
         "map(memory, <Addr>::fixed(x))?;",
         "map(memory, <user::mapping::Addr>::fixed(x))?;",
@@ -298,35 +310,80 @@ def self_test():
     for line in good:
         assert not problems_of("x.rs", line, low), line
     lists_self_test()
-    assert not problems_of("lib.rs", "syscall(call::MAP, args);", low)
-    assert not problems_of("heap.rs", "map(slot, Addr::fixed(end));", low)
+    tree_self_test()
+    assert not problems_of("rt/lib.rs", "syscall(call::MAP, args);", low)
+    assert not problems_of("rt/heap.rs", "map(slot, Addr::fixed(end));", low)
     print("check-addresses: self-test passed")
+
+
+def collect(root):
+    """The Rust files read, by name: `user/src` as it is, `rt/src` as `rt/<file>`, and the `tls` program as `bin/tls.rs`."""
+    texts = {}
+    for prefix, folder in (("", ("user", "src")), ("rt/", ("rt", "src"))):
+        source = os.path.join(root, *folder)
+        for here, _, files in os.walk(source):
+            for file in sorted(files):
+                if file.endswith(".rs"):
+                    path = os.path.join(here, file)
+                    with open(path) as f:
+                        texts[prefix + os.path.relpath(path, source).replace(os.sep, "/")] = f.read()
+    with open(os.path.join(root, "tls", "program", "src", "main.rs")) as f:
+        texts["bin/tls.rs"] = f.read()
+    return texts
+
+
+def check(texts, low, listed=True):
+    found, used = [], set()
+    for name, text in texts.items():
+        found += problems_of(name, text, low)
+        used |= {(name, line.split("//")[0].strip()) for line in text.split("\n")}
+    found += [f"{file}: allowed, and not there: {line}" for file, line in ALLOWED if listed and (file, line) not in used]
+    return found + list_problems(texts)
+
+
+def tree_self_test():
+    """The same walk over a small tree: what is in `rt/src` and in the `tls` program is read."""
+    import tempfile
+    low = USER_BASE + (64 << 30)
+    files = {
+        "rt/src/lib.rs": "pub const RING: Spot = crate::spot!(0, 1);\npub const SPOTS: &[Spot] = &[RING];",
+        "rt/src/net.rs": "const AT: Spot = crate::spot!(1, 1);\npub const SPOTS: &[Spot] = &[AT];",
+        "rt/src/time.rs": "fn now() {}",
+        "rt/src/heap.rs": "const BASE: usize = 0x4040_0000_0000;\nmap(s, Addr::fixed(end));",
+        "rt/src/mapping.rs": "pub fn apart() {}\nfn f() { Addr::fixed(x); }",
+        "user/src/lib.rs": "pub use nacre_rt::*;",
+        "user/src/bin/netcheck.rs": "const _: () = assert!(user::mapping::apart(&[\n    user::net::SPOTS,\n    user::SPOTS,\n]));\nfn f() { user::net::x(user::RING); }",
+        "tls/program/src/main.rs": "const POOL: Spot = nacre_rt::spot!(2, 1);\nconst _: () = assert!(nacre_rt::mapping::apart(&[&[POOL], nacre_rt::net::SPOTS]));\nfn f() { nacre_rt::net::x(); }",
+    }
+    def run(changes):
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in {**files, **changes}.items():
+                path = os.path.join(root, *name.split("/"))
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.write(text)
+            return check(collect(root), low, listed=False)
+    assert not run({}), run({})
+    for name, changes in {
+        "a fixed address in rt/src/time.rs": {"rt/src/time.rs": "const AT: usize = 0x4000_b000_0000;"},
+        "an unlisted spot in rt/src/time.rs": {"rt/src/time.rs": "const T: Spot = crate::spot!(9, 1);"},
+        "net::SPOTS taken out of netcheck's apart": {"user/src/bin/netcheck.rs": "const _: () = assert!(user::mapping::apart(&[\n    user::SPOTS,\n]));\nfn f() { user::net::x(user::RING); }"},
+        "net::SPOTS taken out of the tls program's apart": {"tls/program/src/main.rs": "const POOL: Spot = nacre_rt::spot!(2, 1);\nconst _: () = assert!(nacre_rt::mapping::apart(&[&[POOL]]));\nfn f() { nacre_rt::net::x(); }"},
+        "a fixed address in the tls program": {"tls/program/src/main.rs": "const X: usize = 0x4000_b000_0000;"},
+        "an Addr::fixed in rt/src/time.rs": {"rt/src/time.rs": "fn f() { Addr::fixed(1); }"},
+    }.items():
+        assert run(changes), name
 
 
 def main():
     if "--self-test" in sys.argv:
         self_test()
         return 0
-    low = lowest_placed()
-    found, used, texts = [], set(), {}
-    source = os.path.join(ROOT, "user", "src")
-    for folder, _, files in os.walk(source):
-        for file in sorted(files):
-            if not file.endswith(".rs"):
-                continue
-            path = os.path.join(folder, file)
-            name = os.path.relpath(path, source).replace(os.sep, "/")
-            with open(path) as f:
-                text = f.read()
-            found += problems_of(name, text, low)
-            texts[name] = text
-            used |= {(name, line.split("//")[0].strip()) for line in text.split("\n")}
-    found += [f"{file}: allowed, and not there: {line}" for file, line in ALLOWED if (file, line) not in used]
-    found += list_problems(texts)
+    found = check(collect(ROOT), lowest_placed())
     for problem in found:
         print(problem)
     if not found:
-        print("check-addresses: no program in user/src names an address it maps at")
+        print("check-addresses: no program in user/src, rt/src or the tls program names an address it maps at")
     return 1 if found else 0
 
 

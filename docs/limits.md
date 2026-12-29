@@ -33,7 +33,7 @@ by capabilities (about 1 GiB), and 16 x 16 x 2 MiB more by such mappings
 
 | Limit | Where | What holds it there | Becomes |
 |---|---|---|---|
-| 2 MiB a memory object (also an image, a loader step, a heap growth) | `PageList::MAX`, `loader`, `user/src/heap.rs` | one list frame | a tree of list frames (4.1): **gone**, L2 steps 3 and 4 (509 GiB an object) |
+| 2 MiB a memory object (also an image, a loader step, a heap growth) | `PageList::MAX`, `loader`, `rt/src/heap.rs` | one list frame | a tree of list frames (4.1): **gone**, L2 steps 3 and 4 (509 GiB an object) |
 | 16 mappings a domain (and 16 segments, `loader`) | `MAX_MAPPINGS` | an array in the domain | records, paid per mapping (4.2): **gone**, L2 steps 2 and 4 |
 | 128 frames an address space (about 250 MiB of page tables' reach) | `space.rs` `MAX_FRAMES` | an array of owned frames | a count (4.3): **gone**, L2 step 1 |
 | Kernel pool: a sixteenth of RAM, at most 256 MiB or RAM/128 | `frames.rs` `Planner` | no kernel mapping changes after boot | grows and shrinks (section 3) |
@@ -306,7 +306,7 @@ All four steps are built (4.3, and below).
 3. **Built (ABI 3.2).** List trees and the stepped free, `MAP`, `MAP_INTO`,
    unmap and `sync_code`, with memory "being freed" and a recorded mapping
    progress. See "Step 3: the design" and "Step 3 as built" below.
-4. **Built.** `loader` (16 segments, 2 MiB steps), `user/src/heap.rs` and
+4. **Built.** `loader` (16 segments, 2 MiB steps), `rt/src/heap.rs` and
    the image limit, which followed once the kernel accepted what they ask
    for. See "Step 4 as built" below.
 

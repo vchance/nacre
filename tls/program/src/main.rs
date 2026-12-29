@@ -212,10 +212,12 @@ fn connect_and_get(job: &JobRead, page: *mut u8) -> Result<u64, Refused> {
         other => connection(&other, 0),
     })?;
     let mut io = Wire { session: &mut session, socket };
-    // The hook of the crash boot (the test image only): a request for `/crash.test` makes this program fault once the
-    // first of the answer is with the shell, which must say so, remove what it had begun and carry on.
+    // The hook of the crash boot (the test image only): a request for `/crash.test` makes this program fault once a megabyte of the answer is with the shell, which must say so, remove what it had begun and carry on.
     #[cfg(feature = "test-image")]
     let crash = job.request().windows(11).any(|w| w == b"/crash.test");
+    // It faults after about a megabyte, so that the shell has put parts of the answer on the disk that it must take away.
+    #[cfg(feature = "test-image")]
+    let mut delivered = 0usize;
     let mut sink = |bytes: &[u8]| -> bool {
         for chunk in bytes.chunks(DATA_MOST) {
             // SAFETY: the pool is mapped (see `fetch`); the data pages start at `DATA_AT` and hold
@@ -230,7 +232,11 @@ fn connect_and_get(job: &JobRead, page: *mut u8) -> Result<u64, Refused> {
                 _ => return false,
             }
             #[cfg(feature = "test-image")]
-            if crash {
+            {
+                delivered += chunk.len();
+            }
+            #[cfg(feature = "test-image")]
+            if crash && delivered >= 1_000_000 {
                 println!("tls: crashing on purpose (test image)");
                 // SAFETY: none; it is to fault.
                 unsafe { core::ptr::null_mut::<u8>().write_volatile(1) };

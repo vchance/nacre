@@ -20,9 +20,20 @@ fn urls() {
     ] {
         assert_eq!(ok(bad), Err(UrlError::Malformed), "{bad:?}");
     }
-    for bad in ["http://1.2.3/", "http://010.0.2.2/", "http://a..b/", "http://.a/", "http://a./", "https://256.1.1.1/", "http://1.2.3.4.5/"] {
+    for bad in ["http://1.2.3/", "http://010.0.2.2/", "http://a..b/", "http://.a/", "https://256.1.1.1/", "http://1.2.3.4.5/"] {
         assert_eq!(ok(bad), Err(UrlError::Host), "{bad:?}");
     }
+    // One final dot is a name's own, and is not part of what is used.
+    assert_eq!(ok("http://example.com./x"), Ok(("example.com", 80, "/x")));
+    assert_eq!(ok("https://localhost.:8443/"), Ok(("localhost", 8443, "/")));
+    for bad in ["http://example.com../", "http://./", "http://a.b../", "http://1.2.3./", "http://..a/"] {
+        assert!(parse_url(bad).is_err(), "{bad:?}");
+    }
+    // The `Host` line has the name without the dot.
+    let mut out = [0; MAX_REQUEST];
+    let n = request(&parse_url("http://example.com./x").unwrap(), &mut out).unwrap();
+    assert!(out[..n].starts_with(b"GET /x HTTP/1.0\r\nHost: example.com\r\n"));
+    assert_eq!((name("example.com."), name("example.com"), name("a.."), name("."), name("1.2.3."), name("")), (Some("example.com"), Some("example.com"), None, None, None, None));
     for good in ["http://a/", "http://a.b-c_d.example/", "http://1a/", "http://localhost:8080/", "http://10.0.2.2/", "http://a1.2b/"] {
         assert!(parse_url(good).is_ok(), "{good:?}");
     }

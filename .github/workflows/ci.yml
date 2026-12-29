@@ -88,7 +88,12 @@ jobs:
       - name: nacre-core
         run: cargo test -p nacre-core --release --target-dir target/loom loom
       - name: ring
-        run: cargo test -p nacre-ring-loom --release --target-dir target/loom loom
+        # All of the crate's tests are models and none has `loom` in its name, so no filter; and the job fails if fewer than
+        # the five ran (the crate is empty without `--cfg loom`).
+        run: |
+          set -o pipefail
+          cargo test -p nacre-ring-loom --release --target-dir target/loom 2>&1 | tee ring-loom.log
+          grep -q '^test result: ok\. 5 passed; 0 failed' ring-loom.log
       - name: the kernel's log ring
         run: cargo test -p nacre-klog --release --target-dir target/loom loom
 

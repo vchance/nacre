@@ -89,7 +89,7 @@ def unsafe():
     for target in ("aarch64-unknown-none", "x86_64-unknown-none"):
         runs += [clippy("-p user --bins", f, target) for f in PROGRAMS]
         # What `user` re-exports and the `tls` program is built on, linted on its own (a dependency is not linted by `-p user`).
-        runs.append(clippy("-p nacre-rt", "", target))
+        runs += [clippy("-p nacre-rt", f, target) for f in ("", "net-crash-test,fixed-layout")]
     return runs + [clippy("-p user --bins", f, "x86_64-unknown-none") for f in PROGRAMS_X86]
 
 

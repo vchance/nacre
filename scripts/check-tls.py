@@ -167,7 +167,9 @@ def main():
     # `tls/program/Cargo.toml` names `test-roots` once, under its feature `test-image`; the program's source is looked at below.
     allowed = {"tls/nacre-tls/Cargo.toml", "tls-host/tests/Cargo.toml", "fuzz/Cargo.toml", "scripts/check-tls.py", "tls/program/Cargo.toml"}
     names = ("test-roots", "test-provider")
-    for base in (TLS, HOST, ROOT / "fuzz", ROOT / "kernel", ROOT / "user", ROOT / ".github", ROOT / "scripts"):
+    for base in (TLS, HOST, ROOT / "fuzz", ROOT / "kernel", ROOT / "user", ROOT / ".github", ROOT / "scripts",
+                 # What the `tls` program is made of besides `tls/`:
+                 ROOT / "rt", ROOT / "net", ROOT / "tlswire", ROOT / "sha256", ROOT / "ring", ROOT / "abi", ROOT / "loader"):
         for p in files(base) if base.exists() else []:
             rel = p.relative_to(ROOT).as_posix()
             if any(n in p.read_text(errors="replace") for n in names):

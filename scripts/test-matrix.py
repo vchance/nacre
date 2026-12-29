@@ -2602,7 +2602,7 @@ def run_tls(machine, name, log, timeout):
             slow = serve("good", "trickle")
             script += [
                 ([], f"fetch {slow}/x big\r"), (["\n"], None), ([], ("wait", lambda: time.sleep(4) or True)), ([], "\x03"),
-                (["interrupted", "> "], f"fetch {small2}/small small\r"), (["fetched 1000 bytes", "> "], None),
+                (["interrupted", "> "], "files\r"), (["  big  1500001 bytes", "> "], f"fetch {small2}/small small\r"), (["fetched 1000 bytes", "> "], None),
             ]
             script += [([], "run tls\r"), ([known, "all as published", "> "], "files\r"), (["  big  1500001 bytes", "  small  1000 bytes", "> "], None)]
         elif variant == "noseed":
@@ -2641,6 +2641,8 @@ def run_tls(machine, name, log, timeout):
     problems += [f"saw '{wrong}'" for wrong in ("WRONG",) if wrong in text]
     if variant != "noseed" and "NACRE-TLS-TEST-IMAGE" not in text:
         problems.append("the test image does not say that it is one")
+    if variant in ("tls", "crash") and ".incoming-" in text:
+        problems.append("a file of an answer on its way (.incoming-) is listed after the fetches were over")
     if variant == "tls":
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "big", tls_pattern(big))]
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "small", tls_pattern(1000))]
@@ -2650,8 +2652,6 @@ def run_tls(machine, name, log, timeout):
     elif variant == "crash":
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "after", tls_pattern(4000))]
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, "before", tls_pattern(70000))]
-        if "  .incoming" in text:
-            problems.append("what the cut answer had begun is still there")
     problems += check_places(text, *machine["places"][0]) + check_memory(text, machine["ram"]) + host_check(disk)
     if not problems:
         os.remove(disk)
@@ -6293,7 +6293,7 @@ class Web:
 
 
 # How long after a fault of `net` the shell may take to say so: under the
-# shortest deadline a request has (`lease`, 5 s; `ping` 10 s; user/src/net.rs).
+# shortest deadline a request has (`lease`, 5 s; `ping` 10 s; rt/src/net.rs).
 # Only the fetch step proves that the doorbell is looked at while a request
 # waits: a `ping` sleeps between its requests, and a fault that comes then is
 # found by the next one's signal to the doorbell.
@@ -6309,7 +6309,7 @@ INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # What the USB programs say of their test hooks: only in the kernels
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
-# What only a kernel built with `fixed-layout` says (user/src/aslr.rs): its
+# What only a kernel built with `fixed-layout` says (rt/src/aslr.rs): its
 # programs are at the same addresses every boot. No stick has it.
 FIXED_MARK = b"fixed layout build"
 # What the `qemu-port-bars-test` build says, and no other.

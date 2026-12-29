@@ -784,7 +784,7 @@ no automatic stealing).
    Built: the notice, the call, the guarded routines (`user::guarded`, copies
    and word accesses in one section), the consumer's line, a test in the
    `threads` program in which a thread copies from memory a split budget paid
-   for while the budget is destroyed (`user/src/recover.rs`), and the `ring`
+   for while the budget is destroyed (`rt/src/recover.rs`), and the `ring`
    crate's region accesses through those routines (`ring::Access`: `Plain` on
    the host, `Guarded` on the machine). A fault in one is `ProtocolError::Lost`.
    See decision 52.
@@ -1153,7 +1153,7 @@ Where this document was silent or ambiguous, the code chose as follows.
     is recovered too. It also follows that a recovered fault does **not**
     say the mapping has gone: a write to memory a client handed over
     without `WRITE` recovers with the mapping still there, and no notice
-    is on its way. The rule for a service (`user/src/guarded.rs`, R-3 of
+    is on its way. The rule for a service (`rt/src/guarded.rs`, R-3 of
     the review): check that the address is inside the session's mapping
     (outside, it is the service's own bug: end); close the session by
     deleting the capability; never block on the notice; after the `DELETE`

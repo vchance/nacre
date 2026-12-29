@@ -34,17 +34,25 @@ pub enum UrlError {
     Host,
 }
 
-/// Whether `text` can be a host name: labels of one to 63 letters, digits, `-` and `_`, no empty one, and a last label that is not
-/// all digits (so a dotted number that is not an address, `1.2.3`, is not taken for a name).
-pub fn is_name(text: &str) -> bool {
+/// The host name `text` is, without the one final dot a name may have (`example.com.` is `example.com`: the name the resolver,
+/// the certificate's check, the SNI and the `Host` line all use). `None` if it is not a name: labels of one to 63 letters, digits,
+/// `-` and `_`, none empty, and a last label that is not all digits (so a dotted number that is not an address, `1.2.3`, is
+/// not taken for a name).
+pub fn name(text: &str) -> Option<&str> {
+    let bare = text.strip_suffix('.').unwrap_or(text);
     let mut last = "";
-    for label in text.split('.') {
+    for label in bare.split('.') {
         if label.is_empty() || label.len() > 63 {
-            return false;
+            return None;
         }
         last = label;
     }
-    !last.is_empty() && !last.bytes().all(|b| b.is_ascii_digit())
+    (!last.bytes().all(|b| b.is_ascii_digit())).then_some(bare)
+}
+
+/// Whether `text` can be a host name, see [`name`].
+pub fn is_name(text: &str) -> bool {
+    name(text).is_some()
 }
 
 /// The address `text` is, if it is four decimal numbers.
@@ -92,9 +100,8 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     if !path.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(UrlError::Malformed);
     }
-    if address(host).is_none() && !is_name(host) {
-        return Err(UrlError::Host);
-    }
+    // The one final dot of a name is not part of it: what is used from here is the name without it.
+    let host = if address(host).is_some() { host } else { name(host).ok_or(UrlError::Host)? };
     Ok(Url { host, port, path, secure })
 }
 

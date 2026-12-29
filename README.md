@@ -260,6 +260,13 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            the programs
     ring/                  the shared-memory ring protocol (descriptors, buffer
                            pools, doorbell suppression); builds on the host
+                           (package `nacre-ring`; its loom models are in
+                           `ringloom/`)
+    rt/                    what a program needs to run: system calls, start-up,
+                           heap, entropy, time and the network client (package
+                           `nacre-rt`; `user` re-exports it, and the `tls`
+                           program is built on it alone)
+    sha256/                SHA-256, for the address-space draw and the disk report
     console/               the console protocol, line discipline, UART drivers
                            and the shell's core; builds on the host
     fdt/                   the device tree parser the kernel and the root task
@@ -335,8 +342,8 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring
                            peer, system calls)
-    user/                  the programs and their library (system calls, the
-                           ring link, heap), built for both targets; `fuzzer`
+    user/                  the programs and the rest of their library (the ring
+                           link, services; the runtime is in `rt/`), built for both targets; `fuzzer`
                            attacks the system calls
     kernel/src/arch/       everything CPU- or boot-specific
     scripts/               run scripts, the test matrix, make-image.py (ELF to
@@ -525,7 +532,7 @@ too and records what it was asked, so the system-call tests drive a
                                                      # and the scheduler's IPC calls on two cores
     cargo +nightly fuzz run elf                      # needs cargo-fuzz and nightly
     cargo ring-test                                  # the ring library: unit, property tests
-    RUSTFLAGS="--cfg loom" cargo test -p ring --release --target-dir target/loom loom
+    RUSTFLAGS="--cfg loom" cargo test -p nacre-ring-loom --release --target-dir target/loom
                                                      # model-check doorbell suppression
     cargo +nightly fuzz run ring                     # a hostile ring peer
     cargo +nightly fuzz run syscall                  # random system calls from fake processes

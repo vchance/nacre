@@ -251,9 +251,9 @@ fn find(session: &mut Session, host: &str) -> Result<Ipv4Addr, Ended> {
     if let Some(address) = http::address(host) {
         return Ok(address);
     }
-    if !http::is_name(host) {
+    let Some(host) = http::name(host) else {
         return Err(Failure::Said("that is not a name or an address").into());
-    }
+    };
     let found = session.resolve(BADGE, host)?;
     found.addresses().first().copied().ok_or(Ended::Net(Error::Refused(Status::NoName)))
 }

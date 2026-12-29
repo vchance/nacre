@@ -653,13 +653,26 @@ and the boots. Where it differs from the text above:
   `scripts/third-party.py verify` looks at each of them: no build script, no build-dependency, no outside dependency, `publish = false`.
 - **No build script in `tls/`.** The linker script of the system's programs is given to the one program's link by `cargo rustc ... -- -Clink-arg=-T...`
   in `kernel/build.rs`.
-- **The build's environment is a list, not a clean-up.** `kernel/build.rs` runs cargo with `PATH`, `HOME`, `CARGO_HOME`, `RUSTUP_HOME` and `TMPDIR` and
-  nothing else of the caller's (and rustup's auto-install off), so that a `CARGO_TARGET_*_RUSTFLAGS`, a `CARGO_PROFILE_*`, a `RUSTC_WRAPPER` or a
-  `RUSTFLAGS` cannot change the cryptography (with them the reviewer's AVX2 build kept 11 000 vector instructions into later builds). It refuses a
-  cargo configuration above the repository or in `CARGO_HOME` that sets flags, a compiler, a wrapper, a linker, `env`, the release
-  profile, `patch`, `source`, `paths` or `include`, and compares `cargo -V` and `rustc -V` with the file's version exactly (`1.97.1 (`, not `1.97.10`).
-  `scripts/third-party.py` has the same list (`KEEP_ENV`) and the same refusal. The kernel build does not scan the program for vector code (it
-  would need a disassembler); `third-party.py build-check` does, in CI.
+- **The build's environment is a list, and what is left is set over.** `kernel/build.rs` runs cargo with `PATH`, `HOME`, `CARGO_HOME`,
+  `RUSTUP_HOME` and `TMPDIR` and nothing else of the caller's (and rustup's auto-install off), so that a `CARGO_TARGET_*_RUSTFLAGS`, a
+  `CARGO_PROFILE_*`, a `RUSTC_WRAPPER` or a `RUSTFLAGS` cannot change the cryptography (with them the reviewer's AVX2 build kept 11 000 vector
+  instructions into later builds). What a configuration file could still say is set over it with variables, which cargo reads before any file:
+  `CARGO_ENCODED_RUSTFLAGS` is the flags (the list `TLS_FLAGS`, which the build compares with `tls/.cargo/config.toml`), `RUSTC` is the compiler
+  that rustup names for `tls/` and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` are empty, and `CARGO_PROFILE_RELEASE_PANIC`, `_LTO` and
+  `_OVERFLOW_CHECKS` are what `tls/Cargo.toml` says of the release profile (compared too). What no variable can set over (`patch`, `source`,
+  `paths`, `include`, `env`, `unstable`, the other keys of the release profile, a linker) is kept out by refusing the file: every configuration
+  file above `tls/` and in `CARGO_HOME` but `tls/.cargo/config.toml` must hold only `[alias]`, `[term]`, `[net]`, `[http]`, `[cargo-new]`,
+  `[future-incompat-report]`, `[build] jobs`, `runner` and `rustflags` of a target, and the dev, test and bench profiles, in a form read line
+  by line (a bare key, a value of one line); a dotted or quoted key, an inline table or a list over several lines is refused, because it is not
+  read with certainty. The folder's `.git` decides nothing, so a tree made by `git archive` builds. `cargo -V` and `rustc -V` are compared with
+  the file's version exactly (`1.97.1 (`, not `1.97.10`). `scripts/third-party.py` has the same list (`KEEP_ENV`) and the same refusal, read with a
+  TOML parser, and trusts by path only the repository's own files (this checkout's root config and, in a worktree, the main checkout's). The kernel
+  build does not scan the program for vector code (it would need a disassembler); `third-party.py build-check` does, in CI.
+- **The crates of ours that `tls` is made with are a list.** `scripts/third-party.py verify` has the seven (`nacre-rt`, `nacre-net`,
+  `nacre-tlswire`, `nacre-ring`, `nacre-sha256`, `abi`, `loader`) at their folders and refuses another path, a `[lib]` with more than a name,
+  `test` and `bench` (a `path`, `proc-macro`), a build script or any table but the few they have, in them and in the members of `tls/`.
+- **A name's final dot** (`example.com.`) is the name's own and is not part of what is used: the URL's host is `example.com`, which is what the
+  resolver, the certificate's check, the server name sent and the `Host` line all get (`nacre_net::http::name`).
 - **The test server** has three modes more (`redirect`, `empty`, `nostatus`; the boot `x86-full-shell-tls` serves each); the boots are in `scripts/test-matrix.py`
   (`tls_machine`, `run_tls`): `x86-full-shell-tls`, `-noseed`, `-noclock`, `x86-full-tls-crash` (the test image faults when the request
   is for `/crash.test`, after the first of the answer), and the two known-answer boots.
