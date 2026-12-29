@@ -99,7 +99,9 @@ fn main() {
                 })
                 .collect();
             let store = rustls::RootCertStore { roots };
-            wants.with_client_cert_verifier(rustls::server::WebPkiClientVerifier::builder(Arc::new(store)).allow_unauthenticated().build().unwrap())
+            #[allow(deprecated)] // as above
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(store), Arc::new(rustls::crypto::ring::default_provider())).allow_unauthenticated().build().unwrap();
+            wants.with_client_cert_verifier(verifier)
         }
         None => wants.with_no_client_auth(),
     };
