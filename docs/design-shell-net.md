@@ -51,6 +51,8 @@ Without a network card the shell starts without a network and says so when asked
 - **HTTP/1.0 with `Connection: close`**, so that an answer is not in chunks and
   ends with the connection. The parser (`net/src/http.rs`) does no I/O and is
   tested on the host.
+- **The request says nothing of who sends it**: `GET`, `Host`, `User-Agent: fetch`, `Accept-Encoding:
+  identity`, `Connection: close`, and no other header.
 - **An answer that can be read in two ways is refused**: two lengths that differ, a
   length that is not digits, a continued header line, anything before the status
   line. So is one in a transfer or content encoding, which was not asked for.
@@ -67,7 +69,8 @@ Without a network card the shell starts without a network and says so when asked
   gives no length, a connection closed early looks like the end, as HTTP/1.0 has
   it.
 - **The server cannot drive the terminal**: nothing it sends is printed but the
-  number of its status.
+  number of its status and, for a redirect, an `https` address or a path of visible
+  ASCII, at most 200 bytes.
 
 ## 4. Tests
 

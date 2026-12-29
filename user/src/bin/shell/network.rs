@@ -9,7 +9,7 @@ use core::fmt::Write;
 use console::shell::{ERROR, Failure, NetCommand, PLAIN};
 use nacre_net::Ipv4Addr;
 use nacre_net::grant::{Prefix, Range, Spec, role};
-use nacre_net::http::{self, HttpError, Response, Url, UrlError};
+use nacre_net::http::{self, HttpError, Redirect, Response, Url, UrlError};
 use nacre_net::proto::Status;
 use nacre_tlswire::{Answer, Code, DATA_AT, DATA_MOST, Job, Message, POOL_PAGES as TLS_POOL_PAGES, Refused, slot};
 use user::mapping::Spot;
@@ -98,8 +98,8 @@ fn said_of_answer(error: HttpError) -> Failure {
 enum Ended {
     Net(Error),
     Said(Failure),
-    /// A redirect to an `https` address, which is told and not followed: the status and the address.
-    Moved(u16, [u8; 200], usize),
+    /// A redirect, which is told and not followed: the status, and the `Location` as far as it was kept.
+    Moved(u16, [u8; 256], usize),
 }
 
 impl From<Error> for Ended {
@@ -186,8 +186,7 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
         let _ = session.close_within(&grant, SESSION_MS);
     }
     if let Err(Ended::Moved(number, target, len)) = &done {
-        let target = core::str::from_utf8(target.get(..*len).unwrap_or(&[])).unwrap_or("");
-        writeln!(out, "{ERROR}the server answered with status {number}; it points to {target}, which is not followed: type it to fetch it{PLAIN}")?;
+        moved(*number, target.get(..*len).unwrap_or(&[]), url.as_ref(), out)?;
         return Err(Failure::Reported);
     }
     done.map_err(|ended| match ended {
@@ -317,16 +316,37 @@ fn fetch(session: &mut Session, url: &Url<'_>, path: &str, files: u64, interrupt
     Ok(())
 }
 
-/// What the answer's failure is, with a redirect to an `https` address told where.
+/// What the answer's failure is, with where a redirect points kept to be told.
 fn answer_failure(error: HttpError, response: &Response) -> Ended {
-    if let HttpError::Status(number @ (301 | 302 | 303 | 307 | 308)) = error
-        && let Some(target) = http::printable(response.location())
-    {
-        let mut kept = [0; 200];
-        kept[..target.len()].copy_from_slice(target.as_bytes());
-        return Ended::Moved(number, kept, target.len());
+    if let HttpError::Status(number @ (301 | 302 | 303 | 307 | 308)) = error {
+        let mut kept = [0; 256];
+        let target = response.location();
+        let len = target.len().min(kept.len());
+        kept[..len].copy_from_slice(&target[..len]);
+        return Ended::Moved(number, kept, len);
     }
     Ended::Said(said_of_answer(error))
+}
+
+/// Says that the file has moved, and where if that is something to print (`http::redirect`). Nothing is followed.
+fn moved(number: u16, target: &[u8], url: Option<&Url<'_>>, out: &mut impl Write) -> Result<(), Failure> {
+    const NOT: &str = "which is not followed: type it to fetch it";
+    write!(out, "{ERROR}the server answered with status {number}")?;
+    match (http::redirect(target), url) {
+        (Redirect::Address(target), _) => write!(out, "; it points to {target}, {NOT}")?,
+        (Redirect::Path(path), Some(url)) => {
+            let (scheme, usual) = if url.secure { ("https", 443) } else { ("http", 80) };
+            write!(out, "; it points to {scheme}://{}", url.host)?;
+            if url.port != usual {
+                write!(out, ":{}", url.port)?;
+            }
+            write!(out, "{path}, {NOT}")?;
+        }
+        (Redirect::Plain, _) => write!(out, "; it points to an address without https, which is not followed")?,
+        _ => write!(out, ": it has moved, and redirects are not followed")?,
+    }
+    writeln!(out, "{PLAIN}")?;
+    Ok(())
 }
 
 /// Puts what came next of an answer in the file: whether all of the content has come. The file is begun when the
