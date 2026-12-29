@@ -672,7 +672,7 @@ no instance number left.
 | Images (17 at most then, `abi/src/lib.rs`) | **17: full.** 18 of 18 with the NVMe driver (section 11); at most 24 since ABI 4.5 |
 | Domains (16) | 15 with two programs of the shell's, by count: `usbnet` takes the card driver's place |
 | `xhci` sessions (3) | **3: full** (keyboard, stick, adapter) |
-| Root's places (64), fewest free | **33**, measured (1 of 32 before ABI 4.5). The link endpoint is one more only between `netroot`'s start and `usbroot`'s |
+| Root's places (64), fewest free | **31**, measured (33 before `tls`; 1 of 32 before ABI 4.5). The link endpoint is one more only between `netroot`'s start and `usbroot`'s |
 | `usbroot`'s places (64), fewest free | **33**, measured, with an empty card reader, a keyboard and the adapter and then a card in the reader; 34 with a keyboard and a stick, 38 with the adapter and a keyboard (1, 2 and 6 of 32) |
 | `netroot`'s places (64), fewest free | 38, measured (6 of 32) |
 | The shell's places (64), fewest free | 33, measured in the `shell` kernel (1 of 32) |
