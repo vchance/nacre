@@ -4,6 +4,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::ops::Handle;
 use crate::Error;
 use crate::conflict::{ConflictLog, OpenSince};
 use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
@@ -295,6 +296,9 @@ pub struct Fs<D: BlockDevice> {
     /// The checkpoint a durable commit is making, once it is the commit's own
     /// (after any space made for it): see [`Fs::commit_target`].
     target: Option<u64>,
+    /// A checkpoint began to write its root record and did not finish: see
+    /// [`Fs::root_in_doubt`].
+    root_in_doubt: bool,
     stamp: Stamp,
     note: String,
     tick: u64,
@@ -407,6 +411,7 @@ impl<D: BlockDevice> Fs<D> {
             rolled_back_from: None,
             failed: false,
             target: None,
+            root_in_doubt: false,
             stamp: options.stamp,
             note: String::new(),
             tick: 0,
@@ -557,6 +562,7 @@ impl<D: BlockDevice> Fs<D> {
                         rolled_back_from,
                         failed: false,
                         target: None,
+                        root_in_doubt: false,
                         stamp: Stamp::default(),
                         note: String::new(),
                         tick: 0,
@@ -702,6 +708,21 @@ impl<D: BlockDevice> Fs<D> {
     /// the reopened pool whether that number is its head.
     pub const fn commit_target(&self) -> Option<u64> {
         self.target
+    }
+
+    /// Whether a checkpoint failed after it began to write its root record.
+    /// The record may then be in the device's volatile cache and nowhere else:
+    /// an opening would read it, and a power cut could still take it. A caller
+    /// that opens the pool again on the same device flushes it first.
+    pub const fn root_in_doubt(&self) -> bool {
+        self.root_in_doubt
+    }
+
+    /// Whether `handle`'s object is one this pool has given a number. A handle
+    /// that was held across an opening may name an object that was never
+    /// written, and its number is the next one made (see [`Handle::gone`]).
+    pub fn has_made(&self, handle: &Handle) -> bool {
+        handle.id() < self.next_id
     }
 
     /// Forgets [`Fs::commit_target`], before a request.
@@ -1521,6 +1542,7 @@ impl<D: BlockDevice> Fs<D> {
         // recovery takes the newest that is valid, so either, or both, may
         // have landed. Nothing is queued: the flush above emptied it.
         debug_assert!(self.st.queue_is_empty(), "writes queued behind the root records");
+        self.root_in_doubt = true;
         let slots = [self.st.geo.slot(0, k % SLOTS), self.st.geo.slot(1, k % SLOTS)];
         self.st.dev.write_many(&[(slots[0], &record[..]), (slots[1], &record[..])], fua).map_err(Error::Device)?;
         self.st.written.root_bytes += 2 * BLOCK as u64;
@@ -1529,6 +1551,7 @@ impl<D: BlockDevice> Fs<D> {
             self.st.written.flushes += 1;
         }
         self.st.written.checkpoints += 1;
+        self.root_in_doubt = false;
 
         // Durable.
         self.seq = k;

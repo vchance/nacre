@@ -526,6 +526,7 @@ too and records what it was asked, so the system-call tests drive a
                                                      # the file system's power-cut tests
                                                      # without their bounds: tens of minutes
     cargo +nightly fuzz run fs                       # damaged file system images
+    cargo +nightly fuzz run files                    # the file service: clients, faults, restarts
     PROPTEST_CASES=5000 cargo host-test              # more random cases
     RUSTFLAGS="--cfg loom" cargo test -p nacre-core --release --target-dir target/loom loom
                                                      # model-check the lock, queues, shootdown,

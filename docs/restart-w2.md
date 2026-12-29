@@ -348,9 +348,9 @@ exercises:
   covers at every point; in the guest the kill lands where it lands.
 * `OPEN` is `FULL` while Detached: a client that opens a session during the gap
   is refused, not parked (design 4.3).
-* No fuzz target for the file service exists in `fuzz/`; the design's
-  `DeviceLost`/`Rewire` events for it are covered by the proptest model and the
-  device-loss sweep instead.
+* The fuzz target `files` (`fuzz/fuzz_targets/files.rs`) drives the file
+  service with the design's `DeviceLost`/`Rewire` events at any device call,
+  beside the proptest model and the device-loss sweep.
 * **Not run:** a real controller's cache on `CC.EN = 0` (open question 8:
   flushed first as R5 does), the sticky read-only path in the guest, hardware, the
   aarch64 kernels (no disk driver there).

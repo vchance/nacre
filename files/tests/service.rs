@@ -937,3 +937,114 @@ fn rig_with_history(n: u8) -> Rig<MemDevice> {
     }
     rig
 }
+
+/// A file made and not yet durable is not in the pool that is opened again
+/// after a failure, and its number is the next file's. A handle to it is not a
+/// handle to that file (found by the fuzz target `files`).
+#[test]
+fn a_handle_to_a_file_the_reopened_pool_does_not_have_never_names_another() {
+    let mut rig = Rig::new(FaultDevice::new(1024));
+    let (s, other) = (rig.open(Rights::ALL).unwrap(), rig.open(Rights::ALL).unwrap());
+    let kept = rig.create(s, ROOT_HANDLE, "kept", kind::FILE);
+    let mine = rig.ok(s, op::CREATE, [ROOT_HANDLE, 0, 4, kind::FILE], b"mine").0[0];
+
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
+    assert_eq!(rig.call(other, op::SYNC, [0; 4], &[]).0, status::FAILED);
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
+    assert_eq!(rig.lookup(s, ROOT_HANDLE, "mine"), Err(status::NOT_FOUND));
+
+    let theirs = rig.create(other, ROOT_HANDLE, "theirs", kind::FILE);
+    rig.write(other, theirs, 0, b"theirs alone");
+    assert_eq!(rig.read(s, mine, 0, 64), Err(status::REMOVED));
+    assert_eq!(rig.call(s, op::WRITE, [mine, 0, 0, 4], b"over").0, status::REMOVED);
+    assert_eq!(rig.read(other, theirs, 0, 64).unwrap(), b"theirs alone");
+    // What was on the device keeps its handle.
+    assert_eq!(rig.read(s, kept, 0, 64).unwrap(), b"");
+    rig.sound();
+}
+
+/// A device whose flush fails once, `after` more that succeed.
+#[derive(Clone)]
+struct FlushFailsOnce {
+    inner: FaultDevice,
+    after: Option<u32>,
+}
+
+impl nacre_fs::BlockDevice for FlushFailsOnce {
+    fn info(&self) -> nacre_fs::DeviceInfo {
+        self.inner.info()
+    }
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), nacre_fs::DeviceError> {
+        self.inner.read(block, buffer)
+    }
+    fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), nacre_fs::DeviceError> {
+        self.inner.write(block, data, fua)
+    }
+    fn flush(&mut self) -> Result<(), nacre_fs::DeviceError> {
+        match self.after {
+            Some(0) => {
+                self.after = None;
+                return Err(nacre_fs::DeviceError::Timeout);
+            }
+            Some(n) => self.after = Some(n - 1),
+            None => {}
+        }
+        self.inner.flush()
+    }
+}
+
+/// The flush after a checkpoint's root record fails: the root is in the drive's
+/// cache and may be nowhere else. The pool that is opened again in place says
+/// nothing is left to write, so what it holds must be on the device before it
+/// is served (found by the fuzz target `files`).
+#[test]
+fn a_root_left_in_the_cache_is_flushed_before_it_is_served_as_durable() {
+    let mut rig = Rig::new(FlushFailsOnce { inner: FaultDevice::new(1024).with_fua(false), after: None });
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    rig.ok(s, op::WRITE, [file, 0, 0, 7], b"pending");
+
+    // The first flush, of the trees, succeeds; the second, of the root, fails.
+    rig.service.fs().unwrap().device_mut().after = Some(1);
+    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::FAILED);
+
+    // "Everything so far is durable."
+    rig.ok(s, op::SYNC, [0; 4], &[]);
+    assert_eq!(rig.read(s, file, 0, 64).unwrap(), b"pending");
+
+    let device = &rig.service.fs().unwrap().device_mut().inner;
+    let image = nacre_fs::device::crash_image(device.base(), device.log(), device.log().len(), &mut |_| nacre_fs::device::Fate::Lost);
+    let mut fs = Fs::open(MemDevice::from_image(image), Default::default()).unwrap();
+    let root = fs.root();
+    let found = fs.lookup(None, &root, "f").unwrap();
+    assert_eq!(fs.read(None, &found, 0, 64).unwrap(), b"pending");
+}
+
+/// And if the flush before the reopening fails too, nothing more is written and
+/// nothing is answered as durable.
+#[test]
+fn a_root_in_doubt_that_cannot_be_flushed_leaves_the_pool_read_only() {
+    let mut rig = Rig::new(FaultDevice::new(1024).with_fua(false));
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    rig.ok(s, op::WRITE, [file, 0, 0, 7], b"pending");
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(1);
+    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::FAILED);
+    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::READ_ONLY);
+}
+
+/// A handle fixed at a commit changes nothing, and is not told that it did:
+/// clearing the never-purge mark through one answered `OK` when the file as it
+/// was had no mark (found by the fuzz target `files`).
+#[test]
+fn a_fixed_handle_is_refused_the_mark_it_cannot_change() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    let then = rig.write(s, file, 0, b"unmarked")[2];
+    rig.ok(s, op::SET_NEVER_PURGE | DURABLE, [file, 0, 1, 0], &[]);
+    let fixed = rig.ok(s, op::OPEN_AT, [file, then, 0, 0], &[]).0[0];
+    assert_eq!(rig.call(s, op::SET_NEVER_PURGE, [fixed, 0, 0, 0], &[]).0, status::DENIED);
+    let (words, _) = rig.ok(s, op::STAT, [file, 0, 0, 0], &[]);
+    assert_eq!(words[1] >> 8 & 0xff, mark::NEVER_PURGE);
+}

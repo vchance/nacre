@@ -1,0 +1,1720 @@
+//! The file service (`files/`, docs/filesystem-service.md) over a drive in
+//! memory with a volatile cache. The input is a sequence of steps: a few
+//! clients open sessions with their own rights and make requests, sensible
+//! and not (handles and transactions of others and of the past, offsets and
+//! lengths out of range, broken names, any label with any words); commits are
+//! grouped and flushed; the clock moves; clients vanish; a device call fails
+//! or the driver goes at any of them and the pool is put on a new one; the
+//! service is restarted on the same drive, with or without a power cut.
+//!
+//! Every `OK` is judged against a small model of the volume and of each
+//! session: the handle must be one that session was given and not one more,
+//! the rights it was given must allow the operation, what a transaction has
+//! not committed is seen by nobody else, what is read is what the model holds
+//! (in an older commit too), and a commit that succeeds must still apply to
+//! the head. After the pool is opened again, whatever the reason, it holds
+//! the model at its checkpoint, never one older than what was answered as
+//! durable. At the end the pool passes the engine's check (`Fs::check`, what
+//! `nacre-fs check` runs) and reads back after a power cut.
+//!
+//! Run with `cargo +nightly fuzz run files` from the repository root.
+#![no_main]
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::sync::OnceLock;
+
+use libfuzzer_sys::fuzz_target;
+use nacre_files::open::open_pool;
+use nacre_files::proto::{self, BUFFER, DURABLE, HANDLES, OP_MASK, ROOT_HANDLE, SESSIONS, TXN_BYTES, TXNS, kind, mark, op, status};
+use nacre_files::service::group::{Flushed, Submitted};
+use nacre_files::service::{Clock, Config, Interrupted, Reply, RewireError, Service};
+use nacre_fs::device::BLOCK;
+use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, FormatOptions, Fs, Kind, MemDevice, Retention, Rights, Stamp, WallClock};
+
+const SECOND: u64 = 1_000_000_000;
+const PAGE: u64 = 4096;
+/// Steps of one run at most.
+const STEPS: usize = 160;
+const TXN_AGE: u64 = 30 * SECOND;
+const IDLE: u64 = 60 * SECOND;
+
+// ---------------------------------------------------------------- the drive
+
+/// What the drive holds, and what it has only in its volatile cache.
+struct Drive {
+    stable: Vec<u8>,
+    cache: BTreeMap<u64, Box<[u8]>>,
+}
+
+#[derive(Default)]
+struct Plan {
+    /// Device calls before the driver goes.
+    lose: Cell<Option<u32>>,
+    /// Device calls before one fails, and how.
+    fail: Cell<Option<(u32, bool)>>,
+    /// A write the loss interrupts has landed.
+    apply: Cell<bool>,
+    gone: Cell<bool>,
+    /// Set while the model looks at the pool: nothing is counted or injected.
+    quiet: Cell<bool>,
+    calls_after_loss: Cell<u32>,
+}
+
+#[derive(Clone)]
+struct Driver {
+    drive: Rc<RefCell<Drive>>,
+    plan: Rc<Plan>,
+    read_only: bool,
+}
+
+impl Driver {
+    fn step(&self) -> Result<(), DeviceError> {
+        let plan = &self.plan;
+        if plan.quiet.get() {
+            return if plan.gone.get() { Err(DeviceError::Gone) } else { Ok(()) };
+        }
+        if plan.gone.get() {
+            plan.calls_after_loss.set(plan.calls_after_loss.get() + 1);
+            return Err(DeviceError::Gone);
+        }
+        match plan.lose.get() {
+            Some(0) => {
+                plan.lose.set(None);
+                plan.gone.set(true);
+                return Err(DeviceError::Gone);
+            }
+            Some(n) => plan.lose.set(Some(n - 1)),
+            None => {}
+        }
+        match plan.fail.get() {
+            Some((0, timeout)) => {
+                plan.fail.set(None);
+                return Err(if timeout { DeviceError::Timeout } else { DeviceError::Medium(0) });
+            }
+            Some((n, t)) => plan.fail.set(Some((n - 1, t))),
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn put(&self, block: u64, data: &[u8]) {
+        let mut drive = self.drive.borrow_mut();
+        for (n, part) in data.chunks(BLOCK).enumerate() {
+            drive.cache.insert(block + n as u64, part.into());
+        }
+    }
+
+    fn range(&self, block: u64, length: usize) -> Result<(), DeviceError> {
+        let blocks = (self.drive.borrow().stable.len() / BLOCK) as u64;
+        match block.checked_add((length / BLOCK) as u64) {
+            Some(end) if end <= blocks && length % BLOCK == 0 => Ok(()),
+            _ => panic!("the engine asked past the device"),
+        }
+    }
+}
+
+impl BlockDevice for Driver {
+    fn info(&self) -> DeviceInfo {
+        DeviceInfo {
+            blocks: (self.drive.borrow().stable.len() / BLOCK) as u64,
+            atomic_bytes: BLOCK as u32,
+            volatile_cache: true,
+            flush: true,
+            fua: false,
+            read_only: self.read_only,
+        }
+    }
+
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.range(block, buffer.len())?;
+        self.step()?;
+        let drive = self.drive.borrow();
+        for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
+            let at = block + n as u64;
+            match drive.cache.get(&at) {
+                Some(held) => part.copy_from_slice(held),
+                None => part.copy_from_slice(&drive.stable[at as usize * BLOCK..][..BLOCK]),
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), DeviceError> {
+        self.range(block, data.len())?;
+        assert!(!self.read_only, "a write to a read-only device");
+        let apply = self.plan.apply.get() && self.plan.lose.get() == Some(0) && !self.plan.gone.get();
+        if apply {
+            self.put(block, data);
+        }
+        self.step()?;
+        self.put(block, data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.step()?;
+        let mut drive = self.drive.borrow_mut();
+        let held = std::mem::take(&mut drive.cache);
+        for (at, part) in held {
+            drive.stable[at as usize * BLOCK..][..BLOCK].copy_from_slice(&part);
+        }
+        Ok(())
+    }
+
+    fn lost(&self) -> bool {
+        self.plan.gone.get()
+    }
+}
+
+/// A pool as it was formatted, one of each size.
+fn image(size: usize) -> &'static [u8] {
+    static IMAGES: [OnceLock<Vec<u8>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    IMAGES[size].get_or_init(|| {
+        let options = FormatOptions { pool: *b"file fuzz pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+        let blocks = [256, 384, 1024][size];
+        let fs = Fs::format(MemDevice::new(blocks), options).unwrap();
+        fs.into_device().into_image()
+    })
+}
+
+// ---------------------------------------------------------------- the model
+
+#[derive(Clone, PartialEq, Eq)]
+struct Node {
+    dir: bool,
+    marks: u64,
+    size: u64,
+    /// The pages that were written; the rest are zeros.
+    pages: BTreeMap<u64, Rc<[u8]>>,
+    names: BTreeMap<String, u32>,
+}
+
+impl Node {
+    fn new(dir: bool, marks: u64) -> Self {
+        Self { dir, marks, size: 0, pages: BTreeMap::new(), names: BTreeMap::new() }
+    }
+
+    fn read(&self, offset: u64, length: u64) -> Vec<u8> {
+        let end = self.size.min(offset.saturating_add(length));
+        let mut out = vec![0; end.saturating_sub(offset) as usize];
+        let mut at = offset;
+        while at < end {
+            let (page, within) = (at / PAGE, (at % PAGE) as usize);
+            let n = (PAGE - at % PAGE).min(end - at) as usize;
+            if let Some(bytes) = self.pages.get(&page) {
+                out[(at - offset) as usize..][..n].copy_from_slice(&bytes[within..within + n]);
+            }
+            at += n as u64;
+        }
+        out
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut done = 0;
+        while done < data.len() {
+            let at = offset + done as u64;
+            let (page, within) = (at / PAGE, (at % PAGE) as usize);
+            let n = (PAGE as usize - within).min(data.len() - done);
+            let mut bytes = self.pages.get(&page).map_or_else(|| vec![0; PAGE as usize], |p| p.to_vec());
+            bytes[within..within + n].copy_from_slice(&data[done..done + n]);
+            self.pages.insert(page, bytes.into());
+            done += n;
+        }
+        self.size = self.size.max(offset + data.len() as u64);
+    }
+
+    fn truncate(&mut self, size: u64) {
+        if size < self.size {
+            self.pages.split_off(&size.div_ceil(PAGE));
+            if let Some(last) = self.pages.get_mut(&(size / PAGE)) {
+                let mut bytes = last.to_vec();
+                bytes[(size % PAGE) as usize..].fill(0);
+                *last = bytes.into();
+            }
+        }
+        self.size = size;
+    }
+}
+
+const ROOT: u32 = 0;
+
+/// The volume: objects by the model's own numbers, which are never used again.
+#[derive(Clone, PartialEq, Eq)]
+struct Tree(BTreeMap<u32, Rc<Node>>);
+
+#[derive(Clone)]
+enum Change {
+    Create { dir: u32, name: String, object: u32, folder: bool, marks: u64 },
+    Remove { dir: u32, name: String, object: u32 },
+    Rename { from: u32, name: String, to: u32, new: String, object: u32 },
+    Write { object: u32, offset: u64, data: Rc<[u8]> },
+    Truncate { object: u32, size: u64 },
+    NeverPurge { object: u32, on: bool },
+}
+
+impl Change {
+    fn may_be_nothing(&self) -> bool {
+        match self {
+            Change::Truncate { .. } | Change::NeverPurge { .. } => true,
+            Change::Write { data, .. } => data.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+impl Tree {
+    fn new() -> Self {
+        Tree(BTreeMap::from([(ROOT, Rc::new(Node::new(true, 0)))]))
+    }
+
+    fn get(&self, object: u32) -> Option<&Node> {
+        self.0.get(&object).map(|n| &**n)
+    }
+
+    fn node(&mut self, object: u32, what: &str) -> &mut Node {
+        Rc::make_mut(self.0.get_mut(&object).unwrap_or_else(|| panic!("OK on an object that is not there: {what}")))
+    }
+
+    fn child(&self, dir: u32, name: &str) -> Option<u32> {
+        self.get(dir)?.names.get(name).copied()
+    }
+
+    fn below(&self, object: u32, of: u32) -> bool {
+        object == of || self.get(of).is_some_and(|n| n.names.values().any(|&c| self.below(object, c)))
+    }
+
+    /// Applies a change the service answered `OK`: it must still be possible.
+    fn apply(&mut self, change: &Change) {
+        match change {
+            Change::Create { dir, name, object, folder, marks } => {
+                assert!(proto_name(name), "a broken name was made: {name:?}");
+                assert!(self.child(*dir, name).is_none(), "made over a name that is taken: {name}");
+                let parent = self.node(*dir, "create");
+                assert!(parent.dir, "made in a file");
+                parent.names.insert(name.clone(), *object);
+                self.0.insert(*object, Rc::new(Node::new(*folder, *marks)));
+            }
+            Change::Remove { dir, name, object } => {
+                assert_eq!(self.child(*dir, name), Some(*object), "removed a name that is not as it was: {name}");
+                assert!(self.get(*object).is_some_and(|n| n.names.is_empty()), "removed a folder that is not empty");
+                self.node(*dir, "remove").names.remove(name);
+                self.0.remove(object);
+            }
+            Change::Rename { from, name, to, new, object } => {
+                assert!(proto_name(new), "a broken name was made: {new:?}");
+                assert_eq!(self.child(*from, name), Some(*object), "renamed a name that is not as it was: {name}");
+                assert!(self.get(*to).is_some_and(|n| n.dir) && self.child(*to, new).is_none(), "renamed onto a name");
+                assert!(!self.below(*to, *object), "a folder moved into itself");
+                self.node(*from, "rename").names.remove(name);
+                self.node(*to, "rename").names.insert(new.clone(), *object);
+            }
+            Change::Write { object, offset, data } => self.node(*object, "write").write(*offset, data),
+            Change::Truncate { object, size } => self.node(*object, "truncate").truncate(*size),
+            Change::NeverPurge { object, on } => {
+                let node = self.node(*object, "mark");
+                node.marks = node.marks & !mark::NEVER_PURGE | if *on { mark::NEVER_PURGE } else { 0 };
+            }
+        }
+    }
+
+    fn applied(&self, changes: &[Change]) -> Tree {
+        let mut tree = self.clone();
+        changes.iter().for_each(|c| tree.apply(c));
+        tree
+    }
+}
+
+fn proto_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && name != "." && name != ".." && !name.bytes().any(|b| b == b'/' || b == 0)
+}
+
+/// Whether the pool's head is `tree`.
+fn holds(fs: &mut Fs<Driver>, tree: &Tree) -> Result<(), String> {
+    let root = fs.root();
+    let mut stack = vec![(root, ROOT, String::new())];
+    while let Some((handle, object, path)) = stack.pop() {
+        let node = tree.get(object).ok_or_else(|| format!("{path}: not in the model"))?;
+        let stat = fs.stat(None, &handle).map_err(|e| format!("{path}: stat {e:?}"))?;
+        if (stat.kind == Kind::Dir) != node.dir {
+            return Err(format!("{path}: kind"));
+        }
+        if node.dir {
+            let entries = fs.list(None, &handle, None, usize::MAX).map_err(|e| format!("{path}: list {e:?}"))?;
+            if entries.iter().map(|e| &e.name).ne(node.names.keys()) {
+                let found: Vec<&String> = entries.iter().map(|e| &e.name).collect();
+                return Err(format!("{path}/: names {found:?}, the model has {:?}", node.names.keys()));
+            }
+            for (name, &child) in &node.names {
+                let found = fs.lookup(None, &handle, name).map_err(|e| format!("{path}/{name}: {e:?}"))?;
+                stack.push((found, child, format!("{path}/{name}")));
+            }
+            continue;
+        }
+        if stat.size != node.size || u64::from(stat.flags.0) != node.marks {
+            return Err(format!("{path}: size {} marks {}, the model has {} {}", stat.size, stat.flags.0, node.size, node.marks));
+        }
+        // All of a small file; of a sparse one the pages written and the ends.
+        let mut pages: BTreeSet<u64> = node.pages.keys().copied().collect();
+        if node.size <= 1 << 19 {
+            pages.extend(0..node.size.div_ceil(PAGE));
+        } else {
+            pages.extend([0, (node.size - 1) / PAGE]);
+        }
+        for page in pages {
+            let got = fs.read(None, &handle, page * PAGE, PAGE as usize).map_err(|e| format!("{path}: read {e:?}"))?;
+            if got != node.read(page * PAGE, PAGE) {
+                return Err(format!("{path}: the bytes of page {page}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    object: u32,
+    dir: bool,
+    rights: Rights,
+    /// The commit it is fixed at.
+    at: Option<u64>,
+}
+
+struct Open {
+    changes: Vec<Change>,
+    born: u64,
+    /// The head's change count when it began.
+    began: u64,
+    /// The head at its beginning with its changes: what it sees while nothing
+    /// else is committed.
+    view: Tree,
+}
+
+struct Map {
+    held: Held,
+    start: u64,
+    len: u64,
+    /// What was stored in a private map and not written back.
+    dirty: BTreeMap<u64, u8>,
+}
+
+struct Client {
+    slot: usize,
+    badge: u64,
+    used: u64,
+    handles: BTreeMap<u64, Held>,
+    txns: BTreeMap<u64, Open>,
+    seen_txns: BTreeSet<u64>,
+    maps: BTreeMap<u64, Map>,
+    /// The ticket of the call it is blocked in.
+    waiting: Option<u64>,
+}
+
+struct Parked {
+    target: u64,
+    /// The handle the create it is was given.
+    handle: Option<u64>,
+}
+
+/// A request as it was made.
+#[derive(Clone)]
+struct Call {
+    slot: usize,
+    label: u32,
+    words: [u64; 4],
+    input: Vec<u8>,
+}
+
+/// A request the program keeps until the pool is open again.
+struct Kept {
+    request: Interrupted,
+    call: Call,
+    badge: u64,
+    /// What it would have changed, decided when it was interrupted.
+    doubt: Vec<Change>,
+}
+
+struct Rig {
+    service: Service<Driver>,
+    driver: Driver,
+    buffer: Vec<u8>,
+    now: u64,
+    instance: u32,
+    confirmed: bool,
+
+    head: Tree,
+    /// The head after the last change of each sequence number.
+    at: BTreeMap<u64, Tree>,
+    /// How many times the head changed.
+    changes: u64,
+    /// No reopening may leave the pool below this.
+    durable: u64,
+    generation: u64,
+    next_object: u32,
+    clients: Vec<Option<Client>>,
+    parked: BTreeMap<u64, Parked>,
+    next_ticket: u64,
+    /// A request the driver's loss interrupted.
+    interrupted: Option<Kept>,
+    /// A fault was ever injected: `FAILED` and reopening may happen.
+    faulted: bool,
+}
+
+impl Rig {
+    fn new(size: usize) -> Self {
+        let drive = Drive { stable: image(size).to_vec(), cache: BTreeMap::new() };
+        let driver = Driver { drive: Rc::new(RefCell::new(drive)), plan: Rc::default(), read_only: false };
+        let (fs, _) = open_pool(driver.clone(), None).unwrap();
+        let durable = fs.info().sequence;
+        let service = Service::new(fs, Config::F3).with_instance(1).unwrap();
+        let generation = service.generation();
+        Rig {
+            service,
+            driver,
+            buffer: vec![0; BUFFER],
+            now: SECOND,
+            instance: 1,
+            confirmed: false,
+            head: Tree::new(),
+            at: BTreeMap::new(),
+            changes: 0,
+            durable,
+            generation,
+            next_object: ROOT + 1,
+            clients: (0..SESSIONS).map(|_| None).collect(),
+            parked: BTreeMap::new(),
+            next_ticket: 1,
+            interrupted: None,
+            faulted: false,
+        }
+    }
+
+    fn clock(&self) -> Clock {
+        let wall = 1_800_000_000 + (self.now / SECOND) as i64;
+        Clock {
+            monotonic: self.now,
+            wall: if self.confirmed { WallClock::Confirmed(wall) } else { WallClock::Unconfirmed },
+            stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: Some(wall) },
+        }
+    }
+
+    /// The volume as commit `sequence` has it.
+    fn then(&self, sequence: u64) -> Tree {
+        self.at.range(..=sequence).next_back().map_or_else(Tree::new, |(_, tree)| tree.clone())
+    }
+
+    fn land(&mut self, changes: &[Change], sequence: u64) {
+        if changes.is_empty() {
+            return;
+        }
+        let before = self.head.clone();
+        for change in changes {
+            self.head.apply(change);
+        }
+        // What leaves the volume as it was (a size it has already) may make
+        // no commit.
+        self.changes += 1;
+        if self.head != before {
+            self.at.insert(sequence, self.head.clone());
+        }
+    }
+
+    fn expire(&mut self) {
+        let now = self.now;
+        for client in self.clients.iter_mut().flatten() {
+            client.txns.retain(|_, open| now - open.born < TXN_AGE);
+        }
+    }
+
+    /// Looks at the pool itself, with nothing injected.
+    fn look<T>(&mut self, what: impl FnOnce(&mut Fs<Driver>) -> T) -> Option<T> {
+        if self.service.detached() || self.driver.plan.gone.get() {
+            return None;
+        }
+        self.driver.plan.quiet.set(true);
+        let out = self.service.fs().map(what);
+        self.driver.plan.quiet.set(false);
+        out
+    }
+
+    /// The pool was opened again: it holds the model at its checkpoint, with
+    /// or without `doubt`, the changes of a request whose end is not known.
+    /// Says whether they are there.
+    fn reopened(&mut self, doubt: &[Change]) -> bool {
+        let Some(sequence) = self.look(|fs| fs.info().sequence) else { return false };
+        assert!(sequence >= self.durable, "what was durable at {} is lost: the pool is at {sequence}", self.durable);
+        let base = self.then(sequence);
+        let without = self.look(|fs| holds(fs, &base)).unwrap();
+        let mut landed = false;
+        self.head = base;
+        if let Err(first) = without {
+            assert!(!doubt.is_empty(), "the reopened pool at {sequence} is not as it was then: {first}");
+            let with = self.head.applied(doubt);
+            if let Err(second) = self.look(|fs| holds(fs, &with)).unwrap() {
+                panic!("the reopened pool at {sequence} is neither: {first}; with the request: {second}");
+            }
+            self.head = with;
+            landed = true;
+        }
+        self.at.split_off(&sequence);
+        self.at.insert(sequence, self.head.clone());
+        self.changes += 1;
+        self.generation = self.service.generation();
+        for client in self.clients.iter_mut().flatten() {
+            client.txns.clear();
+            client.maps.clear();
+        }
+        landed
+    }
+
+    fn notice_reopen(&mut self, doubt: &[Change]) {
+        if self.service.generation() != self.generation && !self.service.detached() {
+            assert!(self.faulted, "the pool failed by itself");
+            self.reopened(doubt);
+        }
+    }
+
+    fn tick(&mut self) {
+        let clock = self.clock();
+        self.expire();
+        self.service.tick(&clock);
+        self.notice_reopen(&[]);
+    }
+
+    fn open(&mut self, rights: u16, cap: u32) {
+        let grant = 0x1_0000 | u64::from(rights);
+        let grant = if cap == 0 { grant } else { proto::capped(grant, cap) };
+        match self.service.open(grant, proto::VERSION, self.now) {
+            Ok(opened) => {
+                if let Some(old) = &self.clients[opened.slot] {
+                    assert!(self.clients.iter().all(Option::is_some), "a place in use was taken with one free");
+                    assert!(self.now - old.used > IDLE, "a session that is not idle lost its place");
+                    assert!(self.service.session_of(old.badge).is_none());
+                }
+                assert_eq!(self.service.session_of(opened.badge), Some(opened.slot));
+                assert!(self.clients.iter().flatten().all(|c| c.badge != opened.badge));
+                let root = Held { object: ROOT, dir: true, rights: Rights(rights & Rights::ALL.0), at: None };
+                self.clients[opened.slot] = Some(Client {
+                    slot: opened.slot,
+                    badge: opened.badge,
+                    used: self.now,
+                    handles: BTreeMap::from([(ROOT_HANDLE, root)]),
+                    txns: BTreeMap::new(),
+                    seen_txns: BTreeSet::new(),
+                    maps: BTreeMap::new(),
+                    waiting: None,
+                });
+                self.orphans();
+            }
+            Err(s) => assert!(matches!(s, status::FULL | status::FAILED), "open: {s}"),
+        }
+        assert!(self.service.sessions() <= SESSIONS);
+    }
+
+    fn close(&mut self, slot: usize) {
+        self.service.close(slot);
+        self.clients[slot] = None;
+        self.orphans();
+    }
+
+    fn orphans(&mut self) {
+        for ticket in self.service.take_orphans() {
+            assert!(self.parked.remove(&ticket).is_some(), "an orphan nobody waits for");
+        }
+    }
+
+    /// A client calls.
+    fn request(&mut self, call: Call, grouped: bool) {
+        let slot = call.slot;
+        // Blocked in a call already; or the driver is gone, and the program
+        // keeps the call from the service until it has a new one.
+        if self.clients[slot].as_ref().is_some_and(|c| c.waiting.is_some()) || self.service.detached() {
+            return;
+        }
+        self.now += 1_000_000;
+        // The request's own periodic work, done first, so that the model sees a
+        // pool it reopens before it judges the answer. If it finds the driver
+        // gone the request still goes in, as it would have.
+        self.tick();
+        self.buffer.fill(0x5a);
+        self.buffer[..call.input.len()].copy_from_slice(&call.input);
+        let clock = self.clock();
+        let was_detached = self.service.detached();
+        let calls = self.driver.plan.calls_after_loss.get();
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        let submitted = if grouped {
+            self.service.request_grouped(slot, ticket, call.label, call.words, &mut self.buffer, &clock)
+        } else {
+            Submitted::Done(self.service.request(slot, call.label, call.words, &mut self.buffer, &clock))
+        };
+        if was_detached {
+            assert_eq!(self.driver.plan.calls_after_loss.get(), calls, "the lost device was used");
+        }
+        if let Some(client) = &mut self.clients[slot] {
+            client.used = self.now;
+        }
+        match submitted {
+            Submitted::Parked => {
+                let target = self.service.pool_sequence() + 1;
+                let out = self.judge(&call, None, target);
+                let client = self.clients[slot].as_mut().expect("a request with no session was parked");
+                client.waiting = Some(ticket);
+                self.parked.insert(ticket, Parked { target, handle: out });
+            }
+            Submitted::Done(reply) => self.done(&call, reply, was_detached),
+        }
+        self.orphans();
+    }
+
+    /// An answer given at once.
+    fn done(&mut self, call: &Call, reply: Reply, was_detached: bool) {
+        let slot = call.slot;
+        assert!(reply.out <= BUFFER);
+        assert!(self.faulted || !matches!(reply.status, status::FAILED), "{}: {}", call.label, reply.status);
+        assert_ne!(reply.status, status::CORRUPT, "nothing was damaged");
+        if reply.status != status::OK {
+            assert_eq!(reply.out, 0);
+        }
+        let interrupted = self.service.take_interrupted();
+        let reopening = self.service.detached() || self.service.generation() != self.generation;
+        if self.clients[slot].is_none() {
+            assert!(
+                matches!(reply.status, status::NO_SESSION | status::TOO_LARGE),
+                "{}: answered without a session: {}",
+                call.label,
+                reply.status
+            );
+            assert!(interrupted.is_none());
+            return;
+        }
+        let doubt = if reopening && !was_detached { self.doubt(call) } else { Vec::new() };
+        if let Some(request) = interrupted {
+            assert!(self.service.detached());
+            assert_eq!((request.slot, request.label, request.words), (slot, call.label, call.words));
+            let client = self.clients[slot].as_mut().unwrap();
+            client.waiting = Some(0);
+            let doubt = if request.ran { doubt.clone() } else { Vec::new() };
+            self.interrupted = Some(Kept { request, call: call.clone(), badge: client.badge, doubt });
+        }
+        if reopening {
+            assert!(self.faulted, "the pool failed by itself");
+            assert_eq!(reply.status, status::FAILED, "{}: the pool failed under it", call.label);
+            self.notice_reopen(&doubt);
+        } else {
+            self.settled(call, reply);
+        }
+    }
+
+    /// An answer given at once, the pool not reopened under it.
+    fn settled(&mut self, call: &Call, reply: Reply) {
+        if reply.status != status::OK {
+            self.refused(call, reply.status);
+            return;
+        }
+        let sequence = reply.words[2];
+        let before = self.changes;
+        let head = self.head.clone();
+        self.judge(call, Some(reply), sequence);
+        let op = call.label & OP_MASK;
+        let changing = matches!(op, op::CREATE..=op::RENAME | op::WRITE..=op::SET_NEVER_PURGE | op::COMMIT | op::WRITE_BACK);
+        let in_txn = !matches!(op, op::COMMIT | op::WRITE_BACK) && call.words[1] != 0;
+        if call.label & DURABLE != 0 && changing && !in_txn && before != self.changes {
+            let held = self.service.pool_sequence();
+            assert!(head == self.head || held >= sequence, "durable at {sequence}, and the pool is at {held}");
+            self.durable = self.durable.max(sequence.min(held));
+        }
+    }
+
+    /// A refusal: nothing to apply. A plain read of what is there must not be
+    /// refused when nothing was ever injected.
+    fn refused(&mut self, call: &Call, answered: u32) {
+        let [a, b, c, d] = call.words;
+        // Whether the service gave up the transaction with the refusal: a
+        // commit it took, or a change that may have left it half done. Where
+        // the model cannot tell, the client aborts it.
+        let op = call.label & OP_MASK;
+        let given_up = match op {
+            op::COMMIT => Some(a).filter(|_| !matches!(answered, status::LATER | status::FULL | status::INVALID)),
+            op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE => {
+                Some(b).filter(|_| matches!(answered, status::FULL | status::NO_SPACE | status::CONFLICT))
+            }
+            _ => None,
+        };
+        if let Some(txn) = given_up {
+            if self.clients[call.slot].as_mut().is_some_and(|c| c.txns.remove(&txn).is_some()) {
+                let clock = self.clock();
+                self.service.request(call.slot, op::ABORT, [txn, 0, 0, 0], &mut self.buffer, &clock);
+                self.notice_reopen(&[]);
+            }
+        }
+        let Some(client) = &self.clients[call.slot] else { return };
+        if self.faulted || call.label & OP_MASK != op::READ || b != 0 || d > BUFFER as u64 {
+            return;
+        }
+        let Some(held) = client.handles.get(&a) else { return };
+        if held.at.is_none() && !held.dir && held.rights.has(Rights::READ) && self.head.get(held.object).is_some() && c < 1 << 62 {
+            panic!("a read that should be served was refused: {answered}");
+        }
+    }
+
+    /// What `call` would have changed, had it been answered `OK`.
+    fn doubt(&mut self, call: &Call) -> Vec<Change> {
+        let [a, b, c, d] = call.words;
+        let next = self.next_object;
+        let Some(client) = &self.clients[call.slot] else { return Vec::new() };
+        let held = |h: u64| client.handles.get(&h).filter(|h| h.at.is_none()).copied();
+        let text = |from: usize, to: usize| call.input.get(from..to).and_then(|s| std::str::from_utf8(s).ok()).map(String::from);
+        let op = call.label & OP_MASK;
+        if op == op::COMMIT {
+            return client.txns.get(&a).map_or_else(Vec::new, |t| t.changes.clone());
+        }
+        if op == op::WRITE_BACK {
+            return client.maps.get(&a).map_or_else(Vec::new, |m| write_back(m, c, d));
+        }
+        if b != 0 {
+            return Vec::new();
+        }
+        let Some(dir) = held(a) else { return Vec::new() };
+        let head = &self.head;
+        let change = match op {
+            op::CREATE => text(0, c as usize)
+                .filter(|n| dir.dir && proto_name(n) && head.get(dir.object).is_some() && head.child(dir.object, n).is_none())
+                .filter(|_| matches!(d & 0xff, kind::FILE | kind::DIR))
+                .map(|name| Change::Create { dir: dir.object, name, object: next, folder: d & 0xff == kind::DIR, marks: d >> 8 & 0xff }),
+            op::REMOVE => text(0, c as usize).and_then(|name| {
+                let object = head.child(dir.object, &name)?;
+                head.get(object)?.names.is_empty().then_some(Change::Remove { dir: dir.object, name, object })
+            }),
+            op::RENAME => {
+                let first = (d & 0xffff_ffff) as usize;
+                (|| {
+                    let (name, new) = (text(0, first)?, text(first, call.input.len())?);
+                    let to = held(c)?;
+                    let object = head.child(dir.object, &name)?;
+                    let fine = proto_name(&new) && head.get(to.object)?.dir && head.child(to.object, &new).is_none() && !head.below(to.object, object);
+                    fine.then_some(Change::Rename { from: dir.object, name, to: to.object, new, object })
+                })()
+            }
+            op::WRITE | op::APPEND => head.get(dir.object).filter(|n| !n.dir).and_then(|n| {
+                let offset = if op == op::APPEND { n.size } else { c };
+                offset.checked_add(d).filter(|&end| end <= 1 << 62)?;
+                Some(Change::Write { object: dir.object, offset, data: call.input[..].into() })
+            }),
+            op::TRUNCATE => head.get(dir.object).filter(|n| !n.dir && c <= 1 << 62).map(|_| Change::Truncate { object: dir.object, size: c }),
+            op::SET_NEVER_PURGE => head.get(dir.object).filter(|n| !n.dir && c <= 1).map(|_| Change::NeverPurge { object: dir.object, on: c == 1 }),
+            _ => None,
+        };
+        if matches!(change, Some(Change::Create { .. })) {
+            self.next_object += 1;
+        }
+        change.into_iter().collect()
+    }
+
+    /// Judges an `OK` (`reply`), or a parked request (`None`), against the
+    /// model and applies it: `sequence` is the checkpoint it is in. Answers
+    /// the handle a `CREATE` gave.
+    fn judge(&mut self, call: &Call, reply: Option<Reply>, sequence: u64) -> Option<u64> {
+        let [a, b, c, d] = call.words;
+        let op = call.label & OP_MASK;
+        let slot = call.slot;
+        let now = self.now;
+        if op == op::CLOSE {
+            self.clients[slot] = None;
+            self.orphans();
+            return None;
+        }
+        // Out of the list while it is looked at.
+        let mut client = self.clients[slot].take().expect("OK without a session");
+        assert_eq!(client.slot, slot);
+        assert!(!self.service.detached(), "{op}: served with no driver");
+        let words = reply.map_or([0; 4], |r| r.words);
+        let out: Vec<u8> = reply.map_or_else(Vec::new, |r| self.buffer[..r.out].to_vec());
+
+        let held = |client: &Client, h: u64| *client.handles.get(&h).unwrap_or_else(|| panic!("{op}: OK on handle {h}, which this session does not hold"));
+        let need = |h: &Held, right: Rights, what: &str| assert!(h.rights.has(right), "{what}: OK without the right (has {:#x})", h.rights.0);
+        let text = |from: usize, to: usize| String::from(std::str::from_utf8(&call.input[from..to]).expect("OK for a name that is not UTF-8"));
+
+        // The volume as this request sees it, and whether the model knows it.
+        let takes_txn = matches!(op, op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE);
+        let txn = if takes_txn { b } else { 0 };
+        let mut view = None;
+        let mut known = true;
+        if txn != 0 {
+            let open = client.txns.get(&txn).unwrap_or_else(|| panic!("{op}: OK in transaction {txn}, which this session does not have"));
+            known = open.began == self.changes;
+            if known {
+                view = Some(open.view.clone());
+            }
+        }
+        // The head is borrowed by value: cloning a tree clones only its index.
+        let view = view.unwrap_or_else(|| self.head.clone());
+        // A handle of the head names something in this view.
+        let alive = |h: &Held, what: &str| {
+            if known && h.at.is_none() {
+                assert!(view.get(h.object).is_some(), "{what}: OK on a removed object");
+            }
+        };
+        let mut changes = Vec::new();
+        let mut made = None;
+        let keep = |client: &mut Client, number: u64, new: Held| {
+            assert!(number >= 1 && number <= HANDLES as u64, "handle number {number}");
+            assert!(client.handles.insert(number, new).is_none(), "handle {number} given out twice");
+        };
+
+        match op {
+            op::INFO => {}
+            op::LOOKUP => {
+                let dir = held(&client, a);
+                need(&dir, Rights::LOOKUP, "lookup");
+                alive(&dir, "lookup");
+                let path = text(0, c as usize);
+                let tree = dir.at.map_or_else(|| view.clone(), |s| self.then(s));
+                let number = words[0];
+                let mut object = dir.object;
+                let mut there = true;
+                for name in path.split('/') {
+                    assert!(proto_name(name), "lookup walked {name:?}");
+                    match tree.child(object, name) {
+                        Some(next) => object = next,
+                        None => there = false,
+                    }
+                }
+                if known {
+                    assert!(there, "lookup found {path:?}, which is not there");
+                    let dir_kind = tree.get(object).unwrap().dir;
+                    assert_eq!(words[1], if dir_kind { kind::DIR } else { kind::FILE });
+                    keep(&mut client, number, Held { object, dir: dir_kind, ..dir });
+                } else {
+                    // Somebody else committed since the transaction began: the
+                    // model does not know this view, so not what was found.
+                    // Given back at once.
+                    let clock = self.clock();
+                    let release = self.service.request(slot, op::RELEASE, [number, 0, 0, 0], &mut self.buffer, &clock);
+                    assert!(release.status != status::OK || number != ROOT_HANDLE);
+                }
+            }
+            op::CREATE => {
+                let dir = held(&client, a);
+                need(&dir, Rights::CREATE, "create");
+                assert!(dir.dir && dir.at.is_none());
+                alive(&dir, "create");
+                let name = text(0, c as usize);
+                let (what, marks) = (d & 0xff, d >> 8 & 0xff);
+                assert!(matches!(what, kind::FILE | kind::DIR));
+                let object = self.next_object;
+                self.next_object += 1;
+                let folder = what == kind::DIR;
+                changes.push(Change::Create { dir: dir.object, name, object, folder, marks });
+                // A parked create does not say its number: the lowest free.
+                let number = if reply.is_some() { words[0] } else { (1..).find(|n| !client.handles.contains_key(n)).unwrap() };
+                keep(&mut client, number, Held { object, dir: folder, ..dir });
+                made = Some(number);
+            }
+            op::REMOVE | op::RENAME => {
+                let dir = held(&client, a);
+                need(&dir, Rights::REMOVE, "remove or rename");
+                assert!(dir.at.is_none());
+                alive(&dir, "remove or rename");
+                if op == op::REMOVE {
+                    let name = text(0, c as usize);
+                    if known {
+                        let object = view.child(dir.object, &name).expect("removed a name that is not there");
+                        changes.push(Change::Remove { dir: dir.object, name, object });
+                    }
+                } else {
+                    let to = held(&client, c);
+                    need(&to, Rights::CREATE, "rename into");
+                    assert!(to.at.is_none());
+                    alive(&to, "rename into");
+                    assert!(to.object == dir.object || dir.rights.has(to.rights), "a rename added rights");
+                    let first = (d & 0xffff_ffff) as usize;
+                    let (name, new) = (text(0, first), text(first, call.input.len()));
+                    if known {
+                        let object = view.child(dir.object, &name).expect("renamed a name that is not there");
+                        changes.push(Change::Rename { from: dir.object, name, to: to.object, new, object });
+                    }
+                }
+            }
+            op::LIST => {
+                let dir = held(&client, a);
+                need(&dir, Rights::LIST, "list");
+                alive(&dir, "list");
+                if known {
+                    let tree = dir.at.map_or_else(|| view.clone(), |s| self.then(s));
+                    let after = text(0, c as usize);
+                    let node = tree.get(dir.object).expect("listed a folder that is not there");
+                    let expect = node.names.iter().filter(|(n, _)| after.is_empty() || n.as_str() > after.as_str());
+                    let mut bytes = Vec::new();
+                    let mut count = 0;
+                    for (name, &child) in expect {
+                        bytes.push(if tree.get(child).unwrap().dir { kind::DIR } else { kind::FILE } as u8);
+                        bytes.push(name.len() as u8);
+                        bytes.extend_from_slice(name.as_bytes());
+                        count += 1;
+                    }
+                    assert_eq!((words[0], &out), (count, &bytes), "a listing");
+                }
+            }
+            op::STAT => {
+                let h = held(&client, a);
+                alive(&h, "stat");
+                if known {
+                    let tree = h.at.map_or_else(|| view.clone(), |s| self.then(s));
+                    let node = tree.get(h.object).expect("stat of what was not there then");
+                    assert_eq!((words[0], words[1] & 0xff), (node.size, if node.dir { kind::DIR } else { kind::FILE }), "stat");
+                }
+            }
+            op::READ | op::MAP_VERSION => {
+                let h = held(&client, a);
+                need(&h, if op == op::READ { Rights::READ } else { Rights::MAP }, "read");
+                assert!(op == op::READ || h.at.is_some());
+                alive(&h, "read");
+                if known || h.at.is_some() {
+                    let tree = h.at.map_or_else(|| view.clone(), |s| self.then(s));
+                    let node = tree.get(h.object).expect("read what was not there then");
+                    assert!(!node.dir);
+                    assert!(h.at.is_none() || node.marks & mark::NO_HISTORY == 0 || out.is_empty(), "history of a file that keeps none");
+                    let length = d.min(BUFFER as u64);
+                    assert!(out == node.read(c, length), "read {} bytes at {c} of a file of {}: not what the model holds", out.len(), node.size);
+                    assert_eq!(words[0] as usize, out.len());
+                }
+            }
+            op::WRITE | op::APPEND => {
+                let h = held(&client, a);
+                assert!(!h.dir && h.at.is_none());
+                alive(&h, "write");
+                assert!(h.rights.has(Rights::WRITE) || h.rights.has(Rights::APPEND), "write: OK without the right");
+                let size = view.get(h.object).map_or(0, |n| n.size);
+                let offset = match (op, reply) {
+                    (op::WRITE, _) => c,
+                    (_, Some(_)) => words[0],
+                    _ => size,
+                };
+                if known {
+                    assert!(op != op::APPEND || offset == size, "appended at {offset}, the end is {size}");
+                    assert!(h.rights.has(Rights::WRITE) || offset == size, "an append-only handle wrote inside the file");
+                }
+                changes.push(Change::Write { object: h.object, offset, data: call.input[..].into() });
+            }
+            op::TRUNCATE | op::SET_NEVER_PURGE => {
+                let h = held(&client, a);
+                assert!(!h.dir && h.at.is_none());
+                alive(&h, "truncate or mark");
+                if op == op::TRUNCATE {
+                    need(&h, Rights::WRITE, "truncate");
+                    changes.push(Change::Truncate { object: h.object, size: c });
+                } else {
+                    assert!(c <= 1);
+                    need(&h, if c == 1 { Rights::WRITE } else { Rights::ADMIN }, "the mark");
+                    changes.push(Change::NeverPurge { object: h.object, on: c == 1 });
+                }
+            }
+            op::BEGIN => {
+                assert!(client.txns.len() < TXNS, "more transactions than a session may have");
+                let id = words[0];
+                assert!(id != 0 && client.seen_txns.insert(id), "a transaction's number used again");
+                client.txns.insert(id, Open { changes: Vec::new(), born: now, began: self.changes, view: self.head.clone() });
+            }
+            op::COMMIT => {
+                let open = client.txns.remove(&a).unwrap_or_else(|| panic!("committed transaction {a}, which this session does not have"));
+                changes = open.changes;
+            }
+            op::ABORT => {
+                assert!(client.txns.remove(&a).is_some(), "aborted a transaction this session does not have");
+            }
+            op::RELEASE => {
+                assert!(a != ROOT_HANDLE);
+                assert!(client.handles.remove(&a).is_some(), "released a handle this session does not hold");
+            }
+            op::OPEN_AT => {
+                let h = held(&client, a);
+                need(&h, Rights::HISTORY, "open at");
+                let tree = self.then(b);
+                let node = tree.get(h.object).expect("opened at a commit that does not have the object");
+                assert!(node.marks & mark::NO_HISTORY == 0, "opened the past of a file that keeps none");
+                keep(&mut client, words[0], Held { rights: h.rights.without(Rights::CHANGING), at: Some(b), ..h });
+            }
+            op::VERSIONS | op::AT_TIME => need(&held(&client, a), Rights::HISTORY, "history"),
+            op::COMMITS | op::RETAIN => {
+                let h = held(&client, a);
+                need(&h, Rights::ADMIN, "the whole volume");
+                assert!(h.object == ROOT && h.at.is_none(), "the whole volume from below");
+            }
+            op::SYNC => {
+                assert!(a == 0 || a == self.generation, "SYNC of another generation");
+                if reply.is_some() {
+                    if b == 0 {
+                        let last = self.at.keys().next_back().copied().unwrap_or(0);
+                        assert!(last <= self.service.pool_sequence(), "SYNC said everything, and {last} is not written");
+                        self.durable = self.durable.max(last);
+                    }
+                    let held = self.service.pool_sequence();
+                    self.durable = self.durable.max(b.min(held));
+                }
+            }
+            op::UNMAP_VERSION => {}
+            op::MAP => {
+                let h = held(&client, a);
+                need(&h, Rights::MAP, "map");
+                assert!(!h.dir);
+                let id = words[0];
+                assert!(client.maps.insert(id, Map { held: h, start: c, len: d, dirty: BTreeMap::new() }).is_none());
+            }
+            op::MAP_PAGE | op::MAP_STORE | op::WRITE_BACK | op::MAP_STAT | op::UNMAP => {
+                let head = self.head.clone();
+                let map = client.maps.get_mut(&a).unwrap_or_else(|| panic!("{op}: OK on map {a}, which this session does not have"));
+                let h = map.held;
+                if op != op::UNMAP {
+                    assert!(h.at.is_some() || head.get(h.object).is_some(), "a map of a removed file");
+                    assert!(c <= map.len && (op == op::MAP_STAT || d <= map.len - c), "outside the map");
+                }
+                match op {
+                    op::MAP_PAGE => {
+                        let at = map.start + c;
+                        assert_eq!(out.len() as u64, PAGE);
+                        if let Some(then) = h.at {
+                            let tree = self.then(then);
+                            let node = tree.get(h.object).expect("a page of what was not there");
+                            assert!(node.marks & mark::NO_HISTORY == 0);
+                            let mut expect = node.read(at, PAGE);
+                            expect.resize(PAGE as usize, 0);
+                            assert!(out == expect, "a page of a fixed map");
+                        }
+                        for (&p, &byte) in map.dirty.range(at..at + PAGE) {
+                            assert_eq!(out[(p - at) as usize], byte, "a stored byte is gone");
+                        }
+                    }
+                    op::MAP_STORE => {
+                        assert!(h.at.is_none(), "stored into a fixed map");
+                        for (i, &byte) in call.input.iter().enumerate() {
+                            map.dirty.insert(map.start + c + i as u64, byte);
+                        }
+                    }
+                    op::WRITE_BACK => {
+                        assert!(h.at.is_none());
+                        need(&h, Rights::WRITE, "write back");
+                        let written = write_back(map, c, d);
+                        if reply.is_some() {
+                            let count: usize = written.iter().map(|w| if let Change::Write { data, .. } = w { data.len() } else { 0 }).sum();
+                            assert_eq!(words[0], count as u64, "written back");
+                        }
+                        let (from, to) = (map.start + c, map.start + c + d);
+                        map.dirty.retain(|&p, _| p < from || p >= to);
+                        changes = written;
+                    }
+                    op::UNMAP => {
+                        client.maps.remove(&a);
+                    }
+                    _ => {}
+                }
+            }
+            _ => panic!("operation {op} answered OK"),
+        }
+
+        if txn != 0 || (op == op::WRITE_BACK && changes.is_empty()) {
+            if txn != 0 {
+                let open = client.txns.get_mut(&txn).unwrap();
+                if !known && (matches!(op, op::REMOVE | op::RENAME) || changes.iter().any(Change::may_be_nothing)) {
+                    // The model cannot say which object it was, or whether
+                    // anything was written at all: forget what the
+                    // transaction did, and it may not be committed.
+                    client.txns.remove(&txn);
+                    let clock = self.clock();
+                    self.service.request(slot, op::ABORT, [txn, 0, 0, 0], &mut self.buffer, &clock);
+                } else {
+                    if known {
+                        // A size or a mark it has already is not written.
+                        changes.retain(|c| {
+                            let before = c.may_be_nothing().then(|| open.view.clone());
+                            open.view.apply(c);
+                            before.is_none_or(|before| before != open.view)
+                        });
+                    }
+                    open.changes.extend(changes);
+                    if op == op::WRITE && d == BUFFER as u64 {
+                        assert!(held_bytes(&open.changes) <= TXN_BYTES, "a transaction holds more than it may");
+                    }
+                }
+            }
+            self.clients[slot] = Some(client);
+            return made;
+        }
+        self.clients[slot] = Some(client);
+        self.land(&changes, sequence);
+        made
+    }
+
+    fn flush(&mut self) {
+        let due = self.service.due();
+        if let Some(due) = due {
+            self.now = self.now.max(due);
+        }
+        self.tick();
+        if self.service.detached() {
+            return;
+        }
+        let clock = self.clock();
+        let answered = self.service.flush(&clock);
+        self.answered(&answered);
+        self.notice_reopen(&[]);
+    }
+
+    fn answered(&mut self, answered: &[Flushed]) {
+        for flushed in answered {
+            let parked = self.parked.remove(&flushed.ticket).expect("answered twice, or never asked");
+            let client = self.clients[flushed.slot].as_mut().expect("answered a session that is gone");
+            assert_eq!(client.waiting.take(), Some(flushed.ticket));
+            if flushed.reply.status == status::OK {
+                assert!(self.service.pool_sequence() >= parked.target, "OK before the checkpoint");
+                // A change that changed nothing may have made no checkpoint.
+                self.durable = self.durable.max(parked.target.min(self.service.pool_sequence()));
+                if let Some(handle) = parked.handle {
+                    assert_eq!(flushed.reply.words[0], handle, "the handle a create gave");
+                }
+            } else {
+                assert!(self.faulted || flushed.reply.status == status::NO_SPACE, "flush: {}", flushed.reply.status);
+                if let Some(handle) = parked.handle {
+                    client.handles.remove(&handle);
+                }
+            }
+        }
+    }
+
+    /// The driver's replacement: a new one on the same drive.
+    fn rewire(&mut self, read_only: bool, cut: Option<u8>, lose: Option<u32>) {
+        if !self.service.detached() {
+            return;
+        }
+        if let Some(mask) = cut {
+            self.power_cut(mask);
+        }
+        let mut driver = Driver { drive: self.driver.drive.clone(), plan: Rc::default(), read_only };
+        let flushed = !read_only;
+        if flushed {
+            driver.flush().unwrap();
+        }
+        driver.plan.lose.set(lose);
+        self.driver = driver;
+        match self.service.rewire(self.driver.clone(), flushed) {
+            Ok(()) => {}
+            Err(RewireError::Open(e)) => {
+                assert!(lose.is_some(), "the pool did not open on a new driver: {e:?}");
+                return;
+            }
+            Err(e) => panic!("rewire: {e:?}"),
+        }
+        assert!(!self.service.take_alarm());
+        let kept = self.interrupted.take();
+        let doubt = kept.as_ref().map_or_else(Vec::new, |k| k.doubt.clone());
+        let landed = self.reopened(&doubt);
+        // As the program does: the group first, then the interrupted request.
+        let answered = self.service.resolve_parked();
+        self.answered(&answered);
+        assert!(!self.service.take_alarm(), "a parked request was resolved against an older pool");
+        if let Some(kept) = kept {
+            self.resolve(kept, landed);
+        }
+    }
+
+    /// The answer to the request the loss interrupted.
+    fn resolve(&mut self, kept: Kept, landed: bool) {
+        let slot = kept.call.slot;
+        // Its client may have gone while it waited.
+        if self.service.session_of(kept.badge).is_none() {
+            return;
+        }
+        if let Some(client) = &mut self.clients[slot] {
+            client.waiting = None;
+        }
+        if self.service.detached() {
+            return;
+        }
+        self.tick();
+        if self.service.detached() {
+            return;
+        }
+        self.buffer.fill(0x5a);
+        self.buffer[..kept.call.input.len()].copy_from_slice(&kept.call.input);
+        let clock = self.clock();
+        let ran = kept.request.ran;
+        let reply = self.service.resolve(kept.request, 0, &mut self.buffer, &clock);
+        assert!(!self.service.take_alarm(), "the interrupted request was resolved against an older pool");
+        if ran && kept.call.label & OP_MASK == op::COMMIT {
+            // What a durable commit is told is what the pool holds.
+            if reply.status == status::OK {
+                assert!(kept.call.label & DURABLE != 0 && (landed || kept.doubt.is_empty()), "a commit that did not land was answered OK");
+                self.durable = self.durable.max(reply.words[2]);
+            } else {
+                assert!(!(reply.status == status::ABORTED && landed), "a commit that landed was answered ABORTED");
+            }
+            return;
+        }
+        // Met the loss again: the program answers FAILED and keeps nothing.
+        if self.service.detached() {
+            let _ = self.service.take_interrupted();
+            return;
+        }
+        self.done(&kept.call, reply, false);
+    }
+
+    fn power_cut(&mut self, mask: u8) {
+        let mut drive = self.driver.drive.borrow_mut();
+        let cache = std::mem::take(&mut drive.cache);
+        for (n, (at, part)) in cache.into_iter().enumerate() {
+            if mask >> (n % 8) & 1 == 1 {
+                drive.stable[at as usize * BLOCK..][..BLOCK].copy_from_slice(&part);
+            }
+        }
+    }
+
+    /// A new instance of the service on the same drive.
+    fn restart(&mut self, cut: Option<u8>) {
+        if let Some(mask) = cut {
+            self.power_cut(mask);
+        }
+        self.driver = Driver { drive: self.driver.drive.clone(), plan: Rc::default(), read_only: false };
+        // As the program does before it opens the pool again.
+        self.driver.flush().unwrap();
+        let (fs, _) = open_pool(self.driver.clone(), None).unwrap_or_else(|e| panic!("the pool does not open again: {e}"));
+        self.instance += 1;
+        self.service = Service::new(fs, Config::F3).with_instance(self.instance).unwrap();
+        self.clients.iter_mut().for_each(|c| *c = None);
+        self.parked.clear();
+        // A request the driver's loss interrupted is never answered, and may
+        // have landed all the same.
+        let doubt = self.interrupted.take().map_or_else(Vec::new, |k| k.doubt);
+        self.reopened(&doubt);
+    }
+
+    /// A volume with something in it: a file with a past, a folder, and the
+    /// second session's handle to the file.
+    fn prologue(&mut self, input: &mut Input) {
+        let step = |slot, label, words: [u64; 4], input: &[u8]| Call { slot, label, words, input: input.to_vec() };
+        let marks = u64::from(input.byte() % 4).saturating_sub(1);
+        self.request(step(0, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE | marks << 8 | 12 << 16], b"a"), false);
+        let data = vec![input.byte(); 9000];
+        self.request(step(0, op::WRITE | DURABLE, [2, 0, 0, 9000], &data), false);
+        self.request(step(0, op::WRITE | DURABLE, [2, 0, 100, 3], b"new"), false);
+        self.request(step(0, op::CREATE, [ROOT_HANDLE, 0, 1, kind::DIR], b"d"), false);
+        self.request(step(1, op::LOOKUP, [ROOT_HANDLE, 0, 1, 0], b"a"), false);
+        // Sometimes the first has it mapped: privately, and as it was.
+        if input.byte() & 1 == 0 {
+            self.request(step(0, op::MAP, [2, 1, 0, 3 * PAGE], b""), false);
+            let then = self.service.pool_sequence();
+            self.request(step(0, op::OPEN_AT, [2, then, 0, 0], b""), false);
+            self.request(step(0, op::MAP, [4, 0, 0, 3 * PAGE], b""), false);
+        }
+    }
+
+    /// The pool is what the model says, and it passes the engine's check.
+    fn verify(&mut self) {
+        let head = self.head.clone();
+        if let Some(Err(error)) = self.look(|fs| holds(fs, &head)) {
+            panic!("the head is not as the model has it: {error}");
+        }
+        self.look(|fs| {
+            if !fs.info().failed {
+                let _ = fs.checkpoint();
+                let report = fs.check().expect("the check runs");
+                assert!(report.ok(), "{:#?}", report.errors);
+            }
+        });
+    }
+}
+
+fn write_back(map: &Map, offset: u64, length: u64) -> Vec<Change> {
+    let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+    let from = map.start.saturating_add(offset);
+    for (&p, &byte) in map.dirty.range(from..from.saturating_add(length)) {
+        match out.last_mut() {
+            Some((start, data)) if *start + data.len() as u64 == p => data.push(byte),
+            _ => out.push((p, vec![byte])),
+        }
+    }
+    out.into_iter().map(|(offset, data)| Change::Write { object: map.held.object, offset, data: data.into() }).collect()
+}
+
+/// Bytes a transaction must hold at the least: what its writes cover, where
+/// nothing it did gave any of them up.
+fn held_bytes(changes: &[Change]) -> u64 {
+    let mut ranges = Vec::new();
+    for change in changes {
+        match change {
+            Change::Write { object, offset, data } => ranges.push((*object, *offset, offset + data.len() as u64)),
+            Change::Truncate { .. } | Change::Remove { .. } => return 0,
+            _ => {}
+        }
+    }
+    ranges.sort_unstable();
+    let (mut total, mut of, mut end) = (0, 0, 0);
+    for (object, from, to) in ranges {
+        if object != of {
+            (of, end) = (object, 0);
+        }
+        total += to.saturating_sub(from.max(end));
+        end = end.max(to);
+    }
+    total
+}
+
+// ---------------------------------------------------------------- the input
+
+struct Input<'a>(&'a [u8]);
+
+impl Input<'_> {
+    fn byte(&mut self) -> u8 {
+        match self.0.split_first() {
+            Some((&b, rest)) => {
+                self.0 = rest;
+                b
+            }
+            None => 0,
+        }
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::from(self.byte()) % n.max(1)
+    }
+
+    fn word(&mut self) -> u64 {
+        u64::from_le_bytes(std::array::from_fn(|_| self.byte()))
+    }
+
+    fn name(&mut self) -> Vec<u8> {
+        match self.byte() {
+            0..=199 => [b"a", b"b", b"c", b"d"][self.below(4)].to_vec(),
+            200..=209 => b"".to_vec(),
+            210..=214 => b".".to_vec(),
+            215..=219 => b"..".to_vec(),
+            220..=229 => b"a/b".to_vec(),
+            230..=234 => b"a\0".to_vec(),
+            235..=239 => vec![0xff, 0xfe],
+            240..=244 => vec![b'n'; 255],
+            245..=247 => vec![b'n'; 256],
+            248..=251 => b"/a".to_vec(),
+            _ => b"a/b/c/d".to_vec(),
+        }
+    }
+
+    fn offset(&mut self, size: u64) -> u64 {
+        match self.byte() {
+            0..=79 => 0,
+            80..=139 => size,
+            140..=169 => u64::from(self.byte()) * 17,
+            170..=199 => u64::from(self.byte()) * 1024,
+            200..=214 => (131_072 + u64::from(self.byte())).wrapping_sub(128),
+            215..=224 => size.wrapping_add(u64::from(self.byte())),
+            225..=234 => u64::MAX - u64::from(self.byte()),
+            235..=244 => (1 << 62) - u64::from(self.byte()),
+            245..=250 => 1 << 40,
+            _ => self.word(),
+        }
+    }
+
+    fn length(&mut self) -> usize {
+        match self.byte() {
+            0..=19 => 0,
+            20..=159 => usize::from(self.byte()),
+            160..=199 => usize::from(self.byte()) * 17,
+            200..=229 => usize::from(self.byte()) * 257,
+            _ => BUFFER - usize::from(self.byte() % 3),
+        }
+    }
+}
+
+/// A handle of the session, mostly; else one of another session, or one that
+/// may be nobody's.
+fn handle(input: &mut Input, rig: &Rig, slot: usize, want_dir: Option<bool>) -> u64 {
+    let choice = input.byte();
+    let Some(client) = &rig.clients[slot] else { return u64::from(choice % 40) };
+    let fitting: Vec<u64> = client.handles.iter().filter(|(_, h)| want_dir.is_none_or(|d| d == h.dir)).map(|(&n, _)| n).collect();
+    match choice {
+        0..=209 if !fitting.is_empty() => fitting[usize::from(choice) % fitting.len()],
+        210..=234 => {
+            let others = rig.clients.iter().flatten().flat_map(|c| c.handles.keys().copied());
+            let others: Vec<u64> = others.filter(|n| !client.handles.contains_key(n)).collect();
+            others.get(usize::from(choice) % others.len().max(1)).copied().unwrap_or(u64::from(choice % 40))
+        }
+        235..=244 => u64::from(input.byte() % 40),
+        245..=250 => u64::MAX - u64::from(choice % 2),
+        _ => ROOT_HANDLE,
+    }
+}
+
+/// The rights of a new session: all, all but one, or any.
+fn rights(input: &mut Input) -> u16 {
+    match input.byte() {
+        0..=79 => Rights::ALL.0,
+        80..=179 => Rights::ALL.0 & !(1 << (input.byte() % 11)),
+        _ => u16::from(input.byte()) | u16::from(input.byte() & 7) << 8,
+    }
+}
+
+fn txn(input: &mut Input, client: Option<&Client>) -> u64 {
+    let choice = input.byte();
+    let open: Vec<u64> = client.map_or_else(Vec::new, |c| c.txns.keys().copied().collect());
+    match choice {
+        0..=139 => 0,
+        140..=239 if !open.is_empty() => open[usize::from(choice) % open.len()],
+        240..=249 => u64::from(input.byte() % 8),
+        250.. => u64::MAX,
+        _ => 0,
+    }
+}
+
+/// One request of the client in `slot`.
+fn call(rig: &Rig, input: &mut Input, slot: usize) -> Call {
+    let client = rig.clients[slot].as_ref();
+    let pick = input.byte();
+    let mut bytes = Vec::new();
+    let size_of = |h: u64| client.and_then(|c| c.handles.get(&h)).and_then(|h| rig.head.get(h.object)).map_or(0, |n| n.size);
+    let data = |input: &mut Input, n: usize| {
+        let seed = input.byte();
+        (0..n).map(|i| seed.wrapping_add((i % 251) as u8)).collect::<Vec<u8>>()
+    };
+    let (mut label, words) = match pick {
+        0..=29 => {
+            let dir = handle(input, rig, slot, Some(true));
+            let t = txn(input, client);
+            bytes = input.name();
+            let d = match input.byte() {
+                0..=129 => kind::FILE | u64::from(input.byte() % 4) << 8 | [0, 12, 12, 13, 20][input.below(5)] << 16,
+                130..=199 => kind::FILE,
+                200..=249 => kind::DIR,
+                _ => input.word(),
+            };
+            (op::CREATE, [dir, t, bytes.len() as u64, d])
+        }
+        30..=49 => {
+            let dir = handle(input, rig, slot, Some(true));
+            let t = txn(input, client);
+            bytes = input.name();
+            (op::LOOKUP, [dir, t, bytes.len() as u64, 0])
+        }
+        50..=64 => {
+            let dir = handle(input, rig, slot, Some(true));
+            let t = txn(input, client);
+            bytes = input.name();
+            (op::REMOVE, [dir, t, bytes.len() as u64, 0])
+        }
+        65..=79 => {
+            let from = handle(input, rig, slot, Some(true));
+            let t = txn(input, client);
+            let to = handle(input, rig, slot, Some(true));
+            bytes = input.name();
+            let first = bytes.len() as u64;
+            let second = input.name();
+            bytes.extend_from_slice(&second);
+            (op::RENAME, [from, t, to, first | (second.len() as u64) << 32])
+        }
+        80..=109 => {
+            let file = handle(input, rig, slot, Some(false));
+            let t = txn(input, client);
+            let offset = input.offset(size_of(file));
+            let n = input.length();
+            bytes = data(input, n);
+            let label = if pick < 98 { op::WRITE } else { op::APPEND };
+            (label, [file, t, offset, n as u64])
+        }
+        110..=139 => {
+            let file = handle(input, rig, slot, Some(false));
+            let t = txn(input, client);
+            let offset = input.offset(size_of(file));
+            let n = if pick < 130 { BUFFER as u64 } else { input.length() as u64 };
+            (op::READ, [file, t, offset, n])
+        }
+        140..=147 => {
+            let file = handle(input, rig, slot, Some(false));
+            let t = txn(input, client);
+            (op::TRUNCATE, [file, t, input.offset(size_of(file)), 0])
+        }
+        148..=151 => (op::SET_NEVER_PURGE, [handle(input, rig, slot, Some(false)), txn(input, client), u64::from(input.byte() % 3), 0]),
+        152..=159 => (op::STAT, [handle(input, rig, slot, None), txn(input, client), 0, 0]),
+        160..=167 => {
+            let dir = handle(input, rig, slot, Some(true));
+            let t = txn(input, client);
+            if input.byte() & 1 == 1 {
+                bytes = input.name();
+            }
+            (op::LIST, [dir, t, bytes.len() as u64, 0])
+        }
+        168..=177 => (op::BEGIN, [0; 4]),
+        178..=191 => (op::COMMIT, [txn(input, client).max(client.and_then(|c| c.txns.keys().next().copied()).unwrap_or(0)), 0, 0, 0]),
+        192..=193 => (op::ABORT, [txn(input, client), 0, 0, 0]),
+        194..=199 => (op::RELEASE, [handle(input, rig, slot, None), 0, 0, 0]),
+        200..=209 => {
+            let h = handle(input, rig, slot, None);
+            let newest = rig.service.pool_sequence();
+            let commit = match input.byte() {
+                0..=199 => newest.saturating_sub(u64::from(input.byte() % 8)),
+                200..=239 => u64::from(input.byte()),
+                _ => input.word(),
+            };
+            (op::OPEN_AT, [h, commit, 0, 0])
+        }
+        210..=213 => (op::VERSIONS, [handle(input, rig, slot, None), 0, 0, 0]),
+        214..=215 => (op::AT_TIME, [handle(input, rig, slot, None), 1_800_000_000 + u64::from(input.byte()), 0, 0]),
+        216..=219 => (if pick < 218 { op::COMMITS } else { op::RETAIN }, [handle(input, rig, slot, Some(true)), u64::from(input.byte() % 110), 0, 0]),
+        220..=223 => {
+            let generation = match input.byte() {
+                0..=99 => 0,
+                100..=229 => rig.service.generation(),
+                _ => input.word(),
+            };
+            let commit = if input.byte() & 1 == 0 { 0 } else { rig.service.pool_sequence() + u64::from(input.byte() % 3) };
+            (op::SYNC, [generation, commit, 0, 0])
+        }
+        224..=235 => {
+            let file = handle(input, rig, slot, Some(false));
+            let fixed = client.and_then(|c| c.handles.get(&file)).is_some_and(|h| h.at.is_some());
+            let mode = if input.byte() < 240 { u64::from(!fixed) } else { u64::from(input.byte()) };
+            (op::MAP, [file, mode, u64::from(input.byte() % 4) * PAGE, u64::from(1 + input.byte() % 40) * PAGE])
+        }
+        236..=245 => {
+            let maps: Vec<u64> = client.map_or_else(Vec::new, |c| c.maps.keys().copied().collect());
+            let map = if maps.is_empty() || input.byte() > 240 { u64::from(input.byte() % 4) } else { maps[input.below(maps.len())] };
+            let page = u64::from(input.byte() % 4) * PAGE;
+            match input.byte() % 8 {
+                0..=2 => (op::MAP_PAGE, [map, 0, page, 0]),
+                3..=4 => {
+                    let n = 1 + usize::from(input.byte());
+                    bytes = data(input, n);
+                    (op::MAP_STORE, [map, 0, page + u64::from(input.byte()), n as u64])
+                }
+                5..=6 => (op::WRITE_BACK, [map, 0, 0, client.and_then(|c| c.maps.get(&map)).map_or(PAGE, |m| m.len)]),
+                _ => (if input.byte() & 1 == 0 { op::MAP_STAT } else { op::UNMAP }, [map, 0, 0, 0]),
+            }
+        }
+        246..=247 => (if pick == 246 { op::MAP_VERSION } else { op::UNMAP_VERSION }, {
+            if pick == 246 {
+                [handle(input, rig, slot, Some(false)), 0, input.offset(0), input.length() as u64]
+            } else {
+                [0; 4]
+            }
+        }),
+        248 => (op::INFO, [0; 4]),
+        249 => (op::CLOSE, [0; 4]),
+        _ => {
+            // Anything at all.
+            let label = u32::from(input.byte()) | u32::from(input.byte() % 4) << 8;
+            let words = std::array::from_fn(|_| match input.byte() {
+                0..=199 => u64::from(input.byte() % 40),
+                _ => input.word(),
+            });
+            let n = proto::input_len(label, words).unwrap_or(0);
+            bytes = data(input, n);
+            (label, words)
+        }
+    };
+    if pick < 250 && input.byte() < 60 {
+        label |= DURABLE;
+    }
+    // The bytes are those the words say: what the program copies in.
+    bytes.resize(proto::input_len(label, words).unwrap_or(0), 0x5a);
+    Call { slot, label, words, input: bytes }
+}
+
+fuzz_target!(|data: &[u8]| {
+    let mut input = Input(data);
+    let mut rig = Rig::new(input.below(3));
+    let first = input.byte();
+    rig.open(Rights::ALL.0, 0);
+    let second = if first & 1 == 0 { Rights::ALL.0 } else { rights(&mut input) };
+    rig.open(second, 0);
+    if first & 2 == 0 {
+        rig.prologue(&mut input);
+    }
+    let mut steps = 0;
+    while !input.0.is_empty() && steps < STEPS {
+        steps += 1;
+        // With the driver gone nothing else gets far: a new one comes soon.
+        if rig.service.detached() && input.byte() < 100 {
+            rig.rewire(false, None, None);
+        }
+        match input.byte() {
+            0..=184 => {
+                let slot = input.below(SESSIONS + 1) % SESSIONS;
+                // Mostly a place that has a session.
+                let slot = if rig.clients[slot].is_none() && input.byte() < 230 { slot % 2 } else { slot };
+                let call = call(&rig, &mut input, slot);
+                let grouped = input.byte() < 80;
+                rig.request(call, grouped);
+            }
+            185..=194 => {
+                let rights = rights(&mut input);
+                let cap = if input.byte() < 230 { 0 } else { 1 + u32::from(input.byte() % 3) };
+                rig.open(rights, cap);
+            }
+            195..=198 => {
+                let slot = input.below(SESSIONS);
+                rig.close(slot);
+            }
+            199..=214 => rig.flush(),
+            215..=228 => {
+                rig.now += match input.byte() {
+                    0..=99 => 21_000_000,
+                    100..=159 => 6 * SECOND,
+                    160..=199 => 31 * SECOND,
+                    200..=239 => 61 * SECOND,
+                    _ => u64::from(input.byte()) * SECOND / 8,
+                };
+                rig.confirmed = input.byte() > 240;
+                rig.tick();
+            }
+            229..=234 => {
+                rig.faulted = true;
+                rig.driver.plan.apply.set(input.byte() & 1 == 1);
+                rig.driver.plan.lose.set(Some(u32::from(input.byte() % 10)));
+            }
+            235..=240 => {
+                rig.faulted = true;
+                rig.driver.plan.fail.set(Some((u32::from(input.byte() % 10), input.byte() & 1 == 1)));
+            }
+            241..=248 => {
+                let how = input.byte();
+                let cut = (how & 1 == 1).then(|| input.byte());
+                let lose = (how & 6 == 6).then(|| u32::from(input.byte() % 8));
+                rig.rewire(how > 235, cut, lose);
+            }
+            // A transaction that grows until it is refused.
+            249 => {
+                let slot = input.below(2);
+                let times = u64::from(input.byte() % 48);
+                let step = |label, words: [u64; 4], input: &[u8]| Call { slot, label, words, input: input.to_vec() };
+                rig.request(step(op::CREATE, [ROOT_HANDLE, 0, 1, kind::FILE], b"f"), false);
+                rig.request(step(op::LOOKUP, [ROOT_HANDLE, 0, 1, 0], b"f"), false);
+                rig.request(step(op::BEGIN, [0; 4], b""), false);
+                let found = rig.clients[slot].as_ref().and_then(|c| Some((*c.handles.keys().next_back()?, *c.txns.keys().next_back()?)));
+                if let Some((file, txn)) = found {
+                    let data = vec![7; BUFFER];
+                    for n in 0..times {
+                        rig.request(step(op::WRITE, [file, txn, n * BUFFER as u64, BUFFER as u64], &data), false);
+                    }
+                    rig.request(step(op::COMMIT, [txn, 0, 0, 0], b""), false);
+                }
+            }
+            250..=252 => {
+                let cut = (input.byte() & 1 == 1).then(|| input.byte());
+                rig.restart(cut);
+            }
+            _ => rig.verify(),
+        }
+    }
+    // The end: the driver back, what waits answered, everything checked, and
+    // then a power cut and a new instance.
+    rig.driver.plan.lose.set(None);
+    rig.driver.plan.fail.set(None);
+    if rig.service.detached() {
+        rig.rewire(false, None, None);
+    }
+    rig.flush();
+    assert!(rig.parked.is_empty(), "a request was never answered");
+    rig.verify();
+    rig.restart(Some(0));
+    rig.verify();
+});

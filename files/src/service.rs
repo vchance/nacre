@@ -652,6 +652,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                     return Err(RewireError::NotThePool);
                 }
                 self.fs = Some(fs);
+                self.forget_unmade();
                 Ok(())
             }
             Err(error) => {
@@ -716,7 +717,12 @@ impl<D: BlockDevice + Clone> Service<D> {
         let at = (fs.info().pool, fs.info().sequence);
         let read_only = self.unproven;
         let (generation, unproven) = (self.generation, self.unproven);
-        let device = fs.into_device();
+        // A root record that a failed checkpoint left in the drive's cache is
+        // read by the opening below, and then nothing may be left to write:
+        // it is put on the device first, or nothing more is written.
+        let doubt = fs.root_in_doubt();
+        let mut device = fs.into_device();
+        let flushed = !doubt || device.flush().is_ok();
         let spare = device.clone();
         let probe = device.clone();
         // The reopen count is the low half of the generation and must not carry
@@ -731,7 +737,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
         self.unproven = true;
         let only_reading = OpenOptions { read_only: true, ..OpenOptions::default() };
-        self.fs = if read_only {
+        self.fs = if read_only || !flushed {
             Fs::open(device, only_reading).ok()
         } else {
             Fs::open(device, OpenOptions::default()).or_else(|_| Fs::open(spare, only_reading)).ok()
@@ -747,6 +753,21 @@ impl<D: BlockDevice + Clone> Service<D> {
             self.detached = true;
             self.loss_read_only = was_read_only;
             self.lost_at = Some(at);
+        }
+        self.forget_unmade();
+    }
+
+    /// After the pool was opened again. A handle to an object made and never
+    /// written must not come to name the next object, which gets its number:
+    /// it names nothing from here on, and answers `REMOVED`.
+    fn forget_unmade(&mut self) {
+        let Some(fs) = self.fs.as_ref() else { return };
+        for session in self.sessions.iter_mut().flatten() {
+            for handle in session.handles.iter_mut().flatten() {
+                if !fs.has_made(handle) {
+                    *handle = handle.gone();
+                }
+            }
         }
     }
 
