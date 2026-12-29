@@ -74,7 +74,8 @@ pub fn get(
         used: 0,
         sent: false,
         established: false,
-        first_checked: false,
+        clear: Clear::new(),
+        refusal: None,
         content: 0,
         rustls_failed: core::cell::Cell::new(false),
     };
@@ -122,8 +123,10 @@ struct Drive<'a> {
     used: usize,
     sent: bool,
     established: bool,
-    /// The first record of the server has been looked at ([`first_record_ok`]).
-    first_checked: bool,
+    /// What has come in the clear, judged as it arrived ([`Clear`]).
+    clear: Clear,
+    /// A refusal that waits until rustls has judged the bytes that came before the refused ones.
+    refusal: Option<Refusal>,
     content: u64,
     /// rustls said no (and queued the alert for it): then the goodbye is that one alert and nothing more.
     rustls_failed: core::cell::Cell<bool>,
@@ -157,9 +160,6 @@ impl Drive<'_> {
                 return Err(Refusal::Timeout(Phase::Handshake));
             }
 
-            if !self.first_checked {
-                self.first_checked = first_record_ok(buf.incoming.get(..buf.filled).unwrap_or_default())?;
-            }
             let UnbufferedStatus { discard, state } = conn.process_tls_records(buf.incoming.get_mut(..buf.filled).unwrap_or_default());
             let step = match state {
                 Ok(state) => self.step(state, io, sink),
@@ -173,6 +173,10 @@ impl Drive<'_> {
             };
 
             if want_read {
+                // rustls has had every byte that was let through and wants more: now the refusal of the rest.
+                if let Some(refusal) = self.refusal.take() {
+                    return Err(refusal);
+                }
                 if buf.filled >= buf.incoming.len() {
                     return Err(Refusal::TooLarge(Size::Record));
                 }
@@ -182,7 +186,14 @@ impl Drive<'_> {
                 match io.read(room, wait) {
                     Ok(0) => return Err(if self.sent { Refusal::Truncated } else { Refusal::Closed }),
                     Ok(n) => {
-                        buf.filled += n.min(room.len());
+                        let n = n.min(room.len());
+                        // Judged before rustls sees any of it, once, as it arrives (the buffer is not looked at again: rustls moves it).
+                        let (let_through, refused) = self.clear.feed(room.get(..n).unwrap_or_default());
+                        buf.filled += let_through;
+                        if let Some(refusal) = refused {
+                            self.cut_record(buf);
+                            self.refusal = Some(refusal);
+                        }
                         if !self.established {
                             received += n;
                             if received > limits.handshake_bytes {
@@ -388,26 +399,143 @@ fn grow(outgoing: &mut Vec<u8>, need: usize) -> Result<(), Refusal> {
 /// request carries a cookie that is a few hundred bytes at most. The limit is 2 KiB. See `docs/design-tls.md`, "T3 as built".
 pub const SERVER_HELLO_MOST: usize = 2048;
 
-/// What may come in the clear before the first key (docs/design-tls.md, the review of T3, S1): the first record of the server, if it is a
-/// handshake record (type 22), starts with a `ServerHello` (type 2) of at most [`SERVER_HELLO_MOST`] bytes. Every later handshake message of
-/// TLS 1.3 is in an encrypted record, so a message of another type here is a hostile server (or a TLS 1.2 one, which is refused anyway), and
-/// rustls would allocate for each entry of a message of 65 535 bytes before anything is checked: 1.2 MiB for a `Certificate` of empty entries,
-/// which anyone on the path can send. The message is not required to be whole in the record (TLS allows it to be cut), and a record that is not
-/// a handshake record (an alert, say) is for rustls. `Ok(true)` when the record has been judged (the first nine bytes are in), `Ok(false)` when
-/// more bytes are needed first.
-fn first_record_ok(bytes: &[u8]) -> Result<bool, Refusal> {
-    let Some(&[kind, _, _, hi, lo, hello, a, b, c]) = bytes.first_chunk::<9>() else {
-        return Ok(false);
-    };
-    // Over the size of a record (16 384 and the room of an encrypted one): `Size::Record` is for rustls to say.
-    if kind != 22 || usize::from(hi) << 8 | usize::from(lo) > 16_384 + 256 {
-        return Ok(true);
+/// The messages in the clear that a server sends: a HelloRetryRequest and a ServerHello, no more.
+pub const CLEAR_MESSAGES_MOST: usize = 2;
+
+/// What may come in the clear (docs/design-tls.md, the reviews of T3, S1): every handshake message in a record of outer type 22 is a
+/// `ServerHello` (type 2; a `HelloRetryRequest` is one) of at most [`SERVER_HELLO_MOST`] bytes, and there are at most [`CLEAR_MESSAGES_MOST`] of
+/// them. In TLS 1.3 every other handshake message is in a record of outer type 23, so this holds for the whole connection with no key state; a
+/// message of another type in a record of type 22 is a hostile server (or TLS 1.2, which rustls refuses anyway), and rustls would allocate for
+/// each entry of a message of 65 535 bytes before anything is checked (1.2 MiB for a `Certificate`; anyone on the path can send it).
+///
+/// It follows the 5-byte record headers and, in each record of type 22, the framing of handshake messages across records, over each byte once,
+/// as it comes from `io.read` and before rustls sees it. Records of other types (alerts, change cipher spec, data) are for rustls. A record that
+/// claims more than 16 384 + 256 bytes is for rustls too (it refuses it: `Size::Record`), and from there nothing is judged.
+struct Clear {
+    head: [u8; 5],
+    head_have: usize,
+    kind: u8,
+    left: usize,
+    /// Bytes of the current record let through, its header included.
+    in_record: usize,
+    /// Of the handshake message in progress: the bytes of its header seen (4 means: in the body), its length, the body left.
+    hs_have: usize,
+    hs_len: usize,
+    hs_left: usize,
+    messages: usize,
+    exempt: bool,
+}
+
+impl Clear {
+    const fn new() -> Clear {
+        Clear { head: [0; 5], head_have: 0, kind: 0, left: 0, in_record: 0, hs_have: 0, hs_len: 0, hs_left: 0, messages: 0, exempt: false }
     }
-    if hello != 2 {
-        return Err(Refusal::Protocol("a handshake message in the clear that is not a ServerHello".into()));
+
+    /// Judges `bytes`: how many of them may go on to rustls (all, or those before the first byte that is over the rule), and the refusal if one is.
+    fn feed(&mut self, bytes: &[u8]) -> (usize, Option<Refusal>) {
+        let mut at = 0;
+        while let Some(&b) = bytes.get(at) {
+            if self.exempt {
+                return (bytes.len(), None);
+            }
+            if self.head_have < 5 {
+                if let Some(slot) = self.head.get_mut(self.head_have) {
+                    *slot = b;
+                }
+                self.head_have += 1;
+                self.in_record += 1;
+                at += 1;
+                if self.head_have == 5 {
+                    let [kind, _, _, hi, lo] = self.head;
+                    self.kind = kind;
+                    self.left = usize::from(hi) << 8 | usize::from(lo);
+                    if self.left > 16_384 + 256 {
+                        self.exempt = true;
+                    } else if self.left == 0 {
+                        self.next_record();
+                    }
+                }
+                continue;
+            }
+            if self.kind == 22 {
+                if let Some(refusal) = self.handshake_byte(b) {
+                    return (at, Some(refusal));
+                }
+                at += 1;
+                self.in_record += 1;
+                self.left -= 1;
+            } else {
+                // Not a handshake record: the rest of it that is here, at once.
+                let take = self.left.min(bytes.len() - at);
+                at += take;
+                self.in_record += take;
+                self.left -= take;
+            }
+            if self.left == 0 {
+                self.next_record();
+            }
+        }
+        (at, None)
     }
-    if (usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c)) + 4 > SERVER_HELLO_MOST {
-        return Err(Refusal::TooLarge(Size::Message));
+
+    fn next_record(&mut self) {
+        self.head_have = 0;
+        self.in_record = 0;
     }
-    Ok(true)
+
+    /// One byte of a handshake message in the clear; `Some` if it breaks the rule.
+    fn handshake_byte(&mut self, b: u8) -> Option<Refusal> {
+        match self.hs_have {
+            0 => {
+                if b != 2 {
+                    return Some(Refusal::Protocol("a handshake message in the clear that is not a ServerHello".into()));
+                }
+                self.messages += 1;
+                if self.messages > CLEAR_MESSAGES_MOST {
+                    return Some(Refusal::Protocol("more handshake messages in the clear than a server sends".into()));
+                }
+                self.hs_len = 0;
+                self.hs_have = 1;
+            }
+            1..=3 => {
+                self.hs_len = self.hs_len << 8 | usize::from(b);
+                self.hs_have += 1;
+                if self.hs_have == 4 {
+                    if self.hs_len + 4 > SERVER_HELLO_MOST {
+                        return Some(Refusal::TooLarge(Size::Message));
+                    }
+                    self.hs_left = self.hs_len;
+                    if self.hs_left == 0 {
+                        self.hs_have = 0;
+                    }
+                }
+            }
+            _ => {
+                self.hs_left -= 1;
+                if self.hs_left == 0 {
+                    self.hs_have = 0;
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drive<'_> {
+    /// The bytes of the record that was cut at the first refused byte are in the buffer: the record is made to end there (its length is
+    /// rewritten, or, if nothing of it but the header is in, the header is taken out), so that rustls judges everything before the refused
+    /// message (a TLS 1.2 `ServerHello` is still seen as one: `NoTls13`) and is given nothing of the rest. An incomplete record is never
+    /// consumed by rustls, so it is the last thing in the buffer.
+    fn cut_record(&self, buf: &mut Buffers) {
+        let held = self.clear.in_record;
+        let Some(start) = buf.filled.checked_sub(held) else { return };
+        if held <= 5 {
+            buf.filled = start;
+            return;
+        }
+        let length = held - 5;
+        if let Some(field) = buf.incoming.get_mut(start + 3..start + 5) {
+            field.copy_from_slice(&[(length >> 8) as u8, length as u8]);
+        }
+    }
 }

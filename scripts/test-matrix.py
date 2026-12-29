@@ -2749,6 +2749,7 @@ def run_tls(machine, name, log, timeout):
             # And one in the clear, as the first handshake message: a `Certificate` of 13 000 empty entries instead of a ServerHello (S1 of the
             # second review of T3): the driver refuses it on the raw record, before rustls allocates for it.
             clear = serve("good", "clear-certificate")
+            clear_after_retry = serve("good", "clear-hrr-ccs-certificate")
             pause = lambda seconds: ([], ("wait", lambda: time.sleep(seconds) or True))
             script = start + wait_address + [
                 ([], f"fetch {ok}/big big\r"), (["fetched 1500001 bytes", "> "], f"fetch {stall}/x big\r"),
@@ -2756,6 +2757,7 @@ def run_tls(machine, name, log, timeout):
                 (["the handshake took too long", "> "], f"fetch {endless}/x big\r"),
                 (["it is larger than 16 MiB", "> "], f"fetch {many}/x big\r"),
                 (["the server sent more than 10 certificates", "> "], f"fetch {clear}/x big\r"),
+                (["the server broke the protocol", "> "], f"fetch {clear_after_retry}/x big\r"),
                 (["the server broke the protocol", "> "], f"fetch {midway}/x big\r"),
                 # Ctrl-C when the server says that the client is there (in the handshake, which it never answers), and when it says that the first
                 # byte of a body is out (in the body, which then trickles).

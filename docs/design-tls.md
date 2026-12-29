@@ -741,13 +741,22 @@ and the boots. Where it differs from the text above:
   the worst chain measured; the 100 pages of spare said in T2 was for the plain fetch. It stays 512, and the statement that holds (after S1, found in two reviews) is this: **rustls allocates for each entry of a message
   (a certificate, a name, an extension) before anything is checked, and its own limit of 65 535 bytes per message lets a hostile server make 1.2 to 1.3 MiB of heap of one; so
   nothing reaches rustls that is larger than a sound server sends, by kind, and the heap of a connection stays at 106 to 113 KiB above its start in every hostile case measured
-  (memory.rs), and at 448 KiB (112 pages) for the fattest chain that is taken.** The limits, and why a sound server stays below each:
-  - *Before the first key* (`nacre-tls`, `driver.rs`, on the raw first record): a handshake record must start with a `ServerHello` (type 2; a `HelloRetryRequest` is one) of at most
-    **2 048 bytes** with its header. A sound one is 90 to 130 bytes (random, the session id sent back, a key share of 32 or 65 bytes, the version); a retry request adds a cookie, a few hundred bytes
-    at most. In TLS 1.3 every other handshake message is encrypted, so anything else in the clear is a hostile server (peaks without this: `Certificate` of empty entries 1 255 KiB,
-    `CertificateRequest` of one-byte names 1 271 KiB, anyone on the path can send them) or TLS 1.2 (refused anyway). Refusal: "protocol: a handshake message in the clear that is not a ServerHello", or `TooLarge(Message)`.
-  - *After it* (`aead/chain.rs`, in the decrypter, on the plaintext, whatever the record cuts): the size of the body by kind: `CertificateRequest` **8 KiB** (none, or a few authorities of
-    about 100 bytes; one of 40 names of 100 bytes, 4.3 KiB, works: a test), `EncryptedExtensions` **4 KiB** (under 100 bytes in practice: ALPN, groups, server name), `CertificateVerify` **2 KiB**
+  (memory.rs; 267 KiB for a `CertificateRequest` that is at its limit of one-byte names), and at 448 KiB (112 pages) for the fattest chain that is taken.** The limits, and why a sound server stays below each:
+  - *In the clear, for the whole connection* (`nacre-tls`, `driver.rs`, `Clear`): every byte that comes from `io.read` is judged once, before rustls sees it, with no key state: the
+    5-byte record headers are followed and, in each record of outer type 22, the handshake framing across records. Each message must be a `ServerHello` (type 2; a `HelloRetryRequest`
+    is one) of at most **2 048 bytes** with its header, and there are at most **2 messages** in the clear (a retry request and a server hello). A sound ServerHello is 90 to 130 bytes
+    (random, the session id sent back, a key share of 32 or 65 bytes, the version), a retry request adds a cookie of a few hundred at most. In TLS 1.3 every other handshake message is in a
+    record of outer type 23, so a message of another type in a record of type 22 is a hostile server (or TLS 1.2, which rustls refuses anyway). Other record types (alerts, change cipher
+    spec, data) are for rustls, which is why an alert or a retry request first does not get the rest past it: the check is on every record, not on the first. A record that claims more than 16 384 + 256
+    bytes is for rustls too (`Size::Record`), and from there nothing is judged. At the first byte over the rule the bytes before it go to rustls and the rest does not: the record is cut there
+    (its length is rewritten, or its header is taken out when nothing of it is in), so a TLS 1.2 `ServerHello` followed by its `Certificate` in the same flight is still answered by rustls as `NoTls13`; the
+    driver's own refusal waits until rustls wants more input. Peaks on the host (debug), above the start, with the messages the test server really sends (TLS 1.2 layout, which is how rustls reads them before a version is agreed):
+    without the check a `Certificate` of 21 600 empty entries in the clear 1 285 KiB (1 256 as measured by the review), a `CertificateRequest` of 21 000 one-byte names 1 302 KiB, the same after an alert or a
+    retry request the same, 4 096 empty messages in one record 343 to 351 KiB; with it 106 KiB (107 KiB after a retry request). Refusals: "protocol: a handshake message in the clear that is not a ServerHello",
+    `TooLarge(Message)` for a ServerHello over its size, "more handshake messages in the clear than a server sends".
+  - *After it* (`aead/chain.rs`, in the decrypter, on the plaintext, whatever the record cuts): the size of the body by kind: `CertificateRequest` **16 KiB** (none, or a list of authorities of
+    about 100 bytes; a whole public root store is about 15 KiB, which is why it is not 8; one of 40 names of 100 bytes, 4.3 KiB, works, and so does one of 3 270 names of one byte at the limit: peak 267 KiB
+    on the host, 36% of the guest's heap, and a CertificateRequest comes with no chain at all in that handshake), `EncryptedExtensions` **4 KiB** (under 100 bytes in practice: ALPN, groups, server name), `CertificateVerify` **2 KiB**
     (a signature of 64 bytes to 1 KiB for RSA-8192), `Finished` **64** (32 or 48), `NewSessionTicket` **8 KiB** (200 to 1 000, a stateless one up to 2 000), `KeyUpdate` **16** (1),
     any other kind **256** (rustls refuses them). `Certificate` keeps rustls' 65 535, since the fat chains (60 529 bytes) are a measured case, with **at most ten certificates in all, the leaf
     included** (the leaf, up to six intermediates, a root some send, one more), and **in each entry at most 8 extensions and 16 KiB of extensions** (a sound entry has none, or an OCSP staple of 1 to 5 KiB and a few

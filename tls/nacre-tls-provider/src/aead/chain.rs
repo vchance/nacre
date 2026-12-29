@@ -13,7 +13,7 @@
 //! | message | most (bytes of body) | a sound server |
 //! |---|---|---|
 //! | `Certificate` | 65 535 (rustls'), at most [`MOST`] = 10 certificates in all, the end certificate included, and in each at most [`EXTENSIONS_MOST`] extensions of [`EXTENSIONS_BYTES_MOST`] bytes together | a chain of 2 to 5, with an OCSP staple and a few SCTs on the end certificate |
-//! | `CertificateRequest` | [`REQUEST_MOST`] = 8 192 | none, or a list of a few authorities (about 100 bytes each); an optional request only |
+//! | `CertificateRequest` | [`REQUEST_MOST`] = 16 384 | none, or a list of authorities (about 100 bytes each; a whole public root store is about 15 KiB); an optional request only |
 //! | `EncryptedExtensions` | [`ENCRYPTED_MOST`] = 4 096 | under 100 bytes (ALPN, supported groups, server name) |
 //! | `CertificateVerify` | [`VERIFY_MOST`] = 2 048 | 4 + signature: 64 (ECDSA) to 1 024 (RSA-8192) |
 //! | `Finished` | [`FINISHED_MOST`] = 64 | 32 or 48 (the hash) |
@@ -38,7 +38,7 @@ pub const EXTENSIONS_MOST: usize = 8;
 /// The most bytes of extensions of one certificate entry (an OCSP staple is 1 to 5 KiB).
 pub const EXTENSIONS_BYTES_MOST: usize = 16 * 1024;
 /// The limits of the other messages (see the table above).
-pub const REQUEST_MOST: usize = 8 * 1024;
+pub const REQUEST_MOST: usize = 16 * 1024;
 pub const ENCRYPTED_MOST: usize = 4 * 1024;
 pub const VERIFY_MOST: usize = 2 * 1024;
 pub const FINISHED_MOST: usize = 64;

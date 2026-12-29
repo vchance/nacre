@@ -523,3 +523,57 @@ fn a_server_hello_over_the_limit_is_refused_by_its_size_and_one_at_it_is_not() {
         assert_eq!(got.result == Err(Refusal::TooLarge(Size::Message)), over, "{length}: {:?}", got.result);
     }
 }
+
+/// What a TLS 1.2 server sends in one flight: a ServerHello and then a Certificate (3 bytes of list length, a certificate of 3 bytes). The
+/// refusal of the Certificate in the clear must not take the place of the answer to the ServerHello: `NoTls13`, as rustls says it. `how`:
+/// 0 the two in one record, 1 in two records, 2 every byte of both in a record of its own.
+fn a_tls_12_flight(how: u8) -> u16 {
+    raw(move |mut s| {
+        let mut hello = vec![0u8; 4096];
+        let n = s.read(&mut hello).unwrap_or(0);
+        let hello = &hello[..n];
+        if hello.len() < 5 + 4 + 2 + 32 + 1 {
+            return;
+        }
+        let id_len = hello[5 + 4 + 2 + 32] as usize;
+        let id = hello[5 + 4 + 2 + 32 + 1..5 + 4 + 2 + 32 + 1 + id_len].to_vec();
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&[7u8; 32]);
+        body.push(id_len as u8);
+        body.extend_from_slice(&id);
+        body.extend_from_slice(&[0xc0, 0x2b, 0]);
+        let mut server_hello = vec![2, 0, (body.len() >> 8) as u8, body.len() as u8];
+        server_hello.extend_from_slice(&body);
+        let certificate = vec![11, 0, 0, 6, 0, 0, 3, 0, 0, 0];
+        let record = |bytes: &[u8]| {
+            let mut r = vec![0x16, 3, 3, (bytes.len() >> 8) as u8, bytes.len() as u8];
+            r.extend_from_slice(bytes);
+            r
+        };
+        let mut out = Vec::new();
+        match how {
+            0 => out.extend(record(&[server_hello.clone(), certificate.clone()].concat())),
+            1 => {
+                out.extend(record(&server_hello));
+                out.extend(record(&certificate));
+            }
+            _ => {
+                for byte in server_hello.iter().chain(&certificate) {
+                    out.extend(record(&[*byte]));
+                }
+            }
+        }
+        let _ = s.write_all(&out);
+        std::thread::sleep(Duration::from_millis(300));
+    })
+}
+
+#[test]
+fn a_tls_12_server_that_sends_a_certificate_with_its_hello_is_still_reported_as_not_1_3() {
+    for how in 0..3 {
+        let got = fetch(&raw_config(), HOST, a_tls_12_flight(how), &Limits::DEFAULT);
+        // `how` 2 is a ServerHello cut in records of one byte, which is judged as it comes too (and refused for the Certificate after it, which
+        // rustls would not have been given: but it has said what it thinks of the ServerHello by then).
+        assert_eq!(got.result, Err(Refusal::NoTls13), "how {how}");
+    }
+}

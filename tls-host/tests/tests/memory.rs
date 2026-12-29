@@ -79,14 +79,13 @@ fn a_handshake_message_of_the_largest_size_costs_a_fixed_amount_of_memory_too() 
     assert!(extra < 384 * 1024, "{extra}");
 }
 
-// ---- S1 of the review of T3: what rustls allocates for a message before anything of it is checked ----
+// ---- S1 of the reviews of T3: what rustls allocates for a message before anything of it is checked ----
 //
 // The guest has about 612 KiB of heap beside the image and the stack (docs/design-tls.md, "T3 as built"). Each case below is a message that
-// rustls would take whole and allocate an entry for each of its parts, and the peak is that of the host's allocator above the start.
-// Without the limit the peaks were: a `Certificate` of empty entries in the clear 1 255 KiB, a `CertificateRequest` of one-byte names in
-// the clear 1 271 KiB, the same encrypted with 16 000 names 769 KiB (and 10 500 one-byte certificates in an encrypted `Certificate`, 1 255 KiB).
-// The ceiling here is 192 KiB above the start: the peaks with the limits are 106 to 113 KiB (the buffers of the connection), so a limit that
-// is gone shows as a peak several times over it, and 192 leaves the guest's 612 KiB room for the chain (448 KiB for the fattest that is taken).
+// rustls would take whole and allocate an entry for each of its parts, and the peak is that of the host's allocator above the start. The messages
+// are the ones the test server really sends (before a version is agreed rustls reads them in the layout of TLS 1.2, which is the one used).
+// The ceiling is 192 KiB above the start: the peaks with the limits are the figures printed below (the buffers of the connection), so that a
+// limit that is gone shows as a peak several times over it, and the guest's room is not touched.
 
 const CEILING: usize = 192 * 1024;
 
@@ -104,40 +103,84 @@ fn good_config() -> (Node, nacre_tls::Config) {
     (root, config)
 }
 
-#[test]
-fn a_certificate_of_empty_entries_in_the_clear_costs_little_and_is_refused() {
+fn clear_case(mode: &str) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (root, config) = good_config();
     let leaf = root.leaf(&[HOST], Alg::P256, |_| {});
-    let server = Setup::new(&chain(&[&leaf]), &leaf.key_der()).mode("clear-certificate").start();
+    let server = Setup::new(&chain(&[&leaf]), &leaf.key_der()).mode(mode).start();
     let (r, extra) = peak_of(server.port, &config);
-    eprintln!("a Certificate of empty entries in the clear: {r:?}, peak {extra} bytes");
-    assert!(matches!(r, Err(Refusal::Protocol(_))), "{r:?}");
-    assert!(extra < CEILING, "{extra}");
+    eprintln!("{mode}: {r:?}, peak {extra} bytes");
+    assert!(matches!(r, Err(Refusal::Protocol(_))), "{mode}: {r:?}");
+    assert!(extra < CEILING, "{mode}: {extra}");
+}
+
+#[test]
+fn a_certificate_of_empty_entries_in_the_clear_costs_little_and_is_refused() {
+    clear_case("clear-certificate");
 }
 
 #[test]
 fn a_certificate_request_of_one_byte_names_in_the_clear_costs_little_and_is_refused() {
+    clear_case("clear-request");
+}
+
+#[test]
+fn the_same_after_a_warning_alert_costs_little_and_is_refused() {
+    clear_case("clear-alert-certificate");
+    clear_case("clear-alert-request");
+}
+
+#[test]
+fn the_same_after_a_hello_retry_request_with_or_without_a_change_cipher_spec_costs_little_and_is_refused() {
+    for mode in ["clear-hrr-certificate", "clear-hrr-request", "clear-hrr-ccs-certificate", "clear-hrr-ccs-request"] {
+        clear_case(mode);
+    }
+}
+
+#[test]
+fn four_thousand_empty_messages_in_the_clear_cost_little_and_are_refused_by_number() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (root, config) = good_config();
     let leaf = root.leaf(&[HOST], Alg::P256, |_| {});
-    let server = Setup::new(&chain(&[&leaf]), &leaf.key_der()).mode("clear-request").start();
+    let server = Setup::new(&chain(&[&leaf]), &leaf.key_der()).mode("clear-messages").start();
     let (r, extra) = peak_of(server.port, &config);
-    eprintln!("a CertificateRequest of one-byte names in the clear: {r:?}, peak {extra} bytes");
+    eprintln!("clear-messages: {r:?}, peak {extra} bytes");
+    // rustls refuses the first of the two it is given (an empty ServerHello is no message); what the number limit keeps it from is parsing 4 096 of
+    // them first (343 KiB, measured without the limit), so the peak is what is tested.
     assert!(matches!(r, Err(Refusal::Protocol(_))), "{r:?}");
     assert!(extra < CEILING, "{extra}");
 }
 
-#[test]
-fn a_certificate_request_of_sixteen_thousand_names_encrypted_costs_little_and_is_refused() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+/// A `CertificateRequest` of `names` authorities of one byte (5 bytes each in the message), sent encrypted.
+fn request_case(names: usize) -> (Result<nacre_tls::Outcome, Refusal>, usize) {
     let (root, config) = good_config();
     let leaf = root.leaf(&[HOST], Alg::P256, |_| {});
-    let server = Setup::new(&chain(&[&leaf]), &leaf.key_der()).request_names(16_000, 1).start();
-    let (r, extra) = peak_of(server.port, &config);
-    eprintln!("a CertificateRequest of 16 000 names, encrypted: {r:?}, peak {extra} bytes");
+    let server = Setup::new(&chain(&[&leaf]), &leaf.key_der()).request_names(names, 1).start();
+    peak_of(server.port, &config)
+}
+
+#[test]
+fn a_certificate_request_of_thirteen_thousand_names_encrypted_costs_little_and_is_refused() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // 13 000 names are 65 000 bytes, the most the test server's codec writes (a subject of a trust anchor gets a SEQUENCE of its own: 5 bytes a name).
+    let (r, extra) = request_case(13_000);
+    eprintln!("a CertificateRequest of 13 000 names, encrypted: {r:?}, peak {extra} bytes");
     assert_eq!(r, Err(Refusal::TooLarge(Size::Message)));
     assert!(extra < CEILING, "{extra}");
+}
+
+#[test]
+fn a_certificate_request_at_the_limit_works_and_one_over_it_is_refused() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // The limit is 16 384 bytes of body: 3 270 names of one byte are 16 350 and the three bytes of its header and its lists.
+    let (r, extra) = request_case(3_270);
+    eprintln!("a CertificateRequest of 3 270 names of one byte (the most it takes), encrypted: {r:?}, peak {extra} bytes");
+    assert!(r.is_ok(), "{r:?}");
+    // Over the others' ceiling by what rustls keeps for 3 270 names (an allocation each): 267 KiB in all in a debug build, 36% of the guest's 612 KiB
+    // of heap (with the 448 KiB of the fattest chain the worst case measured, which is not in the same handshake).
+    assert!(extra < 320 * 1024, "{extra}");
+    let (r, _) = request_case(3_300);
+    assert_eq!(r, Err(Refusal::TooLarge(Size::Message)));
 }
 
 #[test]

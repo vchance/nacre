@@ -41,8 +41,11 @@
 //!   hang       does not even read the ClientHello (accepts, then sleeps)
 //!   hang-after the handshake done, then says nothing for as long as the client waits
 //!   hello-close reads the ClientHello and closes the TCP connection
-//!   clear-certificate  reads the ClientHello and answers, in the clear and as the first handshake message, a `Certificate` of 65 008 bytes of empty entries
-//!   clear-request      the same with a `CertificateRequest` of about 63 000 bytes of one-byte authority names
+//!   clear-certificate  reads the ClientHello and answers, in the clear and as the first handshake message, a `Certificate` of 64 803 bytes of empty
+//!                      entries, in the layout of TLS 1.2 (which is how rustls reads it before a version is agreed)
+//!   clear-request      the same with a `CertificateRequest` of 63 008 bytes of one-byte authority names
+//!   clear-alert-certificate, clear-alert-request   a warning alert first; clear-hrr-certificate, clear-hrr-request: a sound HelloRetryRequest first;
+//!                      clear-hrr-ccs-...: and a change cipher spec after it; clear-messages: 4 096 empty ServerHellos in one record
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -168,27 +171,51 @@ fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &st
         std::thread::sleep(Duration::from_secs(30));
         return Ok(());
     }
-    if mode == "clear-certificate" || mode == "clear-request" {
+    if let Some(kind) = mode.strip_prefix("clear-") {
+        // `clear-certificate`, `clear-request`: that message, in the clear, as the first thing; `clear-alert-` and `clear-hrr-` before them a warning
+        // alert, or a sound HelloRetryRequest, and `clear-hrr-ccs-` with a change cipher spec after it; `clear-messages`: 4 096 empty messages.
         let mut hello = [0u8; 4096];
-        let _ = tcp.read(&mut hello);
-        let records = if mode == "clear-certificate" {
-            // A context of none, a list of 13 000 entries of no certificate and no extensions (5 bytes each).
-            let mut body = vec![0u8, 0, (65_000 >> 8) as u8, 65_000u32 as u8];
-            body[1] = (65_000 >> 16) as u8;
-            body.extend(std::iter::repeat_n(0u8, 65_000));
-            clear_records(11, &body)
-        } else {
-            // A context of none; an extension `certificate_authorities` (47) of a list of 21 000 names of one byte (3 bytes each).
-            let list = 21_000 * 3;
-            let mut body = vec![0u8];
-            let ext_len = 2 + 2 + list;
-            body.extend([(ext_len >> 8) as u8, ext_len as u8, 0, 47, ((list + 2) >> 8) as u8, (list + 2) as u8, (list >> 8) as u8, list as u8]);
-            for _ in 0..21_000 {
-                body.extend([0, 1, 7]);
+        let n = tcp.read(&mut hello).unwrap_or(0);
+        let mut out = Vec::new();
+        let mut kind = kind;
+        if let Some(rest) = kind.strip_prefix("alert-") {
+            out.extend([21, 3, 3, 0, 2, 1, 90]); // a warning: user_canceled
+            kind = rest;
+        } else if let Some(rest) = kind.strip_prefix("hrr-ccs-") {
+            out.extend(retry_request(&hello[..n]));
+            out.extend([20, 3, 3, 0, 1, 1]);
+            kind = rest;
+        } else if let Some(rest) = kind.strip_prefix("hrr-") {
+            out.extend(retry_request(&hello[..n]));
+            kind = rest;
+        }
+        // Before a version is agreed rustls reads these as TLS 1.2 does (by the record's version), which is the layout here.
+        match kind {
+            "certificate" => {
+                // The length of the list (3 bytes), then 21 600 certificates of no bytes (3 bytes each).
+                let list = 21_600 * 3;
+                let mut body = vec![(list >> 16) as u8, (list >> 8) as u8, list as u8];
+                body.extend(std::iter::repeat_n(0u8, list));
+                out.extend(clear_records(11, &body));
             }
-            clear_records(13, &body)
-        };
-        let _ = tcp.write_all(&records);
+            "request" => {
+                // Types of certificate (1: rsa_sign), signature schemes (2 bytes: 04 03), then the list of 21 000 names of one byte (00 01 xx).
+                let list = 21_000 * 3;
+                let mut body = vec![1, 1, 0, 2, 4, 3, (list >> 8) as u8, list as u8];
+                for _ in 0..21_000 {
+                    body.extend([0, 1, 7]);
+                }
+                out.extend(clear_records(13, &body));
+            }
+            "messages" => {
+                // 4 096 handshake messages of type 2 and no bytes of body, in one record.
+                let body: Vec<u8> = (0..4096).flat_map(|_| [2u8, 0, 0, 0]).collect();
+                out.extend([22, 3, 3, (body.len() >> 8) as u8, body.len() as u8]);
+                out.extend(body);
+            }
+            other => panic!("no such mode clear-{other}"),
+        }
+        let _ = tcp.write_all(&out);
         std::thread::sleep(Duration::from_secs(5));
         return Ok(());
     }
@@ -393,6 +420,28 @@ fn clear_records(kind: u8, body: &[u8]) -> Vec<u8> {
         out.extend([22, 3, 3, (piece.len() >> 8) as u8, piece.len() as u8]);
         out.extend_from_slice(piece);
     }
+    out
+}
+
+/// A HelloRetryRequest that rustls takes as a sound one: it asks for P-256, echoes the session identifier of the ClientHello `hello` (a record).
+fn retry_request(hello: &[u8]) -> Vec<u8> {
+    let sid_len = hello.get(43).copied().unwrap_or(0) as usize;
+    let sid = hello.get(44..44 + sid_len).unwrap_or(&[]);
+    let mut body = vec![3, 3];
+    body.extend([
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e,
+        0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+    ]);
+    body.push(sid_len as u8);
+    body.extend(sid);
+    body.extend([0x13, 0x01, 0]); // TLS_AES_128_GCM_SHA256, no compression
+    let extensions = [0, 0x2b, 0, 2, 3, 4, 0, 0x33, 0, 2, 0, 0x17]; // supported_versions 1.3, key_share: secp256r1
+    body.extend([0, extensions.len() as u8]);
+    body.extend(extensions);
+    let mut message = vec![2, 0, (body.len() >> 8) as u8, body.len() as u8];
+    message.extend(body);
+    let mut out = vec![22, 3, 3, (message.len() >> 8) as u8, message.len() as u8];
+    out.extend(message);
     out
 }
 
