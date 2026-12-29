@@ -889,3 +889,310 @@ fn a_root_the_opening_read_and_the_medium_lost() {
     println!("{stats:?}");
     assert!(stats.scenarios >= 16);
 }
+
+/// A drive for runs of lost roots: what a successful flush covered, a volatile
+/// cache, and what a failed flush gave up (reads go on showing it; it never
+/// reaches the medium). The instance on it can be reset at any write or flush.
+#[derive(Clone, Default)]
+struct Flaky {
+    stable: Vec<u8>,
+    cache: std::collections::BTreeMap<u64, Vec<u8>>,
+    given_up: std::collections::BTreeMap<u64, Vec<u8>>,
+    /// Writes and flushes since the instance began.
+    ops: u64,
+    /// The reset: the operation it comes at, whether that one is applied (a
+    /// write) and which cached writes it gives up (a flush).
+    reset: Option<(u64, bool, u64)>,
+    gone: bool,
+    /// Root records flushed before the one that is lost.
+    lose_root: Option<u32>,
+    root_cached: bool,
+}
+
+impl Flaky {
+    fn begin(&mut self) {
+        (self.ops, self.reset, self.gone, self.lose_root, self.root_cached) = (0, None, false, None, false);
+    }
+
+    fn give_up(&mut self, mask: u64) {
+        for (n, (block, data)) in std::mem::take(&mut self.cache).into_iter().enumerate() {
+            let to = if mask >> (n % 64) & 1 == 1 { &mut self.given_up } else { &mut self.cache };
+            to.insert(block, data);
+        }
+    }
+
+    fn settle_cache(&mut self) {
+        for (block, data) in std::mem::take(&mut self.cache) {
+            let at = block as usize * BLOCK;
+            self.stable[at..at + BLOCK].copy_from_slice(&data);
+        }
+        self.root_cached = false;
+    }
+
+    /// The medium after the power went: each cached block is there, is not,
+    /// or is torn at a sector.
+    fn power_cut(&self, fates: u64) -> Vec<u8> {
+        let mut image = self.stable.clone();
+        for (&block, data) in &self.cache {
+            let dice = if fates < 2 { 0 } else { mix(fates ^ block.wrapping_mul(0x9E37_79B9)) };
+            let kept: u64 = match fates {
+                0 => 0xff,
+                1 => 0,
+                _ => match dice % 3 {
+                    0 => 0xff,
+                    1 => 0,
+                    _ => dice >> 8,
+                },
+            };
+            for sector in 0..BLOCK / SECTOR {
+                if kept >> sector & 1 == 1 {
+                    let at = sector * SECTOR;
+                    image[block as usize * BLOCK + at..][..SECTOR].copy_from_slice(&data[at..at + SECTOR]);
+                }
+            }
+        }
+        image
+    }
+}
+
+impl BlockDevice for Flaky {
+    fn info(&self) -> DeviceInfo {
+        DeviceInfo { fua: false, ..MemDevice::new((self.stable.len() / BLOCK) as u64).info() }
+    }
+
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        if self.gone {
+            return Err(DeviceError::Gone);
+        }
+        for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
+            let at = block + n as u64;
+            match self.cache.get(&at).or_else(|| self.given_up.get(&at)) {
+                Some(held) => part.copy_from_slice(held),
+                None => part.copy_from_slice(&self.stable[at as usize * BLOCK..][..BLOCK]),
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), DeviceError> {
+        if self.gone {
+            return Err(DeviceError::Gone);
+        }
+        let reset = self.reset.filter(|r| r.0 == self.ops);
+        self.ops += 1;
+        if reset.is_none_or(|r| r.1) {
+            for (n, part) in data.chunks(BLOCK).enumerate() {
+                self.given_up.remove(&(block + n as u64));
+                self.cache.insert(block + n as u64, part.to_vec());
+            }
+            self.root_cached |= data.len() == BLOCK && matches!(nacre_fs::format::RootRecord::decode(data, true), Ok(Some(_)));
+        }
+        if reset.is_some() {
+            self.gone = true;
+            return Err(DeviceError::Gone);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        if self.gone {
+            return Err(DeviceError::Gone);
+        }
+        let reset = self.reset.filter(|r| r.0 == self.ops);
+        self.ops += 1;
+        if let Some((_, _, mask)) = reset {
+            self.give_up(mask);
+            self.gone = true;
+            return Err(DeviceError::Gone);
+        }
+        if self.root_cached {
+            match self.lose_root {
+                Some(0) => {
+                    self.give_up(u64::MAX);
+                    self.gone = true;
+                    return Err(DeviceError::Timeout);
+                }
+                Some(n) => self.lose_root = Some(n - 1),
+                None => {}
+            }
+        }
+        self.settle_cache();
+        Ok(())
+    }
+}
+
+/// The files of the runs of lost roots, and what each holds (the byte it is
+/// filled with).
+const FILES: usize = 5;
+type Held = [u8; FILES];
+
+fn held<D: BlockDevice>(fs: &mut Fs<D>) -> Result<Held, String> {
+    let root = fs.root();
+    let mut held = [0; FILES];
+    for (n, byte) in held.iter_mut().enumerate() {
+        let file = fs.lookup(None, &root, &format!("f{n}")).map_err(|e| format!("f{n}: {e:?}"))?;
+        let data = fs.read(None, &file, 0, 6 * BLOCK).map_err(|e| format!("f{n}: {e:?}"))?;
+        if data.len() != 6 * BLOCK || data.iter().any(|&b| b != data[0]) {
+            return Err(format!("f{n} is not what was written"));
+        }
+        *byte = data[0];
+    }
+    Ok(held)
+}
+
+fn rewrite<D: BlockDevice>(fs: &mut Fs<D>, files: u64, byte: u8) -> Result<(), Error> {
+    let mut txn = fs.begin();
+    let root = fs.root();
+    for n in 0..FILES {
+        if files >> n & 1 == 1 {
+            let file = fs.lookup(Some(&mut txn), &root, &format!("f{n}"))?;
+            fs.write(&mut txn, &file, 0, &vec![byte; 6 * BLOCK])?;
+        }
+    }
+    fs.commit(txn, Durability::Durable).map(drop)
+}
+
+#[derive(Clone)]
+struct Lineage {
+    drive: Flaky,
+    /// The last state a durable commit answered for, and every one attempted
+    /// since: an opening, also after the power went, finds one of them.
+    allowed: BTreeSet<Held>,
+    id: u8,
+}
+
+impl Lineage {
+    fn new() -> Self {
+        let mut fs = Fs::format(MemDevice::new(448), options()).unwrap();
+        let mut txn = fs.begin();
+        let root = fs.root();
+        for n in 0..FILES {
+            let file = fs.create_file(&mut txn, &root, &format!("f{n}")).unwrap();
+            fs.write(&mut txn, &file, 0, &vec![1; 6 * BLOCK]).unwrap();
+        }
+        fs.commit(txn, Durability::Durable).unwrap();
+        let mut id = 1;
+        // Until history has to go for new data.
+        for _ in 0..12 {
+            id += 1;
+            rewrite(&mut fs, 0b11111, id).unwrap();
+        }
+        let now = held(&mut fs).unwrap();
+        Lineage {
+            drive: Flaky { stable: fs.into_device().image().to_vec(), ..Flaky::default() },
+            allowed: BTreeSet::from([now]),
+            id,
+        }
+    }
+
+    /// One instance: after a restart, or (`rewired`) after a flush, as a new
+    /// driver gets. It rewrites `files` (none: a `SYNC`), and meets what
+    /// `fault` sets on the drive.
+    fn instance(&mut self, rewired: bool, files: u64, fault: impl FnOnce(&mut Flaky)) -> Result<(), String> {
+        self.drive.begin();
+        if rewired {
+            self.drive.settle_cache();
+        }
+        fault(&mut self.drive);
+        let mut fs = match Fs::open(&mut self.drive, OpenOptions::default()) {
+            Ok(fs) => fs,
+            Err(Error::Device(_)) => return Ok(()),
+            Err(e) => return Err(format!("the pool does not open: {e:?}")),
+        };
+        let found = match held(&mut fs) {
+            Ok(found) => found,
+            Err(_) if fs.device().gone => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !self.allowed.contains(&found) {
+            return Err(format!("opened {found:?}, allowed {:?}", self.allowed));
+        }
+        if fs.device().reset.is_none() {
+            sound(&mut fs).map_err(|e| format!("at the opening: {e}"))?;
+        }
+        self.id += 1;
+        let mut new = found;
+        for (n, byte) in new.iter_mut().enumerate() {
+            if files >> n & 1 == 1 {
+                *byte = self.id;
+            }
+        }
+        self.allowed.insert(new);
+        let done = if files == 0 { fs.checkpoint().map(drop) } else { rewrite(&mut fs, files, self.id) };
+        match done {
+            Ok(()) => self.allowed = BTreeSet::from([new]),
+            Err(e) if fs.device().gone => drop(e),
+            Err(e) => return Err(format!("{e:?}")),
+        }
+        Ok(())
+    }
+
+    fn after_power_cut(&self, fates: u64) -> Result<(), String> {
+        let image = self.drive.power_cut(fates);
+        let mut fs = Fs::open(MemDevice::from_image(image), OpenOptions::default())
+            .map_err(|e| format!("after the power cut ({fates}) the pool does not open: {e:?}"))?;
+        let found = held(&mut fs).map_err(|e| format!("after the power cut ({fates}): {e}"))?;
+        if !self.allowed.contains(&found) {
+            return Err(format!("after the power cut ({fates}) {found:?}, allowed {:?}", self.allowed));
+        }
+        sound(&mut fs).map_err(|e| format!("after the power cut ({fates}): {e}"))
+    }
+}
+
+/// Six roots and more lost in a row, by restarts and rewires mixed: the root
+/// each instance writes for its opening, or its commit's own. Then one more
+/// instance is reset at every write and flush in turn, and the power goes,
+/// with cached writes kept, dropped or torn.
+#[test]
+fn roots_lost_in_a_row() {
+    let depth = Depth::chosen();
+    let seeds = if depth.random > Depth::QUICK.random { 400 } else { 24 };
+    let base = Lineage::new();
+    let (mut cuts, mut lost) = (0, 0);
+    for seed in 0..seeds {
+        let mut run = base.clone();
+        let rounds = 6 + seed % 5;
+        for round in 0..rounds {
+            let dice = mix(seed * 1000 + round);
+            // Seeds 0 and 1 lose the same root every time.
+            let which = if seed < 2 { seed as u32 } else { (dice % 3 / 2) as u32 };
+            let files = if dice >> 8 & 7 == 0 { 0 } else { (dice >> 16 & 31).max(1) };
+            let rewired = dice >> 32 & 1 == 1;
+            // One in five is reset anywhere instead of losing a root.
+            let anywhere = seed >= 2 && (dice >> 40) % 5 == 0;
+            run.instance(rewired, files, |drive| {
+                if anywhere {
+                    drive.reset = Some(((dice >> 44) % 24, dice >> 50 & 1 == 1, mix(dice)));
+                } else {
+                    drive.lose_root = Some(which);
+                }
+            })
+            .unwrap_or_else(|e| panic!("seed {seed}, round {round}: {e}"));
+            lost += 1;
+            for fates in [1, mix(dice) | 2] {
+                run.after_power_cut(fates).unwrap_or_else(|e| panic!("seed {seed}, after round {round}: {e}"));
+                cuts += 1;
+            }
+        }
+        // The last one, reset at each of its operations in turn.
+        let dice = mix(seed + 0x5eed);
+        for at in 0.. {
+            let mut last = run.clone();
+            let files = (dice & 31).max(1);
+            last.instance(dice >> 8 & 1 == 1, files, |drive| drive.reset = Some((at, at & 1 == 0, mix(dice ^ at))))
+                .unwrap_or_else(|e| panic!("seed {seed}, reset at {at}: {e}"));
+            for fates in [0, 1, mix(dice ^ at) | 2, mix(dice ^ at.wrapping_mul(7)) | 2] {
+                last.after_power_cut(fates).unwrap_or_else(|e| panic!("seed {seed}, reset at {at}: {e}"));
+                cuts += 1;
+            }
+            // And the next instance, on what the drive still shows.
+            let mut next = last.clone();
+            next.instance(false, 31, |_| {}).unwrap_or_else(|e| panic!("seed {seed}, after a reset at {at}: {e}"));
+            next.after_power_cut(1).unwrap_or_else(|e| panic!("seed {seed}, after a reset at {at}: {e}"));
+            if !last.drive.gone {
+                break;
+            }
+        }
+    }
+    println!("{seeds} runs, {lost} instances lost, {cuts} power cuts");
+}

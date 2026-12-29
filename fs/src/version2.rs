@@ -68,7 +68,8 @@ impl<D: BlockDevice> Fs<D> {
     /// Converts a version-1 pool to version 2 in one checkpoint. `Busy` when
     /// there are unsaved changes, `InvalidArgument` when the pool is already
     /// version 2, `NoSpace` when the new trees would not fit in what the
-    /// current root calls free, above the reserve. A refusal writes nothing.
+    /// current root calls free, above the reserve. A refusal writes nothing
+    /// but the root an opening owes ([`Fs::open`]).
     pub fn convert(&mut self) -> Result<(), Error> {
         if self.version == VERSION_2 {
             return Err(Error::InvalidArgument);
@@ -80,6 +81,8 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Busy);
         }
         self.writable()?;
+        // Before space is judged: the runs that wait are free only after it.
+        self.settle()?;
         let gather = self.gather_v1()?;
         let nodes = self.conversion_nodes(&gather);
         let reserve = self.reserve();

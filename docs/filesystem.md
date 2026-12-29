@@ -600,7 +600,12 @@ override makes).
 
 **A freed block is not reused until the checkpoint that freed it is
 durable, plus a reuse delay** (default 3 checkpoints), so that the last
-few roots stay whole even on a device that flushed late.
+few roots stay whole even on a device that flushed late. The root an opening
+reads may be in the drive's cache only, so nothing that waits is reused until
+this instance has written a root of its own and had it flushed
+(`docs/filesystem-format.md` 8). Under rules 2 and 6 of 4.3, nothing the
+newest root on the medium names is then written over, however many roots in a
+row were lost before it.
 
 The design needs nothing of the device but that a completed flush means
 durable. It needs no ordering and no atomic write: a torn root record

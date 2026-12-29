@@ -30,6 +30,7 @@ fn make_fill_check_and_export() {
     {
         let mut fs = Fs::open(FileDevice::open(Path::new(image), false).unwrap(), OpenOptions::default()).unwrap();
         let root = fs.root();
+        // Commit 2 is the root this instance writes for its opening.
         with(&mut fs, Durability::Durable, |fs, t| {
             let d = fs.create_dir(t, &root, "docs")?;
             let a = fs.create_file(t, &d, "a.txt")?;
@@ -50,7 +51,7 @@ fn make_fill_check_and_export() {
     }
 
     let (ok, out) = tool(&["info", image]);
-    assert!(ok && out.contains("commit      3"), "{out}");
+    assert!(ok && out.contains("commit      4"), "{out}");
     let (ok, out) = tool(&["check", image]);
     assert!(ok && out.contains("sound"), "{out}");
     let (ok, out) = tool(&["scrub", image]);
@@ -58,7 +59,7 @@ fn make_fill_check_and_export() {
     let (ok, out) = tool(&["ls", image]);
     assert!(ok && out.contains("big.bin") && out.contains("700001") && out.contains("d ") && out.contains("docs"), "{out}");
     assert_eq!(tool(&["cat", image, "docs/a.txt"]), (true, "other version\n".into()));
-    assert_eq!(tool(&["cat", image, "docs/a.txt", "@2"]), (true, "first version\n".into()));
+    assert_eq!(tool(&["cat", image, "docs/a.txt", "@3"]), (true, "first version\n".into()));
     assert!(!tool(&["cat", image, "docs/missing"]).0);
     assert!(!tool(&["ls", image, "@77"]).0);
 
@@ -72,7 +73,7 @@ fn make_fill_check_and_export() {
 
     // The archive, read back by the system's tar where there is one.
     let archive = dir.join("out.tar");
-    let (ok, out) = tool(&["tar", image, archive.to_str().unwrap(), "@2"]);
+    let (ok, out) = tool(&["tar", image, archive.to_str().unwrap(), "@3"]);
     assert!(ok, "{out}");
     let bytes = std::fs::read(&archive).unwrap();
     assert_eq!(bytes.len() % 512, 0);
@@ -89,7 +90,7 @@ fn make_fill_check_and_export() {
     // Damage: the tools say so and say where, and the export goes on.
     {
         let mut fs = Fs::open(FileDevice::open(Path::new(image), true).unwrap(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
-        let run = fs.live_runs().unwrap().into_iter().rfind(|r| r.what == "chunk" && r.commit == 2 && r.blocks > 1).unwrap();
+        let run = fs.live_runs().unwrap().into_iter().rfind(|r| r.what == "chunk" && r.commit == 3 && r.blocks > 1).unwrap();
         drop(fs);
         let mut bytes = std::fs::read(image).unwrap();
         bytes[(nacre_fs::format::DATA_FIRST + run.address) as usize * 4096 + 9] ^= 1;

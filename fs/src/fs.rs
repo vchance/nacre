@@ -94,7 +94,9 @@ pub struct PoolInfo {
     pub blocks: u64,
     /// Blocks of the data area.
     pub data_blocks: u64,
-    /// Free blocks.
+    /// Free blocks. A writable pool that has not written its own root yet
+    /// ([`Fs::open`]) counts the waiting runs that are due here: it has them
+    /// before its first change.
     pub free_blocks: u64,
     /// Blocks waiting for reuse.
     pub waiting_blocks: u64,
@@ -298,7 +300,7 @@ pub struct Fs<D: BlockDevice> {
     target: Option<u64>,
     /// The root in use was read at this opening, and none this instance wrote
     /// has been flushed yet: see [`Fs::open`].
-    pub(crate) root_in_doubt: bool,
+    pub(crate) doubt: Option<RootRecord>,
     stamp: Stamp,
     note: String,
     tick: u64,
@@ -411,7 +413,7 @@ impl<D: BlockDevice> Fs<D> {
             rolled_back_from: None,
             failed: false,
             target: None,
-            root_in_doubt: false,
+            doubt: None,
             stamp: options.stamp,
             note: String::new(),
             tick: 0,
@@ -446,13 +448,14 @@ impl<D: BlockDevice> Fs<D> {
     /// else: its writer's flush may not have come, or may have failed, with a
     /// later one succeeding all the same. No flush here can tell. So it is in
     /// doubt until this instance has written a root of its own and had it
-    /// flushed: until then [`Fs::durable_pending`] holds, and the next
-    /// [`Fs::checkpoint`] writes one even when nothing changed. Nothing is
-    /// written for it before then. What the root *before* it names is not
-    /// written over either: of the waiting blocks only those freed at
-    /// `sequence - 3` or earlier are made free here, and the root before this
-    /// one names none of them; more are freed only after a checkpoint of this
-    /// instance's own is durable.
+    /// flushed: until then [`Fs::durable_pending`] holds, and the first change
+    /// or [`Fs::checkpoint`] writes one, of the same trees, before anything
+    /// else. Nothing is written for it before then.
+    ///
+    /// Nor is any waiting run made free here (format note, section 8): how far
+    /// the newest root on the medium is behind the one read is not known, and
+    /// only a root this instance wrote itself says that nothing older is
+    /// needed. A read-only pool shows the runs as the root's tables do.
     pub fn open(mut dev: D, options: OpenOptions) -> Result<Self, Error> {
         let info = dev.info();
         if info.blocks == 0 {
@@ -528,9 +531,6 @@ impl<D: BlockDevice> Fs<D> {
             match Self::load(&mut st, record) {
                 Ok(loaded) => {
                     let Loaded { pool, vol, tree, commits, head_id, version, objects } = loaded;
-                    if let Some(upto) = record.sequence.checked_sub(REUSE_DELAY) {
-                        st.space.mature(upto)?;
-                    }
                     let rolled_back_from = (record.sequence != newest).then_some(newest);
                     if rolled_back_from.is_some() && !read_only {
                         if !options.allow_rollback {
@@ -574,7 +574,7 @@ impl<D: BlockDevice> Fs<D> {
                         rolled_back_from,
                         failed: false,
                         target: None,
-                        root_in_doubt: true,
+                        doubt: Some(*record),
                         stamp: Stamp::default(),
                         note: String::new(),
                         tick: 0,
@@ -697,14 +697,20 @@ impl<D: BlockDevice> Fs<D> {
 
     /// What the pool is.
     pub fn info(&self) -> PoolInfo {
+        // A writable pool whose root is in doubt writes its own before the
+        // first change, and has these then: they are counted as free.
+        let due = match self.next().checked_sub(REUSE_DELAY) {
+            Some(upto) if self.doubt.is_some() && !self.read_only => self.st.space.due(upto),
+            _ => 0,
+        };
         PoolInfo {
             pool: self.label.pool,
             sequence: self.seq,
             epoch: self.epoch,
             blocks: self.st.geo.blocks,
             data_blocks: self.st.geo.data_blocks(),
-            free_blocks: self.st.space.free_blocks,
-            waiting_blocks: self.st.space.waiting_blocks,
+            free_blocks: self.st.space.free_blocks + due,
+            waiting_blocks: self.st.space.waiting_blocks - due,
             reserve_blocks: self.reserve(),
             read_only: self.read_only,
             rolled_back_from: self.rolled_back_from,
@@ -728,7 +734,7 @@ impl<D: BlockDevice> Fs<D> {
     /// is durable while this holds; [`Fs::checkpoint`] ends it, or fails. A
     /// read-only pool that was opened stays so.
     pub fn durable_pending(&self) -> bool {
-        self.unsaved() || self.root_in_doubt
+        self.unsaved() || self.doubt.is_some()
     }
 
     /// Whether `handle`'s object is one this pool has given a number. A handle
@@ -788,6 +794,7 @@ impl<D: BlockDevice> Fs<D> {
     /// (`docs/filesystem.md` 10.4).
     pub(crate) fn mutate<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
         self.writable()?;
+        self.settle()?;
         let result = change(self);
         if result.is_err() {
             self.failed = true;
@@ -1200,6 +1207,8 @@ impl<D: BlockDevice> Fs<D> {
     pub fn commit_as(&mut self, owner: u64, mut txn: Txn, durability: Durability) -> Result<u64, Error> {
         self.writable()?;
         self.target = None;
+        // Before space is judged: the runs that wait are free only after it.
+        self.settle()?;
         if txn.over.is_empty() {
             return if durability == Durability::Durable {
                 self.target = Some(self.next());
@@ -1456,19 +1465,61 @@ impl<D: BlockDevice> Fs<D> {
     /// it is opened again, which finds the last durable root.
     pub fn checkpoint(&mut self) -> Result<u64, Error> {
         self.writable()?;
+        self.settle()?;
         if !self.vol_dirty && !self.pool_dirty {
-            if !self.root_in_doubt {
-                return Ok(self.seq);
-            }
-            // A root of this instance's own, of the same trees. Without room
-            // for the pool tree's nodes nothing is written, and the pool is
-            // not failed for it.
-            if !self.st.space.slots(NODE_BLOCKS, POOL_RUNS) {
-                return Err(Error::NoSpace);
-            }
-            self.pool_dirty = true;
+            return Ok(self.seq);
         }
         self.mutate(Self::checkpoint_now)
+    }
+
+    /// This instance's first root, if it has not been written: the root the
+    /// opening read, under the next sequence number. It names the same trees,
+    /// so it needs no block of the data area and a full pool can always write
+    /// it. Once it is flushed the waiting runs that are due are made free.
+    ///
+    /// Ring A is written and flushed before ring B is touched. The slot may be
+    /// the one that holds the newest root on the medium (64 sequence numbers
+    /// back, after that many roots were lost), and one copy of it stays whole
+    /// until the new root is durable.
+    fn settle(&mut self) -> Result<(), Error> {
+        let Some(mut record) = self.doubt else {
+            return Ok(());
+        };
+        record.sequence = self.next();
+        record.epoch = self.epoch + 1;
+        record.stamp = self.stamp;
+        let written = self.write_own_root(&record);
+        if written.is_err() {
+            self.failed = true;
+        }
+        written
+    }
+
+    fn write_own_root(&mut self, record: &RootRecord) -> Result<(), Error> {
+        let bytes = record.encode();
+        let fua = self.st.dev.info().fua;
+        // As before any root (step 3): nothing is owed to it, but a drive that
+        // no longer flushes is found out here.
+        self.st.sync()?;
+        self.st.written.flushes += 1;
+        for ring in 0..2 {
+            let slot = self.st.geo.slot(ring, record.sequence % SLOTS);
+            self.st.dev.write(slot, &bytes, fua).map_err(Error::Device)?;
+            self.st.written.root_bytes += BLOCK as u64;
+            if !fua {
+                self.st.sync()?;
+                self.st.written.flushes += 1;
+            }
+        }
+        self.st.written.checkpoints += 1;
+        self.doubt = None;
+        self.seq = record.sequence;
+        self.epoch = record.epoch;
+        self.epoch_counted = true;
+        if let Some(upto) = self.seq.checked_sub(REUSE_DELAY) {
+            self.st.space.mature(upto)?;
+        }
+        Ok(())
     }
 
     fn checkpoint_now(&mut self) -> Result<u64, Error> {
@@ -1573,7 +1624,6 @@ impl<D: BlockDevice> Fs<D> {
             self.st.written.flushes += 1;
         }
         self.st.written.checkpoints += 1;
-        self.root_in_doubt = false;
 
         // Durable.
         self.seq = k;

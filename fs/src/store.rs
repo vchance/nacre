@@ -128,6 +128,11 @@ impl Space {
         Ok(())
     }
 
+    /// The blocks of the runs that have waited since `upto` or earlier.
+    pub fn due(&self, upto: u64) -> u64 {
+        self.waiting.range(..=(upto, u64::MAX)).map(|(_, &count)| count).sum()
+    }
+
     /// Frees the runs that have waited since checkpoint `upto` or earlier.
     pub fn mature(&mut self, upto: u64) -> Result<(), Error> {
         while let Some((&(sequence, start), &count)) = self.waiting.iter().next() {

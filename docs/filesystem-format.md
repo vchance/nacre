@@ -444,19 +444,52 @@ older root does not say what the pool uses now (section 13).
 cache and nowhere else: its writer was reset before the flush after it, or
 that flush failed and gave the write up while reads go on showing it (a later
 flush then succeeds and says nothing of it). No flush by the opener can tell.
-So until it has written a root of its own, sequence `k + 1`, and had it
-flushed, nothing is said to be durable. The engine writes that root at the
-first checkpoint after the opening, also when nothing changed
-(`Fs::durable_pending`), and not before: the engine writes nothing for an
-opening that is only read. A boot of the system does write: the root task
-sends `SYNC` to the file service's first start before ending it
-(`finish_first`), and so does `off`. The trees of `k` are not in doubt, since root `k` was written only
-after the flush that covers them succeeded (section 7, steps 3 and 4). Nor is
-the root before: an opening at root `k` makes free only the waiting runs with
-`s <= k - 3` (section 8), none of which `k - 1` names, and matures more only
-after a checkpoint of its own is durable. So whatever is written before root
-`k + 1` leaves `k - 1` whole (`fs/tests/crash.rs`,
-`a_root_the_opening_read_and_the_medium_lost`).
+So until it has written a root of its own and had it flushed, nothing is said
+to be durable (`Fs::durable_pending`), no waiting run is made free (section
+8), and nothing is written but that root.
+
+**An instance's first root** is the record it read, under sequence `k + 1`,
+with the write epoch counted and the time now: the same trees, the same
+`free` and `waiting`. It is written before the first change (a commit, a pin,
+a conversion, before the writer judges whether there is room) and at the first
+checkpoint, also when nothing changed. It takes no block of the data area, so
+a full pool can always write it. It is written **ring A first, then `FLUSH`,
+then ring B and `FLUSH`** (with `FUA`: A, then B), not both at once as in step
+4. Its slot may be the one that holds the newest root on the medium, 64
+sequence numbers back, after that many roots were lost, and one copy of that
+record must stay whole until the new one is durable. A `FLUSH` comes before
+it, as before any root. No later root of the
+instance has the same need: the one before it is its own and durable.
+
+The engine writes nothing for an opening that is only read. A boot of the
+system does write: the root task sends `SYNC` to the file service's first
+start before ending it (`finish_first`), and so does `off`.
+
+**Nothing the newest durable root names is written over, however many roots
+are lost.** Let `D` be the newest root on the medium. A root written after it
+on the way to any later opening is a descendant of `D`: it was read and
+written on, any number of times. Claim: no such root lists as free, and no
+instance writes, a block that `D` names.
+
+- A block `D` names is, in `D`'s tables, neither free nor waiting. A
+  descendant that replaces it frees it at some `s > D` and holds it in table 6.
+- A waiting run is made free only by an instance that has had its own root `k`
+  flushed, and then only if `s <= k - 3`. A flush that succeeds is true for
+  what was written since the last one that failed (note 4.3, rule 6), and the
+  instance's root and everything it names were; so `k` is on the medium and
+  `k <= D`, `D` being the newest there. Hence `s <= D - 3`: not a block `D`
+  names, and not one of a run freed after `D`.
+- A block allocated and given up before a write goes back to the free table,
+  where it was.
+
+So a descendant writes only blocks that are free at `D` or were freed at
+`D - 3` or earlier. This does not count lost roots. It holds when one instance
+writes several roots whose flushes succeed (each is then a later `D`), and
+after a flush that failed: the pool is failed, and whatever opens it again, in
+the same instance of the service or another, begins with no root of its own.
+The trees of every root record are on the medium, since the record is written
+only after the flush that covers them succeeded (steps 3 and 4)
+(`fs/tests/crash.rs`, `roots_lost_in_a_row`).
 
 A root record that only one ring holds is not an error: a power cut between
 the two writes leaves it, and so does damage to one copy. The checker notes
@@ -477,11 +510,30 @@ touching (touching runs are merged). Table 6 holds runs that were freed at
 checkpoint `s` and may not be reused yet.
 
 - A block freed while making checkpoint `s` enters table 6 under `s`.
-- After checkpoint `k` is durable, and when a pool is opened at root `k`, the
-  runs of table 6 with `s ≤ k - 3` are free. The tables on disk say so from
-  checkpoint `k + 1` on. So a block freed at `s` is first written again while
-  making checkpoint `s + 4`, and the roots `s` to `s + 3` are whole whatever
-  the device did with the last flushes (note 5.5).
+- After **this instance has written root `k` and had it flushed**, the runs
+  of table 6 with `s ≤ k - 3` are free. Opening a pool frees none: the root
+  read may not be on the medium (section 7). The tables on disk say so from
+  the instance's next root on. So a block freed at `s` is first written again
+  after a root `s + 3` or later is durable, and may wait longer. The checkpoints
+  `s` to `s + 3` are not written over before that; where some of them are
+  first roots of an instance, which share the trees of the one before,
+  there are fewer distinct trees among them (note 5.5).
+- A read-only open shows the tables as they are: what is due stays counted as
+  waiting. A writable one that has not written its first root counts what is
+  due as free in what it reports (`INFO`), since it frees it before the first
+  change.
+- **So only an instance's first root, and a root that was never followed by
+  another of its instance, holds runs older than three checkpoints.** A first
+  root has a write epoch the root before it has not. A checker faults an older
+  run in any other root. In a first root it cannot say how old a run may be
+  (the record does not say when its trees were made); a run that is never
+  freed shows at the instance's next root, and the tables must still be exact.
+- **Older builds.** The layout, the version and the feature bits are as they
+  were. A build from before this rule opens such a pool and frees `s ≤ k - 3`
+  as it opens, at whatever age; its checker reports `a run freed at S is still
+  waiting at K` for a first root that holds older runs. That report is not
+  damage. Such a build has the fault this rule removes. (Changed 2026-12-29,
+  approved by the owner.)
 - A block that was allocated and given up before anything was written to it
   goes straight back to table 5.
 - **The tables are exact.** At every root, each block of the data area is in
@@ -653,7 +705,8 @@ Each is also recorded in the note at the place it changes.
    comes with encryption.
 6. **A second table for blocks waiting for reuse** (table 6). The note's
    reuse delay needs it on disk: a pool reopened at root `k` must not reuse
-   what `k` freed.
+   what `k` freed, and it reuses nothing that waits until it has a root of
+   its own on the medium (section 8; owner's decision, 2026-12-29).
 7. **A directory's record does not change when its entries do**, and a
    directory record names its parent (needed to refuse moving a directory
    into itself without a search).

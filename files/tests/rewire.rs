@@ -1070,7 +1070,6 @@ fn a_handle_to_a_lost_file_names_nothing_while_the_pool_is_read_only() {
 /// M1: each opening at a root frees what was waiting three roots back, whether
 /// or not that root is on the medium.
 #[test]
-#[ignore = "M1: four roots lost in a row overwrite the last durable one; the fix changes section 8 of the format and waits for the owner"]
 fn roots_lost_in_a_row_under_rewires_leave_the_durable_one_whole() {
     let mut rig = Rig::new();
     let slot = rig.open();

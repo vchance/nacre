@@ -1137,7 +1137,6 @@ fn a_start_writes_nothing_until_something_must_be_durable() {
 /// last one's failed flush gave up, and frees what was waiting three roots
 /// back from it.
 #[test]
-#[ignore = "M1: four roots lost in a row overwrite the last durable one; the fix changes section 8 of the format and waits for the owner"]
 fn roots_lost_in_a_row_across_restarts_leave_the_durable_one_whole() {
     let device = Forgetful::new();
     let mut rig = Rig::new(device.clone());

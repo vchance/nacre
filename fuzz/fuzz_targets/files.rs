@@ -33,12 +33,6 @@ use nacre_files::service::{Clock, Config, Interrupted, Reply, RewireError, Servi
 use nacre_fs::device::BLOCK;
 use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, FormatOptions, Fs, Kind, MemDevice, Retention, Rights, Stamp, WallClock};
 
-/// Steers the run into several roots lost in a row, each to a flush that gives
-/// it up, with a restart between. Off: the pool does not survive four (each
-/// opening frees what waited three roots back from a root that may not be on
-/// the medium), and the fix, a change to section 8 of the format, waits for
-/// the owner's decision. Turn it on with the fix.
-const LOST_ROOTS: bool = false;
 const SECOND: u64 = 1_000_000_000;
 const PAGE: u64 = 4096;
 /// Steps of one run at most.
@@ -1819,7 +1813,7 @@ fuzz_target!(|data: &[u8]| {
                     rig.sync();
                 }
             }
-            255 if LOST_ROOTS => rig.lost_roots(3 + input.byte() % 6),
+            255 => rig.lost_roots(3 + input.byte() % 6),
             _ => rig.verify(),
         }
     }

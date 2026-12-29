@@ -290,6 +290,13 @@ impl<D: Probe> World<D> {
         self.clock += 7;
         let now = stamp(self.clock);
         self.fs().set_time(now);
+        // An instance writes a root of its own before its first change
+        // (format note, section 7). Done here, so that the numbers below are
+        // the step's own.
+        if !matches!(step, Step::Reopen(_)) && self.fs().durable_pending() && !self.fs().unsaved() {
+            let sequence = self.fs().checkpoint().map_err(|e| fail(format!("the first root: {e:?}")))?;
+            self.checkpointed(sequence);
+        }
         let chosen;
         let step = match step {
             Step::Busy(raw, end) => {
