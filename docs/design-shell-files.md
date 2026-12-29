@@ -7,7 +7,7 @@ Status: built. The third of the features approved on 2026-12-24.
 The kernel `full` (x86-64, `cargo x86-full`; the former `shell-files`,
 `docs/design-one-kernel.md` 8.1) starts the console, the virtio-blk
 driver, the storage manager, the file service on the data partition, and the
-shell. The shell has four commands more:
+shell. The shell has six commands more:
 
 | Command | Does |
 |---|---|
@@ -15,9 +15,40 @@ shell. The shell has four commands more:
 | `show <file>` | what is in it; Ctrl-C stops it, as it stops `files` |
 | `write <file> <text>` | the file holds that one line, whether it was there or not |
 | `remove <file>` | removes a file, or an empty folder |
+| `folder <path>` | makes one folder; the one it goes in must be there |
+| `rename <old> <new>` | gives a file or a folder another name or place |
 
-`list` was taken: it lists programs. Folders are not made here; paths into them
-work.
+`list` was taken: it lists programs.
+
+**Paths.** Names are joined by `/`; one at the start or the end is dropped, and an
+empty name (`a//b`), `.` and `..` are refused. A name with a blank goes in double
+quotes, in every command that takes one, `write` included. The quotes go around
+the whole path (`"my things/notes"`), a `/` at its end too (`"my things/"`).
+Quotes with no blank between them are part of the name.
+
+**A `/` at the end of where something goes** says that it is a folder, for `copy`
+and `rename` only: `copy SMALL.TXT docs/` makes `docs/SMALL.TXT`, `rename a /`
+moves `a` to the top folder. Without it, the last name is the new name, and a
+folder of that name is refused, not moved into. `copy` keeps the name as it was
+typed: a long name of the stick as that, a short name as the short name, and in
+the letter case typed, which the stick does not mind.
+
+## 1.1 Nothing is replaced by `folder` or `rename`
+
+Both are one request to the service, durable when answered. `CREATE` and
+`RENAME` look for the name and take it within that request, and the service
+serves one at a time: if anything has the name, the answer is `EXISTS` and nothing
+changes, so there is no moment between a look and the change. `rename` therefore
+never replaces a file or an empty folder; to replace one, `remove` it first. A
+folder moved into itself or below is refused by the file system itself, which
+walks up from the new place. A rename across folders needs the source handle to
+carry every right of the target's; both come from the shell's one grant.
+
+`copy`, `write` and `fetch` still replace a file of that name, whole.
+
+Neither command gives anything a name that begins with `.incoming-`: a copy or a
+fetch removes what has the name it wants for the file on its way. `write` does
+not refuse such a name, as before.
 
 ## 2. Choices
 
@@ -65,8 +96,15 @@ would need a stick that writes to its drive, which is a decision of its own.
 
 ## 4. Tests
 
-- Host (`console/tests/shell.rs`): parsing, escaping, a system with and without
-  files.
+- Host (`console/tests/shell.rs`): parsing, paths and quotes, escaping, a system
+  with and without files. `nacre-fs` tests that `rename` replaces nothing and
+  moves no folder into itself.
+- QEMU (`x86-full-shell-folders`): `full` on a virtio disk with a stick and a
+  network: folders are made, written, copied and fetched into, files and folders
+  renamed and moved, each refusal tried; after each of two boots the host reads
+  the whole tree. That `off` refuses both commands is in `x86-full-off` and
+  `x86-full-off-nvme`, and that `full` on an NVMe drive answers them as `write`
+  is in `x86-full-nvme-serve`.
 - QEMU (`x86-full-shell-files`): a session that writes, replaces, shows, lists and
   removes files; QEMU is killed as soon as the
   last `write` is answered. Two more boots read what is there and what is not.
