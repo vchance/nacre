@@ -42,7 +42,8 @@ that is not printable ASCII is not kept: it could not be typed on a PC, so one
 is to be given (`copy <on stick> docs/<name>`).
 
 The kernel that writes a PC's drive (`full-nvme-write`) has no `folder` and
-`rename` (`docs/design-laptop-write.md`, question 2).
+`rename` until the laptop run has succeeded (`docs/design-laptop-write.md`,
+question 2).
 
 ## 1.1 Nothing is replaced by `folder` or `rename`
 
