@@ -90,8 +90,16 @@ fn main() {
     let builder = match arg(&args, "--request-names") {
         Some(n) => {
             let len: usize = arg(&args, "--name-len").map(|s| s.parse().unwrap()).unwrap_or(1);
-            let names = (0..n.parse::<usize>().unwrap()).map(|i| rustls::DistinguishedName::from(vec![(i % 251) as u8; len])).collect();
-            wants.with_client_cert_verifier(Arc::new(Asks { names }))
+            // The authorities it names are trust anchors with the subjects wanted (and a key that is nothing): the client is not asked to prove anything.
+            let roots = (0..n.parse::<usize>().unwrap())
+                .map(|i| rustls::pki_types::TrustAnchor {
+                    subject: rustls::pki_types::Der::from(vec![(i % 251) as u8; len]),
+                    subject_public_key_info: rustls::pki_types::Der::from(vec![0u8; 4]),
+                    name_constraints: None,
+                })
+                .collect();
+            let store = rustls::RootCertStore { roots };
+            wants.with_client_cert_verifier(rustls::server::WebPkiClientVerifier::builder(Arc::new(store)).allow_unauthenticated().build().unwrap())
         }
         None => wants.with_no_client_auth(),
     };
@@ -371,38 +379,6 @@ impl Out<'_> {
             self.conn.complete_io(self.tcp)?;
         }
         Ok(())
-    }
-}
-
-/// A verifier that asks for a certificate, does not insist on one, and names `names` authorities.
-#[derive(Debug)]
-struct Asks {
-    names: Vec<rustls::DistinguishedName>,
-}
-
-impl rustls::server::danger::ClientCertVerifier for Asks {
-    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
-        &self.names
-    }
-    fn client_auth_mandatory(&self) -> bool {
-        false
-    }
-    fn verify_client_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        Err(rustls::Error::General("this server takes no client certificate".into()))
-    }
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("no".into()))
-    }
-    fn verify_tls13_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("no".into()))
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
     }
 }
 
