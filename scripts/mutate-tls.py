@@ -95,7 +95,7 @@ MUTANTS = [
     ("x25519-zero-secret-accepted", PROV + "kx.rs", "if secret.as_bytes().iter().all(|b| *b == 0) {", "if false && secret.as_bytes().iter().all(|b| *b == 0) {"),
     # The limits on what rustls is given before it checks anything (the review of T3, S1): the decrypter's filter and the first record.
     ("clear-check-removed", TLS + "driver.rs", "    fn feed(&mut self, bytes: &[u8]) -> (usize, Option<Refusal>) {\n", "    fn feed(&mut self, bytes: &[u8]) -> (usize, Option<Refusal>) {\n        if true {\n            return (bytes.len(), None);\n        }\n"),
-    ("clear-first-record-only", TLS + "driver.rs", "    fn next_record(&mut self) {\n        self.head_have = 0;", "    fn next_record(&mut self) {\n        self.exempt = true;\n        self.head_have = 0;"),
+    ("clear-first-record-only", TLS + "driver.rs", "    fn next_record(&mut self) {\n        self.head_have = 0;", "    fn next_record(&mut self) {\n        self.head_have = 5;\n        self.kind = 0;\n        self.left = usize::MAX;"),
     ("clear-type-unchecked", TLS + "driver.rs", "if b != 2 {", "if false {"),
     ("clear-size-unlimited", TLS + "driver.rs", "if self.hs_len + 4 > SERVER_HELLO_MOST {", "if false {"),
     ("clear-count-unlimited", TLS + "driver.rs", "if self.messages > CLEAR_MESSAGES_MOST {", "if false {"),
