@@ -1311,6 +1311,39 @@ Read on another computer, the twelve reports the stick already held were unchang
 FAT32 volume found no error. The look read 64 MiB at 32.9 MB/s (10.6: 33.0) with no error and no DMA fault. The last line on the
 screen was not recorded, so that it said `SAVED` is not known. This is one stick and one small file.
 
+### 10.8 The NVMe report saved to a marked stick
+
+The kernel `nvme-save` is `usb-save` with the read-only NVMe report before the look (`docs/laptop-measurements.md`,
+"The NVMe report stick"), and what it saves is that report, not the look's lines. **One start, no firmware variable, no
+restart**: the report stick's firmware variables need free space that the laptop's store may not have.
+
+**Order.** The root task starts the `nvme` driver in its report mode and nothing else, and waits for it to end (a driver
+that does not end is ended; one that cannot be stops everything). Only then is a USB controller claimed. The driver is
+given the device control and no USB capability, and `xhci` nothing of the drive; the look and the save are 10.7's, with
+every rule of its marked stick. The driver in the image is the read-only one: `scripts/laptop-stick.py --nvme-save`
+refuses an image without it, with the writing or zeroing driver, with a gate's window, or without the writer of 10.7.
+The kernel does not build with a shell, a test hook, another report or a writing NVMe driver.
+
+**How the lines reach the root task.** A program cannot read the kernel's lines, and in this kernel alone it can read
+some: the kernel puts each line of the driver (`nvr: `), and each line about PCI functions and the IOMMU that the report
+stick keeps, into a ring of its own (`klog`), and lists it as the boot information's `log`, as a kernel with the shell
+lists its whole log. No change of the ABI, and the ring holds nothing else. The root task makes the text
+(`nacre_report::nvme_report`), then deletes its capability to the ring, the driver's image and the marker.
+
+**The file** is `NVMEREP.TXT`, then `NVMEREP1.TXT` and so on: `usbfat` makes 8.3 names only, so not the report stick's
+`NVMEREPORT-<rev>.TXT`; the revision is in the first line. It has the lines that `laptop-stick.py` and the before and
+after comparison read. **A report that is not whole has no `report: end`** (lines written over or lost, no last line of
+the driver's, a drive not read to the end, more than the file holds): it says `INCOMPLETE` and why, and
+`laptop-stick.py` refuses it. A drive that was not handed out is a whole report with no `status: complete`: saved, as it
+says why, and refused as a window all the same.
+
+**The end.** The line that begins `nvmesave: SAVED`, `NOT SAVED` or `NOT CONFIRMED SAVED`, with the file name or the
+reason in words, then stands under every page of the report, which repeat every 12 s until the power button.
+
+Boot lines (daily): `x86-usb-save-nvme-saved`, `-unmarked`, `-two`, `-protected`, `-full`, `-taken`, `-pull`,
+`-no-iommu`, `-laptop` (the marked boot stick on the second controller), `-shared`. Each has a drive laid out as the
+laptop's behind a root port, which must not change: its contents, where it holds anything, and the commands it took.
+
 ## 11. Borrowed code
 
 | Source | Licence | Use |

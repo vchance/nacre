@@ -129,8 +129,10 @@ from it.
 
 **Before the run, on the Mac:**
 
-- build the report stick (`--nvme-report`) and the writing stick (`--full-write`, `docs/laptop-write-setup.md` 8);
-- put a short text file `NOTE.TXT` at the top of the stick;
+- build the report stick (`scripts/laptop-stick.py --nvme-save`, `docs/design-usb.md` 10.8) and the writing stick
+  (`--full-write`, `docs/laptop-write-setup.md` 8);
+- put a short text file `NOTE.TXT` and an empty file `NACRE.RPT` at the top of the stick (`NACRE.RPT` stays: it is the
+  mark that the report may be written there, and no other stick that has it may be plugged in);
 - see that the stick has no `EFI/BOOT/NACRE.CFG` left from an earlier build.
 
 **At each exchange of `EFI`,** on the Mac: take the old folder away and copy the new one, do not merge the two, look for
@@ -145,11 +147,10 @@ new "before" report and begin again at step 2.
 
 1. Windows: a backup of what matters and the BitLocker recovery key at hand. Then shut down fully with
    `shutdown /s /t 0`; not sleep, hibernate or a restart.
-2. **The "before" report**, two starts, with the report build's `EFI` on the stick. The first start reads the drive,
-   shows pages, says `SAVED in firmware memory` and restarts by itself. **F12 again** and pick the stick: it now says
-   `written: NVMEREPORT-<rev>.TXT`. Only then hold the power button. A report is not on the stick until that line.
-   If the first start already says `is waiting: writing it to this stick`, that is an older report: make the two starts
-   again.
+2. **The "before" report**, one start, with the report build's `EFI` on the stick. It reads the drive, looks at the
+   sticks and writes the file. Wait for `nvmesave: SAVED as NVMEREP.TXT` (or `NVMEREP1.TXT` and so on, if the stick has
+   one already: note the name); the line stands under every page of the report. Only then hold the power button. No
+   photographs, no second start.
 3. **The writing stick** (copy its `EFI` on, on the Mac), F12. Type each command and see its answer:
 
    | Type | Expected |
@@ -167,10 +168,10 @@ new "before" report and begin again at step 2.
 4. **The writing stick again**, F12: `files` lists `hello.txt` and `note.txt`; `show hello.txt` and `show note.txt` give
    the same as before; `remove note.txt` says `removed`; `files` lists `hello.txt` and not `note.txt`; `off` as above.
    Hold the power button.
-5. **The "after" report** (copy the report build's `EFI` back on), two starts as in step 2, until
-   `written: NVMEREPORT-<rev>-2.TXT`. The Mac compares the two (`docs/laptop-write-setup.md` 7): every `sha256 of` line
-   must be the same, those of the EFI system partition, the reserved partition, the recovery partition, the backup table
-   and the blocks beside the Nacre partition among them.
+5. **The "after" report** (copy the report build's `EFI` back on), one start as in step 2, until `nvmesave: SAVED as
+   NVMEREP1.TXT` (the next number after the "before" one). The Mac compares the two (`docs/laptop-write-setup.md` 7):
+   every `sha256 of` line must be the same, those of the EFI system partition, the reserved partition, the recovery
+   partition, the backup table and the blocks beside the Nacre partition among them.
 6. Windows starts as usual.
 
 **When to stop.**
@@ -179,11 +180,10 @@ new "before" report and begin again at step 2.
   `files: none`): nothing was written. Type `off`, power off, and stop. The shell's line is the thing to go by: the
   driver's own lines, `WRITE GATE WITHDRAWN` among them, are not kept by `log`.
 - **Any command on files fails:** type `off`, go on with the report (step 5) before Windows starts, and stop there.
-- **A report is not saved** (`NOT SAVED`, `NOT WRITTEN`, `NOT RUN`, `NOT written` or `status: STOPPED`). In step 2: stop;
-  nothing was written to the drive. In step 5: do not start Windows, start the report stick again; if it fails again,
-  write down the `sha256 of` lines from the pages, which repeat. The firmware's free space decides: twice the report and
-  64 KiB must be free. The laptop had 79,840 bytes free when it was last read, which is room for a report of 7,152; its
-  largest so far was 5,497, and the two new lines add about 400.
+- **A report is not saved** (the last line begins `nvmesave: NOT SAVED` or `NOT CONFIRMED SAVED`, or says `SAVED` of a
+  file that is `INCOMPLETE` or that says the drive was not read). The line says why. In step 2: stop; nothing was written
+  to the drive. In step 5: do not start Windows; put right what the line names (the mark, a full or protected stick) and
+  start the report stick again; if it fails again, photograph the pages, which repeat, and stop there.
 - **Only the line of the EFI system partition differs.** The firmware may write there by itself. Before Windows starts,
   make one more "after" report. If the line changes again, with no start of the writing stick between, something other
   than Nacre writes there. If it does not, take it as a real difference and stop. Any other line that differs: stop.

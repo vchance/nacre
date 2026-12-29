@@ -61,7 +61,8 @@ Do not create a filesystem on it, and do not touch the other partitions.
 
 ## 3. Read it back with the report stick
 
-Boot the NVMe report stick again. The report now lists the new partition
+Boot the NVMe report stick again (or the stick of `--nvme-save`, one start, whose file is `NVMEREP.TXT`;
+`docs/design-usb.md` 10.8: wherever `NVMEREPORT-<rev>.TXT` stands below, that file serves). The report now lists the new partition
 (type `48b6bc8e-...`, first and last block). Keep this file as the **before**
 report (below): it holds hashes of the drive's other parts, which the later
 runs are compared with. The write and zeroing sticks are built only from it
