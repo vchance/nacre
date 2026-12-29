@@ -11,7 +11,7 @@ use user::mapping::Spot;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use console::shell::{DateCommand, EndError, Failure as Refusal, FileCommand, NetCommand, RunError, Shell, System};
+use console::shell::{DateCommand, Destination, EndError, Failure as Refusal, FileCommand, NetCommand, RunError, Shell, System};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -553,6 +553,11 @@ impl System for Jobs {
 
     fn file(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
         self.files_there()?;
+        // The owner approved `write`, `copy` and `remove` for the laptop's
+        // drive, and not these (docs/design-laptop-write.md, question 2).
+        if cfg!(feature = "no-folders") && matches!(command, FileCommand::Folder(_) | FileCommand::Rename(..)) {
+            return Err(Refusal::Said("this build does not have folder and rename"));
+        }
         let interrupt = self.interrupt;
         self.attended(|shell| storage::run(command, FILES, interrupt, shell))
     }
@@ -569,7 +574,7 @@ impl System for Jobs {
         self.attended(|shell| stick::run(folder, STICK, interrupt, shell))
     }
 
-    fn copy(&mut self, from: &str, to: &str) -> Result<(), Refusal> {
+    fn copy(&mut self, from: &str, to: Destination<'_>) -> Result<(), Refusal> {
         if !self.stick {
             return Err(Refusal::Said("there is no USB"));
         }

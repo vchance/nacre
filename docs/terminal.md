@@ -251,10 +251,15 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 |---|---|
 | `files [folder]` | The files of a folder |
 | `show <file>` | What is in a file |
-| `write <file> <text>` | Makes a file of one line, or replaces it. The name ends at the first blank |
+| `write <file> <text>` | Makes a file of one line, or replaces it |
 | `remove <file>` | Removes a file, or an empty folder |
+| `folder <path>` | Makes a folder |
+| `rename <old> <new>` | Renames or moves a file or a folder; replaces nothing |
 | `stick [folder]` | The files of a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
-| `copy <on stick> <file>` | Copies a file of the stick; a name with blanks goes in quotes |
+| `copy <on stick> <file>` | Copies a file of the stick |
+| `copy <on stick> <folder>/` | The same, into a folder, keeping its name |
+
+A name with blanks goes in double quotes (`docs/design-shell-files.md`).
 
 The stick that `stick` and `copy` read has one FAT32 volume that is not an EFI system partition. The stick the computer
 was started from is read like any other where it is an ordinary stick onto which the `EFI` folder was copied; one written
@@ -267,7 +272,7 @@ listed first, and one that cannot be read makes way (`docs/design-one-kernel.md`
 not switch the machine off. The shell stays, for what needs no files.
 
 1. The shell takes no command on files from here on, whatever comes of the rest:
-   `files`, `show`, `write`, `remove`, `copy` and `fetch` say `files are off until
+   `files`, `show`, `write`, `remove`, `folder`, `rename`, `copy` and `fetch` say `files are off until
    the next start`. A command that runs has the terminal, so an `off` typed behind
    a `copy` waits until all of it is there; Ctrl-C gives the copy up instead (the
    old file is whole), and then `off` can be typed.

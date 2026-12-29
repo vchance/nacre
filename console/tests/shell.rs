@@ -1,8 +1,8 @@
 //! Parsing and the built-ins.
 
 use console::shell::{
-    Command, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
-    print_bytes, print_listed, unmade, Short,
+    Command, Destination, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
+    print_bytes, print_listed, split_path, typeable, unmade, Short,
 };
 use core::fmt::Write;
 
@@ -139,7 +139,7 @@ fn file_commands() {
     assert_eq!(file("show a/b"), Ok(FileCommand::Show("a/b")));
     assert_eq!(file("show"), Err(ParseError::Missing));
     assert_eq!(file("show /"), Err(ParseError::Missing));
-    assert_eq!(file("remove /x"), Ok(FileCommand::Remove("x")));
+    assert_eq!(file("remove /x"), Ok(FileCommand::Remove("x", false)));
     assert_eq!(file("remove x y"), Err(ParseError::Extra));
     // The text is what was typed after one blank, with its own blanks.
     assert_eq!(file("write a one two"), Ok(FileCommand::Write("a", "one two")));
@@ -270,14 +270,14 @@ fn network_commands() {
 
 #[test]
 fn a_name_with_blanks_goes_in_quotes() {
-    let copy = |from, to| Ok(Command::Copy(from, to));
-    assert_eq!(parse(b"copy a.txt /d/b/"), copy("a.txt", "d/b"));
+    let copy = |from, path| Ok(Command::Copy(from, Destination { path, into: false }));
+    assert_eq!(parse(b"copy a.txt /d/b/"), Ok(Command::Copy("a.txt", Destination { path: "d/b", into: true })));
     assert_eq!(parse(b"copy \"MY NOTES.TXT\" notes"), copy("MY NOTES.TXT", "notes"));
     assert_eq!(parse(b"copy  \"my dir/a b\"\t\"c d\" "), copy("my dir/a b", "c d"));
     assert_eq!(parse(b"stick \"MY DIR/\""), Ok(Command::Stick("MY DIR")));
     assert_eq!(parse(b"files \"a b\""), Ok(Command::File(FileCommand::List("a b"))));
     assert_eq!(parse(b"show \"a b\""), Ok(Command::File(FileCommand::Show("a b"))));
-    assert_eq!(parse(b"remove \"a \"b\""), Ok(Command::File(FileCommand::Remove("a \"b"))));
+    assert_eq!(parse(b"remove \"a \"b\""), Err(ParseError::Quote));
     assert_eq!(parse(b"fetch http://h/x \"a b\""), Ok(Command::Net(NetCommand::Fetch("http://h/x", "a b"))));
     assert_eq!(parse(b"copy"), Err(ParseError::Missing));
     assert_eq!(parse(b"copy a"), Err(ParseError::Missing));
@@ -286,12 +286,24 @@ fn a_name_with_blanks_goes_in_quotes() {
     assert_eq!(parse(b"copy / b"), Err(ParseError::Missing));
     // No blank between the quotes, or no quote at a word's end: as typed.
     assert_eq!(parse(b"show \"a\""), Ok(Command::File(FileCommand::Show("\"a\""))));
-    assert_eq!(parse(b"show \""), Ok(Command::File(FileCommand::Show("\""))));
+    assert_eq!(parse(b"show \""), Err(ParseError::Quote));
     assert_eq!(parse(b"copy \"a\" b\""), copy("\"a\"", "b\""));
-    assert_eq!(parse(b"show \"a b\"c"), Err(ParseError::Extra));
-    assert_eq!(parse(b"show \"a b"), Err(ParseError::Extra));
-    // `write` and the URL of `fetch` end at their first blank, as they did.
-    assert_eq!(parse(b"write \"a b\" c"), Ok(Command::File(FileCommand::Write("\"a", "b\" c"))));
+    // A quote that is not closed, and one with more of a word after it, in
+    // every command that takes a name.
+    for line in [
+        "show \"a b", "show \"a b\"c", "show \"a\"b", "files \"a b", "stick \"a b\"c", "remove \"a b", "folder \"a b\"/",
+        "rename \"a b\"c d", "rename x \"a b", "rename x \"a b\"/", "copy \"a b\"c d", "copy x \"a b", "write \"a b\"c d",
+        "write \"a b", "fetch http://h/x \"a b", "fetch http://h/x \"a b\"c",
+    ] {
+        assert_eq!(parse(line.as_bytes()), Err(ParseError::Quote), "{line}");
+    }
+    let write = |path, text| Ok(Command::File(FileCommand::Write(path, text)));
+    assert_eq!(parse(b"write \"a b\" c  d"), write("a b", "c  d"));
+    assert_eq!(parse(b"write \"my dir/a\"  c"), write("my dir/a", " c"));
+    assert_eq!(parse(b"write \"a\" c"), write("\"a\"", "c"));
+    assert_eq!(parse(b"write \"a b\""), Err(ParseError::Missing));
+    assert_eq!(parse(b"write \"a b\" "), Err(ParseError::Missing));
+    // The URL of `fetch` ends at its first blank.
     assert_eq!(parse(b"fetch \"a b\""), Ok(Command::Net(NetCommand::Fetch("\"a", "b\""))));
 }
 
@@ -314,14 +326,22 @@ fn quotes_change_no_line_that_meant_something() {
         for command in ["files", "stick", "show", "remove", "fetch u"] {
             let line: &'static str = Box::leak(format!("{command} {rest}").into_boxed_str());
             let words = words(line);
+            // A quote that is not closed by the next one, at a word's end, is
+            // refused now.
+            let path = words.get(if command == "fetch u" { 2 } else { 1 });
+            if path.is_some_and(|w| w.strip_prefix('"').is_some_and(|rest| rest.find('"') != Some(rest.len().wrapping_sub(1)))) {
+                continue;
+            }
             let before = match words.as_slice() {
                 ["files"] => Command::File(FileCommand::List("")),
                 ["files", path] => Command::File(FileCommand::List(named(path))),
                 ["stick"] => Command::Stick(""),
                 ["stick", path] => Command::Stick(named(path)),
-                ["show", path] if !named(path).is_empty() => Command::File(FileCommand::Show(named(path))),
-                ["remove", path] if !named(path).is_empty() => Command::File(FileCommand::Remove(named(path))),
-                ["fetch", url, path] if !named(path).is_empty() => Command::Net(NetCommand::Fetch(url, named(path))),
+                // And so is one at the end of a file that is to be read.
+                ["show", path] if !named(path).is_empty() && !path.ends_with('/') => Command::File(FileCommand::Show(named(path))),
+                ["remove", path] if !named(path).is_empty() => Command::File(FileCommand::Remove(named(path), path.ends_with('/'))),
+                // A `/` at the end of what `fetch` makes is refused now.
+                ["fetch", url, path] if !named(path).is_empty() && !path.ends_with('/') => Command::Net(NetCommand::Fetch(url, named(path))),
                 _ => continue,
             };
             assert_eq!(parse(line.as_bytes()), Ok(before), "{line:?}");
@@ -457,4 +477,109 @@ fn the_log_is_paged_and_can_be_left() {
     system.out.clear();
     shell.input(b"\n", &mut system).unwrap();
     assert_eq!(system.out, PROMPT);
+}
+
+#[test]
+fn folder_and_rename() {
+    let file = |line: &str| match parse(line.as_bytes()) {
+        Ok(Command::File(command)) => Ok(format!("{command:?}")),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error),
+    };
+    let folder = |path| Ok(format!("{:?}", FileCommand::Folder(path)));
+    let rename = |from, path, into| Ok(format!("{:?}", FileCommand::Rename(from, false, Destination { path, into })));
+    assert_eq!(file("folder a"), folder("a"));
+    assert_eq!(file("folder //a/b//"), folder("a/b"));
+    assert_eq!(file("folder \"my things/old\""), folder("my things/old"));
+    // Dots and empty parts are the service's to refuse, and get there as typed.
+    for path in [".", "..", "a/..", "a//b", "caf\u{e9}/\u{65e5}"] {
+        assert_eq!(file(&format!("folder {path}")), folder(path));
+    }
+    for line in ["folder", "folder /", "folder //", "rename", "rename a", "rename / b", "rename \"a b\""] {
+        assert_eq!(file(line), Err(ParseError::Missing), "{line}");
+    }
+    for line in ["folder a b", "rename a b c"] {
+        assert_eq!(file(line), Err(ParseError::Extra), "{line}");
+    }
+    assert_eq!(file("rename /a/b c"), rename("a/b", "c", false));
+    let folder_to = |from, path, into| Ok(format!("{:?}", FileCommand::Rename(from, true, Destination { path, into })));
+    assert_eq!(file("rename a/ /d//"), folder_to("a", "d", true));
+    assert_eq!(file("rename a /"), rename("a", "", true));
+    assert_eq!(file("rename a //"), rename("a", "", true));
+    assert_eq!(file("rename \"a b\" \"c d/\""), rename("a b", "c d", true));
+    assert_eq!(file("rename a d//e"), rename("a", "d//e", false));
+    assert_eq!(file("rename a .."), rename("a", "..", false));
+    assert_eq!(parse(b"folders a"), Err(ParseError::Unknown));
+    assert_eq!(parse(b"renamed a b"), Err(ParseError::Unknown));
+
+    // The longest names a line holds.
+    let long = "n".repeat(console::shell::LINE - "folder ".len());
+    assert_eq!(file(&format!("folder {long}")), folder(&long));
+    assert_eq!(file(&format!("folder {long}n")), Err(ParseError::TooLong));
+    let long = "\u{e9}".repeat((console::shell::LINE - "rename a /".len()) / 2);
+    assert_eq!(file(&format!("rename a {long}/")), rename("a", &long, true));
+
+    let place = |path, into, from| Destination { path, into }.place(from);
+    assert_eq!(place("d/e", false, "a/b"), ("d", "e"));
+    assert_eq!(place("e", false, "a/b"), ("", "e"));
+    assert_eq!(place("d/e", true, "a/b"), ("d/e", "b"));
+    assert_eq!(place("", true, "a/b"), ("", "b"));
+    assert_eq!(place("d", true, "b"), ("d", "b"));
+    assert_eq!(split_path("a/b/c"), ("a/b", "c"));
+    assert_eq!(split_path("c"), ("", "c"));
+    assert_eq!(split_path("a//c"), ("a/", "c"));
+}
+
+#[test]
+fn help_names_the_commands_on_folders() {
+    let mut with = WithFiles::default();
+    Shell::new().input(b"help\n", &mut with).unwrap();
+    for line in ["folder <path>", "rename <old> <new>", "\"quotes\""] {
+        assert!(with.0.text().contains(line), "{line}");
+    }
+}
+
+#[test]
+fn a_file_is_not_made_under_a_folders_name_or_a_reserved_one() {
+    let refused = |line: &str| parse(line.as_bytes()).unwrap_err();
+    for line in ["write x/ t", "write /x// t", "write \"a b/\" t"] {
+        assert_eq!(refused(line), ParseError::Slash, "{line}");
+    }
+    for line in ["fetch http://h/a dir/", "fetch http://h/a \"a b/\""] {
+        assert_eq!(refused(line), ParseError::Slash, "{line}");
+    }
+    for line in ["write .incoming-x t", "write /d/.incoming-x t", "write \".incoming-a b\" t"] {
+        assert_eq!(refused(line), ParseError::Reserved, "{line}");
+    }
+    for line in ["fetch http://h/a .incoming-x", "fetch http://h/a d/.incoming-x"] {
+        assert_eq!(refused(line), ParseError::Reserved, "{line}");
+    }
+    assert_eq!(refused("write / t"), ParseError::Missing);
+    assert_eq!(refused("fetch http://h/a /"), ParseError::Missing);
+    // Only the last name; and what is left over can be looked at and removed.
+    assert_eq!(parse(b"write .incoming-d/x t"), Ok(Command::File(FileCommand::Write(".incoming-d/x", "t"))));
+    for (line, command) in [
+        ("show d/.incoming-x", FileCommand::Show("d/.incoming-x")),
+        ("files .incoming-x", FileCommand::List(".incoming-x")),
+        ("remove .incoming-x", FileCommand::Remove(".incoming-x", false)),
+    ] {
+        assert_eq!(parse(line.as_bytes()), Ok(Command::File(command)), "{line}");
+    }
+}
+
+#[test]
+fn a_folders_ending_slash_is_not_a_files() {
+    let refused = |line: &str| parse(line.as_bytes()).unwrap_err();
+    assert_eq!(refused("show x/"), ParseError::Slash);
+    assert_eq!(refused("show \"a b/\""), ParseError::Slash);
+    assert_eq!(refused("copy S.TXT/ y"), ParseError::Slash);
+    assert_eq!(refused("copy \"MY DIR/S.TXT/\" y/"), ParseError::Slash);
+    // `remove` and `rename` have to look: the path says what was typed.
+    let remove = |path, folder| Ok(Command::File(FileCommand::Remove(path, folder)));
+    assert_eq!(parse(b"remove x/"), remove("x", true));
+    assert_eq!(parse(b"remove x"), remove("x", false));
+    assert!(typeable("MY NOTES~1.txt."));
+    for name in ["caf\u{e9}", "a\tb", "a\u{7f}"] {
+        assert!(!typeable(name), "{name:?}");
+    }
 }

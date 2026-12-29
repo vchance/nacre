@@ -47,6 +47,10 @@ nvme-write = ["nacre-nvme/write"]
 # The file service makes no pool on a disk, it opens one that is there. The
 # kernel's `full-nvme-write`, the laptop's writing build, turns it on.
 never-format = []
+# The shell makes no folder and renames nothing. The kernel's `full-nvme-write`
+# turns it on: the owner has not approved the two for the laptop's drive
+# (docs/design-laptop-write.md, question 2).
+no-folders = []
 # Test only: the disk driver answers the root task's first `INFO` `INVALID`.
 # The kernel's `full-nvme-mute-test` turns it on. Never on a stick.
 mute-info-test = []
