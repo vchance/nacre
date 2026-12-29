@@ -151,6 +151,17 @@ class OldReport(unittest.TestCase):
         self.assertEqual(stick.parse_report(older), stick.parse_report(report()))
         self.assertEqual(stick.unhashed(older), ["EFI system partition (partition 1)", "reserved partition (partition 2)"])
 
+    def test_a_report_that_says_it_is_not_whole_is_refused(self):
+        for line in ("(CUT SHORT: some lines were more than the report holds)", "lines left out: the report was full",
+                     "INCOMPLETE: the drive was not read to the end; no stick is made from this report"):
+            with self.assertRaises(stick.Refused):
+                stick.parse_report(report(extra=(line,)))
+
+    def test_fewer_partition_lines_than_were_found_are_refused(self):
+        stick.parse_report(report(extra=("found: mbr true, gpt true, 5 partitions",)))
+        with self.assertRaises(stick.Refused):
+            stick.parse_report(report(extra=("found: mbr true, gpt true, 6 partitions",)))
+
     def test_a_recovery_partition_too_large_to_read_is_said_so(self):
         text = report().replace("sha256 of recovery partition", "not read, larger than 8 GiB: recovery partition")
         stick.parse_report(text)
@@ -300,6 +311,26 @@ class Build(unittest.TestCase):
         self.refused(self.image(False, stick.gate_text(self.window).encode()))
         self.refused(self.image(False, stick.gate_text(dict(self.window, count=1)).encode()))
         self.refused(b"nothing")
+
+
+class NvmeSave(unittest.TestCase):
+    """What the image of the kernel that saves the NVMe report must hold."""
+
+    def test_only_a_read_only_driver_and_a_writer_of_sticks_pass(self):
+        matrix = stick.load_matrix()
+        good = b"\0".join((stick.READ_ONLY_MARK, stick.USB_SAVE_MARK, *matrix.USB_WRITE_MARKS,
+                           matrix.USB_STOR_WRITE_MARK, stick.NVME_SAVE_MARK))
+        stick.check_nvme_save("kernel", matrix, good)
+        for what, bad in (("the writing driver", good + stick.WRITE_MARK),
+                          ("the zeroing driver", good + stick.ZERO_MARK),
+                          ("two read-only drivers", good + stick.READ_ONLY_MARK),
+                          ("no read-only driver", good.replace(stick.READ_ONLY_MARK, b"")),
+                          ("a window", good + b"nacre-gate: serial=S nsid=1;"),
+                          ("a test's writer", good + matrix.USB_TEST_MARKS[0]),
+                          ("no writer of sticks", good.replace(matrix.USB_STOR_WRITE_MARK, b"")),
+                          ("another kernel", good.replace(stick.NVME_SAVE_MARK, b""))):
+            with self.subTest(what), self.assertRaises(SystemExit):
+                stick.check_nvme_save("kernel", matrix, bad)
 
 
 class FullWrite(unittest.TestCase):
