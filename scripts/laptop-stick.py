@@ -13,6 +13,11 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --full [--nvme-off] REVISION
        scripts/laptop-stick.py --full-write NVMEREPORT-<rev>.TXT REVISION
+       scripts/laptop-stick.py --compare BEFORE AFTER
+
+With --compare nothing is built: two reports of one laptop, made by two runs of
+one build, are compared line by line (docs/laptop-write-setup.md section 7).
+Exit status 0 only if every hash and the partition table are equal.
 
 With --full nothing is measured: the kernel is REVISION's plain `full`
 (docs/design-one-kernel.md), built with nothing of the caller's environment that
@@ -187,6 +192,33 @@ WHOLE_TYPES = {"c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "EFI system partition",
 BACKUP_BLOCKS = 33
 
 
+# A whole hash line: the name (none for the first blocks), the range, the digest.
+HASH_LINE = re.compile(r"sha256 of (?:(.+?), )?LBA (\d+) to (\d+) \((\d+) blocks, (\d+) bytes\): ([0-9a-f]{64})")
+# The name the hash line of LBA 0 to 33 is given here.
+FIRST_BLOCKS = "LBA 0 to 33"
+
+
+def report_lines(text):
+    return [line.strip() for line in text.replace("\r", "").split("\n")]
+
+
+def hash_lines(lines):
+    """The hash lines of a report by name. Raises `Refused` for a damaged one
+    or a name that is there twice."""
+    found = {}
+    for line in lines:
+        if not line.startswith("sha256 of"):
+            continue
+        m = HASH_LINE.fullmatch(line)
+        if not m:
+            raise Refused(f"the report has a damaged hash line: {line!r}")
+        name = m.group(1) or f"LBA {m.group(2)} to {m.group(3)}"
+        if name in found:
+            raise Refused(f"the report has two hash lines of {name}")
+        found[name] = line
+    return found
+
+
 class Refused(Exception):
     """The report or the build is not one a write stick may be made from."""
 
@@ -197,7 +229,7 @@ def parse_report(text):
     build, whose partition table checks, with exactly one partition of the
     Nacre type, which nothing else overlaps and which stays off the backup
     GPT."""
-    lines = [line.strip() for line in text.replace("\r", "").split("\n")]
+    lines = report_lines(text)
 
     def one(pattern, what):
         found = [m for m in (re.fullmatch(pattern, line) for line in lines) if m]
@@ -256,8 +288,10 @@ def parse_report(text):
     # needs these lines, which only a report stick built from this branch prints.
     wanted = ["backup GPT", "blocks before the Nacre partition", "blocks after the Nacre partition"]
     wanted += [f"recovery partition (partition {n})" for n, kind, _, _ in parts if kind == RECOVERY_TYPE]
-    missing = [w for w in wanted
-               if not any(re.match(rf"(sha256 of|not read, larger than \d+ GiB:) {re.escape(w)}", line) for line in lines)]
+    hashes = hash_lines(lines)
+    missing = [w for w in [FIRST_BLOCKS, *wanted]
+               if not any(name == w or name.startswith(w + " (partition ") for name in hashes)
+               and not any(re.match(rf"not read, larger than \d+ GiB: {re.escape(w)},", line) for line in lines)]
     if missing:
         raise Refused("the report lacks the hash lines of " + ", ".join(missing) + ": the report must come from a "
                       "report stick built from this branch (the older ones do not hash the backup GPT, the "
@@ -275,11 +309,11 @@ def parse_report(text):
 def unhashed(text):
     """The EFI system and reserved partitions of a report's table that it has
     no hash line of."""
-    lines = [line.strip() for line in text.replace("\r", "").split("\n")]
+    lines = report_lines(text)
     found = (re.fullmatch(r"gpt: partition (\d+) type ([0-9a-f-]{36}) .*", line) for line in lines)
     wanted = [f"{WHOLE_TYPES[m.group(2)]} (partition {m.group(1)})" for m in found if m and m.group(2) in WHOLE_TYPES]
-    return [w for w in wanted
-            if not any(re.match(rf"(sha256 of|not read, larger than \d+ GiB:) {re.escape(w)},", line) for line in lines)]
+    hashes = hash_lines(lines)
+    return [w for w in wanted if w not in hashes]
 
 
 # The verdict lines of the report's Pearl check (nvme/src/report.rs `verdict`),
@@ -291,13 +325,119 @@ def full_window(text):
     """`parse_report`'s window, for a stick whose shell writes files: the
     report must also say that the partition holds a formatted pool, both of its
     labels valid. Plain use never formats the owner's partition, and the file
-    service would format one that is all zero."""
+    service would format one that is all zero. It must also hash the EFI system
+    and reserved partitions, or the comparison after the run would not see a
+    write to them."""
     window = parse_report(text)
+    if missing := unhashed(text):
+        raise Refused("the report has no hash line of the " + " and the ".join(missing) + ": make a new one with a "
+                      "report stick built from this revision")
     if window["pearl"] != "formatted pool":
         said = "nothing certain" if window["pearl"] is None else repr(window["pearl"])
         raise Refused(f"the report says {said} of the Nacre partition, not 'formatted pool': this stick formats "
                       "nothing and is made only for a partition that holds a pool")
     return window
+
+
+def expected_hashes(text):
+    """The names of the hash lines a report of this partition table has."""
+    parts = [m for m in (re.fullmatch(r"gpt: partition (\d+) type ([0-9a-f-]{36}) .*", line)
+                         for line in report_lines(text)) if m]
+    names = [FIRST_BLOCKS, "backup GPT"]
+    for m in parts:
+        number, kind = m.group(1), m.group(2)
+        if kind == NACRE_TYPE:
+            names += [f"blocks before the Nacre partition (partition {number})",
+                      f"blocks after the Nacre partition (partition {number})"]
+        elif kind == RECOVERY_TYPE:
+            names.append(f"recovery partition (partition {number})")
+        elif kind in WHOLE_TYPES:
+            names.append(f"{WHOLE_TYPES[kind]} (partition {number})")
+    return names
+
+
+def compare(before, after):
+    """Compares the texts of two reports of one laptop: (exit status, lines to
+    print). No line printed holds the serial number. Raises `Refused` for
+    reports that cannot be compared."""
+    reports = []
+    for label, text in (("the first report", before), ("the second report", after)):
+        try:
+            window = parse_report(text)
+            lines = report_lines(text)
+
+            def one(pattern, what):
+                found = [m.group(1) for m in (re.fullmatch(pattern, line) for line in lines) if m]
+                if len(found) != 1:
+                    raise Refused(f"the report has {len(found)} lines for {what}, not one")
+                return found[0]
+
+            reports.append(dict(
+                window=window, lines=lines, hashes=hash_lines(lines), expected=expected_hashes(text),
+                run=one(r"run: ([0-9a-f]{16})", "the run number"),
+                build=one(r"nacre NVMe read-only report, revision (\S+)", "the revision"),
+                model=one(r"model: (.*)", "the model"),
+                namespace=one(r"(namespace \d+: .*)", "the namespace"),
+                table=[line for line in lines if line.startswith("gpt:")]))
+        except Refused as why:
+            raise Refused(f"{label}: {why}")
+    a, b = reports
+    if a["run"] == b["run"]:
+        raise Refused("these are two copies of the report of one run")
+    if a["build"] != b["build"]:
+        raise Refused(f"the reports are of two builds ({a['build']} and {b['build']}): make both with one")
+    if (a["window"]["serial"], a["model"]) != (b["window"]["serial"], b["model"]):
+        raise Refused("the reports are not of the same drive")
+    said, differ = [], 0
+    if a["namespace"] != b["namespace"]:
+        said.append(f"DIFFERS: the namespace: {a['namespace']!r} and {b['namespace']!r}")
+        differ += 1
+    for line in dict.fromkeys(a["table"] + b["table"]):
+        if a["table"].count(line) != b["table"].count(line):
+            said.append(f"DIFFERS: a line of the partition table, in the {'first' if line in a['table'] else 'second'} "
+                        f"report only: {line}")
+            differ += 1
+    if (a["window"]["first"], a["window"]["count"]) != (b["window"]["first"], b["window"]["count"]):
+        said.append("DIFFERS: the window")
+        differ += 1
+    compared, unread = 0, []
+    for name in dict.fromkeys(a["expected"] + b["expected"] + list(a["hashes"]) + list(b["hashes"])):
+        first, second = a["hashes"].get(name), b["hashes"].get(name)
+        # A recovery partition too large to read says so, and is not compared.
+        skipped = [[line for line in r["lines"] if line.startswith("not read, ") and f": {name}," in line]
+                   for r in reports]
+        if first is None and second is None and name.startswith("recovery partition") and skipped[0] == skipped[1] != []:
+            unread.append(name)
+        elif first is None or second is None:
+            where = "both reports" if first is None and second is None else \
+                f"the {'first' if first is None else 'second'} report"
+            said.append(f"MISSING: no hash line of {name} in {where}")
+            differ += 1
+        else:
+            compared += 1
+            if first != second:
+                said.append(f"DIFFERS: {name}\n  first:  {first}\n  second: {second}")
+                differ += 1
+    said += [f"NOT COMPARED, too large to have been read: {name}" for name in unread]
+    said.append(f"compared {compared} hash lines of {len(a['expected'])} expected")
+    said.append(f"{differ} difference(s): STOP, keep both reports and do not start Windows" if differ else
+                "all equal: nothing that the reports hash has changed")
+    return (1 if differ else 0), said
+
+
+def compare_files(before, after):
+    try:
+        if os.path.samefile(before, after):
+            raise Refused("the same file was given twice")
+        texts = []
+        for path in (before, after):
+            with open(path, "rb") as f:
+                texts.append(f.read().decode("ascii"))
+        status, said = compare(*texts)
+    except (Refused, UnicodeDecodeError, OSError) as why:
+        sys.exit(f"refusing to compare: {why}")
+    print("\n".join(said))
+    sys.exit(status)
 
 
 def gate_text(window):
@@ -620,6 +760,10 @@ def check_nvme_save(kernel, matrix, data=None):
 
 def main():
     arguments = sys.argv[1:]
+    if arguments[:1] == ["--compare"]:
+        if len(arguments) != 3:
+            sys.exit(__doc__)
+        compare_files(*arguments[1:])
     nvme = arguments[:1] == ["--nvme-report"]
     report = arguments[:1] == ["--hardware-report"]
     usb = arguments[:1] == ["--usb-report"]

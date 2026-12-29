@@ -129,15 +129,15 @@ from it.
 
 **Before the run, on the Mac:**
 
-- build the report stick (`scripts/laptop-stick.py --nvme-save`, `docs/design-usb.md` 10.8) and the writing stick
-  (`--full-write`, `docs/laptop-write-setup.md` 8);
+- build the report stick (`scripts/laptop-stick.py --nvme-save`, `docs/design-usb.md` 10.8). The writing stick is
+  not built yet: it is made from the report of this run (step 3), never from an older one;
 - put a short text file `NOTE.TXT` and an empty file `NACRE.RPT` at the top of the stick (`NACRE.RPT` stays: it is the
   mark that the report may be written there, and no other stick that has it may be plugged in);
 - see that the stick has no `EFI/BOOT/NACRE.CFG` left from an earlier build.
 
 **At each exchange of `EFI`,** on the Mac: take the old folder away and copy the new one, do not merge the two, look for
-`NACRE.CFG` again, and eject the stick. `NOTE.TXT` and the reports stay at its top. At the first exchange also copy the
-"before" report to the Mac: it is the only one while the drive is written.
+`NACRE.CFG` again, and eject the stick. `NOTE.TXT` and the reports stay at its top. At the first exchange first copy
+the "before" report to the Mac, where it is kept while the drive is written.
 
 **At every start:** the stick in a USB port that is **not** a Thunderbolt one (`docs/hardware.md`, those are refused), and
 **F12** to pick the stick, or Windows starts.
@@ -149,9 +149,12 @@ new "before" report and begin again at step 2.
    `shutdown /s /t 0`; not sleep, hibernate or a restart.
 2. **The "before" report**, one start, with the report build's `EFI` on the stick. It reads the drive, looks at the
    sticks and writes the file. Wait for `nvmesave: SAVED as NVMEREP.TXT` (or `NVMEREP1.TXT` and so on, if the stick has
-   one already: note the name); the line stands under every page of the report. Only then hold the power button. No
-   photographs, no second start.
-3. **The writing stick** (copy its `EFI` on, on the Mac), F12. Type each command and see its answer:
+   one already: note the name); the line stands at the top of every page of the report that follows. Only then hold the
+   power button. No photographs, no second start. A line that says `SAVED ... BUT` stops the run: see below.
+3. **The writing stick.** On the Mac, build it from the new "before" report:
+   `scripts/laptop-stick.py --full-write NVMEREP.TXT <revision>` (the name step 2 gave). **The run goes on only if the
+   script accepts that file with no note about missing hashes**; if it refuses, nothing has been written to the drive:
+   stop. Then copy its `EFI` on, F12. Type each command and see its answer:
 
    | Type | Expected |
    |---|---|
@@ -169,8 +172,9 @@ new "before" report and begin again at step 2.
    the same as before; `remove note.txt` says `removed`; `files` lists `hello.txt` and not `note.txt`; `off` as above.
    Hold the power button.
 5. **The "after" report** (copy the report build's `EFI` back on), one start as in step 2, until `nvmesave: SAVED as
-   NVMEREP1.TXT` (the next number after the "before" one). The Mac compares the two (`docs/laptop-write-setup.md` 7):
-   every `sha256 of` line must be the same, those of the EFI system partition, the reserved partition, the recovery
+   NVMEREP1.TXT` (the next number after the "before" one). The Mac compares the two,
+   `scripts/laptop-stick.py --compare NVMEREP.TXT NVMEREP1.TXT` (`docs/laptop-write-setup.md` 7), which must end with
+   `all equal` and exit 0: every `sha256 of` line must be the same, those of the EFI system partition, the reserved partition, the recovery
    partition, the backup table and the blocks beside the Nacre partition among them.
 6. Windows starts as usual.
 
@@ -181,7 +185,8 @@ new "before" report and begin again at step 2.
   driver's own lines, `WRITE GATE WITHDRAWN` among them, are not kept by `log`.
 - **Any command on files fails:** type `off`, go on with the report (step 5) before Windows starts, and stop there.
 - **A report is not saved** (the last line begins `nvmesave: NOT SAVED` or `NOT CONFIRMED SAVED`, or says `SAVED` of a
-  file that is `INCOMPLETE` or that says the drive was not read). The line says why. In step 2: stop; nothing was written
+  file with `BUT` and what is wrong: `INCOMPLETE`, the drive not read, the controller not reset, a CRC, a missing hash
+  line). The line says why. In step 2: stop; nothing was written
   to the drive. In step 5: do not start Windows; put right what the line names (the mark, a full or protected stick) and
   start the report stick again; if it fails again, photograph the pages, which repeat, and stop there.
 - **Only the line of the EFI system partition differs.** The firmware may write there by itself. Before Windows starts,

@@ -187,7 +187,7 @@ impl Saving {
 
 /// The last line: said, and in `nvme-save` kept for the pages' banner.
 struct Outcome {
-    bytes: [u8; 384],
+    bytes: [u8; 768],
     len: usize,
 }
 
@@ -202,7 +202,7 @@ impl core::fmt::Write for Outcome {
 
 impl Outcome {
     fn new() -> Self {
-        Outcome { bytes: [0; 384], len: 0 }
+        Outcome { bytes: [0; 768], len: 0 }
     }
 
     fn last(&mut self, line: core::fmt::Arguments<'_>) {
@@ -221,8 +221,20 @@ impl Outcome {
 #[cfg(feature = "nvme-save")]
 const PAGE_LINES: usize = 24;
 
-/// The report's pages again and again, each under the outcome. Never returns
-/// if there is text.
+/// Says that nothing was saved, and shows the pages all the same.
+#[cfg(feature = "nvme-save")]
+fn unsaved(what: &str) -> ! {
+    let mut outcome = Outcome::new();
+    outcome.last(format_args!("NOT SAVED: {what}. Hold the power button to stop."));
+    let used = USED.load(Relaxed);
+    pages(used, &outcome);
+    loop {
+        disk::sleep(3_600_000_000_000);
+    }
+}
+
+/// The report's pages again and again, each on a clear screen with the outcome
+/// at its top. Never returns if there is text.
 #[cfg(feature = "nvme-save")]
 fn pages(used: usize, outcome: &Outcome) {
     if used == usize::MAX || used == 0 {
@@ -234,10 +246,11 @@ fn pages(used: usize, outcome: &Outcome) {
         let mut lines = report.lines().peekable();
         while lines.peek().is_some() {
             disk::sleep(PAGE_NS);
+            // A form feed clears the screen in this kernel.
+            println!("\x0cnvmesave: {banner}\n");
             for line in lines.by_ref().take(PAGE_LINES) {
                 println!("{line}");
             }
-            println!("\nnvmesave: {banner}");
         }
     }
 }
@@ -255,12 +268,7 @@ static LOOK: AtomicUsize = AtomicUsize::new(2);
 #[cfg(feature = "nvme-save")]
 pub(super) fn collect(boot: &mut Boot) {
     buffer_ready();
-    if let Err(what) = drive(boot) {
-        println!("nvmesave: NOT SAVED: {what}. Hold the power button to stop.");
-        loop {
-            disk::sleep(3_600_000_000_000);
-        }
-    }
+    let driven = drive(boot);
     let used = USED.load(Relaxed);
     match (used != usize::MAX, boot.log()) {
         (true, Some(view)) => {
@@ -274,12 +282,18 @@ pub(super) fn collect(boot: &mut Boot) {
                     Look::Complete => 0,
                     Look::NotRead => 1,
                     Look::Incomplete(_) => 2,
+                    Look::Unusable(wrong) => 3 | usize::from(wrong.0) << 2,
                 },
                 Relaxed,
             );
         }
         // No memory, or no lines from the kernel: nothing to save.
         _ => USED.store(usize::MAX, Relaxed),
+    }
+    // A driver that could not be ended: nothing of USB is touched, and the
+    // report is still shown.
+    if let Err(what) = driven {
+        unsaved(what);
     }
     for name in ["nvme", "report", "log"] {
         if boot.forget(name).is_err() {
@@ -311,6 +325,26 @@ fn drive(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// What is wrong with the NVMe report that is saved, for the last line:
+/// `LOOK`'s value.
+#[cfg(feature = "nvme-save")]
+struct Cut(usize);
+
+#[cfg(feature = "nvme-save")]
+impl core::fmt::Display for Cut {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 & 3 {
+            0 => Ok(()),
+            1 => f.write_str("; BUT it says that the drive was not read: write nothing to the drive"),
+            2 => f.write_str("; BUT it is INCOMPLETE, and no stick is made from it: start this stick again"),
+            _ => {
+                f.write_str("; BUT DO NOT WRITE THE DRIVE ON IT")?;
+                nacre_report::Wrong((self.0 >> 2) as u8).say().try_for_each(|why| write!(f, "; {why}"))
+            }
+        }
+    }
+}
+
 /// Starts the controller's driver again, the stick's and `usbfat`, sends the
 /// text, ends them, and says the outcome.
 fn write(boot: &Boot, kept: Kept, outcome: &mut Outcome) {
@@ -336,11 +370,7 @@ fn write(boot: &Boot, kept: Kept, outcome: &mut Outcome) {
         ""
     };
     #[cfg(feature = "nvme-save")]
-    let cut = match LOOK.load(Relaxed) {
-        0 => "",
-        1 => "; it says that the drive was not read",
-        _ => "; it is INCOMPLETE, and no stick is made from it",
-    };
+    let cut = Cut(LOOK.load(Relaxed));
     let deadline = clock().saturating_add(SAVE_NS);
     say!("saving the report to the marked stick on port {port}");
     let at = At(kept.address);

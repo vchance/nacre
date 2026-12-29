@@ -168,29 +168,34 @@ runs. If the run hangs there is no file: the figures are on the screen only.
 **Do not boot Windows between the before and the after report.** Windows may
 legitimately change C:'s tail and the recovery partitions on any boot, and the
 comparison could not tell that from a stray write. The before report must also
-come from a report stick built from this branch: an older one lacks hash lines
-below. `laptop-stick.py` refuses one without the lines of the backup table, the
-recovery partitions or the blocks around the window, and notes one without those
-of the EFI system and reserved partitions.
+come from a report stick built from this revision: `laptop-stick.py` refuses one
+without the hash lines of LBA 0 to 33, the backup table, the recovery partitions
+or the blocks around the window, or with a damaged hash line, and `--full-write`
+also refuses one without those of the EFI system and reserved partitions.
 
 The report stick also hashes the parts of the drive that must not change: the
 backup partition table (the last 33 blocks), each Windows recovery partition,
 the EFI system partition and the reserved partition whole (up to 8 GiB each:
 what Windows needs to start), and 64 blocks just before and just after the Nacre
 partition, besides LBA 0 to 33. After step 3 keep that file as `before`; after
-the zeroing and again after the write stick, run the report stick and compare
-the `sha256 of ...` lines:
+the zeroing and again after the write stick, run the report stick and compare:
 
-    grep 'sha256 of' NVMEREPORT-before.TXT > before.txt
-    grep 'sha256 of' NVMEREPORT-after.TXT  > after.txt
-    diff before.txt after.txt && echo "nothing outside the window changed"
+    python3 scripts/laptop-stick.py --compare BEFORE AFTER
 
-Every line must be identical. A difference in any of them is a write outside
-the window: stop, keep both files, and do not boot Windows. (The partition
-table and `sha256 of LBA 0 to 33` line should be identical too.) Make both
-reports with the same build, so that they hold the same lines. The laptop's
-firmware may itself write to the EFI system partition when it starts: a
-difference in that one line says only that something wrote there.
+It reads both files with the rules of the writing sticks, and refuses them if
+they are not two runs of one build on one drive: the same file or the same run
+twice, two revisions, two drives, an incomplete or damaged report. It then asks
+for every hash line the partition table calls for, in both, and compares them,
+the partition table's lines, the namespace and the window. Each line that is
+missing or differs is named; it prints how many were compared, never the serial
+number, and exits 0 only if all are equal. A recovery partition larger than
+8 GiB is not read: it is named as not compared. It cannot tell which of two
+reports was made first, and the result is the same either way round.
+
+A difference in any line is a write outside the window: stop, keep both files,
+and do not boot Windows. The laptop's firmware may itself write to the EFI
+system partition when it starts: a difference in that one line says only that
+something wrote there.
 
 On the laptop's layout the EFI system and reserved partitions are 276 MiB, which
 adds a few seconds at most to a report.

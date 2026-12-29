@@ -1319,7 +1319,9 @@ restart**: the report stick's firmware variables need free space that the laptop
 
 **Order.** The root task starts the `nvme` driver in its report mode and nothing else, and waits for it to end (a driver
 that does not end is ended; one that cannot be stops everything). Only then is a USB controller claimed. The driver is
-given the device control and no USB capability, and `xhci` nothing of the drive; the look and the save are 10.7's, with
+given the device control, as on the report stick, and no capability of its own for one device: the control covers
+every PCI function, so that it claims the NVMe one alone is its code. It has ended before a controller is claimed.
+`xhci` is given nothing of the drive; the look and the save are 10.7's, with
 every rule of its marked stick. The driver in the image is the read-only one: `scripts/laptop-stick.py --nvme-save`
 refuses an image without it, with the writing or zeroing driver, with a gate's window, or without the writer of 10.7.
 The kernel does not build with a shell, a test hook, another report or a writing NVMe driver.
@@ -1327,18 +1329,25 @@ The kernel does not build with a shell, a test hook, another report or a writing
 **How the lines reach the root task.** A program cannot read the kernel's lines, and in this kernel alone it can read
 some: the kernel puts each line of the driver (`nvr: `), and each line about PCI functions and the IOMMU that the report
 stick keeps, into a ring of its own (`klog`), and lists it as the boot information's `log`, as a kernel with the shell
-lists its whole log. No change of the ABI, and the ring holds nothing else. The root task makes the text
+lists its whole log. No change of the ABI, and the ring holds those lines and nothing else, but for a mark
+(`nvr-lost`) that the kernel puts there when it dropped a byte or cut one of them. The root task makes the text
 (`nacre_report::nvme_report`), then deletes its capability to the ring, the driver's image and the marker.
 
 **The file** is `NVMEREP.TXT`, then `NVMEREP1.TXT` and so on: `usbfat` makes 8.3 names only, so not the report stick's
 `NVMEREPORT-<rev>.TXT`; the revision is in the first line. It has the lines that `laptop-stick.py` and the before and
-after comparison read. **A report that is not whole has no `report: end`** (lines written over or lost, no last line of
-the driver's, a drive not read to the end, more than the file holds): it says `INCOMPLETE` and why, and
+after comparison read, and a run number (`run: `, the nanoseconds since the start) that tells two runs of one build
+apart. **A report that is not whole has no `report: end`** (lines written over or lost, a byte dropped or a line cut,
+no last line of the driver's, a drive not read to the end, more than the file holds): it says `INCOMPLETE` and why, and
 `laptop-stick.py` refuses it. A drive that was not handed out is a whole report with no `status: complete`: saved, as it
 says why, and refused as a window all the same.
 
 **The end.** The line that begins `nvmesave: SAVED`, `NOT SAVED` or `NOT CONFIRMED SAVED`, with the file name or the
-reason in words, then stands under every page of the report, which repeat every 12 s until the power button.
+reason in words, is the last line. The report's pages then repeat every 12 s until the power button, each on a cleared
+screen with that line at its top. **`SAVED` stands alone only for a report a writing stick can be made from.**
+Otherwise the line goes on with `BUT` and what is wrong: the controller was not reset, a partition table's CRC is not
+right, a hash line is missing, there is not exactly one Nacre partition, the drive was not read, or the report is not
+whole. `laptop-stick.py` on the Mac has the last word: it checks more (the partition's bounds, overlaps, the pool).
+If the driver cannot be ended, no controller is claimed, nothing is saved, and the pages repeat all the same.
 
 Boot lines (daily): `x86-usb-save-nvme-saved`, `-unmarked`, `-two`, `-protected`, `-full`, `-taken`, `-pull`,
 `-no-iommu`, `-laptop` (the marked boot stick on the second controller), `-shared`. Each has a drive laid out as the

@@ -5,7 +5,7 @@
 //! the IOMMU, which are the ones the report stick keeps. The root task makes
 //! the file's text of them; the kernel writes nothing.
 
-use core::sync::atomic::{AtomicBool, Ordering::{Acquire, Release}};
+use core::sync::atomic::{AtomicBool, Ordering::{AcqRel, Acquire, Release}};
 
 use crate::raw_cell::RawCell;
 
@@ -13,6 +13,9 @@ use crate::raw_cell::RawCell;
 const LINE_MOST: usize = 240;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// A byte was dropped, or a line cut, and the ring has not been told.
+static LOST: AtomicBool = AtomicBool::new(false);
+/// The line so far, and its length; one more than `LINE_MOST` once it was cut.
 static LINE: RawCell<([u8; LINE_MOST], usize)> = RawCell::new(([0; LINE_MOST], 0));
 
 fn contains(line: &[u8], word: &[u8]) -> bool {
@@ -20,10 +23,13 @@ fn contains(line: &[u8], word: &[u8]) -> bool {
 }
 
 /// Every byte the console writes, from any core. A byte that arrives while
-/// another core is in here is dropped, as in the report stick's kernel: it can
-/// cost a line and never blocks a core that is printing a fault.
+/// another core is in here is dropped, as in the report stick's kernel: it
+/// never blocks a core that is printing a fault. A dropped byte, or a kept
+/// line that was cut, puts `nvr-lost` in the ring, and the report says it is
+/// not whole.
 pub fn tee(byte: u8) {
     if BUSY.swap(true, Acquire) {
+        LOST.store(true, Release);
         return;
     }
     // SAFETY: `BUSY` is held.
@@ -31,8 +37,15 @@ pub fn tee(byte: u8) {
     match byte {
         b'\r' => {}
         b'\n' => {
-            let whole = &line[..*used];
+            let whole = &line[..(*used).min(LINE_MOST)];
+            let cut = *used > LINE_MOST;
             if whole.starts_with(b"nvr: ") || contains(whole, b"pci ") || contains(whole, b"iommu") {
+                if cut {
+                    LOST.store(true, Release);
+                }
+                if LOST.swap(false, AcqRel) {
+                    crate::klog::keep_line(b"nvr-lost");
+                }
                 crate::klog::keep_line(whole);
             }
             *used = 0;
@@ -41,7 +54,7 @@ pub fn tee(byte: u8) {
             line[*used] = byte;
             *used += 1;
         }
-        _ => {}
+        _ => *used = LINE_MOST + 1,
     }
     BUSY.store(false, Release);
 }

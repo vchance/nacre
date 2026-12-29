@@ -1,14 +1,32 @@
 //! The NVMe report that the kernel `nvme-save` makes (`docs/design-usb.md`
 //! 10.8).
 
-use nacre_report::{nvme_report, Lines, Look};
+use nacre_report::{nvme_report, Lines, Look, Wrong};
 
-const WHOLE: &str = "pci 0000:01:00.0: handed out, confined\n\
+/// A report one can write the drive from; `{H}` stands for a digest.
+const LINES: &str = "pci 0000:01:00.0: handed out, confined\n\
     nvr: driver build: read-only (no Write command exists in this build)\n\
     iommu: unit 0 on\n\
-    nvr: sha256 of LBA 0 to 33 (34 blocks, 17408 bytes): 00\n\
+    nvr: gpt: header at LBA 1, backup at LBA 99, revision 0x00010000, header size 92, header CRC ok\n\
+    nvr: gpt: entries CRC ok\n\
+    nvr: gpt: partition 1 type c12a7328-f81f-11d2-ba4b-00a0c93ec93b (EFI system partition), id 1\n\
+    nvr: gpt: partition 2 type e3c9e316-0b5c-4db8-817d-f92df00215ae (Microsoft reserved), id 2\n\
+    nvr: gpt: partition 3 type 48b6bc8e-8ee2-4916-8b74-dcfd944aabca (Nacre pool), id 3\n\
+    nvr: gpt: partition 4 type de94bba4-06d1-4d40-a16a-bfd50179d6ac (Windows recovery), id 4\n\
+    nvr: sha256 of LBA 0 to 33 (34 blocks, 17408 bytes): {H}\n\
+    nvr: sha256 of backup GPT, LBA 1 to 2 (2 blocks, 1 bytes): {H}\n\
+    nvr: sha256 of EFI system partition (partition 1), LBA 1 to 2 (2 blocks, 1 bytes): {H}\n\
+    nvr: sha256 of reserved partition (partition 2), LBA 1 to 2 (2 blocks, 1 bytes): {H}\n\
+    nvr: sha256 of blocks before the Nacre partition (partition 3), LBA 1 to 2 (2 blocks, 1 bytes): {H}\n\
+    nvr: sha256 of blocks after the Nacre partition (partition 3), LBA 1 to 2 (2 blocks, 1 bytes): {H}\n\
+    nvr: not read, larger than 8 GiB: recovery partition (partition 4), LBA 1 to 2 (2 blocks, 1 bytes)\n\
+    nvr: controller reset: done: CC.EN cleared and CSTS.RDY dropped\n\
     nvr: status: complete\n\
     nvr: end\n";
+
+fn whole() -> String {
+    LINES.replace("{H}", &"0".repeat(64))
+}
 
 fn compose(log: &str, lost: bool, missing: Option<usize>, room: usize) -> (String, Look) {
     let bytes = log.as_bytes();
@@ -20,7 +38,7 @@ fn compose(log: &str, lost: bool, missing: Option<usize>, room: usize) -> (Strin
 
 #[test]
 fn the_kernels_lines_stand_before_the_drives_and_the_report_ends() {
-    let (text, look) = compose(WHOLE, false, None, 8192);
+    let (text, look) = compose(&whole(), false, None, 8192);
     assert_eq!(look, Look::Complete);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "nacre NVMe read-only report, revision abc1234");
@@ -36,16 +54,17 @@ fn the_kernels_lines_stand_before_the_drives_and_the_report_ends() {
 
 #[test]
 fn a_report_that_is_not_whole_never_ends_as_one() {
-    let stopped = WHOLE.replace("status: complete", "status: STOPPED: the drive failed a read");
-    let no_end = WHOLE.replace("nvr: end\n", "");
+    let stopped = whole().replace("status: complete", "status: STOPPED: the drive failed a read");
+    let no_end = whole().replace("nvr: end\n", "");
     for (what, (text, look)) in [
-        ("lines lost", compose(WHOLE, true, None, 8192)),
-        ("a byte missing", compose(WHOLE, false, Some(150), 8192)),
+        ("lines lost", compose(&whole(), true, None, 8192)),
+        ("a byte missing", compose(&whole(), false, Some(150), 8192)),
         ("stopped", compose(&stopped, false, None, 8192)),
         ("no last line", compose(&no_end, false, None, 8192)),
-        ("cut in a line", compose(&WHOLE[..WHOLE.len() - 2], false, None, 8192)),
+        ("cut in a line", compose(&whole()[..whole().len() - 2], false, None, 8192)),
         ("nothing", compose("", false, None, 8192)),
-        ("no room", compose(WHOLE, false, None, 700)),
+        ("a byte dropped", compose(&format!("nvr-lost\n{}", whole()), false, None, 8192)),
+        ("no room", compose(&whole(), false, None, 700)),
     ] {
         assert!(matches!(look, Look::Incomplete(_)), "{what}: {look:?}");
         assert!(!text.contains("report: end"), "{what}: {text}");
@@ -59,4 +78,37 @@ fn a_drive_that_was_not_touched_is_said_whole_and_without_a_status_of_complete()
     let (text, look) = compose(log, false, None, 8192);
     assert_eq!(look, Look::NotRead);
     assert!(text.ends_with("report: end\n") && !text.contains("status: complete"));
+}
+
+#[test]
+fn a_whole_report_one_cannot_write_the_drive_from_says_what_is_wrong() {
+    let without = |start: &str| {
+        whole().lines().filter(|l| !l.starts_with(start)).map(|l| format!("{l}\n")).collect::<String>()
+    };
+    for (log, wrong) in [
+        (whole().replace("controller reset: done: CC.EN cleared and CSTS.RDY dropped", "controller reset: FAILED"), Wrong::RESET),
+        (whole().replace("header CRC ok", "header CRC WRONG or not checkable"), Wrong::TABLE),
+        (whole().replace("entries CRC ok", "entries CRC WRONG"), Wrong::TABLE),
+        (without("nvr: sha256 of LBA 0"), Wrong::HASH),
+        (without("nvr: sha256 of backup"), Wrong::HASH),
+        (without("nvr: sha256 of EFI"), Wrong::HASH),
+        (without("nvr: sha256 of reserved"), Wrong::HASH),
+        (without("nvr: sha256 of blocks before"), Wrong::HASH),
+        (without("nvr: sha256 of blocks after"), Wrong::HASH),
+        (without("nvr: not read"), Wrong::HASH),
+        (whole().replace("(2 blocks, 1 bytes): 0", "(2 blocks, 1 bytes): "), Wrong::HASH),
+        (without("nvr: gpt: partition 3"), Wrong::PARTITION),
+    ] {
+        let (text, look) = compose(&log, false, None, 8192);
+        assert_eq!(look, Look::Unusable(Wrong(wrong)), "{log}");
+        assert!(text.ends_with("report: end\n"));
+        assert_eq!(Wrong(wrong).say().count(), 1);
+    }
+}
+
+#[test]
+fn the_kernels_mark_of_a_dropped_byte_is_not_copied() {
+    let (text, look) = compose(&format!("nvr-lost\n{}", whole()), false, None, 8192);
+    assert!(matches!(look, Look::Incomplete(_)));
+    assert!(!text.contains("nvr-lost"));
 }

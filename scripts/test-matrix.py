@@ -3961,6 +3961,11 @@ def nvme_save_report(text, drive):
             problems.append(f"the report names the window {window['first']}, {window['count']}")
         if missing := stick.unhashed(text):
             problems.append(f"no hash of {missing}")
+        # And as the other of a before and after pair: the same file, but for
+        # the run number.
+        status, said = stick.compare(text, re.sub(r"run: [0-9a-f]{16}", "run: " + "0" * 16, text))
+        if status:
+            problems.append(f"laptop-stick.py --compare: {said}")
     except stick.Refused as why:
         problems.append(f"laptop-stick.py refuses the report: {why}")
     ranges = re.findall(r"^sha256 of (?:(.*?), )?LBA (\d+) to (\d+) \((\d+) blocks, \d+ bytes\): ([0-9a-f]{64})\r?$",
@@ -4241,6 +4246,8 @@ def run_usb_save(machine, name, log, timeout):
                 problems += nvme_save_report(report.decode("latin1"), drive)
                 if f"({len(report)} bytes)" not in line:
                     problems.append(f"the file has {len(report)} bytes: {line}")
+                if " BUT " in line:
+                    problems.append(f"a good report is not said to be one: {line}")
                 machine["bench_note"] = f"EMULATION (QEMU, TCG): a report of {len(report)} bytes"
                 continue
             kept = report.decode("latin1").splitlines()

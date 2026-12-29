@@ -183,7 +183,9 @@ the backup GPT alone. Reading is counted: every read asks the budget, which the
 plan raised by exactly what it names, and the report says `blocks read: N of at
 most N`. Each range has a `sha256 of ...` line, so that two reports of the
 drive, before and after anything that may write to it, can be compared line by
-line (`docs/laptop-write-setup.md`, section 7). Last, the **depth probe**
+line (`docs/laptop-write-setup.md`, section 7; `laptop-stick.py --compare`).
+The line `run:`, the nanoseconds since the start, tells two runs of one build
+apart. Last, the **depth probe**
 (`docs/design-s4-queue-depth.md`, section 11) reads the first 128 MiB of the
 Nacre partition many times over, with 1 to 16 reads in flight, to time them:
 about 2 GiB of reads, counted in the same budget. Nothing else on the drive
