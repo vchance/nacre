@@ -1,8 +1,8 @@
 //! Parsing and the built-ins.
 
 use console::shell::{
-    Command, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
-    print_bytes, print_listed, unmade, Short,
+    Command, Destination, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
+    print_bytes, print_listed, split_path, unmade, Short,
 };
 use core::fmt::Write;
 
@@ -270,8 +270,8 @@ fn network_commands() {
 
 #[test]
 fn a_name_with_blanks_goes_in_quotes() {
-    let copy = |from, to| Ok(Command::Copy(from, to));
-    assert_eq!(parse(b"copy a.txt /d/b/"), copy("a.txt", "d/b"));
+    let copy = |from, path| Ok(Command::Copy(from, Destination { path, into: false }));
+    assert_eq!(parse(b"copy a.txt /d/b/"), Ok(Command::Copy("a.txt", Destination { path: "d/b", into: true })));
     assert_eq!(parse(b"copy \"MY NOTES.TXT\" notes"), copy("MY NOTES.TXT", "notes"));
     assert_eq!(parse(b"copy  \"my dir/a b\"\t\"c d\" "), copy("my dir/a b", "c d"));
     assert_eq!(parse(b"stick \"MY DIR/\""), Ok(Command::Stick("MY DIR")));
@@ -290,8 +290,14 @@ fn a_name_with_blanks_goes_in_quotes() {
     assert_eq!(parse(b"copy \"a\" b\""), copy("\"a\"", "b\""));
     assert_eq!(parse(b"show \"a b\"c"), Err(ParseError::Extra));
     assert_eq!(parse(b"show \"a b"), Err(ParseError::Extra));
-    // `write` and the URL of `fetch` end at their first blank, as they did.
-    assert_eq!(parse(b"write \"a b\" c"), Ok(Command::File(FileCommand::Write("\"a", "b\" c"))));
+    let write = |path, text| Ok(Command::File(FileCommand::Write(path, text)));
+    assert_eq!(parse(b"write \"a b\" c  d"), write("a b", "c  d"));
+    assert_eq!(parse(b"write \"my dir/a\"  c"), write("my dir/a", " c"));
+    assert_eq!(parse(b"write \"a\" c"), write("\"a\"", "c"));
+    assert_eq!(parse(b"write \"a b"), write("\"a", "b"));
+    assert_eq!(parse(b"write \"a b\""), Err(ParseError::Missing));
+    assert_eq!(parse(b"write \"a b\" "), Err(ParseError::Missing));
+    // The URL of `fetch` ends at its first blank.
     assert_eq!(parse(b"fetch \"a b\""), Ok(Command::Net(NetCommand::Fetch("\"a", "b\""))));
 }
 
@@ -457,4 +463,63 @@ fn the_log_is_paged_and_can_be_left() {
     system.out.clear();
     shell.input(b"\n", &mut system).unwrap();
     assert_eq!(system.out, PROMPT);
+}
+
+#[test]
+fn folder_and_rename() {
+    let file = |line: &str| match parse(line.as_bytes()) {
+        Ok(Command::File(command)) => Ok(format!("{command:?}")),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error),
+    };
+    let folder = |path| Ok(format!("{:?}", FileCommand::Folder(path)));
+    let rename = |from, path, into| Ok(format!("{:?}", FileCommand::Rename(from, Destination { path, into })));
+    assert_eq!(file("folder a"), folder("a"));
+    assert_eq!(file("folder //a/b//"), folder("a/b"));
+    assert_eq!(file("folder \"my things/old\""), folder("my things/old"));
+    // Dots and empty parts are the service's to refuse, and get there as typed.
+    for path in [".", "..", "a/..", "a//b", "caf\u{e9}/\u{65e5}"] {
+        assert_eq!(file(&format!("folder {path}")), folder(path));
+    }
+    for line in ["folder", "folder /", "folder //", "rename", "rename a", "rename / b", "rename \"a b\""] {
+        assert_eq!(file(line), Err(ParseError::Missing), "{line}");
+    }
+    for line in ["folder a b", "rename a b c", "folder \"a b\"/", "rename x \"a b\"/"] {
+        assert_eq!(file(line), Err(ParseError::Extra), "{line}");
+    }
+    assert_eq!(file("rename /a/b c"), rename("a/b", "c", false));
+    assert_eq!(file("rename a/ /d//"), rename("a", "d", true));
+    assert_eq!(file("rename a /"), rename("a", "", true));
+    assert_eq!(file("rename a //"), rename("a", "", true));
+    assert_eq!(file("rename \"a b\" \"c d/\""), rename("a b", "c d", true));
+    assert_eq!(file("rename a d//e"), rename("a", "d//e", false));
+    assert_eq!(file("rename a .."), rename("a", "..", false));
+    assert_eq!(parse(b"folders a"), Err(ParseError::Unknown));
+    assert_eq!(parse(b"renamed a b"), Err(ParseError::Unknown));
+
+    // The longest names a line holds.
+    let long = "n".repeat(console::shell::LINE - "folder ".len());
+    assert_eq!(file(&format!("folder {long}")), folder(&long));
+    assert_eq!(file(&format!("folder {long}n")), Err(ParseError::TooLong));
+    let long = "\u{e9}".repeat((console::shell::LINE - "rename a /".len()) / 2);
+    assert_eq!(file(&format!("rename a {long}/")), rename("a", &long, true));
+
+    let place = |path, into, from| Destination { path, into }.place(from);
+    assert_eq!(place("d/e", false, "a/b"), ("d", "e"));
+    assert_eq!(place("e", false, "a/b"), ("", "e"));
+    assert_eq!(place("d/e", true, "a/b"), ("d/e", "b"));
+    assert_eq!(place("", true, "a/b"), ("", "b"));
+    assert_eq!(place("d", true, "b"), ("d", "b"));
+    assert_eq!(split_path("a/b/c"), ("a/b", "c"));
+    assert_eq!(split_path("c"), ("", "c"));
+    assert_eq!(split_path("a//c"), ("a/", "c"));
+}
+
+#[test]
+fn help_names_the_commands_on_folders() {
+    let mut with = WithFiles::default();
+    Shell::new().input(b"help\n", &mut with).unwrap();
+    for line in ["folder <path>", "rename <old> <new>", "\"quotes\""] {
+        assert!(with.0.text().contains(line), "{line}");
+    }
 }

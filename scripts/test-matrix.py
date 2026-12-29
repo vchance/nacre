@@ -9818,7 +9818,10 @@ def run_full_nvme(machine, name, log, timeout):
                 b.answered("files", "keep.bin", "small", "big")
                 b.answered("show keep.bin", "keep me")
                 b.answered("write keep.bin changed", "takes no writes")
+                b.answered("folder late", "takes no writes")
+                b.answered("rename keep.bin late", "takes no writes")
                 b.answered("copy SMALL.TXT other", "takes no writes")
+                b.answered("copy SMALL.TXT /", "takes no writes")
                 b.answered("show keep.bin", "keep me")
                 full_nvme_works(b)
 
@@ -9958,7 +9961,10 @@ def run_full_off(machine, name, log, timeout):
         b.answered("show keep.bin", OFF_FILES)
         b.answered("write late.txt too late", OFF_FILES)
         b.answered("remove keep.bin", OFF_FILES)
+        b.answered("folder late", OFF_FILES)
+        b.answered("rename keep.bin late.txt", OFF_FILES)
         b.answered("copy SMALL.TXT late.txt", OFF_FILES)
+        b.answered("copy SMALL.TXT /", OFF_FILES)
         b.answered("fetch http://10.0.2.2:9/x late.txt", OFF_FILES)
         shell_said(b, OFF_FILES)
         full_nvme_works(b)
@@ -10943,6 +10949,159 @@ def full_nvme_machines():
         for case, note in laptop.items()]
 
 
+def host_tree(disk):
+    """The pool's files and folders as `nacre-fs` reads them on the host: each
+    path, with a file's bytes, and None for a folder."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    found, folders = {}, [""]
+    while folders:
+        folder = folders.pop()
+        listed = subprocess.run([NACRE_FS, "ls", image, folder], capture_output=True, text=True, check=True)
+        for line in listed.stdout.splitlines():
+            kind, _, name = line.split(maxsplit=2)
+            path = f"{folder}/{name}" if folder else name
+            if kind == "d":
+                found[path] = None
+                folders.append(path)
+            else:
+                found[path] = subprocess.run([NACRE_FS, "cat", image, path], capture_output=True, check=True).stdout
+    os.remove(image)
+    return found
+
+
+def full_folders_machine():
+    return dict(full_nvme_machine("x86-full-shell-folders", "full", "folders",
+                                  "folders and renaming at the shell, on a virtio disk: made, copied and fetched into, "
+                                  "each refusal, and the same tree after a restart"), runner=run_full_folders)
+
+
+def run_full_folders(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk: `folder`, `rename`, and `write`,
+    `copy`, `fetch` and `show` with paths into folders."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    texts, problems = [], []
+    small, notes = COPY_SMALL, COPY_NOTES
+    fetched = pattern_bytes(3000, 5)
+    web = Web({"/one": b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(fetched) + fetched})
+    wanted = {
+        "docs": None, "docs/a": b"one\n", "docs/SMALL.TXT": small, "docs/got": fetched,
+        "my things": None, "my things/MY NOTES.TXT": notes, "my things/b c": b"two  words\n",
+        "my things/renamed file": b"moves\n", "archive": None, "SMALL.TXT": small,
+    }
+
+    def refusals(b):
+        for line, answer in (
+                ("folder docs", "there is one of that name"),
+                ("folder plain", "there is one of that name"),
+                ("folder nope/x", "no such file or folder"),
+                ("folder plain/x", "a part of the path is not a folder"),
+                ("folder docs//b", "not a name for a folder"),
+                ("folder docs/..", "not a name for a folder"),
+                ("folder .", "not a name for a folder"),
+                ("folder .incoming-x", "names that begin with .incoming- are for files on their way"),
+                ("folder /", "argument missing"),
+                ("files plain", "that is not a folder"),
+                ("write docs x", "that is a folder"),
+                ("show docs", "that is a folder"),
+                ("copy SMALL.TXT docs", "that is a folder"),
+                ("copy SMALL.TXT nofolder/", "no such file or folder"),
+                ("copy SMALL.TXT plain/", "a part of the path is not a folder"),
+                ("rename plain docs/a", "there is one of that name"),
+                ("rename plain docs", "there is one of that name"),
+                ("rename docs plain", "there is one of that name"),
+                ("rename docs/a docs/a", "there is one of that name"),
+                ("rename plain plain", "there is one of that name"),
+                ("rename docs/a /docs/", "there is one of that name"),
+                ("rename docs docs/inside", "a folder cannot be moved into itself"),
+                ("rename docs docs/", "a folder cannot be moved into itself"),
+                ("rename docs docs/old/", "a folder cannot be moved into itself"),
+                ("rename nothing x", "no such file or folder"),
+                ("rename plain nope/", "no such file or folder"),
+                ("rename plain plain/x", "a part of the path is not a folder"),
+                ("rename plain ..", "not a name for a file"),
+                ("rename plain docs//b", "not a name for a file"),
+                ("rename plain .incoming-x", "names that begin with .incoming- are for files on their way"),
+                ("rename plain docs/.incoming-a", "names that begin with .incoming- are for files on their way")):
+            b.answered(line, answer)
+
+    def first(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.answered("help", "folder <path>", "rename <old> <new>", "copy <on stick> <folder>/")
+        b.answered("folder docs", "made the folder docs")
+        b.answered("folder docs/old/", "made the folder docs/old")
+        b.answered('folder "my things"', "made the folder my things")
+        b.answered("write docs/a one", "wrote 4 bytes to docs/a")
+        b.answered('write "my things/b c" two  words', "wrote 11 bytes to my things/b c")
+        b.answered("write plain moves", "wrote 6 bytes to plain")
+        b.answered("copy SMALL.TXT /", f"copied {len(small)} bytes to SMALL.TXT")
+        b.answered('copy "MY NOTES.TXT" "my things/"', f"copied {len(notes)} bytes to my things/MY NOTES.TXT")
+        # A file of that name in the folder is replaced, whole.
+        b.answered("write docs/SMALL.TXT before", "wrote 7 bytes")
+        b.answered("copy SMALL.TXT docs/", f"copied {len(small)} bytes to docs/SMALL.TXT")
+        b.answered(f"fetch http://10.0.2.2:{web.port}/one docs/old/got", f"fetched {len(fetched)} bytes")
+        refusals(b)
+        # What was refused changed nothing.
+        b.answered("show plain", "moves")
+        b.answered("show docs/a", "one")
+        b.ended(b.start("rename plain moved"))
+        b.answered("show moved", "moves")
+        b.ended(b.start("rename moved docs/"))
+        b.answered("show docs/moved", "moves")
+        b.ended(b.start('rename docs/moved "my things/renamed file"'))
+        b.answered('show "my things/renamed file"', "moves")
+        # A folder, with what is in it: into another, and out under a new name.
+        b.ended(b.start('rename docs/old "my things/"'))
+        b.answered('files "my things/old"', "got")
+        b.ended(b.start('rename "my things/old/got" /docs/got'))
+        b.ended(b.start('rename "my things/old" archive'))
+        b.answered("folder spare", "made the folder spare")
+        b.ended(b.start("remove spare"))
+        b.answered("files", "docs/", "my things/", "archive/", "SMALL.TXT")
+
+    def second(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.answered("files", "docs/", "my things/", "archive/", "SMALL.TXT")
+        b.answered("files docs", "  a  4 bytes", f"  SMALL.TXT  {len(small)} bytes", f"  got  {len(fetched)} bytes")
+        b.answered('files "my things"', "MY NOTES.TXT", "b c", "renamed file")
+        b.answered("files archive", "nothing there")
+        b.answered("show docs/a", "one")
+        b.answered('show "my things/b c"', "two  words")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        for step, script in (("made", first), ("after a restart", second)):
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script)
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in pool_differs_tree(host_tree(disk), wanted) + host_check(disk)]
+            if problems:
+                break
+    finally:
+        web.close()
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def pool_differs_tree(found, wanted):
+    """As `pool_differs`, where a folder is None."""
+    return [f"{path}: " + ("not there" if path not in found else "should not be there" if path not in wanted
+                           else "is not what was wanted")
+            for path in sorted(found.keys() | wanted.keys())
+            if path not in found or path not in wanted or found[path] != wanted[path]]
+
+
 def full_machines():
     """The lines of `full` (docs/design-one-kernel.md stages 3 to 5)."""
     return [
@@ -11003,6 +11162,7 @@ def full_machines():
         *full_stick_boot_machines(),
         *full_nvme_machines(),
         *full_off_machines(),
+        full_folders_machine(),
     ]
 
 

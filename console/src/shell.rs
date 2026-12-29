@@ -30,6 +30,9 @@ const FILE_HELP: &str = "files [folder]       the files of a folder
 show <file>          what is in a file
 write <file> <text>  make a file of one line, or replace it
 remove <file>        remove a file, or an empty folder
+folder <path>        make a folder
+rename <old> <new>   rename or move; a new ending in / is a folder to move into
+                     a name with blanks goes in \"quotes\"; docs/a is a in docs
 ";
 
 /// And where there is USB.
@@ -37,7 +40,8 @@ const STICK_HELP: &str = "stick [folder]       the files of a USB stick
 ";
 
 /// And where there are both.
-const COPY_HELP: &str = "copy <on stick> <file>  copy a file of the stick; a name with blanks goes in \"quotes\"
+const COPY_HELP: &str = "copy <on stick> <file>    copy a file of the stick
+copy <on stick> <folder>/  the same, into a folder, keeping its name
 ";
 
 /// And where there is a clock to read and set (where `https` is possible: its certificates' dates are the clock's).
@@ -77,8 +81,36 @@ pub enum Command<'a> {
     /// The folder of the stick: no `/` at its start or end; the empty one is
     /// the root.
     Stick(&'a str),
-    /// The path of a file of the stick, and the path of the file it becomes.
-    Copy(&'a str, &'a str),
+    /// The path of a file of the stick, and where it goes.
+    Copy(&'a str, Destination<'a>),
+}
+
+/// Where `copy` and `rename` put something. Typed with a `/` at its end, it
+/// is the folder that it goes into under the name it had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Destination<'a> {
+    /// No `/` at its start or end; the empty one is the top folder, which
+    /// only `into` names.
+    pub path: &'a str,
+    pub into: bool,
+}
+
+impl<'a> Destination<'a> {
+    fn typed(word: &'a str) -> Result<Self, ParseError> {
+        let into = word.ends_with('/');
+        let path = if into { word.trim_matches('/') } else { file(word)? };
+        Ok(Destination { path, into })
+    }
+
+    /// The folder and the name under which what was at `from` goes there.
+    pub fn place(self, from: &'a str) -> (&'a str, &'a str) {
+        if self.into { (self.path, split_path(from).1) } else { split_path(self.path) }
+    }
+}
+
+/// The folder a path is in (empty: the top one), and its last name.
+pub fn split_path(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
 }
 
 /// The commands on the network (`docs/design-shell-net.md`).
@@ -108,6 +140,10 @@ pub enum FileCommand<'a> {
     /// The path, and the line that becomes all the file holds.
     Write(&'a str, &'a str),
     Remove(&'a str),
+    /// The folder to make.
+    Folder(&'a str),
+    /// What is to be renamed, and what it is to be.
+    Rename(&'a str, Destination<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,8 +214,7 @@ impl<'a> Words<'a> {
 }
 
 /// Parses one line, without its `\n`. Words are separated by spaces or tabs;
-/// a name with blanks goes in quotes ([`Words::name`]), but not the path of
-/// `write`, which ends at its first blank.
+/// a name with blanks goes in quotes ([`Words::name`]).
 pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
     if line.len() > LINE {
         return Err(ParseError::TooLong);
@@ -194,8 +229,8 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
     };
     if command == "write" {
         // The text is the rest of the line as it was typed, after one blank.
-        let rest = words.0.trim_start_matches(BLANK);
-        let (path, text) = rest.split_once(BLANK).ok_or(ParseError::Missing)?;
+        let path = words.name().ok_or(ParseError::Missing)?;
+        let text = words.0.strip_prefix(BLANK).ok_or(ParseError::Missing)?;
         if text.is_empty() {
             return Err(ParseError::Missing);
         }
@@ -217,7 +252,12 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "show" => Command::File(FileCommand::Show(named(&mut words)?)),
         "remove" => Command::File(FileCommand::Remove(named(&mut words)?)),
         "stick" => Command::Stick(words.name().unwrap_or("").trim_matches('/')),
-        "copy" => Command::Copy(named(&mut words)?, named(&mut words)?),
+        "folder" => Command::File(FileCommand::Folder(named(&mut words)?)),
+        "rename" => Command::File(FileCommand::Rename(
+            named(&mut words)?,
+            Destination::typed(words.name().ok_or(ParseError::Missing)?)?,
+        )),
+        "copy" => Command::Copy(named(&mut words)?, Destination::typed(words.name().ok_or(ParseError::Missing)?)?),
         "date" => match words.next() {
             None => Command::Date(DateCommand::Show),
             Some("set") => {
@@ -501,8 +541,8 @@ pub trait System: Write {
     fn stick(&mut self, _folder: &str) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
     }
-    /// Copies the file `from` of the stick to the file `to`.
-    fn copy(&mut self, _from: &str, _to: &str) -> Result<(), Failure> {
+    /// Copies the file `from` of the stick to `to`.
+    fn copy(&mut self, _from: &str, _to: Destination<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
     }
     /// Whether there is a clock to read and set with `date`.
