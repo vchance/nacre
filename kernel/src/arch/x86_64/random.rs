@@ -20,7 +20,7 @@
 //!   used here, and zero is refused, as the bulletin advises.
 //!
 //! - On some Intel CPUs another core can sample the values these instructions
-//!   returned (SRBDS, `docs/speculation.md` section 5), unless microcode stops
+//!   returned (SRBDS, `docs/speculation.md` 4.4), unless microcode stops
 //!   it. The microcode that does shows as `SRBDS_CTRL` in CPUID, with a switch
 //!   to turn the remedy off, which is turned back before each use. On an
 //!   affected CPU without it the values are mixed in and credited nothing, so

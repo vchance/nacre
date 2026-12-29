@@ -118,8 +118,8 @@ microcode and (in a VM) the hypervisor are trusted.
   branch or table lookup. The review read the compiled code of the crate for
   both targets and found none either; that was the crate built alone, not the
   linked kernel, and no check in CI repeats it.
-  Other cores sampling `RDRAND` values on CPUs with SRBDS is not handled
-  (`docs/speculation.md` section 4.1). A program that can read the cycle
+  Values that other cores can sample on CPUs with SRBDS get no credit
+  (`docs/speculation.md` section 4.4). A program that can read the cycle
   counter learns when another program called, not what it got.
 - **Secrecy of what a program does with its bytes**, and anything against an
   attacker inside the kernel.
@@ -617,7 +617,8 @@ is why the fresher reading is preferred. The shell kernels' root task checks tha
 the tree it is given has no seed property.
 
 On real hardware (none was tried): Intel CPUs since Broadwell and AMD's since
-Zen have `RDSEED`, so a PC of the last ten years is seeded. A Raspberry Pi 4
+Zen have `RDSEED`, so a PC of the last ten years is seeded, unless its CPU
+is affected by SRBDS, its microcode is old and its firmware gives no seed. A Raspberry Pi 4
 has a hardware generator the kernel does not drive; it is seeded only if its
 firmware puts a seed in the tree it passes, which recent firmware is said to
 do **(unverified)**, and otherwise waits for a driver.

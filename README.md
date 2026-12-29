@@ -56,8 +56,9 @@ Built, and tested in QEMU; what has also run on real hardware is listed below.
 - **A network service:** IPv4, DHCP, DNS, TCP and HTTP; and HTTPS (TLS 1.3 only) in
   a program of its own, built on rustls and about 70 outside packages kept in
   `third_party/` (`docs/design-tls.md`, `docs/third-party.md`).
-- **Random addresses** for a program's code, stack and heap
-  (`docs/design-aslr.md`); mapping windows are still at fixed ones.
+- **Random addresses** for a program's code, stack, heap and mapping windows
+  (`docs/design-aslr.md`). Only the windows of the first program, the root task,
+  are random.
 - **Signed boot with UEFI Secure Boot** (`docs/design-signed-boot.md`), tested
   with throw-away keys. No real signing key exists and no release is signed.
 
@@ -78,7 +79,7 @@ Planned: the batched call queue, deadline-scheduled CPU reservations, protection
 against speculation attacks, the remaining fixed limits, and WASI components.
 
 Known gaps you should not rely on: no speculation-attack mitigations beyond a
-Meltdown check, no address randomisation for the kernel, no IOMMU support on AMD or
+Meltdown check and one for the CPU's random numbers, no address randomisation for the kernel, no IOMMU support on AMD or
 AArch64 (so no confined DMA devices there), no measured boot.
 `docs/review-2026-12-15.md` is an independent design review of an earlier state,
 with the owner's decisions; `docs/` holds a design note for each part.
@@ -272,6 +273,8 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            heap, entropy, time and the network client (package
                            `nacre-rt`; `user` re-exports it, and the `tls`
                            program is built on it alone)
+    tlswire/, klog/        the messages between the shell and the `tls` program, and
+                           the kernel's log as programs read it
     sha256/                SHA-256, for the address-space draw and the disk report
     tls/                   the TLS client: `nacre-tls`, its cryptography provider and
                            the program (docs/design-tls.md); a workspace of its

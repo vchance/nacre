@@ -148,15 +148,15 @@ MTE remains a debugging aid.
 
 The kernel has a random number generator and an entropy capability since ABI
 2.2 (docs/entropy-and-time.md). That note is the design; this is what of this
-note it touches. **None of the users is built.**
+note it touches.
 
 | Use | State |
 |---|---|
-| Address-space randomisation of programs | Built for image, stack and heap (`docs/design-aslr.md`, "As built"); mapping windows are still fixed. It hinders an attacker who must guess addresses; it is no speculation barrier |
+| Address-space randomisation of programs | Built for image, stack, heap and the base of the mapping windows (`docs/design-aslr.md`, "As built"); the distances between one program's windows are fixed, and the root task is not randomised. It hinders an attacker who must guess addresses; it is no speculation barrier |
 | Randomisation of the kernel's own addresses | Not built. Less to gain with no kernel map of RAM |
 | Pointer-authentication keys (Arm) | Not built: the kernel does not enable pointer authentication (section 4.3). The five keys of each domain would come from the generator, and must not be made while it is unseeded |
 | Stack canaries, hash seeds | Not built; programs can draw their own |
-| **SRBDS** (section 4.1) | **Built** (2026-12-29; `kernel/src/arch/x86_64/random.rs`, the list in `core/src/entropy.rs`). On an Intel CPU that Linux 6.12 marks `SRBDS` or `MMIO_SBDS`, without `SRBDS_CTRL`, what `RDSEED` and `RDRAND` give is mixed in and credited nothing: the machine is seeded only if the firmware gave a seed, else it says `NOT SEEDED`, and HTTPS does not start. With `SRBDS_CTRL`, each core clears `RNGDS_MITG_DIS` before it uses them. Stricter than Linux in one point: a CPU whose transactional memory is off is not spared. Under a hypervisor the bit is believed and the register left alone. **Most of the CPUs of 2020's list never get this far**: those without `RDCL_NO` are refused at boot (Meltdown), which leaves late steppings of models 0x8e and 0x9e and the CPUs of 2022's list (Ice Lake and Comet Lake laptops, Lakefield, Elkhart and Jasper Lake). The firmware's own seed may come from `RDRAND` too; it is drawn before any program runs, and is trusted as before. No machine here shows the refusal: QEMU's emulation cannot be an Intel CPU with `RDCL_NO` |
+| **SRBDS** (section 4.1) | **Built** (2026-12-29; `kernel/src/arch/x86_64/random.rs`, the list in `core/src/entropy.rs`). On an Intel CPU that Linux 6.12 marks `SRBDS` or `MMIO_SBDS`, without `SRBDS_CTRL`, what `RDSEED` and `RDRAND` give is mixed in and credited nothing: the machine is seeded only if the firmware gave a seed, else it says `NOT SEEDED`, and the **network service does not start** (it needs a seeded generator), so there is no `ping`, `lookup` or `fetch` of any kind. With `SRBDS_CTRL`, each core clears `RNGDS_MITG_DIS` before it uses them. Stricter than Linux in one point: a CPU whose transactional memory is off is not spared. Looser in another: under a hypervisor that shows the bit, the bit is believed, the register left alone and full credit given, where Linux says "unknown". The flags are core 0's: the other cores are taken to have the same microcode. **Most of the CPUs of 2020's list never get this far**: those without `RDCL_NO` are refused at boot (Meltdown), which leaves late steppings of models 0x8e and 0x9e and the CPUs of 2022's list (Ice Lake laptops, Comet Lake, Lakefield, Elkhart and Jasper Lake). The firmware's own seed may come from `RDRAND` too; it is drawn before any program runs, and is trusted as before. No machine here shows the refusal: QEMU's emulation cannot be an Intel CPU with `RDCL_NO` |
 | The CPU's own random instructions, run by a program | Not restricted, and cannot be |
 
 ## 5. SMT
