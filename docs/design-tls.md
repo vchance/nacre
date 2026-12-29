@@ -1,6 +1,7 @@
 # TLS for `fetch`
 
-Status: **approved**, 2026-12-28, not built yet. The owner decided that an established outside library may be used
+Status: **approved**, 2026-12-28; **built, stages T0 to T3** (2026-12-29; T4 is not part of the plan). Tried with public
+sites from QEMU, not on real hardware. The owner decided that an established outside library may be used
 for TLS, as the first third-party code in Nacre's programs, with exact versions fixed, and then approved this plan with
 the recommended answers of section 14, stages T0 to T3. The exception is for TLS only: the network stack and everything
 else stay our own. A trial build backs section 3 and is described in section 12.
@@ -8,8 +9,8 @@ else stay our own. A trial build backs section 3 and is described in section 12.
 ## To decide
 
 **What it gives.** `fetch https://host/path file` works, and a download is known to come from the host in the
-address, not from whoever sat on the way. Today `docs/design-shell-net.md` says plainly that `fetch` saves "what
-somebody on the way chose to send".
+address, not from whoever sat on the way. Over plain `http://`, `fetch` still saves
+what somebody on the way chose to send (`docs/design-shell-net.md`).
 
 **What it does not give.** No privacy for the name of the host (DNS is plain, and the name goes in the clear in the
 ClientHello). No revocation checking (section 8). No protection from a CA that Mozilla still trusts. No sure time:
