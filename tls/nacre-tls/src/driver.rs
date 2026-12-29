@@ -74,6 +74,7 @@ pub fn get(
         used: 0,
         sent: false,
         established: false,
+        first_checked: false,
         content: 0,
         rustls_failed: core::cell::Cell::new(false),
     };
@@ -121,6 +122,8 @@ struct Drive<'a> {
     used: usize,
     sent: bool,
     established: bool,
+    /// The first record of the server has been looked at ([`first_record_ok`]).
+    first_checked: bool,
     content: u64,
     /// rustls said no (and queued the alert for it): then the goodbye is that one alert and nothing more.
     rustls_failed: core::cell::Cell<bool>,
@@ -154,6 +157,9 @@ impl Drive<'_> {
                 return Err(Refusal::Timeout(Phase::Handshake));
             }
 
+            if !self.first_checked {
+                self.first_checked = first_record_ok(buf.incoming.get(..buf.filled).unwrap_or_default())?;
+            }
             let UnbufferedStatus { discard, state } = conn.process_tls_records(buf.incoming.get_mut(..buf.filled).unwrap_or_default());
             let step = match state {
                 Ok(state) => self.step(state, io, sink),
@@ -375,4 +381,33 @@ fn grow(outgoing: &mut Vec<u8>, need: usize) -> Result<(), Refusal> {
         outgoing.resize(need, 0);
     }
     Ok(())
+}
+
+/// The most bytes of a `ServerHello` (or a `HelloRetryRequest`, which is one) that is taken in the clear: the message with its four bytes of header.
+/// A sound one is 90 to 130 bytes (the random, the session identifier we sent back, one key share of 32 to 65 bytes, the version); a retry
+/// request carries a cookie that is a few hundred bytes at most. The limit is 2 KiB. See `docs/design-tls.md`, "T3 as built".
+pub const SERVER_HELLO_MOST: usize = 2048;
+
+/// What may come in the clear before the first key (docs/design-tls.md, the review of T3, S1): the first record of the server, if it is a
+/// handshake record (type 22), starts with a `ServerHello` (type 2) of at most [`SERVER_HELLO_MOST`] bytes. Every later handshake message of
+/// TLS 1.3 is in an encrypted record, so a message of another type here is a hostile server (or a TLS 1.2 one, which is refused anyway), and
+/// rustls would allocate for each entry of a message of 65 535 bytes before anything is checked: 1.2 MiB for a `Certificate` of empty entries,
+/// which anyone on the path can send. The message is not required to be whole in the record (TLS allows it to be cut), and a record that is not
+/// a handshake record (an alert, say) is for rustls. `Ok(true)` when the record has been judged (the first nine bytes are in), `Ok(false)` when
+/// more bytes are needed first.
+fn first_record_ok(bytes: &[u8]) -> Result<bool, Refusal> {
+    let Some(&[kind, _, _, hi, lo, hello, a, b, c]) = bytes.first_chunk::<9>() else {
+        return Ok(false);
+    };
+    // Over the size of a record (16 384 and the room of an encrypted one): `Size::Record` is for rustls to say.
+    if kind != 22 || usize::from(hi) << 8 | usize::from(lo) > 16_384 + 256 {
+        return Ok(true);
+    }
+    if hello != 2 {
+        return Err(Refusal::Protocol("a handshake message in the clear that is not a ServerHello".into()));
+    }
+    if (usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c)) + 4 > SERVER_HELLO_MOST {
+        return Err(Refusal::TooLarge(Size::Message));
+    }
+    Ok(true)
 }

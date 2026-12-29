@@ -417,7 +417,7 @@ impl<T: Io> Io for Jumpy<T> {
 fn a_peer_that_always_has_more_cannot_keep_the_handshake_past_its_limit() {
     // Handshake bytes that never end a message and never stop coming, with a clock that moves a second at each look.
     let config = raw_config();
-    let mut data = vec![0x16, 3, 3, 0, 4, 2, 0, 0xff, 0xff];
+    let mut data = vec![0x16, 3, 3, 0, 4, 2, 0, 0x04, 0x00]; // a ServerHello of 1 KiB that never comes whole
     for _ in 0..3000 {
         data.extend_from_slice(&[0x16, 3, 3, 0, 1, 0]);
     }

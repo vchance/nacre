@@ -114,6 +114,7 @@ impl Refusal {
             E::PeerSentOversizedRecord | E::InvalidMessage(rustls::InvalidMessage::MessageTooLarge) => Refusal::TooLarge(Size::Record),
             E::InvalidMessage(rustls::InvalidMessage::HandshakePayloadTooLarge) => Refusal::TooLarge(Size::Message),
             E::General(what) if what == nacre_tls_provider::aead::chain::TOO_MANY => Refusal::TooLarge(Size::Chain),
+            E::General(what) if what == nacre_tls_provider::aead::chain::TOO_BIG => Refusal::TooLarge(Size::Message),
             other => Refusal::Protocol(other.to_string()),
         }
     }

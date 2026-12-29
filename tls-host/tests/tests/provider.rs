@@ -238,9 +238,9 @@ fn a_chain_of_the_most_is_followed_by_messages_that_are_not_counted_again() {
     for _ in 0..5 {
         assert!(chain.feed(&certificate_message(0, &entries)).is_ok());
     }
-    // Other kinds of message, large and small, are only skipped.
-    let mut other = vec![15, 0, 0xff, 0xff];
-    other.extend(vec![0u8; 0xffff]);
+    // Other kinds of message, large and small, are only skipped (not parsed): one at the limit of its kind.
+    let mut other = vec![15, 0, 0x08, 0x00];
+    other.extend(vec![0u8; 0x800]);
     assert!(chain.feed(&other).is_ok());
     assert!(chain.feed(&[0, 0, 0, 0, 0, 0, 0, 0]).is_ok());
     assert!(chain.feed(&certificate_message(0, &entries)).is_ok());
@@ -262,4 +262,74 @@ fn the_chain_filter_does_not_panic_on_noise() {
             let _ = chain.feed(&bytes);
         }
     }
+}
+
+/// The message that is `kind` with `len` bytes of body (a header and zeros).
+fn message_of(kind: u8, len: usize) -> Vec<u8> {
+    let mut out = vec![kind, (len >> 16) as u8, (len >> 8) as u8, len as u8];
+    out.extend(vec![0u8; len]);
+    out
+}
+
+#[test]
+fn every_kind_of_message_but_a_certificate_is_limited_in_size_by_its_kind_however_the_records_cut_it() {
+    use nacre_tls_provider::aead::chain::{Chain, body_most};
+    // (type, the most that is taken): CertificateRequest, EncryptedExtensions, CertificateVerify, Finished, NewSessionTicket, KeyUpdate, others.
+    for kind in [13u8, 8, 15, 20, 4, 24, 1, 2, 5, 22] {
+        let most = body_most(kind);
+        for (len, ok) in [(0, true), (most / 2, true), (most, true), (most + 1, false), (0xffff, false)] {
+            let mut chain = Chain::new();
+            let stream = message_of(kind, len);
+            let mut rng = Rng(u64::from(kind) * 31 + len as u64);
+            let (mut at, mut verdict) = (0, Ok(()));
+            while at < stream.len() && verdict.is_ok() {
+                let end = (at + (rng.next() % 5000) as usize + 1).min(stream.len());
+                verdict = chain.feed(&stream[at..end]);
+                at = end;
+            }
+            assert_eq!(verdict.is_ok(), ok, "type {kind}, {len} bytes (most {most})");
+        }
+    }
+    // A normal CertificateRequest: a context of none, an extension of signature schemes and one of 40 authorities of 100 bytes, 4.3 KiB.
+    let mut chain = Chain::new();
+    assert!(chain.feed(&message_of(13, 4_300)).is_ok());
+    // The limits are those of a sound server's messages (docs/design-tls.md).
+    assert!(body_most(13) >= 8 * 1024 && body_most(15) >= 1100 && body_most(20) >= 48 && body_most(8) >= 1024);
+}
+
+#[test]
+fn one_certificate_entry_of_very_many_extensions_is_refused() {
+    use nacre_tls_provider::aead::chain::{Chain, EXTENSIONS_BYTES_MOST, EXTENSIONS_MOST};
+    // An entry whose extensions are `n` of one byte of body each (5 bytes each): about 13 000 inside 64 KiB, an allocation each in rustls.
+    let entry = |n: usize, body: usize| -> Vec<u8> {
+        let mut ext = Vec::new();
+        for _ in 0..n {
+            ext.extend([0, 0xfe, (body >> 8) as u8, body as u8]);
+            ext.extend(vec![1u8; body]);
+        }
+        let mut list = vec![0, 0, 1, 0x30, (ext.len() >> 8) as u8, ext.len() as u8];
+        list.extend(ext);
+        let mut out = vec![11];
+        let len = list.len() + 4;
+        out.extend([(len >> 16) as u8, (len >> 8) as u8, len as u8, 0, (list.len() >> 16) as u8, (list.len() >> 8) as u8, list.len() as u8]);
+        out.extend(list);
+        out
+    };
+    for (n, body, ok) in [(0, 0, true), (1, 3000, true), (EXTENSIONS_MOST, 10, true), (EXTENSIONS_MOST + 1, 1, false), (13_000, 1, false), (3, 0, true)] {
+        let mut chain = Chain::new();
+        let message = entry(n, body);
+        let mut verdict = Ok(());
+        for piece in message.chunks(7) {
+            verdict = verdict.and_then(|()| chain.feed(piece));
+        }
+        assert_eq!(verdict.is_ok(), ok, "{n} extensions of {body} bytes");
+    }
+    // The bytes of extensions of one entry are limited too: 1 more than the limit, in one extension (the length is read, nothing is kept).
+    let mut chain = Chain::new();
+    let mut message = entry(1, 0);
+    // Rewrite the length of the extensions of the only entry to one over the limit.
+    let at = 4 + 1 + 3 + 3 + 1;
+    message[at] = ((EXTENSIONS_BYTES_MOST + 1) >> 8) as u8;
+    message[at + 1] = (EXTENSIONS_BYTES_MOST + 1) as u8;
+    assert!(chain.feed(&message).is_err());
 }

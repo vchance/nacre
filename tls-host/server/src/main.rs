@@ -16,6 +16,9 @@
 //! (X25519, secp256r1) leave the server only that one: a client that does not offer it fails, and one that offers it
 //! and is not first in line for it gets a HelloRetryRequest (the client's first share is X25519).
 //!
+//! `--request-names N [--name-len L]` asks the client for a certificate (it need not send one) and lists N names of L bytes (default 1) as
+//! the authorities it accepts: a `CertificateRequest` as large as N makes it, encrypted. `--request-names 5 --name-len 100` is a normal one.
+//!
 //! `--report FILE`: when the one connection is over, the server writes what it saw of the client's end into FILE:
 //! `clean` (the client sent a close_notify and then closed), or `error: ...` (an alert, or the end with no
 //! close_notify, or what rustls said). The tests read it to see that the client says goodbye.
@@ -38,6 +41,8 @@
 //!   hang       does not even read the ClientHello (accepts, then sleeps)
 //!   hang-after the handshake done, then says nothing for as long as the client waits
 //!   hello-close reads the ClientHello and closes the TCP connection
+//!   clear-certificate  reads the ClientHello and answers, in the clear and as the first handshake message, a `Certificate` of 65 008 bytes of empty entries
+//!   clear-request      the same with a `CertificateRequest` of about 63 000 bytes of one-byte authority names
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -81,8 +86,15 @@ fn main() {
         provider.kx_groups.retain(|k| format!("{:?}", k.name()) == g);
         assert!(!provider.kx_groups.is_empty(), "no such group {g}");
     }
-    let builder =
-        rustls::ServerConfig::builder_with_provider(Arc::new(provider)).with_protocol_versions(versions).unwrap().with_no_client_auth();
+    let wants = rustls::ServerConfig::builder_with_provider(Arc::new(provider)).with_protocol_versions(versions).unwrap();
+    let builder = match arg(&args, "--request-names") {
+        Some(n) => {
+            let len: usize = arg(&args, "--name-len").map(|s| s.parse().unwrap()).unwrap_or(1);
+            let names = (0..n.parse::<usize>().unwrap()).map(|i| rustls::DistinguishedName::from(vec![(i % 251) as u8; len])).collect();
+            wants.with_client_cert_verifier(Arc::new(Asks { names }))
+        }
+        None => wants.with_no_client_auth(),
+    };
     let mut config = if args.iter().any(|a| a == "--flip-sig" || a == "--unchecked") {
         let signing = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)))
             .expect("a key ring can sign with");
@@ -144,6 +156,30 @@ fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &st
     tcp.set_nodelay(true)?;
     if mode == "hang" {
         std::thread::sleep(Duration::from_secs(30));
+        return Ok(());
+    }
+    if mode == "clear-certificate" || mode == "clear-request" {
+        let mut hello = [0u8; 4096];
+        let _ = tcp.read(&mut hello);
+        let records = if mode == "clear-certificate" {
+            // A context of none, a list of 13 000 entries of no certificate and no extensions (5 bytes each).
+            let mut body = vec![0u8, 0, (65_000 >> 8) as u8, 65_000u32 as u8];
+            body[1] = (65_000 >> 16) as u8;
+            body.extend(std::iter::repeat_n(0u8, 65_000));
+            clear_records(11, &body)
+        } else {
+            // A context of none; an extension `certificate_authorities` (47) of a list of 21 000 names of one byte (3 bytes each).
+            let list = 21_000 * 3;
+            let mut body = vec![0u8];
+            let ext_len = 2 + 2 + list;
+            body.extend([(ext_len >> 8) as u8, ext_len as u8, 0, 47, ((list + 2) >> 8) as u8, (list + 2) as u8, (list >> 8) as u8, list as u8]);
+            for _ in 0..21_000 {
+                body.extend([0, 1, 7]);
+            }
+            clear_records(13, &body)
+        };
+        let _ = tcp.write_all(&records);
+        std::thread::sleep(Duration::from_secs(5));
         return Ok(());
     }
     if mode == "hello-close" {
@@ -336,6 +372,50 @@ impl Out<'_> {
         }
         Ok(())
     }
+}
+
+/// A verifier that asks for a certificate, does not insist on one, and names `names` authorities.
+#[derive(Debug)]
+struct Asks {
+    names: Vec<rustls::DistinguishedName>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for Asks {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &self.names
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+    fn verify_client_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        Err(rustls::Error::General("this server takes no client certificate".into()))
+    }
+    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("no".into()))
+    }
+    fn verify_tls13_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("no".into()))
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
+    }
+}
+
+/// Handshake records in the clear: `message` (type, body) in records of 16 000 bytes of plaintext.
+fn clear_records(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut message = vec![kind, (body.len() >> 16) as u8, (body.len() >> 8) as u8, body.len() as u8];
+    message.extend_from_slice(body);
+    let mut out = Vec::new();
+    for piece in message.chunks(16_000) {
+        out.extend([22, 3, 3, (piece.len() >> 8) as u8, piece.len() as u8]);
+        out.extend_from_slice(piece);
+    }
+    out
 }
 
 /// A signing key whose signatures have one bit changed.

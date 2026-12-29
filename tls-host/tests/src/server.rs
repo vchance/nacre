@@ -40,11 +40,13 @@ pub struct Setup<'a> {
     pub group: Option<&'a str>,
     pub unchecked: bool,
     pub report: bool,
+    /// `--request-names`: how many names of how many bytes the server's `CertificateRequest` has.
+    pub request: Option<(usize, usize)>,
 }
 
 impl<'a> Setup<'a> {
     pub fn new(chain: &'a [Vec<u8>], key_pkcs8: &'a [u8]) -> Setup<'a> {
-        Setup { chain, key_pkcs8, mode: "normal", body: 1000, tls12: false, flip_sig: false, accept: 1, suite: None, group: None, unchecked: false, report: false }
+        Setup { chain, key_pkcs8, mode: "normal", body: 1000, tls12: false, flip_sig: false, accept: 1, suite: None, group: None, unchecked: false, report: false, request: None }
     }
     pub fn mode(mut self, m: &'a str) -> Self {
         self.mode = m;
@@ -72,6 +74,10 @@ impl<'a> Setup<'a> {
     /// Have the server write what it saw of the client's end of the connection (`Server::report`).
     pub fn report(mut self) -> Self {
         self.report = true;
+        self
+    }
+    pub fn request_names(mut self, names: usize, len: usize) -> Self {
+        self.request = Some((names, len));
         self
     }
     pub fn tls12(mut self) -> Self {
@@ -110,6 +116,9 @@ impl<'a> Setup<'a> {
         }
         if self.unchecked {
             cmd.arg("--unchecked");
+        }
+        if let Some((names, len)) = self.request {
+            cmd.args(["--request-names", &names.to_string(), "--name-len", &len.to_string()]);
         }
         if self.report {
             cmd.arg("--report").arg(dir.join("report"));

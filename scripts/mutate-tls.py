@@ -93,6 +93,20 @@ MUTANTS = [
     ("rsa-upper-check-lost", PROV + "verify/rsa.rs", "if !(MIN_BITS..=MAX_BITS).contains(&bits) {", "if bits < MIN_BITS {"),
     ("rsa-size-check-lost", PROV + "verify/rsa.rs", "if !(MIN_BITS..=MAX_BITS).contains(&bits) {", "if false && !(MIN_BITS..=MAX_BITS).contains(&bits) {"),
     ("x25519-zero-secret-accepted", PROV + "kx.rs", "if secret.as_bytes().iter().all(|b| *b == 0) {", "if false && secret.as_bytes().iter().all(|b| *b == 0) {"),
+    # The limits on what rustls is given before it checks anything (the review of T3, S1): the decrypter's filter and the first record.
+    ("first-record-type-unchecked", TLS + "driver.rs", "if hello != 2 {", "if false {"),
+    ("server-hello-size-unlimited", TLS + "driver.rs", ") + 4 > SERVER_HELLO_MOST {", ") + 4 > usize::MAX {"),
+    ("certificate-count-unlimited", PROV + "aead/chain.rs", "if self.certificates > MOST {", "if false {"),
+    ("certificate-extensions-count-unlimited", PROV + "aead/chain.rs", "if self.ext_count > EXTENSIONS_MOST {", "if false {"),
+    ("certificate-extensions-bytes-unlimited", PROV + "aead/chain.rs", "if n > EXTENSIONS_BYTES_MOST {", "if false {"),
+    ("request-size-unlimited", PROV + "aead/chain.rs", "13 => REQUEST_MOST,", "13 => CERTIFICATE_MOST,"),
+    ("encrypted-extensions-size-unlimited", PROV + "aead/chain.rs", "8 => ENCRYPTED_MOST,", "8 => CERTIFICATE_MOST,"),
+    ("verify-size-unlimited", PROV + "aead/chain.rs", "15 => VERIFY_MOST,", "15 => CERTIFICATE_MOST,"),
+    ("finished-size-unlimited", PROV + "aead/chain.rs", "20 => FINISHED_MOST,", "20 => CERTIFICATE_MOST,"),
+    ("ticket-size-unlimited", PROV + "aead/chain.rs", "4 => TICKET_MOST,", "4 => CERTIFICATE_MOST,"),
+    ("key-update-size-unlimited", PROV + "aead/chain.rs", "24 => KEY_UPDATE_MOST,", "24 => CERTIFICATE_MOST,"),
+    ("other-size-unlimited", PROV + "aead/chain.rs", "_ => OTHER_MOST,", "_ => CERTIFICATE_MOST,"),
+    ("too-big-not-mapped", TLS + "refusal.rs", "E::General(what) if what == nacre_tls_provider::aead::chain::TOO_BIG => Refusal::TooLarge(Size::Message),", ""),
 ]
 
 
