@@ -1346,7 +1346,7 @@ reason in words, is the last line. The report's pages then repeat every 12 s unt
 screen with that line at its top. **`SAVED` stands alone only for a report a writing stick can be made from.**
 Otherwise the line goes on with `BUT` and what is wrong: the controller was not reset, a partition table's CRC is not
 right, a hash line is missing, there is not exactly one Nacre partition, the drive was not read, or the report is not
-whole. `laptop-stick.py` on the Mac has the last word: it checks more (the partition's bounds, overlaps, the pool).
+whole. `laptop-stick.py` on the Mac has the last word: it checks more (the partition's bounds, overlaps, the pool, that the serial number and the namespace could be read).
 If the driver cannot be ended, no controller is claimed, nothing is saved, and the pages repeat all the same.
 
 Boot lines (daily): `x86-usb-save-nvme-saved`, `-unmarked`, `-two`, `-protected`, `-full`, `-taken`, `-pull`,
