@@ -118,8 +118,8 @@ microcode and (in a VM) the hypervisor are trusted.
   branch or table lookup. The review read the compiled code of the crate for
   both targets and found none either; that was the crate built alone, not the
   linked kernel, and no check in CI repeats it.
-  Other cores sampling `RDRAND` values on CPUs with SRBDS is not handled
-  (`docs/speculation.md` section 4.1). A program that can read the cycle
+  Values that other cores can sample on CPUs with SRBDS get no credit
+  (`docs/speculation.md` section 4.4). A program that can read the cycle
   counter learns when another program called, not what it got.
 - **Secrecy of what a program does with its bytes**, and anything against an
   attacker inside the kernel.
@@ -207,6 +207,9 @@ Rules for the CPU instructions, and why:
   cause on purpose. After that the source gives what it got and the reseed
   goes on without the rest; a failure is counted. So a program draining
   `RDSEED` can delay fresh entropy and cannot stall the kernel.
+- **No credit where other cores can look on** (SRBDS, `docs/speculation.md`
+  4.4). On an affected Intel CPU whose microcode does not stop it, both
+  instructions are mixed in and credited nothing; the log says so.
 - **`RDRAND` and `RNDR` at half credit.** They are the output of a generator
   the CPU reseeds when it likes; `RDSEED` and `RNDRRS` are closer to the
   noise.
@@ -494,9 +497,6 @@ changes the counter layout, which is left for the metrics pages.
 - **Drivers that feed the pool**: virtio-rng (DMA, waits for the IOMMU), TPM,
   board generators (the Pi's `bcm2711-rng200`). `ENTROPY_ADD` is their door.
 - **A VM generation ID** (ACPI `VMGENID`), so snapshots and clones repeat.
-- **The SRBDS check** of `docs/speculation.md`: on affected Intel CPUs without
-  the microcode, do not seed from `RDRAND`/`RDSEED` alone. It needs the
-  affected-model list.
 - **Per-core probing** of the CPU instructions, and mixed core types.
 - **UEFI on AArch64**: `EFI_RNG_PROTOCOL` and `GetTime` there.
 - **Saving a seed across boots.** There is no storage.
@@ -617,7 +617,8 @@ is why the fresher reading is preferred. The shell kernels' root task checks tha
 the tree it is given has no seed property.
 
 On real hardware (none was tried): Intel CPUs since Broadwell and AMD's since
-Zen have `RDSEED`, so a PC of the last ten years is seeded. A Raspberry Pi 4
+Zen have `RDSEED`, so a PC of the last ten years is seeded, unless its CPU
+is affected by SRBDS, its microcode is old and its firmware gives no seed. A Raspberry Pi 4
 has a hardware generator the kernel does not drive; it is seeded only if its
 firmware puts a seed in the tree it passes, which recent firmware is said to
 do **(unverified)**, and otherwise waits for a driver.

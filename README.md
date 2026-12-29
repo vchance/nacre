@@ -53,7 +53,12 @@ Built, and tested in QEMU; what has also run on real hardware is listed below.
   and USB drivers are restarted when they fail.
 - **Pearl, a file system** with checksums and atomic commits, and the file
   service on top of it (`docs/filesystem.md`).
-- **A network service:** IPv4, DHCP, DNS, TCP and plain HTTP. There is no TLS.
+- **A network service:** IPv4, DHCP, DNS, TCP and HTTP; and HTTPS (TLS 1.3 only) in
+  a program of its own, built on rustls and about 70 outside packages kept in
+  `third_party/` (`docs/design-tls.md`, `docs/third-party.md`).
+- **Random addresses** for a program's code, stack, heap and mapping windows
+  (`docs/design-aslr.md`). Only the windows of the first program, the root task,
+  are random.
 - **Signed boot with UEFI Secure Boot** (`docs/design-signed-boot.md`), tested
   with throw-away keys. No real signing key exists and no release is signed.
 
@@ -74,7 +79,7 @@ Planned: the batched call queue, deadline-scheduled CPU reservations, protection
 against speculation attacks, the remaining fixed limits, and WASI components.
 
 Known gaps you should not rely on: no speculation-attack mitigations beyond a
-Meltdown check, no address-space randomisation, no IOMMU support on AMD or
+Meltdown check and one for the CPU's random numbers, no address randomisation for the kernel, no IOMMU support on AMD or
 AArch64 (so no confined DMA devices there), no measured boot.
 `docs/review-2026-12-15.md` is an independent design review of an earlier state,
 with the owner's decisions; `docs/` holds a design note for each part.
@@ -111,7 +116,8 @@ under the shell (`docs/design-shell-files.md`): `files`, `show <file>`, `write
 (`show "my notes"`; not for `write`). The disk file is made on the first run and
 kept. `NET=1 DISK=target/shell-disk.img cargo x86-full` adds a network
 (`docs/design-shell-net.md`): `network`, `lookup <name>`, `ping <host>` and
-`fetch <url> <file>`, over plain HTTP.
+`fetch <url> <file>`, over HTTP or HTTPS. HTTPS needs the right date: `date` shows
+it and `date set` corrects it.
 
 To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page; every core's kernel and exception stacks have one, and `--features ap-stack-test` overflows core 1's.
@@ -151,7 +157,8 @@ its port as `usb-net=3` in the same file. The card is then not used.
 
 Limits:
 
-- It has run only in QEMU. Real hubs, keyboards, network cards and USB network
+- On real hardware it has run only on one laptop: shell, kernel log, stick and
+  reading the NVMe drive. Real hubs, USB keyboards, network cards and USB network
   adapters are untested; NCM adapters have been tried in host tests only.
 - Files need a virtio disk or, where there is none, an NVMe drive that already
   holds a Nacre pool. `full` can only read an NVMe drive: its driver has no Write
@@ -266,7 +273,14 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            heap, entropy, time and the network client (package
                            `nacre-rt`; `user` re-exports it, and the `tls`
                            program is built on it alone)
+    tlswire/, klog/        the messages between the shell and the `tls` program, and
+                           the kernel's log as programs read it
     sha256/                SHA-256, for the address-space draw and the disk report
+    tls/                   the TLS client: `nacre-tls`, its cryptography provider and
+                           the program (docs/design-tls.md); a workspace of its
+                           own with a pinned compiler. `tls-host/` has its tests
+                           and test server
+    third_party/           the outside packages it is built from (docs/third-party.md)
     console/               the console protocol, line discipline, UART drivers
                            and the shell's core; builds on the host
     fdt/                   the device tree parser the kernel and the root task

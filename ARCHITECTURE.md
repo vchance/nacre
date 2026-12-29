@@ -72,7 +72,7 @@ Built (docs/entropy-and-time.md): a random number generator seeded from RDSEED/R
 
 Planned and not built: 2 MiB and 1 GiB mappings (4 KiB only today); pointer authentication and BTI in the kernel, for which the Rust option is still unstable (docs/review-2026-12-15.md source 2); MTE as a debugging aid only.
 
-Hardware side channels are the subject of docs/speculation.md. What is built is one rule from it:
+Hardware side channels are the subject of docs/speculation.md. What is built is one rule for the machine, the Meltdown check here, and one for the random number generator (SRBDS, section 4.4 there):
 
 - **Meltdown: refuse the CPU.** The kernel has no page-table isolation and will not carry a second page-table scheme. At boot, on every core, it accepts a CPU that reports it is unaffected (CSV3 on Arm; RDCL_NO, or AMD or Hygon, on x86-64) or is on a short list of known-unaffected cores, and panics otherwise.
 
