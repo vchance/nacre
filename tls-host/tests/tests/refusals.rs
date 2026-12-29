@@ -384,3 +384,15 @@ fn the_shipped_configuration_refuses_a_chain_from_the_test_authority() {
     let got = fetch(&config, HOST, server.port, &Limits::DEFAULT);
     assert_eq!(got.result, Err(Refusal::UnknownIssuer));
 }
+
+/// Design 5: the list of authorities is said to be old when the clock is more than a year (365 days) after its date, and only then.
+#[test]
+fn the_list_is_old_after_a_year_and_never_refuses() {
+    let p = nacre_tls::ROOTS_PUBLISHED;
+    let year = 365 * 86_400;
+    assert_eq!(nacre_tls::stale_roots(0), None);
+    assert_eq!(nacre_tls::stale_roots(p), None);
+    assert_eq!(nacre_tls::stale_roots(p + year), None);
+    assert_eq!(nacre_tls::stale_roots(p + year + 1), Some(p));
+    assert_eq!(nacre_tls::stale_roots(u64::MAX), Some(p));
+}

@@ -15,6 +15,8 @@ struct Rig<D: nacre_fs::BlockDevice + Clone> {
     buffer: Vec<u8>,
     now: u64,
     confirmed: bool,
+    /// Some(seconds): the clock is read as the program reads it (`Clock::from_wall`), that many seconds ahead of the rig's time.
+    read_ahead: Option<i64>,
 }
 
 type Answer = (u32, [u64; 4], Vec<u8>);
@@ -23,11 +25,14 @@ impl<D: nacre_fs::BlockDevice + Clone> Rig<D> {
     fn new(device: D) -> Self {
         let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
         let fs = Fs::format(device, options).unwrap();
-        Self { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true }
+        Self { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None }
     }
 
     fn clock(&self) -> Clock {
         let wall = EPOCH + (self.now / SECOND) as i64;
+        if let Some(ahead) = self.read_ahead {
+            return Clock::from_wall(self.now, [7; 16], Some(wall + ahead));
+        }
         Clock {
             monotonic: self.now,
             wall: if self.confirmed { WallClock::Confirmed(wall) } else { WallClock::Unconfirmed },
@@ -669,7 +674,7 @@ fn a_finish_after_a_restart_is_lost() {
     assert_eq!(finish(&mut rig, s), status::LOST);
 
     let fs = Fs::open(device, nacre_fs::OpenOptions::default()).unwrap();
-    let mut rig = Rig { service: Service::new(fs, Config::F3).with_instance(2).unwrap(), buffer: vec![0; BUFFER], now: SECOND, confirmed: true };
+    let mut rig = Rig { service: Service::new(fs, Config::F3).with_instance(2).unwrap(), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
     let s = rig.open(Rights::ALL).unwrap();
     assert_eq!(unnamed(&mut rig, s), status::OK);
     assert_eq!(finish(&mut rig, s), status::LOST);
@@ -689,7 +694,7 @@ fn a_finish_of_a_pool_that_became_read_only_is_lost() {
 
     let device = rig.service.fs().unwrap().device_mut().clone();
     let fs = Fs::open(device, nacre_fs::OpenOptions { read_only: true, ..Default::default() }).unwrap();
-    let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true };
+    let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
     let s = rig.open(Rights::ALL).unwrap();
     assert_eq!(finish(&mut rig, s), status::READ_ONLY);
 }
@@ -867,4 +872,68 @@ fn a_full_private_cache_answers_full_and_keeps_what_it_holds() {
     rig.ok(s, op::UNMAP, [map, 0, 0, 0], &[]);
     rig.ok(s, op::MAP_PAGE, [version, 0, 0, 0], &[]);
     rig.sound();
+}
+
+/// F-17 and the shell's `date set`: a clock that somebody set, years ahead, drops nothing however many passes there are, however long the
+/// commits were written under that date, and putting the date back finds the history as it was. (With a confirmed clock the same passes
+/// do thin it: the control, so that this test can fail.)
+#[test]
+fn a_clock_set_by_hand_years_ahead_drops_nothing() {
+    const YEARS_40: i64 = 40 * 365 * 86400;
+    let history = |ahead: Option<i64>| {
+        let mut rig = rig();
+        // Written under the right date, as the reviewer's history was.
+        rig.read_ahead = Some(0);
+        let s = rig.open(Rights::ALL).unwrap();
+        let file = rig.create(s, ROOT_HANDLE, "ledger", kind::FILE);
+        for n in 0..100u8 {
+            rig.write(s, file, 0, &[n; 40]);
+        }
+        let commits = |rig: &mut Rig<MemDevice>| rig.ok(s, op::COMMITS, [ROOT_HANDLE, 0, 0, 0], &[]).0[0];
+        let before = commits(&mut rig);
+        rig.read_ahead = ahead;
+        // Ten passes (and more) of the service's own retention, a minute apart, with the wrong date, and then with none.
+        for _ in 0..30 {
+            rig.now += 61 * SECOND;
+            let clock = rig.clock();
+            rig.service.tick(&clock);
+            rig.read(s, file, 0, 1).unwrap();
+        }
+        let during = commits(&mut rig);
+        rig.read_ahead = ahead.map(|_| 0);
+        for _ in 0..30 {
+            rig.now += 61 * SECOND;
+            let clock = rig.clock();
+            rig.service.tick(&clock);
+        }
+        (before, during, commits(&mut rig), rig)
+    };
+    // Read as the program reads it: the source SET is no confirmation.
+    let (before, during, after, mut rig) = history(Some(YEARS_40));
+    assert!(before >= 100);
+    assert_eq!((during, after), (before, before), "history was dropped by a clock somebody set");
+    rig.sound();
+    // The control: the same history under a confirmed clock 40 years ahead is thinned, so that this test can fail.
+    let mut rig = rig_with_history(100);
+    rig.confirmed = true;
+    rig.now += YEARS_40 as u64 * SECOND;
+    let s = rig.open(Rights::ALL).unwrap();
+    let before = rig.ok(s, op::COMMITS, [ROOT_HANDLE, 0, 0, 0], &[]).0[0];
+    for _ in 0..30 {
+        rig.now += 61 * SECOND;
+        let clock = rig.clock();
+        rig.service.tick(&clock);
+    }
+    let after = rig.ok(s, op::COMMITS, [ROOT_HANDLE, 0, 0, 0], &[]).0[0];
+    assert!(after < before / 2, "the control must lose history ({before} to {after}) or the test shows nothing");
+}
+
+fn rig_with_history(n: u8) -> Rig<MemDevice> {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "ledger", kind::FILE);
+    for k in 0..n {
+        rig.write(s, file, 0, &[k; 40]);
+    }
+    rig
 }

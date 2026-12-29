@@ -248,10 +248,25 @@ Rules, each of which the engine's tests hold it to:
   the core the wall clock and whether it is confirmed;
   the core drops nothing by age otherwise, nor when the clock is behind the
   newest commit's stamp, and at most the share a pass (10 percent by the
-  service's own clock; what `RETAIN` names). **"Confirmed" in F3 means the
-  clock was set** (`TIME_SET`, source `SET`): the ABI does not carry the
-  boot log's "confirmed as UTC" for a hardware clock, so a clock nobody set
-  counts as unconfirmed. That errs toward keeping. See the questions.
+  service's own clock; what `RETAIN` names). **No clock is confirmed.** F3
+  first took "confirmed" to mean that the clock was set (`TIME_SET`, source
+  `SET`), meaning a time service. Since the shell's `date set`
+  (docs/design-tls.md T3) anybody who types can set it (and the root task sets
+  it at every boot as a test); the disk service is given no clock today, so this is for the day it is; a year typed forty ahead would thin the history
+  (the reviewer's host test: 101 commits to 33 in ten passes, and only the head
+  after thirty), and putting the date back would not bring it back. So the program (`nacre_files::service::Clock::from_wall`) makes every
+  reading unconfirmed, whatever its source, and there is no way to confirm: **age
+  drops nothing in this system today**: `apply_retention` (`fs/src/history.rs`),
+  which the periodic pass and `RETAIN` both call, refuses on an unconfirmed
+  clock whenever the policy has a tier with an age, and the default policy
+  (`Retention::DEFAULT`) has them, so with it `RETAIN` drops nothing either
+  (`clock_refused` is its third answer). A policy with no aged tier asks for
+  no clock and would drop by count; none is set by anything today. There is no
+  separate rule for a full disk in these functions (a full disk answers
+  `NoSpace`; it drops nothing). What stays is the explicit drop of a named
+  commit by someone who holds the right to. The commits are still stamped with
+  the time read, right or wrong. If a trusted time service is built, the way
+  to confirm is its design, not a reading of `SET`. See the questions.
 
 ## 6. Transactions and durability
 
@@ -482,7 +497,7 @@ lose power.
 | F-14 removed with a handle open | Decided (12t) and built: `REMOVED` |
 | F-15 a handle fixed at a dropped commit | Fixed as (b): `DROPPED`, never `CORRUPT`. The review recommended (a), holding the commit |
 | F-16 a writer can destroy history | Part 1 answered by 12q (no protected window) and 12p.3 (never purge). Part 2 fixed: the 20 ms gap. Part 3 (byte cap) built: `docs/design-storage-fairness.md` |
-| F-17 a wrong clock erases history | Answered by 12r, built in the core |
+| F-17 a wrong clock erases history | Answered by 12r, built in the core; and, since `date set`, closed in the program too: no clock is confirmed (section 5), tested by `a_clock_set_by_hand_years_ahead_drops_nothing` and the boot `x86-full-shell-tls-history` |
 | F-18 a sequence number does not name a commit | Fixed in the protocol: generations, `LOST` (wrong generation, or a commit that is neither in the pool nor the unsaved one), the id on a durable commit. The core's `commit` still answers a number |
 | F-19 a transaction's memory | Bounded: section 8. Range deletion as one entry is **not built** |
 | F-20 one error fails the pool | Rule built: section 10. Parts 2 and 3 **not built** |

@@ -239,9 +239,9 @@ pub mod shell {
     /// There are no files although there is a disk, whose driver ran and did
     /// not confirm that it is ready for the power to go.
     pub const DISK_IN_DOUBT: u64 = 1 << 11;
-    /// `fetch https://` is possible: the shell holds the generator and the wall clock, read only, in
-    /// [`TLS_ENTROPY`] and [`TLS_CLOCK`], to hand to the `tls` program for one fetch
-    /// (`docs/design-tls.md` 4). It holds them only in a kernel that has both a network and the image.
+    /// `fetch https://` is possible: the shell holds the generator, read only, in [`TLS_ENTROPY`], and the wall clock, `READ | WRITE`,
+    /// in [`TLS_CLOCK`]. It lends `tls` a `READ` copy of both for one fetch (`docs/design-tls.md` 4). The clock it uses itself, for `date`
+    /// and, typed at its console, `date set` (7); it is lent to nothing. It holds them only in a kernel that has both a network and the image.
     pub const WITH_TLS: u64 = 1 << 12;
     pub const TLS_ENTROPY: u64 = 34;
     pub const TLS_CLOCK: u64 = 35;

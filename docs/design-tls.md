@@ -342,8 +342,7 @@ fails closed. Said here so that nobody believes the date check is stronger than 
 **SNTP: not now.** It is a second protocol, a second parser of hostile input, and a time source that is itself
 unauthenticated (anybody on the way can answer, which is the problem TLS is there to solve). Where it would help: a
 Pi that has no clock at all. The cheaper way is a **`date` command** that shows the clock, its source and how often it
-was set, and a `date set <time>` that sets it (the shell does not hold the right to set it today; the root task
-does, and could give it). T3. If the owner wants SNTP later it is a separate small design with its own trust
+was set, and a `date set <time>` that sets it (the shell did not hold the right to set it in T2; the root task did, and gave it in T3: see "T3 as built"). If the owner wants SNTP later it is a separate small design with its own trust
 statement (several servers, a limit on the step, only before the first `https` of a boot). I do not recommend it
 until the Pi 4 is a target for `full`.
 
@@ -410,7 +409,8 @@ answers each); tickets (ignored); a certificate for the wrong name (refused); an
 | `x86-full-shell-tls-noseed` | the default `qemu64` | `https` is refused with "no good random source"; `http` works |
 | `x86-full-shell-tls-noclock` | `-rtc base=` before `ROOTS_DATE` | `https` refused with `ClockTooEarly` |
 | `x86-full-tls-crash` | a test kernel | `tls` is ended (the seed's mechanism): the shell says so, the file is removed, the next fetch works |
-| `x86-full-shell-tls-hostile` | seeded | A server that stalls; one that sends a 100 MB body; Ctrl-C in the middle of a handshake |
+| `x86-full-shell-tls-hostile` | seeded | A server that is silent after the handshake, one that never answers the ClientHello, one that sends a 100 MB body, Ctrl-C in a handshake and in a body, a chain of four P-384 certificates and a 60 529-byte certificate message (T3, as built) |
+| `x86-full-shell-tls-speed` | seeded | 4 MiB over `http://`, AES-128-GCM and ChaCha20-Poly1305, timed; the record layer's own speed; the stack and heap lines (T3). Takes no part in the gate: it prints numbers, it fails only on a wrong byte |
 
 The daily boots (the long matrix) get the first two and the crash boot. The PR gate runs the host tests and the one
 boot a change touches (`feedback_long_ci_daily_only`).
@@ -597,8 +597,8 @@ image), `scripts/{check-tls,make-vectors,mutate-tls}.py`. Where it differs from 
   the reason; the result is in the T1 report).
 - **Not done:** a test of the timing of the secret-dependent operations (no timing harness was built; CUT.md says which
   are not constant time), and a look at the disassembly of the AES, ChaCha20, X25519, P-256 and RSA code for
-  secret-dependent branches and table reads (build-check scans for vector instructions and nothing else). Both are
-  in T3 if wanted.
+  secret-dependent branches and table reads (build-check scans for vector instructions and nothing else). Both
+  were done in T3, as far as they go (see "T3 as built").
 - The resumption mutant survives because a `no_std` rustls has no session store; the client does not resume and a
   test says so.
 
@@ -658,15 +658,15 @@ and the boots. Where it differs from the text above:
   `CARGO_PROFILE_*`, a `RUSTC_WRAPPER` or a `RUSTFLAGS` cannot change the cryptography (with them the reviewer's AVX2 build kept 11 000 vector
   instructions into later builds). What a configuration file could still say is set over it with variables, which cargo reads before any file:
   `CARGO_ENCODED_RUSTFLAGS` is the flags (the list `TLS_FLAGS`, which the build compares with `tls/.cargo/config.toml`), `RUSTC` is the compiler
-  that rustup names for `tls/` and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` are empty, and `CARGO_PROFILE_RELEASE_PANIC`, `_LTO` and
+  that rustup names for `tls/` and `RUSTC_WRAPPER` is empty (`RUSTC_WORKSPACE_WRAPPER` is not set, even empty: it gives the workspace's crates another `-C metadata` and so another file; only `[build] rustc-workspace-wrapper` can set it, and that is refused), and `CARGO_PROFILE_RELEASE_PANIC`, `_LTO` and
   `_OVERFLOW_CHECKS` are what `tls/Cargo.toml` says of the release profile (compared too). What no variable can set over (`patch`, `source`,
   `paths`, `include`, `env`, `unstable`, the other keys of the release profile, a linker) is kept out by refusing the file: every configuration
   file above `tls/` and in `CARGO_HOME` but `tls/.cargo/config.toml` must hold only `[alias]`, `[term]`, `[net]`, `[http]`, `[cargo-new]`,
-  `[future-incompat-report]`, `[build] jobs`, `runner` and `rustflags` of a target, and the dev, test and bench profiles, in a form read line
+  `[future-incompat-report]`, `[build] jobs`, `target-dir` and `rustc-wrapper` (this build gives its own folder and an empty wrapper), `[registry]`, `[registries]`, `runner` and `rustflags` of a target, and the dev, test and bench profiles, in a form read line
   by line (a bare key, a value of one line); a dotted or quoted key, an inline table or a list over several lines is refused, because it is not
   read with certainty. The folder's `.git` decides nothing, so a tree made by `git archive` builds. `cargo -V` and `rustc -V` are compared with
-  the file's version exactly (`1.97.1 (`, not `1.97.10`). `scripts/third-party.py` has the same list (`KEEP_ENV`) and the same refusal, read with a
-  TOML parser, and trusts by path only the repository's own files (this checkout's root config and, in a worktree, the main checkout's). The kernel
+  the file's version exactly (`1.97.1 (`, not `1.97.10`). The configuration files are read by their real path (a symlinked checkout has the files of the folders cargo finds). `scripts/third-party.py` has the same list (`KEEP_ENV`) and the same refusal, read with a
+  TOML parser, builds the program as plain cargo does and as `kernel/build.rs` does and requires the two files to be the same (`build-check`), and trusts by path only the repository's own files (this checkout's root config and, in a worktree, the main checkout's). The kernel
   build does not scan the program for vector code (it would need a disassembler); `third-party.py build-check` does, in CI.
 - **The crates of ours that `tls` is made with are a list.** `scripts/third-party.py verify` has the seven (`nacre-rt`, `nacre-net`,
   `nacre-tlswire`, `nacre-ring`, `nacre-sha256`, `abi`, `loader`) at their folders and refuses another path, a `[lib]` with more than a name,
@@ -676,8 +676,120 @@ and the boots. Where it differs from the text above:
 - **The test server** has three modes more (`redirect`, `empty`, `nostatus`; the boot `x86-full-shell-tls` serves each); the boots are in `scripts/test-matrix.py`
   (`tls_machine`, `run_tls`): `x86-full-shell-tls`, `-noseed`, `-noclock`, `x86-full-tls-crash` (the test image faults when the request
   is for `/crash.test`, after the first of the answer), and the two known-answer boots.
-- **Not done:** the `tls_wire` fuzz target (the shell's checks are covered by the host tests of `nacre-tlswire` and by the boots); the
-  `-hostile` boot of section 9 (T3).
+- **Done in T3:** the `tls_wire` fuzz target and the `-hostile` boot (below).
+
+### T3 as built (2026-12-28)
+
+- **`date` and `date set`** (`console/src/date.rs` parses, `user/src/bin/shell/date.rs` runs). `date` prints the clock as `YYYY-MM-DD HH:MM:SS UTC`, where
+  it came from (firmware, the CMOS clock, the PL031, or set by hand) and how often the system set it; for a clock that was not set by hand it says that the
+  firmware's clock is often the local time, not UTC (the case on Windows machines). `date set 2027-03-01 12:00:00` (or `2027-03-01T12:00`, seconds and a
+  final `Z` optional, always UTC) sets it.
+  **Who may.** Only the shell, at its own console: the root task gives it its copy of the clock with `READ | WRITE` (it had `READ`), the kernel's own
+  `WRITE` right on the clock being the authority (`TIME_SET`: no ABI change). `tls` still gets a copy with `READ` only, and nothing that the shell lends
+  carries `WRITE`; no program the shell runs, no file, no network answer reaches `date set`. The command exists only in a kernel that has `tls` (the
+  one with the network): there is no clock grant in the others. A departure from the plan: the `shell` kernels with no network
+  (including the AArch64 `shell` kernel) have no `date` at all; the design asked for it for `https` only.
+  **The floor.** Nothing earlier than 2024-01-01 00:00:00 UTC (`abi::time::EARLIEST`, the lowest the kernel takes and the lowest `ROOTS_PUBLISHED` can be: the floor of section 7) is taken: the shell says so in words
+  before it asks, and the kernel refuses it too (`INVALID`). The upper limit is the year 2261 (2^63 nanoseconds). There is no other check: a date in
+  the future is taken, and then certificates that are not yet valid are accepted as valid; `date set` says so ("certificate dates are checked against this
+  time"). A time between 2024-01-01 and `ROOTS_PUBLISHED` is taken by `date set` and then makes `https` refuse with `ClockTooEarly` (the rule of section 7, item 2, is `tls`'s; the boot sets 2025-06-01 to see it): `date set` does not duplicate it, so that a clock can still be set to what it really is.
+- **Review of T3, M1: `date set` and the file history.** The file service read a clock whose source is `SET` as confirmed, which was written for a
+  time service that does not exist; with `date set` one wrong year typed would thin the history by age (the reviewer's host test: a year 40 ahead,
+  101 commits to 33 in ten passes, one after thirty) and the date put back did not restore it. Fixed in the program: `nacre_files::service::Clock::from_wall`
+  makes every reading unconfirmed and there is no way to confirm; with the default policy (aged tiers) `RETAIN` and the periodic pass both refuse on an unconfirmed clock (`apply_retention`, `fs/src/history.rs:405-412`), so nothing is dropped by age or by `RETAIN`; there is no separate rule for a full disk (it answers `NoSpace`, it drops nothing); only the explicit drop of a named commit stays. **What reaches whom (found
+  while testing the fix):** the file service that serves the disk (`ROLE_DISK_SERVICE`, `ROLE_DISK_RANGE`, the supervised starts) is given **no clock** at all (root gives
+  `wiring::CLOCK` only to the RAM service of its own test, `files()` at `root.rs:1400`, READ); there `time::now` fails, the stamps of commits are `None` and the
+  pass is refused as it was. So on a disk today age thins nothing, with or without this fix, and the reviewer's case is real for the engine, for the test
+  service (whose clock the root task sets at every boot, forward an hour and back, so it saw `SET` in every boot) and for **the day a clock is wired to the disk service**, when
+  the old mapping would have turned deletion on. "Nothing is thinned by age" is the state of the disk before and after; it is a change only for the RAM test service.
+  Tests: `a_clock_set_by_hand_years_ahead_drops_nothing` (history written under the right date, then 30 + 30 service passes with a clock 40 years
+  ahead and then back; with the mapping edited to confirmed it fails, shown by running it so; the control, a confirmed clock, loses more than half) and the boot
+  `x86-full-shell-tls-history` (three boots of one disk: 24 files; `date set` 2067 and 150 s, the date put back, 70 s and one more fetch so that a drop would be
+  checkpointed; a restart and 130 s; the commits counted on the host with `nacre-fs info`). **The boot has no teeth against the mapping**: with the mapping edited to confirmed it
+  passes too, for the reason above. It shows end to end that `date set` loses no history on a disk; the host test is the one that guards the mapping.
+  The other readers of the clock, its source and its steps: `tls` (the dates of certificates: meant), `random` (a check at boot that the steps count is 0, which
+  `date set` cannot reach: it runs before the shell), the boot's `entropy_and_time` (sets the clock itself), the boot identifier of a RAM pool (made from the wall time).
+  **Stamps.** A commit carries the wall time as read, right or wrong, where the service has a clock (today: the RAM test service): commits written during a wrong date have a wrong stamp for good, and the
+  newest stamp is what a *confirmed* clock must not be behind before age may drop anything (`clock_refused`). With no confirmation that
+  rule is dormant; the day a time service confirms a clock, a commit stamped 2067 would hold age-thinning off until 2067. Left as it is (a stamp is what was read,
+  and an honest one is worth keeping on a machine with no other clock); whoever builds confirmation must meet it.
+- **The roots-age line.** When the clock is more than 365 days after `ROOTS_PUBLISHED`, `tls` sends the shell a `Stale` note (wire label `NOTE`, one number: the publish date;
+  the program has no console of its own) before the handshake, and the shell prints, once per boot, `fetch: note: the list of authorities in this image is from
+  2026-11-10 (more than a year before the clock)`. No fetch is refused for its age. A second note in one fetch is a protocol fault.
+- **The hostile boot** `x86-full-shell-tls-hostile` (seeded `-cpu max`, the clock of the `tls` boot): a server silent after the handshake ("the server was
+  silent too long", 20 s), one that never answers the ClientHello ("the handshake took too long"), one that sends an endless body ("it is larger than 16 MiB":
+  stopped at the limit, the 100 MB are not read), Ctrl-C in the middle of a handshake and in the middle of a slow body ("interrupted"), each fetched over a
+  file that is there: the file is as it was (compared on the host with `nacre-fs`), no `.incoming-` file is left; then a chain of four P-384 certificates and a
+  certificate message of 60 529 bytes (the most the limits take; the PKI makes them as kinds `deep` and `fat`), and a plain fetch still work. The `tls` boot also has `date`, a refused
+  `date set`, a set clock, and a check that the roots-age line is printed once.
+- **Speed under QEMU** (`x86-full-shell-tls-speed`, TCG, `-cpu max`, on an Apple-silicon host, so the whole machine is emulated): the same 4 MiB file in one
+  fetch, timed by the host's watch from the command to `fetched`: `http://` 8.3 s (496 KiB/s), `https` with AES-128-GCM 6.8 s (600 KiB/s), with ChaCha20-Poly1305
+  6.7 s (609 KiB/s); the program's own watch says 6.0 s. The `https` fetches are not slower than `http`; under QEMU's emulation the cryptography is not the bottleneck of a fetch, and that is all
+  this shows. Caveats: the two fetches come from two different server programs (a Python one for `http://`, the Rust test server for `https`), so `https` being faster is
+  the servers and not the protocol; the record-layer figures below are the speed of **encrypting**, which is what the test image measures, and a fetch **decrypts** (the same
+  order of work, not measured); and the network path (the NIC, the stack, the copy to the shell) is in every figure. The record layer alone (the test image runs it after each `run tls`, 4 MiB in records of 16 000 bytes, no
+  network): AES-128-GCM 105 ms (38 MiB/s), AES-256-GCM 123 ms (33 MiB/s), ChaCha20-Poly1305 53 ms (75 MiB/s): the crypto is 2% of a fetch. One run each; the
+  ratios between the three were the same in two runs, the absolute figures vary with the host's load.
+  **The AES-NI patch: do not write it.** It would speed 38 MiB/s up to the host's speed on a real machine, in a fetch that spends 2% in AES even when emulated; on
+  hardware a fetch over a network is limited by the network. The patch (a vendored `cpufeatures`, 3.4 (b)) costs a second fork of a crate and the proof that no
+  vector register is used outside it (the build-check scans for exactly that now). Not measured: real hardware (the laptop was not used), KVM.
+- **Stack and budget.** `STACK_PAGES` stays 32 (128 KiB). Measured with the program's own line at the end of each fetch and known-answer run: 11.6 to 36.8 KB for
+  fetches (the largest: the chain of four P-384 certificates and the 60 529-byte message, 36.8 KB; a plain fetch 33.4 KB), 69.6 KB for the known answers (which run
+  every verification algorithm, RSA up to 8192 bits included: the largest of all the code the program has) on x86-64, 71.7 KB on AArch64. That is 55% of the stack at most, and
+  the boot checks that no line of any boot says more than 75%. Heap mapped: 192 KiB (48 pages) for a fetch, **448 KiB (112 pages) for the 60 529-byte
+  certificate message**, 64 KiB for the known answers. The budget: 512 pages = image 306 + stack 32 + heap 112 at most + pools 16 and 5 = 471, **41 pages (8%) to spare** in
+  the worst chain measured; the 100 pages of spare said in T2 was for the plain fetch. It stays 512, and the statement that holds (after S1, found in two reviews) is this: **rustls allocates for each entry of a message
+  (a certificate, a name, an extension) before anything is checked, and its own limit of 65 535 bytes per message lets a hostile server make 1.2 to 1.3 MiB of heap of one; so
+  nothing reaches rustls that is larger than a sound server sends, by kind, and the heap of a connection stays at 104 to 106 KiB above its start (on the host, measured: 1 KiB = 1 024 bytes) in every hostile case measured
+  (memory.rs), 111 KiB for a normal `CertificateRequest`, 232 KiB for the fattest chain alone, and 250 KiB for that chain together with a `CertificateRequest` at its limit; in the guest the fattest chain maps 448 KiB (112 pages).** The figures for the guest
+  with both together are **not measured in a guest**: they come from a model of the guest's heap (`rt/src/heap.rs`, 153 pages) run by the reviewer, which gives at most 448 KiB mapped and 164 KiB left in every mix tried at the limit of 8 KiB, and all 612 KiB mapped at 16 KiB with names of 3 bytes, which is why the limit is 8. The limits, and why a sound server stays below each:
+  - *In the clear, for the whole connection* (`nacre-tls`, `driver.rs`, `Clear`): every byte that comes from `io.read` is judged once, before rustls sees it, with no key state: the
+    5-byte record headers are followed and, in each record of outer type 22, the handshake framing across records. Each message must be a `ServerHello` (type 2; a `HelloRetryRequest`
+    is one) of at most **2 048 bytes** with its header, and there are at most **2 messages** in the clear (a retry request and a server hello). A sound ServerHello is 90 to 130 bytes
+    (random, the session id sent back, a key share of 32 or 65 bytes, the version), a retry request adds a cookie of a few hundred at most. In TLS 1.3 every other handshake message is in a
+    record of outer type 23, so a message of another type in a record of type 22 is a hostile server (or TLS 1.2, which rustls refuses anyway). Other record types (alerts, change cipher
+    spec, data) are for rustls, which is why an alert or a retry request first does not get the rest past it: the check is on every record, not on the first. A record that claims more than 16 384 + 256
+    bytes is refused here as too large (`Size::Record`): rustls refuses a record from its header only from 16 384 + 2 048, and before the first key it does not look again, so records of 16 641 to 18 431 bytes
+    would pass unjudged (the fourth review). At the first byte over the rule the bytes before it go to rustls and the rest does not: the record is cut there
+    (its length is rewritten, or its header is taken out when nothing of it is in), so a TLS 1.2 `ServerHello` followed by its `Certificate` in the same flight is still answered by rustls as `NoTls13`; the
+    driver's own refusal waits until rustls wants more input. Peaks on the host (debug), above the start, with the messages the test server really sends (TLS 1.2 layout, which is how rustls reads them before a version is agreed):
+    without the check a `Certificate` of 21 600 empty entries in the clear 1 256 KiB (1 285 681 bytes), a `CertificateRequest` of 21 000 one-byte names 1 272 KiB (1 302 090 bytes), the same after an alert or a
+    retry request, and in records of 16 641 to 18 431 bytes; 4 096 empty messages in one record 343 KiB (351 153 bytes); with it 104 KiB (106 228 bytes; 105 KiB after a retry request). Refusals: "protocol: a handshake message in the clear that is not a ServerHello",
+    `TooLarge(Message)` for a ServerHello over its size, "more handshake messages in the clear than a server sends".
+  - *After it* (`aead/chain.rs`, in the decrypter, on the plaintext, whatever the record cuts): the size of the body by kind: `CertificateRequest` **8 KiB** (none, or a list of a few authorities of
+    about 100 bytes; one of 40 names of 100 bytes, 4.3 KiB, works, and so does one of 2 700 names of 3 bytes on the wire (8 150 bytes) together with the fattest chain in one connection: the server sends its
+    CertificateRequest and then its Certificate in TLS 1.3. **A server that lists a whole public root store (about 15 KiB) is refused**: rare on public sites, and the price of the heap that is left), `EncryptedExtensions` **4 KiB** (under 100 bytes in practice: ALPN, groups, server name), `CertificateVerify` **2 KiB**
+    (a signature of 64 bytes to 1 KiB for RSA-8192), `Finished` **64** (32 or 48), `NewSessionTicket` **8 KiB** (200 to 1 000, a stateless one up to 2 000), `KeyUpdate` **16** (1),
+    any other kind **256** (rustls refuses them). `Certificate` keeps rustls' 65 535, since the fat chains (60 529 bytes) are a measured case, with **at most ten certificates in all, the leaf
+    included** (the leaf, up to six intermediates, a root some send, one more), and **in each entry at most 8 extensions and 16 KiB of extensions** (a sound entry has none, or an OCSP staple of 1 to 5 KiB and a few
+    SCTs; one of 13 000 extensions inside 64 KiB is an allocation each). A message over its limit is refused at its fourth byte, before rustls has it: `TooLarge(Message)`; a chain over the number, `TooLarge(Chain)`. **No message of a TLS 1.3 server
+    has an empty body** (a Finished has the hash, a KeyUpdate a byte), so an empty one is refused too. **At most 32 messages begin in one record**: a whole handshake flight has five, and rustls keeps 40 bytes
+    for each message of a record, so without this a record filled with one-byte messages left 68 KiB of the guest's heap in the handshake, and used up all of it when a server with an accepted certificate sent it
+    afterwards (the same model). The limits are a risk that a server with something larger is refused: most are four times or more what is seen, but `CertificateVerify` is twice the largest signature and
+    `CertificateRequest` is below a whole root store, as said above. They are constants in one file.
+  The hostile boot has such a chain (the leaf and 10 500 entries of one byte; kind `many`) and a server that answers in the clear with a `Certificate` (`clear-certificate`): refused, nothing saved, the file as it was, the next fetch works. Host tests (`memory.rs`
+  with an upper limit of 192 KiB above the start (384 KiB for the combined case) and a mutant for each limit in `scripts/mutate-tls.py`; `provider.rs` with counts of 0 to 10 500 certificates and sizes of every kind at, over and under the limit, cut into records of random
+  sizes, one byte long ones among them, and noise). What was not run: a chain at the very limit of every dimension together, a real
+  server's chain (one with more than 10 certificates, the leaf included, would be refused), the program running out of its budget (the design says that the shell sees the domain end).
+- **Fuzz:** `tls_wire` (`fuzz/fuzz_targets/tls_wire.rs`): `Message::unpack` and `pack` agree on anything, `Refused` always says something plain, `JobRead::read` and
+  `Job::write` agree; in the nightly list. 34 million runs in 60 s, nothing found by the fuzzer; a million made-up cases of the same checks run in `tlswire/tests/smoke.rs` on
+  every host test run, and **that found one fault in T2's code**: a job whose name was not UTF-8 passed `JobRead::read` (the check of the characters ran on `name()`, which is
+  empty for such a name) and read as an empty name. It could not be reached (the shell checks the name first, and the pool page is the shell's), and `tls` would have failed to
+  connect to ``; now refused in `read`, with a test.
+- **Constant time, as far as it shows.** `tls-host/tests/tests/timing.rs`: X25519 and P-256 key exchange with private keys of repeated `0x01` and `0x7e` bytes, 40 interleaved
+  batches of 20, the fastest of each compared: ratio 1.001 and 0.990 on the Mac host; the test passes when a run lands in 0.8 to 1.25, repeated up to three times
+  (a loaded machine makes a bad run, and one is not a finding). The same harness runs a **deliberately leaky control** (work for each set bit of the key) and must see it:
+  ratio 6.06, required above 3. So: no dependence of the size of that control, in those two groups, on that machine. It does not show constant time: a few percent are under
+  the noise of a shared machine, a leak of a cycle a bit is far under it, and it measures the host's build, not the guest's.
+  `scripts/ct-scan.py` (with a `--self-test` on lines of both disassemblers: it first missed `divl`/`divq` and a space after the comma of an index) counts, per crypto crate in the x86-64
+  program, the conditional jumps, the divisions and the indexed loads, and with `--detail` lists every division of the program. **There are 13 divisions in the program, none in a crate that
+  handles a secret** (`curve25519_dalek`, `p256`, `primeorder`, `crypto_bigint`, `aes`, `chacha20`, `poly1305`, `sha2`, `polyval`: 0): 4 in `rsa::pow_mod_params_vartime_exp_bits`
+  (the name says it: the public exponent of a *verification*; the program holds no RSA private key, and the values are the server's public key, signature and message), 2 in `nacre_rt`'s allocator
+  (size classes), 4 in rustls' `write traffic`, 2 in `ExpectFinished` and 1 in a sort (lengths, counts and times). Each pair is the compiler's `divq` with a `divl` fast path for operands
+  that fit 32 bits, so there are six or seven divisions, not 13. The x86 division takes a time that depends on its operands; none here has a secret operand. The counts of conditional jumps
+  (`curve25519_dalek` 143 in 10 functions, `p256` 115 in 27, `crypto_bigint` 763) and of indexed loads (`aes` 402) are for looking at after a change: a count cannot tell whether a jump or an index is
+  on a secret (they are mostly lengths and loop counters; the software AES is the fixsliced form, which has no table indexed by the key or the data, which I did not confirm in the disassembly),
+  and inlining puts one crate's code in another's function. No baseline: nothing passes or fails. It was run on x86-64 only. Neither this nor the timing test is a proof; section 3.4's reasons for the choice stand.
 
 **Total**: about 2 100 lines of code and 2 150 of tests and scripts of our own over T0 to T3, plus the vendored tree.
 

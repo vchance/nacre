@@ -40,6 +40,11 @@ const STICK_HELP: &str = "stick [folder]       the files of a USB stick
 const COPY_HELP: &str = "copy <on stick> <file>  copy a file of the stick; a name with blanks goes in \"quotes\"
 ";
 
+/// And where there is a clock to read and set (where `https` is possible: its certificates' dates are the clock's).
+const DATE_HELP: &str = "date                 the time, where it came from, and how often it was set
+date set <day> <time>  set the time (UTC): date set 2027-03-01 12:00:00
+";
+
 /// And where the kernel's lines are kept.
 const LOG_HELP: &str = "log                  the kernel's own messages, a screenful at a time
 ";
@@ -68,6 +73,7 @@ pub enum Command<'a> {
     Log,
     File(FileCommand<'a>),
     Net(NetCommand<'a>),
+    Date(DateCommand),
     /// The folder of the stick: no `/` at its start or end; the empty one is
     /// the root.
     Stick(&'a str),
@@ -83,6 +89,14 @@ pub enum NetCommand<'a> {
     Ping(&'a str),
     /// The URL, and the path of the file its content becomes.
     Fetch(&'a str, &'a str),
+}
+
+/// `date` and `date set` (`docs/design-tls.md` 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateCommand {
+    Show,
+    /// The time to set, in seconds since 1970 (UTC).
+    Set(u64),
 }
 
 /// The commands on files (`docs/design-shell-files.md`). A path has no `/` at
@@ -110,6 +124,8 @@ pub enum ParseError {
     Number,
     /// A program name longer than [`NAME`].
     Name,
+    /// Not a day and a time in the form `date set` takes.
+    Date,
 }
 
 impl ParseError {
@@ -122,6 +138,7 @@ impl ParseError {
             ParseError::Extra => "too many arguments",
             ParseError::Number => "not a program number",
             ParseError::Name => "name too long",
+            ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",
         }
     }
 }
@@ -201,6 +218,19 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "remove" => Command::File(FileCommand::Remove(named(&mut words)?)),
         "stick" => Command::Stick(words.name().unwrap_or("").trim_matches('/')),
         "copy" => Command::Copy(named(&mut words)?, named(&mut words)?),
+        "date" => match words.next() {
+            None => Command::Date(DateCommand::Show),
+            Some("set") => {
+                let day = argument(&mut words)?;
+                // `2027-03-01T12:00:00`, or the day and the time as two words.
+                let (day, time) = match day.split_once('T') {
+                    Some(both) => both,
+                    None => (day, argument(&mut words)?),
+                };
+                Command::Date(DateCommand::Set(crate::date::parse(day, time).ok_or(ParseError::Date)?))
+            }
+            Some(_) => return Err(ParseError::Unknown),
+        },
         "network" => Command::Net(NetCommand::Address),
         "lookup" => Command::Net(NetCommand::Lookup(argument(&mut words)?)),
         "ping" => Command::Net(NetCommand::Ping(argument(&mut words)?)),
@@ -475,6 +505,14 @@ pub trait System: Write {
     fn copy(&mut self, _from: &str, _to: &str) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
     }
+    /// Whether there is a clock to read and set with `date`.
+    fn has_clock(&self) -> bool {
+        false
+    }
+    /// Shows or sets the clock, and prints what it has to say.
+    fn date(&mut self, _command: DateCommand) -> Result<(), Failure> {
+        Err(Failure::Said("there is no clock to set"))
+    }
     /// Whether there is a network to ask.
     fn has_network(&self) -> bool {
         false
@@ -510,6 +548,9 @@ pub fn execute(
             if system.has_network() {
                 system.write_str(NET_HELP)?;
             }
+            if system.has_clock() {
+                system.write_str(DATE_HELP)?;
+            }
             if system.has_log() {
                 system.write_str(LOG_HELP)?;
             }
@@ -529,6 +570,10 @@ pub fn execute(
         }
         Ok(Command::Net(command)) => {
             let done = system.net(command);
+            outcome(system, done)
+        }
+        Ok(Command::Date(command)) => {
+            let done = system.date(command);
             outcome(system, done)
         }
         Ok(Command::List) => list(system),

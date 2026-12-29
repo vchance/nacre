@@ -416,6 +416,9 @@ fn domain_ended(domain: u64) -> bool {
     }
 }
 
+/// Whether the line about an old list of authorities was printed in this boot.
+static LIST_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// What a fetch over TLS holds, all of it let go when it is dropped: the helper first (its budget is destroyed, so it ends and
 /// the network service resets what it had open), then the grant it was given and the memory it shared.
 struct Helper<'a> {
@@ -522,9 +525,16 @@ fn fetch_secure(session: &mut Session, root: &Grant, url: &Url<'_>, path: &str, 
     let (Some(wire), Some(answer)) = (helper.wire, helper.answer) else { return Err(Failure::Said("the TLS helper could not be started").into()) };
     let mut response = Response::new();
     let mut incoming: Option<Incoming<'_>> = None;
-    let outcome = serve(&helper, wire, answer, &mut response, path, files, interrupt, &mut incoming);
+    let mut old_list = None;
+    let outcome = serve(&helper, wire, answer, &mut response, path, files, interrupt, &mut incoming, &mut old_list);
     // Whatever the outcome, the helper goes now: its connection is reset and its memory is taken back.
     drop(helper);
+    // The list of authorities is old: said once in a boot, before the outcome (design 5).
+    if let Some(published) = old_list
+        && !LIST_SAID.swap(true, core::sync::atomic::Ordering::Relaxed)
+    {
+        writeln!(out, "fetch: note: the list of authorities in this image is from {} (more than a year before the clock)", console::date::Day(published))?;
+    }
     let said = |refused: Refused, incoming: Option<Incoming<'_>>, out: &mut dyn Write| -> Ended {
         let kept = incoming.map_or(0, |i| {
             let written = i.written;
@@ -567,7 +577,7 @@ enum Served {
 
 /// Answers the helper's calls until it is done. `Err` is what ended the fetch on this side.
 #[allow(clippy::too_many_arguments)]
-fn serve<'a>(helper: &Helper<'_>, wire: u64, answer: u64, response: &mut Response, path: &'a str, files: u64, interrupt: u64, incoming: &mut Option<Incoming<'a>>) -> Result<Served, Ended> {
+fn serve<'a>(helper: &Helper<'_>, wire: u64, answer: u64, response: &mut Response, path: &'a str, files: u64, interrupt: u64, incoming: &mut Option<Incoming<'a>>, old_list: &mut Option<u64>) -> Result<Served, Ended> {
     let give_up = clock().saturating_add(FETCH_NS);
     let stop = |code: Answer| reply(answer, &user::Message::new(code as u32, [0; 4]));
     let mut delivered = 0u64;
@@ -623,6 +633,14 @@ fn serve<'a>(helper: &Helper<'_>, wire: u64, answer: u64, response: &mut Respons
                     }
                 }
                 const _: () = assert!(DATA_AT + DATA_MOST <= TLS_POOL_PAGES * 4096);
+            }
+            Message::Stale { published } => {
+                // Said once, by the caller; the fetch goes on. (It is the first thing the helper says, so a second one is nonsense.)
+                if old_list.replace(published).is_some() {
+                    let _ = stop(Answer::Stop);
+                    return Err(Failure::Said("the TLS helper said something that makes no sense; nothing was saved").into());
+                }
+                let _ = stop(Answer::More);
             }
             Message::Done { bytes } => {
                 let _ = stop(Answer::More);

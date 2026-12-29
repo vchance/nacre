@@ -19,7 +19,7 @@ use user::link::lodger::{HELLO, LOAN, REPORT, TAKEN};
 use user::link::{large, stubborn};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
-use user::rights::{ALL, CONTROL, EXECUTE, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT};
+use user::rights::{ALL, CONTROL, EXECUTE, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT, WRITE};
 use user::spawn::{DEEP_STACK_PAGES, Give, Program, STACK_PAGES, spawn_then, spawn_with};
 use user::{
     context_bind, context_set, create_context, wait_until,
@@ -942,7 +942,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     }
     if let Some((entropy, wall)) = terminal.tls {
         capabilities[count] = give(entropy, user::link::shell::TLS_ENTROPY, READ, 0);
-        capabilities[count + 1] = give(wall, user::link::shell::TLS_CLOCK, READ, 0);
+        capabilities[count + 1] = give(wall, user::link::shell::TLS_CLOCK, READ | WRITE, 0);
         argument |= user::link::shell::WITH_TLS;
         count += 2;
     }
@@ -984,8 +984,9 @@ struct Terminal {
     usb: bool,
     /// The capability to call the stick endpoint, if USB was started.
     stick: Option<u64>,
-    /// Read-only copies of the generator and the wall clock, for the shell to hand to `tls`: made while this
-    /// program still holds the originals, only when there is a network and the image.
+    /// A read-only copy of the generator, and the wall clock with `READ | WRITE`: the shell reads it for `date` and sets it for `date set`
+    /// (docs/design-tls.md 7), and lends `tls` a `READ` copy of both for one fetch. Made while this program still holds the originals,
+    /// only when there is a network and the image: where `https` is, whose certificates' dates the clock decides.
     tls: Option<(u64, u64)>,
 }
 
@@ -1295,7 +1296,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     }
     // `fetch https://`: the shell is given the generator and the clock to lend `tls`, one fetch at a time.
     let tls = if network.is_some() && !boot.image("tls").is_empty() {
-        match (derive(ENTROPY_SLOT as u64, READ, 0), derive(CLOCK_SLOT as u64, READ, 0)) {
+        match (derive(ENTROPY_SLOT as u64, READ, 0), derive(CLOCK_SLOT as u64, READ | WRITE, 0)) {
             (Ok(entropy), Ok(wall)) => Some((entropy, wall)),
             (first, second) => {
                 // One copy that was made is not kept for nothing: its slot is freed.

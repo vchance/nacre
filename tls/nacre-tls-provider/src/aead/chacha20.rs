@@ -25,10 +25,10 @@ impl Tls13AeadAlgorithm for Chacha20Poly1305 {
     }
 
     fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
-        Box::new(Tls13Cipher(
+        super::chain::Watch::around(Box::new(Tls13Cipher(
             new_aead(key.as_ref()),
             iv,
-        ))
+        )))
     }
 
     fn key_len(&self) -> usize {

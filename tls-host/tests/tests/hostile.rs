@@ -101,6 +101,28 @@ fn a_handshake_that_is_too_big_is_refused() {
     assert!(got.body.is_empty());
 }
 
+/// S1 of the review of T3: a chain of one-byte entries after the leaf. Nothing is allocated for them: the filter in the decrypter refuses the
+/// message at the eleventh certificate, with a refusal of its own, and a chain of the most is not refused for its number.
+#[test]
+fn a_chain_of_thousands_of_tiny_certificates_is_refused_by_number() {
+    for (extra, refused) in [(10_500usize, true), (50, true), (9, false)] {
+        let root = Node::root("root", Alg::P256);
+        let leaf = root.leaf(&[HOST], Alg::P256, |_| {});
+        let mut certs = chain(&[&leaf]);
+        certs.extend(std::iter::repeat_n(vec![0x30u8], extra));
+        let server = Setup::new(&certs, &leaf.key_der()).mode("normal").body(1000).start();
+        let config = config_with(&[&root.der], now());
+        let got = fetch(&config, HOST, server.port, &Limits::DEFAULT);
+        if refused {
+            assert_eq!(got.result, Err(Refusal::TooLarge(Size::Chain)), "{extra} extra entries");
+            assert!(got.body.is_empty());
+        } else {
+            // Not refused for the number (webpki may still say what it thinks of entries that are not certificates, and does not look at them).
+            assert_ne!(got.result, Err(Refusal::TooLarge(Size::Chain)), "{extra} extra entries");
+        }
+    }
+}
+
 #[test]
 fn a_record_that_claims_more_than_the_protocol_allows_is_refused() {
     let port = raw(|mut s| {
@@ -395,7 +417,7 @@ impl<T: Io> Io for Jumpy<T> {
 fn a_peer_that_always_has_more_cannot_keep_the_handshake_past_its_limit() {
     // Handshake bytes that never end a message and never stop coming, with a clock that moves a second at each look.
     let config = raw_config();
-    let mut data = vec![0x16, 3, 3, 0, 4, 2, 0, 0xff, 0xff];
+    let mut data = vec![0x16, 3, 3, 0, 4, 2, 0, 0x04, 0x00]; // a ServerHello of 1 KiB that never comes whole
     for _ in 0..3000 {
         data.extend_from_slice(&[0x16, 3, 3, 0, 1, 0]);
     }
@@ -480,4 +502,78 @@ fn a_server_hello_for_tls_1_2_is_refused_as_not_1_3() {
     });
     let got = fetch(&raw_config(), HOST, port, &Limits::DEFAULT);
     assert_eq!(got.result, Err(Refusal::NoTls13));
+}
+
+/// S1 of the second review of T3: the first record is a handshake record that starts with a ServerHello, whose length is the limit of the
+/// driver's (2 KiB with its header). One byte over is refused as too large a message, before rustls sees it; the limit itself is not
+/// refused for its size (the server then ends, and the fetch ends for that).
+#[test]
+fn a_server_hello_over_the_limit_is_refused_by_its_size_and_one_at_it_is_not() {
+    for (length, over) in [(2048 - 4, false), (2048 - 3, true), (60_000, true)] {
+        let port = raw(move |mut s| {
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let fragment = length.min(1000) + 4;
+            let mut rec = vec![0x16, 3, 3, (fragment >> 8) as u8, fragment as u8, 2, (length >> 16) as u8, (length >> 8) as u8, length as u8];
+            rec.extend(std::iter::repeat_n(0u8, fragment - 4));
+            let _ = s.write_all(&rec);
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let got = fetch(&raw_config(), HOST, port, &Limits::DEFAULT);
+        assert_eq!(got.result == Err(Refusal::TooLarge(Size::Message)), over, "{length}: {:?}", got.result);
+    }
+}
+
+/// What a TLS 1.2 server sends in one flight: a ServerHello and then a Certificate (3 bytes of list length, a certificate of 3 bytes). The
+/// refusal of the Certificate in the clear must not take the place of the answer to the ServerHello: `NoTls13`, as rustls says it. `how`:
+/// 0 the two in one record, 1 in two records, 2 every byte of both in a record of its own.
+fn a_tls_12_flight(how: u8) -> u16 {
+    raw(move |mut s| {
+        let mut hello = vec![0u8; 4096];
+        let n = s.read(&mut hello).unwrap_or(0);
+        let hello = &hello[..n];
+        if hello.len() < 5 + 4 + 2 + 32 + 1 {
+            return;
+        }
+        let id_len = hello[5 + 4 + 2 + 32] as usize;
+        let id = hello[5 + 4 + 2 + 32 + 1..5 + 4 + 2 + 32 + 1 + id_len].to_vec();
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&[7u8; 32]);
+        body.push(id_len as u8);
+        body.extend_from_slice(&id);
+        body.extend_from_slice(&[0xc0, 0x2b, 0]);
+        let mut server_hello = vec![2, 0, (body.len() >> 8) as u8, body.len() as u8];
+        server_hello.extend_from_slice(&body);
+        let certificate = vec![11, 0, 0, 6, 0, 0, 3, 0, 0, 0];
+        let record = |bytes: &[u8]| {
+            let mut r = vec![0x16, 3, 3, (bytes.len() >> 8) as u8, bytes.len() as u8];
+            r.extend_from_slice(bytes);
+            r
+        };
+        let mut out = Vec::new();
+        match how {
+            0 => out.extend(record(&[server_hello.clone(), certificate.clone()].concat())),
+            1 => {
+                out.extend(record(&server_hello));
+                out.extend(record(&certificate));
+            }
+            _ => {
+                for byte in server_hello.iter().chain(&certificate) {
+                    out.extend(record(&[*byte]));
+                }
+            }
+        }
+        let _ = s.write_all(&out);
+        std::thread::sleep(Duration::from_millis(300));
+    })
+}
+
+#[test]
+fn a_tls_12_server_that_sends_a_certificate_with_its_hello_is_still_reported_as_not_1_3() {
+    for how in 0..3 {
+        let got = fetch(&raw_config(), HOST, a_tls_12_flight(how), &Limits::DEFAULT);
+        // `how` 2 is a ServerHello cut in records of one byte, which is judged as it comes too (and refused for the Certificate after it, which
+        // rustls would not have been given: but it has said what it thinks of the ServerHello by then).
+        assert_eq!(got.result, Err(Refusal::NoTls13), "how {how}");
+    }
 }

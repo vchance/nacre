@@ -26,7 +26,7 @@ macro_rules! gcm_tls13 {
             }
 
             fn decrypter(&self, key: AeadKey, iv: cipher::Iv) -> Box<dyn MessageDecrypter> {
-                Box::new($cipher(new_aead::<$aead>(key.as_ref()), iv))
+                super::chain::Watch::around(Box::new($cipher(new_aead::<$aead>(key.as_ref()), iv)))
             }
 
             fn key_len(&self) -> usize {

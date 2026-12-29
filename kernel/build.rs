@@ -318,7 +318,7 @@ fn profile_of(text: &str, key: &str) -> Option<String> {
 /// what `tls` is built from or with: the lines are read in a form of their own, so narrow that nothing else can be
 /// in it: tables named below, keys of one bare word, values of one line (a string, a number, a boolean, or a list on one line). A
 /// file that is any other way (a dotted or a quoted key, an inline table, a list over several lines, `include`, `[env]`,
-/// `[patch]`, `[source]`, `paths`, `[unstable]`, `[profile.release]`, a `[build]` key beside `jobs`, a `linker`) is refused, and so is
+/// `[patch]`, `[source]`, `paths`, `[unstable]`, `[profile.release]`, a `[build]` key beside `jobs`, `target-dir` and `rustc-wrapper` (this build passes its own target folder and an empty wrapper), a `linker`) is refused, and so is
 /// what cannot be told with certainty. What it allows is set aside by the environment of the build: `rustflags`, which
 /// `CARGO_ENCODED_RUSTFLAGS` goes before.
 fn harmless_config(text: &str) -> Result<(), String> {
@@ -337,7 +337,8 @@ fn harmless_config(text: &str) -> Result<(), String> {
             if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) || name.contains("..") || name.is_empty() {
                 return Err(at("a table name that is not read"));
             }
-            let allowed = matches!(name, "alias" | "term" | "net" | "http" | "cargo-new" | "future-incompat-report" | "build" | "profile.dev" | "profile.test" | "profile.bench")
+            let allowed = matches!(name, "alias" | "term" | "net" | "http" | "cargo-new" | "future-incompat-report" | "build" | "registry" | "registries" | "profile.dev" | "profile.test" | "profile.bench")
+                || name.starts_with("registries.")
                 || name.strip_prefix("target.").is_some_and(|t| !t.is_empty() && !t.contains('.') && !t.starts_with("cfg"));
             if !allowed {
                 return Err(at("a table that may change what is built"));
@@ -353,7 +354,7 @@ fn harmless_config(text: &str) -> Result<(), String> {
         if table.is_empty() {
             return Err(at("a key outside every table"));
         }
-        if table == "build" && key != "jobs" {
+        if table == "build" && !matches!(key, "jobs" | "target-dir" | "rustc-wrapper") {
             return Err(at("a key of [build] that may change what is built"));
         }
         if table.starts_with("target.") && !matches!(key, "runner" | "rustflags") {
@@ -396,8 +397,10 @@ fn harmless_config(text: &str) -> Result<(), String> {
 /// its flags are compared with `TLS_FLAGS`); every other, whatever folder it is in (a checkout of this repository, a main
 /// checkout of a worktree, a folder with a `.git` or without), must be `harmless_config`.
 fn check_cargo_config(tls: &std::path::Path) {
-    let own = tls.join(".cargo").join("config.toml");
-    let mut folders: Vec<PathBuf> = tls.ancestors().map(|a| a.join(".cargo")).collect();
+    // By its real path: a symlinked folder has the configuration files of the folders it is in, and cargo reads those.
+    let real = tls.canonicalize().unwrap_or_else(|e| panic!("cannot find {}: {e}", tls.display()));
+    let own = real.join(".cargo").join("config.toml");
+    let mut folders: Vec<PathBuf> = real.ancestors().map(|a| a.join(".cargo")).collect();
     if let Some(home) = env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo"))) {
         folders.push(home);
     }
@@ -413,7 +416,7 @@ fn check_cargo_config(tls: &std::path::Path) {
             if let Err(why) = harmless_config(&text) {
                 panic!(
                     "the cargo configuration {} may change what the `tls` program is built with ({why}): the build of `tls` reads every \
-                     configuration file above it and in CARGO_HOME, and allows only [alias], [term], [net], [http], [build] jobs, the \
+                     configuration file above it and in CARGO_HOME, and allows only [alias], [term], [net], [http], [registry], [registries], [build] jobs, target-dir and rustc-wrapper, the \
                      runner of a target and the dev, test and bench profiles, each key on one line; take the rest out, or build where it does not apply",
                     path.display()
                 );
@@ -476,7 +479,9 @@ fn build_tls(target: &str, root: &std::path::Path, out: &std::path::Path) {
             }
         }
         // Over what any file says (cargo reads these first): the compiler, no wrapper of it, the flags, the release profile.
-        c.env("RUSTC", &rustc).env("RUSTC_WRAPPER", "").env("RUSTC_WORKSPACE_WRAPPER", "");
+        // (Not `RUSTC_WORKSPACE_WRAPPER`, even empty: it gives the crates of the workspace another `-C metadata`, and so another file. No file
+        // can set it but `[build] rustc-workspace-wrapper`, which `harmless_config` refuses.)
+        c.env("RUSTC", &rustc).env("RUSTC_WRAPPER", "");
         c.env("CARGO_ENCODED_RUSTFLAGS", TLS_FLAGS.join("\x1f"));
         for (name, _, value) in TLS_PROFILE {
             c.env(name, value);

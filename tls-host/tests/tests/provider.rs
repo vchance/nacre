@@ -185,3 +185,183 @@ fn a_p256_key_share_is_one_uncompressed_point_and_nothing_else() {
     off_curve[64] ^= 1;
     assert!(ours().complete(&off_curve).is_err(), "a point that is not on the curve");
 }
+
+/// A `Certificate` message (handshake type 11) of `entries` certificates of the given sizes, with a request context and extensions.
+fn certificate_message(context: usize, entries: &[(usize, usize)]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for &(cert, ext) in entries {
+        list.extend([(cert >> 16) as u8, (cert >> 8) as u8, cert as u8]);
+        list.extend(std::iter::repeat_n(0x30u8, cert));
+        list.extend([(ext >> 8) as u8, ext as u8]);
+        list.extend(std::iter::repeat_n(0u8, ext));
+    }
+    let mut body = vec![context as u8];
+    body.extend(std::iter::repeat_n(7u8, context));
+    body.extend([(list.len() >> 16) as u8, (list.len() >> 8) as u8, list.len() as u8]);
+    body.extend(list);
+    let mut out = vec![11, (body.len() >> 16) as u8, (body.len() >> 8) as u8, body.len() as u8];
+    out.extend(body);
+    out
+}
+
+#[test]
+fn a_chain_is_limited_in_its_number_of_certificates_however_the_records_cut_it() {
+    use nacre_tls_provider::aead::chain::{Chain, MOST};
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    for count in [0, 1, 2, 5, MOST - 1, MOST, MOST + 1, MOST + 2, 200, 10_500] {
+        for round in 0..6 {
+            let entries: Vec<(usize, usize)> = (0..count).map(|_| ((rng.next() % 9) as usize + (round == 0) as usize, (rng.next() % 5) as usize)).collect();
+            let message = certificate_message((rng.next() % 4) as usize, &entries);
+            // Another message before it and one after it, as a record may hold several.
+            let mut stream = vec![8, 0, 0, 2, 0, 0];
+            stream.extend(&message);
+            stream.extend([20, 0, 0, 3, 1, 2, 3]);
+            // Cut into records of any size, one byte long ones among them.
+            let mut chain = Chain::new();
+            let (mut at, mut verdict) = (0, Ok(()));
+            while at < stream.len() && verdict.is_ok() {
+                let n = match rng.next() % 3 { 0 => 1, 1 => (rng.next() % 40) as usize + 1, _ => (rng.next() % 3000) as usize + 1 };
+                let end = (at + n).min(stream.len());
+                verdict = chain.feed(&stream[at..end]);
+                at = end;
+            }
+            assert_eq!(verdict.is_ok(), count <= MOST, "{count} certificates, records cut at random");
+        }
+    }
+}
+
+#[test]
+fn a_chain_of_the_most_is_followed_by_messages_that_are_not_counted_again() {
+    use nacre_tls_provider::aead::chain::{Chain, MOST};
+    let mut chain = Chain::new();
+    let entries = vec![(10usize, 3usize); MOST];
+    for _ in 0..5 {
+        assert!(chain.feed(&certificate_message(0, &entries)).is_ok());
+    }
+    // Other kinds of message, large and small, are only skipped (not parsed): one at the limit of its kind.
+    let mut other = vec![15, 0, 0x08, 0x00];
+    other.extend(vec![0u8; 0x800]);
+    assert!(chain.feed(&other).is_ok());
+    assert!(chain.feed(&[0, 0, 0, 1, 0]).is_ok());
+    assert!(chain.feed(&certificate_message(0, &entries)).is_ok());
+    assert!(chain.feed(&certificate_message(0, &vec![(1, 0); MOST + 1])).is_err());
+}
+
+/// Bytes that are not a message at all: the filter does not panic, whatever it is fed.
+#[test]
+fn the_chain_filter_does_not_panic_on_noise() {
+    use nacre_tls_provider::aead::chain::Chain;
+    let mut rng = Rng(77);
+    for _ in 0..2000 {
+        let mut chain = Chain::new();
+        for _ in 0..8 {
+            let mut bytes = rng.upto(400);
+            if rng.next() % 2 == 0 && bytes.len() > 4 {
+                bytes[0] = 11;
+            }
+            let _ = chain.feed(&bytes);
+        }
+    }
+}
+
+/// The message that is `kind` with `len` bytes of body (a header and zeros).
+fn message_of(kind: u8, len: usize) -> Vec<u8> {
+    let mut out = vec![kind, (len >> 16) as u8, (len >> 8) as u8, len as u8];
+    out.extend(vec![0u8; len]);
+    out
+}
+
+#[test]
+fn every_kind_of_message_but_a_certificate_is_limited_in_size_by_its_kind_however_the_records_cut_it() {
+    use nacre_tls_provider::aead::chain::{Chain, body_most};
+    // (type, the most that is taken): CertificateRequest, EncryptedExtensions, CertificateVerify, Finished, NewSessionTicket, KeyUpdate, others.
+    for kind in [13u8, 8, 15, 20, 4, 24, 1, 2, 5, 22] {
+        let most = body_most(kind);
+        for (len, ok) in [(0, false), (1, true), (most / 2, true), (most, true), (most + 1, false), (0xffff, false)] {
+            let mut chain = Chain::new();
+            let stream = message_of(kind, len);
+            let mut rng = Rng(u64::from(kind) * 31 + len as u64);
+            let (mut at, mut verdict) = (0, Ok(()));
+            while at < stream.len() && verdict.is_ok() {
+                let end = (at + (rng.next() % 5000) as usize + 1).min(stream.len());
+                verdict = chain.feed(&stream[at..end]);
+                at = end;
+            }
+            assert_eq!(verdict.is_ok(), ok, "type {kind}, {len} bytes (most {most})");
+        }
+    }
+    // A normal CertificateRequest: a context of none, an extension of signature schemes and one of 40 authorities of 100 bytes, 4.3 KiB.
+    let mut chain = Chain::new();
+    assert!(chain.feed(&message_of(13, 4_300)).is_ok());
+    // The limits are those of a sound server's messages (docs/design-tls.md).
+    assert!(body_most(13) >= 8 * 1024 && body_most(15) >= 1100 && body_most(20) >= 48 && body_most(8) >= 1024);
+}
+
+#[test]
+fn one_certificate_entry_of_very_many_extensions_is_refused() {
+    use nacre_tls_provider::aead::chain::{Chain, EXTENSIONS_BYTES_MOST, EXTENSIONS_MOST};
+    // An entry whose extensions are `n` of one byte of body each (5 bytes each): about 13 000 inside 64 KiB, an allocation each in rustls.
+    let entry = |n: usize, body: usize| -> Vec<u8> {
+        let mut ext = Vec::new();
+        for _ in 0..n {
+            ext.extend([0, 0xfe, (body >> 8) as u8, body as u8]);
+            ext.extend(vec![1u8; body]);
+        }
+        let mut list = vec![0, 0, 1, 0x30, (ext.len() >> 8) as u8, ext.len() as u8];
+        list.extend(ext);
+        let mut out = vec![11];
+        let len = list.len() + 4;
+        out.extend([(len >> 16) as u8, (len >> 8) as u8, len as u8, 0, (list.len() >> 16) as u8, (list.len() >> 8) as u8, list.len() as u8]);
+        out.extend(list);
+        out
+    };
+    for (n, body, ok) in [(0, 0, true), (1, 3000, true), (EXTENSIONS_MOST, 10, true), (EXTENSIONS_MOST + 1, 1, false), (13_000, 1, false), (3, 0, true)] {
+        let mut chain = Chain::new();
+        let message = entry(n, body);
+        let mut verdict = Ok(());
+        for piece in message.chunks(7) {
+            verdict = verdict.and_then(|()| chain.feed(piece));
+        }
+        assert_eq!(verdict.is_ok(), ok, "{n} extensions of {body} bytes");
+    }
+    // The bytes of extensions of one entry are limited too: 1 more than the limit, in one extension (the length is read, nothing is kept).
+    let mut chain = Chain::new();
+    let mut message = entry(1, 0);
+    // Rewrite the length of the extensions of the only entry to one over the limit.
+    let at = 4 + 1 + 3 + 3 + 1;
+    message[at] = ((EXTENSIONS_BYTES_MOST + 1) >> 8) as u8;
+    message[at + 1] = (EXTENSIONS_BYTES_MOST + 1) as u8;
+    assert!(chain.feed(&message).is_err());
+}
+
+#[test]
+fn an_empty_handshake_message_is_refused_whatever_its_kind_and_however_the_records_cut_it() {
+    use nacre_tls_provider::aead::chain::Chain;
+    // No message of a TLS 1.3 server has an empty body (a Finished has the hash, a KeyUpdate a byte, the lists have their lengths).
+    for kind in [0u8, 1, 2, 4, 8, 11, 13, 15, 20, 24, 255] {
+        for cut in 1..=4 {
+            let message = message_of(kind, 0);
+            let mut chain = Chain::new();
+            let verdict = message.chunks(cut).fold(Ok(()), |v, piece| v.and_then(|()| chain.feed(piece)));
+            assert!(verdict.is_err(), "type {kind}, cut in {cut}");
+            assert!(chain.feed(&[1]).is_err(), "and it stays refused");
+        }
+    }
+}
+
+#[test]
+fn a_record_full_of_small_messages_is_refused_and_many_records_of_few_are_not() {
+    use nacre_tls_provider::aead::chain::{Chain, RECORD_MESSAGES_MOST, Violation};
+    // A KeyUpdate of its one byte, the smallest message there is.
+    let small = [24, 0, 0, 1, 0];
+    assert_eq!(Chain::new().feed(&small.repeat(RECORD_MESSAGES_MOST)), Ok(()));
+    let mut chain = Chain::new();
+    assert_eq!(chain.feed(&small.repeat(RECORD_MESSAGES_MOST + 1)), Err(Violation::Big));
+    assert_eq!(chain.feed(&small), Err(Violation::Big), "and it stays refused");
+    assert_eq!(Chain::new().feed(&small.repeat(3_200)), Err(Violation::Big));
+    // The count is that of a record: a connection may go on for long.
+    let mut chain = Chain::new();
+    for _ in 0..1_000 {
+        assert_eq!(chain.feed(&small.repeat(5)), Ok(()));
+    }
+}

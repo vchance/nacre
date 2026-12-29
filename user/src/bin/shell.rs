@@ -11,7 +11,7 @@ use user::mapping::Spot;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use console::shell::{EndError, Failure as Refusal, FileCommand, NetCommand, RunError, Shell, System};
+use console::shell::{DateCommand, EndError, Failure as Refusal, FileCommand, NetCommand, RunError, Shell, System};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -28,6 +28,8 @@ use user::{
 
 #[path = "shell/storage.rs"]
 mod storage;
+#[path = "shell/date.rs"]
+mod date;
 #[path = "shell/network.rs"]
 mod network;
 #[path = "shell/stick.rs"]
@@ -574,6 +576,17 @@ impl System for Jobs {
         self.files_there()?;
         let interrupt = self.interrupt;
         self.attended(|shell| stick::copy(from, to, STICK, FILES, interrupt, shell))
+    }
+
+    fn has_clock(&self) -> bool {
+        self.argument & WITH_TLS != 0
+    }
+
+    fn date(&mut self, command: DateCommand) -> Result<(), Refusal> {
+        if self.argument & WITH_TLS == 0 {
+            return Err(Refusal::Said("there is no clock to set"));
+        }
+        date::run(command, TLS_CLOCK, self)
     }
 
     fn has_network(&self) -> bool {

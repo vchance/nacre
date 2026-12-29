@@ -15,6 +15,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod date;
 pub mod keyboard;
 mod line;
 pub mod protocol;

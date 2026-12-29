@@ -104,6 +104,15 @@ const fn parse_published(text: &str) -> u64 {
     panic!("ROOTS_DATE has no published= line")
 }
 
+/// A year of 365 days: the age at which the list of authorities in the image is said to be old (design 5).
+pub const STALE_AFTER: u64 = 365 * 86_400;
+
+/// When the list of authorities was published, if `now` is more than a year after it: the line "the list of authorities in this image
+/// is from ..." is for that (design 5). It never refuses.
+pub const fn stale_roots(now: u64) -> Option<u64> {
+    if now > ROOTS_PUBLISHED && now - ROOTS_PUBLISHED > STALE_AFTER { Some(ROOTS_PUBLISHED) } else { None }
+}
+
 /// The earliest time we accept from a clock: never before the data in the image.
 pub const fn floor() -> u64 {
     if ROOTS_PUBLISHED > EARLIEST { ROOTS_PUBLISHED } else { EARLIEST }

@@ -93,6 +93,27 @@ MUTANTS = [
     ("rsa-upper-check-lost", PROV + "verify/rsa.rs", "if !(MIN_BITS..=MAX_BITS).contains(&bits) {", "if bits < MIN_BITS {"),
     ("rsa-size-check-lost", PROV + "verify/rsa.rs", "if !(MIN_BITS..=MAX_BITS).contains(&bits) {", "if false && !(MIN_BITS..=MAX_BITS).contains(&bits) {"),
     ("x25519-zero-secret-accepted", PROV + "kx.rs", "if secret.as_bytes().iter().all(|b| *b == 0) {", "if false && secret.as_bytes().iter().all(|b| *b == 0) {"),
+    # The limits on what rustls is given before it checks anything (the review of T3, S1): the decrypter's filter and the first record.
+    ("clear-check-removed", TLS + "driver.rs", "    fn feed(&mut self, bytes: &[u8]) -> (usize, Option<Refusal>) {\n", "    fn feed(&mut self, bytes: &[u8]) -> (usize, Option<Refusal>) {\n        if true {\n            return (bytes.len(), None);\n        }\n"),
+    ("clear-first-record-only", TLS + "driver.rs", "    fn next_record(&mut self) {\n        self.head_have = 0;", "    fn next_record(&mut self) {\n        self.head_have = 5;\n        self.kind = 0;\n        self.left = usize::MAX;"),
+    ("clear-type-unchecked", TLS + "driver.rs", "if b != 2 {", "if false {"),
+    ("clear-size-unlimited", TLS + "driver.rs", "if self.hs_len + 4 > SERVER_HELLO_MOST {", "if false {"),
+    ("clear-count-unlimited", TLS + "driver.rs", "if self.messages > CLEAR_MESSAGES_MOST {", "if false {"),
+    ("clear-record-not-cut", TLS + "driver.rs", "let held = self.clear.in_record;", "let held = 0;"),
+    ("clear-large-record-exempt", TLS + "driver.rs", "return (at, Some(Refusal::TooLarge(Size::Record)));", "self.kind = 0;"),
+    ("certificate-empty-message-allowed", PROV + "aead/chain.rs", "if self.left == 0 {\n                        return Err(Violation::Empty);", "if false {\n                        return Err(Violation::Empty);"),
+    ("record-messages-unlimited", PROV + "aead/chain.rs", "if messages > RECORD_MESSAGES_MOST {", "if false {"),
+    ("certificate-count-unlimited", PROV + "aead/chain.rs", "if self.certificates > MOST {", "if false {"),
+    ("certificate-extensions-count-unlimited", PROV + "aead/chain.rs", "if self.ext_count > EXTENSIONS_MOST {", "if false {"),
+    ("certificate-extensions-bytes-unlimited", PROV + "aead/chain.rs", "if n > EXTENSIONS_BYTES_MOST {", "if false {"),
+    ("request-size-unlimited", PROV + "aead/chain.rs", "13 => REQUEST_MOST,", "13 => CERTIFICATE_MOST,"),
+    ("encrypted-extensions-size-unlimited", PROV + "aead/chain.rs", "8 => ENCRYPTED_MOST,", "8 => CERTIFICATE_MOST,"),
+    ("verify-size-unlimited", PROV + "aead/chain.rs", "15 => VERIFY_MOST,", "15 => CERTIFICATE_MOST,"),
+    ("finished-size-unlimited", PROV + "aead/chain.rs", "20 => FINISHED_MOST,", "20 => CERTIFICATE_MOST,"),
+    ("ticket-size-unlimited", PROV + "aead/chain.rs", "4 => TICKET_MOST,", "4 => CERTIFICATE_MOST,"),
+    ("key-update-size-unlimited", PROV + "aead/chain.rs", "24 => KEY_UPDATE_MOST,", "24 => CERTIFICATE_MOST,"),
+    ("other-size-unlimited", PROV + "aead/chain.rs", "_ => OTHER_MOST,", "_ => CERTIFICATE_MOST,"),
+    ("too-big-not-mapped", TLS + "refusal.rs", "E::General(what) if what == nacre_tls_provider::aead::chain::TOO_BIG => Refusal::TooLarge(Size::Message),", ""),
 ]
 
 

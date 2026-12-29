@@ -135,12 +135,12 @@ def clean_env():
     return env
 
 
-HARMLESS_TABLES = {"alias", "term", "net", "http", "cargo-new", "future-incompat-report"}
+HARMLESS_TABLES = {"alias", "term", "net", "http", "cargo-new", "future-incompat-report", "registry", "registries"}
 
 
 def harmless_config(config):
     """What in a parsed cargo configuration may change what a build of tls/ is made from or with: everything but the tables
-    HARMLESS_TABLES, `[build] jobs`, the runner of a target, the dev, test and bench profiles. Dotted keys and inline tables are
+    HARMLESS_TABLES, `[build] jobs, target-dir, rustc-wrapper` (the build gives its own folder and an empty wrapper), `[registry]`, `[registries]`, the runner of a target, the dev, test and bench profiles. Dotted keys and inline tables are
     the same thing here as the tables they spell. (kernel/build.rs has the same rule for its build, read line by line; there
     `rustflags` of a target is let through, since its build sets the flags over every file.)"""
     found = []
@@ -148,7 +148,7 @@ def harmless_config(config):
         if key in HARMLESS_TABLES:
             continue
         if key == "build":
-            found += [f"build.{k}" for k in value if k != "jobs"]
+            found += [f"build.{k}" for k in value if k not in ("jobs", "target-dir", "rustc-wrapper")]
         elif key == "target":
             for name, tab in value.items():
                 if name.startswith("cfg") or not isinstance(tab, dict):
@@ -344,6 +344,10 @@ def layout_problems():
     return problems
 
 
+MEMBER_TABLES = {"package", "lib", "bin", "dependencies", "features", "lints"}
+MEMBER_TARGET_KEYS = {"name", "path", "test", "bench", "doctest", "required-features"}
+
+
 def workspace_problems():
     """What the tls/ workspace may be: nothing but crates.io crates pinned with `=`, in one place
     (the root's [workspace.dependencies]), no build script, no patch, no dev-dependencies (the host
@@ -378,10 +382,21 @@ def workspace_problems():
         for key in ("build-dependencies", "dev-dependencies", "patch", "replace", "target"):
             if key in mt:
                 problems.append(f"tls/{m}/Cargo.toml has [{key}]")
-        lib = mt.get("lib", {})
-        leaving = [x.get("path", "") for x in [lib, *mt.get("bin", [])]]
-        if lib.get("proc-macro") or lib.get("proc_macro") or any(x.startswith("/") or ".." in x.split("/") for x in leaving):
-            problems.append(f"tls/{m}/Cargo.toml: a proc-macro, or a [lib] or [[bin]] path that leaves the crate")
+        # Lists of what may be there, not of what may not: `crate-type = ["proc-macro"]`, `proc_macro`, a `harness` or a path out of the
+        # crate are all keys or values that are not in them.
+        for key in set(mt) - MEMBER_TABLES:
+            problems.append(f"tls/{m}/Cargo.toml has [{key}]")
+        for key in set(mt.get("package", {})) - OWN_PACKAGE_KEYS - {"workspace"}:
+            problems.append(f"tls/{m}/Cargo.toml: package.{key}")
+        if mt.get("package", {}).get("workspace", "..") != "..":
+            problems.append(f"tls/{m}/Cargo.toml: package.workspace is not `..`")
+        for kind, entries in (("lib", [mt.get("lib", {})]), ("bin", mt.get("bin", []))):
+            for entry in entries:
+                for key in set(entry) - MEMBER_TARGET_KEYS:
+                    problems.append(f"tls/{m}/Cargo.toml: [{kind}] {key}")
+                path = entry.get("path", "")
+                if path.startswith("/") or ".." in path.split("/"):
+                    problems.append(f"tls/{m}/Cargo.toml: [{kind}] path {path} leaves the crate")
         if "build" in mt.get("package", {}) or (d / "build.rs").exists():
             problems.append(f"tls/{m}: a build script")
         for name, spec in mt.get("dependencies", {}).items():
@@ -888,6 +903,34 @@ def program_problems(elf, label):
     return problems
 
 
+def same_as_shipped(target, target_dir):
+    """Builds the program as plain cargo does in tls/ and as kernel/build.rs does (flags, release profile and compiler as variables, an
+    empty RUSTC_WRAPPER, a linker script), both with `cargo rustc` and the linker script, and compares the two files."""
+    script = ROOT / "user" / "user.ld"
+    flags = tomllib.loads(CONFIG.read_text())["target"][target]["rustflags"]
+    profile = tomllib.loads((TLS / "Cargo.toml").read_text())["profile"]["release"]
+    rustc = subprocess.run(["rustup", "which", "rustc"], cwd=TLS, env=clean_env(), capture_output=True, text=True).stdout.strip() or "rustc"
+    shipped = {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags), "RUSTC": rustc, "RUSTC_WRAPPER": "",
+               "CARGO_PROFILE_RELEASE_PANIC": str(profile["panic"]), "CARGO_PROFILE_RELEASE_LTO": str(profile["lto"]).lower(),
+               "CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS": str(profile["overflow-checks"]).lower()}
+    files = {}
+    for name, extra in (("plain", {}), ("shipped", shipped)):
+        env = clean_env()
+        env.update(extra)
+        env["CARGO_TARGET_DIR"] = str(target_dir / ("same-" + name))
+        r = subprocess.run(["cargo", "rustc", "--locked", "--offline", "--release", "--target", target, "-p", "nacre-tls-program", "--bin", PROGRAM,
+                            "--", f"-Clink-arg=-T{script}"], cwd=TLS, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        built = target_dir / ("same-" + name) / target / "release" / PROGRAM
+        if r.returncode != 0 or not built.is_file():
+            print(r.stdout[-2000:])
+            return [f"{target}: the {name} build for the comparison failed"]
+        files[name] = built.read_bytes()
+    if files["plain"] != files["shipped"]:
+        return [f"{target}: plain cargo and the build of kernel/build.rs give different files ({len(files['plain'])} and {len(files['shipped'])} bytes)"]
+    print(f"{target}: plain cargo and the kernel's build give the same file ({len(files['plain'])} bytes)")
+    return []
+
+
 def build_check(scan_elf, softfloat):
     if scan_elf:
         hits = scan(Path(scan_elf), softfloat)
@@ -933,6 +976,9 @@ def build_check(scan_elf, softfloat):
             for addr, ins in scan(elf, softfloat=target.endswith("softfloat"))[:10]:
                 problems.append(f"{label}: {addr}: {ins}")
             problems += program_problems(elf, label)
+        # The program that ships is built by kernel/build.rs, with these variables over the files and `cargo rustc` for the linker script
+        # of the system's programs; the one that is scanned above is built by plain cargo. They must be the same file.
+        problems += same_as_shipped(target, target_dir)
         # A build that loses the cfgs (a RUSTFLAGS in the environment replaces the config's) must not build.
         env = clean_env()
         env["RUSTFLAGS"] = "-Cpanic=abort"
@@ -955,10 +1001,10 @@ def build_check(scan_elf, softfloat):
 
 def self_test():
     for text in ('[alias]\nx = "y"', '[build]\njobs = 2', '[target.aarch64-unknown-none-softfloat]\nrunner = "r"', '[profile.dev]\ndebug = 0',
-                 '[net]\noffline = true'):
+                 '[net]\noffline = true', '[build]\nrustc-wrapper = "x"\ntarget-dir = "y"', '[registries.a]\nindex = "u"', '[registry]\ndefault = "a"'):
         assert not harmless_config(tomllib.loads(text)), text
     for text in ('target.x86_64-unknown-none.rustflags = ["-Ctarget-cpu=haswell"]', '[target.x86_64-unknown-none]\nrustflags = []',
-                 '[build]\nrustflags = ["-C"]', '[build]\nrustc = "x"', 'build = { rustc-wrapper = "x" }', '[profile.release]\nopt-level = 0',
+                 '[build]\nrustflags = ["-C"]', '[build]\nrustc = "x"', 'build = { rustc-workspace-wrapper = "x" }', '[build]\nrustc-workspace-wrapper = "x"', '[profile.release]\nopt-level = 0',
                  'profile.release.opt-level = 0', '[env]\nRUSTC_BOOTSTRAP = "1"', '[patch.crates-io]\nx = { path = "y" }',
                  'paths = ["x"]', 'include = ["x"]', '[source.crates-io]\nreplace-with = "x"', '[unstable]\nx = 1',
                  "[target.'cfg(unix)']\nrunner = \"x\"", '[target."x86_64-unknown-none"]\nlinker = "x"'):

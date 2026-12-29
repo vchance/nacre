@@ -68,6 +68,19 @@ pub struct Clock {
     pub stamp: Stamp,
 }
 
+impl Clock {
+    /// The clock the program makes of one read of the system's wall clock (`seconds`, or `None` where there is none): **always unconfirmed**.
+    ///
+    /// The engine drops history by age only on a confirmed clock (`docs/filesystem-service.md` 5, F-17). Nothing in this system can say that a
+    /// time is right: the source `SET` says that somebody set it, and since the shell's `date set` that somebody can be anybody who types, with
+    /// a wrong year. A year 40 ahead would thin the history (101 commits to 33 in ten passes, and only the head after thirty), and putting the date back does not bring it back. So
+    /// the program does not map the source to confirmation, and there is no way here to confirm. The commits are stamped with the time read,
+    /// right or wrong: the stamp is what was read, not a statement that it was true.
+    pub fn from_wall(monotonic: u64, boot: [u8; 16], seconds: Option<i64>) -> Clock {
+        Clock { monotonic, wall: WallClock::Unconfirmed, stamp: Stamp { boot, monotonic, wall: seconds } }
+    }
+}
+
 /// An answer: its status, its words, and how many bytes of the buffer it
 /// wrote, from the first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

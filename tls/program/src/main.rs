@@ -146,6 +146,7 @@ fn refused(r: &Refusal) -> Refused {
         Refusal::TooLarge(Size::Handshake) => Refused { a: largest::HANDSHAKE, ..Refused::of(Code::TooLarge) },
         Refusal::TooLarge(Size::Record) => Refused { a: largest::RECORD, ..Refused::of(Code::TooLarge) },
         Refusal::TooLarge(Size::Message) => Refused { a: largest::MESSAGE, ..Refused::of(Code::TooLarge) },
+        Refusal::TooLarge(Size::Chain) => Refused { a: largest::CHAIN, ..Refused::of(Code::TooLarge) },
         Refusal::Usage(_) => Refused::of(Code::Usage),
         Refusal::Stopped => Refused::of(Code::Interrupted),
         // `Refusal` may grow; what this does not know is a refusal all the same.
@@ -203,6 +204,8 @@ fn fetch() {
 }
 
 fn connect_and_get(job: &JobRead, page: *mut u8) -> Result<u64, Refused> {
+    #[cfg(feature = "test-image")]
+    let started = clock();
     let config = config().map_err(|r| refused(&r))?;
     let grant = Grant::new(slot::GRANT);
     let mut session = grant.open_within(SESSION_PAGES, OPEN_MS).map_err(|e| connection(&e, 10))?;
@@ -212,12 +215,22 @@ fn connect_and_get(job: &JobRead, page: *mut u8) -> Result<u64, Refused> {
         other => connection(&other, 0),
     })?;
     let mut io = Wire { session: &mut session, socket };
+    // A list of authorities more than a year old is said once to the shell, which prints it; the fetch goes on (design 5).
+    if let Some(published) = Wall.unix_time().and_then(nacre_tls::stale_roots) {
+        match say(slot::WIRE, Message::Stale { published }) {
+            Ok(answer) if answer.label == Answer::More as u32 => {}
+            _ => return Err(Refused::of(Code::Interrupted)),
+        }
+    }
     // The hook of the crash boot (the test image only): a request for `/crash.test` makes this program fault once a megabyte of the answer is with the shell, which must say so, remove what it had begun and carry on.
     #[cfg(feature = "test-image")]
     let crash = job.request().windows(11).any(|w| w == b"/crash.test");
     // It faults after about a megabyte, so that the shell has put parts of the answer on the disk that it must take away.
     #[cfg(feature = "test-image")]
     let mut delivered = 0usize;
+    // When the first of the answer was with the shell, for the speed measurement of docs/design-tls.md 3.4 (the test image only).
+    #[cfg(feature = "test-image")]
+    let mut first = 0u64;
     let mut sink = |bytes: &[u8]| -> bool {
         for chunk in bytes.chunks(DATA_MOST) {
             // SAFETY: the pool is mapped (see `fetch`); the data pages start at `DATA_AT` and hold
@@ -234,6 +247,9 @@ fn connect_and_get(job: &JobRead, page: *mut u8) -> Result<u64, Refused> {
             #[cfg(feature = "test-image")]
             {
                 delivered += chunk.len();
+                if first == 0 {
+                    first = clock();
+                }
             }
             #[cfg(feature = "test-image")]
             if crash && delivered >= 1_000_000 {
@@ -246,6 +262,11 @@ fn connect_and_get(job: &JobRead, page: *mut u8) -> Result<u64, Refused> {
     };
     let outcome = nacre_tls::get(&config, job.name(), &mut io, job.request(), &LIMITS, &mut sink);
     let _ = io.session.close_socket(socket);
+    #[cfg(feature = "test-image")]
+    if let Ok(o) = &outcome {
+        let ms = |from: u64, to: u64| to.saturating_sub(from) / 1_000_000;
+        println!("tls: fetched {} bytes in {} ms (the first of it after {} ms)", o.bytes, ms(started, clock()), ms(started, first));
+    }
     outcome.map(|o| o.bytes).map_err(|r| refused(&r))
 }
 
@@ -279,6 +300,11 @@ fn self_test() {
     match nacre_tls::known_answers::run_embedded() {
         Ok(r) => println!("tls: known answers: {} cases, {} accepted, {} refused, {} skipped: all as published", r.cases, r.accepted, r.refused, r.skipped),
         Err(e) => println!("tls: WRONG, a known answer failed: {e:?}"),
+    }
+    // The speed of the record layer by itself (the test image only: a measurement, not a part of the program).
+    #[cfg(feature = "test-image")]
+    for (name, ns) in nacre_tls::known_answers::cipher_speed(&clock, 4 << 20) {
+        println!("tls: cipher speed: {name} 4 MiB in {} ms", ns / 1_000_000);
     }
     println!("tls: stack used {} of {} bytes, heap mapped {} bytes", nacre_rt::stack::used(STACK_PAGES), STACK_PAGES * 4096, nacre_rt::heap::mapped());
 }
