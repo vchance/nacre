@@ -1,6 +1,6 @@
 # Random addresses for programs, and whether for the kernel
 
-Status: **stages 1 to 3 approved** by the owner with the recommended answers, 2026-12-27; **stages 1 and 2 are
+Status: **stages 1 to 3 approved** by the owner with the recommended answers, 2026-12-27; **stages 1 to 3 are
 built** (section 8, and `docs/domains.md`, "Loader (as built)"). Sections 1 to 7 are the proposal.
 
 ## To decide
@@ -160,7 +160,7 @@ Each is one pull request.
 | 4 | If wanted: the root task's image and stack, slid by the kernel | 100 + 100 | |
 | 5 | Not recommended: the kernel | Not sized | |
 
-## 8. As built (stages 1 and 2)
+## 8. As built (stages 1 to 3)
 
 **Who is placed.** Every program that a parent starts with `user::spawn`. **The kernel and the root task are
 not**: the root task has the image, stack and heap it was linked with (stage 4 is not approved). Its mapping

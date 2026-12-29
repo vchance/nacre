@@ -1,6 +1,7 @@
 # TLS for `fetch`
 
-Status: **approved**, 2026-12-28, not built yet. The owner decided that an established outside library may be used
+Status: **approved**, 2026-12-28; **built, stages T0 to T3** (2026-12-29; T4 is not part of the plan). Tried with public
+sites from QEMU, not on real hardware. The owner decided that an established outside library may be used
 for TLS, as the first third-party code in Nacre's programs, with exact versions fixed, and then approved this plan with
 the recommended answers of section 14, stages T0 to T3. The exception is for TLS only: the network stack and everything
 else stay our own. A trial build backs section 3 and is described in section 12.
@@ -8,8 +9,8 @@ else stay our own. A trial build backs section 3 and is described in section 12.
 ## To decide
 
 **What it gives.** `fetch https://host/path file` works, and a download is known to come from the host in the
-address, not from whoever sat on the way. Today `docs/design-shell-net.md` says plainly that `fetch` saves "what
-somebody on the way chose to send".
+address, not from whoever sat on the way. Over plain `http://`, `fetch` still saves
+what somebody on the way chose to send (`docs/design-shell-net.md`).
 
 **What it does not give.** No privacy for the name of the host (DNS is plain, and the name goes in the clear in the
 ClientHello). No revocation checking (section 8). No protection from a CA that Mozilla still trusts. No sure time:
@@ -792,6 +793,47 @@ and the boots. Where it differs from the text above:
   and inlining puts one crate's code in another's function. No baseline: nothing passes or fails. It was run on x86-64 only. Neither this nor the timing test is a proof; section 3.4's reasons for the choice stand.
 
 **Total**: about 2 100 lines of code and 2 150 of tests and scripts of our own over T0 to T3, plus the vendored tree.
+
+### Public sites (2026-12-29)
+
+Until this date `fetch https://` had spoken only to our own test servers. `scripts/fetch-public-sites.py` (run by hand, **not
+in CI**) boots `full` on QEMU's user network and fetches public addresses; the guest trusts its real list of authorities and
+reads the host's clock. One run, from one network:
+
+| Address | What the shell said | What the site sends (seen from the host with `openssl s_client`) |
+|---|---|---|
+| `example.com/` | fetched 577 bytes | ECDSA, SSL.com, 4 certificates, `Certificate` 3 688 bytes |
+| `www.google.com/robots.txt` | fetched 12 526 bytes | Google Trust Services, 3, 3 790 |
+| `www.google.com/` | refused: no `close_notify`, 90 401 bytes not kept | no length and no `close_notify`: nobody can tell whether it is whole |
+| `letsencrypt.org/robots.txt` | fetched 14 bytes | Let's Encrypt, ECDSA P-256 leaf under P-384, 4, 3 648 |
+| `github.com/robots.txt` | fetched 30 190 bytes | Let's Encrypt, 4, 3 416; no IPv6 address |
+| `www.cloudflare.com/robots.txt` | fetched 1 099 bytes | Google Trust Services, 3, 2 568; head of 3 781 bytes |
+| `aws.amazon.com/robots.txt` | fetched 13 929 bytes | Amazon, RSA 2048, 3, 3 941 |
+| `www.microsoft.com/robots.txt` | fetched 6 351 bytes | Microsoft under DigiCert, RSA 4096, 3, 5 902; a CNAME chain |
+| `en.wikipedia.org/robots.txt` | fetched 28 297 bytes | Let's Encrypt, 4, 4 140 |
+| `www.kernel.org/finger_banner` | fetched 712 bytes | GlobalSign, RSA, 3, 4 966 |
+| `www.rfc-editor.org/rfc/rfc2606.txt` | fetched 8 008 bytes | Google Trust Services, 3, 2 502; no length, ended with `close_notify` |
+| `mozilla.org/` | status 301, points to `https://www.mozilla.org/` | a redirect |
+| `nginx.org/robots.txt` | refused: this server does not speak TLS 1.3 | answers a TLS 1.3 offer with `protocol_version` |
+| `expired`, `wrong.host`, `self-signed`, `untrusted-root` `.badssl.com` | each refused: this server does not speak TLS 1.3 | `handshake_failure` to a TLS 1.3 offer: **these say nothing about the certificate checks** |
+| `example.com/`, `github.com/robots.txt` with `--rtc 2035-01-01T00:00:00` | refused: the certificate has expired (after the roots-age line) | the date check against real chains |
+
+- **No handshake failed for a fault of ours**, and no limit was near. The nearest is the number of certificates: 4 of 10. The
+  others: `Certificate` 5 902 of 65 535 bytes, `CertificateVerify` 264 of 2 048, `NewSessionTicket` 290 of 8 192,
+  `ServerHello` 122 of 2 048, `EncryptedExtensions` 39 of 4 096, at most 4 messages of a flight (limit 32 in one record); no
+  site asked for a client certificate (`CertificateRequest`, limit 8 KiB).
+- **A page with no `Content-Length` from a server that does not send `close_notify` is refused**, although `curl` saves it.
+  That is the rule of section 8 ("Truncation") and stays: the alternative is to take a cut file for a whole one.
+- **What was changed.** The request said `User-Agent: nacre`, which names this system to every server: it is `fetch` now.
+  The request is `GET`, `Host`, `User-Agent: fetch`, `Accept-Encoding: identity`, `Connection: close`; the ClientHello has
+  the server name, ALPN `http/1.1` and nothing of the machine; the DHCP request (seen by the local network only) has the
+  card's address and no name. A redirect to a path now says the whole address; one to `http` or to something that cannot be
+  shown says that the file has moved, where before only the status was printed.
+- **Still true and not met here:** a redirect to an address over 200 bytes is not shown, and a path over 256 bytes cannot be
+  typed (`net/src/http.rs`, `MAX_PATH`), so signed download addresses of some hosts cannot be fetched.
+- **What this does not show:** real network cards or hardware; other networks (middleboxes, captive portals, a proxy that
+  re-signs); IPv6, which the system does not have; a server that asks for P-256 (all of these took X25519; P-256 is covered
+  by the host tests); a large file; other sites, or these on another day.
 
 ## 14. Decisions for the owner
 

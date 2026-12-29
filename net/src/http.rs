@@ -126,7 +126,7 @@ pub fn request(url: &Url<'_>, out: &mut [u8]) -> Option<usize> {
     if url.port != if url.secure { 443 } else { 80 } {
         write!(out, ":{}", url.port).ok()?;
     }
-    out.write_str("\r\nUser-Agent: nacre\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n").ok()?;
+    out.write_str("\r\nUser-Agent: fetch\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n").ok()?;
     Some(out.1)
 }
 
@@ -295,10 +295,36 @@ fn number(digits: &[u8]) -> Option<u64> {
     core::str::from_utf8(digits).ok()?.parse().ok()
 }
 
-/// Whether `target` (a `Location`) is something to print: an `https` address of visible ASCII and not more than
-/// 200 bytes. A redirect is reported and never followed, and this is all of it that is said.
-pub fn printable(target: &[u8]) -> Option<&str> {
-    let text = core::str::from_utf8(target).ok()?;
-    let rest = text.get(..8).filter(|s| s.eq_ignore_ascii_case("https://"))?;
-    (text.len() <= 200 && text.len() > rest.len() && text.bytes().all(|b| b.is_ascii_graphic())).then_some(text)
+/// Where a redirect points, as far as it is for the user to be told. A redirect is reported and never followed,
+/// and this is all of it that is said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Redirect<'a> {
+    /// An `https` address.
+    Address(&'a str),
+    /// A path, with its first `/`: at the server and with the scheme that were asked.
+    Path(&'a str),
+    /// An `http` address: where to is not said.
+    Plain,
+    /// Nothing that is shown: none, one not kept (too long), one of bytes that are not for a terminal, or in another form.
+    Unshown,
+}
+
+/// What of `target` (a `Location`) is something to print: an `https` address or a path, of visible ASCII and not more
+/// than 200 bytes. It is the server's: nothing else of it gets out of here.
+pub fn redirect(target: &[u8]) -> Redirect<'_> {
+    let Ok(text) = core::str::from_utf8(target) else { return Redirect::Unshown };
+    if text.len() > 200 || !text.bytes().all(|b| b.is_ascii_graphic()) {
+        return Redirect::Unshown;
+    }
+    let begins = |scheme: &str| text.len() > scheme.len() && text.get(..scheme.len()).is_some_and(|s| s.eq_ignore_ascii_case(scheme));
+    if begins("https://") {
+        Redirect::Address(text)
+    } else if begins("http://") {
+        Redirect::Plain
+    } else if text.starts_with('/') && !text.starts_with("//") {
+        // `//host/path` names another server: not a path.
+        Redirect::Path(text)
+    } else {
+        Redirect::Unshown
+    }
 }

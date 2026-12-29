@@ -191,6 +191,7 @@ jobs:
   # advisories; the rest of the time they are checked daily (daily.yml).
   third-party:
     name: Outside code in third_party/
+    timeout-minutes: 30
     needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     # `shell: bash` is `bash -eo pipefail`; the default, `bash -e`, lets a failure on the
