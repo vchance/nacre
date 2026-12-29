@@ -7,7 +7,7 @@ fn a_job_is_read_back_and_nothing_else_is_taken() {
     assert!(Job { name: "example.test", port: 443, badge: 77, request }.write(&mut page));
     let job = JobRead::read(&page).unwrap();
     assert_eq!((job.name(), job.port, job.badge, job.request()), ("example.test", 443, 77, &request[..]));
-    for (at, byte) in [(0, 1), (4, 0), (5, 0), (6, 0), (7, 1), (9, 8)] {
+    for (at, byte) in [(0, 1), (4, 0), (5, 0), (6, 0), (7, 1), (9, 0x10)] {
         let mut bad = page.clone();
         bad[at] ^= byte;
         if at == 4 || at == 5 {
@@ -25,7 +25,7 @@ fn a_job_is_read_back_and_nothing_else_is_taken() {
     assert!(JobRead::read(&odd).is_none(), "a name with a blank in it");
     assert!(!Job { name: "", port: 443, badge: 0, request }.write(&mut page));
     assert!(!Job { name: &"a".repeat(254), port: 443, badge: 0, request }.write(&mut page));
-    assert!(!Job { name: "a", port: 443, badge: 0, request: &[0; 1025] }.write(&mut page));
+    assert!(!Job { name: "a", port: 443, badge: 0, request: &[0; REQUEST_MOST + 1] }.write(&mut page));
     assert!(JobRead::read(&page[..100]).is_none());
 }
 

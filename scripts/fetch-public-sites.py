@@ -16,11 +16,14 @@ Run it by hand, and not in a loop:
     scripts/fetch-public-sites.py --refused                # sites that must be refused
     scripts/fetch-public-sites.py --rtc 2035-01-01T00:00:00 https://example.com/
                                                            # another clock: "expired"
+    scripts/fetch-public-sites.py --sha256 https://example.com/
+                                                           # what is in each file on the disk, to set beside a download on the host
 
 It needs what the x86 boots of scripts/test-matrix.py need, and the network. It exits 1
 only if the boot itself failed: a site's answer is for the reader.
 """
 import argparse
+import hashlib
 import importlib.util
 import os
 import re
@@ -42,7 +45,9 @@ SITES = [
     "https://en.wikipedia.org/robots.txt",         # large for a robots.txt
     "https://www.kernel.org/finger_banner",        # GlobalSign, RSA, a small text file
     "https://www.rfc-editor.org/rfc/rfc2606.txt",  # an answer the server would send in chunks to HTTP/1.1
-    "https://mozilla.org/",                        # a redirect
+    "https://mozilla.org/",                        # redirects, to another name and then a path
+    # A release file on github.com: a redirect to another host with a signed address of some hundreds of bytes.
+    "https://github.com/jqlang/jq/releases/download/jq-1.7.1/sha256sum.txt",
     "https://nginx.org/robots.txt",                # TLS 1.2 only: a sound refusal
 ]
 
@@ -62,12 +67,23 @@ def matrix():
     return module
 
 
+def sha256_on(m, disk, path):
+    """The SHA-256 of the file `path` of the pool on `disk`."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(m.pool_partition(disk))
+    cat = subprocess.run([m.NACRE_FS, "cat", image, path], capture_output=True)
+    os.remove(image)
+    return f"sha256 {hashlib.sha256(cat.stdout).hexdigest()}" if cat.returncode == 0 else "(nacre-fs did not read it)"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("urls", nargs="*")
     parser.add_argument("--refused", action="store_true", help="the sites that must be refused")
     parser.add_argument("--no-build", action="store_true", help="boot the `full` kernel that is there")
     parser.add_argument("--rtc", help="the guest's clock, YYYY-MM-DDTHH:MM:SS UTC (the host's if not said)")
+    parser.add_argument("--sha256", action="store_true", help="say the SHA-256 of each file fetched, as `nacre-fs` reads it on the host")
     parser.add_argument("--pcap", help="write every frame the guest sends and receives to this file")
     args = parser.parse_args()
     urls = args.urls or (REFUSED if args.refused else SITES)
@@ -82,6 +98,8 @@ def main():
     if not args.no_build:
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", m.X86_TARGET, "--features", "full",
                         "--target-dir", m.nvme_target("full")], cwd=ROOT, check=True)
+    if args.sha256:
+        subprocess.run(["cargo", "build", "-q", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
     os.makedirs(m.OUT, exist_ok=True)
     m.make_stick(kernel, stick)
     machine = m.shell_net_machine()
@@ -127,6 +145,8 @@ def main():
         lines = [line.lstrip("> ").rstrip() for line in re.sub(r"\x1b\[[0-9;]*m", "", said).split("\n")]
         answer = [line for line in lines
                   if line.startswith(("fetched ", "fetch:", "the ", "https ", "there is", "no ", "that ", "not ", "too long", "it "))]
+        if args.sha256 and any(line.startswith("fetched ") for line in answer):
+            answer.append(sha256_on(m, disk, f"f{n}"))
         print(f"{url}\n    " + "\n    ".join(answer or ["(no answer that is known; see the log)"]))
     print(f"the whole log: {log}")
     if not problem:

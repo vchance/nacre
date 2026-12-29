@@ -4,12 +4,13 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write;
 
 use console::shell::{ERROR, Failure, NetCommand, PLAIN};
 use nacre_net::Ipv4Addr;
 use nacre_net::grant::{Prefix, Range, Spec, role};
-use nacre_net::http::{self, HttpError, Redirect, Response, Url, UrlError};
+use nacre_net::http::{self, Chain, HttpError, Location, Redirect, Response, Stop, Url, UrlError};
 use nacre_net::proto::Status;
 use nacre_tlswire::{Answer, Code, DATA_AT, DATA_MOST, Job, Message, POOL_PAGES as TLS_POOL_PAGES, Refused, slot};
 use user::mapping::Spot;
@@ -30,6 +31,7 @@ const FETCH_MOST: u64 = 16 << 20;
 /// say everything.
 const CONNECT_MS: u64 = 15_000;
 const SILENCE_MS: u64 = 20_000;
+/// The one time limit of a fetch, its redirects included.
 const FETCH_NS: u64 = 600_000_000_000;
 /// How long the service may take to be there, and to open or close a session.
 const SERVICE_NS: u64 = 60_000_000_000;
@@ -98,8 +100,8 @@ fn said_of_answer(error: HttpError) -> Failure {
 enum Ended {
     Net(Error),
     Said(Failure),
-    /// A redirect, which is told and not followed: the status, and the `Location` as far as it was kept.
-    Moved(u16, [u8; 256], usize),
+    /// A redirect: the status, and where it says it points ([`Location`]; `Err` for one that is no bytes to look at).
+    Moved(u16, Result<Vec<u8>, Stop>),
 }
 
 impl From<Error> for Ended {
@@ -172,7 +174,7 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
         NetCommand::Ping(host) => ping(&mut session, host, interrupt, out),
         NetCommand::Fetch(_, path) => match (files, &url) {
             (Some(files), Some(url)) if url.secure => match tls {
-                Some(tls) => fetch_secure(&mut session, &root, url, path, files, interrupt, tls, out),
+                Some(tls) => follow(&mut session, &root, url, path, files, interrupt, tls, out),
                 None => Err(Failure::Said("https is not available here: this system has no TLS").into()),
             },
             (Some(files), Some(url)) => fetch(&mut session, url, path, files, interrupt, out),
@@ -185,8 +187,8 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
     if !lost {
         let _ = session.close_within(&grant, SESSION_MS);
     }
-    if let Err(Ended::Moved(number, target, len)) = &done {
-        moved(*number, target.get(..*len).unwrap_or(&[]), url.as_ref(), out)?;
+    if let Err(Ended::Moved(number, target)) = &done {
+        moved(*number, target.as_deref().unwrap_or(&[]), url.as_ref(), out)?;
         return Err(Failure::Reported);
     }
     done.map_err(|ended| match ended {
@@ -295,10 +297,11 @@ fn fetch(session: &mut Session, url: &Url<'_>, path: &str, files: u64, interrupt
     let len = http::request(url, &mut request).ok_or(Failure::Said("too long a URL"))?;
     let (socket, _) = session.connect_within(BADGE, (address, url.port), CONNECT_MS)?;
     session.send(socket, &request[..len], SILENCE_MS)?;
+    let until = clock().saturating_add(FETCH_NS);
     // Nothing is made on the disk before there is something to put there.
     let mut response = Response::new();
     let mut incoming = None;
-    let received = receive(session, socket, &mut response, path, files, interrupt, &mut incoming);
+    let received = receive(session, socket, &mut response, path, files, interrupt, until, &mut incoming);
     let incoming = match (received, incoming) {
         (Ok(()), Some(incoming)) => incoming,
         // The answer was good, and empty.
@@ -318,17 +321,22 @@ fn fetch(session: &mut Session, url: &Url<'_>, path: &str, files: u64, interrupt
 
 /// What the answer's failure is, with where a redirect points kept to be told.
 fn answer_failure(error: HttpError, response: &Response) -> Ended {
-    if let HttpError::Status(number @ (301 | 302 | 303 | 307 | 308)) = error {
-        let mut kept = [0; 256];
-        let target = response.location();
-        let len = target.len().min(kept.len());
-        kept[..len].copy_from_slice(&target[..len]);
-        return Ended::Moved(number, kept, len);
+    if let HttpError::Status(number) = error
+        && http::is_redirect(number)
+    {
+        let target = match response.location() {
+            Location::At(target) => Ok(target.to_vec()),
+            Location::Nowhere => Err(Stop::Nowhere),
+            Location::TooLong => Err(Stop::TooLong),
+            Location::Twice => Err(Stop::Twice),
+        };
+        return Ended::Moved(number, target);
     }
     Ended::Said(said_of_answer(error))
 }
 
-/// Says that the file has moved, and where if that is something to print (`http::redirect`). Nothing is followed.
+/// Says that the file has moved, and where if that is something to print (`http::redirect`). Nothing is followed:
+/// this is for a fetch that began with `http://`.
 fn moved(number: u16, target: &[u8], url: Option<&Url<'_>>, out: &mut impl Write) -> Result<(), Failure> {
     const NOT: &str = "which is not followed: type it to fetch it";
     write!(out, "{ERROR}the server answered with status {number}")?;
@@ -372,6 +380,7 @@ fn absorb<'a>(response: &mut Response, piece: &[u8], path: &'a str, files: u64, 
 
 /// Takes the answer to its end, or to what is wrong with it. `Ok` only when
 /// all of the content came.
+#[allow(clippy::too_many_arguments)]
 fn receive<'a>(
     session: &mut Session,
     socket: u16,
@@ -379,9 +388,9 @@ fn receive<'a>(
     path: &'a str,
     files: u64,
     interrupt: u64,
+    until: u64,
     incoming: &mut Option<Incoming<'a>>,
 ) -> Result<(), Ended> {
-    let give_up = clock().saturating_add(FETCH_NS);
     let mut heard = clock();
     let mut piece = [0; 2048];
     loop {
@@ -389,7 +398,7 @@ fn receive<'a>(
             return Err(Failure::Said("interrupted").into());
         }
         let now = clock();
-        if now > give_up || now.saturating_sub(heard) > SILENCE_MS * 1_000_000 {
+        if now > until || now.saturating_sub(heard) > SILENCE_MS * 1_000_000 {
             return Err(Failure::Said("nothing more came for too long").into());
         }
         let got = match session.read(socket, &mut piece, LOOK_MS)? {
@@ -534,10 +543,48 @@ impl<'a> Helper<'a> {
     }
 }
 
-/// `fetch https://...`: the answer comes through the `tls` program, which holds the one connection and everything that parses what the
+// What `tls` is handed must hold any request of a redirect.
+const _: () = assert!(http::MAX_REQUEST <= nacre_tlswire::REQUEST_MOST);
+
+/// `fetch https://...`: [`fetch_secure`] for the address, and again for each redirect of it, each time from the start:
+/// the name is looked up, a grant made for that address and port and taken back, a new `tls` checks the new host. What
+/// is followed and for how long is [`Chain`]'s; only the host of a redirect is said, never the address.
+#[allow(clippy::too_many_arguments)]
+fn follow(session: &mut Session, root: &Grant, first: &Url<'_>, path: &str, files: u64, interrupt: u64, tls: Tls, out: &mut impl Write) -> Result<(), Ended> {
+    let until = clock().saturating_add(FETCH_NS);
+    let mut chain = Chain::new(first, until);
+    let mut next = alloc::boxed::Box::new([0; http::MAX_URL]);
+    // The address of the last redirect, in the form `Chain` wrote it.
+    let mut text = String::new();
+    loop {
+        let moved = !text.is_empty();
+        let url = if moved { parse(&text)? } else { *first };
+        let (number, target) = match fetch_secure(session, root, &url, moved, path, files, interrupt, until, tls, out) {
+            Err(Ended::Moved(number, target)) => (number, target),
+            done => return done,
+        };
+        let followed = target.and_then(|target| chain.follow(&url, Location::At(&target), clock(), &mut next));
+        let len = match followed {
+            Ok(len) => len,
+            Err(stop) => {
+                writeln!(out, "{ERROR}fetch: status {number}: {stop}{PLAIN}")?;
+                return Err(Failure::Reported.into());
+            }
+        };
+        text = String::from_utf8_lossy(&next[..len]).into_owned();
+        let to = parse(&text)?;
+        write!(out, "fetch: status {number}, on to {}", to.host)?;
+        if to.port != 443 {
+            write!(out, ":{}", to.port)?;
+        }
+        writeln!(out)?;
+    }
+}
+
+/// `fetch https://...`, one address of it: the answer comes through the `tls` program, which holds the one connection and everything that parses what the
 /// server sends; the shell holds the file and the words. Whatever `tls` says is checked here and nothing a server chose is printed.
 #[allow(clippy::too_many_arguments)]
-fn fetch_secure(session: &mut Session, root: &Grant, url: &Url<'_>, path: &str, files: u64, interrupt: u64, tls: Tls, out: &mut impl Write) -> Result<(), Ended> {
+fn fetch_secure(session: &mut Session, root: &Grant, url: &Url<'_>, moved: bool, path: &str, files: u64, interrupt: u64, until: u64, tls: Tls, out: &mut impl Write) -> Result<(), Ended> {
     let address = find(session, url.host)?;
     let mut request = [0; http::MAX_REQUEST];
     let len = http::request(url, &mut request).ok_or(Failure::Said("too long a URL"))?;
@@ -546,7 +593,7 @@ fn fetch_secure(session: &mut Session, root: &Grant, url: &Url<'_>, path: &str, 
     let mut response = Response::new();
     let mut incoming: Option<Incoming<'_>> = None;
     let mut old_list = None;
-    let outcome = serve(&helper, wire, answer, &mut response, path, files, interrupt, &mut incoming, &mut old_list);
+    let outcome = serve(&helper, wire, answer, &mut response, path, files, interrupt, until, &mut incoming, &mut old_list);
     // Whatever the outcome, the helper goes now: its connection is reset and its memory is taken back.
     drop(helper);
     // The list of authorities is old: said once in a boot, before the outcome (design 5).
@@ -562,7 +609,9 @@ fn fetch_secure(session: &mut Session, root: &Grant, url: &Url<'_>, path: &str, 
             written
         });
         let more = if refused.code == Code::Truncated { format!(" ({kept} bytes came and were not kept)") } else { String::new() };
-        match writeln!(out, "{ERROR}fetch: https://{}{}{} refused: {refused}{more}{PLAIN}", url.host, if url.port == 443 { String::new() } else { format!(":{}", url.port) }, url.path) {
+        // The path of an address a redirect gave is the server's, and long: only the address that was typed is said whole.
+        let asked = if moved { "" } else { url.path };
+        match writeln!(out, "{ERROR}fetch: https://{}{}{asked} refused: {refused}{more}{PLAIN}", url.host, if url.port == 443 { String::new() } else { format!(":{}", url.port) }) {
             Ok(()) => Ended::Said(Failure::Reported),
             Err(_) => Ended::Said(Failure::Print),
         }
@@ -597,15 +646,14 @@ enum Served {
 
 /// Answers the helper's calls until it is done. `Err` is what ended the fetch on this side.
 #[allow(clippy::too_many_arguments)]
-fn serve<'a>(helper: &Helper<'_>, wire: u64, answer: u64, response: &mut Response, path: &'a str, files: u64, interrupt: u64, incoming: &mut Option<Incoming<'a>>, old_list: &mut Option<u64>) -> Result<Served, Ended> {
-    let give_up = clock().saturating_add(FETCH_NS);
+fn serve<'a>(helper: &Helper<'_>, wire: u64, answer: u64, response: &mut Response, path: &'a str, files: u64, interrupt: u64, until: u64, incoming: &mut Option<Incoming<'a>>, old_list: &mut Option<u64>) -> Result<Served, Ended> {
     let stop = |code: Answer| reply(answer, &user::Message::new(code as u32, [0; 4]));
     let mut delivered = 0u64;
     loop {
         if wait_until(interrupt, 0, 0).is_ok() {
             return Err(Failure::Said("interrupted").into());
         }
-        if clock() > give_up {
+        if clock() > until {
             return Err(Failure::Said("nothing more came for too long").into());
         }
         let received = match receive_call(wire, answer, 0, clock().saturating_add(LOOK_MS * 1_000_000)) {
