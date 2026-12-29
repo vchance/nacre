@@ -24,6 +24,7 @@ three starts of the laptop.
 |---|---|---|
 | 1 | May a stick be made whose `full` writes to the laptop's drive, inside the Nacre partition only? | **Yes**, once stages 1 to 3 have passed. The stick is made when the owner plugs it in and says so |
 | 2 | Which commands may change files? | **`write`, `copy` and `remove`**, as on a virtual machine's disk. `fetch` has no network on the laptop |
+| 2, open | `folder` and `rename` in the shell came after that answer | **Not decided.** Until the owner does, `full-nvme-write` answers that this build does not have them |
 | 3 | Compare the drive outside the partition before and after the first run? | **Yes, once.** It is one start of the report stick before and one after |
 | 4 | Does the writing kernel then become the everyday stick? | **Decide after the first run.** Until then the reading one stays the default |
 

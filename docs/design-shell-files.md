@@ -24,16 +24,25 @@ shell. The shell has six commands more:
 empty name (`a//b`), `.` and `..` are refused. A name with a blank goes in double
 quotes, in every command that takes one, `write` included. The quotes go around
 the whole path (`"my things/notes"`), a `/` at its end too (`"my things/"`).
-Quotes with no blank between them are part of the name.
+Quotes with no blank between them are part of the name. A quote that is not
+closed by the next one, or with more of a word after that, is refused: a name
+with a blank holds no `"`.
 
 **A `/` at the end of where something goes** says that it is a folder. `write`
 and `fetch` make files, so they refuse it, before anything is changed or any
-connection made; no name is taken from the address. For `copy` and `rename` it
-says where to put it: `copy SMALL.TXT docs/` makes `docs/SMALL.TXT`, `rename a /`
+connection made; no name is taken from the address. `show` and the stick's file
+of `copy` refuse it too. `remove x/` and `rename x/ y` do nothing if `x` is a
+file: the look and the change are one transaction. For where `copy` and `rename`
+put something it says where to put it: `copy SMALL.TXT docs/` makes `docs/SMALL.TXT`, `rename a /`
 moves `a` to the top folder. Without it, the last name is the new name, and a
 folder of that name is refused, not moved into. `copy` keeps the name as it was
 typed: a long name of the stick as that, a short name as the short name, and in
-the letter case typed, which the stick does not mind.
+the letter case typed, which the stick does not mind. A name with a character
+that is not printable ASCII is not kept: it could not be typed on a PC, so one
+is to be given (`copy <on stick> docs/<name>`).
+
+The kernel that writes a PC's drive (`full-nvme-write`) has no `folder` and
+`rename` (`docs/design-laptop-write.md`, question 2).
 
 ## 1.1 Nothing is replaced by `folder` or `rename`
 

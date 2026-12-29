@@ -32,7 +32,8 @@ write <file> <text>  make a file of one line, or replace it
 remove <file>        remove a file, or an empty folder
 folder <path>        make a folder
 rename <old> <new>   rename or move; a new ending in / is a folder to move into
-                     a name with blanks goes in \"quotes\"; docs/a is a in docs
+                     a name with blanks goes in \"quotes\"
+                     docs/a means a, in the folder docs
 ";
 
 /// And where there is USB.
@@ -108,6 +109,12 @@ impl<'a> Destination<'a> {
     }
 }
 
+/// Whether every character of `name` can be typed at this shell, whose screen
+/// and a PC's keys have ASCII alone.
+pub fn typeable(name: &str) -> bool {
+    name.bytes().all(|b| matches!(b, b' '..=b'~'))
+}
+
 /// The folder a path is in (empty: the top one), and its last name.
 pub fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -144,11 +151,12 @@ pub enum FileCommand<'a> {
     Show(&'a str),
     /// The path, and the line that becomes all the file holds.
     Write(&'a str, &'a str),
-    Remove(&'a str),
+    /// The path, and whether a `/` ended it: it is then to be a folder.
+    Remove(&'a str, bool),
     /// The folder to make.
     Folder(&'a str),
-    /// What is to be renamed, and what it is to be.
-    Rename(&'a str, Destination<'a>),
+    /// What is to be renamed, whether a `/` ended it, and what it is to be.
+    Rename(&'a str, bool, Destination<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +179,8 @@ pub enum ParseError {
     Slash,
     /// A name that begins with [`INCOMING`] for a file to be made.
     Reserved,
+    /// A name's quote with no other, or with more of a word after that one.
+    Quote,
 }
 
 impl ParseError {
@@ -185,6 +195,7 @@ impl ParseError {
             ParseError::Name => "name too long",
             ParseError::Slash => "that ends in /, which says a folder; a file is wanted",
             ParseError::Reserved => RESERVED_NAME,
+            ParseError::Quote => "a quote is not closed, or has no blank after it",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",
         }
     }
@@ -208,19 +219,29 @@ impl<'a> Words<'a> {
     }
 
     /// The next argument that is the name or path of a file or folder. One
-    /// with blanks in it goes in double quotes: from a `"` that begins a word
-    /// to the next `"` that ends one, with a blank between them. Quotes with
-    /// no blank between them are part of the name, as they always were.
-    fn name(&mut self) -> Option<&'a str> {
-        if let Some(quoted) = self.0.trim_start_matches(BLANK).strip_prefix('"')
-            && let Some((end, _)) =
-                quoted.match_indices('"').find(|&(at, _)| quoted[at + 1..].chars().next().is_none_or(|c| BLANK.contains(&c)))
-            && quoted[..end].contains(BLANK)
-        {
-            self.0 = &quoted[end + 1..];
-            return Some(&quoted[..end]);
+    /// with blanks in it goes in double quotes. A `"` that begins it is
+    /// closed by the next one, after which a blank or the line's end comes;
+    /// anything else is refused, and not taken for some other name. Quotes
+    /// with no blank between them are part of the name.
+    fn name(&mut self) -> Result<Option<&'a str>, ParseError> {
+        let Some(quoted) = self.0.trim_start_matches(BLANK).strip_prefix('"') else {
+            return Ok(self.next());
+        };
+        let end = quoted.find('"').ok_or(ParseError::Quote)?;
+        if quoted[end + 1..].chars().next().is_some_and(|c| !BLANK.contains(&c)) {
+            return Err(ParseError::Quote);
         }
-        self.next()
+        if quoted[..end].contains(BLANK) {
+            self.0 = &quoted[end + 1..];
+            Ok(Some(&quoted[..end]))
+        } else {
+            Ok(self.next())
+        }
+    }
+
+    /// The same, which must be there.
+    fn needed(&mut self) -> Result<&'a str, ParseError> {
+        self.name()?.ok_or(ParseError::Missing)
     }
 }
 
@@ -240,7 +261,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
     };
     if command == "write" {
         // The text is the rest of the line as it was typed, after one blank.
-        let path = words.name().ok_or(ParseError::Missing)?;
+        let path = words.needed()?;
         let text = words.0.strip_prefix(BLANK).ok_or(ParseError::Missing)?;
         if text.is_empty() {
             return Err(ParseError::Missing);
@@ -251,7 +272,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         words.next().ok_or(ParseError::Missing)
     }
     fn named<'a>(words: &mut Words<'a>) -> Result<&'a str, ParseError> {
-        file(words.name().ok_or(ParseError::Missing)?)
+        file(words.needed()?)
     }
     let parsed = match command {
         "help" => Command::Help,
@@ -259,16 +280,20 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "stats" => Command::Stats,
         "off" => Command::Off,
         "log" => Command::Log,
-        "files" => Command::File(FileCommand::List(words.name().unwrap_or("").trim_matches('/'))),
-        "show" => Command::File(FileCommand::Show(named(&mut words)?)),
-        "remove" => Command::File(FileCommand::Remove(named(&mut words)?)),
-        "stick" => Command::Stick(words.name().unwrap_or("").trim_matches('/')),
+        "files" => Command::File(FileCommand::List(words.name()?.unwrap_or("").trim_matches('/'))),
+        "show" => Command::File(FileCommand::Show(a_file(words.needed()?)?)),
+        "remove" => {
+            let word = words.needed()?;
+            Command::File(FileCommand::Remove(file(word)?, word.ends_with('/')))
+        }
+        "stick" => Command::Stick(words.name()?.unwrap_or("").trim_matches('/')),
         "folder" => Command::File(FileCommand::Folder(named(&mut words)?)),
-        "rename" => Command::File(FileCommand::Rename(
-            named(&mut words)?,
-            Destination::typed(words.name().ok_or(ParseError::Missing)?)?,
-        )),
-        "copy" => Command::Copy(named(&mut words)?, Destination::typed(words.name().ok_or(ParseError::Missing)?)?),
+        "rename" => {
+            let word = words.needed()?;
+            let from = file(word)?;
+            Command::File(FileCommand::Rename(from, word.ends_with('/'), Destination::typed(words.needed()?)?))
+        }
+        "copy" => Command::Copy(a_file(words.needed()?)?, Destination::typed(words.needed()?)?),
         "date" => match words.next() {
             None => Command::Date(DateCommand::Show),
             Some("set") => {
@@ -285,7 +310,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "network" => Command::Net(NetCommand::Address),
         "lookup" => Command::Net(NetCommand::Lookup(argument(&mut words)?)),
         "ping" => Command::Net(NetCommand::Ping(argument(&mut words)?)),
-        "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, made(words.name().ok_or(ParseError::Missing)?)?)),
+        "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, made(words.needed()?)?)),
         "run" => {
             let name = argument(&mut words)?;
             if name.len() > NAME {
@@ -316,12 +341,16 @@ fn file(path: &str) -> Result<&str, ParseError> {
     }
 }
 
+/// The path of a file that is to be read: a `/` at its end says a folder.
+fn a_file(word: &str) -> Result<&str, ParseError> {
+    let path = file(word)?;
+    if word.ends_with('/') { Err(ParseError::Slash) } else { Ok(path) }
+}
+
 /// The path of a file that a command is to make or replace.
 fn made(word: &str) -> Result<&str, ParseError> {
-    let path = file(word)?;
-    if word.ends_with('/') {
-        Err(ParseError::Slash)
-    } else if split_path(path).1.starts_with(INCOMING) {
+    let path = a_file(word)?;
+    if split_path(path).1.starts_with(INCOMING) {
         Err(ParseError::Reserved)
     } else {
         Ok(path)

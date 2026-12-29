@@ -10,7 +10,7 @@
 use alloc::vec;
 use core::fmt::Write;
 
-use console::shell::{Destination, Failure, Short, print_bytes, print_listed, split_path};
+use console::shell::{Destination, Failure, Short, print_bytes, print_listed, split_path, typeable};
 use user::stick::{Error, Failed, Seen, Session, Status, typed};
 use user::{clock, wait_until};
 
@@ -58,11 +58,15 @@ pub fn copy(
     interrupt: u64,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
+    let source = named(from)?;
+    // Into a folder, the file keeps the name it was asked for by: not one that
+    // could then not be typed, to read the file or to remove it.
+    if to.into && !typeable(split_path(&source).1) {
+        return Err(Failure::Said("that name cannot be typed here; give one: copy <on stick> <folder>/<name>"));
+    }
     let mut session = open(endpoint, out)?;
     // Nothing is made on the disk before the stick's file is found.
-    let source = named(from)?;
     let size = session.file(source.as_bytes()).map_err(said)?;
-    // Into a folder, the file keeps the name it was asked for by.
     let (folder, name) = to.place(&source);
     let mut incoming = Incoming::start_in(folder, name, files)?;
     if let Err(failure) = take(&mut session, size, &mut incoming, interrupt, out) {

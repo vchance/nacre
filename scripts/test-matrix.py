@@ -7963,6 +7963,10 @@ def run_full_copy(machine, name, log, timeout):
                 now_served()
                 keyboard = 1
                 failures = 0
+                # One of the copies goes into a folder, over a file there.
+                answered("folder into", ["made the folder into"])
+                answered("write into/END.RD keep me", ["wrote 8 bytes to into/END.RD"])
+                wanted["into/END.RD"] = b"keep me\n"
                 for file, said, served_again in (
                         ("END.RD", r"usbread: ending, as the test asks", True),
                         ("END.DSK", r"root: usb: ending usbdisk, as the test asks", True),
@@ -7979,8 +7983,13 @@ def run_full_copy(machine, name, log, timeout):
                             failures += 1
                             now_served(failures)
 
-                    stopped(f"copy {file} keep.bin", gone if served_again else renewed, restart=restarted_after)
+                    target = "into/" if file == "END.RD" else "keep.bin"
+                    stopped(f"copy {file} {target}", gone if served_again else renewed, restart=restarted_after)
                     keep()
+                    if target == "into/":
+                        answered("show into/END.RD", ["keep me"])
+                        if ".incoming" in answered("files into", ["END.RD"]):
+                            raise OSError("a part was left in the folder")
                     copied("SMALL.TXT", f"after-{file[4:].lower()}", COPY_SMALL)
                     keyboard_types()
                 # The disk's driver, in the middle of a copy and of a fetch:
@@ -9787,6 +9796,9 @@ def run_full_nvme(machine, name, log, timeout):
                     if not nacres_queue(b.monitor):
                         raise OSError("the driven drive's queue is not where `off` looks: that check would see nothing")
                     b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
+                    # The build that writes a PC's drive (docs/design-laptop-write.md, question 2).
+                    b.answered("folder late", "this build does not have folder and rename")
+                    b.answered("rename keep.bin late", "this build does not have folder and rename")
                     b.answered("copy SMALL.TXT small", f"copied {len(COPY_SMALL)} bytes")
                     b.answered("copy BIG.BIN big", f"copied {len(big)} bytes")
                     b.answered(f"fetch http://10.0.2.2:{web.port}/one fetched.bin", f"fetched {len(web_data)} bytes")
@@ -10992,7 +11004,7 @@ def run_full_folders(machine, name, log, timeout):
     wanted = {
         "docs": None, "docs/a": b"one\n", "docs/SMALL.TXT": small, "docs/got": fetched,
         "my things": None, "my things/MY NOTES.TXT": notes, "my things/b c": b"two  words\n",
-        "my things/renamed file": b"moves\n", "archive": None, "SMALL.TXT": small,
+        "my things/renamed file": b"moves\n", "archive": None, "SMALL.TXT": small, "docs/menu": b"menu\n",
     }
 
     def refusals(b):
@@ -11014,11 +11026,19 @@ def run_full_folders(machine, name, log, timeout):
                 ("files plain", "that is not a folder"),
                 ("write docs x", "that is a folder"),
                 ("show docs", "that is a folder"),
+                ("show plain/", "that ends in /, which says a folder; a file is wanted"),
+                ("copy SMALL.TXT/ y", "that ends in /, which says a folder; a file is wanted"),
+                ("remove plain/", "that is not a folder"),
+                ("remove nothing/", "no such file or folder"),
+                ("rename plain/ y", "that is not a folder"),
+                ("rename plain/ docs/", "that is not a folder"),
+                ('write "a b"c d', "a quote is not closed, or has no blank after it"),
+                (r'copy "long names/caf\u{e9} menu.txt" docs/', "that name cannot be typed here; give one"),
                 ("copy SMALL.TXT docs", "that is a folder"),
                 ("copy SMALL.TXT nofolder/", "no such file or folder"),
                 ("copy SMALL.TXT plain/", "a part of the path is not a folder"),
                 ("rename plain docs/a", "there is one of that name"),
-                ("rename plain docs", "there is one of that name"),
+                ("rename plain docs", "there is a folder of that name; to move into it, end it with /"),
                 ("rename docs plain", "there is one of that name"),
                 ("rename docs/a docs/a", "there is one of that name"),
                 ("rename plain plain", "there is one of that name"),
@@ -11029,8 +11049,9 @@ def run_full_folders(machine, name, log, timeout):
                 ("rename nothing x", "no such file or folder"),
                 ("rename plain nope/", "no such file or folder"),
                 ("rename plain plain/x", "a part of the path is not a folder"),
-                ("rename plain ..", "not a name for a file"),
-                ("rename plain docs//b", "not a name for a file"),
+                ("rename plain ..", "not a name for a file or folder"),
+                ("rename docs ..", "not a name for a file or folder"),
+                ("rename plain docs//b", "not a name for a file or folder"),
                 ("rename plain .incoming-x", "names that begin with .incoming- are for files on their way"),
                 ("rename plain docs/.incoming-a", "names that begin with .incoming- are for files on their way")):
             b.answered(line, answer)
@@ -11068,8 +11089,9 @@ def run_full_folders(machine, name, log, timeout):
         b.answered('files "my things/old"', "got")
         b.ended(b.start('rename "my things/old/got" /docs/got'))
         b.ended(b.start('rename "my things/old" archive'))
+        b.answered(r'copy "long names/caf\u{e9} menu.txt" docs/menu', "copied 5 bytes")
         b.answered("folder spare", "made the folder spare")
-        b.ended(b.start("remove spare"))
+        b.ended(b.start("remove spare/"))
         b.answered("files", "docs/", "my things/", "archive/", "SMALL.TXT")
 
     def second(b):
