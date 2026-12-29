@@ -413,7 +413,11 @@ pub fn canonical(url: &Url<'_>, out: &mut [u8]) -> Option<usize> {
         *digits.get_mut(at)? = b':';
         put(digits.get(at..)?, false)?;
     }
-    put(if url.path.is_empty() { b"/" } else { url.path.as_bytes() }, false)?;
+    // A redirect may give a query with no path (`https://host?q`); the path of it is `/`.
+    if url.path.is_empty() || url.path.starts_with('?') {
+        put(b"/", false)?;
+    }
+    put(url.path.as_bytes(), false)?;
     Some(len)
 }
 
@@ -441,14 +445,17 @@ pub enum Stop {
     Loop,
     /// More than [`MAX_HOPS`] redirects.
     TooMany,
+    /// To an address that is not public, after one that is ([`Chain::admit`]).
+    Local,
 }
 
 impl core::fmt::Display for Stop {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Stop::TooLong => return write!(f, "the address it points to is over {MAX_LOCATION} bytes"),
+            Stop::TooMany => return write!(f, "more than {MAX_HOPS} redirects"),
             Stop::TooLate => "the redirects took too long",
             Stop::Nowhere => "it has moved, and does not say where",
-            Stop::TooLong => "the address it points to is over 2048 bytes",
             Stop::Twice => "it points two ways",
             Stop::Bytes => "the address it points to has bytes that an address cannot have",
             Stop::Plain => "it points to an address without https, which is not followed",
@@ -457,18 +464,59 @@ impl core::fmt::Display for Stop {
             Stop::Relative => "it points to an address relative to the one asked, which is not followed",
             Stop::Address => "it points to an address that is not understood",
             Stop::Loop => "the redirects go round in a circle",
-            Stop::TooMany => "more than 5 redirects",
+            Stop::Local => "the site points into the local network; type that address yourself to fetch it",
         })
     }
 }
 
-/// The redirects of one `https` fetch: how many there have been, where they have been, and until when.
+/// The blocks that are not of the open internet's unicast addresses (the IANA special-purpose registry, multicast and
+/// what is reserved): a network's address and the bits of it that count.
+const NOT_PUBLIC: [([u8; 4], u8); 13] = [
+    ([0, 0, 0, 0], 8),
+    ([10, 0, 0, 0], 8),
+    ([100, 64, 0, 0], 10),
+    ([127, 0, 0, 0], 8),
+    ([169, 254, 0, 0], 16),
+    ([172, 16, 0, 0], 12),
+    ([192, 0, 0, 0], 24),
+    ([192, 0, 2, 0], 24),
+    ([192, 168, 0, 0], 16),
+    ([198, 18, 0, 0], 15),
+    ([198, 51, 100, 0], 24),
+    ([203, 0, 113, 0], 24),
+    // 224.0.0.0/4, multicast, and 240.0.0.0/4, reserved, the broadcast address among it.
+    ([224, 0, 0, 0], 3),
+];
+
+/// Whether `address` is a public one: a global unicast address that is not in this machine's own subnet, given as the
+/// lease's address and prefix (a local network may use public addresses). A prefix of 0 names no subnet.
+pub fn is_public(address: Ipv4Addr, subnet: (Ipv4Addr, u8)) -> bool {
+    let number = u32::from_be_bytes(address.0);
+    let within = |base: [u8; 4], prefix: u8| prefix != 0 && (number ^ u32::from_be_bytes(base)) >> (32 - u32::from(prefix.min(32))) == 0;
+    !NOT_PUBLIC.iter().any(|&(base, prefix)| within(base, prefix)) && !within(subnet.0.0, subnet.1)
+}
+
+/// An address that a [`Chain`] let be connected to: there is no other way to make one, so a connection that wants one
+/// cannot miss the check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Admitted(Ipv4Addr);
+
+impl Admitted {
+    pub fn address(self) -> Ipv4Addr {
+        self.0
+    }
+}
+
+/// The redirects of one `https` fetch: how many there have been, where they have been, until when, and whether it has
+/// been to the open internet.
 pub struct Chain {
     /// A number for each address asked: two that are the same address have the same number. Two that are not could by
     /// chance (or by a server's work), and then the second is refused as a circle, which saves nothing.
     seen: [u64; MAX_HOPS + 1],
     asked: usize,
     until: u64,
+    /// A public address was admitted.
+    public: bool,
 }
 
 /// FNV-1a.
@@ -483,7 +531,19 @@ impl Chain {
         let len = canonical(first, &mut text).unwrap_or(0);
         let mut seen = [0; MAX_HOPS + 1];
         seen[0] = number_of(text.get(..len).unwrap_or(&[]));
-        Chain { seen, asked: 1, until }
+        Chain { seen, asked: 1, until, public: false }
+    }
+
+    /// Whether `address`, which a host of the chain resolved to (the first one's too), may be connected to: once one of
+    /// them was public ([`is_public`]), no later one that is not. A site out there cannot send this machine into its
+    /// own network; a chain that stays inside it goes where it says.
+    pub fn admit(&mut self, address: Ipv4Addr, subnet: (Ipv4Addr, u8)) -> Result<Admitted, Stop> {
+        let public = is_public(address, subnet);
+        if self.public && !public {
+            return Err(Stop::Local);
+        }
+        self.public |= public;
+        Ok(Admitted(address))
     }
 
     /// The address to ask after `from` answered with `location`, written to `out` in the form of [`canonical`]: how
@@ -536,9 +596,6 @@ impl Chain {
                 let (authority, path) = rest.split_at(end);
                 if authority.contains('@') {
                     return Err(Stop::UserInfo);
-                }
-                if path.starts_with('?') {
-                    return Err(Stop::Address);
                 }
                 let (host, port) = match authority.split_once(':') {
                     None => (authority, 443),

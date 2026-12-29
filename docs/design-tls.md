@@ -636,8 +636,9 @@ and the boots. Where it differs from the text above:
   refused and http works" as the table of section 6 said. `x86-full-shell-tls-noseed` therefore checks "the network is gone" and `run tls`;
   `NoRandom` stays a defence in depth (the generator's quality is read at each draw) that the host tests cover.
 - **The shell's HTTP layer** accepts `https://` (port 443 by default, `Host` without the port when it is the default); a
-  `Location` is kept, and printed only if it is an `https://` address of visible ASCII up to 200 bytes: "the server answered with status
-  302; it points to <address>, which is not followed: type it to fetch it". An answer with no bytes or no status line is refused
+  redirect of `https` is followed ("Redirects as built"; until 2026-12-29 it was only printed). Over `http://` it is still only
+  printed: "the server answered with status 302; it points to <address>, which is not followed: type it to fetch it", for an `https`
+  address or a path of at most 200 bytes of visible ASCII. An answer with no bytes or no status line is refused
   (`Short` or `Malformed`), as `http://` did already for the first.
 - **The build.** `kernel/build.rs` runs the `cargo` that `tls/rust-toolchain.toml` selects (the environment of the outer cargo
   removed), `--locked --offline --release`, into `target/tls-program` (the test image: `target/tls-program-test`), and copies the
@@ -674,7 +675,8 @@ and the boots. Where it differs from the text above:
   `test` and `bench` (a `path`, `proc-macro`), a build script or any table but the few they have, in them and in the members of `tls/`.
 - **A name's final dot** (`example.com.`) is the name's own and is not part of what is used: the URL's host is `example.com`, which is what the
   resolver, the certificate's check, the server name sent and the `Host` line all get (`nacre_net::http::name`).
-- **The test server** has three modes more (`redirect`, `empty`, `nostatus`; the boot `x86-full-shell-tls` serves each); the boots are in `scripts/test-matrix.py`
+- **The test server** has two modes more (`empty`, `nostatus`; the boot `x86-full-shell-tls` serves each; the modes for redirects
+  are under "Redirects as built"); the boots are in `scripts/test-matrix.py`
   (`tls_machine`, `run_tls`): `x86-full-shell-tls`, `-noseed`, `-noclock`, `x86-full-tls-crash` (the test image faults when the request
   is for `/crash.test`, after the first of the answer), and the two known-answer boots.
 - **Done in T3:** the `tls_wire` fuzz target and the `-hostile` boot (below).
@@ -850,7 +852,8 @@ host whose signed address is 500 to 1 000 bytes; before this it could not be fet
   checks the certificate for the new host name against the clock. No right is wider than for one fetch. One line is printed
   for each hop, with the new host (and port, if not 443) and nothing else of the address.
 - **What is taken** (`Chain::follow`, `net/src/http.rs`, tested on the host): `https://...`; `//host/path`, which is `https`
-  to that host; `/path`, at the same host and port. A fragment is dropped. Refused, in words: `http` (never followed from
+  to that host; `/path`, at the same host and port. An address with a query and no path (`https://host?q`) gets the path `/`.
+  A fragment is dropped. Refused, in words: `http` (never followed from
   `https`), any other scheme, `user@` or `user:password@`, an address relative to the path (`page`, `../page`, `?query`),
   anything with a byte that is not visible ASCII, a host or port that `parse_url` would not take, two `Location` headers,
   none, one over 2 048 bytes. So a `Location` cannot add a line to the next request (that request is the six lines it always
@@ -859,7 +862,8 @@ host whose signed address is 500 to 1 000 bytes; before this it could not be fet
   is made from the new address alone.
 - **How many and how long:** 5 redirects; the sixth is refused, and so is an address that was asked before (compared in one
   form: lower-case scheme and host, no default port). The 10 minutes of a fetch are now one limit for the whole chain,
-  names, connections and handshakes included, beside each hop's own limits (15 s to connect, 20 s of silence).
+  names, connections and handshakes included, beside each hop's own limits (15 s to connect, 20 s of silence). It is checked
+  between steps and while `tls` runs: a name's lookup has its own 12 s and is not cut short, so a chain can end that much late.
 - **The file** is begun by the first content of an answer of status 200, so no redirect makes or changes one; the name is the
   one typed.
 - **Lengths:** `MAX_PATH` is 2 048 (was 256) and so is `MAX_LOCATION`. A presigned address of object storage is 500 to
@@ -872,9 +876,15 @@ host whose signed address is 500 to 1 000 bytes; before this it could not be fet
   shell's first stack of 64 KiB; the address being followed is on the heap. The deepest the shell's stack was in the redirect boot, five hops and a 2 048-byte address among them: 19 424 bytes (measured once with a temporary line, `user::stack::used`; not checked by the boot).
 - **A fetch that began with `http://` follows nothing**, as before: it is told an `https` address or a path of at most 200
   bytes, to type.
-- **Choice to know of:** the server chooses the next host and port, any of either. A redirect can so make this machine open a
-  TLS connection to an address of the local network; nothing is sent there but a ClientHello unless the certificate is good
-  for the name. Browsers do the same, less some ports.
+- **The local network:** once any address of the chain, the first one's included, was public, a later hop whose host
+  **resolves** to an address that is not public is refused before there is a grant for it: "the site points into the local
+  network; type that address yourself to fetch it". Not public: everything that is not a global unicast address (`NOT_PUBLIC`,
+  `net/src/http.rs`: 10/8, 172.16/12, 192.168/16, 100.64/10, 127/8, 169.254/16, the test and benchmark blocks, multicast,
+  reserved) and the subnet of the DHCP lease. A chain that was never outside goes where it says, and public to public on any
+  port. The state is in `Chain`, and `Helper::start` takes only what `Chain::admit` gave. Covered by the host tests; no boot
+  shows the refusal, as the emulated network has no public address to begin at.
+- **Choice to know of:** the server chooses the next host and port. A public site can make this machine open a connection to
+  any public address and port; a chain that began inside the local network can be sent anywhere.
 - **Tests:** `net/tests/http.rs` (joining, hostile values, the count, the circle, the time limit, any bytes); the boot
   `x86-full-shell-tls-redirect` (the test server's modes `to`, `hops`, `expect`); `x86-full-shell-net` (an `http` answer
   that points to `https` is not followed). Not in a boot: the 10 minutes, and a name looked up at a hop (the boots have no

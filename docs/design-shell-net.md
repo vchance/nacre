@@ -58,7 +58,7 @@ Without a network card the shell starts without a network and says so when asked
   line. So is one in a transfer or content encoding, which was not asked for.
 - **Only status 200 is saved.** Over `http://` a redirect is reported and not followed: the new
   place would be the choice of whoever sat on the way. Over `https://` it is followed to `https`
-  only, at most 5 times, each hop checked as the first (`docs/design-tls.md`, "Redirects as built").
+  only, at most 5 times, never from a public address into the local network, each hop checked as the first (`docs/design-tls.md`, "Redirects as built").
 - **A path is at most 2 048 bytes**; a typed line is at most 256, so a longer address comes only
   from a redirect.
 - **Limits**: 32 KiB before the content, 16 MiB of content, 15 s to connect, 20 s

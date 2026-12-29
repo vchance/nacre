@@ -10,7 +10,7 @@ use core::fmt::Write;
 use console::shell::{ERROR, Failure, NetCommand, PLAIN};
 use nacre_net::Ipv4Addr;
 use nacre_net::grant::{Prefix, Range, Spec, role};
-use nacre_net::http::{self, Chain, HttpError, Location, Redirect, Response, Stop, Url, UrlError};
+use nacre_net::http::{self, Admitted, Chain, HttpError, Location, Redirect, Response, Stop, Url, UrlError};
 use nacre_net::proto::Status;
 use nacre_tlswire::{Answer, Code, DATA_AT, DATA_MOST, Job, Message, POOL_PAGES as TLS_POOL_PAGES, Refused, slot};
 use user::mapping::Spot;
@@ -343,9 +343,8 @@ fn moved(number: u16, target: &[u8], url: Option<&Url<'_>>, out: &mut impl Write
     match (http::redirect(target), url) {
         (Redirect::Address(target), _) => write!(out, "; it points to {target}, {NOT}")?,
         (Redirect::Path(path), Some(url)) => {
-            let (scheme, usual) = if url.secure { ("https", 443) } else { ("http", 80) };
-            write!(out, "; it points to {scheme}://{}", url.host)?;
-            if url.port != usual {
+            write!(out, "; it points to http://{}", url.host)?;
+            if url.port != 80 {
                 write!(out, ":{}", url.port)?;
             }
             write!(out, "{path}, {NOT}")?;
@@ -479,12 +478,12 @@ impl Drop for Helper<'_> {
 }
 
 impl<'a> Helper<'a> {
-    fn start(root: &'a Grant, address: Ipv4Addr, url: &Url<'_>, request: &[u8], tls: Tls) -> Result<Helper<'a>, Ended> {
+    fn start(root: &'a Grant, address: Admitted, url: &Url<'_>, request: &[u8], tls: Tls) -> Result<Helper<'a>, Ended> {
         let mut helper = Helper { root, child: None, memory: None, mapped: None, wire: None, answer: None, lent: [None; 2], budget: None, domain: None };
         // A grant for this one address and port, with one socket, and nothing else.
         let spec = Spec {
             roles: role::CONNECT,
-            remote: Prefix { addr: address, len: 32 },
+            remote: Prefix { addr: address.address(), len: 32 },
             remote_ports: Range { lo: url.port, hi: url.port },
             local_ports: Range { lo: 1, hi: u16::MAX },
             sockets: 1,
@@ -559,7 +558,7 @@ fn follow(session: &mut Session, root: &Grant, first: &Url<'_>, path: &str, file
     loop {
         let moved = !text.is_empty();
         let url = if moved { parse(&text)? } else { *first };
-        let (number, target) = match fetch_secure(session, root, &url, moved, path, files, interrupt, until, tls, out) {
+        let (number, target) = match fetch_secure(session, root, &mut chain, &url, moved, path, files, interrupt, until, tls, out) {
             Err(Ended::Moved(number, target)) => (number, target),
             done => return done,
         };
@@ -584,8 +583,21 @@ fn follow(session: &mut Session, root: &Grant, first: &Url<'_>, path: &str, file
 /// `fetch https://...`, one address of it: the answer comes through the `tls` program, which holds the one connection and everything that parses what the
 /// server sends; the shell holds the file and the words. Whatever `tls` says is checked here and nothing a server chose is printed.
 #[allow(clippy::too_many_arguments)]
-fn fetch_secure(session: &mut Session, root: &Grant, url: &Url<'_>, moved: bool, path: &str, files: u64, interrupt: u64, until: u64, tls: Tls, out: &mut impl Write) -> Result<(), Ended> {
+fn fetch_secure(session: &mut Session, root: &Grant, chain: &mut Chain, url: &Url<'_>, moved: bool, path: &str, files: u64, interrupt: u64, until: u64, tls: Tls, out: &mut impl Write) -> Result<(), Ended> {
     let address = find(session, url.host)?;
+    // The very address the grant is to be for is asked about, before there is a grant.
+    let lease = session.lease(BADGE)?;
+    let address = match chain.admit(address, (lease.address, lease.prefix)) {
+        Ok(address) => address,
+        Err(stop) => {
+            write!(out, "{ERROR}fetch: https://{}", url.host)?;
+            if url.port != 443 {
+                write!(out, ":{}", url.port)?;
+            }
+            writeln!(out, " refused: {stop}{PLAIN}")?;
+            return Err(Failure::Reported.into());
+        }
+    };
     let mut request = [0; http::MAX_REQUEST];
     let len = http::request(url, &mut request).ok_or(Failure::Said("too long a URL"))?;
     let helper = Helper::start(root, address, url, &request[..len], tls)?;

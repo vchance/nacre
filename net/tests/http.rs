@@ -221,6 +221,9 @@ fn a_location_is_kept_whole_up_to_its_limit() {
     for len in [MAX_LOCATION + 1, MAX_LOCATION + 60, MAX_LOCATION + 65, 9000] {
         assert_eq!(location(&moved(&"a".repeat(len))).2, "long", "{len}");
     }
+    // The blanks before a value count to the line: one that did not fit is not followed cut.
+    let blanks = format!("HTTP/1.1 302 Found\r\nLocation: {}/{}\r\n\r\n", " ".repeat(500), "a".repeat(1999));
+    assert_eq!(location(&blanks).2, "long");
     assert_eq!(location(&moved("")).2, "nowhere");
     assert_eq!(location("HTTP/1.1 302 Found\r\n\r\n").2, "nowhere");
     assert_eq!(location("HTTP/1.1 302 Found\r\nLocation: /a\r\nlocation: /b\r\n\r\n").2, "twice");
@@ -256,6 +259,8 @@ fn a_redirect_is_joined_to_the_address_that_was_asked() {
     assert_eq!(ok("/x#://"), "https://from.test:8443/x");
     assert_eq!(ok("//to.test/path"), "https://to.test/path");
     assert_eq!(ok("//to.test:99"), "https://to.test:99/");
+    assert_eq!(ok("https://to.test?x=/a"), "https://to.test/?x=/a");
+    assert_eq!(ok("//to.test:99?x#y"), "https://to.test:99/?x");
 }
 
 #[test]
@@ -288,7 +293,6 @@ fn a_redirect_that_is_not_followed_says_why() {
         (b"https:///x", Stop::Address),
         (b"///x", Stop::Address),
         (b"//", Stop::Address),
-        (b"https://to.test?x", Stop::Address),
         (b"https://to.test:0/", Stop::Address),
         (b"https://to.test:65536/", Stop::Address),
         (b"https://to.test:/", Stop::Address),
@@ -371,4 +375,70 @@ proptest! {
             prop_assert_eq!(out[..n].iter().filter(|&&b| b == b'\n').count(), 6);
         }
     }
+}
+
+#[test]
+fn which_statuses_are_redirects() {
+    for (status, is) in [
+        (200, false), (299, false), (300, false), (301, true), (302, true), (303, true), (304, false), (305, false), (306, false), (307, true),
+        (308, true), (309, false), (404, false),
+    ] {
+        assert_eq!(is_redirect(status), is, "{status}");
+    }
+}
+
+/// The lease of the boots' network.
+const SUBNET: (Ipv4Addr, u8) = (Ipv4Addr([10, 0, 2, 15]), 24);
+
+#[test]
+fn which_addresses_are_public() {
+    let public = |text: &str| is_public(address(text).unwrap(), SUBNET);
+    // The first and the last of each block that is not, and the neighbours of both.
+    for (below, first, last, above) in [
+        ("", "0.0.0.0", "0.255.255.255", "1.0.0.0"),
+        ("9.255.255.255", "10.0.0.0", "10.255.255.255", "11.0.0.0"),
+        ("100.63.255.255", "100.64.0.0", "100.127.255.255", "100.128.0.0"),
+        ("126.255.255.255", "127.0.0.0", "127.255.255.255", "128.0.0.0"),
+        ("169.253.255.255", "169.254.0.0", "169.254.255.255", "169.255.0.0"),
+        ("172.15.255.255", "172.16.0.0", "172.31.255.255", "172.32.0.0"),
+        ("191.255.255.255", "192.0.0.0", "192.0.0.255", "192.0.1.0"),
+        ("192.0.1.255", "192.0.2.0", "192.0.2.255", "192.0.3.0"),
+        ("192.167.255.255", "192.168.0.0", "192.168.255.255", "192.169.0.0"),
+        ("198.17.255.255", "198.18.0.0", "198.19.255.255", "198.20.0.0"),
+        ("198.51.99.255", "198.51.100.0", "198.51.100.255", "198.51.101.0"),
+        ("203.0.112.255", "203.0.113.0", "203.0.113.255", "203.0.114.0"),
+        ("223.255.255.255", "224.0.0.0", "255.255.255.255", ""),
+    ] {
+        assert!(!public(first) && !public(last), "{first} to {last}");
+        for near in [below, above] {
+            assert!(near.is_empty() || public(near), "{near}");
+        }
+    }
+    // The lease's subnet, where it is of public addresses; a prefix of 0 names none.
+    let subnet = (Ipv4Addr([8, 8, 9, 20]), 23);
+    for (text, is) in [("8.8.7.255", true), ("8.8.8.0", false), ("8.8.9.255", false), ("8.8.10.0", true)] {
+        assert_eq!(is_public(address(text).unwrap(), subnet), is, "{text}");
+    }
+    assert!(is_public(Ipv4Addr([8, 8, 8, 8]), (Ipv4Addr([8, 8, 8, 8]), 0)));
+    assert!(!is_public(Ipv4Addr([8, 8, 8, 8]), (Ipv4Addr([8, 8, 8, 8]), 32)));
+}
+
+#[test]
+fn a_chain_that_has_been_outside_does_not_come_in() {
+    let first = parse_url("https://a.test/").unwrap();
+    let (inside, outside) = (Ipv4Addr([10, 0, 2, 2]), Ipv4Addr([93, 184, 216, 34]));
+    let admit = |chain: &mut Chain, to: Ipv4Addr| chain.admit(to, SUBNET).map(Admitted::address);
+    // Inside to inside, inside to outside, outside to outside.
+    let mut chain = Chain::new(&first, 100);
+    for to in [inside, inside, outside, outside] {
+        assert_eq!(admit(&mut chain, to), Ok(to));
+    }
+    // And then not back, however many are tried.
+    assert_eq!(admit(&mut chain, inside), Err(Stop::Local));
+    assert_eq!(admit(&mut chain, Ipv4Addr([192, 168, 1, 1])), Err(Stop::Local));
+    assert_eq!(admit(&mut chain, outside), Ok(outside));
+    // The first address counts.
+    let mut chain = Chain::new(&first, 100);
+    assert_eq!(admit(&mut chain, outside), Ok(outside));
+    assert_eq!(admit(&mut chain, Ipv4Addr([127, 0, 0, 1])), Err(Stop::Local));
 }
