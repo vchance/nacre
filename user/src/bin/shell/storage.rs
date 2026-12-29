@@ -5,7 +5,7 @@
 
 use core::fmt::Write;
 
-use console::shell::{Destination, Failure, FileCommand, LINE, Unmade, print_bytes, split_path as split, unmade};
+use console::shell::{Destination, Failure, FileCommand, INCOMING as PREFIX, LINE, RESERVED_NAME, Unmade, print_bytes, split_path as split, unmade};
 use user::files::proto::{ROOT_HANDLE, kind, status};
 use user::files::{Error, Session};
 use user::wait_until;
@@ -199,12 +199,10 @@ fn show(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: 
     Ok(())
 }
 
-/// What the name of a file that is not all there yet begins with. One that a
-/// power cut left is replaced by the next of that name.
-const PREFIX: &str = ".incoming-";
-/// Such a name is taken away by the next file of its name that comes: nothing
+/// A name that [`PREFIX`] begins is that of a file which is not all there yet.
+/// One that a power cut left is replaced by the next of that name, so nothing
 /// else is to be given one.
-const RESERVED: Failure = Failure::Said("names that begin with .incoming- are for files on their way");
+const RESERVED: Failure = Failure::Said(RESERVED_NAME);
 /// Bytes of one transaction, well below what the service takes
 /// (`proto::TXN_BYTES`).
 const TXN_BYTES: u64 = 512 << 10;

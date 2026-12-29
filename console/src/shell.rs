@@ -131,6 +131,11 @@ pub enum DateCommand {
     Set(u64),
 }
 
+/// What the name of a file on its way begins with: a `copy` or a `fetch` takes
+/// away what has the one it wants, so nothing else is given such a name.
+pub const INCOMING: &str = ".incoming-";
+pub const RESERVED_NAME: &str = "names that begin with .incoming- are for files on their way";
+
 /// The commands on files (`docs/design-shell-files.md`). A path has no `/` at
 /// its start or end; the empty one is the top folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +167,10 @@ pub enum ParseError {
     Name,
     /// Not a day and a time in the form `date set` takes.
     Date,
+    /// A `/` at the end of what is to be a file.
+    Slash,
+    /// A name that begins with [`INCOMING`] for a file to be made.
+    Reserved,
 }
 
 impl ParseError {
@@ -174,6 +183,8 @@ impl ParseError {
             ParseError::Extra => "too many arguments",
             ParseError::Number => "not a program number",
             ParseError::Name => "name too long",
+            ParseError::Slash => "that ends in /, which says a folder; a file is wanted",
+            ParseError::Reserved => RESERVED_NAME,
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",
         }
     }
@@ -234,7 +245,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         if text.is_empty() {
             return Err(ParseError::Missing);
         }
-        return Ok(Command::File(FileCommand::Write(file(path)?, text)));
+        return Ok(Command::File(FileCommand::Write(made(path)?, text)));
     }
     fn argument<'a>(words: &mut Words<'a>) -> Result<&'a str, ParseError> {
         words.next().ok_or(ParseError::Missing)
@@ -274,7 +285,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "network" => Command::Net(NetCommand::Address),
         "lookup" => Command::Net(NetCommand::Lookup(argument(&mut words)?)),
         "ping" => Command::Net(NetCommand::Ping(argument(&mut words)?)),
-        "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, named(&mut words)?)),
+        "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, made(words.name().ok_or(ParseError::Missing)?)?)),
         "run" => {
             let name = argument(&mut words)?;
             if name.len() > NAME {
@@ -302,6 +313,18 @@ fn file(path: &str) -> Result<&str, ParseError> {
     match path.trim_matches('/') {
         "" => Err(ParseError::Missing),
         path => Ok(path),
+    }
+}
+
+/// The path of a file that a command is to make or replace.
+fn made(word: &str) -> Result<&str, ParseError> {
+    let path = file(word)?;
+    if word.ends_with('/') {
+        Err(ParseError::Slash)
+    } else if split_path(path).1.starts_with(INCOMING) {
+        Err(ParseError::Reserved)
+    } else {
+        Ok(path)
     }
 }
 

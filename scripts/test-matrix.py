@@ -11006,6 +11006,11 @@ def run_full_folders(machine, name, log, timeout):
                 ("folder .", "not a name for a folder"),
                 ("folder .incoming-x", "names that begin with .incoming- are for files on their way"),
                 ("folder /", "argument missing"),
+                ("write late/ text", "that ends in /, which says a folder; a file is wanted"),
+                ("write docs/ text", "that ends in /, which says a folder; a file is wanted"),
+                (f"fetch http://10.0.2.2:{web.port}/one late/", "that ends in /, which says a folder; a file is wanted"),
+                ("write docs/.incoming-a text", "names that begin with .incoming- are for files on their way"),
+                (f"fetch http://10.0.2.2:{web.port}/one .incoming-a", "names that begin with .incoming- are for files on their way"),
                 ("files plain", "that is not a folder"),
                 ("write docs x", "that is a folder"),
                 ("show docs", "that is a folder"),
@@ -11045,8 +11050,11 @@ def run_full_folders(machine, name, log, timeout):
         b.answered("write docs/SMALL.TXT before", "wrote 7 bytes")
         b.answered("copy SMALL.TXT docs/", f"copied {len(small)} bytes to docs/SMALL.TXT")
         b.answered(f"fetch http://10.0.2.2:{web.port}/one docs/old/got", f"fetched {len(fetched)} bytes")
+        asked = len(web.asked)
         refusals(b)
-        # What was refused changed nothing.
+        # What was refused changed nothing, and no `fetch` of those asked anything.
+        if len(web.asked) != asked:
+            raise OSError(f"a refused `fetch` asked the server: {web.asked[asked:]}")
         b.answered("show plain", "moves")
         b.answered("show docs/a", "one")
         b.ended(b.start("rename plain moved"))

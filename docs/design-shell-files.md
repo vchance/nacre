@@ -26,8 +26,10 @@ quotes, in every command that takes one, `write` included. The quotes go around
 the whole path (`"my things/notes"`), a `/` at its end too (`"my things/"`).
 Quotes with no blank between them are part of the name.
 
-**A `/` at the end of where something goes** says that it is a folder, for `copy`
-and `rename` only: `copy SMALL.TXT docs/` makes `docs/SMALL.TXT`, `rename a /`
+**A `/` at the end of where something goes** says that it is a folder. `write`
+and `fetch` make files, so they refuse it, before anything is changed or any
+connection made; no name is taken from the address. For `copy` and `rename` it
+says where to put it: `copy SMALL.TXT docs/` makes `docs/SMALL.TXT`, `rename a /`
 moves `a` to the top folder. Without it, the last name is the new name, and a
 folder of that name is refused, not moved into. `copy` keeps the name as it was
 typed: a long name of the stick as that, a short name as the short name, and in
@@ -46,9 +48,10 @@ carry every right of the target's; both come from the shell's one grant.
 
 `copy`, `write` and `fetch` still replace a file of that name, whole.
 
-Neither command gives anything a name that begins with `.incoming-`: a copy or a
-fetch removes what has the name it wants for the file on its way. `write` does
-not refuse such a name, as before.
+`folder`, `rename`, `write`, `fetch` and `copy` give nothing a name that begins
+with `.incoming-`: a copy or a fetch removes what has the name it wants for the
+file on its way. `show`, `files` and `remove` work on such a name, so that one
+left over can be looked at and removed.
 
 ## 2. Choices
 

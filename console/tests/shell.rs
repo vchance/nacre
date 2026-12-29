@@ -327,7 +327,8 @@ fn quotes_change_no_line_that_meant_something() {
                 ["stick", path] => Command::Stick(named(path)),
                 ["show", path] if !named(path).is_empty() => Command::File(FileCommand::Show(named(path))),
                 ["remove", path] if !named(path).is_empty() => Command::File(FileCommand::Remove(named(path))),
-                ["fetch", url, path] if !named(path).is_empty() => Command::Net(NetCommand::Fetch(url, named(path))),
+                // A `/` at the end of what `fetch` makes is refused now.
+                ["fetch", url, path] if !named(path).is_empty() && !path.ends_with('/') => Command::Net(NetCommand::Fetch(url, named(path))),
                 _ => continue,
             };
             assert_eq!(parse(line.as_bytes()), Ok(before), "{line:?}");
@@ -521,5 +522,33 @@ fn help_names_the_commands_on_folders() {
     Shell::new().input(b"help\n", &mut with).unwrap();
     for line in ["folder <path>", "rename <old> <new>", "\"quotes\""] {
         assert!(with.0.text().contains(line), "{line}");
+    }
+}
+
+#[test]
+fn a_file_is_not_made_under_a_folders_name_or_a_reserved_one() {
+    let refused = |line: &str| parse(line.as_bytes()).unwrap_err();
+    for line in ["write x/ t", "write /x// t", "write \"a b/\" t"] {
+        assert_eq!(refused(line), ParseError::Slash, "{line}");
+    }
+    for line in ["fetch http://h/a dir/", "fetch http://h/a \"a b/\""] {
+        assert_eq!(refused(line), ParseError::Slash, "{line}");
+    }
+    for line in ["write .incoming-x t", "write /d/.incoming-x t", "write \".incoming-a b\" t"] {
+        assert_eq!(refused(line), ParseError::Reserved, "{line}");
+    }
+    for line in ["fetch http://h/a .incoming-x", "fetch http://h/a d/.incoming-x"] {
+        assert_eq!(refused(line), ParseError::Reserved, "{line}");
+    }
+    assert_eq!(refused("write / t"), ParseError::Missing);
+    assert_eq!(refused("fetch http://h/a /"), ParseError::Missing);
+    // Only the last name; and what is left over can be looked at and removed.
+    assert_eq!(parse(b"write .incoming-d/x t"), Ok(Command::File(FileCommand::Write(".incoming-d/x", "t"))));
+    for (line, command) in [
+        ("show d/.incoming-x", FileCommand::Show("d/.incoming-x")),
+        ("files .incoming-x", FileCommand::List(".incoming-x")),
+        ("remove .incoming-x", FileCommand::Remove(".incoming-x")),
+    ] {
+        assert_eq!(parse(line.as_bytes()), Ok(Command::File(command)), "{line}");
     }
 }
