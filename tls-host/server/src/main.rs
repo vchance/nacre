@@ -44,6 +44,7 @@
 //!   clear-certificate  reads the ClientHello and answers, in the clear and as the first handshake message, a `Certificate` of 64 803 bytes of empty
 //!                      entries, in the layout of TLS 1.2 (which is how rustls reads it before a version is agreed)
 //!   clear-request      the same with a `CertificateRequest` of 63 008 bytes of one-byte authority names
+//!   clear-big-N-certificate (and -request, -alert-..., -hrr-...): the same in records of N bytes; clear-bigfirst-N-...: the first of N, the others of 16 000
 //!   clear-alert-certificate, clear-alert-request   a warning alert first; clear-hrr-certificate, clear-hrr-request: a sound HelloRetryRequest first;
 //!                      clear-hrr-ccs-...: and a change cipher spec after it; clear-messages: 4 096 empty ServerHellos in one record
 use std::io::{Read, Write};
@@ -93,17 +94,18 @@ fn main() {
     let builder = match arg(&args, "--request-names") {
         Some(n) => {
             let len: usize = arg(&args, "--name-len").map(|s| s.parse().unwrap()).unwrap_or(1);
-            // The authorities it names are trust anchors with the subjects wanted (and a key that is nothing): the client is not asked to prove anything.
-            let roots = (0..n.parse::<usize>().unwrap())
-                .map(|i| rustls::pki_types::TrustAnchor {
-                    subject: rustls::pki_types::Der::from(vec![(i % 251) as u8; len]),
-                    subject_public_key_info: rustls::pki_types::Der::from(vec![0u8; 4]),
-                    name_constraints: None,
-                })
-                .collect();
-            let store = rustls::RootCertStore { roots };
+            // The names are the bytes asked for, as they are (`len` bytes and two of length on the wire, not wrapped in a SEQUENCE as a trust anchor's are):
+            // the client is asked, and need not answer.
+            let names: Vec<rustls::DistinguishedName> = (0..n.parse::<usize>().unwrap()).map(|i| rustls::DistinguishedName::from(vec![(i % 251) as u8; len])).collect();
+            // The store needs one anchor to be built; its hint is cleared, and the names above are the hints.
+            let anchor = rustls::pki_types::TrustAnchor {
+                subject: rustls::pki_types::Der::from(vec![0x30, 0]),
+                subject_public_key_info: rustls::pki_types::Der::from(vec![0u8; 4]),
+                name_constraints: None,
+            };
+            let store = rustls::RootCertStore { roots: vec![anchor] };
             #[allow(deprecated)] // as above
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(store), Arc::new(rustls::crypto::ring::default_provider())).allow_unauthenticated().build().unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(store), Arc::new(rustls::crypto::ring::default_provider())).allow_unauthenticated().clear_root_hint_subjects().add_root_hint_subjects(names).build().unwrap();
             wants.with_client_cert_verifier(verifier)
         }
         None => wants.with_no_client_auth(),
@@ -178,6 +180,18 @@ fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &st
         let n = tcp.read(&mut hello).unwrap_or(0);
         let mut out = Vec::new();
         let mut kind = kind;
+        // `big-N-` : records of N bytes of plaintext (rustls lets those over 16 640 and under 18 432 pass unjudged before a key); `bigfirst-N-`: the first of N, the rest of 16 000.
+        let (mut first, mut each) = (16_000, 16_000);
+        for (prefix, all) in [("big-", true), ("bigfirst-", false)] {
+            if let Some(rest) = kind.strip_prefix(prefix) {
+                let (size, rest) = rest.split_once('-').expect("a size and a kind");
+                first = size.parse().expect("a size");
+                if all {
+                    each = first;
+                }
+                kind = rest;
+            }
+        }
         if let Some(rest) = kind.strip_prefix("alert-") {
             out.extend([21, 3, 3, 0, 2, 1, 90]); // a warning: user_canceled
             kind = rest;
@@ -196,7 +210,7 @@ fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &st
                 let list = 21_600 * 3;
                 let mut body = vec![(list >> 16) as u8, (list >> 8) as u8, list as u8];
                 body.extend(std::iter::repeat_n(0u8, list));
-                out.extend(clear_records(11, &body));
+                out.extend(clear_records(11, &body, first, each));
             }
             "request" => {
                 // Types of certificate (1: rsa_sign), signature schemes (2 bytes: 04 03), then the list of 21 000 names of one byte (00 01 xx).
@@ -205,7 +219,7 @@ fn serve_inner(tcp: &mut TcpStream, config: Arc<rustls::ServerConfig>, mode: &st
                 for _ in 0..21_000 {
                     body.extend([0, 1, 7]);
                 }
-                out.extend(clear_records(13, &body));
+                out.extend(clear_records(13, &body, first, each));
             }
             "messages" => {
                 // 4 096 handshake messages of type 2 and no bytes of body, in one record.
@@ -411,14 +425,17 @@ impl Out<'_> {
     }
 }
 
-/// Handshake records in the clear: `message` (type, body) in records of 16 000 bytes of plaintext.
-fn clear_records(kind: u8, body: &[u8]) -> Vec<u8> {
+/// Handshake records in the clear: `message` (type, body) in records of `each` bytes of plaintext, the first of `first`.
+fn clear_records(kind: u8, body: &[u8], first: usize, each: usize) -> Vec<u8> {
     let mut message = vec![kind, (body.len() >> 16) as u8, (body.len() >> 8) as u8, body.len() as u8];
     message.extend_from_slice(body);
     let mut out = Vec::new();
-    for piece in message.chunks(16_000) {
+    let mut at = 0;
+    while at < message.len() {
+        let piece = &message[at..(at + if at == 0 { first } else { each }).min(message.len())];
         out.extend([22, 3, 3, (piece.len() >> 8) as u8, piece.len() as u8]);
         out.extend_from_slice(piece);
+        at += piece.len();
     }
     out
 }

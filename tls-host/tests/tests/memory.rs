@@ -146,7 +146,7 @@ fn four_thousand_empty_messages_in_the_clear_cost_little_and_are_refused_by_numb
     let (r, extra) = peak_of(server.port, &config);
     eprintln!("clear-messages: {r:?}, peak {extra} bytes");
     // rustls refuses the first of the two it is given (an empty ServerHello is no message); what the number limit keeps it from is parsing 4 096 of
-    // them first (343 KiB, measured without the limit), so the peak is what is tested.
+    // them first (343 KiB: 351 153 bytes, measured without the limit), so the peak is what is tested.
     assert!(matches!(r, Err(Refusal::Protocol(_))), "{r:?}");
     assert!(extra < CEILING, "{extra}");
 }
@@ -160,27 +160,55 @@ fn request_case(names: usize) -> (Result<nacre_tls::Outcome, Refusal>, usize) {
 }
 
 #[test]
-fn a_certificate_request_of_thirteen_thousand_names_encrypted_costs_little_and_is_refused() {
+fn a_certificate_request_of_sixteen_thousand_names_encrypted_costs_little_and_is_refused() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    // 13 000 names are 65 000 bytes, the most the test server's codec writes (a subject of a trust anchor gets a SEQUENCE of its own: 5 bytes a name).
-    let (r, extra) = request_case(13_000);
-    eprintln!("a CertificateRequest of 13 000 names, encrypted: {r:?}, peak {extra} bytes");
+    // 16 000 names of 3 bytes on the wire: a message of 48 000 bytes (769 KiB of heap in rustls without the limit, as the review measured it).
+    let (r, extra) = request_case(16_000);
+    eprintln!("a CertificateRequest of 16 000 names, encrypted: {r:?}, peak {extra} bytes");
     assert_eq!(r, Err(Refusal::TooLarge(Size::Message)));
     assert!(extra < CEILING, "{extra}");
 }
 
+/// The names are 3 bytes each on the wire (two of length and one of name): 2 700 of them are 8 100 bytes and a CertificateRequest of 8 150, under its
+/// limit of 8 192, 3 000 are over it. They come in the same connection as the fattest chain that is taken (a Certificate of 65 535 bytes: the
+/// message that follows the CertificateRequest in TLS 1.3), which is the worst that the limits let through together.
 #[test]
-fn a_certificate_request_at_the_limit_works_and_one_over_it_is_refused() {
+fn a_certificate_request_at_the_limit_and_the_fattest_chain_in_one_connection_work_and_one_over_the_limit_is_refused() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    // The limit is 16 384 bytes of body: 3 270 names of one byte are 16 350 and the three bytes of its header and its lists.
-    let (r, extra) = request_case(3_270);
-    eprintln!("a CertificateRequest of 3 270 names of one byte (the most it takes), encrypted: {r:?}, peak {extra} bytes");
+    let case = |names: usize| {
+        let root = Node::root("root", Alg::Rsa);
+        let leaf = root.leaf_of_len(&[HOST], Alg::Rsa, 0xffff - 9);
+        let config = config_with(&[&root.der], Some(unix(2027, 6, 1, 12)));
+        let server = Setup::new(&chain(&[&leaf]), &leaf.key_der()).request_names(names, 1).start();
+        peak_of(server.port, &config)
+    };
+    let (r, extra) = case(2_700);
+    eprintln!("a CertificateRequest of 2 700 names of 3 bytes on the wire and a Certificate of 65 535 bytes, one connection: {r:?}, peak {extra} bytes");
     assert!(r.is_ok(), "{r:?}");
-    // Over the others' ceiling by what rustls keeps for 3 270 names (an allocation each): 267 KiB in all in a debug build, 36% of the guest's 612 KiB
-    // of heap (with the 448 KiB of the fattest chain the worst case measured, which is not in the same handshake).
-    assert!(extra < 320 * 1024, "{extra}");
-    let (r, _) = request_case(3_300);
+    // The Certificate alone is 232 KiB (237 692 bytes, the test above), and both together 250 KiB (256 072 bytes) on the host's allocator, not on
+    // the guest's: what that gives in the guest is a model of its heap, not a measurement (docs/design-tls.md).
+    assert!(extra < 384 * 1024, "{extra}");
+    let (r, _) = case(3_000);
     assert_eq!(r, Err(Refusal::TooLarge(Size::Message)));
+}
+
+/// Records of 16 641 to 18 431 bytes in the clear: rustls refuses a record from its header only from 18 432, and before the first key it does
+/// not look again, so they passed unjudged (the fourth review of T3, M1).
+#[test]
+fn records_of_the_sizes_rustls_lets_pass_in_the_clear_cost_little_and_are_refused_as_too_large() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, config) = good_config();
+    let leaf = root.leaf(&[HOST], Alg::P256, |_| {});
+    for size in [16_641, 17_000, 18_431] {
+        // The Certificate and the CertificateRequest, alone, after a HelloRetryRequest, and the first record large with small ones after it.
+        for mode in [format!("clear-big-{size}-certificate"), format!("clear-big-{size}-request"), format!("clear-big-{size}-hrr-certificate"), format!("clear-bigfirst-{size}-certificate"), format!("clear-bigfirst-{size}-hrr-request")] {
+            let server = Setup::new(&chain(&[&leaf]), &leaf.key_der()).mode(&mode).start();
+            let (r, extra) = peak_of(server.port, &config);
+            eprintln!("{mode}: {r:?}, peak {extra} bytes");
+            assert_eq!(r, Err(Refusal::TooLarge(Size::Record)), "{mode}");
+            assert!(extra < CEILING, "{mode}: {extra}");
+        }
+    }
 }
 
 #[test]

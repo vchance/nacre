@@ -410,7 +410,7 @@ pub const CLEAR_MESSAGES_MOST: usize = 2;
 ///
 /// It follows the 5-byte record headers and, in each record of type 22, the framing of handshake messages across records, over each byte once,
 /// as it comes from `io.read` and before rustls sees it. Records of other types (alerts, change cipher spec, data) are for rustls. A record that
-/// claims more than 16 384 + 256 bytes is for rustls too (it refuses it: `Size::Record`), and from there nothing is judged.
+/// claims more than 16 384 + 256 bytes is refused here as too large (`Size::Record`): rustls would let those up to 18 431 pass unjudged.
 struct Clear {
     head: [u8; 5],
     head_have: usize,
@@ -423,21 +423,17 @@ struct Clear {
     hs_len: usize,
     hs_left: usize,
     messages: usize,
-    exempt: bool,
 }
 
 impl Clear {
     const fn new() -> Clear {
-        Clear { head: [0; 5], head_have: 0, kind: 0, left: 0, in_record: 0, hs_have: 0, hs_len: 0, hs_left: 0, messages: 0, exempt: false }
+        Clear { head: [0; 5], head_have: 0, kind: 0, left: 0, in_record: 0, hs_have: 0, hs_len: 0, hs_left: 0, messages: 0 }
     }
 
     /// Judges `bytes`: how many of them may go on to rustls (all, or those before the first byte that is over the rule), and the refusal if one is.
     fn feed(&mut self, bytes: &[u8]) -> (usize, Option<Refusal>) {
         let mut at = 0;
         while let Some(&b) = bytes.get(at) {
-            if self.exempt {
-                return (bytes.len(), None);
-            }
             if self.head_have < 5 {
                 if let Some(slot) = self.head.get_mut(self.head_have) {
                     *slot = b;
@@ -449,8 +445,10 @@ impl Clear {
                     let [kind, _, _, hi, lo] = self.head;
                     self.kind = kind;
                     self.left = usize::from(hi) << 8 | usize::from(lo);
+                    // rustls refuses a record from its header only above 16 384 + 2 048, and before the first key it does not look again: the
+                    // records between are judged here, as too large (the header is taken out and the user sees the text of a record that is too large).
                     if self.left > 16_384 + 256 {
-                        self.exempt = true;
+                        return (at, Some(Refusal::TooLarge(Size::Record)));
                     } else if self.left == 0 {
                         self.next_record();
                     }

@@ -13,7 +13,7 @@
 //! | message | most (bytes of body) | a sound server |
 //! |---|---|---|
 //! | `Certificate` | 65 535 (rustls'), at most [`MOST`] = 10 certificates in all, the end certificate included, and in each at most [`EXTENSIONS_MOST`] extensions of [`EXTENSIONS_BYTES_MOST`] bytes together | a chain of 2 to 5, with an OCSP staple and a few SCTs on the end certificate |
-//! | `CertificateRequest` | [`REQUEST_MOST`] = 16 384 | none, or a list of authorities (about 100 bytes each; a whole public root store is about 15 KiB); an optional request only |
+//! | `CertificateRequest` | [`REQUEST_MOST`] = 8 192 | none, or a list of a few authorities (about 100 bytes each); a server that lists a whole public root store (about 15 KiB) is refused: rare on public sites |
 //! | `EncryptedExtensions` | [`ENCRYPTED_MOST`] = 4 096 | under 100 bytes (ALPN, supported groups, server name) |
 //! | `CertificateVerify` | [`VERIFY_MOST`] = 2 048 | 4 + signature: 64 (ECDSA) to 1 024 (RSA-8192) |
 //! | `Finished` | [`FINISHED_MOST`] = 64 | 32 or 48 (the hash) |
@@ -27,6 +27,8 @@ use rustls::crypto::cipher::{InboundOpaqueMessage, InboundPlainMessage, MessageD
 
 /// What the error of a chain that is too long says (`nacre-tls` maps it to a refusal of its own).
 pub const TOO_MANY: &str = "nacre: more certificates in the chain than the limit";
+/// What the error of an empty handshake message says.
+pub const TOO_EMPTY: &str = "nacre: an empty handshake message";
 /// What the error of a message, or a part of one, that is over its limit says.
 pub const TOO_BIG: &str = "nacre: a handshake message, or a part of it, is larger than the limit";
 
@@ -38,7 +40,7 @@ pub const EXTENSIONS_MOST: usize = 8;
 /// The most bytes of extensions of one certificate entry (an OCSP staple is 1 to 5 KiB).
 pub const EXTENSIONS_BYTES_MOST: usize = 16 * 1024;
 /// The limits of the other messages (see the table above).
-pub const REQUEST_MOST: usize = 16 * 1024;
+pub const REQUEST_MOST: usize = 8 * 1024;
 pub const ENCRYPTED_MOST: usize = 4 * 1024;
 pub const VERIFY_MOST: usize = 2 * 1024;
 pub const FINISHED_MOST: usize = 64;
@@ -84,6 +86,8 @@ enum Part {
 pub enum Violation {
     /// More than [`MOST`] certificates.
     Certificates,
+    /// A message with no body: no TLS 1.3 message of a server has none.
+    Empty,
     /// A message, or the extensions of an entry, larger than its limit, or more extensions than [`EXTENSIONS_MOST`].
     Big,
 }
@@ -163,6 +167,9 @@ impl Chain {
                     self.left = usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c);
                     if self.left > body_most(kind) {
                         return Err(Violation::Big);
+                    }
+                    if self.left == 0 {
+                        return Err(Violation::Empty);
                     }
                     self.head_have = if self.left == 0 { 0 } else { 4 };
                     self.part = Part::ContextLen;
@@ -294,6 +301,7 @@ impl MessageDecrypter for Watch {
                 Ok(()) => {}
                 Err(Violation::Certificates) => return Err(rustls::Error::General(TOO_MANY.into())),
                 Err(Violation::Big) => return Err(rustls::Error::General(TOO_BIG.into())),
+                Err(Violation::Empty) => return Err(rustls::Error::General(TOO_EMPTY.into())),
             }
         }
         Ok(plain)

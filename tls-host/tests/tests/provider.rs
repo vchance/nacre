@@ -242,7 +242,7 @@ fn a_chain_of_the_most_is_followed_by_messages_that_are_not_counted_again() {
     let mut other = vec![15, 0, 0x08, 0x00];
     other.extend(vec![0u8; 0x800]);
     assert!(chain.feed(&other).is_ok());
-    assert!(chain.feed(&[0, 0, 0, 0, 0, 0, 0, 0]).is_ok());
+    assert!(chain.feed(&[0, 0, 0, 1, 0]).is_ok());
     assert!(chain.feed(&certificate_message(0, &entries)).is_ok());
     assert!(chain.feed(&certificate_message(0, &vec![(1, 0); MOST + 1])).is_err());
 }
@@ -277,7 +277,7 @@ fn every_kind_of_message_but_a_certificate_is_limited_in_size_by_its_kind_howeve
     // (type, the most that is taken): CertificateRequest, EncryptedExtensions, CertificateVerify, Finished, NewSessionTicket, KeyUpdate, others.
     for kind in [13u8, 8, 15, 20, 4, 24, 1, 2, 5, 22] {
         let most = body_most(kind);
-        for (len, ok) in [(0, true), (most / 2, true), (most, true), (most + 1, false), (0xffff, false)] {
+        for (len, ok) in [(0, false), (1, true), (most / 2, true), (most, true), (most + 1, false), (0xffff, false)] {
             let mut chain = Chain::new();
             let stream = message_of(kind, len);
             let mut rng = Rng(u64::from(kind) * 31 + len as u64);
@@ -332,4 +332,19 @@ fn one_certificate_entry_of_very_many_extensions_is_refused() {
     message[at] = ((EXTENSIONS_BYTES_MOST + 1) >> 8) as u8;
     message[at + 1] = (EXTENSIONS_BYTES_MOST + 1) as u8;
     assert!(chain.feed(&message).is_err());
+}
+
+#[test]
+fn an_empty_handshake_message_is_refused_whatever_its_kind_and_however_the_records_cut_it() {
+    use nacre_tls_provider::aead::chain::Chain;
+    // No message of a TLS 1.3 server has an empty body (a Finished has the hash, a KeyUpdate a byte, the lists have their lengths).
+    for kind in [0u8, 1, 2, 4, 8, 11, 13, 15, 20, 24, 255] {
+        for cut in 1..=4 {
+            let message = message_of(kind, 0);
+            let mut chain = Chain::new();
+            let verdict = message.chunks(cut).fold(Ok(()), |v, piece| v.and_then(|()| chain.feed(piece)));
+            assert!(verdict.is_err(), "type {kind}, cut in {cut}");
+            assert!(chain.feed(&[1]).is_err(), "and it stays refused");
+        }
+    }
 }
