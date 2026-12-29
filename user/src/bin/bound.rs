@@ -97,10 +97,11 @@ fn run(probe: bool, expect_data: bool) -> Result<(), &'static str> {
         "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere; store had refused a buffer larger than a session's"
     );
     two_sessions(range, data)?;
-    shared_flush()?;
     if probe {
         refused_writes(range)?;
     }
+    // Last: it opens both sessions again, on other buffers.
+    shared_flush()?;
     Ok(())
 }
 

@@ -125,8 +125,8 @@ impl CopyDevice for Ram {
     }
 
     /// A write is a copy in memory, which does not fail once the client's bytes are here.
-    fn in_doubt(&self) -> bool {
-        false
+    fn doubts(&self) -> u64 {
+        0
     }
 
     fn poll_ns(&self) -> Option<u64> {

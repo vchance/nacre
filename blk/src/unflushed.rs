@@ -1,5 +1,5 @@
 //! Whose completed writes no flush has covered yet, and who is still to be told
-//! that they may be lost (`docs/filesystem.md` 4.3, rule 6).
+//! that they may be lost (`docs/filesystem.md` 4.3, rule 7).
 //!
 //! A flush covers the whole drive, and several clients share one drive. So a
 //! flush that fails, or a write that fails, may have lost another client's
@@ -28,7 +28,12 @@ pub struct Unflushed {
     /// A write was not recorded: there was no room.
     spilled: bool,
     /// Something failed while a write was not recorded: whose it was nobody can
-    /// say, so no client that is not listed is told that a flush was done.
+    /// say. From then on a client that is not listed may be that one: its flush
+    /// fails, and if it writes it is listed as owed a failure. Nothing shows
+    /// that the writer has been met, so this does not end; what ends is each
+    /// client's share of it. One that has been answered is listed, and stays
+    /// listed until it is released, so it is failed once. One for which there
+    /// is no place is failed every time.
     broken: bool,
 }
 
@@ -48,11 +53,15 @@ impl Unflushed {
     pub fn wrote(&mut self, badge: u64) {
         if let Some(client) = self.clients.iter_mut().flatten().find(|c| c.badge == badge) {
             client.dirty = true;
-        } else if let Some(free) = self.clients.iter_mut().find(|c| c.is_none()) {
-            *free = Some(Client { badge, dirty: true, owed: false });
-        } else {
+        } else if !self.list(Client { badge, dirty: true, owed: self.broken }) {
             self.spilled = true;
         }
+    }
+
+    /// Puts a client that is not listed in a free place; `false` if there is none.
+    fn list(&mut self, client: Client) -> bool {
+        let free = self.clients.iter_mut().find(|c| c.is_none());
+        free.map(|place| *place = Some(client)).is_some()
     }
 
     /// A write of `badge` was given to the drive and not reported done. It has
@@ -82,6 +91,8 @@ impl Unflushed {
         if let Some(client) = self.clients.iter_mut().flatten().find(|c| c.badge == badge) {
             client.dirty = false;
             client.owed = false;
+        } else if self.broken {
+            self.list(Client { badge, dirty: false, owed: false });
         }
         self.forget();
     }
@@ -91,6 +102,9 @@ impl Unflushed {
     #[must_use]
     pub fn take_failure(&mut self, badge: u64) -> bool {
         let Some(client) = self.clients.iter_mut().flatten().find(|c| c.badge == badge) else {
+            if self.broken {
+                self.list(Client { badge, dirty: false, owed: false });
+            }
             return self.broken;
         };
         let owed = core::mem::take(&mut client.owed);
@@ -108,6 +122,10 @@ impl Unflushed {
     }
 
     fn forget(&mut self) {
+        // While `broken`, being listed says that the client is accounted for.
+        if self.broken {
+            return;
+        }
         for client in &mut self.clients {
             if client.is_some_and(|c| !c.dirty && !c.owed) {
                 *client = None;
@@ -214,6 +232,42 @@ mod tests {
         assert!(!u.take_failure(100), "nothing has failed");
         u.write_failed(0);
         assert!(u.take_failure(100));
-        assert!(u.take_failure(100), "nobody can say whether it was told");
+        assert!(u.take_failure(100), "with no place, nobody can say whether it was told");
+    }
+
+    /// A table full of writers, one more that is not recorded, and a failure.
+    fn broken() -> Unflushed {
+        let mut u = Unflushed::new();
+        for badge in 0..CLIENTS as u64 {
+            u.wrote(badge);
+        }
+        u.wrote(100);
+        u.write_failed(0);
+        u
+    }
+
+    #[test]
+    fn who_was_not_recorded_and_writes_again_is_still_told() {
+        let mut u = broken();
+        u.release(1);
+        u.wrote(100);
+        assert!(u.take_failure(100), "its first write may be lost");
+        assert!(!u.take_failure(100), "once");
+        u.flushed();
+        assert!(!u.take_failure(100), "and it stays met");
+    }
+
+    #[test]
+    fn a_clean_stranger_is_failed_once_and_not_until_a_restart() {
+        let mut u = broken();
+        u.release(1);
+        assert!(u.take_failure(200));
+        assert!(!u.take_failure(200));
+        u.flushed();
+        assert!(!u.take_failure(200));
+        // Who had the failure of a flush is not told again either.
+        u.release(2);
+        u.flush_failed(300);
+        assert!(!u.take_failure(300));
     }
 }

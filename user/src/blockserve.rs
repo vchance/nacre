@@ -171,12 +171,14 @@ pub trait Device {
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
     }
-    /// Whether the device was ever given a write or a flush that it did not report
-    /// as done. A shutdown that succeeds is then answered as a failure, as nobody may
-    /// be told that the power can go. What did not reach the device is not such a one,
-    /// nor is a client whose buffer went away. There is no default: a driver that
-    /// keeps no such mark has to say why it needs none.
-    fn in_doubt(&self) -> bool;
+    /// How often the device was given a write or a flush that it did not report
+    /// as done. A call that moves it may have lost writes of other clients
+    /// ([`Unflushed`]), and after any, a shutdown that succeeds is answered as a
+    /// failure, as nobody may be told that the power can go. What did not reach
+    /// the device is not such a one, nor is a client whose buffer went away.
+    /// There is no default: a driver that keeps no count has to say why it needs
+    /// none.
+    fn doubts(&self) -> u64;
 }
 
 /// A block device that cannot reach a client's buffer itself: it gets its
@@ -199,8 +201,8 @@ pub trait CopyDevice {
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
     }
-    /// As [`Device::in_doubt`].
-    fn in_doubt(&self) -> bool;
+    /// As [`Device::doubts`].
+    fn doubts(&self) -> u64;
     /// How often to ask [`CopyDevice::departed`] while no client calls; `None`,
     /// never. A driver whose device can leave says how long it may go unnoticed.
     /// Less than [`POLL_LEAST_NS`], 0 too, is taken as that: the loop does not
@@ -338,14 +340,10 @@ trait Backing {
     fn flush(&mut self) -> Outcome;
     fn many(&mut self, window: Window, write: bool, parts: &[Self::Part]) -> Batch;
     fn shutdown(&mut self) -> Outcome;
-    /// As [`Device::in_doubt`].
-    fn in_doubt(&self) -> bool;
+    /// As [`Device::doubts`].
+    fn doubts(&self) -> u64;
     /// Whether the buffer was found gone since this was last asked.
     fn lost(&mut self) -> bool {
-        false
-    }
-    /// As [`Backing::lost`], and it is still to be asked.
-    fn losing(&self) -> bool {
         false
     }
     fn poll_ns(&self) -> Option<u64> {
@@ -411,8 +409,8 @@ impl<D: Device> Backing for Mapped<'_, D> {
         self.device.shutdown()
     }
 
-    fn in_doubt(&self) -> bool {
-        self.device.in_doubt()
+    fn doubts(&self) -> u64 {
+        self.device.doubts()
     }
 }
 
@@ -500,16 +498,12 @@ impl<D: CopyDevice> Backing for Copied<'_, D> {
         self.device.shutdown()
     }
 
-    fn in_doubt(&self) -> bool {
-        self.device.in_doubt()
+    fn doubts(&self) -> u64 {
+        self.device.doubts()
     }
 
     fn lost(&mut self) -> bool {
         core::mem::take(&mut self.lost)
-    }
-
-    fn losing(&self) -> bool {
-        self.lost
     }
 }
 
@@ -723,7 +717,12 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                 finish(answer_slot, answer::INVALID, [0; 4], None);
                 continue;
             }
+            let before = backing.doubts();
             let outcome = backing.shutdown();
+            // Its flush failed and the loop goes on serving.
+            if backing.doubts() != before {
+                unflushed.flush_failed(incoming.badge);
+            }
             let (label, words) = match outcome {
                 Outcome::Ok => reply_of(Status::Ok),
                 Outcome::Unsupported => reply_of(Status::Unsupported),
@@ -733,7 +732,7 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                 }
                 _ => (answer::TIMEOUT, [0; 4]),
             };
-            let (label, words) = if backing.in_doubt() && matches!(label, answer::OK | answer::UNSUPPORTED) {
+            let (label, words) = if backing.doubts() > 0 && matches!(label, answer::OK | answer::UNSUPPORTED) {
                 crate::println!("driver: a write or a flush failed before this shutdown: what is on the disk is in doubt");
                 (answer::TIMEOUT, [0; 4])
             } else {
@@ -874,14 +873,13 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                     finish(answer_slot, answer::INVALID, [0; 4], None);
                     continue;
                 };
-                let mut made = None;
-                let answered = transfer(&mut gone, &mut left, block, || {
-                    *made.insert(traced("write", || backing.write(client, absolute, bytes)))
-                });
-                match made {
-                    Some(Outcome::Ok) => unflushed.wrote(incoming.badge),
-                    Some(outcome) if in_doubt(outcome, &backing) => unflushed.write_failed(incoming.badge),
-                    _ => {}
+                let before = backing.doubts();
+                let answered = transfer(&mut gone, &mut left, block, || traced("write", || backing.write(client, absolute, bytes)));
+                if answered.0 == answer::OK {
+                    unflushed.wrote(incoming.badge);
+                }
+                if backing.doubts() != before {
+                    unflushed.write_failed(incoming.badge);
                 }
                 answered
             }
@@ -1129,15 +1127,15 @@ fn vector(
     for ((part, extent), block) in parts.iter_mut().zip(plan.list()).zip(absolute) {
         *part = backing.part(window, extent.offset, block, extent.bytes);
     }
+    let before = backing.doubts();
     let made = backing.many(window, write, &parts[..plan.len]);
     if write {
         // What was done before the extent that stopped or failed is written.
         if !matches!(made, Batch::Stopped(0) | Batch::Failed(0, _)) {
             unflushed.wrote(session.badge);
         }
-        if let Batch::Failed(_, outcome) = made
-            && in_doubt(outcome, backing)
-        {
+        // Whichever extent it was: the one named is only the lowest.
+        if backing.doubts() != before {
             unflushed.write_failed(session.badge);
         }
     }
@@ -1162,16 +1160,6 @@ fn vector(
     };
     words[1] = index as u64;
     ((label, words), false)
-}
-
-/// Whether a write that ended like this may mean that writes the drive had
-/// already taken are lost (`nacre_blk::Unflushed`). Not one that was refused,
-/// and not one whose own client took its buffer away.
-fn in_doubt(outcome: Outcome, backing: &impl Backing) -> bool {
-    match outcome {
-        Outcome::Ok | Outcome::Unsupported | Outcome::ReadOnly => false,
-        Outcome::Medium | Outcome::Invalid | Outcome::Dead | Outcome::Gone => !backing.losing(),
-    }
 }
 
 /// Posts a request the loop admitted against the caller's own session, so

@@ -27,7 +27,7 @@ mod fake;
 
 pub use cmd::{AdminEntry, Completion, IoEntry};
 pub use controller::{
-    disable, BatchError, Caps, Cold, Controller, Error, Extent, Hw, Namespace, DEPTH_MAX, PAGE, QUEUE_PAGES,
+    disable, BatchError, Caps, Cold, Controller, Error, Extent, Hw, Namespace, Verdict, DEPTH_MAX, PAGE, QUEUE_PAGES,
 };
 pub use identify::{ControllerData, NamespaceData};
 pub use prp::{prps, Prps};

@@ -130,7 +130,42 @@ pub enum Error {
     Stuck,
 }
 
+/// What a command that failed is to whoever asked for it
+/// ([`Error::verdict`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Nothing may be written there: this driver's gate or the drive says so.
+    ReadOnly,
+    /// The request was refused as it stands.
+    Invalid,
+    /// The drive failed it.
+    Medium,
+    /// The controller is retired.
+    Retired,
+}
+
+/// The statuses with which a drive says a write is not allowed: Namespace is
+/// Write Protected (generic, 20h) and Attempted Write to Read Only Range
+/// (command specific, 82h).
+const WRITE_PROTECTED: [u16; 2] = [0x020, 0x182];
+
 impl Error {
+    /// `changes`: the command was a Write or a Flush. Of one, whatever status
+    /// the drive gave is its failure: `Invalid` is what a client takes for a
+    /// driver that was replaced (`nacre_blk::instance_lost`), and it then
+    /// waits for a new one. It is kept for what this driver refused itself.
+    /// Of a read, only a media error (status type 2) is one, as before.
+    pub fn verdict(self, changes: bool) -> Verdict {
+        match self {
+            Error::Refused => Verdict::ReadOnly,
+            Error::Invalid => Verdict::Invalid,
+            Error::Status(status) if changes && WRITE_PROTECTED.contains(&(status & 0x7ff)) => Verdict::ReadOnly,
+            Error::Status(status) if changes || status >> 8 & 7 == 2 => Verdict::Medium,
+            Error::Status(_) => Verdict::Invalid,
+            Error::Unusable(_) | Error::Timeout | Error::Fatal | Error::Gone | Error::Stuck => Verdict::Retired,
+        }
+    }
+
     /// `text` as the reason for a failure of a call the program makes itself
     /// (a partition table read, a label read), or `None` if the error is
     /// [`Error::Stuck`]: that is never a reason to go on, and the program
@@ -289,7 +324,8 @@ pub struct Controller<H> {
     gone: bool,
     /// The commands of the last call change the drive, or make a change durable.
     changing: bool,
-    doubt: bool,
+    /// How often a Write or a Flush was not reported done.
+    doubts: u64,
 }
 
 impl<H: Hw> Controller<H> {
@@ -346,7 +382,7 @@ impl<H: Hw> Controller<H> {
             max_transfer: PAGE as u64,
             gone: false,
             changing: false,
-            doubt: false,
+            doubts: 0,
         };
         wait_ready(&mut this.hw, true, caps.timeout_ns, true)?;
 
@@ -560,7 +596,7 @@ impl<H: Hw> Controller<H> {
                 let Some(extent) = self.flight.free(done.cid) else {
                     return Err(self.retire(Error::Unusable("it completed a command that was not asked")));
                 };
-                self.doubt |= done.status != 0 && self.changing;
+                self.doubts += u64::from(done.status != 0 && self.changing);
                 if done.status != 0 && failed.is_none_or(|f| extent < f.extent) {
                     *failed = Some(BatchError { extent, why: Error::Status(done.status) });
                 }
@@ -591,7 +627,7 @@ impl<H: Hw> Controller<H> {
     /// controller may still master memory, and the caller ends the program.
     fn retire(&mut self, why: Error) -> Error {
         self.gone = true;
-        self.doubt |= self.changing && !self.flight.is_empty();
+        self.doubts += u64::from(self.changing && !self.flight.is_empty());
         self.flight.clear();
         self.hw.write32(reg::CC, CC_SIZES);
         let patience = self.caps.timeout_ns.min(RETIRE_PATIENCE_MAX_NS);
@@ -796,7 +832,13 @@ impl<H: Hw> Controller<H> {
     /// not say that what came before the failure landed. A command that the gate or
     /// this driver refused counts for nothing.
     pub fn in_doubt(&self) -> bool {
-        self.doubt
+        self.doubts > 0
+    }
+
+    /// How often [`Self::in_doubt`] came to be so, or would have again: a call
+    /// that moves it had a Write or a Flush that got to the drive and failed.
+    pub fn doubts(&self) -> u64 {
+        self.doubts
     }
 
     /// Makes completed writes durable.
@@ -1418,6 +1460,29 @@ mod tests {
         assert!(c.hw().io.is_empty());
     }
 
+    /// No status a drive gives a Write or a Flush is one a client takes for a
+    /// replaced driver; a write-protect status says read-only.
+    #[test]
+    fn a_status_the_drive_gave_a_write_or_a_flush_is_its_failure() {
+        for status in [0x001, 0x002, 0x004, 0x006, 0x00b, 0x080, 0x082, 0x180, 0x280, 0x281, 0x370, 0x700, 0x4006] {
+            assert_eq!(Error::Status(status).verdict(true), Verdict::Medium, "{status:#x}");
+        }
+        // With and without Do Not Retry.
+        for status in [0x020, 0x182, 0x4020, 0x4182] {
+            assert_eq!(Error::Status(status).verdict(true), Verdict::ReadOnly, "{status:#x}");
+        }
+        assert_eq!(Error::Status(0x006).verdict(false), Verdict::Invalid);
+        assert_eq!(Error::Status(0x020).verdict(false), Verdict::Invalid);
+        assert_eq!(Error::Status(0x281).verdict(false), Verdict::Medium);
+        for changes in [false, true] {
+            assert_eq!(Error::Refused.verdict(changes), Verdict::ReadOnly);
+            assert_eq!(Error::Invalid.verdict(changes), Verdict::Invalid);
+            for why in [Error::Timeout, Error::Fatal, Error::Gone, Error::Stuck, Error::Unusable("u")] {
+                assert_eq!(why.verdict(changes), Verdict::Retired);
+            }
+        }
+    }
+
     /// One status of each type, and of the generic ones those that say the drive did
     /// not take the command as it was meant.
     #[cfg(feature = "write")]
@@ -1431,6 +1496,10 @@ mod tests {
             assert!(!c.in_doubt(), "a read, {status:#x}");
             assert_eq!(c.write(100, 512, BUFFER), Err(Error::Status(status)));
             assert!(c.in_doubt(), "a write, {status:#x}");
+            // Each failure moves the count, not only the first.
+            let before = c.doubts();
+            assert!(c.write(100, 512, BUFFER).is_err());
+            assert!(c.doubts() > before, "a second write, {status:#x}");
             // Neither what fails later nor what succeeds takes anything back.
             assert_eq!(c.read(100, 512, BUFFER), Err(Error::Status(status)));
             assert!(c.in_doubt(), "a read after a write, {status:#x}");

@@ -525,3 +525,35 @@ fn every_failed_write_and_flush_leaves_doubt_and_nothing_else_does() {
     assert_eq!(queue.run(&mut device, &[FLUSH_REQUEST]), Ok(1));
     assert!(!queue.in_doubt());
 }
+
+/// Each failed write of a call moves the count, the named one or not, and so
+/// does a second failure after a first.
+#[test]
+fn every_failed_write_of_a_batch_is_counted() {
+    for seed in 0..60 {
+        let (mut device, mut queue) = Device::new(64, seed);
+        for round in 1..=2u64 {
+            let posted = device.posted.len();
+            device.fault = Some((posted, Fault::Status(S_UNSUPP)));
+            device.second = Some((posted + 7, Fault::Status(S_IOERR)));
+            let failed = queue.run(&mut device, &requests(T_OUT, 16));
+            assert_eq!(failed, Err(Failed { index: 0, why: Why::Status(S_UNSUPP) }));
+            assert_eq!(queue.doubts(), 2 * round);
+        }
+    }
+}
+
+/// No status a device gives a write or a flush is one a client takes for a
+/// replaced driver.
+#[test]
+fn a_status_the_device_gave_a_write_or_a_flush_is_its_failure() {
+    for status in [S_IOERR, 3, 7, 0x80] {
+        assert_eq!(Why::Status(status).status(true), Status::Medium(0), "{status}");
+    }
+    assert_eq!(Why::Status(3).status(false), Status::Invalid);
+    for changes in [false, true] {
+        assert_eq!(Why::Status(S_UNSUPP).status(changes), Status::Unsupported);
+        assert_eq!(Why::Invalid.status(changes), Status::Invalid);
+        assert_eq!(Why::Gone.status(changes), Status::Gone);
+    }
+}
