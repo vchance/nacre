@@ -106,6 +106,8 @@ pub struct Chain {
     ext_body: usize,
     ext_len: usize,
     ext_count: usize,
+    /// What the filter has refused: it refuses the same for ever (a refused connection is dead, and the state is not that of a message).
+    failed: Option<Violation>,
 }
 
 impl Default for Chain {
@@ -129,13 +131,25 @@ impl Chain {
             ext_body: 0,
             ext_len: 0,
             ext_count: 0,
+            failed: None,
         }
     }
 
     /// Takes the next bytes of handshake plaintext. `Err` when a message is over the limit of its type, or a `Certificate` holds more than [`MOST`]
     /// certificates, or an entry's extensions are over theirs. A message whose lengths are not those of a message is not this filter's to refuse:
     /// rustls does.
-    pub fn feed(&mut self, mut bytes: &[u8]) -> Result<(), Violation> {
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), Violation> {
+        if let Some(violation) = self.failed {
+            return Err(violation);
+        }
+        let verdict = self.parse(bytes);
+        if let Err(violation) = verdict {
+            self.failed = Some(violation);
+        }
+        verdict
+    }
+
+    fn parse(&mut self, mut bytes: &[u8]) -> Result<(), Violation> {
         while let Some((&first, rest)) = bytes.split_first() {
             if self.left == 0 && self.head_have < 4 {
                 if let Some(slot) = self.head.get_mut(self.head_have) {
