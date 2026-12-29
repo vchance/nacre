@@ -348,3 +348,20 @@ fn an_empty_handshake_message_is_refused_whatever_its_kind_and_however_the_recor
         }
     }
 }
+
+#[test]
+fn a_record_full_of_small_messages_is_refused_and_many_records_of_few_are_not() {
+    use nacre_tls_provider::aead::chain::{Chain, RECORD_MESSAGES_MOST, Violation};
+    // A KeyUpdate of its one byte, the smallest message there is.
+    let small = [24, 0, 0, 1, 0];
+    assert_eq!(Chain::new().feed(&small.repeat(RECORD_MESSAGES_MOST)), Ok(()));
+    let mut chain = Chain::new();
+    assert_eq!(chain.feed(&small.repeat(RECORD_MESSAGES_MOST + 1)), Err(Violation::Big));
+    assert_eq!(chain.feed(&small), Err(Violation::Big), "and it stays refused");
+    assert_eq!(Chain::new().feed(&small.repeat(3_200)), Err(Violation::Big));
+    // The count is that of a record: a connection may go on for long.
+    let mut chain = Chain::new();
+    for _ in 0..1_000 {
+        assert_eq!(chain.feed(&small.repeat(5)), Ok(()));
+    }
+}

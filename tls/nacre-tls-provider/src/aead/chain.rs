@@ -47,6 +47,9 @@ pub const FINISHED_MOST: usize = 64;
 pub const TICKET_MOST: usize = 8 * 1024;
 pub const KEY_UPDATE_MOST: usize = 16;
 pub const OTHER_MOST: usize = 256;
+/// The most handshake messages that begin in one record. A server's whole handshake flight has five, and tickets come a few at a time; rustls
+/// keeps 40 bytes for each message of a record, so a record filled with messages of one byte (3 200 of them) costs more than 100 KiB.
+pub const RECORD_MESSAGES_MOST: usize = 32;
 /// rustls' own limit of a handshake message.
 pub const CERTIFICATE_MOST: usize = 0xffff;
 
@@ -139,7 +142,7 @@ impl Chain {
         }
     }
 
-    /// Takes the next bytes of handshake plaintext. `Err` when a message is over the limit of its type, or a `Certificate` holds more than [`MOST`]
+    /// Takes the handshake plaintext of the next record: one call for each record, since the messages that begin in it are counted. `Err` when a message is over the limit of its type, or a `Certificate` holds more than [`MOST`]
     /// certificates, or an entry's extensions are over theirs. A message whose lengths are not those of a message is not this filter's to refuse:
     /// rustls does.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<(), Violation> {
@@ -154,6 +157,7 @@ impl Chain {
     }
 
     fn parse(&mut self, mut bytes: &[u8]) -> Result<(), Violation> {
+        let mut messages = 0;
         while let Some((&first, rest)) = bytes.split_first() {
             if self.left == 0 && self.head_have < 4 {
                 if let Some(slot) = self.head.get_mut(self.head_have) {
@@ -162,6 +166,10 @@ impl Chain {
                 self.head_have += 1;
                 bytes = rest;
                 if self.head_have == 4 {
+                    messages += 1;
+                    if messages > RECORD_MESSAGES_MOST {
+                        return Err(Violation::Big);
+                    }
                     let [kind, a, b, c] = self.head;
                     self.kind = kind;
                     self.left = usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c);
@@ -171,7 +179,6 @@ impl Chain {
                     if self.left == 0 {
                         return Err(Violation::Empty);
                     }
-                    self.head_have = if self.left == 0 { 0 } else { 4 };
                     self.part = Part::ContextLen;
                     self.need = 1;
                     self.value = 0;

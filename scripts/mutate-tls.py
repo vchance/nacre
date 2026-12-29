@@ -102,6 +102,7 @@ MUTANTS = [
     ("clear-record-not-cut", TLS + "driver.rs", "let held = self.clear.in_record;", "let held = 0;"),
     ("clear-large-record-exempt", TLS + "driver.rs", "return (at, Some(Refusal::TooLarge(Size::Record)));", "self.kind = 0;"),
     ("certificate-empty-message-allowed", PROV + "aead/chain.rs", "if self.left == 0 {\n                        return Err(Violation::Empty);", "if false {\n                        return Err(Violation::Empty);"),
+    ("record-messages-unlimited", PROV + "aead/chain.rs", "if messages > RECORD_MESSAGES_MOST {", "if false {"),
     ("certificate-count-unlimited", PROV + "aead/chain.rs", "if self.certificates > MOST {", "if false {"),
     ("certificate-extensions-count-unlimited", PROV + "aead/chain.rs", "if self.ext_count > EXTENSIONS_MOST {", "if false {"),
     ("certificate-extensions-bytes-unlimited", PROV + "aead/chain.rs", "if n > EXTENSIONS_BYTES_MOST {", "if false {"),
