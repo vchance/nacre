@@ -7,7 +7,7 @@ use proptest::prelude::*;
 use super::harness::{Outcome, Rig, failed};
 use crate::cap::rights;
 use crate::entropy::{
-    BYTES, Blake2s, Entropy, RESEED_FIRST_NS, RESEED_NS, SCRUB_BYTES, SEED_BITS, all_one_value, quality,
+    BYTES, Blake2s, Entropy, RESEED_FIRST_NS, RESEED_NS, SCRUB_BYTES, SEED_BITS, all_one_value, cpu_values_exposed, quality,
     scrub_stack, wipe, wipe_registers, wipe_words,
 };
 use crate::object::Service;
@@ -765,6 +765,24 @@ fn a_read_leaves_no_key_or_output_on_the_stack() {
     assert!(!found_old, "the key that gave the output was left on the stack");
     assert!(!found_new, "the new key was left on the stack");
     assert!(!found_out, "the output was left on the stack");
+}
+
+/// The Intel CPUs whose `RDRAND` and `RDSEED` another core can see, by Linux's
+/// list: each of them, and its neighbours that are not on it.
+#[test]
+fn cpus_whose_random_numbers_other_cores_see() {
+    let listed = [
+        0x3a, 0x3c, 0x3d, 0x45, 0x46, 0x47, 0x4e, 0x5e, 0x7e, 0x8a, 0x8e, 0x96, 0x9c, 0x9e, 0xa5, 0xa6,
+    ];
+    for model in 0..=0xff {
+        assert_eq!(cpu_values_exposed(6, model, 1), listed.contains(&model), "model {model:#x}");
+        assert!(!cpu_values_exposed(5, model, 1) && !cpu_values_exposed(15, model, 1), "another family, {model:#x}");
+    }
+    // The first Comet Lake for laptops is not affected; every stepping of the others is.
+    assert!(!cpu_values_exposed(6, 0xa6, 0));
+    for model in listed {
+        assert!(model == 0xa6 || (0..16).all(|stepping| cpu_values_exposed(6, model, stepping)));
+    }
 }
 
 /// E6: what the boot code asks of a firmware or device-tree seed before it

@@ -92,6 +92,25 @@ pub fn wipe_registers(words: &mut [u64]) {
     compiler_fence(SeqCst);
 }
 
+/// Whether an Intel CPU of this family, model and stepping (the "display" ones, with the extended bits joined) lets a program on another core see
+/// what `RDRAND` and `RDSEED` returned, unless its microcode stops that: Special Register Buffer Data Sampling (CVE-2020-0543), and Shared Buffers
+/// Data Sampling (CVE-2022-21123, CVE-2022-21125), which has the same remedy.
+///
+/// The CPUs Linux marks `SRBDS` or `MMIO_SBDS` in `cpu_vuln_blacklist`, arch/x86/kernel/cpu/common.c, with the numbers of
+/// arch/x86/include/asm/intel-family.h (v6.12, read 2026-12-29). Linux spares some of them while transactional memory is off; that is not done here.
+pub fn cpu_values_exposed(family: u32, model: u32, stepping: u32) -> bool {
+    family == 6
+        && match model {
+            // Ivy Bridge, Haswell, Broadwell, Skylake, Kaby Lake and what was made from it (Coffee, Whiskey and Amber Lake).
+            0x3a | 0x3c | 0x45 | 0x46 | 0x47 | 0x3d | 0x4e | 0x5e | 0x8e | 0x9e => true,
+            // Ice Lake (laptops), Comet Lake, Lakefield, Elkhart Lake, Jasper Lake.
+            0x7e | 0xa5 | 0x8a | 0x96 | 0x9c => true,
+            // Comet Lake (laptops), but not its first stepping.
+            0xa6 => stepping != 0,
+            _ => false,
+        }
+}
+
 /// Whether every byte of `bytes` has the same value (or there are none): a
 /// boot seed like that is no seed. A firmware that answered success without
 /// filling its buffer, a seed somebody zeroed in place, and a consumed
