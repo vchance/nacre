@@ -9,7 +9,7 @@
 
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
 const FXSAVE: u8 = 1;
 const XSAVE: u8 = 2;
@@ -19,6 +19,12 @@ const XSAVEOPT: u8 = 3;
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// The XCR0 components saved, with XSAVE.
 static MASK: AtomicU64 = AtomicU64::new(0);
+/// The CPU restores the x87 pointers only with an exception pending, so
+/// `restore` clears them itself. Set by `enable` on core 0.
+static CLEAR_POINTERS: AtomicBool = AtomicBool::new(false);
+/// What `restore` loads to set the x87 data pointer: kernel memory, mapped for
+/// good, with nothing in it to keep from anyone.
+static NOTHING: u32 = 0;
 
 /// The x87, SSE and AVX components: all of XCR0 the kernel turns on.
 const X87: u64 = 1;
@@ -74,6 +80,16 @@ impl State {
         // SAFETY: as `save`; the area was made by `new` or `save`, so its
         // header is valid.
         unsafe {
+            // The last x87 instruction's address, operand address and opcode
+            // would stay the program's that ran here before (Linux's
+            // X86_BUG_FXSAVE_LEAK). FNCLEX first, which checks for nothing: no
+            // exception is then pending, whatever that program left, so
+            // neither EMMS nor FILD raises one here. EMMS empties the stack,
+            // so FILD of an integer cannot overflow it or be inexact. The
+            // restore below puts back everything these three changed.
+            if CLEAR_POINTERS.load(Relaxed) {
+                asm!("fnclex", "emms", "fild dword ptr [{}]", in(reg) &raw const NOTHING, options(nostack, readonly));
+            }
             match MODE.load(Relaxed) {
                 XSAVEOPT | XSAVE => {
                     asm!("xrstor64 [{}]", in(reg) at, in("eax") low, in("edx") high, options(nostack, readonly))
@@ -89,6 +105,26 @@ fn mask() -> (u32, u32) {
     (mask as u32, (mask >> 32) as u32)
 }
 
+/// What `restore` does about the x87 pointers, for the boot's log.
+pub fn pointers() -> &'static str {
+    if CLEAR_POINTERS.load(Relaxed) {
+        "cleared by the kernel"
+    } else {
+        "restored by the CPU"
+    }
+}
+
+/// Whether this is an AMD or Hygon CPU without XSaveErPtr (CPUID
+/// 8000_0008h EBX bit 2): FXSAVE, XSAVE and their restores then leave the x87
+/// pointers alone unless an exception is pending (AMD APM volume 2, 11.4.4).
+fn keeps_pointers() -> bool {
+    let vendor = __cpuid(0);
+    let id = (vendor.ebx, vendor.edx, vendor.ecx);
+    // "AuthenticAMD" and "HygonGenuine".
+    let amd = id == (0x6874_7541, 0x6974_6e65, 0x444d_4163) || id == (0x6f67_7948, 0x6e65_476e, 0x656e_6975);
+    amd && !(__cpuid(0x8000_0000).eax >= 0x8000_0008 && __cpuid(0x8000_0008).ebx & 1 << 2 != 0)
+}
+
 /// Turns on SSE, and AVX where there is XSAVE for it, on this core; the first
 /// core to run also picks how state is saved. Call once per core, before any
 /// program runs.
@@ -99,17 +135,23 @@ pub fn enable() {
         let features = __cpuid(1);
         assert!(features.edx & (1 << 24) != 0, "no FXSAVE");
         let xsave = features.ecx & (1 << 26) != 0;
+        // Once, by core 0, for all: no core has a mode yet.
+        if MODE.load(Relaxed) == 0 {
+            CLEAR_POINTERS.store(keeps_pointers(), Relaxed);
+        }
+        // NE on, so that an x87 exception is #MF in the program that raised it.
         // MP on, EM and TS off: floating-point instructions run, never trap.
         // OSFXSR and OSXMMEXCPT: SSE, and its exceptions as #XM. OSXSAVE:
         // XSETBV and XSAVE.
         let (mut cr0, mut cr4): (u64, u64);
         asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4, options(nomem, nostack));
-        cr0 = cr0 & !(1 << 2 | 1 << 3) | 1 << 1;
+        cr0 = cr0 & !(1 << 2 | 1 << 3) | 1 << 1 | 1 << 5;
         cr4 |= 1 << 9 | 1 << 10 | u64::from(xsave) << 18;
         // Whatever the firmware left: no WRFSBASE or WRGSBASE (FSGSBASE, bit
         // 16) and no RDPKRU or WRPKRU (PKE, bit 22), whose state no switch
-        // saves. The other cores start with core 0's CR4.
-        cr4 &= !(1 << 16 | 1 << 22);
+        // saves; no RDPMC (PCE, bit 8). The other cores start with core 0's
+        // CR4.
+        cr4 &= !(1 << 8 | 1 << 16 | 1 << 22);
         asm!("mov cr0, {}", "mov cr4, {}", in(reg) cr0, in(reg) cr4, options(nomem, nostack));
         if !xsave {
             MODE.store(FXSAVE, Relaxed);
