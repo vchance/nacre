@@ -157,6 +157,7 @@ name = "nacre-linker"
 version = "0.1.0"
 dependencies = [
  "loader",
+ "nacre-sha256",
 ]
 
 [[package]]
