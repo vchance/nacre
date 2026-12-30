@@ -7662,7 +7662,7 @@ def rings_under_attack(output, wait, serial):
     answers()
 
     mark = len(output())
-    serial("run --mem 16M /bin/check hostile\r")
+    serial("run --mem 8M /bin/check hostile\r")
     after(mark, "their places come back: ok\n", "and a ring is taken on: ok\n", "exited with code 0\n")
     answers()
     return problems
