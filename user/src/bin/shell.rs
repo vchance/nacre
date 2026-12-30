@@ -15,7 +15,7 @@ use user::mapping::Spot;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use console::shell::{DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, words};
+use console::shell::{At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -41,6 +41,7 @@ mod network;
 mod stick;
 #[path = "shell/volumes.rs"]
 mod volumes;
+use volumes::Place;
 use user::stick::wiring::SHELL as STICK;
 
 /// What each program the shell runs may have the kernel use for it: 2 MiB.
@@ -599,6 +600,45 @@ fn why(error: Error) -> RunError {
     }
 }
 
+/// What `rename` from one volume to another is told.
+const ACROSS: &str = "rename is within one volume: copy it, look at the copy, then remove the old one";
+
+impl Jobs {
+    fn sources(&self) -> volumes::Sources {
+        volumes::Sources {
+            files: self.files.then_some(FILES),
+            off: self.off.files_off(),
+            stick: self.stick.then_some(STICK),
+            argument: self.argument,
+        }
+    }
+
+    /// The volume called `typed` (`volumes::place`).
+    fn place(&mut self, typed: &str, path: &str) -> Result<Place, Refusal> {
+        let (sources, interrupt) = (self.sources(), self.interrupt);
+        self.attended(|shell| volumes::place(sources, typed, path, interrupt, shell))
+    }
+
+    /// Every message names the volume (`docs/design-volumes.md` 7): what went
+    /// wrong with something on the stick `called` is said with it.
+    fn named(&mut self, called: &str, done: Result<(), Refusal>) -> Result<(), Refusal> {
+        match done {
+            Err(Refusal::Said(why)) => match writeln!(self, "{ERROR}{called}: {why}{PLAIN}") {
+                Ok(()) => Err(Refusal::Reported),
+                Err(_) => Err(Refusal::Print),
+            },
+            done => done,
+        }
+    }
+
+    fn stick_read_only(&mut self, called: &str) -> Refusal {
+        match writeln!(self, "{ERROR}{called} is read-only: Nacre does not write FAT{PLAIN}") {
+            Ok(()) => Refusal::Reported,
+            Err(_) => Refusal::Print,
+        }
+    }
+}
+
 impl System for Jobs {
     fn has_log(&self) -> bool {
         self.boot.has_log()
@@ -774,39 +814,71 @@ impl System for Jobs {
     }
 
     fn file(&mut self, command: FileCommand<'_>) -> Result<(), Refusal> {
-        self.files_there()?;
+        let (at, to) = match command {
+            FileCommand::Rename(from, _, to) => (from, to.volume),
+            FileCommand::List(at)
+            | FileCommand::Show(at)
+            | FileCommand::Write(at, _)
+            | FileCommand::Remove(at, _)
+            | FileCommand::Folder(at) => (at, None),
+        };
+        // The second name first: the session that is kept is then `at`'s.
+        let to_stick = match to {
+            Some(name) => matches!(self.place(name, "")?, Place::Stick { .. }),
+            None => false,
+        };
+        let place = match at.volume {
+            Some(name) => self.place(name, at.path)?,
+            None => Place::Pool,
+        };
         let interrupt = self.interrupt;
-        self.attended(|shell| storage::run(command, FILES, interrupt, shell))
+        match place {
+            Place::Pool => {
+                if to_stick {
+                    return Err(Refusal::Said(ACROSS));
+                }
+                self.files_there()?;
+                self.attended(|shell| storage::run(command, FILES, interrupt, shell))
+            }
+            Place::Stick { called, session } => {
+                let done = match command {
+                    FileCommand::List(at) => self.attended(|shell| stick::list(session, &called, at.path, interrupt, shell)),
+                    FileCommand::Show(at) => self.attended(|shell| stick::show(session, at.path, interrupt, shell)),
+                    FileCommand::Rename(..) if !to_stick => Err(Refusal::Said(ACROSS)),
+                    _ => Err(self.stick_read_only(&called)),
+                };
+                self.named(&called, done)
+            }
+        }
     }
 
     fn has_stick(&self) -> bool {
         self.stick
     }
 
-    fn stick(&mut self, folder: &str) -> Result<(), Refusal> {
-        if !self.stick {
-            return Err(Refusal::Said("there is no USB"));
+    fn copy(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
+        // The parser and the caller leave no copy without a source's volume.
+        let Some(name) = from.volume else {
+            return Err(Refusal::Said("say where it is"));
+        };
+        if let Some(name) = to.volume
+            && let Place::Stick { called, .. } = self.place(name, to.path)?
+        {
+            return Err(self.stick_read_only(&called));
         }
-        let interrupt = self.interrupt;
-        self.attended(|shell| stick::run(folder, STICK, interrupt, shell))
-    }
-
-    fn copy(&mut self, from: &str, to: Destination<'_>) -> Result<(), Refusal> {
-        if !self.stick {
-            return Err(Refusal::Said("there is no USB"));
+        match self.place(name, from.path)? {
+            Place::Pool => Err(Refusal::Said("copying within a volume is not there yet")),
+            Place::Stick { called, session } => {
+                self.files_there()?;
+                let interrupt = self.interrupt;
+                let done = self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell));
+                self.named(&called, done)
+            }
         }
-        self.files_there()?;
-        let interrupt = self.interrupt;
-        self.attended(|shell| stick::copy(from, to, STICK, FILES, interrupt, shell))
     }
 
     fn volumes(&mut self) -> Result<(), Refusal> {
-        let sources = volumes::Sources {
-            files: self.files.then_some(FILES),
-            off: self.off.files_off(),
-            stick: self.stick.then_some(STICK),
-            argument: self.argument,
-        };
+        let sources = self.sources();
         let interrupt = self.interrupt;
         self.attended(|shell| volumes::run(sources, interrupt, shell))
     }
@@ -830,8 +902,15 @@ impl System for Jobs {
         if !self.network {
             return Err(Refusal::Said("there is no network"));
         }
-        if matches!(command, NetCommand::Fetch(..)) && self.off.files_off() {
-            return Err(Refusal::Said(FILES_OFF));
+        if let NetCommand::Fetch(_, to) = command {
+            if let Some(name) = to.volume
+                && let Place::Stick { called, .. } = self.place(name, to.path)?
+            {
+                return Err(self.stick_read_only(&called));
+            }
+            if self.off.files_off() {
+                return Err(Refusal::Said(FILES_OFF));
+            }
         }
         let (files, interrupt) = (self.files.then_some(FILES), self.interrupt);
         // `fetch https://` needs the image, the generator and the clock; not every kernel has them.

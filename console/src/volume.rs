@@ -182,3 +182,65 @@ pub fn name(volumes: &[Named], at: usize) -> Option<Name> {
     let [a, b, c, d, ..] = digest;
     Some(Name { label: this.label, digest: [a, b, c, d], known: this.identity.known(), wide, mark })
 }
+
+/// What a typed name stands for among the volumes that are there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    One(usize),
+    Unknown,
+    /// The label alone of the one volume that has it.
+    Meant(usize),
+    /// Two volumes would have it: each is asked for by eight digits.
+    Clash(usize, usize),
+    /// There are two of the same volume, and this is the first: each is asked
+    /// for by its mark.
+    Two(usize),
+}
+
+/// Looks `typed` up, in either case. A name is taken only whole: with four
+/// digits or eight, and with its mark where there are two of one volume.
+pub fn find(volumes: &[Named], typed: &str) -> Found {
+    let (stem, mark) = match typed.split_once('+') {
+        Some((stem, mark)) => (stem, Some(mark)),
+        None => (typed, None),
+    };
+    let mut hits = volumes.iter().enumerate().filter(|(_, volume)| {
+        let digest = volume.identity.digest();
+        let digits = if volume.identity.known() { [digest[0], digest[1], digest[2], digest[3]] } else { [0; 4] };
+        let mut form = Name { label: volume.label, digest: digits, known: volume.identity.known(), wide: false, mark: 0 };
+        let short = same_text(&form, stem);
+        form.wide = true;
+        short || same_text(&form, stem)
+    });
+    let Some((first, volume)) = hits.next() else {
+        let mut labelled = volumes.iter().enumerate().filter(|(_, v)| v.label.text().eq_ignore_ascii_case(typed));
+        return match (labelled.next(), labelled.next()) {
+            (Some((at, _)), None) => Found::Meant(at),
+            _ => Found::Unknown,
+        };
+    };
+    if let Some((second, _)) = hits.find(|(_, other)| other.identity != volume.identity) {
+        return Found::Clash(first, second);
+    }
+    let same = || volumes.iter().enumerate().filter(|(_, other)| other.identity == volume.identity);
+    let many = same().count() > 1;
+    match mark {
+        None if many => Found::Two(first),
+        None => Found::One(first),
+        Some(mark) if many => {
+            let at = mark.parse::<usize>().ok().and_then(|mark| mark.checked_sub(1));
+            at.and_then(|at| same().nth(at)).map_or(Found::Unknown, |(at, _)| Found::One(at))
+        }
+        Some(_) => Found::Unknown,
+    }
+}
+
+fn same_text(name: &Name, typed: &str) -> bool {
+    let mut held = [0; LABEL_MOST + 16];
+    let mut out = Fill(&mut held, 0);
+    if fmt::write(&mut out, format_args!("{name}")).is_err() {
+        return false;
+    }
+    let length = out.1;
+    held[..length].eq_ignore_ascii_case(typed.as_bytes())
+}

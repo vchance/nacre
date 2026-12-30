@@ -36,13 +36,9 @@ rename <old> <new>   rename or move; a new ending in / is a folder to move into
                      docs/a means a, in the folder docs
 ";
 
-/// And where there is USB.
-const STICK_HELP: &str = "stick [folder]       the files of a USB stick
-";
-
 /// And where there are both.
-const COPY_HELP: &str = "copy <on stick> <file>    copy a file of the stick
-copy <on stick> <folder>/  the same, into a folder, keeping its name
+const COPY_HELP: &str = "copy NAME:<file> <file>     copy a file of another volume
+copy NAME:<file> <folder>/  the same, into a folder, keeping its name
 ";
 
 /// And with files, for programs that are files.
@@ -52,6 +48,7 @@ run --mem 8M </path> with that much memory, not 2 MiB
 
 /// And where there are volumes to name (`docs/design-volumes.md`).
 const VOLUMES_HELP: &str = "volumes              what volumes there are, and their names
+files NAME:[folder]  a path that begins with a volume's name and : is on that volume
 ";
 
 /// And where there is a clock to read and set (where `https` is possible: its certificates' dates are the clock's).
@@ -91,11 +88,10 @@ pub enum Command<'a> {
     File(FileCommand<'a>),
     Net(NetCommand<'a>),
     Date(DateCommand),
-    /// The folder of the stick: no `/` at its start or end; the empty one is
-    /// the root.
-    Stick(&'a str),
-    /// The path of a file of the stick, and where it goes.
-    Copy(&'a str, Destination<'a>),
+    /// `stick`, which is gone.
+    Stick,
+    /// The file to copy, and where it goes.
+    Copy(At<'a>, Destination<'a>),
     /// The volumes there are.
     Volumes,
 }
@@ -168,10 +164,32 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     })
 }
 
-/// Where `copy` and `rename` put something. Typed with a `/` at its end, it
-/// is the folder that it goes into under the name it had.
+/// A path as typed (`docs/design-volumes.md` 6): the volume it names, if it
+/// names one, and the path there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct At<'a> {
+    /// What stands before the first `:` of the path's first part.
+    pub volume: Option<&'a str>,
+    /// No `/` at its start or end; the empty one is the top folder.
+    pub path: &'a str,
+}
+
+impl<'a> At<'a> {
+    pub fn typed(word: &'a str) -> Self {
+        let first = word.find('/').unwrap_or(word.len());
+        match word[..first].find(':') {
+            Some(colon) => At { volume: Some(&word[..colon]), path: word[colon + 1..].trim_matches('/') },
+            None => At { volume: None, path: word.trim_matches('/') },
+        }
+    }
+}
+
+/// Where `copy` and `rename` put something. Typed with a `/` at its end, or as
+/// a volume's name alone, it is the folder that it goes into under the name it
+/// had.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Destination<'a> {
+    pub volume: Option<&'a str>,
     /// No `/` at its start or end; the empty one is the top folder, which
     /// only `into` names.
     pub path: &'a str,
@@ -180,15 +198,21 @@ pub struct Destination<'a> {
 
 impl<'a> Destination<'a> {
     fn typed(word: &'a str) -> Result<Self, ParseError> {
-        let into = word.ends_with('/');
-        let path = if into { word.trim_matches('/') } else { file(word)? };
-        Ok(Destination { path, into })
+        let At { volume, path } = At::typed(word);
+        let into = word.ends_with('/') || path.is_empty() && volume.is_some();
+        let path = if into { path } else { made_or_named(path)? };
+        Ok(Destination { volume, path, into })
     }
 
     /// The folder and the name under which what was at `from` goes there.
     pub fn place(self, from: &'a str) -> (&'a str, &'a str) {
         if self.into { (self.path, split_path(from).1) } else { split_path(self.path) }
     }
+}
+
+/// A destination that names something.
+fn made_or_named(path: &str) -> Result<&str, ParseError> {
+    if path.is_empty() { Err(ParseError::Missing) } else { Ok(path) }
 }
 
 /// Whether every character of `name` can be typed at this shell, whose screen
@@ -209,7 +233,7 @@ pub enum NetCommand<'a> {
     Lookup(&'a str),
     Ping(&'a str),
     /// The URL, and the path of the file its content becomes.
-    Fetch(&'a str, &'a str),
+    Fetch(&'a str, At<'a>),
 }
 
 /// `date` and `date set` (`docs/design-tls.md` 7).
@@ -225,20 +249,19 @@ pub enum DateCommand {
 pub const INCOMING: &str = ".incoming-";
 pub const RESERVED_NAME: &str = "names that begin with .incoming- are for files on their way";
 
-/// The commands on files (`docs/design-shell-files.md`). A path has no `/` at
-/// its start or end; the empty one is the top folder.
+/// The commands on files (`docs/design-shell-files.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileCommand<'a> {
-    List(&'a str),
-    Show(&'a str),
+    List(At<'a>),
+    Show(At<'a>),
     /// The path, and the line that becomes all the file holds.
-    Write(&'a str, &'a str),
+    Write(At<'a>, &'a str),
     /// The path, and whether a `/` ended it: it is then to be a folder.
-    Remove(&'a str, bool),
+    Remove(At<'a>, bool),
     /// The folder to make.
-    Folder(&'a str),
+    Folder(At<'a>),
     /// What is to be renamed, whether a `/` ended it, and what it is to be.
-    Rename(&'a str, bool, Destination<'a>),
+    Rename(At<'a>, bool, Destination<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,7 +382,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
     fn argument<'a>(words: &mut Words<'a>) -> Result<&'a str, ParseError> {
         words.next().ok_or(ParseError::Missing)
     }
-    fn named<'a>(words: &mut Words<'a>) -> Result<&'a str, ParseError> {
+    fn named<'a>(words: &mut Words<'a>) -> Result<At<'a>, ParseError> {
         file(words.needed()?)
     }
     let parsed = match command {
@@ -368,13 +391,16 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "stats" => Command::Stats,
         "off" => Command::Off,
         "log" => Command::Log,
-        "files" => Command::File(FileCommand::List(words.name()?.unwrap_or("").trim_matches('/'))),
+        "files" => Command::File(FileCommand::List(At::typed(words.name()?.unwrap_or("")))),
         "show" => Command::File(FileCommand::Show(a_file(words.needed()?)?)),
         "remove" => {
             let word = words.needed()?;
             Command::File(FileCommand::Remove(file(word)?, word.ends_with('/')))
         }
-        "stick" => Command::Stick(words.name()?.unwrap_or("").trim_matches('/')),
+        "stick" => {
+            words.0 = "";
+            Command::Stick
+        }
         "volumes" => Command::Volumes,
         "folder" => Command::File(FileCommand::Folder(named(&mut words)?)),
         "rename" => {
@@ -417,26 +443,25 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
 }
 
 /// A path that must name something in the top folder or below it.
-fn file(path: &str) -> Result<&str, ParseError> {
-    match path.trim_matches('/') {
-        "" => Err(ParseError::Missing),
-        path => Ok(path),
-    }
+fn file(word: &str) -> Result<At<'_>, ParseError> {
+    let at = At::typed(word);
+    made_or_named(at.path)?;
+    Ok(at)
 }
 
 /// The path of a file that is to be read: a `/` at its end says a folder.
-fn a_file(word: &str) -> Result<&str, ParseError> {
-    let path = file(word)?;
-    if word.ends_with('/') { Err(ParseError::Slash) } else { Ok(path) }
+fn a_file(word: &str) -> Result<At<'_>, ParseError> {
+    let at = file(word)?;
+    if word.ends_with('/') { Err(ParseError::Slash) } else { Ok(at) }
 }
 
 /// The path of a file that a command is to make or replace.
-fn made(word: &str) -> Result<&str, ParseError> {
-    let path = a_file(word)?;
-    if split_path(path).1.starts_with(INCOMING) {
+fn made(word: &str) -> Result<At<'_>, ParseError> {
+    let at = a_file(word)?;
+    if split_path(at.path).1.starts_with(INCOMING) {
         Err(ParseError::Reserved)
     } else {
-        Ok(path)
+        Ok(at)
     }
 }
 
@@ -497,7 +522,7 @@ impl<W: Write + ?Sized> Write for Through<'_, W> {
 /// One line of a listed folder of a stick. The screen shows ASCII: any other
 /// character of a long name is printed as `\u{…}`, which can be typed. The
 /// short name is then said too, as when the name is too long to type on one
-/// line after the `before` bytes of its folder's path, and when it is `unsure`:
+/// line after the `before` bytes of its volume's name and folder's path, and when it is `unsure`:
 /// typing it might ask for another entry.
 #[allow(clippy::too_many_arguments)]
 pub fn print_listed(
@@ -512,10 +537,10 @@ pub fn print_listed(
 ) -> core::fmt::Result {
     out.write_str("  ")?;
     let mut marked = false;
-    // The shortest command line that asks for the long name: `stick <folder>`,
-    // or `copy <on stick> <file>` with a file of one letter. The path has a `/`
-    // after its folder, and quotes if the name has a blank.
-    let mut typed = if folder { "stick ".len() } else { "copy  x".len() };
+    // The shortest command line that asks for the long name: `files
+    // NAME:<folder>`, or `copy NAME:<file> <file>` with a file of one letter.
+    // The path has a `/` after its folder, and quotes if the name has a blank.
+    let mut typed = if folder { "files ".len() } else { "copy  x".len() };
     typed += before + usize::from(before > 0);
     typed += 2 * usize::from(long.is_some_and(|long| long.contains(' ')));
     match long {
@@ -678,12 +703,8 @@ pub trait System: Write {
     fn has_stick(&self) -> bool {
         false
     }
-    /// Lists a folder of the stick.
-    fn stick(&mut self, _folder: &str) -> Result<(), Failure> {
-        Err(Failure::Said("there is no USB"))
-    }
-    /// Copies the file `from` of the stick to `to`.
-    fn copy(&mut self, _from: &str, _to: Destination<'_>) -> Result<(), Failure> {
+    /// Copies the file `from`, which names its volume, to `to`.
+    fn copy(&mut self, _from: At<'_>, _to: Destination<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
     }
     /// Prints the volumes there are.
@@ -725,11 +746,8 @@ pub fn execute(
                 system.write_str(FILE_HELP)?;
                 system.write_str(RUN_HELP)?;
             }
-            if system.has_stick() {
-                system.write_str(STICK_HELP)?;
-                if system.has_files() {
-                    system.write_str(COPY_HELP)?;
-                }
+            if system.has_stick() && system.has_files() {
+                system.write_str(COPY_HELP)?;
             }
             if system.has_files() || system.has_stick() {
                 system.write_str(VOLUMES_HELP)?;
@@ -749,14 +767,14 @@ pub fn execute(
             let done = system.file(command);
             outcome(system, done)
         }
-        Ok(Command::Stick(folder)) => {
-            let done = system.stick(folder);
-            outcome(system, done)
-        }
+        Ok(Command::Stick) => complain(system, format_args!("type volumes, then files NAME:")),
         Ok(Command::Volumes) => {
             let done = system.volumes();
             outcome(system, done)
         }
+        // The old form took the first word to be on the stick: it is not
+        // quietly taken for something else.
+        Ok(Command::Copy(from, _)) if from.volume.is_none() => complain(system, format_args!("say where {} is", from.path)),
         Ok(Command::Copy(from, to)) => {
             let done = system.copy(from, to);
             outcome(system, done)

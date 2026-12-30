@@ -1,6 +1,6 @@
 //! What a volume is called.
 
-use console::volume::{chosen, clean, name, Identity, Named, LABEL_MOST};
+use console::volume::{chosen, clean, find, name, Found, Identity, Named, LABEL_MOST};
 
 #[test]
 fn a_label_is_cleaned() {
@@ -92,4 +92,53 @@ fn two_are_never_one_name() {
     assert_eq!(said(&[one, one]), ["NACRE-4B4E+1", "NACRE-4B4E+2"]);
     assert_eq!(said(&[one, two, one]), ["NACRE-4B4E129C+1", "NACRE-4B4E6978", "NACRE-4B4E129C+2"]);
     assert_eq!(name(&[one], 1), None);
+}
+
+fn called(label: &str, identity: Identity) -> Named {
+    Named { identity, label: clean(label.as_bytes()) }
+}
+
+#[test]
+fn a_typed_name_is_one_volume_or_none() {
+    let volumes = [called("nacre", fat(7, None)), called("photos", fat(9, None))];
+    let first = name(&volumes, 0).unwrap().to_string();
+    assert_eq!(find(&volumes, &first), Found::One(0));
+    assert_eq!(find(&volumes, &first.to_lowercase()), Found::One(0));
+    assert_eq!(find(&volumes, &name(&volumes, 1).unwrap().to_string()), Found::One(1));
+    // A label alone is never enough: with another stick in, the line would
+    // mean that one.
+    assert_eq!(find(&volumes, "nacre"), Found::Meant(0));
+    assert_eq!(find(&volumes, "NACRE"), Found::Meant(0));
+    for unknown in ["", "nacre-", "nacr", "NACRE-0000", "a", "-", "NACRE+1"] {
+        assert_eq!(find(&volumes, unknown), Found::Unknown, "{unknown}");
+    }
+    assert_eq!(find(&[], &first), Found::Unknown);
+}
+
+#[test]
+fn a_label_that_two_have_means_neither() {
+    let volumes = [called("A", fat(7, None)), called("A", fat(9, None))];
+    assert_eq!(find(&volumes, "a"), Found::Unknown);
+}
+
+#[test]
+fn a_name_that_two_would_have_is_refused_and_eight_digits_say_which() {
+    // Serials 1 and 34022 share their first four digits.
+    let volumes = [called("A", fat(1, None)), called("A", fat(34022, None))];
+    assert_eq!(find(&volumes, "A-4B4E"), Found::Clash(0, 1));
+    assert_eq!(find(&volumes, "a-4b4e129c"), Found::One(0));
+    assert_eq!(find(&volumes, "A-4B4E6978"), Found::One(1));
+    // Eight digits work also where there is no clash.
+    assert_eq!(find(&volumes[..1], "A-4B4E129C"), Found::One(0));
+    assert_eq!(find(&volumes[..1], "A-4B4E"), Found::One(0));
+}
+
+#[test]
+fn two_of_the_same_are_told_apart_by_their_marks() {
+    let volumes = [called("A", fat(1, None)), called("A", fat(1, None))];
+    assert_eq!(find(&volumes, "A-4B4E"), Found::Two(0));
+    assert_eq!(find(&volumes, "A-4B4E129C"), Found::Two(0));
+    assert_eq!(find(&volumes, "A-4B4E+1"), Found::One(0));
+    assert_eq!(find(&volumes, "a-4b4e+2"), Found::One(1));
+    assert_eq!(find(&volumes, "A-4B4E+3"), Found::Unknown);
 }

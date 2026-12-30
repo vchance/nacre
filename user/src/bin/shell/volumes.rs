@@ -1,12 +1,14 @@
 //! `volumes` (`docs/design-volumes.md` 4 and 7): what volumes there are and
-//! what each is called. The pool is asked of the file service and the stick of
-//! its reader; the names are made here, by `console::volume`. What a stick
+//! what each is called, and which one a path's name is (6). The pool is asked
+//! of the file service and the stick of its reader; the names are made here, by `console::volume`. What a stick
 //! says is hostile: its label is printed with `print_bytes`.
 
 use core::fmt::Write;
 
-use console::shell::{Failure, Port, print_bytes};
-use console::volume::{Identity, Named, chosen, clean, name};
+use alloc::string::{String, ToString};
+use console::shell::{ERROR, Failure, PLAIN, Port, print_bytes};
+use console::volume::{Found, Identity, Named, chosen, clean, find, name};
+use user::files::Session;
 use user::files::proto::flag;
 use user::link::shell::{ON_NVME, READ_ONLY, SAYS_FILES};
 use user::stick::{Error, Failed, Facts, Status};
@@ -15,6 +17,7 @@ use user::wait_until;
 use super::storage;
 
 /// What the shell has to ask.
+#[derive(Clone, Copy)]
 pub struct Sources {
     /// The grant of the file service; `None` where there is no file system.
     pub files: Option<u64>,
@@ -40,22 +43,106 @@ struct Pool {
 
 fn pool(grant: u64) -> Result<Pool, Failure> {
     let mut session = storage::open(grant)?;
-    let asked = (|| {
-        let [bytes, number, ..] = session.volume().map_err(storage::said)?;
-        let odd = || Failure::Said("the file system's answer makes no sense");
-        let mut held = [0; 16 + LABEL_BYTES];
-        let bytes = usize::try_from(bytes).ok().filter(|&bytes| (16..=held.len()).contains(&bytes)).ok_or_else(odd)?;
-        session.fetch(&mut held[..bytes]).map_err(storage::said)?;
-        let flags = session.info().map_err(storage::said)?[3];
-        let (id, own) = held[..bytes].split_first_chunk::<16>().ok_or_else(odd)?;
-        let identity = Identity::Pool { pool: *id, number: u32::try_from(number).map_err(|_| odd())? };
-        let mut label = [0; LABEL_BYTES];
-        let chosen = chosen(own, b"");
-        label[..chosen.len()].copy_from_slice(chosen);
-        Ok(Pool { named: Named { identity, label: clean(chosen) }, label, length: chosen.len(), flags })
-    })();
+    let asked = ask(&mut session);
     let _ = session.close();
     asked
+}
+
+fn ask(session: &mut Session) -> Result<Pool, Failure> {
+    let [bytes, number, ..] = session.volume().map_err(storage::said)?;
+    let odd = || Failure::Said("the file system's answer makes no sense");
+    let mut held = [0; 16 + LABEL_BYTES];
+    let bytes = usize::try_from(bytes).ok().filter(|&bytes| (16..=held.len()).contains(&bytes)).ok_or_else(odd)?;
+    session.fetch(&mut held[..bytes]).map_err(storage::said)?;
+    let flags = session.info().map_err(storage::said)?[3];
+    let (id, own) = held[..bytes].split_first_chunk::<16>().ok_or_else(odd)?;
+    let identity = Identity::Pool { pool: *id, number: u32::try_from(number).map_err(|_| odd())? };
+    let mut label = [0; LABEL_BYTES];
+    let chosen = chosen(own, b"");
+    label[..chosen.len()].copy_from_slice(chosen);
+    Ok(Pool { named: Named { identity, label: clean(chosen) }, label, length: chosen.len(), flags })
+}
+
+/// What a message about `session`'s pool puts before a path: `NAME:`. Nothing
+/// if the service does not say what it is, and the command goes on.
+pub fn prefix(session: &mut Session) -> String {
+    match ask(session).ok().and_then(|pool| name(&[pool.named], 0)) {
+        Some(called) => alloc::format!("{called}:"),
+        None => String::new(),
+    }
+}
+
+/// The volume a path names.
+pub enum Place {
+    Pool,
+    /// The stick, with the session that was asked what it is: **what follows is
+    /// done on it**, which no other stick answers.
+    Stick { called: String, session: user::stick::Session },
+}
+
+fn named_stick(session: &user::stick::Session) -> Named {
+    let facts = session.facts();
+    Named { identity: identity(facts), label: clean(chosen(&facts.label, facts.partition.as_bytes())) }
+}
+
+/// The volume called `typed`, or why none is. Every volume there is is asked
+/// what it is, so that a name two of them have is never taken for one. It
+/// says what is wrong itself. `path` is what came after the name.
+pub fn place(sources: Sources, typed: &str, path: &str, interrupt: u64, out: &mut impl Write) -> Result<Place, Failure> {
+    let mut known = alloc::vec::Vec::new();
+    let pool_there = match sources.files {
+        Some(grant) if !sources.off => match pool(grant) {
+            Ok(pool) => {
+                known.push(pool.named);
+                true
+            }
+            Err(_) => false,
+        },
+        _ => false,
+    };
+    if wait_until(interrupt, 0, 0).is_ok() {
+        return Err(Failure::Said("interrupted"));
+    }
+    let stick = sources.stick.and_then(|endpoint| user::stick::look(endpoint).ok());
+    if let Some(session) = &stick {
+        known.push(named_stick(session));
+    }
+    let called = |at| name(&known, at).map(|name| name.to_string()).unwrap_or_default();
+    let wide = |at: usize| {
+        let mut name = name(&known, at);
+        if let Some(name) = &mut name {
+            (name.wide, name.mark) = (true, 0);
+        }
+        name.map(|name| name.to_string()).unwrap_or_default()
+    };
+    out.write_str(ERROR)?;
+    match find(&known, typed) {
+        Found::One(at) => {
+            out.write_str(PLAIN)?;
+            if at == 0 && pool_there {
+                return Ok(Place::Pool);
+            }
+            let called = called(at);
+            return match stick {
+                Some(session) => Ok(Place::Stick { called, session }),
+                None => Err(Failure::Said("there is no such volume")),
+            };
+        }
+        Found::Meant(at) => writeln!(out, "{typed}: did you mean {}:?{PLAIN}", called(at))?,
+        Found::Clash(one, other) => {
+            writeln!(out, "two volumes are {typed}: type {}: or {}:{PLAIN}", wide(one), wide(other))?
+        }
+        Found::Two(at) => {
+            let mut name = name(&known, at);
+            if let Some(name) = &mut name {
+                name.mark = 0;
+            }
+            writeln!(out, "there are two of {}{PLAIN}", name.map(|name| name.to_string()).unwrap_or_default())?
+        }
+        Found::Unknown if sources.off => writeln!(out, "there is no volume {typed} to use: files are off until the next start{PLAIN}")?,
+        Found::Unknown => writeln!(out, "there is no volume {typed} (a file of that name is /{typed}:{path}){PLAIN}")?,
+    }
+    Err(Failure::Reported)
 }
 
 /// The line under a volume's that shows its label where its name does not.
