@@ -20,6 +20,7 @@ iommu = { path = "../iommu" }
 nacre-fs = { path = "../fs" }
 nacre-files = { path = "../files" }
 nacre-net = { path = "../net" }
+nacre-start = { path = "../start" }
 nacre-tlswire = { path = "../tlswire" }
 nacre-virtio = { path = "../virtio" }
 nacre-blk = { path = "../blk" }
@@ -246,6 +247,13 @@ bench = false
 [[bin]]
 name = "tls_wire"
 path = "fuzz_targets/tls_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "start"
+path = "fuzz_targets/start.rs"
 test = false
 doc = false
 bench = false

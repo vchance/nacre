@@ -465,6 +465,10 @@ name = "nacre-sha256"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-start"
+version = "0.1.0"
+
+[[package]]
 name = "nacre-stick"
 version = "0.1.0"
 dependencies = [
@@ -923,6 +927,7 @@ dependencies = [
  "nacre-report",
  "nacre-ring",
  "nacre-rt",
+ "nacre-start",
  "nacre-stick",
  "nacre-store",
  "nacre-supervise",
