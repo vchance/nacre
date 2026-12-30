@@ -12012,6 +12012,126 @@ def run_full_volumes_paths(machine, name, log, timeout):
     return said, problems
 
 
+def full_volumes_alias_machine():
+    return dict(full_nvme_machine("x86-full-volumes-alias", "full", "volumes",
+                                  "aliases: kept over a restart; a stick made with another's identity gets its alias, "
+                                  "and the shell says what changed; no command writes .nacre"),
+                runner=run_full_volumes_alias)
+
+
+def run_full_volumes_alias(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk, with a stick and its clone."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    one = usb_volume({"B.TXT": b"from the stick\n"}, label=b"My Stick", serial=0x1234ABCD)
+    # The same serial and size under another label: the same identity.
+    clone = usb_volume({"B.TXT": b"from the clone\n"}, label=b"Holiday", serial=0x1234ABCD)
+    called = volume_name("MY-STICK", one)
+    sticks = {"one": stick_disk(one), "clone": stick_disk(clone)}
+    images = {what: os.path.join(OUT, f"stick-{what}-{name}.img") for what in sticks}
+    for what, data in sticks.items():
+        with open(images[what], "wb") as f:
+            f.write(data)
+        machine = dict(machine, command=machine["command"]
+                       + ["-blockdev", f"driver=file,node-name={what},filename={images[what]}"])
+    texts, problems, pools = [], [], []
+    shells = "what is in .nacre is the shell's"
+
+    def plugging(b):
+        served = [1]
+
+        def unplug(ident):
+            gone = len(b.lines(USB_GONE))
+            b.monitor.command(f"device_del {ident}")
+            b.until(USB_GONE, gone + 1)
+            time.sleep(1)
+            b.idle()
+
+        def plug(ident, what):
+            b.monitor.command(f"device_add usb-storage,id={ident},drive={what},bus=usb.0,port=1,removable=on")
+            served[0] += 1
+            b.until(FULL_NVME_SERVED, served[0])
+            time.sleep(3.5)
+            b.idle()
+
+        b.unnamed = False
+        shown = b.answered("volumes", "Nacre pool, virtio disk")
+        pools.append(re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", shown).group(1))
+        unplug("main")
+        return plug, unplug
+
+    def first_boot(b):
+        plug, unplug = plugging(b)
+        pool = pools[-1]
+        b.answered("alias", "there are no aliases")
+        plug("s1", "one")
+        b.answered(f"alias photos {called}", f"photos is {called}")
+        b.answered(f"alias disk {pool}", f"disk is {pool}")
+        b.answered(f"alias photos {pool}", f"photos is {called} already")
+        b.answered(f"alias work {called}:", f"{called} is photos already")
+        b.answered(f"alias Work {called}", "an alias is 1 to 16 small letters")
+        b.answered("volumes", "    alias: photos", "    alias: disk")
+        b.answered("alias", f"photos              {called}", f"disk                {pool}")
+        b.answered("show photos:B.TXT", "from the stick")
+        b.answered(f"show {called}:B.TXT", "from the stick")
+        b.answered("copy PHOTOS:B.TXT b", "copied 15 bytes from photos:B.TXT to disk:b")
+        b.answered("write note hello", "wrote 6 bytes to disk:note")
+        b.answered("remove photos:B.TXT", "photos is read-only: Nacre does not write FAT")
+        for line in ("write .nacre/aliases x", "remove .nacre/aliases", "rename .nacre x", "folder .nacre/d",
+                     "copy photos:B.TXT .nacre/aliases", "write disk:.nacre/aliases x"):
+            b.answered(line, shells)
+        b.answered("show .nacre/aliases", "nacre aliases 1", "photos fat 1234abcd 512 ", " MY-STICK")
+        unplug("s1")
+        b.answered("files photos:", f"photos is not here; it is {called}")
+        b.answered("alias", f"photos              {called}")
+        plug("s2", "clone")
+        b.answered("show photos:B.TXT", "photos: its label is now HOLIDAY", "photos was taken out and put in again",
+                   "from the clone")
+        b.answered("unalias nothing", "there is no such alias")
+
+    def second_boot(b):
+        plug, unplug = plugging(b)
+        if pools[-1] != pools[0]:
+            raise OSError(f"the pool was not one name: {pools}")
+        b.answered("write again here", "wrote 5 bytes to disk:again")
+        plug("s1", "one")
+        said = b.answered("show photos:B.TXT", "from the stick")
+        if "put in again" in said or "label is now" in said:
+            raise OSError(f"after a restart nothing was seen before: {said!r}")
+        b.answered("unalias photos", "photos dropped")
+        b.answered("files photos:", "there is no volume photos")
+        b.answered("unalias all", "there are no aliases")
+        b.answered("write last here", f"wrote 5 bytes to {pools[0]}:last")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        for step, script in (("first", first_boot), ("after a restart", second_boot)):
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script)
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk)]
+            if problems:
+                break
+        for what, data in sticks.items():
+            with open(images[what], "rb") as f:
+                if f.read() != data:
+                    problems.append(f"the stick {what} was written")
+    finally:
+        for image in images.values():
+            os.remove(image)
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
 def pool_differs_tree(found, wanted):
     """As `pool_differs`, where a folder is None."""
     return [f"{path}: " + ("not there" if path not in found else "should not be there" if path not in wanted
@@ -12084,6 +12204,7 @@ def full_machines():
         full_folders_machine(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
+        full_volumes_alias_machine(),
     ]
 
 

@@ -1,7 +1,7 @@
 //! Parsing and the built-ins.
 
 use console::shell::{
-    At, Command, Destination, Launch, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
+    AliasCommand, At, Command, Destination, Launch, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
     print_bytes, print_listed, split_path, typeable, unmade, Short,
 };
 use core::fmt::Write;
@@ -671,6 +671,40 @@ fn stick_and_the_old_copy_are_refused_and_reach_nothing() {
         with.0.text(),
         "type volumes, then files NAME:\n> type volumes, then files NAME:\n> say where NOTE.TXT is\n> "
     );
+}
+
+#[test]
+fn the_alias_commands_and_the_shells_own_folder() {
+    let alias = |line: &'static str| match parse(line.as_bytes()) {
+        Ok(Command::Alias(command)) => Ok(command),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error),
+    };
+    assert_eq!(alias("alias"), Ok(AliasCommand::List));
+    assert_eq!(alias("alias photos NACRE-4F2A"), Ok(AliasCommand::Make("photos", "NACRE-4F2A")));
+    assert_eq!(alias("unalias photos"), Ok(AliasCommand::Drop("photos")));
+    assert_eq!(alias("unalias all"), Ok(AliasCommand::DropAll));
+    for line in ["alias photos", "unalias"] {
+        assert_eq!(alias(line), Err(ParseError::Missing), "{line}");
+    }
+    for line in ["alias a b c", "unalias a b"] {
+        assert_eq!(alias(line), Err(ParseError::Extra), "{line}");
+    }
+    for line in [
+        "write .nacre/aliases x", "write .nacre x", "write /.nacre//aliases x", "write v:.nacre/aliases x", "remove .nacre/aliases",
+        "remove .nacre/", "folder .nacre", "folder .nacre/d", "rename .nacre/aliases a", "rename a .nacre",
+        "rename a .nacre/", "rename a .nacre/aliases", "copy v:a .nacre/aliases", "copy v:a .nacre/", "copy v:a .nacre",
+        "fetch http://a/b .nacre/aliases",
+    ] {
+        assert_eq!(parse(line.as_bytes()), Err(ParseError::Shells), "{line}");
+    }
+    // A file of the folder's name can be renamed out of its way.
+    assert!(parse(b"rename .nacre old").is_ok());
+    // Read, and elsewhere than the top folder, it is like any other.
+    for line in ["show .nacre/aliases", "files .nacre", "write d/.nacre x", "write .nacrex y", "copy v:.nacre/a b", "rename a d/"] {
+        assert!(parse(line.as_bytes()).is_ok(), "{line}");
+    }
+    assert!(console::shell::in_shells("", ".nacre") && !console::shell::in_shells("d", ".nacre"));
 }
 
 #[test]

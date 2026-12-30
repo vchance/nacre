@@ -128,6 +128,12 @@ impl<L: Link> Client<L> {
         &self.facts
     }
 
+    /// The number every call carries: the same for as long as the reader is,
+    /// and no other reader's. So the same for one attachment.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
     /// The USB port of the stick as `usb-net=` writes one, packed: the root
     /// port in the low byte, then 4 bits for each hub on the way. 0: not said.
     /// It is what `usbread` was started with, not anything the stick says.

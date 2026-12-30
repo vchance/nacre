@@ -50,6 +50,8 @@ run --read <file> </path>  and that file to open, read-only
 /// And where there are volumes to name (`docs/design-volumes.md`).
 const VOLUMES_HELP: &str = "volumes              what volumes there are, and their names
 files NAME:[folder]  a path that begins with a volume's name and : is on that volume
+alias [name volume]  give a volume a name of your own, or list those given
+unalias <name>|all   drop one, or all
 ";
 
 /// And where there is a clock to read and set (where `https` is possible: its certificates' dates are the clock's).
@@ -95,6 +97,17 @@ pub enum Command<'a> {
     Copy(At<'a>, Destination<'a>),
     /// The volumes there are.
     Volumes,
+    Alias(AliasCommand<'a>),
+}
+
+/// `alias` and `unalias` (`docs/design-volumes.md` 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasCommand<'a> {
+    List,
+    /// The alias, and the name of the volume it is to be.
+    Make(&'a str, &'a str),
+    Drop(&'a str),
+    DropAll,
 }
 
 /// The least and the most `--mem` may ask for.
@@ -245,6 +258,11 @@ impl<'a> Destination<'a> {
         let At { volume, path } = At::typed(word);
         let into = word.ends_with('/') || path.is_empty() && volume.is_some();
         let path = if into { path } else { made_or_named(path)? };
+        // Under a name of its own it is refused where it is put; `into` here.
+        let (folder, name) = if into { (path, "") } else { split_path(path) };
+        if in_shells(folder, name) || into && path.split('/').next() == Some(SHELLS) {
+            return Err(ParseError::Shells);
+        }
         Ok(Destination { volume, path, into })
     }
 
@@ -293,6 +311,16 @@ pub enum DateCommand {
 pub const INCOMING: &str = ".incoming-";
 pub const RESERVED_NAME: &str = "names that begin with .incoming- are for files on their way";
 
+/// The folder at the top of the pool that is the shell's own: no command
+/// writes there but `alias` and `unalias`.
+pub const SHELLS: &str = ".nacre";
+pub const SHELLS_NAME: &str = "what is in .nacre is the shell's; alias and unalias change it";
+
+/// Whether `name` in the folder at `folder` is the shell's.
+pub fn in_shells(folder: &str, name: &str) -> bool {
+    if folder.is_empty() { name == SHELLS } else { folder.split('/').next() == Some(SHELLS) }
+}
+
 /// The commands on files (`docs/design-shell-files.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileCommand<'a> {
@@ -328,6 +356,8 @@ pub enum ParseError {
     Slash,
     /// A name that begins with [`INCOMING`] for a file to be made.
     Reserved,
+    /// A change in [`SHELLS`].
+    Shells,
     /// A name's quote with no other, or with more of a word after that one.
     /// A `"` inside a path that does not begin with one.
     Inside,
@@ -354,6 +384,7 @@ impl ParseError {
             ParseError::Name => "name too long",
             ParseError::Slash => "that ends in /, which says a folder; a file is wanted",
             ParseError::Reserved => RESERVED_NAME,
+            ParseError::Shells => SHELLS_NAME,
             ParseError::Quote => "a quote is not closed, or has no blank after it",
             ParseError::Inside => "a quote goes before the whole path: \"NAME:my notes\"",
             ParseError::Vol => "--read takes /vol/... only as a volume's file: write NAME:path",
@@ -447,7 +478,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         if text.is_empty() {
             return Err(ParseError::Missing);
         }
-        return Ok(Command::File(FileCommand::Write(made(path)?, text)));
+        return Ok(Command::File(FileCommand::Write(ours(made(path)?)?, text)));
     }
     fn argument<'a>(words: &mut Words<'a>) -> Result<&'a str, ParseError> {
         words.next().ok_or(ParseError::Missing)
@@ -465,17 +496,27 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "show" => Command::File(FileCommand::Show(a_file(words.needed()?)?)),
         "remove" => {
             let word = words.there()?;
-            Command::File(FileCommand::Remove(file(word)?, word.ends_with('/')))
+            Command::File(FileCommand::Remove(ours(file(word)?)?, word.ends_with('/')))
         }
         "stick" => {
             words.0 = "";
             Command::Stick
         }
         "volumes" => Command::Volumes,
-        "folder" => Command::File(FileCommand::Folder(named(&mut words)?)),
+        "alias" => Command::Alias(match words.next() {
+            None => AliasCommand::List,
+            Some(alias) => AliasCommand::Make(alias, words.needed()?),
+        }),
+        "unalias" => Command::Alias(match argument(&mut words)? {
+            "all" => AliasCommand::DropAll,
+            alias => AliasCommand::Drop(alias),
+        }),
+        "folder" => Command::File(FileCommand::Folder(ours(named(&mut words)?)?)),
         "rename" => {
             let word = words.there()?;
-            let from = file(word)?;
+            // A file that has the shell's folder's name can be renamed out of
+            // its way. A folder of that name cannot: the shell looks.
+            let from = if word == SHELLS { file(word)? } else { ours(file(word)?)? };
             Command::File(FileCommand::Rename(from, word.ends_with('/'), Destination::typed(words.needed()?)?))
         }
         "copy" => Command::Copy(a_file(words.needed()?)?, Destination::typed(words.needed()?)?),
@@ -495,7 +536,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "network" => Command::Net(NetCommand::Address),
         "lookup" => Command::Net(NetCommand::Lookup(argument(&mut words)?)),
         "ping" => Command::Net(NetCommand::Ping(argument(&mut words)?)),
-        "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, made(words.needed()?)?)),
+        "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, ours(made(words.needed()?)?)?)),
         "run" => run(&mut words)?,
         "end" => {
             let number = argument(&mut words)?;
@@ -510,6 +551,12 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         Some(_) => Err(ParseError::Extra),
         None => Ok(parsed),
     }
+}
+
+/// A path that a command changes, which is not the shell's own.
+fn ours(at: At<'_>) -> Result<At<'_>, ParseError> {
+    let (folder, name) = split_path(at.path);
+    if in_shells(folder, name) { Err(ParseError::Shells) } else { Ok(at) }
 }
 
 /// A path that must name something in the top folder or below it.
@@ -777,6 +824,10 @@ pub trait System: Write {
     fn copy(&mut self, _from: At<'_>, _to: Destination<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
     }
+    /// Lists, makes or drops aliases.
+    fn alias(&mut self, _command: AliasCommand<'_>) -> Result<(), Failure> {
+        Err(Failure::Said("there are no volumes"))
+    }
     /// Prints the volumes there are.
     fn volumes(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
@@ -838,6 +889,10 @@ pub fn execute(
             outcome(system, done)
         }
         Ok(Command::Stick) => complain(system, format_args!("type volumes, then files NAME:")),
+        Ok(Command::Alias(command)) => {
+            let done = system.alias(command);
+            outcome(system, done)
+        }
         Ok(Command::Volumes) => {
             let done = system.volumes();
             outcome(system, done)

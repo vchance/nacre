@@ -1,7 +1,7 @@
 # Telling volumes apart
 
 Status: **accepted** by the owner, 2026-12-29, second version, with the recommended
-answers of section 13. The stages of section 12 are being built; stages 1 and 2 are. Written
+answers of section 13. The stages of section 12 are being built; stages 1 to 3 are. Written
 against `18444c96` (`master`) and `8f5fb65d` (`posix-1a`).
 
 **The owner's direction (2026-12-29):** a stick is not treated differently, it is
@@ -185,6 +185,12 @@ begins a new one.
 
 **If the pool is read-only or missing**, the aliases that are there work, and a new one
 lasts until the next start and says so.
+
+A file that does not read (`CORRUPT`) is as a damaged one: none of it is used, and
+`unalias all` puts it aside. **A file that was not read, because it is damaged, because
+the service did not answer or because `off` came first, is never replaced** without that,
+and `alias` says that it was not read. A file (not a folder) that is called `.nacre` is
+in the way of saving: it can be renamed.
 
 ### 5.3 What a forged stick can do
 
