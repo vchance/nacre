@@ -461,6 +461,9 @@ daily), with a list of expected failures that may only shrink:
 
 ### 12.1 Stage 2: shared libraries (for review, nothing built)
 
+**Replaced by `docs/design-shared-libraries.md`** (accepted 2026-12-30), whose
+section 13 says what it changes here.
+
 Asked by the owner on 2026-12-29: a way in for existing software, "without
 circumventing the goals of the OS". Stage 1 stays static and comes first.
 
