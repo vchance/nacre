@@ -1,0 +1,44 @@
+# A one-off comparison of `ipc_round_trip` between the branch this is run on
+# and a base, both built and run on the same runner (docs/realtime.md 9.5).
+# Started by hand only, and to be deleted once it has answered.
+#
+# The benchmark runs the scheduler's path hosted, on a simulated machine. It
+# does NOT measure a real processor's traps, address-space switches or cache
+# behaviour in a kernel: it can show that the path grew, not what a round trip
+# costs on a machine.
+name: bench-compare
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: What to compare against
+        default: master
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["ubuntu-latest"]') }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build both
+        env:
+          BASE: ${{ inputs.base }}
+        run: |
+          build() {
+            cargo bench -p nacre-core --features fake --bench ipc_round_trip --no-run --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .target.name == "ipc_round_trip") | .executable' \
+              | tail -1
+          }
+          cp "$(build)" "$RUNNER_TEMP/branch"
+          cp scripts/bench-compare.py "$RUNNER_TEMP/bench-compare.py"
+          git checkout --detach "origin/$BASE"
+          cp "$(build)" "$RUNNER_TEMP/base"
+      - name: Run them in turn
+        run: python3 -I "$RUNNER_TEMP/bench-compare.py" "$RUNNER_TEMP/base" "$RUNNER_TEMP/branch" --runs 15

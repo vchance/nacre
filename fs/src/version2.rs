@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{ChunkPlace, Fs, Over, Reading, Src, Txn, VOLUME, blocks_of};
+use super::{Change, ChunkPlace, Fs, Over, Reading, Src, Txn, VOLUME, blocks_of};
 use crate::Error;
 use crate::device::BlockDevice;
 use crate::store::Bytes;
@@ -103,10 +103,10 @@ impl<D: BlockDevice> Fs<D> {
     pub(crate) fn item_v2(&mut self, src: &mut Src<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         if let Src::Txn(txn) = src {
             txn.note_read(key);
-            match txn.over.get(key) {
-                Some(Over::Put(value)) => return Ok(Some(value.clone())),
-                Some(Over::Gone) => return Ok(None),
-                Some(Over::Data(_)) => return Err(Error::Corrupt("a chunk read as an item")),
+            match txn.get(key) {
+                Some(Change::Put(value)) => return Ok(Some(value.to_vec())),
+                Some(Change::Gone) => return Ok(None),
+                Some(Change::Data(_)) => return Err(Error::Corrupt("a chunk read as an item")),
                 None => {}
             }
         }
@@ -138,10 +138,10 @@ impl<D: BlockDevice> Fs<D> {
         let logical = format::chunk_key(object, offset);
         if let Src::Txn(txn) = src {
             txn.note_read(&logical);
-            match txn.over.get(&logical) {
-                Some(Over::Data(bytes)) => return Ok(Some(Bytes::Owned(bytes.clone()))),
-                Some(Over::Gone) => return Ok(None),
-                Some(Over::Put(_)) => return Err(Error::Corrupt("an item read as a chunk")),
+            match txn.get(&logical) {
+                Some(Change::Data(bytes)) => return Ok(Some(Bytes::Owned(bytes.to_vec()))),
+                Some(Change::Gone) => return Ok(None),
+                Some(Change::Put(_)) => return Err(Error::Corrupt("an item read as a chunk")),
                 None => {}
             }
         }
@@ -199,10 +199,10 @@ impl<D: BlockDevice> Fs<D> {
             offsets.extend(self.dirty.range((object, from)..=(object, u64::MAX)).map(|(&(_, offset), _)| offset));
         }
         if let Src::Txn(txn) = src {
-            for (k, over) in txn.over.range(low..high) {
+            for (k, over) in txn.changes_in(&low, &high) {
                 let offset = object_key_parts(k).and_then(|(_, _, rest)| chunk_offset(rest))?;
                 match over {
-                    Over::Gone => {
+                    Change::Gone => {
                         offsets.remove(&offset);
                     }
                     _ => {
@@ -218,14 +218,14 @@ impl<D: BlockDevice> Fs<D> {
     /// transaction is putting. A directory entry's object is the directory.
     pub(crate) fn file_ids(&mut self, txn: &Txn) -> Result<BTreeSet<u64>, Error> {
         let mut ids = BTreeSet::new();
-        for k in txn.over.keys() {
+        for (k, _) in txn.changes() {
             let (id, kind, _) = object_key_parts(k)?;
             if matches!(kind, item::RECORD | item::ATTR | item::CHUNK | item::INLINE) && self.current_file(id)?.is_some() {
                 ids.insert(id);
             }
         }
-        for (k, over) in &txn.over {
-            if let Over::Put(bytes) = over {
+        for (k, over) in txn.changes() {
+            if let Change::Put(bytes) = over {
                 let (id, kind, rest) = object_key_parts(k)?;
                 if kind == item::RECORD && rest.is_empty() && bytes.first() == Some(&(Kind::File as u8)) {
                     ids.insert(id);
@@ -263,9 +263,9 @@ impl<D: BlockDevice> Fs<D> {
                 continue;
             }
             let rec_key = object_key(id, item::RECORD, &[]);
-            let bytes_changed = match txn.over.get(&rec_key) {
-                Some(Over::Gone) => true,
-                Some(Over::Put(bytes)) => format::decode_object(VERSION_2, bytes)?.content != old.content,
+            let bytes_changed = match txn.get(&rec_key) {
+                Some(Change::Gone) => true,
+                Some(Change::Put(bytes)) => format::decode_object(VERSION_2, bytes)?.content != old.content,
                 _ => false,
             };
             // The bytes are an older version's, after a change of metadata
@@ -532,10 +532,10 @@ impl<D: BlockDevice> Fs<D> {
     fn file_here(&mut self, src: &Src<'_>, object: u64) -> Result<bool, Error> {
         let key = object_key(object, item::RECORD, &[]);
         if let Src::Txn(txn) = src {
-            match txn.over.get(&key) {
-                Some(Over::Put(bytes)) => return Ok(bytes.first() == Some(&(Kind::File as u8))),
-                Some(Over::Gone) => return Ok(false),
-                Some(Over::Data(_)) => return Err(Error::Corrupt("a chunk read as an item")),
+            match txn.get(&key) {
+                Some(Change::Put(bytes)) => return Ok(bytes.first() == Some(&(Kind::File as u8))),
+                Some(Change::Gone) => return Ok(false),
+                Some(Change::Data(_)) => return Err(Error::Corrupt("a chunk read as an item")),
                 None => {}
             }
         }
@@ -637,18 +637,15 @@ impl<D: BlockDevice> Fs<D> {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
         let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = stored.into_iter().collect();
         if let Src::Txn(txn) = src {
-            for (k, over) in txn.over.range::<[u8], _>((
-                core::ops::Bound::Included(low),
-                core::ops::Bound::Excluded(high),
-            )) {
+            for (k, over) in txn.changes_in(low, high) {
                 match over {
-                    Over::Put(value) => {
-                        merged.insert(k.clone(), value.clone());
+                    Change::Put(value) => {
+                        merged.insert(k.to_vec(), value.to_vec());
                     }
-                    Over::Gone => {
+                    Change::Gone => {
                         merged.remove(k);
                     }
-                    Over::Data(_) => {}
+                    Change::Data(_) => {}
                 }
             }
         }

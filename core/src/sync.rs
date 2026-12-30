@@ -142,6 +142,9 @@ pub mod rank {
     pub const BUDGET: u32 = 11 << 16;
 }
 
+#[cfg(all(test, not(loom)))]
+pub(crate) use held::aside;
+
 #[cfg(any(test, feature = "fake"))]
 mod held {
     use std::cell::RefCell;
@@ -177,6 +180,14 @@ mod held {
             let at = held.iter().rposition(|&r| r == rank).expect("held");
             held.remove(at);
         });
+    }
+
+    /// Runs `f` as another core would, which holds none of what this one does.
+    #[cfg(all(test, not(loom)))]
+    pub fn aside(f: impl FnOnce()) {
+        let ours = HELD.with(|held| held.take());
+        f();
+        HELD.with(|held| held.replace(ours));
     }
 }
 

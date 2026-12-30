@@ -166,6 +166,13 @@ impl Account {
         self.totals
     }
 
+    /// Whether its thread waits: the periods that end meanwhile are not
+    /// missed.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+
     pub fn is_throttled(&self) -> bool {
         self.throttled
     }
@@ -227,6 +234,38 @@ impl Account {
     pub fn use_up(&mut self, now: u64) {
         self.roll(now);
         self.left = 0;
+    }
+
+    /// `ns` run on it up to `at`, charged only now: its thread has left it,
+    /// and may be waiting, which this does not change.
+    ///
+    /// That is safe because an account is not left blocked while a core still
+    /// owes it more than a moment: what is owed is the end of a `CALL`, or,
+    /// for a loan taken back from another core (which may block the account),
+    /// what ran there until that core takes the interrupt. A wake that comes
+    /// first judges without that much, and is off by no more. An
+    /// account left blocked while its time was being run would have the wake
+    /// rule give that time out again.
+    pub fn late(&mut self, at: u64, ns: u64) {
+        if self.budget == 0 {
+            return;
+        }
+        self.totals.used += ns;
+        // What a change of numbers from another core is still waiting to hear
+        // of (`change`).
+        let ns = match self.pending {
+            Pending::Tighten { .. } => self.settle(at, ns),
+            _ => ns,
+        };
+        // What ran before the period it is in now began, if another has
+        // rolled it since, came out of a budget that is gone.
+        let ns = ns.min(at.saturating_sub(self.deadline.saturating_sub(self.period)));
+        // And what ran after the period's end is the next period's, as in
+        // `charge`.
+        let after = if at >= self.deadline { (at - self.deadline).min(ns) } else { 0 };
+        self.spend(ns - after);
+        self.roll(at);
+        self.spend(after);
     }
 
     /// Its thread ran on another core as this account was made at `now`:

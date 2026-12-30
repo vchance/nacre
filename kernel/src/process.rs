@@ -616,6 +616,10 @@ impl Cpu {
             scheduler.metrics().preempted(core, id, domain);
         }
         self.leave(domain);
+        // What it was lent may have been taken back from another core.
+        if scheduler.retimed(id.slot) {
+            self.budget = scheduler.charge(id, arch::now_ns(), 0);
+        }
         // The timer is spent if it was what interrupted: set it again.
         self.armed = None;
         if self.slice_end.is_some_and(|end| arch::now_ns() >= end) {
@@ -694,6 +698,11 @@ impl Cpu {
             root,
             context,
         };
+        // The call may have moved the thread to another account (a loan), so
+        // its budget's end is asked again.
+        if matches!(after, After::Continue(_)) && scheduler.retimed(id.slot) {
+            self.budget = scheduler.charge(id, arch::now_ns(), 0);
+        }
         match after {
             After::Continue(context) => self.current = Some(held(context)),
             After::Work(context, waiting) => {
