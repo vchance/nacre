@@ -466,12 +466,12 @@ client can make it hold has a bound. In MiB:
 | Clean tree nodes cached | 2.0 | `CACHE_BYTES`; the cache is emptied |
 | The conflict log | 1.5 | `LOG_BYTES`; the oldest go, and who began before them conflicts |
 | Files read ahead, writes queued | 1.3 | `STREAMS`, the device's batch |
-| Image, stack, session and drive buffers, page tables | 2.5 | |
+| Image, stack, session and drive buffers, page tables | 2.5 | 2.3 measured in a boot |
 | **Sum** | **23.8** | of 32 |
 
 `files/tests/memory.rs` fails if the sum and 2 MiB do not fit the budget, and
-then fills these on the programs' heap (`heap/`). Filled, it had 17 MiB live
-and had used 23 MiB of heap: the heap does not merge small blocks, and a list
+then fills these on the programs' heap (`heap/`). Filled, it had 16 MiB live
+and had used 24 MiB of heap: the heap does not merge small blocks, and a list
 that grows leaves its old place behind.
 
 Not bounded by any of this: the pool's map of its free space (more the more

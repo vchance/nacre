@@ -24,7 +24,8 @@ fn budget_pages() -> usize {
 }
 
 /// What of it is not heap: the image, the stack, the sessions' buffers and the
-/// disk's, and the page tables.
+/// disk's, and the page tables. In a boot it was 600 pages at the opening of a
+/// pool on a partition: 8192 less the 4520 left and the 3072 of the reserve.
 const NOT_HEAP_PAGES: usize = 640;
 /// What the program takes at its start (`HEAP_BYTES`).
 const RESERVED: usize = 12 << 20;
