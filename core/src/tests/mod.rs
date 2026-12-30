@@ -14,6 +14,7 @@ mod closed;
 mod cores;
 mod deadline;
 mod domains;
+mod donation;
 mod elf;
 mod ending;
 mod fast;

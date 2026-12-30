@@ -298,6 +298,9 @@ pub mod flags {
     pub const CALLED: u32 = (info::CALLED >> info::FLAGS_SHIFT) as u32;
     /// Received after a reply: the reply found no caller.
     pub const REPLY_LOST: u32 = (info::REPLY_LOST >> info::FLAGS_SHIFT) as u32;
+    /// Received with `CALLED`: the call came with the caller's scheduling
+    /// context, on which the receiver now runs (`endpoint_donating`).
+    pub const LENT: u32 = (info::LENT >> info::FLAGS_SHIFT) as u32;
     /// Received: the message is a fault, which only the kernel can make.
     pub const FAULT: u32 = (info::FAULT >> info::FLAGS_SHIFT) as u32;
 }
@@ -789,6 +792,21 @@ pub fn create(budget: u64, made: u64) -> Result<u64, Error> {
 /// As `create`, with the capability in `slot`, which must be free.
 pub fn create_at(budget: u64, made: u64, slot: u64) -> Result<(), Error> {
     syscall(call::CREATE, [budget, made, slot, 0]).map(drop)
+}
+
+/// A new endpoint through which calls lend the caller's scheduling context
+/// (`abi::endpoint::DONATING`), paid for by `budget`: returns its slot.
+pub fn endpoint_donating(budget: u64) -> Result<u64, Error> {
+    slots::placed(|slot| {
+        let args = [budget, kind::ENDPOINT, slot, abi::endpoint::DONATING];
+        syscall(call::CREATE, args).map(drop)
+    })
+}
+
+/// What became of the call the reply object in `reply` answers: bits of
+/// `abi::reply`.
+pub fn reply_info(reply: u64) -> Result<u64, Error> {
+    syscall(call::REPLY_INFO, [reply, 0, 0, 0]).map(|[state, _]| state)
 }
 
 /// What `range_info` reports (`abi::call::RANGE_INFO`).

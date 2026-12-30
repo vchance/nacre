@@ -388,6 +388,8 @@ fn explore(run: &Run, depth: &Depth, fua: bool, stats: &mut Stats) -> Result<(),
 }
 
 fn formatted(blocks: u64) -> Vec<u8> {
+    // Version 2 has an object tree besides the snapshots, and needs more room.
+    let blocks = if common::VERSION.get() == 1 { blocks } else { blocks * 5 / 4 };
     Fs::format(MemDevice::new(blocks), options()).unwrap().into_device().into_image()
 }
 
@@ -582,9 +584,12 @@ fn history_and_reuse() {
 
 #[test]
 fn marked_files() {
-    assert!(reuses(512, &marked()), "the scenario must write freed blocks again");
+    // Version 2 is given more room than asked for (`formatted`), and this
+    // scenario has to fill it for blocks to be written again.
+    let blocks = if common::VERSION.get() == 1 { 512 } else { 400 };
+    assert!(reuses(blocks, &marked()), "the scenario must write freed blocks again");
     let mut stats = Stats::default();
-    scenario("marked", 512, &marked(), &Depth::chosen(), &mut stats);
+    scenario("marked", blocks, &marked(), &Depth::chosen(), &mut stats);
     println!("{stats:?}");
 }
 
@@ -753,9 +758,10 @@ fn block_fates() -> Vec<Fate> {
 /// may have in flight together: every pair of fates of the two.
 #[test]
 fn both_root_records_in_flight_with_every_pair_of_fates() {
+    let size = formatted(512).len() as u64 / BLOCK as u64;
     let is_root = |e: &Event| {
         matches!(e, Event::Write { block, data, .. }
-            if data.len() == BLOCK && ((1..65).contains(block) || (512 - 65..511).contains(block)))
+            if data.len() == BLOCK && ((1..65).contains(block) || (size - 65..size - 1).contains(block)))
     };
     let mut pairs = 0;
     for (name, steps) in [("everyday", everyday()), ("history", history())] {

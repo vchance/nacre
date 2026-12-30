@@ -14,7 +14,7 @@ use crate::Error;
 use crate::device::BlockDevice;
 use crate::format::{
     ATTR_MAX, CHUNK_SHIFT_DEFAULT, CHUNK_SHIFT_MAX, CHUNK_SHIFT_MIN, FILE_MAX, INLINE_MAX, Kind, OBJECT_INLINE,
-    OBJECT_NEVER_PURGE, OBJECT_NO_HISTORY, ObjectRecord, chunk_key, entry_decode, entry_encode, item, name_ok, object_key, object_key_parts,
+    OBJECT_NEVER_PURGE, OBJECT_NO_HISTORY, ObjectRecord, chunk_key, entry_decode, entry_encode, item, name_ok, object_key, object_key_parts, VERSION_2,
 };
 use crate::fs::{Fs, ROOT, Reading, Src, Txn};
 
@@ -277,7 +277,14 @@ impl<D: BlockDevice> Fs<D> {
     /// Saves a record whose object changed: it carries the sequence number
     /// of the commit the change will be in.
     fn touch(&mut self, src: &mut Src<'_>, object: u64, record: &mut ObjectRecord) -> Result<(), Error> {
-        record.changed = self.next();
+        let next = self.next();
+        let file = self.version == VERSION_2 && record.kind == Kind::File;
+        // Its bytes are this transaction's already: they stay so when another
+        // commit came between.
+        if file && src.txn()?.stamps.contains_key(&object) && record.content == record.changed {
+            record.content = next;
+        }
+        record.changed = next;
         src.txn()?.stamps.entry(object).or_insert(false);
         self.save(src, object, record)
     }
