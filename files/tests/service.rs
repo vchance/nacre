@@ -1431,3 +1431,248 @@ fn a_derived_grant_after_the_pool_lost_its_root() {
     let again = rig.service.open(badge, proto::VERSION, rig.now).unwrap().slot;
     assert_eq!(rig.call(again, op::STAT, [1, 0, 0, 0], &[]).0, status::REMOVED);
 }
+
+// ---- LIST_STAT ----
+
+/// Files of these names in `dir`, on the disk when this returns. In several
+/// transactions: the rig's time moves a second a request.
+fn many<D: nacre_fs::BlockDevice + Clone>(rig: &mut Rig<D>, slot: usize, dir: u64, names: &[String]) {
+    for some in names.chunks(12) {
+        let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+        for name in some {
+            let handle = rig.ok(slot, op::CREATE, [dir, txn, name.len() as u64, kind::FILE], name.as_bytes()).0[0];
+            rig.ok(slot, op::RELEASE, [handle, 0, 0, 0], &[]);
+        }
+        rig.ok(slot, op::COMMIT, [txn, 0, 0, 0], &[]);
+    }
+    rig.ok(slot, op::SYNC, [0; 4], &[]);
+}
+
+/// A service that has read nothing yet, over `image`, with one session.
+fn cold(image: Vec<u8>) -> (Rig<MemDevice>, usize) {
+    let fs = Fs::open(MemDevice::from_image(image), Default::default()).unwrap();
+    let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+    let slot = rig.open(Rights::ALL).unwrap();
+    (rig, slot)
+}
+
+fn reads(rig: &mut Rig<MemDevice>) -> u64 {
+    rig.service.fs().unwrap().device().counts.reads
+}
+
+/// One `LIST_STAT` of `dir` in `txn` from after `after`, of at most `room`
+/// bytes: its entries and whether there is more.
+fn page<D: nacre_fs::BlockDevice + Clone>(rig: &mut Rig<D>, slot: usize, dir: u64, txn: u64, after: &str, room: u64) -> (Vec<(String, proto::Listed<'static>)>, bool) {
+    let (words, out) = rig.ok(slot, op::LIST_STAT, [dir, txn, after.len() as u64, room], after.as_bytes());
+    assert_eq!(words[1] as usize, out.len());
+    assert!(out.len() as u64 <= room);
+    let mut rest = &out[..];
+    let mut entries = Vec::new();
+    while let Some((entry, next)) = proto::listed(rest) {
+        entries.push((String::from_utf8(entry.name.to_vec()).unwrap(), proto::Listed { name: b"", ..entry }));
+        rest = next;
+    }
+    assert!(rest.is_empty(), "a cut entry");
+    assert_eq!(words[0] as usize, entries.len());
+    (entries, words[2] != 0)
+}
+
+fn all<D: nacre_fs::BlockDevice + Clone>(rig: &mut Rig<D>, slot: usize, dir: u64, txn: u64) -> Vec<(String, proto::Listed<'static>)> {
+    let (mut found, mut after) = (Vec::new(), String::new());
+    loop {
+        let (entries, more) = page(rig, slot, dir, txn, &after, BUFFER as u64);
+        if let Some((name, _)) = entries.last() {
+            after = name.clone();
+        }
+        let none = entries.is_empty();
+        found.extend(entries);
+        if !more {
+            return found;
+        }
+        assert!(!none, "more, and nothing");
+    }
+}
+
+/// Each entry is what `LOOKUP` and then `STAT` say of its name.
+fn as_one_by_one<D: nacre_fs::BlockDevice + Clone>(rig: &mut Rig<D>, slot: usize, dir: u64, txn: u64) -> usize {
+    let found = all(rig, slot, dir, txn);
+    for (name, entry) in &found {
+        let handle = rig.ok(slot, op::LOOKUP, [dir, txn, name.len() as u64, 0], name.as_bytes()).0[0];
+        let [size, what, changed, created] = rig.ok(slot, op::STAT, [handle, txn, 0, 0], &[]).0;
+        rig.ok(slot, op::RELEASE, [handle, 0, 0, 0], &[]);
+        assert_eq!(
+            (entry.state, entry.size, u64::from(entry.kind), u64::from(entry.marks), u64::from(entry.links), entry.changed, entry.created),
+            (status::OK, size, what & 0xff, (what >> 8) & 0xff, what >> 32, changed, created),
+            "{name}"
+        );
+    }
+    found.len()
+}
+
+#[test]
+fn a_list_with_what_stat_says() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let docs = rig.create(s, ROOT_HANDLE, "docs", kind::DIR);
+    assert!(all(&mut rig, s, docs, 0).is_empty());
+    let note = rig.create(s, docs, "note", kind::FILE);
+    rig.write(s, note, 0, b"hello");
+    let large = rig.create(s, docs, "large", kind::FILE);
+    rig.write(s, large, 0, &vec![7; BUFFER]);
+    rig.create(s, docs, "kept", kind::FILE | mark::NEVER_PURGE << 8);
+    rig.create(s, docs, "inner", kind::DIR);
+    assert_eq!(as_one_by_one(&mut rig, s, docs, 0), 4);
+    let names: Vec<String> = all(&mut rig, s, docs, 0).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["inner", "kept", "large", "note"]);
+
+    // In a transaction, what the transaction has and nobody else.
+    let txn = rig.ok(s, op::BEGIN, [0; 4], &[]).0[0];
+    rig.ok(s, op::WRITE, [note, txn, 0, 9], b"rewritten");
+    rig.ok(s, op::CREATE, [docs, txn, 3, kind::FILE], b"new");
+    rig.ok(s, op::REMOVE, [docs, txn, 4, 0], b"kept");
+    assert_eq!(as_one_by_one(&mut rig, s, docs, txn), 4);
+    let inside: Vec<(String, u64)> = all(&mut rig, s, docs, txn).into_iter().map(|(name, e)| (name, e.size)).collect();
+    assert_eq!(inside[2..], [("new".into(), 0), ("note".into(), 9)]);
+    assert_eq!(all(&mut rig, s, docs, 0).len(), 4);
+    rig.ok(s, op::ABORT, [txn, 0, 0, 0], &[]);
+
+    // As the folder was.
+    rig.ok(s, op::SYNC, [0; 4], &[]);
+    let then = rig.ok(s, op::INFO, [0; 4], &[]).0[1];
+    let old = rig.ok(s, op::OPEN_AT, [docs, then, 0, 0], &[]).0[0];
+    rig.ok(s, op::REMOVE | DURABLE, [docs, 0, 4, 0], b"note");
+    assert_eq!(as_one_by_one(&mut rig, s, old, 0), 4);
+    assert_eq!(all(&mut rig, s, docs, 0).len(), 3);
+
+    assert_eq!(rig.call(s, op::LIST_STAT, [note, 0, 0, BUFFER as u64], &[]).0, status::REMOVED);
+    assert_eq!(rig.call(s, op::LIST_STAT, [large, 0, 0, BUFFER as u64], &[]).0, status::NOT_DIR);
+    for little in [0, proto::ENTRY_ROOM as u64 - 1] {
+        assert_eq!(rig.call(s, op::LIST_STAT, [docs, 0, 0, little], &[]).0, status::INVALID);
+    }
+}
+
+#[test]
+fn a_list_without_the_right_to_look_up_says_no_more_than_list_does() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "secret", kind::FILE);
+    rig.write(s, file, 0, b"0123456789");
+    let lists = rig.open(Rights::LIST).unwrap();
+    let found = all(&mut rig, lists, ROOT_HANDLE, 0);
+    let nothing = proto::Listed { name: b"", state: status::DENIED, kind: kind::FILE as u8, marks: 0, links: 0, size: 0, changed: 0, created: 0 };
+    assert_eq!(found, [("secret".to_string(), nothing)]);
+    // To look up and not to read is enough, as for `LOOKUP` and `STAT`.
+    let looks = rig.open(Rights::LIST.with(Rights::LOOKUP)).unwrap();
+    assert_eq!(all(&mut rig, looks, ROOT_HANDLE, 0)[0].1.size, 10);
+    let blind = rig.open(Rights::LOOKUP.with(Rights::READ)).unwrap();
+    assert_eq!(rig.call(blind, op::LIST_STAT, [ROOT_HANDLE, 0, 0, BUFFER as u64], &[]).0, status::DENIED);
+}
+
+#[test]
+fn a_long_list_comes_in_bounded_pieces() {
+    let mut rig = Rig::new(MemDevice::new(16384));
+    let s = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(s, ROOT_HANDLE, "many", kind::DIR);
+    let mut names: Vec<String> = (0..1300).map(|n| format!("f{n:05}")).collect();
+    many(&mut rig, s, dir, &names);
+    let (first, more) = page(&mut rig, s, dir, 0, "", BUFFER as u64);
+    assert_eq!((first.len(), more), (proto::LIST_STAT_BATCH, true));
+    let (little, more) = page(&mut rig, s, dir, 0, "", proto::ENTRY_ROOM as u64);
+    assert_eq!((little.len(), more), (proto::ENTRY_ROOM / (proto::ENTRY_BYTES + 6), true));
+
+    // Names come and go between the pieces.
+    let (mut seen, mut after, mut turn) = (Vec::new(), String::new(), 0);
+    loop {
+        let (entries, more) = page(&mut rig, s, dir, 0, &after, 4096);
+        after = entries.last().unwrap().0.clone();
+        seen.extend(entries.into_iter().map(|(name, e)| (name, e.state)));
+        if !more {
+            break;
+        }
+        turn += 1;
+        if turn == 2 {
+            // One already listed and one still to come are renamed, one to
+            // come is removed, one is added before and one after.
+            let mut change = |label, words: [u64; 4], input: &[u8]| {
+                rig.ok(s, label, words, input);
+            };
+            change(op::RENAME | DURABLE, [dir, 0, dir, 6 | 6 << 32], b"f00000g00000");
+            change(op::RENAME | DURABLE, [dir, 0, dir, 6 | 6 << 32], b"f01000a00000");
+            change(op::REMOVE | DURABLE, [dir, 0, 6, 0], b"f01200");
+            change(op::CREATE | DURABLE, [dir, 0, 6, kind::FILE], b"a00001");
+            change(op::CREATE | DURABLE, [dir, 0, 6, kind::FILE], b"z00000");
+        }
+    }
+    assert!(seen.windows(2).all(|w| w[0].0 < w[1].0), "in order, and none twice");
+    assert!(seen.iter().all(|(_, state)| *state == status::OK));
+    // The renamed one that was listed comes again under its new name.
+    names.retain(|n| n != "f01000" && n != "f01200");
+    names.extend(["g00000".to_string(), "z00000".to_string()]);
+    assert_eq!(seen.into_iter().map(|(name, _)| name).collect::<Vec<_>>(), names);
+}
+
+#[test]
+fn a_piece_of_a_long_list_reads_only_its_own_part_of_the_tree() {
+    let mut rig = Rig::new(MemDevice::new(16384));
+    let s = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(s, ROOT_HANDLE, "many", kind::DIR);
+    many(&mut rig, s, dir, &(0..4000).map(|n| format!("f{n:05}")).collect::<Vec<_>>());
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    // The reads of one request, or of the whole list, after the handle.
+    let cost = |room: Option<u64>| {
+        let (mut rig, s) = cold(image.clone());
+        let dir = rig.lookup(s, ROOT_HANDLE, "many").unwrap();
+        let before = reads(&mut rig);
+        match room {
+            Some(room) => {
+                page(&mut rig, s, dir, 0, "", room);
+            }
+            None => assert_eq!(all(&mut rig, s, dir, 0).len(), 4000),
+        }
+        reads(&mut rig) - before
+    };
+    let (one, batch, whole) = (cost(Some(proto::ENTRY_ROOM as u64)), cost(Some(BUFFER as u64)), cost(None));
+    assert!(one <= batch && batch * 3 < whole, "reads: {one}, {batch}, {whole}");
+}
+
+#[test]
+fn a_damaged_entry_is_said_to_be_damaged_and_the_others_are_listed() {
+    let mut rig = Rig::new(MemDevice::new(16384));
+    let s = rig.open(Rights::ALL).unwrap();
+    let dir = rig.create(s, ROOT_HANDLE, "many", kind::DIR);
+    many(&mut rig, s, dir, &(0..600).map(|n| format!("f{n:05}")).collect::<Vec<_>>());
+    let image = rig.service.fs().unwrap().device().image().to_vec();
+    let mut damaged = false;
+    for block in 0..image.len() / 4096 {
+        let at = block * 4096 + 100;
+        if image[block * 4096..][..4096].iter().all(|&b| b == 0) {
+            continue;
+        }
+        let mut copy = image.clone();
+        copy[at] ^= 1;
+        let Ok(fs) = Fs::open(MemDevice::from_image(copy), Default::default()) else { continue };
+        let mut rig = Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None };
+        let s = rig.open(Rights::ALL).unwrap();
+        let Ok(dir) = rig.lookup(s, ROOT_HANDLE, "many") else { continue };
+        let (status, _, out) = rig.call(s, op::LIST_STAT, [dir, 0, 0, BUFFER as u64], &[]);
+        let mut rest = &out[..];
+        let (mut bad, mut good) = (Vec::new(), 0);
+        while let Some((entry, next)) = proto::listed(rest) {
+            match entry.state {
+                status::OK => good += 1,
+                other => bad.push((String::from_utf8(entry.name.to_vec()).unwrap(), other)),
+            }
+            rest = next;
+        }
+        if status == status::OK && !bad.is_empty() && good > 0 {
+            assert!(bad.iter().all(|(_, state)| *state == status::CORRUPT), "{bad:?}");
+            // As one by one says it.
+            let (name, _) = &bad[0];
+            let found = rig.lookup(s, dir, name).unwrap();
+            assert_eq!(rig.call(s, op::STAT, [found, 0, 0, 0], &[]).0, status::CORRUPT);
+            damaged = true;
+            break;
+        }
+    }
+    assert!(damaged, "no block was found whose damage is some entries' alone");
+}

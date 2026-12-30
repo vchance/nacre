@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::ffi::c_int;
 
 use nacre_posix::path::{Full, towards, within};
-use user::files::proto::{ROOTS, kind, status};
+use user::files::proto::{ROOTS, kind, listed, status};
 use user::files::{Error, Session, Stat};
 
 use crate::error;
@@ -216,8 +216,8 @@ impl Listing {
             return Ok(None);
         };
         loop {
-            if let Some((what, entry)) = entry(&self.batch, self.at) {
-                self.at += 2 + entry.len();
+            if let Some((what, entry, length)) = entry(&self.batch, self.at) {
+                self.at += length;
                 self.after.clear();
                 self.after.extend_from_slice(entry);
                 // Said already, as a name on the way.
@@ -239,7 +239,7 @@ impl Listing {
     fn fill(&mut self, folders: &mut Folders, epoch: u32, handle: u64) -> Result<(), c_int> {
         let mut batch = alloc::vec![0; 4096];
         let after = core::mem::take(&mut self.after);
-        let (bytes, more) = folders.of(epoch, |session| session.list_after(handle, 0, &after, &mut batch))?;
+        let (bytes, more) = folders.of(epoch, |session| session.list_stat(handle, 0, &after, &mut batch))?;
         self.after = after;
         batch.truncate(bytes);
         (self.batch, self.at, self.more) = (batch, 0, more && bytes != 0);
@@ -247,9 +247,10 @@ impl Listing {
     }
 }
 
-/// The entry at `at` of a list's bytes, if the whole of it is there: its kind
-/// and its name. It takes two bytes and the name's.
-fn entry(batch: &[u8], at: usize) -> Option<(u64, &[u8])> {
-    let &[what, length] = batch.get(at..at + 2)? else { return None };
-    Some((u64::from(what), batch.get(at + 2..at + 2 + usize::from(length))?))
+/// The entry at `at` of a list's bytes, if the whole of it is there: its kind,
+/// its name and the bytes it takes.
+fn entry(batch: &[u8], at: usize) -> Option<(u64, &[u8], usize)> {
+    let rest = batch.get(at..)?;
+    let (entry, after) = listed(rest)?;
+    Some((u64::from(entry.kind), entry.name, rest.len() - after.len()))
 }
