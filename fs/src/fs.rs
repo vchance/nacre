@@ -4,8 +4,10 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 use crate::ops::Handle;
+use crate::paged::Paged;
 use crate::Error;
 use crate::conflict::{ConflictLog, OpenSince};
 use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
@@ -131,22 +133,26 @@ pub(crate) enum Over {
     Gone,
 }
 
-/// What the heap takes for `bytes` in one allocation: a small block of a
-/// power of two, or whole pages (`rt/src/blocks.rs`).
-fn allocated(bytes: usize) -> u64 {
-    match bytes {
-        0 => 0,
-        1..=2048 => bytes.max(16).next_power_of_two() as u64,
-        _ => bytes.next_multiple_of(4096) as u64,
-    }
+/// What a transaction says of a key, as it lies in [`Txn`].
+#[derive(Clone, Copy)]
+pub(crate) enum Change<'a> {
+    Put(&'a [u8]),
+    Data(&'a [u8]),
+    Gone,
 }
 
-/// What a noted key holds beside its own block: its place in a set whose
-/// nodes may be half full.
-const KEY_PLACE: u64 = 88;
-/// The same for a listed range, and for a changed item with what is noted of
-/// the object it changed.
-const PAIR_PLACE: u64 = 196;
+const PUT: u8 = 0;
+const DATA: u8 = 1;
+const GONE: u8 = 2;
+
+fn change<'a>((key, tag, value): (&'a [u8], u8, &'a [u8])) -> (&'a [u8], Change<'a>) {
+    let change = match tag {
+        PUT => Change::Put(value),
+        DATA => Change::Data(value),
+        _ => Change::Gone,
+    };
+    (key, change)
+}
 
 /// An open transaction: a private view that starts at the head
 /// (`docs/filesystem.md` section 10). It holds what the transaction wrote and
@@ -154,11 +160,14 @@ const PAIR_PLACE: u64 = 196;
 #[derive(Debug)]
 pub struct Txn {
     pub(crate) base: u64,
-    pub(crate) over: BTreeMap<Vec<u8>, Over>,
-    pub(crate) reads: BTreeSet<Vec<u8>>,
-    pub(crate) ranges: BTreeSet<(Vec<u8>, Vec<u8>)>,
-    /// Bytes of memory `reads` and `ranges` hold ([`Txn::noted`]).
-    noted: u64,
+    /// What it changed, by key. This and the two below take their memory in
+    /// whole pages (`paged.rs`): what a transaction held is another's to use
+    /// when it ends.
+    over: Paged,
+    /// The keys it read.
+    reads: Paged,
+    /// The ranges it listed, each as [`range_key`] makes it.
+    ranges: Paged,
     /// Whether anything it did needs space.
     pub(crate) grows: bool,
     /// Objects whose change stamp this transaction set, and whether it
@@ -177,10 +186,9 @@ impl Txn {
     pub(crate) fn at(base: u64) -> Self {
         Txn {
             base,
-            over: BTreeMap::new(),
-            reads: BTreeSet::new(),
-            ranges: BTreeSet::new(),
-            noted: 0,
+            over: Paged::default(),
+            reads: Paged::default(),
+            ranges: Paged::default(),
             grows: false,
             stamps: BTreeMap::new(),
             flagged: false,
@@ -189,56 +197,85 @@ impl Txn {
     }
     /// Notes that `key` was read, for the conflict check.
     pub(crate) fn note_read(&mut self, key: &[u8]) {
-        if !self.reads.contains(key) {
-            self.noted += allocated(key.len()) + KEY_PLACE;
-            self.reads.insert(key.to_vec());
+        // No name makes a key this long, so no commit can change it.
+        if key.len() <= Paged::KEY_MOST && !self.reads.contains(key) {
+            self.reads.insert(key, 0, Vec::new());
         }
     }
     /// Notes that the keys in `[low, high)` were listed.
     pub(crate) fn note_range(&mut self, low: &[u8], high: &[u8]) {
-        if self.ranges.insert((low.to_vec(), high.to_vec())) {
-            self.noted += allocated(low.len()) + allocated(high.len()) + PAIR_PLACE;
+        // A longer start than any name makes is cut: the range noted is then
+        // wider, never narrower.
+        let low = &low[..low.len().min(Paged::KEY_MOST / 2)];
+        let key = range_key(low, high);
+        if !self.ranges.contains(&key) {
+            self.ranges.insert(&key, 0, Vec::new());
         }
     }
-    /// The bytes of the heap that what it read holds, kept until it ends:
-    /// each key or range noted, as allocated and with its place in its set.
-    /// One noted again adds nothing. Not part of [`Txn::size`].
+    /// The bytes of the heap that what it read holds, kept until it ends: the
+    /// pages of the keys and ranges noted. One noted again adds nothing. Not
+    /// part of [`Txn::size`].
     pub fn noted(&self) -> u64 {
-        self.noted
+        self.reads.held() + self.ranges.held()
     }
-    /// The bytes of the heap the whole transaction holds: [`Txn::noted`], and
-    /// each changed item's key and value as allocated, with its place. For a
-    /// caller that bounds what all transactions hold together.
+    /// The bytes of the heap the whole transaction holds, in pages:
+    /// [`Txn::noted`], and the changed items. For a caller that bounds what
+    /// all transactions hold together.
     pub fn held(&self) -> u64 {
-        let changed: u64 = self
-            .over
-            .iter()
-            .map(|(k, over)| {
-                PAIR_PLACE
-                    + allocated(k.capacity())
-                    + match over {
-                        Over::Put(v) | Over::Data(v) => allocated(v.capacity()),
-                        Over::Gone => 0,
-                    }
-            })
-            .sum();
-        self.noted + changed
+        self.noted() + self.over.held()
+    }
+    /// What it changes `key` to, if it does.
+    pub(crate) fn get(&self, key: &[u8]) -> Option<Change<'_>> {
+        self.over.get(key).map(|(tag, value)| change((&[][..], tag, value)).1)
+    }
+    /// What it changed in the keys from `low` to `high`, in order.
+    pub(crate) fn changes_in<'a>(&'a self, low: &[u8], high: &'a [u8]) -> impl Iterator<Item = (&'a [u8], Change<'a>)> {
+        self.over.range(Bound::Included(low), Bound::Excluded(high)).map(change)
+    }
+    /// Everything it changed, in key order.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = (&[u8], Change<'_>)> {
+        self.over.iter().map(change)
+    }
+    /// The same, given up.
+    fn into_changes(self) -> impl Iterator<Item = (Vec<u8>, Over)> {
+        self.over.into_records().map(|(key, tag, value)| {
+            let over = match tag {
+                PUT => Over::Put(value),
+                DATA => Over::Data(value),
+                _ => Over::Gone,
+            };
+            (key, over)
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn read(&self, key: &[u8]) -> bool {
+        self.reads.contains(key)
+    }
+    pub(crate) fn keys_read(&self) -> impl Iterator<Item = &[u8]> {
+        self.reads.iter().map(|(key, ..)| key)
+    }
+    /// The ranges it listed: the first key and the one past the last.
+    pub(crate) fn ranges_listed(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.ranges.iter().map(|(key, ..)| {
+            let low = usize::from(u16::from_le_bytes([key[0], key[1]]));
+            key[2..].split_at(low)
+        })
     }
     pub(crate) fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
         self.grows = true;
-        self.over.insert(key, Over::Put(value));
+        self.over.insert(&key, PUT, value);
     }
     /// A put that needs no new space to speak of (a record made smaller or
     /// rewritten).
     pub(crate) fn update(&mut self, key: Vec<u8>, value: Vec<u8>) {
-        self.over.insert(key, Over::Put(value));
+        self.over.insert(&key, PUT, value);
     }
     pub(crate) fn data(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
         self.grows = true;
-        self.over.insert(key, Over::Data(bytes));
+        self.over.insert(&key, DATA, bytes);
     }
     pub(crate) fn gone(&mut self, key: Vec<u8>) {
-        self.over.insert(key, Over::Gone);
+        self.over.insert(&key, GONE, Vec::new());
     }
     /// When it began, on the pool's count of commits: comparable between
     /// transactions of one open pool.
@@ -249,7 +286,7 @@ impl Txn {
     /// cut at the end of a chunk. The one item it may change beside that is the
     /// record of what is left.
     pub fn takes_away(&self) -> bool {
-        let stays = self.over.values().filter(|over| !matches!(over, Over::Gone)).count();
+        let stays = self.changes().filter(|(_, over)| !matches!(over, Change::Gone)).count();
         !self.grows && stays <= 1 && stays < self.over.len()
     }
     /// Whether the transaction changed anything.
@@ -261,18 +298,26 @@ impl Txn {
     /// bounds what one client may make it keep (review of F3, F-19).
     pub fn size(&self) -> (usize, u64) {
         let bytes = self
-            .over
-            .iter()
+            .changes()
             .map(|(k, over)| {
                 k.len() as u64
                     + match over {
-                        Over::Put(v) | Over::Data(v) => v.len() as u64,
-                        Over::Gone => 0,
+                        Change::Put(v) | Change::Data(v) => v.len() as u64,
+                        Change::Gone => 0,
                     }
             })
             .sum();
         (self.over.len(), bytes)
     }
+}
+
+/// A listed range as one key: the low one's length, the low one, the high one.
+fn range_key(low: &[u8], high: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(2 + low.len() + high.len());
+    key.extend_from_slice(&(low.len() as u16).to_le_bytes());
+    key.extend_from_slice(low);
+    key.extend_from_slice(high);
+    key
 }
 
 impl Src<'_> {
@@ -948,10 +993,10 @@ impl<D: BlockDevice> Fs<D> {
             Src::At(root) => Tree::open(*root, TREE_VOLUME).get(&mut self.st, key),
             Src::Txn(txn) => {
                 txn.note_read(key);
-                match txn.over.get(key) {
-                    Some(Over::Put(value)) => Ok(Some(value.clone())),
-                    Some(Over::Gone) => Ok(None),
-                    Some(Over::Data(_)) => Err(Error::Corrupt("a chunk read as an item")),
+                match txn.get(key) {
+                    Some(Change::Put(value)) => Ok(Some(value.to_vec())),
+                    Some(Change::Gone) => Ok(None),
+                    Some(Change::Data(_)) => Err(Error::Corrupt("a chunk read as an item")),
                     None => self.tree.get(&mut self.st, key),
                 }
             }
@@ -973,21 +1018,20 @@ impl<D: BlockDevice> Fs<D> {
         }
         // What the transaction changed, laid over the tree as it is read: no
         // more than `most` entries are ever held, however long the folder.
-        let range = (core::ops::Bound::Included(low), core::ops::Bound::Excluded(high));
         let at = match src {
             Src::At(root) => Some(*root),
             _ => None,
         };
         let mut over = match src {
-            Src::Txn(txn) => Some(txn.over.range::<[u8], _>(range).peekable()),
+            Src::Txn(txn) => Some(txn.changes_in(low, high).peekable()),
             _ => None,
         };
         let mut take = |k: &[u8], v: &[u8]| {
             let mut stored = true;
-            while let Some((key, change)) = over.as_mut().and_then(|over| over.next_if(|(key, _)| key.as_slice() <= k)) {
-                stored &= key.as_slice() != k;
-                if let Over::Put(value) = change {
-                    out.push((key.clone(), value.clone()));
+            while let Some((key, change)) = over.as_mut().and_then(|over| over.next_if(|(key, _)| *key <= k)) {
+                stored &= key != k;
+                if let Change::Put(value) = change {
+                    out.push((key.to_vec(), value.to_vec()));
                     if out.len() == most {
                         return false;
                     }
@@ -1010,8 +1054,8 @@ impl<D: BlockDevice> Fs<D> {
             if out.len() == most {
                 break;
             }
-            if let Over::Put(value) = change {
-                out.push((key.clone(), value.clone()));
+            if let Change::Put(value) = change {
+                out.push((key.to_vec(), value.to_vec()));
             }
         }
         Ok(out)
@@ -1031,18 +1075,15 @@ impl<D: BlockDevice> Fs<D> {
                 txn.note_range(low, high);
                 let mut merged: BTreeMap<Vec<u8>, Vec<u8>> =
                     self.tree.range(&mut self.st, low, Some(high))?.into_iter().collect();
-                for (k, over) in txn.over.range::<[u8], _>((
-                    core::ops::Bound::Included(low),
-                    core::ops::Bound::Excluded(high),
-                )) {
+                for (k, over) in txn.changes_in(low, high) {
                     match over {
-                        Over::Put(value) => {
-                            merged.insert(k.clone(), value.clone());
+                        Change::Put(value) => {
+                            merged.insert(k.to_vec(), value.to_vec());
                         }
-                        Over::Gone => {
+                        Change::Gone => {
                             merged.remove(k);
                         }
-                        Over::Data(_) => {}
+                        Change::Data(_) => {}
                     }
                 }
                 Ok(merged.into_iter().collect())
@@ -1107,7 +1148,7 @@ impl<D: BlockDevice> Fs<D> {
     /// a newer one in memory.
     fn next_pointer(&mut self, src: &Src<'_>, place: &ChunkPlace, object: u64, offset: u64) -> Result<Option<Pointer>, Error> {
         let logical = format::chunk_key(object, offset);
-        if matches!(src, Src::Txn(txn) if txn.over.contains_key(&logical))
+        if matches!(src, Src::Txn(txn) if txn.get(&logical).is_some())
             || (!matches!(src, Src::At(_)) && self.dirty.contains_key(&(object, offset)))
         {
             return Ok(None);
@@ -1146,10 +1187,10 @@ impl<D: BlockDevice> Fs<D> {
         }
         if let Src::Txn(txn) = src {
             txn.note_read(&k);
-            match txn.over.get(&k) {
-                Some(Over::Data(bytes)) => return Ok(Some(Bytes::Owned(bytes.clone()))),
-                Some(Over::Gone) => return Ok(None),
-                Some(Over::Put(_)) => return Err(Error::Corrupt("an item read as a chunk")),
+            match txn.get(&k) {
+                Some(Change::Data(bytes)) => return Ok(Some(Bytes::Owned(bytes.to_vec()))),
+                Some(Change::Gone) => return Ok(None),
+                Some(Change::Put(_)) => return Err(Error::Corrupt("an item read as a chunk")),
                 None => {}
             }
         }
@@ -1190,10 +1231,10 @@ impl<D: BlockDevice> Fs<D> {
         }
         if let Src::Txn(txn) = src {
             txn.note_range(&low, &high);
-            for (k, over) in txn.over.range(low..high) {
+            for (k, over) in txn.changes_in(&low, &high) {
                 let offset = format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest))?;
                 match over {
-                    Over::Gone => {
+                    Change::Gone => {
                         offsets.remove(&offset);
                     }
                     _ => {
@@ -1230,9 +1271,9 @@ impl<D: BlockDevice> Fs<D> {
         let mut long = 0;
         let mut long_blocks = 0;
         let mut biggest = NODE_BLOCKS;
-        for (k, over) in &txn.over {
+        for (k, over) in txn.changes() {
             match over {
-                Over::Data(d) => {
+                Change::Data(d) => {
                     let blocks = blocks_of(d.len());
                     data += blocks;
                     if blocks > NODE_BLOCKS {
@@ -1241,8 +1282,8 @@ impl<D: BlockDevice> Fs<D> {
                         biggest = biggest.max(blocks);
                     }
                 }
-                Over::Put(v) => bytes += k.len() + v.len() + 4,
-                Over::Gone => bytes += 64,
+                Change::Put(v) => bytes += k.len() + v.len() + 4,
+                Change::Gone => bytes += 64,
             }
         }
         let items = txn.over.len() as u64;
@@ -1301,7 +1342,7 @@ impl<D: BlockDevice> Fs<D> {
         for tree in trees.iter_mut().filter_map(|tree| tree.take()) {
             let mut below = BTreeSet::new();
             let mut root = false;
-            for k in txn.over.keys() {
+            for (k, _) in txn.changes() {
                 root |= tree.path(&mut self.st, k, &mut below)?;
             }
             // A node that gets small takes its neighbour with it: at most
@@ -1310,11 +1351,11 @@ impl<D: BlockDevice> Fs<D> {
             let there = tree.nodes(&mut self.st)?;
             nodes += beside.min(there) + u64::from(root);
         }
-        for (k, over) in &txn.over {
+        for (k, over) in txn.changes() {
             match over {
-                Over::Put(v) => bytes += k.len() + v.len() + 4,
-                Over::Gone => bytes += 64,
-                Over::Data(_) => {}
+                Change::Put(v) => bytes += k.len() + v.len() + 4,
+                Change::Gone => bytes += 64,
+                Change::Data(_) => {}
             }
         }
         // What the dead list grows by, and in version 2 the versions kept.
@@ -1393,17 +1434,17 @@ impl<D: BlockDevice> Fs<D> {
     /// [`Self::tree_bytes`].
     pub fn stores(&self, txn: &Txn) -> (u64, u64) {
         let (mut content, mut items) = (0, 0);
-        for (k, over) in &txn.over {
+        for (k, over) in txn.changes() {
             match over {
-                Over::Gone => {}
-                Over::Data(v) => {
+                Change::Gone => {}
+                Change::Data(v) => {
                     let waits = format::object_key_parts(k)
                         .and_then(|(object, _, rest)| Ok((object, format::chunk_offset(rest)?)))
                         .ok()
                         .and_then(|at| self.dirty.get(&at));
                     content += blocks_of(v.len()).saturating_sub(waits.map_or(0, |old| blocks_of(old.len()))) * BLOCK as u64;
                 }
-                Over::Put(v) => items += (k.len() + v.len()) as u64,
+                Change::Put(v) => items += (k.len() + v.len()) as u64,
             }
         }
         (content, items)
@@ -1437,23 +1478,23 @@ impl<D: BlockDevice> Fs<D> {
         // counts as a leaf itself, below.
         let created = |object: &u64| txn.stamps.get(object) == Some(&true);
         let follows = |object: u64| created(&object.wrapping_sub(1));
-        let most = |k: &Vec<u8>, over: &Over| {
+        let most = |k: &[u8], over: Change<'_>| {
             let Ok((object, kind, _)) = format::object_key_parts(k) else { return 0 };
             match over {
-                Over::Put(v) if created(&object) => {
+                Change::Put(v) if created(&object) => {
                     let begins = if kind == item::RECORD && !follows(object) { leaves } else { 0 };
                     begins + trees * 2 * (k.len() + v.len() + ITEM) as u64
                 }
-                Over::Data(_) if created(&object) => chunk,
+                Change::Data(_) if created(&object) => chunk,
                 // A name is in one tree only. Names may be long, and a client chooses
                 // where in a large folder they go: beside the leaf it can take the
                 // other half of a split, or a node above that no other shares.
-                Over::Put(_) | Over::Gone if kind == item::ENTRY => 2 * NODE as u64,
+                Change::Put(_) | Change::Gone if kind == item::ENTRY => 2 * NODE as u64,
                 // Those taken away from a file are side by side, and the leaf of
                 // its record is counted beside them.
-                Over::Gone if kind == item::CHUNK => chunk,
+                Change::Gone if kind == item::CHUNK => chunk,
                 // All the chunks of the file, for its version before.
-                Over::Put(record) if kind == item::RECORD && self.objects.is_some() => {
+                Change::Put(record) if kind == item::RECORD && self.objects.is_some() => {
                     let chunks = format::decode_object(self.version, record).map_or(u64::MAX, |r| {
                         if r.inline() { 0 } else { r.size.div_ceil(r.chunk_size().max(1)) }
                     });
@@ -1462,7 +1503,7 @@ impl<D: BlockDevice> Fs<D> {
                 _ => leaves,
             }
         };
-        txn.over.iter().map(|(k, over)| (k.clone(), most(k, over))).collect()
+        txn.changes().map(|(k, over)| (k.to_vec(), most(k, over))).collect()
     }
 
     /// [`Self::commit`], by one of the clients [`Self::log_has_room`] tells
@@ -1529,8 +1570,10 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::NoSpace);
         }
         let next = self.next();
-        for (&object, &created) in &txn.stamps {
-            if let Some(Over::Put(value)) = txn.over.get_mut(&object_key(object, item::RECORD, &[])) {
+        let stamps: Vec<(u64, bool)> = txn.stamps.iter().map(|(&object, &created)| (object, created)).collect();
+        for (object, created) in stamps {
+            let at = object_key(object, item::RECORD, &[]);
+            if let Some(Change::Put(value)) = txn.get(&at) {
                 let mut record = format::decode_object(self.version, value)?;
                 // A version that stores its own bytes keeps that sequence when
                 // the checkpoint lands later than the transaction assumed.
@@ -1542,7 +1585,7 @@ impl<D: BlockDevice> Fs<D> {
                 if owns {
                     record.content = next;
                 }
-                *value = record.encode();
+                txn.update(at, record.encode());
             }
         }
         let created = txn.stamps.iter().filter(|(_, created)| **created).map(|(&object, _)| object + 1).max();
@@ -1553,7 +1596,7 @@ impl<D: BlockDevice> Fs<D> {
         let mut plain: BTreeSet<u64> = BTreeSet::new();
         let mut asked = 0;
         if self.version != VERSION_2 {
-        for k in txn.over.keys() {
+        for (k, _) in txn.changes() {
             let (object, kind, _) = format::object_key_parts(k)?;
             if kind != item::CHUNK || object == asked {
                 continue;
@@ -1562,8 +1605,8 @@ impl<D: BlockDevice> Fs<D> {
             let at = object_key(object, item::RECORD, &[]);
             let record = match self.tree.get(&mut self.st, &at)? {
                 Some(bytes) => Some(bytes),
-                None => match txn.over.get(&at) {
-                    Some(Over::Put(bytes)) => Some(bytes.clone()),
+                None => match txn.get(&at) {
+                    Some(Change::Put(bytes)) => Some(bytes.to_vec()),
                     _ => None,
                 },
             };
@@ -1585,7 +1628,7 @@ impl<D: BlockDevice> Fs<D> {
                 fs.archive_versions(&txn)?;
             }
             let mut keys = Vec::with_capacity(txn.over.len());
-            for (k, over) in txn.over {
+            for (k, over) in txn.into_changes() {
                 if fs.version == VERSION_2 {
                     fs.apply_v2(&k, over, &files)?;
                     keys.push(k);
@@ -2206,7 +2249,7 @@ mod readahead_tests {
                 fs.read(Some(&mut txn), &h, (c * CHUNK) as u64, 100).unwrap();
             }
             assert_eq!(fs.st.kept(), 2 * CHUNK, "one read, one ahead");
-            let noted = |c: usize| txn.reads.contains(&format::chunk_key(h.object, (c * CHUNK) as u64));
+            let noted = |c: usize| txn.read(&format::chunk_key(h.object, (c * CHUNK) as u64));
             assert_eq!([0, 1, 2, 3].map(noted), [true, true, true, false], "version {version}");
         }
     }
@@ -2290,22 +2333,5 @@ mod reclaim_tests {
         }
         std::println!("{commits} commits, {pins} pins, free {free} then {}, tries {tries:?}", fs.info().free_blocks);
         assert!(commits > 100 && tries.iter().all(|&tried| tried <= 32), "{commits} commits, tries {tries:?}");
-    }
-}
-
-#[cfg(test)]
-mod held_tests {
-    use super::*;
-
-    #[test]
-    fn a_change_is_counted_as_the_room_it_has() {
-        let mut txn = Txn::at(0);
-        let mut grown = Vec::with_capacity(5000);
-        grown.push(1u8);
-        let mut key = Vec::with_capacity(100);
-        key.extend_from_slice(&[7; 20]);
-        txn.data(key, grown);
-        // A block of 128 and two pages, and the place.
-        assert_eq!(txn.held(), 128 + 8192 + 196);
     }
 }

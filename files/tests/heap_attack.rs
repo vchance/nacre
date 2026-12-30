@@ -2,14 +2,8 @@
 //! transactions with one kind of thing after another and end them: the
 //! allocations the service makes, run through the heap's own books
 //! (`rt/src/blocks.rs`), in host memory. A freed small block serves only its
-//! own size from then on, so each kind leaves its blocks behind, and the count
-//! of what transactions hold does not see that.
-//!
-//! **This is an open hole.** The plans below take more than the service's
-//! heap can have, and an allocation that fails ends the service
-//! (`docs/filesystem-service.md`, section 8). The numbers here keep it in
-//! sight; they are no promise that the service stays within its budget.
-//! A binary of its own, for its allocator.
+//! own size from then on, so this stays small only because a transaction takes
+//! whole pages (`fs/src/paged.rs`). A binary of its own, for its allocator.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -180,20 +174,20 @@ fn plan(sessions: usize, rights: Rights, fills: &[Fill]) -> usize {
 }
 
 #[test]
-fn transactions_that_end_leave_their_blocks_behind() {
+fn transactions_that_end_leave_no_blocks_behind() {
     use Fill::{Listed, Written};
     let listed = [Listed(5), Listed(20), Listed(50), Listed(110), Listed(240)];
     let longer = [listed.as_slice(), &[Listed(255)]].concat();
     let written = [longer.as_slice(), &[Written(500), Written(1000), Written(2000), Written(60_000)]].concat();
     let all = Rights(Rights::LIST.0 | Rights::LOOKUP.0 | Rights::CREATE.0 | Rights::WRITE.0);
-    // What each takes, in MiB, and no more than which it must stay below:
-    // a change that helps lowers these. The service's budget is 24 MiB, its
-    // other memory included.
+    // What each takes, in MiB, and no more than which it must stay below. They
+    // took 17.2, 22.8, 36.2 and 18.8 MiB when a transaction kept each key and
+    // value in a block of its own.
     for (what, sessions, rights, fills, limit) in [
-        ("seven list, five lengths", 7, Rights::LIST, listed.as_slice(), 18), // 17.2
-        ("seven list, 255 too", 7, Rights::LIST, &longer, 24),                // 22.8
-        ("seven write", 7, all, &written, 37),                               // 36.2
-        ("one writes", 1, all, &written, 20),                                // 18.8
+        ("seven list, five lengths", 7, Rights::LIST, listed.as_slice(), 10), // 8.1
+        ("seven list, 255 too", 7, Rights::LIST, &longer, 10),                // 8.1
+        ("seven write", 7, all, &written, 11),                               // 8.5
+        ("one writes", 1, all, &written, 6),                                 // 4.4
     ] {
         let taken = plan(sessions, rights, fills);
         println!("{what}: {:.1} MiB", taken as f64 / f64::from(1 << 20));
