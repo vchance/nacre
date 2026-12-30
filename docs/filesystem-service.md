@@ -477,7 +477,11 @@ that grows leaves its old place behind.
 Not bounded by any of this: the pool's map of its free space (more the more
 pieces it is in), the list of kept commits (8 bytes and its place each), and
 each grant's count of what it stored. A format 2 pool, which no program makes,
-has every chunk offset of a file collected to cut it. **Open:** giving up
+has every chunk offset of a file collected to cut it. **To solve before any drive
+gets format 2:** giving up history there walks more than the 2 MiB of cached
+nodes hold, and reads them again each time: a history of a file of 10,000
+chunks takes over 13 times as long as with a large cache, and one as long as
+with a small one needs about 12 MiB (format 1: no difference). **Open:** giving up
 history for space, where a commit given up holds very many small chunks,
 takes an entry in the free map's lists for each block, and more than 10 MiB at
 150,000 of them: a file of 600 MiB in 4 KiB chunks, removed, on a pool that
