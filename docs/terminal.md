@@ -157,6 +157,8 @@ message where one is not is refused.
 | 5 watch | interrupt bits, size bits; the notification's capability unless both are 0 | |
 | 6 reset | | |
 | 7 keys | number of bytes, up to 24; set 1 scan codes | 0 or 1: caps lock |
+| 8 stream | 12288, the memory's bytes; its capability | |
+| 9 drain | 0; 1 close or 2 drop the lent streams | bytes not yet taken |
 
 Errors: 1 malformed, 2 another read is waiting, 3 cancelled by a reset.
 
@@ -184,7 +186,9 @@ badged otherwise and cannot badge it again. A byte 0 releases every held key.
   and the key must not be lost. Raw mode and a reset forget it.
 - Reset may be sent by any holder: it only restores defaults. It drops the
   watch and cancels a waiting read, and keeps unread input.
-- Short data only: the bulk rings of section 3 are not built.
+- A read and its input are short data. Output may also come through a ring in
+  memory the program shares (operations 8 and 9,
+  docs/design-console-stream.md), for programs that ask; `write` stays.
 
 ### The programs
 

@@ -183,7 +183,15 @@ impl<W: Copy> Console<W> {
                 op: Some(Op::Keys),
                 error: Error::Malformed,
             }),
-            Request::Write(data) => Some(Reply::Written(self.write(data.as_bytes(), output))),
+            // The program's own to do: it never brings one here.
+            Request::Stream | Request::Drain { .. } => {
+                handled.release = cap;
+                Some(Reply::Failed {
+                    op: Some(request.op()),
+                    error: Error::Malformed,
+                })
+            }
+            Request::Write(data) => Some(Reply::Written(self.text(data.as_bytes(), output) as u8)),
             Request::Read { max } => {
                 if self.waiting.is_some() {
                     Some(Reply::Failed {
@@ -294,9 +302,10 @@ impl<W: Copy> Console<W> {
         self.watch.and_then(|w| signal(w.to, w.size))
     }
 
-    /// Returns how many of `bytes` the sink took. In line mode a `\n` goes
-    /// out as `\r\n`, both or neither.
-    fn write(&mut self, bytes: &[u8], output: &mut dyn FnMut(&[u8]) -> bool) -> u8 {
+    /// Writes `bytes`, as a write message or a stream brings them, and
+    /// returns how many the sink took. In line mode a `\n` goes out as
+    /// `\r\n`, both or neither.
+    pub fn text(&mut self, bytes: &[u8], output: &mut dyn FnMut(&[u8]) -> bool) -> usize {
         let mut taken = 0;
         for &byte in bytes {
             let out: &[u8] = if byte == b'\n' && !self.line.mode().raw {
