@@ -12,3 +12,6 @@ nacre-fat = { path = "../fat" }
 
 [lib]
 bench = false
+
+[dev-dependencies]
+nacre-gpt = { path = "../gpt" }
