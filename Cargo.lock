@@ -117,6 +117,8 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "font",
+ "nacre-posix",
+ "nacre-sha256",
  "proptest",
 ]
 
@@ -428,11 +430,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacre-posix"
+version = "0.1.0"
+
+[[package]]
 name = "nacre-report"
 version = "0.1.0"
 dependencies = [
  "nacre-blk",
  "nacre-fat",
+ "nacre-gpt",
 ]
 
 [[package]]
@@ -475,6 +482,7 @@ version = "0.1.0"
 dependencies = [
  "nacre-blk",
  "nacre-fat",
+ "nacre-gpt",
 ]
 
 [[package]]

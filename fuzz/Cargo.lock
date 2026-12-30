@@ -152,6 +152,8 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "font",
+ "nacre-posix",
+ "nacre-sha256",
 ]
 
 [[package]]
@@ -607,7 +609,15 @@ name = "nacre-net"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-posix"
+version = "0.1.0"
+
+[[package]]
 name = "nacre-ring"
+version = "0.1.0"
+
+[[package]]
+name = "nacre-sha256"
 version = "0.1.0"
 
 [[package]]

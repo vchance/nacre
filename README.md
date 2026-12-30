@@ -123,6 +123,9 @@ own budget, 16 MiB, is what it can be taken from). The file must be a static,
 position independent program of ours, 4 MiB at most; `--mem` goes up to 16M, and
 what it can really be is less. `nacre-fs put <image>
 <path> <file>` puts one in a pool from the host; from a stick, `copy` it first.
+`run --read /script.lua /bin/lua /script.lua` hands that file over to be read (Lua needs no `--mem` for a small script);
+a program can open no other. Lua is the first program in C
+(`docs/design-posix.md`, "Stage 1 as built"; `posix/`).
 A name with a blank goes in double quotes (`show "my notes"`). The disk file is made on the first run and
 kept. `NET=1 DISK=target/shell-disk.img cargo x86-full` adds a network
 (`docs/design-shell-net.md`): `network`, `lookup <name>`, `ping <host>` and
@@ -147,8 +150,9 @@ That machine has no USB controller. The test matrix boots `full` with one:
 `scripts/test-matrix.py --only x86-full-stick` and `--only x86-usb-kbd`.
 
 Beside the shell's commands above, `stick [folder]` lists the files of a USB
-stick, and `copy <file on the stick> <file>` copies one into Nacre's files
-(`<folder>/` as the second keeps its name). A
+stick, `copy <file on the stick> <file>` copies one into Nacre's files
+(`<folder>/` as the second keeps its name), and `volumes` says which volumes
+there are and what each is called, which tells one stick from another. A
 file of that name is replaced whole, and a copy that stops half way leaves the
 old one. To run it on a PC, build it, and copy the kernel to
 `EFI/BOOT/BOOTX64.EFI` on a FAT32 USB stick:

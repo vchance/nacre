@@ -21,7 +21,7 @@ const RESTARTED: &str = "the file system was restarted; try again";
 
 /// What a request that was refused, or that failed, comes to for who typed it.
 /// For one that changes nothing.
-fn said(error: Error) -> Failure {
+pub(super) fn said(error: Error) -> Failure {
     Failure::Said(match error {
         Error::Status(status::DENIED) => "not allowed",
         Error::Status(status::NOT_FOUND) => "no such file or folder",
@@ -88,7 +88,7 @@ fn folder(session: &mut Session, txn: u64, path: &str) -> Result<u64, Error> {
     if path.is_empty() { Ok(ROOT_HANDLE) } else { session.lookup(ROOT_HANDLE, txn, path) }
 }
 
-fn open(grant: u64) -> Result<Session, Failure> {
+pub(super) fn open(grant: u64) -> Result<Session, Failure> {
     Session::open(grant).map_err(|error| match error {
         // Nobody will ever receive: the root task gave up on it, or its disk.
         Error::Call(user::Error::Gone) => Failure::Said("the file system is gone"),
@@ -561,6 +561,72 @@ pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<
     read
 }
 
+/// The file at `path` as `--read` hands it over: a memory object of the
+/// shell's own holding its length, 8 bytes, and then its bytes, read through a
+/// mapping at `at` that is gone again. It only reads. A file of more than
+/// `most` bytes is refused.
+pub fn read_handed(path: &str, grant: u64, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
+    let mut session = open(grant)?;
+    let read = take_handed(&mut session, path.trim_matches('/'), interrupt, at, most);
+    let _ = session.close();
+    read
+}
+
+fn take_handed(session: &mut Session, path: &str, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
+    const HEADER: usize = 8;
+    let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
+    let stat = session.stat(file, 0).map_err(said)?;
+    if stat.kind != kind::FILE {
+        return Err(Failure::Said("--read takes a file"));
+    }
+    if stat.size > most {
+        return Err(Failure::Said("too much for --read: 4 MiB at most, all files together"));
+    }
+    let bytes = stat.size as usize;
+    let no_room = |_| Failure::Said("no room to read it");
+    let memory = user::allocate((HEADER + bytes).div_ceil(4096)).map_err(no_room)?;
+    let through = match user::derive(memory, user::rights::READ | user::rights::WRITE, 0) {
+        Ok(through) => through,
+        Err(error) => {
+            let _ = user::delete(memory);
+            return Err(no_room(error));
+        }
+    };
+    let filled = user::map(through, at.at(HEADER + bytes)).map_err(no_room).and_then(|()| {
+        // SAFETY: the object, of at least this many bytes, was just mapped
+        // writable at `at`, where nothing else of this program's is.
+        let into = unsafe { core::slice::from_raw_parts_mut(at.here() as *mut u8, HEADER + bytes) };
+        into[..HEADER].copy_from_slice(&(bytes as u64).to_le_bytes());
+        fill(session, file, interrupt, &mut into[HEADER..])
+    });
+    // The mapping goes with the capability it was made through.
+    let _ = user::delete(through);
+    match filled {
+        Ok(()) => Ok(ProgramFile { memory, bytes }),
+        Err(failure) => {
+            let _ = user::delete(memory);
+            Err(failure)
+        }
+    }
+}
+
+/// Reads the whole of `file` into `into`, which has its size. Ctrl-C is heard
+/// between the pieces.
+fn fill(session: &mut Session, file: u64, interrupt: u64, into: &mut [u8]) -> Result<(), Failure> {
+    let mut got = 0;
+    while got < into.len() {
+        if wait_until(interrupt, 0, 0).is_ok() {
+            return Err(Failure::Said("interrupted"));
+        }
+        match session.read(file, 0, got as u64, &mut into[got..]) {
+            Ok(0) => return Err(Failure::Said("the file is shorter than it said")),
+            Ok(more) => got += more,
+            Err(error) => return Err(said(error)),
+        }
+    }
+    Ok(())
+}
+
 fn take_program(session: &mut Session, path: &str, interrupt: u64, at: Spot) -> Result<ProgramFile, Failure> {
     let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
     let stat = session.stat(file, 0).map_err(said)?;
@@ -584,20 +650,7 @@ fn take_program(session: &mut Session, path: &str, interrupt: u64, at: Spot) -> 
     // at `at`, where nothing else of this program's is, and nothing but this
     // function touches it until it is given out.
     let into = unsafe { core::slice::from_raw_parts_mut(at.here() as *mut u8, bytes) };
-    let mut got = 0;
-    while got < bytes {
-        let failure = if wait_until(interrupt, 0, 0).is_ok() {
-            Failure::Said("interrupted")
-        } else {
-            match session.read(file, 0, got as u64, &mut into[got..]) {
-                Ok(0) => Failure::Said("the file is shorter than it said"),
-                Ok(more) => {
-                    got += more;
-                    continue;
-                }
-                Err(error) => said(error),
-            }
-        };
+    if let Err(failure) = fill(session, file, interrupt, into) {
         let _ = user::delete(memory);
         return Err(failure);
     }

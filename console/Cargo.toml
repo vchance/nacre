@@ -6,8 +6,10 @@ description = "The console protocol, line discipline, UART drivers and shell cor
 license = "Apache-2.0"
 
 [dependencies]
+nacre-posix = { path = "../posix-logic" }
 abi = { path = "../abi" }
 font = { path = "../font" }
+nacre-sha256 = { path = "../sha256" }
 
 [dev-dependencies]
 proptest = "1"

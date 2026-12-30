@@ -709,6 +709,11 @@ impl<D: BlockDevice> Fs<D> {
         &mut self.st.dev
     }
 
+    /// The volume's name, as it was formatted with.
+    pub fn volume_name(&self) -> &str {
+        &self.vol.name
+    }
+
     /// What the pool is.
     pub fn info(&self) -> PoolInfo {
         // A writable pool whose root is in doubt writes its own before the

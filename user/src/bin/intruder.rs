@@ -60,6 +60,7 @@ fn attempt(number: usize) -> Option<&'static str> {
         1 => tries!("WRGSBASE", "xor eax, eax\n .byte 0xf3, 0x48, 0x0f, 0xae, 0xd8"),
         // WRPKRU: eax the rights, ecx and edx zero.
         2 => tries!("WRPKRU", "xor eax, eax\n xor ecx, ecx\n xor edx, edx\n .byte 0x0f, 0x01, 0xef"),
+        3 => tries!("RDPMC", "xor ecx, ecx\n rdpmc"),
         _ => None,
     }
 }

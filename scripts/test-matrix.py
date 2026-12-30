@@ -4,6 +4,9 @@
 Usage: scripts/test-matrix.py [--repeat N] [--jobs N] [--only SUBSTRING] [--no-build]
        [--kills N] [--service-kills N] [--seed N]
 
+`--only =NAME` is the one machine of that whole name, where others' names
+contain it.
+
 x86 boots the way a PC boots a USB stick: UEFI firmware, a USB controller, and
 a GPT disk image whose EFI system partition holds EFI/BOOT/BOOTX64.EFI. Logs go
 to target/matrix/<name>.log. Machines marked "not yet supported" are run to see
@@ -44,6 +47,7 @@ import hashlib
 import glob
 import importlib.util
 import itertools
+import json
 import os
 import random
 import re
@@ -666,6 +670,10 @@ def make_arm_files():
                     os.path.join(ROOT, "scripts", "raspi4b.dts")], check=True)
 
 
+# What every program of the POSIX layer holds (posix/libc).
+C_PROGRAM_MARK = b"NACRE-C-PROGRAM"
+
+
 def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False, data=None):
     """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel
     as EFI/BOOT/BOOTX64.EFI and, if there are `options`, those as
@@ -684,6 +692,9 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
     if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("portscrash", "fullcrash")):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
+    # Outside C is never in a kernel image (docs/design-posix.md 9).
+    if C_PROGRAM_MARK in data:
+        raise SystemExit(f"{kernel} holds a C program")
     # Only the test kernels built for it hold an NVMe driver that can write.
     writers = ("nvme-write", "nvme-zero", "nvme-restart-test", "full-nvme-write", "full-nvme-crash",
                "full-nvme-mute-test")
@@ -940,7 +951,7 @@ def machines():
         x86("x86-usb-q35-16", 16, note="as many threads as the laptop the kernel is for"),
         x86("x86-usb-q35-64", 64, memory="512M", note="one word of a core set full"),
         x86("x86-usb-pc-4", 4, machine="pc", note="older i440FX chipset"),
-        x86("x86-usb-q35-4-cpumax", 4, cpu="max", entropy=("seed", "generator"),
+        x86("x86-usb-q35-4-cpumax", 4, cpu="max,-xsaveerptr", entropy=("seed", "generator"),
             note="every CPU feature QEMU has, RDSEED and RDRAND among them"),
         # The firmware drives the device and offers its random number
         # protocol; the kernel only asks the firmware, before it leaves it.
@@ -6707,6 +6718,29 @@ def startcheck_elf():
         return f.read()
 
 
+def lua_elf():
+    """Lua built from posix/: C by the pinned clang (scripts/posix-toolchain.py),
+    linked with the floating-point check done on what was made."""
+    if not os.environ.get("NACRE_CLANG"):
+        raise SystemExit("NACRE_CLANG names the clang for posix/: see scripts/posix-toolchain.py")
+    target_dir = os.path.join(ROOT, "target", "posix-c")
+    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=POSIX_PIE)
+    env.pop("RUSTFLAGS", None)
+    # Cargo says where the build script left its objects.
+    said = subprocess.run(["cargo", "build", "-q", "--release", "-p", "nacre-lua", "--target", "x86_64-unknown-none",
+                           "--target-dir", target_dir, "--message-format=json-render-diagnostics"],
+                          cwd=os.path.join(ROOT, "posix"), check=True, env=env, stdout=subprocess.PIPE, text=True).stdout
+    out_dirs = [message["out_dir"] for message in map(json.loads, said.splitlines())
+                if message["reason"] == "build-script-executed" and "nacre-lua" in message["package_id"]]
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "posix-float.py"), out_dirs[0]], check=True)
+    with open(os.path.join(target_dir, "x86_64-unknown-none", "release", "lua"), "rb") as f:
+        elf = f.read()
+    # What refuses a C program in a kernel image goes by this.
+    if C_PROGRAM_MARK not in elf:
+        raise SystemExit("lua is linked without the mark of a C program (posix/c/user-c.ld)")
+    return elf
+
+
 def write_and_execute(elf):
     """`elf` with its code segment writable too, which the loader refuses."""
     out = bytearray(elf)
@@ -6816,7 +6850,45 @@ def posix_damaged_case(elf):
     return files, script
 
 
-POSIX_CASES = {"run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
+# What x86-full-posix-lua runs: arithmetic that goes through the C's maths, a
+# file it was handed, one it was not, and its own exit code.
+LUA_SCRIPT = b"""local n = tonumber(arg[1])
+print(string.format("sums: %.1f %d %.3f %.3f", 2 ^ n, math.floor(3.7), math.sqrt(2), math.sin(1)))
+print("float: " .. tostring(7 / 2) .. " " .. tostring(10 // 3) .. " " .. tostring(1e300 * 1e10))
+for line in io.lines("/words") do print("word: " .. line) end
+local f, why = io.open("/secret")
+print("secret: " .. tostring(f) .. " " .. tostring(why))
+print("write: " .. tostring((io.open("/words", "w"))))
+-- Lua's own limit on recursion through C is what stops this, not the stack.
+local function deep() return (("x"):gsub("x", function() return deep() end)) end
+local ok, why = pcall(deep)
+print("deep: " .. tostring(ok) .. " " .. tostring(why):match("C stack overflow"))
+-- `clock` is elapsed time, so a wait on it ends.
+local from = os.clock()
+while os.clock() - from < 0.05 do end
+print("waited: " .. tostring(os.clock() - from < 60 and from < 60))
+-- There is no time of day, and no date is made up.
+print("now: " .. tostring((pcall(os.date))) .. " " .. tostring((pcall(os.time))))
+print("epoch: " .. os.date("!%Y", 0))
+os.exit(n)
+"""
+
+
+def posix_lua_case(elf):
+    """Lua, read from the pool, runs a script handed to it."""
+    script = [
+        # In the 2 MiB a program gets when nothing is said.
+        (["nacre shell; type help", "> "], "run --read /hello.lua --read /words /bin/lua /hello.lua 7\r"),
+        (["sums: 128.0 3 1.414 0.841", "float: 3.5 3 inf", "word: alpha", "word: beta", "secret: nil /secret:",
+          "write: nil", "deep: false C stack overflow", "waited: true", "now: false false", "epoch: 1970",
+          posix_said(1, "lua", 7), "> "], "run /bin/lua /hello.lua\r"),
+        # An argument is text and grants nothing: not handed, the script is not there.
+        (["cannot open /hello.lua", posix_said(2, "lua", 1), "> "], None),
+    ]
+    return {"bin/lua": elf, "hello.lua": LUA_SCRIPT, "words": b"alpha\nbeta\n", "secret": b"no\n"}, script
+
+
+POSIX_CASES = {"lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
 
 
 def posix_machine(what, note):
@@ -6830,7 +6902,7 @@ def run_posix(machine, name, log, timeout):
     """One boot of `full` with programs on its disk. `stick`: the program is on
     a USB stick instead, and is copied from it first, as a person would."""
     what = machine["what"]
-    elf = startcheck_elf()
+    elf = lua_elf() if what == "lua" else startcheck_elf()
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
@@ -10113,6 +10185,7 @@ def programs_from_files(b, program_bytes):
     b.answered("copy STARTCHK check", f"copied {program_bytes} bytes")
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
     said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
+    said("run --read /keep.bin /check handed", "handed /keep.bin: 8 bytes [keep me]", "exited with code 0")
     number = greedy()
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
@@ -11670,6 +11743,137 @@ def run_full_folders(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def volume_name(label, volume, guid=None):
+    """What Nacre calls the FAT32 `volume` whose cleaned label is `label`
+    (`docs/design-volumes.md` 4), worked out here apart from its code."""
+    sector = struct.unpack_from("<H", volume, 11)[0]
+    sectors = struct.unpack_from("<I", volume, 32)[0]
+    serial = struct.unpack_from("<I", volume, 67)[0]
+    identity = struct.pack("<IIQB16s", serial, sector, sectors, guid is not None, guid or bytes(16))
+    digits = hashlib.sha256(b"nacre volume\0fat32\0" + identity).hexdigest()[:4].upper()
+    return f"{label}-{digits if serial or guid else '0000'}"
+
+
+def full_volumes_machine():
+    return dict(full_nvme_machine("x86-full-volumes", "full", "volumes",
+                                  "`volumes`: sticks in turn with one label have different names, and one that is back "
+                                  "its old one, also after a restart; a GPT partition's name; NTFS; nothing is written"),
+                runner=run_full_volumes)
+
+
+def run_full_volumes(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk, with sticks plugged in turn on
+    one port."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    one = usb_volume({"A.TXT": b"a\n"}, label=b"My Stick", serial=0x1234ABCD)
+    two = usb_volume({"B.TXT": b"b\n"}, label=b"My Stick", serial=0x5678EF01)
+    # No label of its own: the partition's name, and its GUID in the identity.
+    bare = usb_volume({"C.TXT": b"c\n"}, serial=0x0BADF00D)
+    guid, first = bytes([0x42]) * 16, 2048
+    last = first + len(bare) // SECTOR - 1
+    holiday = bytearray((last + 1 + 34) * SECTOR)
+    holiday[first * SECTOR:(last + 1) * SECTOR] = bare
+    write_gpt(holiday, ((BASIC_DATA_TYPE, guid, first, last, 0, "Holiday"),))
+    sticks = {"one": stick_disk(one), "two": stick_disk(two), "holiday": bytes(holiday),
+              "ntfs": stick_contents("ntfs")}
+    images = {what: os.path.join(OUT, f"stick-{what}-{name}.img") for what in sticks}
+    names = {"one": volume_name("MY-STICK", one), "two": volume_name("MY-STICK", two),
+             "holiday": volume_name("HOLIDAY", bare, guid)}
+    assert len(set(names.values())) == 3
+    for what, data in sticks.items():
+        with open(images[what], "wb") as f:
+            f.write(data)
+        # A node, unlike a `-drive`, stays when its stick is pulled.
+        machine = dict(machine, command=machine["command"]
+                       + ["-blockdev", f"driver=file,node-name={what},filename={images[what]}"])
+    pools, texts, problems = [], [], []
+
+    def stick_line(called):
+        return f"{called:<19} {'FAT32, USB port 1':<24} read-only: Nacre does not write FAT"
+
+    def look(b, *expected):
+        """`volumes`, which says the pool and each of `expected`."""
+        said = b.answered("volumes", "Nacre pool, virtio disk", *expected)
+        found = re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool, virtio disk +read and write +default$", said, re.MULTILINE)
+        if not found:
+            raise OSError(f"no line of the pool: {said!r}")
+        pools.append(found.group(1))
+        return said
+
+    served = [1]
+
+    def unplug(b, ident):
+        gone = len(b.lines(USB_GONE))
+        b.monitor.command(f"device_del {ident}")
+        b.until(USB_GONE, gone + 1)
+        time.sleep(1)
+        b.idle()
+
+    def plug(b, ident, what):
+        said = b.monitor.command(f"device_add usb-storage,id={ident},drive={what},bus=usb.0,port=1,removable=on")
+        if "Error" in said:
+            raise OSError(f"the stick {what} was not plugged: {said!r}")
+        served[0] += 1
+        b.until(FULL_NVME_SERVED, served[0])
+        time.sleep(3.5)
+        b.idle()
+
+    def first_boot(b):
+        b.answered("help", "volumes              what volumes there are")
+        # The boot's own data stick: no label, and a serial of 0.
+        look(b, stick_line("VOLUME-0000"), "    it has no identity: another stick can have the same name")
+        unplug(b, "main")
+        said = look(b)
+        if "FAT32" in said or "USB" in said:
+            raise OSError(f"a stick that was taken out is listed: {said!r}")
+        for ident, what in (("s1", "one"), ("s2", "two"), ("s3", "one")):
+            plug(b, ident, what)
+            look(b, stick_line(names[what]), '    its label is "My Stick"')
+            unplug(b, ident)
+        plug(b, "s4", "holiday")
+        look(b, stick_line(names["holiday"]), '    its label is "Holiday"')
+        unplug(b, "s4")
+        plug(b, "s5", "ntfs")
+        look(b, "USB port 1: NTFS, which is not read")
+
+    def second_boot(b):
+        served[0] = 1
+        unplug(b, "main")
+        plug(b, "s1", "one")
+        look(b, stick_line(names["one"]))
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        for step, script in (("first", first_boot), ("after a restart", second_boot)):
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script)
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk)]
+            if problems:
+                break
+        if not problems and len(set(pools)) != 1:
+            problems.append(f"the pool was not one name: {sorted(set(pools))}")
+        for what, data in sticks.items():
+            with open(images[what], "rb") as f:
+                if f.read() != data:
+                    problems.append(f"the stick {what} was written")
+    finally:
+        for image in images.values():
+            os.remove(image)
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
 def pool_differs_tree(found, wanted):
     """As `pool_differs`, where a folder is None."""
     return [f"{path}: " + ("not there" if path not in found else "should not be there" if path not in wanted
@@ -11740,6 +11944,7 @@ def full_machines():
         *full_nvme_machines(),
         *full_off_machines(),
         full_folders_machine(),
+        full_volumes_machine(),
     ]
 
 
@@ -12140,12 +12345,13 @@ def build_usbfat():
                     "--features", "usb-write", "--target-dir", USBFAT_TARGET], cwd=ROOT, check=True)
 
 
-def usb_volume(files, dirty=False, leave=None, serial=0):
+def usb_volume(files, dirty=False, leave=None, serial=0, label=None):
     """A FAT32 volume of one sector to a cluster holding `files` in its root
     (`name`: bytes, or a dict for a directory of files). `leave`: how many
     clusters are free, the rest taken by FILL.BIN. `serial`: the volume's
     serial number. A base of over 8 characters gets long-name entries, as
-    does a name given with its short one: (long, the 11 bytes)."""
+    does a name given with its short one: (long, the 11 bytes). `label`: the
+    volume's label, at most 11 bytes, in the root and the boot sector."""
     reserved = 32
     fat_sectors = -(-(USB_CLUSTERS + 2) * 4 // SECTOR)
     sectors = reserved + 2 * fat_sectors + USB_CLUSTERS
@@ -12187,6 +12393,8 @@ def usb_volume(files, dirty=False, leave=None, serial=0):
 
     def directory(here, parent, held, clusters=1):
         out = b"" if here == 2 else entry(".", 0x10, here, 0) + entry("..", 0x10, 0 if parent == 2 else parent, 0)
+        if here == 2 and label is not None:
+            out = struct.pack("<11sB20x", label.ljust(11), 0x08)
         for name, content in held.items():
             if isinstance(content, dict):
                 # Contiguous clusters: the entries, long names' among them,
@@ -12215,7 +12423,7 @@ def usb_volume(files, dirty=False, leave=None, serial=0):
     struct.pack_into("<IHHIHH", boot, 36, fat_sectors, 0, 0, 2, 1, 6)
     boot[66] = 0x29
     struct.pack_into("<I", boot, 67, serial)
-    boot[71:82] = b"NO NAME    "
+    boot[71:82] = (label or b"NO NAME").ljust(11)
     boot[82:90] = b"FAT32   "
     boot[510:512] = b"\x55\xaa"
     info = bytearray(SECTOR)
@@ -13476,20 +13684,25 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems.append("the file service or its test reported an error")
     if "(x86_64)" in text:
         expected += [
+            # QEMU's qemu64 is an AMD CPU without XSaveErPtr, and so is the
+            # `max` machine with that taken off: the kernel's own clearing of
+            # the x87 pointers runs on both. QEMU keeps no pointers, so no
+            # boot here can show what it is for.
+            "x87 pointers: cleared by the kernel",
             "spinner: SIMD registers intact across preemption",
             "fuzzer: SIMD registers intact across system calls",
         ]
     # What a program writes without the kernel, AArch64's TPIDR_EL0 and
     # x86-64's selectors: programs of different domains leave marks there and
     # never read another's (user/src/userreg.rs).
-    register = "TPIDR_EL0" if "(aarch64)" in text else "DS, ES, FS and GS"
+    register = "TPIDR_EL0" if "(aarch64)" in text else "DS, ES, FS, GS or the x87 data pointer"
     expected += [f"{name}: {register} held no other program's value" for name in ("echo", "spinner", "threads")]
     if text.count(f"client: {register} held no other program's value") != 3:
         problems.append(f"not all 3 clients saw {register} hold no other program's value")
     for name in re.findall(r"(\w+): WRONG, [\w, ]+ held another program's value", text):
         problems.append(f"{name} read another program's {register}")
     # Registers no switch saves, which `root` has `intruder` try one by one.
-    attempts = 9 if "(aarch64)" in text else 3
+    attempts = 9 if "(aarch64)" in text else 4
     expected.append(f"root: intruders tried {attempts} register accesses")
     if "intruder: WRONG" in text:
         problems.append("a program reached a register it must not")
@@ -14249,9 +14462,12 @@ def main():
                              "(more emulated cores than the host has, or 6 GiB or more of RAM) run and are reported, "
                              "but do not fail the matrix")
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
+    parser.add_argument("--needs-c", action="store_true",
+                        help="print `needed=true` if a machine that would run builds a C program, else `needed=false`")
     parser.add_argument("--self-test", action="store_true", help="only check this script's own checks")
     parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
+    args.list = args.list or args.needs_c
     if args.self_test:
         self_test()
         print("test-matrix: self-test passed")
@@ -14279,6 +14495,7 @@ def main():
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
+        dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         posix_machine("stick", "a program copied from a USB stick and started"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
@@ -14382,9 +14599,12 @@ def main():
         m["gating"] = not (args.ci and (m["cores"] > host_cores() or m["ram"] >= 6144))
     # A name that is gone must not pass as "0 of 0". The number of cores does
     # not count here: CI's jobs split one filter by it.
-    if args.only and not any(args.only in m["name"] for m in everything):
+    def asked(name):
+        return name == args.only[1:] if args.only.startswith("=") else args.only in name
+
+    if args.only and not any(asked(m["name"]) for m in everything):
         sys.exit(f"test-matrix: no machine's name contains {args.only!r}")
-    chosen = [m for m in everything if (not args.only or args.only in m["name"])
+    chosen = [m for m in everything if (not args.only or asked(m["name"]))
               and m["cores"] >= args.min_cores
               and (args.max_cores is None or m["cores"] <= args.max_cores)]
     if args.shard:
@@ -14448,6 +14668,9 @@ def main():
         if over:
             print(f"left out, more cores than the host's {host_cores()}: {' '.join(over)}")
         chosen = [m for m in chosen if m["cores"] <= host_cores()]
+    if args.needs_c:
+        print(f"needed={str(any(m.get('c') for m in chosen)).lower()}")
+        return 0
     if args.list:
         for m in chosen:
             print(m["name"], "" if m["gating"] else "(not gating)")

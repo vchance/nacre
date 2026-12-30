@@ -72,7 +72,7 @@ pub enum Class {
 /// The class of the request `label` (with or without [`DURABLE`]).
 pub const fn class(label: u32) -> Class {
     match label & OP_MASK {
-        op::INFO | op::LOOKUP | op::LIST | op::STAT | op::READ | op::OPEN_AT | op::VERSIONS | op::AT_TIME | op::COMMITS | op::SYNC
+        op::INFO | op::VOLUME | op::LOOKUP | op::LIST | op::STAT | op::READ | op::OPEN_AT | op::VERSIONS | op::AT_TIME | op::COMMITS | op::SYNC
         | op::MAP_VERSION => Class::Read,
         op::COMMIT => Class::Commit,
         _ => Class::Other,
