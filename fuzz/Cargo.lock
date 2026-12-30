@@ -580,6 +580,7 @@ dependencies = [
  "nacre-igb",
  "nacre-linker",
  "nacre-net",
+ "nacre-posix",
  "nacre-ring",
  "nacre-start",
  "nacre-tls",

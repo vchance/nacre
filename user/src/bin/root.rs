@@ -951,9 +951,11 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
 }
 
 /// What the shell may do with files: read, write, look up, list, create and
-/// remove, but no history, policy, mapping or passing on (`nacre_fs::Rights`);
-/// and a number above them, which tells clients apart.
-const SHELL_GRANT: u64 = 0x2_0000 | 0b111_1011;
+/// remove, and hand a narrower grant of a folder or a file to a program it
+/// starts (`GRANT`, `docs/filesystem-service.md` 3.1); no history, policy or
+/// mapping (`nacre_fs::Rights`); and a number above them, which tells clients
+/// apart.
+const SHELL_GRANT: u64 = 0x2_0000 | 0b10_0111_1011;
 
 /// Starts the shell on the console's endpoint and gives it the images, in the
 /// slots the boot information names, and with `files` a grant of the file

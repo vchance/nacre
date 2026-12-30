@@ -7039,7 +7039,90 @@ def lib_machine(what, note):
     return dict(base, name=name, runner=run_posix, what=what, note=note, c=True)
 
 
-POSIX_CASES = {"lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
+# What x86-full-posix-files runs: Lua below the folders it was handed, and a
+# module in C that lists them and asks what is at a path.
+FILES_SCRIPT = b"""local dir = assert(package.loadlib("/lib/dir.so", "luaopen_dir"))()
+local function first(path)
+  local f, why = io.open(path)
+  if not f then return why end
+  local line = f:read("l")
+  f:close()
+  return line
+end
+for _, path in ipairs { "/in/a", "in/sub/b", "/in/sub/../a", "/words", "/in/../secret/s", "/secret/s", "/in/../../in/a",
+                        "/in/a/", "/in/none", "/in/a/b" } do
+  print(path .. " = " .. first(path))
+end
+local f = io.open("/in/a")
+print("seek: " .. f:seek("end") .. " " .. f:seek("set", 2) .. " " .. f:read(3))
+f:close()
+print("write: " .. tostring(select(2, io.open("/in/a", "w"))))
+print("make: " .. tostring(select(2, io.open("/in/new", "w"))))
+print("elsewhere: " .. tostring(select(2, io.open("/new", "w"))))
+print("remove: " .. tostring(select(2, os.remove("/in/a"))))
+local whole = io.open("/in/big")
+local big = whole:read("a")
+whole:close()
+print("big: " .. #big .. " " .. tostring(big == string.rep("0123456789abcdef", 16384)))
+local function list(path)
+  local names, why = dir.list(path)
+  return names and table.concat(names, " ") or why
+end
+for _, path in ipairs { "/", "/in", "/in/sub", "/in/a", "/secret" } do
+  print("list " .. path .. ": " .. list(path))
+end
+local many = dir.list("/in/many")
+print("many: " .. #many .. " " .. many[1] .. " " .. many[#many])
+for _, path in ipairs { "/", "/in", "/in/a", "/in/a/", "/words", "/secret" } do
+  local what, size = dir.stat(path)
+  print("stat " .. path .. ": " .. tostring(what) .. " " .. tostring(size))
+end
+-- Handles go back: more opens than a session has of them.
+for _ = 1, 100 do assert(first("/in/sub/b") == "deeper") end
+-- And the descriptors run out as C says. The C library's buffers come from the
+-- same heap as Lua's strings, which only Lua gives back.
+big = nil
+collectgarbage()
+local held = {}
+repeat local g, why = io.open("/in/a") held[#held + 1] = g until not g or #held > 40
+print("held: " .. #held .. " " .. select(2, io.open("/in/a")))
+"""
+FILES_MANY = 300
+
+
+def posix_files_case(elf):
+    """Folders handed to a program: Lua and a module in C read below them, and a program that skips the C library
+    tries what it was not given. More runs than the service keeps grants for: each is taken away again."""
+    # A quarter of a MiB is read into a string: more than the 2 MiB a program gets when nothing is said.
+    run = "run --mem 8M --read /in --read /words --lib /lib/dir.so --read /files.lua /bin/lua /files.lua\r"
+    said = ["/in/a = first line", "in/sub/b = deeper", "/in/sub/../a = first line", "/words = alpha",
+            "/in/../secret/s = /in/../secret/s: No such file or directory", "/secret/s = /secret/s: No such file or directory",
+            "/in/../../in/a = /in/../../in/a: No such file or directory", "/in/a/ = /in/a/: Not a directory",
+            "/in/none = /in/none: No such file or directory", "/in/a/b = /in/a/b: Not a directory",
+            "seek: 11 2 rst", "write: /in/a: Read-only file system", "make: /in/new: Read-only file system",
+            "elsewhere: /new: No such file or directory", "remove: /in/a: Read-only file system",
+            "big: 262144 true",
+            "list /: in/ words files.lua", "list /in: a big many/ sub/", "list /in/sub: b",
+            "list /in/a: Not a directory", "list /secret: No such file or directory",
+            f"many: {FILES_MANY} a-file-with-a-name-of-some-length-000 a-file-with-a-name-of-some-length-{FILES_MANY - 1:03}",
+            "stat /: dir 0", "stat /in: dir 0", "stat /in/a: file 11", "stat /in/a/: nil Not a directory",
+            "stat /words: file 11", "stat /secret: nil No such file or directory",
+            "held: 16 /in/a: File descriptor value too large", posix_said(1, "lua", 0), "> "]
+    script = [(["nacre shell; type help", "> "], run), (said, "run --read /in /bin/check folders\r")]
+    checks = ["a file in the folder is found: ok", "no other handle names anything: ok", "no grant of its own: ok",
+              "opened again sixteen times: ok", "the last one answers: ok", posix_said(2, "check", 0), "> "]
+    again = "run --read /words /bin/check exit 0\r"
+    script.append((checks, again))
+    for number in range(3, 22):
+        script.append(([posix_said(number, "check", 0), "> "], again if number < 21 else None))
+    files = {"bin/lua": elf, "bin/check": startcheck_elf(), "lib/dir.so": plugin_so("dir"), "files.lua": FILES_SCRIPT,
+             "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+             "in/big": b"0123456789abcdef" * 16384, "secret/s": b"no\n",
+             **{f"in/many/a-file-with-a-name-of-some-length-{n:03}": b"" for n in range(FILES_MANY)}}
+    return files, script
+
+
+POSIX_CASES = {"files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
 
 
 def posix_machine(what, note):
@@ -7054,7 +7137,7 @@ def run_posix(machine, name, log, timeout):
     a USB stick instead, and is copied from it first, as a person would.
     `plugin`: a stick holds the library too."""
     what = machine["what"]
-    elf = lua_elf() if what == "lua" or what in LIB_CASES else startcheck_elf()
+    elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
@@ -15198,6 +15281,7 @@ def main():
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
         block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
+        dict(posix_machine("files", "folders handed to a program: it reads below them and reaches nothing else"), c=True),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),

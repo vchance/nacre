@@ -56,3 +56,54 @@ fn the_last_part_of_a_path() {
     assert_eq!(last(b"libfoo.so"), b"libfoo.so");
     assert_eq!(last(b"lib/"), b"");
 }
+
+mod folders {
+    use nacre_posix::path::{Bad, Full, NAME_MOST, PATH_MOST, below, towards, within};
+
+    fn full(path: &str) -> Result<(String, bool), Bad> {
+        Full::of(path.as_bytes()).map(|f| (String::from_utf8(f.bytes().to_vec()).unwrap(), f.folder))
+    }
+
+    #[test]
+    fn resolved_as_text() {
+        assert_eq!(full("/a/b"), Ok(("a/b".into(), false)));
+        assert_eq!(full("a//b/./c"), Ok(("a/b/c".into(), false)));
+        assert_eq!(full("/a/b/.."), Ok(("a".into(), true)));
+        assert_eq!(full("/a/b/../../c"), Ok(("c".into(), false)));
+        assert_eq!(full("/a/"), Ok(("a".into(), true)));
+        assert_eq!(full("/"), Ok(("".into(), true)));
+        assert_eq!(full("..."), Ok(("...".into(), false)));
+        assert_eq!(full(""), Err(Bad::Empty));
+        assert_eq!(full("/.."), Err(Bad::Above));
+        assert_eq!(full("a/../.."), Err(Bad::Above));
+    }
+
+    #[test]
+    fn long_names_and_paths() {
+        assert!(full(&"n".repeat(NAME_MOST)).is_ok());
+        assert_eq!(full(&"n".repeat(NAME_MOST + 1)), Err(Bad::Long));
+        assert!(full(&"a/".repeat(PATH_MOST / 2)).is_ok());
+        assert_eq!(full(&"a/".repeat(PATH_MOST / 2 + 1)), Err(Bad::Long));
+        // A relative path of the full length, which gains nothing.
+        assert!(full(&format!("{}b", "a/".repeat(PATH_MOST / 2 - 1))).is_ok());
+    }
+
+    #[test]
+    fn inside_and_above() {
+        assert_eq!(below(b"src/a", b"src"), Some(&b"a"[..]));
+        assert_eq!(below(b"src", b"src"), Some(&b""[..]));
+        assert_eq!(below(b"srcx", b"src"), None);
+        assert_eq!(below(b"sr", b"src"), None);
+        assert_eq!(below(b"any/x", b""), Some(&b"any/x"[..]));
+        assert_eq!(towards(b"", b"vol/x/y"), Some(&b"vol"[..]));
+        assert_eq!(towards(b"vol", b"vol/x/y"), Some(&b"x"[..]));
+        assert_eq!(towards(b"vol/x/y", b"vol/x/y"), None);
+        assert_eq!(towards(b"vo", b"vol/x"), None);
+        let roots = [&b"a"[..], b"a/b", b"c"];
+        let found = |path: &'static [u8]| within(path, roots.iter().copied());
+        assert_eq!(found(b"a/x"), Some((0, &b"x"[..])));
+        assert_eq!(found(b"a/b/x"), Some((1, &b"x"[..])));
+        assert_eq!(found(b"a/bx"), Some((0, &b"bx"[..])));
+        assert_eq!(found(b"d"), None);
+    }
+}
