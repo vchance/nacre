@@ -13185,14 +13185,18 @@ def check(text, cores, arm=False, machine=None, window=None):
             "echo: TPIDR_EL0 held no other program's value",
             "spinner: TPIDR_EL0 held no other program's value",
             "threads: TPIDR_EL0 held no other program's value",
-            "intruder: writing SCXTNUM_EL0",
         ]
         if text.count("client: TPIDR_EL0 held no other program's value") != 3:
             problems.append("not all 3 clients saw TPIDR_EL0 hold no other program's value")
     if "TPIDR_EL0 held another" in text:
         problems.append("a program read another program's TPIDR_EL0")
+    # Registers no switch saves, which `root` has `intruder` try one by one.
+    attempts = 9 if "(aarch64)" in text else 3
+    expected.append(f"root: intruders tried {attempts} register accesses")
     if "intruder: WRONG" in text:
-        problems.append("a program wrote SCXTNUM_EL0")
+        problems.append("a program reached a register it must not")
+    if "[kernel] intruder killed: Memory" not in text:
+        problems.append("the intruder was not ended for reading kernel memory")
     if "fuzzer: result words WRONG" in text:
         problems.append("a system call returned a word it does not give")
     if "SIMD registers CORRUPTED" in text:

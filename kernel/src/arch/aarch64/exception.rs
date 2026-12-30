@@ -43,18 +43,9 @@ impl fmt::Display for Frame {
 }
 
 pub fn init() {
-    // SAFETY: `vector_table` is a complete, 2 KiB aligned vector table. Turning
-    // on FP and SIMD (CPACR_EL1.FPEN) is for programs, whose registers
-    // `user.s` saves; the kernel is built soft float.
+    close_to_programs();
+    // SAFETY: `vector_table` is a complete, 2 KiB aligned vector table.
     unsafe {
-        asm!(
-            "mrs {t}, cpacr_el1",
-            "orr {t}, {t}, #(3 << 20)",
-            "msr cpacr_el1, {t}",
-            "isb",
-            t = out(reg) _,
-            options(nostack),
-        );
         asm!(
             "adrp {t}, vector_table",
             "add {t}, {t}, :lo12:vector_table",
@@ -63,6 +54,51 @@ pub fn init() {
             t = out(reg) _,
             options(nostack),
         );
+    }
+}
+
+/// What a program may do without the kernel, set on every core whatever the
+/// firmware or the reset left there (those values are UNKNOWN to the
+/// architecture). `paging::install` sets the rest, in SCTLR_EL1.
+fn close_to_programs() {
+    // SAFETY: control registers of this core's EL1 and EL0; none changes what
+    // the kernel, built soft float, does itself.
+    unsafe {
+        // Written whole: FP and SIMD on (FPEN), whose registers `user.s` saves,
+        // and SVE (ZEN), SME (SMEN) and everything else off.
+        asm!(
+            "msr cpacr_el1, {t}",
+            "isb",
+            t = in(reg) 3u64 << 20,
+            options(nostack),
+        );
+        // No counter and no timer at EL0 (EL0PCTEN, EL0VCTEN, EL0VTEN,
+        // EL0PTEN): programs ask the kernel for the time, and the virtual
+        // timer is the kernel's own. The event stream bits stay.
+        asm!(
+            "mrs {t}, cntkctl_el1",
+            "bic {t}, {t}, #(3 << 0)",
+            "bic {t}, {t}, #(3 << 8)",
+            "msr cntkctl_el1, {t}",
+            t = out(reg) _,
+            options(nostack),
+        );
+        // The debug communications channel traps at EL0 (TDCC).
+        asm!(
+            "mrs {t}, mdscr_el1",
+            "orr {t}, {t}, #(1 << 12)",
+            "msr mdscr_el1, {t}",
+            t = out(reg) _,
+            options(nostack),
+        );
+        // The performance monitors, where the CPU has PMUv3 (PMUVer 0: none;
+        // 0xf: its own kind, without this register).
+        let debug: u64;
+        asm!("mrs {}, id_aa64dfr0_el1", out(reg) debug, options(nomem, nostack));
+        if !matches!((debug >> 8) & 0xf, 0 | 0xf) {
+            asm!("msr pmuserenr_el0, xzr", options(nostack));
+        }
+        asm!("isb", options(nostack));
     }
 }
 
