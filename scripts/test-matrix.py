@@ -6775,7 +6775,7 @@ def posix_run_case(elf):
         (["too little memory", "> "], "run /bin/check panic\r"),
         (["asked to panic", "5 check ended without an exit code", "> "], "run /bin/check code-then-fault 9\r"),
         # One that faulted is spoken of by the fault: no code of its is said.
-        (["check crashed: write of", "> "], "run /bin/check wait\r"),
+        (["check crashed: write of", "> "], "run --mem 8M /bin/check wait\r"),
         # Ctrl-] takes the console back; a second program runs beside it.
         (["startcheck: waiting"], "\x1d"),
         (["console taken back: 7 is still running", "> "], "run /bin/check exit 3\r"),
@@ -10114,7 +10114,7 @@ def programs_from_files(b, program_bytes):
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
     said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
     number = greedy()
-    b.answered("write during kept", "wrote 4 bytes to during")
+    b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
     b.answered("files", "during", "check")
     b.answered("copy STARTCHK check2", f"copied {program_bytes} bytes")
