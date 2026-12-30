@@ -4,6 +4,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use nacre_gpt::Partition;
+
 use crate::boot::{self, Layout};
 use crate::device::{Device, MAX_TRANSFER};
 use crate::Error;
@@ -182,6 +184,17 @@ fn mbr(first: &[u8], all: u64) -> Result<Vec<Place>, Error> {
 
 /// The partitions of a GPT, as `nacre-gpt` accepts one.
 fn gpt<D: Device>(device: &mut D, entries: usize) -> Result<Vec<Place>, Error> {
+    let mut places = Vec::new();
+    for part in table(device, entries)? {
+        let blocks = part.blocks().ok_or(Error::Table)?;
+        let read_only = part.attributes & GPT_READ_ONLY != 0;
+        places.push(Place { start: part.start, blocks, read_only, kind: Kind::Gpt(part.type_guid) });
+    }
+    Ok(places)
+}
+
+/// The GPT of `device`: its used partitions, with their own GUIDs and names.
+pub(crate) fn table<D: Device>(device: &mut D, entries: usize) -> Result<Vec<Partition>, Error> {
     let block = device.block_bytes();
     if block != 512 && block != 4096 {
         return Err(Error::Table);
@@ -198,12 +211,5 @@ fn gpt<D: Device>(device: &mut D, entries: usize) -> Result<Vec<Place>, Error> {
         }
         Ok(())
     });
-    let parts = parts.map_err(|_| if failed { Error::Device } else { Error::Table })?;
-    let mut places = Vec::new();
-    for part in parts {
-        let blocks = part.blocks().ok_or(Error::Table)?;
-        let read_only = part.attributes & GPT_READ_ONLY != 0;
-        places.push(Place { start: part.start, blocks, read_only, kind: Kind::Gpt(part.type_guid) });
-    }
-    Ok(places)
+    parts.map_err(|_| if failed { Error::Device } else { Error::Table })
 }

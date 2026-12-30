@@ -173,6 +173,67 @@ pub fn mkfs(shape: Shape) -> Vec<u8> {
     v
 }
 
+/// A disk with an MBR; each part is `(type, first block, blocks, contents)`.
+pub fn mbr(blocks: usize, parts: &[(u8, usize, usize, &[u8])]) -> Vec<u8> {
+    let put32 = |v: &mut [u8], at: usize, value: u32| v[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    let mut disk = vec![0u8; blocks * 512];
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+    for (i, &(kind, start, length, contents)) in parts.iter().enumerate() {
+        let at = 446 + i * 16;
+        disk[at + 4] = kind;
+        put32(&mut disk, at + 8, start as u32);
+        put32(&mut disk, at + 12, length as u32);
+        if let Some(room) = disk.get_mut(start * 512..start * 512 + contents.len()) {
+            room.copy_from_slice(contents);
+        }
+    }
+    disk
+}
+
+/// A disk with a GPT of one partition at block 40.
+pub fn gpt(contents: &[u8], attributes: u64) -> Vec<u8> {
+    gpt_named(contents, attributes, "")
+}
+
+/// The same, with a name. Its type GUID is all 7s, its own all 8s.
+pub fn gpt_named(contents: &[u8], attributes: u64, name: &str) -> Vec<u8> {
+    let put32 = |v: &mut [u8], at: usize, value: u32| v[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    let put64 = |v: &mut [u8], at: usize, value: u64| v[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    let count = contents.len() / 512;
+    let blocks = 40 + count + 40;
+    let mut disk = mbr(blocks, &[(0xEE, 1, blocks - 1, &[])]);
+    disk[40 * 512..(40 + count) * 512].copy_from_slice(contents);
+    let mut table = vec![0u8; 128 * 128];
+    table[..16].fill(7);
+    table[16..32].fill(8);
+    put64(&mut table, 32, 40);
+    put64(&mut table, 40, 40 + count as u64 - 1);
+    put64(&mut table, 48, attributes);
+    for (i, unit) in name.encode_utf16().take(36).enumerate() {
+        table[56 + 2 * i..58 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+    }
+    for (mine, other, entries) in [(1, blocks - 1, 2), (blocks - 1, 1, blocks - 33)] {
+        let mut header = vec![0u8; 512];
+        header[..8].copy_from_slice(b"EFI PART");
+        put32(&mut header, 8, 0x0001_0000);
+        put32(&mut header, 12, 92);
+        put64(&mut header, 24, mine as u64);
+        put64(&mut header, 32, other as u64);
+        put64(&mut header, 40, 34);
+        put64(&mut header, 48, blocks as u64 - 34);
+        put64(&mut header, 72, entries as u64);
+        put32(&mut header, 80, 128);
+        put32(&mut header, 84, 128);
+        put32(&mut header, 88, nacre_gpt::crc32(&table));
+        let crc = nacre_gpt::crc32(&header[..92]);
+        put32(&mut header, 16, crc);
+        disk[mine * 512..(mine + 1) * 512].copy_from_slice(&header);
+        disk[entries * 512..entries * 512 + table.len()].copy_from_slice(&table);
+    }
+    disk
+}
+
 /// Builds a volume's files and directories by hand.
 pub struct Build {
     pub shape: Shape,

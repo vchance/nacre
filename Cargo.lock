@@ -116,6 +116,7 @@ name = "console"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "nacre-sha256",
  "proptest",
 ]
 
@@ -470,6 +471,7 @@ version = "0.1.0"
 dependencies = [
  "nacre-blk",
  "nacre-fat",
+ "nacre-gpt",
 ]
 
 [[package]]

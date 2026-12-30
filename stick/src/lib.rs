@@ -10,11 +10,12 @@
 //! # The messages
 //!
 //! One `CALL` each, on an endpoint that one program, the shell, holds. The
-//! answer's label is a [`Status`]; on any but [`Status::Ok`] its words are 0.
+//! answer's label is a [`Status`]; on any but [`Status::Ok`] its words are 0,
+//! but for the fourth of `OPEN`'s, the USB port of the stick (0: not known).
 //!
 //! | Label | Words | The buffer before | Answer's words | The buffer after |
 //! |---|---|---|---|---|
-//! | [`op::OPEN`] | [`VERSION`]; with the buffer's capability | | session, [`flag`] | |
+//! | [`op::OPEN`] | [`VERSION`]; with the buffer's capability | | session, [`flag`], bytes of the facts, port | the [`Facts`] |
 //! | [`op::LIST`] | session, length of the path, the entry to start at | the path | entries, their bytes, where to go on or [`NO_NEXT`] | the entries |
 //! | [`op::FILE`] | session, length of the path | the path | size | |
 //! | [`op::READ`] | session, offset, bytes wanted | | bytes | the bytes |
@@ -54,7 +55,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The version `OPEN` names.
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 /// Bytes of the caller's buffer: what one `READ` gives at most.
 pub const BUFFER: usize = 64 << 10;
 /// The same in pages of 4 KiB.
@@ -182,6 +183,85 @@ statuses! {
     TooLarge = 19, "the file is larger than 64 MiB";
     /// `READ` before a `FILE` that was answered [`Status::Ok`].
     NoFile = 20, "no file of the stick is open";
+}
+
+/// The most bytes of the label a volume has of its own.
+pub const LABEL_MAX: usize = 11;
+/// The most bytes of a GPT partition's name: 36 characters of UTF-16.
+pub const PARTITION_MAX: usize = 108;
+/// The bytes of the facts before the two names.
+const FACTS: usize = 36;
+/// The most bytes of the facts.
+pub const FACTS_MAX: usize = FACTS + LABEL_MAX + PARTITION_MAX;
+
+/// What tells one volume from another, as `usbread` found it on the stick
+/// (`docs/design-volumes.md` 4). It passes on what is there; the shell names.
+///
+/// On the wire: the serial (4 bytes, little end first), the bytes of a sector
+/// (4), the sectors (8), a byte that is 1 if the partition has a GUID, the
+/// length of the label, the length of the partition's name, a 0, the GUID (16,
+/// zeros if there is none), the label and the name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// The volume's serial number.
+    pub serial: u32,
+    /// Bytes in one of its sectors.
+    pub sector: u32,
+    /// Its sectors.
+    pub sectors: u64,
+    /// The GPT partition's own GUID, on a disk that has one.
+    pub guid: Option<[u8; 16]>,
+    /// The label the volume has of its own, any bytes; empty for none.
+    pub label: Vec<u8>,
+    /// The GPT partition's name, any characters; empty for none.
+    pub partition: String,
+}
+
+impl Facts {
+    /// The bytes of the facts, or `None` if a name is too long.
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        if self.label.len() > LABEL_MAX || self.partition.len() > PARTITION_MAX {
+            return None;
+        }
+        let mut out = Vec::with_capacity(FACTS + self.label.len() + self.partition.len());
+        out.extend_from_slice(&self.serial.to_le_bytes());
+        out.extend_from_slice(&self.sector.to_le_bytes());
+        out.extend_from_slice(&self.sectors.to_le_bytes());
+        out.push(u8::from(self.guid.is_some()));
+        out.push(self.label.len() as u8);
+        out.push(self.partition.len() as u8);
+        out.push(0);
+        out.extend_from_slice(&self.guid.unwrap_or_default());
+        out.extend_from_slice(&self.label);
+        out.extend_from_slice(self.partition.as_bytes());
+        Some(out)
+    }
+
+    /// The facts that are exactly `bytes`, or `None`.
+    pub fn decode(bytes: &[u8]) -> Option<Facts> {
+        let (head, rest) = bytes.split_first_chunk::<FACTS>()?;
+        let serial = u32::from_le_bytes(head[0..4].try_into().ok()?);
+        let sector = u32::from_le_bytes(head[4..8].try_into().ok()?);
+        let sectors = u64::from_le_bytes(head[8..16].try_into().ok()?);
+        let [has_guid, label, partition, zero] = [head[16], head[17], head[18], head[19]];
+        let guid: [u8; 16] = head[20..36].try_into().ok()?;
+        if !matches!(sector, 512 | 1024 | 2048 | 4096) || has_guid > 1 || zero != 0 || (has_guid == 0 && guid != [0; 16]) {
+            return None;
+        }
+        let (label, partition) = (usize::from(label), usize::from(partition));
+        if label > LABEL_MAX || partition > PARTITION_MAX || rest.len() != label + partition {
+            return None;
+        }
+        let (label, partition) = rest.split_at(label);
+        Some(Facts {
+            serial,
+            sector,
+            sectors,
+            guid: (has_guid == 1).then_some(guid),
+            label: label.to_vec(),
+            partition: core::str::from_utf8(partition).ok()?.into(),
+        })
+    }
 }
 
 /// The names of `path`, or `None` if it is not a path of this interface.

@@ -12,7 +12,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use nacre_stick::client::give_back;
 pub use nacre_stick::client::{Client, Error, Failed, Link};
-pub use nacre_stick::{op, typed, Entry, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES};
+pub use nacre_stick::{op, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES};
 
 use crate::{allocate, call, clock, delete, map, revoke, Message};
 
@@ -52,10 +52,16 @@ pub type Session = Client<Shared>;
 
 /// Opens the stick through `endpoint`.
 pub fn open(endpoint: u64) -> Result<Session, Error> {
-    let memory = allocate(PAGES).map_err(|_| Error::Call(Failed::Other))?;
+    look(endpoint).map_err(|(error, _)| error)
+}
+
+/// The same, and with a refusal the USB port it was said of (0: none).
+pub fn look(endpoint: u64) -> Result<Session, (Error, u32)> {
+    let failed = |_| (Error::Call(Failed::Other), 0);
+    let memory = allocate(PAGES).map_err(failed)?;
     let shared = Shared { endpoint, memory };
-    map(memory, AT.at(PAGES * 4096)).map_err(|_| Error::Call(Failed::Other))?;
-    Client::open(shared)
+    map(memory, AT.at(PAGES * 4096)).map_err(failed)?;
+    Client::look(shared)
 }
 
 impl Link for Shared {
