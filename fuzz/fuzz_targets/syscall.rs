@@ -142,6 +142,10 @@ impl Driver {
         // a full one is common. Set before the first record is made.
         d.scheduler.global().records.per_page = 3;
         let endpoint = d.kept(Object::endpoint());
+        // And one that lends: a caller with a context (one a program made,
+        // set and bound) has its server run on it.
+        let donating = d.kept(Object::endpoint());
+        d.scheduler.make_donating(donating);
         let notification = d.kept(Object::notification());
         d.kernel_frames += Object::<Fake>::memory_cost(2);
         let memory = d.kept(Object::memory(2, None).expect("memory"));
@@ -160,7 +164,7 @@ impl Driver {
             let budget = d.kept(Object::budget(BUDGET));
             d.budgets.push(budget);
             let reply = d.kept(Object::reply());
-            let caps: [(ObjectId, Rights, u64); 7] = [
+            let caps: [(ObjectId, Rights, u64); 8] = [
                 (endpoint, ends, 0),
                 (reply, 0, 0),
                 (notification, all, 0),
@@ -168,6 +172,7 @@ impl Driver {
                 (control, rights::CONTROL, 0),
                 (entropy, all, 0),
                 (clock, all, 0),
+                (donating, ends, 0),
             ];
             let thread = d
                 .scheduler
@@ -296,7 +301,8 @@ impl Driver {
     /// and it makes no call until `replenish`, an unbind or a new budget
     /// queues it.
     fn set_aside(&self, p: usize) -> bool {
-        self.scheduler.account_of(p).is_throttled()
+        // Of the account it runs on, which a loan makes another's.
+        self.scheduler.account_of(self.scheduler.account_run_on(p)).is_throttled()
     }
 
     /// Thread `p`, which makes the next call, has run for `ns`, as its core
@@ -557,6 +563,28 @@ impl Driver {
                     args[5..].fill(0);
                 }
             }
+            // Calls and receives on an endpoint it holds, the donating one
+            // among them, with no deadline as often as not.
+            call::CALL | call::SEND if seed & 1 == 0 => {
+                args[0] = self.held(p, Kind::Endpoint, seed >> 8).unwrap_or(args[0]);
+                args[2] = u64::MAX;
+                if seed & 6 != 0 {
+                    args[3] = u64::MAX;
+                }
+            }
+            call::RECEIVE if seed & 1 == 0 => {
+                let endpoint = self.held(p, Kind::Endpoint, seed >> 8).unwrap_or(args[0]);
+                let reply = self.held(p, Kind::Reply, seed >> 16).unwrap_or(args[1]);
+                args[0] = endpoint | reply << 16;
+                args[2] = u64::MAX;
+                args[3] = u64::MAX;
+            }
+            call::REPLY_INFO => args[0] = self.held(p, Kind::Reply, seed >> 8).unwrap_or(args[0]),
+            call::CREATE if seed & 7 == 3 => {
+                args[0] = BUDGET_SLOT;
+                args[1] = abi::kind::ENDPOINT;
+                args[3] = abi::endpoint::DONATING;
+            }
             // The device control is in slot 4; a few devices, so that claims
             // collide.
             call::DEVICE_MEMORY => {
@@ -685,6 +713,7 @@ impl Driver {
     /// What `Rig::check` of the unit tests checks.
     fn check(&self) {
         self.scheduler.check_waits();
+        self.scheduler.check_loans();
         self.check_notices();
         // Charged for an `ALLOCATE` in progress, not yet taken.
         let ahead = self.scheduler.charged_ahead();
@@ -827,7 +856,9 @@ fuzz_target!(|data: &[u8]| {
             221..=228 => 43 + (number as u64 - 221) % 2,
             // `RECOVER` (56), likewise.
             229..=232 => call::RECOVER,
-            233..=249 => 1000 + number as u64,
+            // `REPLY_INFO` (67), likewise.
+            233..=236 => call::REPLY_INFO,
+            237..=249 => 1000 + number as u64,
             // `DOMAIN_NOTIFY` (65), likewise.
             250..=253 => call::DOMAIN_NOTIFY,
             // `CONSOLE_WRITE` (66), likewise.

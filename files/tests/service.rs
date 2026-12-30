@@ -1763,12 +1763,12 @@ fn what_a_transaction_reads_counts_toward_what_it_may_hold() {
     let txn = begin(&mut rig, s);
     let (held, said) = misses(&mut rig, s, txn, 1000);
     assert_eq!(said, Some(status::FULL), "after {held}");
-    assert!((50..200).contains(&held), "{held}");
+    assert!((200..600).contains(&held), "{held}");
     gone(&mut rig, txn);
 
     // Reads of a hole, a chunk's key each 4 KiB.
     let txn = begin(&mut rig, s);
-    let status = (0..100).map(|n| rig.call(s, op::READ, [file, txn, n * BUFFER as u64, BUFFER as u64], &[]).0).find(|&status| status != status::OK);
+    let status = (0..1000).map(|n| rig.call(s, op::READ, [file, txn, n * BUFFER as u64, BUFFER as u64], &[]).0).find(|&status| status != status::OK);
     assert_eq!(status, Some(status::FULL));
     gone(&mut rig, txn);
 
@@ -1782,7 +1782,7 @@ fn what_a_transaction_reads_counts_toward_what_it_may_hold() {
     rig.ok(s, op::COMMIT, [txn, 0, 0, 0], &[]);
 
     // A listing notes each name's record.
-    let names: Vec<String> = (0..200).map(|n| format!("f{n:05}")).collect();
+    let names: Vec<String> = (0..600).map(|n| format!("f{n:05}")).collect();
     let dir = rig.create(s, ROOT_HANDLE, "many", kind::DIR);
     many(&mut rig, s, dir, &names);
     let txn = begin(&mut rig, s);
@@ -1793,11 +1793,11 @@ fn what_a_transaction_reads_counts_toward_what_it_may_hold() {
 
 #[test]
 fn no_session_takes_the_share_of_another() {
-    let (mut rig, a) = configured(Config { txn_share: 2 << 10, txn_shared: 6 << 10, ..NO_AGE });
+    let (mut rig, a) = configured(Config { txn_share: 16 << 10, txn_shared: 48 << 10, ..NO_AGE });
     let b = rig.open(Rights::ALL).unwrap();
     let alone = {
         let txn = begin(&mut rig, a);
-        let (held, said) = misses(&mut rig, a, txn, 1000);
+        let (held, said) = misses(&mut rig, a, txn, 10_000);
         assert_eq!(said, Some(status::FULL));
         held
     };
@@ -1805,10 +1805,10 @@ fn no_session_takes_the_share_of_another() {
     let theirs = begin(&mut rig, a);
     assert_eq!(misses(&mut rig, a, theirs, alone - 4), (alone - 4, None));
     let txn = begin(&mut rig, b);
-    let (held, said) = misses(&mut rig, b, txn, 1000);
+    let (held, said) = misses(&mut rig, b, txn, 10_000);
     assert_eq!(said, Some(status::FULL));
     // Its share and what is left of the rest, and no more.
-    assert!((2048 / 130..alone / 2).contains(&held), "{held} of {alone}");
+    assert!((16_384 / 100..alone / 2).contains(&held), "{held} of {alone}");
     assert_eq!(misses(&mut rig, a, theirs, 1), (1, None), "the other keeps what it had");
     // Given back, it is there for anybody.
     rig.ok(a, op::ABORT, [theirs, 0, 0, 0], &[]);
@@ -1951,31 +1951,102 @@ fn a_list_starts_after_no_more_than_a_name() {
 }
 
 #[test]
-fn a_transaction_counts_what_the_heap_holds_for_it() {
+fn a_transaction_counts_the_pages_it_holds() {
+    const PAGE: u64 = 4096;
     let mut fs = Fs::format(MemDevice::new(1024), FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() }).unwrap();
     let root = fs.root();
     let mut txn = fs.begin();
-    // A key is 9 bytes and the name, in a block of a power of two, with its
-    // place in a set that is half full.
-    for (name, held) in [(8, 32 + 88), (248, 512 + 88)] {
-        let before = txn.noted();
+    // What it reads: a page, until the keys fill it.
+    for name in [8, 248] {
         assert!(fs.lookup(Some(&mut txn), &root, &"n".repeat(name)).is_err());
-        assert_eq!(txn.noted() - before, held, "a name of {name} bytes");
+        assert_eq!(txn.noted(), PAGE, "after a name of {name} bytes");
     }
-    // A listed range: two keys, and a larger place in its set; and the
-    // folder's record, a key of its own.
-    let before = txn.noted();
+    // A listed range: a page of ranges.
     fs.list(Some(&mut txn), &root, None, 10).unwrap();
-    assert_eq!(txn.noted() - before, (16 + 88) + (16 + 16 + 196));
-    // A changed item: its key and value as they are held, and its place.
-    let empty = txn.held();
-    assert_eq!(empty, txn.noted());
+    assert_eq!(txn.noted(), 2 * PAGE);
+    // Each key once, whatever is asked again; asked in rising order, they
+    // fill their pages.
+    for _ in 0..2 {
+        for n in 0..1000 {
+            assert!(fs.lookup(Some(&mut txn), &root, &format!("{n:0100}")).is_err());
+        }
+        let keys = 1000 * (5 + 109);
+        assert!((keys..3 * keys).contains(&txn.noted()), "{}", txn.noted());
+    }
+    // What it changes: pages too, and a long value pages of its own.
+    assert_eq!(txn.held(), txn.noted());
     let file = fs.create_file(&mut txn, &root, "name").unwrap();
-    let before = txn.held() - txn.noted();
+    assert_eq!(txn.held() - txn.noted(), PAGE);
     fs.write(&mut txn, &file, 0, &[7; 3000]).unwrap();
-    let (items, bytes) = txn.size();
-    assert!(txn.held() - txn.noted() >= before + 4096, "a large value is whole pages");
-    assert!(txn.held() - txn.noted() >= bytes + items as u64 * 196);
+    assert_eq!(txn.held() - txn.noted(), 2 * PAGE);
+}
+
+/// A file of more chunks than one change may drop is cut and removed in
+/// changes of the service's own; in a client's transaction, which is one
+/// change, it is refused.
+#[test]
+fn a_file_of_very_many_chunks_is_truncated_and_removed() {
+    let mut rig = Rig::new(MemDevice::new(32 << 10));
+    let s = rig.open(Rights::ALL).unwrap();
+    let pieces = 640u64;
+    let fill = |rig: &mut Rig<MemDevice>, name: &str| {
+        let file = rig.create(s, ROOT_HANDLE, name, kind::FILE | 12 << 16);
+        for n in 0..pieces {
+            rig.ok(s, op::WRITE, [file, 0, n << 16, 1 << 16], &[(n % 200) as u8 + 1; 1 << 16]);
+        }
+        file
+    };
+    let cut = fill(&mut rig, "cut");
+    let gone = fill(&mut rig, "gone");
+    let (words, _) = rig.ok(s, op::BEGIN, [0; 4], &[]);
+    let txn = words[0];
+    assert_eq!(rig.call(s, op::TRUNCATE, [cut, txn, 0, 0], &[]).0, status::FULL);
+    assert_eq!(rig.call(s, op::REMOVE, [ROOT_HANDLE, txn, 4, 0], b"gone").0, status::FULL);
+    rig.ok(s, op::TRUNCATE | DURABLE, [cut, 0, 5000, 0], &[]);
+    let (words, _) = rig.ok(s, op::STAT, [cut, 0, 0, 0], &[]);
+    assert_eq!(words[0], 5000);
+    assert_eq!(rig.read(s, cut, 0, 10_000).unwrap(), [1; 5000]);
+    rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 4, 0], b"gone");
+    assert_eq!(rig.lookup(s, ROOT_HANDLE, "gone"), Err(status::NOT_FOUND));
+    assert_eq!(rig.call(s, op::STAT, [gone, 0, 0, 0], &[]).0, status::REMOVED);
+    rig.sound();
+}
+
+// ---- a transaction overtaken by another commit ----
+
+#[test]
+fn a_file_changed_under_a_transaction_answers_conflict_and_not_corrupt() {
+    for version in [1, 2] {
+        let mut rig = rig();
+        let options = FormatOptions { version, pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+        rig.service = Service::new(Fs::format(MemDevice::new(1024), options).unwrap(), Config::F3);
+        let a = rig.open(Rights::ALL).unwrap();
+        let b = rig.open(Rights::ALL).unwrap();
+        let mine = rig.create(a, ROOT_HANDLE, "f", kind::FILE);
+        rig.write(a, mine, 0, b"small");
+        let theirs = rig.lookup(b, ROOT_HANDLE, "f").unwrap();
+        // Two transactions that hold the record, and another commit that
+        // makes the file too long to be inline.
+        let writing = begin(&mut rig, a);
+        rig.ok(a, op::SET_NEVER_PURGE, [mine, writing, 1, 0], &[]);
+        let reading = begin(&mut rig, a);
+        rig.ok(a, op::SET_NEVER_PURGE, [mine, reading, 1, 0], &[]);
+        rig.write(b, theirs, 0, &[7; 9000]);
+
+        // A read says so and leaves the transaction open.
+        assert_eq!(rig.call(a, op::READ, [mine, reading, 0, 100], &[]).0, status::CONFLICT, "format {version}");
+        assert_eq!(rig.call(a, op::COMMIT, [reading, 0, 0, 0], &[]).0, status::CONFLICT, "format {version}");
+        // A change that could not be made ends it, as every refusal of a
+        // change does.
+        assert_eq!(rig.call(a, op::WRITE, [mine, writing, 1, 1], b"y").0, status::CONFLICT, "format {version}");
+        assert_eq!(rig.call(a, op::COMMIT, [writing, 0, 0, 0], &[]).0, status::ABORTED, "format {version}");
+        // Asked again, it is done.
+        let again = begin(&mut rig, a);
+        rig.ok(a, op::WRITE, [mine, again, 1, 1], b"y");
+        rig.ok(a, op::COMMIT, [again, 0, 0, 0], &[]);
+        assert_eq!(rig.read(a, mine, 0, 3).unwrap(), [7, b'y', 7]);
+        rig.sound();
+    }
 }
 
 /// Review of the derived grant, M1: a program that may only list asks for 400

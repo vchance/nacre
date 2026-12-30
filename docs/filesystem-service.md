@@ -343,6 +343,16 @@ Rules, each of which the engine's tests hold it to:
   commit changed what the transaction read or wrote (two transactions that
   write one file conflict, whatever bytes: format note 12.8). A number that
   names no open transaction answers `ABORTED`.
+- A request inside a transaction can answer `CONFLICT` too: the transaction
+  sees what it changed over the pool as it now is, and another commit can
+  leave the two not fitting together (a record that says a file is small
+  enough to lie in the tree, over a file that no longer is). That is the race
+  its `COMMIT` would report, not damage. A read leaves the transaction open; a
+  change ends it, so a `COMMIT` after it answers `ABORTED`. Either way the
+  client does the whole transaction again. `CORRUPT` in a transaction means
+  damage: it is what is said when nothing that the transaction changed was
+  changed by another. A transaction that only reads is never told `CONFLICT`
+  in its place.
 - A transaction is aborted by the service when its session ends, when it is
   30 seconds old, when the pool is opened again after a failure, when it
   grows past its limit (`FULL`), and when an operation inside it fails in a
@@ -433,44 +443,44 @@ The client library adds what the kernel says of the call itself
 | Checkpoints | one in 20 ms | the request waits, with the others that arrive in the gap |
 
 What a transaction read is kept until it ends, for the check at its commit:
-each key once, and each listed range once. It is counted as the heap holds
-it: the key's block, a power of two, and 88 bytes for its place (196 for a
-range's two keys). Reads and refused requests add to it as changes do, so it
-is checked after every request in a transaction; a request that finds damage
-says so, and if the transaction is then past a limit it is aborted all the
-same. For the two limits on what sessions hold, a changed item is counted the
-same way, its key's block, its value's and 196 bytes, each block as large as
-the room the key or value has, not only what is in it. A list starts after a
-name of 255 bytes at most (`BAD_NAME`).
+each key once, and each listed range once. It is counted as the heap holds it:
+in the whole pages of 4 KiB it lies in (`fs/src/paged.rs`). Reads and refused
+requests add to it as changes do, so it is checked after every request in a
+transaction; a request that finds damage says so, and if the transaction is
+then past a limit it is aborted all the same. For the two limits on what
+sessions hold, its changed items count the same way, in pages, a value over
+1 KiB in pages of its own. The pages need not be full: of keys that are only
+added they are at least a third full on average, whatever the order, and full
+where the keys rise; an item replaced by a shorter one leaves its room. A transaction that has read, listed and changed
+something holds three pages at least. A list starts after a name of 255 bytes
+at most (`BAD_NAME`).
 
 What is promised: each open session has 640 KiB for its transactions whatever
 the others do, and all transactions of all sessions are counted at 8.5 MiB at
-most, one request more. The other 3.5 MiB is first come, first served: one session with
+most, in pages, one request more. The other 3.5 MiB is first come, first served: one session with
 two large transactions can hold nearly all of it for their 30 s, and do it
 again. A session itself is not promised: one program can open all eight. These
 are limits on transactions, not on the service's heap as a whole, and an
 allocation that fails ends the service.
 
-**An open hole: transactions that end can take the heap past the budget, and
-that ends the service.** The heap's blocks under 2 KiB are powers of two, and
-a freed one serves only its own size (`rt/src/blocks.rs`). A session that fills
-transactions with one kind of thing, ends them and fills others with another
-leaves every size's blocks behind, which no limit above counts. Measured in
-host memory with the heap's own books (`files/tests/heap_attack.rs`), each
-session with two full transactions of each kind in turn:
+Nothing a transaction keeps is in a block of the heap under 2 KiB, for such a
+block, once freed, serves only its own size (`rt/src/blocks.rs`): a session
+that filled transactions with one kind of thing, ended them and filled others
+with another left every size's blocks behind, which no limit counted. Pages
+serve whoever asks next. Measured in host memory with the heap's own books
+(`files/tests/heap_attack.rs`), each session with two full transactions of each
+kind in turn; "in blocks" is as it was when each key and value had its own:
 
-| Sessions | Kinds in turn | Heap taken |
-|---|---|---|
-| 7, may only list | lists after names of 5, 20, 50, 110 and 240 bytes | 17.2 MiB |
-| 7, may only list | the same, and 255 bytes | 22.8 MiB |
-| 7, may write | those six, and new files of 500, 1 000, 2 000 and 60 000 bytes | 36.2 MiB |
-| 1, may write | the same | 18.8 MiB |
+| Sessions | Kinds in turn | In blocks | In pages |
+|---|---|---|---|
+| 7, may only list | lists after names of 5, 20, 50, 110 and 240 bytes | 17.2 MiB | 8.1 MiB |
+| 7, may only list | the same, and 255 bytes | 22.8 MiB | 8.1 MiB |
+| 7, may write | those six, and new files of 500, 1 000, 2 000 and 60 000 bytes | 36.2 MiB | 8.5 MiB |
+| 1, may write | the same | 18.8 MiB | 4.4 MiB |
 
-The budget is 24 MiB, the node cache, the mappings and the own transaction
-included, so none of these is safe to promise: the allocation that does not
-fit ends the service. Letting a run of blocks that is wholly free serve
-another size, or giving transactions memory that is given back whole when they
-end, would close it; neither is built.
+These are the whole heap of the service in that run, not the transactions
+alone. The other things the service holds in small blocks keep that property of
+the heap; their bounds are their own.
 
 The byte and item counts are `Txn::size` in the core (F-19, the part F3
 needs: a transaction's memory is bounded; removal of a large file is one
@@ -486,8 +496,48 @@ service's sleep); the pool's memory; eight buffers; eight tokens: 22. Two
 more while an `OPEN` is answered, one for the window a token arrives in.
 That left about six of 31, and the heap would take more than that if it grew
 an object at a time, so the service maps its heap as one object of 12 MiB
-at start (`user::heap::reserve`, new with this stage). Its budget is 6144
+at start (`user::heap::reserve`, new with this stage). Its budget is 8192
 pages: the pool, the buffers, the heap and their tables.
+
+### Who holds how much
+
+An allocation that fails ends the service with every session, so each thing a
+client can make it hold has a bound. In MiB:
+
+| Held | At most | Bound by; past it |
+|---|---|---|
+| Open transactions, all sessions | 8.5 | `proto::TXN_SHARE`, `TXN_SHARED`; `FULL` |
+| Mappings, 512 KiB a session | 4.0 | `demand::LIMIT`; `FULL` |
+| Content committed and not written | 2.0 | `nacre_fs::DIRTY_LIMIT`; it is written |
+| Tree nodes changed and not written, the pool's too | 2.0 | `nacre_fs::CHANGED_LIMIT`; a checkpoint |
+| Clean tree nodes cached | 2.0 | `CACHE_BYTES`; the older half goes |
+| The conflict log | 4.0 | `LOG_BYTES`, `OWNER_BYTES` a grant; `FULL` while another's transaction is kept, else the oldest go |
+| Files read ahead, writes queued | 1.3 | `STREAMS`, the device's batch |
+| Image, stack, session and drive buffers, page tables | 2.5 | 2.3 measured in a boot |
+| **Sum** | **26.3** | of 32 |
+
+`files/tests/memory.rs` fails if the sum and 2 MiB do not fit the budget, and
+then fills these on the programs' heap (`heap/`). Filled, it had 20 MiB live
+and had used 26 MiB of heap: the heap does not merge small blocks, and a list
+that grows leaves its old place behind.
+
+Not bounded by any of this: the pool's map of its free space (more the more
+pieces it is in), the list of kept commits (8 bytes and its place each), and
+each grant's count of what it stored. A format 2 pool, which no program makes,
+has every chunk offset of a file collected to cut it. **To solve before any drive
+gets format 2:** giving up history there walks more than the 2 MiB of cached
+nodes hold, and reads them again each time: a history of a file of 10,000
+chunks takes over 13 times as long as with a large cache, and one as long as
+with a small one needs about 12 MiB (format 1: no difference). **Open:** giving up
+history for space, where a commit given up holds very many small chunks,
+takes an entry in the free map's lists for each block, and more than 10 MiB at
+150,000 of them: a file of 600 MiB in 4 KiB chunks, removed, on a pool that
+then fills.
+
+A change of the service's own that drops more than 2048 chunks of one file (a
+truncation, a removal) is made in pieces, each a commit: a loss in the middle
+leaves the file shorter, or a removed one still named. In a client's
+transaction, which is one commit, one that drops more than 4096 is refused.
 
 The service runs in the best-effort class with no CPU budget (F-8): a
 budget and period would stop it in the middle of a checkpoint with every
