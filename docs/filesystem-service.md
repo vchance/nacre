@@ -439,8 +439,39 @@ service's sleep); the pool's memory; eight buffers; eight tokens: 22. Two
 more while an `OPEN` is answered, one for the window a token arrives in.
 That left about six of 31, and the heap would take more than that if it grew
 an object at a time, so the service maps its heap as one object of 12 MiB
-at start (`user::heap::reserve`, new with this stage). Its budget is 6144
+at start (`user::heap::reserve`, new with this stage). Its budget is 8192
 pages: the pool, the buffers, the heap and their tables.
+
+### Who holds how much
+
+An allocation that fails ends the service with every session, so each thing a
+client can make it hold has a bound. In MiB:
+
+| Held | At most | Bound by; past it |
+|---|---|---|
+| Open transactions, all sessions | 8.5 | `proto::TXN_SHARE`, `TXN_SHARED`; `FULL` |
+| Mappings, 512 KiB a session | 4.0 | `demand::LIMIT`; `FULL` |
+| Content committed and not written | 2.0 | `nacre_fs::DIRTY_LIMIT`; it is written |
+| Tree nodes changed and not written | 2.0 | `nacre_fs::CHANGED_LIMIT`; a checkpoint |
+| Clean tree nodes cached | 2.0 | `CACHE_BYTES`; the cache is emptied |
+| The conflict log | 1.5 | `LOG_BYTES`; the oldest go, and who began before them conflicts |
+| Files read ahead, writes queued | 1.3 | `STREAMS`, the device's batch |
+| Image, stack, session and drive buffers, page tables | 2.5 | |
+| **Sum** | **23.8** | of 32 |
+
+`files/tests/memory.rs` fails if the sum and 2 MiB do not fit the budget, and
+then fills these on the programs' heap (`heap/`). Filled, it had 17 MiB live
+and had used 23 MiB of heap: the heap does not merge small blocks, and a list
+that grows leaves its old place behind.
+
+Not bounded by any of this: the pool's map of its free space (more the more
+pieces it is in), the list of kept commits (8 bytes and its place each), and
+each grant's count of what it stored.
+
+A change of the service's own that drops more than 2048 chunks of one file (a
+truncation, a removal) is made in pieces, each a commit: a loss in the middle
+leaves the file shorter, or a removed one still named. In a client's
+transaction, which is one commit, one that drops more than 4096 is refused.
 
 The service runs in the best-effort class with no CPU budget (F-8): a
 budget and period would stop it in the middle of a checkpoint with every

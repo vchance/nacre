@@ -165,6 +165,9 @@ struct Open {
 }
 
 mod demand;
+
+/// Bytes of chunks and dirty bits a session's mappings hold at most.
+pub const MAPPED_BYTES: usize = demand::LIMIT;
 pub mod group;
 mod ledger;
 

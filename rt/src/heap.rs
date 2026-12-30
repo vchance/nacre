@@ -18,9 +18,7 @@ use crate::{allocate, delete, map};
 /// Where the heap of a program that is not placed starts: 256 GiB into
 /// program memory, clear of its image at the bottom, its stack below 1 GiB and
 /// its mapping windows from 384 GiB up (`mapping.rs`).
-// A host test builds this file too (`files/tests/memory.rs`), where that
-// address is not one a program may map.
-const BASE: usize = if cfg!(target_os = "none") { 0x4040_0000_0000 } else { 0x0600_0000_0000 };
+const BASE: usize = 0x4040_0000_0000;
 /// The addresses kept for it, not a limit on memory: 128 GiB.
 const ROOM: usize = loader::place::HEAP_MOST as usize;
 /// Where the heap starts: `BASE`, or where this program's parent said

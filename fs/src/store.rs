@@ -220,6 +220,8 @@ impl Written {
 /// does not bound it: a node of short names holds several times its size on the
 /// device.
 pub const CACHE_BYTES: usize = 2 << 20;
+/// What the chunks read ahead take at most.
+pub const STREAM_BYTES_MOST: usize = STREAMS * STREAM_BYTES;
 
 pub(crate) struct Store<D> {
     pub dev: D,

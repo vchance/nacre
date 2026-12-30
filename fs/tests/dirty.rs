@@ -79,3 +79,19 @@ fn a_pool_filled_without_checkpoints_is_full_and_sound() {
     }
     sound(&mut fs).unwrap();
 }
+
+/// The tree nodes that changes leave in memory are bounded too, by
+/// checkpoints.
+#[test]
+fn many_names_that_are_not_durable_checkpoint() {
+    let mut fs = fresh(32 << 10);
+    let root = fs.root();
+    let before = fs.written().checkpoints;
+    for n in 0..6000 {
+        with(&mut fs, Durability::Atomic, |fs, t| fs.create_file(t, &root, &format!("{n:0>240}"))).unwrap();
+        // One look in 64 keys: a few commits go unmeasured.
+        assert!(fs.changed_held() <= CHANGED_LIMIT + (1 << 20), "{} after {n}", fs.changed_held());
+    }
+    assert!(fs.written().checkpoints > before);
+    sound(&mut fs).unwrap();
+}

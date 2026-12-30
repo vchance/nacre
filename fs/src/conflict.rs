@@ -288,7 +288,8 @@ mod tests {
             log.add(tick, tick % 200, alloc::vec![key]);
             assert!(log.bytes <= LOG_BYTES, "{}", log.bytes);
             assert!(log.conflicts(1000, &t));
-            assert!(log.owners.len() <= OWNERS_KEPT + 1);
+            // Those with keys, and a few with none.
+            assert!(log.owners.len() <= log.keys.len() + OWNERS_KEPT);
         }
     }
 
