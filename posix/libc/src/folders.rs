@@ -120,6 +120,19 @@ impl Folders {
         self.roots.iter().map(|r| r.path.as_slice()).chain(self.files.iter().map(Vec::as_slice))
     }
 
+    /// Whether `name` in the folder at `path` is a file that was handed over.
+    /// One the service cannot be asked about counts as a folder.
+    fn is_file(&mut self, path: &[u8], name: &[u8]) -> bool {
+        let here = |handed: &[u8]| nacre_posix::path::below(handed, path) == Some(name);
+        if self.files.iter().any(|f| here(f)) {
+            return true;
+        }
+        let Some(handle) = self.roots.iter().find(|r| here(&r.path)).map(|r| r.handle) else {
+            return false;
+        };
+        self.ask(|session| session.stat(handle, 0)).is_ok_and(|stat| stat.kind == kind::FILE)
+    }
+
     /// What `path`, resolved, is: in what was handed over, above it, or
     /// nothing.
     pub fn find(&mut self, path: &[u8]) -> Result<Target, c_int> {
@@ -190,10 +203,11 @@ impl Listing {
             if folders.handed().take(i).any(|before| towards(path, before) == Some(next)) {
                 continue;
             }
-            // A file handed over is the last name of its path.
-            let folder = !(folders.files.iter().any(|f| f == root) && root.ends_with(next));
             let n = next.len().min(name.len());
             name[..n].copy_from_slice(&next[..n]);
+            // What was handed over itself, and no folder on the way to it, may
+            // be a file.
+            let folder = !folders.is_file(path, &name[..n]);
             return Ok(Some((n, folder)));
         }
         let Some((epoch, handle, _)) = self.real else {

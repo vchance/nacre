@@ -7079,7 +7079,10 @@ for _, path in ipairs { "/", "/in", "/in/a", "/in/a/", "/words", "/secret" } do
 end
 -- Handles go back: more opens than a session has of them.
 for _ = 1, 100 do assert(first("/in/sub/b") == "deeper") end
--- And the descriptors run out as C says.
+-- And the descriptors run out as C says. The C library's buffers come from the
+-- same heap as Lua's strings, which only Lua gives back.
+big = nil
+collectgarbage()
 local held = {}
 repeat local g, why = io.open("/in/a") held[#held + 1] = g until not g or #held > 40
 print("held: " .. #held .. " " .. select(2, io.open("/in/a")))
@@ -7098,7 +7101,7 @@ def posix_files_case(elf):
             "seek: 11 2 rst", "write: /in/a: Read-only file system", "make: /in/new: Read-only file system",
             "elsewhere: /new: No such file or directory", "remove: /in/a: Read-only file system",
             "big: 262144 true",
-            "list /: files.lua in/ words", "list /in: a big many/ sub/", "list /in/sub: b",
+            "list /: in/ words files.lua", "list /in: a big many/ sub/", "list /in/sub: b",
             "list /in/a: Not a directory", "list /secret: No such file or directory",
             f"many: {FILES_MANY} a-file-with-a-name-of-some-length-000 a-file-with-a-name-of-some-length-{FILES_MANY - 1:03}",
             "stat /: dir 0", "stat /in: dir 0", "stat /in/a: file 11", "stat /in/a/: nil Not a directory",
