@@ -278,35 +278,37 @@ fn a_change_takes_as_the_old_budget_only_what_ran_before_it() {
 /// the giver, who has it back when it goes. And in the other order.
 #[test]
 fn a_context_being_deleted_still_changes_payer() {
-    for first in [true, false] {
+    for between in [true, false] {
         let (mut rig, p, _) = one();
         let d = rig.domain(p);
         let (c, q) = child(&mut rig, p, 500_000);
-        let (other, _) = child(&mut rig, p, 0);
+        let (other, last) = child(&mut rig, p, 0);
+        // More than one hold removes, on both sides of the context's place.
+        for slot in (0..5).chain(40..45) {
+            rig.ok(p, call::DOMAIN_GIVE, [other, B, slot, rights::SPEND.into()]);
+        }
         let sc = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
         rig.ok(p, call::DOMAIN_GIVE, [c, sc, 9, rights::CONTROL.into()]);
-        rig.ok(p, call::DOMAIN_GIVE, [other, sc, 40, rights::CONTROL.into()]);
+        rig.ok(p, call::DOMAIN_GIVE, [other, sc, 30, rights::CONTROL.into()]);
         rig.ok(p, call::DELETE, [sc, 0, 0, 0]);
         assert_eq!(set(&mut rig, q, 9, 0, 2 * MS, 10 * MS), OK);
-        if first {
-            rig.scheduler.global().drop_step = (1, 128);
-            rig.ok(p, call::DOMAIN_END, [other, 0, 0, 0]);
-            rig.scheduler.global().drop_step = crate::scheduler::DROP_STEP;
-            rig.call(q, call::EXIT, [0, 0, 0, 0]);
+        // It ends itself, so that nobody waits for its holds: a capability a
+        // hold, the one to the context marked being deleted until its turn.
+        rig.scheduler.global().drop_step = (1, 128);
+        rig.call(last, call::EXIT, [0, 0, 0, 0]);
+        rig.scheduler.global().drop_step = crate::scheduler::DROP_STEP;
+        if !between {
+            while let Some(u) = rig.undertaker() {
+                rig.finish_work(u);
+            }
         }
-        while let Some(u) = rig.undertaker() {
-            rig.finish_work(u);
-        }
-        if !first {
-            rig.ok(p, call::DOMAIN_END, [other, 0, 0, 0]);
-            rig.call(q, call::EXIT, [0, 0, 0, 0]);
-        }
+        rig.call(q, call::EXIT, [0, 0, 0, 0]);
         while let Some(u) = rig.undertaker() {
             rig.finish_work(u);
         }
         let global = rig.scheduler.global();
         let domain = global.domains[d].as_ref().expect("p's");
-        assert_eq!((domain.share_bound, domain.share_given), (0, 0), "first: {first}");
+        assert_eq!((domain.share_bound, domain.share_given), (0, 0), "between: {between}");
     }
 }
 
