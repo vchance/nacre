@@ -1,0 +1,10 @@
+[package]
+name = "nacre-posix"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "What the C boundary decides, apart from it: the calendar, `strftime`, and which handed file a path names (docs/design-posix.md)."
+
+[lib]
+bench = false

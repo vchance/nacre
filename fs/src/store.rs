@@ -574,6 +574,12 @@ impl<D: BlockDevice> Store<D> {
         Ok(node)
     }
 
+    /// Drops the nodes in memory: what is read next is what the device holds.
+    /// For the walks that judge the device.
+    pub fn forget_nodes(&mut self) {
+        self.cache.clear();
+    }
+
     pub fn remember(&mut self, pointer: &Pointer, node: Arc<Node>) {
         if self.cache.len() >= CACHE_NODES {
             self.cache.clear();

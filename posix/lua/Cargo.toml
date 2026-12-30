@@ -1,0 +1,18 @@
+[package]
+name = "nacre-lua"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+build = "build.rs"
+description = "Lua as a program: its C, picolibc's, ours, and the boundary."
+
+[dependencies]
+nacre-libc = { path = "../libc" }
+user = { path = "../../user" }
+
+[[bin]]
+name = "lua"
+path = "src/main.rs"
+test = false
+bench = false

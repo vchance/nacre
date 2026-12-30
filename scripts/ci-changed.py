@@ -24,6 +24,8 @@ PARTS = {
     # The crates.io tree, and the TLS client that is built from it.
     "outside": r"^(third_party|tls|tls-host|tlswire)/|^deny\.toml$|^THIRD-PARTY-NOTICES$"
                r"|^scripts/(third-party|check-tls|make-vectors|mutate-tls)\.py$|^scripts/update-roots",
+    # The C programs: the outside C they are built from, and the build of it.
+    "posix": r"^posix(-logic)?/|^scripts/posix-(third-party|float|toolchain)\.py$",
     # The locks and shared memory: each file of core/ with a part for loom.
     "loom": r"^(ring|ringloom|klog)/|^core/Cargo\.toml$|^core/src/(cores|dma|entropy|frames|ipc|lib|loom_\w+|memory|metrics"
             r"|object|pager|queue|scheduler|serial|shootdown|slots|space|sync|timer|tree|wallclock|world)(\.rs|/)",
@@ -77,6 +79,7 @@ def self_test():
     every = set(PARTS) | {"daily"}
     assert on("docs/a.md", "README.md", "files/src/service.rs") == set()
     assert on("third_party/crates/x/src/lib.rs") == on("deny.toml") == on("tls/Cargo.lock") == {"outside"}
+    assert on("posix/third_party/lua/src/lvm.c") == on("scripts/posix-third-party.py") == {"posix"}
     assert on("ring/src/doorbell.rs") == on("core/src/scheduler/budget.rs") == {"loom"}
     assert on("core/src/elf.rs") == set()
     assert on("kernel/src/arch/x86_64/options.rs") == {"secureboot"}

@@ -587,7 +587,7 @@ fn a_folders_ending_slash_is_not_a_files() {
 
 #[test]
 fn run_of_a_file_takes_arguments_and_memory() {
-    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem }));
+    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem, reads: [None; 4] }));
     assert_eq!(parse(b"run /bin/x"), launch("/bin/x", "", None));
     assert_eq!(parse(b"run /bin/x a \"b c\"  d"), launch("/bin/x", "a \"b c\"  d", None));
     assert_eq!(parse(b"run --mem 8M /x"), launch("/x", "", Some(8 << 20)));
@@ -604,7 +604,16 @@ fn run_of_a_file_takes_arguments_and_memory() {
     // More than the shell has at all.
     assert_eq!(parse(b"run --mem 17M /x"), Err(ParseError::Size));
     assert_eq!(parse(b"run --mem 8M --mem 8M /x"), Err(ParseError::Option));
-    assert_eq!(parse(b"run --read /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --write /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --read /x"), Err(ParseError::Missing));
+    let read = |program, reads| Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads }));
+    assert_eq!(parse(b"run --read \"a b\" /x"), read("/x", [Some("a b"), None, None, None]));
+    assert_eq!(parse(b"run --read /1 --read 2 demo"), read("demo", [Some("/1"), Some("2"), None, None]));
+    assert_eq!(parse(b"run --read /words/ /x"), Err(ParseError::Read));
+    assert_eq!(parse(b"run --read .. /x"), Err(ParseError::Read));
+    assert_eq!(parse(format!("run --read {} /x", "/a".repeat(33)).as_bytes()), Err(ParseError::Read));
+    assert!(parse(format!("run --read {} /x", "/a".repeat(32)).as_bytes()).is_ok());
+    assert_eq!(parse(b"run --read 1 --read 2 --read 3 --read 4 --read 5 /x"), Err(ParseError::Option));
     assert_eq!(parse(b"run /x \"a b"), Err(ParseError::Quote));
     assert_eq!(console::shell::words("a \"b c\"  d").collect::<Vec<_>>(), ["a", "b c", "d"]);
 }
@@ -687,4 +696,17 @@ fn the_alias_commands_and_the_shells_own_folder() {
         assert!(parse(line.as_bytes()).is_ok(), "{line}");
     }
     assert!(console::shell::in_shells("", ".nacre") && !console::shell::in_shells("d", ".nacre"));
+}
+
+#[test]
+fn what_read_hands_over_may_name_a_volume() {
+    let read = |line: &'static str| match parse(line.as_bytes()) {
+        Ok(Command::Launch(launch)) => Ok(launch.reads[0]),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error),
+    };
+    assert_eq!(read("run --read v:a /p"), Ok(Some("v:a")));
+    for line in ["run --read v: /p", "run --read v:a/ /p", "run --read v:.. /p"] {
+        assert_eq!(read(line), Err(ParseError::Read), "{line}");
+    }
 }
