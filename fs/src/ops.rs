@@ -447,7 +447,7 @@ impl<D: BlockDevice> Fs<D> {
         if kind == Kind::Dir {
             let low = object_key(object, item::ENTRY, &[]);
             let high = object_key(object, item::ENTRY + 1, &[]);
-            if !self.items(&mut src, &low, &high)?.is_empty() {
+            if !self.entries_first(&mut src, &low, &high, 1)?.is_empty() {
                 return Err(Error::NotEmpty);
             }
         }
