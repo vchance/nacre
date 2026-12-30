@@ -43,6 +43,7 @@ jobs:
       ACTOR: ${{ github.triggering_actor }}
     outputs:
       outside: ${{ steps.needs.outputs.outside }}
+      posix: ${{ steps.needs.outputs.posix }}
       loom: ${{ steps.needs.outputs.loom }}
       secureboot: ${{ steps.needs.outputs.secureboot }}
       sticks: ${{ steps.needs.outputs.sticks }}
@@ -304,6 +305,44 @@ jobs:
           case "$meta" in
             *third_party*) echo "::error::a workspace package is under third_party/" >&2; exit 1 ;;
           esac
+
+  # docs/design-posix.md 9: the outside C is the releases' own, its notices are accepted
+  # ones, and it builds with the pinned compiler with nothing floating taken from Rust.
+  posix:
+    name: C programs and the C from outside
+    needs: placement
+    if: needs.placement.outputs.posix == 'true'
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: The outside C is the releases', with accepted notices only
+        run: |
+          python3 -I scripts/posix-third-party.py --self-test
+          python3 -I scripts/posix-third-party.py verify
+          python3 -I scripts/posix-third-party.py licences
+          python3 -I scripts/posix-third-party.py notices --check
+          python3 -I scripts/posix-float.py --self-test
+      # The packages, by their hashes (the script holds them), so that the archive is asked once.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/clang/*.deb
+          key: posix-clang-${{ hashFiles('scripts/posix-toolchain.py') }}
+      - name: The compiler posix/ is built with
+        run: python3 -I scripts/posix-toolchain.py "$RUNNER_TEMP/clang" >> "$GITHUB_ENV"
+      - name: The programs build for both machines, and take nothing floating from Rust
+        run: |
+          cd posix
+          export CARGO_ENCODED_RUSTFLAGS
+          CARGO_ENCODED_RUSTFLAGS=$(printf -- '-Crelocation-model=pic\037-Clink-arg=-pie\037-Clink-arg=--no-dynamic-linker\037-Clink-arg=--apply-dynamic-relocs')
+          for target in x86_64-unknown-none aarch64-unknown-none; do
+            cargo build --locked --release -p nacre-lua --target "$target"
+            objects=$(dirname "$(find "target/$target/release/build" -name c0.o | head -1)")
+            python3 -I ../scripts/posix-float.py "$objects"
+          done
 
   # docs/design-tls.md 9: the TLS client and its provider, tested on the host in a job of
   # their own (the second workspace, tls-host/, with a real TLS 1.3 server): every refusal,

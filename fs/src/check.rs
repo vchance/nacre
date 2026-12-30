@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice};
 use crate::format::{
-    ATTR_MAX, CommitRecord, FEATURE_FILE_FLAGS, INLINE_MAX, KEY_MAX, KEY_MAX_V2, KIND_CHUNK, Kind, NODE, ObjectRecord, Pointer, REUSE_DELAY,
+    ATTR_MAX, CommitRecord, FEATURE_FILE_FLAGS, INLINE_MAX, KEY_MAX, KEY_MAX_V2, KIND_CHUNK, Kind, Label, NODE, ObjectRecord, Pointer, REUSE_DELAY,
     RootRecord, SLOTS, TREE_POOL, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, VolumeRecord, chunk_offset, entry_decode, item, key_numbers,
     name_ok, object_key_parts, past_parts, table,
 };
@@ -34,6 +34,7 @@ pub struct CheckReport {
     /// What is not as it is written but breaks no rule: a root record that
     /// only one ring holds, as a power cut between the two writes, or damage
     /// to one copy, leaves it. The checkpoints that follow write over it.
+    /// Also a label that does not read as this pool's: nothing writes it again.
     pub notes: Vec<String>,
     /// Kept commits walked.
     pub commits: u64,
@@ -242,10 +243,20 @@ impl<D: BlockDevice> Fs<D> {
         if self.unsaved() || self.failed {
             return Err(Error::Busy);
         }
+        self.st.forget_nodes();
         let mut report = CheckReport::default();
         let total = self.st.geo.data_blocks();
         // Who owns each block of the data area: 0 nobody yet.
         let mut owner = alloc::vec![0u8; total as usize];
+
+        // The labels. The pool opens by either.
+        let mut block = alloc::vec![0u8; BLOCK];
+        for at in self.st.geo.labels() {
+            let read = self.st.dev.read(at, &mut block);
+            if read.is_err() || Label::decode(&block).ok() != Some(self.label) {
+                report.notes.push(format!("the label at block {at} is damaged"));
+            }
+        }
 
         // The root in use, and the rings.
         let mut slots = alloc::vec![0u8; SLOTS as usize * BLOCK];
@@ -1242,6 +1253,7 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     fn sweep(&mut self, read_chunks: bool, each: &mut dyn FnMut(LiveRun)) -> Result<ScrubReport, Error> {
+        self.st.forget_nodes();
         if self.version == VERSION_2 {
             return self.sweep_v2(read_chunks, each);
         }

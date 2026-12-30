@@ -129,7 +129,10 @@ and the owner approved it for the laptop (`docs/design-laptop-write.md`, which
 says what keeps the rest of the disk safe). **It has run on the
 laptop** (2026-12-29, revision 7ef1508: two starts; files written, copied, read
 again after a restart and removed, as the owner reports; the drive outside the
-partition was not compared afterwards). Its shell
+partition was not compared afterwards). On 2026-12-30, revision `c79aaf16`:
+`copy STARTCHK check`, `run /check exit 7`, `run /check reach`, `folder`,
+`rename` and `off` worked, as the owner reports. Lua, `run --read` and a program
+that takes what it can have not run there. Its shell
 says `files: on the NVMe drive; files on it can be written`, or `read-only` where
 the file service was not given the right to write. A line `nvme: WRITE GATE
 WITHDRAWN` can come at any start of the drive's driver, a restart among them:
