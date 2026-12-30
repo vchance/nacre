@@ -1301,7 +1301,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                     record[1] = kind_word(entry.kind) as u8;
                     record[3] = name.len() as u8;
                     if let Some(stat) = stat {
-                        record[2] = stat.flags.0 as u8;
+                        record[2] = stat.flags.0;
                         record[4..8].copy_from_slice(&stat.links.to_le_bytes());
                         record[8..16].copy_from_slice(&stat.size.to_le_bytes());
                         record[16..24].copy_from_slice(&stat.changed.to_le_bytes());
