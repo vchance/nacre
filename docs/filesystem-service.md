@@ -113,6 +113,8 @@ cannot release, and nothing else: no root of the volume, and no way up.
   until the program that made it ends (the service keeps the token of its
   session), or until the service ends. Its sessions go with it. At most 16 are
   kept.
+- **A never-purge file is not derived to be written** (`NEVER_PURGE`): what a
+  program wrote to it would be kept for good. A folder that holds one is.
 - **The top folder is not derived**: it holds every name, also the shell's own.
 - **What its sessions are refused** whatever the rights: history (no right to
   it), mapping, `DERIVE`, the never-purge mark (set, cleared or made with),

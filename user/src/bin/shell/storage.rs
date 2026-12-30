@@ -38,6 +38,7 @@ pub(super) fn said(error: Error) -> Failure {
         Error::Status(status::TOO_LARGE) => "too large",
         Error::Status(status::NO_SPACE) => "the disk is full",
         Error::Status(status::CONFLICT) => "another program changed it; try again",
+        Error::Status(status::NEVER_PURGE) => "that file is never purged: not handed over to be written, as what a program wrote would be kept for good",
         Error::Status(status::FULL | status::LATER) => "the file system is busy; try again",
         Error::Status(status::READ_ONLY) => "the file system takes no writes",
         Error::Status(status::CORRUPT) => "what is on the disk is damaged",
@@ -820,6 +821,14 @@ pub fn grant(paths: &[(alloc::string::String, bool)], mebibytes: u64, grant: u64
     })();
     let _ = session.close();
     made
+}
+
+/// The blocks of 4 KiB that are free on the pool.
+pub fn free_blocks(grant: u64) -> Result<u64, Failure> {
+    let mut session = open(grant)?;
+    let info = session.info().map_err(said);
+    let _ = session.close();
+    Ok(info?[2])
 }
 
 /// Takes the derived grant of `number` away, and any session of it. `false`

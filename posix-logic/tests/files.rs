@@ -416,23 +416,75 @@ fn lose_the_tail(pool: &Rc<RefCell<Pool>>) {
     pool.service.fs().unwrap().device_mut().fail_flushes_after = None;
 }
 
-/// `fsync` says it if a change may have been lost, once: asked about the
-/// change, or after another has been made in the pool that was opened again.
+/// `fsync` says it if a change may have been lost, once on each descriptor
+/// that is open: asked about the change, or after another has been made in the
+/// pool that was opened again. A file that was written and closed is said of
+/// when it is opened again; one opened afterwards that was not, is not.
 #[test]
 fn a_pool_opened_again_is_told_by_fsync() {
     for more in [false, true] {
         let (mut files, pool) = start();
-        put(&mut files, "/out/kept", b"kept").unwrap();
-        let fd = files.open(b"/out/kept", O_RDWR).unwrap();
-        assert_eq!(files.sync(fd), Ok(()));
-        files.write(fd, b"gone").unwrap();
+        put(&mut files, "/out/a", b"kept").unwrap();
+        put(&mut files, "/also/b", b"kept").unwrap();
+        for path in ["/out/untouched", "/out/closed", "/out/tmp"] {
+            put(&mut files, path, b"kept").unwrap();
+        }
+        let a = files.open(b"/out/a", O_RDWR).unwrap();
+        let b = files.open(b"/also/b", O_RDWR).unwrap();
+        assert_eq!((files.sync(a), files.sync(b)), (Ok(()), Ok(())));
+        files.write(a, b"gone").unwrap();
+        files.write(b, b"gone").unwrap();
+        put(&mut files, "/out/closed", b"gone").unwrap();
+        put(&mut files, "/out/tmp", b"gone").unwrap();
+        files.rename(b"/out/tmp", b"/out/renamed").unwrap();
+        let folder = files.open(b"/out", O_DIRECTORY).unwrap();
         lose_the_tail(&pool);
         if more {
-            files.write(fd, b"last").unwrap();
+            files.write(a, b"last").unwrap();
         }
-        assert_eq!(files.sync(fd), Err(EIO), "{more}");
-        assert_eq!(files.sync(fd), Ok(()), "{more}");
+        assert_eq!(files.sync(a), Err(EIO), "{more}");
+        assert_eq!(files.sync(a), Ok(()), "{more}");
+        assert_eq!(files.sync(b), Err(EIO), "{more}: the other file's loss was not said");
+        assert_eq!(files.sync(b), Ok(()), "{more}");
+        assert_eq!(files.sync(folder), Err(EIO), "{more}");
+        // The rename was lost too: the file is under its old name again.
+        assert_eq!(files.open(b"/out/renamed", 0), Err(ENOENT), "{more}");
+        for path in [&b"/out/closed"[..], b"/out/tmp"] {
+            let again = files.open(path, 0).unwrap();
+            assert_eq!(files.sync(again), Err(EIO), "{more}: closed and opened again");
+            assert_eq!(files.sync(again), Ok(()), "{more}");
+            files.close(again).unwrap();
+            // It has been said of that file.
+            let third = files.open(path, 0).unwrap();
+            assert_eq!(files.sync(third), Ok(()), "{more}");
+            files.close(third).unwrap();
+        }
+        let new = files.open(b"/out/untouched", 0).unwrap();
+        assert_eq!(files.sync(new), Ok(()), "{more}: nothing of it was lost");
     }
+}
+
+/// More files changed and not synced than are remembered: one opened again is
+/// told rather than not.
+#[test]
+fn a_file_no_longer_remembered_is_told_of_a_loss() {
+    let (mut files, pool) = start();
+    for n in 0..100 {
+        put(&mut files, &format!("/out/{n}"), b"x").unwrap();
+    }
+    let kept = files.open(b"/out/99", 0).unwrap();
+    // On the drive, so that the files are there afterwards: by the shell, as
+    // the program asked nothing.
+    {
+        let mut pool = pool.borrow_mut();
+        pool.ok(op::SYNC, [0; 4], &[]);
+    }
+    put(&mut files, "/also/later", b"x").unwrap();
+    lose_the_tail(&pool);
+    assert_eq!(files.sync(kept), Err(EIO));
+    let first = files.open(b"/out/0", 0).unwrap();
+    assert_eq!(files.sync(first), Err(EIO));
+    assert_eq!(files.sync(first), Ok(()));
 }
 
 #[test]

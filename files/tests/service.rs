@@ -2011,3 +2011,18 @@ fn lists_of_a_derived_grant_note_no_more_than_a_transaction_may_hold() {
         assert_eq!(rig.call(program, label, [1, txn, 0, BUFFER as u64], &[]).0, status::ABORTED);
     }
 }
+
+/// A file that is never purged is not handed to a program to be written: what
+/// it wrote would be kept for good. A folder that holds one is.
+#[test]
+fn a_never_purge_file_is_not_named_to_be_written() {
+    let (mut rig, shell, inside, _) = granting();
+    let kept = rig.create(shell, inside, "kept", kind::FILE);
+    rig.ok(shell, op::SET_NEVER_PURGE, [kept, 0, 1, 0], &[]);
+    assert_eq!(derive(&mut rig, shell, &[(kept, WRITING)], 0), Err(status::NEVER_PURGE));
+    assert!(derive(&mut rig, shell, &[(kept, READING)], 0).is_ok());
+    let badge = derive(&mut rig, shell, &[(inside, WRITING)], 0).unwrap();
+    let program = rig.service.open(badge, proto::VERSION, rig.now).unwrap().slot;
+    let file = rig.lookup(program, 1, "kept").unwrap();
+    rig.ok(program, op::WRITE, [file, 0, 0, 1], b"x");
+}

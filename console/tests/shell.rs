@@ -657,6 +657,12 @@ fn run_hands_over_what_may_be_written() {
     assert_eq!(parse(b"run --read 1 --read 2 --write 3 --write 4 --write 5 /x"), Err(ParseError::Option));
     assert_eq!(parse(b"run --write /a/ /x"), Err(ParseError::Read));
     assert_eq!(parse(b"run --write vol/x /x"), Err(ParseError::Vol));
+    // A path that was left out: the next word is an option, not a path.
+    for line in ["run --write --space 1M /x", "run --read --write /a /x", "run --lib --mem 8M /x", "run --write vol:--x /x"] {
+        let expected = if line.contains("vol:") { Ok(()) } else { Err(ParseError::Dashes) };
+        assert_eq!(parse(line.as_bytes()).map(drop), expected, "{line}");
+    }
+    assert_eq!(parse(b"run --write ./--x /x").map(drop), Ok(()));
     // Both answers to whether the laptop's writing build takes it.
     assert!(write_refusal(true, false).is_some());
     assert_eq!(write_refusal(true, true), None);
@@ -839,4 +845,21 @@ fn a_quote_inside_a_path_is_refused() {
     for taken in ["write \"v:my notes\" hello", "write a say \"this\"", "run /p --say=\"a b\""] {
         assert!(parse(taken.as_bytes()).is_ok(), "{taken}");
     }
+}
+
+/// What a program may store against what is free: twice the limit must fit, as
+/// a space grows to that with removals.
+#[test]
+fn a_program_s_space_fits_twice_over() {
+    use console::shell::{Space, space_for};
+    let blocks = |mib: u64| mib * 256;
+    assert_eq!(space_for(None, blocks(1000)), Space::Give(64));
+    assert_eq!(space_for(None, blocks(128)), Space::Give(64));
+    assert_eq!(space_for(None, blocks(127)), Space::Lowered(63));
+    assert_eq!(space_for(None, blocks(2)), Space::Lowered(1));
+    assert_eq!(space_for(None, blocks(1)), Space::Refused(0));
+    assert_eq!(space_for(Some(64), blocks(32)), Space::Refused(16));
+    assert_eq!(space_for(Some(16), blocks(32)), Space::Give(16));
+    assert_eq!(space_for(Some(4096), blocks(1 << 20)), Space::Give(4096));
+    assert_eq!(space_for(Some(1), 0), Space::Refused(0));
 }

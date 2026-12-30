@@ -7176,7 +7176,10 @@ def write_steps():
     refused = [("run --read /out/d --write /out /bin/check\r", "is inside what --write names"),
                ("run --write /.nacre /bin/check\r", "what is in .nacre is the shell's"),
                ("run --write /none /bin/check\r", "no such file or folder"),
-               ("run --write /out --space 9G /bin/check\r", "--space goes with --write")]
+               ("run --write /out --space 9G /bin/check\r", "--space goes with --write"),
+               ("run --write --space 1M /bin/check\r", "what begins with -- is an option"),
+               ("run --write /out --space 4G /bin/check\r", "and twice what a program may store must be"),
+               ("run --write /out --write /out/../out /bin/check\r", "is named twice")]
     steps = [(said, "run --write /out --read /in --space 1M /bin/check written\r"),
              (checks, "run --read /out/left /bin/check handed\r"),
              (["handed /out/left: 4 bytes [left]", "> "], refused[0][0])]

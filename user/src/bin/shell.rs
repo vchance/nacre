@@ -246,9 +246,6 @@ struct Start<'a> {
 /// that it does, on 2026-12-30 (docs/design-posix.md 9.1). Nowhere else is
 /// this said.
 const WRITE_IN_THE_WRITING_BUILD: bool = true;
-/// What a program that may write stores at most, in MiB, if `--space` does not
-/// say: it cannot fill the drive and push the history out.
-const SPACE: u64 = 64;
 
 /// The folders and files of the pool that a program is handed: one derived
 /// grant of them all.
@@ -820,6 +817,9 @@ impl Jobs {
         // By what each path is there, not by how it was typed: an alias and
         // the volume's own name are one folder.
         let pairs = there.iter().map(|(path, write)| (path.as_bytes(), *write));
+        if nacre_posix::path::twice(there.iter().map(|(path, _)| path.as_bytes())) {
+            return Err(Refusal::Said("one file or folder is named twice: name it once"));
+        }
         if nacre_posix::path::kept_inside(pairs).is_some() {
             return Err(Refusal::Said("what --read names is inside what --write names, where it could not be kept from being changed: leave one out"));
         }
@@ -828,12 +828,36 @@ impl Jobs {
             self.ungrant();
             let space = match launch.writes {
                 0 => 0,
-                _ => launch.space.unwrap_or(SPACE),
+                _ => self.space(launch.space)?,
             };
             let (capability, number) = self.attended(|_| storage::grant(&there, space, FILES))?;
             *folders = Some(Folders { capability, number, paths: opened_as });
         }
         Ok(())
+    }
+
+    /// What a program may store this run: what `--space` asked or the
+    /// default, as far as it fits in what is free.
+    fn space(&mut self, asked: Option<u64>) -> Result<u64, Refusal> {
+        use console::shell::{SPACE, Space, space_for};
+        let free = self.attended(|_| storage::free_blocks(FILES))?;
+        let mebibytes = free / 256;
+        let said = match space_for(asked, free) {
+            Space::Give(space) => return Ok(space),
+            Space::Lowered(space) => {
+                writeln!(self, "{mebibytes} MiB are free: the program may store {space} MiB this run, not {SPACE}").map_err(|_| Refusal::Print)?;
+                return Ok(space);
+            }
+            Space::Refused(0) => writeln!(self, "{ERROR}{mebibytes} MiB are free: too little to let a program write{PLAIN}"),
+            Space::Refused(fits) => {
+                writeln!(self, "{ERROR}{mebibytes} MiB are free, and twice what a program may store must be: --space {fits}M or less fits{PLAIN}")
+            }
+        };
+        self.failed += 1;
+        Err(match said {
+            Ok(()) => Refusal::Reported,
+            Err(_) => Refusal::Print,
+        })
     }
 
     /// Reads what `--lib` names into its part of `LIBRARIES`, where each

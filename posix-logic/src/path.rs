@@ -127,6 +127,17 @@ pub fn below<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
     }
 }
 
+/// Whether one resolved path is handed over twice, as two names of a volume
+/// would have it.
+pub fn twice<'a>(mut paths: impl Iterator<Item = &'a [u8]> + Clone) -> bool {
+    while let Some(path) = paths.next() {
+        if paths.clone().any(|other| other == path) {
+            return true;
+        }
+    }
+    false
+}
+
 /// A path handed over to be read that lies in one handed over to be written,
 /// both resolved, `(read, written)`: what is written there could not be kept
 /// from writing, so it is not handed over at all.

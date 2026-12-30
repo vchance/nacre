@@ -133,8 +133,9 @@ struct Tree<W> {
     epoch: u32,
     /// The commit and generation of the last change, for `fsync`.
     last: Option<(u64, u64)>,
-    /// A change may have been lost since the last `fsync`.
-    lost: bool,
+    /// The times that changes may have been lost. Each descriptor notes the
+    /// count it has said (`fsync`).
+    losses: u64,
 }
 
 /// An object found: its handle, whether that handle is to be released, and
@@ -204,7 +205,7 @@ impl<W: Wire> Tree<W> {
         let landed = (words[2], words[3]);
         // The pool was opened again between two changes: the earlier one may
         // not be on the drive, and asking about the later one would not say.
-        self.lost |= self.last.is_some_and(|before| before.1 != landed.1);
+        self.losses += u64::from(self.last.is_some_and(|before| before.1 != landed.1));
         self.last = Some(landed);
     }
 
@@ -214,27 +215,25 @@ impl<W: Wire> Tree<W> {
         match answer {
             Ok(words) => self.landed(words),
             // The session went with the request in flight.
-            Err(_) if !self.alive(epoch) => self.lost = true,
+            Err(_) if !self.alive(epoch) => self.losses += 1,
             Err(_) => {}
         }
         answer
     }
 
-    /// Returns once every change made so far is on the drive; `EIO` if one may
-    /// have been lost, said once.
-    fn sync(&mut self) -> Result<(), c_int> {
+    /// Returns once every change made so far is on the drive, or has been
+    /// counted as one that may be lost.
+    fn settle(&mut self) -> Result<(), c_int> {
         if let Some((commit, generation)) = self.last
             && let Err(error) = self.ask(op::SYNC, [generation, commit, 0, 0], &[])
         {
-            if error == EIO {
-                (self.last, self.lost) = (None, false);
+            if error != EIO {
+                return Err(error);
             }
-            return Err(error);
+            self.last = None;
+            self.losses += 1;
         }
-        match core::mem::take(&mut self.lost) {
-            false => Ok(()),
-            true => Err(EIO),
-        }
+        Ok(())
     }
 
     fn release(&mut self, epoch: u32, handle: u64) {
@@ -293,7 +292,13 @@ struct Open<'m> {
     /// The file was removed while it was open: its hidden name, to be removed
     /// with the last descriptor on it.
     hidden: Option<Vec<u8>>,
+    /// The losses `fsync` has said on this descriptor, or that were before
+    /// anything it is open on was changed.
+    seen: u64,
 }
+
+/// The most changed paths whose losses are remembered one by one.
+const REMEMBERED: usize = 64;
 
 /// The files of one program. A descriptor here counts from 0: C's first three
 /// are the console's and are not these.
@@ -301,6 +306,12 @@ pub struct Files<'m, W> {
     tree: Tree<W>,
     singles: Vec<Single<'m>>,
     open: [Option<Open<'m>>; OPEN],
+    /// What was changed and not yet synced: its path, and the losses counted
+    /// when it was first changed. So a file closed and opened again is still
+    /// told of a loss.
+    unsynced: Vec<(Vec<u8>, u64)>,
+    /// The earliest of those no longer remembered.
+    forgotten: Option<u64>,
 }
 
 /// What `path` names from the top.
@@ -318,8 +329,34 @@ fn hidden_name(n: u32) -> String {
 impl<'m, W: Wire> Files<'m, W> {
     /// Nothing handed over yet; `wire` is not used before something is.
     pub const fn new(wire: W) -> Self {
-        let tree = Tree { wire, roots: Vec::new(), connected: false, epoch: 0, last: None, lost: false };
-        Files { tree, singles: Vec::new(), open: [const { None }; OPEN] }
+        let tree = Tree { wire, roots: Vec::new(), connected: false, epoch: 0, last: None, losses: 0 };
+        Files { tree, singles: Vec::new(), open: [const { None }; OPEN], unsynced: Vec::new(), forgotten: None }
+    }
+
+    /// The count a descriptor opened on `path` starts at.
+    fn said_of(&self, path: &[u8]) -> u64 {
+        match self.unsynced.iter().find(|u| u.0 == path) {
+            Some(&(_, since)) => since,
+            None => self.forgotten.map_or(self.tree.losses, |since| since.min(self.tree.losses)),
+        }
+    }
+
+    /// `path` was changed.
+    fn touched(&mut self, path: &[u8]) {
+        if self.unsynced.iter().any(|u| u.0 == path) {
+            return;
+        }
+        if self.unsynced.len() == REMEMBERED {
+            let (_, since) = self.unsynced.remove(0);
+            self.forgotten = Some(self.forgotten.map_or(since, |before| before.min(since)));
+        }
+        self.unsynced.push((path.to_vec(), self.tree.losses));
+    }
+
+    /// A name in the folder above `path` was changed.
+    fn touched_above(&mut self, path: &[u8]) {
+        let parent = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at);
+        self.touched(&path[..parent]);
     }
 
     /// The service's side of it.
@@ -518,7 +555,7 @@ impl<'m, W: Wire> Files<'m, W> {
                         EAGAIN if tries < 3 => tries += 1,
                         error => {
                             if !self.tree.alive(from.epoch) {
-                                self.tree.lost = true;
+                                self.tree.losses += 1;
                             }
                             return Err(again(error));
                         }
@@ -605,7 +642,12 @@ impl<'m, W: Wire> Files<'m, W> {
             return Err(EMFILE);
         };
         let (what, writable) = self.look(path, &full, flags)?;
-        self.open[i] = Some(Open { path: full.bytes().to_vec(), what, writable, hidden: None });
+        let seen = self.said_of(full.bytes());
+        if flags & (O_CREAT | O_TRUNC) != 0 {
+            self.touched(full.bytes());
+            self.touched_above(full.bytes());
+        }
+        self.open[i] = Some(Open { path: full.bytes().to_vec(), what, writable, hidden: None, seen });
         Ok(i)
     }
 
@@ -676,6 +718,7 @@ impl<'m, W: Wire> Files<'m, W> {
             return Err(EBADF);
         };
         let mut done = 0;
+        let mut failed = None;
         for part in from.chunks(BUFFER) {
             let length = part.len() as u64;
             let wrote = match *append {
@@ -687,11 +730,18 @@ impl<'m, W: Wire> Files<'m, W> {
                     *at = offset + length;
                     done += part.len();
                 }
-                Err(error) if done == 0 => return Err(again(error)),
-                Err(_) => break,
+                Err(error) => {
+                    failed = (done == 0).then(|| again(error));
+                    break;
+                }
             }
         }
-        Ok(done)
+        let path = open.path.clone();
+        self.touched(&path);
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(done),
+        }
     }
 
     /// `lseek`, to at most C's largest `off_t`.
@@ -833,10 +883,24 @@ impl<'m, W: Wire> Files<'m, W> {
     }
 
     /// `fsync`: it asks about all the program has changed, whichever
-    /// descriptor made the changes.
+    /// descriptor made the changes. A loss is `EIO` once on each descriptor
+    /// that was open, or is on a path changed before it and not synced since.
     pub fn sync(&mut self, fd: usize) -> Result<(), c_int> {
         self.opened(fd)?;
-        self.tree.sync()
+        let before = self.tree.losses;
+        self.tree.settle()?;
+        let losses = self.tree.losses;
+        if losses == before {
+            // All that was changed since the last loss is on the drive.
+            self.unsynced.retain(|u| u.1 < losses);
+            self.forgotten = self.forgotten.filter(|&since| since < losses);
+        }
+        let open = self.opened(fd)?;
+        let lost = open.seen < losses;
+        open.seen = losses;
+        let path = open.path.clone();
+        self.unsynced.retain(|u| u.0 != path);
+        if lost { Err(EIO) } else { Ok(()) }
     }
 
     /// `ftruncate`.
@@ -845,7 +909,10 @@ impl<'m, W: Wire> Files<'m, W> {
             return Err(EBADF);
         };
         let size = u64::try_from(size).map_err(|_| EINVAL)?;
-        self.tree.change(epoch, op::TRUNCATE, [handle, 0, size, 0], &[]).map(drop).map_err(again)
+        let cut = self.tree.change(epoch, op::TRUNCATE, [handle, 0, size, 0], &[]).map(drop).map_err(again);
+        let path = self.opened(fd)?.path.clone();
+        self.touched(&path);
+        cut
     }
 
     /// Whether a descriptor holds the file at `path` open.
@@ -896,6 +963,10 @@ impl<'m, W: Wire> Files<'m, W> {
             self.remove_at(&place)
         })();
         self.leave(place);
+        if removed.is_ok() {
+            self.unsynced.retain(|u| u.0 != full.bytes());
+            self.touched_above(full.bytes());
+        }
         removed
     }
 
@@ -917,6 +988,9 @@ impl<'m, W: Wire> Files<'m, W> {
             self.tree.release(self.tree.epoch, handle);
         }
         self.leave(place);
+        if made.is_ok() {
+            self.touched_above(full.bytes());
+        }
         made.map(drop)
     }
 
@@ -952,19 +1026,29 @@ impl<'m, W: Wire> Files<'m, W> {
             if let Some(name) = self.move_over(source, &target, there.is_some(), keep)? {
                 self.hidden_now(to.bytes(), &name);
             }
-            // What was open below the old name is below the new one.
+            // What was open below the old name is below the new one, and what
+            // was changed there.
+            let renamed = |path: &mut Vec<u8>| {
+                let Some(rest) = below(path, from.bytes()) else { return };
+                let mut now = to.bytes().to_vec();
+                if !rest.is_empty() {
+                    now.push(b'/');
+                    now.extend_from_slice(rest);
+                }
+                *path = now;
+            };
             for open in self.open.iter_mut().flatten() {
                 let paths = [open.hidden.is_none().then_some(&mut open.path), open.hidden.as_mut()];
-                for path in paths.into_iter().flatten() {
-                    let Some(rest) = below(path, from.bytes()) else { continue };
-                    let mut now = to.bytes().to_vec();
-                    if !rest.is_empty() {
-                        now.push(b'/');
-                        now.extend_from_slice(rest);
-                    }
-                    *path = now;
-                }
+                paths.into_iter().flatten().for_each(renamed);
             }
+            // A rename can itself be lost: both names keep what was noted.
+            let moved: Vec<Vec<u8>> = self.unsynced.iter().filter(|u| below(&u.0, from.bytes()).is_some()).map(|u| u.0.clone()).collect();
+            for mut path in moved {
+                renamed(&mut path);
+                self.touched(&path);
+            }
+            self.touched_above(from.bytes());
+            self.touched_above(to.bytes());
             Ok(())
         })();
         self.leave(target);

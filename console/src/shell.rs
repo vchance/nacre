@@ -44,7 +44,7 @@ const RUN_HELP: &str = "run </path> [args]   start a program from a file; it get
 run --mem 8M </path> with that much memory, not 2 MiB
 run --read <path> </path>  and that file or folder to read
 run --write <path> </path> or to read and change
-run --space 128M ... </path>  and it may store that much, not 64M
+run --space 128M ... </path>  and each run may store that much, not 64M
 run --lib <file> </path>   and that shared library mapped into it
 ";
 
@@ -240,6 +240,34 @@ fn space(word: &str) -> Option<u64> {
 pub fn write_refusal(writing_build: bool, opened: bool) -> Option<&'static str> {
     (writing_build && !opened).then_some("--write is not open in the laptop's writing build: a program there changes no file. --read works")
 }
+/// What `run --write` may let a program store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    /// That many MiB: what was asked, or the default.
+    Give(u64),
+    /// The default does not fit: that many MiB, which is to be said.
+    Lowered(u64),
+    /// What was asked does not fit, or nothing does: the MiB that would.
+    Refused(u64),
+}
+
+/// The default of `--space`, in MiB.
+pub const SPACE: u64 = 64;
+
+/// What a program may store, from what `--space` asked and the blocks of
+/// 4 KiB that are free. A program's space grows to about twice its limit where
+/// it also removes, and past what is free the history is what gives way: so
+/// twice the limit must be free.
+pub fn space_for(asked: Option<u64>, free_blocks: u64) -> Space {
+    let fits = free_blocks / 256 / 2;
+    match asked {
+        Some(asked) if asked <= fits => Space::Give(asked),
+        Some(_) => Space::Refused(fits),
+        None if SPACE <= fits => Space::Give(SPACE),
+        None if fits > 0 => Space::Lowered(fits),
+        None => Space::Refused(0),
+    }
+}
 /// The most libraries `run` hands over.
 pub const LIBS: usize = 4;
 
@@ -261,6 +289,9 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
             "--read" | "--write" => {
                 let n = reads.iter().position(Option::is_none).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
+                if path.starts_with("--") {
+                    return Err(ParseError::Dashes);
+                }
                 // With a volume's name, the path there is what is looked at;
                 // the program is given `/vol/<name>/<path>`.
                 let at = At::typed(path);
@@ -279,6 +310,9 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
             "--lib" => {
                 let free = libs.iter_mut().find(|l| l.is_none()).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
+                if path.starts_with("--") {
+                    return Err(ParseError::Dashes);
+                }
                 // As for `--read`: with a volume's name, the path there is
                 // what is looked at.
                 let at = At::typed(path);
@@ -461,6 +495,8 @@ pub enum ParseError {
     Size,
     /// Not a size `--space` takes, or no `--write` with it.
     Space,
+    /// An option where `--read`, `--write` or `--lib` take a path.
+    Dashes,
 }
 
 impl ParseError {
@@ -481,6 +517,7 @@ impl ParseError {
             ParseError::Vol => "--read takes /vol/... only as a volume's file: write NAME:path",
             ParseError::Option => "run has --mem and --space, once, --read and --write, 4 together, and --lib, 4 times",
             ParseError::Space => "--space goes with --write and is 1M to 4G",
+            ParseError::Dashes => "--read, --write and --lib take a path next: what begins with -- is an option. For a file of that name write ./--name",
             ParseError::Read => "--read and --write take the path of a file or folder: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
             ParseError::Size => "not a size; --mem 8M, from 64K to 16M",
