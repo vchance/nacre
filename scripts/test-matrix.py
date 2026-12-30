@@ -4374,7 +4374,9 @@ def usb_save_machine(what, note):
     machine = usb_disk_machine(f"x86-usb-save-{what}", "qemu-xhci", note)
     if what in ("shared", "refused"):
         machine["command"] = [a.replace("qemu-xhci,id=usb,addr=3", "qemu-xhci,id=usb,addr=3.0,multifunction=on")
-                              for a in machine["command"]] + ["-device", "e1000,addr=3.1" if what == "shared" else "edu,addr=3.1"]
+                              for a in machine["command"]] + (
+            # Four functions: the kernel's line about them is longer than 240 bytes, as a laptop's was.
+            [x for n in (1, 2, 3) for x in ("-device", f"e1000,addr=3.{n}")] if what == "shared" else ["-device", "edu,addr=3.1"])
     # The kernel's own limits are 110 s for the look and 200 s for the save, and
     # the firmware comes before them.
     machine.update(runner=run_usb_save, what=what, usbsave=True, timeout=330)
