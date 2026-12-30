@@ -9,8 +9,9 @@
 //!
 //! # The messages
 //!
-//! One `CALL` each, on an endpoint that one program, the shell, holds. The
-//! answer's label is a [`Status`]; on any but [`Status::Ok`] its words are 0,
+//! One `CALL` each, on an endpoint that the shell holds with badge 0, and on
+//! which a program holds what the shell made for it (below). The answer's
+//! label is a [`Status`]; on any but [`Status::Ok`] its words are 0,
 //! but for the fourth of `OPEN`'s, the USB port of the stick (0: not known).
 //!
 //! | Label | Words | The buffer before | Answer's words | The buffer after |
@@ -20,9 +21,40 @@
 //! | [`op::FILE`] | session, length of the path | the path | size | |
 //! | [`op::READ`] | session, offset, bytes wanted | | bytes | the bytes |
 //! | [`op::CLOSE`] | session | | | |
+//! | [`op::GRANT`] | session, bytes of the paths, how many | the folders | the grant's number | |
+//! | [`op::UNGRANT`] | the grant's number | | | |
+//! | [`op::ATTACH`] | [`VERSION`]; with the buffer's capability | | session | |
+//!
+//! # A program's folders
+//!
+//! **Badge 0, the shell's, alone may `OPEN`, `GRANT` and `UNGRANT`.** `GRANT`
+//! names up to [`ROOTS`] folders of the volume that the shell's session has
+//! open, each a path below the root (never the root itself), written one after
+//! another as its length in 2 bytes, little end first, and its bytes. Its
+//! number is the badge the shell puts on the capability it hands the program.
+//! With that badge a program may `ATTACH`, `LIST`, `FILE`, `READ` and `CLOSE`,
+//! and a path is read **below one of its folders**: the third word of `FILE`
+//! says which, and the fourth of `LIST`. Every request walks from the root of
+//! the volume through that folder's path, so a folder chain that leads back up
+//! is refused as any cross-linked one is. **A damaged or crafted stick can
+//! still lead below a granted folder to clusters that belong elsewhere on the
+//! same volume**; nothing past the volume is read, as every cluster number is
+//! checked against it.
+//!
+//! A grant is its `usbread`'s: the next one, on the same stick or another,
+//! does not know it. Every request of a badge that is not one of the grants is
+//! answered [`Status::NoGrant`]. There are [`GRANTS`] at most, beside the
+//! shell's session, which no program can take.
+//!
+//! A program's request reads the disk [`PROGRAM_READS`] times at most and for
+//! [`PROGRAM_NS`] at most. After one that read, the programs' next are answered
+//! [`Status::Later`], with nothing read, until the shell has had a request or
+//! as long again has passed: so what the shell asks waits for one of theirs at
+//! most.
 //!
 //! The buffer is [`BUFFER`] bytes of the **caller's** memory. A session number
-//! is one `usbread`'s: the next one refuses it ([`Status::NoSession`]).
+//! is one `usbread`'s: the next one refuses it ([`Status::NoSession`]). A
+//! client of another [`VERSION`] is answered [`Status::Invalid`] at `OPEN`.
 //! While no `usbread` runs, whoever stands for it answers **every** call
 //! [`Status::NoStick`].
 //!
@@ -55,7 +87,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The version `OPEN` names.
-pub const VERSION: u64 = 3;
+pub const VERSION: u64 = 4;
+/// The most grants there are at once.
+pub const GRANTS: usize = 4;
+/// The most folders of one grant.
+pub const ROOTS: usize = 4;
+/// The most calls to the disk that one request of a program makes.
+pub const PROGRAM_READS: u32 = 8192;
+/// The longest one request of a program may go on beginning calls to the disk.
+pub const PROGRAM_NS: u64 = 10_000_000_000;
+/// The least time after a program's request that the next one waits.
+pub const PAUSE_NS: u64 = 1_000_000;
 /// Bytes of the caller's buffer: what one `READ` gives at most.
 pub const BUFFER: usize = 64 << 10;
 /// The same in pages of 4 KiB.
@@ -97,6 +139,12 @@ pub mod op {
     pub const READ: u32 = 4;
     /// Gives the session up: the buffer is not touched any more.
     pub const CLOSE: u32 = 5;
+    /// The shell hands folders to a program.
+    pub const GRANT: u32 = 6;
+    /// And takes them back.
+    pub const UNGRANT: u32 = 7;
+    /// A program brings its buffer.
+    pub const ATTACH: u32 = 8;
 }
 
 /// Bits of `OPEN`'s second word.
@@ -183,6 +231,12 @@ statuses! {
     TooLarge = 19, "the file is larger than 64 MiB";
     /// `READ` before a `FILE` that was answered [`Status::Ok`].
     NoFile = 20, "no file of the stick is open";
+    /// A program's request came while the reader had another's to make up for.
+    Later = 21, "the stick is busy";
+    /// The badge is not one of this `usbread`'s grants.
+    NoGrant = 22, "that folder is not handed over any more";
+    /// There are [`GRANTS`] already.
+    NoRoom = 23, "too many programs hold folders of the stick";
 }
 
 /// The most bytes of the label a volume has of its own.
