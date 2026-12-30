@@ -611,7 +611,9 @@ A removal can still be refused (`NO_SPACE`, and the pool goes on):
 Giving a commit up writes nodes too. Where the free places cannot hold them
 the drop is refused (`NO_SPACE`, nothing changed) instead of begun: a change
 that runs out part of the way fails the pool. Making room then goes on to the
-next commit, which may hold less.
+next commit, which may hold less. Each refused drop costs a count of what it
+would have written, so after eight of them it stops looking: a commit behind
+those, which could be given up, can stay untried, and the write be refused.
 
 All of this is a rule of the writer, not of the format.
 
