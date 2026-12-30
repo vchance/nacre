@@ -37,7 +37,7 @@ pub fn fill_address() -> usize {
 
 /// `bytes` of the window from there, to map: the room is that much less than
 /// the window's 8 GiB.
-fn fill_at(bytes: usize) -> Addr {
+pub(crate) fn fill_at(bytes: usize) -> Addr {
     WINDOW.part(fill_address() - WINDOW.here(), bytes)
 }
 /// The base of the windows of the child started last.
@@ -64,9 +64,9 @@ pub const STACK_PAGES: u64 = 4;
 pub const DEEP_STACK_PAGES: u64 = 16;
 
 #[cfg(target_arch = "aarch64")]
-const MACHINE: u16 = loader::machine::AARCH64;
+pub const MACHINE: u16 = loader::machine::AARCH64;
 #[cfg(target_arch = "x86_64")]
-const MACHINE: u16 = loader::machine::X86_64;
+pub const MACHINE: u16 = loader::machine::X86_64;
 
 /// Why a program could not be started. The child, if one was made, has been
 /// ended and everything allocated for it released.
@@ -122,6 +122,22 @@ pub fn spawn_with(
     stack_pages: u64,
     ready: &mut dyn FnMut(u64),
 ) -> Result<Spawned<u64, u64>, Failure> {
+    let argument = program.argument;
+    spawn_prepared(program, budget, stack_pages, &mut |child| {
+        ready(child);
+        Ok(argument)
+    })
+}
+
+/// `spawn_with`, whose `ready` also makes what the child is to find at its
+/// start: it answers the child's argument, in place of `program.argument`. If
+/// it fails, the child does not start.
+pub fn spawn_prepared(
+    program: &Program<'_>,
+    budget: u64,
+    stack_pages: u64,
+    ready: &mut dyn FnMut(u64) -> Result<u64, Error>,
+) -> Result<Spawned<u64, u64>, Failure> {
     let mut image = parse(program.image, MACHINE, &Limits::NACRE).map_err(Failure::Image)?;
     let mut stack = Stack::at_default(&Limits::NACRE, stack_pages);
     // Where the child goes: somewhere of its own if this program has a seed
@@ -129,6 +145,14 @@ pub fn spawn_with(
     // The child's note is written here alone, its seed with it, and wiped
     // below.
     let mut note = [0; BLOCK];
+    // An image too widely spread to be placed is refused: loading it where it
+    // was linked would turn off its own random addresses.
+    if image.position_independent()
+        && aslr::places_children()
+        && !loader::place::placeable(&Limits::NACRE, image.span(), stack_pages)
+    {
+        return Err(Failure::Image(loader::ElfError::OutsideUserMemory));
+    }
     let placed = if image.position_independent() {
         aslr::child(program.starts_programs, image.span(), stack_pages, &mut note)
     } else {
@@ -174,7 +198,7 @@ pub fn quiet() {
 /// `loader::Builder` with the system calls. Capabilities are named by slot.
 struct Spawner<'a> {
     name: &'a str,
-    ready: &'a mut dyn FnMut(u64),
+    ready: &'a mut dyn FnMut(u64) -> Result<u64, Error>,
     child: u64,
     /// Where the image's lowest page goes, and the rest if it was placed.
     address: u64,
@@ -262,7 +286,7 @@ impl Builder for Spawner<'_> {
         thread: u64,
         entry: u64,
         stack: u64,
-        argument: u64,
+        _argument: u64,
     ) -> Result<(), Error> {
         // The parent's line, not the kernel's: program output is not in the
         // log that `log` shows.
@@ -275,7 +299,7 @@ impl Builder for Spawner<'_> {
                 None => println!("loaded {} at {:#x} ({})", self.name, self.address, aslr::fixed_because()),
             }
         }
-        (self.ready)(self.child);
+        let argument = (self.ready)(self.child)?;
         thread_start_at(thread, entry, stack, argument)
     }
 

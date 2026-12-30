@@ -812,6 +812,7 @@ def main():
         return self_test()
     if not args.image:
         parser.error("an image is needed")
+    load("matrix", "test-matrix.py").refuse_mac_boots()
     if args.cores * args.threads > os.cpu_count():
         sys.exit("more guest processors than the host has")
     work = tempfile.mkdtemp(prefix="nacre-stick-")
@@ -846,6 +847,8 @@ def main():
             print(f"on the stick: {name}, {len(content)} bytes")
             problems += check_report(content.decode("ascii"), args.cores, args.threads)
             if args.max_call_cycles:
+                # A boot on a processor: its figures are worth keeping in the log.
+                print(content.decode("ascii"))
                 problems += check_cost(content.decode("ascii"), args.max_call_cycles)
         # The serial port's copy is the same, and the runner for Arm reads it.
         runner = load("runner", "bench-kernel.py")

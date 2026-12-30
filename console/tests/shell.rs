@@ -1,7 +1,7 @@
 //! Parsing and the built-ins.
 
 use console::shell::{
-    Command, Destination, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
+    Command, Destination, Launch, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
     print_bytes, print_listed, split_path, typeable, unmade, Short,
 };
 use core::fmt::Write;
@@ -582,4 +582,28 @@ fn a_folders_ending_slash_is_not_a_files() {
     for name in ["caf\u{e9}", "a\tb", "a\u{7f}"] {
         assert!(!typeable(name), "{name:?}");
     }
+}
+
+#[test]
+fn run_of_a_file_takes_arguments_and_memory() {
+    let launch = |program, arguments, mem| Ok(Command::Launch(Launch { program, arguments, mem }));
+    assert_eq!(parse(b"run /bin/x"), launch("/bin/x", "", None));
+    assert_eq!(parse(b"run /bin/x a \"b c\"  d"), launch("/bin/x", "a \"b c\"  d", None));
+    assert_eq!(parse(b"run --mem 8M /x"), launch("/x", "", Some(8 << 20)));
+    assert_eq!(parse(b"run --mem 512K demo"), launch("demo", "", Some(512 << 10)));
+    assert_eq!(parse(b"run --mem 65536 /x --mem 1"), launch("/x", "--mem 1", Some(65536)));
+    assert_eq!(parse(b"run \"/a b/x\" y"), launch("/a b/x", "y", None));
+    assert_eq!(parse(b"run demo x"), launch("demo", "x", None));
+    assert_eq!(parse(b"run --mem"), Err(ParseError::Missing));
+    assert_eq!(parse(b"run --mem 8M"), Err(ParseError::Missing));
+    assert_eq!(parse(b"run --mem 1 /x"), Err(ParseError::Size));
+    assert_eq!(parse(b"run --mem 2000M /x"), Err(ParseError::Size));
+    assert_eq!(parse(b"run --mem M /x"), Err(ParseError::Size));
+    assert_eq!(parse(b"run --mem +8M /x"), Err(ParseError::Size));
+    // More than the shell has at all.
+    assert_eq!(parse(b"run --mem 17M /x"), Err(ParseError::Size));
+    assert_eq!(parse(b"run --mem 8M --mem 8M /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run --read /x"), Err(ParseError::Option));
+    assert_eq!(parse(b"run /x \"a b"), Err(ParseError::Quote));
+    assert_eq!(console::shell::words("a \"b c\"  d").collect::<Vec<_>>(), ["a", "b c", "d"]);
 }

@@ -30,7 +30,12 @@ fn main(clients: usize) {
     let object = create_reply(BUDGET).expect("create a reply object");
     let (mut served, mut done) = (0, 0);
     let mut incoming = receive(SERVICE, object, 0, NEVER).expect("receive");
+    let mut clean = true;
     loop {
+        // Each request arrives from another domain, on this core or another;
+        // what is left here goes with the answer (`user::userreg`).
+        clean &= user::userreg::clean(user::userreg::ECHO);
+        user::userreg::write(user::userreg::ECHO);
         let request = incoming.message;
         if !request.called() {
             println!("echo: WRONG, a message that expects no answer");
@@ -51,4 +56,5 @@ fn main(clients: usize) {
         }
     }
     println!("echo: answered {served} calls from {clients} clients");
+    user::userreg::report("echo", clean);
 }

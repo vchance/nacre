@@ -1,7 +1,7 @@
 # cargo-deny for the crates of the `tls` program (docs/third-party.md, design-tls.md 11).
 # Run from the repository root:
 #   cargo deny --manifest-path tls/Cargo.toml check
-# CI does so on every change (ci.yml) and every day against the latest advisories
+# CI does so on every change to outside code (ci.yml) and every day against the latest advisories
 # (daily.yml). The version of cargo-deny and its checksum are in those files.
 #
 # The lock file is that of `tls/`, which is what is built.

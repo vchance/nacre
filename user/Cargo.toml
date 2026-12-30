@@ -33,6 +33,8 @@ nacre-gpt = { path = "../gpt" }
 nacre-report = { path = "../report", optional = true }
 # What `usbread` answers and the shell asks (docs/design-one-kernel.md 3.2).
 nacre-stick = { path = "../stick" }
+# The start block of a program that is a file, or has arguments (docs/design-posix.md 4.2).
+nacre-start = { path = "../start" }
 nacre-supervise = { path = "../supervise" }
 nacre-fs = { path = "../fs", default-features = false }
 ring = { package = "nacre-ring", path = "../ring" }
@@ -47,10 +49,6 @@ nvme-write = ["nacre-nvme/write"]
 # The file service makes no pool on a disk, it opens one that is there. The
 # kernel's `full-nvme-write`, the laptop's writing build, turns it on.
 never-format = []
-# The shell makes no folder and renames nothing. The kernel's `full-nvme-write`
-# turns it on: the owner has not approved the two for the laptop's drive
-# (docs/design-laptop-write.md, question 2).
-no-folders = []
 # Test only: the disk driver answers the root task's first `INFO` `INVALID`.
 # The kernel's `full-nvme-mute-test` turns it on. Never on a stick.
 mute-info-test = []
@@ -306,5 +304,10 @@ required-features = ["rt-report"]
 
 [[bin]]
 name = "xhci"
+test = false
+bench = false
+
+[[bin]]
+name = "startcheck"
 test = false
 bench = false

@@ -22,9 +22,11 @@ pub mod pager;
 pub mod priority;
 pub mod reserve;
 pub mod spawn;
+pub mod start;
 pub mod stick;
 pub mod storetime;
 pub mod terminal;
 pub mod window;
 #[cfg(target_arch = "x86_64")]
 pub mod simd;
+pub mod userreg;

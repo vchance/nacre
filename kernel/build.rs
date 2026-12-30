@@ -2,12 +2,12 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 38] = [
+const PROGRAMS: [&str; 39] = [
     "root", "lodger", "producer", "consumer", "spinner", "intruder", "heap", "fuzzer", "clock",
     "echo", "client", "threads", "serial", "console", "shell", "demo", "hog", "crash", "lazy",
     "stubborn", "scale", "random", "large", "files", "block", "store", "esp", "bound", "nvme",
     "vnet", "igb", "net", "netcheck", "xhci", "usbdisk", "usbkbd",
-    "usbread", "usbnet",
+    "usbread", "usbnet", "startcheck",
 ];
 
 const PIE: &str = "-Crelocation-model=pic\x1f-Clink-arg=-pie\x1f-Clink-arg=--no-dynamic-linker\x1f-Clink-arg=--apply-dynamic-relocs";
@@ -111,8 +111,6 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // pool over whatever its partition holds by then.
     if cfg!(feature = "full-nvme-write") {
         features.extend(["--features", "never-format"]);
-        // And has of the shell's changes to files the ones the owner approved.
-        features.extend(["--features", "no-folders"]);
     }
     // The test kernel whose disk driver turns down one INFO: in no other build.
     if cfg!(feature = "full-nvme-mute-test") {
@@ -224,6 +222,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         "klog",
         "rt",
         "sha256",
+        "start",
         "tlswire",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
