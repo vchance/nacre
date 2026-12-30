@@ -172,6 +172,8 @@ impl Sim {
             self.rig.ok(p, call::THREAD_START, [cap, ENTRY, STACK, 0]);
             let id = self.rig.scheduler.id(t);
             assert!(self.rig.world.take_run(id).is_some(), "queued");
+            // Taken: left there it would be run later, waiting as it is.
+            self.rig.world.take_enqueued();
             self.rig.world.set_core(1);
             assert!(self.rig.scheduler.admit(id, 1).is_some());
             self.rig.core = 1;
@@ -207,7 +209,6 @@ impl Sim {
         let task = &mut self.tasks[client];
         task.program.work = task.program.work.max(ticks * TICK);
         task.left = task.program.work;
-        self.rig.world.take_enqueued();
         true
     }
 
@@ -504,12 +505,21 @@ fn sporadic() -> impl Strategy<Value = Program> {
     })
 }
 
+/// What a hold may add to a job, which is charged for what runs while the core
+/// cannot switch: `L`. A job that is to meet its deadline has that to spare in
+/// its budget, when there are holds.
+fn spare_for_a_hold(programs: &mut [Program], holds: bool) {
+    for program in programs.iter_mut().filter(|p| holds && p.work != 0) {
+        program.work = program.work.min(program.budget - 2 * TICK);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 1 } else { 128 }))]
 
     /// Each job's own deadline, which the counter of missed periods does not
     /// see (it omits every period in which the thread slept): a job within
-    /// the budget, released a period or more after the last ended, ends
+    /// the budget (by a hold, if there are holds), released a period or more after the last ended, ends
     /// within a period.
     #[test]
     fn every_job_of_an_admitted_thread_meets_its_deadline(
@@ -517,7 +527,9 @@ proptest! {
         seed in any::<u64>(),
         holds in any::<bool>(),
     ) {
-        let mut sim = Sim::new(&wanted);
+        let mut programs = wanted.clone();
+        spare_for_a_hold(&mut programs, holds);
+        let mut sim = Sim::new(&programs);
         let mut random = Random(seed | 1);
         let ticks: u64 = if cfg!(miri) { 100 } else { 2000 };
         for _ in 0..ticks {
@@ -867,7 +879,8 @@ proptest! {
         seed in any::<u64>(),
         holds in any::<bool>(),
     ) {
-        let programs: Vec<Program> = wanted.iter().map(|w| w.0).collect();
+        let mut programs: Vec<Program> = wanted.iter().map(|w| w.0).collect();
+        spare_for_a_hold(&mut programs, holds);
         let mut sim = Sim::new(&programs);
         let mut served = 0;
         // Which of `wanted` admission let in, in order.
@@ -883,13 +896,14 @@ proptest! {
             from = found + 1;
             // A call or an answer that a hold delays costs the ticks of
             // the hold, two at most: a job is given to servers only if its
-            // budget has that to spare for each, else the job may rightly
-            // be late.
+            // budget has that to spare for each, beside what every job keeps
+            // spare, else the job may rightly be late.
             let depth = wanted[found].1 as u64;
-            let ticks = program.work.max((2 * depth + 1) * TICK) + 4 * depth * TICK;
+            let ticks = program.work.max((2 * depth + 1) * TICK)
+                + 4 * depth * TICK
+                + if holds { 2 * TICK } else { 0 };
             if program.work != 0 && depth != 0 && ticks <= program.budget {
-                sim.serve(client, wanted[found].1);
-                served += 1;
+                served += u32::from(sim.serve(client, wanted[found].1));
             }
         }
         let mut random = Random(seed | 1);
