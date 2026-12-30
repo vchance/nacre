@@ -668,6 +668,31 @@ loader, and the Linux build of clang was not tried.**
 - A program file reaches a test disk by `nacre-fs put`, or by `copy` from a
   stick inside the test.
 
+### Stage 1 as built (2026-12-30)
+
+- `posix/` is a workspace of its own: `libc` (the C boundary, in Rust, the one
+  place with `unsafe`), `lua`, `c/` (our own C: the string and process
+  functions whose files were not taken, `signal`, the link script, picolibc's
+  configuration) and `third_party/` (picolibc 1.8.12 and Lua 5.4.8, only the
+  files a Lua build reads). `posix-logic/` holds what decides and needs no
+  `unsafe`: handed paths and the calendar.
+- `scripts/posix-third-party.py` compares the tree with the two releases, by
+  their SHA-256, and accepts a notice only if it is one of `posix/licences.txt`.
+- The compiler on a runner is Ubuntu 26.04's clang 22.1.2, five packages by
+  SHA-256 (`scripts/posix-toolchain.py`). Elsewhere `NACRE_CLANG` names one.
+- The C's maths must be linked before the standard library, whose
+  `compiler_builtins` has `pow` and `floor` by the same names and another
+  calling convention: the C is one archive of the program's own, and
+  `scripts/posix-float.py` refuses a C object that takes anything from outside
+  but the named integer and pointer functions.
+- `run --read <file>` hands over that file, read-only, 4 times at most and
+  4 MiB together; the program opens it by the path that was typed. Nothing else
+  can be opened, and nothing can be written, removed or renamed.
+- No kernel image may hold a C program: `kernel/build.rs` and the matrix refuse
+  the mark every one carries.
+- Not there: a clock (`time` answers `ENOSYS`), threads, processes, sockets,
+  an environment, Lua's C modules, a Lua program on AArch64 in a boot.
+
 **Not verified:**
 
 - The first two of this list when it was written (picolibc without TLS, calls

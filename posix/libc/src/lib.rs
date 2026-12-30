@@ -53,7 +53,6 @@ mod error {
     pub const EIO: c_int = 5;
     pub const EBADF: c_int = 9;
     pub const ENOMEM: c_int = 12;
-    pub const EACCES: c_int = 13;
     pub const EINVAL: c_int = 22;
     pub const EMFILE: c_int = 24;
     pub const ESPIPE: c_int = 29;
@@ -106,6 +105,7 @@ pub fn run(argument: usize) {
 pub extern "C" fn _exit(status: c_int) -> ! {
     // SAFETY: written before C ran and not since; `adopt` gave it.
     match unsafe { &*(&raw const BLOCK) } {
+        // SAFETY: `block` is this program's own.
         Some(block) => unsafe { start::exit(block, status as u32 & 0xff) },
         None => user::exit(),
     }

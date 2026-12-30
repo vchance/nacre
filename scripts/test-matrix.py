@@ -666,6 +666,10 @@ def make_arm_files():
                     os.path.join(ROOT, "scripts", "raspi4b.dts")], check=True)
 
 
+# What every program of the POSIX layer holds (posix/libc).
+C_PROGRAM_MARK = b"NACRE-C-PROGRAM"
+
+
 def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False, data=None):
     """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel
     as EFI/BOOT/BOOTX64.EFI and, if there are `options`, those as
@@ -684,6 +688,9 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
     if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("portscrash", "fullcrash")):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
+    # Outside C is never in a kernel image (docs/design-posix.md 9).
+    if C_PROGRAM_MARK in data:
+        raise SystemExit(f"{kernel} holds a C program")
     # Only the test kernels built for it hold an NVMe driver that can write.
     writers = ("nvme-write", "nvme-zero", "nvme-restart-test", "full-nvme-write", "full-nvme-crash",
                "full-nvme-mute-test")
@@ -6707,6 +6714,24 @@ def startcheck_elf():
         return f.read()
 
 
+def lua_elf():
+    """Lua built from posix/: C by the pinned clang (scripts/posix-toolchain.py),
+    linked with the floating-point check done on what was made."""
+    if not os.environ.get("NACRE_CLANG"):
+        raise SystemExit("NACRE_CLANG names the clang for posix/: see scripts/posix-toolchain.py")
+    target_dir = os.path.join(ROOT, "target", "posix-c")
+    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=POSIX_PIE)
+    env.pop("RUSTFLAGS", None)
+    shutil.rmtree(os.path.join(target_dir, "x86_64-unknown-none", "release", "build"), ignore_errors=True)
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "nacre-lua", "--target", "x86_64-unknown-none",
+                    "--target-dir", target_dir], cwd=os.path.join(ROOT, "posix"), check=True, env=env)
+    built = glob.glob(os.path.join(target_dir, "x86_64-unknown-none", "release", "build", "nacre-lua-*", "out", "c0.o"))
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "posix-float.py"), os.path.dirname(built[0])],
+                   check=True)
+    with open(os.path.join(target_dir, "x86_64-unknown-none", "release", "lua"), "rb") as f:
+        return f.read()
+
+
 def write_and_execute(elf):
     """`elf` with its code segment writable too, which the loader refuses."""
     out = bytearray(elf)
@@ -6816,7 +6841,32 @@ def posix_damaged_case(elf):
     return files, script
 
 
-POSIX_CASES = {"run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
+# What x86-full-posix-lua runs: arithmetic that goes through the C's maths, a
+# file it was handed, one it was not, and its own exit code.
+LUA_SCRIPT = b"""local n = tonumber(arg[1])
+print(string.format("sums: %.1f %d %.3f %.3f", 2 ^ n, math.floor(3.7), math.sqrt(2), math.sin(1)))
+print("float: " .. tostring(7 / 2) .. " " .. tostring(10 // 3) .. " " .. tostring(1e300 * 1e10))
+for line in io.lines("/words") do print("word: " .. line) end
+local f, why = io.open("/secret")
+print("secret: " .. tostring(f) .. " " .. tostring(why))
+print("write: " .. tostring((io.open("/words", "w"))))
+os.exit(n)
+"""
+
+
+def posix_lua_case(elf):
+    """Lua, read from the pool, runs a script handed to it."""
+    script = [
+        (["nacre shell; type help", "> "], "run --mem 4M --read /hello.lua --read /words /bin/lua /hello.lua 7\r"),
+        (["sums: 128.0 3 1.414 0.841", "float: 3.5 3 inf", "word: alpha", "word: beta", "secret: nil /secret:",
+          "write: nil", posix_said(1, "lua", 7), "> "], "run --mem 4M /bin/lua /hello.lua\r"),
+        # An argument is text and grants nothing: not handed, the script is not there.
+        (["cannot open /hello.lua", posix_said(2, "lua", 1), "> "], None),
+    ]
+    return {"bin/lua": elf, "hello.lua": LUA_SCRIPT, "words": b"alpha\nbeta\n", "secret": b"no\n"}, script
+
+
+POSIX_CASES = {"lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
 
 
 def posix_machine(what, note):
@@ -6830,7 +6880,7 @@ def run_posix(machine, name, log, timeout):
     """One boot of `full` with programs on its disk. `stick`: the program is on
     a USB stick instead, and is copied from it first, as a person would."""
     what = machine["what"]
-    elf = startcheck_elf()
+    elf = lua_elf() if what == "lua" else startcheck_elf()
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
@@ -14271,6 +14321,7 @@ def main():
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
+        posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"),
         posix_machine("stick", "a program copied from a USB stick and started"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),

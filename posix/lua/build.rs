@@ -12,16 +12,13 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     println!("cargo:rerun-if-env-changed=NACRE_CLANG");
-    println!("cargo:rerun-if-env-changed=NACRE_POSIX_THIRD");
-    println!("cargo:rerun-if-env-changed=NACRE_POSIX_SOURCES");
     for path in ["c", "third_party", "sources.txt"] {
         println!("cargo:rerun-if-changed={}", posix.join(path).display());
     }
     let clang = std::env::var("NACRE_CLANG")
         .expect("NACRE_CLANG names the pinned clang: see scripts/posix-toolchain.py and docs/design-posix.md");
-    let third = std::env::var_os("NACRE_POSIX_THIRD").map_or_else(|| posix.join("third_party"), PathBuf::from);
-    let list = std::env::var_os("NACRE_POSIX_SOURCES").map_or_else(|| posix.join("sources.txt"), PathBuf::from);
-    let list = std::fs::read_to_string(&list).expect("the list of C sources");
+    let third = posix.join("third_party");
+    let list = std::fs::read_to_string(posix.join("sources.txt")).expect("the list of C sources");
 
     // `ours`: our own C, built so that no loop of it becomes a call to itself.
     let mut sources: Vec<(PathBuf, bool)> = ["string.c", "process.c"].iter().map(|f| (posix.join("c").join(f), true)).collect();

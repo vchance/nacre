@@ -94,6 +94,8 @@ jobs:
             fi
           fi
           qemu-system-x86_64 --version | head -1
+      - name: The compiler posix/ is built with
+        run: python3 scripts/posix-toolchain.py "$RUNNER_TEMP/clang" >> "$GITHUB_ENV"
       - name: Matrix
         env:
           ONLY: ${{ github.event.inputs.only }}
@@ -147,6 +149,8 @@ jobs:
             fi
           fi
           qemu-system-x86_64 --version | head -1
+      - name: The compiler posix/ is built with
+        run: python3 scripts/posix-toolchain.py "$RUNNER_TEMP/clang" >> "$GITHUB_ENV"
       - name: Matrix
         env:
           ONLY: ${{ github.event.inputs.only }}
