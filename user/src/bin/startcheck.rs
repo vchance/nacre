@@ -9,6 +9,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use console::protocol::Then;
 use console::shell::print_bytes;
 use console::stream::{BYTES, CLOSED, HEAD, PAGES, Shared};
 use ring::Plain;
@@ -200,7 +201,7 @@ fn hostile(console: &mut Client) -> Result<u32, core::fmt::Error> {
     let own: Mapped<Plain> = unsafe { Mapped::new(ring_at) };
     check(console, "a ring is taken on", offer(console, ring, read_write))?;
     let _ = own.store(HEAD, 100_000);
-    let drained = console.drain(false).is_ok();
+    let drained = console.drain(Then::Stay).is_ok();
     check(console, "a head that lies drops it", drained && own.load(CLOSED) == Ok(1))?;
 
     let (one, _) = mapped(1, 2)?;
@@ -208,7 +209,7 @@ fn hostile(console: &mut Client) -> Result<u32, core::fmt::Error> {
     // SAFETY: a page is there, and only words of it are reached.
     let small: Mapped<Plain> = unsafe { Mapped::new(OWN.here() + 2 * APART) };
     let _ = small.store(HEAD, 8);
-    let drained = console.drain(false).is_ok();
+    let drained = console.drain(Then::Stay).is_ok();
     check(console, "and dropped when its ring is not there", drained && small.load(CLOSED) == Ok(1))?;
 
     let (gone, gone_at) = mapped(PAGES, 3)?;
@@ -217,7 +218,7 @@ fn hostile(console: &mut Client) -> Result<u32, core::fmt::Error> {
     let vanishing: Mapped<Plain> = unsafe { Mapped::new(gone_at) };
     let _ = vanishing.store(HEAD, 4000);
     check(console, "its memory is taken back", revoke(gone).is_ok())?;
-    check(console, "and the console goes on", console.drain(false).is_ok())?;
+    check(console, "and the console goes on", console.drain(Then::Stay).is_ok())?;
 
     // Of the four rings one is the shell's.
     let mut taken = [0; 4];
@@ -237,6 +238,9 @@ fn hostile(console: &mut Client) -> Result<u32, core::fmt::Error> {
         let _ = revoke(memory);
     }
     check(console, "their places come back", offer(console, ring, read_write))?;
+    let reset = console.reset().is_ok();
+    check(console, "a page too long is refused after a reset too", reset && !offer(console, long, read_write))?;
+    check(console, "and a ring is taken on", offer(console, ring, read_write))?;
     let _ = revoke(ring);
     Ok(u32::from(wrong != 0))
 }

@@ -1,7 +1,7 @@
 //! The console protocol (docs/terminal.md) over this program's system calls:
 //! the conversion of messages both sides need, and the client.
 
-use console::protocol::{self, Reply, Request, writes};
+use console::protocol::{self, Reply, Request, writes, Then};
 
 use crate::{Error, Message, NEVER, NO_SLOT, call};
 
@@ -150,9 +150,9 @@ impl Client {
     }
 
     /// Has the console take what the rings hold: how many bytes it could not.
-    /// `close` is the lender's: the lent rings are dropped after.
-    pub fn drain(&self, close: bool) -> Result<u32, Failed> {
-        match self.ask(Request::Drain { close }, None)? {
+    /// What `then` says besides [`Then::Stay`] is the lender's.
+    pub fn drain(&self, then: Then) -> Result<u32, Failed> {
+        match self.ask(Request::Drain { then }, None)? {
             Reply::Drained { pending } => Ok(pending),
             _ => Err(Failed::Garbled),
         }

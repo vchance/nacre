@@ -4,6 +4,7 @@
 use core::marker::PhantomData;
 use core::sync::atomic::Ordering::{Acquire, Release};
 
+use console::protocol::Then;
 use console::stream::{BYTES, DATA_AT, Lost, PAGES, RING, Shared, Writer};
 use ring::{Access, Plain};
 
@@ -136,7 +137,7 @@ impl Out {
         let Way::Ring(ring) = &mut self.way else {
             return console.write(bytes);
         };
-        match ring.write(bytes, &mut || console.drain(false).map(drop)) {
+        match ring.write(bytes, &mut || console.drain(Then::Stay).map(drop)) {
             Ok(()) => Ok(()),
             Err(stopped) => match stopped.error {
                 Some(error) => Err(error),
@@ -155,7 +156,7 @@ impl Out {
             return Ok(());
         };
         while !ring.is_taken() && !ring.is_closed() {
-            self.console.drain(false)?;
+            self.console.drain(Then::Stay)?;
         }
         Ok(())
     }

@@ -105,7 +105,9 @@ impl<S: Shared> Writer<S> {
         }
         self.shared.fence();
         if self.shared.load(IDLE) != Ok(0) {
-            call().map_err(|e| stopped(done, Some(e)))?;
+            // All of it is in the ring, and goes with the next call of
+            // anyone: a call that fails here is not an error of the write.
+            let _ = call();
         }
         Ok(())
     }
@@ -254,9 +256,11 @@ impl<S: Shared, const N: usize> Streams<S, N> {
         }
     }
 
-    /// A place for one more.
-    pub fn free(&self) -> Option<usize> {
-        self.streams.iter().position(Option::is_none)
+    /// A place for one more. The first is the lender's alone, so that no
+    /// program can take them all before the lender has its own.
+    pub fn free(&self, lent: bool) -> Option<usize> {
+        let first = usize::from(lent);
+        Some(self.streams.iter().skip(first).position(Option::is_none)? + first)
     }
 
     /// Takes on the ring in `shared` at `place`, which `free` gave.
@@ -280,13 +284,26 @@ impl<S: Shared, const N: usize> Streams<S, N> {
 
     /// Notes what each ring holds now: what `step` is to take.
     pub fn mark(&mut self) {
+        self.look(true);
+    }
+
+    /// As `mark`, but what `step` is to take stays as it was: a ring that has
+    /// more is only woken, to be marked later, and one that lies or is gone
+    /// is found.
+    pub fn probe(&mut self) {
+        self.look(false);
+    }
+
+    fn look(&mut self, moves: bool) {
         for stream in self.each() {
             if stream.closing {
                 continue;
             }
             match stream.reader.head() {
                 Ok(head) => {
-                    stream.to = head;
+                    if moves {
+                        stream.to = head;
+                    }
                     if stream.reader.until(head) != 0 {
                         stream.quiet = 0;
                         if stream.asleep {
@@ -414,6 +431,17 @@ impl Turns {
             self.claim = None;
         }
         self.claim.is_some()
+    }
+
+    /// Notes what the streams hold, unless a message waits: then what is to
+    /// go before it is what was there when it was refused, however fast the
+    /// rings are written.
+    pub fn mark<S: Shared, const N: usize>(&mut self, streams: &mut Streams<S, N>, now: u64) {
+        if self.waits(now) {
+            streams.probe();
+        } else {
+            streams.mark();
+        }
     }
 
     /// One step of the streams' text to `sink`: of the side `own` in full if

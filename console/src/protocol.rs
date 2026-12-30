@@ -15,7 +15,7 @@
 //! | 6 reset | | 0 | |
 //! | 7 keys | length, 24 bytes of scan codes | 0 | caps lock on |
 //! | 8 stream | the memory's bytes | 1 | |
-//! | 9 drain | close (0 or 1) | 0 | bytes not taken |
+//! | 9 drain | then: 0, 1 close, 2 drop | 0 | bytes not taken |
 //!
 //! `stream` hands the console a ring of text ([`crate::stream`],
 //! docs/design-console-stream.md), and `drain` has it take what the rings
@@ -229,6 +229,18 @@ pub struct Size {
     pub columns: u16,
 }
 
+/// What becomes of the lent rings in a `drain`. Only the capability with no
+/// badge may ask for anything but `Stay`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// They stay.
+    Stay = 0,
+    /// They give what they hold now, and go.
+    Close = 1,
+    /// They go, and what they hold is not put out.
+    Drop = 2,
+}
+
 /// What a client asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -257,10 +269,9 @@ pub enum Request {
     /// The memory the message carries is a ring of text, of
     /// [`stream::BYTES`](crate::stream::BYTES).
     Stream,
-    /// Take what the rings hold. `close`, which only the capability with no
-    /// badge may ask: the lent rings give what they hold now and are dropped.
+    /// Take what the rings hold, and then as [`Then`] says.
     Drain {
-        close: bool,
+        then: Then,
     },
 }
 
@@ -359,7 +370,7 @@ impl Request {
                 words[0] = crate::stream::BYTES as u64;
                 caps = 1;
             }
-            Request::Drain { close } => words[0] = u64::from(close),
+            Request::Drain { then } => words[0] = then as u64,
         }
         Message {
             info: label(self.op() as u64, 0),
@@ -418,10 +429,13 @@ impl Request {
             }
             Op::Drain => {
                 zero(&w[1..])?;
-                if w[0] > 1 {
-                    return Err(DecodeError::Value);
-                }
-                Request::Drain { close: w[0] == 1 }
+                let then = match w[0] {
+                    0 => Then::Stay,
+                    1 => Then::Close,
+                    2 => Then::Drop,
+                    _ => return Err(DecodeError::Value),
+                };
+                Request::Drain { then }
             }
         })
     }

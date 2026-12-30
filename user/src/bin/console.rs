@@ -20,7 +20,7 @@
 #![no_main]
 
 use user::mapping::Spot;
-use console::protocol::{Message as Protocol, Reply, Request, Size};
+use console::protocol::{Message as Protocol, Reply, Request, Size, Then};
 use console::pace::Pace;
 use console::render::{Format, Surface};
 use console::stream::{self, Step, Streams, Turns};
@@ -386,17 +386,19 @@ fn picture(lock: u64, nap: Option<u64>) {
 }
 
 /// Takes what the rings hold now, a piece at a time, standing aside for the
-/// interrupt thread between pieces. `close`: the lent rings are to go. `own`:
-/// the side of a write message that is about to be put out, whose text goes
-/// first and whole.
-fn drain(lock: u64, nap: u64, close: bool, own: Option<bool>) {
+/// interrupt thread between pieces. `then`: what becomes of the lent rings.
+/// `own`: the side of a write message that is about to be put out, whose text
+/// goes first and whole.
+fn drain(lock: u64, nap: u64, then: Then, own: Option<bool>) {
     stand_aside(nap);
     STATE.with(lock, |s| {
         if let Some(s) = s.as_mut() {
-            if close {
-                s.streams.close_lent();
+            match then {
+                Then::Stay => {}
+                Then::Close => s.streams.close_lent(),
+                Then::Drop => s.streams.drop_lent(),
             }
-            s.streams.mark();
+            s.turns.mark(&mut s.streams, clock());
             s.reap();
         }
     });
@@ -647,10 +649,10 @@ impl State {
 
     /// Takes on the ring in the memory in `memory`, which the message gave.
     fn attach(&mut self, memory: u64, lent: bool) -> Reply {
-        self.streams.mark();
+        self.streams.probe();
         self.reap();
         let mut refused = console::protocol::Error::Busy;
-        if let Some(place) = self.streams.free() {
+        if let Some(place) = self.streams.free(lent) {
             refused = console::protocol::Error::Malformed;
             // What is longer than a ring meets the page mapped behind its
             // place, and nothing of it stays mapped.
@@ -908,7 +910,7 @@ fn main(argument: usize) {
             continue;
         }
         if look.is_some_and(|at| clock() >= at) {
-            drain(lock, nap, false, None);
+            drain(lock, nap, Then::Stay, None);
             let (awake, changed) = STATE.with(lock, |s| {
                 s.as_mut().map(|s| {
                     s.streams.looked();
@@ -945,10 +947,13 @@ fn main(argument: usize) {
         // What the rings hold was written before this was sent, or may have
         // been: it comes first. Keys and counts do not wait for it.
         let (protocol, _) = from_message(&got.message);
-        let close = got.badge == 0 && cap.is_none() && Request::decode(&protocol) == Ok(Request::Drain { close: true });
+        let then = match Request::decode(&protocol) {
+            Ok(Request::Drain { then }) if got.badge == 0 && cap.is_none() => then,
+            _ => Then::Stay,
+        };
         if got.badge != console::protocol::KEYS_BADGE && got.message.label != STATS {
             let writes = matches!(Request::decode(&protocol), Ok(Request::Write(_)));
-            drain(lock, nap, close, writes.then_some(got.badge != 0));
+            drain(lock, nap, then, writes.then_some(got.badge != 0));
         }
         stand_aside(nap);
         let turn = STATE.with(lock, |s| {

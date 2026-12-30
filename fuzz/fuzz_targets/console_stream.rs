@@ -95,7 +95,7 @@ fuzz_target!(|input: &[u8]| {
     for step in input.chunks_exact(6).map(step) {
         match step {
             Do::Insert { lent } => {
-                if let Some(place) = table.free() {
+                if let Some(place) = table.free(lent) {
                     memories[place].gone.set(false);
                     memories[place].words[0].set(0);
                     let _ = table.insert(place, &memories[place], lent);

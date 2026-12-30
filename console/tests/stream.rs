@@ -136,7 +136,7 @@ fn a_head_more_than_a_ring_ahead_drops_the_stream() {
         assert_eq!(table.pending(), 0);
         assert_eq!(table.reap(), Some(0));
         assert_eq!(memory.get(CLOSED), 1);
-        assert_eq!(table.free(), Some(0));
+        assert_eq!(table.free(false), Some(0));
     }
 }
 
@@ -238,33 +238,46 @@ impl Port {
     }
 }
 
-/// A console as the program runs it: a lent program floods its ring without
-/// end, and the lender sends write messages of 24 bytes, again and again when
-/// refused. Returns, for each message taken, the ring bytes put out from its
-/// first sending to its being taken, and all the ring bytes.
-fn flood_and_messages(messages: usize) -> (Vec<usize>, usize) {
-    let (mut writer, mut table, _) = pair(true);
+/// A console as the program runs it: `floods` programs write their rings
+/// without end and call at once, and someone sends write messages of 24 bytes,
+/// again and again when refused. `same`: from the floods' own side. Returns,
+/// for each message taken, the ring bytes put out from its first sending to its
+/// being taken, and all the ring bytes.
+fn flood_and_messages(floods: usize, same: bool, messages: usize) -> (Vec<usize>, usize) {
+    let mut table = Table::new();
+    let mut writers = Vec::new();
+    for place in 1..=floods {
+        let memory = Memory::new();
+        table.insert(place, memory, true).unwrap();
+        writers.push(Writer::new(memory));
+    }
     let mut turns = Turns::new();
     let mut port = Port { queued: 0 };
     let (mut now, mut ring, mut waited, mut since) = (0, 0, Vec::new(), 0);
     let mut buffer = [0; 256];
     while waited.len() < messages {
-        // The flood: the ring is as full as it can be.
-        let _ = writer.write(&[b'f'; RING], &mut || Err(()));
-        table.mark();
-        now += 100_000;
-        port.queued = port.queued.saturating_sub(16);
-        while let Step::Took(n) | Step::Blocked(n) =
-            turns.step(&mut table, None, now, &mut buffer, &mut |b| port.put(b))
-        {
-            ring += n;
-            since += n;
-            if n == 0 {
-                break;
+        // Every request has the console mark the rings again.
+        for writer in &mut writers {
+            let _ = writer.write(&[b'f'; RING], &mut || Err(()));
+        }
+        turns.mark(&mut table, now);
+        now += 50_000;
+        // 115,200 baud: a byte in 87 us.
+        port.queued = port.queued.saturating_sub(usize::from(now % 100_000 == 0));
+        let sides: &[Option<bool>] = if same { &[Some(true), None] } else { &[Some(false), None] };
+        for &own in sides {
+            while let Step::Took(n) | Step::Blocked(n) =
+                turns.step(&mut table, own, now, &mut buffer, &mut |b| port.put(b))
+            {
+                ring += n;
+                since += n;
+                if n == 0 {
+                    break;
+                }
             }
         }
-        let (before, others) = (table.pending_of(false), table.pending_of(true));
-        if turns.message_may(now, before, others) {
+        let (mine, other) = (table.pending_of(same), table.pending_of(!same));
+        if turns.message_may(now, mine, other) {
             if port.put(&[b'm'; 24]) == 0 {
                 turns.refused(now);
             } else {
@@ -273,20 +286,70 @@ fn flood_and_messages(messages: usize) -> (Vec<usize>, usize) {
                 since = 0;
             }
         }
-        assert!(now < 60_000_000_000, "a message is never taken: {}", waited.len());
+        assert!(now < 600_000_000_000, "a message is never taken: {}", waited.len());
     }
     (waited, ring)
 }
 
 #[test]
-fn a_flood_holds_a_message_up_by_one_turn_at_most_and_is_not_stopped() {
-    let (waited, ring) = flood_and_messages(100);
-    // The first finds the port as the flood left it; after each, the flood may
-    // fill the port once before the next is refused and its turn begins.
-    for (n, &bytes) in waited.iter().enumerate() {
-        assert!(bytes <= Port::HOLDS + TURN, "message {n} waited for {bytes} bytes");
+fn a_flood_of_the_other_side_holds_a_message_up_by_one_turn_at_most_and_is_not_stopped() {
+    for floods in 1..=3 {
+        let (waited, ring) = flood_and_messages(floods, false, 30);
+        // The first finds the port as the flood left it; after each, the flood
+        // may fill the port once before the next is refused and its turn
+        // begins.
+        for (n, &bytes) in waited.iter().enumerate() {
+            assert!(bytes <= Port::HOLDS + TURN, "{floods} floods: message {n} waited for {bytes} bytes");
+        }
+        assert!(ring >= 29 * TURN, "messages stopped the flood: {ring}");
     }
-    assert!(ring >= 99 * TURN, "messages stopped the flood: {ring}");
+}
+
+#[test]
+fn a_flood_of_its_own_side_holds_a_message_up_by_what_the_rings_held_and_no_more() {
+    for floods in 1..=3 {
+        let (waited, ring) = flood_and_messages(floods, true, 10);
+        for (n, &bytes) in waited.iter().enumerate() {
+            assert!(bytes <= floods * RING + Port::HOLDS, "{floods} floods: message {n} waited for {bytes} bytes");
+        }
+        assert!(ring >= 9 * TURN, "messages stopped the flood: {ring}");
+    }
+}
+
+#[test]
+fn a_ring_woken_while_a_message_waits_is_taken_after() {
+    let (mut writer, mut table, memory) = pair(true);
+    let mut turns = Turns::new();
+    turns.refused(0);
+    writer.write::<()>(b"late", &mut || Ok(())).unwrap();
+    turns.mark(&mut table, 1);
+    assert_eq!((table.pending(), memory.get(IDLE)), (0, 0));
+    assert!(table.is_awake());
+    turns.taken();
+    turns.mark(&mut table, 2);
+    assert_eq!(table.pending(), 4);
+}
+
+#[test]
+fn a_place_is_kept_for_the_lender() {
+    let mut table = Table::new();
+    for n in 0..3 {
+        let place = table.free(true).unwrap();
+        assert_eq!(place, n + 1);
+        table.insert(place, Memory::new(), true).unwrap();
+    }
+    assert_eq!(table.free(true), None, "a fourth of a program's");
+    assert_eq!(table.free(false), Some(0));
+    table.insert(0, Memory::new(), false).unwrap();
+    assert_eq!(table.free(false), None, "a fifth");
+}
+
+#[test]
+fn a_last_call_that_fails_does_not_fail_a_write_that_is_all_in_the_ring() {
+    let (mut writer, mut table, _) = pair(true);
+    writer.write(b"there", &mut || Err(7)).unwrap();
+    table.mark();
+    assert_eq!(table.pending(), 5);
 }
 
 #[test]

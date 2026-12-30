@@ -158,7 +158,7 @@ message where one is not is refused.
 | 6 reset | | |
 | 7 keys | number of bytes, up to 24; set 1 scan codes | 0 or 1: caps lock |
 | 8 stream | 12288, the memory's bytes; its capability | |
-| 9 drain | 0 or 1: close the lent streams | bytes not yet taken |
+| 9 drain | 0; 1 close or 2 drop the lent streams | bytes not yet taken |
 
 Errors: 1 malformed, 2 another read is waiting, 3 cancelled by a reset.
 

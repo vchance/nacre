@@ -15,6 +15,7 @@ use user::mapping::Spot;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
+use console::protocol::Then;
 use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
@@ -60,6 +61,8 @@ const RUNNING_WITH_USB: usize = 2;
 /// How often the shell looks whether its foreground program has ended: there
 /// is no way to wait for that and for the attention key at once.
 const LOOK_NS: u64 = 20_000_000;
+/// Between two asks for what a ring still holds, while the port is behind.
+const DRAIN_NS: u64 = 4_000_000;
 /// What a command on files is answered once `off` was typed.
 const FILES_OFF: &str = "files are off until the next start";
 /// How long after a take-back the shell waits to say whether the program ended.
@@ -521,15 +524,20 @@ impl Jobs {
 
     /// Takes back what was lent, if anything is, and returns the console to
     /// its defaults.
-    fn take_back(&mut self) {
+    fn take_back(&mut self, interrupted: bool) {
         let Some(lent) = self.lent.take() else {
             return;
         };
         let _ = revoke(lent);
         let _ = delete(lent);
-        // All it wrote is on the console before anything is said after it,
-        // and before its memory goes with its budget.
-        while self.console.drain(true).is_ok_and(|pending| pending != 0) {}
+        // Before anything is said after it, and before its memory goes with
+        // its budget: all it wrote is on the console, unless it was
+        // interrupted, when what its ring still holds is not wanted.
+        let then = if interrupted { Then::Drop } else { Then::Close };
+        while self.console.drain(then).is_ok_and(|pending| pending != 0) {
+            // The port is behind: a few hundred bytes go in this long.
+            let _ = wait_until(self.interrupt, 0, clock() + DRAIN_NS);
+        }
         // A read of the program's ends here, and its watch goes.
         if self.console.reset().is_err() || self.console.watch(self.interrupt, 1).is_err() {
             println!("shell: WRONG, could not reset the console");
@@ -1305,7 +1313,7 @@ impl System for Jobs {
                 }
             }
         };
-        self.take_back();
+        self.take_back(interrupted);
         if interrupted {
             self.taken_back += 1;
             // It may be about to end: give it a moment to.

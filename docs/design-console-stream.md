@@ -1,11 +1,14 @@
 # Text to the console through shared memory
 
-Status: **proposal**, 2026-12-30. Built with it, as CONTRIBUTING.md allows.
+Status: **accepted**, 2026-12-30: the owner asked for this step.
 
-The one limit on others that a program writing without end still has: where the
-serial port is slower than it writes, a `write` message of someone else's waits
-for up to 256 bytes of its text (beside what is queued for the port already),
-and then 24 bytes of it are taken at a time (section 5).
+The limit on others that a program writing without end still has, where the
+serial port is slower than it writes: a `write` message of someone else's waits
+for up to 256 bytes of its text, beside what is queued for the port already,
+and 24 bytes of the message are taken at a time. A message from the flooding
+program's own side (a second program lent the console beside it) waits for what
+the rings held when it was first sent, 8 KiB a ring: 0.7 s a ring at 115,200
+baud (section 4).
 
 ## 1. What is there
 
@@ -48,11 +51,13 @@ The console maps all of it, writable for `tail`, `idle` and `closed`.
   `failed` (`busy`: no room for another; `malformed`: not such an object). A
   program refused sends messages instead.
 - **`drain`** (operation 9): the console takes what is in every stream before
-  it answers, and says how many bytes it could not. It can carry `close`,
-  honoured from the capability with no badge only (the shell's): streams of
-  lent capabilities take what they hold now and no more, and are dropped.
+  it answers, and says how many bytes it could not. From the capability with no
+  badge only (the shell's) it can carry `close` (streams of lent capabilities
+  take what they hold now and no more, and are dropped) or `drop` (they are
+  dropped, and what they hold is not put out).
 
-**Writing.** Load `tail`; if there is no room, call `drain` and try again.
+**Writing.** A wake-up call that fails, with every byte already in the ring,
+is not an error of the write. Load `tail`; if there is no room, call `drain` and try again.
 Copy, store `head` (release), a `SeqCst` fence, load `idle`; if it is 1, call
 `drain`.
 
@@ -77,6 +82,11 @@ stops the other. A claim not renewed for 10 ms is dropped: every client sends a
 refused message again at once, unless it is gone. "Sides" are the lender's ring
 and the lent ones.
 
+While a claim stands the console does not move on what it is to take from any
+ring (`Turns::mark`): a message of the flood's own side, which must come after
+that side's text, waits for what was there when it was first refused and no
+more. Without this, one flooding ring refused such a message for ever.
+
 ## 5. Order
 
 - Before the console answers any request but keys and counters, it takes what
@@ -87,12 +97,17 @@ and the lent ones.
   taken", which every client sends again. So where the port is behind, a
   message of the shell's (that a program crashed, say) can come before the
   end of that program's text; the shell's prompt never does (below).
+- The kernel's own line about a fault goes to the port when it happens: it may
+  come before the last text of the ring of the program that faulted.
 - One program's stdout and stderr are one stream.
-- **At the end of a program** (exit, fault, or Ctrl-]) the shell revokes what it
-  lent, then sends `drain` with `close` until nothing is left, then `reset`. The
-  program's budget, and so its memory, is destroyed only after that. So all it
-  wrote is on the console before the shell says anything more. A C program also
-  drains before it exits, so that its text comes before the kernel's line.
+- **At the end of a program** the shell revokes what it lent, then sends
+  `drain` until nothing is left, a few milliseconds apart, then `reset`. The
+  program's budget, and so its memory, is destroyed only after that. One that
+  ended by itself or faulted: with `close`, and all it wrote is on the console
+  before the shell says anything more. One that was interrupted (Ctrl-]): with
+  `drop`, and what its ring still holds is not put out, which at three full
+  rings and a serial port would take seconds. A C program also drains before it
+  exits, so that its text comes before the kernel's line.
 - `reset` drops the lent streams.
 
 ## 6. What a hostile writer can do
@@ -108,7 +123,8 @@ and the lent ones.
 | Sends a memory object longer than a ring | `MAP` fails, see below |
 | Floods | One ring is taken per turn, in pieces of 256 bytes, with the lock let go each millisecond: keys and Ctrl-C are not held up. Turns at the port, section 4 |
 
-**Writers**: 4 at once (the shell's and three lent). Regions with a pager cannot
+**Writers**: 4 at once, the shell's and three lent; the first place is the
+shell's alone, so that a program cannot take all four before the shell prints. Regions with a pager cannot
 be sent: `MAP` takes memory objects, which are never filled on a fault.
 
 **What the console's budget pays.** No call says a memory object's size, so

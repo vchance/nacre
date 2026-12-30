@@ -7661,7 +7661,7 @@ def rings_under_attack(output, wait, serial):
 
     mark = len(output())
     serial("run startcheck hostile\r")
-    after(mark, "their places come back: ok\n", "exited with code 0\n")
+    after(mark, "their places come back: ok\n", "and a ring is taken on: ok\n", "exited with code 0\n")
     answers()
     return problems
 
