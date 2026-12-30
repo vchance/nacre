@@ -96,6 +96,12 @@ pub fn program_output(text: &[u8]) {
 
 pub struct Console;
 
+/// One line of the kernel's log. The caller holds the console lock.
+pub fn log(message: fmt::Arguments) {
+    // A failed console write has nowhere to be reported.
+    let _ = fmt::Write::write_fmt(&mut Console, format_args!("[kernel] {message}\n"));
+}
+
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         crate::klog::keep(s);

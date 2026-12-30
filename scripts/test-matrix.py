@@ -7658,6 +7658,19 @@ def run_full_console(machine, name, log, timeout):
             if not prompt_is_back(output, wait):
                 problems.append(f"a prompt the log cut did not come back: {output()[mark:][-300:]!r}")
             problems += rings_under_attack(output, wait, serial)
+            # How long the pictures of the kernel's strip took is in its log.
+            start_of_log = len(output())
+            serial("log\r")
+            for _ in range(80):
+                seen = len(output())
+                wait(lambda: LOG_MORE in output()[seen:] or "\n> " in output()[seen:], "a screenful of the log")
+                if LOG_MORE not in output()[seen:]:
+                    break
+                serial("\r")
+            said = re.findall(r"screen: the kernel's strip drawn [^\n]*", output()[start_of_log:])
+            if not said:
+                problems.append("the log does not say how long the kernel's strip took to draw")
+            print("\n".join(said[-3:]), flush=True)
             mark = len(output())
             serial("files VOLUME-0000:big\r")
             wait(lambda: "F100.DAT" in output()[mark:], "the listing that is to be cut by a panic")
@@ -13787,14 +13800,18 @@ class Monitor:
         # small buffer waiting on a slow machine.
         time.sleep(0.04)
 
-    def screen(self):
-        """What `read_screen` makes of the screen now."""
+    def picture(self):
+        """The screen now, as a PPM picture."""
         dump = self.path + ".ppm"
         self.command(f"screendump {dump}")
         with open(dump, "rb") as f:
             picture = f.read()
         os.remove(dump)
-        return read_screen(picture)
+        return picture
+
+    def screen(self):
+        """What `read_screen` makes of the screen now."""
+        return read_screen(self.picture())
 
 
 def load_font():
@@ -13810,7 +13827,7 @@ def load_font():
     return glyphs
 
 
-def read_screen(picture):
+def read_screen(picture, console_too=True):
     """(console, kernel strip, console inks, kernel inks) of a PPM picture
     (docs/terminal.md): the text of each, read with the font, and the colours
     (red, green, blue) its characters are drawn in. A cell is two colours, and
@@ -13843,7 +13860,8 @@ def read_screen(picture):
         return text.rstrip()
 
     inks, kernel_inks = set(), set()
-    console = [line(row * cell_height, inks) for row in range((height - strip) // cell_height)]
+    rows = (height - strip) // cell_height if console_too else 0
+    console = [line(row * cell_height, inks) for row in range(rows)]
     kernel = [line(height - strip + 4 + row * cell_height, kernel_inks) for row in range(5)]
     return "\n".join(console).rstrip(), "\n".join(kernel).rstrip(), inks, kernel_inks
 
@@ -13887,6 +13905,21 @@ TEXT_INK = (170, 170, 170)
 KERNEL_INK = (85, 255, 255)
 
 
+def strips_shown(monitor, seconds):
+    """Pictures of the screen taken one after another for `seconds`, without
+    reading them: (the last one, the kernel's strip of each that differs)."""
+    end, strips = time.monotonic() + seconds, {}
+    while True:
+        picture = monitor.picture()
+        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+        width = int(header.group(1))
+        # The strip is the last lines of the picture: `read_screen`.
+        high = 4 + 5 * 16 * min(max(width // 960, 1), 4)
+        strips.setdefault(picture[-high * width * 3:], picture)
+        if time.monotonic() >= end:
+            return picture, list(strips.values())
+
+
 def screen_script(monitor, process, log, timeout):
     """Carries out SCREEN_SCRIPT and writes the screens to the log; returns the
     problem, or None."""
@@ -13901,15 +13934,22 @@ def screen_script(monitor, process, log, timeout):
         # there: a line counts if it was on any of the screens looked at.
         no_serial = False
         while True:
-            console, kernel, inks, kernel_inks = monitor.screen()
-            no_serial |= "console: no serial port" in kernel
+            if typed is None:
+                # A line is in the strip for as long as four more take to be
+                # written, which is less than reading a picture does.
+                picture, shown = strips_shown(monitor, 0.5)
+                no_serial |= any("console: no serial port" in read_screen(one, False)[1] for one in shown)
+                console, kernel, inks, kernel_inks = read_screen(picture)
+            else:
+                console, kernel, inks, kernel_inks = monitor.screen()
             with open(log, "a") as f:
                 f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
             if all(want in console + "\n" for want in expected):
                 break
             if process.poll() is not None or time.monotonic() - start > timeout:
                 return f"no '{expected}' on the screen after {typed!r}"
-            time.sleep(0.05 if typed is None else 0.2)
+            if typed is not None:
+                time.sleep(0.2)
         if typed is None and not no_serial:
             return "the console did not say there is no serial port"
     # The kernel's lines stay in its strip, and the console's above it. The
@@ -13929,7 +13969,32 @@ def screen_script(monitor, process, log, timeout):
         return f"the console's colours are {sorted(inks)}, without the prompt's, an error's or the text's"
     if kernel_inks != {KERNEL_INK}:
         return f"the kernel's strip is drawn in {sorted(kernel_inks)}"
-    return scroll_back(monitor, log)
+    return scroll_back(monitor, log) or crash_screen(monitor, log)
+
+
+def crash_screen(monitor, log):
+    """A panic (an NMI) takes the whole screen: the last lines written and
+    the report below them; returns the problem, or None."""
+    _, strip, *_ = monitor.screen()
+    # The lines of the strip that have been written: the newest last.
+    kept = [line for line in strip.split("\n") if line.strip("? ")]
+    monitor.command("nmi")
+    said = "kernel " + "panic: "
+    for _ in range(50):
+        console, *_ = monitor.screen()
+        if said in console:
+            break
+        time.sleep(0.2)
+    else:
+        return "the crash is not on the screen"
+    # Not the report itself: the log is searched for that word.
+    lines = console.split("\n")
+    at = next(n for n, line in enumerate(lines) if said in line)
+    with open(log, "a") as f:
+        f.write("--- the crash screen, above the report\n" + "\n".join(lines[:at]) + "\n")
+    if not kept or kept[-1] not in lines[:at]:
+        return f"the crash screen lacks the last line written before it, {kept[-1:]}"
+    return None
 
 
 def scroll_back(monitor, log):
