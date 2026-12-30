@@ -127,7 +127,7 @@ shell. `usbread` touches it only through `user::guarded`.
 
 | Call | Says | Answer |
 |---|---|---|
-| `OPEN` | The buffer | A session number, whether the volume was put away cleanly; or why it cannot be read (NTFS, exFAT, several volumes ...) |
+| `OPEN` | The buffer | A session number, whether the volume was put away cleanly, the USB port, and in the buffer what tells the volume from others (`docs/design-volumes.md` 4: label, serial, sectors, the partition's GUID and name; version 3); or why it cannot be read (NTFS, exFAT, several volumes ...), and the port |
 | `LIST` | A folder's path in the buffer, the entry to start at | Entries in the buffer (short name, long name if any, size, folder or not, `findable` or not), and where to go on |
 | `FILE` | A file's path | Its size; it is now the open file |
 | `READ` | An offset | At most 64 KiB in the buffer: one run of clusters, so one call to the disk |

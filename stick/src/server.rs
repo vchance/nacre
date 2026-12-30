@@ -6,7 +6,7 @@ use core::cell::{Cell, RefCell};
 
 use nacre_fat::{Device, Error, Fault, File, Volume};
 
-use crate::{flag, op, split_path, Entry, Status, BUFFER, MAX_PATH, NO_NEXT, PIECE, REQUEST_NS, VERSION};
+use crate::{flag, op, split_path, Entry, Facts, Status, BUFFER, MAX_PATH, NO_NEXT, PIECE, REQUEST_NS, VERSION};
 
 /// The caller's buffer of [`BUFFER`] bytes. It is the caller's memory, so any
 /// copy may find it gone. Dropping it gives it back.
@@ -98,6 +98,8 @@ pub struct Server<'a, D: Stepped, B> {
     limit: &'a Limit<'a>,
     /// Its session number, new for each start and never 0.
     number: u64,
+    /// The USB port its stick is on, 0 where it is not said.
+    port: u64,
     session: Option<Session<'a, D, B>>,
     /// Holds what goes to or from the buffer, [`BUFFER`] bytes.
     bytes: Vec<u8>,
@@ -129,7 +131,12 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
     /// `number` is one no other `usbread` of this boot had: the time it
     /// started at is one.
     pub fn new(disk: &'a RefCell<D>, limit: &'a Limit<'a>, number: u64) -> Self {
-        Server { disk, limit, number: number.max(1), session: None, bytes: vec![0; BUFFER] }
+        Server { disk, limit, number: number.max(1), port: 0, session: None, bytes: vec![0; BUFFER] }
+    }
+
+    /// The USB port the stick is on, which `OPEN` says.
+    pub fn set_port(&mut self, port: u64) {
+        self.port = port;
     }
 
     /// Ends the session, if there is one, and gives its buffer back: for a
@@ -160,9 +167,10 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
             op::LIST | op::FILE | op::READ | op::CLOSE => self.in_session(badge, label, words),
             _ => Err(Status::Invalid),
         };
+        let port = if label == op::OPEN { self.port } else { 0 };
         match done {
             Ok(words) => (Status::Ok, words),
-            Err(status) => (status, [0; 4]),
+            Err(status) => (status, [0, 0, 0, port]),
         }
     }
 
@@ -170,14 +178,17 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
         if words[0] != VERSION {
             return Err(Status::Invalid);
         }
-        let buffer = brought.ok_or(Status::BadBuffer)?;
+        let mut buffer = brought.ok_or(Status::BadBuffer)?;
         // The one before is gone whatever becomes of this one.
         self.session = None;
         let device = Timed { disk: self.disk, limit: self.limit };
         let mut volume = Volume::open(device).map_err(|error| status_of(error, self.limit))?;
         let dirty = volume.dirty().map_err(|error| status_of(error, self.limit))?;
+        let facts = facts(&mut volume).map_err(|error| status_of(error, self.limit))?;
+        let facts = facts.encode().ok_or(Status::Damaged)?;
+        buffer.copy_out(&facts).map_err(|()| Status::BadBuffer)?;
         self.session = Some(Session { badge, buffer, volume, file: None });
-        Ok([self.number, if dirty { 0 } else { flag::CLEAN }, 0, 0])
+        Ok([self.number, if dirty { 0 } else { flag::CLEAN }, facts.len() as u64, self.port])
     }
 
     fn in_session(&mut self, badge: u64, label: u32, words: [u64; 4]) -> Result<[u64; 4], Status> {
@@ -200,6 +211,18 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
         }
         done
     }
+}
+
+/// What the volume and its partition say of themselves.
+fn facts<D: Device>(volume: &mut Volume<D>) -> Result<Facts, Error> {
+    let label = volume.label()?.map_or_else(Vec::new, |label| label.to_vec());
+    let partition = volume.partition()?;
+    let (guid, partition) = match partition {
+        // An all-zero GUID tells nothing apart.
+        Some(part) => ((part.unique_guid != [0; 16]).then_some(part.unique_guid), part.name),
+        None => (None, Default::default()),
+    };
+    Ok(Facts { serial: volume.serial(), sector: volume.sector_bytes(), sectors: volume.sectors(), guid, label, partition })
 }
 
 /// The path of `length` bytes at the start of the buffer, into `bytes`.

@@ -12,3 +12,7 @@ nacre-fat = { path = "../fat" }
 
 [lib]
 bench = false
+
+[dev-dependencies]
+# For the tables the tests build (`fat/tests/common`).
+nacre-gpt = { path = "../gpt" }

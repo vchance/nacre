@@ -83,6 +83,9 @@ pub(super) fn was_empty() -> bool {
 pub(super) struct Running {
     /// The device's generation.
     pub generation: u32,
+    /// Where the stick is (`Record::place`), for `usbread` to say.
+    #[allow(dead_code)]
+    pub place: u32,
     pub domain: u64,
     budget: u64,
     badge: u64,
@@ -404,6 +407,7 @@ pub(super) fn begin(
     };
     let running = Running {
         generation: record.generation,
+        place: record.place(),
         domain,
         budget,
         badge,

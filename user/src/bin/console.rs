@@ -21,18 +21,22 @@
 
 use user::mapping::Spot;
 use console::protocol::{Message as Protocol, Reply, Request, Size};
+use console::pace::Pace;
+use console::render::{Format, Surface};
 use console::terminal::{Scroll, Terminal};
 use console::keyboard::Keyboard;
 use console::uart::{Cause, Uart};
 use console::{Console, Gate, Handled, Ring, Sent, Signal, Transmit, gate};
 use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
 use user::rights::SIGNAL;
+use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
 use user::sync::Mutex;
-use user::terminal::{INTERRUPTS, STATS, from_message, to_message};
+use user::terminal::{INTERRUPTS, PICTURES, STATS, from_message, to_message};
 use user::{
-    BUDGET, Error, Message, NEVER, allocate, console_write, create_notification, create_reply, delete, derive,
-    interrupt_ack, interrupt_bind, map, println, receive, reply, signal, thread_create,
-    thread_start, wait,
+    BUDGET, Error, Message, NEVER, allocate, clock, console_write, create_notification, create_reply, delete,
+    derive, interrupt_ack, interrupt_bind, map, println, receive, reply, signal, thread_create,
+    thread_start, wait, wait_until,
 };
 
 /// Ctrl-], the key that asks for the terminal back. It reaches the lender only,
@@ -58,6 +62,12 @@ const KEYBOARD_FIRED: u64 = 2;
 /// Causes handled for one interrupt before the line is looked at anyway, so a
 /// stuck device cannot hold the lock for ever.
 const CAUSES: usize = 64;
+/// The longest a picture is drawn before the lock is let go, so that a key or
+/// the port is not kept waiting.
+const PIECE: u64 = 1_000_000;
+/// How long the thread that draws and serves stands aside while the interrupt
+/// thread wants the lock.
+const ASIDE: u64 = 50_000;
 
 #[cfg(target_arch = "aarch64")]
 mod port {
@@ -213,55 +223,80 @@ mod keyboard {
 
 /// The console's part of the screen, mapped write-combining and only written.
 struct Screen {
-    stride: usize,
-    scale: usize,
-    layout: font::Layout,
+    format: Format,
 }
 
 /// The most of a screen that is mapped: a larger one is left alone.
 const SCREEN_MOST: usize = 512 << 20;
 const FRAMEBUFFER: Spot = user::spot!(0x3000_0000, SCREEN_MOST);
 
+/// The framebuffer's pixels, written 64 bits at a time where they can be.
+struct Framebuffer;
+
+impl Framebuffer {
+    fn pixel(at: usize, colour: u32) {
+        // SAFETY: callers of `write` keep to the screen's lines, each under
+        // the width, which is at most the stride, all of which is mapped.
+        unsafe { ((FRAMEBUFFER.here() + at * 4) as *mut u32).write_volatile(colour) };
+    }
+}
+
+impl Surface for Framebuffer {
+    fn write(&mut self, mut at: usize, mut pixels: &[u32]) {
+        // The mapping begins on a page: an even pixel is on 8 bytes.
+        if !at.is_multiple_of(2)
+            && let Some((&first, rest)) = pixels.split_first()
+        {
+            Framebuffer::pixel(at, first);
+            (at, pixels) = (at + 1, rest);
+        }
+        let (pairs, last) = pixels.as_chunks::<2>();
+        for &[low, high] in pairs {
+            let both = u64::from(low) | u64::from(high) << 32;
+            // SAFETY: as for `pixel`, two pixels of one line, and aligned.
+            unsafe { ((FRAMEBUFFER.here() + at * 4) as *mut u64).write_volatile(both) };
+            at += 2;
+        }
+        if let &[colour] = last {
+            Framebuffer::pixel(at, colour);
+        }
+    }
+}
+
 impl Screen {
     /// Maps and blanks it, and says how many columns and lines it holds.
     fn open(to: Argument) -> Result<(Screen, usize, usize), Error> {
         let bytes = console::screen_bytes(to.stride, to.height, SCREEN_MOST).ok_or(Error::Invalid)?;
         map(SCREEN, FRAMEBUFFER.at(bytes))?;
-        let screen = Screen {
+        let format = Format {
             stride: to.stride,
             // As the kernel's strip below.
             scale: font::scale(to.width),
             layout: font::Layout::from_code(u64::from(to.layout)),
         };
-        for y in 0..to.height {
-            for x in 0..to.width {
-                screen.pixel(x, y, 0);
-            }
-        }
-        let columns = to.width / (font::WIDTH * screen.scale);
-        let rows = to.height / (font::HEIGHT * screen.scale);
-        Ok((screen, columns, rows))
+        format.blank(&mut Framebuffer, to.width.min(to.stride), to.height);
+        let columns = to.width / (font::WIDTH * format.scale);
+        let rows = to.height / (font::HEIGHT * format.scale);
+        Ok((Screen { format }, columns, rows))
     }
+}
 
-    fn pixel(&self, x: usize, y: usize, colour: u32) {
-        // SAFETY: callers keep `x` under the width, which is at most the
-        // stride, and `y` under the height, all of which is mapped.
-        unsafe { ((FRAMEBUFFER.here() + (y * self.stride + x) * 4) as *mut u32).write_volatile(colour) };
-    }
+/// How long the pictures of half the screen's lines or more have taken, in
+/// nanoseconds, and how many there were.
+#[derive(Default)]
+struct Took {
+    last: u64,
+    longest: u64,
+    count: u64,
+}
 
-    /// Draws the cell at `column`, `row` in colours `fg` over `bg`.
-    fn draw(&self, column: usize, row: usize, byte: u8, fg: u8, bg: u8) {
-        let scale = self.scale;
-        let (left, top) = (column * font::WIDTH * scale, row * font::HEIGHT * scale);
-        let (front, back) = self.layout.pair(fg, bg);
-        for y in 0..font::HEIGHT * scale {
-            let dots = font::row(byte, y / scale);
-            for x in 0..font::WIDTH * scale {
-                let lit = dots & (1 << (x / scale)) != 0;
-                self.pixel(left + x, top + y, if lit { front } else { back });
-            }
-        }
-    }
+/// A picture being drawn: the next line to look at, how many differed and the
+/// time spent with the lock.
+#[derive(Default)]
+struct Picture {
+    row: usize,
+    drawn: usize,
+    spent: u64,
 }
 
 /// The screen's text. Only reached with `STATE` held, so its own lock is never
@@ -293,9 +328,37 @@ struct State {
     waiting: Option<u64>,
     /// The lender's notification and the bits the attention key sets in it.
     owner: Option<(u64, u64)>,
+    /// A key was typed or the view moved: the screen is drawn at once.
+    urgent: bool,
+    took: Took,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Set while the interrupt thread wants `STATE`. The lock is not fair: a
+/// thread that lets go and takes it again at once would get it before one
+/// that waits has woken.
+static WANTED: AtomicU32 = AtomicU32::new(0);
+
+/// Lets the interrupt thread in, waiting on `nap`, which nothing signals.
+fn stand_aside(nap: u64) {
+    while WANTED.load(SeqCst) != 0 {
+        let _ = wait_until(nap, 0, clock().saturating_add(ASIDE));
+    }
+}
+
+/// Draws the lines that have changed, a piece at a time. `nap` is given by the
+/// thread that serves, which stands aside between pieces.
+fn picture(lock: u64, nap: Option<u64>) {
+    let mut picture = Picture::default();
+    loop {
+        if let Some(nap) = nap {
+            stand_aside(nap);
+        }
+        if STATE.with(lock, |s| s.as_mut().is_none_or(|s| s.draw(&mut picture))) {
+            break;
+        }
+    }
+}
 
 /// Signals `bits` on the notification in `to`.
 fn notify(to: u64, bits: u64) {
@@ -313,17 +376,46 @@ fn notify(to: u64, bits: u64) {
 }
 
 impl State {
-    /// Draws what has changed on the screen, and moves output into the port
-    /// while it takes it, asking for an interrupt if some is left.
+    /// Draws a piece of `picture`: whether that was the last of it.
+    fn draw(&mut self, picture: &mut Picture) -> bool {
+        let Some(screen) = &self.screen else {
+            return true;
+        };
+        let started = clock();
+        let (done, rows) = TERMINAL.with(self.lock, |t| {
+            let rows = t.size().1;
+            while picture.row < rows {
+                if let Some((column, cells)) = t.flush_line(picture.row) {
+                    screen.format.line(&mut Framebuffer, column, picture.row, cells);
+                    picture.drawn += 1;
+                }
+                picture.row += 1;
+                if clock().saturating_sub(started) >= PIECE {
+                    break;
+                }
+            }
+            (picture.row >= rows, rows)
+        });
+        picture.spent += clock().saturating_sub(started);
+        if done && picture.drawn != 0 && picture.drawn * 2 >= rows {
+            self.took.last = picture.spent;
+            self.took.longest = self.took.longest.max(picture.spent);
+            self.took.count += 1;
+        }
+        done
+    }
+
+    /// Whether the screen has a line to draw.
+    fn is_changed(&self) -> bool {
+        self.screen.is_some() && TERMINAL.with(self.lock, Terminal::is_changed)
+    }
+
+    /// Moves output into the port while it takes it, asking for an interrupt
+    /// if some is left.
     /// Sends what waits. `signalled` when an interrupt brought us here, which
     /// the kernel also raises when it ended the open line: that is asked about,
     /// as no byte waiting to go may be there to tell.
     fn flush(&mut self, signalled: bool) {
-        if let Some(screen) = &self.screen {
-            TERMINAL.with(self.lock, |t| {
-                t.flush(&mut |column, row, byte, fg, bg, _| screen.draw(column, row, byte, fg, bg));
-            });
-        }
         let Some(uart) = &mut self.uart else {
             return;
         };
@@ -352,11 +444,14 @@ impl State {
     /// Shift with Page Up or Down: moves the screen's view, and is no input.
     fn scroll(&mut self, way: Scroll) {
         TERMINAL.with(self.lock, |t| t.scroll(way));
+        self.urgent = true;
     }
 
     fn typed(&mut self, byte: u8) {
         // Whatever is typed, at either end, is typed at the bottom.
         TERMINAL.with(self.lock, Terminal::to_bottom);
+        // The key's echo, and the bottom of the text, are seen at once.
+        self.urgent = true;
         // Heard by the lender whoever is reading and in any mode, so that a
         // program it lent to cannot keep the terminal.
         if byte == ATTENTION {
@@ -439,10 +534,10 @@ impl State {
         }
         if badge == 0 && message.label == STATS && cap.is_none() {
             let c = self.console.counters();
-            let words = if message.words[0] == INTERRUPTS {
-                [c.interrupts_read, c.interrupts_watch, c.interrupts_kept, 0]
-            } else {
-                [c.bytes_in, c.bytes_out, c.dropped, c.resets]
+            let words = match message.words[0] {
+                INTERRUPTS => [c.interrupts_read, c.interrupts_watch, c.interrupts_kept, 0],
+                PICTURES => [self.took.last / 1000, self.took.longest / 1000, self.took.count, 0],
+                _ => [c.bytes_in, c.bytes_out, c.dropped, c.resets],
             };
             let _ = reply(from, &Message::new(STATS, words));
             return false;
@@ -487,6 +582,25 @@ impl State {
     }
 }
 
+/// The interrupt thread's turn: everything the devices have to say, and the
+/// screen at once if a key was among it. Which devices there are.
+fn service(lock: u64) -> (bool, bool) {
+    WANTED.store(1, SeqCst);
+    let turn = STATE.with(lock, |s| {
+        // It has the lock: the other thread may wait for it in the usual way.
+        WANTED.store(0, SeqCst);
+        s.as_mut().map(|s| {
+            s.service();
+            ((s.uart.is_some(), s.keyboard.is_some()), core::mem::take(&mut s.urgent))
+        })
+    });
+    let (present, urgent) = turn.unwrap_or_default();
+    if urgent {
+        picture(lock, None);
+    }
+    present
+}
+
 /// Waits for the devices' interrupts.
 extern "C" fn interrupts(packed: usize) -> ! {
     // The interrupts' notification and the lock's.
@@ -495,13 +609,7 @@ extern "C" fn interrupts(packed: usize) -> ! {
         if wait(fired).is_err() {
             break;
         }
-        let present = STATE.with(lock, |s| {
-            s.as_mut().map(|s| {
-                s.service();
-                (s.uart.is_some(), s.keyboard.is_some())
-            })
-        });
-        let (serial, keyboard) = present.unwrap_or_default();
+        let (serial, keyboard) = service(lock);
         if serial {
             let _ = interrupt_ack(INTERRUPT);
         }
@@ -509,7 +617,7 @@ extern "C" fn interrupts(packed: usize) -> ! {
             let _ = interrupt_ack(KEYBOARD_INTERRUPT);
         }
         // An edge that came while a line was masked is not seen again.
-        STATE.with(lock, |s| s.as_mut().map(State::service));
+        service(lock);
     }
     println!("console: WRONG, the interrupt thread stopped");
     user::thread_exit()
@@ -518,6 +626,8 @@ extern "C" fn interrupts(packed: usize) -> ! {
 /// Two reply objects: one for the read that waits and one to receive with.
 struct Setup {
     lock: u64,
+    /// A notification nothing signals: what [`stand_aside`] waits on.
+    nap: u64,
     replies: [u64; 2],
 }
 
@@ -567,6 +677,9 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             transmit: Transmit::new(),
             waiting: None,
             owner: None,
+            // The first interrupt, signalled below, draws the screen.
+            urgent: true,
+            took: Took::default(),
         });
     });
     if serial {
@@ -583,13 +696,14 @@ fn setup(to: Argument) -> Result<Setup, Error> {
     // What was typed before now raises no edge: look once. This also draws the
     // cursor.
     signal(fired)?;
-    Ok(Setup { lock, replies })
+    let nap = create_notification(BUDGET)?;
+    Ok(Setup { lock, nap, replies })
 }
 
 user::program!(main);
 
 fn main(argument: usize) {
-    let Setup { lock, replies } = match setup(Argument::unpack(argument)) {
+    let Setup { lock, nap, replies } = match setup(Argument::unpack(argument)) {
         Ok(setup) => setup,
         Err(error) => {
             println!("console: WRONG, could not start: {error:?}");
@@ -597,9 +711,17 @@ fn main(argument: usize) {
         }
     };
     let mut current = replies[0];
+    let mut pace = Pace::new();
     loop {
-        let got = match receive(SERVICE, current, 1, NEVER) {
+        let due = pace.due().unwrap_or(NEVER);
+        if due != NEVER && clock() >= due {
+            picture(lock, Some(nap));
+            pace.drawn(clock());
+            continue;
+        }
+        let got = match receive(SERVICE, current, 1, due) {
             Ok(got) => got,
+            Err(Error::TimedOut) => continue,
             Err(error) => {
                 println!("console: WRONG, receiving gave {error:?}");
                 return;
@@ -614,10 +736,20 @@ fn main(argument: usize) {
             }
             continue;
         }
-        let held = STATE.with(lock, |s| {
-            s.as_mut()
-                .is_some_and(|s| s.message(&got.message, got.badge, cap, current))
+        stand_aside(nap);
+        let turn = STATE.with(lock, |s| {
+            s.as_mut().map(|s| {
+                let held = s.message(&got.message, got.badge, cap, current);
+                (held, core::mem::take(&mut s.urgent), s.is_changed())
+            })
         });
+        let (held, urgent, changed) = turn.unwrap_or_default();
+        // The USB keyboard's keys are seen at once; output in its own time.
+        if urgent {
+            picture(lock, Some(nap));
+        } else if changed {
+            pace.changed(clock());
+        }
         if held {
             current = replies[usize::from(current == replies[0])];
         }

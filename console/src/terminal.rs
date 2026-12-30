@@ -4,9 +4,10 @@
 //!
 //! A cell is a character and two colours, numbers of the 16 standard ones.
 //!
-//! Output changes `cells`; [`Terminal::flush`] draws the cells that differ
-//! from what was last drawn. So a screen is never read, and many scrolls
-//! between two flushes cost one redraw of what changed.
+//! Output changes `cells` and marks their lines; [`Terminal::flush_line`]
+//! compares a marked line with what was last drawn and gives the stretch that
+//! differs. So a screen is never read, a line nothing touched is not looked
+//! at, and many scrolls between two pictures cost one redraw of what changed.
 //!
 //! Understood: `\r`, `\n` (down, keeping the column: the console sends
 //! `\r\n`), backspace (back a cell, and up over a wrap), tab (to the next
@@ -120,6 +121,11 @@ pub struct Terminal<const CELLS: usize, const HISTORY: usize = 0> {
     /// What is on the screen: a byte and its colours, or a byte of 0 for not
     /// yet drawn.
     drawn: [(u8, u8); CELLS],
+    /// The lines of the view that may differ from `drawn`, the cursor's moves
+    /// apart: those are looked for when a line is flushed.
+    changed: [bool; ROWS],
+    /// Where the cursor was in the view when its moves were last marked.
+    seen: (usize, usize),
     /// Whether a line is the rest of the one above, which was full.
     wrapped: [bool; ROWS],
     columns: usize,
@@ -157,6 +163,8 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
             cells: [0; CELLS],
             colours: [0; CELLS],
             drawn: [(0, 0); CELLS],
+            changed: [false; ROWS],
+            seen: (0, 0),
             wrapped: [false; ROWS],
             columns: 0,
             rows: 0,
@@ -191,6 +199,8 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
         self.cells.fill(BLANK);
         self.colours.fill(PLAIN.colours());
         self.drawn.fill((0, 0));
+        self.changed.fill(true);
+        self.seen = (0, 0);
         self.wrapped.fill(false);
         (self.column, self.row, self.full) = (0, 0, false);
         self.state = State::Text;
@@ -211,15 +221,32 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
     /// one stays in sight, but no further than the history goes.
     pub fn scroll(&mut self, way: Scroll) {
         let page = self.rows.saturating_sub(1).max(1);
+        let before = self.back;
         self.back = match way {
             Scroll::Up => (self.back + page).min(self.kept),
             Scroll::Down => self.back.saturating_sub(page),
         };
+        if self.back != before {
+            self.changed.fill(true);
+        }
     }
 
     /// Back to the screen itself.
     pub fn to_bottom(&mut self) {
-        self.back = 0;
+        if self.back != 0 {
+            self.back = 0;
+            self.changed.fill(true);
+        }
+    }
+
+    /// Marks line `row` of the screen. A view that is back shows it lower, or
+    /// not at all: every line is marked, and comparing finds what changed.
+    fn touch(&mut self, row: usize) {
+        if self.back > 0 {
+            self.changed.fill(true);
+        } else if let Some(changed) = self.changed.get_mut(row) {
+            *changed = true;
+        }
     }
 
     /// Where in the history line `n` of it, counted from the oldest, begins.
@@ -337,6 +364,7 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
         let at = self.row * self.columns + self.column;
         self.cells[at] = byte;
         self.colours[at] = self.pen.colours();
+        self.touch(self.row);
         if self.column + 1 < self.columns {
             self.column += 1;
         } else {
@@ -367,6 +395,7 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
             self.colours.copy_within(self.columns..end, 0);
             self.erase(end - self.columns, end);
             self.wrapped.copy_within(1..self.rows, 0);
+            self.changed.fill(true);
         }
         self.wrapped[self.row] = wrap;
     }
@@ -418,36 +447,97 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
             ..PLAIN
         };
         self.colours[from..to].fill(pen.colours());
+        if from < to {
+            for row in from / self.columns..=(to - 1) / self.columns {
+                self.touch(row);
+            }
+        }
     }
 
-    /// Calls `draw` with each cell of the view that has changed: its column,
-    /// line, byte, foreground, background and whether the cursor is on it.
-    /// Under the cursor the two colours are already swapped. Scrolled back,
-    /// the view's top lines are history and the screen's lines are lower by as
-    /// many, the cursor with them.
-    pub fn flush(&mut self, draw: &mut dyn FnMut(usize, usize, u8, u8, u8, bool)) {
-        for row in 0..self.rows {
-            for column in 0..self.columns {
-                let at = row * self.columns + column;
-                let cursor = (column, row) == (self.column, self.row + self.back);
-                let (byte, mut colours) = if row < self.back {
-                    let from = self.kept_line(self.kept - self.back + row) + column;
-                    (self.history[from], self.history_colours[from])
-                } else {
-                    let from = at - self.back * self.columns;
-                    (self.cells[from], self.colours[from])
-                };
-                if cursor {
-                    colours = colours.rotate_left(4);
-                }
-                // The top bit of a byte of ours is free: the cursor.
-                let now = (byte | u8::from(cursor) << 7, colours);
-                if self.drawn[at] != now {
-                    self.drawn[at] = now;
-                    let (fg, bg) = (colours & 15, colours >> 4);
-                    draw(column, row, byte, fg, bg, cursor);
+    /// Marks the lines the cursor left and came to since this was last asked.
+    fn follow_cursor(&mut self) {
+        let now = (self.column, self.row + self.back);
+        if now != self.seen {
+            for row in [self.seen.1, now.1] {
+                if let Some(changed) = self.changed.get_mut(row) {
+                    *changed = true;
                 }
             }
+            self.seen = now;
+        }
+    }
+
+    /// Whether any line may have something to draw.
+    pub fn is_changed(&mut self) -> bool {
+        self.follow_cursor();
+        self.changed[..self.rows].contains(&true)
+    }
+
+    /// Whether line `row` of the view would be compared by a flush now.
+    pub fn is_line_changed(&mut self, row: usize) -> bool {
+        self.follow_cursor();
+        row < self.rows && self.changed[row]
+    }
+
+    /// Takes what line `row` of the view now shows as drawn, calling `differs`
+    /// with the column of each cell that was not and what it is now.
+    fn update(&mut self, row: usize, differs: &mut dyn FnMut(usize, (u8, u8))) {
+        self.follow_cursor();
+        if row >= self.rows || !core::mem::take(&mut self.changed[row]) {
+            return;
+        }
+        // Where the line's characters are: in the history or on the screen.
+        let (kept, start) = if row < self.back {
+            (true, self.kept_line(self.kept - self.back + row))
+        } else {
+            (false, (row - self.back) * self.columns)
+        };
+        for column in 0..self.columns {
+            let at = row * self.columns + column;
+            let cursor = (column, row) == self.seen;
+            let (byte, mut colours) = if kept {
+                (self.history[start + column], self.history_colours[start + column])
+            } else {
+                (self.cells[start + column], self.colours[start + column])
+            };
+            if cursor {
+                colours = colours.rotate_left(4);
+            }
+            // The top bit of a byte of ours is free: the cursor.
+            let now = (byte | u8::from(cursor) << 7, colours);
+            if self.drawn[at] != now {
+                self.drawn[at] = now;
+                differs(column, now);
+            }
+        }
+    }
+
+    /// The stretch of line `row` of the view that has changed, from the first
+    /// cell that differs to the last, which is now taken as drawn: the column
+    /// it starts in and its cells, each the character (the top bit set under
+    /// the cursor) and the colours, the foreground in the low four bits,
+    /// already swapped under the cursor. Scrolled back, the view's top lines
+    /// are history and the screen's lines are lower by as many, the cursor
+    /// with them.
+    pub fn flush_line(&mut self, row: usize) -> Option<(usize, &[(u8, u8)])> {
+        let (mut first, mut last) = (None, 0);
+        self.update(row, &mut |column, _| {
+            first.get_or_insert(column);
+            last = column;
+        });
+        let first = first?;
+        let line = row * self.columns;
+        Some((first, &self.drawn[line + first..=line + last]))
+    }
+
+    /// Calls `draw` with each cell of the view that has changed, one at a
+    /// time: its column, line, byte, foreground, background and whether the
+    /// cursor is on it. [`Terminal::flush_line`] gives them by the stretch.
+    pub fn flush(&mut self, draw: &mut dyn FnMut(usize, usize, u8, u8, u8, bool)) {
+        for row in 0..self.rows {
+            self.update(row, &mut |column, (byte, colours)| {
+                draw(column, row, byte & 0x7f, colours & 15, colours >> 4, byte & 0x80 != 0);
+            });
         }
     }
 }

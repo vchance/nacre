@@ -375,6 +375,47 @@ impl<D: Device> Volume<D> {
         Ok(listing)
     }
 
+    /// The volume's label: the 11 bytes of the root's volume entry, any bytes
+    /// at all. This is the label other systems show; the boot sector's copy of
+    /// it is left behind by some that change it, and is not looked at. No more
+    /// is read of a long root than one [`Volume::list`] reads.
+    pub fn label(&mut self) -> Result<Option<[u8; 11]>, Error> {
+        let clusters = self.chain(self.layout.root, self.directory_limit())?;
+        let mut sector = vec![0; self.layout.sector];
+        let mut left = LIST_SECTORS;
+        for &cluster in &clusters {
+            let first = self.layout.sector_of(cluster)?;
+            for n in 0..u64::from(self.layout.per_cluster) {
+                if left == 0 {
+                    return Ok(None);
+                }
+                left -= 1;
+                self.read_sectors(first + n, &mut sector)?;
+                for bytes in sector.chunks_exact(ENTRY) {
+                    let mut record = Record([0; ENTRY]);
+                    record.0.copy_from_slice(bytes);
+                    match bytes[0] {
+                        0x00 => return Ok(None),
+                        0xE5 => {}
+                        // A long name's part has the label bit too.
+                        _ if record.attributes() & 0x3F == 0x0F => {}
+                        _ if record.attributes() & (LABEL | DIRECTORY) == LABEL && record.first_cluster() == 0 => {
+                            let mut label = [0; 11];
+                            label.copy_from_slice(&bytes[..11]);
+                            // A first byte of 0xE5 would say deleted.
+                            if label[0] == 0x05 {
+                                label[0] = 0xE5;
+                            }
+                            return Ok(Some(label));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The entry that `name` asks for in the directory in `clusters`, to read
     /// it: the first whose short name it is, else the first whose long name it
     /// is, without regard to the case of ASCII letters.

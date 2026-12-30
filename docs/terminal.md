@@ -258,6 +258,11 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 | `stick [folder]` | The files of a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
 | `copy <on stick> <file>` | Copies a file of the stick |
 | `copy <on stick> <folder>/` | The same, into a folder, keeping its name |
+| `volumes` | What volumes there are, and their names (`docs/design-volumes.md`) |
+
+`volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
+from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition's name, or `VOLUME`. So far the names
+are only shown: no command takes one yet.
 
 A name with blanks goes in double quotes (`docs/design-shell-files.md`).
 
@@ -407,13 +412,31 @@ strip begins on a later page, so it cannot be mapped with them. It also
 reports the pixel layout: red first or blue first, as the firmware says, or
 masks of another kind, for which everything is black and white. The mapping is
 write-combining and the program never reads it: it keeps the text as a grid of
-cells and draws only the cells that changed. If the kernel cannot use the screen
+cells and draws only what changed (below). If the kernel cannot use the screen
 that way (no 32-bit framebuffer, an address not on a page boundary, too small)
 there is only the serial port.
 
 **The terminal** (`console::terminal`, host-tested): ASCII; wrap, scroll,
 backspace (also back over a wrap), tab, and `ESC [` cursor moves, position and
 erase, and colours (below). The cursor is a cell with its two colours swapped.
+
+**Drawing** (`console::render`, `console::pace`, host-tested). Output marks
+the lines it changes; a picture compares only those and draws, in each, the
+stretch from the first cell that differs to the last. A stretch is put together
+a scan line at a time in ordinary memory and written 64 bits at a time in
+ascending order, which a write-combining framebuffer takes fastest. A picture
+is **not** drawn for every message: it is drawn once the output has paused for
+2 ms, and while it does not pause, 16 ms after the first change not yet drawn;
+from the end of one picture to the start of the next there are at least 16 ms,
+in which the program that prints is served. So lines that scroll past between
+two pictures are never drawn. A typed key and a move of the view are drawn at
+once. The lock the two threads share is let go after each millisecond of
+drawing, and the thread that serves stands aside while the interrupt thread
+wants it. The serial port is not affected by any of this: it gets each
+message's bytes as before, so the screen may be up to some 16 ms (and a
+picture's own time) behind it. `stats` in the shell says how many pictures of
+half the screen's lines or more there have been, and how long the last and the
+longest took.
 
 **Scrollback** (screen only; a serial terminal has its own, and the kernel's
 strip has none). A line that scrolls off the top of the console's part is kept

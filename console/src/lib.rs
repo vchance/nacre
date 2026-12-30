@@ -7,6 +7,8 @@
 //! - [`uart`]: 16550 and PL011 drivers over a register-access trait.
 //! - [`keyboard`]: the PS/2 keyboard: scan codes to bytes, and the i8042.
 //! - [`terminal`]: a text terminal for the screen.
+//! - [`render`]: its cells as pixels.
+//! - [`pace`]: when the screen is drawn.
 //! - [`shell`]: a command parser and the shell's built-ins over a
 //!   [`shell::System`].
 //!
@@ -18,13 +20,16 @@
 pub mod date;
 pub mod keyboard;
 mod line;
+pub mod pace;
 pub mod protocol;
+pub mod render;
 mod ring;
 mod server;
 pub mod shell;
 pub mod terminal;
 mod transmit;
 pub mod uart;
+pub mod volume;
 
 /// The bytes of a screen of `height` lines of `stride` pixels of four bytes,
 /// if a program can map that much (`most`). The firmware sets both numbers.

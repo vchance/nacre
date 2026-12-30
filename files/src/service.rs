@@ -1183,6 +1183,18 @@ impl<D: BlockDevice + Clone> Service<D> {
                 Ok(([result[0], result[1], result[2], generation], output))
             }
             op::INFO => Ok(([generation, fs.head(), fs.info().free_blocks, flags], 0)),
+            op::VOLUME => {
+                // A name is at most a record's, far less than the buffer.
+                let name = fs.volume_name().as_bytes();
+                let end = 16 + name.len();
+                let Some(out) = buffer.get_mut(..end) else {
+                    return refuse(status::TOO_LARGE);
+                };
+                out[..16].copy_from_slice(&fs.info().pool);
+                out[16..].copy_from_slice(name);
+                // A pool holds one volume today, and it is number 0.
+                Ok(([end as u64, 0, 0, generation], end))
+            }
             op::LOOKUP => {
                 if input > PATH_MAX {
                     return refuse(status::TOO_LARGE);
