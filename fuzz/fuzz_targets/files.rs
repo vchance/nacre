@@ -18,6 +18,28 @@
 //! `nacre-fs check` runs) and reads back after a power cut.
 //!
 //! Run with `cargo +nightly fuzz run files` from the repository root.
+//!
+//! **`files_damage`** (`files_damage.rs`, this file under another name) is the
+//! same service and the same model over a drive that also returns damaged
+//! data: flipped bits, what the block held before, another block's bytes,
+//! zeros or noise; once, until the block is written, or for good; in any
+//! block, labels and root records among them; also while the pool is opened,
+//! opened again and put on a new driver. Then:
+//!
+//! - nothing panics, runs without end or grows without bound;
+//! - every `OK` is still judged against the model, so no damaged byte is ever
+//!   answered as data, and damage in one file does not show in another;
+//! - `CORRUPT` and `FAILED` are answered only when something was damaged;
+//! - an opening for writing shows nothing older than what was answered as
+//!   durable, within one instance of the service always, and at a new instance
+//!   unless both copies of the newest such root were read wrongly;
+//! - an opening for reading only writes nothing, and where the checker and the
+//!   scrub then report nothing, everything reads, as the model has it.
+//!
+//! A new instance that reads both copies of the newest root wrongly takes the
+//! older pool (the format note's section 7 says so). What was durable after it
+//! is given up, and the model goes back with it. Where the pool can then be
+//! more than one of the model's histories, the run ends.
 #![no_main]
 
 use std::cell::{Cell, RefCell};
@@ -31,7 +53,7 @@ use nacre_files::proto::{self, BUFFER, DURABLE, HANDLES, OP_MASK, ROOT_HANDLE, S
 use nacre_files::service::group::{Flushed, Submitted};
 use nacre_files::service::{Clock, Config, Interrupted, Reply, RewireError, Service};
 use nacre_fs::device::BLOCK;
-use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, FormatOptions, Fs, Kind, MemDevice, Retention, Rights, Stamp, WallClock};
+use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, Error, FormatOptions, Fs, Kind, MemDevice, OpenOptions, Retention, Rights, Stamp, WallClock};
 
 const SECOND: u64 = 1_000_000_000;
 const PAGE: u64 = 4096;
@@ -39,6 +61,19 @@ const PAGE: u64 = 4096;
 const STEPS: usize = 160;
 const TXN_AGE: u64 = 30 * SECOND;
 const IDLE: u64 = 60 * SECOND;
+/// Which of the two targets this is.
+const DAMAGE: bool = same(env!("CARGO_BIN_NAME"), "files_damage");
+/// A root slot's ring holds this many.
+const SLOTS: u64 = nacre_fs::format::SLOTS;
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut at = 0;
+    while at < a.len() && at < b.len() && a[at] == b[at] {
+        at += 1;
+    }
+    at == a.len() && at == b.len()
+}
 
 // ---------------------------------------------------------------- the drive
 
@@ -49,8 +84,135 @@ struct Drive {
     /// What a failed flush gave up: reads still show it, the medium never
     /// gets it, and no later flush says so.
     given_up: BTreeMap<u64, Box<[u8]>>,
-    /// Device calls that met a fault.
+    /// Device calls that met a fault, damaged reads among them.
     faults: u32,
+    damage: Damage,
+}
+
+/// What the drive reads wrongly (`files_damage`).
+#[derive(Default)]
+struct Damage {
+    /// What each block held before it was last written.
+    before: BTreeMap<u64, Box<[u8]>>,
+    /// The blocks written last, newest at the end.
+    recent: Vec<u64>,
+    /// Blocks that read wrongly, at every read.
+    bad: BTreeMap<u64, Rot>,
+    /// Reads of one block that go wrong once: the blocks read until then.
+    once: Vec<(u32, Rot)>,
+    /// Wrong blocks handed out so far.
+    lies: u32,
+    /// The root slots a wrong block was handed out of, by ring.
+    roots: [u64; 2],
+}
+
+#[derive(Clone, Copy)]
+struct Rot {
+    how: u8,
+    seed: u32,
+    /// Writing the block does not mend it.
+    sticky: bool,
+}
+
+impl Drive {
+    fn blocks(&self) -> u64 {
+        (self.stable.len() / BLOCK) as u64
+    }
+
+    fn held(&self, at: u64) -> &[u8] {
+        match self.cache.get(&at).or_else(|| self.given_up.get(&at)) {
+            Some(held) => held,
+            None => &self.stable[at as usize * BLOCK..][..BLOCK],
+        }
+    }
+
+    /// Makes `part`, block `at` as it is held, read as `rot` has it.
+    fn spoil(&mut self, at: u64, part: &mut [u8], rot: Rot) {
+        let seed = rot.seed as usize;
+        match rot.how % 5 {
+            // A few bits, or one.
+            0 => {
+                for n in 0..1 + seed % 4 {
+                    // Early bytes are where the records are.
+                    let byte = if seed & 0x100 == 0 { (seed >> 9) % 512 } else { (seed >> 9) % BLOCK };
+                    part[(byte + n * 37) % BLOCK] ^= 1 << (seed % 8);
+                }
+            }
+            // What was there before the last write.
+            1 => match self.damage.before.get(&at) {
+                Some(before) => part.copy_from_slice(before),
+                None => part.fill(0),
+            },
+            // Another block's bytes: one written lately, the same block of the
+            // other ring or the other label, or any.
+            2 => {
+                let blocks = self.blocks();
+                let from = match seed % 3 {
+                    0 if !self.damage.recent.is_empty() => self.damage.recent[(seed >> 2) % self.damage.recent.len()],
+                    1 => (at + 1 + (seed as u64 >> 2) % 4) % blocks,
+                    _ => (seed as u64 >> 2) % blocks,
+                };
+                let from = self.held(from).to_vec();
+                part.copy_from_slice(&from);
+            }
+            3 => part.fill(0),
+            _ => {
+                let mut x = rot.seed | 1;
+                for byte in part.iter_mut() {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    *byte = x as u8;
+                }
+            }
+        }
+    }
+
+    /// One block of a read: `part` as it is held comes out as it is read.
+    fn damaged(&mut self, at: u64, part: &mut [u8], quiet: bool) {
+        let mut rot = self.damage.bad.get(&at).copied();
+        if !quiet {
+            let mut n = 0;
+            while n < self.damage.once.len() {
+                if self.damage.once[n].0 == 0 {
+                    rot = Some(self.damage.once.remove(n).1);
+                } else {
+                    self.damage.once[n].0 -= 1;
+                    n += 1;
+                }
+            }
+        }
+        let Some(rot) = rot else { return };
+        let true_bytes = part.to_vec();
+        self.spoil(at, part, rot);
+        if part == true_bytes {
+            return;
+        }
+        self.damage.lies += 1;
+        if !quiet {
+            self.faults += 1;
+        }
+        let blocks = self.blocks();
+        for (ring, first) in [1, blocks - 1 - SLOTS].into_iter().enumerate() {
+            if (first..first + SLOTS).contains(&at) {
+                self.damage.roots[ring] |= 1 << (at - first);
+            }
+        }
+    }
+
+    /// Every root slot that holds something was read wrongly, at some time.
+    fn every_root_lied(&self) -> bool {
+        let firsts = [1, self.blocks() - 1 - SLOTS];
+        firsts.into_iter().zip(self.damage.roots).all(|(first, lied)| {
+            (0..SLOTS).all(|slot| lied >> slot & 1 == 1 || self.held(first + slot).iter().all(|&b| b == 0))
+        })
+    }
+
+    /// Both copies of the root record of checkpoint `sequence` were read
+    /// wrongly, at some time.
+    fn root_lost(&self, sequence: u64) -> bool {
+        self.damage.roots.iter().all(|ring| ring >> (sequence % SLOTS) & 1 == 1)
+    }
 }
 
 #[derive(Default)]
@@ -115,8 +277,21 @@ impl Driver {
     fn put(&self, block: u64, data: &[u8]) {
         let mut drive = self.drive.borrow_mut();
         for (n, part) in data.chunks(BLOCK).enumerate() {
-            drive.given_up.remove(&(block + n as u64));
-            drive.cache.insert(block + n as u64, part.into());
+            let at = block + n as u64;
+            if DAMAGE {
+                let before = drive.held(at).into();
+                drive.damage.before.insert(at, before);
+                drive.damage.recent.retain(|&b| b != at);
+                drive.damage.recent.push(at);
+                if drive.damage.recent.len() > 48 {
+                    drive.damage.recent.remove(0);
+                }
+                if drive.damage.bad.get(&at).is_some_and(|rot| !rot.sticky) {
+                    drive.damage.bad.remove(&at);
+                }
+            }
+            drive.given_up.remove(&at);
+            drive.cache.insert(at, part.into());
         }
     }
 
@@ -144,12 +319,12 @@ impl BlockDevice for Driver {
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.range(block, buffer.len())?;
         self.step()?;
-        let drive = self.drive.borrow();
+        let drive = &mut *self.drive.borrow_mut();
         for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
             let at = block + n as u64;
-            match drive.cache.get(&at).or_else(|| drive.given_up.get(&at)) {
-                Some(held) => part.copy_from_slice(held),
-                None => part.copy_from_slice(&drive.stable[at as usize * BLOCK..][..BLOCK]),
+            part.copy_from_slice(drive.held(at));
+            if DAMAGE {
+                drive.damaged(at, part, self.plan.quiet.get());
             }
         }
         Ok(())
@@ -206,12 +381,17 @@ impl BlockDevice for Driver {
     }
 }
 
-/// A pool as it was formatted, one of each size.
+fn options() -> FormatOptions {
+    FormatOptions { pool: *b"file fuzz pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() }
+}
+
+/// A pool as it was formatted, one of each size; the damage target has each
+/// in format version 2 as well.
 fn image(size: usize) -> &'static [u8] {
-    static IMAGES: [OnceLock<Vec<u8>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    static IMAGES: [OnceLock<Vec<u8>>; 6] = [const { OnceLock::new() }; 6];
     IMAGES[size].get_or_init(|| {
-        let options = FormatOptions { pool: *b"file fuzz pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() };
-        let blocks = [256, 384, 1024][size];
+        let options = FormatOptions { version: 1 + size as u32 / 3, ..options() };
+        let blocks = [256, 384, 1024][size % 3];
         let fs = Fs::format(MemDevice::new(blocks), options).unwrap();
         fs.into_device().into_image()
     })
@@ -371,24 +551,49 @@ fn proto_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 255 && name != "." && name != ".." && !name.bytes().any(|b| b == b'/' || b == 0)
 }
 
-/// Whether the pool's head is `tree`.
-fn holds(fs: &mut Fs<Driver>, tree: &Tree) -> Result<(), String> {
+/// Whether `error` is what damage may make of a read.
+fn unreadable(error: &Error) -> bool {
+    DAMAGE && matches!(error, Error::Corrupt(_) | Error::Mismatch(_))
+}
+
+/// Whether the pool's head is `tree`, so far as it reads: `false` if something
+/// did not.
+fn holds(fs: &mut Fs<Driver>, tree: &Tree) -> Result<bool, String> {
     let root = fs.root();
+    holds_at(fs, root, tree, false)
+}
+
+/// The same for the tree below `root`; `old` if it is a kept commit's, where a
+/// file that keeps no history has no content.
+fn holds_at(fs: &mut Fs<Driver>, root: nacre_fs::Handle, tree: &Tree, old: bool) -> Result<bool, String> {
+    let mut all = true;
+    macro_rules! read {
+        ($result:expr, $($what:tt)+) => {
+            match $result {
+                Ok(found) => found,
+                Err(e) if unreadable(&e) => {
+                    all = false;
+                    continue;
+                }
+                Err(e) => return Err(format!("{}: {e:?}", format_args!($($what)+))),
+            }
+        };
+    }
     let mut stack = vec![(root, ROOT, String::new())];
     while let Some((handle, object, path)) = stack.pop() {
         let node = tree.get(object).ok_or_else(|| format!("{path}: not in the model"))?;
-        let stat = fs.stat(None, &handle).map_err(|e| format!("{path}: stat {e:?}"))?;
+        let stat = read!(fs.stat(None, &handle), "{path}: stat");
         if (stat.kind == Kind::Dir) != node.dir {
             return Err(format!("{path}: kind"));
         }
         if node.dir {
-            let entries = fs.list(None, &handle, None, usize::MAX).map_err(|e| format!("{path}: list {e:?}"))?;
+            let entries = read!(fs.list(None, &handle, None, usize::MAX), "{path}: list");
             if entries.iter().map(|e| &e.name).ne(node.names.keys()) {
                 let found: Vec<&String> = entries.iter().map(|e| &e.name).collect();
                 return Err(format!("{path}/: names {found:?}, the model has {:?}", node.names.keys()));
             }
             for (name, &child) in &node.names {
-                let found = fs.lookup(None, &handle, name).map_err(|e| format!("{path}/{name}: {e:?}"))?;
+                let found = read!(fs.lookup(None, &handle, name), "{path}/{name}");
                 stack.push((found, child, format!("{path}/{name}")));
             }
             continue;
@@ -403,14 +608,17 @@ fn holds(fs: &mut Fs<Driver>, tree: &Tree) -> Result<(), String> {
         } else {
             pages.extend([0, (node.size - 1) / PAGE]);
         }
+        if old && node.marks & mark::NO_HISTORY != 0 {
+            continue;
+        }
         for page in pages {
-            let got = fs.read(None, &handle, page * PAGE, PAGE as usize).map_err(|e| format!("{path}: read {e:?}"))?;
+            let got = read!(fs.read(None, &handle, page * PAGE, PAGE as usize), "{path}: read");
             if got != node.read(page * PAGE, PAGE) {
                 return Err(format!("{path}: the bytes of page {page}"));
             }
         }
     }
-    Ok(())
+    Ok(all)
 }
 
 #[derive(Clone, Copy)]
@@ -502,11 +710,22 @@ struct Rig {
     interrupted: Option<Kept>,
     /// The faults that have been answered for by a reopening.
     seen: u32,
+    /// Histories the model left behind when the pool was found older: what
+    /// the drive still has of one may come to be read again.
+    forks: Vec<BTreeMap<u64, Tree>>,
+    /// The model no longer knows which history the pool has: the run ends.
+    blind: bool,
 }
 
 impl Rig {
     fn new(size: usize) -> Self {
-        let drive = Drive { stable: image(size).to_vec(), cache: BTreeMap::new(), given_up: BTreeMap::new(), faults: 0 };
+        let drive = Drive {
+            stable: image(size).to_vec(),
+            cache: BTreeMap::new(),
+            given_up: BTreeMap::new(),
+            faults: 0,
+            damage: Damage::default(),
+        };
         let driver = Driver { drive: Rc::new(RefCell::new(drive)), plan: Rc::default(), read_only: false };
         let (fs, _) = open_pool(driver.clone(), None).unwrap();
         let durable = fs.info().sequence;
@@ -530,6 +749,8 @@ impl Rig {
             next_ticket: 1,
             interrupted: None,
             seen: 0,
+            forks: Vec::new(),
+            blind: false,
         }
     }
 
@@ -583,22 +804,75 @@ impl Rig {
 
     /// The pool was opened again: it holds the model at its checkpoint, with
     /// or without `doubt`, the changes of a request whose end is not known.
-    /// Says whether they are there.
-    fn reopened(&mut self, doubt: &[Change]) -> bool {
-        let Some(sequence) = self.look(|fs| fs.info().sequence) else { return false };
-        assert!(sequence >= self.durable, "what was durable at {} is lost: the pool is at {sequence}", self.durable);
+    /// Says whether they are there. `new` for a new instance of the service,
+    /// which has nothing to hold the drive to.
+    fn reopened(&mut self, doubt: &[Change], new: bool) -> bool {
+        let Some(info) = self.look(|fs| fs.info()) else {
+            // No pool at all: nothing is served until there is one.
+            if !self.service.detached() {
+                self.generation = self.service.generation();
+                self.clients.iter_mut().flatten().for_each(|c| c.txns.clear());
+            }
+            return false;
+        };
+        let sequence = info.sequence;
+        // A newer root that is there, with trees that do not read, is named.
+        let shown = info.rolled_back_from.unwrap_or(sequence);
+        assert!(info.rolled_back_from.is_none() || (info.read_only && self.lies() > 0), "an older root is written on");
+        if shown < self.durable {
+            assert!(
+                new && self.driver.drive.borrow().root_lost(self.durable),
+                "what was durable at {} is lost: the pool is at {sequence}",
+                self.durable
+            );
+            // Given up for good once the pool is written.
+            if !info.read_only {
+                self.durable = sequence;
+            }
+        }
         let base = self.then(sequence);
         let without = self.look(|fs| holds(fs, &base)).unwrap();
         let mut landed = false;
-        self.head = base;
-        if let Err(first) = without {
-            assert!(!doubt.is_empty(), "the reopened pool at {sequence} is not as it was then: {first}");
-            let with = self.head.applied(doubt);
-            if let Err(second) = self.look(|fs| holds(fs, &with)).unwrap() {
-                panic!("the reopened pool at {sequence} is neither: {first}; with the request: {second}");
+        let mut found = match &without {
+            Ok(_) => Some(base.clone()),
+            Err(_) => None,
+        };
+        // With a part that does not read, the request may or may not be there.
+        // The request can only be in a pool that holds all there was before it.
+        if !doubt.is_empty() && !matches!(without, Ok(true)) && base == self.head {
+            let with = base.applied(doubt);
+            match self.look(|fs| holds(fs, &with)).unwrap() {
+                Ok(_) if found.is_some() => self.blind |= with != base,
+                Ok(_) => {
+                    found = Some(with);
+                    landed = true;
+                }
+                Err(second) if found.is_none() => {
+                    panic!("the reopened pool at {sequence} is neither: {}; with the request: {second}", without.clone().unwrap_err())
+                }
+                Err(_) => {}
             }
-            self.head = with;
-            landed = true;
+        }
+        // A history the model left behind.
+        for fork in std::mem::take(&mut self.forks) {
+            let then = fork.range(..=sequence).next_back().map_or_else(Tree::new, |(_, tree)| tree.clone());
+            if self.look(|fs| holds(fs, &then)).unwrap().is_ok() {
+                match &found {
+                    Some(tree) => self.blind |= *tree != then,
+                    None => {
+                        found = Some(then);
+                        self.at.clone_from(&fork);
+                    }
+                }
+            }
+            self.forks.push(fork);
+        }
+        let Some(tree) = found else {
+            panic!("the reopened pool at {sequence} is not as it was then: {}", without.unwrap_err());
+        };
+        self.head = tree;
+        if DAMAGE && self.at.keys().next_back().is_some_and(|&last| last > sequence) && self.forks.len() < 8 {
+            self.forks.push(self.at.clone());
         }
         self.at.split_off(&sequence);
         self.at.insert(sequence, self.head.clone());
@@ -609,6 +883,10 @@ impl Rig {
             client.maps.clear();
         }
         landed
+    }
+
+    fn lies(&self) -> u32 {
+        self.driver.drive.borrow().damage.lies
     }
 
     fn faults(&self) -> u32 {
@@ -625,7 +903,7 @@ impl Rig {
         if self.service.generation() != self.generation && !self.service.detached() {
             assert!(self.faults() > self.seen, "the pool failed by itself");
             self.seen = self.faults();
-            self.reopened(doubt);
+            self.reopened(doubt, false);
         }
     }
 
@@ -732,7 +1010,7 @@ impl Rig {
         let slot = call.slot;
         assert!(reply.out <= BUFFER);
         assert!(hit || reply.status != status::FAILED, "{}: FAILED with nothing wrong", call.label);
-        assert_ne!(reply.status, status::CORRUPT, "nothing was damaged");
+        assert!(reply.status != status::CORRUPT || (hit && self.lies() > 0), "{}: CORRUPT with nothing damaged", call.label);
         if reply.status != status::OK {
             assert_eq!(reply.out, 0);
         }
@@ -794,6 +1072,22 @@ impl Rig {
         // commit it took, or a change that may have left it half done. Where
         // the model cannot tell, the client aborts it.
         let op = call.label & OP_MASK;
+        // A change in a transaction that met damage may have left it half
+        // done: the service has given it up.
+        let changes = matches!(op, op::CREATE | op::REMOVE | op::RENAME | op::WRITE..=op::TRUNCATE | op::SET_NEVER_PURGE);
+        if changes && b != 0 && answered == status::CORRUPT {
+            let clock = self.clock();
+            let next = self.service.request(call.slot, op::STAT, [ROOT_HANDLE, b, 0, 0], &mut self.buffer, &clock);
+            self.notice_reopen(&[]);
+            assert!(
+                matches!(next.status, status::ABORTED | status::FAILED | status::NO_SESSION),
+                "{op}: a transaction goes on after damage in it: {}",
+                next.status
+            );
+            if let Some(client) = &mut self.clients[call.slot] {
+                client.txns.remove(&b);
+            }
+        }
         let given_up = match op {
             op::COMMIT => Some(a).filter(|_| !matches!(answered, status::LATER | status::FULL | status::INVALID)),
             op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE => {
@@ -812,7 +1106,8 @@ impl Rig {
         // A handle of the head to what is there never says it is gone.
         if answered == status::REMOVED && b == 0 && matches!(op, op::LOOKUP | op::CREATE | op::REMOVE | op::LIST..=op::TRUNCATE) {
             if let Some(held) = client.handles.get(&a) {
-                assert!(held.at.is_some() || self.head.get(held.object).is_none(), "{op}: REMOVED on a handle to what is there");
+                // A handle may have been given up with a pool found older.
+                assert!(held.at.is_some() || self.head.get(held.object).is_none() || !self.forks.is_empty(), "{op}: REMOVED on a handle to what is there");
             }
         }
         if hit || op != op::READ || b != 0 || d > BUFFER as u64 {
@@ -1268,13 +1563,16 @@ impl Rig {
         // A root this opening only read may be lost with the power: then the
         // drive holds an older pool than the service had, and is refused.
         let may_be_older = cut.is_some() && self.service.pool_sequence() > self.durable;
-        match self.service.rewire(self.driver.clone(), flushed) {
+        let lies = self.lies();
+        let answer = self.service.rewire(self.driver.clone(), flushed);
+        let lied = self.lies() != lies;
+        match answer {
             Ok(()) => {}
             Err(RewireError::Open(e)) => {
-                assert!(lose.is_some(), "the pool did not open on a new driver: {e:?}");
+                assert!(lose.is_some() || lied, "the pool did not open on a new driver: {e:?}");
                 return;
             }
-            Err(RewireError::NotThePool) if may_be_older => {
+            Err(RewireError::NotThePool) if may_be_older || lied => {
                 self.service.take_alarm();
                 return;
             }
@@ -1283,7 +1581,7 @@ impl Rig {
         assert!(!self.service.take_alarm());
         let kept = self.interrupted.take();
         let doubt = kept.as_ref().map_or_else(Vec::new, |k| k.doubt.clone());
-        let landed = self.reopened(&doubt);
+        let landed = self.reopened(&doubt, false);
         // As the program does: the group first, then the interrupted request.
         let answered = self.service.resolve_parked();
         self.answered(&answered, true);
@@ -1357,7 +1655,26 @@ impl Rig {
         if flush {
             self.driver.flush().unwrap();
         }
-        let (fs, _) = open_pool(self.driver.clone(), None).unwrap_or_else(|e| panic!("the pool does not open again: {e}"));
+        // As a machine does: with leave to format a blank partition.
+        let held = DAMAGE.then(|| self.contents());
+        let lies = self.lies();
+        let (fs, opened) = match open_pool(self.driver.clone(), DAMAGE.then(options)) {
+            Ok(opened) => opened,
+            Err(e) => {
+                assert!(self.lies() != lies, "the pool does not open again: {e}");
+                assert!(held.is_none_or(|held| held == self.contents()), "a pool that was not opened was written: {e}");
+                self.blind = true;
+                return;
+            }
+        };
+        // A pool whose every root record reads as nothing is taken for a
+        // format that was cut before its first checkpoint, and made again
+        // (`files/src/open.rs`, `may_format`).
+        if opened == nacre_files::open::Opened::Formatted {
+            assert!(self.driver.drive.borrow().every_root_lied(), "a pool was formatted over");
+            self.blind = true;
+            return;
+        }
         self.instance += 1;
         self.service = Service::new(fs, Config::F3).with_instance(self.instance).unwrap();
         self.clients.iter_mut().for_each(|c| *c = None);
@@ -1365,7 +1682,160 @@ impl Rig {
         // A request the driver's loss interrupted is never answered, and may
         // have landed all the same.
         let doubt = self.interrupted.take().map_or_else(Vec::new, |k| k.doubt);
-        self.reopened(&doubt);
+        self.reopened(&doubt, true);
+    }
+
+    /// Every block as it is held.
+    fn contents(&self) -> Vec<u8> {
+        let drive = self.driver.drive.borrow();
+        let mut out = drive.stable.clone();
+        for (&at, part) in drive.given_up.iter().chain(&drive.cache) {
+            out[at as usize * BLOCK..][..BLOCK].copy_from_slice(part);
+        }
+        out
+    }
+
+    /// The drive opened for reading only, past everything the service holds in
+    /// memory: nothing is written, and where the checker and the scrub find
+    /// nothing wrong, everything reads and is what the model has.
+    fn inspect(&mut self) {
+        let held = self.contents();
+        let plan = Rc::<Plan>::default();
+        plan.quiet.set(true);
+        let driver = Driver { drive: self.driver.drive.clone(), plan, read_only: true };
+        let only = OpenOptions { read_only: true, ..OpenOptions::default() };
+        if let Ok(mut fs) = Fs::open(driver, only) {
+            let report = fs.check().expect("the check runs");
+            let scrub = fs.scrub().expect("the scrub runs");
+            let info = fs.info();
+            // Where the pool can be more than one of the model's histories,
+            // there is nothing to hold the content to.
+            let judged = !self.blind && self.forks.is_empty();
+            if judged && info.sequence >= self.durable {
+                let sound = report.ok() && scrub.errors.is_empty() && info.rolled_back_from.is_none();
+                // The head, then every kept commit. Past the model's newest
+                // change is what a request in doubt made.
+                let newest = self.at.keys().next_back().copied().unwrap_or(0);
+                let root = fs.root();
+                let mut trees = Vec::new();
+                if self.interrupted.is_none() && info.sequence >= newest {
+                    trees.push((root, self.then(info.sequence), false));
+                }
+                match fs.commits() {
+                    Ok(commits) => {
+                        for commit in commits.iter().filter(|c| c.sequence <= newest) {
+                            match fs.open_at(&root, commit.sequence) {
+                                Ok(old) => trees.push((old, self.then(commit.sequence), true)),
+                                Err(e) => assert!(!sound && unreadable(&e), "commit {}: {e:?}", commit.sequence),
+                            }
+                        }
+                    }
+                    Err(e) => assert!(!sound && unreadable(&e), "the commits: {e:?}"),
+                }
+                for (handle, tree, old) in trees {
+                    match holds_at(&mut fs, handle, &tree, old) {
+                        Ok(all) => assert!(all || !sound, "the checker calls a damaged pool sound"),
+                        Err(error) => panic!("read only, at {}: {error}", info.sequence),
+                    }
+                }
+            } else if judged {
+                assert!(
+                    self.driver.drive.borrow().root_lost(self.durable) || info.rolled_back_from.is_some_and(|n| n >= self.durable),
+                    "read only, the pool is at {} and {} was durable",
+                    info.sequence,
+                    self.durable
+                );
+            }
+        }
+        assert!(held == self.contents(), "an opening for reading only wrote");
+    }
+
+    /// One thing done to the drive, or to the service on it.
+    fn harm(&mut self, input: &mut Input) {
+        let what = input.byte() % 16;
+        match what {
+            // A block that reads wrongly from now on, or once.
+            0..=10 => {
+                let blocks = self.blocks_to_harm(input);
+                let how = input.byte();
+                let seed = u32::from_le_bytes(std::array::from_fn(|_| input.byte()));
+                let rot = Rot { how, seed, sticky: how >= 0xc0 };
+                let after = u32::from(input.byte());
+                let drive = &mut *self.driver.drive.borrow_mut();
+                if what <= 7 {
+                    for at in blocks {
+                        drive.damage.bad.insert(at, rot);
+                    }
+                } else if drive.damage.once.len() < 8 {
+                    // Whatever is read then.
+                    drive.damage.once.push((after % 96, rot));
+                }
+            }
+            11 => {
+                let drive = &mut *self.driver.drive.borrow_mut();
+                drive.damage.bad.clear();
+                drive.damage.once.clear();
+            }
+            12 | 13 => {
+                let how = input.byte();
+                let cut = (how & 1 == 1).then(|| input.byte());
+                self.restart(cut, how & 2 == 0);
+                if how & 4 == 0 && !self.blind {
+                    self.sync();
+                }
+            }
+            14 => self.inspect(),
+            // A write that fails: the pool is opened again in place.
+            _ => {
+                self.driver.plan.fail.set(Some((u32::from(input.byte() % 6), input.byte() & 1 == 1)));
+                self.driver.plan.forget.set(input.byte());
+            }
+        }
+    }
+
+    /// Which blocks a fault is to be in.
+    fn blocks_to_harm(&mut self, input: &mut Input) -> Vec<u64> {
+        let sequence = self.service.pool_sequence();
+        let class = input.byte();
+        let pick = usize::from(u16::from_le_bytes([input.byte(), input.byte()]));
+        let drive = self.driver.drive.borrow();
+        let blocks = drive.blocks();
+        let data = 1 + SLOTS..blocks - 1 - SLOTS;
+        match class % 8 {
+            // A label, or both.
+            0 => match pick % 3 {
+                0 => vec![0],
+                1 => vec![blocks - 1],
+                _ => vec![0, blocks - 1],
+            },
+            // The root record of the newest checkpoint, or of one shortly
+            // before: one copy or both.
+            1 | 2 => {
+                let back = if pick & 3 == 0 { (pick >> 2) as u64 % 4 } else { 0 };
+                let slot = sequence.wrapping_sub(back) % SLOTS;
+                let copies = [1 + slot, blocks - 1 - SLOTS + slot];
+                match pick >> 8 & 3 {
+                    0 => vec![copies[0]],
+                    1 => vec![copies[1]],
+                    _ => copies.to_vec(),
+                }
+            }
+            // Something written lately: a tree node, a chunk, a root.
+            3..=6 => {
+                let lately: Vec<u64> = drive.damage.recent.iter().rev().copied().filter(|b| data.contains(b)).collect();
+                if lately.is_empty() {
+                    return Vec::new();
+                }
+                let first = lately[pick % lately.len()];
+                // Sometimes all of a node's blocks.
+                if class >= 128 { (first..data.end.min(first + 4)).collect() } else { vec![first] }
+            }
+            // Any block that holds something.
+            _ => {
+                let used: Vec<u64> = data.filter(|&at| drive.held(at).iter().any(|&b| b != 0)).collect();
+                used.get(pick % used.len().max(1)).copied().into_iter().collect()
+            }
+        }
     }
 
     /// A new session is told that everything is durable.
@@ -1382,6 +1852,9 @@ impl Rig {
     fn lost_roots(&mut self, times: u8) {
         for round in 0..times {
             self.restart(None, true);
+            if self.blind {
+                return;
+            }
             self.open(Rights::ALL.0, 0);
             let step = |label, words: [u64; 4], input: &[u8]| Call { slot: 0, label, words, input: input.to_vec() };
             self.request(step(op::CREATE, [ROOT_HANDLE, 0, 1, kind::FILE], b"f"), false);
@@ -1392,7 +1865,9 @@ impl Rig {
             let data = vec![round; BUFFER];
             self.request(step(op::WRITE | DURABLE, [file, 0, 0, BUFFER as u64], &data), false);
         }
-        self.restart(Some(0), true);
+        if !self.blind {
+            self.restart(Some(0), true);
+        }
     }
 
     /// A volume with something in it: a file with a past, a folder, and the
@@ -1417,19 +1892,28 @@ impl Rig {
 
     /// The pool is what the model says, and it passes the engine's check.
     fn verify(&mut self) {
+        if self.lies() > 0 {
+            self.inspect();
+        }
         let head = self.head.clone();
         if let Some(Err(error)) = self.look(|fs| holds(fs, &head)) {
             panic!("the head is not as the model has it: {error}");
         }
-        self.look(|fs| {
-            if !fs.info().failed {
-                if fs.unsaved() {
-                    let _ = fs.checkpoint();
-                }
-                let report = fs.check().expect("the check runs");
-                assert!(report.ok(), "{:#?}", report.errors);
+        let report = self.look(|fs| {
+            if fs.info().failed {
+                return None;
             }
+            if fs.unsaved() {
+                let _ = fs.checkpoint();
+            }
+            fs.check().ok()
         });
+        // A damaged pool is for `inspect`: this one's nodes are in memory.
+        if let Some(Some(report)) = report
+            && self.lies() == 0
+        {
+            assert!(report.ok(), "{:#?}", report.errors);
+        }
     }
 }
 
@@ -1727,7 +2211,7 @@ fn call(rig: &Rig, input: &mut Input, slot: usize) -> Call {
 
 fuzz_target!(|data: &[u8]| {
     let mut input = Input(data);
-    let mut rig = Rig::new(input.below(3));
+    let mut rig = Rig::new(input.below(if DAMAGE { 6 } else { 3 }));
     let first = input.byte();
     rig.open(Rights::ALL.0, 0);
     let second = if first & 1 == 0 { Rights::ALL.0 } else { rights(&mut input) };
@@ -1736,8 +2220,14 @@ fuzz_target!(|data: &[u8]| {
         rig.prologue(&mut input);
     }
     let mut steps = 0;
-    while !input.0.is_empty() && steps < STEPS {
+    while !input.0.is_empty() && steps < STEPS && !rig.blind {
         steps += 1;
+        if DAMAGE && input.byte() < 90 {
+            rig.harm(&mut input);
+            if rig.blind {
+                break;
+            }
+        }
         // With the driver gone nothing else gets far: a new one comes soon.
         if rig.service.detached() && input.byte() < 100 {
             rig.rewire(false, None, None);
@@ -1809,7 +2299,7 @@ fuzz_target!(|data: &[u8]| {
                 let how = input.byte();
                 let cut = (how & 1 == 1).then(|| input.byte());
                 rig.restart(cut, how & 2 == 0);
-                if how & 4 == 0 {
+                if how & 4 == 0 && !rig.blind {
                     rig.sync();
                 }
             }
@@ -1821,14 +2311,23 @@ fuzz_target!(|data: &[u8]| {
     // then a power cut and a new instance.
     rig.driver.plan.lose.set(None);
     rig.driver.plan.fail.set(None);
+    rig.driver.drive.borrow_mut().damage.once.clear();
+    if rig.blind {
+        return rig.inspect();
+    }
     if rig.service.detached() {
         rig.rewire(false, None, None);
     }
     rig.flush();
-    assert!(rig.parked.is_empty(), "a request was never answered");
+    // A drive that would not open leaves what waits for it.
+    assert!(rig.parked.is_empty() || (rig.service.detached() && rig.lies() > 0), "a request was never answered");
     // What `SYNC` then says is durable survives the power.
-    rig.sync();
+    if !rig.service.detached() {
+        rig.sync();
+    }
     rig.verify();
     rig.restart(Some(0), true);
-    rig.verify();
+    if !rig.blind {
+        rig.verify();
+    }
 });

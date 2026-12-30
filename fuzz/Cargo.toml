@@ -78,6 +78,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "files_damage"
+path = "fuzz_targets/files_damage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fs"
 path = "fuzz_targets/fs.rs"
 test = false
