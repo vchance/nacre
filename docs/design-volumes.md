@@ -1,7 +1,7 @@
 # Telling volumes apart
 
 Status: **accepted** by the owner, 2026-12-29, second version, with the recommended
-answers of section 13. The stages of section 12 are being built; stage 1 is. Written
+answers of section 13. The stages of section 12 are being built; stages 1 and 2 are. Written
 against `18444c96` (`master`) and `8f5fb65d` (`posix-1a`).
 
 **The owner's direction (2026-12-29):** a stick is not treated differently, it is

@@ -48,6 +48,14 @@ pub(super) fn said(error: Error) -> Failure {
     })
 }
 
+/// `NAME:` of the pool behind `grant`, for what is said of it.
+pub fn prefix(grant: u64) -> Result<String, Failure> {
+    let mut session = open(grant)?;
+    let prefix = super::volumes::prefix(&mut session);
+    let _ = session.close();
+    Ok(prefix)
+}
+
 /// The words of `said` for a status.
 fn said_why(status: u32) -> &'static str {
     match said(Error::Status(status)) {

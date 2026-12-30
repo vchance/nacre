@@ -11,7 +11,7 @@
 use alloc::vec;
 use core::fmt::Write;
 
-use console::shell::{At, Destination, Failure, Short, print_bytes, print_listed, split_path, typeable};
+use console::shell::{At, Destination, ERROR, Failure, PLAIN, Short, print_bytes, print_listed, split_path, typeable};
 use user::stick::{Error, Seen, Session, Status, typed};
 use user::{clock, wait_until};
 
@@ -37,6 +37,18 @@ fn say_unclean(session: &Session, out: &mut impl Write) -> Result<(), Failure> {
     Ok(())
 }
 
+/// What went wrong with something on the volume `prefix` (`NAME:`) names,
+/// said with it (`docs/design-volumes.md` 7).
+pub fn said_of(out: &mut impl Write, prefix: &str, failure: Failure) -> Failure {
+    match failure {
+        Failure::Said(why) if !prefix.is_empty() => match writeln!(out, "{ERROR}{prefix} {why}{PLAIN}") {
+            Ok(()) => Failure::Reported,
+            Err(_) => Failure::Print,
+        },
+        failure => failure,
+    }
+}
+
 /// The path `typed` stands for.
 fn named(path: &str) -> Result<alloc::string::String, Failure> {
     typed(path).ok_or(said(Error::Status(Status::BadName)))
@@ -55,26 +67,27 @@ pub fn copy(
     out: &mut impl Write,
 ) -> Result<(), Failure> {
     say_unclean(&session, out)?;
-    let source = named(from.path)?;
+    let stick = alloc::format!("{called}:");
+    let source = named(from.path).map_err(|failure| said_of(out, &stick, failure))?;
     // Into a folder, the file keeps the name it was asked for by: not one that
     // could then not be typed, to read the file or to remove it.
     if to.into && !typeable(split_path(&source).1) {
         return Err(Failure::Said("that name cannot be typed here; give one: copy NAME:<file> <folder>/<name>"));
     }
     // Nothing is made on the disk before the stick's file is found.
-    let size = session.file(source.as_bytes()).map_err(said)?;
+    let size = session.file(source.as_bytes()).map_err(|error| said_of(out, &stick, said(error)))?;
+    let pool = super::storage::prefix(files)?;
     let (folder, name) = to.place(&source);
-    let mut incoming = Incoming::start_in(folder, name, files)?;
-    if let Err(failure) = take(&mut session, size, &mut incoming, interrupt, out) {
+    let mut incoming = Incoming::start_in(folder, name, files).map_err(|failure| said_of(out, &pool, failure))?;
+    if let Err((failure, on_stick)) = take(&mut session, size, &mut incoming, interrupt, out) {
         incoming.abandon();
-        return Err(failure);
+        return Err(said_of(out, if on_stick { &stick } else { &pool }, failure));
     }
-    let prefix = incoming.prefix();
-    incoming.finish()?;
+    incoming.finish().map_err(|failure| said_of(out, &pool, failure))?;
     // Both ends are said, as a name may not have been typed.
-    write!(out, "copied {size} bytes from {called}:")?;
+    write!(out, "copied {size} bytes from {stick}")?;
     print_bytes(out, from.path.as_bytes(), false)?;
-    write!(out, " to {prefix}")?;
+    write!(out, " to {pool}")?;
     if !folder.is_empty() {
         print_bytes(out, folder.as_bytes(), false)?;
         out.write_str("/")?;
@@ -122,30 +135,30 @@ fn take(
     incoming: &mut Incoming<'_>,
     interrupt: u64,
     out: &mut impl Write,
-) -> Result<(), Failure> {
+) -> Result<(), (Failure, bool)> {
     // Not on the stack, which is small.
     let mut piece = vec![0; PIECE];
     let mut offset = 0;
     let mut said_at = clock();
     while offset < size {
         if wait_until(interrupt, 0, 0).is_ok() {
-            return Err(Failure::Said("interrupted"));
+            return Err((Failure::Said("interrupted"), true));
         }
-        let got = session.read(offset, &mut piece).map_err(said)?;
+        let got = session.read(offset, &mut piece).map_err(|error| (said(error), true))?;
         // The client gives none before the end as an error; this is the rule
         // the file's name depends on, so it is said here too.
         if got == 0 {
-            return Err(Failure::Said("the stick gave less than the file's size"));
+            return Err((Failure::Said("the stick gave less than the file's size"), true));
         }
-        incoming.write(&piece[..got])?;
+        incoming.write(&piece[..got]).map_err(|failure| (failure, false))?;
         offset += got as u32;
         if offset < size && clock().saturating_sub(said_at) >= PROGRESS_NS {
             said_at = clock();
-            writeln!(out, "  {} of {} KiB", offset >> 10, size >> 10)?;
+            writeln!(out, "  {} of {} KiB", offset >> 10, size >> 10).map_err(|error| (error.into(), true))?;
         }
     }
     if incoming.written != u64::from(size) {
-        return Err(Failure::Said("what was read is not the file's size"));
+        return Err((Failure::Said("what was read is not the file's size"), true));
     }
     Ok(())
 }

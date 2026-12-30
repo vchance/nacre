@@ -619,18 +619,6 @@ impl Jobs {
         self.attended(|shell| volumes::place(sources, typed, path, interrupt, shell))
     }
 
-    /// Every message names the volume (`docs/design-volumes.md` 7): what went
-    /// wrong with something on the stick `called` is said with it.
-    fn named(&mut self, called: &str, done: Result<(), Refusal>) -> Result<(), Refusal> {
-        match done {
-            Err(Refusal::Said(why)) => match writeln!(self, "{ERROR}{called}: {why}{PLAIN}") {
-                Ok(()) => Err(Refusal::Reported),
-                Err(_) => Err(Refusal::Print),
-            },
-            done => done,
-        }
-    }
-
     fn stick_read_only(&mut self, called: &str) -> Refusal {
         match writeln!(self, "{ERROR}{called} is read-only: Nacre does not write FAT{PLAIN}") {
             Ok(()) => Refusal::Reported,
@@ -847,7 +835,7 @@ impl System for Jobs {
                     FileCommand::Rename(..) if !to_stick => Err(Refusal::Said(ACROSS)),
                     _ => Err(self.stick_read_only(&called)),
                 };
-                self.named(&called, done)
+                done.map_err(|failure| stick::said_of(self, &alloc::format!("{called}:"), failure))
             }
         }
     }
@@ -871,8 +859,7 @@ impl System for Jobs {
             Place::Stick { called, session } => {
                 self.files_there()?;
                 let interrupt = self.interrupt;
-                let done = self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell));
-                self.named(&called, done)
+                self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
             }
         }
     }

@@ -100,12 +100,13 @@ missing.
 |---|---|
 | Wait for the prompt | `nacre shell; type help`, then `files: none` (a PC with no Nacre partition). A `note:` line under it means `NACRE.CFG` was not taken as meant. `help` says these lines again |
 | Type on the built-in keyboard | the letters appear |
-| `help` | the commands, `stick` and `log` among them |
+| `help` | the commands, `volumes` and `log` among them |
 | `log` | the kernel's lines from `hello from nacre`; Enter for the next screen, `q` to stop |
-| `stick` | the files of the stick you started from: an `EFI` folder |
-| Pull that stick (Nacre is in memory), `stick` | `there is no stick` |
-| Put in a second FAT32 stick, wait a few seconds, `stick` | its files. `show` and `write` are for the disk, so they fail while there is no file system |
-| Pull it, `stick`; put it back, `stick` | `there is no stick`, then its files again |
+| `volumes` | a line for the stick you started from: its name, such as `VOLUME-4F2A`, and `FAT32, USB port N` |
+| `files` and that name with a `:`, as `files VOLUME-4F2A:` | the files of the stick: an `EFI` folder |
+| Pull that stick (Nacre is in memory), `volumes` | no line for it |
+| Put in a second FAT32 stick, wait a few seconds, `volumes`, then `files NAME:` | another name, and its files. `show NAME:<file>` prints one. `write` is for the disk, so it fails while there is no file system |
+| Pull it, `files NAME:`; put it back, `files NAME:` | `there is no volume NAME`, then its files again |
 | Plug in a USB keyboard | it types nothing, and a kernel line under the rule names its port: `port N: a keyboard or adapter on a port that is not named ... (usb-keyboard=N ...)` |
 | Put `usb-keyboard=N` in `NACRE.CFG`, start again, keyboard in the same port | `root: usb: port N: the keyboard types`, and it types |
 | `network` | `there is no network` (see below) |
@@ -121,7 +122,7 @@ drive untouched, use `nvme=off` or `--nvme-off`; the shell then says `files:
 none; nvme=off is set, so no NVMe drive is used`.
 
 **The stick that writes the drive.** Another kernel, `full-nvme-write`, writes
-files on the drive's Nacre partition: `write`, `copy` from a stick, `remove`, `folder` and `rename`.
+files on the drive's Nacre partition: `write`, `copy NAME:<file>` from a stick, `remove`, `folder` and `rename`.
 It is made with `scripts/laptop-stick.py --full-write` from a report of this PC's
 drive (`docs/laptop-write-setup.md` 8), for that drive and that partition only,
 and the owner approved it for the laptop (`docs/design-laptop-write.md`, which
