@@ -9,6 +9,7 @@
 //! memory, children first, and the tree is pointers again.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -530,6 +531,43 @@ impl Tree {
             }
         }
         count(&self.root)
+    }
+
+    /// Adds to `below` the nodes on the disk that a change of `key` would
+    /// copy, the root apart, and answers whether the root is one.
+    pub fn path<D: BlockDevice>(&self, st: &mut Store<D>, key: &[u8], below: &mut BTreeSet<u64>) -> Result<bool, Error> {
+        self.use_limit(st);
+        fn under<D: BlockDevice>(
+            node: &Node,
+            st: &mut Store<D>,
+            kind: u8,
+            key: &[u8],
+            below: &mut BTreeSet<u64>,
+        ) -> Result<(), Error> {
+            let Body::Inner(children) = &node.body else { return Ok(()) };
+            if children.is_empty() {
+                return Ok(());
+            }
+            match &children[child_index(children, key)].1 {
+                Link::Mem(child) => under(child, st, kind, key, below),
+                Link::Disk(pointer) => {
+                    below.insert(pointer.address);
+                    // A leaf is counted without being read.
+                    if pointer.level == 0 {
+                        return Ok(());
+                    }
+                    let child = st.load(pointer, kind)?;
+                    under(&child, st, kind, key, below)
+                }
+            }
+        }
+        match &self.root {
+            Link::Mem(node) => under(node, st, self.kind, key, below).map(|()| false),
+            Link::Disk(pointer) => {
+                let node = st.load(pointer, self.kind)?;
+                under(&node, st, self.kind, key, below).map(|()| true)
+            }
+        }
     }
 
     /// The root's level plus one.

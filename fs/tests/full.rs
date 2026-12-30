@@ -167,3 +167,208 @@ fn a_refused_removal_leaves_no_block_without_an_owner() {
     }
     println!("{refused} removals refused");
 }
+
+/// Fills the pool until nothing more is taken, one way of several, and answers
+/// the names there are.
+fn fill(fs: &mut Fs<MemDevice>, way: usize) -> Vec<String> {
+    let mut names = Vec::new();
+    let sizes: &[usize] = match way {
+        // Small files only.
+        0 => &[BLOCK],
+        // Empty files: names and records.
+        1 => &[0],
+        // Large files, then ever smaller ones.
+        2 => &[64 * BLOCK, 32 * BLOCK, 16 * BLOCK, 4 * BLOCK, BLOCK],
+        // In their records, and mixed.
+        3 => &[1500, 5 * BLOCK, 100, 33 * BLOCK],
+        _ => &[usize::MAX],
+    };
+    if way == 4 {
+        // One file, as long as it gets, a chunk at a time.
+        let mut txn = fs.begin();
+        let root = fs.root();
+        let file = fs.create_file(&mut txn, &root, "one").unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        names.push("one".to_string());
+        for size in [32, 8, 1] {
+            let mut at = fs.stat(None, &file).unwrap().size;
+            loop {
+                let mut txn = fs.begin();
+                let bytes = pattern(at, size * BLOCK);
+                let wrote = fs.write(&mut txn, &file, at, &bytes).and_then(|()| fs.commit(txn, Durability::Durable));
+                if wrote.is_err() {
+                    break;
+                }
+                at += bytes.len() as u64;
+            }
+        }
+    }
+    let mut smallest = 0;
+    let mut n = 0;
+    while way != 4 && smallest < sizes.len() && names.len() < 3000 {
+        let name = format!("s{n}");
+        n += 1;
+        // Each size in turn while it fits.
+        let size = sizes[if way == 2 { smallest } else { (n + smallest) % sizes.len() }];
+        match put(fs, &name, size) {
+            Ok(()) => names.push(name),
+            Err(Error::NoSpace) => smallest += 1,
+            Err(error) => panic!("way {way}: {error:?}"),
+        }
+    }
+    // And what is left, in empty files.
+    while names.len() < 4000 {
+        let name = format!("e{n}");
+        n += 1;
+        match put(fs, &name, 0) {
+            Ok(()) => names.push(name),
+            Err(Error::NoSpace) => break,
+            Err(error) => panic!("way {way}: {error:?}"),
+        }
+    }
+    assert!(!fs.info().failed);
+    names
+}
+
+/// Changes a byte of a few blocks that hold the content of files: blocks the
+/// drive no longer reads rightly. A removal reads no content.
+fn damage_content(fs: &Fs<MemDevice>, few: usize) -> Fs<MemDevice> {
+    let mut image = fs.device().image().to_vec();
+    let mut left = few;
+    for block in image.chunks_mut(BLOCK).skip(DATA_FIRST as usize) {
+        if left > 0 && block[..] == pattern(BLOCK as u64, BLOCK)[..] {
+            block[7] ^= 1;
+            left -= 1;
+        }
+    }
+    Fs::open(MemDevice::from_image(image), OpenOptions::default()).unwrap()
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Then {
+    /// Remove one after another.
+    Remove,
+    /// And open the pool again every few removals.
+    Reopen,
+    /// With bad blocks in what the files hold.
+    Damaged,
+    /// With the full pool held by a pin, which is taken away after the first
+    /// refusal.
+    Pinned,
+}
+
+/// Fills a pool and removes every file again. Answers what was refused.
+fn fill_and_empty(version: u32, blocks: u64, way: usize, then: Then) -> Option<String> {
+    let context = format!("version {version}, {blocks} blocks, way {way}, {then:?}");
+    let mut fs = Fs::format(MemDevice::new(blocks), FormatOptions { version, ..options() }).unwrap();
+    let names = fill(&mut fs, way);
+    let mut pinned = false;
+    if then == Then::Pinned {
+        let head = fs.commits().unwrap().last().unwrap().sequence;
+        // A pool filled to the last block may refuse a pin.
+        pinned = fs.pin("all", head).and_then(|()| fs.checkpoint()).is_ok();
+        assert!(!fs.info().failed, "{context}");
+    }
+    if then == Then::Damaged {
+        fs = damage_content(&fs, 3);
+    }
+    let mut refused = 0;
+    let mut first = None;
+    for (n, name) in names.iter().enumerate() {
+        if then == Then::Reopen && n % 5 == 4 {
+            fs = again(&fs);
+        }
+        match remove(&mut fs, name) {
+            Ok(()) => continue,
+            Err(Error::NoSpace) => {}
+            Err(error) => panic!("{context}: removal {n}: {error:?}"),
+        }
+        if pinned {
+            // What is pinned is not given up: that may refuse a removal,
+            // and the pin can always be taken away.
+            pinned = false;
+            fs.unpin("all").and_then(|()| fs.checkpoint().map(drop)).unwrap_or_else(|e| panic!("{context}: unpin: {e:?}"));
+            if remove(&mut fs, name).is_ok() {
+                continue;
+            }
+        }
+        refused += 1;
+        first.get_or_insert(n);
+    }
+    assert!(!fs.info().failed, "{context}");
+    if pinned {
+        fs.unpin("all").unwrap_or_else(|e| panic!("{context}: unpin at the end: {e:?}"));
+    }
+    fs.checkpoint().unwrap_or_else(|e| panic!("{context}: {e:?}"));
+    if then != Then::Damaged {
+        sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+    }
+    // And the space is there again: as much goes in as before, about.
+    // (A pool that held next to nothing is at the edge of holding anything.)
+    if refused == 0 && then == Then::Remove && way != 4 && names.len() >= 8 {
+        for name in fs.commits().unwrap().iter().map(|c| c.sequence).collect::<Vec<_>>() {
+            let _ = fs.drop_commit(name);
+        }
+        let again = fill(&mut fs, way).len();
+        assert!(again * 4 >= names.len() * 3, "{context}: {} files, then {again}", names.len());
+    }
+    (refused > 0).then(|| format!("{context}: {refused} of {} removals refused, the first is number {first:?}; {:?}", names.len(), fs.info()))
+}
+
+fn empties(sizes: &[u64]) {
+    let mut worst = Vec::new();
+    for version in [1, 2] {
+        for &blocks in sizes {
+            for way in 0..5 {
+                for then in [Then::Remove, Then::Reopen, Then::Damaged, Then::Pinned] {
+                    worst.extend(fill_and_empty(version, blocks, way, then));
+                }
+            }
+        }
+    }
+    assert!(worst.is_empty(), "{:#?}", worst);
+}
+
+#[test]
+fn every_removal_succeeds_on_a_full_pool() {
+    empties(&[256, 384, 512]);
+}
+
+/// Minutes long, in release: `cargo test --release -p nacre-fs --test full --
+/// --ignored`.
+#[test]
+#[ignore]
+fn every_removal_succeeds_on_a_full_pool_of_more_sizes() {
+    empties(&[640, 768, 1000, 1024, 2048, 4096]);
+}
+
+/// Dropping the commits around a pin leaves a removed file's version with a
+/// death no kept commit has: the checker knows it only as between two.
+#[test]
+fn check_after_the_commits_around_a_pin_are_dropped() {
+    for (files, removed) in [(2, 1), (5, 3), (30, 10)] {
+        let mut fs = Fs::format(MemDevice::new(4096), FormatOptions { version: 2, ..options() }).unwrap();
+        let root = fs.root();
+        for n in 0..files {
+            let mut txn = fs.begin();
+            let f = fs.create_file(&mut txn, &root, &format!("f{n}")).unwrap();
+            fs.write(&mut txn, &f, 0, &vec![1; BLOCK]).unwrap();
+            fs.commit(txn, Durability::Durable).unwrap();
+        }
+        let head = fs.commits().unwrap().last().unwrap().sequence;
+        fs.pin("all", head).unwrap();
+        fs.checkpoint().unwrap();
+        for n in 0..removed {
+            let mut txn = fs.begin();
+            fs.remove(&mut txn, &root, &format!("f{n}")).unwrap();
+            fs.commit(txn, Durability::Durable).unwrap();
+        }
+        sound(&mut fs).unwrap_or_else(|e| panic!("{files}: before drops: {e}"));
+        let commits: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).collect();
+        for c in commits {
+            let done = fs.drop_commit(c);
+            fs.checkpoint().unwrap();
+            sound(&mut fs).unwrap_or_else(|e| panic!("{files}: after drop of {c} (pin {head}) {done:?}: {e}"));
+        }
+    }
+}

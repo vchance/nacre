@@ -572,6 +572,19 @@ window and no clock in this rule. When nothing that may be dropped is left,
 the write fails with `NO_SPACE` and the pool goes on (owner's decision
 12q).
 
+**What a removal can count on.** A transaction that only takes away (a
+removal, or a file cut at a chunk's end) needs no new data, only copies of
+the nodes on the paths to what it changes. The writer counts those nodes; an
+estimate from the number of items asked for more than the whole reserve of a
+small pool, and a full pool then refused every removal for good. For an
+addition the writer also asks that the reserve lie in runs where nodes fit,
+not only that the blocks are there. A removal gives history up as an addition
+does, so that the reserve is whole again for the next one, and uses the
+reserve itself where no history is left to give up. What pins hold is not
+given up: a pool that is full of pinned history may refuse a removal, and
+taking the pin away is what makes room. All of this is a rule of the writer,
+not of the format.
+
 A chunk and a node are each one run of blocks, so free blocks in pieces
 shorter than a chunk are of no use to it. The writer admits a commit only if
 the free runs hold places for the longest run it must write, enough for that

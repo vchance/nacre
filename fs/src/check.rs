@@ -708,7 +708,10 @@ impl<D: BlockDevice> Fs<D> {
             }
             file.current.is_none() && !file.past.is_empty() && file.past.values().all(|ver| ver.record.is_some_and(|r| r.no_history()))
         }
-        fn versions_death(file: &FileSeen, changed: u64, stubs: &[Stub], id: u64, commits: &[CommitRecord]) -> u64 {
+        /// The first and last sequence the death of a version can be. The
+        /// version that replaced it says which; of a removed file only the
+        /// kept commits are left to say between which two it was.
+        fn versions_death(file: &FileSeen, changed: u64, stubs: &[Stub], id: u64, commits: &[CommitRecord]) -> (u64, u64) {
             let mut later = None;
             if let Some(cur) = file.current.as_ref().and_then(|ver| ver.record) {
                 if cur.changed > changed {
@@ -721,12 +724,12 @@ impl<D: BlockDevice> Fs<D> {
                 }
             }
             if let Some(death) = later {
-                return death;
+                return (death, death);
             }
             let last = stubs.iter().filter(|stub| stub.object == id && stub.record.changed == changed).map(|stub| stub.sequence).max();
             match last {
-                Some(named) => commits.iter().map(|commit| commit.sequence).find(|seq| *seq > named).unwrap_or(0),
-                None => 0,
+                Some(named) => commits.iter().map(|commit| commit.sequence).find(|seq| *seq > named).map_or((0, 0), |next| (named + 1, next)),
+                None => (0, 0),
             }
         }
 
@@ -1060,9 +1063,9 @@ impl<D: BlockDevice> Fs<D> {
                 };
                 let rows: Vec<_> = held.iter().filter(|row| row.0 == id && row.2 == *changed).copied().collect();
                 match rows.as_slice() {
-                    [( _, death_got, _, blocks_got)] if *death_got == death && *blocks_got == blocks => {}
+                    [( _, death_got, _, blocks_got)] if (death.0..=death.1).contains(death_got) && *blocks_got == blocks => {}
                     [] => report.fault(format!("object {id} version {changed} is named by a snapshot and has no held-table item")),
-                    _ => report.fault(format!("object {id} version {changed} held-table item does not match death {death} and {blocks} blocks")),
+                    _ => report.fault(format!("object {id} version {changed} held-table item does not match a death in {death:?} and {blocks} blocks")),
                 }
             }
         }
