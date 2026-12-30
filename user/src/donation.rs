@@ -4,11 +4,12 @@
 //! A server takes a call that was waiting for it, so that it is moved to its
 //! caller's context by the call it makes and goes on in its program, on a
 //! core that had set its timer for the server's own budget. It then spins,
-//! longer than the caller's budget. It must be sent home when that is used up:
-//! what the caller's context has used says whether the core's timer was set
-//! again. The same is then done with the loan taken back from another core,
-//! where there is one: the server must then be held to its own budget, the
-//! smaller of the two.
+//! longer than the caller's budget, **with no system call**: any trap charges
+//! the thread and sets the timer anew, so only a spin without one shows that
+//! the call itself set it. It must be sent home when that budget is used up,
+//! which what the caller's context has used says. The same is then done with
+//! the loan taken back from another core, where there is one: the server must
+//! then be held to its own budget, the smaller of the two.
 //!
 //! The bounds are wide, several times what is owed: a host that runs the
 //! machine late passes, and a timer left as it was does not.
@@ -17,10 +18,9 @@ use core::sync::atomic::Ordering::SeqCst;
 
 use crate::mapping::Spot;
 use crate::{
-    BUDGET, Error, Message, NEVER, allocate, call, clock, context_bind, context_info,
-    context_set_reservation, create_context, create_notification, create_reply, delete,
-    endpoint_donating, map, println, receive, reply, reply_info, signal, thread_create, thread_exit,
-    thread_start, wait, wait_until,
+    BUDGET, Error, Message, NEVER, allocate, call, clock, context_bind, context_info, context_set_reservation,
+    create_context, create_notification, create_reply, delete, endpoint_donating, flags, map, println, receive, reply,
+    reply_info, signal, thread_create, thread_exit, thread_start, wait, wait_until,
 };
 
 const MS: u64 = 1_000_000;
@@ -32,6 +32,11 @@ const LARGE_NS: u64 = 40 * MS;
 const BOUND_NS: u64 = 15 * MS;
 /// How long the server spins: past the large budget's end.
 const SPIN_NS: u64 = 60 * MS;
+/// The least that a budget of `SMALL_NS`, used up, shows as used.
+const LEAST_NS: u64 = 4 * MS;
+/// How long a thread of a round is waited for: several periods, as one out of
+/// budget goes on only in its next.
+const PATIENCE_NS: u64 = 5 * PERIOD_NS;
 const STACKS: Spot = crate::spot!(0xae00_0000, 3 * STACK_PAGES * PAGE);
 const STACK_PAGES: usize = 4;
 const PAGE: usize = 4096;
@@ -39,27 +44,61 @@ const PAGE: usize = 4096;
 /// The slots the threads use.
 static ENDPOINT: AtomicU64 = AtomicU64::new(0);
 static REPLY: AtomicU64 = AtomicU64::new(0);
+/// The turns of `spin` the server makes with no system call, or zero for it to
+/// watch the clock.
+static TURNS: AtomicU64 = AtomicU64::new(0);
 static CALLERS: AtomicU64 = AtomicU64::new(0);
 static SERVERS: AtomicU64 = AtomicU64::new(0);
-/// Signalled to the server once its call waits, by the server once it holds
-/// the call, and by each thread as it ends.
+/// Signalled to the server once its call waits, and by the server once it holds
+/// the call.
 static GO: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
-static DONE: AtomicU64 = AtomicU64::new(0);
-/// What the server saw: the reply object's bits as it took the call and after
-/// it spun, and what the two contexts had used by then.
+/// Signalled by each thread of a round as it ends, its own.
+static DONE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const CALLER: usize = 0;
+const SERVER: usize = 1;
+const TAKER: usize = 2;
+/// What the server saw: whether the call it took came on a loan, the reply
+/// object's bits after it spun, and what the two contexts had used by then.
 static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Runs for `turns` turns, with no system call.
+fn spin(turns: u64) {
+    let mut n = 0;
+    while n < turns {
+        n = core::hint::black_box(n + 1);
+    }
+}
+
+/// The turns of `spin` that take `SPIN_NS`, by the fastest of a few goes of at
+/// least a millisecond each: a slow one only shows the machine running late.
+fn turns() -> u64 {
+    let timed = |turns| {
+        let from = clock();
+        spin(turns);
+        clock().saturating_sub(from).max(1)
+    };
+    let mut goes = 1000;
+    while timed(goes) < MS {
+        goes *= 2;
+    }
+    let fastest = (0..5).map(|_| timed(goes)).min().unwrap_or(MS);
+    (u128::from(goes) * u128::from(SPIN_NS) / u128::from(fastest)) as u64
+}
 
 extern "C" fn server(_: usize) -> ! {
     let _ = wait(GO.load(SeqCst));
-    let taken = receive(ENDPOINT.load(SeqCst), REPLY.load(SeqCst), 0, NEVER);
-    if taken.is_ok() {
-        SEEN[0].store(reply_info(REPLY.load(SeqCst)).unwrap_or(0), SeqCst);
-        let _ = signal(HELD.load(SeqCst));
-        // No system call but the clock's while it spins.
-        let until = clock() + SPIN_NS;
-        while clock() < until {
-            core::hint::spin_loop();
+    if let Ok(taken) = receive(ENDPOINT.load(SeqCst), REPLY.load(SeqCst), 0, NEVER) {
+        SEEN[0].store(u64::from(taken.message.flags & flags::LENT), SeqCst);
+        match TURNS.load(SeqCst) {
+            0 => {
+                let _ = signal(HELD.load(SeqCst));
+                let until = clock() + SPIN_NS;
+                while clock() < until {
+                    core::hint::spin_loop();
+                }
+            }
+            turns => spin(turns),
         }
         SEEN[1].store(reply_info(REPLY.load(SeqCst)).unwrap_or(0), SeqCst);
         for (seen, context) in [(2, &CALLERS), (3, &SERVERS)] {
@@ -69,13 +108,13 @@ extern "C" fn server(_: usize) -> ! {
         // Gone, if the reply object was deleted meanwhile.
         let _ = reply(REPLY.load(SeqCst), &Message::new(0, [0; 4]));
     }
-    let _ = signal(DONE.load(SeqCst));
+    let _ = signal(DONE[SERVER].load(SeqCst));
     thread_exit()
 }
 
 extern "C" fn caller(_: usize) -> ! {
     let _ = call(ENDPOINT.load(SeqCst), &Message::new(1, [0; 4]), 0, NEVER);
-    let _ = signal(DONE.load(SeqCst));
+    let _ = signal(DONE[CALLER].load(SeqCst));
     thread_exit()
 }
 
@@ -85,7 +124,7 @@ extern "C" fn taker(_: usize) -> ! {
     let _ = wait(held);
     let _ = wait_until(held, u64::MAX, clock() + 2 * SMALL_NS);
     let _ = delete(REPLY.load(SeqCst));
-    let _ = signal(DONE.load(SeqCst));
+    let _ = signal(DONE[TAKER].load(SeqCst));
     thread_exit()
 }
 
@@ -93,6 +132,10 @@ extern "C" fn taker(_: usize) -> ! {
 /// by a server whose own has `servers`; with `elsewhere`, the loan is taken
 /// back by a thread on core 1. What `SEEN` then holds.
 fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error> {
+    for seen in &SEEN {
+        seen.store(0, SeqCst);
+    }
+    TURNS.store(if elsewhere { 0 } else { turns() }, SeqCst);
     let stacks = allocate(3 * STACK_PAGES)?;
     let at = STACKS.at(3 * STACK_PAGES * PAGE);
     map(stacks, at)?;
@@ -105,11 +148,15 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
         create_notification(BUDGET)?,
         create_notification(BUDGET)?,
         create_notification(BUDGET)?,
+        create_notification(BUDGET)?,
+        create_notification(BUDGET)?,
     ];
-    let [go, held, done, never] = notifications;
+    let [go, held, never, done @ ..] = notifications;
     GO.store(go, SeqCst);
     HELD.store(held, SeqCst);
-    DONE.store(done, SeqCst);
+    for (to, slot) in DONE.iter().zip(done) {
+        to.store(slot, SeqCst);
+    }
     let contexts = [create_context(BUDGET)?, create_context(BUDGET)?, create_context(BUDGET)?];
     CALLERS.store(contexts[0], SeqCst);
     SERVERS.store(contexts[1], SeqCst);
@@ -132,11 +179,8 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
     // Time for the caller to be waiting at the endpoint.
     let _ = wait_until(never, u64::MAX, clock() + 5 * MS);
     signal(go)?;
-    let mut ended = 0;
-    while ended < ending {
-        // Each signals the same bit: a second may be lost in the first.
-        let _ = wait_until(done, u64::MAX, clock() + PERIOD_NS);
-        ended += 1;
+    for &ended in &done[..ending] {
+        wait_until(ended, u64::MAX, clock() + PATIENCE_NS)?;
     }
     let seen = core::array::from_fn(|n| SEEN[n].load(SeqCst));
     for slot in threads.into_iter().chain(contexts).chain(notifications).chain([slots[0]]) {
@@ -153,20 +197,25 @@ fn round(callers: u64, servers: u64, elsewhere: bool) -> Result<[u64; 4], Error>
 /// Whether there is a second core to set a budget on.
 fn second_core() -> Result<bool, Error> {
     let context = create_context(BUDGET)?;
-    let there = context_set_reservation(context, 1, SMALL_NS, PERIOD_NS).is_ok();
+    let there = match context_set_reservation(context, 1, SMALL_NS, PERIOD_NS) {
+        Ok(()) => true,
+        // No such core.
+        Err(Error::Invalid) => false,
+        Err(error) => return Err(error),
+    };
     delete(context)?;
     crate::let_contexts_go(PERIOD_NS)?;
     Ok(there)
 }
 
 fn test() -> Result<(), Error> {
-    use abi::reply::{LENT, WITHDRAWN};
-    let [taken, after, used, _] = round(SMALL_NS, LARGE_NS, false)?;
-    if taken & LENT != 0 && after & WITHDRAWN != 0 && used <= BOUND_NS {
+    use abi::reply::WITHDRAWN;
+    let [lent, after, used, _] = round(SMALL_NS, LARGE_NS, false)?;
+    if lent != 0 && after & WITHDRAWN != 0 && (LEAST_NS..=BOUND_NS).contains(&used) {
         println!("donation: a server was sent home when its caller's budget ran out");
     } else {
         println!(
-            "donation: WRONG, the reply object said {taken} then {after}, the caller used {} us",
+            "donation: WRONG, lent {lent}, the reply object then said {after}, the caller used {} us",
             used / 1000
         );
     }
@@ -174,11 +223,16 @@ fn test() -> Result<(), Error> {
         println!("donation: one core, no other to take a loan back from");
         return Ok(());
     }
-    let [taken, _, _, used] = round(LARGE_NS, SMALL_NS, true)?;
-    if taken & LENT != 0 && used <= BOUND_NS {
+    // The reply object is deleted by then, so it says nothing of itself; what
+    // the server's home used says it went on there.
+    let [lent, after, _, used] = round(LARGE_NS, SMALL_NS, true)?;
+    if lent != 0 && after == 0 && (LEAST_NS..=BOUND_NS).contains(&used) {
         println!("donation: a loan taken back from another core left the server on its own budget");
     } else {
-        println!("donation: WRONG, the reply object said {taken}, the server used {} us", used / 1000);
+        println!(
+            "donation: WRONG, lent {lent}, the reply object then said {after}, the server used {} us",
+            used / 1000
+        );
     }
     Ok(())
 }

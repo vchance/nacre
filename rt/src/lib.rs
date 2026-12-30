@@ -297,6 +297,9 @@ pub mod flags {
     pub const CALLED: u32 = (info::CALLED >> info::FLAGS_SHIFT) as u32;
     /// Received after a reply: the reply found no caller.
     pub const REPLY_LOST: u32 = (info::REPLY_LOST >> info::FLAGS_SHIFT) as u32;
+    /// Received with `CALLED`: the call came with the caller's scheduling
+    /// context, on which the receiver now runs (`endpoint_donating`).
+    pub const LENT: u32 = (info::LENT >> info::FLAGS_SHIFT) as u32;
     /// Received: the message is a fault, which only the kernel can make.
     pub const FAULT: u32 = (info::FAULT >> info::FLAGS_SHIFT) as u32;
 }
