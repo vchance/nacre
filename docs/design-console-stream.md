@@ -2,6 +2,11 @@
 
 Status: **proposal**, 2026-12-30. Built with it, as CONTRIBUTING.md allows.
 
+The one limit on others that a program writing without end still has: where the
+serial port is slower than it writes, a `write` message of someone else's waits
+for up to 256 bytes of its text (beside what is queued for the port already),
+and then 24 bytes of it are taken at a time (section 5).
+
 ## 1. What is there
 
 A program writes by calling the console with a `write` message of at most 24
@@ -63,13 +68,25 @@ late, a prompt with no newline too.
 that much, and goes on. Where the serial port has no room it takes what fits
 and comes back.
 
+**Turns at the port** (`console::stream::Turns`). Where the port is full, both
+a flooded ring and a `write` message want the room it makes. A message that is
+refused claims the next turn: the rings of the other side put out at most 256
+bytes more, then none until the message is taken. Then the rings have it again,
+and the next refused message waits for its 256 bytes in the same way. Neither
+stops the other. A claim not renewed for 10 ms is dropped: every client sends a
+refused message again at once, unless it is gone. "Sides" are the lender's ring
+and the lent ones.
+
 ## 5. Order
 
 - Before the console answers any request but keys and counters, it takes what
   every stream holds. So a message, a `read` or a `mode` comes after the text
-  written before it, whoever wrote either. A `write` message that arrives
-  while the port cannot take the streams' text is answered "0 taken", which
-  every client sends again.
+  written before it, whoever wrote either.
+- A `write` message always comes after the text of its own side. Where the port
+  cannot take that yet, or the other side has its turn, it is answered "0
+  taken", which every client sends again. So where the port is behind, a
+  message of the shell's (that a program crashed, say) can come before the
+  end of that program's text; the shell's prompt never does (below).
 - One program's stdout and stderr are one stream.
 - **At the end of a program** (exit, fault, or Ctrl-]) the shell revokes what it
   lent, then sends `drain` with `close` until nothing is left, then `reset`. The
@@ -88,24 +105,30 @@ and comes back.
 | Destroys or revokes the memory, or dies | The guarded read fails; the stream is dropped |
 | Sends memory that is small, read-only, or too long | Refused or dropped at the first access; too long is refused at once (`guarded::reaches_past`) |
 | Sends something that is not memory | `MAP` fails |
-| Sends a memory object of many pages | See below |
-| Floods | One ring is taken per turn, in pieces of 256 bytes, with the lock let go each millisecond: keys and Ctrl-C are not held up |
+| Sends a memory object longer than a ring | `MAP` fails, see below |
+| Floods | One ring is taken per turn, in pieces of 256 bytes, with the lock let go each millisecond: keys and Ctrl-C are not held up. Turns at the port, section 4 |
 
 **Writers**: 4 at once (the shell's and three lent). Regions with a pager cannot
 be sent: `MAP` takes memory objects, which are never filled on a fault.
 
-**What the console's budget pays**: page tables for the four places the streams
-are mapped. They share one table, which the console makes at its start, so no
-writer's memory costs it anything more after. `MAP` maps the whole object, so a
-program that sends a long one makes the console build tables for it, which the
-kernel keeps for the console until it ends. After one such refusal no lent
-capability is given a stream until the next `reset`. It can cost the console
-streams it has not yet been given (writers then use messages), and nothing that
-it holds. The same holds for the network service's clients.
+**What the console's budget pays.** No call says a memory object's size, so
+the console has a page of its own mapped behind each ring's place and keeps it
+there. `MAP` maps a whole object, page by page, and leaves nothing mapped when
+a page is taken: an object longer than a ring meets that page and is refused.
+The places and their pages are in one page table, made at the console's start,
+so no writer's memory costs the console anything more, and none is refused
+because another sent a long one. (The network service's clients can still make
+it build tables; that is not changed here.)
 
 **What is no tighter than before.** Between the shell's `revoke` and its
 `drain`, a program that is being taken from can still put text into its own
 ring, at most 8 KiB, which appears.
+
+**Tested.** Host tests and the loom model (`console/tests/stream*.rs`), a fuzz
+target (`console_stream`), and in `x86-full-console`: a flood ended by Ctrl-C,
+one that is deaf to it and is taken from, a fault with text not yet taken, and
+`startcheck hostile`, which sends what is no ring (and checks
+`guarded::reaches_past`, which other services use).
 
 ## 7. Who uses it
 

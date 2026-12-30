@@ -112,7 +112,7 @@ fuzz_target!(|input: &[u8]| {
             Do::Step { takes } => {
                 let mut buffer = [0; 256];
                 let mut offered = 0;
-                let got = table.step(&mut buffer, &mut |b| {
+                let got = table.step((takes & 1 != 0).then_some(takes & 2 != 0), &mut buffer, &mut |b| {
                     offered = b.len();
                     b.len().min(usize::from(takes))
                 });
@@ -134,7 +134,7 @@ fuzz_target!(|input: &[u8]| {
     table.mark();
     let mut buffer = [0; 256];
     let mut steps = 0;
-    while table.step(&mut buffer, &mut |b| b.len()) != Step::Done {
+    while table.step(None, &mut buffer, &mut |b| b.len()) != Step::Done {
         steps += 1;
         assert!(steps <= 4 * (RING / 256 + 2), "taking does not end");
     }

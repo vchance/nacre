@@ -22,6 +22,13 @@ pub const LOOKS: u8 = 5;
 /// Nanoseconds between two looks.
 pub const POLL: u64 = 4_000_000;
 
+/// While a write message waits for the port, the most the rings put out
+/// before it is taken.
+pub const TURN: usize = 256;
+/// Nanoseconds a write message that was refused is waited for: every client
+/// sends it again at once, unless it is gone.
+pub const CLAIM: u64 = 10_000_000;
+
 /// The memory was not there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lost;
@@ -294,11 +301,13 @@ impl<S: Shared, const N: usize> Streams<S, N> {
     }
 
     /// Offers `sink` the next bytes of one stream, through `buffer`; `sink`
-    /// says how many it took.
-    pub fn step(&mut self, buffer: &mut [u8], sink: &mut dyn FnMut(&[u8]) -> usize) -> Step {
+    /// says how many it took. `lent` limits it to the streams of lent
+    /// capabilities, or to the lender's own.
+    pub fn step(&mut self, lent: Option<bool>, buffer: &mut [u8], sink: &mut dyn FnMut(&[u8]) -> usize) -> Step {
         for n in 0..N {
             let place = (self.turn + n) % N;
-            let Some(stream) = self.streams[place].as_mut().filter(|s| !s.dead) else {
+            let wanted = |s: &&mut Stream<S>| !s.dead && lent.is_none_or(|lent| s.lent == lent);
+            let Some(stream) = self.streams[place].as_mut().filter(wanted) else {
                 continue;
             };
             if stream.reader.until(stream.to) == 0 {
@@ -324,6 +333,11 @@ impl<S: Shared, const N: usize> Streams<S, N> {
     /// Bytes marked and not yet taken.
     pub fn pending(&mut self) -> usize {
         self.each().map(|s| s.reader.until(s.to)).sum()
+    }
+
+    /// Those of them in the lent streams, or in the lender's own.
+    pub fn pending_of(&mut self, lent: bool) -> usize {
+        self.each().filter(|s| s.lent == lent).map(|s| s.reader.until(s.to)).sum()
     }
 
     /// A look: counts the streams that had nothing, and stops looking at one
@@ -372,5 +386,82 @@ impl<S: Shared, const N: usize> Streams<S, N> {
             .position(|s| s.as_ref().is_some_and(|s| s.dead))?;
         self.streams[place].take()?.reader.close();
         Some(place)
+    }
+}
+
+/// Whose turn it is at the port when the rings and a write message both want
+/// it, so that neither holds the other up: a message that was refused is taken
+/// after at most [`TURN`] more bytes of the rings, and before the rings have
+/// that many again no further message is.
+///
+/// A message always waits for the rings of its own side (the lender's, or the
+/// lent ones): it was sent after that text. The turns are for the other side.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Turns {
+    /// When a message was last refused, if one waits.
+    claim: Option<u64>,
+    /// What the other side's rings have put out since it began to wait.
+    had: usize,
+}
+
+impl Turns {
+    pub const fn new() -> Turns {
+        Turns { claim: None, had: 0 }
+    }
+
+    fn waits(&mut self, now: u64) -> bool {
+        if self.claim.is_some_and(|at| now.saturating_sub(at) > CLAIM) {
+            self.claim = None;
+        }
+        self.claim.is_some()
+    }
+
+    /// One step of the streams' text to `sink`: of the side `own` in full if
+    /// that is `Some`, else of all, no further than the turn of a waiting
+    /// message allows.
+    pub fn step<S: Shared, const N: usize>(
+        &mut self,
+        streams: &mut Streams<S, N>,
+        own: Option<bool>,
+        now: u64,
+        buffer: &mut [u8],
+        sink: &mut dyn FnMut(&[u8]) -> usize,
+    ) -> Step {
+        if let Some(own) = own {
+            return streams.step(Some(own), buffer, sink);
+        }
+        let most = if self.waits(now) { TURN.saturating_sub(self.had) } else { buffer.len() };
+        if most == 0 {
+            return Step::Done;
+        }
+        let most = most.min(buffer.len());
+        let step = streams.step(None, &mut buffer[..most], sink);
+        if let Step::Took(n) | Step::Blocked(n) = step {
+            self.had = self.had.saturating_add(n);
+        }
+        step
+    }
+
+    /// Whether a write message may be put out now. `before`: bytes of its own
+    /// side still to go; `others`: of the other side.
+    pub fn message_may(&mut self, now: u64, before: usize, others: usize) -> bool {
+        let may = before == 0 && (others == 0 || self.waits(now) && self.had >= TURN);
+        if !may {
+            self.refused(now);
+        }
+        may
+    }
+
+    /// A message found no room, or not its turn.
+    pub fn refused(&mut self, now: u64) {
+        if !self.waits(now) {
+            self.had = 0;
+        }
+        self.claim = Some(now);
+    }
+
+    /// The message that waited was taken, or some of it.
+    pub fn taken(&mut self) {
+        self.claim = None;
     }
 }

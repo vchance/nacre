@@ -7572,6 +7572,7 @@ def run_full_console(machine, name, log, timeout):
             settled(output, wait)
             if not prompt_is_back(output, wait):
                 problems.append(f"a prompt the log cut did not come back: {output()[mark:][-300:]!r}")
+            problems += rings_under_attack(output, wait, serial)
             mark = len(output())
             serial("files VOLUME-0000:big\r")
             wait(lambda: "F100.DAT" in output()[mark:], "the listing that is to be cut by a panic")
@@ -7595,6 +7596,74 @@ def run_full_console(machine, name, log, timeout):
         os.remove(disk)
         os.remove(image)
     return log_text(log), problems
+
+
+def rings_under_attack(output, wait, serial):
+    """Programs that hand the console their text in rings
+    (docs/design-console-stream.md), and behave badly: one that floods, ended
+    by Ctrl-C, and one that is deaf to it, taken from with Ctrl-]; one that
+    faults with text the console has not taken; and one that sends what is no
+    ring. After each the shell answers. The problems."""
+    problems = []
+
+    def after(mark, *wanted):
+        """Waits for `wanted`, in order, and a prompt behind them; what was said."""
+        def there():
+            said, at = output()[mark:], 0
+            for want in wanted:
+                at = said.find(want, at)
+                if at < 0:
+                    return False
+                at += len(want)
+            return "> " in said[at:] and said
+
+        return wait(there, f"{wanted!r} and a prompt")
+
+    def answers():
+        mark = len(output())
+        serial("help\r")
+        after(mark, "take the terminal back\n")
+
+    # Ctrl-C: the program's own to hear, at once although it floods.
+    mark = len(output())
+    serial("run startcheck flood\r")
+    wait(lambda: "\nflood 500\n" in output()[mark:], "the flood")
+    pressed = time.monotonic()
+    serial("\x03")
+    after(mark, "startcheck: interrupted\n", "exited with code 3\n")
+    if time.monotonic() - pressed > 10:
+        problems.append(f"Ctrl-C took {time.monotonic() - pressed:.0f} s to end a flood")
+    answers()
+
+    mark = len(output())
+    serial("run startcheck flood 1\r")
+    wait(lambda: "\nflood 500\n" in output()[mark:], "the second flood")
+    serial("\x1d")
+    said = after(mark, "console taken back: ")
+    number = re.search(r"taken back: (\d+) is still running", said)
+    if not number:
+        return problems + [f"the deaf flood was not taken from: {said[-300:]!r}"]
+    taken = len(output())
+    answers()
+    if "\nflood " in output()[taken:]:
+        problems.append("the flood went on after it was taken from")
+    mark = len(output())
+    serial(f"end {number.group(1)}\r")
+    after(mark, f"ended {number.group(1)}\n")
+
+    mark = len(output())
+    serial("run startcheck unread\r")
+    said = after(mark, "unread 199\n", "startcheck crashed: write of")
+    missing = [n for n in range(200) if f"unread {n}\n" not in said]
+    if missing:
+        problems.append(f"{len(missing)} lines written before a crash are missing, unread {missing[0]} first")
+    answers()
+
+    mark = len(output())
+    serial("run startcheck hostile\r")
+    after(mark, "their places come back: ok\n", "exited with code 0\n")
+    answers()
+    return problems
 
 
 def console_lines_machine(machine):

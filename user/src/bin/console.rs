@@ -23,13 +23,13 @@ use user::mapping::Spot;
 use console::protocol::{Message as Protocol, Reply, Request, Size};
 use console::pace::Pace;
 use console::render::{Format, Surface};
-use console::stream::{self, Step, Streams};
+use console::stream::{self, Step, Streams, Turns};
 use console::terminal::{Scroll, Terminal};
 use console::keyboard::Keyboard;
 use console::uart::{Cause, Uart};
 use console::{Console, Gate, Handled, Ring, Sent, Signal, Transmit, gate};
 use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
-use user::rights::{READ, SIGNAL, WRITE};
+use user::rights::SIGNAL;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 
 use ring::Guarded;
@@ -68,8 +68,8 @@ const KEYBOARD_FIRED: u64 = 2;
 const CAUSES: usize = 64;
 /// The rings of text taken on at once: the shell's and three lent.
 const RINGS: usize = 4;
-/// From one ring's place to the next, leaving a page that nothing is mapped
-/// at. All are within a table or two, which are made at the start.
+/// From one ring's place to the next: the ring, and the guard page behind it
+/// (`make_guards`). All are within one table.
 const APART: usize = stream::BYTES + 4096;
 const TEXT_AT: Spot = user::spot!(0x2200_0000, RINGS * APART);
 /// Bytes taken from a ring at a time.
@@ -352,9 +352,8 @@ struct State {
     /// Times text was taken from rings, its bytes, rings taken on and
     /// refused.
     batches: [u64; 4],
-    /// A lent capability sent memory that was too long: none of them is given
-    /// a ring until the next reset.
-    spoiled: bool,
+    /// Between the rings and the write messages, for the port.
+    turns: Turns,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -387,8 +386,10 @@ fn picture(lock: u64, nap: Option<u64>) {
 }
 
 /// Takes what the rings hold now, a piece at a time, standing aside for the
-/// interrupt thread between pieces. `close`: the lent rings are to go.
-fn drain(lock: u64, nap: u64, close: bool) {
+/// interrupt thread between pieces. `close`: the lent rings are to go. `own`:
+/// the side of a write message that is about to be put out, whose text goes
+/// first and whole.
+fn drain(lock: u64, nap: u64, close: bool, own: Option<bool>) {
     stand_aside(nap);
     STATE.with(lock, |s| {
         if let Some(s) = s.as_mut() {
@@ -400,10 +401,12 @@ fn drain(lock: u64, nap: u64, close: bool) {
         }
     });
     let mut taken = 0;
-    loop {
-        stand_aside(nap);
-        if STATE.with(lock, |s| s.as_mut().is_none_or(|s| s.take(&mut taken))) {
-            break;
+    for side in own.map(Some).into_iter().chain([None]) {
+        loop {
+            stand_aside(nap);
+            if STATE.with(lock, |s| s.as_mut().is_none_or(|s| s.take(side, &mut taken))) {
+                break;
+            }
         }
     }
     if taken != 0 {
@@ -621,15 +624,15 @@ impl State {
                 let _ = reply(from, &to_message(&Reply::Drained { pending }.encode(), None));
                 false
             }
-            // Behind text the port has no room for: none of it is taken yet.
-            Ok(Request::Write(_)) if cap.is_none() && self.streams.pending() != 0 => {
+            // Behind text of its own side that the port has no room for, or
+            // while the other side has its turn: none of it is taken yet.
+            Ok(Request::Write(_)) if cap.is_none() && !self.write_may(badge != 0) => {
                 let _ = reply(from, &to_message(&Reply::Written(0).encode(), None));
                 false
             }
             decoded => {
                 if matches!(decoded, Ok(Request::Reset)) {
                     self.streams.drop_lent();
-                    self.spoiled = false;
                     self.reap();
                 }
                 self.protocol(&protocol, cap, from)
@@ -637,32 +640,28 @@ impl State {
         }
     }
 
+    fn write_may(&mut self, lent: bool) -> bool {
+        let (before, others) = (self.streams.pending_of(lent), self.streams.pending_of(!lent));
+        self.turns.message_may(clock(), before, others)
+    }
+
     /// Takes on the ring in the memory in `memory`, which the message gave.
     fn attach(&mut self, memory: u64, lent: bool) -> Reply {
         self.streams.mark();
         self.reap();
         let mut refused = console::protocol::Error::Busy;
-        if let Some(place) = self.streams.free()
-            && !(lent && self.spoiled)
-        {
+        if let Some(place) = self.streams.free() {
             refused = console::protocol::Error::Malformed;
-            let at = TEXT_AT.part(place * APART, stream::BYTES);
-            let base = TEXT_AT.here() + place * APART;
-            if map(memory, at).is_ok() {
-                // SAFETY: nothing is mapped past this place's pages but what
-                // is left of this object: the next place is a page further,
-                // and `map` refuses to lie over what is there.
-                if unsafe { guarded::reaches_past(base, stream::BYTES) } {
-                    self.spoiled |= lent;
-                } else {
-                    // SAFETY: mapped there, or gone by now; the accesses are
-                    // the guarded ones.
-                    let shared = unsafe { Mapped::new(base) };
-                    if self.streams.insert(place, shared, lent).is_ok() {
-                        self.memories[place] = memory;
-                        self.batches[2] += 1;
-                        return Reply::Streaming;
-                    }
+            // What is longer than a ring meets the page mapped behind its
+            // place, and nothing of it stays mapped.
+            if map(memory, TEXT_AT.part(place * APART, stream::BYTES)).is_ok() {
+                // SAFETY: mapped there, or gone by now; the accesses are the
+                // guarded ones.
+                let shared = unsafe { Mapped::new(TEXT_AT.here() + place * APART) };
+                if self.streams.insert(place, shared, lent).is_ok() {
+                    self.memories[place] = memory;
+                    self.batches[2] += 1;
+                    return Reply::Streaming;
                 }
             }
         }
@@ -679,15 +678,17 @@ impl State {
     }
 
     /// Takes a piece of what the rings were marked to hold: whether there is
-    /// no more to do now.
-    fn take(&mut self, taken: &mut usize) -> bool {
+    /// no more to do now. `own`: only that side's, whosever turn it is.
+    fn take(&mut self, own: Option<bool>, taken: &mut usize) -> bool {
         let started = clock();
         let mut buffer = [0; TAKEN];
         let done = loop {
             let serial = self.uart.is_some();
             let (streams, console, output, lock) = (&mut self.streams, &mut self.console, &mut self.output, self.lock);
+            let (turns, now) = (&mut self.turns, clock());
             let step = TERMINAL.with(lock, |t| {
-                streams.step(&mut buffer, &mut |bytes| console.text(bytes, &mut |b| put(output, serial, t, b)))
+                let mut sink = |bytes: &[u8]| console.text(bytes, &mut |b| put(output, serial, t, b));
+                turns.step(streams, own, now, &mut buffer, &mut sink)
             });
             self.flush(false);
             match step {
@@ -720,6 +721,11 @@ impl State {
             console.handle(message, cap, &mut |b| put(output, serial, t, b))
         });
         if let Some(Reply::Written(taken)) = now {
+            if taken == 0 {
+                self.turns.refused(clock());
+            } else {
+                self.turns.taken();
+            }
             self.messages += 1;
             self.message_bytes += u64::from(taken);
         }
@@ -789,16 +795,17 @@ struct Setup {
     replies: [u64; 2],
 }
 
-/// Has the page tables of the rings' places made now, from a budget nothing
-/// has been asked of yet: what a program sends later costs no more of it.
-fn make_tables() -> Result<(), Error> {
-    let memory = allocate(stream::PAGES)?;
+/// Maps a page of its own behind each ring's place, and keeps it. `map` maps
+/// a whole object, and says no size: a longer one than a ring meets that page
+/// and is refused, with nothing of it left mapped. The page tables of the
+/// places are made by this, from a budget nothing has been asked of yet, so
+/// that no program's memory costs the console any.
+fn make_guards() -> Result<(), Error> {
+    let guard = allocate(1)?;
     for place in 0..RINGS {
-        let lent = derive(memory, READ | WRITE, 0)?;
-        map(lent, TEXT_AT.part(place * APART, stream::BYTES))?;
-        delete(lent)?;
+        map(guard, TEXT_AT.part(place * APART + stream::BYTES, 4096))?;
     }
-    delete(memory)
+    Ok(())
 }
 
 fn setup(to: Argument) -> Result<Setup, Error> {
@@ -808,7 +815,7 @@ fn setup(to: Argument) -> Result<Setup, Error> {
     }
     // Before the other thread is: text in another's memory may be gone.
     guarded::arm()?;
-    make_tables()?;
+    make_guards()?;
     let mut size = Size::default();
     let mut screen = None;
     let lock = create_notification(BUDGET)?;
@@ -858,7 +865,7 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             streams: Streams::new(),
             memories: [0; RINGS],
             batches: [0; 4],
-            spoiled: false,
+            turns: Turns::new(),
         });
     });
     if serial {
@@ -901,7 +908,7 @@ fn main(argument: usize) {
             continue;
         }
         if look.is_some_and(|at| clock() >= at) {
-            drain(lock, nap, false);
+            drain(lock, nap, false, None);
             let (awake, changed) = STATE.with(lock, |s| {
                 s.as_mut().map(|s| {
                     s.streams.looked();
@@ -940,7 +947,8 @@ fn main(argument: usize) {
         let (protocol, _) = from_message(&got.message);
         let close = got.badge == 0 && cap.is_none() && Request::decode(&protocol) == Ok(Request::Drain { close: true });
         if got.badge != console::protocol::KEYS_BADGE && got.message.label != STATS {
-            drain(lock, nap, close);
+            let writes = matches!(Request::decode(&protocol), Ok(Request::Write(_)));
+            drain(lock, nap, close, writes.then_some(got.badge != 0));
         }
         stand_aside(nap);
         let turn = STATE.with(lock, |s| {

@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use console::stream::{CLOSED, HEAD, IDLE, LOOKS, Lost, RING, Shared, Step, Streams, TAIL, Writer};
+use console::stream::{CLAIM, CLOSED, HEAD, IDLE, LOOKS, Lost, RING, Shared, Step, Streams, TAIL, TURN, Turns, Writer};
 
 struct Memory {
     words: [Cell<u32>; 4],
@@ -62,7 +62,7 @@ type Table = Streams<&'static Memory, 4>;
 /// Takes all that is marked, into `out`.
 fn all(table: &mut Table, out: &mut Vec<u8>) {
     let mut buffer = [0; 256];
-    while table.step(&mut buffer, &mut |b| {
+    while table.step(None, &mut buffer, &mut |b| {
         out.extend_from_slice(b);
         b.len()
     }) != Step::Done
@@ -178,7 +178,7 @@ fn a_sink_with_no_room_loses_nothing() {
     table.mark();
     let mut buffer = [0; 256];
     let mut out = Vec::new();
-    let step = table.step(&mut buffer, &mut |b| {
+    let step = table.step(None, &mut buffer, &mut |b| {
         out.extend_from_slice(&b[..2]);
         2
     });
@@ -221,4 +221,96 @@ fn a_call_that_fails_stops_a_full_writer() {
     let (mut writer, _, _) = pair(true);
     let stopped = writer.write(&[0; RING + 1], &mut || Err(7)).unwrap_err();
     assert_eq!((stopped.done, stopped.error), (RING, Some(7)));
+}
+
+/// A serial port that holds 512 bytes and sends a few between two looks.
+struct Port {
+    queued: usize,
+}
+
+impl Port {
+    const HOLDS: usize = 512;
+
+    fn put(&mut self, bytes: &[u8]) -> usize {
+        let n = bytes.len().min(Port::HOLDS - self.queued);
+        self.queued += n;
+        n
+    }
+}
+
+/// A console as the program runs it: a lent program floods its ring without
+/// end, and the lender sends write messages of 24 bytes, again and again when
+/// refused. Returns, for each message taken, the ring bytes put out from its
+/// first sending to its being taken, and all the ring bytes.
+fn flood_and_messages(messages: usize) -> (Vec<usize>, usize) {
+    let (mut writer, mut table, _) = pair(true);
+    let mut turns = Turns::new();
+    let mut port = Port { queued: 0 };
+    let (mut now, mut ring, mut waited, mut since) = (0, 0, Vec::new(), 0);
+    let mut buffer = [0; 256];
+    while waited.len() < messages {
+        // The flood: the ring is as full as it can be.
+        let _ = writer.write(&[b'f'; RING], &mut || Err(()));
+        table.mark();
+        now += 100_000;
+        port.queued = port.queued.saturating_sub(16);
+        while let Step::Took(n) | Step::Blocked(n) =
+            turns.step(&mut table, None, now, &mut buffer, &mut |b| port.put(b))
+        {
+            ring += n;
+            since += n;
+            if n == 0 {
+                break;
+            }
+        }
+        let (before, others) = (table.pending_of(false), table.pending_of(true));
+        if turns.message_may(now, before, others) {
+            if port.put(&[b'm'; 24]) == 0 {
+                turns.refused(now);
+            } else {
+                turns.taken();
+                waited.push(since);
+                since = 0;
+            }
+        }
+        assert!(now < 60_000_000_000, "a message is never taken: {}", waited.len());
+    }
+    (waited, ring)
+}
+
+#[test]
+fn a_flood_holds_a_message_up_by_one_turn_at_most_and_is_not_stopped() {
+    let (waited, ring) = flood_and_messages(100);
+    // The first finds the port as the flood left it; after each, the flood may
+    // fill the port once before the next is refused and its turn begins.
+    for (n, &bytes) in waited.iter().enumerate() {
+        assert!(bytes <= Port::HOLDS + TURN, "message {n} waited for {bytes} bytes");
+    }
+    assert!(ring >= 99 * TURN, "messages stopped the flood: {ring}");
+}
+
+#[test]
+fn a_message_that_is_gone_is_not_waited_for() {
+    let (mut writer, mut table, _) = pair(true);
+    let mut turns = Turns::new();
+    let _ = writer.write(&[0; RING], &mut || Err(()));
+    table.mark();
+    let mut buffer = [0; 256];
+    turns.refused(0);
+    let step = |turns: &mut Turns, table: &mut Table, now| {
+        turns.step(table, None, now, &mut [0; 256], &mut |b| b.len())
+    };
+    assert_eq!(step(&mut turns, &mut table, 1), Step::Took(TURN));
+    assert_eq!(step(&mut turns, &mut table, 2), Step::Done);
+    // Its own side is not held back.
+    assert_eq!(turns.step(&mut table, Some(true), 3, &mut buffer, &mut |b| b.len()), Step::Took(256));
+    assert_eq!(step(&mut turns, &mut table, CLAIM + 1), Step::Took(256));
+}
+
+#[test]
+fn a_message_waits_for_its_own_side() {
+    let mut turns = Turns::new();
+    assert!(turns.message_may(0, 0, 0));
+    assert!(!turns.message_may(0, 1, 0));
+    assert!(!turns.message_may(0, 0, 1), "the other side has not had its turn");
 }
