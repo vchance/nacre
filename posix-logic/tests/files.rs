@@ -527,3 +527,27 @@ fn a_folder_to_write_inside_one_to_read() {
     assert_eq!(files.rename(b"/in/sub", b"/in/sub2"), Err(EROFS));
     assert_eq!(files.remove(b"/in/sub", None), Err(EROFS));
 }
+
+/// More written without a sync than the pool holds of committed content that
+/// is not yet on the drive: it is all there, and `fsync` answers.
+#[test]
+fn much_written_without_a_sync_is_all_there() {
+    let (mut files, _) = start_on(8192, &[("out", true)], 16);
+    let content: Vec<u8> = (0..6 << 20).map(|i| (i / 65536 + i) as u8).collect();
+    let fd = files.open(b"/out/bulk", O_WRONLY | O_CREAT).unwrap();
+    for piece in content.chunks(BUFFER) {
+        assert_eq!(files.write(fd, piece), Ok(piece.len()));
+    }
+    assert_eq!(files.sync(fd), Ok(()));
+    files.close(fd).unwrap();
+    let fd = files.open(b"/out/bulk", 0).unwrap();
+    let (mut read, mut piece) = (Vec::new(), vec![0; BUFFER]);
+    loop {
+        let n = files.read(fd, &mut piece).unwrap();
+        if n == 0 {
+            break;
+        }
+        read.extend_from_slice(&piece[..n]);
+    }
+    assert!(read == content);
+}

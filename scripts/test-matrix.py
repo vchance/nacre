@@ -7159,6 +7159,22 @@ io.open("/out/left", "w"):write("left")
 """
 
 
+# And then: more written, without a sync, than the pool holds of committed
+# content that is not yet on the drive (4 MiB).
+BULK_SCRIPT = b"""local f = assert(io.open("/out/bulk", "w"))
+f:setvbuf("no")
+local piece = string.rep("0123456789abcdef", 4096)
+for _ = 1, 96 do assert(f:write(piece)) end
+f:close()
+f = assert(io.open("/out/bulk"))
+local bytes, same = 0, true
+for got in f:lines(#piece) do bytes, same = bytes + #got, same and got == piece end
+f:close()
+print("bulk: " .. bytes .. " " .. tostring(same))
+assert(os.remove("/out/bulk"))
+"""
+
+
 def write_steps():
     """The steps of `x86-full-posix-files` after the reading ones: what `--write` gives, and what it does not."""
     grants = "--write /out --write /also --read /in"
@@ -7182,7 +7198,8 @@ def write_steps():
                ("run --write /out --write /out/../out /bin/check\r", "is named twice")]
     steps = [(said, "run --write /out --read /in --space 1M /bin/check written\r"),
              (checks, "run --read /out/left /bin/check handed\r"),
-             (["handed /out/left: 4 bytes [left]", "> "], refused[0][0])]
+             (["handed /out/left: 4 bytes [left]", "> "], "run --mem 8M --write /out --space 8M --read /bulk.lua /bin/lua /bulk.lua\r"),
+             (["bulk: 6291456 true", "> "], refused[0][0])]
     for (_, answer), (command, _) in zip(refused, refused[1:]):
         steps.append(([answer, "> "], command))
     steps.append(([refused[-1][1], "> "], None))
@@ -7217,7 +7234,7 @@ def posix_files_case(elf):
         script.append(([posix_said(number, "check", 0), "> "], again if number < 21 else first))
     script += writing
     files = {"bin/lua": elf, "bin/check": startcheck_elf(), "lib/dir.so": plugin_so("dir"), "files.lua": FILES_SCRIPT,
-             "write.lua": WRITE_SCRIPT, "out/first": b"", "also/first": b"", "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+             "write.lua": WRITE_SCRIPT, "bulk.lua": BULK_SCRIPT, "out/first": b"", "also/first": b"", "words": b"alpha\nbeta\n", "in/a": b"first line\n", "in/sub/b": b"deeper\n",
              "in/big": b"0123456789abcdef" * 16384, "secret/s": b"no\n",
              **{f"in/many/a-file-with-a-name-of-some-length-{n:03}": b"" for n in range(FILES_MANY)}}
     return files, script
