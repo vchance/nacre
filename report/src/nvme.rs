@@ -12,8 +12,9 @@ use crate::{keep, left_out};
 
 /// How a line of the driver's begins; it is not part of the report's line.
 const DRIVE: &[u8] = b"nvr: ";
-/// The longest line that is taken whole.
-const LINE: usize = 256;
+/// The longest line that is taken whole: as long as the kernel keeps one
+/// (`LINE_MOST` of its `nvmesave.rs`). A longer one counts as bytes missing.
+const LINE: usize = 1024;
 
 /// The kernel's line for a byte it dropped or a line it cut (`nvmesave.rs`).
 const LOST: &[u8] = b"nvr-lost";
@@ -180,6 +181,8 @@ impl Lines<'_> {
             } else if used < LINE {
                 line[used] = byte;
                 used += 1;
+            } else {
+                missing = true;
             }
         }
         missing

@@ -10,8 +10,9 @@ use core::sync::atomic::{AtomicBool, Ordering::{AcqRel, Acquire, Release}};
 
 use crate::raw_cell::RawCell;
 
-/// The most bytes of a line that are kept.
-const LINE_MOST: usize = 240;
+/// The most bytes of a line that are kept. The kernel's line for a device of
+/// eight functions that share a group is under 600; `nacre_report` takes as much.
+const LINE_MOST: usize = 1024;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// A byte was dropped, or a line cut, and the ring has not been told.
