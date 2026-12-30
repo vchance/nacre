@@ -13,8 +13,10 @@ use user::{BUDGET, Error, allocate, clock, create_notification, delete, map, sig
 /// How long an answer is waited for before it is said.
 const PATIENCE_NS: u64 = 1_000_000_000;
 
-pub const STACK: Spot = user::spot!(0x8001_0000, STACK_PAGES * 4096);
+const STACK: Spot = user::spot!(0x8001_0000, STACK_PAGES * 4096);
 const STACK_PAGES: usize = 4;
+/// Where this module maps (`mapping::apart`).
+pub const SPOTS: &[Spot] = &[STACK];
 
 /// The thread's notification; 0 until there is one.
 static NOTE: AtomicU64 = AtomicU64::new(0);
