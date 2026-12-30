@@ -6733,7 +6733,7 @@ def posix_run_case(elf):
          "run /bin/check\r"),
         ([posix_said(2, "check", 0), "> "], "run /bin/check heap 4096\r"),
         (["4096 KiB: no memory", posix_said(3, "check", 1), "> "], "run --mem 8M /bin/check heap 4096\r"),
-        (["4096 KiB: got", posix_said(4, "check", 0), "> "], "run --mem 1G /bin/check\r"),
+        (["4096 KiB: got", posix_said(4, "check", 0), "> "], "run --mem 1024M /bin/check\r"),
         (["no room to start it", "> "], "run /bin/check exit 3\r"),
         ([posix_said(5, "check", 3), "> "], None),
     ]
@@ -6772,7 +6772,10 @@ POSIX_CASES = {"run": posix_run_case, "denied": posix_denied_case, "damaged": po
 
 
 def posix_machine(what, note):
-    return dict(shell_files_machine(), name=f"x86-full-posix-{what}", runner=run_posix, what=what, note=note)
+    name = f"x86-full-posix-{what}"
+    # The stick's line has the USB controllers of the `copy` lines.
+    base = usb_keyboard_machine(name, "full", note) if what == "stick" else shell_files_machine()
+    return dict(base, name=name, runner=run_posix, what=what, note=note)
 
 
 def run_posix(machine, name, log, timeout):
@@ -6787,10 +6790,14 @@ def run_posix(machine, name, log, timeout):
     stick = None
     if what == "stick":
         files = {}
+        boot = os.path.join(OUT, f"usb-stick-{name}.img")
+        make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), boot, KBD_OPTIONS)
         stick = os.path.join(OUT, name + "-stick.img")
         with open(stick, "wb") as f:
             f.write(stick_disk(usb_volume({"STARTCHK": elf})))
-        command += ["-blockdev", f"driver=file,node-name=programs,filename={stick}",
+        command += ["-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
+                    "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+                    "-blockdev", f"driver=file,node-name=programs,filename={stick}",
                     "-device", "usb-storage,id=programs,drive=programs,bus=usb.0,port=1,removable=on"]
         served = lambda: "the stick is served" in log_text(log)
         script = [
