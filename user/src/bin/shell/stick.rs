@@ -159,7 +159,7 @@ fn read_whole(
         return Err(failure);
     }
     let _ = session.close();
-    Ok(ProgramFile { memory, bytes })
+    Ok(ProgramFile { memory, bytes, digest: Default::default() })
 }
 
 /// The file at `path` of the stick as `--read` hands it over

@@ -263,13 +263,10 @@ fn room_for(heap: usize, pages: usize) -> bool {
 const SHIPPED: [(&str, Option<&str>); 2] =
     [("libm.so.1", option_env!("NACRE_LIBM_SHA256")), ("libc.so.1", option_env!("NACRE_LIBC_SHA256"))];
 
-/// Whether `bytes` have the SHA-256 that `hex` says.
-fn hashes_to(bytes: &[u8], hex: &str) -> bool {
-    let mut hash = nacre_sha256::Sha256::default();
-    hash.update(bytes);
-    let digest = hash.finish();
+/// Whether `digest`, a SHA-256, is the one that `hex` says, all of it.
+fn is_hex(digest: &[u8; 32], hex: &str) -> bool {
     hex.len() == 2 * digest.len()
-        && hex.as_bytes().chunks_exact(2).zip(digest).all(|(pair, byte)| {
+        && hex.as_bytes().chunks_exact(2).zip(digest.iter().copied()).all(|(pair, byte)| {
             core::str::from_utf8(pair).is_ok_and(|pair| u8::from_str_radix(pair, 16) == Ok(byte))
         })
 }
@@ -874,7 +871,7 @@ impl Jobs {
             };
             // SAFETY: as above, of what was just read.
             let bytes = unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
-            let ours = hash.is_some_and(|hash| hashes_to(bytes, hash));
+            let ours = hash.is_some_and(|hash| is_hex(&library::digest(n, &file), hash));
             // Kept with the others, to be deleted whatever follows.
             libraries.push((name.into(), file));
             if !ours {
@@ -924,7 +921,7 @@ impl Jobs {
             let bytes: &'a [u8] =
                 unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) };
             let by_path = nacre_posix::path::last(At::typed(path).path.as_bytes());
-            let ours = SHIPPED.iter().any(|(_, hash)| hash.is_some_and(|hash| hashes_to(bytes, hash)));
+            let ours = SHIPPED.iter().any(|(_, hash)| hash.is_some_and(|hash| is_hex(&library::digest(n, file), hash)));
             let library = match ours {
                 true => Library::shipped(bytes, user::spawn::MACHINE),
                 false => Library::needing(bytes, user::spawn::MACHINE),

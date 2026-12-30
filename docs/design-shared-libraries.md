@@ -461,10 +461,11 @@ is needed. `--lib` comes before the list.
 - The `library` commands, typed by the owner. Every other command of the shell
   refuses a change in `.nacre`, with a volume's name in the path or without.
 - No program the shell starts: it gets the console, its budget and read-only copies of
-  files, and no way to the file service. **When a program can be handed folders for
-  writing (`--write`), it must not be handed the pool's top folder for writing, nor
-  anything in `.nacre`** (`docs/design-volumes.md` 5.2). Nothing enforces that yet,
-  since there is nothing to hand.
+  files, and no way to the file service. **Where a program is handed folders for
+  writing (`--write`), neither the pool's top folder nor `.nacre` or anything in it is
+  handed over for writing** (`docs/design-volumes.md` 5.2; `docs/design-posix.md`,
+  whose writing step refuses both). That step is not on the branch this stage was built
+  on; whoever merges the two keeps the refusal.
 - **No stick.** The list and the copies are read from the pool through the shell's own
   grant alone. A stick's `.nacre` is a folder like any other and is not looked at. A
   program that is on a stick is judged by the pool's list, by its content.
@@ -475,8 +476,12 @@ is needed. `--lib` comes before the list.
 letters, digits and `._+-`, does not begin with `.` or `-`, is not `any` or `all` and
 is not a shipped library's. A path is kept and printed as printable ASCII, the rest
 as `?`. Look-alikes within ASCII (`l` and `1`) are not told apart by the name: every
-line has the first 16 digits of the hash (64 bits: no second file can be made to have
-the same), and the path only says where a program was.
+line has the first 16 digits of the hash, enough to compare by eye, and the path only
+says where a program was. **Every check is of the whole hash**: which program a pair is
+for, whether a copy is what was added, whether a library is shipped. Fewer digits only
+point at a line that is on the list already (`name@<hash>`, `deny ... @<hash>`), where
+two that began alike would be refused by `allow` and `remove` and both taken away by
+`deny`.
 
 **What is refused, and how it is said.** The program is not started:
 
@@ -516,12 +521,11 @@ it. `deny` with a path also takes what was allowed to earlier content at that pa
 
 **What a start costs.** SHA-256 in software: 4.3 ms for each MiB on the development
 Mac (Apple arm64, release build); not measured on x86-64, where it is likely slower.
-Hashed at a start that looks at the list: the program once and each listed library
-once; besides, as since stage 2, each library up to twice and each shipped one once
-more, to know whether it is shipped. zlib's `example` with `libz.so`, `libc.so` and
-`libm.so` is well under 1 MiB: a few ms. The most there can be, 4 MiB of program and
-4 MiB of libraries, is about 16 MiB hashed: 70 ms on the Mac. A program that needs no
-library and lends no names is not hashed.
+Each file is hashed once a start: each library, and the program too where the list is
+looked at. zlib's `example` with `libz.so`, `libc.so` and `libm.so` is well under
+1 MiB: a few ms. The most there can be, 4 MiB of program and 4 MiB of libraries, is
+8 MiB hashed: 35 ms on the Mac. A program that needs no library and lends no names is
+not hashed.
 
 Where this differs from the text above:
 

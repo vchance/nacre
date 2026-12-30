@@ -18,7 +18,7 @@ use nacre_linker::list::{self, FILE_MOST, Hash, Kind, List, Loss, PER_PROGRAM, P
 use user::link::shell::FILES;
 
 use super::storage::{self, ProgramFile};
-use super::{Jobs, LIBRARIES, SHIPPED, hashes_to, stick};
+use super::{Jobs, LIBRARIES, SHIPPED, is_hex, stick};
 
 /// The list's file, in [`SHELLS`].
 const FILE: &str = "libraries";
@@ -42,6 +42,12 @@ fn read_bytes<'a>(n: usize, file: &ProgramFile) -> &'a [u8] {
     // SAFETY: `file.bytes` bytes were left mapped there, which nothing writes
     // until the capability is deleted, after their last use.
     unsafe { core::slice::from_raw_parts(LIBRARIES[n].here() as *const u8, file.bytes) }
+}
+
+/// The SHA-256 of the file that was read as the `n`th library: made once,
+/// whoever asks, of the bytes that are then used.
+pub(super) fn digest(n: usize, file: &ProgramFile) -> Hash {
+    *file.digest.get_or_init(|| list::hash(read_bytes(n, file)))
 }
 
 fn shipped(name: &[u8]) -> bool {
@@ -205,13 +211,13 @@ impl Jobs {
 
     fn library_add(&mut self, path: &str) -> Result<(), Refusal> {
         let file = self.read_typed(path, &storage::ADDED)?;
-        let done = self.add_read(path, read_bytes(0, &file));
+        let done = self.add_read(path, read_bytes(0, &file), digest(0, &file));
         let _ = user::delete(file.memory);
         done
     }
 
-    fn add_read(&mut self, path: &str, bytes: &[u8]) -> Result<(), Refusal> {
-        if SHIPPED.iter().any(|(_, hash)| hash.is_some_and(|hash| hashes_to(bytes, hash))) {
+    fn add_read(&mut self, path: &str, bytes: &[u8], hash: Hash) -> Result<(), Refusal> {
+        if SHIPPED.iter().any(|(_, shipped)| shipped.is_some_and(|shipped| is_hex(&hash, shipped))) {
             return Err(Refusal::Said("that is shipped with the system: every program may use it"));
         }
         let by_path = nacre_posix::path::last(At::typed(path).path.as_bytes());
@@ -237,7 +243,6 @@ impl Jobs {
             }
         }
         let name = words.remove(0);
-        let hash = list::hash(bytes);
         let mut list = self.list_there()?;
         let new = match list.add(list::Library { hash, name: name.clone(), needs: words }) {
             Ok(new) => new,
@@ -544,7 +549,7 @@ impl Jobs {
                 Err(failure) => return Err(failure),
             };
             let bytes = read_bytes(n, &file);
-            let ours = list::hash(bytes) == library.hash;
+            let ours = digest(n, &file) == library.hash;
             // Kept with the others, to be deleted whatever follows.
             libraries.push((Cow::Owned(name.clone()), file));
             if !ours {

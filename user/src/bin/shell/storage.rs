@@ -689,6 +689,9 @@ pub struct ProgramFile {
     /// To be deleted when the program has been started.
     pub memory: u64,
     pub bytes: usize,
+    /// The SHA-256 of a library, once somebody has asked: hashed once a
+    /// start (`super::library::digest`).
+    pub digest: core::cell::OnceCell<[u8; 32]>,
 }
 
 /// A memory object for a program file of `bytes` bytes, mapped at `at`: the
@@ -893,7 +896,7 @@ pub fn handed(bytes: usize, at: Spot, fill: impl FnOnce(&mut [u8]) -> Result<(),
     // The mapping goes with the capability it was made through.
     let _ = user::delete(through);
     match filled {
-        Ok(()) => Ok(ProgramFile { memory, bytes }),
+        Ok(()) => Ok(ProgramFile { memory, bytes, digest: Default::default() }),
         Err(failure) => {
             let _ = user::delete(memory);
             Err(failure)
@@ -943,5 +946,5 @@ fn take_program(
         let _ = user::delete(memory);
         return Err(failure);
     }
-    Ok(ProgramFile { memory, bytes })
+    Ok(ProgramFile { memory, bytes, digest: Default::default() })
 }
