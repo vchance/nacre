@@ -31,20 +31,14 @@ show <file>          what is in a file
 write <file> <text>  make a file of one line, or replace it
 remove <file>        remove a file, or an empty folder
 folder <path>        make a folder
+copy <file> <file>   copy a file, of this volume or another
+copy <file> <dir>/   the same, into a folder, keeping its name
 rename <old> <new>   rename or move; a new ending in / is a folder to move into
                      a name with blanks goes in \"quotes\"
                      docs/a means a, in the folder docs
 ";
 
-/// And where there is USB.
-const STICK_HELP: &str = "stick [folder]       the files of a USB stick
-";
-
 /// And where there are both.
-const COPY_HELP: &str = "copy <on stick> <file>    copy a file of the stick
-copy <on stick> <folder>/  the same, into a folder, keeping its name
-";
-
 /// And with files, for programs that are files.
 const RUN_HELP: &str = "run </path> [args]   start a program from a file; it gets the console alone
 run --mem 8M </path> with that much memory, not 2 MiB
@@ -54,6 +48,10 @@ run --lib <file> </path>   and that shared library mapped into it
 
 /// And where there are volumes to name (`docs/design-volumes.md`).
 const VOLUMES_HELP: &str = "volumes              what volumes there are, and their names
+files NAME:[folder]  a path that begins with a volume's name and : is on that volume
+alias [name volume]  give a volume a name of your own, or list those given
+unalias <name>|all   drop one, or all
+default [name]       the volume of a path with no name, until the next start
 ";
 
 /// And where there is a clock to read and set (where `https` is possible: its certificates' dates are the clock's).
@@ -64,6 +62,27 @@ date set <day> <time>  set the time (UTC): date set 2027-03-01 12:00:00
 /// And where the kernel's lines are kept.
 const LOG_HELP: &str = "log                  the kernel's own messages, a screenful at a time
 ";
+
+/// The most bytes of the default volume's name the prompt shows.
+const CHOSEN: usize = 40;
+
+/// Prints the prompt, with the default volume's name where it has been
+/// changed.
+fn prompt(system: &mut impl System) -> core::fmt::Result {
+    let mut name = [0; CHOSEN];
+    let length = system.chosen().map_or(0, |chosen| {
+        let mut length = chosen.len().min(CHOSEN);
+        while !chosen.is_char_boundary(length) {
+            length -= 1;
+        }
+        name[..length].copy_from_slice(&chosen.as_bytes()[..length]);
+        length
+    });
+    match core::str::from_utf8(&name[..length]) {
+        Ok(name) if !name.is_empty() => write!(system, "\x1b[1;32m{name}> \x1b[0m"),
+        _ => system.write_str(PROMPT),
+    }
+}
 
 /// What asks for the next screenful of `log`.
 pub const MORE: &str = "-- Enter for more, q and Enter to stop -- ";
@@ -93,13 +112,26 @@ pub enum Command<'a> {
     File(FileCommand<'a>),
     Net(NetCommand<'a>),
     Date(DateCommand),
-    /// The folder of the stick: no `/` at its start or end; the empty one is
-    /// the root.
-    Stick(&'a str),
-    /// The path of a file of the stick, and where it goes.
-    Copy(&'a str, Destination<'a>),
+    /// `stick`, which is gone.
+    Stick,
+    /// The file to copy, and where it goes.
+    Copy(At<'a>, Destination<'a>),
     /// The volumes there are.
     Volumes,
+    Alias(AliasCommand<'a>),
+    /// The volume a path with no name is on from here; with none, the usual
+    /// one.
+    Default(Option<&'a str>),
+}
+
+/// `alias` and `unalias` (`docs/design-volumes.md` 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasCommand<'a> {
+    List,
+    /// The alias, and the name of the volume it is to be.
+    Make(&'a str, &'a str),
+    Drop(&'a str),
+    DropAll,
 }
 
 /// The least and the most `--mem` may ask for.
@@ -125,8 +157,14 @@ pub struct Launch<'a> {
 
 impl Launch<'_> {
     pub fn is_file(&self) -> bool {
-        self.program.starts_with('/')
+        is_path(self.program)
     }
+}
+
+/// Whether what `run` was given is a file's path and not the name of a
+/// program of the image: it begins with `/`, or with a volume's name.
+fn is_path(program: &str) -> bool {
+    program.starts_with('/') || At::typed(program).volume.is_some()
 }
 
 /// The words of `text`, which [`parse`] has looked at, as names are read: one
@@ -150,6 +188,26 @@ fn size(word: &str) -> Option<u64> {
     (MEM_LEAST..=MEM_MOST).contains(&bytes).then_some(bytes)
 }
 
+/// Whether the first folder of `path`, with `.` and `..` taken as a program's
+/// `open` takes them, is `vol`: where a volume's file is handed over, so that
+/// no other file may be.
+fn under_vol(path: &str) -> bool {
+    let (mut first, mut names) = ("", 0usize);
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => names = names.saturating_sub(1),
+            name => {
+                if names == 0 {
+                    first = name;
+                }
+                names += 1;
+            }
+        }
+    }
+    names > 1 && first == "vol"
+}
+
 /// The most files `run` hands over.
 pub const READS: usize = 4;
 /// The most libraries `run` hands over.
@@ -169,15 +227,26 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
             "--read" => {
                 let free = reads.iter_mut().find(|r| r.is_none()).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
-                if !nacre_posix::path::openable(path.as_bytes()) {
+                // With a volume's name, the path there is what is looked at;
+                // the program is given `/vol/<name>/<path>`.
+                let at = At::typed(path);
+                let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
+                if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
                     return Err(ParseError::Read);
+                }
+                if at.volume.is_none() && under_vol(path) {
+                    return Err(ParseError::Vol);
                 }
                 *free = Some(path);
             }
             "--lib" => {
                 let free = libs.iter_mut().find(|l| l.is_none()).ok_or(ParseError::Option)?;
                 let path = words.needed()?;
-                if !nacre_posix::path::openable(path.as_bytes()) {
+                // As for `--read`: with a volume's name, the path there is
+                // what is looked at.
+                let at = At::typed(path);
+                let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
+                if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
                     return Err(ParseError::Lib);
                 }
                 *free = Some(path);
@@ -186,23 +255,45 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
         }
         program = words.needed()?;
     }
-    if !program.starts_with('/') && program.len() > NAME {
+    if !is_path(program) && program.len() > NAME {
         return Err(ParseError::Name);
     }
     let arguments = words.0.trim_start_matches(BLANK);
     // A quote that is not closed is refused here, not met half way.
     while words.name()?.is_some() {}
-    Ok(if program.starts_with('/') || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() {
+    Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || libs[0].is_some() || !arguments.is_empty() {
         Command::Launch(Launch { program, arguments, mem, reads, libs })
     } else {
         Command::Run(program)
     })
 }
 
-/// Where `copy` and `rename` put something. Typed with a `/` at its end, it
-/// is the folder that it goes into under the name it had.
+/// A path as typed (`docs/design-volumes.md` 6): the volume it names, if it
+/// names one, and the path there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct At<'a> {
+    /// What stands before the first `:` of the path's first part.
+    pub volume: Option<&'a str>,
+    /// No `/` at its start or end; the empty one is the top folder.
+    pub path: &'a str,
+}
+
+impl<'a> At<'a> {
+    pub fn typed(word: &'a str) -> Self {
+        let first = word.find('/').unwrap_or(word.len());
+        match word[..first].find(':') {
+            Some(colon) => At { volume: Some(&word[..colon]), path: word[colon + 1..].trim_matches('/') },
+            None => At { volume: None, path: word.trim_matches('/') },
+        }
+    }
+}
+
+/// Where `copy` and `rename` put something. Typed with a `/` at its end, or as
+/// a volume's name alone, it is the folder that it goes into under the name it
+/// had.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Destination<'a> {
+    pub volume: Option<&'a str>,
     /// No `/` at its start or end; the empty one is the top folder, which
     /// only `into` names.
     pub path: &'a str,
@@ -211,15 +302,26 @@ pub struct Destination<'a> {
 
 impl<'a> Destination<'a> {
     fn typed(word: &'a str) -> Result<Self, ParseError> {
-        let into = word.ends_with('/');
-        let path = if into { word.trim_matches('/') } else { file(word)? };
-        Ok(Destination { path, into })
+        let At { volume, path } = At::typed(word);
+        let into = word.ends_with('/') || path.is_empty() && volume.is_some();
+        let path = if into { path } else { made_or_named(path)? };
+        // Under a name of its own it is refused where it is put; `into` here.
+        let (folder, name) = if into { (path, "") } else { split_path(path) };
+        if in_shells(folder, name) || into && path.split('/').next() == Some(SHELLS) {
+            return Err(ParseError::Shells);
+        }
+        Ok(Destination { volume, path, into })
     }
 
     /// The folder and the name under which what was at `from` goes there.
     pub fn place(self, from: &'a str) -> (&'a str, &'a str) {
         if self.into { (self.path, split_path(from).1) } else { split_path(self.path) }
     }
+}
+
+/// A destination that names something.
+fn made_or_named(path: &str) -> Result<&str, ParseError> {
+    if path.is_empty() { Err(ParseError::Missing) } else { Ok(path) }
 }
 
 /// Whether every character of `name` can be typed at this shell, whose screen
@@ -240,7 +342,7 @@ pub enum NetCommand<'a> {
     Lookup(&'a str),
     Ping(&'a str),
     /// The URL, and the path of the file its content becomes.
-    Fetch(&'a str, &'a str),
+    Fetch(&'a str, At<'a>),
 }
 
 /// `date` and `date set` (`docs/design-tls.md` 7).
@@ -256,20 +358,29 @@ pub enum DateCommand {
 pub const INCOMING: &str = ".incoming-";
 pub const RESERVED_NAME: &str = "names that begin with .incoming- are for files on their way";
 
-/// The commands on files (`docs/design-shell-files.md`). A path has no `/` at
-/// its start or end; the empty one is the top folder.
+/// The folder at the top of the pool that is the shell's own: no command
+/// writes there but `alias` and `unalias`.
+pub const SHELLS: &str = ".nacre";
+pub const SHELLS_NAME: &str = "what is in .nacre is the shell's; alias and unalias change it";
+
+/// Whether `name` in the folder at `folder` is the shell's.
+pub fn in_shells(folder: &str, name: &str) -> bool {
+    if folder.is_empty() { name == SHELLS } else { folder.split('/').next() == Some(SHELLS) }
+}
+
+/// The commands on files (`docs/design-shell-files.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileCommand<'a> {
-    List(&'a str),
-    Show(&'a str),
+    List(At<'a>),
+    Show(At<'a>),
     /// The path, and the line that becomes all the file holds.
-    Write(&'a str, &'a str),
+    Write(At<'a>, &'a str),
     /// The path, and whether a `/` ended it: it is then to be a folder.
-    Remove(&'a str, bool),
+    Remove(At<'a>, bool),
     /// The folder to make.
-    Folder(&'a str),
+    Folder(At<'a>),
     /// What is to be renamed, whether a `/` ended it, and what it is to be.
-    Rename(&'a str, bool, Destination<'a>),
+    Rename(At<'a>, bool, Destination<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,7 +403,13 @@ pub enum ParseError {
     Slash,
     /// A name that begins with [`INCOMING`] for a file to be made.
     Reserved,
+    /// A change in [`SHELLS`].
+    Shells,
     /// A name's quote with no other, or with more of a word after that one.
+    /// A `"` inside a path that does not begin with one.
+    Inside,
+    /// `--read` of a path under `/vol` with no volume's name.
+    Vol,
     Quote,
     /// An option of `run` that it does not have, or has been given.
     Option,
@@ -316,7 +433,10 @@ impl ParseError {
             ParseError::Name => "name too long",
             ParseError::Slash => "that ends in /, which says a folder; a file is wanted",
             ParseError::Reserved => RESERVED_NAME,
+            ParseError::Shells => SHELLS_NAME,
             ParseError::Quote => "a quote is not closed, or has no blank after it",
+            ParseError::Inside => "a quote goes before the whole path: \"NAME:my notes\"",
+            ParseError::Vol => "--read takes /vol/... only as a volume's file: write NAME:path",
             ParseError::Option => "run has --mem, once, and --read and --lib, 4 times each at most",
             ParseError::Read => "--read takes the path of a file: no / at its end, 32 names at most",
             ParseError::Lib => "--lib takes the path of a file: no / at its end, 32 names at most",
@@ -364,9 +484,26 @@ impl<'a> Words<'a> {
         }
     }
 
-    /// The same, which must be there.
-    fn needed(&mut self) -> Result<&'a str, ParseError> {
+    /// The next argument that is a path, or a volume's name. A `"` inside one
+    /// that does not begin with it is refused: in `v:"my notes"` it would be
+    /// taken for part of a name that nobody meant.
+    fn path(&mut self) -> Result<Option<&'a str>, ParseError> {
+        let word = self.name()?;
+        if word.is_some_and(|word| !word.starts_with('"') && word.contains('"')) {
+            return Err(ParseError::Inside);
+        }
+        Ok(word)
+    }
+
+    /// What `remove` and `rename` are given to take away: a name that is there
+    /// may have a `"` in it, from before one was refused.
+    fn there(&mut self) -> Result<&'a str, ParseError> {
         self.name()?.ok_or(ParseError::Missing)
+    }
+
+    /// The same as [`Words::path`], which must be there.
+    fn needed(&mut self) -> Result<&'a str, ParseError> {
+        self.path()?.ok_or(ParseError::Missing)
     }
 }
 
@@ -391,12 +528,12 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         if text.is_empty() {
             return Err(ParseError::Missing);
         }
-        return Ok(Command::File(FileCommand::Write(made(path)?, text)));
+        return Ok(Command::File(FileCommand::Write(ours(made(path)?)?, text)));
     }
     fn argument<'a>(words: &mut Words<'a>) -> Result<&'a str, ParseError> {
         words.next().ok_or(ParseError::Missing)
     }
-    fn named<'a>(words: &mut Words<'a>) -> Result<&'a str, ParseError> {
+    fn named<'a>(words: &mut Words<'a>) -> Result<At<'a>, ParseError> {
         file(words.needed()?)
     }
     let parsed = match command {
@@ -405,18 +542,32 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "stats" => Command::Stats,
         "off" => Command::Off,
         "log" => Command::Log,
-        "files" => Command::File(FileCommand::List(words.name()?.unwrap_or("").trim_matches('/'))),
+        "files" => Command::File(FileCommand::List(At::typed(words.path()?.unwrap_or("")))),
         "show" => Command::File(FileCommand::Show(a_file(words.needed()?)?)),
         "remove" => {
-            let word = words.needed()?;
-            Command::File(FileCommand::Remove(file(word)?, word.ends_with('/')))
+            let word = words.there()?;
+            Command::File(FileCommand::Remove(ours(file(word)?)?, word.ends_with('/')))
         }
-        "stick" => Command::Stick(words.name()?.unwrap_or("").trim_matches('/')),
+        "stick" => {
+            words.0 = "";
+            Command::Stick
+        }
         "volumes" => Command::Volumes,
-        "folder" => Command::File(FileCommand::Folder(named(&mut words)?)),
+        "default" => Command::Default(words.next().map(|name| name.strip_suffix(':').unwrap_or(name))),
+        "alias" => Command::Alias(match words.next() {
+            None => AliasCommand::List,
+            Some(alias) => AliasCommand::Make(alias, words.needed()?),
+        }),
+        "unalias" => Command::Alias(match argument(&mut words)? {
+            "all" => AliasCommand::DropAll,
+            alias => AliasCommand::Drop(alias),
+        }),
+        "folder" => Command::File(FileCommand::Folder(ours(named(&mut words)?)?)),
         "rename" => {
-            let word = words.needed()?;
-            let from = file(word)?;
+            let word = words.there()?;
+            // A file that has the shell's folder's name can be renamed out of
+            // its way. A folder of that name cannot: the shell looks.
+            let from = if word == SHELLS { file(word)? } else { ours(file(word)?)? };
             Command::File(FileCommand::Rename(from, word.ends_with('/'), Destination::typed(words.needed()?)?))
         }
         "copy" => Command::Copy(a_file(words.needed()?)?, Destination::typed(words.needed()?)?),
@@ -436,7 +587,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "network" => Command::Net(NetCommand::Address),
         "lookup" => Command::Net(NetCommand::Lookup(argument(&mut words)?)),
         "ping" => Command::Net(NetCommand::Ping(argument(&mut words)?)),
-        "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, made(words.needed()?)?)),
+        "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, ours(made(words.needed()?)?)?)),
         "run" => run(&mut words)?,
         "end" => {
             let number = argument(&mut words)?;
@@ -453,27 +604,32 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
     }
 }
 
+/// A path that a command changes, which is not the shell's own.
+fn ours(at: At<'_>) -> Result<At<'_>, ParseError> {
+    let (folder, name) = split_path(at.path);
+    if in_shells(folder, name) { Err(ParseError::Shells) } else { Ok(at) }
+}
+
 /// A path that must name something in the top folder or below it.
-fn file(path: &str) -> Result<&str, ParseError> {
-    match path.trim_matches('/') {
-        "" => Err(ParseError::Missing),
-        path => Ok(path),
-    }
+fn file(word: &str) -> Result<At<'_>, ParseError> {
+    let at = At::typed(word);
+    made_or_named(at.path)?;
+    Ok(at)
 }
 
 /// The path of a file that is to be read: a `/` at its end says a folder.
-fn a_file(word: &str) -> Result<&str, ParseError> {
-    let path = file(word)?;
-    if word.ends_with('/') { Err(ParseError::Slash) } else { Ok(path) }
+fn a_file(word: &str) -> Result<At<'_>, ParseError> {
+    let at = file(word)?;
+    if word.ends_with('/') { Err(ParseError::Slash) } else { Ok(at) }
 }
 
 /// The path of a file that a command is to make or replace.
-fn made(word: &str) -> Result<&str, ParseError> {
-    let path = a_file(word)?;
-    if split_path(path).1.starts_with(INCOMING) {
+fn made(word: &str) -> Result<At<'_>, ParseError> {
+    let at = a_file(word)?;
+    if split_path(at.path).1.starts_with(INCOMING) {
         Err(ParseError::Reserved)
     } else {
-        Ok(path)
+        Ok(at)
     }
 }
 
@@ -534,7 +690,7 @@ impl<W: Write + ?Sized> Write for Through<'_, W> {
 /// One line of a listed folder of a stick. The screen shows ASCII: any other
 /// character of a long name is printed as `\u{…}`, which can be typed. The
 /// short name is then said too, as when the name is too long to type on one
-/// line after the `before` bytes of its folder's path, and when it is `unsure`:
+/// line after the `before` bytes of its volume's name and folder's path, and when it is `unsure`:
 /// typing it might ask for another entry.
 #[allow(clippy::too_many_arguments)]
 pub fn print_listed(
@@ -549,10 +705,10 @@ pub fn print_listed(
 ) -> core::fmt::Result {
     out.write_str("  ")?;
     let mut marked = false;
-    // The shortest command line that asks for the long name: `stick <folder>`,
-    // or `copy <on stick> <file>` with a file of one letter. The path has a `/`
-    // after its folder, and quotes if the name has a blank.
-    let mut typed = if folder { "stick ".len() } else { "copy  x".len() };
+    // The shortest command line that asks for the long name: `files
+    // NAME:<folder>`, or `copy NAME:<file> <file>` with a file of one letter.
+    // The path has a `/` after its folder, and quotes if the name has a blank.
+    let mut typed = if folder { "files ".len() } else { "copy  x".len() };
     typed += before + usize::from(before > 0);
     typed += 2 * usize::from(long.is_some_and(|long| long.contains(' ')));
     match long {
@@ -715,13 +871,23 @@ pub trait System: Write {
     fn has_stick(&self) -> bool {
         false
     }
-    /// Lists a folder of the stick.
-    fn stick(&mut self, _folder: &str) -> Result<(), Failure> {
+    /// Copies the file `from`, which names its volume, to `to`.
+    fn copy(&mut self, _from: At<'_>, _to: Destination<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
     }
-    /// Copies the file `from` of the stick to `to`.
-    fn copy(&mut self, _from: &str, _to: Destination<'_>) -> Result<(), Failure> {
-        Err(Failure::Said("there is no USB"))
+    /// Makes the volume called `volume` the one a path with no name is on,
+    /// or with none the usual one.
+    fn choose(&mut self, _volume: Option<&str>) -> Result<(), Failure> {
+        Err(Failure::Said("there are no volumes"))
+    }
+    /// The name of the default volume where it is not the usual one, which
+    /// the prompt shows.
+    fn chosen(&self) -> Option<&str> {
+        None
+    }
+    /// Lists, makes or drops aliases.
+    fn alias(&mut self, _command: AliasCommand<'_>) -> Result<(), Failure> {
+        Err(Failure::Said("there are no volumes"))
     }
     /// Prints the volumes there are.
     fn volumes(&mut self) -> Result<(), Failure> {
@@ -762,12 +928,6 @@ pub fn execute(
                 system.write_str(FILE_HELP)?;
                 system.write_str(RUN_HELP)?;
             }
-            if system.has_stick() {
-                system.write_str(STICK_HELP)?;
-                if system.has_files() {
-                    system.write_str(COPY_HELP)?;
-                }
-            }
             if system.has_files() || system.has_stick() {
                 system.write_str(VOLUMES_HELP)?;
             }
@@ -786,8 +946,13 @@ pub fn execute(
             let done = system.file(command);
             outcome(system, done)
         }
-        Ok(Command::Stick(folder)) => {
-            let done = system.stick(folder);
+        Ok(Command::Stick) => complain(system, format_args!("type volumes, then files NAME:")),
+        Ok(Command::Alias(command)) => {
+            let done = system.alias(command);
+            outcome(system, done)
+        }
+        Ok(Command::Default(volume)) => {
+            let done = system.choose(volume);
             outcome(system, done)
         }
         Ok(Command::Volumes) => {
@@ -948,7 +1113,7 @@ impl Shell {
 
     /// Prints the first prompt.
     pub fn start(&mut self, system: &mut impl System) -> core::fmt::Result {
-        system.write_str(PROMPT)
+        prompt(system)
     }
 
     /// Takes the data of one read. Each line ended in it is carried out and
@@ -976,7 +1141,11 @@ impl Shell {
                 self.len = 0;
                 self.overflowed = false;
                 self.paging = done?;
-                system.write_str(if self.paging { MORE } else { PROMPT })?;
+                if self.paging {
+                    system.write_str(MORE)?;
+                } else {
+                    prompt(system)?;
+                }
             } else if self.len < LINE {
                 self.line[self.len] = byte;
                 self.len += 1;
@@ -993,6 +1162,6 @@ impl Shell {
         self.len = 0;
         self.overflowed = false;
         self.paging = false;
-        system.write_str(PROMPT)
+        prompt(system)
     }
 }

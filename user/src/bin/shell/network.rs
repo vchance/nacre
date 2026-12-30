@@ -172,12 +172,12 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
         NetCommand::Address => address(&mut session, out),
         NetCommand::Lookup(name) => lookup(&mut session, name, out),
         NetCommand::Ping(host) => ping(&mut session, host, interrupt, out),
-        NetCommand::Fetch(_, path) => match (files, &url) {
+        NetCommand::Fetch(_, at) => match (files, &url) {
             (Some(files), Some(url)) if url.secure => match tls {
-                Some(tls) => follow(&mut session, &root, url, path, files, interrupt, tls, out),
+                Some(tls) => follow(&mut session, &root, url, at.path, files, interrupt, tls, out),
                 None => Err(Failure::Said("https is not available here: this system has no TLS").into()),
             },
-            (Some(files), Some(url)) => fetch(&mut session, url, path, files, interrupt, out),
+            (Some(files), Some(url)) => fetch(&mut session, url, at.path, files, interrupt, out),
             _ => Err(Failure::Said("there is no file system to put it on").into()),
         },
     });
@@ -313,10 +313,16 @@ fn fetch(session: &mut Session, url: &Url<'_>, path: &str, files: u64, interrupt
             return Err(failure);
         }
     };
-    let bytes = incoming.written;
+    let (bytes, v) = (incoming.written, incoming.prefix());
     incoming.finish()?;
-    writeln!(out, "fetched {bytes} bytes")?;
+    say_fetched(out, bytes, &v, path)?;
     Ok(())
+}
+
+fn say_fetched(out: &mut impl Write, bytes: u64, v: &str, path: &str) -> core::fmt::Result {
+    write!(out, "fetched {bytes} bytes to {v}")?;
+    console::shell::print_bytes(out, path.as_bytes(), false)?;
+    writeln!(out)
 }
 
 /// What the answer's failure is, with where a redirect points kept to be told.
@@ -635,9 +641,9 @@ fn fetch_secure(session: &mut Session, root: &Grant, chain: &mut Chain, url: &Ur
                 // The answer was good, and empty.
                 None => Incoming::start(path, files)?,
             };
-            let bytes = incoming.written;
+            let (bytes, v) = (incoming.written, incoming.prefix());
             incoming.finish()?;
-            writeln!(out, "fetched {bytes} bytes")?;
+            say_fetched(out, bytes, &v, path)?;
             Ok(())
         }
         Ok(Served::Refused(refused)) => Err(said(refused, incoming, out)),

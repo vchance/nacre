@@ -255,18 +255,34 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 | `remove <file>` | Removes a file, or an empty folder |
 | `folder <path>` | Makes a folder |
 | `rename <old> <new>` | Renames or moves a file or a folder; replaces nothing |
-| `stick [folder]` | The files of a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
-| `copy <on stick> <file>` | Copies a file of the stick |
-| `copy <on stick> <folder>/` | The same, into a folder, keeping its name |
+| `copy <file> <file>` | Copies a file, within a volume or from a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
+| `copy <file> <folder>/` | The same, into a folder, keeping its name |
 | `volumes` | What volumes there are, and their names (`docs/design-volumes.md`) |
 
 `volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
-from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition's name, or `VOLUME`. So far the names
-are only shown: no command takes one yet.
+from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition's name, or `VOLUME`.
+
+A path whose first part holds a `:` begins with a volume's name: `files NACRE-4F2A:`, `show NACRE-4F2A:docs/note.txt`.
+The name is taken in either case, only whole, and never for a file: one that no volume has is an error. A file of the
+pool with such a name is reached with `/` in front, `/a:b`. A path with no name is on the pool. A stick is only read:
+`files`, `show`, `copy` and `run` from it. `rename` is within one volume; `copy` is within one or across, never onto
+itself, and replaces what was there, whole or not at all. Every message names the volume. `stick` is gone and says what
+to type (`docs/design-volumes.md` 6 and 7).
+
+`run NACRE-4F2A:tool` starts a program from a file of any volume that can be read, and says where it came from. The
+program gets what any other gets, and nothing of the volume. `default NACRE-4F2A` puts paths with no name on that
+volume until the next start, which the prompt shows; while it is another than the pool, what changes files needs a
+name. It is tied to this attachment: once the stick has been out, nothing falls back, until `default` is typed again.
+
+`alias photos NACRE-4F2A` gives a volume a name of the owner's, used wherever the made one is; `alias` lists them and
+`unalias photos` or `unalias all` drops them. They are kept in `.nacre/aliases` of the pool, which no other command
+writes; where the pool cannot be written they last until the next start. A file that is damaged gives none, and
+`unalias all` puts it aside. **An alias is no proof**: a stick made with another's identity gets its alias. The shell
+says so where the label differs, and where a stick was taken out and put in again (`docs/design-volumes.md` 5).
 
 A name with blanks goes in double quotes (`docs/design-shell-files.md`).
 
-The stick that `stick` and `copy` read has one FAT32 volume that is not an EFI system partition. The stick the computer
+A stick that is read has one FAT32 volume that is not an EFI system partition. The stick the computer
 was started from is read like any other where it is an ordinary stick onto which the `EFI` folder was copied; one written
 from a build's `.img` holds an EFI system partition and is not read. One stick is served at a time: of several, the one
 listed first, and one that cannot be read makes way (`docs/design-one-kernel.md` 3.6).

@@ -126,16 +126,15 @@ pub struct Named {
 pub struct Name {
     label: Label,
     digest: [u8; 4],
-    known: bool,
-    /// Eight digits: another volume has the same label and four.
+    /// Eight digits: another volume has the same label and four, not eight.
     pub wide: bool,
-    /// `+1`, `+2`: another volume has the same whole identity. 0: none does.
+    /// `+1`, `+2`: another volume has the same label and digits. 0: none does.
     pub mark: usize,
 }
 
 impl fmt::Display for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [a, b, c, d] = if self.known { self.digest } else { [0; 4] };
+        let [a, b, c, d] = self.digest;
         let mut name = [0; LABEL_MOST + 16];
         let mut out = Fill(&mut name, 0);
         fmt::write(&mut out, format_args!("{}-{a:02X}{b:02X}", self.label.text()))?;
@@ -164,21 +163,93 @@ impl fmt::Write for Fill<'_> {
 }
 
 /// The name of `volumes[at]`, given all that are there in the order they came.
-/// **Two are never one name**: with the same four digits both get eight, and
-/// with the same whole identity each gets its number.
+/// **Two are never one name**, because what is compared is what is printed:
+/// with the same label and four digits, eight are shown; with the eight (or the
+/// zeros) the same too, each gets its number, whatever the identities are. A
+/// medium chooses what is hashed, so eight digits can be made to be another's.
 pub fn name(volumes: &[Named], at: usize) -> Option<Name> {
     let this = volumes.get(at)?;
-    let digest = this.identity.digest();
-    let short = |digest: [u8; 32]| [digest[0], digest[1]];
-    let same = |other: &Named| other.identity == this.identity;
-    let wide = volumes
-        .iter()
-        .any(|other| !same(other) && other.label == this.label && short(other.identity.digest()) == short(digest));
-    let mark = if volumes.iter().filter(|other| same(other)).count() > 1 {
-        volumes[..=at].iter().filter(|other| same(other)).count()
+    let digits = shown(this);
+    let labelled = || volumes.iter().filter(|other| other.label == this.label);
+    let wide = labelled().any(|other| {
+        let other = shown(other);
+        other != digits && other[..2] == digits[..2]
+    });
+    let mark = if labelled().filter(|other| shown(other) == digits).count() > 1 {
+        volumes[..=at].iter().filter(|other| alike(other, this)).count()
     } else {
         0
     };
-    let [a, b, c, d, ..] = digest;
-    Some(Name { label: this.label, digest: [a, b, c, d], known: this.identity.known(), wide, mark })
+    Some(Name { label: this.label, digest: digits, wide, mark })
+}
+
+/// The eight digits of a volume's name: zeros where it has no identity.
+fn shown(volume: &Named) -> [u8; 4] {
+    let [a, b, c, d, ..] = volume.identity.digest();
+    if volume.identity.known() { [a, b, c, d] } else { [0; 4] }
+}
+
+/// Whether nothing printed tells the two apart but their numbers.
+fn alike(one: &Named, other: &Named) -> bool {
+    one.label == other.label && shown(one) == shown(other)
+}
+
+/// What a typed name stands for among the volumes that are there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    One(usize),
+    Unknown,
+    /// The label alone of the one volume that has it.
+    Meant(usize),
+    /// Two volumes would have it: each is asked for by eight digits.
+    Clash(usize, usize),
+    /// Two volumes have the same label and digits, and this is the first: each
+    /// is asked for by its mark.
+    Two(usize),
+}
+
+/// Looks `typed` up, in either case. A name is taken only whole: with four
+/// digits or eight, and with its mark where there are two of one volume.
+pub fn find(volumes: &[Named], typed: &str) -> Found {
+    let (stem, mark) = match typed.split_once('+') {
+        Some((stem, mark)) => (stem, Some(mark)),
+        None => (typed, None),
+    };
+    let mut hits = volumes.iter().enumerate().filter(|(_, volume)| {
+        let mut form = Name { label: volume.label, digest: shown(volume), wide: false, mark: 0 };
+        let short = same_text(&form, stem);
+        form.wide = true;
+        short || same_text(&form, stem)
+    });
+    let Some((first, volume)) = hits.next() else {
+        let mut labelled = volumes.iter().enumerate().filter(|(_, v)| v.label.text().eq_ignore_ascii_case(typed));
+        return match (labelled.next(), labelled.next()) {
+            (Some((at, _)), None) => Found::Meant(at),
+            _ => Found::Unknown,
+        };
+    };
+    if let Some((second, _)) = hits.find(|(_, other)| !alike(other, volume)) {
+        return Found::Clash(first, second);
+    }
+    let same = || volumes.iter().enumerate().filter(|(_, other)| alike(other, volume));
+    let many = same().count() > 1;
+    match mark {
+        None if many => Found::Two(first),
+        None => Found::One(first),
+        Some(mark) if many => {
+            let at = mark.parse::<usize>().ok().and_then(|mark| mark.checked_sub(1));
+            at.and_then(|at| same().nth(at)).map_or(Found::Unknown, |(at, _)| Found::One(at))
+        }
+        Some(_) => Found::Unknown,
+    }
+}
+
+fn same_text(name: &Name, typed: &str) -> bool {
+    let mut held = [0; LABEL_MOST + 16];
+    let mut out = Fill(&mut held, 0);
+    if fmt::write(&mut out, format_args!("{name}")).is_err() {
+        return false;
+    }
+    let length = out.1;
+    held[..length].eq_ignore_ascii_case(typed.as_bytes())
 }

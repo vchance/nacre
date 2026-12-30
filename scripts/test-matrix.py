@@ -4878,7 +4878,7 @@ def run_usb_trace(machine, name, log, timeout):
 # USB keyboard added last takes; the machine has no PS/2 keyboard, and the
 # capture of the USB keyboard's traffic shows the reports. Only the US layout
 # exists.
-TYPED_KEYS = {" ": "spc", "\n": "ret", ",": "comma", ".": "dot", "!": "shift-1", "-": "minus"}
+TYPED_KEYS = {" ": "spc", "\n": "ret", ",": "comma", ".": "dot", "!": "shift-1", "-": "minus", ":": "shift-semicolon"}
 KBD_TYPES = r"root: usb: port 6: the keyboard types$"
 KBD_LEFT = r"root: usb: port 6: the keyboard left$"
 # Not to the end of its line, which the shell's greeting cuts.
@@ -6727,7 +6727,7 @@ def lua_elf():
     env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=POSIX_PIE)
     env.pop("RUSTFLAGS", None)
     # Cargo says where the build script left its objects.
-    said = subprocess.run(["cargo", "build", "-q", "--release", "-p", "nacre-lua", "--target", "x86_64-unknown-none",
+    said = subprocess.run(["cargo", "build", "--locked", "-q", "--release", "-p", "nacre-lua", "--target", "x86_64-unknown-none",
                            "--target-dir", target_dir, "--message-format=json-render-diagnostics"],
                           cwd=os.path.join(ROOT, "posix"), check=True, env=env, stdout=subprocess.PIPE, text=True).stdout
     out_dirs = [message["out_dir"] for message in map(json.loads, said.splitlines())
@@ -6996,7 +6996,7 @@ def run_posix(machine, name, log, timeout):
         served = lambda: "the stick is served" in log_text(log)
         script = [
             (["nacre shell; type help", "> "], ("the stick is served", served)),
-            ([], "copy STARTCHK check\r"),
+            ([], "copy VOLUME-0000:STARTCHK check\r"),
             ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
             (["argument 0: [/check]", posix_said(1, "check", 6), "> "], None),
         ]
@@ -7447,7 +7447,7 @@ def run_full_console(machine, name, log, timeout):
             start, turns, turned = len(output()), 0, 0.0
             for n in range(1, rounds + 1):
                 mark = len(output())
-                serial("stick big\r")
+                serial("files VOLUME-0000:big\r")
 
                 # The last name, the end of the list and the prompt. Not by a
                 # count: a line that was cut is written again.
@@ -7483,7 +7483,7 @@ def run_full_console(machine, name, log, timeout):
             if not prompt_is_back(output, wait):
                 problems.append(f"a prompt the log cut did not come back: {output()[mark:][-300:]!r}")
             mark = len(output())
-            serial("stick big\r")
+            serial("files VOLUME-0000:big\r")
             wait(lambda: "F100.DAT" in output()[mark:], "the listing that is to be cut by a panic")
             monitor.command("nmi")
             wait(lambda: re.search(r"kernel panic: [^\n]*\n", output()), "the panic")
@@ -7842,7 +7842,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
             if on_keyboard:
                 until(r"root: usb: port 2: a stick on the keyboard's port; never driven$")
                 time.sleep(3)
-                answered("stick", ["there is no stick, or it is still being started"])
+                answered("files VOLUME-0000:", ["there is no volume VOLUME-0000"])
                 if re.search(r"the stick is served", whole()):
                     problems.append("a stick on the keyboard's port was served")
             else:
@@ -7850,20 +7850,20 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 until(r"xhci idle: .*$")
                 time.sleep(2)
                 if not crash:
-                    answered("help", ["stick [folder]       the files of a USB stick"])
-                    answered("stick", ["there is no stick, or it is still being started"])
+                    answered("help", ["files NAME:[folder]  a path that begins"])
+                    answered("files VOLUME-0000:", ["there is no volume VOLUME-0000"])
                 listing = ["  HELLO.TXT  13 bytes", "  EMPTY/", "  MY NOTES.TXT  7 bytes", "  DOCS/", "  BIG/",
                            "  \\x1b[2J\\x9b\\x07 \\x7f.EXT  1 bytes", "  Long names/"]
             if crash:
                 counts[1] = 1
                 until(served.format(1))
                 time.sleep(3.5)
-                answered("stick", ["  CRASH.ME/", "  KILL.DSK/"])
+                answered("files VOLUME-0000:", ["  CRASH.ME/", "  KILL.DSK/"])
                 for folder, said in (("CRASH.ME", r"usbread: ending, as the test asks$"),
                                      ("KILL.DSK", r"root: usb: ending usbdisk, as the test asks$")):
                     before = counts[1]
                     mark = len(output())
-                    serial(f"stick {folder}\r")
+                    serial(f"files VOLUME-0000:{folder}\r")
                     until(said)
                     counts[1] = before + 1
                     until(served.format(1), counts[1])
@@ -7871,7 +7871,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                     idle(output, wait, serial)
                     if not said_in("the stick is gone", output()[mark:]):
                         raise OSError(f"'stick {folder}' did not say that the stick is gone")
-                    answered("stick docs", ["  NOTE.TXT  7 bytes", "  DEEP/"])
+                    answered("files VOLUME-0000:docs", ["  NOTE.TXT  7 bytes", "  DEEP/"])
                     keyboard_types()
                 until(r"root: usb: port 1: usbread ended$")
                 # The keyboard's driver started again beside the stick's two
@@ -7889,68 +7889,68 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 keyboard_types()
                 if re.findall(stick_ends, whole(), re.MULTILINE) != before:
                     problems.append("the keyboard's driver took the stick's programs with it")
-                answered("stick docs", ["  NOTE.TXT  7 bytes"])
+                answered("files VOLUME-0000:docs", ["  NOTE.TXT  7 bytes"])
             elif not on_keyboard:
                 plugged("first")
-                answered("stick", listing, typed=True)
-                answered("stick docs", ["  NOTE.TXT  7 bytes", "  DEEP/"], typed=True)
-                answered("stick /DOCS/DEEP/", ["  B.BIN  4096 bytes"])
+                answered("files VOLUME-0000:", listing, typed=True)
+                answered("files VOLUME-0000:docs", ["  NOTE.TXT  7 bytes", "  DEEP/"], typed=True)
+                answered("files VOLUME-0000:/DOCS/DEEP/", ["  B.BIN  4096 bytes"])
                 long_listing = ["  Meeting notes.txt  19 bytes", "  caf\\u{e9} menu.txt [CAFE~1.TXT]  5 bytes",
                                 "  twin name.txt  5 bytes", "  Twin Name.txt [TWINNA~2.TXT]  7 bytes",
                                 "  DAMAGE~1.TXT  1 bytes", "  HOSTIL~1.TXT  1 bytes"]
-                answered('stick "long names"', long_listing, typed=False)
-                answered("stick LONGNA~1", long_listing)
-                answered("stick empty", ["nothing there"])
-                answered("stick hello.txt", ["not found on the stick"])
+                answered('files "VOLUME-0000:long names"', long_listing, typed=False)
+                answered("files VOLUME-0000:LONGNA~1", long_listing)
+                answered("files VOLUME-0000:empty", ["nothing there"])
+                answered("files VOLUME-0000:hello.txt", ["not found on the stick"])
                 # Refused commands leave their session without a CLOSE, the
                 # buffer taken back under `usbread`.
                 for _ in range(4):
-                    answered("stick nope", ["not found on the stick"])
-                answered("stick docs", ["  NOTE.TXT  7 bytes"])
-                said = answered("stick big", ["  F000.DAT  0 bytes", "  F499.DAT  0 bytes",
+                    answered("files VOLUME-0000:nope", ["not found on the stick"])
+                answered("files VOLUME-0000:docs", ["  NOTE.TXT  7 bytes"])
+                said = answered("files VOLUME-0000:big", ["  F000.DAT  0 bytes", "  F499.DAT  0 bytes",
                                               "the list is cut here, after 500 names"])
                 if "F500" in said:
                     problems.append("the list was not cut")
-                answered("stick a b", ["too many arguments"])
+                answered("files VOLUME-0000:a b", ["too many arguments"])
                 keyboard_types()
                 unplug("first")
-                answered("stick", ["there is no stick"])
+                answered("files VOLUME-0000:", ["there is no volume VOLUME-0000"])
                 # One that cannot be read is kept while it is alone, and makes
                 # way for one that waits.
                 plugged("ntfs")
-                answered("stick", ["the stick is NTFS, which is not read"])
+                answered("volumes", ["NTFS, which is not read"])
                 plug("second", 4)
                 until(r"root: usb: port 4: a second stick; it waits until the first is taken out$")
                 until(r"root: usb: port 1: this stick cannot be read; it makes way for another$")
                 until(served.format(4))
                 time.sleep(3.5)
-                answered("stick docs", ["  NOTE.TXT  7 bytes"])
+                answered("files VOLUME-0000:docs", ["  NOTE.TXT  7 bytes"])
                 unplug("second")
                 counts[1] += 1
                 until(served.format(1), counts[1])
                 time.sleep(3.5)
-                answered("stick", ["the stick is NTFS, which is not read"])
+                answered("volumes", ["NTFS, which is not read"])
                 unplug("ntfs")
                 plugged("efi")
                 time.sleep(1)
-                answered("stick", ["this is a boot stick, which is not read"])
+                answered("volumes", ["a boot stick, which is not read"])
                 unplug("efi")
                 # Ctrl-C and a pull, on a stick that is slow enough for both.
                 plugged("slow")
                 time.sleep(2)
                 mark = len(output())
-                serial("stick big\r")
+                serial("files VOLUME-0000:big\r")
                 time.sleep(2)
                 serial("\x03")
                 wait(lambda: re.search(r"interrupted[^\n]*\n> ", output()[mark:]), "Ctrl-C's end")
                 if "the list is cut" in output()[mark:]:
                     problems.append("Ctrl-C did not stop the listing")
-                answered("stick docs", ["  NOTE.TXT  7 bytes"])
+                answered("files VOLUME-0000:docs", ["  NOTE.TXT  7 bytes"])
                 mark = len(output())
-                serial("stick big\r")
+                serial("files VOLUME-0000:big\r")
                 time.sleep(2)
                 monitor.command("device_del slow")
-                ends = ("the stick is gone", "the stick failed", "there is no stick",
+                ends = ("the stick is gone", "the stick failed", "there is no stick", "there is no volume",
                         "the stick was changed or its reader restarted")
                 until(r"root: usbdisk: ended with the stick gone$", 5)
                 idle(output, wait, serial)
@@ -7958,7 +7958,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                     raise OSError(f"a listing whose stick was pulled did not end with one of {ends}")
                 if "the list is cut" in output()[mark:]:
                     problems.append("the stick was not pulled in the middle")
-                answered("stick", ["there is no stick"])
+                answered("files VOLUME-0000:", ["there is no volume VOLUME-0000"])
                 keyboard_types()
                 # Behind a hub: served like any other, one at a time, and
                 # pulled with the whole hub. The hub is on the controller's
@@ -7970,17 +7970,17 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 plug("behind", "3.1")
                 until(served.format(r"7\.1"))
                 time.sleep(3.5)
-                answered("stick docs", ["  NOTE.TXT  7 bytes", "  DEEP/"])
+                answered("files VOLUME-0000:docs", ["  NOTE.TXT  7 bytes", "  DEEP/"])
                 plug("beside", "3.2")
                 until(r"root: usb: port 7\.2: a second stick; it waits until the first is taken out$")
                 time.sleep(3.5)
-                answered("stick", listing)
+                answered("files VOLUME-0000:", listing)
                 ended = len(lines_found(r"root: usbdisk: ended with the stick gone$", whole()))
                 monitor.command("device_del hub")
                 until(r"root: usbdisk: ended with the stick gone$", ended + 1)
                 until(r"root: usb: port 7 device \d+: gone$")
                 time.sleep(2)
-                answered("stick", ["there is no stick"])
+                answered("files VOLUME-0000:", ["there is no volume VOLUME-0000"])
                 if re.search(served.format(r"7\.2"), whole(), re.MULTILINE):
                     problems.append("the stick that waited behind the hub was served")
                 keyboard_types()
@@ -8004,7 +8004,7 @@ def full_stick_boot(machine, name, log, timeout, crash, on_keyboard):
                 until(served.format(1), counts[1])
                 until(KBD_TYPES, types + 1)
                 time.sleep(3.5)
-                answered("stick docs", ["  NOTE.TXT  7 bytes", "  DEEP/"])
+                answered("files VOLUME-0000:docs", ["  NOTE.TXT  7 bytes", "  DEEP/"])
                 keyboard_types()
             raw = log_text(log)
             if "\x1b[2J\x9b" in raw or "\x07" in raw.split("nacre shell; type help", 1)[-1]:
@@ -8135,7 +8135,7 @@ def run_full_stick_hub(machine, name, log, timeout):
                 before, now = count(off), count(served)
                 for _ in range(8):
                     time.sleep(3.5)
-                    serial("stick KILL.DSK")
+                    serial("files VOLUME-0000:KILL.DSK")
                     wait(lambda: count(off) > before or count(served) > now, "the stick served again, or off")
                     if count(off) > before:
                         return
@@ -8414,7 +8414,7 @@ def run_full_copy(machine, name, log, timeout):
                                    stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
             def output():
-                return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+                return bare(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log)))
 
             def whole():
                 text = output()
@@ -8517,11 +8517,11 @@ def run_full_copy(machine, name, log, timeout):
 
             def copied_long(source, target, data):
                 """A copy from `long names`, by the name as it is typed."""
-                answered(f'copy "long names/{source}" {target}', [f"copied {len(data)} bytes"])
+                answered(f'copy "VOLUME-0000:long names/{source}" {target}', [f"copied {len(data)} bytes"])
                 wanted[target] = data
 
             def copied(source, target, data, typed=False):
-                quoted = [f'"{p}"' if " " in p else p for p in (source, target)]
+                quoted = [f'"{p}"' if " " in p else p for p in (f"VOLUME-0000:{source}", target)]
                 said = answered(f"copy {quoted[0]} {quoted[1]}", [f"copied {len(data)} bytes"], typed=typed)
                 wanted[target] = data
                 return said
@@ -8558,7 +8558,7 @@ def run_full_copy(machine, name, log, timeout):
             time.sleep(2)
             answered("write keep.bin keep me", ["wrote 8 bytes to keep.bin"])
             wanted["keep.bin"] = b"keep me\n"
-            gone = ("the stick is gone", "the stick failed", "there is no stick",
+            gone = ("the stick is gone", "the stick failed", "there is no stick", "there is no volume",
                     "the stick was changed or its reader restarted")
             # Nothing of the copy took the old file's place, and the shell knows.
             renewed = ("the file system was restarted; try again",)
@@ -8589,7 +8589,7 @@ def run_full_copy(machine, name, log, timeout):
                             now_served(failures)
 
                     target = "into/" if file == "END.RD" else "keep.bin"
-                    stopped(f"copy {file} {target}", gone if served_again else renewed, restart=restarted_after)
+                    stopped(f"copy VOLUME-0000:{file} {target}", gone if served_again else renewed, restart=restarted_after)
                     keep()
                     if target == "into/":
                         answered("show into/END.RD", ["keep me"])
@@ -8599,7 +8599,7 @@ def run_full_copy(machine, name, log, timeout):
                     keyboard_types()
                 # The disk's driver, in the middle of a copy and of a fetch:
                 # the old file, or all of the new one, and never a hole.
-                lines = [f"copy {file} keep.bin" for file, *_ in COPY_DISK_ENDS]
+                lines = [f"copy VOLUME-0000:{file} keep.bin" for file, *_ in COPY_DISK_ENDS]
                 # The last is at the commit that gives the name.
                 lines.insert(-1, f"fetch http://10.0.2.2:{web.port}/ends-disk keep.bin")
                 for instance, line in enumerate(lines, 1):
@@ -8617,7 +8617,7 @@ def run_full_copy(machine, name, log, timeout):
 
                 # The first flush after it: the checkpoint that takes away what
                 # the copy had written.
-                stopped("copy BIG.BIN keep.bin", ("interrupted",), interrupt)
+                stopped("copy VOLUME-0000:BIG.BIN keep.bin", ("interrupted",), interrupt)
                 wait(slow.held.is_set, "a slow flush")
                 keep()
                 slow.held.clear()
@@ -8629,11 +8629,11 @@ def run_full_copy(machine, name, log, timeout):
                 wanted["slow.txt"] = b"it took a while\n"
                 copied("SMALL.TXT", "last", COPY_SMALL)
             else:
-                answered("help", ["copy <on stick> <file>"])
-                answered("copy a b", ["there is no stick"])
+                answered("help", ["copy <file> <file>"])
+                answered("copy VOLUME-0000:a b", ["there is no volume VOLUME-0000"])
                 plug("main")
                 # Typed while a fetch runs: the copy waits for its turn.
-                serial(f"fetch http://10.0.2.2:{web.port}/one fetched.bin\rcopy SMALL.TXT after-fetch\r")
+                serial(f"fetch http://10.0.2.2:{web.port}/one fetched.bin\rcopy VOLUME-0000:SMALL.TXT after-fetch\r")
                 until(r"net: session \d+ closed$")
                 idle(output, wait, serial)
                 wanted.update({"fetched.bin": fetched, "after-fetch": COPY_SMALL})
@@ -8653,35 +8653,35 @@ def run_full_copy(machine, name, log, timeout):
                 copied_long("TWINNA~2.TXT", "twin-2", long["Twin Name.txt"])
                 copied_long("DAMAGE~1.TXT", "damaged", long["a damaged name.txt"])
                 for name in ("a damaged name.txt", "caf\\u{c9} menu.txt"):
-                    answered(f'copy "long names/{name}" keep.bin', ["not found on the stick"])
-                answered('copy "long names/a\\b" keep.bin', ["not a name a stick can have"])
+                    answered(f'copy "VOLUME-0000:long names/{name}" keep.bin', ["not found on the stick"])
+                answered('copy "VOLUME-0000:long names/a\\b" keep.bin', ["not a name a stick can have"])
                 answered('show "my notes"', ["notes, in a file"])
-                answered('stick "no dir"', ["not found on the stick"])
-                answered("copy toobig.bin keep.bin", ["larger than 64 MiB"])
-                answered("copy nope keep.bin", ["not found on the stick"])
-                answered("copy SMALL.TXT nofolder/x", ["no such file or folder"])
-                answered("copy SMALL.TXT ..", ["not a name for a file"])
-                answered("copy SMALL.TXT .incoming-x", ["are for files on their way"])
+                answered('files "VOLUME-0000:no dir"', ["not found on the stick"])
+                answered("copy VOLUME-0000:toobig.bin keep.bin", ["larger than 64 MiB"])
+                answered("copy VOLUME-0000:nope keep.bin", ["not found on the stick"])
+                answered("copy VOLUME-0000:SMALL.TXT nofolder/x", ["no such file or folder"])
+                answered("copy VOLUME-0000:SMALL.TXT ..", ["not a name for a file"])
+                answered("copy VOLUME-0000:SMALL.TXT .incoming-x", ["are for files on their way"])
                 # More refused starts than the service has sessions: none stays.
                 for _ in range(10):
-                    answered("copy SMALL.TXT nofolder/x", ["no such file or folder"])
+                    answered("copy VOLUME-0000:SMALL.TXT nofolder/x", ["no such file or folder"])
                 answered("files", ["keep.bin"])
                 copied("SMALL.TXT", "after-refused", COPY_SMALL)
                 keep()
                 keyboard_types()
                 unplug("main")
                 plug("slow")
-                stopped("copy BIG.BIN keep.bin", ("interrupted",), lambda: serial("\x03"))
+                stopped("copy VOLUME-0000:BIG.BIN keep.bin", ("interrupted",), lambda: serial("\x03"))
                 keep()
-                stopped("copy BIG.BIN keep.bin", gone, lambda: monitor.command("device_del slow"))
+                stopped("copy VOLUME-0000:BIG.BIN keep.bin", gone, lambda: monitor.command("device_del slow"))
                 keep()
                 keyboard_types()
                 plug("bad")
-                stopped("copy BADSEC.BIN keep.bin", gone)
+                stopped("copy VOLUME-0000:BADSEC.BIN keep.bin", gone)
                 keep()
                 unplug("bad")
                 plug("huge")
-                stopped("copy HUGE.BIN keep.bin", ("the disk is full",))
+                stopped("copy VOLUME-0000:HUGE.BIN keep.bin", ("the disk is full",))
                 keep()
                 unplug("huge")
                 plug("main")
@@ -8803,7 +8803,7 @@ class UsbnetBoot:
         self.sockets.cleanup()
 
     def output(self):
-        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(self.log))
+        return bare(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(self.log)))
 
     def whole(self):
         text = self.output()
@@ -9075,14 +9075,14 @@ def usbnet_kill(boot, run):
         b.again(typing)
         b.alone("keyboard", before)
         before = b.ends_of()
-        b.start("stick CRASH.ME")
+        b.start("files VOLUME-0000:CRASH.ME")
         b.until(r"usbread: ending, as the test asks")
         b.again(served, 2)
         b.idle(["the stick is gone"])
         b.alone("stick", before)
         b.fetch("one", "after-the-three")
         b.keyboard_types()
-        b.answered("stick", STICK_LISTING)
+        b.answered("files VOLUME-0000:", STICK_LISTING)
         # The adapter's driver, under a fetch.
         ups = b.count(USBNET_UP)
         faults = b.count(r"usbnet: TEST BUILD: faulting now")
@@ -9123,7 +9123,7 @@ def usbnet_kill(boot, run):
         time.sleep(3.5)
         b.alone("adapter", before)
         b.answered("ping 10.0.2.2", ["the network cable is out"])
-        b.answered("stick", STICK_LISTING)
+        b.answered("files VOLUME-0000:", STICK_LISTING)
         b.keyboard_types()
     return {"one": "one", "after-the-three": "one", "after-usbnet": "one", "after-net": "one", "after-xhci": "one"}
 
@@ -9150,7 +9150,7 @@ def usbnet_hub(boot, run):
         b.fetch("one")
         b.until(r"root: usb: port 1: the stick is served")
         time.sleep(3.5)
-        b.answered("stick", STICK_LISTING)
+        b.answered("files VOLUME-0000:", STICK_LISTING)
         b.keyboard_types()
         b.next(USBNET_GONE, lambda: b.command_of("device_del hub"))
         time.sleep(2)
@@ -9159,7 +9159,7 @@ def usbnet_hub(boot, run):
         b.next(USBNET_UP, lambda: b.plug(usbnet_device("a1", port="3.1")))
         time.sleep(3.5)
         b.fetch("one", "again")
-        b.answered("stick", STICK_LISTING)
+        b.answered("files VOLUME-0000:", STICK_LISTING)
         b.keyboard_types()
     return {"one": "one", "again": "one"}
 
@@ -9181,7 +9181,7 @@ def usbnet_ends(boot, run):
         b.until(r"root: the network's supervisor ends, as the boot options ask$")
         b.until(r"root: usb: port 1: the stick is served")
         time.sleep(3.5)
-        b.answered("stick", STICK_LISTING)
+        b.answered("files VOLUME-0000:", STICK_LISTING)
         b.keyboard_types()
     with run("givenup", USBNET_OPTIONS, KBD + USBNET) as b:
         b.up()
@@ -9234,7 +9234,7 @@ def usbnet_reader(boot, run):
         b.until(r"root: usb: port 1: the stick is served")
         b.until(KBD_TYPES, 2)
         time.sleep(3.5)
-        b.answered("stick", STICK_LISTING)
+        b.answered("files VOLUME-0000:", STICK_LISTING)
         b.fetch("one", "with")
         # And the adapter offered again with all of them there.
         b.next(USBNET_GONE, lambda: b.command_of("device_del n1"))
@@ -9284,7 +9284,7 @@ def usbnet_off(boot, run):
         usbnet_give_up(b)
         time.sleep(3)
         b.answered("ping 10.0.2.2", ["the network is gone"])
-        b.answered("stick", STICK_LISTING)
+        b.answered("files VOLUME-0000:", STICK_LISTING)
         b.keyboard_types()
         usbnet_back(b, "a1")
     # A `usbnet` that answers every `ATTACH` wrongly: `net`'s restarts run
@@ -9367,7 +9367,7 @@ def usbnet_thrice(boot, run):
         if (now := [b.count(pattern) for pattern in started]) != counts:
             raise OSError(f"after the third time something was started: {counts} then {now}")
         b.answered("ping 10.0.2.2", ["the network is gone"])
-        b.answered("stick", STICK_LISTING)
+        b.answered("files VOLUME-0000:", STICK_LISTING)
         b.keyboard_types()
     return {"back-a1": "one", "back-a2": "one"}
 
@@ -9425,9 +9425,9 @@ def usbnet_dma(boot, run):
             if off != [at < gone for at in range(3)]:
                 raise OSError(f"after {n} ends with faults the ports off (stick, adapter, keyboard) are {off}")
             if n < 3:
-                b.answered("stick", STICK_LISTING)
+                b.answered("files VOLUME-0000:", STICK_LISTING)
             else:
-                b.answered("stick", ["there is no stick"])
+                b.answered("files VOLUME-0000:", ["there is no volume VOLUME-0000"])
             if n < 4:
                 b.fetch("one", f"after{n}")
             else:
@@ -9557,15 +9557,26 @@ def newest(lines, counted):
     return (lines[-1] if len(lines) > counted else None), len(lines)
 
 
+def bare(said):
+    """What the shell said, without the volume's name before a path in its
+    messages (`docs/design-volumes.md` 7), which the pool's identifier is
+    part of. A typed line keeps it. `x86-full-volumes-paths` checks the names."""
+    named = r"(?:(?<= to )|(?<= from )|(?<=removed )|(?<=made the folder )|(?<=renamed ))(?:[A-Z0-9]+-)+[0-9A-F]{4}:"
+    return re.sub(named, "", said)
+
+
 class Boot:
     """A QEMU with its serial port and monitor, typed at."""
 
     def __init__(self, process, monitor, log, deadline, parts):
         self.process, self.monitor, self.log, self.deadline = process, monitor, log, deadline
         self.parts = parts
+        # Whether volumes' names are taken out of what is said (`bare`).
+        self.unnamed = True
 
     def output(self):
-        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(self.log))
+        text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(self.log))
+        return bare(text) if self.unnamed else text
 
     def whole(self):
         text = self.output()
@@ -9621,13 +9632,13 @@ class Boot:
     def answered(self, line, *expected):
         """Enters `line`, which changes nothing, until what it says holds each
         of `expected`: three times, for what another line was mixed into. A
-        `ping` or a `stick` is entered again only if its text was cut, and not
+        `ping` or a stick's listing is entered again only if its text was cut, and not
         if it said something else."""
         for _ in range(3):
             said = self.ended(self.start(line))
             if all(e in said for e in expected):
                 return said
-            if line.split(" ")[0] in ("ping", "stick") and not all(said_in(e, said) for e in expected):
+            if line.startswith(("ping ", "files VOLUME-")) and not all(said_in(e, said) for e in expected):
                 break
             print(f"'{line}' is entered again: not found whole, {said[-300:]!r}", flush=True)
             time.sleep(1)
@@ -9833,13 +9844,13 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
         # `net`'s own lease: the root task's line after it is often cut.
         return r"net: lease " if who == "net" else USBNET_UP.rstrip("$")
 
-    gone = ("the stick is gone", "the stick failed", "there is no stick",
+    gone = ("the stick is gone", "the stick failed", "there is no stick", "there is no volume",
             "the stick was changed or its reader restarted")
     renewed = ("the file system was restarted; try again",)
     reopened = ("the file system failed and was opened again; nothing was changed",)
 
     def copy(source, target="keep.bin"):
-        return boot.start(f"copy {source} {target}")
+        return boot.start(f"copy VOLUME-0000:{source} {target}")
 
     def stopped(started, ends):
         """The copy failed, and said why: the old file is still there."""
@@ -9852,7 +9863,7 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
 
     def copied(source, target):
         """It arrived: the host compares it at the end."""
-        boot.start(f"copy {source} {target}")
+        boot.start(f"copy VOLUME-0000:{source} {target}")
         boot.idle()
         wanted[target] = FAULT_COPIES[source]
 
@@ -9984,7 +9995,7 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
             stick, worked = len(boot.lines(served)), len(boot.lines(working))
             asked = len(boot.lines(said))
             if r == 1:
-                boot.start(f"stick {folder}")
+                boot.start(f"files VOLUME-0000:{folder}")
             else:
                 started = copy(file)
             boot.until(said, asked + 1)
@@ -9995,7 +10006,7 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
             else:
                 boot.idle()
             boot.hit(before, part)
-            boot.answered("stick docs", "  NOTE.TXT  7 bytes")
+            boot.answered("files VOLUME-0000:docs", "  NOTE.TXT  7 bytes")
         # The controller's driver hangs while a file comes in or is copied, and
         # takes the keyboard's and the stick's with it. In the third round the
         # root task ends it during a copy.
@@ -10034,7 +10045,7 @@ def full_faults_rounds(boot, at, bodies, wanted, absent, either, places, usbnet)
         # Everything answers again. (A line the keys may have left goes first.)
         boot.answered("")
         boot.answered("ping 10.0.2.2", "4 of 4")
-        boot.answered("stick docs", "  NOTE.TXT  7 bytes")
+        boot.answered("files VOLUME-0000:docs", "  NOTE.TXT  7 bytes")
         boot.answered("files", "  kept  150001 bytes")
         keyboard_types(r)
         # And a copy after all of the round's ends, whole on the host.
@@ -10256,7 +10267,7 @@ def programs_from_files(b, program_bytes):
         time.sleep(0.5)
         return number if isinstance(number, str) else number[0]
 
-    b.answered("copy STARTCHK check", f"copied {program_bytes} bytes")
+    b.answered("copy VOLUME-0000:STARTCHK check", f"copied {program_bytes} bytes")
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
     said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
     said("run --read /keep.bin /check handed", "handed /keep.bin: 8 bytes [keep me]", "exited with code 0")
@@ -10264,7 +10275,7 @@ def programs_from_files(b, program_bytes):
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
     b.answered("files", "during", "check")
-    b.answered("copy STARTCHK check2", f"copied {program_bytes} bytes")
+    b.answered("copy VOLUME-0000:STARTCHK check2", f"copied {program_bytes} bytes")
     # No thread is left: nothing starts, and the shell says why.
     said("run /check exit 2", "no room to start it")
     b.answered(f"end {number}", f"ended {number}")
@@ -10278,7 +10289,7 @@ def full_nvme_works(boot):
     """The network and the USB stick, whatever became of the disk."""
     # The service's line at a session's end cuts the shell's now and then,
     # after the number too, so each is entered again for that.
-    for line, expected in (("ping 10.0.2.2", "4 of 4 answered"), ("stick", "SMALL.TXT")):
+    for line, expected in (("ping 10.0.2.2", "4 of 4 answered"), ("files VOLUME-0000:", "SMALL.TXT")):
         for _ in range(3):
             said = boot.ended(boot.start(line))
             if said_in(expected, said):
@@ -10442,7 +10453,7 @@ def run_full_nvme(machine, name, log, timeout):
                 b.until(r"files: opened a pool .* sessions at most.*$")
                 shell_said(b, "files: on the NVMe drive, read-only")
                 b.answered("write note hello", "takes no writes")
-                b.answered("copy SMALL.TXT small", "takes no writes")
+                b.answered("copy VOLUME-0000:SMALL.TXT small", "takes no writes")
                 full_nvme_works(b)
                 # The pool never took a write, and the driver confirms its drive.
                 b.answered("off", "the files are finished", "the drive is flushed and shut down", OFF_SAFE)
@@ -10489,8 +10500,8 @@ def run_full_nvme(machine, name, log, timeout):
                     b.answered("folder trip", "made the folder trip")
                     b.answered("write name moves with it", "wrote 14 bytes to name")
                     b.answered("rename name trip/other", "renamed name")
-                    b.answered("copy SMALL.TXT small", f"copied {len(COPY_SMALL)} bytes")
-                    b.answered("copy BIG.BIN big", f"copied {len(big)} bytes")
+                    b.answered("copy VOLUME-0000:SMALL.TXT small", f"copied {len(COPY_SMALL)} bytes")
+                    b.answered("copy VOLUME-0000:BIG.BIN big", f"copied {len(big)} bytes")
                     b.answered(f"fetch http://10.0.2.2:{web.port}/one fetched.bin", f"fetched {len(web_data)} bytes")
                     full_nvme_works(b)
                     if case == "serve":
@@ -10503,7 +10514,7 @@ def run_full_nvme(machine, name, log, timeout):
                     b.answered("files", "keep.bin", "small", "big", "fetched.bin")
                     b.answered("show keep.bin", "keep me")
                     b.answered("show trip/other", "moves with it")
-                    b.answered("copy SMALL.TXT after", f"copied {len(COPY_SMALL)} bytes")
+                    b.answered("copy VOLUME-0000:SMALL.TXT after", f"copied {len(COPY_SMALL)} bytes")
 
                 boot("again", kind, [nvme], second)
             finally:
@@ -10525,8 +10536,8 @@ def run_full_nvme(machine, name, log, timeout):
                 b.answered("write keep.bin changed", "takes no writes")
                 b.answered("folder late", "takes no writes")
                 b.answered("rename keep.bin late", "takes no writes")
-                b.answered("copy SMALL.TXT other", "takes no writes")
-                b.answered("copy SMALL.TXT /", "takes no writes")
+                b.answered("copy VOLUME-0000:SMALL.TXT other", "takes no writes")
+                b.answered("copy VOLUME-0000:SMALL.TXT /", "takes no writes")
                 b.answered("show keep.bin", "keep me")
                 full_nvme_works(b)
 
@@ -10569,13 +10580,13 @@ def run_full_nvme(machine, name, log, timeout):
             def script(b):
                 b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
                 for instance, (file, *_) in enumerate(COPY_DISK_ENDS, 1):
-                    started = b.start(f"copy {file} keep.bin")
+                    started = b.start(f"copy VOLUME-0000:{file} keep.bin")
                     b.until(rf"root: driver restarted \(instance {instance}\)")
                     b.idle()
                     if "copied " in b.output()[started[1]:]:
                         raise OSError(f"the copy of {file} finished")
                     b.answered("show keep.bin", "keep me")
-                    b.answered(f"copy SMALL.TXT after-{instance}", f"copied {len(COPY_SMALL)} bytes")
+                    b.answered(f"copy VOLUME-0000:SMALL.TXT after-{instance}", f"copied {len(COPY_SMALL)} bytes")
                     wanted[f"after-{instance}"] = COPY_SMALL
                 full_nvme_works(b)
 
@@ -10668,8 +10679,8 @@ def run_full_off(machine, name, log, timeout):
         b.answered("remove keep.bin", OFF_FILES)
         b.answered("folder late", OFF_FILES)
         b.answered("rename keep.bin late.txt", OFF_FILES)
-        b.answered("copy SMALL.TXT late.txt", OFF_FILES)
-        b.answered("copy SMALL.TXT /", OFF_FILES)
+        b.answered("copy VOLUME-0000:SMALL.TXT late.txt", OFF_FILES)
+        b.answered("copy VOLUME-0000:SMALL.TXT /", OFF_FILES)
         b.answered("fetch http://10.0.2.2:9/x late.txt", OFF_FILES)
         shell_said(b, OFF_FILES)
         full_nvme_works(b)
@@ -10696,7 +10707,7 @@ def run_full_off(machine, name, log, timeout):
             def behind(b):
                 b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
                 # Typed while the copy runs: it is finished first.
-                b.serial("copy BIG.BIN big\roff\r")
+                b.serial("copy VOLUME-0000:BIG.BIN big\roff\r")
                 b.wait(lambda: said_in(OFF_SAFE, b.output()), "the answer to `off`")
                 b.idle()
                 for line in (f"copied {len(big)} bytes", *flushed):
@@ -10710,7 +10721,7 @@ def run_full_off(machine, name, log, timeout):
 
             def given_up(b):
                 b.answered("files", "keep.bin", "big")
-                b.start("copy BIG.BIN keep.bin")
+                b.start("copy VOLUME-0000:BIG.BIN keep.bin")
                 # A part of it is on the disk, durable. That it is taken away
                 # again is not: only the `SYNC` of an `off` that follows at once
                 # makes it so (the service would in 5 s).
@@ -10759,7 +10770,7 @@ def run_full_off(machine, name, log, timeout):
 
             def script(b):
                 b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
-                b.answered("copy SMALL.TXT small", f"copied {len(small)} bytes")
+                b.answered("copy VOLUME-0000:SMALL.TXT small", f"copied {len(small)} bytes")
                 before = told()
                 if shut_down(b):
                     raise OSError("the drive says it is shut down before `off`")
@@ -10852,7 +10863,7 @@ def run_full_off(machine, name, log, timeout):
                         # Its checkpoint is done with: what follows is `off`'s.
                         time.sleep(3)
                         if behind_copy:
-                            b.start("copy BIG.BIN keep.bin")
+                            b.start("copy VOLUME-0000:BIG.BIN keep.bin")
                             # There is a durable part to take away, so that the pool has something to write.
                             b.wait(lambda: any(line.startswith("left on the disk") for line in host_parts(disk)),
                                    "a part on the disk")
@@ -10918,7 +10929,7 @@ def run_full_off(machine, name, log, timeout):
                 def script(b):
                     b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
                     if itself:
-                        b.answered("copy END.OFF end", f"copied {len(OFF_ENDS)} bytes")
+                        b.answered("copy VOLUME-0000:END.OFF end", f"copied {len(OFF_ENDS)} bytes")
                     said = b.answered("off", *lines)
                     b.until(r"(?:block|nvme): ending in the shutdown, as the test asks$" if itself else ended)
                     if OFF_SAFE not in lines and said_in(OFF_SAFE, said):
@@ -11407,11 +11418,11 @@ def run_laptop_write(machine, name, log, timeout):
             sticks, data = case.removeprefix("boot-"), b"a note from the stick\n"
 
             def copy_note(b):
-                listed = b.answered("stick", "NOTE.TXT")
+                listed = b.answered("files VOLUME-0000:", "NOTE.TXT")
                 # The stick the computer was started from, or the other one.
                 if ("EFI/" in listed) != (sticks == "copied"):
                     raise OSError(f"`stick` lists another stick than the one meant: {listed[-600:]!r}")
-                b.answered("copy NOTE.TXT note.txt", f"copied {len(data)} bytes")
+                b.answered("copy VOLUME-0000:NOTE.TXT note.txt", f"copied {len(data)} bytes")
                 b.answered("show note.txt", "a note from the stick")
                 ended(b)
 
@@ -11427,8 +11438,8 @@ def run_laptop_write(machine, name, log, timeout):
                 b.answered("show keep/notes.txt", "in a folder, from before")
                 b.answered("write note hello", "wrote 6 bytes to note")
                 b.answered("write old.txt changed", "wrote 8 bytes to old.txt")
-                b.answered("copy SMALL.TXT keep/small", f"copied {len(COPY_SMALL)} bytes")
-                b.answered("copy BIG.BIN big.bin", f"copied {len(big)} bytes")
+                b.answered("copy VOLUME-0000:SMALL.TXT keep/small", f"copied {len(COPY_SMALL)} bytes")
+                b.answered("copy VOLUME-0000:BIG.BIN big.bin", f"copied {len(big)} bytes")
                 b.ended(b.start("remove gone0"))
                 b.answered("show gone0", "no such file or folder")
                 ended(b)
@@ -11497,7 +11508,7 @@ def run_laptop_write(machine, name, log, timeout):
                 line, done, new = {
                     "write-cut": (f"write {target} new {i}", f"wrote {len(f'new {i}') + 1} bytes to {target}",
                                   f"new {i}\n".encode()),
-                    "copy-cut": (f"copy BIG.BIN {target}", f"copied {len(big)} bytes", big),
+                    "copy-cut": (f"copy VOLUME-0000:BIG.BIN {target}", f"copied {len(big)} bytes", big),
                     "remove-cut": (f"remove {target}", "removed", None),
                 }[case]
                 seen = {}
@@ -11568,7 +11579,7 @@ def run_laptop_write(machine, name, log, timeout):
             def last(b):
                 b.answered("show old.txt", "written before this build")
                 for path in left:
-                    b.answered(f"copy SMALL.TXT {path.removeprefix('.incoming-')}", f"copied {len(COPY_SMALL)} bytes")
+                    b.answered(f"copy VOLUME-0000:SMALL.TXT {path.removeprefix('.incoming-')}", f"copied {len(COPY_SMALL)} bytes")
                 b.answered("write after restarted", "wrote 10 bytes to after")
 
             boot("the last start", last)
@@ -11720,16 +11731,16 @@ def run_full_folders(machine, name, log, timeout):
                 ("write docs x", "that is a folder"),
                 ("show docs", "that is a folder"),
                 ("show plain/", "that ends in /, which says a folder; a file is wanted"),
-                ("copy SMALL.TXT/ y", "that ends in /, which says a folder; a file is wanted"),
+                ("copy VOLUME-0000:SMALL.TXT/ y", "that ends in /, which says a folder; a file is wanted"),
                 ("remove plain/", "that is not a folder"),
                 ("remove nothing/", "no such file or folder"),
                 ("rename plain/ y", "that is not a folder"),
                 ("rename plain/ docs/", "that is not a folder"),
                 ('write "a b"c d', "a quote is not closed, or has no blank after it"),
-                (r'copy "long names/caf\u{e9} menu.txt" docs/', "that name cannot be typed here; give one"),
-                ("copy SMALL.TXT docs", "that is a folder"),
-                ("copy SMALL.TXT nofolder/", "no such file or folder"),
-                ("copy SMALL.TXT plain/", "a part of the path is not a folder"),
+                (r'copy "VOLUME-0000:long names/caf\u{e9} menu.txt" docs/', "that name cannot be typed here; give one"),
+                ("copy VOLUME-0000:SMALL.TXT docs", "that is a folder"),
+                ("copy VOLUME-0000:SMALL.TXT nofolder/", "no such file or folder"),
+                ("copy VOLUME-0000:SMALL.TXT plain/", "a part of the path is not a folder"),
                 ("rename plain docs/a", "there is one of that name"),
                 ("rename plain docs", "there is a folder of that name; to move into it, end it with /"),
                 ("rename docs plain", "there is one of that name"),
@@ -11751,18 +11762,18 @@ def run_full_folders(machine, name, log, timeout):
 
     def first(b):
         b.until(r"files: opened a pool .* sessions at most.*$")
-        b.answered("help", "folder <path>", "rename <old> <new>", "copy <on stick> <folder>/")
+        b.answered("help", "folder <path>", "rename <old> <new>", "copy <file> <dir>/")
         b.answered("folder docs", "made the folder docs")
         b.answered("folder docs/old/", "made the folder docs/old")
         b.answered('folder "my things"', "made the folder my things")
         b.answered("write docs/a one", "wrote 4 bytes to docs/a")
         b.answered('write "my things/b c" two  words', "wrote 11 bytes to my things/b c")
         b.answered("write plain moves", "wrote 6 bytes to plain")
-        b.answered("copy SMALL.TXT /", f"copied {len(small)} bytes to SMALL.TXT")
-        b.answered('copy "MY NOTES.TXT" "my things/"', f"copied {len(notes)} bytes to my things/MY NOTES.TXT")
+        b.answered("copy VOLUME-0000:SMALL.TXT /", f"copied {len(small)} bytes from SMALL.TXT to SMALL.TXT")
+        b.answered('copy "VOLUME-0000:MY NOTES.TXT" "my things/"', f"copied {len(notes)} bytes from MY NOTES.TXT to my things/MY NOTES.TXT")
         # A file of that name in the folder is replaced, whole.
         b.answered("write docs/SMALL.TXT before", "wrote 7 bytes")
-        b.answered("copy SMALL.TXT docs/", f"copied {len(small)} bytes to docs/SMALL.TXT")
+        b.answered("copy VOLUME-0000:SMALL.TXT docs/", f"copied {len(small)} bytes from SMALL.TXT to docs/SMALL.TXT")
         b.answered(f"fetch http://10.0.2.2:{web.port}/one docs/old/got", f"fetched {len(fetched)} bytes")
         asked = len(web.asked)
         refusals(b)
@@ -11782,7 +11793,7 @@ def run_full_folders(machine, name, log, timeout):
         b.answered('files "my things/old"', "got")
         b.ended(b.start('rename "my things/old/got" /docs/got'))
         b.ended(b.start('rename "my things/old" archive'))
-        b.answered(r'copy "long names/caf\u{e9} menu.txt" docs/menu', "copied 5 bytes")
+        b.answered(r'copy "VOLUME-0000:long names/caf\u{e9} menu.txt" docs/menu', "copied 5 bytes")
         b.answered("folder spare", "made the folder spare")
         b.ended(b.start("remove spare/"))
         b.answered("files", "docs/", "my things/", "archive/", "SMALL.TXT")
@@ -11948,6 +11959,446 @@ def run_full_volumes(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def full_volumes_paths_machine():
+    return dict(full_nvme_machine("x86-full-volumes-paths", "full", "volumes",
+                                  "`name:path`: a stick is listed, shown and copied from by its name; a name that is "
+                                  "not there is refused and never taken for a file; nothing is written to the stick"),
+                runner=run_full_volumes_paths)
+
+
+def run_full_volumes_paths(machine, name, log, timeout):
+    """One boot of `full` on a virtio disk, with a named stick."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    volume = usb_volume({"B.TXT": b"from the stick\n", "MY NOTES.TXT": b"notes\n", "STARTCHK": startcheck_elf()},
+                        label=b"My Stick",
+                        serial=0x1234ABCD)
+    called = volume_name("MY-STICK", volume)
+    data = stick_disk(volume)
+    image = os.path.join(OUT, f"stick-{name}.img")
+    with open(image, "wb") as f:
+        f.write(data)
+    # Behind a throttle group with no limit, until a slow stick is wanted.
+    machine = dict(machine, command=machine["command"] + [
+        "-object", "throttle-group,id=stickslow", "-blockdev", f"driver=file,node-name=file-one,filename={image}",
+        "-blockdev", "driver=throttle,node-name=one,throttle-group=stickslow,file=file-one"])
+    problems, said = [], ""
+    read_only = f"{called} is read-only: Nacre does not write FAT"
+
+    def script(b):
+        # The names are what this line is about.
+        b.unnamed = False
+        shown = b.answered("volumes", "Nacre pool, virtio disk")
+        pool = re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", shown).group(1)
+
+        def unplug(ident):
+            gone = len(b.lines(USB_GONE))
+            b.monitor.command(f"device_del {ident}")
+            b.until(USB_GONE, gone + 1)
+            time.sleep(1)
+            b.idle()
+
+        unplug("main")
+        b.monitor.command("device_add usb-storage,id=s1,drive=one,bus=usb.0,port=1,removable=on")
+        b.until(FULL_NVME_SERVED, 2)
+        time.sleep(3.5)
+        b.idle()
+        b.answered(f"files {called}:", "  B.TXT  15 bytes", "  MY NOTES.TXT  6 bytes")
+        b.answered(f"show {called.lower()}:B.TXT", "from the stick")
+        b.answered(f'show "{called}:MY NOTES.TXT"', "notes")
+        b.answered(f"copy {called}:B.TXT b", f"copied 15 bytes from {called}:B.TXT to {pool}:b")
+        b.answered(f"copy {called}:B.TXT {pool}:", f"copied 15 bytes from {called}:B.TXT to {pool}:B.TXT")
+        b.answered(f"show {pool}:b", "from the stick")
+        b.answered("write a.txt hello", f"wrote 6 bytes to {pool}:a.txt")
+        b.answered(f"rename a.txt {pool}:c", f"renamed {pool}:a.txt to {pool}:c")
+        b.answered("remove nothing", f"{pool}: no such file or folder")
+        # What `--read` hands over from a volume is opened under /vol; a name
+        # that is not there hands over nothing.
+        b.answered(f"copy {called}:STARTCHK check", f"to {pool}:check")
+
+        def once(line, *expected):
+            text = b.ended(b.start(line))
+            if missing := [e for e in expected if e not in text]:
+                raise OSError(f"'{line}' did not say {missing}: {text[-700:]!r}")
+
+        once(f"run --read {called.lower()}:B.TXT /check handed",
+             f"startcheck: handed /vol/{called}/B.TXT: 15 bytes [from the stick]", "exited with code 0")
+        once(f"run --read {pool}:b /check handed", f"startcheck: handed /vol/{pool}/b: 15 bytes", "exited with code 0")
+        once("run --read NOPE-1234:b /check handed", "there is no volume NOPE-1234")
+        # A file whose name looks like a volume's is that file, and no name
+        # that is not there reaches it.
+        b.answered("write /NOPE-1234:a kept", f"wrote 5 bytes to {pool}:NOPE-1234:a")
+        for line in ("remove NOPE-1234:a", "show NOPE-1234:a", "write NOPE-1234:a gone"):
+            b.answered(line, "there is no volume NOPE-1234 (a file of that name is /NOPE-1234:a)")
+        b.answered("show /NOPE-1234:a", "kept")
+        b.answered("files MY-STICK:", f"MY-STICK: did you mean {called}:?")
+        for line in (f"write {called}:x y", f"remove {called}:B.TXT", f"folder {called}:d",
+                     f"copy {called}:B.TXT {called}:z", f"fetch http://10.0.2.2/x {called}:x",
+                     f"rename {called}:B.TXT {called}:z"):
+            b.answered(line, read_only)
+        b.answered(f"rename b {called}:b", "rename is within one volume")
+        b.answered("stick", "type volumes, then files NAME:")
+        b.answered("copy no.such x", f"{pool}: no such file or folder")
+        # Ctrl-C while a stick is waited for: it is said, and what was to be
+        # changed is not, though the stick is then heard from.
+        b.answered("write held kept", f"wrote 5 bytes to {pool}:held")
+
+        def iops(limit):
+            b.monitor.command(f'qom-set -j /objects/stickslow limits {{"iops-total":{limit}}}')
+
+        iops(1)
+        mark = len(b.output())
+        b.serial(f"remove {pool}:held\r")
+        b.wait(lambda: "waiting for the stick" in b.output()[mark:], "word of the wait for the stick")
+        b.serial("\x03")
+        b.wait(lambda: "interrupted" in b.output()[mark:], "the end of the command")
+        iops(0)
+        b.idle()
+        b.answered("show held", "kept")
+        unplug("s1")
+        for line in (f"files {called}:", f"copy {called}:B.TXT gone", f"remove {called}:b"):
+            b.answered(line, f"there is no volume {called}")
+        b.answered("show b", "from the stick")
+        # After `off` the pool's name still means the pool.
+        b.answered("off", OFF_SAFE)
+        b.answered(f"files {pool}:", f"{pool}: files are off until the next start")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        try:
+            said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script)
+        except OSError as error:
+            problems.append(str(error))
+            said = log_text(log)
+        if PANIC.search(said):
+            problems.append(f"saw '{PANIC.search(said).group(0)}'")
+        problems += host_check(disk)
+        with open(image, "rb") as f:
+            if f.read() != data:
+                problems.append("the stick was written")
+    finally:
+        os.remove(image)
+    os.remove(disk)
+    return said, problems
+
+
+def full_volumes_alias_machine():
+    return dict(full_nvme_machine("x86-full-volumes-alias", "full", "volumes",
+                                  "aliases: kept over a restart; a stick made with another's identity gets its alias, "
+                                  "and the shell says what changed; no command writes .nacre"),
+                runner=run_full_volumes_alias)
+
+
+def run_full_volumes_alias(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk, with a stick and its clone."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    one = usb_volume({"B.TXT": b"from the stick\n"}, label=b"My Stick", serial=0x1234ABCD)
+    # The same serial and size under another label: the same identity.
+    clone = usb_volume({"B.TXT": b"from the clone\n"}, label=b"Holiday", serial=0x1234ABCD)
+    called = volume_name("MY-STICK", one)
+    sticks = {"one": stick_disk(one), "clone": stick_disk(clone)}
+    images = {what: os.path.join(OUT, f"stick-{what}-{name}.img") for what in sticks}
+    for what, data in sticks.items():
+        with open(images[what], "wb") as f:
+            f.write(data)
+        machine = dict(machine, command=machine["command"]
+                       + ["-blockdev", f"driver=file,node-name={what},filename={images[what]}"])
+    texts, problems, pools = [], [], []
+    shells = "what is in .nacre is the shell's"
+
+    def plugging(b):
+        served = [1]
+
+        def unplug(ident):
+            gone = len(b.lines(USB_GONE))
+            b.monitor.command(f"device_del {ident}")
+            b.until(USB_GONE, gone + 1)
+            time.sleep(1)
+            b.idle()
+
+        def plug(ident, what):
+            b.monitor.command(f"device_add usb-storage,id={ident},drive={what},bus=usb.0,port=1,removable=on")
+            served[0] += 1
+            b.until(FULL_NVME_SERVED, served[0])
+            time.sleep(3.5)
+            b.idle()
+
+        b.unnamed = False
+        shown = b.answered("volumes", "Nacre pool, virtio disk")
+        pools.append(re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", shown).group(1))
+        unplug("main")
+        return plug, unplug
+
+    def first_boot(b):
+        plug, unplug = plugging(b)
+        pool = pools[-1]
+        b.answered("alias", "there are no aliases")
+        plug("s1", "one")
+        b.answered(f"alias photos {called}", f"photos is {called}")
+        b.answered(f"alias disk {pool}", f"disk is {pool}")
+        b.answered(f"alias photos {pool}", f"photos is {called} already")
+        b.answered(f"alias work {called}:", f"{called} is photos already")
+        b.answered(f"alias Work {called}", "an alias is 1 to 16 small letters")
+        b.answered("volumes", "    alias: photos", "    alias: disk")
+        b.answered("alias", f"photos              {called}", f"disk                {pool}")
+        b.answered("show photos:B.TXT", "from the stick")
+        b.answered(f"show {called}:B.TXT", "from the stick")
+        b.answered("copy PHOTOS:B.TXT b", "copied 15 bytes from photos:B.TXT to disk:b")
+        b.answered("write note hello", "wrote 6 bytes to disk:note")
+        b.answered("remove photos:B.TXT", "photos is read-only: Nacre does not write FAT")
+        for line in ("write .nacre/aliases x", "remove .nacre/aliases", "rename .nacre x", "folder .nacre/d",
+                     "copy photos:B.TXT .nacre/aliases", "write disk:.nacre/aliases x"):
+            b.answered(line, shells)
+        b.answered("show .nacre/aliases", "nacre aliases 1", "photos fat 1234abcd 512 ", " MY-STICK")
+        unplug("s1")
+        b.answered("files photos:", f"photos is not here; it is {called}")
+        b.answered("alias", f"photos              {called}")
+        plug("s2", "clone")
+        b.answered("show photos:B.TXT", "photos: its label is now HOLIDAY", "photos was taken out and put in again",
+                   "from the clone")
+        b.answered("unalias nothing", "there is no such alias")
+
+    def second_boot(b):
+        plug, unplug = plugging(b)
+        if pools[-1] != pools[0]:
+            raise OSError(f"the pool was not one name: {pools}")
+        b.answered("write again here", "wrote 5 bytes to disk:again")
+        plug("s1", "one")
+        said = b.answered("show photos:B.TXT", "from the stick")
+        if "put in again" in said or "label is now" in said:
+            raise OSError(f"after a restart nothing was seen before: {said!r}")
+        b.answered("unalias photos", "photos dropped")
+        b.answered("files photos:", "there is no volume photos")
+        b.answered("unalias all", "there are no aliases")
+        b.answered("write last here", f"wrote 5 bytes to {pools[0]}:last")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        for step, script in (("first", first_boot), ("after a restart", second_boot)):
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script)
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk)]
+            if problems:
+                break
+        for what, data in sticks.items():
+            with open(images[what], "rb") as f:
+                if f.read() != data:
+                    problems.append(f"the stick {what} was written")
+    finally:
+        for image in images.values():
+            os.remove(image)
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def full_volumes_copy_machine():
+    return dict(full_nvme_machine("x86-full-volumes-copy", "full", "volumes",
+                                  "`copy` within the pool, never onto itself; `default` and what it refuses; a copy "
+                                  "cut by the power leaves the old file whole"),
+                runner=run_full_volumes_copy)
+
+
+def run_full_volumes_copy(machine, name, log, timeout):
+    """Three boots of `full` on one virtio disk. The second is killed in the
+    middle of a copy, the disk taking 1 MiB a second."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    big = len(copy_files()["BIG.BIN"])
+    texts, problems = [], []
+    stick = "VOLUME-0000"
+
+    def pool_of(b):
+        b.unnamed = False
+        return re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", b.answered("volumes", "Nacre pool, virtio disk")).group(1)
+
+    def first_boot(b):
+        pool = pool_of(b)
+        b.answered("help", "copy <file> <file>", "default [name]")
+        b.answered("write a one", f"wrote 4 bytes to {pool}:a")
+        b.answered("folder d", f"made the folder {pool}:d")
+        b.answered("copy a b", f"copied 4 bytes from {pool}:a to {pool}:b")
+        b.answered("copy a d/", f"copied 4 bytes from {pool}:a to {pool}:d/a")
+        b.answered(f"copy {pool.lower()}:d/a {pool}:c", f"copied 4 bytes from {pool}:d/a to {pool}:c")
+        b.answered("show c", "one")
+        for line in ("copy a a", "copy a /", f"copy a {pool.lower()}:a", f"copy {pool}:d/a d/", "copy d/a d/a"):
+            b.answered(line, f"{pool}: that is the file itself")
+        b.answered("copy d e", f"{pool}: that is not a file")
+        b.answered("copy nothing e", f"{pool}: no such file or folder")
+        b.answered(f"copy {stick}:BIG.BIN big", f"copied {big} bytes from {stick}:BIG.BIN to {pool}:big")
+        b.answered("write keep old", f"wrote 4 bytes to {pool}:keep")
+
+        def on_stick(line, *expected):
+            """`line`, after which the prompt names the stick."""
+            mark = len(b.output())
+            b.serial(line + "\r")
+            prompt_after(b.output, b.wait, b.serial, mark, line, prompt=f"\n{stick}> ")
+            said = b.output()[mark:]
+            if missing := [e for e in expected if e not in said]:
+                raise OSError(f"'{line}' did not say {missing}: {said[-600:]!r}")
+
+        on_stick(f"default {stick}", f"paths with no name are on {stick} until the next start")
+        on_stick("files", "SMALL.TXT")
+        on_stick("volumes", f"{'FAT32, USB port 1':<24} read-only: Nacre does not write FAT   default")
+        for line in ("write a two", "remove a", "folder e", "rename a z", "fetch http://10.0.2.2/x f",
+                     "copy SMALL.TXT small", f"copy {pool}:a z"):
+            on_stick(line, f"{stick} is the default: to change files, name the volume")
+        on_stick(f"copy SMALL.TXT {pool}:small", f"copied {len(COPY_SMALL)} bytes from {stick}:SMALL.TXT to {pool}:small")
+        on_stick(f"show {pool}:a", "one")
+        gone = len(b.lines(USB_GONE))
+        b.monitor.command("device_del main")
+        b.until(USB_GONE, gone + 1)
+        time.sleep(1)
+        on_stick("files", f"the default volume {stick} has gone; type default")
+        on_stick("remove a", "is the default")
+        b.answered("default", "paths with no name are on the pool")
+        b.answered("show a", "one")
+
+    def cut(b):
+        b.unnamed = False
+        line = "copy big keep"
+        mark = len(b.output())
+        b.serial(line + "\r")
+        time.sleep(2.5)
+        b.process.kill()
+        b.process.wait()
+        if "copied" in b.output()[mark:]:
+            raise OSError("the copy had ended before the power was cut")
+
+    def third_boot(b):
+        pool = pool_of(b)
+        b.answered("show keep", "old")
+        b.answered("files", "  keep  4 bytes", f"  big  {big} bytes")
+        b.answered("copy big keep", f"copied {big} bytes from {pool}:big to {pool}:keep")
+        said = b.answered("files", f"  keep  {big} bytes")
+        if ".incoming" in said:
+            raise OSError(f"a part was left: {said[-600:]!r}")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        for step, script, drive in (("first", first_boot, virtio),
+                                    ("cut", cut, virtio + (",throttling.bps-write=1048576",)),
+                                    ("after the cut", third_boot, virtio)):
+            try:
+                said = full_nvme_boot(machine, name, log, timeout, "full", [drive], script)
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+                said = log_text(log)
+            texts.append(f"===== {step} =====\n{said}")
+            if PANIC.search(said):
+                problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+            problems += [f"{step}: {p}" for p in host_check(disk)]
+            if problems:
+                break
+    finally:
+        os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def full_volumes_run_machine():
+    return dict(full_nvme_machine("x86-full-volumes-run", "full", "volumes",
+                                  "programs started from a stick by its name, by an alias and by the default, and "
+                                  "from the pool by its name"),
+                runner=run_full_volumes_run)
+
+
+def run_full_volumes_run(machine, name, log, timeout):
+    """One boot of `full` on a virtio disk, with a stick that holds a program."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    volume = usb_volume({"STARTCHK": startcheck_elf(), "B.TXT": b"one\n"}, label=b"Tools", serial=0x0C0FFEE5)
+    called = volume_name("TOOLS", volume)
+    image = os.path.join(OUT, f"stick-{name}.img")
+    with open(image, "wb") as f:
+        f.write(stick_disk(volume))
+    machine = dict(machine, command=machine["command"] + ["-blockdev", f"driver=file,node-name=one,filename={image}"])
+    problems, said = [], ""
+
+    def script(b):
+        b.unnamed = False
+        pool = re.search(r"(VOLUME-[0-9A-F]{4}) +Nacre pool", b.answered("volumes", "Nacre pool, virtio disk")).group(1)
+
+        def once(line, *expected, prompt="\n> "):
+            """Enters `line` once: running a program again would not be the same."""
+            mark = len(b.output())
+            b.serial(line + "\r")
+            prompt_after(b.output, b.wait, b.serial, mark, line, prompt=prompt)
+            text = b.output()[mark:]
+            if missing := [e for e in expected if e not in text]:
+                raise OSError(f"'{line}' did not say {missing}: {text[-700:]!r}")
+
+        def unplug(ident):
+            gone = len(b.lines(USB_GONE))
+            b.monitor.command(f"device_del {ident}")
+            b.until(USB_GONE, gone + 1)
+            time.sleep(1)
+            b.idle()
+
+        unplug("main")
+        b.monitor.command("device_add usb-storage,id=s1,drive=one,bus=usb.0,port=1,removable=on")
+        b.until(FULL_NVME_SERVED, 2)
+        time.sleep(3.5)
+        b.idle()
+        once(f"run {called}:STARTCHK exit 6", f"started STARTCHK from {called}", f"argument 0: [{called}:STARTCHK]",
+             "exited with code 6")
+        once(f"alias tools {called}", f"tools is {called}")
+        once("run tools:STARTCHK exit 2", "started STARTCHK from tools", "exited with code 2")
+        once("copy tools:STARTCHK check", f"to {pool}:check")
+        once("run /check exit 3", "exited with code 3")
+        once(f"run {pool}:check exit 4", f"argument 0: [{pool}:check]", "exited with code 4")
+        once("run tools:nothing", "tools: ")
+        tools = "\ntools> "
+        once("default tools", "paths with no name are on tools", prompt=tools)
+        once("run /STARTCHK exit 5", "started STARTCHK from tools", "exited with code 5", prompt=tools)
+        # What `--read` hands over with no volume's name is on the default too.
+        once("run --read B.TXT /STARTCHK handed", "startcheck: handed B.TXT: 4 bytes [one]", prompt=tools)
+        gone = len(b.lines(USB_GONE))
+        b.monitor.command("device_del s1")
+        b.until(USB_GONE, gone + 1)
+        time.sleep(1)
+        once("run /STARTCHK exit 1", "the default volume tools has gone", prompt=tools)
+        once("run tools:STARTCHK exit 1", f"tools is not here; it is {called}", prompt=tools)
+        once(f"run {pool}:check exit 7", "exited with code 7", prompt=tools)
+        once("default", "paths with no name are on the pool")
+
+    try:
+        with open(disk, "wb") as f:
+            f.write(virtio_gpt())
+        try:
+            said = full_nvme_boot(machine, name, log, timeout, "full", [virtio], script)
+        except OSError as error:
+            problems.append(str(error))
+            said = log_text(log)
+        if PANIC.search(said):
+            problems.append(f"saw '{PANIC.search(said).group(0)}'")
+        problems += host_check(disk)
+    finally:
+        os.remove(image)
+    os.remove(disk)
+    return said, problems
+
+
 def pool_differs_tree(found, wanted):
     """As `pool_differs`, where a folder is None."""
     return [f"{path}: " + ("not there" if path not in found else "should not be there" if path not in wanted
@@ -12019,6 +12470,10 @@ def full_machines():
         *full_off_machines(),
         full_folders_machine(),
         full_volumes_machine(),
+        full_volumes_paths_machine(),
+        full_volumes_alias_machine(),
+        full_volumes_copy_machine(),
+        full_volumes_run_machine(),
     ]
 
 
