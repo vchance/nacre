@@ -31,6 +31,20 @@
     mov     x9, #0x33ff                  // EL1 may use FP and SIMD
     msr     cptr_el2, x9
     msr     hstr_el2, xzr
+    // MDCR_EL2, whose reset is UNKNOWN: no trap of EL1's or EL0's debug and
+    // performance monitor registers, and debug exceptions to EL1 (every bit
+    // 0), with all the event counters EL1's (HPMN, bits 4:0, is PMCR_EL0.N
+    // where there is PMUv3: PMUVer not 0 or 0xf).
+    mrs     x9, id_aa64dfr0_el1
+    ubfx    x9, x9, #8, #4
+    cbz     x9, 97f
+    cmp     x9, #0xf
+    b.eq    96f
+    mrs     x9, pmcr_el0
+    ubfx    x9, x9, #11, #5
+    b       97f
+96: mov     x9, #0
+97: msr     mdcr_el2, x9
     mov     x9, #0x3c5                   // EL1 with SP_EL1, interrupts masked
     msr     spsr_el2, x9
     adr     x9, \resume

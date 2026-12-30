@@ -281,6 +281,10 @@ pub fn meltdown() -> &'static str {
     }
 }
 
+pub fn x87_pointers() -> &'static str {
+    fpu::pointers()
+}
+
 pub fn protect_memory() -> &'static str {
     paging::summary()
 }
