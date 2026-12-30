@@ -392,11 +392,10 @@ a kernel ABI change, and nothing needs it.
 
 ### 6.4 Where it runs
 
-A job on `ubuntu-latest` in `daily.yml`, and the same in `ci.yml`. On this Mac
+A job on `ubuntu-latest` in `ci.yml`, for a change that touches it and once a day (called by `daily.yml`). On this Mac
 the 18 boots take two minutes and the build ten seconds. On a runner the first run
-took 4 minutes 15 seconds in all (Ubuntu 26.04). If it grows beyond that,
-the copy in `ci.yml` goes: pull-request checks stay short. The jobs also check
-each signature with `sbverify`. They use no secret and upload only serial logs.
+took 4 minutes 15 seconds in all (Ubuntu 26.04). The job also checks
+each signature with `sbverify`. It uses no secret and uploads only serial logs.
 
 ## 7. The laptop, Windows and BitLocker
 
