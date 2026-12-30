@@ -329,35 +329,34 @@ comes from the worker, still to the right caller.
 
 ### 4.6 Scheduling-context donation
 
-This depends on scheduling contexts (section 8), which are not built. The
-semantics are fixed here so the endpoint design does not change later.
+Built as stage 6a of `docs/realtime.md` section 9 (ABI 5.1; **proposed, not
+yet approved**), which has the whole of it; this is the outline.
 
 - An endpoint created `DONATING` lends the caller's scheduling context to the
   receiving thread for the duration of the call. The server's work is charged
   to the client's CPU budget, so one client cannot exhaust a shared service's
   time for everyone, and the server runs at the client's rate, not its own.
 - A thread receiving on a donating endpoint is **passive** while idle: it
-  consumes nothing. It must still have a small **home** scheduling context,
-  used only when a donated one is withdrawn (below). `RECEIVE` on a donating
-  endpoint by a thread with no home context fails with `INVALID`.
+  consumes nothing. It must have a **home** scheduling context, to finish on
+  if the lent one is taken back. `RECEIVE` and `REPLY_RECEIVE` on a donating
+  endpoint by a thread with none are `INVALID`.
+- A caller with no context lends nothing: the server runs as best effort, and
+  goes home when a caller with a budget queues (on one core).
 - Nested calls pass the context on; each reply on the way back returns it one
-  step. Replies form the chain, as in seL4 MCS.
-- **Scheduling contexts belong to cores.** A passive thread that receives a
-  donated context runs on that context's core, so the server thread moves to
-  the caller's core. That is the server's request, made by choosing a donating
-  endpoint, and is consistent with section 8. A service that wants to scale
-  across cores keeps a pool of passive threads on one endpoint.
-- **Withdrawal.** If the caller's deadline passes, the caller is cancelled, or
-  the caller's budget is destroyed while the server holds its context, the
-  kernel takes the context back (or it ceases to exist), unbinds the reply,
-  and moves the server thread to its home context. The server finishes or
-  abandons the request on its own time; its `REPLY` returns `GONE`.
+  step.
+- **Scheduling contexts belong to cores.** A thread that receives a lent
+  context runs on that context's core, so the server thread moves to the
+  caller's core. That is the server's request, made by choosing a donating
+  endpoint.
+- **Withdrawal.** The kernel takes the context back and the server finishes on
+  its home context. If the caller's deadline passed, the caller ended or was
+  cancelled, or its budget was destroyed, its `REPLY` returns `GONE`. **If the
+  context only ran out of budget, or was unbound, deleted or given another
+  core or class, the reply stays bound and the late answer is delivered.**
+  `REPLY_INFO` tells the server which happened.
   Rejected: seL4's timeout-fault handler. It needs a fault endpoint, a
   handler, and a protocol to resume or reset the server; the home context does
   the same job with one rule.
-- When the donated context's budget runs out mid-call, the kernel withdraws
-  the donation, as above, and the server continues on its home context (owner,
-  2026-12-15, `docs/review-2026-12-15.md` 12b decision 5).
 
 Non-donating endpoints keep today's model: the server runs on its own time.
 They are for services that serve only trusted callers, or that do their own
@@ -634,9 +633,10 @@ locks go (`docs/faults.md` section 8).
 | Event | Caller sees | Server sees |
 |---|---|---|
 | Server dies before receiving | `GONE`. Decided (owner, 2026-12-13): an endpoint knows whether any capability with `RECEIVE` rights to it remains; when the last goes (the server died, dropped it, or it was revoked), every queued caller and sender wakes with `GONE`, and later `CALL` and `SEND` return `GONE` at once, whatever their deadline. The count is kept under the global lock where capabilities are made and deleted; the closed flag is in the endpoint, under its lock. A closed endpoint never reopens, since no capability can gain `RECEIVE`. An endpoint that never had a receiver is not closed | — |
-| Server dies while handling | `GONE`; donated context returned | — |
+| Server dies while handling | `GONE`; donated context returned. (A thread that ends while it serves a lent call: `GONE`, even if the reply object lives on in its domain) | — |
 | Caller dies while queued | — | Nothing; it is removed from the queue |
 | Caller dies while being served | — | Donated context gone, server continues on its home context; `REPLY` returns `GONE` (or `REPLY_LOST` on `REPLY_RECEIVE`) |
+| Lent context out of budget, unbound, deleted, or given another core or class | Waits on; the late answer is delivered | Continues on its home context; `REPLY` delivers |
 | Caller's deadline passes while served | `TIMED_OUT`; context returned | As above |
 | Caller cancelled | `CANCELLED`; context returned | As above |
 | Ring peer dies | — | Unmap notice bit; guarded copies fail; doorbell signal capability `GONE` |

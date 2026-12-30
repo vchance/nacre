@@ -877,8 +877,8 @@ blocking on other threads (section 9).
 
 ## 9. Donation and inheritance (stage 6; proposed 2026-12-30, for the owner)
 
-**Nothing in this section is built, and no kernel code is written before the
-owner has answered 9.13.** It refines docs/ipc.md 4.6 and owner decision 12b.5,
+**Stage 6a is built on this branch and is not merged: the owner has not yet
+confirmed the answers to 9.13, and what follows stays a proposal.** It refines docs/ipc.md 4.6 and owner decision 12b.5,
 and says where it differs.
 
 ### 9.1 What donation is for
@@ -974,7 +974,7 @@ there is a chain.
 | The lender's domain ceiling is lowered | goes on waiting | delivers the answer | keeps the loan, at the lowered level |
 | Another thread of the server's domain answers with the reply object | has its answer | `GONE` | goes home: the lender runs again, and two threads must not use one account |
 | The reply object is deleted | `GONE` | `NO_CAPABILITY` | goes home |
-| T1 dies | `GONE`, its context back | — | — |
+| T1 dies | `GONE`, its context back, even if the reply object lives on in T1's domain | — | — |
 
 And for a server thread that lends nothing yet:
 
@@ -1012,9 +1012,36 @@ And for a server thread that lends nothing yet:
     `GONE`; B goes on, on A's context if A still waits.
 - What was run before the withdrawal is charged to the lent context first. Its
   zero-lag time and the record of what ran (7c) are as for any context.
-- A server on another core than the event (a `THREAD_STOP`, a change from
-  another core) is interrupted, as for a lowered ceiling; what its core has
-  not charged is handled by 7c's rule for a running thread.
+- A server on another core than the event (an answer, a deletion or a
+  `THREAD_STOP` from another core, a deadline) is interrupted, as for a lowered
+  ceiling. **What its core has not charged yet is split when it does, at the
+  moment of the event**: what ran before is charged to the lent context, what
+  ran after to the server's home, or to nobody if it serves as best effort.
+  The lender is charged what was run and no more. What ran past a period's end
+  is the next period's, as in any charge. If the lender's account has begun a
+  later period by the time the charge comes (an answer also wakes the caller,
+  which can begin one), what ran before that period is counted as used and is
+  taken from no budget: the one it ran in is gone.
+- **What this can lose.** Between the kernel noting that the time so far is the
+  lender's and the server having its home budget again, a charge finds the
+  server with none: at most that stretch, once for each time a loan is taken
+  back, is charged to nobody.
+- **A new exception to 7c's rule is not needed for the context's own changes.**
+  Unbinding it or deleting it takes the account away, so there is nothing to
+  charge the time to later: **its budget of that period counts as used up**, as
+  when a running thread's context is unbound. The same is done for another
+  core or class, and for new numbers given while some core still has time of
+  it to charge: nothing of the new budget comes before the old period's end.
+  Only whoever holds the context, or ends its domain, can do that.
+- **A hostile server cannot take more from a caller than it runs.** It can have
+  another of its threads answer, delete the reply object or stop the serving
+  thread from another core as often as it likes; each costs the caller the time
+  run on its context up to then. What it can do is what donation allows any
+  server: run the caller's budget out, each period, for as long as the call
+  lasts. The caller's deadline ends that.
+- A server that ends answers `GONE` to every call it took through a donating
+  endpoint and had not answered when it last received: on a loan, on a loan
+  taken back, or as best effort.
 
 ### 9.4 A server with several callers waiting
 
@@ -1074,6 +1101,18 @@ different cores have their own endpoint and thread in either case.
 None of these is measured. The plan is the `scale` program's call-and-reply
 case, before and after, on the same machine.
 
+As built in 6a, more than the table's first line is added to a plain call:
+`CALL`'s fast path reads the endpoint's donating bit; `REPLY_RECEIVE`'s also
+reads one word, the threads that are on either side of a loan; the general
+`REPLY` and `RECEIVE` read two such words; and each system call that returns
+to its caller reads one, to learn whether its account changed. **A plain
+`REPLY_RECEIVE` leaves the fast path if either side is part of a loan**, or if
+the server has taken a call through a donating endpoint since it last received.
+A charge reads more too: whether another core moved the thread under the core
+that charges (one word, again under the account's lock); for a thread without a
+budget, whether it has lent one; and for a thread with one, who is on the
+account, to publish that thread's deadline (three words).
+
 | Case | Added to today's path |
 |---|---|
 | A plain endpoint | one test of the endpoint's donating bit |
@@ -1112,7 +1151,8 @@ A minor version: a program built for 5.0 runs as before. A program built for
 - **`RECEIVE`, `REPLY_RECEIVE`** on a donating endpoint by a thread with no
   home context: `INVALID`, checked before anything is done, so a
   `REPLY_RECEIVE` refused for it has not answered and the server uses `REPLY`.
-  `user`'s serving loop does that.
+  `user`'s serving loop will do that (stage 6d; no program serves a donating
+  endpoint yet).
 - **`abi::info::LENT`** (bit 36), received with `CALLED`: the call came with
   the caller's context. Only the kernel sets it; a message sent with it has
   the bit dropped silently, as every flag but `FAULT` is today, so no 5.0
@@ -1266,9 +1306,10 @@ Notes for the build:
 
 - **Taking a loan back** is done under the account's lock: read who runs on the
   account, lock that thread, then the account, and check again. Two reply
-  objects have one lock rank, so no path can rely on holding both, and the
-  fast path never takes the global lock, so `CONTEXT_SET` can race with a
-  loan being made.
+  objects have one lock rank, so no path can rely on holding both.
+  `CONTEXT_SET`, unbinding and deletion take every table and an IPC path holds
+  its caller's, so none of them runs while a loan is being made. What can race
+  with one holds no table: a deadline, a charge, a budget running out.
 - `runs_elsewhere` (`core/src/scheduler/priority.rs`) must look at the thread
   that runs on the account, not at the thread the context is bound to.
 - A charge that arrives late must not land on a new thread in the same slot.

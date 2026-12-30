@@ -69,6 +69,14 @@ struct Task {
     ran: u64,
     /// When the job it is on was released: it started, or woke.
     released: u64,
+    /// A server of one client: the client's task, whose job it does.
+    of: Option<usize>,
+    /// The donating endpoint it calls for its job, if it has a server.
+    calls: Option<u64>,
+    /// The endpoint and reply object it serves, if it is a server.
+    serves: u64,
+    /// Whether it has made this job's call.
+    called: bool,
 }
 
 struct Sim {
@@ -119,6 +127,10 @@ impl Sim {
                 left: program.work,
                 ran: 0,
                 released: 0,
+                of: None,
+                calls: None,
+                serves: 0,
+                called: false,
             });
         }
         rig.world.take_enqueued();
@@ -130,6 +142,104 @@ impl Sim {
             current: None,
             held: 0,
             late: Vec::new(),
+        }
+    }
+
+    /// Gives task `client` a chain of `depth` servers of its own, on homes
+    /// that have next to nothing: what they do for it is done on its context.
+    /// A job's ticks are the same, split between them: one for the client to
+    /// call, one for each server on the way to call the next and one to
+    /// answer, what is left for the last, and one for the client to sleep.
+    /// False if there is no room for their homes.
+    fn serve(&mut self, client: usize, depth: usize) -> bool {
+        let p = self.p;
+        let mut chain = Vec::new();
+        for _ in 0..depth {
+            let context = self.rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+            if set(&mut self.rig, p, context, 0, MS / 8, 500 * MS) != OK {
+                self.rig.ok(p, call::DELETE, [context, 0, 0, 0]);
+                return false;
+            }
+            let cap = self.rig.ok(p, call::THREAD_CREATE, [B, NO_SLOT, 0, 0])[1];
+            let object = self.rig.object_in(p, cap).expect("a capability");
+            let t = match self.rig.scheduler.global().objects.get(object) {
+                Some(&Object::Thread { slot, .. }) => slot,
+                _ => panic!("not a thread"),
+            };
+            self.rig.ok(p, call::CONTEXT_BIND, [context, cap, 0, 0]);
+            let endpoint = self.rig.ok(p, call::CREATE, [B, kind::ENDPOINT, 0, abi::endpoint::DONATING])[1];
+            let reply = self.rig.ok(p, call::CREATE, [B, kind::REPLY, 0, 0])[1];
+            self.rig.ok(p, call::THREAD_START, [cap, ENTRY, STACK, 0]);
+            let id = self.rig.scheduler.id(t);
+            assert!(self.rig.world.take_run(id).is_some(), "queued");
+            self.rig.world.set_core(1);
+            assert!(self.rig.scheduler.admit(id, 1).is_some());
+            self.rig.core = 1;
+            let args = [endpoint | reply << 16, 0, abi::NONE, NEVER, 0, 0, 0, 0];
+            assert_eq!(self.rig.call8(t, call::RECEIVE, args), Outcome::Blocked);
+            self.rig.core = 0;
+            self.rig.world.set_core(0);
+            chain.push((self.tasks.len(), endpoint));
+            self.tasks.push(Task {
+                program: self.tasks[client].program,
+                t,
+                id,
+                cap,
+                context,
+                wake: 0,
+                started: true,
+                asleep: None,
+                left: 0,
+                ran: 0,
+                released: 0,
+                of: Some(client),
+                calls: None,
+                serves: endpoint | reply << 16,
+                called: false,
+            });
+        }
+        let mut caller = client;
+        for (server, endpoint) in chain {
+            self.tasks[caller].calls = Some(endpoint);
+            caller = server;
+        }
+        let ticks = 2 * depth as u64 + 1;
+        let task = &mut self.tasks[client];
+        task.program.work = task.program.work.max(ticks * TICK);
+        task.left = task.program.work;
+        self.rig.world.take_enqueued();
+        true
+    }
+
+    /// The thread held makes a call that leaves it waiting.
+    fn blocks(&mut self, number: u64, args: [u64; 8]) {
+        let n = self.current.take().expect("a thread held");
+        let id = self.tasks[n].id;
+        self.rig.world.set_core(1);
+        let after = self.rig.scheduler.finish(id, FakeContext::default(), Event::Syscall { number, args }, 1);
+        match after { After::Stop => {} After::Continue(c) => panic!("task {n}, call {number}: {:?}", c.result), After::Switch(_) => panic!("switch"), After::Work(..) => panic!("work") }
+        assert!(self.rig.scheduler.park(id).is_none());
+        self.rig.world.set_core(0);
+        self.queues.done();
+    }
+
+    /// What the program of task `n`, held and able to make a call, does next,
+    /// if it has or is a server.
+    fn talks(&mut self, n: usize) {
+        let task = &self.tasks[n];
+        let (of, calls, called, serves) = (task.of, task.calls, task.called, task.serves);
+        if let (Some(endpoint), false) = (calls, called) {
+            self.tasks[n].called = true;
+            self.blocks(call::CALL, [endpoint, 0, abi::NONE, NEVER, 0, 0, 0, 0]);
+        } else if let Some(client) = of {
+            // The last works until what is left is a tick for each answer
+            // on the way back and one for the client; those on the way
+            // answer at once.
+            let back = self.tasks.iter().filter(|t| t.of == Some(client)).count() as u64;
+            if calls.is_some() || self.tasks[client].left <= back * TICK {
+                self.tasks[n].called = false;
+                self.blocks(call::REPLY_RECEIVE, [serves, 0, abi::NONE, NEVER, 0, 0, 0, 0]);
+            }
         }
     }
 
@@ -210,6 +320,7 @@ impl Sim {
         }
         task.asleep = Some(until);
         task.left = task.program.work;
+        task.called = false;
         let (id, wake) = (task.id, task.wake);
         let after = self.rig.scheduler.finish(
             id,
@@ -272,9 +383,12 @@ impl Sim {
         let task = &mut self.tasks[n];
         task.ran += TICK;
         let id = task.id;
+        // A server's ticks are its client's job's.
+        let job = task.of.unwrap_or(n);
+        let task = &mut self.tasks[job];
         let sleeps = task.program.work != 0 && {
             task.left = task.left.saturating_sub(TICK);
-            task.left == 0
+            task.left == 0 && job == n
         };
         let asleep_until = now + task.program.sleep;
         self.rig.world.set_core(1);
@@ -288,6 +402,8 @@ impl Sim {
             self.sleep(asleep_until);
         } else if event <= now {
             self.give_up();
+        } else {
+            self.talks(n);
         }
     }
 
@@ -709,7 +825,7 @@ fn lowering_a_rate_promises_the_room_to_nobody_before_it_is_free() {
     let wake = sim.rig.ok(p, call::CREATE, [B, kind::NOTIFICATION, 0, 0])[1];
     let id = sim.rig.scheduler.id(t);
     let program = spinner(0, 12 * MS, 16 * MS, 0);
-    sim.tasks.push(Task { program, t, id, cap, context: b, wake, started: false, asleep: None, left: 0, ran: 0, released: 0 });
+    sim.tasks.push(Task { program, t, id, cap, context: b, wake, started: false, asleep: None, left: 0, ran: 0, released: 0, of: None, calls: None, serves: 0, called: false });
     // B's first period, which begins as it is bound: it gets its budget.
     for _ in 0..16 * MS / TICK {
         sim.step(0);
@@ -736,4 +852,74 @@ fn a_shorter_period_is_served_from_the_zero_lag_time() {
     }
     let got = sim.tasks[0].ran - ran;
     assert!(got >= 12 * MS && got <= 20 * MS, "ran {got} in the 40 ms after it was due");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 1 } else { 256 }))]
+
+    /// `docs/realtime.md` 9: a thread whose job is done for it by servers of
+    /// its own, on its context, meets the deadlines it would have met doing
+    /// it itself, whatever else is admitted; and they and it get no more than
+    /// its budgets between them.
+    #[test]
+    fn every_job_done_by_a_server_on_the_loan_meets_its_deadline(
+        wanted in prop::collection::vec((sporadic(), 0..3usize), 1..7),
+        seed in any::<u64>(),
+        holds in any::<bool>(),
+    ) {
+        let programs: Vec<Program> = wanted.iter().map(|w| w.0).collect();
+        let mut sim = Sim::new(&programs);
+        let mut served = 0;
+        // Which of `wanted` admission let in, in order.
+        let mut from = 0;
+        for client in 0..sim.tasks.len() {
+            if sim.tasks[client].of.is_some() {
+                break;
+            }
+            let program = sim.tasks[client].program;
+            let found = from + wanted[from..].iter().position(|w| {
+                (w.0.budget, w.0.period, w.0.level, w.0.start) == (program.budget, program.period, program.level, program.start)
+            }).expect("admitted");
+            from = found + 1;
+            // A call or an answer that a hold delays costs the ticks of
+            // the hold, two at most: a job is given to servers only if its
+            // budget has that to spare for each, else the job may rightly
+            // be late.
+            let depth = wanted[found].1 as u64;
+            let ticks = program.work.max((2 * depth + 1) * TICK) + 4 * depth * TICK;
+            if program.work != 0 && depth != 0 && ticks <= program.budget {
+                sim.serve(client, wanted[found].1);
+                served += 1;
+            }
+        }
+        let mut random = Random(seed | 1);
+        let ticks: u64 = if cfg!(miri) { 100 } else { 2000 };
+        let first = sim.rig.world.now();
+        for _ in 0..ticks {
+            let begin = if holds && random.below(4) == 0 { 1 + random.below(2) } else { 0 };
+            sim.step(begin);
+            sim.rig.scheduler.check_loans();
+        }
+        let now = sim.rig.world.now();
+        if std::env::var_os("SERVED").is_some() {
+            eprintln!("SERVED {served}");
+        }
+        prop_assert_eq!(&sim.late, &vec![], "{:?}", wanted);
+        // Nor is a job still unanswered past its deadline.
+        for task in sim.tasks.iter().filter(|task| task.of.is_none()) {
+            let Program { work, budget, period, sleep, .. } = task.program;
+            if task.started && task.asleep.is_none() && work != 0 && work <= budget && sleep >= period {
+                prop_assert!(now - task.released <= period + 5 * TICK, "{:?} never ended its job", wanted);
+            }
+        }
+        for (n, task) in sim.tasks.iter().enumerate().filter(|(_, task)| task.of.is_none()) {
+            let Program { budget, period, start, .. } = task.program;
+            let whole = (now - first).saturating_sub(start) / period;
+            let ran: u64 = sim.tasks.iter().enumerate()
+                .filter(|(m, other)| *m == n || other.of == Some(n))
+                .map(|(_, other)| other.ran)
+                .sum();
+            prop_assert!(ran <= budget * (whole + 3), "{:?} ran {}", task.program, ran);
+        }
+    }
 }

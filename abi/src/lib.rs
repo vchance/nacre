@@ -374,6 +374,9 @@ pub mod call {
     /// threads may have, `super::sched::BEST_EFFORT` to `super::sched::LEVELS`
     /// (16 since version 5.0). A new domain's is
     /// `BEST_EFFORT`. Needs `rights::CONTROL` on the domain capability.
+    /// Version 5.1, **proposed**: this is the highest level a domain can give
+    /// its own threads; a thread serving a donating endpoint runs at its
+    /// caller's level while it serves.
     /// `NOT_PERMITTED` above the caller's own domain's; `INVALID` above
     /// `LEVELS`; `GONE` if the domain is ending or has ended. Threads above a
     /// lowered ceiling are lowered to it at once.
@@ -679,6 +682,34 @@ pub mod call {
     /// changes nothing. A program that expects only its device must take such
     /// a signal as it does an interrupt with no cause.
     pub const CONSOLE_WRITE: u64 = 66;
+    /// (reply): what became of the call the reply object answers, as bits of
+    /// `super::reply` (version 5.1, `feature::DONATION`; **proposed**,
+    /// `docs/realtime.md` 9). `NO_CAPABILITY` for anything but a reply
+    /// object. Any thread of the domain that holds the capability may ask;
+    /// `LENT` and `WITHDRAWN` are about the calling thread.
+    pub const REPLY_INFO: u64 = 67;
+}
+
+/// Flags of an endpoint, the fourth word of `call::CREATE` of
+/// `kind::ENDPOINT` (version 5.1; **proposed**). Any other bit, and any bit
+/// for another kind, is `INVALID`.
+pub mod endpoint {
+    /// A call through it lends the caller's scheduling context to the thread
+    /// that receives it (`docs/realtime.md` 9). `RECEIVE` and `REPLY_RECEIVE`
+    /// on it by a thread with no context of its own are `INVALID`, before
+    /// anything is done. A server that ends answers `GONE` to every call it
+    /// took through one and had not answered when it last received.
+    pub const DONATING: u64 = 1;
+}
+
+/// What `call::REPLY_INFO` says (version 5.1; **proposed**).
+pub mod reply {
+    /// A caller waits for the answer.
+    pub const BOUND: u64 = 1;
+    /// The calling thread runs on that caller's context now.
+    pub const LENT: u64 = 2;
+    /// It did, and the kernel took the context back.
+    pub const WITHDRAWN: u64 = 4;
 }
 
 /// Not part of the ABI: the one call that only a kernel built to measure (its
@@ -985,7 +1016,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 5;
-pub const VERSION_MINOR: u64 = 0;
+pub const VERSION_MINOR: u64 = 1;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -1063,6 +1094,9 @@ pub mod feature {
     /// Reservations by deadline and a driver band of 16 levels
     /// (`CONTEXT_SET`, `docs/realtime.md` 7c).
     pub const DEADLINE: u64 = 65536;
+    /// Donation: `endpoint::DONATING`, `info::LENT` and `call::REPLY_INFO`
+    /// (version 5.1; **proposed**).
+    pub const DONATION: u64 = 131072;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -1080,7 +1114,8 @@ pub mod feature {
         | RANGE
         | MESSAGE
         | REGIONS
-        | DEADLINE;
+        | DEADLINE
+        | DONATION;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
@@ -1171,6 +1206,10 @@ pub mod info {
     /// Only the kernel can set it: `CALL`, `SEND`, `REPLY` and
     /// `REPLY_RECEIVE` answer `status::INVALID` to a message that has it.
     pub const FAULT: u64 = 1 << 35;
+    /// Received with `CALLED`: the call came with the caller's scheduling
+    /// context, on which the receiver now runs (version 5.1; **proposed**).
+    /// Only the kernel sets it: a message sent with it has the bit dropped.
+    pub const LENT: u64 = 1 << 36;
 }
 
 /// Fault messages (`docs/faults.md`). A thread that faults and has a handler
