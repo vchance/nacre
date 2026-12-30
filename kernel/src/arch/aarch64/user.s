@@ -21,6 +21,11 @@ enter_user:
     ldp     x9, x10, [x0, #248]
     msr     elr_el1, x9
     msr     spsr_el1, x10
+    // A program writes TPIDR_EL0 without the kernel, so whatever runs next
+    // on this core would read it. Every way to a program is through here, so
+    // none finds another's value, or a new thread anything but zero. It is
+    // not saved: no program is promised it across an entry to the kernel.
+    msr     tpidr_el0, xzr
     ldp     x2, x3, [x0, #16]
     ldp     x4, x5, [x0, #32]
     ldp     x6, x7, [x0, #48]

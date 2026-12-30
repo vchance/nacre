@@ -50,6 +50,9 @@ static WRONG: AtomicU64 = AtomicU64::new(0);
 static SIGNALS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// Counts of the two spinners; nonzero once started.
 static SPIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Times `TPIDR_EL0` held what it must not (`user::userreg`).
+#[cfg(target_arch = "aarch64")]
+static REGISTER: AtomicU64 = AtomicU64::new(0);
 
 user::program!(main);
 
@@ -64,12 +67,23 @@ fn stack(n: usize) -> Result<usize, Error> {
 /// A worker: calls the server and adds to the counter, then tells the main
 /// thread and ends.
 extern "C" fn worker(n: usize) -> ! {
+    // Before anything that enters the kernel: a new thread starts with zero.
+    #[cfg(target_arch = "aarch64")]
+    if !user::userreg::fresh() {
+        REGISTER.fetch_add(1, Relaxed);
+    }
     for k in 0..CALLS {
         for _ in 0..PER_CALL {
             COUNTER.fetch_add(1, Relaxed);
         }
         let (a, b, c, d) = (k, !k, k * 3, k ^ n as u64);
+        #[cfg(target_arch = "aarch64")]
+        user::userreg::write(user::userreg::THREADS);
         let answered = call(SERVICE, &Message::new(ECHO, [a, b, c, d]), 0, NEVER);
+        #[cfg(target_arch = "aarch64")]
+        if !user::userreg::clean(user::userreg::THREADS) {
+            REGISTER.fetch_add(1, Relaxed);
+        }
         let expected = [a, BADGE, b ^ MAGIC, c.wrapping_add(d)];
         match answered {
             Ok(m) if m.label == ECHO_REPLY && m.words == expected => {}
@@ -109,6 +123,11 @@ fn start(n: usize, entry: extern "C" fn(usize) -> !) -> Result<u64, Error> {
 }
 
 fn main(_: usize) {
+    // The first thread of the domain, before its first system call.
+    #[cfg(target_arch = "aarch64")]
+    if !user::userreg::fresh() {
+        REGISTER.fetch_add(1, Relaxed);
+    }
     let Ok(done) = create_notification(BUDGET) else {
         println!("threads: WRONG, could not make a notification");
         return;
@@ -159,6 +178,8 @@ fn main(_: usize) {
         let _ = user::delete(signal.load(Relaxed));
     }
     let _ = user::delete(done);
+    #[cfg(target_arch = "aarch64")]
+    user::userreg::report("threads", REGISTER.load(SeqCst) == 0);
     let expected = THREADS as u64 * CALLS * PER_CALL;
     if counter == expected && wrong == 0 && gone && unstartable {
         println!("threads: {THREADS} threads, counter {counter}, all answered");

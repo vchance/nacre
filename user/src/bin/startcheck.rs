@@ -12,7 +12,7 @@ use core::fmt::Write;
 use console::shell::print_bytes;
 use user::link::shell::LENT_CONSOLE;
 use user::start::{self, Start};
-use user::terminal::Client;
+use user::terminal::{Client, Input};
 use user::{Error, delete, derive, rights};
 
 /// Only its address is looked at: where this program's windows are.
@@ -77,16 +77,68 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             unsafe { core::ptr::write_volatile(core::ptr::without_provenance_mut::<u8>(0), 0) };
             Ok(1)
         }
+        // Takes of the machine's tables what a budget lets it, says how much,
+        // and holds it until it is given a line or ended.
+        b"greedy" => greedy(console),
         // Reads a line, so that it runs until it is given one or ended.
         b"wait" => {
+            let asleep = never()?;
             writeln!(console, "startcheck: waiting")?;
-            let _ = console.read();
+            hold(console, asleep);
             Ok(0)
         }
         _ => {
             writeln!(console, "startcheck: no such check")?;
             Ok(2)
         }
+    }
+}
+
+/// Domains, then threads, then endpoints, each until the kernel refuses: a
+/// program's budget pays for them, and nothing else limits how many it makes.
+fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
+    let budget = abi::BUDGET_SLOT as u64;
+    // Before the rest is taken.
+    let asleep = never()?;
+    let mut domains = 0;
+    let why = loop {
+        match user::domain_create(budget, "greedy") {
+            Ok(_) => domains += 1,
+            Err(why) => break why,
+        }
+    };
+    writeln!(console, "startcheck: took {domains} domains, then {why:?}")?;
+    let mut threads = 0;
+    let why = loop {
+        match user::thread_create(budget) {
+            Ok(_) => threads += 1,
+            Err(why) => break why,
+        }
+    };
+    writeln!(console, "startcheck: took {threads} threads, then {why:?}")?;
+    let mut endpoints = 0;
+    let why = loop {
+        match user::create_endpoint(budget) {
+            Ok(_) => endpoints += 1,
+            Err(why) => break why,
+        }
+    };
+    writeln!(console, "startcheck: took {endpoints} endpoints, then {why:?}")?;
+    writeln!(console, "startcheck: holding")?;
+    hold(console, asleep);
+    Ok(0)
+}
+
+/// A notification nothing signals.
+fn never() -> Result<u64, core::fmt::Error> {
+    user::create_notification(abi::BUDGET_SLOT as u64).map_err(|_| core::fmt::Error)
+}
+
+/// Returns once a line is typed to this program. A console that is taken back
+/// answers the read with no line, and the program then stays until it is ended.
+fn hold(console: &mut Client, asleep: u64) {
+    if !matches!(console.read(), Ok(Input::Data(_))) {
+        while user::wait(asleep).is_ok() {}
     }
 }
 

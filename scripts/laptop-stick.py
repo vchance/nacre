@@ -798,6 +798,24 @@ def check_rt_report(kernel, matrix, data=None):
         sys.exit(f"{kernel}: it is not the kernel that saves the real-time report")
 
 
+# The test program that goes on the writing stick, under a name a stick's
+# `copy` takes (8.3).
+PROGRAM_NAME = "STARTCHK"
+
+
+def put_program(source, build, environment, matrix, folder):
+    """`startcheck` of the revision in `source`, built as the programs of a
+    disk are, written into `folder`: its path."""
+    environment = dict(environment, CARGO_ENCODED_RUSTFLAGS=matrix.POSIX_PIE)
+    environment.pop("RUSTFLAGS", None)
+    target_dir = build + "-programs"
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "user", "--bin", "startcheck", "--target",
+                    "x86_64-unknown-none", "--target-dir", target_dir], cwd=source, check=True, env=environment)
+    program = os.path.join(folder, PROGRAM_NAME)
+    shutil.copyfile(os.path.join(target_dir, "x86_64-unknown-none", "release", "startcheck"), program)
+    return program
+
+
 def main():
     arguments = sys.argv[1:]
     if arguments[:1] == ["--compare"]:
@@ -945,6 +963,11 @@ def main():
     with open(os.path.join(boot, "BOOTX64.EFI"), "wb") as f:
         f.write(data)
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
+    if full_write and os.path.exists(os.path.join(source, "user", "src", "bin", "startcheck.rs")):
+        program = put_program(source, build, environment, matrix, os.path.join(OUT, folder))
+        print(f"copy  {program}  beside EFI: a program to start from a file (docs/design-posix.md 9.1). The image "
+              f"does not hold it.\n      At the shell: `stick` lists it; `copy {PROGRAM_NAME} check`; "
+              f"`run /check one two` says what it was given.")
     if nvme_off:
         print("made: `full` with nvme=off compiled in: it claims no NVMe drive, with or without Secure Boot")
     elif full:
