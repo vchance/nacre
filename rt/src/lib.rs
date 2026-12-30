@@ -14,6 +14,7 @@ pub mod aslr;
 pub mod entropy;
 pub mod guarded;
 pub mod heap;
+mod blocks;
 pub mod link;
 pub mod mapping;
 pub mod net;

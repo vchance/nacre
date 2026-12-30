@@ -415,7 +415,7 @@ are limits on transactions, not on the service's heap as a whole, and an
 allocation that fails ends the service.
 
 The heap can take twice what is counted, and more. Its blocks under 2 KiB are
-powers of two, and a freed one serves only its own size (`heap/`): a session
+powers of two, and a freed one serves only its own size (`rt/src/blocks.rs`): a session
 that fills transactions with short names, ends them and fills others with
 longer ones leaves every size's blocks behind. Seven sessions that may only
 list, with names of 5, 20, 50, 110 and 240 bytes by turns, take **17.2 MiB**

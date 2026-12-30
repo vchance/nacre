@@ -477,7 +477,6 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "loader",
- "nacre-heap",
  "nacre-net",
  "nacre-ring",
  "nacre-sha256",

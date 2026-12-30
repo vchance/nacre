@@ -125,7 +125,7 @@ pub(crate) enum Over {
 }
 
 /// What the heap takes for `bytes` in one allocation: a small block of a
-/// power of two, or whole pages (`heap/`).
+/// power of two, or whole pages (`rt/src/blocks.rs`).
 fn allocated(bytes: usize) -> u64 {
     match bytes {
         0 => 0,

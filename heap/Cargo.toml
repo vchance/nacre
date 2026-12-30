@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Which bytes of a program's heap each allocation gets (`rt/src/heap.rs` maps them). Apart from it so that it is tested on the host."
+description = "Which bytes of a program's heap each allocation gets (`rt/src/blocks.rs`), built for the host to be tested."
 
 [lib]
 bench = false
