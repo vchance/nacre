@@ -80,12 +80,11 @@ const STATUSES: Spot = user::spot!(0x2200_0000, RUNNING * 4096);
 // A handed file is read here too, after its length: a page more.
 const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize + 4096);
 /// Where the libraries of a program are while it is loaded, one after another.
-const LIBRARIES: [Spot; console::shell::LIBS] = [
-    user::spot!(0x4800_0000, PART),
-    user::spot!(0x4900_0000, PART),
-    user::spot!(0x4a00_0000, PART),
-    user::spot!(0x4b00_0000, PART),
-];
+const LIBRARY_1: Spot = user::spot!(0x4800_0000, PART);
+const LIBRARY_2: Spot = user::spot!(0x4900_0000, PART);
+const LIBRARY_3: Spot = user::spot!(0x4a00_0000, PART);
+const LIBRARY_4: Spot = user::spot!(0x4b00_0000, PART);
+const LIBRARIES: [Spot; console::shell::LIBS] = [LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4];
 const PART: usize = storage::PROGRAM_MOST as usize + 4096;
 /// The names a fault's badge stands for: the images', and after them one for
 /// each job that is a file.
@@ -1523,7 +1522,7 @@ fn main(argument: usize) {
 
 const _: () = assert!(user::mapping::apart(&[
     &[STACK, STATUSES, IMAGE],
-    &LIBRARIES,
+    &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     user::boot::SPOTS,
     user::files::SPOTS,
