@@ -1528,7 +1528,8 @@ impl<D: BlockDevice> Fs<D> {
                 if created {
                     record.created = next;
                 }
-                if owns {
+                // A file with the mark has one version, which owns its bytes.
+                if owns || (self.version == VERSION_2 && record.no_history()) {
                     record.content = next;
                 }
                 *value = record.encode();
