@@ -35,8 +35,14 @@ fn main(number: usize) {
         let request = Message::new(ECHO, [a, b, c, d]);
         let start = clock();
         user::userreg::write(mark);
+        // Now and then across the call: an x87 exception left pending, which
+        // the switch keeps (x86-64).
+        let pending = n % 100 == 0 && user::userreg::pend();
         let result = call(service, &request, 0, NEVER);
         // The call blocked, or went straight to the server and back.
+        if pending && !user::userreg::pend_kept() {
+            println!("client: WRONG, a pending x87 exception was lost");
+        }
         clean &= user::userreg::clean(mark);
         elapsed += clock() - start;
         let answered = match result {
