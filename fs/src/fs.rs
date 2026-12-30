@@ -292,6 +292,8 @@ pub struct Fs<D: BlockDevice> {
     /// Content committed and not yet written: (object, offset) to bytes.
     pub(crate) dirty: BTreeMap<(u64, u64), Vec<u8>>,
     dirty_bytes: u64,
+    /// [`DIRTY_LIMIT`], but for tests.
+    dirty_limit: u64,
     /// Blocks the dirty chunks will take, the most one of them takes, and
     /// how many of them are longer than a node.
     dirty_blocks: u64,
@@ -437,6 +439,7 @@ impl<D: BlockDevice> Fs<D> {
             head_id: [0; 32],
             dirty: BTreeMap::new(),
             dirty_bytes: 0,
+            dirty_limit: DIRTY_LIMIT,
             dirty_blocks: 0,
             dirty_biggest: 0,
             dirty_long: 0,
@@ -605,6 +608,7 @@ impl<D: BlockDevice> Fs<D> {
                         head_id,
                         dirty: BTreeMap::new(),
                         dirty_bytes: 0,
+                        dirty_limit: DIRTY_LIMIT,
                         dirty_blocks: 0,
                         dirty_biggest: 0,
                         dirty_long: 0,
@@ -1540,7 +1544,14 @@ impl<D: BlockDevice> Fs<D> {
             fs.tick += 1;
             fs.log.add(fs.tick, owner, keys);
             fs.vol_dirty = true;
-            if fs.dirty_held() > DIRTY_LIMIT {
+            if fs.dirty_held() > fs.dirty_limit {
+                // As a checkpoint does before an instance's first writes:
+                // the last one may have written these blocks and never
+                // flushed them.
+                if fs.doubt.is_some() && fs.st.written.flushes == 0 {
+                    fs.st.sync()?;
+                    fs.st.written.flushes += 1;
+                }
                 fs.write_chunks()?;
                 fs.dispose()?;
             }
@@ -1603,6 +1614,13 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         Ok(())
+    }
+
+    /// Sets what [`DIRTY_LIMIT`] says, for tests: no scenario of theirs
+    /// reaches it.
+    #[doc(hidden)]
+    pub fn set_dirty_limit(&mut self, bytes: u64) {
+        self.dirty_limit = bytes;
     }
 
     /// An upper bound on the memory of the content committed and not yet

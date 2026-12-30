@@ -5,6 +5,7 @@ mod common;
 
 use common::{fresh, pattern, sound, with};
 use nacre_fs::format::INLINE_MAX;
+use nacre_fs::device::FaultDevice;
 use nacre_fs::*;
 
 const PIECE: usize = 512 << 10;
@@ -51,6 +52,29 @@ fn many_small_files_are_counted_as_what_they_hold() {
         assert!(fs.dirty_held() <= DIRTY_LIMIT, "{} after {n}", fs.dirty_held());
     }
     assert!(fs.device().counts.bytes_written > before, "nothing was written");
+    fs.checkpoint().unwrap();
+    sound(&mut fs).unwrap();
+}
+
+/// An instance's first writes come after a flush, also where they are content
+/// written ahead: the instance before wrote the same blocks and may not have
+/// flushed them.
+#[test]
+fn content_written_ahead_by_a_new_instance_overwrites_nothing_unflushed() {
+    let device = FaultDevice::new(8 << 10);
+    let mut fs = Fs::format(device, common::options()).unwrap();
+    let root = fs.root();
+    let file = with(&mut fs, Durability::Durable, |fs, t| fs.create_file(t, &root, "copy")).unwrap();
+    let copy = |fs: &mut Fs<FaultDevice>| {
+        for n in 0..20 {
+            let at = (n * PIECE) as u64;
+            with(fs, Durability::Atomic, |fs, t| fs.write(t, &file, at, &pattern(n as u64, PIECE))).unwrap();
+        }
+    };
+    copy(&mut fs);
+    let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
+    copy(&mut fs);
+    assert_eq!(fs.device().overlaps, 0, "blocks written twice between flushes");
     fs.checkpoint().unwrap();
     sound(&mut fs).unwrap();
 }
