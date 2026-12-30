@@ -884,6 +884,39 @@ impl<D: BlockDevice> Fs<D> {
         }
     }
 
+    /// The first `most` of [`Self::items`] in a range of directory entries.
+    /// Unless the transaction changed something in the range, no more of the
+    /// tree is read than holds them, so that a listing of a long folder costs
+    /// each request its own names and not all that follow.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn entries_first(&mut self, src: &mut Src<'_>, low: &[u8], high: &[u8], most: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+        if let Src::Txn(txn) = src {
+            let range = (core::ops::Bound::Included(low), core::ops::Bound::Excluded(high));
+            if txn.over.range::<[u8], _>(range).next().is_some() {
+                let mut all = self.items(src, low, high)?;
+                all.truncate(most);
+                return Ok(all);
+            }
+            txn.ranges.push((low.to_vec(), high.to_vec()));
+        }
+        let mut out = Vec::new();
+        if most == 0 {
+            return Ok(out);
+        }
+        let mut take = |k: &[u8], v: &[u8]| {
+            out.push((k.to_vec(), v.to_vec()));
+            out.len() < most
+        };
+        match src {
+            Src::At(root) => {
+                let kind = if self.version == VERSION_2 { TREE_SNAPSHOT } else { TREE_VOLUME };
+                Tree::open(*root, kind).scan(&mut self.st, low, Some(high), &mut take)?
+            }
+            _ => self.tree.scan(&mut self.st, low, Some(high), &mut take)?,
+        }
+        Ok(out)
+    }
+
     /// The items with keys in `[low, high)`, chunks excluded by the callers'
     /// choice of range.
     #[allow(clippy::type_complexity)]

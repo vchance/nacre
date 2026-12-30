@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use console::shell::{Destination, ERROR, Failure, FileCommand, PLAIN, SHELLS, SHELLS_NAME, in_shells, INCOMING as PREFIX, LINE, RESERVED_NAME, Unmade, print_bytes, split_path as split, unmade};
-use user::files::proto::{ROOT_HANDLE, kind, status};
+use user::files::proto::{self, ROOT_HANDLE, kind, status};
 use user::files::{Error, Session};
 use user::mapping::Spot;
 use user::wait_until;
@@ -238,30 +238,28 @@ fn list(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: 
     let mut last = [0u8; 255];
     let mut last_len = 0;
     let mut any = false;
+    // Not on the stack, which is small.
+    let mut entries = vec![0; COPY_PIECE];
     loop {
-        let mut names = [0u8; PIECE];
-        let (bytes, more) = session.list_after(dir, 0, &last[..last_len], &mut names).map_err(said)?;
-        let mut rest = &names[..bytes];
+        let (bytes, more) = session.list_stat(dir, 0, &last[..last_len], &mut entries).map_err(said)?;
+        let mut rest = &entries[..bytes];
         let mut seen = false;
-        // The last entry may be cut off: it comes again, after the one before.
-        while let [entry, len, tail @ ..] = rest
-            && let Some((name, next)) = tail.split_at_checked(usize::from(*len))
-        {
+        while let Some((entry, next)) = proto::listed(rest) {
             if stop() {
                 return Err(Failure::Said("interrupted"));
             }
             write!(out, "  ")?;
-            print_bytes(out, name, false)?;
-            if u64::from(*entry) == kind::DIR {
+            print_bytes(out, entry.name, false)?;
+            if u64::from(entry.kind) == kind::DIR {
                 writeln!(out, "/")?;
             } else {
-                match core::str::from_utf8(name).map_err(|_| Error::Status(status::BAD_NAME)).and_then(|name| size(session, dir, name)) {
-                    Ok(size) => writeln!(out, "  {size} bytes")?,
-                    // Another program removed it since.
-                    Err(Error::Status(status::NOT_FOUND | status::REMOVED)) => writeln!(out, "  removed")?,
-                    Err(error) => return Err(said(error)),
+                match entry.state {
+                    status::OK => writeln!(out, "  {} bytes", entry.size)?,
+                    status::NOT_FOUND | status::REMOVED => writeln!(out, "  removed")?,
+                    refused => return Err(said(Error::Status(refused))),
                 }
             }
+            let name = entry.name;
             last[..name.len()].copy_from_slice(name);
             last_len = name.len();
             (seen, any) = (true, true);
@@ -278,13 +276,6 @@ fn list(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: 
         writeln!(out, "nothing there")?;
     }
     Ok(())
-}
-
-fn size(session: &mut Session, dir: u64, name: &str) -> Result<u64, Error> {
-    let handle = session.lookup(dir, 0, name)?;
-    let stat = session.stat(handle, 0);
-    session.release(handle)?;
-    Ok(stat?.size)
 }
 
 fn show(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {

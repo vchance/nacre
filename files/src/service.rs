@@ -1252,10 +1252,9 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let dir = session.handle(a)?;
                 let mut view = session.txn(b)?;
                 alive(fs, view.as_deref_mut(), &dir)?;
-                const BATCH: usize = 512;
-                let entries = fs.list(view, &dir, after.as_deref(), BATCH)?;
+                let entries = fs.list(view, &dir, after.as_deref(), proto::LIST_STAT_BATCH)?;
                 let (mut count, mut out) = (0u64, 0usize);
-                let mut more = entries.len() == BATCH;
+                let mut more = entries.len() == proto::LIST_STAT_BATCH;
                 for entry in &entries {
                     let name = entry.name.as_bytes();
                     if out + 2 + name.len() > BUFFER {
@@ -1266,6 +1265,50 @@ impl<D: BlockDevice + Clone> Service<D> {
                     buffer[out + 1] = name.len() as u8;
                     buffer[out + 2..out + 2 + name.len()].copy_from_slice(name);
                     out += 2 + name.len();
+                    count += 1;
+                }
+                Ok(([count, out as u64, u64::from(more), 0], out))
+            }
+            op::LIST_STAT => {
+                let after = if input == 0 { None } else { Some(String::from(text(&buffer[..input])?)) };
+                let dir = session.handle(a)?;
+                let mut view = session.txn(b)?;
+                alive(fs, view.as_deref_mut(), &dir)?;
+                let room = usize::try_from(d).unwrap_or(BUFFER).min(BUFFER);
+                if room < proto::ENTRY_ROOM {
+                    return refuse(status::INVALID);
+                }
+                let entries = fs.list(view.as_deref_mut(), &dir, after.as_deref(), proto::LIST_STAT_BATCH)?;
+                let (mut count, mut out) = (0u64, 0usize);
+                let mut more = entries.len() == proto::LIST_STAT_BATCH;
+                for entry in &entries {
+                    let name = entry.name.as_bytes();
+                    let end = out + proto::ENTRY_BYTES + name.len();
+                    if end > room {
+                        more = true;
+                        break;
+                    }
+                    // What is wrong with one entry is said of it; a drive
+                    // that does not answer fails the request and the pool.
+                    let (state, stat) = match fs.stat_entry(view.as_deref_mut(), &dir, entry) {
+                        Ok(stat) => (status::OK, Some(stat)),
+                        Err(error @ (Error::Corrupt(_) | Error::Mismatch(_) | Error::NotFound | Error::Denied)) => (status_of(error), None),
+                        Err(error) => return Err(error.into()),
+                    };
+                    let record = &mut buffer[out..end];
+                    record.fill(0);
+                    record[0] = state as u8;
+                    record[1] = kind_word(entry.kind) as u8;
+                    record[3] = name.len() as u8;
+                    if let Some(stat) = stat {
+                        record[2] = stat.flags.0;
+                        record[4..8].copy_from_slice(&stat.links.to_le_bytes());
+                        record[8..16].copy_from_slice(&stat.size.to_le_bytes());
+                        record[16..24].copy_from_slice(&stat.changed.to_le_bytes());
+                        record[24..32].copy_from_slice(&stat.created.to_le_bytes());
+                    }
+                    record[proto::ENTRY_BYTES..].copy_from_slice(name);
+                    out = end;
                     count += 1;
                 }
                 Ok(([count, out as u64, u64::from(more), 0], out))
