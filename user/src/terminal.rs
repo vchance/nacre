@@ -1,7 +1,7 @@
 //! The console protocol (docs/terminal.md) over this program's system calls:
 //! the conversion of messages both sides need, and the client.
 
-use console::protocol::{self, Reply, Request, writes};
+use console::protocol::{self, Reply, Request, writes, Then};
 
 use crate::{Error, Message, NEVER, NO_SLOT, call};
 
@@ -22,6 +22,14 @@ pub const INTERRUPTS: u64 = 1;
 /// the last picture of half the screen's lines or more took to draw and the
 /// longest of them, in microseconds, and how many there have been.
 pub const PICTURES: u64 = 2;
+/// In the first word of that request: the answer's words are instead how many
+/// writes came as messages, the bytes they gave, and how many times the
+/// console has woken for a message or a time of its own.
+pub const TEXT: u64 = 3;
+/// In the first word of that request: the answer's words are instead the
+/// times the console took text from rings, the bytes of it, and the rings it
+/// has taken on and refused.
+pub const STREAMS: u64 = 4;
 
 /// A protocol message as a message to send, carrying the capability in `cap`.
 pub fn to_message(m: &protocol::Message, cap: Option<u64>) -> Message {
@@ -132,6 +140,24 @@ impl Client {
         self.ask(Request::Reset, None).map(drop)
     }
 
+    /// Hands the console the ring in the memory in `slot`
+    /// (`console::stream`).
+    pub fn stream(&self, slot: u64) -> Result<(), Failed> {
+        match self.ask(Request::Stream, Some(slot))? {
+            Reply::Streaming => Ok(()),
+            _ => Err(Failed::Garbled),
+        }
+    }
+
+    /// Has the console take what the rings hold: how many bytes it could not.
+    /// What `then` says besides [`Then::Stay`] is the lender's.
+    pub fn drain(&self, then: Then) -> Result<u32, Failed> {
+        match self.ask(Request::Drain { then }, None)? {
+            Reply::Drained { pending } => Ok(pending),
+            _ => Err(Failed::Garbled),
+        }
+    }
+
     /// Bytes in, bytes out, input dropped and resets; for the lender.
     pub fn stats(&self) -> Result<[u64; 4], Failed> {
         self.counters(0)
@@ -149,6 +175,19 @@ impl Client {
     pub fn pictures(&self) -> Result<[u64; 3], Failed> {
         let [last, longest, count, _] = self.counters(PICTURES)?;
         Ok([last, longest, count])
+    }
+
+    /// Writes that came as messages, their bytes, and the console's
+    /// wake-ups; for the lender.
+    pub fn text(&self) -> Result<[u64; 3], Failed> {
+        let [messages, bytes, wakes, _] = self.counters(TEXT)?;
+        Ok([messages, bytes, wakes])
+    }
+
+    /// Times text was taken from rings, its bytes, and the rings taken on
+    /// and refused; for the lender.
+    pub fn streams(&self) -> Result<[u64; 4], Failed> {
+        self.counters(STREAMS)
     }
 
     fn counters(&self, which: u64) -> Result<[u64; 4], Failed> {

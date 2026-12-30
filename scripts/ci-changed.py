@@ -27,7 +27,7 @@ PARTS = {
     # The C programs: the outside C they are built from, and the build of it.
     "posix": r"^posix(-logic)?/|^scripts/posix-(third-party|float|toolchain)\.py$",
     # The locks and shared memory: each file of core/ with a part for loom.
-    "loom": r"^(ring|ringloom|klog)/|^core/Cargo\.toml$|^core/src/(cores|dma|entropy|frames|ipc|lib|loom_\w+|memory|metrics"
+    "loom": r"^(ring|ringloom|klog)/|^console/(Cargo\.toml|src/stream\.rs|tests/stream_loom\.rs)$|^core/Cargo\.toml$|^core/src/(cores|dma|entropy|frames|ipc|lib|loom_\w+|memory|metrics"
             r"|object|pager|queue|scheduler|serial|shootdown|slots|space|sync|timer|tree|wallclock|world)(\.rs|/)",
     # Start-up under UEFI and what is signed.
     "secureboot": r"^core/src/(tests/)?secureboot\.rs$|^kernel/src/arch/x86_64/(efi|firmware|options)\.rs$"
