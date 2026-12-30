@@ -323,6 +323,8 @@ struct Needs {
     long: u64,
     biggest: u64,
     short_blocks: u64,
+    /// Node places kept back for the pool tree while a checkpoint is made.
+    pool_runs: u64,
 }
 
 impl Needs {
@@ -1114,6 +1116,7 @@ impl<D: BlockDevice> Fs<D> {
             long,
             biggest,
             short_blocks: data - long_blocks + nodes * NODE_BLOCKS,
+            pool_runs: POOL_RUNS,
         }
     }
 
@@ -1177,6 +1180,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         needs.blocks = nodes * NODE_BLOCKS;
         needs.short_blocks = needs.blocks;
+        needs.pool_runs = self.pool_runs()?;
         Ok(needs)
     }
 
@@ -1189,12 +1193,29 @@ impl<D: BlockDevice> Fs<D> {
     /// most one away. The allocator goes forward from where it last took, so
     /// short runs fill a place before they start on the next, and are set
     /// back to a new place at most once for each long run between them.
+    /// What `txn` needs as the pool stands.
+    fn needs_now(&mut self, txn: &Txn, extra: u64) -> Result<Needs, Error> {
+        // A transaction with data is one that grows, so one that does not
+        // has no long run.
+        if !txn.grows {
+            return self.needs_to_take(txn);
+        }
+        let copies = self.copy_nodes(txn)?;
+        let needs = self.needs(txn, None).with_nodes(copies);
+        if self.enough(&needs, extra) {
+            return Ok(needs);
+        }
+        // The quick estimate is generous; count before giving history up.
+        let nodes = self.tree.nodes(&mut self.st)?;
+        Ok(self.needs(txn, Some(nodes)).with_nodes(copies))
+    }
+
     fn enough(&self, needs: &Needs, extra: u64) -> bool {
         let space = &self.st.space;
         let biggest = needs.biggest.max(self.dirty_biggest);
         let long = needs.long + self.dirty_long;
         // The dirty chunks' short blocks are no more than all their blocks.
-        let short_blocks = needs.short_blocks + self.dirty_blocks + POOL_RUNS * NODE_BLOCKS;
+        let short_blocks = needs.short_blocks + self.dirty_blocks + needs.pool_runs * NODE_BLOCKS;
         space.free_blocks >= needs.blocks + self.dirty_blocks + extra
             && space.slots(biggest, 2 * long + short_blocks.div_ceil(biggest) + 2)
             // What is kept back must be where nodes fit, or it is of no use
@@ -1319,10 +1340,7 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Conflict);
         }
         let extra = if txn.grows { self.reserve() } else { 0 };
-        // A transaction with data is one that grows, so one that does not
-        // has no long run.
-        let copies = if txn.grows { self.copy_nodes(&txn)? } else { 0 };
-        let mut needs = if txn.grows { self.needs(&txn, None).with_nodes(copies) } else { self.needs_to_take(&txn)? };
+        let mut needs = self.needs_now(&txn, extra)?;
         if !txn.grows {
             // It may use what is kept back, and first tries not to: history
             // is given up for it as for one that adds, so that the reserve is
@@ -1334,31 +1352,37 @@ impl<D: BlockDevice> Fs<D> {
             // free is it known that they are there.
             if self.unsaved() && !self.enough(&needs, reserve) {
                 self.checkpoint()?;
-                needs = self.needs_to_take(&txn)?;
+                needs = self.needs_now(&txn, extra)?;
             }
             if !self.enough(&needs, reserve) {
                 self.make_room(true)?;
                 if !self.enough(&needs, reserve) {
                     self.reclaim(&needs, reserve)?;
                     // The trees may be written anew by then.
-                    needs = self.needs_to_take(&txn)?;
+                    needs = self.needs_now(&txn, extra)?;
                 }
             }
-        }
-        if txn.grows && !self.enough(&needs, extra) {
-            // The quick estimate is generous; count before giving history up.
-            let nodes = self.tree.nodes(&mut self.st)?;
-            needs = self.needs(&txn, Some(nodes)).with_nodes(copies);
         }
         if !self.enough(&needs, extra) {
             // What waits is free only once this instance has a root.
             self.make_room(true)?;
+            needs = self.needs_now(&txn, extra)?;
+        }
+        // Making room writes checkpoints, and a version that was only in
+        // memory is then a past one, to be copied: what is needed is counted
+        // again after each, and room made once more if it grew past what
+        // there is.
+        if !self.enough(&needs, extra) {
+            let asked = needs.blocks;
+            self.reclaim(&needs, extra)?;
+            needs = self.needs_now(&txn, extra)?;
+            if needs.blocks > asked && !self.enough(&needs, extra) {
+                self.reclaim(&needs, extra)?;
+                needs = self.needs_now(&txn, extra)?;
+            }
         }
         if !self.enough(&needs, extra) {
-            self.reclaim(&needs, extra)?;
-            if !self.enough(&needs, extra) {
-                return Err(Error::NoSpace);
-            }
+            return Err(Error::NoSpace);
         }
         let next = self.next();
         for (&object, &created) in &txn.stamps {
@@ -1862,6 +1886,16 @@ impl<D: BlockDevice> Fs<D> {
         if self.st.space.slots(NODE_BLOCKS, nodes) { Ok(()) } else { Err(Error::NoSpace) }
     }
 
+    /// The node places a checkpoint may need for the pool's own tree. With no
+    /// chunk to write that is all it allocates: no more than the tree has,
+    /// and a little for what it grows by.
+    fn pool_runs(&mut self) -> Result<u64, Error> {
+        if !self.dirty.is_empty() {
+            return Ok(POOL_RUNS);
+        }
+        Ok(POOL_RUNS.min(self.pool.nodes(&mut self.st)? + 2))
+    }
+
     /// Makes the checkpoints after which what waits is free. False where
     /// there is too little room for one: a checkpoint that runs out fails the
     /// pool.
@@ -1870,13 +1904,7 @@ impl<D: BlockDevice> Fs<D> {
             if self.st.space.waiting_blocks == 0 {
                 break;
             }
-            // With no chunk to write, a checkpoint allocates only nodes of
-            // the pool's own tree: no more than it has, and a little for
-            // what it grows by.
-            let mut runs = POOL_RUNS;
-            if self.dirty.is_empty() {
-                runs = runs.min(self.pool.nodes(&mut self.st)? + 2);
-            }
+            let runs = self.pool_runs()?;
             if !self.st.space.slots(NODE_BLOCKS, runs) {
                 return Ok(false);
             }
@@ -1907,6 +1935,7 @@ impl<D: BlockDevice> Fs<D> {
             long: needs.long,
             biggest: needs.biggest,
             short_blocks: needs.short_blocks + spare,
+            pool_runs: needs.pool_runs,
         };
         // More commits each round: the free space may have the blocks and
         // not the runs, and only freeing more can join its pieces.
@@ -1925,10 +1954,13 @@ impl<D: BlockDevice> Fs<D> {
                 return Ok(());
             }
             let mut dropped = 0;
+            // Commits there is no room to give up now: a later one may hold
+            // less, and giving it up takes fewer nodes.
+            let mut refused: BTreeSet<u64> = BTreeSet::new();
             while dropped < batch || self.st.space.free_blocks + self.st.space.waiting_blocks < blocks {
                 let mut oldest = None;
                 for c in self.commits.clone() {
-                    if c == self.vol.head || pinned.contains(&c) || held.contains(&c) {
+                    if c == self.vol.head || pinned.contains(&c) || held.contains(&c) || refused.contains(&c) {
                         continue;
                     }
                     if self.holds_never_purge(c)? {
@@ -1948,7 +1980,9 @@ impl<D: BlockDevice> Fs<D> {
                 match self.drop_commit(oldest) {
                     Ok(_) => dropped += 1,
                     // Not until what waits is free.
-                    Err(Error::NoSpace) => break,
+                    Err(Error::NoSpace) => {
+                        refused.insert(oldest);
+                    }
                     Err(error) => return Err(error),
                 }
             }

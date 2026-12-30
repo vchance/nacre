@@ -584,8 +584,17 @@ A removal that would fit in the reserve **gives up old history first**, the
 oldest commits, 8 or more at a time, as an addition does, so that the reserve
 is whole again for the next one; it uses the reserve itself only where no
 history is left to give up. For the same end it first writes a checkpoint of
-whatever is not yet durable. A checkpoint that only frees what waits asks for
-no more node places than the pool's own tree can need.
+whatever is not yet durable. A removal with no chunk waiting to be written,
+and a checkpoint that only frees what waits, ask for no more node places than
+the pool's own tree can need.
+
+On a full pool this costs checkpoints, each with its flushes: a durable removal
+there takes several, not one (measured: about 8 in format 1 and 6 in format 2,
+on 8,192 blocks). Making fewer of them refused removals, so it is left so.
+
+In version 2 what an addition needs for the version that is past is counted
+again after room is made: the checkpoints that make it can turn a version that
+was only in memory into a past one.
 
 A removal can still be refused (`NO_SPACE`, and the pool goes on):
 
@@ -596,12 +605,13 @@ A removal can still be refused (`NO_SPACE`, and the pool goes on):
   bytes a chunk, in nodes that may be half empty), and a full pool may not
   hold that beside a file of thousands of chunks. Removing other files makes
   room;
-- rarely, one removal among many on a full pool that are not each made
-  durable, where the next one, or the next checkpoint, frees what it needs.
+- on a full pool, among removals that are not each made durable, while what
+  earlier ones freed still waits for its checkpoint.
 
 Giving a commit up writes nodes too. Where the free places cannot hold them
 the drop is refused (`NO_SPACE`, nothing changed) instead of begun: a change
-that runs out part of the way fails the pool.
+that runs out part of the way fails the pool. Making room then goes on to the
+next commit, which may hold less.
 
 All of this is a rule of the writer, not of the format.
 
