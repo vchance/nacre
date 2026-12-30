@@ -116,6 +116,7 @@ name = "console"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "font",
  "proptest",
 ]
 

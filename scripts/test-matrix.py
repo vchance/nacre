@@ -12891,6 +12891,8 @@ SCREEN_SCRIPT = [
     ("help\r", []),
     ("help\r", []),
     ("frobnicate\r", ["unknown command; try help"]),
+    # How long drawing takes (docs/terminal.md).
+    ("stats\r", ["console: screen drawn "]),
     ("run demo\r", ["demo: type a line:"]),
     ("scrolled\r", ["demo: you typed: scrolled\n"]),
 ]
@@ -14170,7 +14172,13 @@ def run(machine, attempt, timeout):
                 monitor = Monitor(path, process)
                 if machine["serial"]:
                     problem = type_script(process, log, timeout, monitor.type)
-                    console, *_ = monitor.screen()
+                    # The screen is drawn a moment after the port has the text
+                    # (docs/terminal.md).
+                    for _ in range(20):
+                        console, *_ = monitor.screen()
+                        if console.endswith("no room to start it\n>"):
+                            break
+                        time.sleep(0.1)
                     if not problem and not console.endswith("no room to start it\n>"):
                         problem = "the screen does not end as the serial port does"
                 else:
