@@ -38,6 +38,10 @@ const SIGNALS: u64 = 50;
 /// The period of every context here, and the budgets.
 const PERIOD_NS: u64 = 1_000_000_000;
 const BUDGET_NS: u64 = 30_000_000;
+/// The two threads' of the first test. A signal there costs the higher one
+/// about 0.5 ms under TCG, and 1.4 ms on a slow host of GitHub's, where 30 ms
+/// ran out after 21 signals of the 50 and the rest waited for the next period.
+const PAIR_NS: u64 = 150_000_000;
 /// The signaller's, which spins while it waits for a slow host.
 const SIGNALLER_NS: u64 = 100_000_000;
 /// The spinner's beside the higher thread: it spins for as long as the
@@ -283,9 +287,9 @@ fn test() -> Result<(), Error> {
     }
 
     // Higher first, so that it waits before the lower one signals.
-    let (high, stack, high_context) = bound(SPINNERS, 3, 0, BUDGET_NS)?;
+    let (high, stack, high_context) = bound(SPINNERS, 3, 0, PAIR_NS)?;
     start(high, waiter, stack, 0)?;
-    let (low, stack, low_context) = bound(SPINNERS + 1, 2, 0, BUDGET_NS)?;
+    let (low, stack, low_context) = bound(SPINNERS + 1, 2, 0, PAIR_NS)?;
     start(low, lower, stack, 0)?;
     let mut seen = 0;
     while seen & 1 == 0 {
