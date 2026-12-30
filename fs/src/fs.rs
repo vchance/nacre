@@ -23,9 +23,16 @@ pub(crate) const VOLUME: u64 = 1;
 /// The root directory's object id.
 pub(crate) const ROOT: u64 = 1;
 /// Keys the conflict log remembers before it forgets the oldest commits.
-/// Bytes of written content held in memory before it is written ahead of the
-/// checkpoint.
-const DIRTY_BYTES: u64 = 64 << 20;
+/// The most memory that committed, unwritten content holds once a commit has
+/// returned ([`Fs::dirty_held`]): past it the content is written, ahead of the
+/// checkpoint that makes it part of the pool. Writing costs no flush. A commit
+/// holds at most this and what its own transaction brought. The file service
+/// has 24 MiB for all it holds.
+pub const DIRTY_LIMIT: u64 = 4 << 20;
+
+/// What one chunk held can take beyond its bytes: a heap rounds it up by less
+/// than a page, and the map that names it takes some more.
+const DIRTY_EACH: u64 = 4096;
 
 /// How to make a pool.
 #[derive(Clone, Debug)]
@@ -1622,7 +1629,7 @@ impl<D: BlockDevice> Fs<D> {
             fs.tick += 1;
             fs.log.add(fs.tick, owner, keys);
             fs.vol_dirty = true;
-            if fs.dirty_bytes > DIRTY_BYTES {
+            if fs.dirty_held() > DIRTY_LIMIT {
                 fs.write_chunks()?;
                 fs.dispose()?;
             }
@@ -1685,6 +1692,12 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         Ok(())
+    }
+
+    /// An upper bound on the memory of the content committed and not yet
+    /// written.
+    pub fn dirty_held(&self) -> u64 {
+        self.dirty_bytes + self.dirty.len() as u64 * DIRTY_EACH
     }
 
     // ---- the checkpoint ----
