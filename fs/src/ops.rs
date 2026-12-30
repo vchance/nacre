@@ -1050,4 +1050,37 @@ mod damage_tests {
             }
         }
     }
+    /// A transaction that changed nothing sees no mix of two states, so what
+    /// it cannot read is damage, whatever another commits meanwhile: a new file
+    /// in the folder it listed, or the very file it reads.
+    #[test]
+    fn damage_met_by_a_transaction_that_only_reads_stays_damage() {
+        for version in [1, 2] {
+            let options = FormatOptions { version, pool: *b"a damaged pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+            let mut fs = Fs::format(MemDevice::new(2048), options).unwrap();
+            let root = fs.root();
+            let mut txn = fs.begin();
+            let f = fs.create_file(&mut txn, &root, "f").unwrap();
+            fs.write(&mut txn, &f, 0, b"small").unwrap();
+            fs.commit(txn, Durability::Atomic).unwrap();
+            let mut txn = fs.begin();
+            txn.gone(object_key(f.object, item::INLINE, &[]));
+            fs.commit(txn, Durability::Atomic).unwrap();
+            for sets in [false, true] {
+                for round in 0..3 {
+                    let mut txn = fs.begin();
+                    fs.list(Some(&mut txn), &root, None, 100).unwrap();
+                    let mut other = fs.begin();
+                    if sets {
+                        fs.set_attr(&mut other, &f, "user.a", Some(&[round])).unwrap();
+                    } else {
+                        fs.create_file(&mut other, &root, &format!("g{round}")).unwrap();
+                    }
+                    fs.commit(other, Durability::Atomic).unwrap();
+                    let out = fs.read(Some(&mut txn), &f, 0, 100);
+                    assert!(matches!(out, Err(Error::Corrupt(_))), "format {version}, sets {sets}, round {round}: {out:?}");
+                }
+            }
+        }
+    }
 }

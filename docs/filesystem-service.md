@@ -314,7 +314,9 @@ Rules, each of which the engine's tests hold it to:
   its `COMMIT` would report, not damage. A read leaves the transaction open; a
   change ends it, so a `COMMIT` after it answers `ABORTED`. Either way the
   client does the whole transaction again. `CORRUPT` in a transaction means
-  damage: it is what is said when nothing the transaction depends on changed.
+  damage: it is what is said when nothing that the transaction changed was
+  changed by another. A transaction that only reads is never told `CONFLICT`
+  in its place.
 - A transaction is aborted by the service when its session ends, when it is
   30 seconds old, when the pool is opened again after a failure, when it
   grows past its limit (`FULL`), and when an operation inside it fails in a
