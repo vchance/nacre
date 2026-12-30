@@ -402,7 +402,9 @@ requests add to it as changes do, so it is checked after every request in a
 transaction; a request that finds damage says so, and if the transaction is
 then past a limit it is aborted all the same. For the two limits on what
 sessions hold, its changed items count the same way, in pages, a value over
-1 KiB in pages of its own. A transaction that has read, listed and changed
+1 KiB in pages of its own. The pages need not be full: of keys that are only
+added they are at least a third full on average, whatever the order, and full
+where the keys rise; an item replaced by a shorter one leaves its room. A transaction that has read, listed and changed
 something holds three pages at least. A list starts after a name of 255 bytes
 at most (`BAD_NAME`).
 

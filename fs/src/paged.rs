@@ -9,7 +9,11 @@
 //! transactions' own. Here nothing a transaction keeps is in a small block.
 //!
 //! Records lie in order in leaves of one page each, a longer value in pages of
-//! its own. Nothing is removed: a transaction only adds and replaces.
+//! its own. Nothing is removed: a transaction only adds and replaces. Keys
+//! that are only added leaves the leaves at least a third full on average,
+//! whatever order they come in (less two records a leaf), and full where they
+//! come in rising order. A record replaced by a shorter one leaves its room
+//! behind: no leaves are merged.
 
 use alloc::vec::Vec;
 use core::ops::Bound;
@@ -30,6 +34,9 @@ pub(crate) struct Paged {
     /// Each with a capacity of [`LEAF`], none empty, in key order.
     leaves: Vec<Vec<u8>>,
     far: Vec<Vec<u8>>,
+    /// The places of `far` whose value has been replaced by a short one, for
+    /// the next long one.
+    free: Vec<u32>,
     /// The capacities of `far`, together.
     far_bytes: usize,
     len: usize,
@@ -120,6 +127,7 @@ impl Paged {
             if let Some(old) = old_far {
                 self.far_bytes -= self.far[old].capacity().next_multiple_of(LEAF);
                 self.far[old] = Vec::new();
+                self.free.push(old as u32);
             }
             (tag, &value)
         } else {
@@ -133,10 +141,16 @@ impl Paged {
                     self.far[old] = value;
                     old
                 }
-                None => {
-                    self.far.push(value);
-                    self.far.len() - 1
-                }
+                None => match self.free.pop() {
+                    Some(free) => {
+                        self.far[free as usize] = value;
+                        free as usize
+                    }
+                    None => {
+                        self.far.push(value);
+                        self.far.len() - 1
+                    }
+                },
             };
             apart = (slot as u32).to_le_bytes();
             (tag | FAR, &apart)
@@ -160,9 +174,18 @@ impl Paged {
             leaf.splice(at..end, new.iter().copied());
             return;
         }
+        // Past the end of a full leaf, which only a new key is: before the
+        // first of the next, if that has room. So keys put in order fill their
+        // pages, and keys that fall towards a full one share theirs.
+        if at == leaf.len()
+            && let Some(next) = self.leaves.get_mut(index + 1)
+            && next.len() + new.len() <= LEAF
+        {
+            next.splice(0..0, new.iter().copied());
+            return;
+        }
+        let leaf = &mut self.leaves[index];
         let mut right = Vec::with_capacity(LEAF);
-        // Keys put in order fill their pages: what goes past the end of one
-        // starts the next.
         if at == leaf.len() {
             right.extend_from_slice(new);
             self.leaves.insert(index + 1, right);
@@ -307,12 +330,16 @@ mod tests {
         fn like_a_tree_map(puts in proptest::collection::vec((key(), value()), 0..300), bounds in (key(), key())) {
             let mut paged = Paged::default();
             let mut model: BTreeMap<Vec<u8>, (u8, Vec<u8>)> = BTreeMap::new();
+            let mut most_long = 0;
             for (n, (key, (tag, len))) in puts.into_iter().enumerate() {
                 let value = alloc::vec![n as u8; len];
                 let new = model.insert(key.clone(), (tag, value.clone())).is_none();
                 prop_assert_eq!(paged.insert(&key, tag, value), new);
                 prop_assert_eq!(paged.get(&key).map(|(t, v)| (t, v.to_vec())), model.get(&key).cloned());
                 prop_assert_eq!(paged.len(), model.len());
+                // No more places for long values than there ever were.
+                most_long = most_long.max(model.values().filter(|(_, v)| v.len() > INLINE).count());
+                prop_assert!(paged.far.len() <= most_long, "{} places for {most_long}", paged.far.len());
             }
             prop_assert!(paged.leaves.iter().all(|l| !l.is_empty() && l.len() <= LEAF && l.capacity() == LEAF));
             prop_assert!(paged.far.iter().all(|v| v.capacity() == 0 || v.capacity() >= LEAF));
@@ -333,6 +360,64 @@ mod tests {
             let taken: Vec<_> = paged.into_records().map(|(k, t, v)| (k, (t, v))).collect();
             prop_assert_eq!(taken, expected);
         }
+    }
+
+    /// The bytes the records of `paged` take in its leaves.
+    fn lying(paged: &Paged) -> usize {
+        paged.leaves.iter().map(Vec::len).sum()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+        /// Short records that are only added, in runs that rise or fall: the
+        /// leaves are a third full on average, at the least.
+        #[test]
+        fn leaves_are_a_third_full(runs in proptest::collection::vec((any::<u16>(), 1..400u16, any::<bool>(), 0..280usize), 1..12)) {
+            let mut paged = Paged::default();
+            const RECORD: usize = HEAD + 4 + 280;
+            for (from, count, rising, len) in runs {
+                for n in 0..count {
+                    let at = if rising { from.saturating_add(n) } else { from.saturating_sub(n) };
+                    let key = u32::from(at).to_be_bytes();
+                    if !paged.contains(&key) {
+                        paged.insert(&key, 0, alloc::vec![0; len]);
+                    }
+                }
+                let leaves = paged.leaves.len();
+                prop_assert!((leaves - 1) * ((LEAF - 2 * RECORD) / 3) <= lying(&paged), "{} bytes in {leaves} leaves", lying(&paged));
+            }
+        }
+    }
+
+    #[test]
+    fn keys_that_fall_towards_a_full_leaf_share_leaves() {
+        let mut paged = Paged::default();
+        let put = |paged: &mut Paged, n: u64| {
+            let mut key = [0; 9];
+            key[1..].copy_from_slice(&n.to_be_bytes());
+            paged.insert(&key, 0, Vec::new());
+        };
+        // A full leaf, and then keys above it, the highest first.
+        for n in 0..292 {
+            put(&mut paged, n);
+        }
+        for n in (1000..3000).rev() {
+            put(&mut paged, n);
+        }
+        assert!(paged.leaves.len() <= 16, "{} leaves for {} bytes", paged.leaves.len(), lying(&paged));
+    }
+
+    #[test]
+    fn a_value_that_is_long_and_short_by_turns_takes_one_place() {
+        let mut paged = Paged::default();
+        for _ in 0..1000 {
+            paged.insert(b"a", 0, alloc::vec![1; INLINE + 1]);
+            paged.insert(b"b", 0, alloc::vec![2; INLINE + 1]);
+            paged.insert(b"a", 0, Vec::new());
+            paged.insert(b"b", 0, alloc::vec![2; 1]);
+        }
+        assert_eq!(paged.far.len(), 2);
+        assert_eq!(paged.held(), LEAF as u64);
     }
 
     #[test]

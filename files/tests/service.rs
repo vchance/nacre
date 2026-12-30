@@ -1741,7 +1741,8 @@ fn a_transaction_counts_the_pages_it_holds() {
     // A listed range: a page of ranges.
     fs.list(Some(&mut txn), &root, None, 10).unwrap();
     assert_eq!(txn.noted(), 2 * PAGE);
-    // Each key once, whatever is asked again, and pages at least half full.
+    // Each key once, whatever is asked again; asked in rising order, they
+    // fill their pages.
     for _ in 0..2 {
         for n in 0..1000 {
             assert!(fs.lookup(Some(&mut txn), &root, &format!("{n:0100}")).is_err());
