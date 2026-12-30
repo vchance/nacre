@@ -255,8 +255,8 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 | `remove <file>` | Removes a file, or an empty folder |
 | `folder <path>` | Makes a folder |
 | `rename <old> <new>` | Renames or moves a file or a folder; replaces nothing |
-| `copy NAME:<file> <file>` | Copies a file of a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
-| `copy NAME:<file> <folder>/` | The same, into a folder, keeping its name |
+| `copy <file> <file>` | Copies a file, within a volume or from a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
+| `copy <file> <folder>/` | The same, into a folder, keeping its name |
 | `volumes` | What volumes there are, and their names (`docs/design-volumes.md`) |
 
 `volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
@@ -265,9 +265,14 @@ from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition'
 A path whose first part holds a `:` begins with a volume's name: `files NACRE-4F2A:`, `show NACRE-4F2A:docs/note.txt`.
 The name is taken in either case, only whole, and never for a file: one that no volume has is an error. A file of the
 pool with such a name is reached with `/` in front, `/a:b`. A path with no name is on the pool. A stick is only read:
-`files`, `show`, and `copy` from it. `rename` is within one volume, and `copy` within the pool is not there yet. Every
-message names the volume. `stick` is gone and says what to type, and a `copy` whose source names no volume asks where
-it is (`docs/design-volumes.md` 6 and 7).
+`files`, `show`, `copy` and `run` from it. `rename` is within one volume; `copy` is within one or across, never onto
+itself, and replaces what was there, whole or not at all. Every message names the volume. `stick` is gone and says what
+to type (`docs/design-volumes.md` 6 and 7).
+
+`run NACRE-4F2A:tool` starts a program from a file of any volume that can be read, and says where it came from. The
+program gets what any other gets, and nothing of the volume. `default NACRE-4F2A` puts paths with no name on that
+volume until the next start, which the prompt shows; while it is another than the pool, what changes files needs a
+name. It is tied to this attachment: once the stick has been out, nothing falls back, until `default` is typed again.
 
 `alias photos NACRE-4F2A` gives a volume a name of the owner's, used wherever the made one is; `alias` lists them and
 `unalias photos` or `unalias all` drops them. They are kept in `.nacre/aliases` of the pool, which no other command

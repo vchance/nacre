@@ -16,14 +16,14 @@ use user::stick::{Error, Seen, Session, Status, typed};
 use user::mapping::Spot;
 use user::{clock, wait_until};
 
-use super::storage::{Incoming, ProgramFile, TOO_MUCH, handed};
+use super::storage::{Incoming, PROGRAM_MOST, ProgramFile, TOO_MUCH, handed, held};
 
 /// The most names one command prints.
 const SHOWN: usize = 500;
 /// How often a copy says how far it is.
-const PROGRESS_NS: u64 = 2_000_000_000;
-/// Bytes of the stick's file taken at a time.
-const PIECE: usize = 32 << 10;
+pub const PROGRESS_NS: u64 = 2_000_000_000;
+/// Bytes of a file that is copied, or of a stick's that is shown, at a time.
+pub const PIECE: usize = 32 << 10;
 
 /// What an error comes to for who typed the command.
 fn said(error: Error) -> Failure {
@@ -40,7 +40,7 @@ fn say_unclean(session: &Session, out: &mut impl Write) -> Result<(), Failure> {
 
 /// What went wrong with something on the volume `prefix` (`NAME:`) names,
 /// said with it (`docs/design-volumes.md` 7).
-pub fn said_of(out: &mut impl Write, prefix: &str, failure: Failure) -> Failure {
+pub fn said_on(out: &mut impl Write, prefix: &str, failure: Failure) -> Failure {
     match failure {
         Failure::Said(why) if !prefix.is_empty() => match writeln!(out, "{ERROR}{prefix} {why}{PLAIN}") {
             Ok(()) => Failure::Reported,
@@ -69,25 +69,25 @@ pub fn copy(
 ) -> Result<(), Failure> {
     say_unclean(&session, out)?;
     let stick = alloc::format!("{called}:");
-    let source = named(from.path).map_err(|failure| said_of(out, &stick, failure))?;
+    let source = named(from.path).map_err(|failure| said_on(out, &stick, failure))?;
     // Into a folder, the file keeps the name it was asked for by: not one that
     // could then not be typed, to read the file or to remove it.
     if to.into && !typeable(split_path(&source).1) {
         return Err(Failure::Said("that name cannot be typed here; give one: copy NAME:<file> <folder>/<name>"));
     }
     // Nothing is made on the disk before the stick's file is found.
-    let size = session.file(source.as_bytes()).map_err(|error| said_of(out, &stick, said(error)))?;
+    let size = session.file(source.as_bytes()).map_err(|error| said_on(out, &stick, said(error)))?;
     let pool = super::storage::prefix(files)?;
     let (folder, name) = to.place(&source);
     if wait_until(interrupt, 0, 0).is_ok() {
         return Err(Failure::Said("interrupted"));
     }
-    let mut incoming = Incoming::start_in(folder, name, files).map_err(|failure| said_of(out, &pool, failure))?;
+    let mut incoming = Incoming::start_in(folder, name, files).map_err(|failure| said_on(out, &pool, failure))?;
     if let Err((failure, on_stick)) = take(&mut session, size, &mut incoming, interrupt, out) {
         incoming.abandon();
-        return Err(said_of(out, if on_stick { &stick } else { &pool }, failure));
+        return Err(said_on(out, if on_stick { &stick } else { &pool }, failure));
     }
-    incoming.finish().map_err(|failure| said_of(out, &pool, failure))?;
+    incoming.finish().map_err(|failure| said_on(out, &pool, failure))?;
     // Both ends are said, as a name may not have been typed.
     write!(out, "copied {size} bytes from {stick}")?;
     print_bytes(out, from.path.as_bytes(), false)?;
@@ -100,6 +100,40 @@ pub fn copy(
     writeln!(out)?;
     let _ = session.close();
     Ok(())
+}
+
+/// The program file at `path` of the stick, read whole as one of the pool is
+/// (`super::storage::read_program`).
+pub fn read_program(mut session: Session, path: &str, interrupt: u64, at: Spot, out: &mut impl Write) -> Result<ProgramFile, Failure> {
+    say_unclean(&session, out)?;
+    let size = session.file(named(path)?.as_bytes()).map_err(said)?;
+    if size == 0 {
+        return Err(Failure::Said("not a program: the file is empty"));
+    }
+    if u64::from(size) > PROGRAM_MOST {
+        return Err(Failure::Said("too large a program: 4 MiB at most"));
+    }
+    let bytes = size as usize;
+    let (memory, into) = held(bytes, at)?;
+    let mut got = 0;
+    while got < bytes {
+        let failure = if wait_until(interrupt, 0, 0).is_ok() {
+            Failure::Said("interrupted")
+        } else {
+            match session.read(got as u32, &mut into[got..]) {
+                Ok(0) => Failure::Said("the stick gave less than the file's size"),
+                Ok(more) => {
+                    got += more;
+                    continue;
+                }
+                Err(error) => said(error),
+            }
+        };
+        let _ = user::delete(memory);
+        return Err(failure);
+    }
+    let _ = session.close();
+    Ok(ProgramFile { memory, bytes })
 }
 
 /// The file at `path` of the stick as `--read` hands it over

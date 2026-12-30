@@ -31,16 +31,14 @@ show <file>          what is in a file
 write <file> <text>  make a file of one line, or replace it
 remove <file>        remove a file, or an empty folder
 folder <path>        make a folder
+copy <file> <file>   copy a file, of this volume or another
+copy <file> <dir>/   the same, into a folder, keeping its name
 rename <old> <new>   rename or move; a new ending in / is a folder to move into
                      a name with blanks goes in \"quotes\"
                      docs/a means a, in the folder docs
 ";
 
 /// And where there are both.
-const COPY_HELP: &str = "copy NAME:<file> <file>     copy a file of another volume
-copy NAME:<file> <folder>/  the same, into a folder, keeping its name
-";
-
 /// And with files, for programs that are files.
 const RUN_HELP: &str = "run </path> [args]   start a program from a file; it gets the console alone
 run --mem 8M </path> with that much memory, not 2 MiB
@@ -52,6 +50,7 @@ const VOLUMES_HELP: &str = "volumes              what volumes there are, and the
 files NAME:[folder]  a path that begins with a volume's name and : is on that volume
 alias [name volume]  give a volume a name of your own, or list those given
 unalias <name>|all   drop one, or all
+default [name]       the volume of a path with no name, until the next start
 ";
 
 /// And where there is a clock to read and set (where `https` is possible: its certificates' dates are the clock's).
@@ -62,6 +61,27 @@ date set <day> <time>  set the time (UTC): date set 2027-03-01 12:00:00
 /// And where the kernel's lines are kept.
 const LOG_HELP: &str = "log                  the kernel's own messages, a screenful at a time
 ";
+
+/// The most bytes of the default volume's name the prompt shows.
+const CHOSEN: usize = 40;
+
+/// Prints the prompt, with the default volume's name where it has been
+/// changed.
+fn prompt(system: &mut impl System) -> core::fmt::Result {
+    let mut name = [0; CHOSEN];
+    let length = system.chosen().map_or(0, |chosen| {
+        let mut length = chosen.len().min(CHOSEN);
+        while !chosen.is_char_boundary(length) {
+            length -= 1;
+        }
+        name[..length].copy_from_slice(&chosen.as_bytes()[..length]);
+        length
+    });
+    match core::str::from_utf8(&name[..length]) {
+        Ok(name) if !name.is_empty() => write!(system, "\x1b[1;32m{name}> \x1b[0m"),
+        _ => system.write_str(PROMPT),
+    }
+}
 
 /// What asks for the next screenful of `log`.
 pub const MORE: &str = "-- Enter for more, q and Enter to stop -- ";
@@ -98,6 +118,9 @@ pub enum Command<'a> {
     /// The volumes there are.
     Volumes,
     Alias(AliasCommand<'a>),
+    /// The volume a path with no name is on from here; with none, the usual
+    /// one.
+    Default(Option<&'a str>),
 }
 
 /// `alias` and `unalias` (`docs/design-volumes.md` 5).
@@ -131,8 +154,14 @@ pub struct Launch<'a> {
 
 impl Launch<'_> {
     pub fn is_file(&self) -> bool {
-        self.program.starts_with('/')
+        is_path(self.program)
     }
+}
+
+/// Whether what `run` was given is a file's path and not the name of a
+/// program of the image: it begins with `/`, or with a volume's name.
+fn is_path(program: &str) -> bool {
+    program.starts_with('/') || At::typed(program).volume.is_some()
 }
 
 /// The words of `text`, which [`parse`] has looked at, as names are read: one
@@ -208,13 +237,13 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
         }
         program = words.needed()?;
     }
-    if !program.starts_with('/') && program.len() > NAME {
+    if !is_path(program) && program.len() > NAME {
         return Err(ParseError::Name);
     }
     let arguments = words.0.trim_start_matches(BLANK);
     // A quote that is not closed is refused here, not met half way.
     while words.name()?.is_some() {}
-    Ok(if program.starts_with('/') || mem.is_some() || reads[0].is_some() || !arguments.is_empty() {
+    Ok(if is_path(program) || mem.is_some() || reads[0].is_some() || !arguments.is_empty() {
         Command::Launch(Launch { program, arguments, mem, reads })
     } else {
         Command::Run(program)
@@ -503,6 +532,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
             Command::Stick
         }
         "volumes" => Command::Volumes,
+        "default" => Command::Default(words.next().map(|name| name.strip_suffix(':').unwrap_or(name))),
         "alias" => Command::Alias(match words.next() {
             None => AliasCommand::List,
             Some(alias) => AliasCommand::Make(alias, words.needed()?),
@@ -824,6 +854,16 @@ pub trait System: Write {
     fn copy(&mut self, _from: At<'_>, _to: Destination<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no USB"))
     }
+    /// Makes the volume called `volume` the one a path with no name is on,
+    /// or with none the usual one.
+    fn choose(&mut self, _volume: Option<&str>) -> Result<(), Failure> {
+        Err(Failure::Said("there are no volumes"))
+    }
+    /// The name of the default volume where it is not the usual one, which
+    /// the prompt shows.
+    fn chosen(&self) -> Option<&str> {
+        None
+    }
     /// Lists, makes or drops aliases.
     fn alias(&mut self, _command: AliasCommand<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
@@ -867,9 +907,6 @@ pub fn execute(
                 system.write_str(FILE_HELP)?;
                 system.write_str(RUN_HELP)?;
             }
-            if system.has_stick() && system.has_files() {
-                system.write_str(COPY_HELP)?;
-            }
             if system.has_files() || system.has_stick() {
                 system.write_str(VOLUMES_HELP)?;
             }
@@ -893,13 +930,14 @@ pub fn execute(
             let done = system.alias(command);
             outcome(system, done)
         }
+        Ok(Command::Default(volume)) => {
+            let done = system.choose(volume);
+            outcome(system, done)
+        }
         Ok(Command::Volumes) => {
             let done = system.volumes();
             outcome(system, done)
         }
-        // The old form took the first word to be on the stick: it is not
-        // quietly taken for something else.
-        Ok(Command::Copy(from, _)) if from.volume.is_none() => complain(system, format_args!("say where {} is", from.path)),
         Ok(Command::Copy(from, to)) => {
             let done = system.copy(from, to);
             outcome(system, done)
@@ -1054,7 +1092,7 @@ impl Shell {
 
     /// Prints the first prompt.
     pub fn start(&mut self, system: &mut impl System) -> core::fmt::Result {
-        system.write_str(PROMPT)
+        prompt(system)
     }
 
     /// Takes the data of one read. Each line ended in it is carried out and
@@ -1082,7 +1120,11 @@ impl Shell {
                 self.len = 0;
                 self.overflowed = false;
                 self.paging = done?;
-                system.write_str(if self.paging { MORE } else { PROMPT })?;
+                if self.paging {
+                    system.write_str(MORE)?;
+                } else {
+                    prompt(system)?;
+                }
             } else if self.len < LINE {
                 self.line[self.len] = byte;
                 self.len += 1;
@@ -1099,6 +1141,6 @@ impl Shell {
         self.len = 0;
         self.overflowed = false;
         self.paging = false;
-        system.write_str(PROMPT)
+        prompt(system)
     }
 }

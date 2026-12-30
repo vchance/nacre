@@ -305,6 +305,55 @@ pub fn there(sources: Sources, held: &Held, typed: &str, interrupt: u64, out: &m
     Ok(there.known[at])
 }
 
+/// A volume chosen as the default: **this attachment of it**.
+pub struct Chosen {
+    /// What it was called, which the prompt shows.
+    pub called: String,
+    identity: Identity,
+    attachment: u64,
+}
+
+/// The default volume `typed` asks for; `None` for the pool, the usual one.
+pub fn choose(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out: &mut impl Write) -> Result<Option<Chosen>, Failure> {
+    held.load(sources, out)?;
+    let there = ask_all(sources, interrupt)?;
+    let at = which(sources, held, &there, typed, "", out)?;
+    if at == 0 && there.pool {
+        return Ok(None);
+    }
+    let identity = there.known[at].identity;
+    let called = match held.of(identity) {
+        Some(alias) => alias.name().to_string(),
+        None => name(&there.known, at).map(|name| name.to_string()).unwrap_or_default(),
+    };
+    let Some(session) = there.stick else {
+        return Err(Failure::Said("there is no such volume"));
+    };
+    held.attached(identity, session.number());
+    Ok(Some(Chosen { called, identity, attachment: session.number() }))
+}
+
+/// A session on the default volume, if it is still there as it was chosen.
+/// **A stick put in since is not it**, the same one again included.
+pub fn still(sources: Sources, chosen: &Chosen, out: &mut impl Write) -> Result<user::stick::Session, Failure> {
+    let session = match sources.stick.map(look) {
+        Some(Ok(session)) => Some(session),
+        Some(Err((Error::Status(Status::NoStick) | Error::Call(Failed::Gone), _))) | None => None,
+        // It may be there and not read: its own reason.
+        Some(Err((error, _))) => {
+            writeln!(out, "{ERROR}{}: {}{PLAIN}", chosen.called, why_unread(error))?;
+            return Err(Failure::Reported);
+        }
+    };
+    match session {
+        Some(session) if session.number() == chosen.attachment && named_stick(&session).identity == chosen.identity => Ok(session),
+        _ => {
+            writeln!(out, "{ERROR}the default volume {} has gone; type default{PLAIN}", chosen.called)?;
+            Err(Failure::Reported)
+        }
+    }
+}
+
 /// The volume a path names, to do something there.
 pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interrupt: u64, out: &mut impl Write) -> Result<Place, Failure> {
     held.load(sources, out)?;
@@ -412,7 +461,7 @@ fn identity(facts: &Facts) -> Identity {
 
 /// Prints the volumes there are: the pool first, before the stick is asked,
 /// which can take long to fail.
-pub fn run(sources: Sources, held: &mut Held, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     held.load(sources, out)?;
     let mut known = alloc::vec::Vec::new();
     let mut any = false;
@@ -440,7 +489,7 @@ pub fn run(sources: Sources, held: &mut Held, interrupt: u64, out: &mut impl Wri
                         "read and write"
                     };
                     let called = name(&known, 0).ok_or(Failure::Said("no name"))?;
-                    say(out, called, format_args!("Nacre pool{drive}"), state, true)?;
+                    say(out, called, format_args!("Nacre pool{drive}"), state, usual.is_none())?;
                     say_label(out, &pool.label[..pool.length], &pool.named)?;
                     say_alias(out, held, &pool.named)?;
                 }
@@ -469,7 +518,8 @@ pub fn run(sources: Sources, held: &mut Held, interrupt: u64, out: &mut impl Wri
             known.push(named);
             let at = known.len() - 1;
             let called = name(&known, at).ok_or(Failure::Said("no name"))?;
-            say(out, called, format_args!("FAT32, USB port {}", Port(port)), "read-only: Nacre does not write FAT", false)?;
+            let default = usual.is_some_and(|chosen| chosen.identity == named.identity && chosen.attachment == session.number());
+            say(out, called, format_args!("FAT32, USB port {}", Port(port)), "read-only: Nacre does not write FAT", default)?;
             say_label(out, label, &named)?;
             say_alias(out, held, &named)?;
             if !named.identity.known() {

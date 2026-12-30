@@ -218,6 +218,8 @@ struct Start<'a> {
     arguments: Option<&'a [&'a [u8]]>,
     /// Its job's place in `jobs`.
     place: usize,
+    /// A line said of it with its number, before it can write.
+    said: Option<&'a str>,
     /// What `--read` hands it: (the path as typed, the object).
     files: &'a [(&'a str, u64)],
 }
@@ -254,6 +256,8 @@ struct Jobs {
     stick: bool,
     /// Aliases, and what else is remembered of volumes' names.
     names: alias::Held,
+    /// The default volume where `default` has changed it.
+    default: Option<volumes::Chosen>,
     /// Where `log` has got to.
     log: Option<nacre_klog::Reader>,
 }
@@ -516,6 +520,9 @@ impl Jobs {
                 status = Some(held);
             }
             let _ = writeln!(console, "started {number}");
+            if let Some(line) = start.said {
+                let _ = writeln!(console, "{line}");
+            }
             Ok(argument)
         });
         match started {
@@ -586,7 +593,7 @@ impl Jobs {
             let at = At::typed(path);
             let place = match at.volume {
                 Some(name) => self.place(name, at.path)?,
-                None => Place::Pool,
+                None => self.unnamed()?,
             };
             let file = match place {
                 Place::Pool => {
@@ -597,7 +604,7 @@ impl Jobs {
                 }
                 Place::Stick { called, session } => {
                     let file = self.attended(|shell| stick::read_handed(session, at.path, interrupt, IMAGE, left, shell));
-                    file.map_err(|failure| stick::said_of(self, &alloc::format!("{called}:"), failure))?
+                    file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?
                 }
             };
             left -= file.bytes as u64;
@@ -620,7 +627,7 @@ impl Jobs {
     }
 
     /// `launch` of a file that has been read.
-    fn launch_file(&mut self, launch: &Launch<'_>, image: &[u8], files: &[(&str, u64)], arguments: &[&[u8]], pages: usize, place: usize) -> Result<u32, Refusal> {
+    fn launch_file(&mut self, launch: &Launch<'_>, image: &[u8], files: &[(&str, u64)], arguments: &[&[u8]], pages: usize, place: usize, said: Option<&str>) -> Result<u32, Refusal> {
         // The file is anyone's: the loader's checks, before anything is made
         // for it, and said here in words.
         match loader::parse(image, user::spawn::MACHINE, &loader::Limits::NACRE) {
@@ -647,7 +654,7 @@ impl Jobs {
                 }
             }
         }
-        let name = launch.program.trim_end_matches('/').rsplit('/').next().unwrap_or("?");
+        let name = At::typed(launch.program).path.rsplit('/').next().unwrap_or("?");
         let start = Start {
             name: Name::new(name),
             image,
@@ -655,6 +662,7 @@ impl Jobs {
             pages,
             arguments: Some(arguments),
             place,
+            said,
             files,
         };
         self.take_on(&start).map_err(|error| match error {
@@ -714,6 +722,31 @@ impl Jobs {
         self.with_names(|shell, names| names.load(sources, shell))
     }
 
+    /// Refuses, while the default volume is another than the usual one, what
+    /// changes files and names no volume. The pool otherwise.
+    fn usual(&mut self) -> Result<Place, Refusal> {
+        let Some(chosen) = &self.default else {
+            return Ok(Place::Pool);
+        };
+        let called = chosen.called.clone();
+        match writeln!(self, "{ERROR}{called} is the default: to change files, name the volume{PLAIN}") {
+            Ok(()) => Err(Refusal::Reported),
+            Err(_) => Err(Refusal::Print),
+        }
+    }
+
+    /// The volume of a path with no name, for what only reads.
+    fn unnamed(&mut self) -> Result<Place, Refusal> {
+        let Some(chosen) = self.default.take() else {
+            return Ok(Place::Pool);
+        };
+        let sources = self.sources();
+        let session = self.attended(|shell| volumes::still(sources, &chosen, shell));
+        let called = chosen.called.clone();
+        self.default = Some(chosen);
+        Ok(Place::Stick { called, session: session? })
+    }
+
     fn stick_read_only(&mut self, called: &str) -> Refusal {
         match writeln!(self, "{ERROR}{called} is read-only: Nacre does not write FAT{PLAIN}") {
             Ok(()) => Refusal::Reported,
@@ -733,6 +766,7 @@ impl Jobs {
             | FileCommand::Remove(at, _)
             | FileCommand::Folder(at) => (at, None),
         };
+        let changes = !matches!(command, FileCommand::List(_) | FileCommand::Show(_));
         // The second name first: the session that is kept is then `at`'s.
         let to_stick = match to {
             Some(name) => matches!(self.place(name, "")?, Place::Stick { .. }),
@@ -740,8 +774,14 @@ impl Jobs {
         };
         let place = match at.volume {
             Some(name) => self.place(name, at.path)?,
-            None => Place::Pool,
+            None if changes => self.usual()?,
+            None => self.unnamed()?,
         };
+        if let FileCommand::Rename(_, _, to) = command
+            && to.volume.is_none()
+        {
+            self.usual()?;
+        }
         let interrupt = self.interrupt;
         match place {
             Place::Pool => {
@@ -760,28 +800,34 @@ impl Jobs {
                     FileCommand::Rename(..) if !to_stick => Err(Refusal::Said(ACROSS)),
                     _ => Err(self.stick_read_only(&called)),
                 };
-                done.map_err(|failure| stick::said_of(self, &alloc::format!("{called}:"), failure))
+                done.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))
             }
         }
     }
 
     fn copy_watched(&mut self, from: At<'_>, to: Destination<'_>) -> Result<(), Refusal> {
-        // The parser and the caller leave no copy without a source's volume.
-        let Some(name) = from.volume else {
-            return Err(Refusal::Said("say where it is"));
-        };
-        if let Some(name) = to.volume
-            && let Place::Stick { called, .. } = self.place(name, to.path)?
-        {
-            return Err(self.stick_read_only(&called));
+        match to.volume {
+            Some(name) => {
+                if let Place::Stick { called, .. } = self.place(name, to.path)? {
+                    return Err(self.stick_read_only(&called));
+                }
+            }
+            // What changes files needs a name while the default is another.
+            None => {
+                self.usual()?;
+            }
         }
-        match self.place(name, from.path)? {
-            Place::Pool => Err(Refusal::Said("copying within a volume is not there yet")),
+        let place = match from.volume {
+            Some(name) => self.place(name, from.path)?,
+            None => self.unnamed()?,
+        };
+        self.files_there()?;
+        self.read_names()?;
+        self.unstopped()?;
+        let interrupt = self.interrupt;
+        match place {
+            Place::Pool => self.attended(|shell| storage::copy(from.path, to, FILES, interrupt, shell)),
             Place::Stick { called, session } => {
-                self.files_there()?;
-                self.read_names()?;
-                self.unstopped()?;
-                let interrupt = self.interrupt;
                 self.attended(|shell| stick::copy(session, &called, from, to, FILES, interrupt, shell))
             }
         }
@@ -792,6 +838,9 @@ impl Jobs {
             return Err(Refusal::Said("there is no network"));
         }
         if let NetCommand::Fetch(_, to) = command {
+            if to.volume.is_none() {
+                self.usual()?;
+            }
             if let Some(name) = to.volume
                 && let Place::Stick { called, .. } = self.place(name, to.path)?
             {
@@ -895,14 +944,11 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, files: &[] })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[] })
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
         self.reap();
-        if launch.is_file() {
-            self.files_there()?;
-        }
         let embedded = if launch.is_file() {
             None
         } else {
@@ -919,18 +965,37 @@ impl System for Jobs {
         let pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
         let mut files = alloc::vec::Vec::new();
         let is_file = embedded.is_none();
+        // Said where the program is not from the usual volume.
+        let mut elsewhere = None;
         let reading = |shell: &mut Self| {
             shell.hand_over(&launch, &mut files)?;
-            let interrupt = shell.interrupt;
             let file = match is_file {
-                true => Some(storage::read_program(launch.program, FILES, interrupt, IMAGE)
-                    .and_then(|file| match shell.unstopped() {
-                        Ok(()) => Ok(file),
-                        Err(refusal) => {
-                            let _ = delete(file.memory);
-                            Err(refusal)
+                true => {
+                    // Where the file is: its volume and its path there.
+                    let at = At::typed(launch.program);
+                    let from = match at.volume {
+                        Some(name) => shell.place(name, at.path)?,
+                        None => shell.unnamed()?,
+                    };
+                    let interrupt = shell.interrupt;
+                    let file = match from {
+                        Place::Stick { called, session } => {
+                            let file = stick::read_program(session, at.path, interrupt, IMAGE, shell);
+                            let file = file.map_err(|failure| stick::said_on(shell, &alloc::format!("{called}:"), failure))?;
+                            elsewhere = Some((called, at.path));
+                            file
                         }
-                    })?),
+                        Place::Pool => {
+                            shell.files_there()?;
+                            storage::read_program(at.path, FILES, interrupt, IMAGE)?
+                        }
+                    };
+                    if let Err(refusal) = shell.unstopped() {
+                        let _ = delete(file.memory);
+                        return Err(refusal);
+                    }
+                    Some(file)
+                }
                 false => None,
             };
             shell.unstopped()?;
@@ -952,7 +1017,7 @@ impl System for Jobs {
                 }
             }
             if let Some((image, index)) = embedded {
-                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, files: &held };
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held };
                 return self.take_on(&start).map_err(run_said);
             }
             let Some(file) = file else {
@@ -961,7 +1026,11 @@ impl System for Jobs {
             // SAFETY: `read_program` left `bytes` bytes mapped there, which
             // nothing writes until the capability is deleted below.
             let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
-            let started = self.launch_file(&launch, image, &held, &arguments, pages, place);
+            let said = elsewhere.map(|(called, path): (alloc::string::String, &str)| {
+                let name = path.rsplit('/').next().unwrap_or("?");
+                alloc::format!("started {name} from {called}")
+            });
+            let started = self.launch_file(&launch, image, &held, &arguments, pages, place, said.as_deref());
             // The program has its own copy.
             let _ = delete(file.memory);
             started
@@ -1041,6 +1110,26 @@ impl System for Jobs {
         self.attended(|shell| shell.copy_watched(from, to))
     }
 
+    fn choose(&mut self, volume: Option<&str>) -> Result<(), Refusal> {
+        let chosen = match volume {
+            Some(typed) => {
+                let (sources, interrupt) = (self.sources(), self.interrupt);
+                self.with_names(|shell, names| volumes::choose(sources, names, typed, interrupt, shell))?
+            }
+            None => None,
+        };
+        let said = match &chosen {
+            Some(chosen) => writeln!(self, "paths with no name are on {} until the next start", chosen.called),
+            None => writeln!(self, "paths with no name are on the pool"),
+        };
+        self.default = chosen;
+        said.map_err(|_| Refusal::Print)
+    }
+
+    fn chosen(&self) -> Option<&str> {
+        self.default.as_ref().map(|chosen| chosen.called.as_str())
+    }
+
     fn alias(&mut self, command: AliasCommand<'_>) -> Result<(), Refusal> {
         let (sources, interrupt) = (self.sources(), self.interrupt);
         self.with_names(|shell, names| alias::run(command, sources, names, interrupt, shell))
@@ -1049,7 +1138,10 @@ impl System for Jobs {
     fn volumes(&mut self) -> Result<(), Refusal> {
         let sources = self.sources();
         let interrupt = self.interrupt;
-        self.with_names(|shell, names| volumes::run(sources, names, interrupt, shell))
+        let default = self.default.take();
+        let done = self.with_names(|shell, names| volumes::run(sources, names, default.as_ref(), interrupt, shell));
+        self.default = default;
+        done
     }
 
     fn has_clock(&self) -> bool {
@@ -1131,6 +1223,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     }
     Ok(Jobs {
         names: alias::Held::default(),
+        default: None,
         console,
         boot,
         interrupt,
