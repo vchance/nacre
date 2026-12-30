@@ -22,7 +22,7 @@ mod options;
 pub mod paging;
 #[cfg(feature = "usb-report")]
 mod progress;
-#[cfg(feature = "nvme-save")]
+#[cfg(feature = "ring-report")]
 mod nvmesave;
 mod random;
 #[cfg(any(feature = "nvme-report", feature = "usb-report"))]
@@ -114,7 +114,7 @@ pub struct Console;
 
 /// The physical address of `address`, which is in the kernel's image, once the
 /// kernel runs in its linear layout.
-#[cfg(any(feature = "shell", feature = "nvme-save"))]
+#[cfg(any(feature = "shell", feature = "ring-report"))]
 pub fn kernel_physical(address: usize) -> usize {
     address - DIRECT
 }
@@ -135,8 +135,8 @@ fn put_out(s: &str) {
         // The report sticks keep what they will write to the file.
         #[cfg(any(feature = "nvme-report", feature = "usb-report"))]
         nvmereport::tee(byte);
-        // `nvme-save` keeps the report's lines for the root task.
-        #[cfg(feature = "nvme-save")]
+        // `nvme-save` and `rt-report` keep the report's lines for the root task.
+        #[cfg(feature = "ring-report")]
         nvmesave::tee(byte);
         // The storage bench keeps its figures for the report file.
         #[cfg(feature = "storage-bench")]

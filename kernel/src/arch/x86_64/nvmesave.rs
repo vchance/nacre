@@ -2,7 +2,8 @@
 //! 10.8): the lines that belong to it are kept in the ring the root task has
 //! read-only (`klog`), as they pass the console: the `nvme` driver's, which
 //! start with `nvr: `, and the kernel's and programs' about PCI functions and
-//! the IOMMU, which are the ones the report stick keeps. The root task makes
+//! the IOMMU, which are the ones the report stick keeps. In `rt-report` it is
+//! the lines that start with `rtr: `, and nothing else. The root task makes
 //! the file's text of them; the kernel writes nothing.
 
 use core::sync::atomic::{AtomicBool, Ordering::{AcqRel, Acquire, Release}};
@@ -39,7 +40,14 @@ pub fn tee(byte: u8) {
         b'\n' => {
             let whole = &line[..(*used).min(LINE_MOST)];
             let cut = *used > LINE_MOST;
-            if whole.starts_with(b"nvr: ") || contains(whole, b"pci ") || contains(whole, b"iommu") {
+            #[cfg(feature = "rt-report")]
+            crate::rtholds::control(whole);
+            let kept = if cfg!(feature = "rt-report") {
+                whole.starts_with(b"rtr: ")
+            } else {
+                whole.starts_with(b"nvr: ") || contains(whole, b"pci ") || contains(whole, b"iommu")
+            };
+            if kept {
                 if cut {
                     LOST.store(true, Release);
                 }
