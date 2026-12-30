@@ -324,3 +324,34 @@ fn the_items_taken_over_after_a_change_of_metadata_are_admitted() {
         sound(&mut fs).unwrap_or_else(|e| panic!("level {level}: {e}"));
     }
 }
+
+/// A transaction changes the metadata of a file it wrote, after another's
+/// commit: the bytes stay its own.
+#[test]
+fn bytes_stay_their_writers_when_another_commit_comes_between() {
+    for written_later in [false, true] {
+        let mut fs = v2(4096);
+        let root = fs.root();
+        if written_later {
+            let mut first = fs.begin();
+            fs.create_file(&mut first, &root, "b").unwrap();
+            fs.commit(first, Durability::Atomic).unwrap();
+        }
+        let (mut one, mut two) = (fs.begin(), fs.begin());
+        fs.create_file(&mut one, &root, "a").unwrap();
+        let b = if written_later {
+            let b = fs.lookup(Some(&mut two), &root, "b").unwrap();
+            fs.write(&mut two, &b, 0, &[7; 5000]).unwrap();
+            b
+        } else {
+            fs.create_file(&mut two, &root, "b").unwrap()
+        };
+        // Durable: the pool's next sequence moves on between.
+        fs.commit(one, Durability::Durable).unwrap();
+        fs.set_attr(&mut two, &b, "user.a", Some(b"x")).unwrap();
+        fs.commit(two, Durability::Atomic).unwrap();
+        let b = fs.lookup(None, &root, "b").unwrap();
+        assert_eq!(fs.stat(None, &b).unwrap().size, if written_later { 5000 } else { 0 });
+        sound(&mut fs);
+    }
+}
