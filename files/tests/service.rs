@@ -1758,6 +1758,37 @@ fn a_transaction_counts_the_pages_it_holds() {
     assert_eq!(txn.held() - txn.noted(), 2 * PAGE);
 }
 
+/// A file of more chunks than one change may drop is cut and removed in
+/// changes of the service's own; in a client's transaction, which is one
+/// change, it is refused.
+#[test]
+fn a_file_of_very_many_chunks_is_truncated_and_removed() {
+    let mut rig = Rig::new(MemDevice::new(32 << 10));
+    let s = rig.open(Rights::ALL).unwrap();
+    let pieces = 640u64;
+    let fill = |rig: &mut Rig<MemDevice>, name: &str| {
+        let file = rig.create(s, ROOT_HANDLE, name, kind::FILE | 12 << 16);
+        for n in 0..pieces {
+            rig.ok(s, op::WRITE, [file, 0, n << 16, 1 << 16], &[(n % 200) as u8 + 1; 1 << 16]);
+        }
+        file
+    };
+    let cut = fill(&mut rig, "cut");
+    let gone = fill(&mut rig, "gone");
+    let (words, _) = rig.ok(s, op::BEGIN, [0; 4], &[]);
+    let txn = words[0];
+    assert_eq!(rig.call(s, op::TRUNCATE, [cut, txn, 0, 0], &[]).0, status::FULL);
+    assert_eq!(rig.call(s, op::REMOVE, [ROOT_HANDLE, txn, 4, 0], b"gone").0, status::FULL);
+    rig.ok(s, op::TRUNCATE | DURABLE, [cut, 0, 5000, 0], &[]);
+    let (words, _) = rig.ok(s, op::STAT, [cut, 0, 0, 0], &[]);
+    assert_eq!(words[0], 5000);
+    assert_eq!(rig.read(s, cut, 0, 10_000).unwrap(), [1; 5000]);
+    rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 4, 0], b"gone");
+    assert_eq!(rig.lookup(s, ROOT_HANDLE, "gone"), Err(status::NOT_FOUND));
+    assert_eq!(rig.call(s, op::STAT, [gone, 0, 0, 0], &[]).0, status::REMOVED);
+    rig.sound();
+}
+
 // ---- a transaction overtaken by another commit ----
 
 #[test]

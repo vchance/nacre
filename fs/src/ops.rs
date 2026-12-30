@@ -447,7 +447,7 @@ impl<D: BlockDevice> Fs<D> {
     fn erase(&mut self, src: &mut Src<'_>, object: u64, record: &ObjectRecord) -> Result<(), Error> {
         let attrs = self.items(src, &object_key(object, item::ATTR, &[]), &object_key(object, item::ATTR + 1, &[]))?;
         let chunks = if record.kind == Kind::File && !record.inline() {
-            self.chunk_offsets(src, object, 0)?
+            self.chunk_offsets(src, object, 0, usize::MAX)?
         } else {
             Vec::new()
         };
@@ -746,7 +746,7 @@ impl<D: BlockDevice> Fs<D> {
                 self.spill(&mut src, object, &mut record)?;
             }
         } else if size < record.size {
-            for offset in self.chunk_offsets(&mut src, object, size)? {
+            for offset in self.chunk_offsets(&mut src, object, size, usize::MAX)? {
                 src.txn()?.gone(chunk_key(object, offset));
             }
             let chunk = record.chunk_size();
@@ -768,6 +768,67 @@ impl<D: BlockDevice> Fs<D> {
             record.content = self.next();
         }
         self.touch(&mut src, object, &mut record)
+    }
+
+    /// For a change that drops too much to hold at once: the sizes to
+    /// truncate `file` to on the way to `size`, ascending, the largest first
+    /// to be used, so that none drops more than `most` chunks. Empty where
+    /// the change itself drops no more.
+    pub fn cuts_of(&mut self, mut txn: Option<&mut Txn>, file: &Handle, size: u64, most: usize) -> Result<Vec<u64>, Error> {
+        let out = self.cuts_of_in(txn.as_deref_mut(), file, size, most);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    fn cuts_of_in(&mut self, txn: Option<&mut Txn>, file: &Handle, size: u64, most: usize) -> Result<Vec<u64>, Error> {
+        file.file()?;
+        file.need(Rights::WRITE)?;
+        let mut src = self.src(txn, file)?;
+        let record = self.held(&mut src, file)?;
+        self.cuts(&mut src, file.object, &record, size, most)
+    }
+
+    /// As [`Self::cuts_of`], of the file whose removal by `name` from `dir`
+    /// would drop it: `None` for a folder and for a file with another name
+    /// too. The handle answered is to truncate it with, for who may remove it.
+    pub fn cuts_of_removed(
+        &mut self,
+        mut txn: Option<&mut Txn>,
+        dir: &Handle,
+        name: &str,
+        most: usize,
+    ) -> Result<Option<(Handle, Vec<u64>)>, Error> {
+        let out = self.cuts_of_removed_in(txn.as_deref_mut(), dir, name, most);
+        self.overtaken(txn.as_deref(), out)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn cuts_of_removed_in(
+        &mut self,
+        txn: Option<&mut Txn>,
+        dir: &Handle,
+        name: &str,
+        most: usize,
+    ) -> Result<Option<(Handle, Vec<u64>)>, Error> {
+        dir.need(Rights::REMOVE)?;
+        dir.dir()?;
+        if !name_ok(name) {
+            return Err(Error::InvalidName);
+        }
+        let mut src = self.src(txn, dir)?;
+        let (object, kind) = self.entry(&mut src, dir.object, name)?.ok_or(Error::NotFound)?;
+        let record = self.record(&mut src, object).map_err(|_| Error::Corrupt("an entry names no object"))?;
+        if kind != Kind::File || record.links > 1 {
+            return Ok(None);
+        }
+        let cuts = self.cuts(&mut src, object, &record, 0, most)?;
+        Ok(Some((Handle { object, kind, rights: Rights::READ.with(Rights::WRITE), at: dir.at }, cuts)))
+    }
+
+    fn cuts(&mut self, src: &mut Src<'_>, object: u64, record: &ObjectRecord, size: u64, most: usize) -> Result<Vec<u64>, Error> {
+        if record.inline() || size >= record.size {
+            return Ok(Vec::new());
+        }
+        self.chunk_marks(src, object, size, most)
     }
 
     /// Reads up to `length` bytes at `offset`: fewer at the end of the file,
