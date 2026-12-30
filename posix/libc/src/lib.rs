@@ -24,10 +24,6 @@ use core::ffi::{c_char, c_int};
 
 use user::start::{self, Start};
 
-/// Every C program holds these bytes, by which a kernel build and the maker of
-/// a stick refuse an image that holds C.
-static MARK: [u8; 15] = *b"NACRE-C-PROGRAM";
-
 unsafe extern "C" {
     fn main(argc: c_int, argv: *mut *mut c_char) -> c_int;
     fn exit(status: c_int) -> !;
@@ -83,7 +79,6 @@ fn vector<'a>(strings: impl Iterator<Item = &'a [u8]>) -> (c_int, *mut *mut c_ch
 
 /// The program: what `_start` of `user::program!` leads to.
 pub fn run(argument: usize) {
-    core::hint::black_box(&MARK);
     // SAFETY: the shell starts this program with a start block or with 0.
     let Some(start) = (unsafe { start::adopt(argument) }) else {
         user::println!("this program is started with `run /path`, which gives it its arguments");
@@ -95,6 +90,7 @@ pub fn run(argument: usize) {
         user::println!("could not map a file that was handed over: {why:?}");
         return;
     }
+    time::start();
     // SAFETY: one thread, and C has not run.
     unsafe {
         *(&raw mut BLOCK) = Some(start);

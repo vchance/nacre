@@ -59,9 +59,9 @@ const SETTLE_NS: u64 = 100_000_000;
 /// Where the stack of the thread that hears of crashes goes.
 const STACK: Spot = user::spot!(0x8000_0000, STACK_PAGES * 4096);
 const STACK_PAGES: usize = 4;
-/// The first stack of a program that is a file: 256 KiB
-/// (`docs/design-posix.md` 10).
-const FILE_STACK_PAGES: u64 = 64;
+/// The first stack of a program that is a file: 512 KiB, which C that
+/// recurses to a limit of its own, as Lua does, needs.
+const FILE_STACK_PAGES: u64 = 128;
 /// The place of the first handed file in a program's capability table; its
 /// runtime hands places out from the top.
 const FIRST_FILE: u64 = 1;
@@ -69,7 +69,8 @@ const FIRST_FILE: u64 = 1;
 /// Where the status pages of the programs that have one are read, a page for
 /// each job, and where a program file is while it is loaded.
 const STATUSES: Spot = user::spot!(0x2200_0000, RUNNING * 4096);
-const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize);
+// A handed file is read here too, after its length: a page more.
+const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize + 4096);
 /// The names a fault's badge stands for: the images', and after them one for
 /// each job that is a file.
 const NAMED: usize = abi::boot::MAX_IMAGES + RUNNING;
@@ -553,7 +554,7 @@ impl Jobs {
     /// spot is free again when this returns.
     fn hand_over<'a>(&mut self, launch: &Launch<'a>, files: &mut alloc::vec::Vec<(&'a str, u64)>) -> Result<(), Refusal> {
         let interrupt = self.interrupt;
-        let mut left = storage::PROGRAM_MOST - 4096;
+        let mut left = storage::PROGRAM_MOST;
         for path in launch.reads.iter().copied().flatten() {
             let file = self.attended(|_| storage::read_handed(path, FILES, interrupt, IMAGE, left))?;
             left -= file.bytes as u64;

@@ -6731,7 +6731,11 @@ def lua_elf():
                 if message["reason"] == "build-script-executed" and "nacre-lua" in message["package_id"]]
     subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "posix-float.py"), out_dirs[0]], check=True)
     with open(os.path.join(target_dir, "x86_64-unknown-none", "release", "lua"), "rb") as f:
-        return f.read()
+        elf = f.read()
+    # What refuses a C program in a kernel image goes by this.
+    if C_PROGRAM_MARK not in elf:
+        raise SystemExit("lua is linked without the mark of a C program (posix/c/user-c.ld)")
+    return elf
 
 
 def write_and_execute(elf):
@@ -6852,6 +6856,17 @@ for line in io.lines("/words") do print("word: " .. line) end
 local f, why = io.open("/secret")
 print("secret: " .. tostring(f) .. " " .. tostring(why))
 print("write: " .. tostring((io.open("/words", "w"))))
+-- Lua's own limit on recursion through C is what stops this, not the stack.
+local function deep() return (("x"):gsub("x", function() return deep() end)) end
+local ok, why = pcall(deep)
+print("deep: " .. tostring(ok) .. " " .. tostring(why):match("C stack overflow"))
+-- `clock` is elapsed time, so a wait on it ends.
+local from = os.clock()
+while os.clock() - from < 0.05 do end
+print("waited: " .. tostring(os.clock() - from < 60 and from < 60))
+-- There is no time of day, and no date is made up.
+print("now: " .. tostring((pcall(os.date))) .. " " .. tostring((pcall(os.time))))
+print("epoch: " .. os.date("!%Y", 0))
 os.exit(n)
 """
 
@@ -6859,9 +6874,11 @@ os.exit(n)
 def posix_lua_case(elf):
     """Lua, read from the pool, runs a script handed to it."""
     script = [
-        (["nacre shell; type help", "> "], "run --mem 4M --read /hello.lua --read /words /bin/lua /hello.lua 7\r"),
+        # In the 2 MiB a program gets when nothing is said.
+        (["nacre shell; type help", "> "], "run --read /hello.lua --read /words /bin/lua /hello.lua 7\r"),
         (["sums: 128.0 3 1.414 0.841", "float: 3.5 3 inf", "word: alpha", "word: beta", "secret: nil /secret:",
-          "write: nil", posix_said(1, "lua", 7), "> "], "run --mem 4M /bin/lua /hello.lua\r"),
+          "write: nil", "deep: false C stack overflow", "waited: true", "now: false false", "epoch: 1970",
+          posix_said(1, "lua", 7), "> "], "run /bin/lua /hello.lua\r"),
         # An argument is text and grants nothing: not handed, the script is not there.
         (["cannot open /hello.lua", posix_said(2, "lua", 1), "> "], None),
     ]

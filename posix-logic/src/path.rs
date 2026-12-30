@@ -25,6 +25,12 @@ fn parts(path: &[u8]) -> Option<([&[u8]; DEEP], usize)> {
 /// The most names a path may hold.
 const DEEP: usize = 32;
 
+/// Whether a program can open a file handed over as `handed`: it does not end
+/// in `/`, climbs no higher than the top, and holds 32 names at most.
+pub fn openable(handed: &[u8]) -> bool {
+    parts(handed).is_some()
+}
+
 /// Whether `asked` names the file handed over as `handed`. There is no
 /// working folder: a path without a `/` at its start is read from the top.
 pub fn same(asked: &[u8], handed: &[u8]) -> bool {

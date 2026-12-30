@@ -1,8 +1,10 @@
-//! Time. The program is given no clock of the day, and there is no measure of
-//! the processor time it has had, so `time`, `clock` and their relatives say
-//! that they cannot tell. The calendar works, in UTC.
+//! Time. The program is given no clock of the day, so `time` and its relatives
+//! say that they cannot tell, and no date is made up from that answer. There is
+//! no measure of the processor time it has had either: `clock` is the time that
+//! has passed since the program started. The calendar works, in UTC.
 
 use core::ffi::{CStr, c_char, c_int};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use nacre_posix::time::{Tm, format, join, split};
 
@@ -44,9 +46,19 @@ pub unsafe extern "C" fn time(out: *mut i64) -> i64 {
     fail(error::ENOSYS)
 }
 
+/// The kernel's monotonic clock, in nanoseconds, when C started.
+static STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// Before C runs.
+pub fn start() {
+    STARTED.store(user::clock(), Relaxed);
+}
+
+/// Elapsed time since the start, not processor time, in `CLOCKS_PER_SEC`:
+/// a million to the second.
 #[unsafe(no_mangle)]
 pub extern "C" fn clock() -> i64 {
-    fail(error::ENOSYS)
+    (user::clock().saturating_sub(STARTED.load(Relaxed)) / 1000) as i64
 }
 
 #[unsafe(no_mangle)]
@@ -63,8 +75,11 @@ pub extern "C" fn times(_out: *mut u8) -> i64 {
 pub unsafe extern "C" fn gmtime_r(seconds: *const i64, out: *mut CTm) -> *mut CTm {
     // SAFETY: C's promises for both.
     let (seconds, out) = unsafe { (*seconds, &mut *out) };
-    // Far enough for any year an `int` holds, and no arithmetic overflows.
-    let tm = (-(1 << 56)..1 << 56).contains(&seconds).then(|| split(seconds)).flatten();
+    // Far enough for any year an `int` holds, and no arithmetic overflows. -1
+    // is what `time` answers when it cannot tell: it is no date, so that a
+    // program that did not look gets none (Lua's `os.date()` raises an error).
+    let tm = (-(1 << 56)..1 << 56).contains(&seconds) && seconds != -1;
+    let tm = tm.then(|| split(seconds)).flatten();
     match tm {
         Some(tm) => {
             *out = CTm::new(tm);

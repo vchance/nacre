@@ -398,7 +398,7 @@ shell.
 | Capability places | 64, one for the budget | Many `mmap`s or threads; files share one session and cost none each |
 | Endpoints, notifications, replies | 1,024 each, whole machine | A greedy program |
 | Memory for `run` | 2 MiB; the shell itself has 16 MiB | Python; loading a large image. Must become an option |
-| Stack | 16 KiB by default | Nearly all C. The layer asks for 256 KiB or more |
+| Stack | 16 KiB by default | Nearly all C. A program from a file is given 512 KiB |
 | File sessions | 8, whole machine; 32 handles each | 32 open files; eight programs with files |
 | File request | 64 KiB; 2 MiB a transaction | Large files need several transactions, so are not atomic |
 | File size | 2^62 bytes | Never |
@@ -690,7 +690,18 @@ loader, and the Linux build of clang was not tried.**
   can be opened, and nothing can be written, removed or renamed.
 - No kernel image may hold a C program: `kernel/build.rs` and the matrix refuse
   the mark every one carries.
-- Not there: a clock (`time` answers `ENOSYS`), threads, processes, sockets,
+- A program from a file has a first stack of 512 KiB: Lua's limit on its own
+  recursion through C needs most of it. Lua runs in the default 2 MiB.
+- `os.clock` (C's `clock`) is the time that has passed since the program
+  started, not processor time. There is no time of day: `time` answers
+  `ENOSYS`, `os.time()` and `os.date()` without a time raise an error, and so
+  does the one time -1, which is what `time` answers.
+- `exit` runs what `atexit` was told (32 at most) and flushes. `abort` ends
+  with code 134 at once: a `SIGABRT` handler is not run, nothing is flushed.
+  `raise` runs a handler once and then the default again; the default ends with
+  128 and the signal's number, without flushing. Nothing outside the program
+  can signal it.
+- Not there: a clock of the day, threads, processes, sockets,
   an environment, Lua's C modules.
 - No `arm-posix-lua`: the shell on AArch64 has no disk, so there is nowhere to
   read a program or a script from. It needs a disk driver and the file service

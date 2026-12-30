@@ -278,6 +278,15 @@ In lua/src/loadlib.c
 */
 
 ==============================================================================
+In lua/src/loadlib.c
+
+/*
+** Macro to convert pointer-to-void* to pointer-to-function. This cast
+** is undefined according to ISO C, but POSIX assumes that it works.
+** (The '__extension__' in gnu compilers is only to avoid warnings.)
+*/
+
+==============================================================================
 In lua/src/lobject.c
 
 /*
@@ -598,6 +607,11 @@ In picolibc/libc/ctype/ctype_.c
  */
 
 ==============================================================================
+In picolibc/libc/ctype/ctype_.h, picolibc/libc/include/sys/_locale.h
+
+/* Copyright (c) 2016 Corinna Vinschen <corinna@vinschen.de> */
+
+==============================================================================
 In picolibc/libc/ctype/local.h
 
 /*
@@ -702,6 +716,11 @@ In picolibc/libc/errno/errno.c, picolibc/libc/include/machine/math.h, picolibc/l
  */
 
 ==============================================================================
+In picolibc/libc/include/alloca.h
+
+/* Copyright (c) 2000 Werner Almesberger */
+
+==============================================================================
 In picolibc/libc/include/assert.h, picolibc/libc/include/ctype.h, picolibc/libc/include/errno.h, picolibc/libc/include/fcntl.h, picolibc/libc/include/locale.h, picolibc/libc/include/math.h, picolibc/libc/include/setjmp.h, picolibc/libc/include/signal.h, picolibc/libc/include/stdlib.h, picolibc/libc/include/string.h, picolibc/libc/include/time.h, picolibc/libc/include/unistd.h
 
 /*
@@ -750,6 +769,35 @@ In picolibc/libc/include/fenv.h
    A PARTICULAR PURPOSE.  A copy of this license is available at
    http://www.opensource.org/licenses.
 */
+
+==============================================================================
+In picolibc/libc/include/limits.h, picolibc/libc/include/machine/stdlib.h, picolibc/libc/include/sys/lock.h, picolibc/libc/include/wctype.h
+
+/* Copyright (c) 2002 Jeff Johnston  <jjohnstn@redhat.com> */
+
+==============================================================================
+In picolibc/libc/include/machine/_default_types.h
+
+/*
+ *  Copyright (c) 2007 Patrick Mansfield <patmans@us.ibm.com>
+ */
+
+==============================================================================
+In picolibc/libc/include/machine/_endian.h
+
+/* Copyright (c) 2016 Sebastian Huber <sebastian.huber@embedded-brains.de> */
+
+==============================================================================
+In picolibc/libc/include/machine/_types.h
+
+/*
+ *  Copyright (c) 2005 Ralf Corsepious  <ralf.corsepius@rtems.org>
+ */
+
+==============================================================================
+In picolibc/libc/include/machine/endian.h
+
+/* Copyright (c) 2004 Jeff Johnston  <jjohnstn@redhat.com> */
 
 ==============================================================================
 In picolibc/libc/include/machine/fenv-softfloat.h
@@ -830,6 +878,11 @@ duplicated in all such forms.
 This file is distributed WITHOUT ANY WARRANTY; without even the implied
 warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
  */
+
+==============================================================================
+In picolibc/libc/include/math.h
+
+/* GNU extensions */
 
 ==============================================================================
 In picolibc/libc/include/stdint.h, picolibc/libc/include/sys/_intsup.h, picolibc/libc/include/sys/_stdint.h
@@ -960,6 +1013,37 @@ In picolibc/libc/include/stdio.h
 */
 
 ==============================================================================
+In picolibc/libc/include/stdlib.h
+
+/* There are two common qsort_r variants.  If you request
+   _BSD_SOURCE, you get the BSD version; otherwise you get the GNU
+   version.  We want that #undef qsort_r will still let you
+   invoke the underlying function, but that requires gcc support. */
+
+==============================================================================
+In picolibc/libc/include/string.h
+
+/* There are two common basename variants.  If you do NOT #include <libgen.h>
+   and you do
+
+     #define _GNU_SOURCE
+     #include <string.h>
+
+   you get the GNU version.  Otherwise you get the POSIX versionfor which you
+   should #include <libgen.h>i for the function prototype.  POSIX requires that
+   #undef basename will still let you invoke the underlying function.  However,
+   this also implies that the POSIX version is used in this case.  That's made
+   sure here. */
+
+==============================================================================
+In picolibc/libc/include/string.h
+
+/* There are two common strerror_r variants.  If you request
+   _GNU_SOURCE, you get the GNU version; otherwise you get the POSIX
+   version.  POSIX requires that #undef strerror_r will still let you
+   invoke the underlying function, but that requires gcc support.  */
+
+==============================================================================
 In picolibc/libc/include/strings.h
 
 /*-
@@ -989,6 +1073,11 @@ In picolibc/libc/include/strings.h
  *
  * $FreeBSD: head/include/strings.h 272673 2014-10-07 04:54:11Z delphij $
  */
+
+==============================================================================
+In picolibc/libc/include/sys/_default_fcntl.h
+
+/* Copyright (c) 2007 Jeff Johnston  <jjohnstn@redhat.com> */
 
 ==============================================================================
 In picolibc/libc/include/sys/_default_fcntl.h, picolibc/libc/include/sys/types.h
@@ -1145,6 +1234,25 @@ In picolibc/libc/include/sys/cdefs.h
  */
 
 ==============================================================================
+In picolibc/libc/include/sys/cdefs.h
+
+/*  The traditional meaning of 'extern inline' for GCC is not
+  to emit the function body unless the address is explicitly
+  taken.  However this behaviour is changing to match the C99
+  standard, which uses 'extern inline' to indicate that the
+  function body *must* be emitted.  Likewise, a function declared
+  without either 'extern' or 'static' defaults to extern linkage
+  (C99 6.2.2p5), and the compiler may choose whether to use the
+  inline version or call the extern linkage version (6.7.4p6).
+  If we are using GCC, but do not have the new behaviour, we need
+  to use extern inline; if we are using a new GCC with the
+  C99-compatible behaviour, or a non-GCC compiler (which we will
+  have to hope is C99, since there is no other way to achieve the
+  effect of omitting the function if it isn't referenced) we use
+  'static inline', which c99 defines to mean more-or-less the same
+  as the Gnu C 'extern inline'.  */
+
+==============================================================================
 In picolibc/libc/include/sys/config.h
 
 /*
@@ -1182,6 +1290,11 @@ In picolibc/libc/include/sys/errno.h
 /* Permission denied */
 
 ==============================================================================
+In picolibc/libc/include/sys/errno.h
+
+/* Advertise error */
+
+==============================================================================
 In picolibc/libc/include/sys/features.h
 
 /*
@@ -1203,6 +1316,190 @@ In picolibc/libc/include/sys/features.h
  *
  *  $Id$
  */
+
+==============================================================================
+In picolibc/libc/include/sys/features.h
+
+/*
+ * Feature test macros control which symbols are exposed by the system
+ * headers.  Any of these must be defined before including any headers.
+ *
+ * __STRICT_ANSI__ (defined by gcc -ansi, -std=c90, -std=c99, or -std=c11)
+ *	ISO C
+ *
+ * _POSIX_SOURCE (deprecated by _POSIX_C_SOURCE=1)
+ * _POSIX_C_SOURCE >= 1
+ *	POSIX.1-1990
+ *
+ * _POSIX_C_SOURCE >= 2
+ *	POSIX.2-1992
+ *
+ * _POSIX_C_SOURCE >= 199309L
+ *	POSIX.1b-1993 Real-time extensions
+ *
+ * _POSIX_C_SOURCE >= 199506L
+ *	POSIX.1c-1995 Threads extensions
+ *
+ * _POSIX_C_SOURCE >= 200112L
+ *	POSIX.1-2001 and C99
+ *
+ * _POSIX_C_SOURCE >= 200809L
+ *	POSIX.1-2008
+ *
+ * _POSIX_C_SOURCE >= 202405L
+ *	POSIX.1-2024
+ *
+ * _XOPEN_SOURCE
+ *	POSIX.1-1990 and XPG4
+ *
+ * _XOPEN_SOURCE_EXTENDED
+ *	SUSv1 (POSIX.2-1992 plus XPG4v2)
+ *
+ * _XOPEN_SOURCE >= 500
+ *	SUSv2 (POSIX.1c-1995 plus XSI)
+ *
+ * _XOPEN_SOURCE >= 600
+ *	SUSv3 (POSIX.1-2001 plus XSI) and C99
+ *
+ * _XOPEN_SOURCE >= 700
+ *	SUSv4 (POSIX.1-2008 plus XSI)
+ *
+ * _ISOC99_SOURCE or gcc -std=c99 or g++
+ *	ISO C99
+ *
+ * _ISOC11_SOURCE or gcc -std=c11 or g++ -std=c++11
+ *	ISO C11
+ *
+ * _ISOC23_SOURCE or _ISOC2X_SOURCE or gcc -std=c23 or g++ -std=c++20
+ *	ISO C23
+ *
+ * _ISOC23_SOURCE or gcc -std=c2x or -std=c2x or g++ -std=c++20
+ *	ISO C23
+ *
+ * _ATFILE_SOURCE (implied by _POSIX_C_SOURCE >= 200809L)
+ *	"at" functions
+ *
+ * _LARGEFILE_SOURCE (deprecated by _XOPEN_SOURCE >= 500)
+ *	fseeko, ftello
+ *
+ * _GNU_SOURCE
+ *	All of the above plus GNU extensions
+ *
+ * _BSD_SOURCE (deprecated by _DEFAULT_SOURCE)
+ * _SVID_SOURCE (deprecated by _DEFAULT_SOURCE)
+ * _DEFAULT_SOURCE (or none of the above)
+ *	POSIX-1.2024 with BSD and SVr4 extensions
+ *
+ * _FORTIFY_SOURCE = 1, 2 or 3
+ * 	Object Size Checking function wrappers
+ *
+ * _ZEPHYR_SOURCE
+ *      Zephyr. ISO C + a small selection of other APIs.
+ */
+
+==============================================================================
+In picolibc/libc/include/sys/features.h
+
+/*
+ * The following private macros are used throughout the headers to control
+ * which symbols should be exposed.  They are for internal use only, as
+ * indicated by the leading double underscore, and must never be used outside
+ * of these headers.
+ *
+ * __POSIX_VISIBLE
+ *	any version of POSIX.1; enabled by default, or with _POSIX_SOURCE,
+ *	any value of _POSIX_C_SOURCE, or _XOPEN_SOURCE >= 500.
+ *
+ * __POSIX_VISIBLE >= 2
+ *	POSIX.2-1992; enabled by default, with _POSIX_C_SOURCE >= 2,
+ *	or _XOPEN_SOURCE >= 500.
+ *
+ * __POSIX_VISIBLE >= 199309
+ *	POSIX.1b-1993; enabled by default, with _POSIX_C_SOURCE >= 199309L,
+ *	or _XOPEN_SOURCE >= 500.
+ *
+ * __POSIX_VISIBLE >= 199506
+ *	POSIX.1c-1995; enabled by default, with _POSIX_C_SOURCE >= 199506L,
+ *	or _XOPEN_SOURCE >= 500.
+ *
+ * __POSIX_VISIBLE >= 200112
+ *	POSIX.1-2001; enabled by default, with _POSIX_C_SOURCE >= 200112L,
+ *	or _XOPEN_SOURCE >= 600.
+ *
+ * __POSIX_VISIBLE >= 200809
+ *	POSIX.1-2008; enabled by default, with _POSIX_C_SOURCE >= 200809L,
+ *	or _XOPEN_SOURCE >= 700.
+ *
+ * __POSIX_VISIBLE >= 202405
+ *	POSIX.1-2024; enabled by default, with _POSIX_C_SOURCE >= 202405L,
+ *	or _XOPEN_SOURCE >= 700.
+ *
+ * __XSI_VISIBLE
+ *	XPG4 XSI extensions; enabled with any version of _XOPEN_SOURCE.
+ *
+ * __XSI_VISIBLE >= 4
+ *	SUSv1 XSI extensions; enabled with both _XOPEN_SOURCE and
+ *	_XOPEN_SOURCE_EXTENDED together.
+ *
+ * __XSI_VISIBLE >= 500
+ *	SUSv2 XSI extensions; enabled with _XOPEN_SOURCE >= 500.
+ *
+ * __XSI_VISIBLE >= 600
+ *	SUSv3 XSI extensions; enabled with _XOPEN_SOURCE >= 600.
+ *
+ * __XSI_VISIBLE >= 700
+ *	SUSv4 XSI extensions; enabled with _XOPEN_SOURCE >= 700.
+ *
+ * __ISO_C_VISIBLE >= 1999
+ *	ISO C99; enabled with gcc -std=c99 or newer (on by default since GCC 5),
+ *	any version of C++, or with _ISOC99_SOURCE, _POSIX_C_SOURCE >= 200112L,
+ *	or _XOPEN_SOURCE >= 600.
+ *
+ * __ISO_C_VISIBLE >= 2011
+ *	ISO C11; enabled with gcc -std=c11 or newer (on by default since GCC 5),
+ *	g++ -std=c++11 or newer (on by default since GCC 6), or with
+ *	_ISOC11_SOURCE.
+ *
+ * __ISO_C_VISIBLE >= 2020
+ *	ISO C23; enabled with gcc -std=c23 or newer,
+ *	g++ -std=c++20 or newer, or with
+ *	_ISOC23_SOURCE or _ISOC2x_SOURCE.
+ *
+ * __ATFILE_VISIBLE
+ *	"at" functions; enabled by default, with _ATFILE_SOURCE,
+ *	_POSIX_C_SOURCE >= 200809L, or _XOPEN_SOURCE >= 700.
+ *
+ * __LARGEFILE_VISIBLE
+ *	fseeko, ftello; enabled with _LARGEFILE_SOURCE or _XOPEN_SOURCE >= 500.
+ *
+ * __BSD_VISIBLE
+ *	BSD extensions; enabled by default, or with _BSD_SOURCE.
+ *
+ * __SVID_VISIBLE
+ *	SVr4 extensions; enabled by default, or with _SVID_SOURCE.
+ *
+ * __MISC_VISIBLE
+ *	Extensions found in both BSD and SVr4 (shorthand for
+ *	(__BSD_VISIBLE || __SVID_VISIBLE)), or newlib-specific
+ *	extensions; enabled by default.
+ *
+ * __GNU_VISIBLE
+ *	GNU extensions; enabled with _GNU_SOURCE.
+ *
+ * __SSP_FORTIFY_LEVEL
+ *	Object Size Checking; defined to 0 (off), 1, 2 or 3.
+ *
+ * __ZEPHYR_VISIBLE
+ *      Zephyr extensions; enabled with _ZEPHYR_SOURCE.
+ *
+ * In all cases above, "enabled by default" means either by defining
+ * _DEFAULT_SOURCE, or by not defining any of the public feature test macros.
+ */
+
+==============================================================================
+In picolibc/libc/include/sys/string.h
+
+/* Copyright (c) 2005 Jeff Johnston  <jjohnstn@redhat.com> */
 
 ==============================================================================
 In picolibc/libc/include/sys/syslimits.h
@@ -1317,6 +1614,12 @@ In picolibc/libc/machine/aarch64/asmdefs.h
  */
 
 ==============================================================================
+In picolibc/libc/machine/aarch64/asmdefs.h
+
+/* If set then the GNU Property Note section will be added to
+   mark objects to support BTI and PAC-RET.  */
+
+==============================================================================
 In picolibc/libc/machine/aarch64/setjmp.S
 
 /*
@@ -1400,6 +1703,14 @@ Copyright (C) 2007 by Ellips BV. All rights reserved.
 Permission to use, copy, modify, and distribute this
 software is freely granted, provided that this notice
 is preserved.
+ */
+
+==============================================================================
+In picolibc/libc/machine/x86/x86_64mach.h
+
+/*
+ ** This file is distributed WITHOUT ANY WARRANTY; without even the implied
+ ** warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
  */
 
 ==============================================================================
@@ -1772,6 +2083,14 @@ In picolibc/libc/stdio/vfprintf.c, picolibc/libc/stdio/vfprintf_char.c, picolibc
 */
 
 ==============================================================================
+In picolibc/libc/stdlib/abs.c, picolibc/libc/stdlib/local.h
+
+/*
+Copyright (c) 1990 Regents of the University of California.
+All rights reserved.
+ */
+
+==============================================================================
 In picolibc/libc/stdlib/local_s.h, picolibc/libc/string/string_private.h
 
 /*
@@ -1808,6 +2127,46 @@ In picolibc/libc/stdlib/local_s.h, picolibc/libc/string/string_private.h
  * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
  * OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+
+==============================================================================
+In picolibc/libc/string/local.h
+
+/* Copyright (c) 2009 Corinna Vinschen <corinna@vinschen.de> */
+
+==============================================================================
+In picolibc/libc/string/strnlen.c
+
+/*
+FUNCTION
+        <<strnlen>>---character string length
+
+INDEX
+        strnlen
+
+SYNOPSIS
+        #include <string.h>
+        size_t strnlen(const char *<[str]>, size_t <[n]>);
+
+DESCRIPTION
+        The <<strnlen>> function works out the length of the string
+        starting at <<*<[str]>>> by counting chararacters until it
+        reaches a NUL character or the maximum: <[n]> number of
+        characters have been inspected.
+
+RETURNS
+        <<strnlen>> returns the character count or <[n]>.
+
+PORTABILITY
+<<strnlen>> is a GNU extension.
+
+<<strnlen>> requires no supporting OS subroutines.
+
+*/
+
+==============================================================================
+In picolibc/libc/string/strnlen.c
+
+/* Copyright (c) 2002 Jeff Johnston <jjohnstn@redhat.com> */
 
 ==============================================================================
 In picolibc/libm/common/exp.c
@@ -2108,7 +2467,7 @@ In picolibc/libm/math/s_atan.c, picolibc/libm/math/s_atan2.c, picolibc/libm/math
  */
 
 ==============================================================================
-Files with no notice of their own, under picolibc's: picolibc/libc/ctype/ctype_.h, picolibc/libc/include/alloca.h, picolibc/libc/include/limits.h, picolibc/libc/include/machine/_default_types.h, picolibc/libc/include/machine/_endian.h, picolibc/libc/include/machine/_types.h, picolibc/libc/include/machine/endian.h, picolibc/libc/include/machine/stdlib.h, picolibc/libc/include/sys/_locale.h, picolibc/libc/include/sys/lock.h, picolibc/libc/include/sys/string.h, picolibc/libc/include/wctype.h, picolibc/libc/stdlib/abs.c, picolibc/libc/stdlib/local.h, picolibc/libc/string/local.h, picolibc/libc/string/strnlen.c
+Files with no licence text of their own, under picolibc's: picolibc/libc/ctype/ctype_.h, picolibc/libc/include/alloca.h, picolibc/libc/include/limits.h, picolibc/libc/include/machine/_default_types.h, picolibc/libc/include/machine/_endian.h, picolibc/libc/include/machine/_types.h, picolibc/libc/include/machine/endian.h, picolibc/libc/include/machine/stdlib.h, picolibc/libc/include/sys/_locale.h, picolibc/libc/include/sys/lock.h, picolibc/libc/include/sys/string.h, picolibc/libc/include/wctype.h, picolibc/libc/stdlib/abs.c, picolibc/libc/stdlib/local.h, picolibc/libc/string/local.h
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions

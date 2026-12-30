@@ -156,7 +156,11 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
             }
             "--read" => {
                 let free = reads.iter_mut().find(|r| r.is_none()).ok_or(ParseError::Option)?;
-                *free = Some(words.needed()?);
+                let path = words.needed()?;
+                if !nacre_posix::path::openable(path.as_bytes()) {
+                    return Err(ParseError::Read);
+                }
+                *free = Some(path);
             }
             _ => return Err(ParseError::Option),
         }
@@ -272,6 +276,8 @@ pub enum ParseError {
     Quote,
     /// An option of `run` that it does not have, or has been given.
     Option,
+    /// A path `--read` cannot hand over under.
+    Read,
     /// Not a size `--mem` takes.
     Size,
 }
@@ -290,6 +296,7 @@ impl ParseError {
             ParseError::Reserved => RESERVED_NAME,
             ParseError::Quote => "a quote is not closed, or has no blank after it",
             ParseError::Option => "run has --mem, once, and --read, 4 times at most",
+            ParseError::Read => "--read takes the path of a file: no / at its end, 32 names at most",
             ParseError::Size => "not a size; --mem 8M, from 64K to 16M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",
         }

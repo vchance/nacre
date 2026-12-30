@@ -22,7 +22,14 @@ SECTIONS {
     . = 0x400000000000;
     .text   : { *(.text .text.*) } :text
     . = ALIGN(4K);
-    .rodata : { *(.rodata .rodata.*) } :rodata
+    .rodata : {
+        /* "NACRE-C-PROGRAM": every program linked with C by this script holds
+           it, whatever starts it, and no kernel image is made with one. */
+        BYTE(0x4e) BYTE(0x41) BYTE(0x43) BYTE(0x52) BYTE(0x45)
+        BYTE(0x2d) BYTE(0x43) BYTE(0x2d) BYTE(0x50) BYTE(0x52)
+        BYTE(0x4f) BYTE(0x47) BYTE(0x52) BYTE(0x41) BYTE(0x4d)
+        *(.rodata .rodata.*)
+    } :rodata
     .rela.dyn : { *(.rela.*) } :rodata
     .dynsym : { *(.dynsym) } :rodata
     .dynstr : { *(.dynstr) } :rodata

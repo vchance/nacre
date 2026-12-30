@@ -608,6 +608,10 @@ fn run_of_a_file_takes_arguments_and_memory() {
     let read = |program, reads| Ok(Command::Launch(Launch { program, arguments: "", mem: None, reads }));
     assert_eq!(parse(b"run --read \"a b\" /x"), read("/x", [Some("a b"), None, None, None]));
     assert_eq!(parse(b"run --read /1 --read 2 demo"), read("demo", [Some("/1"), Some("2"), None, None]));
+    assert_eq!(parse(b"run --read /words/ /x"), Err(ParseError::Read));
+    assert_eq!(parse(b"run --read .. /x"), Err(ParseError::Read));
+    assert_eq!(parse(format!("run --read {} /x", "/a".repeat(33)).as_bytes()), Err(ParseError::Read));
+    assert!(parse(format!("run --read {} /x", "/a".repeat(32)).as_bytes()).is_ok());
     assert_eq!(parse(b"run --read 1 --read 2 --read 3 --read 4 --read 5 /x"), Err(ParseError::Option));
     assert_eq!(parse(b"run /x \"a b"), Err(ParseError::Quote));
     assert_eq!(console::shell::words("a \"b c\"  d").collect::<Vec<_>>(), ["a", "b c", "d"]);

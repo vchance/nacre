@@ -51,7 +51,16 @@ ACCEPTED = {
 }
 DEFAULT_TEXT = TREE / "picolibc" / "COPYING.picolibc"
 COMMENT = re.compile(r"/\*.*?\*/|(?:^[ \t]*//[^\n]*\n)+", re.S | re.M)
-WORD = re.compile(r"copyright|permission|redistribut|licen[cs]|SPDX|public domain|freely", re.I)
+WORD = re.compile(r"copyright|permission|redistribut|licen[cs]|SPDX|public domain|freely|advertis|acknowledg|warrant"
+                  r"|\b[AL]?GPL|\bGNU\b", re.I)
+# Words that no line of a file may hold outside an accepted notice, unless that
+# line was read and is named in posix/licences.txt.
+FORBIDDEN = re.compile(r"(?i:advertis|acknowledg|\bwarrant)|\b[AL]?GPL|\bGNU\b|General Public")
+# What makes a line that names a holder more than that: it then stays among the
+# notice's words, and the notice is another one.
+TERMS = re.compile(r"(?i:permission|redistribut|licen[cs]|public domain|freely|advertis|acknowledg|warrant)"
+                   r"|\b[AL]?GPL|\bGNU\b|General Public")
+HOLDER = re.compile(r"\s*(copyright\b|\(c\)\s|all rights reserved)", re.I)
 
 
 class Refused(Exception):
@@ -61,7 +70,7 @@ class Refused(Exception):
 def normal(comment):
     """A comment's words, without its marks and its lines of holders."""
     lines = [re.sub(r"^\s*(/\*+|\*+/?|//+)?\s?", "", line).replace("*/", "") for line in comment.splitlines()]
-    lines = [line for line in lines if not re.match(r"\s*(copyright\b|\(c\)\s|all rights reserved)", line, re.I)]
+    lines = [line for line in lines if not HOLDER.match(line) or TERMS.search(line)]
     return " ".join(" ".join(lines).split())
 
 
@@ -75,29 +84,54 @@ def notices_of(text):
     return found
 
 
+def line_digest(line):
+    return hashlib.sha256(" ".join(line.split()).encode()).hexdigest()
+
+
+def holders(text):
+    """The comments of `text` that name a holder of copyright."""
+    return [match.group(0).rstrip() for match in COMMENT.finditer(text)
+            if re.search(r"copyright|\(c\) *[0-9]", match.group(0), re.I)]
+
+
 def accepted(path):
-    """posix/licences.txt: ({digest: class}, {files with no notice})."""
-    digests, bare = {}, set()
+    """posix/licences.txt: ({digest: class}, {files with no notice}, {(file, digest of a line)})."""
+    digests, bare, read = {}, set(), set()
     for line in Path(path).read_text().splitlines():
         if not line or line.startswith("#"):
             continue
         what, kind, *rest = line.split()
+        if kind == "words-read":
+            read.add((rest[0], what))
+            continue
         if kind not in ACCEPTED:
             raise Refused(f"{path}: {kind!r} is no class that is accepted")
         if kind == "no-notice":
             bare.add(what)
         else:
             digests[what] = kind
-    return digests, bare
+    return digests, bare, read
 
 
-def judge(name, text, digests, bare):
+def outside_notices(text, digests):
+    """`text` without its accepted notices."""
+    for digest, comment in notices_of(text):
+        if digest in digests:
+            text = text.replace(comment, "\n")
+    return text
+
+
+def judge(name, text, digests, bare, read=frozenset()):
     """What is wrong with the licence of the file `name`."""
     found = notices_of(text)
-    if not found:
-        return [] if name in bare else [f"{name}: no notice, and it is not named as a file without one"]
-    return [f"{name}: a notice that was not accepted ({digest}): {normal(comment)[:200]}"
-            for digest, comment in found if digest not in digests]
+    wrong = [f"{name}: a notice that was not accepted ({digest}): {normal(comment)[:200]}"
+             for digest, comment in found if digest not in digests]
+    if not found and name not in bare:
+        wrong.append(f"{name}: no notice, and it is not named as a file without one")
+    wrong += [f"{name}: a line that was not read ({line_digest(line)}): {line.strip()[:200]}"
+              for line in outside_notices(text, digests).splitlines()
+              if FORBIDDEN.search(line) and (name, line_digest(line)) not in read]
+    return wrong
 
 
 def listed():
@@ -172,9 +206,9 @@ def read_files():
 
 
 def licences():
-    digests, bare = accepted(LICENCES)
+    digests, bare, read = accepted(LICENCES)
     files = read_files()
-    wrong = [problem for name, text in files for problem in judge(name, text, digests, bare)]
+    wrong = [problem for name, text in files for problem in judge(name, text, digests, bare, read)]
     if wrong:
         raise Refused("\n".join(wrong))
     print(f"posix-third-party: the notices of {len(files)} files are accepted ones")
@@ -198,16 +232,17 @@ def notices_text():
     by_notice = {}
     bare = []
     for name, text in read_files():
-        found = notices_of(text)
+        found = [comment.rstrip() for _, comment in notices_of(text)]
         if not found:
             bare.append(name)
-        for _, comment in found:
-            by_notice.setdefault(comment.rstrip(), []).append(name)
+        # Every holder's line goes with the binaries, a licence's words by it or not.
+        for comment in dict.fromkeys(found + holders(text)):
+            by_notice.setdefault(comment, []).append(name)
     out = ["Notices of the outside C of the POSIX layer. Written by scripts/posix-third-party.py notices.", ""]
     out += [f"{name} {version}: {url}" for name, (version, url, _) in sorted(RELEASES.items())]
     for comment, names in sorted(by_notice.items(), key=lambda item: item[1]):
         out += ["", "=" * 78, "In " + ", ".join(sorted(set(names))), "", comment]
-    out += ["", "=" * 78, "Files with no notice of their own, under picolibc's: " + ", ".join(bare), "",
+    out += ["", "=" * 78, "Files with no licence text of their own, under picolibc's: " + ", ".join(bare), "",
             default_licence(), ""]
     return "\n".join(out)
 
@@ -221,7 +256,7 @@ def notices(check):
 
 
 def self_test():
-    digests, bare = accepted(LICENCES)
+    digests, bare, _ = accepted(LICENCES)
     good = "/* Permission to use, copy, modify, and distribute this software is freely\n * granted, provided that this notice is preserved. */\n"
     known = {notices_of(good)[0][0]: "keep-notice"}
     assert not judge("a.c", good, known, set())
@@ -231,6 +266,23 @@ def self_test():
                   "Under the GNU General Public License."):
         assert judge("a.c", good.replace("preserved.", "preserved. " + added), known, set()), added
         assert judge("a.c", good + f"// {added} Copyright\n", known, set()), added
+    # A forbidden notice beside an accepted one, in each shape it can take.
+    for added in ("/* Copyright 2020 X, licensed under the GNU General Public License v2 */\n",
+                  good.replace("/* ", "/* Copyright 2020 X. All advertising materials must display an acknowledgement.\n * "),
+                  "/* GPL-2.0-only */\n",
+                  "/* All advertising materials mentioning this must display: X */\n",
+                  "int x; // Licensed under the GNU General Public License\n",
+                  "# Licensed under the GNU GPL\n"):
+        text = added if added.startswith("/* Copyright 2020 X.") else good + added
+        assert judge("a.c", text, known, set()), added
+    # A line that was read is accepted by its file and its words, and only so.
+    line = "int x; // as GNU does"
+    assert judge("a.c", good + line + "\n", known, set())
+    assert not judge("a.c", good + line + "\n", known, set(), {("a.c", line_digest(line))})
+    assert judge("b.c", good + line + "\n", known, set(), {("a.c", line_digest(line))})
+    assert not judge("a.c", good + "#if __GNUC__\n#endif\n", known, set())
+    # A holder is shipped with the notices, whether or not a licence's words stand by it.
+    assert holders("/* Copyright (c) 2002 Someone */\n") == ["/* Copyright (c) 2002 Someone */"]
     assert judge("a.c", "int x;\n", known, set())
     assert not judge("a.c", "int x;\n", known, {"a.c"})
     assert set(digests.values()) | {"no-notice"} <= ACCEPTED and bare

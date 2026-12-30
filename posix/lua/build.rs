@@ -82,6 +82,8 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=-T{}", posix.join("c/user-c.ld").display());
     println!("cargo:rustc-link-arg-bins=--gc-sections");
     println!("cargo:rustc-link-arg-bins=-Map={}", out.join("link.map").display());
+    // Who defines and who refers to each name, at the end of that map: scripts/posix-float.py reads it.
+    println!("cargo:rustc-link-arg-bins=--cref");
     // As a library of the program's own, which the linker is given before the
     // standard library's: the Rust target is soft-float, and its
     // `compiler_builtins` has `pow`, `floor` and their like by the same names,

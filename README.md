@@ -123,7 +123,7 @@ own budget, 16 MiB, is what it can be taken from). The file must be a static,
 position independent program of ours, 4 MiB at most; `--mem` goes up to 16M, and
 what it can really be is less. `nacre-fs put <image>
 <path> <file>` puts one in a pool from the host; from a stick, `copy` it first.
-`run --read /script.lua /bin/lua /script.lua` hands that file over to be read;
+`run --read /script.lua /bin/lua /script.lua` hands that file over to be read (Lua needs no `--mem` for a small script);
 a program can open no other. Lua is the first program in C
 (`docs/design-posix.md`, "Stage 1 as built"; `posix/`).
 A name with a blank goes in double quotes (`show "my notes"`). The disk file is made on the first run and

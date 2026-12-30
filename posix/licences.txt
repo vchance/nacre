@@ -112,3 +112,19 @@ picolibc/libc/stdlib/abs.c no-notice
 picolibc/libc/stdlib/local.h no-notice
 picolibc/libc/string/local.h no-notice
 picolibc/libc/string/strnlen.c no-notice
+ecd9d5d82280592070d5872810b3cd3c85c5d207c3d4521a7c39643d011ae4d4 not-a-notice lua/src/loadlib.c
+accf42c79907a40957f86ed873a4063aa3258c53c278cafdc850bada123e4484 not-a-notice picolibc/libc/include/math.h
+6ed1643885272c8c21de01bebdf0f8ad190fae31a6aaa18d058ba2bd4cc6a7ad not-a-notice picolibc/libc/include/stdlib.h
+ca3ee6ade926a6dab32653299a6a212f5736f88f8f8c8279245a315554b2270b not-a-notice picolibc/libc/include/string.h
+97a476a11956e12573f6ba151e567f713c5f3106dbfcc93780690879234bfb2e not-a-notice picolibc/libc/include/string.h
+d012d7b89e0a12e09cb91a5ce4a04b3a44d564525c85ed19f8d75f57532ca51d not-a-notice picolibc/libc/include/sys/cdefs.h
+7b5f91a3813e480beb3106f8bad863d9f06a6498c7b0bf578dc1217b0f207447 not-a-notice picolibc/libc/include/sys/errno.h
+f928191bea4d3449e511ba909976bb8261be16f1907771a4090018d832c1a3f4 not-a-notice picolibc/libc/include/sys/features.h
+975e0707b5130650649da81d78a96594d1f91a1839799432451d1bbb018fa1d2 not-a-notice picolibc/libc/include/sys/features.h
+180a187a59e022ce0a923d5f2cbe2f7a7c7d9c66ed64963e8272852bf1e0369f not-a-notice picolibc/libc/machine/aarch64/asmdefs.h
+a689f3837fc4b5fdac607ff255c4bc6ff923e442f86410db3aaf3d07424077d6 keep-notice picolibc/libc/machine/x86/x86_64mach.h
+17568d0082e53f93830eaa9f1f8e18ab9d33bedb6c302fb853dea45a76b501ca not-a-notice picolibc/libc/string/strnlen.c
+# <SHA-256 of a line> words-read <file>: a line outside every notice, with a word none may bring unread.
+0f9c6ffe5df4b38f560d3538cd2d14891233c140920155a9131c22a24fa15569 words-read picolibc/libc/machine/aarch64/asmdefs.h
+b5f8e2c0cbe3708e4536427e610303ea27bb0c95dc2567422a676cb8a5fa9ded words-read picolibc/libc/machine/x86/setjmp-64.S
+0c451907a32860a57b0c3e383fb1e4cacfc4b5a6c3e051f767b4892bdbe282ed words-read picolibc/libc/string/strerror.c
