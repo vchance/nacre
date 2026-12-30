@@ -16,3 +16,9 @@ nacre-fs = { path = "../fs" }
 # The block service's record of who is owed a failed flush.
 nacre-blk = { path = "../blk" }
 proptest = "1"
+# The heap of a program, which `tests/memory.rs` builds for the host.
+loader = { path = "../loader" }
+
+[[test]]
+name = "memory"
+harness = false

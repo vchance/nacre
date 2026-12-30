@@ -14,6 +14,16 @@ use crate::fs::Txn;
 pub const OWNERS: usize = 8;
 /// Of the keys kept, the ones one owner may have that others still need.
 pub const OWNER_KEYS: usize = 1 << 13;
+/// The most memory the keys kept take ([`cost`]): long names fill it well
+/// before the counts above do, and then the oldest go, whoever's they are.
+pub const LOG_BYTES: usize = 3 << 19;
+/// Past this many owners, those that hold nothing are dropped.
+const OWNERS_KEPT: usize = 8 * OWNERS;
+
+/// What one key takes of the heap: its own block and its place in the map.
+fn cost(key: &[u8]) -> usize {
+    crate::tree::block(key.len()) + 96
+}
 
 /// Where the oldest open transactions began ([`Txn::began`]), `None` for none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,6 +58,9 @@ pub(crate) struct ConflictLog {
     floor: u64,
     /// `OWNER_KEYS`, but for tests.
     share: usize,
+    /// What the keys cost, and the most they may; `LOG_BYTES`, but for tests.
+    bytes: usize,
+    most: usize,
 }
 
 /// The key of the record of the object that `key` is a part of. Whoever changes
@@ -61,7 +74,7 @@ fn record_of(key: &[u8]) -> Option<Vec<u8>> {
 
 impl ConflictLog {
     pub(crate) fn new() -> Self {
-        Self { keys: BTreeMap::new(), owners: BTreeMap::new(), floor: 0, share: OWNER_KEYS }
+        Self { keys: BTreeMap::new(), owners: BTreeMap::new(), floor: 0, share: OWNER_KEYS, bytes: 0, most: LOG_BYTES }
     }
 
     /// Whether `key` itself is known to have changed after `tick`.
@@ -95,34 +108,72 @@ impl ConflictLog {
             if covered {
                 continue;
             }
-            if let Some((_, before)) = self.keys.insert(key, (tick, owner))
-                && let Some(before) = self.owners.get_mut(&before)
-            {
-                before.count -= 1;
+            let takes = cost(&key);
+            match self.keys.insert(key, (tick, owner)) {
+                Some((_, before)) => {
+                    if let Some(before) = self.owners.get_mut(&before) {
+                        before.count -= 1;
+                    }
+                }
+                None => self.bytes += takes,
             }
             self.owners.entry(owner).or_default().count += 1;
         }
-        if self.keys.len() > self.share * OWNERS {
-            // Down to half, so that this is not done for each commit.
-            let mut ticks: Vec<u64> = self.keys.values().map(|(tick, _)| *tick).collect();
-            ticks.sort_unstable();
-            let floor = ticks[ticks.len() - self.share * OWNERS / 2];
-            self.floor = self.floor.max(floor);
-            self.forget(|tick, _| tick <= floor);
+        if self.keys.len() > self.share * OWNERS || self.bytes > self.most {
+            // Down to half, so that this is not done for each commit: the
+            // newest commit of which not half may stay goes, with all before.
+            let mut kept: Vec<(u64, usize)> = self.keys.iter().map(|(key, (tick, _))| (*tick, cost(key))).collect();
+            kept.sort_unstable_by(|a, b| b.cmp(a));
+            let (mut count, mut bytes) = (0, 0);
+            let floor = kept.into_iter().find(|(_, takes)| {
+                count += 1;
+                bytes += takes;
+                count > self.share * OWNERS / 2 || bytes > self.most / 2
+            });
+            if let Some((floor, _)) = floor {
+                self.floor = self.floor.max(floor);
+                self.forget(|tick, _| tick <= floor);
+            }
+        }
+        if self.owners.len() > OWNERS_KEPT {
+            // Nothing is lost with an owner that has no key and no floor.
+            self.owners.retain(|_, o| o.count > 0 || o.floor > 0);
+        }
+        if self.owners.len() > OWNERS_KEPT {
+            // A floor that goes with its owner stays for everybody.
+            let floor = &mut self.floor;
+            self.owners.retain(|_, o| {
+                if o.count == 0 {
+                    *floor = (*floor).max(o.floor);
+                }
+                o.count > 0
+            });
+        }
+    }
+
+    /// The owner is gone: it has no open transaction and will commit no more.
+    /// Its keys stay, for the others.
+    pub(crate) fn forget_owner(&mut self, owner: u64) {
+        if self.owners.get(&owner).is_some_and(|o| o.count == 0) {
+            self.owners.remove(&owner);
+        } else if let Some(known) = self.owners.get_mut(&owner) {
+            (known.floor, known.refused) = (0, None);
         }
     }
 
     /// Forgets what `gone` says: the newest commit among it, 0 for nothing.
     fn forget(&mut self, gone: impl Fn(u64, u64) -> bool) -> u64 {
         let owners = &mut self.owners;
+        let bytes = &mut self.bytes;
         let mut newest = 0;
-        self.keys.retain(|_, (tick, owner)| {
+        self.keys.retain(|key, (tick, owner)| {
             let gone = gone(*tick, *owner);
             if gone {
                 if let Some(owner) = owners.get_mut(owner) {
                     owner.count -= 1;
                 }
                 newest = newest.max(*tick);
+                *bytes -= cost(key);
             }
             !gone
         });
@@ -154,10 +205,11 @@ impl ConflictLog {
             new += usize::from(self.keys.get(key).is_none_or(|(_, who)| *who != owner));
         }
         let share = self.share;
-        let known = self.owners.entry(owner).or_default();
-        if known.count + new <= share {
+        let count = self.owners.get(&owner).map_or(0, |o| o.count);
+        if count + new <= share {
             return true;
         }
+        let known = self.owners.entry(owner).or_default();
         let since = |began: Option<u64>| began.unwrap_or(u64::MAX);
         let (own, others, kept) = (since(open.own), since(open.others), since(open.kept));
         if known.refused.is_some_and(|(at, count, needed)| at == kept && count == known.count && needed + new > share) {
@@ -222,6 +274,21 @@ mod tests {
             let mut t = Txn::at(base);
             t.ranges.insert((object_key(7, item::CHUNK, &[]), object_key(7, item::CHUNK + 1, &[])));
             assert_eq!(log.conflicts(2, &t), conflicts);
+        }
+    }
+
+    #[test]
+    fn long_names_of_many_owners_take_a_bounded_amount_and_miss_no_conflict() {
+        let mut log = ConflictLog::new();
+        for tick in 1..=4000u64 {
+            let mut key = object_key(tick, item::ENTRY, &[]);
+            key.resize(264, b'n');
+            let mut t = Txn::at(tick - 1);
+            t.reads.insert(key.clone());
+            log.add(tick, tick % 200, alloc::vec![key]);
+            assert!(log.bytes <= LOG_BYTES, "{}", log.bytes);
+            assert!(log.conflicts(1000, &t));
+            assert!(log.owners.len() <= OWNERS_KEPT + 1);
         }
     }
 
@@ -319,6 +386,8 @@ mod tests {
                         prop_assert_eq!(says, really);
                     }
                 }
+                prop_assert_eq!(log.bytes, log.keys.keys().map(|k| cost(k)).sum::<usize>());
+                prop_assert!(log.bytes <= log.most);
                 for (id, owner) in &log.owners {
                     prop_assert_eq!(owner.count, log.keys.values().filter(|(_, who)| who == id).count());
                     prop_assert!(!everybody_asked || owner.count <= 12);

@@ -20,6 +20,45 @@ use crate::proto::{
     TXN_BYTES, TXN_ITEMS, TXNS, VERSION_BYTES, flag, kind, mark, op, status,
 };
 
+/// The most chunks that one change of the service's own drops.
+pub const PIECE_CHUNKS: usize = 2048;
+
+/// Cuts `file` to `size`, a change of its own. A grant with a cap may have as
+/// much as it may waiting for a checkpoint from the pieces before: then that is
+/// made first, as the client that is told [`status::LATER`] would have to wait
+/// for it.
+fn piece<D: BlockDevice + Clone>(
+    fs: &mut Fs<D>,
+    ledger: &mut ledger::Ledger,
+    (grant, open): (u64, OpenSince),
+    file: &Handle,
+    size: u64,
+) -> Result<(), Stop> {
+    let mut own = fs.begin();
+    fs.truncate(&mut own, file, size)?;
+    match ledger.admit(fs, &mut own) {
+        Err(Stop::Status(status::LATER)) => {
+            settle_pieces(fs, ledger, (grant, open))?;
+            ledger.admit(fs, &mut own)?;
+        }
+        other => other?,
+    }
+    ledger.commit(fs, own, Durability::Atomic)?;
+    Ok(())
+}
+
+/// Makes what the pieces changed durable, so that the change that follows them
+/// is not put off for them.
+fn settle_pieces<D: BlockDevice + Clone>(
+    fs: &mut Fs<D>,
+    ledger: &mut ledger::Ledger,
+    (grant, open): (u64, OpenSince),
+) -> Result<(), Stop> {
+    fs.checkpoint()?;
+    ledger.begin(fs, grant, open);
+    Ok(())
+}
+
 /// The service's settings: times in nanoseconds of the monotonic clock.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -1289,6 +1328,24 @@ impl<D: BlockDevice + Clone> Service<D> {
             op::REMOVE => {
                 let name = String::from(text(&buffer[..input])?);
                 let dir = session.handle(a)?;
+                if b == 0 {
+                    // A file of many chunks is shortened first, in changes of
+                    // their own: one that held them all would take more
+                    // memory than there is, and is refused.
+                    let mut pieces = false;
+                    // What is wrong with the request is said by the change below.
+                    while let Ok(Some((file, cut))) = fs.cut_of_removed(None, &dir, &name, PIECE_CHUNKS) {
+                        piece(fs, ledger, (session.grant, open), &file, cut)?;
+                        pieces = true;
+                    }
+                    if pieces {
+                        settle_pieces(fs, ledger, (session.grant, open))?;
+                    }
+                } else if let Some(txn) = session.txn(b)?
+                    && matches!(fs.cut_of_removed(Some(txn), &dir, &name, TXN_ITEMS), Ok(Some(_)))
+                {
+                    return refuse(status::FULL);
+                }
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &dir)?;
                     Ok(fs.remove(txn, &dir, &name)?)
@@ -1433,6 +1490,20 @@ impl<D: BlockDevice + Clone> Service<D> {
             }
             op::TRUNCATE => {
                 let file = session.handle(a)?;
+                if b == 0 {
+                    let mut pieces = false;
+                    while let Ok(Some(cut)) = fs.cut_of(None, &file, c, PIECE_CHUNKS) {
+                        piece(fs, ledger, (session.grant, open), &file, cut)?;
+                        pieces = true;
+                    }
+                    if pieces {
+                        settle_pieces(fs, ledger, (session.grant, open))?;
+                    }
+                } else if let Some(txn) = session.txn(b)?
+                    && matches!(fs.cut_of(Some(txn), &file, c, TXN_ITEMS), Ok(Some(_)))
+                {
+                    return refuse(status::FULL);
+                }
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &file)?;
                     Ok(fs.truncate(txn, &file, c)?)

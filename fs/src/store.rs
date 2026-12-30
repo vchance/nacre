@@ -216,7 +216,10 @@ impl Written {
     }
 }
 
-const CACHE_NODES: usize = 512;
+/// The most memory the cached nodes hold, by [`Node::held`]. A count of nodes
+/// does not bound it: a node of short names holds several times its size on the
+/// device.
+pub const CACHE_BYTES: usize = 2 << 20;
 
 pub(crate) struct Store<D> {
     pub dev: D,
@@ -224,6 +227,8 @@ pub(crate) struct Store<D> {
     pub space: Space,
     /// Clean nodes, named by address and checked against the hash.
     cache: BTreeMap<u64, (Hash, Arc<Node>)>,
+    /// What the cached nodes hold.
+    cached: usize,
     pub written: Written,
     /// Calls of [`Store::read_run`].
     pub reads: u64,
@@ -408,6 +413,7 @@ impl<D: BlockDevice> Store<D> {
             geo,
             space: Space::new(geo.data_blocks()),
             cache: BTreeMap::new(),
+            cached: 0,
             written: Written::default(),
             reads: 0,
             streams: Vec::new(),
@@ -582,12 +588,22 @@ impl<D: BlockDevice> Store<D> {
     /// For the walks that judge the device.
     pub fn forget_nodes(&mut self) {
         self.cache.clear();
+        self.cached = 0;
+    }
+
+    fn forget_node(&mut self, address: u64) {
+        if let Some((_, node)) = self.cache.remove(&address) {
+            self.cached -= node.held();
+        }
     }
 
     pub fn remember(&mut self, pointer: &Pointer, node: Arc<Node>) {
-        if self.cache.len() >= CACHE_NODES {
-            self.cache.clear();
+        self.forget_node(pointer.address);
+        let held = node.held();
+        if self.cached + held > CACHE_BYTES {
+            self.forget_nodes();
         }
+        self.cached += held;
         self.cache.insert(pointer.address, (pointer.hash, node));
     }
 
@@ -599,7 +615,7 @@ impl<D: BlockDevice> Store<D> {
             Some(end) if end <= self.geo.data_blocks() => {}
             _ => return Err(Error::Corrupt("write outside the data area")),
         }
-        self.cache.remove(&address);
+        self.forget_node(address);
         self.forget_run();
         if blocks == 0 {
             return Ok(blake3::hash(bytes));

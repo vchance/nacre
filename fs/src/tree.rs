@@ -67,6 +67,39 @@ impl Node {
         }
     }
 
+    /// An upper bound on the heap this node takes as the cache holds it: its
+    /// keys and values, each in a block of its own, the list of them, and the
+    /// node's own block and place in the cache.
+    pub fn held(&self) -> usize {
+        let items = match &self.body {
+            Body::Leaf(items) => {
+                items.capacity() * size_of::<(Vec<u8>, Vec<u8>)>()
+                    + items.iter().map(|(k, v)| block(k.capacity()) + block(v.capacity())).sum::<usize>()
+            }
+            Body::Inner(children) => {
+                children.capacity() * size_of::<(Vec<u8>, Link)>()
+                    + children.iter().map(|(k, _)| block(k.capacity())).sum::<usize>()
+            }
+        };
+        block(items) + 256
+    }
+
+    /// [`Self::held`] of this node and of every one below it that is in
+    /// memory only.
+    fn held_below(&self) -> usize {
+        let below = match &self.body {
+            Body::Leaf(_) => 0,
+            Body::Inner(children) => children
+                .iter()
+                .map(|(_, link)| match link {
+                    Link::Mem(child) => child.held_below(),
+                    Link::Disk(_) => 0,
+                })
+                .sum(),
+        };
+        self.held() + below
+    }
+
     fn is_empty(&self) -> bool {
         match &self.body {
             Body::Leaf(items) => items.is_empty(),
@@ -108,7 +141,27 @@ pub(crate) struct Tree {
 
 type Split = Option<(Vec<u8>, Box<Node>)>;
 
+/// What the program's heap gives for `bytes`: a power of two from 16 bytes to
+/// 2 KiB, else whole pages.
+pub(crate) const fn block(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        1..=2048 => {
+            if bytes < 16 { 16 } else { bytes.next_power_of_two() }
+        }
+        _ => bytes.next_multiple_of(4096),
+    }
+}
+
 impl Tree {
+    /// The memory of the nodes changed and not yet written.
+    pub fn held(&self) -> usize {
+        match &self.root {
+            Link::Mem(node) => node.held_below(),
+            Link::Disk(_) => 0,
+        }
+    }
+
     /// The tree a pointer names.
     pub fn open(root: Pointer, kind: u8) -> Self {
         Self {

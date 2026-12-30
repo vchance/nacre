@@ -28,7 +28,13 @@ pub(crate) const ROOT: u64 = 1;
 /// checkpoint that makes it part of the pool. Writing costs no flush. A commit
 /// holds at most this and what its own transaction brought. The file service
 /// has 24 MiB for all it holds.
-pub const DIRTY_LIMIT: u64 = 4 << 20;
+pub const DIRTY_LIMIT: u64 = 2 << 20;
+
+/// The most memory that the trees' changed nodes hold once a commit that is
+/// not durable has returned: past it the commit makes a checkpoint.
+pub const CHANGED_LIMIT: usize = 2 << 20;
+/// How many keys are changed between two looks at it, each of which walks them.
+const CHANGED_LOOK: usize = 64;
 
 /// What one chunk held can take beyond its bytes: a heap rounds it up by less
 /// than a page, and the map that names it takes some more.
@@ -349,6 +355,8 @@ pub struct Fs<D: BlockDevice> {
     /// Content committed and not yet written: (object, offset) to bytes.
     pub(crate) dirty: BTreeMap<(u64, u64), Vec<u8>>,
     dirty_bytes: u64,
+    /// Keys changed since the changed nodes were last measured.
+    changed_keys: usize,
     /// Blocks the dirty chunks will take, the most one of them takes, and
     /// how many of them are longer than a node.
     dirty_blocks: u64,
@@ -494,6 +502,7 @@ impl<D: BlockDevice> Fs<D> {
             head_id: [0; 32],
             dirty: BTreeMap::new(),
             dirty_bytes: 0,
+            changed_keys: 0,
             dirty_blocks: 0,
             dirty_biggest: 0,
             dirty_long: 0,
@@ -662,6 +671,7 @@ impl<D: BlockDevice> Fs<D> {
                         head_id,
                         dirty: BTreeMap::new(),
                         dirty_bytes: 0,
+                        changed_keys: 0,
                         dirty_blocks: 0,
                         dirty_biggest: 0,
                         dirty_long: 0,
@@ -1157,9 +1167,14 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// The offsets, from `from` up, at which `object` has a chunk.
-    pub(crate) fn chunk_offsets(&mut self, src: &mut Src<'_>, object: u64, from: u64) -> Result<Vec<u64>, Error> {
+    /// Where the chunks of `object` at and past `from` begin; of more than
+    /// `keep`, only the last `keep`, so that asking about a large file takes
+    /// little memory.
+    pub(crate) fn chunk_offsets(&mut self, src: &mut Src<'_>, object: u64, from: u64, keep: usize) -> Result<Vec<u64>, Error> {
         if self.version == VERSION_2 {
-            return self.chunk_offsets_v2(src, object, from);
+            let mut offsets = self.chunk_offsets_v2(src, object, from)?;
+            offsets.drain(..offsets.len().saturating_sub(keep));
+            return Ok(offsets);
         }
         let low = format::chunk_key(object, from);
         let high = object_key(object, item::CHUNK + 1, &[]);
@@ -1169,6 +1184,9 @@ impl<D: BlockDevice> Fs<D> {
             match format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest)) {
                 Ok(offset) => {
                     offsets.insert(offset);
+                    if offsets.len() > keep {
+                        offsets.pop_first();
+                    }
                 }
                 Err(_) => bad = true,
             }
@@ -1182,7 +1200,12 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Corrupt("chunk key"));
         }
         if !matches!(src, Src::At(_)) {
-            offsets.extend(self.dirty.range((object, from)..=(object, u64::MAX)).map(|(&(_, offset), _)| offset));
+            for (&(_, offset), _) in self.dirty.range((object, from)..=(object, u64::MAX)) {
+                offsets.insert(offset);
+                if offsets.len() > keep {
+                    offsets.pop_first();
+                }
+            }
         }
         if let Src::Txn(txn) = src {
             txn.note_range(&low, &high);
@@ -1381,6 +1404,12 @@ impl<D: BlockDevice> Fs<D> {
     /// (`docs/design-storage-fairness.md`).
     pub fn log_has_room(&mut self, owner: u64, txn: &mut Txn, open: &OpenSince) -> bool {
         self.log.room(owner, txn, open, self.tick)
+    }
+
+    /// `owner` has no open transaction and will commit no more: what the
+    /// conflict log remembers about it, beside the changes it made, goes.
+    pub fn forget_owner(&mut self, owner: u64) {
+        self.log.forget_owner(owner);
     }
 
     /// The bytes of content and of items that `txn` gives the next checkpoint to
@@ -1627,6 +1656,7 @@ impl<D: BlockDevice> Fs<D> {
             }
             fs.dispose()?;
             fs.tick += 1;
+            fs.changed_keys += keys.len();
             fs.log.add(fs.tick, owner, keys);
             fs.vol_dirty = true;
             if fs.dirty_held() > DIRTY_LIMIT {
@@ -1640,7 +1670,16 @@ impl<D: BlockDevice> Fs<D> {
                 self.target = Some(self.next());
                 self.checkpoint()
             }
-            Durability::Atomic => Ok(self.next()),
+            Durability::Atomic => {
+                let at = self.next();
+                if self.changed_keys >= CHANGED_LOOK {
+                    self.changed_keys = 0;
+                    if self.changed_held() > CHANGED_LIMIT {
+                        self.checkpoint()?;
+                    }
+                }
+                Ok(at)
+            }
         }
     }
 
@@ -1698,6 +1737,11 @@ impl<D: BlockDevice> Fs<D> {
     /// written.
     pub fn dirty_held(&self) -> u64 {
         self.dirty_bytes + self.dirty.len() as u64 * DIRTY_EACH
+    }
+
+    /// The memory of the trees' nodes changed and not yet written.
+    pub fn changed_held(&self) -> usize {
+        self.tree.held() + self.objects.as_ref().map_or(0, |tree| tree.held())
     }
 
     // ---- the checkpoint ----
