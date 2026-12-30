@@ -51,6 +51,7 @@ Searched `kernel/` and `core/`, 2026-12-15:
 | SMEP and SMAP (x86-64), PAN (AArch64), where the CPU has them; not required | `arch/*/paging.rs` |
 | Floating-point and vector state saved and restored at every switch, never lazily | `arch/x86_64/fpu.rs`; README |
 | AArch64: `TPIDR_EL0`, which a program writes without the kernel, is cleared at every entry to a program (not saved; a program is not promised it). A program's access to `SCXTNUM_EL0` traps | `arch/aarch64/user.s`, `arch/aarch64/paging.rs`; `user/src/userreg.rs` |
+| x86-64: DS, ES, FS and GS, which a program loads without the kernel, are zero at every entry to a program (read each time, loaded only where one is not zero; not saved) | `arch/x86_64/user.s`; `user/src/userreg.rs` |
 | Set on every core, whatever the firmware left. AArch64: at EL0 no counter or timer, performance monitor, debug channel, SVE, SME, `TPIDR2_EL0` or `PSTATE.DAIF`. x86-64: `CR4.FSGSBASE` and `CR4.PKE` clear | `arch/aarch64/exception.rs`, `arch/aarch64/paging.rs`, `arch/x86_64/fpu.rs`; `user/src/bin/intruder.rs` |
 | PCIDs and ASIDs: a switch of address space flushes nothing | `arch/*/paging.rs` |
 
