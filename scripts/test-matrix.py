@@ -13879,8 +13879,9 @@ def main():
     # A run of only the machines with a disk needs one kernel and no Arm tool.
     # `usbfat`'s have a kernel of their own and need nothing else.
     usb = any(m.get("usbfat") for m in chosen)
-    # The `log` lines build their own kernels.
-    others = [m for m in chosen if not m.get("usbfat") and not m.get("log")]
+    # The `log` lines and those that save a report build their own kernels, and
+    # make their own sticks.
+    others = [m for m in chosen if not any(m.get(k) for k in ("usbfat", "log", "usbsave", "nvmesave"))]
     block_only = bool(others) and all(m.get("block") for m in others)
     net_only = bool(others) and all(m.get("net") for m in others)
     x86_only = all(m.get("block") or m.get("net") for m in others)
