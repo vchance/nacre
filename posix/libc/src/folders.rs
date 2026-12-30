@@ -196,10 +196,12 @@ impl Listing {
     /// whether it is a folder. `None` at the end.
     pub fn next(&mut self, path: &[u8], folders: &mut Folders, name: &mut [u8; 255]) -> Result<Option<(usize, bool)>, c_int> {
         // The names on the way to what was handed over, each once.
-        while let Some(root) = folders.handed().nth(self.above) {
+        loop {
             let i = self.above;
+            // Copied: the folders are asked about the name below.
+            let Some(root) = folders.handed().nth(i).map(<[u8]>::to_vec) else { break };
             self.above += 1;
-            let Some(next) = towards(path, root) else { continue };
+            let Some(next) = towards(path, &root) else { continue };
             if folders.handed().take(i).any(|before| towards(path, before) == Some(next)) {
                 continue;
             }
