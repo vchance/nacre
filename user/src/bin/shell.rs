@@ -249,14 +249,29 @@ type Taken = (u64, u64);
 /// that is not moved reaches. `None` if no place was found.
 fn somewhere(n: usize, span: u64, taken: &[Taken]) -> Option<u64> {
     let limits = loader::Limits::NACRE;
-    let clear = |base: u64| taken.iter().all(|&(from, to)| base + span <= from || base >= to);
-    let fixed = limits.user_base + loader::place::IMAGES.0 + (n as u64 + 1) * nacre_linker::SPAN_MOST;
+    // With a page that nothing is mapped at between it and each neighbour.
+    let clear = |base: u64| taken.iter().all(|&(from, to)| base + span + loader::PAGE <= from || base >= to + loader::PAGE);
+    let fixed = limits.user_base + loader::place::IMAGES.0 + (n as u64 + 1) * 2 * nacre_linker::SPAN_MOST;
     match user::aslr::library(span) {
         None => Some(fixed).filter(|&base| clear(base)),
-        // One try in thousands meets the program or another library.
+        // A try meets the program or another library seldom: about one in
+        // thirty where both are of 1 GiB, which is the most.
         Some(first) => core::iter::once(first)
             .chain((0..8).filter_map(|_| user::aslr::library(span)))
             .find(|&base| clear(base)),
+    }
+}
+
+/// Why the libraries could not be mapped.
+enum Unjoined {
+    /// No address was found for one.
+    NoPlace,
+    Call(Error),
+}
+
+impl From<Error> for Unjoined {
+    fn from(error: Error) -> Self {
+        Unjoined::Call(error)
     }
 }
 
@@ -270,7 +285,7 @@ fn join<'a>(
     image: &'a [u8],
     slide: u64,
     libraries: &[Joined<'a>],
-) -> Result<(alloc::vec::Vec<alloc::vec::Vec<(&'a [u8], u64)>>, alloc::vec::Vec<u64>), Error> {
+) -> Result<(alloc::vec::Vec<alloc::vec::Vec<(&'a [u8], u64)>>, alloc::vec::Vec<u64>), Unjoined> {
     let machine = user::spawn::MACHINE;
     // All of this was done once before the program was made, and said.
     let lent = nacre_linker::exports(image, machine, slide).map_err(|_| Error::Invalid)?;
@@ -280,7 +295,7 @@ fn join<'a>(
     let (mut exports, mut starts) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
     for (n, joined) in libraries.iter().enumerate() {
         let span = joined.library.span();
-        let base = somewhere(n, span, &taken).ok_or(Error::Invalid)?;
+        let base = somewhere(n, span, &taken).ok_or(Unjoined::NoPlace)?;
         taken.push((base, base + span));
         let linked = joined.library.link(base, &lent).map_err(|_| Error::Invalid)?;
         for piece in &linked.pieces {
@@ -589,7 +604,14 @@ impl Jobs {
                 let (exports, starts) = if libraries.is_empty() {
                     Default::default()
                 } else {
-                    join(child, budget, image, user::spawn::child_slide(), libraries)?
+                    match join(child, budget, image, user::spawn::child_slide(), libraries) {
+                        Ok(joined) => joined,
+                        Err(Unjoined::NoPlace) => {
+                            let _ = writeln!(console, "{ERROR}no free place for a library{PLAIN}");
+                            return Err(Error::Invalid);
+                        }
+                        Err(Unjoined::Call(error)) => return Err(error),
+                    }
                 };
                 let mapped: alloc::vec::Vec<start::Library<'_>> = libraries
                     .iter()
@@ -1171,6 +1193,8 @@ impl System for Jobs {
         }
         // Said where the program is not from the usual volume.
         let mut elsewhere = None;
+        // The program's file, once it is read.
+        let mut program = None;
         let reading = |shell: &mut Self| {
             shell.hand_over(&launch, &mut files)?;
             shell.read_libraries(&launch, &mut libraries)?;
@@ -1195,25 +1219,22 @@ impl System for Jobs {
                             storage::read_program(at.path, FILES, interrupt, IMAGE)?
                         }
                     };
-                    if let Err(refusal) = shell.unstopped() {
-                        let _ = delete(file.memory);
-                        return Err(refusal);
-                    }
                     Some(file)
                 }
                 false => None,
             };
-            shell.unstopped()?;
-            Ok::<_, Refusal>(file)
+            // Kept where it is deleted whatever follows.
+            program = file;
+            shell.unstopped()
         };
         // A program that is in the kernel, with no file to read, needs no
         // watch.
         let read = match is_file || launch.reads[0].is_some() {
             true => self.attended(reading),
-            false => Ok(None),
+            false => Ok(()),
         };
         let held = files.iter().map(|(name, memory)| (name.as_str(), *memory)).collect::<alloc::vec::Vec<_>>();
-        let started = read.and_then(|file| {
+        let started = read.and_then(|()| {
             // Said before the program can write: what it opens a volume's
             // file as.
             for (path, (opened, _)) in launch.reads.iter().copied().flatten().zip(&held) {
@@ -1225,7 +1246,7 @@ impl System for Jobs {
                 let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held, libraries: &[] };
                 return self.take_on(&start).map_err(run_said);
             }
-            let Some(file) = file else {
+            let Some(file) = &program else {
                 return Err(Refusal::Said("no such program"));
             };
             // SAFETY: `read_program` left `bytes` bytes mapped there, which
@@ -1235,15 +1256,18 @@ impl System for Jobs {
                 let name = path.rsplit('/').next().unwrap_or("?");
                 alloc::format!("started {name} from {called}")
             });
-            let started = self.launch_file(&launch, image, &held, &libraries, &arguments, pages, place, said.as_deref());
-            // The program has its own copy.
-            for (_, library) in libraries {
-                let _ = delete(library.memory);
-            }
-            let _ = delete(file.memory);
-            started
+            self.launch_file(&launch, image, &held, &libraries, &arguments, pages, place, said.as_deref())
         });
-        // The program, if there is one, holds what was handed to it.
+        // The program, if there is one, has its own copy of its file and of
+        // the libraries, and holds what was handed to it. What was read goes
+        // back whether or not it was started: a library left mapped would
+        // leave no room for the next one.
+        if let Some(file) = program {
+            let _ = delete(file.memory);
+        }
+        for (_, library) in libraries {
+            let _ = delete(library.memory);
+        }
         for (_, memory) in files {
             let _ = delete(memory);
         }

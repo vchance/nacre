@@ -335,6 +335,11 @@ whole of the C library it is built with, which is the part of picolibc that is
 vendored: 23 KiB more of the program. A function outside that part is refused
 as missing. Where stage 1 is narrower than the text above:
 
+- At most 4096 symbols, 8192 relocations and 256 start functions in a
+  library, and 4096 symbols in a program that lends: the shell has little
+  memory left beside a program and its libraries, and these keep the joining
+  under 1 MiB (`linker/tests/memory.rs`).
+- Tables in an executable segment are refused: link with `-z separate-code`.
 - A library with `DT_NEEDED` is refused, so circles of needs cannot be.
 - It must be linked with `-z relro -z now` (a table of addresses that would
   stay writable is refused) and with `DT_HASH` (`--hash-style=sysv` or `both`),

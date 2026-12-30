@@ -30,6 +30,17 @@ use loader::{Access, ElfError, Limits, PAGE, PROGRAM_HEADER, Segment, headers, s
 pub const SPAN_MOST: u64 = 1 << 30;
 /// The most segments of a library.
 pub const SEGMENTS_MOST: usize = 16;
+// What a file may make this collect is bounded before it is collected: the
+// shell that does the work has little memory left beside a program and its
+// libraries (`tests/memory.rs` counts it). Lua, which lends the whole of its C
+// library, has 330 symbols.
+
+/// The most symbols of a library, and of a program that lends its names.
+pub const SYMBOLS_MOST: usize = 4096;
+/// The most relocations of a library, both tables together.
+pub const RELOCATIONS_MOST: usize = 8192;
+/// The most start functions of a library.
+pub const STARTS_MOST: usize = 256;
 /// The longest name of a symbol or a library.
 pub const NAME_MOST: usize = 1024;
 /// The bytes every C library of Nacre's holds: a library that has one of its
@@ -144,6 +155,10 @@ pub enum Refusal<'a> {
     Finalisers,
     /// No `DT_HASH`, which says how many symbols there are.
     NoSymbolCount,
+    /// More of something than is taken: what, and the most.
+    TooMany(&'static str, usize),
+    /// Its tables are in a segment that is executed.
+    TablesInCode,
 }
 
 impl Refusal<'_> {
@@ -174,6 +189,8 @@ impl Refusal<'_> {
             Refusal::Libc => out.write_str("has a C library of its own inside: link it without one"),
             Refusal::Finalisers => out.write_str("has functions to run when it ends, which are not run here"),
             Refusal::NoSymbolCount => out.write_str("does not say how many symbols it has: link it with --hash-style=both"),
+            Refusal::TooMany(what, most) => write!(out, "has too many {what}: {most} at most are taken"),
+            Refusal::TablesInCode => out.write_str("keeps its tables in its code: link it with -z separate-code"),
         }
     }
 }
@@ -253,14 +270,21 @@ impl<'a> Segments<'a> {
         self.all.iter().take(self.count).flatten()
     }
 
-    /// `size` bytes of the file of a segment that is only read, at `address`.
-    fn constant(&self, address: u64, size: u64) -> Option<&'a [u8]> {
-        let end = address.checked_add(size)?;
-        let holder = self.iter().find(|s| {
-            s.access == Access::ReadOnly && address >= s.address && end <= s.address + s.data.len() as u64
-        })?;
-        let from = usize::try_from(address - holder.address).ok()?;
-        holder.data.get(from..from.checked_add(usize::try_from(size).ok()?)?)
+    /// `size` bytes of the file of a segment that is only read, at `address`:
+    /// a table of the file, which `outside` says is not there.
+    fn constant(&self, address: u64, size: u64, outside: &'static str) -> Result<&'a [u8], Refusal<'a>> {
+        let found = || {
+            let end = address.checked_add(size)?;
+            let holder = self.iter().find(|s| {
+                s.access == Access::ReadOnly && address >= s.address && end <= s.address + s.data.len() as u64
+            })?;
+            let from = usize::try_from(address - holder.address).ok()?;
+            holder.data.get(from..from.checked_add(usize::try_from(size).ok()?)?)
+        };
+        let in_code = || {
+            self.iter().any(|s| s.access == Access::ReadExecute && address >= s.address && address < s.address + s.memory_size)
+        };
+        found().ok_or_else(|| if in_code() { Refusal::TablesInCode } else { Refusal::Damaged(outside) })
     }
 }
 
@@ -299,16 +323,17 @@ impl<'a> Symbols<'a> {
         // The hash table's second word is the number of symbols. Its chains
         // are not walked: a file could make a circle of them.
         let hash = dynamic.get(tag::HASH).ok_or(Refusal::NoSymbolCount)?;
-        let words = segments.constant(hash, 8).ok_or(Refusal::Damaged("its hash table is outside the file"))?;
-        let count = u64::from(u32_at(words, 4));
-        let table = segments
-            .constant(at, count * SYMBOL as u64)
-            .ok_or(Refusal::Damaged("its symbol table is outside the file"))?;
-        let strings = dynamic
+        let words = segments.constant(hash, 8, "its hash table is outside the file")?;
+        let count = u32_at(words, 4) as usize;
+        if count > SYMBOLS_MOST {
+            return Err(Refusal::TooMany("symbols", SYMBOLS_MOST));
+        }
+        let table = segments.constant(at, (count * SYMBOL) as u64, "its symbol table is outside the file")?;
+        let (at, size) = dynamic
             .get(tag::STRTAB)
             .zip(dynamic.get(tag::STRSZ))
-            .and_then(|(at, size)| segments.constant(at, size))
             .ok_or(Refusal::Damaged("its strings are outside the file"))?;
+        let strings = segments.constant(at, size, "its strings are outside the file")?;
         Ok(Some(Symbols { table, strings }))
     }
 
@@ -533,16 +558,18 @@ impl<'a> Library<'a> {
             return Err(Refusal::Needs(symbols.string(needed)?));
         }
         let name = dynamic.get(tag::SONAME).map(|at| symbols.string(at)).transpose()?;
+        if name.is_some_and(|name| name.is_empty() || name.contains(&b'/')) {
+            return Err(Refusal::Damaged("its name is empty, or has a / in it"));
+        }
 
         let table = |at: u64, size: u64| -> Result<&'a [u8], Refusal<'a>> {
             let at = dynamic.get(at);
             let size = dynamic.get(size);
             match (at, size) {
                 (None, None) => Ok(&[]),
-                (Some(at), Some(size)) if size.is_multiple_of(RELA as u64) => file
-                    .segments
-                    .constant(at, size)
-                    .ok_or(Refusal::Damaged("a relocation table is outside the file")),
+                (Some(at), Some(size)) if size.is_multiple_of(RELA as u64) => {
+                    file.segments.constant(at, size, "a relocation table is outside the file")
+                }
                 _ => Err(Refusal::Damaged("a relocation table does not agree with its size")),
             }
         };
@@ -553,6 +580,23 @@ impl<'a> Library<'a> {
         let jumps = table(tag::JMPREL, tag::PLTRELSZ)?;
         if !jumps.is_empty() && dynamic.get(tag::PLTREL) != Some(tag::RELA) {
             return Err(Refusal::Damaged("its calls are relocated in a way not taken here"));
+        }
+        if (rela.len() + jumps.len()) / RELA > RELOCATIONS_MOST {
+            return Err(Refusal::TooMany("relocations", RELOCATIONS_MOST));
+        }
+        // One table named twice would be read twice.
+        let range = |at: u64, size: usize| dynamic.get(at).map(|at| (at, at.saturating_add(size as u64)));
+        if !rela.is_empty()
+            && !jumps.is_empty()
+            && let (Some(a), Some(b)) = (range(tag::RELA, rela.len()), range(tag::JMPREL, jumps.len()))
+            && a.0 < b.1
+            && b.0 < a.1
+        {
+            return Err(Refusal::Damaged("its two relocation tables overlap"));
+        }
+        let starts = dynamic.get(tag::INIT_ARRAYSZ).unwrap_or(0) / WORD + u64::from(dynamic.get(tag::INIT).is_some());
+        if starts > STARTS_MOST as u64 {
+            return Err(Refusal::TooMany("start functions", STARTS_MOST));
         }
         Ok(Library { machine, file, symbols, name, tables: [jumps, rela] })
     }
@@ -589,7 +633,7 @@ impl<'a> Library<'a> {
         let span = self.span();
         // (where, as linked; what goes there; whether it is in a table of
         // addresses).
-        let mut writes: Vec<(u64, u64, bool)> = Vec::new();
+        let mut writes: Vec<(u64, u64, bool)> = Vec::with_capacity(self.tables.iter().map(|t| t.len() / RELA).sum());
         for entry in self.tables.iter().flat_map(|t| t.chunks_exact(RELA)) {
             let (target, info, addend) = (u64_at(entry, 0), u64_at(entry, 8), u64_at(entry, 16));
             let (number, index) = (info as u32, (info >> 32) as usize);
@@ -645,7 +689,8 @@ impl<'a> Library<'a> {
             let end = (segment.address + segment.memory_size).next_multiple_of(PAGE);
             let relro = self.file.relro == Some(segment.address);
             let file_end = segment.address + segment.data.len() as u64;
-            let mut here = Vec::new();
+            let below = writes[placed..].partition_point(|w| w.0 < file_end);
+            let mut here = Vec::with_capacity(below);
             while let Some(&(target, value, slot)) = writes.get(placed) {
                 if target >= file_end {
                     break;
@@ -683,7 +728,8 @@ impl<'a> Library<'a> {
                     })
             })
         };
-        let mut starts = Vec::new();
+        let size = self.file.dynamic.get(tag::INIT_ARRAYSZ).unwrap_or(0).min(STARTS_MOST as u64 * WORD);
+        let mut starts = Vec::with_capacity((size / WORD) as usize + 1);
         if let Some(init) = self.file.dynamic.get(tag::INIT) {
             starts.push(base.wrapping_add(init));
         }
@@ -716,7 +762,7 @@ impl<'a> Library<'a> {
             return Err(Refusal::Damaged("a start function is not in its code"));
         }
 
-        let mut exports = Vec::new();
+        let mut exports = Vec::with_capacity(self.symbols.count());
         for index in 1..self.symbols.count() {
             let symbol = self.symbols.get(index)?;
             if symbol.lent() {

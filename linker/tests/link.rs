@@ -332,8 +332,9 @@ fn hostile_tables_and_counts() {
         change(&mut make);
         said(&make)
     };
-    // More symbols than the file could hold.
-    assert_eq!(with(|m| m.nchain = Some(u32::MAX)), "is damaged: its symbol table is outside the file");
+    // More symbols than are taken, and more than the file could hold.
+    assert_eq!(with(|m| m.nchain = Some(u32::MAX)), "has too many symbols: 4096 at most are taken");
+    assert_eq!(with(|m| m.nchain = Some(4096)), "is damaged: its symbol table is outside the file");
     // Fewer than the relocations name.
     assert_eq!(with(|m| m.nchain = Some(1)), "is damaged: a relocation names a symbol that is not there");
     assert_eq!(with(|m| m.rela.push((u64::MAX - 7, RELATIVE, 0, 0))), "is damaged: a relocation is outside the library's bytes");
@@ -343,7 +344,7 @@ fn hostile_tables_and_counts() {
     assert_eq!(with(|m| m.rela.push((SLOT as u64, RELATIVE, 0, 0))), "is damaged: two relocations are of one place");
     assert_eq!(with(|m| m.symbols[0].value = u64::MAX), "is damaged: a symbol is outside the library");
     assert_eq!(with(|m| m.dynamic[0].1 = END as u64), "is damaged: its start functions are outside the file");
-    assert_eq!(with(|m| m.dynamic[1].1 = u64::MAX - 7), "is damaged: its start functions are outside the file");
+    assert_eq!(with(|m| m.dynamic[1].1 = u64::MAX - 7), "has too many start functions: 256 at most are taken");
     assert_eq!(with(|m| m.rela[0].3 = RO as u64), "is damaged: a start function is not in its code");
     assert_eq!(with(|m| m.dynamic.push((12, u64::MAX))), "is damaged: a start function is not in its code");
     assert_eq!(with(|m| m.dynamic.push((6, 0))), "is damaged: its dynamic section says a thing twice");
@@ -390,5 +391,47 @@ proptest::proptest! {
         }
         said_of(&image);
         let _ = exports(&image, X86, u64::MAX);
+    }
+}
+
+#[test]
+fn two_segments_never_share_a_page() {
+    let mut image = build(&good());
+    // Code that ends at 0x2800, and data that starts there.
+    for offset in [32, 40] {
+        put(&mut image, 64 + 56 + offset, &0x800u64.to_le_bytes());
+    }
+    for offset in [8, 16, 24] {
+        put(&mut image, 64 + 2 * 56 + offset, &0x2800u64.to_le_bytes());
+    }
+    assert_eq!(said_of(&image), "is not a library that can be loaded: Overlap");
+}
+
+#[test]
+fn a_name_that_is_none() {
+    let line = "is damaged: its name is empty, or has a / in it";
+    // The name at 0 is the empty one; `extra` starts at 1.
+    let mut make = good();
+    make.dynamic.push((14, 0));
+    assert_eq!(said(&make), line);
+    let mut make = good();
+    make.extra = "../libc.so";
+    make.dynamic.push((14, 1));
+    assert_eq!(said(&make), line);
+}
+
+#[test]
+fn tables_in_the_code_are_said_to_be_there() {
+    let line = "keeps its tables in its code: link it with -z separate-code";
+    // Each table's tag, moved into the code.
+    for tag in [4u64, 5, 6, 7, 23] {
+        let mut image = build(&good());
+        for i in 0..20 {
+            let at = DYNAMIC + i * 16;
+            if image[at..at + 8] == tag.to_le_bytes() {
+                put(&mut image, at + 8, &(RX as u64 + 0x100).to_le_bytes());
+            }
+        }
+        assert_eq!(said_of(&image), line, "tag {tag}");
     }
 }

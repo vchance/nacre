@@ -98,6 +98,8 @@ pub fn run(argument: usize) {
         environ = variables;
         __nacre_constructors();
         dl::start();
+        // C starts with no error, whatever a start function left.
+        *__errno_location() = 0;
         exit(main(argc, argv))
     }
 }

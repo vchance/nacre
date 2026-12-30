@@ -6946,7 +6946,11 @@ def lib_plugin_case(elf):
 
 
 def lib_refused_case(elf):
-    """What was not handed is not found, and what cannot be joined is not started."""
+    """What was not handed is not found, and what cannot be joined is not started. A `run` that fails keeps
+    nothing of the library it had read: the next finds its place."""
+    good = "run --lib /lib/vector.so --read /plugin.lua /bin/lua /plugin.lua\r"
+    typo = "run --lib /lib/vector.so /typo\r"
+    ran = lambda number: ["norm: 5.0 longer", posix_said(number, "lua", 0), "> "]
     script = [
         (["nacre shell; type help", "> "], "run --read /plugin.lua /bin/lua /plugin.lua\r"),
         (["not loaded: vector.so was not handed to this program; run --lib FILE", posix_said(1, "lua", 2), "> "],
@@ -6955,9 +6959,16 @@ def lib_refused_case(elf):
          "run --lib /plugin.lua /bin/lua /plugin.lua\r"),
         (["plugin.lua is not a library that can be loaded", "> "], "run --lib /lib/vector.so /bin/check\r"),
         (["check takes no libraries", "> "], "run --lib /lib/vector.so --lib /lib/vector.so /bin/lua\r"),
-        (["two of the libraries have one name", "> "], "run /bin/check exit 3\r"),
-        # Nothing was made for the four that were refused.
-        ([posix_said(2, "check", 3), "> "], None),
+        (["two of the libraries have one name", "> "], typo),
+        (["no such file or folder", "> "], good),
+        (ran(2), typo),
+        (["no such file or folder", "> "], good),
+        # The second library is the one that is not there.
+        (ran(3), "run --lib /lib/vector.so --lib /lib/absent.so /bin/lua\r"),
+        (["no such file or folder", "> "], good),
+        (ran(4), "run /bin/check exit 3\r"),
+        # Nothing was made for those that were refused.
+        ([posix_said(5, "check", 3), "> "], None),
     ]
     return {"bin/lua": elf, "bin/check": startcheck_elf(), "lib/vector.so": plugin_so("vector"),
             "lib/missing.so": plugin_so("missing"), "plugin.lua": PLUGIN_SCRIPT}, script
