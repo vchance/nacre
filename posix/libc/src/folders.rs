@@ -216,10 +216,7 @@ impl Listing {
             return Ok(None);
         };
         loop {
-            // A whole entry: its kind, its length and its name.
-            if let Some(&[what, length]) = self.batch.get(self.at..self.at + 2)
-                && let Some(entry) = self.batch.get(self.at + 2..self.at + 2 + usize::from(length))
-            {
+            if let Some((what, entry)) = entry(&self.batch, self.at) {
                 self.at += 2 + entry.len();
                 self.after.clear();
                 self.after.extend_from_slice(entry);
@@ -228,17 +225,31 @@ impl Listing {
                     continue;
                 }
                 name[..entry.len()].copy_from_slice(entry);
-                return Ok(Some((entry.len(), u64::from(what) == kind::DIR)));
+                return Ok(Some((entry.len(), what == kind::DIR)));
             }
             if !self.more {
                 return Ok(None);
             }
-            let mut batch = alloc::vec![0; 4096];
-            let after = core::mem::take(&mut self.after);
-            let (bytes, more) = folders.of(epoch, |session| session.list_after(handle, 0, &after, &mut batch))?;
-            self.after = after;
-            batch.truncate(bytes);
-            (self.batch, self.at, self.more) = (batch, 0, more && bytes != 0);
+            self.fill(folders, epoch, handle)?;
         }
     }
+
+    /// The entries after the last one read, as the service has them. With
+    /// [`entry`], the one place that knows how a list is asked for.
+    fn fill(&mut self, folders: &mut Folders, epoch: u32, handle: u64) -> Result<(), c_int> {
+        let mut batch = alloc::vec![0; 4096];
+        let after = core::mem::take(&mut self.after);
+        let (bytes, more) = folders.of(epoch, |session| session.list_after(handle, 0, &after, &mut batch))?;
+        self.after = after;
+        batch.truncate(bytes);
+        (self.batch, self.at, self.more) = (batch, 0, more && bytes != 0);
+        Ok(())
+    }
+}
+
+/// The entry at `at` of a list's bytes, if the whole of it is there: its kind
+/// and its name. It takes two bytes and the name's.
+fn entry(batch: &[u8], at: usize) -> Option<(u64, &[u8])> {
+    let &[what, length] = batch.get(at..at + 2)? else { return None };
+    Some((u64::from(what), batch.get(at + 2..at + 2 + usize::from(length))?))
 }

@@ -27,7 +27,9 @@ static int fill(const struct nacre_stat *from, struct stat *out)
     out->st_mode = from->folder ? S_IFDIR | S_IRUSR | S_IXUSR : S_IFREG | S_IRUSR;
     out->st_nlink = from->links;
     out->st_size = (off_t)from->bytes;
-    out->st_blksize = 65536;
+    /* The C library gives each open stream a buffer of this size, out of the
+       program's memory. */
+    out->st_blksize = 4096;
     out->st_blocks = (long)((from->bytes + 511) / 512);
     return 0;
 }
