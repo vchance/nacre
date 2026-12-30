@@ -13198,6 +13198,22 @@ def check(text, cores, arm=False, machine=None, window=None):
             "spinner: SIMD registers intact across preemption",
             "fuzzer: SIMD registers intact across system calls",
         ]
+    # AArch64's TPIDR_EL0, which a program writes without the kernel: programs
+    # of different domains leave marks in it and never read another's
+    # (user/src/userreg.rs). SCXTNUM_EL0 is refused, on any CPU.
+    if "(aarch64)" in text:
+        expected += [
+            "echo: TPIDR_EL0 held no other program's value",
+            "spinner: TPIDR_EL0 held no other program's value",
+            "threads: TPIDR_EL0 held no other program's value",
+            "intruder: writing SCXTNUM_EL0",
+        ]
+        if text.count("client: TPIDR_EL0 held no other program's value") != 3:
+            problems.append("not all 3 clients saw TPIDR_EL0 hold no other program's value")
+    if "TPIDR_EL0 held another" in text:
+        problems.append("a program read another program's TPIDR_EL0")
+    if "intruder: WRONG" in text:
+        problems.append("a program wrote SCXTNUM_EL0")
     if "fuzzer: result words WRONG" in text:
         problems.append("a system call returned a word it does not give")
     if "SIMD registers CORRUPTED" in text:
