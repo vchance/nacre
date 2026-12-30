@@ -120,7 +120,8 @@ args` reads it from the pool and starts it with the console and a budget of its
 own, and nothing else. When it ends, the shell says with what exit code.
 `run --mem 8M /path` gives it that much memory instead of 2 MiB (the shell's
 own budget, 16 MiB, is what it can be taken from). The file must be a static,
-position independent program of ours, 8 MiB at most. `nacre-fs put <image>
+position independent program of ours, 4 MiB at most; `--mem` goes up to 16M, and
+what it can really be is less. The laptop's writing build does not do this. `nacre-fs put <image>
 <path> <file>` puts one in a pool from the host; from a stick, `copy` it first.
 A name with a blank goes in double quotes (`show "my notes"`). The disk file is made on the first run and
 kept. `NET=1 DISK=target/shell-disk.img cargo x86-full` adds a network

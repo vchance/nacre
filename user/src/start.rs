@@ -94,12 +94,22 @@ pub unsafe fn adopt(argument: usize) -> Option<Start<'static>> {
     nacre_start::parse(block).ok()
 }
 
+/// Writes `code` where the parent looks for it. The parent believes it only
+/// of a program that then ends by itself.
+///
+/// # Safety
+/// `start` must be what [`adopt`] gave this program.
+pub unsafe fn report(start: &Start<'_>, code: u32) {
+    // SAFETY: the parent mapped a writable page there, for this word.
+    unsafe { core::ptr::write_volatile(start.status_address() as usize as *mut u64, nacre_start::said(code)) };
+}
+
 /// Says `code` to the parent and ends the program.
 ///
 /// # Safety
 /// `start` must be what [`adopt`] gave this program.
 pub unsafe fn exit(start: &Start<'_>, code: u32) -> ! {
-    // SAFETY: the parent mapped a writable page there, for this word.
-    unsafe { core::ptr::write_volatile(start.status_address() as usize as *mut u64, nacre_start::said(code)) };
+    // SAFETY: the caller's.
+    unsafe { report(start, code) };
     crate::exit()
 }

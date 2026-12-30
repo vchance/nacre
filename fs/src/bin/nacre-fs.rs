@@ -18,13 +18,15 @@ const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
   ls <image> [path] [@commit]  list a directory, now or at a commit
   cat <image> <path> [@commit] a file's bytes to standard output
   put <image> <path> <file>    a new file in the pool holding the host file's
-                               bytes; folders of the path are made
+                               bytes; folders of the path are made. The pool
+                               must pass `check`, and the image must not be in
+                               use
   export <image> <directory> [@commit]   copy the tree out to a directory
   tar <image> <file.tar> [@commit]       copy the tree out to a tar archive
   rollback <image> [--allow-rollback]    when the newest root does not read:
                                say which older root does and, with the flag,
                                give up the newer ones so that the pool opens
-                               for writing again
+                               for writing again. The image must not be in use
 
 The format is experimental: a pool made today may not open tomorrow.";
 
@@ -367,6 +369,11 @@ fn run(arguments: &[String]) -> Result<bool, String> {
             // The same calls a program's writes come to in the file service:
             // one transaction, durable when the commit returns.
             let mut fs = Fs::open(device, OpenOptions::default()).map_err(|e| format!("{image}: {e}"))?;
+            // Nothing is added to a pool with something wrong in it.
+            let report = fs.check().map_err(|e| e.to_string())?;
+            if !report.errors.is_empty() {
+                return Err(format!("{image}: the pool does not pass `check`; nothing was written"));
+            }
             fs.set_time(now());
             put(&mut fs, path, &bytes).map_err(|e| format!("{path}: {e}"))?;
             Ok(true)

@@ -6721,6 +6721,22 @@ def write_and_execute(elf):
     return bytes(out)
 
 
+def far_apart():
+    """A position independent x86-64 file of two small segments 70 GiB apart:
+    one that could not be moved, and so is refused."""
+    base = 0x4000_0000_0000
+    header = b"\x7fELF\x02\x01\x01" + bytes(9)
+    header += struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, base, 64, 0, 0, 64, 56, 2, 0, 0, 0)
+    for flags, offset, address in ((5, 0x1000, base), (6, 0x2000, base + (70 << 30))):
+        header += struct.pack("<IIQQQQQQ", 1, flags, offset, address, address, 16, 4096, 4096)
+    return header.ljust(0x2010, b"\0")
+
+
+def not_movable(elf):
+    """`elf` said to be linked for its addresses alone (`ET_EXEC`)."""
+    return elf[:16] + struct.pack("<H", 2) + elf[18:]
+
+
 def posix_pool(disk, files):
     """A pool holding `files` (path: bytes) in the data partition of `disk`,
     made on the host by `nacre-fs`."""
@@ -6754,9 +6770,18 @@ def posix_run_case(elf):
          "run /bin/check\r"),
         ([posix_said(2, "check", 0), "> "], "run /bin/check heap 4096\r"),
         (["4096 KiB: no memory", posix_said(3, "check", 1), "> "], "run --mem 8M /bin/check heap 4096\r"),
-        (["4096 KiB: got", posix_said(4, "check", 0), "> "], "run --mem 1024M /bin/check\r"),
-        (["no room to start it", "> "], "run /bin/check exit 3\r"),
-        ([posix_said(5, "check", 3), "> "], None),
+        (["4096 KiB: got", posix_said(4, "check", 0), "> "], "run --mem 16M /bin/check\r"),
+        (["no room to start it", "> "], "run --mem 64K /bin/check\r"),
+        (["too little memory", "> "], "run /bin/check panic\r"),
+        (["asked to panic", "5 check ended without an exit code", "> "], "run /bin/check code-then-fault 9\r"),
+        (["check crashed: write of", "6 check ended without an exit code", "> "], "run /bin/check wait\r"),
+        # Ctrl-] takes the console back; a second program runs beside it.
+        (["startcheck: waiting"], "\x1d"),
+        (["console taken back: 7 is still running", "> "], "run /bin/check exit 3\r"),
+        ([posix_said(8, "check", 3), "> "], "end 7\r"),
+        (["ended 7", "> "], "off\r"),
+        ([OFF_SAFE, "> "], "run /bin/check\r"),
+        ([OFF_FILES, "> "], None),
     ]
     return {"bin/check": elf}, script
 
@@ -6777,11 +6802,12 @@ def posix_damaged_case(elf):
     """Files that are no program, or a damaged one: each is refused, in words,
     and the shell goes on."""
     files = {"check": elf, "text": b"not a program at all\n" * 8, "half": elf[:len(elf) // 2],
-             "wx": write_and_execute(elf), "head": elf[:40], "empty": b"", "dir/x": b"x"}
+             "wx": write_and_execute(elf), "head": elf[:40], "empty": b"", "dir/x": b"x", "exec": not_movable(elf),
+             "far": far_apart()}
     # Each command waits for the answer to the one before it.
-    names = ["text", "half", "wx", "head", "empty", "dir", "nothing", "check exit 5"]
+    names = ["text", "half", "wx", "head", "exec", "far", "empty", "dir", "nothing", "check exit 5"]
     answers = ["not a program: ", "not a program: ", "not a program: ", "not a program: ",
-               "not a program: the file is empty", "that is not a file", "no such file or folder",
+               "not a program: ", "its segments are too far apart", "not a program: the file is empty", "that is not a file", "no such file or folder",
                posix_said(1, "check", 5)]
     script = [(["nacre shell; type help", "> "], f"run /{names[0]}\r")]
     script += [([answer, "> "], f"run /{name}\r") for answer, name in zip(answers, names[1:])]
@@ -11204,6 +11230,8 @@ def run_laptop_write(machine, name, log, timeout):
                 b.answered("files", "old.txt", "keep", "big.bin")
                 b.answered("show old.txt", "written before this build")
                 b.answered("show keep/notes.txt", "in a folder, from before")
+                # This build starts no program from a file.
+                b.answered("run /old.txt", "this build does not start programs from files")
                 b.answered("write note hello", "wrote 6 bytes to note")
                 b.answered("write old.txt changed", "wrote 8 bytes to old.txt")
                 b.answered("copy SMALL.TXT keep/small", f"copied {len(COPY_SMALL)} bytes")

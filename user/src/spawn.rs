@@ -145,6 +145,14 @@ pub fn spawn_prepared(
     // The child's note is written here alone, its seed with it, and wiped
     // below.
     let mut note = [0; BLOCK];
+    // An image too widely spread to be placed is refused: loading it where it
+    // was linked would turn off its own random addresses.
+    if image.position_independent()
+        && aslr::places_children()
+        && !loader::place::placeable(&Limits::NACRE, image.span(), stack_pages)
+    {
+        return Err(Failure::Image(loader::ElfError::OutsideUserMemory));
+    }
     let placed = if image.position_independent() {
         aslr::child(program.starts_programs, image.span(), stack_pages, &mut note)
     } else {

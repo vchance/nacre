@@ -67,6 +67,18 @@ pub fn new_tables(at: u64, pages: u64) -> u64 {
     (last / TABLE - at / TABLE) + (last / (512 * TABLE) - at / (512 * TABLE))
 }
 
+/// Whether [`place`] finds a place for this image and stack whatever the
+/// random words are. An image for which it does not must not be started
+/// where it was linked in place of at random: that would let the file choose.
+pub fn placeable(limits: &Limits, span: (u64, u64), stack_pages: u64) -> bool {
+    // The lowest place the image can be put, and the longest the image can be.
+    let lowest = limits.user_base.saturating_add(IMAGES.0);
+    let room = |range: (u64, u64)| range.1 - PAGE - range.0;
+    span.0 <= lowest
+        && span.1.checked_sub(span.0).is_some_and(|size| size <= room(IMAGES))
+        && stack_pages.checked_mul(PAGE).is_some_and(|size| size <= room(STACKS))
+}
+
 /// Chooses, from four random words, where an image whose pages are
 /// `span` as linked, with a first stack of `stack_pages`, goes. `None` if
 /// either is too large for its range.

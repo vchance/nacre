@@ -96,7 +96,8 @@ pub enum Command<'a> {
 
 /// The least and the most `--mem` may ask for.
 pub const MEM_LEAST: u64 = 64 << 10;
-pub const MEM_MOST: u64 = 1 << 30;
+/// The shell's own budget, which a program's comes out of, is 16 MiB.
+pub const MEM_MOST: u64 = 16 << 20;
 
 /// What `run` was asked for beyond a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,7 +277,7 @@ impl ParseError {
             ParseError::Reserved => RESERVED_NAME,
             ParseError::Quote => "a quote is not closed, or has no blank after it",
             ParseError::Option => "run has --mem alone, once",
-            ParseError::Size => "not a size; --mem 8M, from 64K to 1024M",
+            ParseError::Size => "not a size; --mem 8M, from 64K to 16M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",
         }
     }

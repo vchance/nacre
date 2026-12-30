@@ -546,7 +546,23 @@ impl Jobs {
             Ok(parsed) if !parsed.position_independent() => {
                 return Err(self.not_a_program(format_args!("not position independent")));
             }
-            Ok(_) => {}
+            Ok(parsed) if !loader::place::placeable(&loader::Limits::NACRE, parsed.span(), FILE_STACK_PAGES) => {
+                return Err(self.not_a_program(format_args!("its segments are too far apart to be placed at random")));
+            }
+            // What its own pages and its first stack take, before anything it
+            // allocates.
+            Ok(parsed) => {
+                let (low, high) = parsed.span();
+                let least = (high - low).div_ceil(4096) + FILE_STACK_PAGES;
+                if (pages as u64) < least {
+                    self.failed += 1;
+                    let kib = least * 4;
+                    return Err(match writeln!(self, "{ERROR}too little memory: this program and its stack need more than {kib} KiB (--mem){PLAIN}") {
+                        Ok(()) => Refusal::Reported,
+                        Err(_) => Refusal::Print,
+                    });
+                }
+            }
         }
         let name = launch.program.trim_end_matches('/').rsplit('/').next().unwrap_or("?");
         let start = Start {
@@ -557,7 +573,10 @@ impl Jobs {
             arguments: Some(arguments),
             place,
         };
-        self.take_on(&start).map_err(run_said)
+        self.take_on(&start).map_err(|error| match error {
+            RunError::NoRoom => Refusal::Said("no room to start it: a program's memory comes out of the shell's 16 MiB"),
+            other => run_said(other),
+        })
     }
 }
 
@@ -665,6 +684,11 @@ impl System for Jobs {
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
         self.reap();
         if launch.is_file() {
+            // A program from a file is code that no signature covers, started
+            // where this build can write: the owner has not allowed it.
+            if cfg!(feature = "no-file-programs") {
+                return Err(Refusal::Said("this build does not start programs from files"));
+            }
             self.files_there()?;
         }
         let embedded = if launch.is_file() {

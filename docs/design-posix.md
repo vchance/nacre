@@ -367,6 +367,17 @@ exception, drawn tightly:
 - `unsafe` stays in one crate, the C boundary. Descriptor table, path resolution,
   start block and `poll` logic are `forbid(unsafe_code)` and tested on the host.
 
+### 9.1 The laptop, Secure Boot and the read-only build
+
+A program from a file is code that no signature covers. On the laptop the image
+is signed and Secure Boot checks it; `run /path` would then let that signed image
+start whatever is on the drive, and whoever can write a file there chooses the
+code. The writing build also writes to the drive the owner uses. **Not allowed
+yet; the owner decides.** `full-nvme-write` refuses, with a message
+(`no-file-programs` in `user`, turned on by `kernel/build.rs` as `no-folders`
+is). Report builds have no shell. The QEMU kernel `full`, which is not signed
+and on no stick of the laptop's, starts them.
+
 ## 10. Limits that will bite
 
 | Limit | Value | Bites when |
@@ -511,6 +522,39 @@ point 4: **not recommended**.
 `-femulated-tls` work, with one run-time for it in `libc`. A library that
 arrives with compiler TLS (`PT_TLS`, any model) is refused, with a message.
 `errno` must be reached through a function.
+
+**Who pays.** Whoever makes the library object pays for it from its budget, and
+each user pays for its own page tables and data. If that budget is destroyed the
+object goes, and every program that has it mapped faults at its next use. So a
+shared copy must be paid for by something that outlives its users: the shell
+for what it hands out, never one user for another. To be shown by a test.
+
+**Where the list is.** The list of who may use what, and the hashes of the
+default libraries, are in the image, not in the pool: whoever can write files
+could change a list kept there.
+
+**A program started by a program** gets libraries only from its starter, which
+can hand on the ones it was handed (the capability has no `WRITE`) and no
+others. It needs their hashes and names, which come in the start block.
+
+**Symbol order.** The first definition in load order would let one library put
+its own in place of another's, `libc` included. **Recommended: no.** A library's
+reference is bound to itself or to what it names in `DT_NEEDED`, and a symbol of
+`libc` cannot be defined elsewhere; a file that tries is refused.
+
+**Capability places.** A read-only GOT means mapping the data, relocating and
+mapping it again, so each library may hold two or three of the 64 places while
+it is linked (code, data, the read-only part). Measure before a limit on the
+number of libraries is promised.
+
+**Late `dlopen`** needs the starter to serve requests while it waits for the
+program. The shell does one thing at a time: it would have to serve in its
+waiting loop.
+
+**A side channel.** One physical copy used by two programs lets one learn by
+timing which of its code the other ran (cache attacks on shared code). Capabilities
+do not stop it. Whether it is accepted is the owner's to decide; the other way is
+a copy for each program that asks for one.
 
 **What it does not do.** It does not limit what a program can do: a program can
 carry its own copy of any code. The limit is the capabilities it holds. It does

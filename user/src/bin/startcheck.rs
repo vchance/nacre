@@ -13,7 +13,7 @@ use console::shell::print_bytes;
 use user::link::shell::LENT_CONSOLE;
 use user::start::{self, Start};
 use user::terminal::Client;
-use user::{delete, derive, rights};
+use user::{Error, delete, derive, rights};
 
 /// Only its address is looked at: where this program's windows are.
 const WINDOW: user::mapping::Spot = user::spot!(0, 1);
@@ -69,6 +69,20 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             Ok(1)
         }
         b"panic" => panic!("startcheck: asked to panic"),
+        // Says its code and then faults: the shell is not to believe it.
+        b"code-then-fault" => {
+            // SAFETY: `start` is this program's own.
+            unsafe { start::report(start, number.unwrap_or(0)) };
+            // SAFETY: none: nothing is mapped at 0, and the write faults.
+            unsafe { core::ptr::write_volatile(core::ptr::without_provenance_mut::<u8>(0), 0) };
+            Ok(1)
+        }
+        // Reads a line, so that it runs until it is given one or ended.
+        b"wait" => {
+            writeln!(console, "startcheck: waiting")?;
+            let _ = console.read();
+            Ok(0)
+        }
         _ => {
             writeln!(console, "startcheck: no such check")?;
             Ok(2)
@@ -83,19 +97,17 @@ fn reach(console: &mut Client) -> Result<u32, core::fmt::Error> {
     write!(console, "startcheck: holds places")?;
     let mut held = [false; abi::SLOTS];
     for place in 0..abi::SLOTS as u64 {
-        // Anything that is there can be derived, with no rights at all.
-        if let Ok(copy) = derive(place, 0, 0) {
-            let _ = delete(copy);
-            held[place as usize] = true;
-            write!(console, " {place}")?;
-        } else if place == abi::BUDGET_SLOT as u64 {
-            // A budget is not derived; it is known to be there by paying.
-            if let Ok(memory) = user::allocate(1) {
-                let _ = delete(memory);
-                held[place as usize] = true;
-                write!(console, " {place}")?;
+        // Anything that is there can be derived, with no rights at all, or is
+        // refused for a reason that says it is there.
+        match derive(place, 0, 0) {
+            Err(Error::NoCapability) => continue,
+            Ok(copy) => {
+                let _ = delete(copy);
             }
+            Err(_) => {}
         }
+        held[place as usize] = true;
+        write!(console, " {place}")?;
     }
     writeln!(console)?;
     // The shell's places of the file service and the network.

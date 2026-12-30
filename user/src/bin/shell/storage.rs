@@ -538,8 +538,10 @@ fn rename(session: &mut Session, from: &str, is_folder: bool, to: Destination<'_
     Ok(())
 }
 
-/// The largest program file the shell reads.
-pub const PROGRAM_MOST: u64 = 8 << 20;
+/// The largest program file the shell reads. It is held in the shell's memory,
+/// of which there are 16 MiB, while the program's own budget is taken from the
+/// same.
+pub const PROGRAM_MOST: u64 = 4 << 20;
 
 /// A program file, read whole into a memory object of the shell's own that is
 /// mapped at `at`: no change to the file reaches a program that runs, and
@@ -569,7 +571,7 @@ fn take_program(session: &mut Session, path: &str, interrupt: u64, at: Spot) -> 
         return Err(Failure::Said("not a program: the file is empty"));
     }
     if stat.size > PROGRAM_MOST {
-        return Err(Failure::Said("too large a program: 8 MiB at most"));
+        return Err(Failure::Said("too large a program: 4 MiB at most"));
     }
     let bytes = stat.size as usize;
     let no_room = |_| Failure::Said("no room to read it");

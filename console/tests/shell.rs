@@ -600,6 +600,8 @@ fn run_of_a_file_takes_arguments_and_memory() {
     assert_eq!(parse(b"run --mem 2000M /x"), Err(ParseError::Size));
     assert_eq!(parse(b"run --mem M /x"), Err(ParseError::Size));
     assert_eq!(parse(b"run --mem +8M /x"), Err(ParseError::Size));
+    // More than the shell has at all.
+    assert_eq!(parse(b"run --mem 17M /x"), Err(ParseError::Size));
     assert_eq!(parse(b"run --mem 8M --mem 8M /x"), Err(ParseError::Option));
     assert_eq!(parse(b"run --read /x"), Err(ParseError::Option));
     assert_eq!(parse(b"run /x \"a b"), Err(ParseError::Quote));
