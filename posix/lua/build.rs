@@ -12,6 +12,11 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     println!("cargo:rerun-if-env-changed=NACRE_CLANG");
+    // Clippy checks the Rust and links nothing: no C, and no compiler for it.
+    println!("cargo:rerun-if-env-changed=RUSTC_WORKSPACE_WRAPPER");
+    if std::env::var("RUSTC_WORKSPACE_WRAPPER").is_ok_and(|wrapper| wrapper.contains("clippy")) {
+        return;
+    }
     for path in ["c", "third_party", "sources.txt"] {
         println!("cargo:rerun-if-changed={}", posix.join(path).display());
     }

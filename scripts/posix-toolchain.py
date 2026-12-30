@@ -5,7 +5,8 @@ The release pocket they are in does not change after the release.
 
     scripts/posix-toolchain.py DIRECTORY
 
-Downloads them into DIRECTORY, checks each, unpacks them there without
+Downloads into DIRECTORY those that are not there (a runner's cache holds
+them), checks each, cached or not, unpacks them there without
 installing, and prints what a build sets: NACRE_CLANG and LD_LIBRARY_PATH.
 Linux on x86-64 only; elsewhere set NACRE_CLANG to a clang of your own.
 """
@@ -31,6 +32,19 @@ PACKAGES = (
 )
 
 
+def download(url, file):
+    """`url` into `file`, whole or not at all; three tries."""
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as answer, open(file + ".part", "wb") as f:
+                f.write(answer.read())
+            os.replace(file + ".part", file)
+            return
+        except OSError as error:
+            why = error
+    sys.exit(f"posix-toolchain: could not download {url}: {why}")
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -40,7 +54,7 @@ def main():
     for path, expected in PACKAGES:
         file = os.path.join(directory, os.path.basename(path))
         if not os.path.exists(file):
-            urllib.request.urlretrieve(ARCHIVE + path, file)
+            download(ARCHIVE + path, file)
         with open(file, "rb") as f:
             found = hashlib.sha256(f.read()).hexdigest()
         if found != expected:

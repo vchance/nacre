@@ -5,7 +5,11 @@
 //!
 //! The C it is linked with is built for the hardware's floating point, and the
 //! Rust of this target for none: **no floating-point value crosses** here
-//! (`scripts/posix-check.py`).
+//! (`scripts/posix-float.py`).
+
+// A `static mut` is reached through a raw pointer, never by a reference to
+// itself; the lint would have the reference.
+#![allow(clippy::deref_addrof)]
 #![no_std]
 #![allow(clippy::missing_safety_doc)]
 

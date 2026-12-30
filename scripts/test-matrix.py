@@ -10165,6 +10165,7 @@ def programs_from_files(b, program_bytes):
     b.answered("copy STARTCHK check", f"copied {program_bytes} bytes")
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
     said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
+    said("run --read /keep.bin /check handed", "handed /keep.bin: 8 bytes [keep me]", "exited with code 0")
     number = greedy()
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
@@ -14293,9 +14294,12 @@ def main():
                              "(more emulated cores than the host has, or 6 GiB or more of RAM) run and are reported, "
                              "but do not fail the matrix")
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
+    parser.add_argument("--needs-c", action="store_true",
+                        help="print `needed=true` if a machine that would run builds a C program, else `needed=false`")
     parser.add_argument("--self-test", action="store_true", help="only check this script's own checks")
     parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
+    args.list = args.list or args.needs_c
     if args.self_test:
         self_test()
         print("test-matrix: self-test passed")
@@ -14323,7 +14327,7 @@ def main():
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
-        posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"),
+        dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         posix_machine("stick", "a program copied from a USB stick and started"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
@@ -14493,6 +14497,9 @@ def main():
         if over:
             print(f"left out, more cores than the host's {host_cores()}: {' '.join(over)}")
         chosen = [m for m in chosen if m["cores"] <= host_cores()]
+    if args.needs_c:
+        print(f"needed={str(any(m.get('c') for m in chosen)).lower()}")
+        return 0
     if args.list:
         for m in chosen:
             print(m["name"], "" if m["gating"] else "(not gating)")

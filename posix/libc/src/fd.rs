@@ -1,6 +1,10 @@
 //! Descriptors: the console as 0, 1 and 2, and the files that were handed
 //! over, which are memory mapped read-only and are all there is to open.
 
+// A `static mut` is reached through a raw pointer, never by a reference to
+// itself; the lint would have the reference.
+#![allow(clippy::deref_addrof)]
+
 use core::ffi::{CStr, c_char, c_int};
 
 use user::link::shell::LENT_CONSOLE;

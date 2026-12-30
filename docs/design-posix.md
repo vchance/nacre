@@ -691,7 +691,11 @@ loader, and the Linux build of clang was not tried.**
 - No kernel image may hold a C program: `kernel/build.rs` and the matrix refuse
   the mark every one carries.
 - Not there: a clock (`time` answers `ENOSYS`), threads, processes, sockets,
-  an environment, Lua's C modules, a Lua program on AArch64 in a boot.
+  an environment, Lua's C modules.
+- No `arm-posix-lua`: the shell on AArch64 has no disk, so there is nowhere to
+  read a program or a script from. It needs a disk driver and the file service
+  there. Putting Lua into the image instead is what no C in a kernel image
+  forbids. Lua is built for AArch64 (CI) and never run.
 
 **Not verified:**
 

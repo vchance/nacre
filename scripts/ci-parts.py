@@ -90,6 +90,10 @@ def unsafe():
         runs += [clippy("-p user --bins", f, target) for f in PROGRAMS]
         # What `user` re-exports and the `tls` program is built on, linted on its own (a dependency is not linted by `-p user`).
         runs += [clippy("-p nacre-rt", f, target) for f in ("", "net-crash-test,fixed-layout")]
+    # posix/ is a workspace of its own. Its C is not compiled for this (posix/lua/build.rs).
+    runs += [f"cargo clippy --manifest-path posix/Cargo.toml -p nacre-libc -p nacre-lua --target {target} "
+             "-- -D warnings -D clippy::undocumented_unsafe_blocks"
+             for target in ("aarch64-unknown-none", "x86_64-unknown-none")]
     return runs + [clippy("-p user --bins", f, "x86_64-unknown-none") for f in PROGRAMS_X86]
 
 
