@@ -267,6 +267,4 @@ fn what_the_test_refuses() {
     let mut alone = CoreLoad::EMPTY;
     assert!(!alone.admit(Class::Reservation, 96 * ms, 100 * ms, limits));
     assert!(alone.admit(Class::Reservation, 94 * ms, 100 * ms, limits));
-    // A domain's share is the long-run rate, without the hold.
-    assert_eq!(CoreLoad::share_of(2 * ms, 20 * ms), 100_000);
 }

@@ -106,12 +106,6 @@ impl CoreLoad {
         ((budget + hold) * WHOLE).div_ceil(period.max(1))
     }
 
-    /// What a context of `budget` every `period` takes of a domain's share,
-    /// whatever its class: its long-run rate, parts per million, rounded up.
-    pub fn share_of(budget: u64, period: u64) -> u64 {
-        (budget * WHOLE).div_ceil(period.max(1))
-    }
-
     /// Takes out of this sum another, all of whose contexts are in it.
     fn subtract(&mut self, other: &CoreLoad) {
         self.rate -= other.rate;

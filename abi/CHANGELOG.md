@@ -25,19 +25,29 @@ version: arguments that 4.5 accepted change meaning or are refused.
   pays from then on. A domain that ends leaves what it set, and others still
   hold, to the domain that gave it its share. This changes owner decision
   12h.3, and is proposed with this version.
+- `DOMAIN_CEILING`: when a domain ends before one it gave a share to, its
+  own giver becomes that domain's, may change the share and has it back when
+  that domain ends (before: lost). What an ended domain's share holds for
+  contexts others still hold, or for rates still leaving, comes back later.
 - What a context had ahead of its rate stays counted, on its core and in its
   payer's share, until its zero-lag time or, gathered with others, up to two
   of the longest periods. So `CONTEXT_SET` can answer `NOT_ADMITTED` for a
   moment where the same numbers are admitted later. Numbers replaced before
   their first period began have had nothing and are not counted; on one core
-  the old rate and the new count as the larger of the two, not the sum.
+  the old rate and the new count as the larger of the two, not the sum. The
+  kernel records this for 4 contexts of each paying domain at a time; with
+  none free the whole old rate counts beside the new, and `NOT_ADMITTED` can
+  answer what would else be admitted, a lowering too.
 - **The share counts what the core counts:** budget over period, and for a
   reservation the kernel's longest hold (100 us unless set) with the budget,
   so 10 us in 1 ms takes 11% of a core. Proposed with the change of 12h.3.
 - **A new budget or period may take effect at once** (was: at the next
   period): a new period starts at the context's zero-lag time, which is now
   for one that is not ahead of its rate; until then its thread waits. The
-  same for a change of core or class.
+  same for a change of core or class. While it waits, `CONTEXT_INFO` shows
+  the new budget and period and `left` 0.
+- Unbinding a thread that runs on another core uses up the rest of the
+  budget of its period.
 - `CONTEXT_INFO`'s `periods` also counts a period a reservation begins when
   its thread wakes, and one a change starts.
 - A share with ceiling 0 gives guaranteed CPU: its domain sets reservations.

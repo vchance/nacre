@@ -352,6 +352,11 @@ pub mod call {
     /// rate still counts, and be admitted later. Numbers replaced before
     /// their first period began have had nothing and are not counted. Refused,
     /// the context is as it was.
+    ///
+    /// The kernel records what ran before a waiting change for 4 contexts of
+    /// each paying domain at a time. With none free, the whole old rate is
+    /// counted beside the new until its zero-lag time, so `NOT_ADMITTED` can
+    /// answer a change, a lowering too, that would else be admitted.
     pub const CONTEXT_SET: u64 = 36;
     /// (context, thread): binds the scheduling context to the thread, which
     /// then runs at its level or deadline, on its core only; `super::NONE` as
@@ -362,6 +367,8 @@ pub mod call {
     /// thread's domain (a reservation is above none); `GONE` if the thread
     /// has ended. A context whose last capability goes, or whose budget is
     /// destroyed, is unbound. Since 5.0 it takes nothing from a share.
+    /// Unbinding a thread that is running on another core uses up the rest
+    /// of the budget of its period.
     pub const CONTEXT_BIND: u64 = 37;
     /// (domain, priority): the highest level of the driver band the domain's
     /// threads may have, `super::sched::BEST_EFFORT` to `super::sched::LEVELS`
@@ -381,6 +388,12 @@ pub mod call {
     /// `NOT_ADMITTED` for more than the caller has left, or less than the
     /// domain has spent; `NOT_PERMITTED` to change a share another domain
     /// gave (pass it as it is to change only the priority).
+    ///
+    /// Since 5.0, when a domain ends before one it gave a share to, its own
+    /// giver becomes that domain's: it may change the share, and has it back
+    /// when the domain ends. The part of an ended domain's share held by
+    /// contexts others still hold, or still leaving (`CONTEXT_SET`), comes
+    /// back to the giver later, as those contexts go or their time passes.
     /// The fourth word is 0 (since 5.0), else `INVALID`.
     pub const DOMAIN_CEILING: u64 = 38;
 
@@ -441,7 +454,8 @@ pub mod call {
     /// all of them, `used` the nanoseconds charged to it, `periods` how many
     /// periods have begun; then its budget and period as set, and what is
     /// left of the budget in this period. Any capability to the context
-    /// reads it.
+    /// reads it. While a change waits for its first period (`CONTEXT_SET`),
+    /// budget and period are the new ones and `left` is 0.
     /// The second word is 0 (since 5.0), else `INVALID`.
     pub const CONTEXT_INFO: u64 = 44;
 

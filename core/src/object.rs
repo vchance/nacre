@@ -1711,12 +1711,3 @@ impl<A: Arch> Objects<A> {
         self.release_counted(meter, self.reclaim(id))
     }
 }
-
-#[cfg(test)]
-mod size_probe {
-    #[test]
-    fn size_probe() {
-        use crate::fake::Fake as F;
-        println!("object {} entry {}", core::mem::size_of::<super::Object<F>>(), core::mem::size_of::<super::Entry<F>>());
-    }
-}

@@ -3950,6 +3950,8 @@ impl<H: Host> Locked<'_, '_, H> {
         if held {
             return Freed::Wait;
         }
+        // While it can still be charged, before what it has moves on.
+        self.surrender_places(d);
         let domain = self.g.domains[d].take().expect("seen above");
         // It has ended, as `DOMAIN_INFO` will now say: the one signal, taken
         // out of the domain so that nothing can send it twice.

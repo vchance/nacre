@@ -264,13 +264,17 @@ fn a_bind_forgives_only_what_ran_before_it() {
 fn a_change_takes_as_the_old_budget_only_what_ran_before_it() {
     let (mut rig, p, _) = one();
     let (_, t, id, sc) = running(&mut rig, p);
+    let start = rig.world.now();
     rig.world.advance(MS);
     charge(&mut rig, id, MS);
     assert_eq!(set(&mut rig, p, sc, 0, 2 * MS, 10 * MS), OK);
     rig.world.advance(2 * MS);
     charge(&mut rig, id, 2 * MS);
-    // Its new period began, and paid for what ran past the old budget.
-    assert_eq!(rig.scheduler.account_of(t).left(), 0);
+    // The 2 ms run since the change is of the new numbers, not the old
+    // period's: the old one, with its 1 ms run, was done at 2.5 ms, so the
+    // new one began here, at 3 ms, and the 2 ms use it up.
+    let account = rig.scheduler.account_of(t);
+    assert_eq!((account.left(), account.deadline() - start), (0, 13 * MS));
 }
 
 /// A domain that ends while another, ending in several holds, has its
@@ -320,4 +324,195 @@ fn the_words_of_context_info_and_domain_ceiling_must_be_zero() {
     assert_eq!(rig.call(p, call::CONTEXT_INFO, [sc, 1, 0, 0]), failed(status::INVALID));
     let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
     assert_eq!(rig.call(p, call::DOMAIN_CEILING, [child, 0, 0, 1]), failed(status::INVALID));
+}
+
+/// A context of `q`'s, with a little of its budget run by the thread `cap`
+/// (slot `t`) on core 2 and then new numbers: it waits, and what ran is kept
+/// for it.
+fn waiting(rig: &mut Rig, q: usize, cap: u64, t: usize, start: bool) -> u64 {
+    let sc = rig.ok(q, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    let small = |rig: &mut Rig, budget| {
+        rig.call8(q, call::CONTEXT_SET, [sc, 0, 2, budget, 1000 * MS, 0, 0, 0])
+    };
+    assert_eq!(small(rig, 10_000), OK);
+    rig.ok(q, call::CONTEXT_BIND, [sc, cap, 0, 0]);
+    let id = rig.scheduler.id(t);
+    if start {
+        rig.ok(q, call::THREAD_START, [cap, ENTRY, STACK, 0]);
+        assert!(rig.world.take_run(id).is_some(), "queued");
+        assert!(rig.scheduler.admit(id, 2).is_some());
+    }
+    rig.world.advance(2_000);
+    rig.world.set_core(2);
+    rig.scheduler.charge(id, rig.world.now(), 2_000);
+    rig.world.set_core(0);
+    rig.ok(q, call::CONTEXT_BIND, [sc, NONE, 0, 0]);
+    assert_eq!(small(rig, 10_001), OK);
+    sc
+}
+
+/// `n` contexts of `q`'s waiting, the first `kept` of them held and the rest
+/// deleted.
+fn fill(rig: &mut Rig, q: usize, n: usize, kept: usize) {
+    let (cap, t) = thread(rig, q);
+    for k in 0..n {
+        let sc = waiting(rig, q, cap, t, k == 0);
+        if k >= kept {
+            rig.ok(q, call::DELETE, [sc, 0, 0, 0]);
+        }
+    }
+}
+
+/// A context of `p`'s on core 1 that has run all of `budget`, with its
+/// thread.
+fn spent(rig: &mut Rig, p: usize, budget: u64, period: u64) -> (u64, usize) {
+    let (cap, t) = thread(rig, p);
+    let sc = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    assert_eq!(set(rig, p, sc, 0, budget, period), OK);
+    rig.ok(p, call::CONTEXT_BIND, [sc, cap, 0, 0]);
+    rig.ok(p, call::THREAD_START, [cap, ENTRY, STACK, 0]);
+    let id = rig.scheduler.id(t);
+    assert!(rig.world.take_run(id).is_some(), "queued");
+    assert!(rig.scheduler.admit(id, 1).is_some());
+    rig.world.advance(budget);
+    charge(rig, id, budget);
+    (sc, t)
+}
+
+/// With no room to keep what ran, it is all counted until its time: never
+/// less than what ran. The room is filled by another domain's records, or by
+/// the payer's own.
+#[test]
+fn what_ran_is_counted_when_there_is_no_room_to_keep_it() {
+    for own in [false, true] {
+        let (mut rig, p, _) = one();
+        let (x, _) = spent(&mut rig, p, 500 * MS, 1000 * MS);
+        if own {
+            fill(&mut rig, p, 4, 4);
+        } else {
+            // Two, for the slots of one's table are too few for all 64.
+            for _ in 0..2 {
+                let (_, q) = child(&mut rig, p, 20_000);
+                fill(&mut rig, q, 32, 32);
+            }
+        }
+        // Either may be refused, with no room.
+        set(&mut rig, p, x, 0, 500 * MS - 1, 1000 * MS);
+        set(&mut rig, p, x, 0, MS, 1000 * MS);
+        let other = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+        assert_eq!(set(&mut rig, p, other, 0, 90 * MS, 100 * MS), failed(status::NOT_ADMITTED), "own: {own}");
+    }
+}
+
+/// A domain that has filled the room it has for this takes none of another's.
+#[test]
+fn one_domain_s_records_do_not_block_another() {
+    let (mut rig, p, _) = one();
+    let (x, _) = spent(&mut rig, p, 49 * MS, 98 * MS);
+    let y = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    assert_eq!(set(&mut rig, p, y, 0, 40 * MS, 100 * MS), OK);
+    // Two, for the slots of one's table are too few for all 64.
+    for _ in 0..2 {
+        let (_, q) = child(&mut rig, p, 20_000);
+        fill(&mut rig, q, 32, 32);
+    }
+    assert_eq!(set(&mut rig, p, x, 0, 49 * MS - 1, 98 * MS), OK, "a change of 1 ns");
+    assert_eq!(set(&mut rig, p, x, 0, 10 * MS, 98 * MS), OK, "a lower rate");
+}
+
+/// A domain that ends before one it gave a share to: the part comes back to
+/// its own giver when that one ends, in any order.
+#[test]
+fn a_share_is_not_lost_when_a_giver_ends_first() {
+    for (chain, order) in [(2, [0, 1, 2]), (2, [1, 0, 2]), (3, [0, 1, 2]), (3, [1, 0, 2]), (2, [3, 3, 3])] {
+        let (mut rig, p, _) = one();
+        let d = rig.domain(p);
+        let paid = rig.ok(p, call::SPLIT, [B, 64, 0, 0])[1];
+        // Each gives the next 100 000 ppm less than it was given.
+        let mut domains = vec![];
+        let mut threads = vec![];
+        let mut giver = p;
+        for level in 0..chain {
+            let domain = rig.ok(p, call::DOMAIN_CREATE, [paid, 0, 0, 0])[1];
+            let cap = rig.ok(p, call::THREAD_CREATE, [paid, domain, 0, 0])[1];
+            rig.ok(p, call::THREAD_START, [cap, ENTRY, STACK, 0]);
+            let object = rig.object_in(p, cap).expect("a capability");
+            let q = match rig.scheduler.global().objects.get(object) {
+                Some(&Object::Thread { slot, .. }) => slot,
+                _ => panic!("not a thread"),
+            };
+            let share = 100_000 * (chain - level) as u64;
+            if giver == p {
+                rig.ok(p, call::DOMAIN_CEILING, [domain, 0, share, 0]);
+            } else {
+                rig.ok(p, call::DOMAIN_GIVE, [domains[level - 1], domain, 9, rights::CONTROL.into()]);
+                rig.ok(giver, call::DOMAIN_CEILING, [9, 0, share, 0]);
+            }
+            domains.push(domain);
+            threads.push(q);
+            giver = q;
+        }
+        // A domain whose last thread exits ends.
+        for &q in &threads {
+            // On a core, so that DESTROY does not end its domain at once.
+            rig.call(q, call::CONTEXT_INFO, [0; 4]);
+        }
+        if order[0] == 3 {
+            let gone = rig.call(p, call::DESTROY, [paid, 0, 0, 0]);
+            // Each leaves its core, the giver first.
+            for &q in &threads {
+                if rig.alive(q) {
+                    rig.call(q, call::THREAD_EXIT, [0; 4]);
+                }
+            }
+            if gone == Outcome::Blocked {
+                rig.finish_work(p);
+            }
+        } else {
+            for n in order.into_iter().filter(|&n| n < chain) {
+                rig.call(threads[n], call::THREAD_EXIT, [0; 4]);
+            }
+        }
+        while let Some(u) = rig.undertaker() {
+            rig.finish_work(u);
+        }
+        let global = rig.scheduler.global();
+        for (n, o) in global.domains.iter().enumerate() {
+            if let Some(o) = o {
+                eprintln!("DBG {n} share {} given {} bound {} giver {:?}", o.share, o.share_given, o.share_bound, o.giver);
+            }
+        }
+        let domain = global.domains[d].as_ref().expect("p's");
+        assert_eq!(domain.share_given, 0, "chain {chain}, order {order:?}");
+    }
+}
+
+/// A domain that ends with numbers waiting leaves all that ran counted: its
+/// places are another's, and what relied on a record there does not.
+#[test]
+fn a_domain_s_end_leaves_what_ran_counted() {
+    let (mut rig, p, _) = one();
+    let (domain, q) = child(&mut rig, p, 800_000);
+    let (x, t) = spent(&mut rig, p, MS, 1000 * MS);
+    rig.ok(p, call::DOMAIN_GIVE, [domain, x, 9, rights::CONTROL.into()]);
+    let by_q = |rig: &mut Rig, budget| {
+        rig.call8(q, call::CONTEXT_SET, [9, 0, 1, budget, 1000 * MS, 0, 0, 0])
+    };
+    // `x` runs 500 ms of numbers that `q` pays for, and then waits.
+    rig.advance(2000 * MS);
+    assert_eq!(by_q(&mut rig, 500 * MS), OK);
+    rig.advance(2000 * MS);
+    let id = rig.scheduler.id(t);
+    rig.world.advance(500 * MS);
+    charge(&mut rig, id, 500 * MS);
+    assert_eq!(by_q(&mut rig, 500 * MS - 1), OK);
+    // The giver, to whom `x` goes, has no room for one more.
+    fill(&mut rig, p, 4, 4);
+    rig.call(q, call::THREAD_EXIT, [0; 4]);
+    while let Some(u) = rig.undertaker() {
+        rig.finish_work(u);
+    }
+    assert_eq!(set(&mut rig, p, x, 0, MS, 1000 * MS), OK);
+    let other = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
+    assert_eq!(set(&mut rig, p, other, 0, 90 * MS, 100 * MS), failed(status::NOT_ADMITTED));
 }

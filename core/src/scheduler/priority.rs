@@ -36,7 +36,7 @@ impl Placement {
 
 /// A context's admission on its core, read from its object.
 #[derive(Clone, Copy)]
-pub(super) struct Admitted(Context);
+pub(super) struct Admitted(ObjectId, Context);
 
 /// What a context object says.
 #[derive(Clone, Copy)]
@@ -55,7 +55,7 @@ struct Context {
     /// looked at: they have had nothing.
     unstarted: bool,
     /// And what is still counted of those that ran before them, if there was
-    /// room to keep it (`KEPT`).
+    /// room to keep it (`PLACES`).
     kept: Option<Waiting>,
 }
 
@@ -108,10 +108,19 @@ fn named(payer: u8, generation: u32) -> Option<(usize, u32)> {
     (payer != NO_PAYER).then_some((payer.into(), generation))
 }
 
-/// How many contexts at once have the record of what ran before numbers that
-/// wait. One that gets none is counted with both until its zero-lag time,
-/// which refuses more than it needs to, never less.
-pub(super) const KEPT: usize = 64;
+/// How many contexts that a domain pays for have, at once, the record of what
+/// ran before numbers that wait. One that gets none has all that ran counted
+/// until its zero-lag time and the new numbers beside it, which refuses more
+/// than it needs to, never less, and only of the domain that asked.
+const PLACES: usize = 4;
+
+/// Every domain's places, those of domain `d` from `d * PLACES`.
+pub(super) const KEPT: usize = crate::scheduler::MAX_DOMAINS * PLACES;
+
+/// Where domain `d`'s records are.
+fn places(d: usize) -> core::ops::Range<usize> {
+    d * PLACES..(d + 1) * PLACES
+}
 
 /// What a context whose numbers wait for their first period keeps of those
 /// that ran before them (`docs/realtime.md` 7c): still counted on their core
@@ -203,7 +212,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 resume,
                 payer: named(payer, payer_generation),
                 unstarted,
-                kept: self.g.kept.iter().flatten().find(|(of, _)| *of == id).map(|&(_, kept)| kept),
+                kept: named(payer, payer_generation).and_then(|(d, _)| {
+                    let mut found = self.g.kept[places(d)].iter().flatten();
+                    found.find(|(of, _)| *of == id).map(|&(_, kept)| kept)
+                }),
             }),
             _ => None,
         }
@@ -238,14 +250,57 @@ impl<H: Host> Locked<'_, '_, H> {
                 *entry = None;
             }
         }
-        let Some(kept) = context.kept.filter(|_| context.unstarted) else {
+        let (Some(kept), Some((d, _))) = (context.kept.filter(|_| context.unstarted), context.payer)
+        else {
             return;
         };
         let now = H::now();
         // One whose time has passed is of no more use.
-        let free = self.g.kept.iter_mut().find(|entry| entry.is_none_or(|(_, old)| old.until <= now));
+        let mut places = self.g.kept[places(d)].iter_mut();
+        let free = places.find(|entry| entry.is_none_or(|(_, old)| old.until <= now));
         if let Some(entry) = free {
             *entry = Some((id, kept));
+        }
+    }
+
+    /// Whether `keep` can take a record for `id`, which `payer` pays for.
+    fn has_room(&self, id: ObjectId, payer: Option<(usize, u32)>, now: u64) -> bool {
+        payer.is_some_and(|(d, _)| {
+            let mut places = self.g.kept[places(d)].iter();
+            places.any(|entry| entry.is_none_or(|(of, old)| of == id || old.until <= now))
+        })
+    }
+
+    /// Domain `d` is ending: its places will be another's. What they hold is
+    /// counted whole from now, as if there had been none, so that nothing
+    /// relies on a record that is gone.
+    pub(super) fn surrender_places(&mut self, d: usize) {
+        let now = H::now();
+        for place in places(d) {
+            let Some((id, _)) = self.g.kept[place] else {
+                continue;
+            };
+            if let Some(mut context) = self.context_of(id)
+                && let Some(mut ran) = context.kept.filter(|ran| ran.until > now)
+                && context.unstarted
+            {
+                let (load, share) = ran.excess(Some(&context), self.g.limits);
+                let (whole, all) = ran.excess(None, self.g.limits);
+                self.s.with_load(ran.core as usize, |ledger| {
+                    ledger.retract(now, ran.core_tag, load);
+                    ran.core_tag = ledger.linger(now, ran.until, whole);
+                });
+                if let Some(domain) = self.payer(ran.payer) {
+                    if domain.share_leaving.retract(ran.share_tag, share.into()) {
+                        domain.share_bound -= share;
+                    }
+                    domain.share_leaving.push(ran.until, all.into());
+                    domain.share_bound += all;
+                }
+                context.kept = None;
+                self.put_context(id, context);
+            }
+            self.g.kept[place] = None;
         }
     }
 
@@ -454,6 +509,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// `new`.
     fn recount(
         &mut self,
+        id: ObjectId,
         was: Option<&Context>,
         unstarted: bool,
         ran: Option<Waiting>,
@@ -496,8 +552,12 @@ impl<H: Host> Locked<'_, '_, H> {
                 domain.share_bound -= share;
             }
         }
+        // Only a record lets a later change take some of what lingers back.
+        // With no room for one, all that ran is counted: `keep` must not be
+        // left to drop what the counts rely on.
+        let room = new.is_some_and(|new| self.has_room(id, new.payer, now));
         let kept = ran.filter(|ran| ran.until > now).map(|mut ran| {
-            let (load, share) = ran.excess(new, limits);
+            let (load, share) = ran.excess(new.filter(|_| room), limits);
             ran.core_tag = self
                 .s
                 .with_load(ran.core as usize, |ledger| ledger.linger(now, ran.until, load))
@@ -528,7 +588,7 @@ impl<H: Host> Locked<'_, '_, H> {
             if let Some(domain) = self.payer(new.payer) {
                 domain.share_bound += share;
             }
-            return Ok(kept);
+            return Ok(kept.filter(|_| room));
         }
         for (core, ledger) in ledgers.into_iter().flatten() {
             self.s.with_load(core as usize, |found| *found = ledger);
@@ -545,14 +605,14 @@ impl<H: Host> Locked<'_, '_, H> {
     /// What the object `id` has admitted, if it is a context with a budget:
     /// read before its last reference goes.
     pub(super) fn admission_of(&self, id: ObjectId) -> Option<Admitted> {
-        self.context_of(id).filter(|context| context.budget != 0).map(Admitted)
+        self.context_of(id).filter(|context| context.budget != 0).map(|context| Admitted(id, context))
     }
 
     /// Gives back what `admission_of` read, on its core and to the share that
     /// pays, once the rate it had is free again: `unbound`, what it was
     /// unbound with just now, says when.
     pub(super) fn drop_admission(&mut self, admitted: Option<Admitted>, unbound: Option<(u64, bool)>) {
-        if let Some(Admitted(context)) = admitted {
+        if let Some(Admitted(id, context)) = admitted {
             let now = H::now();
             let (resume, unstarted) = unbound.unwrap_or_else(|| {
                 (context.resume, context.unstarted && now < context.resume)
@@ -564,7 +624,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 Some(Waiting::ran(&context, resume.min(now + context.period)))
             };
             // Nothing to fit, so nothing to refuse.
-            let _ = self.recount(Some(&context), unstarted, ran, None, now);
+            let _ = self.recount(id, Some(&context), unstarted, ran, None, now);
+            // Its record's place is free for the next.
+            self.keep(id, &Context { kept: None, ..context });
         }
     }
 
@@ -599,15 +661,16 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Domain `d`, whose record is `domain`, has ended: what it was given
     /// goes back to its giver, less what it gave to children that outlive
-    /// it, who keep theirs and now have no giver. The contexts it set that
-    /// outlive it, held by others, are the giver's to pay from then on, out
-    /// of what came back; with no giver, nobody's.
+    /// it. Those keep theirs, and the giver is theirs from then on, so their
+    /// part comes back to it when they end. The contexts it set that outlive
+    /// it, held by others, are the giver's to pay from then on, out of what
+    /// came back; with no giver, nobody's.
     ///
     /// The search for those contexts looks at every capability table once.
     pub(super) fn return_share(&mut self, d: usize, domain: &DomainState<H>) {
         for other in self.g.domains.iter_mut().flatten() {
             if other.giver == Some(d) {
-                other.giver = None;
+                other.giver = domain.giver;
             }
         }
         let Some(giver) = domain.giver else {
@@ -733,7 +796,7 @@ impl<H: Host> Locked<'_, '_, H> {
             } else {
                 (had && start > now).then(|| Waiting::ran(&was, start))
             };
-            let Ok(kept) = self.recount(had.then_some(&was), unstarted, ran, Some(&new), now) else {
+            let Ok(kept) = self.recount(context, had.then_some(&was), unstarted, ran, Some(&new), now) else {
                 self.s.metrics.admission_events(H::core(), 1, 0);
                 return Err(status::NOT_ADMITTED);
             };
