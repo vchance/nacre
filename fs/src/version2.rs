@@ -407,6 +407,23 @@ impl<D: BlockDevice> Fs<D> {
         }
         let dead = self.dead_only_held_by(sequence)?;
         let plan = self.plan_drop(sequence)?;
+        // The items of the versions that go, as `take_version` takes them.
+        let mut going: Vec<_> = plan
+            .drop_seqs
+            .iter()
+            .map(|(id, seq)| {
+                let high = if *seq == u64::MAX {
+                    object_key(*id, item::PAST + 1, &[])
+                } else {
+                    past_key(*id, *seq + 1, 0, &[])
+                };
+                (past_key(*id, *seq, 0, &[]), high)
+            })
+            .collect();
+        going.sort();
+        let commit = key(table::COMMIT, &[VOLUME, sequence], &[]);
+        let keys = dead.iter().map(|d| &d.0[..]).chain(plan.held_keys.iter().map(|k| &k[..])).chain([&commit[..]]);
+        self.room_to_drop(keys, &going)?;
         self.mutate(|fs| {
             let birth = fs.next();
             let mut freed = 0;

@@ -719,7 +719,9 @@ impl<D: BlockDevice> Fs<D> {
             }
             file.current.is_none() && !file.past.is_empty() && file.past.values().all(|ver| ver.record.is_some_and(|r| r.no_history()))
         }
-        fn versions_death(file: &FileSeen, changed: u64, stubs: &[Stub], id: u64, commits: &[CommitRecord]) -> u64 {
+        /// The first and last sequence the death of a version can be, as far
+        /// as what is kept says.
+        fn versions_death(file: &FileSeen, changed: u64, stubs: &[Stub], id: u64, commits: &[CommitRecord]) -> (u64, u64) {
             let mut later = None;
             if let Some(cur) = file.current.as_ref().and_then(|ver| ver.record) {
                 if cur.changed > changed {
@@ -731,14 +733,13 @@ impl<D: BlockDevice> Fs<D> {
                     later = Some(later.map_or(*seq, |got: u64| got.min(*seq)));
                 }
             }
-            if let Some(death) = later {
-                return death;
-            }
+            // It died after the last commit that names it, and no later than
+            // the version that followed was made, where that one is still
+            // there (commits between may be gone, and versions with them).
             let last = stubs.iter().filter(|stub| stub.object == id && stub.record.changed == changed).map(|stub| stub.sequence).max();
-            match last {
-                Some(named) => commits.iter().map(|commit| commit.sequence).find(|seq| *seq > named).unwrap_or(0),
-                None => 0,
-            }
+            let Some(named) = last else { return (0, 0) };
+            let by = later.or_else(|| commits.iter().map(|commit| commit.sequence).find(|seq| *seq > named));
+            by.map_or((0, 0), |by| ((named + 1).min(by), by))
         }
 
         let Some(object_root) = root.object_tree else {
@@ -1071,9 +1072,9 @@ impl<D: BlockDevice> Fs<D> {
                 };
                 let rows: Vec<_> = held.iter().filter(|row| row.0 == id && row.2 == *changed).copied().collect();
                 match rows.as_slice() {
-                    [( _, death_got, _, blocks_got)] if *death_got == death && *blocks_got == blocks => {}
+                    [( _, death_got, _, blocks_got)] if (death.0..=death.1).contains(death_got) && *blocks_got == blocks => {}
                     [] => report.fault(format!("object {id} version {changed} is named by a snapshot and has no held-table item")),
-                    _ => report.fault(format!("object {id} version {changed} held-table item does not match death {death} and {blocks} blocks")),
+                    _ => report.fault(format!("object {id} version {changed} held-table item does not match a death in {death:?} and {blocks} blocks")),
                 }
             }
         }

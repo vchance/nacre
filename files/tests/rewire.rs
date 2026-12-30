@@ -718,7 +718,9 @@ fn a_commit_that_made_space_first_is_not_landed_by_the_space_checkpoint() {
     let n = found.expect("the pool never made space for a commit: the test does not reach the case");
     let (mut landed, mut aborted, mut space_only) = (0, 0, 0);
     for apply in [false, true] {
-        for k in 0..80 {
+        // More than the calls of the whole commit, which makes several
+        // checkpoints to make its space.
+        for k in 0..300 {
             let (mut rig, slot, file) = crowded();
             let other = rig.open();
             for m in 1..n {
