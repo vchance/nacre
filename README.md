@@ -31,8 +31,9 @@ the non-goals and the rules for when goals conflict):
 5. **A usable way to get software:** native Rust programs against the `user`
    library, and WASI components.
 
-Not goals: POSIX or the Linux ABI, 32-bit CPUs, kernel drivers, swap and
-overcommit, full formal verification.
+Not goals: POSIX in the kernel or the Linux ABI, 32-bit CPUs, kernel drivers,
+swap and overcommit, full formal verification. A POSIX library in user space is
+planned (docs/design-posix.md).
 
 ## Status
 

@@ -1,6 +1,7 @@
 # A POSIX layer in user space
 
-Status: **proposal**, 2026-12-29. Nothing here is built. Written against
+Status: **accepted**, 2026-12-29, with the recommendations of section 13; `fork`
+is a later option (6.1) and not refused for good. Nothing here is built. Written against
 `eb117880` (`master`).
 
 The question: how can Nacre run existing programs, for the most benefit, without
@@ -25,7 +26,8 @@ this note.
   maths) and our own code for the POSIX parts. Rust `std` second, WASI third.
 - **A program reaches what it was handed, and nothing else.** A path is looked up
   among the handed folders. With no folder handed over, every `open` fails.
-- **No `fork`.** `posix_spawn` instead. Signals arrive only at calls into the
+- **`posix_spawn` first; `fork` later, as an option** a program is built with
+  (6.1). Signals arrive only at calls into the
   library.
 - Stage 1 ends with Lua, read from a file in the pool, running a script.
 
@@ -219,10 +221,8 @@ the network's grants already do. It is a user-space change.
   only about its own code.
 - **Process groups**: `setpgid` within one's own children, enough for Ctrl-C to end
   a pipeline. No sessions.
-- **No `fork`.** It would copy an address space and every capability, and a copied
-  capability is authority nobody granted. It also needs memory promised twice,
-  which budgets refuse. Microsoft Research argues against it in general [28].
-  `fork` returns `ENOSYS`.
+- **`fork` returns `ENOSYS`** until 6.1 is built, and afterwards in every program
+  not built for it. Microsoft Research argues against it in general [28].
 - **`vfork` then `exec`** cannot be served as it stands: `vfork` returns twice, and
   the code between runs as the child. An emulation that records `dup2` and `close`
   and turns `exec` into a spawn works for simple cases and fails silently in
@@ -230,6 +230,35 @@ the network's grants already do. It is a user-space change.
   places (unverified).
 - **`exec` without `fork`**: start the new program, wait, pass on its status. The
   caller keeps its memory meanwhile. Offered in stage 3, documented as such.
+
+### 6.1 `fork` as a later option
+
+Owner's decision, 2026-12-29: `fork` may be offered if the kernel's protection
+stays as it is. The library would do it with calls that exist (`DOMAIN_CREATE`,
+`MAP_INTO`, `DOMAIN_GIVE`); no kernel change is foreseen **(unverified)**:
+
+1. Create a domain with a budget split from the parent's, so the memory is paid
+   for twice and `fork` fails with `ENOMEM` when the budget cannot.
+2. Map the image and copy stack, heap and data **to the same addresses**.
+3. Hand over the capabilities behind the descriptors **one at a time, by the same
+   grant any spawn uses**. What the parent may not pass on, or what cannot be
+   shared, is missing in the child, and using it is an error (`EBADF`). The child
+   never holds more than the parent could have given away.
+4. Start one thread, which restores the caller's registers from the copy and
+   returns 0.
+
+What it costs, and has to be said in the library's documentation:
+
+- Every writable page is copied. Sharing until written would need the pager and a
+  design of its own.
+- Keys and random state in memory are copied; the child must reseed before it draws.
+  Parent and child have the same address layout, so one tells of the other's.
+- Only the calling thread exists in the child; locks other threads held stay held.
+- Each child is a domain, and there are 16 (section 10).
+
+A program gets it only by a build option, never by default, and needs `--spawn` as
+for any child. The first trial is one small program that forks once. Shells and
+git can be looked at after that.
 
 ## 7. Signals, memory, threads, time, sockets
 
@@ -393,7 +422,7 @@ until it has a disk.
 | **4. Network** | Sockets, `getaddrinfo`, `--net` | **curl** over HTTP; TLS after its own check | `x86-full-posix-net`, with a refused address |
 | **5. Threads and Rust `std`** | pthreads, TLS without a register, a `std` target | A Rust program with `std` and threads | Loom model of the lock. `x86-full-posix-threads`, `x86-full-posix-std` |
 | **6. Python** | Static build, larger limits | A script that uses files and `json` | `x86-full-posix-python`, daily only |
-| later | git, WASI, a desktop's needs | | decided then |
+| later | `fork` (6.1), then shells and git; WASI; a desktop's needs | | decided then |
 
 Stage 5 does not depend on 3 or 4 and may run beside them.
 
@@ -404,7 +433,9 @@ daily), with a list of expected failures that may only shrink:
   small program for each POSIX function. Both are used for tests and not shipped.
 - **Not the Open POSIX Test Suite**: its older code is GPLv2 or later [33].
 
-## 13. Decisions for the owner
+## 13. Decisions of the owner
+
+Taken on 2026-12-29 as recommended here, 7 as changed.
 
 | # | Decision | Recommendation | What follows |
 |---|---|---|---|
@@ -414,7 +445,7 @@ daily), with a list of expected failures that may only shrink:
 | 4 | Which C library? | **picolibc**, POSIX parts our own | More code of ours, little of others'; relibc stays open |
 | 5 | What does `run` give by default? | **Console and budget**; the rest named on the command line | More typing; no program reaches files unasked. Changes the shell's rule that programs get neither files nor network |
 | 6 | Grants on a folder in the file service? | **Yes**, in stage 2 | A protocol addition. If no: single read-only files only, so no SQLite |
-| 7 | `fork`? | **Never.** `ENOSYS`, programs patched | Shells and git need work; no copied authority |
+| 7 | `fork`? | Decided otherwise than first proposed ("never"): **`posix_spawn` first, `fork` later as a build option** (6.1) | Programs that fork only to start another are patched; no authority is copied unasked |
 | 8 | Kernel wishes? | **None for this.** Fix the Arm register leak now, as a fault of its own | Real TLS can be decided at stage 5, with measurements |
 | 9 | GPL programs (git)? | **Decide at that point** | Nothing before then depends on it |
 
