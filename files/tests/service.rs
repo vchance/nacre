@@ -1757,3 +1757,71 @@ fn a_transaction_counts_the_pages_it_holds() {
     fs.write(&mut txn, &file, 0, &[7; 3000]).unwrap();
     assert_eq!(txn.held() - txn.noted(), 2 * PAGE);
 }
+
+/// A file of more chunks than one change may drop is cut and removed in
+/// changes of the service's own; in a client's transaction, which is one
+/// change, it is refused.
+#[test]
+fn a_file_of_very_many_chunks_is_truncated_and_removed() {
+    let mut rig = Rig::new(MemDevice::new(32 << 10));
+    let s = rig.open(Rights::ALL).unwrap();
+    let pieces = 640u64;
+    let fill = |rig: &mut Rig<MemDevice>, name: &str| {
+        let file = rig.create(s, ROOT_HANDLE, name, kind::FILE | 12 << 16);
+        for n in 0..pieces {
+            rig.ok(s, op::WRITE, [file, 0, n << 16, 1 << 16], &[(n % 200) as u8 + 1; 1 << 16]);
+        }
+        file
+    };
+    let cut = fill(&mut rig, "cut");
+    let gone = fill(&mut rig, "gone");
+    let (words, _) = rig.ok(s, op::BEGIN, [0; 4], &[]);
+    let txn = words[0];
+    assert_eq!(rig.call(s, op::TRUNCATE, [cut, txn, 0, 0], &[]).0, status::FULL);
+    assert_eq!(rig.call(s, op::REMOVE, [ROOT_HANDLE, txn, 4, 0], b"gone").0, status::FULL);
+    rig.ok(s, op::TRUNCATE | DURABLE, [cut, 0, 5000, 0], &[]);
+    let (words, _) = rig.ok(s, op::STAT, [cut, 0, 0, 0], &[]);
+    assert_eq!(words[0], 5000);
+    assert_eq!(rig.read(s, cut, 0, 10_000).unwrap(), [1; 5000]);
+    rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 4, 0], b"gone");
+    assert_eq!(rig.lookup(s, ROOT_HANDLE, "gone"), Err(status::NOT_FOUND));
+    assert_eq!(rig.call(s, op::STAT, [gone, 0, 0, 0], &[]).0, status::REMOVED);
+    rig.sound();
+}
+
+// ---- a transaction overtaken by another commit ----
+
+#[test]
+fn a_file_changed_under_a_transaction_answers_conflict_and_not_corrupt() {
+    for version in [1, 2] {
+        let mut rig = rig();
+        let options = FormatOptions { version, pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+        rig.service = Service::new(Fs::format(MemDevice::new(1024), options).unwrap(), Config::F3);
+        let a = rig.open(Rights::ALL).unwrap();
+        let b = rig.open(Rights::ALL).unwrap();
+        let mine = rig.create(a, ROOT_HANDLE, "f", kind::FILE);
+        rig.write(a, mine, 0, b"small");
+        let theirs = rig.lookup(b, ROOT_HANDLE, "f").unwrap();
+        // Two transactions that hold the record, and another commit that
+        // makes the file too long to be inline.
+        let writing = begin(&mut rig, a);
+        rig.ok(a, op::SET_NEVER_PURGE, [mine, writing, 1, 0], &[]);
+        let reading = begin(&mut rig, a);
+        rig.ok(a, op::SET_NEVER_PURGE, [mine, reading, 1, 0], &[]);
+        rig.write(b, theirs, 0, &[7; 9000]);
+
+        // A read says so and leaves the transaction open.
+        assert_eq!(rig.call(a, op::READ, [mine, reading, 0, 100], &[]).0, status::CONFLICT, "format {version}");
+        assert_eq!(rig.call(a, op::COMMIT, [reading, 0, 0, 0], &[]).0, status::CONFLICT, "format {version}");
+        // A change that could not be made ends it, as every refusal of a
+        // change does.
+        assert_eq!(rig.call(a, op::WRITE, [mine, writing, 1, 1], b"y").0, status::CONFLICT, "format {version}");
+        assert_eq!(rig.call(a, op::COMMIT, [writing, 0, 0, 0], &[]).0, status::ABORTED, "format {version}");
+        // Asked again, it is done.
+        let again = begin(&mut rig, a);
+        rig.ok(a, op::WRITE, [mine, again, 1, 1], b"y");
+        rig.ok(a, op::COMMIT, [again, 0, 0, 0], &[]);
+        assert_eq!(rig.read(a, mine, 0, 3).unwrap(), [7, b'y', 7]);
+        rig.sound();
+    }
+}
