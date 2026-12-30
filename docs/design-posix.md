@@ -1,0 +1,683 @@
+# A POSIX layer in user space
+
+Status: **accepted**, 2026-12-29, with the recommendations of section 13; `fork`
+is a later option (6.1) and not refused for good. Nothing here is built. Written against
+`eb117880` (`master`).
+
+The question: how can Nacre run existing programs, for the most benefit, without
+changing how the kernel protects programs from each other? The layer is a library
+inside the program and, where needed, additions to ordinary services.
+Capabilities, budgets, isolation, authority and teardown stay as they are.
+
+Claims about the code were read in the source at that commit. Claims about other
+projects cite section 14 as [n]. **(unverified)** marks what was not checked and
+**(memory)** what is stated from general knowledge. Nothing was built or run for
+this note.
+
+## 1. Summary
+
+- **No kernel change is needed** for Lua, SQLite, small tools, pipelines, sockets
+  or curl. Section 11 lists what the kernel could add later, and what is lost
+  without it.
+- **Shared groundwork comes first**, in our own Rust: running a program from a
+  file, a start block (arguments, environment, named handles), a descriptor table,
+  exit status. A C library, a Rust `std` target and WASI all need these four.
+- **Then C**, with picolibc for the parts that need no system (strings, stdio,
+  maths) and our own code for the POSIX parts. Rust `std` second, WASI third.
+- **A program reaches what it was handed, and nothing else.** A path is looked up
+  among the handed folders. With no folder handed over, every `open` fails.
+- **`posix_spawn` first; `fork` later, as an option** a program is built with
+  (6.1). Signals arrive only at calls into the
+  library.
+- Stage 1 ends with Lua, read from a file in the pool, running a script.
+
+## 2. What is there today
+
+| Thing | Today | Effect here |
+|---|---|---|
+| Loading | The parent loads a static ELF from bytes in its memory (`user/src/spawn.rs`, `loader/`) | A file read into memory will do. No kernel change |
+| Refused by the loader | Interpreter, `PT_TLS`, needed libraries, init functions, segments both writable and executable | Static programs, linked with our own script |
+| Start arguments | One `u64` | A start block is needed |
+| `run` in the shell | Embedded images only, no arguments; gives a console and 2 MiB | Must learn files, arguments and handles |
+| End of a program | `DOMAIN_NOTIFY` signals it; `DOMAIN_INFO` says exit, fault or ended, **with no code** | `wait` can sleep; the code must travel another way |
+| Waiting | `WAIT`: one notification, 64 bits, a mask, a deadline. Not combinable with `RECEIVE` | `poll` works if every source signals one notification |
+| Memory | `MAP` never gives execute; a mapping goes when its capability is deleted | No JIT, no `dlopen`, no partial `munmap`, no `mprotect` |
+| Thread register | Neither `TPIDR_EL0` nor the FS base is saved per thread | Compiler TLS cannot be used (section 7) |
+| Files | Handles, transactions, durable commits. **A grant is always the whole volume** | Needs grants on a folder (section 4.3) |
+| Network | Grants by role, address and port, which can be narrowed and revoked | Already fits least authority |
+
+`ARCHITECTURE.md` says of a compatibility library that it "is not ruled out; none
+is planned" (section 2), and calls "No software" the most likely cause of failure
+(section 18). Accepting this note amends sections 2 and 13.
+
+## 3. What is worth running, and by which route
+
+### 3.1 The programs
+
+| Step | Program | Needs beyond the step before | Licence |
+|---|---|---|---|
+| 1 | **Lua** | stdio, `setjmp`, maths, heap, a script to read | MIT [1] |
+| 2 | zlib, xz | files to read and write | Zlib [2]; liblzma 0BSD, some tools carry LGPL or GPL parts [3] |
+| 2 | **SQLite** | `fsync`, rename, unlink; a file layer of our own through its VFS interface [4] | public domain [5] |
+| 3 | **toybox subset** (`ls`, `cat`, `grep`, `sed`, `sort`) | directories, `stat`, pipes, spawn | 0BSD [6] |
+| 4 | **curl** | sockets, `poll`, DNS; TLS | MIT-like [7] |
+| 5 | Rust programs using `std` | a `std` port, threads | their own |
+| 6 | **Python** | a large library, much memory, threads if wanted; static, no `dlopen` | PSF (memory) |
+| 7 | git | many child processes, renames, locks | GPLv2 [8] |
+
+- **SQLite pays most for its size.** It is a database with small needs. It works
+  with one process and an exclusive lock; its write-ahead log then needs no shared
+  memory [9].
+- **toybox, not BusyBox**: same use, but 0BSD where BusyBox is GPLv2 [10].
+- **Python looks feasible**: CPython supports a WASI build [11], which
+  has no `fork` or `dlopen` (memory).
+- **git last.** It calls `fork`, but its source also has a Windows path that
+  spawns [12]. How much of that path could serve here is unverified.
+
+### 3.2 C, Rust `std` or WASI
+
+| Route | Gains | Costs | Verdict |
+|---|---|---|---|
+| **C library** | The programs above, nearly unchanged | C in the system; a C compiler in the build | **First** |
+| **Rust `std` target** | Much of crates.io; memory-safe programs | Out of tree it needs nightly and `-Z build-std` [13]; a patch to `std` to carry forward | **Second**, over the same Rust library |
+| **WASI** | One binary for all machines; a second sandbox; handed folders by design | An engine first. Compiled code must be mapped executable by the parent; Wasmtime's interpreter avoids that but is slower | **Third**, as `ARCHITECTURE.md` section 13 plans |
+
+WASI's model, a program that starts with a few opened folders, is the one used
+here, so the groundwork is not lost.
+
+### 3.3 Which C library
+
+| Library | Licence | Needs from the system | Verdict |
+|---|---|---|---|
+| **picolibc** [14] | BSD-type, per file; some files in the tree are GPL or AGPL and must be left out | About 14 functions; TLS and the place of `errno` are build options [15] | **Recommended** |
+| newlib [16] | BSD-type, many | A similar list of stubs | picolibc derives from it (memory) and is smaller |
+| relibc [17] | MIT, in Rust | A trait of about 130 functions, `fork`, futex and `mprotect` among them; pinned nightly | The one to reconsider if our POSIX part grows large |
+| musl [18] | MIT | Linux system calls and a thread register | Best behaviour, wrong shape without 11.1 |
+| mlibc [19] | MIT, C++ | A "sysdeps" interface, meson; thread register (unverified) | Reconsider for a desktop |
+| wasi-libc [20] | unverified | WASI calls | Only with WASI |
+
+picolibc has no directories, spawn, poll, sockets or pthreads as far as its system
+interface shows. Those are ours, in Rust, behind C headers. That is the larger part
+of the work, and `std` reuses it.
+
+### 3.4 What others did
+
+- **Fuchsia**: no `fork`, `exec` or signals. A library gives descriptors and
+  `fdio_spawn` [21]. Each component has its own namespace and there is no global
+  root [22]; `..` is resolved in the client and refused by servers [23]. **The
+  closest model to this one.**
+- **CloudABI**: a process reaches only descriptors it was given. No longer
+  maintained; its author points to WASI [24]. It asked every program to be
+  changed. Handed folders with ordinary paths avoid that.
+- **Redox** moved `fork`, `exec` and signal handling to user space [25]. This works
+  because its kernel lets a process manager handle address spaces and registers.
+- **Genode**: an optional C library, descriptors set up by configuration, `fork`
+  emulated by copying memory into a new child [26].
+- **seL4** patches musl to call a table of handlers indexed by Linux call
+  number [27]. Cheap, but it ties the layer to Linux's interface.
+
+## 4. Running a program from a file
+
+### 4.1 Loading
+
+The shell opens the file, reads it into its own memory and calls the spawn code
+that exists. The checks and W^X are the same as for an embedded image: code is
+mapped read-execute by the parent, data read-write, nothing both. The file is not
+mapped, so changing it later does not change a running program.
+
+- The image is input from outside. The loader already treats it so; its fuzz
+  targets must cover images of this kind.
+- `PT_TLS` and init functions stay refused. The C start code runs constructors
+  from a table our link script makes.
+- A program never gets a capability to its own domain. With one it could map
+  memory both writable and, elsewhere, executable.
+
+### 4.2 The start block
+
+One read-only object the parent maps into the child, at an address passed in the
+existing `u64`: a version, `argv`, `envp`, and a table of named handles (`name`,
+kind, capability place, rights). A second page, writable, takes the exit code
+(section 6). The parent maps both, so they should cost the child no capability
+place (unverified).
+
+All offsets are checked by the child's start code. The environment is data only:
+no variable grants anything.
+
+### 4.3 What a program may reach
+
+| Option | For | Against |
+|---|---|---|
+| A. Everything the shell has | Familiar | Ambient authority. **Refused** |
+| B. A manifest beside the program | Written once | A program's author would ask for its own rights |
+| **C. Named on the command line** | The person who runs it decides; visible | More to type |
+
+**Recommended: C.** A manifest may come later as a *request* that the
+shell shows and the person accepts.
+
+By default a program gets **a console, a budget, its arguments, and nothing
+else**. The syntax below is a sketch:
+
+```
+run /bin/lua hello.lua                          the console only
+run --read /src --write /out /bin/tool /src/a   two folders
+run --net example.org:443 /bin/curl https://example.org/
+run --mem 64M /bin/python script.py
+```
+
+In the first line, `hello.lua` would not open: an argument is text and grants
+nothing. Guessing which arguments are files would make authority depend on
+spelling. `--read hello.lua` hands over that one file.
+
+- **From a path to a capability.** The library keeps a list of (prefix, handle).
+  `open("/src/x")` takes the longest prefix, resolves `.` and `..` as text, refuses
+  to climb above the prefix, and asks the service relative to that handle. No match
+  gives `ENOENT`.
+- **From an address to a socket.** `connect` uses the handed network grant. The
+  service refuses what the grant does not cover, and the program sees `EACCES`.
+- **The rule is enforced by the service, not the library.** A program that skips
+  the library holds the same capabilities and gets no further.
+
+**What is missing:** the file service grants only the whole volume. Until that
+changes, the shell can hand over a *single file* as a memory object, read-only.
+Stage 1 does this. Stage 3 adds a request to the service, `DERIVE(folder or file
+handle, rights)`, which answers a capability whose root is that folder or file, as
+the network's grants already do. It is a user-space change.
+
+## 5. Descriptors, pipes, poll, terminal
+
+- **Descriptors** are numbers in a table in the program. An entry holds an object
+  (file, pipe end, socket, console), a shared offset and flags. `dup` shares the
+  entry; `O_CLOEXEC` decides what `posix_spawn` passes on.
+- **Pipes**: shared memory with a ring and two doorbells (the `ring` crate). Each
+  side treats the other's indices as hostile, as the crate does. The end of the
+  writer must reach the reader as end of file, and the end of the reader the writer
+  as `EPIPE`. The parent, which learns of both ends, closes the ring for them.
+- **`poll` and `select`**: one notification per waiting thread, one bit per source.
+  Check all sources, `WAIT` with the deadline, check again. Files are always
+  ready, as POSIX says. Sockets and pipes ring their doorbell; whether a network
+  session accepts a doorbell shared with others is unverified.
+- **The console has no "input is ready" signal.** Options: a helper thread that
+  reads ahead (costs one of 64 threads), or a new notification bit in the console's
+  protocol. **Recommended: the bit**, a small user-space change.
+- **Non-blocking**: `O_NONBLOCK` on pipes, sockets and the console gives `EAGAIN`.
+  File requests always block, since the service answers calls in order.
+- **Terminal**: raw or line mode, echo, size, `isatty`. The rest of `termios` is
+  accepted if it asks for nothing, else `EINVAL`. No job control.
+
+## 6. Processes
+
+- **`posix_spawn`** maps onto the existing spawn: load the file, split a budget,
+  hand over the chosen descriptors and prefixes. A child gets at most what its
+  parent holds. The program file must itself be reachable by a handed prefix.
+- **A program may start others only if handed a budget it can split** and the seed
+  for address layout. `run --spawn N` says so; the default is no.
+  The kernel limits memory, not the number of domains (wish 3), so `N` is kept only
+  by the library, not against a hostile program.
+- **Process numbers** are local to the parent. There is no list of other processes
+  and no way to name one.
+- **Exit status**: the child writes its code to the status page and exits. The
+  parent wakes by `DOMAIN_NOTIFY`, reads `DOMAIN_INFO`, and trusts the page only
+  if the kernel says "exit". A fault becomes "killed by `SIGSEGV`". A child can lie
+  only about its own code.
+- **Process groups**: `setpgid` within one's own children, enough for Ctrl-C to end
+  a pipeline. No sessions.
+- **`fork` returns `ENOSYS`** until 6.1 is built, and afterwards in every program
+  not built for it. Microsoft Research argues against it in general [28].
+- **`vfork` then `exec`** cannot be served as it stands: `vfork` returns twice, and
+  the code between runs as the child. An emulation that records `dup2` and `close`
+  and turns `exec` into a spawn works for simple cases and fails silently in
+  others. **Recommended: refuse it and patch the programs.** toybox has few such
+  places (unverified).
+- **`exec` without `fork`**: start the new program, wait, pass on its status. The
+  caller keeps its memory meanwhile. Offered in stage 4, documented as such.
+
+### 6.1 `fork` as a later option
+
+Owner's decision, 2026-12-29: `fork` may be offered if the kernel's protection
+stays as it is. The library would do it with calls that exist (`DOMAIN_CREATE`,
+`MAP_INTO`, `DOMAIN_GIVE`); no kernel change is foreseen **(unverified)**:
+
+1. Create a domain with a budget split from the parent's, so the memory is paid
+   for twice and `fork` fails with `ENOMEM` when the budget cannot.
+2. Map the image and copy stack, heap and data **to the same addresses**.
+3. Hand over the capabilities behind the descriptors **one at a time, by the same
+   grant any spawn uses**. What the parent may not pass on, or what cannot be
+   shared, is missing in the child, and using it is an error (`EBADF`). The child
+   never holds more than the parent could have given away.
+4. Start one thread, which restores the caller's registers from the copy and
+   returns 0.
+
+What it costs, and has to be said in the library's documentation:
+
+- Every writable page is copied. Sharing until written would need the pager and a
+  design of its own.
+- Keys and random state in memory are copied; the child must reseed before it draws.
+  Parent and child have the same address layout, so one tells of the other's.
+- Only the calling thread exists in the child; locks other threads held stay held.
+- Each child is a domain, and there are 16 (section 10).
+
+A program gets it only by a build option, never by default, and needs `--spawn` as
+for any child. The first trial is one small program that forks once. Shells and
+git can be looked at after that.
+
+## 7. Signals, memory, threads, time, sockets
+
+**Signals.** The kernel cannot divert a running thread, so nothing arrives inside
+a computation. What works:
+
+| Signal | How |
+|---|---|
+| `raise`, `abort` | Handler called directly |
+| `SIGINT`, `SIGWINCH` | Console's notification bits (the size one is not sent today) |
+| `SIGCHLD`, `SIGALRM`, `SIGPIPE` | `DOMAIN_NOTIFY`, a deadline, a failed write |
+| `SIGTERM` and others to one's own child | A bit in the child's notification |
+| `SIGKILL` | The parent ends the domain. Always works |
+| `SIGSEGV` handler | Not offered: the handler could not see the registers |
+
+Handlers run at the next library call; blocking calls return `EINTR` or restart
+(`SA_RESTART`). A loop with no library call ignores Ctrl-C, so a second Ctrl-C
+makes the shell end the program.
+
+**Memory.** `malloc` uses the runtime's heap. Anonymous `mmap` takes one object
+and one capability place each, so small ones come from the heap. `munmap` of a
+part and `mprotect` return `ENOTSUP`; `PROT_EXEC` always fails. A private file
+mapping is a copy. A shared writable one is refused.
+
+**Threads.** `pthread_create` maps onto the kernel's threads. A lock is a word in
+memory plus a queue in user space; a waiter sleeps on its own thread's
+notification, so a thread costs places and a lock none.
+
+**Thread-local storage** without a register: the layer allocates every stack at an
+aligned address and finds the thread's block by masking the stack pointer. C is
+built with `-femulated-tls`; `std` has a key-based fallback [29]. It is slower
+than a register (not measured) and breaks programs that make their own stacks.
+
+**Clocks and random.** `CLOCK_MONOTONIC` needs no capability. The wall clock and
+`getrandom` each need one, handed over by name; without it they fail, and never
+return a made-up value. The wall clock is unconfirmed today, and the documentation
+must say so.
+
+**Sockets and DNS.** TCP and UDP over IPv4, `getaddrinfo` through the resolver.
+No IPv6, raw or Unix sockets. **TLS**: curl can use rustls through a C
+binding [30]; whether that builds here is unverified. `fetch` already covers simple
+downloads.
+
+**Locale.** `C` and UTF-8 only. **Users**: one user, id 0 in name only.
+
+## 8. Files
+
+| POSIX | On the file service |
+|---|---|
+| `open`, `read`, `write`, `lseek` | Handle plus an offset in the library. At most 64 KiB a request |
+| `write` larger than that | Several requests. POSIX allows a short write; the library loops |
+| `fsync` | `SYNC` up to the last change. A lost generation gives `EIO` |
+| no `fsync` | Durable at the next checkpoint, within 5 s |
+| `rename` over a file | The service refuses to replace, so remove and rename **in one transaction**. Atomic |
+| `unlink` of an open file | Rename to a hidden name, remove at the last close. Holds within one program; another sees the file go. A crash leaves the hidden file, so a sweep is needed |
+| `flock`, `fcntl` locks | Inside one program only. Across programs: `ENOLCK`, never a false success |
+| `chmod`, `chown` | Stored, not enforced, once the service offers attributes. Until then `ENOTSUP` |
+| `stat` times | The service gives commit numbers. Turning them into times needs a small addition |
+| symbolic links | Not at first. Later resolved by the library, inside the handed prefix |
+| hard links | The core has them, the protocol does not |
+
+The rule of `docs/filesystem.md` section 16 stays: nothing in the disk format or
+the protocol names a POSIX idea.
+
+SQLite uses its own VFS on our handles, with exclusive locking. History is kept
+for each version of a file, so journals and temporary files must be created with
+`NO_HISTORY`.
+
+## 9. Security
+
+**The layer must never**
+
+1. give a program anything its start block does not list;
+2. treat a path, variable, user id or program name as authority;
+3. pretend success where a protection was asked for (locks, `fsync`, random);
+4. hold rights for several programs in one shared "POSIX server". There is none:
+   the library runs in the program, with the program's rights;
+5. hand a program its own domain, or memory both writable and executable;
+6. ask the kernel for an exception.
+
+**A compromised C program** can do anything with the capabilities it was handed:
+spoil its folders, use its network grant, spend its budget, write to the terminal.
+It cannot reach other programs, other folders or the disk, and cannot make code.
+Address layout is random, as for any program. Inside the program C has no memory
+safety; the design assumes it will be taken over.
+
+Two shared things remain. Threads, domains, endpoints and notifications come from
+machine-wide tables, so **a program able to make them can use up everyone's**. This
+is so today, but foreign code makes it likelier. And text sent to the terminal may
+try to fool the reader; the console filters what it draws (unverified for all
+sequences).
+
+**Code from outside.** The rules of `docs/third-party.md` allow outside libraries
+for TLS only and refuse anything that needs a C compiler. This note needs an
+exception, drawn tightly:
+
+- C goes in its own tree (`posix/`), its own workspace and its own build. **No
+  kernel image contains it**; programs are files on a volume.
+- Each source is copied byte for byte with a manifest of hashes, a licence and a
+  notice. Our changes are separate patch files.
+- `clang` is pinned like `rustc`.
+- The licence list gains 0BSD and public domain (SQLite), and BSD-2-Clause if a
+  file needs it. GPL programs, if ever, are separate files, never linked with ours.
+- Someone must follow advisories for each. That is a lasting cost, and the reason
+  to take few.
+- `unsafe` stays in one crate, the C boundary. Descriptor table, path resolution,
+  start block and `poll` logic are `forbid(unsafe_code)` and tested on the host.
+
+### 9.1 The laptop, Secure Boot and programs from files
+
+**Allowed by the owner on 2026-12-29, for testing:** the laptop's writing build
+starts programs from files, as `full` does everywhere. Report builds have no
+shell.
+
+- **A signed image then starts code that is not signed.** Secure Boot checks the
+  image; it checks nothing that `run /path` reads. Whoever can write a file on
+  the drive or the stick a file is copied from chooses that code, once someone
+  types its name.
+- **What such a program gets:** the console, a budget of its own, and nothing
+  else. No file, no network, no disk, no device.
+- **What it can still do:** the budget does not limit how many threads, domains,
+  endpoints and notifications a program makes, and those tables are the whole
+  machine's (section 10). A program can take the domains and threads that are
+  free (its 64 capability places bound what it holds by name) and so disturb the
+  running system, until it ends or is ended: nothing new starts, and a service
+  that ended meanwhile could not be started again. A limit per budget (section
+  11, wish 3) is what closes it. `x86-full-nvme-serve` starts such a program and
+  checks that the shell, the files and `off` still work beside it; a driver that
+  faults while it runs is **not** tested.
+
+## 10. Limits that will bite
+
+| Limit | Value | Bites when |
+|---|---|---|
+| Domains, whole machine | **16**. `full` with its USB programs uses 13, so its shell runs 2 programs at once and keeps 1 spare for a stick | **A pipeline of three.** The first real wall. Children a program starts itself are not counted by the shell, so `--spawn` must carry a number |
+| Threads, whole machine | 64 | Threaded programs |
+| Capability places | 64, one for the budget | Many `mmap`s or threads; files share one session and cost none each |
+| Endpoints, notifications, replies | 1,024 each, whole machine | A greedy program |
+| Memory for `run` | 2 MiB; the shell itself has 16 MiB | Python; loading a large image. Must become an option |
+| Stack | 16 KiB by default | Nearly all C. The layer asks for 256 KiB or more |
+| File sessions | 8, whole machine; 32 handles each | 32 open files; eight programs with files |
+| File request | 64 KiB; 2 MiB a transaction | Large files need several transactions, so are not atomic |
+| File size | 2^62 bytes | Never |
+| Path, name | 1,024 and 255 bytes | Rarely |
+| Network | 10 sessions; 4 connections each; 16 TCP sockets in all | Parallel downloads |
+| Typed line | 256 bytes | Long commands |
+| Images in a kernel | 24 | Not at all: programs are files |
+
+Domains and threads are already on the list in `docs/limits.md`. The service limits
+are constants in user space.
+
+## 11. Wishes for the kernel, apart
+
+None is needed for stages 1 to 6. In order of worth:
+
+| # | Wish | Reason | Lost without it |
+|---|---|---|---|
+| 1 | Save, clear and restore a thread register (`TPIDR_EL0`; FS base on x86-64) | Normal compiler TLS | Slower TLS, no programs with their own stacks, no musl. **On Arm there is also a reason of its own, below** |
+| 2 | More domains and threads | Already planned | Pipelines stay short |
+| 3 | A limit on threads and domains per budget | A foreign program must not use up the machine's | The risk of section 9 |
+| 4 | An exit code in `EXIT` and `DOMAIN_INFO` | Simpler `wait` | Nothing: the status page works |
+| 5 | Wait for a call and a notification together (`BIND`) | Services with one thread | A helper thread in places |
+| 6 | Unmap or protect part of a mapping | Real `munmap`, guard pages | Some allocators need a setting |
+| 7 | Interrupt a running thread | Real signals | Ctrl-C in a loop ends the program instead. **Not recommended**: it adds a way to steer another thread |
+
+**Found while reading, and separate from this proposal:** on aarch64 a program can
+write `TPIDR_EL0`, and the kernel neither saves nor clears it. A value left by one
+program can be read by the next on that core. It is a small channel between
+programs that should have none. Clearing it on a switch closes it; wish 1 does so
+as well. Found by reading; not demonstrated by a test.
+
+## 12. Stages
+
+Each is one or a few reviews and useful alone. Test line names are proposals. The
+shell with files exists only on x86-64, so Arm runs a small embedded test program
+until it has a disk.
+
+| Stage | Content | Ends with | Tests and matrix lines |
+|---|---|---|---|
+| **1. A program from a file** | (a) `run /path args`, start block, exit code, `--mem`. (b) picolibc, C boundary, link script, pinned clang. (c) single files handed over read-only | **Lua, read from the pool, runs a script handed to it, and its exit code is shown** | Host: start block parsing, fuzzed; refusal of bad images. `x86-full-posix-lua`; `arm-posix-start` |
+| **2. Shared libraries** | Dynamic programs and `.so` files (12.1); **a design to be reviewed before it is built** | A program built the ordinary way runs with a library it was handed | 12.1 |
+| **3. Files** | `DERIVE` in the file service; prefixes; descriptors; the table of section 8 | **SQLite** makes a database that survives a power cut; zlib, xz | Host: path resolution (`..` never escapes), descriptors. `x86-full-posix-files`, `x86-full-posix-off` (cut during a commit), `x86-full-posix-denied` (a program tries what it was not given) |
+| **4. Processes** | `posix_spawn`, `wait`, pipes, `poll`, the signals of section 7, the console's ready bit | **toybox subset**, `a \| b` in the shell | Ring closed at either end. `x86-full-posix-spawn`, `x86-full-posix-pipe` |
+| **5. Network** | Sockets, `getaddrinfo`, `--net` | **curl** over HTTP; TLS after its own check | `x86-full-posix-net`, with a refused address |
+| **6. Threads and Rust `std`** | pthreads, TLS without a register, a `std` target | A Rust program with `std` and threads | Loom model of the lock. `x86-full-posix-threads`, `x86-full-posix-std` |
+| **7. Python** | Static build, larger limits | A script that uses files and `json` | `x86-full-posix-python`, daily only |
+| later | `fork` (6.1), then shells and git; WASI; a desktop's needs | | decided then |
+
+Stage 6 does not depend on 4 or 5 and may run beside them.
+
+**Conformance**, from stage 3, on a line of its own (`x86-full-posix-conform`,
+daily), with a list of expected failures that may only shrink:
+
+- **libc-test** (MIT [31]) for the C library, and **os-test** (ISC-type [32]), one
+  small program for each POSIX function. Both are used for tests and not shipped.
+- **Not the Open POSIX Test Suite**: its older code is GPLv2 or later [33].
+
+### 12.1 Stage 2: shared libraries (for review, nothing built)
+
+Asked by the owner on 2026-12-29: a way in for existing software, "without
+circumventing the goals of the OS". Stage 1 stays static and comes first.
+
+**Ordinary builds work.** `-fPIC -shared` makes a `.so`; a program names what
+it needs (`DT_NEEDED`); `dlopen` opens what was handed over. A `configure` or
+`make` needs:
+
+- a compiler wrapper (`nacre-clang`): pinned clang, our target, `-fPIC`,
+  `-femulated-tls`, `-z now`, our start code and link script;
+- a sysroot with the headers and the libraries, whose link tests tell the truth:
+  a function that is not there does not link;
+- `PKG_CONFIG_SYSROOT_DIR` and `PKG_CONFIG_LIBDIR` pointing into it;
+- to be told it is cross-compiling, so that it runs no test programs;
+- a system name that `config.sub` and `libtool` know. Without one, libtool is
+  likely to build static libraries only **(unverified)**; a small patch or a
+  name of our own taken upstream is the honest way, not claiming to be Linux.
+
+**The permission.** A library is a capability to a memory object with `READ` and
+`EXECUTE` and no `WRITE`. A program gets it only from its starter, by a list the
+starter keeps: program and library, each named by the SHA-256 of its bytes,
+never by path. The file is read whole, hashed, and only the bytes hashed are
+used. A name asked for and not handed over fails with a message that says which
+library, for which program, and how to hand it over. **Default set:** the
+`libc` and `libm` shipped with the system, by their hashes, so that an ordinary
+program needs no list written by hand. Anything more is named on the command
+line or in the list.
+
+**Who loads.** `MAP` never maps executable, so a loader inside a program cannot
+bring in code. Code is mapped by somebody else with `MAP_INTO` (`abi/src/lib.rs`,
+call 26) before the program runs: the starter. What is left is who does the
+relocations and symbols:
+
+| | In the starter | In the program |
+|---|---|---|
+| A hostile `.so` is parsed | with the starter's authority | with the program's, which will run that library's code anyway |
+| GOT read-only | as today: written before it is mapped | the program maps its own data read-only after writing it (`MAP` needs no execute) |
+| Code | in one place | a small run-time linker in every dynamic program |
+
+**Recommended:** the starter reads only the program headers, maps code
+read-execute and hands the program its data; a run-time linker in the program
+relocates. A fault in the relocator then gives a hostile library nothing it did
+not have. The user-space loader of stage 1 keeps refusing what it refuses
+(`DT_NEEDED`, initialisers, `PT_TLS`, an interpreter, writable and executable);
+dynamic files go by a path of their own, with its own fuzz target.
+
+**W^X needs no kernel change.** Verified on the host
+(`one_object_is_code_in_two_domains_and_need_stay_writable_nowhere`,
+`core/src/tests/domains.rs`): one object is mapped executable into two domains;
+a capability derived without `WRITE` cannot be mapped writable; it works after
+the capability the bytes were written through is deleted. **The kernel does not
+enforce** that nobody keeps a writable way in: W^X is a rule of each mapping,
+not of the object. So whoever makes a library object writes it, derives a
+read-execute capability, deletes its own, and hands on only that. Whoever made
+it is trusted until then.
+
+**Data per program.** Code is one object shared by all, paid for once; each
+program pays for its page tables, and has its own data and GOT. No text
+relocations: a `.so` with them is refused. No lazy binding. The starter gives
+each library an address of its own, drawn anew for each program (ASLR); the
+data of a library stays at its linked distance from its code.
+
+**`dlopen`.** Simplest, and first: every library a program was handed is mapped
+before it starts, and `dlopen` answers from those. Mapping one later, into a
+running program, needs somebody holding `CONTROL` on its domain. `CONTROL` is
+much: map into free addresses, give capabilities, **start a thread in it**, end
+it. So its holder can do anything the program can. The starter is already so
+trusted (it chose the program's bytes), and may offer this over an endpoint it
+hands the program. A loader service for the whole machine would hold that
+power over every program at once, which is the shared server of section 9,
+point 4: **not recommended**.
+
+**TLS.** There is no thread register (section 7). Libraries built with
+`-femulated-tls` work, with one run-time for it in `libc`. A library that
+arrives with compiler TLS (`PT_TLS`, any model) is refused, with a message.
+`errno` must be reached through a function.
+
+**Who pays.** Whoever makes the library object pays for it from its budget, and
+each user pays for its own page tables and data. If that budget is destroyed the
+object goes, and every program that has it mapped faults at its next use. So a
+shared copy must be paid for by something that outlives its users: the shell
+for what it hands out, never one user for another. To be shown by a test.
+
+**Where the list is.** The list of who may use what, and the hashes of the
+default libraries, are in the image, not in the pool: whoever can write files
+could change a list kept there.
+
+**A program started by a program** gets libraries only from its starter, which
+can hand on the ones it was handed (the capability has no `WRITE`) and no
+others. It needs their hashes and names, which come in the start block.
+
+**Symbol order.** The first definition in load order would let one library put
+its own in place of another's, `libc` included. **Recommended: no.** A library's
+reference is bound to itself or to what it names in `DT_NEEDED`, and a symbol of
+`libc` cannot be defined elsewhere; a file that tries is refused.
+
+**Capability places.** A read-only GOT means mapping the data, relocating and
+mapping it again, so each library may hold two or three of the 64 places while
+it is linked (code, data, the read-only part). Measure before a limit on the
+number of libraries is promised.
+
+**Late `dlopen`** needs the starter to serve requests while it waits for the
+program. The shell does one thing at a time: it would have to serve in its
+waiting loop.
+
+**A side channel.** One physical copy used by two programs lets one learn by
+timing which of its code the other ran (cache attacks on shared code). Capabilities
+do not stop it. Whether it is accepted is the owner's to decide; the other way is
+a copy for each program that asks for one.
+
+**What it does not do.** It does not limit what a program can do: a program can
+carry its own copy of any code. The limit is the capabilities it holds. It does
+give: the right version, with no swapping underneath; a private library stays
+private; a version with a fault can be handed out no more (and, by `REVOKE`,
+taken from programs that run, which then fault).
+
+**Kept open in stage 1.** The start block has a version and a word that must be
+zero: version 2 adds a list of libraries and their addresses. C headers and
+function names follow POSIX, so one source builds both ways. **What works only
+in a static program, to be changed here:** the C link script has no dynamic
+tables beyond relative relocations; constructors and destructors are run from
+tables that script makes; two weak symbols are defined at link time; `errno` is
+a plain global; `run` reads one file.
+
+**Tests:** not handed over; wrong hash; damaged file; symbol missing; a `.so`
+with text relocations or TLS; `dlopen` of what was not handed over; two
+programs sharing one copy, with the second paying less by the size of the code.
+
+**Kernel changes needed: none.** One wish, not needed: a right on a domain that
+allows mapping into it and nothing else, so that late loading would not need all
+of `CONTROL`.
+
+## 13. Decisions of the owner
+
+Taken on 2026-12-29 as recommended here, 7 as changed.
+
+| # | Decision | Recommendation | What follows |
+|---|---|---|---|
+| 1 | Have a POSIX layer at all? | **Yes**, as a library, no kernel change | `ARCHITECTURE.md` 2 and 13 are amended |
+| 2 | Allow C from outside, beyond TLS? | **Yes**, in its own tree, never in a kernel image | `docs/third-party.md` gains an exception; advisories must be followed. If no: only Rust `std` and WASI remain, and Lua, SQLite and Python wait for WASI |
+| 3 | Which first? | **C, then `std`, then WASI**, on shared groundwork | Programs soonest; the nightly compiler is put off to stage 6 |
+| 4 | Which C library? | **picolibc**, POSIX parts our own | More code of ours, little of others'; relibc stays open |
+| 5 | What does `run` give by default? | **Console and budget**; the rest named on the command line | More typing; no program reaches files unasked. Changes the shell's rule that programs get neither files nor network |
+| 6 | Grants on a folder in the file service? | **Yes**, in stage 3 | A protocol addition. If no: single read-only files only, so no SQLite |
+| 7 | `fork`? | Decided otherwise than first proposed ("never"): **`posix_spawn` first, `fork` later as a build option** (6.1) | Programs that fork only to start another are patched; no authority is copied unasked |
+| 8 | Kernel wishes? | **None for this.** Fix the Arm register leak now, as a fault of its own | Real TLS can be decided at stage 6, with measurements |
+| 9 | GPL programs (git)? | **Decide at that point** | Nothing before then depends on it |
+
+## 14. Sources and what is not verified
+
+Read in December 2026.
+
+1. Lua licence: <https://www.lua.org/license.html>
+2. zlib: <https://github.com/madler/zlib/blob/master/LICENSE>
+3. XZ Utils: <https://github.com/tukaani-project/xz/blob/master/COPYING>
+4. SQLite VFS: <https://www.sqlite.org/vfs.html>; options: <https://www.sqlite.org/compile.html>
+5. SQLite copyright: <https://www.sqlite.org/copyright.html>
+6. toybox: <https://github.com/landley/toybox/blob/master/LICENSE>
+7. curl: <https://github.com/curl/curl/blob/master/COPYING>
+8. git: <https://github.com/git/git/blob/master/COPYING>
+9. SQLite WAL, section 8: <https://www.sqlite.org/wal.html>
+10. BusyBox: <https://busybox.net/license.html>
+11. CPython on WASI: <https://peps.python.org/pep-0816/>, <https://peps.python.org/pep-0011/>
+12. git, `run-command.c`: <https://github.com/git/git/blob/master/run-command.c>
+13. `std` for other targets: <https://github.com/rust-lang/rust/blob/master/library/std/build.rs>, <https://goals.rust-lang.org/2026/build-std.html>
+14. picolibc: <https://github.com/picolibc/picolibc/blob/main/COPYING.picolibc>, <https://github.com/picolibc/picolibc/blob/main/doc/os.md>
+15. picolibc build options: <https://github.com/picolibc/picolibc/blob/main/doc/build.md>
+16. newlib: <https://sourceware.org/newlib/libc.html>
+17. relibc: <https://github.com/redox-os/relibc>, <https://github.com/redox-os/relibc/blob/master/src/platform/pal/mod.rs>
+18. musl: <https://musl.libc.org/>
+19. mlibc: <https://github.com/managarm/mlibc>
+20. wasi-libc: <https://github.com/WebAssembly/wasi-libc>
+21. Fuchsia libc: <https://fuchsia.dev/fuchsia-src/concepts/kernel/libc>
+22. Fuchsia namespaces: <https://fuchsia.dev/fuchsia-src/concepts/process/namespaces>
+23. Fuchsia dot-dot: <https://fuchsia.dev/fuchsia-src/concepts/filesystems/dotdot>
+24. CloudABI: <https://github.com/NuxiNL/cloudlibc>
+25. Redox: <https://redox-os.org/news/kernel-11/>
+26. Genode 19.08: <https://www.genode.org/documentation/release-notes/19.08>
+27. seL4: <https://github.com/seL4/seL4_libs/blob/master/libsel4muslcsys/src/vsyscall.c>
+28. "A fork() in the road": <https://www.microsoft.com/en-us/research/publication/a-fork-in-the-road/>
+29. `std` thread locals: <https://github.com/rust-lang/rust/blob/master/library/std/src/sys/thread_local/mod.rs>
+30. curl with rustls: <https://github.com/curl/curl/blob/master/docs/RUSTLS.md>
+31. libc-test, a mirror: <https://github.com/kraj/libc-test/blob/master/COPYRIGHT>
+32. os-test: <https://gitlab.com/sortix/os-test/-/raw/main/LICENSE>
+33. Open POSIX Test Suite: <https://github.com/linux-test-project/ltp/blob/master/testcases/open_posix_testsuite/COPYING>
+
+### What stage 1 found before building (2026-12-29)
+
+Tried on a Mac with clang 23.1.8, picolibc 1.8.12 and Lua 5.4.8, by a script
+that is not in the tree. **Nothing of it was run, booted or put through our
+loader, and the Linux build of clang was not tried.**
+
+- picolibc builds with TLS off for x86_64 and aarch64, without meson. Lua with
+  it links as a static position independent program: only `RELATIVE`
+  relocations, no TLS segment, no init array, nothing writable and executable.
+  It asks for `_exit close execve fork gettimeofday lseek open raise read
+  rename sbrk signal times unlink waitpid write`.
+- The link script for C must hold tables for `.init_array` and `.fini_array`,
+  and on x86_64 two weak symbols (`__call_exitprocs`, `_user_strerror`) must be
+  defined: at our load address an undefined one is out of reach.
+- Rust (soft-float) and C on x86_64 agree for integers and pointers. No `float`
+  or `double` may cross between them. The kernel saves the SSE registers C uses.
+- Licences: the GPL and AGPL files of picolibc are tests and a script. Files a
+  Lua link needs carry other permissive wording than BSD and MIT (SunPro's in
+  libm, "freely granted" notices, short notices), which are taken. Some carry
+  an acknowledgement clause (old Cygnus and Berkeley text: several string and
+  time functions, `getenv`, `mktemp`): **those files are not taken**, and the
+  functions are written here.
+- A program file reaches a test disk by `nacre-fs put`, or by `copy` from a
+  stick inside the test.
+
+**Not verified:**
+
+- The first two of this list when it was written (picolibc without TLS, calls
+  between Rust and C) are answered above as far as a build can answer them.
+- What `docs/limits.md` plans for domains and threads was not weighed against the
+  need here.
+- Memory and stack needs of Lua, SQLite, curl and Python here; no sizes were
+  measured.
+- How many capability places a file or network session costs a program.
+- Whether Wasmtime's WASI host works without `std`; the licence of wasi-libc; how
+  CAmkES sets up its C library; how far Redox's process manager has come.
+- The count of 13 domains is from the list in `docs/design-one-kernel.md` 4.3, not
+  a run; the same section also says "11 domains and the shell's 2".

@@ -140,7 +140,7 @@ rings does not rename a request.
 | `INFO` | Logical and physical block size, capacity, the largest transfer the device and the DMA window both allow (at most 2 MiB), queue depth of the one queue, whether a volatile write cache is present, whether `FLUSH` is supported, whether `FUA` is supported, read-only, the identity the device reports, and the kernel's DMA mark. Discard, zones and a power-fail atomic size are reported as absent |
 | `READ (block, count, buffer)` | `block` is in the device's logical blocks. `count` stays inside one memory object |
 | `WRITE (block, count, buffer, FUA?)` | With `FUA`, the completion is the durability point, when the device offers it |
-| `FLUSH` | Completes only when every write that completed before this request was submitted is durable, which is virtio's rule and section 4.2's rule |
+| `FLUSH` | Completes only when every write that completed before this request was submitted is durable, which is virtio's rule and section 4.2's rule. After another client's failed flush or write it fails once (`docs/filesystem.md` 4.3, rule 7); that is the session loop's doing, so `nvme` and `usbdisk` do the same |
 
 `DISCARD`, `WRITE_ZEROES`, the zone requests, `EVENTS` and `SANITIZE`
 are `UNSUPPORTED`. `SANITIZE` stays a separate capability in the

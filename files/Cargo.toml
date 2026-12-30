@@ -13,4 +13,6 @@ nacre-fs = { path = "../fs", default-features = false }
 
 [dev-dependencies]
 nacre-fs = { path = "../fs" }
+# The block service's record of who is owed a failed flush.
+nacre-blk = { path = "../blk" }
 proptest = "1"

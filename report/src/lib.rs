@@ -28,10 +28,12 @@
 extern crate alloc;
 
 mod client;
+pub mod hist;
 mod inbox;
 mod look;
 mod name;
 mod nvme;
+mod rt;
 mod save;
 mod session;
 
@@ -40,6 +42,7 @@ pub use inbox::{Inbox, Server};
 pub use look::{end, keep, left_out, marked, not_saved, Identity, Marked, Marks, NotChosen, Same, CUT, END};
 pub use name::{Name, MAX_NAME};
 pub use nvme::{nvme_report, Lines, Look, Wrong};
+pub use rt::rt_report;
 pub use save::{choose, save, Disk, Why, MARKER, MAX_CLASHES, MAX_NAMES, MAX_PARTITIONS};
 pub use session::{Session, Wire};
 

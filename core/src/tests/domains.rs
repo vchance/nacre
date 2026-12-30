@@ -1010,3 +1010,30 @@ fn memory_the_kernel_keeps_is_read_only_and_never_freed() {
     assert_eq!(t.rig.left(budget), BUDGET);
     kept(&t);
 }
+
+/// What a shared library would rest on (`docs/design-posix.md`, shared
+/// libraries): one object executable in two domains at once, each at its own
+/// address, and handed on without the write right so that nobody who got it
+/// that way can have it writable, even when the capability it was written
+/// through is gone.
+#[test]
+fn one_object_is_code_in_two_domains_and_need_stay_writable_nowhere() {
+    let mut t = parent();
+    let (first, second) = (t.create(), t.create());
+    let memory = t.allocate(1);
+    t.write(memory, b"code");
+    let code = t.rig.ok(t.p, call::DERIVE, [memory, rights::READ | rights::EXECUTE, 0, 0])[1];
+    t.rig.ok(t.p, call::DELETE, [memory, 0, 0, 0]);
+    assert_eq!(t.map_into(first, code, CODE, RX), Outcome::Reply(OK));
+    assert_eq!(t.map_into(second, code, CODE + 0x10_0000, RX), Outcome::Reply(OK));
+    assert_eq!(t.map_into(first, code, DATA, RW), failed(status::NOT_PERMITTED));
+    for (child, address) in [(first, CODE), (second, CODE + 0x10_0000)] {
+        let e = t.domain(child);
+        let page = t.page(e, address).expect("mapped");
+        assert!(page.user && page.executable && !page.writable);
+        let mut out = [0; 4];
+        assert!(t.read(e, address, &mut out));
+        assert_eq!(&out, b"code");
+    }
+    t.rig.check();
+}

@@ -16,7 +16,8 @@ Some PCs are typed at through QEMU's PS/2 keyboard instead (the monitor's
 `sendkey`), and one of them has no serial port: its screen is read back from a
 `screendump` with the kernel's own font.
 
-Runs on macOS and Linux. The stick image is written in Python (GPT and FAT32),
+Runs on macOS and Linux; on a Mac it boots nothing unless NACRE_MAC_BOOTS=allowed
+is set, because boots run on GitHub (daily.yml). The stick image is written in Python (GPT and FAT32),
 so no disk tool is needed. Machines that use Apple's hypervisor (hvf) run only
 on macOS; everything else runs under TCG. Needs qemu-system-x86_64,
 qemu-system-aarch64, dtc, and the edk2 firmware (see `firmware`).
@@ -721,12 +722,12 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} places programs at fixed addresses")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
-    if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL,
+    if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                    *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     # Nor any but the one with `usbdisk` able to write hold code that can send
     # a `WRITE` to a stick.
-    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL,
+    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                                         *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
     if USB_STOR_WRITE_MARK not in data and kernel == USBWRITE_KERNEL:
@@ -1024,6 +1025,35 @@ def block_machine():
             command += ["-drive", f"if=none,id=disk,format=raw,snapshot=on,file={DISK}"]
         command.append(arg)
     return dict(machine, command=command, variants=False, block=True)
+
+
+def flush_doubt_machine():
+    """`block_machine` on a disk of its own, of which one write fails
+    (`blkdebug`): `bound` sees that the failure of one client's write reaches
+    the other's `FLUSH` (docs/filesystem.md section 4.3)."""
+    return dict(block_machine(), name="x86-virtio-blk-flush-doubt", runner=run_flush_doubt,
+                note="one client's write fails, the other's flush must")
+
+
+def run_flush_doubt(machine, name, log, timeout):
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    # `blkdebug` sees the requests of a node above it, so there is one.
+    at = next(i for i, a in enumerate(command) if a.startswith("if=none,id=disk,"))
+    command[at - 1:at + 1] = [
+        "-blockdev", f"driver=file,filename={disk},node-name=file",
+        "-blockdev", "driver=blkdebug,node-name=faulty,image=file,inject-error.0.event=none,"
+                     "inject-error.0.iotype=write,inject-error.0.sector=1000,inject-error.0.errno=5",
+        "-blockdev", "driver=raw,node-name=disk,file=faulty",
+    ]
+    command = [a + ",serial=NACRE-QEMU-FAULT" if a.startswith("virtio-blk-pci,") else a for a in command]
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    text = boot_once(command, log, timeout)
+    problems = check_block(text) + check_memory(text, machine["ram"]) + expect_lines(text, (
+        "bound: a write of one client failed; the other's next FLUSH failed once, and no other did",))
+    os.remove(disk)
+    return text, problems
 
 
 def ramdisk_machine():
@@ -3522,6 +3552,15 @@ def said_in(text, said):
     return any(re.search(cut.join(map(re.escape, way)), said) for way in ways)
 
 
+def refuse_mac_boots(platform=sys.platform, environ=os.environ):
+    """Ends the script on a Mac, before anything is built, unless its user allowed boots there."""
+    if platform == "darwin" and environ.get("NACRE_MAC_BOOTS") != "allowed":
+        sys.exit("no boots on a Mac: test boots run on GitHub, on a branch that is pushed:\n"
+                 "    gh workflow run daily.yml --ref <branch> -f only=<part of a machine's name>\n"
+                 "Boots that need more than 4 cores: the same with -f large=true (a paid machine, so only for those).\n"
+                 "Only if the user of this Mac has asked for boots here, set NACRE_MAC_BOOTS=allowed for that one command.")
+
+
 def self_test():
     nvme_trace_self_test()
     """Checks of this script's own checks, with no machine. Raises."""
@@ -3531,6 +3570,15 @@ def self_test():
             parts = [part(list(range(size)), i, count) for i in range(1, count + 1)]
             assert sorted(m for p in parts for m in p) == list(range(size)), (size, count)
     assert shard_of("2/6") == (2, 6)
+    refuse_mac_boots("linux", {})
+    refuse_mac_boots("darwin", {"NACRE_MAC_BOOTS": "allowed"})
+    for environ in ({}, {"NACRE_MAC_BOOTS": ""}, {"NACRE_MAC_BOOTS": "1"}):
+        try:
+            refuse_mac_boots("darwin", environ)
+        except SystemExit as refusal:
+            assert "daily.yml" in str(refusal), refusal
+        else:
+            raise AssertionError(f"boots on a Mac were not refused: {environ}")
     for bad in ("0/6", "7/6", "6", "a/6", "1/0", "-1/6"):
         try:
             shard_of(bad)
@@ -4201,6 +4249,69 @@ def build_nvmesave():
                    env=dict(os.environ, NACRE_NVME_SAVE_REV="matrix"))
 
 
+# docs/realtime-measurement.md: the same look and save, with the real-time
+# measurement before them, which is what is saved (the kernel `rt-report`). A
+# release kernel, as the stick's is.
+RTREPORT_TARGET = os.path.join(ROOT, "target", "rtreport")
+RTREPORT_KERNEL = os.path.join(RTREPORT_TARGET, "x86_64-unknown-uefi", "release", "kernel.efi")
+RTREPORT_LAST = r"^rtsave: (SAVED|NOT SAVED|NOT CONFIRMED SAVED)\b.*$"
+# Drivers of drives, by what each says of its build: in no report kernel.
+DRIVE_DRIVER_MARKS = (b"nacre-nvme: this image", b"nacre-gate:", b"nvr: driver build:", b"nvmesave: ")
+
+
+def build_rtreport():
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "kernel", "--target", X86_TARGET, "--features",
+                    "rt-report", "--target-dir", RTREPORT_TARGET], cwd=ROOT, check=True,
+                   env=dict(os.environ, NACRE_RT_REPORT_REV="matrix"))
+
+
+def rt_report_machine(note):
+    """A boot of the `rt-report` kernel: the sticks as `usb_save_machine`'s
+    `marked`."""
+    machine = usb_save_machine("marked", note)
+    machine.update(name="x86-rt-report", usbsave=False, rtreport=True, timeout=600)
+    return machine
+
+
+def rt_report_problems(text, cores):
+    """What is wrong with the saved report of a machine of `cores` cores. That
+    it is whole and its figures hang together: how large they are says nothing
+    here, where the cores are emulated."""
+    problems = []
+    lines = text.splitlines()
+    if not lines or lines[-1] != "report: end" or "INCOMPLETE" in text:
+        problems.append("the report does not end whole")
+    spread = re.compile(r"^(timer|wake|hold) (idle|load) (all|core \d+): n=(\d+) min=([\d.]+) med=([\d.]+) "
+                        r"p99=([\d.]+) p99\.9=([\d.]+) max=([\d.]+)$")
+    seen = {}
+    for line in lines:
+        if found := spread.match(line):
+            kind, state, which, count, *figures = found.groups()
+            seen[kind, state, which] = int(count)
+            figures = [float(f) for f in figures]
+            if figures != sorted(figures):
+                problems.append(f"figures out of order: {line}")
+    for state in ("idle", "load"):
+        for kind in ("timer", "wake"):
+            for which in ["all"] + [f"core {n}" for n in range(cores)]:
+                least = 100 * (cores if which == "all" else 1)
+                if seen.get((kind, state, which), 0) < least:
+                    problems.append(f"under {least} samples of {kind} {state} {which}")
+        if seen.get(("hold", state, "all"), 0) == 0:
+            problems.append(f"no holds recorded, {state}")
+        if not any(line.startswith(f"hold {state} path ") for line in lines):
+            problems.append(f"no paths named, {state}")
+    # The load did the long operations, and they were seen.
+    load = re.search(r"^load: (\d+) rounds, (\d+) calls failed$", text, re.MULTILINE)
+    if not load or int(load.group(1)) == 0 or int(load.group(2)) != 0:
+        problems.append(f"the load: {load.group(0) if load else 'no line'}")
+    if f"cores measured: {cores} of {cores}" not in lines:
+        problems.append("the cores measured are not the machine's")
+    if re.search(r"serial number|SECRET|KEEP\.TXT|PHOTO|OLDREP", text):
+        problems.append("the report names a file or a serial number")
+    return problems
+
+
 def nvme_save_machine(case, what, note):
     """A boot of the `nvme-save` kernel: the sticks as `usb_save_machine`'s of
     `what`, and behind a root port, as on a PC, an NVMe drive laid out as the
@@ -4282,7 +4393,9 @@ def usb_save_machine(what, note):
     machine = usb_disk_machine(f"x86-usb-save-{what}", "qemu-xhci", note)
     if what in ("shared", "refused"):
         machine["command"] = [a.replace("qemu-xhci,id=usb,addr=3", "qemu-xhci,id=usb,addr=3.0,multifunction=on")
-                              for a in machine["command"]] + ["-device", "e1000,addr=3.1" if what == "shared" else "edu,addr=3.1"]
+                              for a in machine["command"]] + (
+            # Four functions: the kernel's line about them is longer than 240 bytes, as a laptop's was.
+            [x for n in (1, 2, 3) for x in ("-device", f"e1000,addr=3.{n}")] if what == "shared" else ["-device", "edu,addr=3.1"])
     # The kernel's own limits are 110 s for the look and 200 s for the save, and
     # the firmware comes before them.
     machine.update(runner=run_usb_save, what=what, usbsave=True, timeout=330)
@@ -4334,14 +4447,23 @@ def run_usb_save(machine, name, log, timeout):
     problems = []
     what = machine["what"]
     nvme = machine.get("nvmesave", False)
+    rt = machine.get("rtreport", False)
+    # A report made before the look, shown in pages under its last line.
+    collected = nvme or rt
+    prefix = "nvmesave: " if nvme else "rtsave: " if rt else "usbr: "
     deadline = time.monotonic() + timeout
     os.makedirs(OUT, exist_ok=True)
-    built = NVMESAVE_KERNEL if nvme else USBSAVE_KERNEL
+    built = NVMESAVE_KERNEL if nvme else RTREPORT_KERNEL if rt else USBSAVE_KERNEL
     with open(built, "rb") as f:
         kernel = f.read()
     problems += [f"the kernel lacks the mark {m}" for m in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK)
                  if m not in kernel]
     problems += [f"the kernel holds {m!r}" for m in USB_TEST_MARKS if m in kernel]
+    if rt:
+        try:
+            laptop_stick().check_rt_report(built, sys.modules[__name__], kernel)
+        except SystemExit as why:
+            problems.append(f"the image check refuses the kernel: {why}")
     drive = os.path.join(OUT, f"nvmesave-{name}-drive.img")
     trace = os.path.join(OUT, f"nvmesave-{name}-trace.txt")
     if nvme:
@@ -4414,7 +4536,7 @@ def run_usb_save(machine, name, log, timeout):
         block = command[mine - 1:mine + 1]
         del command[mine - 1:mine + 1]
         command[at - 1:at - 1] = block
-    last_line = NVMESAVE_LAST if nvme else USBSAVE_LAST
+    last_line = NVMESAVE_LAST if nvme else RTREPORT_LAST if rt else USBSAVE_LAST
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets, open(trace, "wb") as errors:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
@@ -4452,7 +4574,7 @@ def run_usb_save(machine, name, log, timeout):
                 time.sleep(0.3)
                 monitor.command(f"device_add {plugged},bus=usb.0,port=2")
             last = wait(lambda: re.search(last_line, said(), re.MULTILINE), "last line")
-            if nvme and (what != "no-iommu"):
+            if collected and (what != "no-iommu"):
                 # It stands under the report's pages, which repeat.
                 wait(lambda: said().count(last.group(0)) >= 2, "page with the last line under it")
             # It stays on the screen.
@@ -4466,7 +4588,7 @@ def run_usb_save(machine, name, log, timeout):
     if last is None:
         return text, problems
     line = last.group(0)
-    if not nvme and text[last.end():].strip():
+    if not collected and text[last.end():].strip():
         problems.append(f"printed after the last line: {text[last.end():].strip()[:200]!r}")
     if "usbr: done\n" not in text:
         problems.append("the look did not end")
@@ -4490,7 +4612,7 @@ def run_usb_save(machine, name, log, timeout):
     written = {"marked": "data", "again": "data", "shared": "data", "boot": "boot"}.get(what)
     if what == "no-iommu":
         written = None
-    base = "NVMEREP" if nvme else "USBSAVE"
+    base = "NVMEREP" if nvme else "RTREPORT" if rt else "USBSAVE"
     new_name = f"{base}1.TXT" if what == "again" else f"{base}.TXT"
     expected = {
         "marked": "SAVED as USBSAVE.TXT on the marked stick on port 2",
@@ -4509,8 +4631,8 @@ def run_usb_save(machine, name, log, timeout):
         # The stick was pulled after its image had changed.
         "pull": "NOT CONFIRMED SAVED",
     }["unmarked" if what == "no-iommu" else what]
-    expected = expected.replace("USBSAVE", "NVMEREP") if nvme else expected
-    if not line.startswith(("nvmesave: " if nvme else "usbr: ") + expected):
+    expected = expected.replace("USBSAVE", base)
+    if not line.startswith(prefix + expected):
         problems.append(f"the last line is: {line}")
     if what == "unread" and "usbr: port 1: could not be read for the mark (NACRE.RPT)\n" not in text:
         problems.append("the unread stick was not named")
@@ -4525,6 +4647,18 @@ def run_usb_save(machine, name, log, timeout):
                 if " BUT " in line:
                     problems.append(f"a good report is not said to be one: {line}")
                 machine["bench_note"] = f"EMULATION (QEMU, TCG): a report of {len(report)} bytes"
+                continue
+            if rt:
+                said = report.decode("latin1")
+                problems += rt_report_problems(said, machine["cores"])
+                if f"({len(report)} bytes)" not in line:
+                    problems.append(f"the file has {len(report)} bytes: {line}")
+                if " BUT " in line:
+                    problems.append(f"a good report is not said to be one: {line}")
+                worst = re.search(r"^hold load all: .*$", said, re.MULTILINE)
+                timer = re.search(r"^timer load all: .*$", said, re.MULTILINE)
+                machine["bench_note"] = (f"EMULATION (QEMU, TCG), no meaning for hardware: {timer and timer.group(0)}; "
+                                         f"{worst and worst.group(0)}")
                 continue
             kept = report.decode("latin1").splitlines()
             shown = {l[6:] for l in text.splitlines() if l.startswith("usbr: ")}
@@ -5842,6 +5976,22 @@ def durable(text, tag=""):
     return max((int(k) for k in re.findall(rf"^files: durable{tag} (\d+)\n", text, re.MULTILINE)), default=0)
 
 
+ESP_DIFFER = "esp: the two FAT copies differ, as a power cut can leave them; nothing is updated"
+ESP_DONE = "esp: the boot file is unchanged and the other copy is installed"
+
+
+def fat_copies_differ(volume):
+    """Whether the two copies of the FAT of the volume that begins with these
+    bytes hold different entries (the first two are flags)."""
+    sector, = struct.unpack_from("<H", volume, 11)
+    reserved, copies = struct.unpack_from("<HB", volume, 14)
+    sectors, = struct.unpack_from("<I", volume, 36)
+    at, size = reserved * sector, sectors * sector
+    if copies != 2 or not size:
+        raise ValueError("not the test's FAT32 volume")
+    return volume[at + 8:at + size] != volume[at + size + 8:at + 2 * size]
+
+
 def run_crash(machine, name, log, timeout):
     """Boots `crash_machine`'s disk, kills QEMU once the client has been
     answered for a commit drawn from the seed, and boots it again: everything
@@ -5856,16 +6006,29 @@ def run_crash(machine, name, log, timeout):
     outside = outside_gate(disk, layout)
     answered = 0
     answered_second = 0
+    text = ""
     for n in range(1, machine["kills"] + 2):
         last = n > machine["kills"]
         step = f"boot {n}"
         found = None
+        # What the kill left of the EFI partition: `esp` may refuse to update it
+        # only if its FAT copies differ, and they may only if it was cut short.
+        differ = False
+        if not layout.huge:
+            with open(disk, "rb") as f:
+                f.seek(34 * 512)
+                differ = fat_copies_differ(f.read(128 * 512))
+        cut_short = n > 1 and ESP_DONE not in text
         if last:
             text = boot_once(command, log, timeout)
         else:
             text, found = boot_and_kill(command, log, timeout, rng)
         texts.append(f"===== {step}, seed {machine['seed']} =====\n{text}")
         wrong = expect_lines(text, [f"files: boot {n} of this pool"])
+        if differ and not cut_short:
+            wrong.append("the EFI partition's FAT copies differ, and no update was cut short")
+        if ESP_DIFFER in text and not differ:
+            wrong.append("`esp` says that the FAT copies differ, and they do not")
         if machine.get("nvme") and outside_gate(disk, layout) != outside:
             wrong.append("THE DISK CHANGED outside the gate")
         line = re.search(r"^files: churn found (\d+|none)$", text, re.MULTILINE)
@@ -6524,6 +6687,240 @@ def run_shell_files(machine, name, log, timeout):
             problems.append("a disk with no table was written")
     os.remove(disk)
     return "\n".join(texts), problems
+
+
+# The `posix` lines (docs/design-posix.md, stage 1): a program from a file.
+# `startcheck` (user/src/bin/startcheck.rs) says what it was started with.
+# How the kernel's build links a program (kernel/build.rs `PIE`).
+POSIX_PIE = "\x1f".join(("-Crelocation-model=pic", "-Clink-arg=-pie", "-Clink-arg=--no-dynamic-linker",
+                         "-Clink-arg=--apply-dynamic-relocs"))
+
+
+def startcheck_elf():
+    """`startcheck` built on the host as a file of its own, for a disk."""
+    target_dir = os.path.join(ROOT, "target", "posix")
+    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=POSIX_PIE)
+    env.pop("RUSTFLAGS", None)
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "user", "--bin", "startcheck", "--target",
+                    "x86_64-unknown-none", "--target-dir", target_dir], cwd=ROOT, check=True, env=env)
+    with open(os.path.join(target_dir, "x86_64-unknown-none", "release", "startcheck"), "rb") as f:
+        return f.read()
+
+
+def write_and_execute(elf):
+    """`elf` with its code segment writable too, which the loader refuses."""
+    out = bytearray(elf)
+    at, count = struct.unpack_from("<Q", out, 32)[0], struct.unpack_from("<H", out, 56)[0]
+    changed = 0
+    for i in range(count):
+        kind, flags = struct.unpack_from("<II", out, at + 56 * i)
+        if kind == 1 and flags & 1:  # PT_LOAD, PF_X
+            struct.pack_into("<I", out, at + 56 * i + 4, flags | 2)
+            changed += 1
+    assert changed, "no code segment"
+    return bytes(out)
+
+
+def far_apart():
+    """A position independent x86-64 file of two small segments 70 GiB apart:
+    one that could not be moved, and so is refused."""
+    base = 0x4000_0000_0000
+    header = b"\x7fELF\x02\x01\x01" + bytes(9)
+    header += struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, base, 64, 0, 0, 64, 56, 2, 0, 0, 0)
+    for flags, offset, address in ((5, 0x1000, base), (6, 0x2000, base + (70 << 30))):
+        header += struct.pack("<IIQQQQQQ", 1, flags, offset, address, address, 16, 4096, 4096)
+    return header.ljust(0x2010, b"\0")
+
+
+def not_movable(elf):
+    """`elf` said to be linked for its addresses alone (`ET_EXEC`)."""
+    return elf[:16] + struct.pack("<H", 2) + elf[18:]
+
+
+def posix_pool(disk, files):
+    """A pool holding `files` (path: bytes) in the data partition of `disk`,
+    made on the host by `nacre-fs`."""
+    image = disk + ".pool"
+    source = disk + ".source"
+    if os.path.exists(image):
+        os.remove(image)
+    subprocess.run([NACRE_FS, "mkfs", image, str(POOL_SECTORS * 512 >> 20)], check=True, capture_output=True)
+    for path, data in files.items():
+        with open(source, "wb") as f:
+            f.write(data)
+        subprocess.run([NACRE_FS, "put", image, path, source], check=True, capture_output=True)
+    with open(image, "rb") as f:
+        write_pool_partition(disk, f.read())
+    os.remove(image)
+    if files:
+        os.remove(source)
+
+
+def posix_said(number, name, code):
+    return f"{number} {name} exited with code {code}"
+
+
+def posix_run_case(elf):
+    """Arguments, the exit code and `--mem`."""
+    script = [
+        (["nacre shell; type help", "> "], "help\r"),
+        (["start a program from a file", "> "], 'run /bin/check exit 7 "two words"\r'),
+        (["argument 0: [/bin/check]", "argument 1: [exit]", "argument 2: [7]", "argument 3: [two words]",
+          "0 variables", "handle console at 0", "handle budget at 31", posix_said(1, "check", 7), "> "],
+         "run /bin/check\r"),
+        ([posix_said(2, "check", 0), "> "], "run /bin/check heap 4096\r"),
+        (["4096 KiB: no memory", posix_said(3, "check", 1), "> "], "run --mem 8M /bin/check heap 4096\r"),
+        (["4096 KiB: got", posix_said(4, "check", 0), "> "], "run --mem 16M /bin/check\r"),
+        (["no room to start it", "> "], "run --mem 64K /bin/check\r"),
+        (["too little memory", "> "], "run /bin/check panic\r"),
+        (["asked to panic", "5 check ended without an exit code", "> "], "run /bin/check code-then-fault 9\r"),
+        # One that faulted is spoken of by the fault: no code of its is said.
+        (["check crashed: write of", "> "], "run --mem 8M /bin/check wait\r"),
+        # Ctrl-] takes the console back; a second program runs beside it.
+        (["startcheck: waiting"], "\x1d"),
+        (["console taken back: 7 is still running", "> "], "run /bin/check exit 3\r"),
+        ([posix_said(8, "check", 3), "> "], "end 7\r"),
+        (["ended 7", "> "], "off\r"),
+        ([OFF_SAFE, "> "], "run /bin/check\r"),
+        ([OFF_FILES, "> "], None),
+    ]
+    return {"bin/check": elf}, script
+
+
+def posix_denied_case(elf):
+    """What the program was not given is not there."""
+    script = [
+        (["nacre shell; type help", "> "], "run /check reach\r"),
+        (["holds places 0 31\n", "files: not there", "network: not there", posix_said(1, "check", 0), "> "],
+         "run /check write-block\r"),
+        (["writing the start block", "check crashed: write of", "> "], "run /check exit 4\r"),
+        ([posix_said(3, "check", 4), "> "], None),
+    ]
+    return {"check": elf}, script
+
+
+def posix_damaged_case(elf):
+    """Files that are no program, or a damaged one: each is refused, in words,
+    and the shell goes on."""
+    files = {"check": elf, "text": b"not a program at all\n" * 8, "half": elf[:len(elf) // 2],
+             "wx": write_and_execute(elf), "head": elf[:40], "empty": b"", "dir/x": b"x", "exec": not_movable(elf),
+             "far": far_apart()}
+    # Each command waits for the answer to the one before it.
+    names = ["text", "half", "wx", "head", "exec", "far", "empty", "dir", "nothing", "check exit 5"]
+    answers = ["not a program: ", "not a program: ", "not a program: ", "not a program: ",
+               "not a program: ", "its segments are too far apart", "not a program: the file is empty", "that is not a file", "no such file or folder",
+               posix_said(1, "check", 5)]
+    script = [(["nacre shell; type help", "> "], f"run /{names[0]}\r")]
+    script += [([answer, "> "], f"run /{name}\r") for answer, name in zip(answers, names[1:])]
+    script.append(([answers[-1], "> "], None))
+    return files, script
+
+
+POSIX_CASES = {"run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
+
+
+def posix_machine(what, note):
+    name = f"x86-full-posix-{what}"
+    # The stick's line has the USB controllers of the `copy` lines.
+    base = usb_keyboard_machine(name, "full", note) if what == "stick" else shell_files_machine()
+    return dict(base, name=name, runner=run_posix, what=what, note=note)
+
+
+def run_posix(machine, name, log, timeout):
+    """One boot of `full` with programs on its disk. `stick`: the program is on
+    a USB stick instead, and is copied from it first, as a person would."""
+    what = machine["what"]
+    elf = startcheck_elf()
+    disk = os.path.join(OUT, name + "-disk.img")
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    command = on_disk(machine, disk)
+    stick = None
+    if what == "stick":
+        files = {}
+        boot = os.path.join(OUT, f"usb-stick-{name}.img")
+        make_stick(in_nvme_target(X86_KERNEL, machine["kernel"]), boot, KBD_OPTIONS)
+        stick = os.path.join(OUT, name + "-stick.img")
+        with open(stick, "wb") as f:
+            f.write(stick_disk(usb_volume({"STARTCHK": elf})))
+        command += ["-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot}",
+                    "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
+                    "-blockdev", f"driver=file,node-name=programs,filename={stick}",
+                    "-device", "usb-storage,id=programs,drive=programs,bus=usb.0,port=1,removable=on"]
+        served = lambda: "the stick is served" in log_text(log)
+        script = [
+            (["nacre shell; type help", "> "], ("the stick is served", served)),
+            ([], "copy STARTCHK check\r"),
+            ([f"copied {len(elf)} bytes", "> "], "run /check exit 6\r"),
+            (["argument 0: [/check]", posix_said(1, "check", 6), "> "], None),
+        ]
+    else:
+        files, script = POSIX_CASES[what](elf)
+    posix_pool(disk, files)
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    if "exited with code 9" in text:
+        problems.append("the code of a program that then faulted was believed")
+    problems += check_places(text, machine["places"][1][0], SHELL_FREE) + check_memory(text, machine["ram"])
+    problems += host_check(disk)
+    os.remove(disk)
+    if stick:
+        os.remove(stick)
+    return text, problems
+
+
+def posix_arm_machine():
+    machine = log_machine("arm-posix-start", "shell",
+                          "arguments, exit codes, `--mem` and what a started program holds, on AArch64")
+    return dict(machine, runner=run_posix_arm)
+
+
+def run_posix_arm(machine, name, log, timeout):
+    """One boot of the shell on Arm, which has no disk: the same start block,
+    with the program of the image."""
+    triple, features = machine["log"]
+    kernel = os.path.join(log_target(features), triple, "debug", "kernel")
+    os.makedirs(OUT, exist_ok=True)
+    made = os.path.join(OUT, name + "-posix.img")
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"), kernel, made], check=True)
+    command = [a.replace(ARM_IMAGE, made) for a in machine["command"]]
+    assert command != machine["command"]
+    script = [
+        (["nacre shell; type help", "> "], 'run startcheck exit 5 "two words"\r'),
+        (["argument 0: [startcheck]", "argument 1: [exit]", "argument 2: [5]", "argument 3: [two words]",
+          "handle console at 0", "handle budget at 31", posix_said(1, "startcheck", 5), "> "],
+         "run startcheck reach\r"),
+        (["holds places 0 31\n", "files: not there", "network: not there", posix_said(2, "startcheck", 0), "> "],
+         "run startcheck write-block\r"),
+        (["writing the start block", "startcheck crashed: write of", "> "], "run startcheck heap 4096\r"),
+        (["4096 KiB: no memory", posix_said(4, "startcheck", 1), "> "], "run --mem 8M startcheck heap 4096\r"),
+        (["4096 KiB: got", posix_said(5, "startcheck", 0), "> "], "run startcheck\r"),
+        (["started with nothing", "> "], "run /bin/check\r"),
+        (["there is no file system", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    problems = [problem] if problem else []
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    return text, problems
 
 
 def host_reads(disk, path, wanted):
@@ -9690,6 +10087,46 @@ def shell_said(boot, text):
     raise OSError(f"'help' did not say {text!r}: {said[-600:]!r}")
 
 
+def programs_from_files(b, program_bytes):
+    """In the writing build (docs/design-posix.md 9.1): `startcheck` copied from
+    the stick into the pool and started with arguments; one that reaches for
+    what it was not given; and one that takes the machine's threads and domains,
+    beside which the shell, the files and `off` are to work: `off` is the last
+    thing typed, with that one still running."""
+    def said(line, *expected):
+        """Enters `line` once: running a program again would not be the same."""
+        text = b.ended(b.start(line))
+        if missing := [e for e in expected if e not in text]:
+            raise OSError(f"'{line}' did not say {missing}: {text[-700:]!r}")
+        return text
+
+    def greedy():
+        """Starts the program that takes what it can, and takes the console back."""
+        b.start("run --mem 8M /check greedy")
+        b.until(r"startcheck: holding$", len(b.lines(r"startcheck: holding$")) + 1)
+        taken = len(b.lines(r"console taken back: \d+ is still running$"))
+        b.serial("\x1d")
+        number = b.until(r"console taken back: (\d+) is still running$", taken + 1)[-1]
+        time.sleep(0.5)
+        return number if isinstance(number, str) else number[0]
+
+    b.answered("copy STARTCHK check", f"copied {program_bytes} bytes")
+    said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
+    said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
+    number = greedy()
+    b.answered("write during kept", "wrote 5 bytes to during")
+    b.answered("show during", "kept")
+    b.answered("files", "during", "check")
+    b.answered("copy STARTCHK check2", f"copied {program_bytes} bytes")
+    # No thread is left: nothing starts, and the shell says why.
+    said("run /check exit 2", "no room to start it")
+    b.answered(f"end {number}", f"ended {number}")
+    said("run /check exit 2", "exited with code 2")
+    greedy()
+    said("off", "the files are finished", "the drive is flushed and shut down", OFF_SAFE)
+    said("run /check exit 1", OFF_FILES)
+
+
 def full_nvme_works(boot):
     """The network and the USB stick, whatever became of the disk."""
     # The service's line at a session's end cuts the shell's now and then,
@@ -9747,11 +10184,11 @@ def run_full_nvme(machine, name, log, timeout):
     nvme = ("disk", disk, f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11")
     texts, problems = [], []
 
-    def boot(step, kind, drives, script, options=b""):
+    def boot(step, kind, drives, script, options=b"", more_files=None):
         # A boot that fails is recorded and the drive is compared all the same:
         # what changed it is then said beside what did not come.
         try:
-            said = full_nvme_boot(machine, name, log, timeout, kind, drives, script, options)
+            said = full_nvme_boot(machine, name, log, timeout, kind, drives, script, options, more_files=more_files)
         except OSError as error:
             problems.append(f"{step}: {error}")
             said = log_text(log)
@@ -9891,6 +10328,7 @@ def run_full_nvme(machine, name, log, timeout):
             web_data = pattern_bytes(1 << 20, 7)
             web = Web({"/one": b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(web_data) + web_data})
             big = copy_files()["BIG.BIN"]
+            program = startcheck_elf() if case == "serve" else b""
             try:
                 def first(b):
                     b.until(r"files: opened a pool .* sessions at most.*$")
@@ -9901,19 +10339,23 @@ def run_full_nvme(machine, name, log, timeout):
                         raise OSError("the driven drive's queue is not where `off` looks: that check would see nothing")
                     b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
                     # The build that writes a PC's drive (docs/design-laptop-write.md, question 2).
-                    b.answered("folder late", "this build does not have folder and rename")
-                    b.answered("rename keep.bin late", "this build does not have folder and rename")
+                    b.answered("folder trip", "made the folder trip")
+                    b.answered("write name moves with it", "wrote 14 bytes to name")
+                    b.answered("rename name trip/other", "renamed name")
                     b.answered("copy SMALL.TXT small", f"copied {len(COPY_SMALL)} bytes")
                     b.answered("copy BIG.BIN big", f"copied {len(big)} bytes")
                     b.answered(f"fetch http://10.0.2.2:{web.port}/one fetched.bin", f"fetched {len(web_data)} bytes")
                     full_nvme_works(b)
+                    if case == "serve":
+                        programs_from_files(b, len(program))
 
-                boot("write", kind, [nvme], first)
+                boot("write", kind, [nvme], first, more_files={"STARTCHK": program} if case == "serve" else None)
 
                 def second(b):
                     b.until(r"files: opened a pool .* sessions at most.*$")
                     b.answered("files", "keep.bin", "small", "big", "fetched.bin")
                     b.answered("show keep.bin", "keep me")
+                    b.answered("show trip/other", "moves with it")
                     b.answered("copy SMALL.TXT after", f"copied {len(COPY_SMALL)} bytes")
 
                 boot("again", kind, [nvme], second)
@@ -13035,6 +13477,22 @@ def check(text, cores, arm=False, machine=None, window=None):
             "spinner: SIMD registers intact across preemption",
             "fuzzer: SIMD registers intact across system calls",
         ]
+    # What a program writes without the kernel, AArch64's TPIDR_EL0 and
+    # x86-64's selectors: programs of different domains leave marks there and
+    # never read another's (user/src/userreg.rs).
+    register = "TPIDR_EL0" if "(aarch64)" in text else "DS, ES, FS and GS"
+    expected += [f"{name}: {register} held no other program's value" for name in ("echo", "spinner", "threads")]
+    if text.count(f"client: {register} held no other program's value") != 3:
+        problems.append(f"not all 3 clients saw {register} hold no other program's value")
+    for name in re.findall(r"(\w+): WRONG, [\w, ]+ held another program's value", text):
+        problems.append(f"{name} read another program's {register}")
+    # Registers no switch saves, which `root` has `intruder` try one by one.
+    attempts = 9 if "(aarch64)" in text else 3
+    expected.append(f"root: intruders tried {attempts} register accesses")
+    if "intruder: WRONG" in text:
+        problems.append("a program reached a register it must not")
+    if "[kernel] intruder killed: Memory" not in text:
+        problems.append("the intruder was not ended for reading kernel memory")
     if "fuzzer: result words WRONG" in text:
         problems.append("a system call returned a word it does not give")
     if "SIMD registers CORRUPTED" in text:
@@ -13795,6 +14253,8 @@ def main():
         with open(args.make_disk, "xb") as f:
             f.write(virtio_gpt())
         return 0
+    if not args.list:
+        refuse_mac_boots()
     if not 1 <= args.service_kills <= 5:
         parser.error("--service-kills: 1 to 5 (a sixth restart in ten minutes is given up on)")
     global FAST_PATH_FLOOR
@@ -13807,7 +14267,11 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), posix_arm_machine(),
+        posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
+        posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
+        posix_machine("damaged", "damaged program files and files that are none are refused"),
+        posix_machine("stick", "a program copied from a USB stick and started"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -13877,6 +14341,7 @@ def main():
                   nvme_save_machine("no-iommu", "no-iommu", "no IOMMU: neither the drive nor a stick is touched"),
                   nvme_save_machine("laptop", "boot", "the marked boot stick on the second controller, as on the laptop"),
                   nvme_save_machine("shared", "shared", "a controller that shares its device"),
+                  rt_report_machine("the real-time report, made and saved to a marked stick; its figures gate nothing"),
                   usb_write_machine("x86-usb-write", "write", "one client writes a stick, another may not; the image compared"),
                   usb_write_machine("x86-usb-write-protect", "protect", "a write-protected stick"),
                   usb_write_machine("x86-usb-write-unsigned", "unsigned",
@@ -13952,6 +14417,8 @@ def main():
             build_usbsave()
         if any(m.get("nvmesave") for m in chosen):
             build_nvmesave()
+        if any(m.get("rtreport") for m in chosen):
+            build_rtreport()
         for kind in sorted({m["usbjoin"] for m in chosen if m.get("usbjoin")}):
             build_usbjoin(kind)
         if usb_only:

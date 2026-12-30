@@ -151,7 +151,16 @@ usb-save = ["usb", "usb-write"]
 # the look's lines, is saved to the marked stick (docs/design-usb.md 10.8;
 # `scripts/laptop-stick.py --nvme-save`, matrix lines `x86-usb-save-nvme-*`). No
 # firmware variable, no restart, and no Write command for a drive.
-nvme-save = ["usb-save"]
+nvme-save = ["usb-save", "ring-report"]
+# `usb-save` with the real-time measurement before the look: that report, not
+# the look's lines, is saved to the marked stick (docs/realtime-measurement.md;
+# `scripts/laptop-stick.py --rt-report`, matrix lines `x86-rt-report-*`). The
+# kernel records its longest times with interrupts masked. No driver for a
+# drive is in it.
+rt-report = ["usb-save", "ring-report"]
+# Not to be chosen by itself: the kernel keeps the lines of a report in a ring
+# for the root task, as `nvme-save` and `rt-report` need.
+ring-report = []
 # The `usb` + `usb-write` kernel whose root task writes the stick, for matrix
 # lines `x86-usb-write*`: without it that kernel has no client that may write.
 # A test kernel only; it writes nothing on a stick without the test's

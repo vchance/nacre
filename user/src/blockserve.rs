@@ -8,7 +8,7 @@
 use crate::mapping::Spot;
 use nacre_blk::{
     admit, answer, info_record, info_words, op, reply_of, supervisor_only, window_offset, Action, Info, Limits, Sessions,
-    Status, MAX_SESSIONS, MAX_TRANSFER, STRIDE,
+    Status, Unflushed, MAX_SESSIONS, MAX_TRANSFER, STRIDE,
 };
 
 use crate::{
@@ -171,12 +171,14 @@ pub trait Device {
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
     }
-    /// Whether the device was ever given a write or a flush that it did not report
-    /// as done. A shutdown that succeeds is then answered as a failure, as nobody may
-    /// be told that the power can go. What did not reach the device is not such a one,
-    /// nor is a client whose buffer went away. There is no default: a driver that
-    /// keeps no such mark has to say why it needs none.
-    fn in_doubt(&self) -> bool;
+    /// How often the device was given a write or a flush that it did not report
+    /// as done. A call that moves it may have lost writes of other clients
+    /// ([`Unflushed`]), and after any, a shutdown that succeeds is answered as a
+    /// failure, as nobody may be told that the power can go. What did not reach
+    /// the device is not such a one, nor is a client whose buffer went away.
+    /// There is no default: a driver that keeps no count has to say why it needs
+    /// none.
+    fn doubts(&self) -> u64;
 }
 
 /// A block device that cannot reach a client's buffer itself: it gets its
@@ -199,8 +201,8 @@ pub trait CopyDevice {
     fn shutdown(&mut self) -> Outcome {
         Outcome::Unsupported
     }
-    /// As [`Device::in_doubt`].
-    fn in_doubt(&self) -> bool;
+    /// As [`Device::doubts`].
+    fn doubts(&self) -> u64;
     /// How often to ask [`CopyDevice::departed`] while no client calls; `None`,
     /// never. A driver whose device can leave says how long it may go unnoticed.
     /// Less than [`POLL_LEAST_NS`], 0 too, is taken as that: the loop does not
@@ -338,8 +340,8 @@ trait Backing {
     fn flush(&mut self) -> Outcome;
     fn many(&mut self, window: Window, write: bool, parts: &[Self::Part]) -> Batch;
     fn shutdown(&mut self) -> Outcome;
-    /// As [`Device::in_doubt`].
-    fn in_doubt(&self) -> bool;
+    /// As [`Device::doubts`].
+    fn doubts(&self) -> u64;
     /// Whether the buffer was found gone since this was last asked.
     fn lost(&mut self) -> bool {
         false
@@ -407,8 +409,8 @@ impl<D: Device> Backing for Mapped<'_, D> {
         self.device.shutdown()
     }
 
-    fn in_doubt(&self) -> bool {
-        self.device.in_doubt()
+    fn doubts(&self) -> u64 {
+        self.device.doubts()
     }
 }
 
@@ -496,8 +498,8 @@ impl<D: CopyDevice> Backing for Copied<'_, D> {
         self.device.shutdown()
     }
 
-    fn in_doubt(&self) -> bool {
-        self.device.in_doubt()
+    fn doubts(&self) -> u64 {
+        self.device.doubts()
     }
 
     fn lost(&mut self) -> bool {
@@ -615,6 +617,9 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
     let mut sessions: [Option<Session>; MAX_SESSIONS] = [const { None }; MAX_SESSIONS];
     // Who holds which place: the one authority, changed with `sessions`.
     let mut table = Sessions::new();
+    // Whose writes are not yet durable, and who is to be told of a failure:
+    // by badge, so it outlasts a session.
+    let mut unflushed = Unflushed::new();
     let mut gone = false;
     // The device has left: nothing more is served.
     let mut left = false;
@@ -698,6 +703,7 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
             }
             // Between two requests: the driver serves one at a time, so none
             // of the dead client's is in flight when this runs.
+            unflushed.release(incoming.message.words[0]);
             if let Some(place) = table.release(incoming.message.words[0]) {
                 close_session(&mut backing, &mut sessions[place]);
             }
@@ -711,7 +717,12 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                 finish(answer_slot, answer::INVALID, [0; 4], None);
                 continue;
             }
+            let before = backing.doubts();
             let outcome = backing.shutdown();
+            // Its flush failed and the loop goes on serving.
+            if backing.doubts() != before {
+                unflushed.flush_failed(incoming.badge);
+            }
             let (label, words) = match outcome {
                 Outcome::Ok => reply_of(Status::Ok),
                 Outcome::Unsupported => reply_of(Status::Unsupported),
@@ -721,7 +732,7 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                 }
                 _ => (answer::TIMEOUT, [0; 4]),
             };
-            let (label, words) = if backing.in_doubt() && matches!(label, answer::OK | answer::UNSUPPORTED) {
+            let (label, words) = if backing.doubts() > 0 && matches!(label, answer::OK | answer::UNSUPPORTED) {
                 crate::println!("driver: a write or a flush failed before this shutdown: what is on the disk is in doubt");
                 (answer::TIMEOUT, [0; 4])
             } else {
@@ -862,7 +873,15 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                     finish(answer_slot, answer::INVALID, [0; 4], None);
                     continue;
                 };
-                transfer(&mut gone, &mut left, block, || traced("write", || backing.write(client, absolute, bytes)))
+                let before = backing.doubts();
+                let answered = transfer(&mut gone, &mut left, block, || traced("write", || backing.write(client, absolute, bytes)));
+                if answered.0 == answer::OK {
+                    unflushed.wrote(incoming.badge);
+                }
+                if backing.doubts() != before {
+                    unflushed.write_failed(incoming.badge);
+                }
+                answered
             }
             Ok(Action::Narrow { start, blocks, write }) => {
                 drop_slot(brought);
@@ -876,11 +895,27 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                     None => reply_of(Status::Invalid),
                 }
             }
-            Ok(Action::Flush) => transfer(&mut gone, &mut left, 0, || traced("flush", || backing.flush())),
+            // Another client's failed write or flush may have lost this one's
+            // writes: a failure, once, and the device is not asked.
+            Ok(Action::Flush) if !gone && unflushed.take_failure(incoming.badge) => reply_of(Status::Medium(0)),
+            Ok(Action::Flush) => {
+                let mut made = None;
+                let answered = transfer(&mut gone, &mut left, 0, || {
+                    *made.insert(traced("flush", || backing.flush()))
+                });
+                match made {
+                    Some(Outcome::Ok) => unflushed.flushed(),
+                    Some(_) => unflushed.flush_failed(incoming.badge),
+                    None => {}
+                }
+                answered
+            }
             Ok(Action::Vector { write, count }) => {
                 let own = mine.and_then(|n| sessions[n].as_ref());
-                let (answered, close) =
-                    vector(&mut backing, &mut gone, &mut left, own, &limits, &roots, &shift, write, count, guarded_copy);
+                let (answered, close) = vector(
+                    &mut backing, &mut unflushed, &mut gone, &mut left, own, &limits, &roots, &shift, write, count,
+                    guarded_copy,
+                );
                 if close && let Some(n) = mine {
                     close_session(&mut backing, &mut sessions[n]);
                     table.clear(n);
@@ -1040,6 +1075,7 @@ fn info_answer(session: Option<&Session>, info: &Info, guarded_copy: bool) -> ((
 #[allow(clippy::too_many_arguments)]
 fn vector(
     backing: &mut impl Backing,
+    unflushed: &mut Unflushed,
     gone: &mut bool,
     left: &mut bool,
     session: Option<&Session>,
@@ -1091,7 +1127,19 @@ fn vector(
     for ((part, extent), block) in parts.iter_mut().zip(plan.list()).zip(absolute) {
         *part = backing.part(window, extent.offset, block, extent.bytes);
     }
-    let (index, (label, mut words)) = match backing.many(window, write, &parts[..plan.len]) {
+    let before = backing.doubts();
+    let made = backing.many(window, write, &parts[..plan.len]);
+    if write {
+        // What was done before the extent that stopped or failed is written.
+        if !matches!(made, Batch::Stopped(0) | Batch::Failed(0, _)) {
+            unflushed.wrote(session.badge);
+        }
+        // Whichever extent it was: the one named is only the lowest.
+        if backing.doubts() != before {
+            unflushed.write_failed(session.badge);
+        }
+    }
+    let (index, (label, mut words)) = match made {
         Batch::Done => return (reply_of(Status::Ok), false),
         // `AGAIN`, not `TIMEOUT`: the device is fine, the client sends the rest.
         Batch::Stopped(index) => (index, (answer::AGAIN, [0; 4])),

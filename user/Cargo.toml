@@ -33,6 +33,8 @@ nacre-gpt = { path = "../gpt" }
 nacre-report = { path = "../report", optional = true }
 # What `usbread` answers and the shell asks (docs/design-one-kernel.md 3.2).
 nacre-stick = { path = "../stick" }
+# The start block of a program that is a file, or has arguments (docs/design-posix.md 4.2).
+nacre-start = { path = "../start" }
 nacre-supervise = { path = "../supervise" }
 nacre-fs = { path = "../fs", default-features = false }
 ring = { package = "nacre-ring", path = "../ring" }
@@ -47,10 +49,6 @@ nvme-write = ["nacre-nvme/write"]
 # The file service makes no pool on a disk, it opens one that is there. The
 # kernel's `full-nvme-write`, the laptop's writing build, turns it on.
 never-format = []
-# The shell makes no folder and renames nothing. The kernel's `full-nvme-write`
-# turns it on: the owner has not approved the two for the laptop's drive
-# (docs/design-laptop-write.md, question 2).
-no-folders = []
 # Test only: the disk driver answers the root task's first `INFO` `INVALID`.
 # The kernel's `full-nvme-mute-test` turns it on. Never on a stick.
 mute-info-test = []
@@ -73,7 +71,12 @@ usb-report = []
 usb-save = ["usb-report", "usb-write"]
 # `usb-save` whose file is the read-only NVMe driver's report (10.8). The
 # kernel's `nvme-save` turns it on.
-nvme-save = ["usb-save"]
+nvme-save = ["usb-save", "collected"]
+# `usb-save` whose file is the real-time measurement the program `rtlat` makes
+# (docs/realtime-measurement.md). The kernel's `rt-report` turns it on.
+rt-report = ["usb-save", "collected"]
+# Not to be chosen by itself: the file saved is made before the look.
+collected = []
 # Test only: every program at the address it was linked at, the same each
 # boot, so that a failure's addresses can be had again (docs/design-aslr.md).
 # The kernel's `fixed-layout` turns it on. Never on a stick.
@@ -294,6 +297,17 @@ bench = false
 required-features = ["usb-write"]
 
 [[bin]]
+name = "rtlat"
+test = false
+bench = false
+required-features = ["rt-report"]
+
+[[bin]]
 name = "xhci"
+test = false
+bench = false
+
+[[bin]]
+name = "startcheck"
 test = false
 bench = false

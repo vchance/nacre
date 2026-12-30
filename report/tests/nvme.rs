@@ -112,3 +112,16 @@ fn the_kernels_mark_of_a_dropped_byte_is_not_copied() {
     assert!(matches!(look, Look::Incomplete(_)));
     assert!(!text.contains("nvr-lost"));
 }
+
+/// A laptop's line about the functions that share its USB controller's device
+/// was longer than a line was kept, and every report of it said `INCOMPLETE`.
+#[test]
+fn a_long_line_is_taken_whole_and_one_too_long_is_not_a_whole_report() {
+    let long = format!("pci 0000:00:14.0: SHARED GROUP:{}", " 00:14.0 8086:43ed class 0c0330,".repeat(16));
+    assert!(long.len() > 500);
+    let (text, look) = compose(&format!("{long}\n{}", whole()), false, None, 8192);
+    assert_eq!(look, Look::Complete);
+    assert!(text.contains(&long));
+    let (_, look) = compose(&format!("pci {}\n{}", "x".repeat(1100), whole()), false, None, 8192);
+    assert!(matches!(look, Look::Incomplete(_)));
+}

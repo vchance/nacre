@@ -55,6 +55,9 @@ compile_error!("usb-save writes to a stick: never a kernel that faults on purpos
 #[cfg(all(feature = "nvme-save", any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero", feature = "full", feature = "full-crash", feature = "nvme-report", feature = "nvme-restart-test", feature = "restart-test", feature = "usb-restart-test", feature = "usb-write-test", feature = "usb-report-test", feature = "storage-bench", feature = "bench", feature = "hw-report", feature = "shell")))]
 compile_error!("nvme-save is the read-only NVMe report to a stick: no shell, no test kernel, no writing NVMe driver, no other report");
 
+#[cfg(all(feature = "rt-report", any(feature = "nvme-save", feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero", feature = "full", feature = "nvme-report", feature = "restart-test", feature = "usb-restart-test", feature = "usb-write-test", feature = "usb-report-test", feature = "storage-bench", feature = "bench", feature = "hw-report", feature = "shell")))]
+compile_error!("rt-report is the real-time measurement saved to a stick: no disk driver, no shell, no test kernel, no other report");
+
 #[cfg(all(feature = "usb-write", feature = "usb-restart-test"))]
 compile_error!("the USB restart test kills and hangs its programs: never in the write build");
 #[cfg(all(feature = "full-crash", any(feature = "nvme-write", feature = "full-nvme-write", feature = "nvme-zero")))]
@@ -161,7 +164,7 @@ mod programs {
     pub const IMAGES: [(&str, &[u8]); 2] = [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk"))];
     /// With `usb-write` (stage U8): `usbfat` beside each `usbdisk`, which
     /// writes reports to a stick.
-    #[cfg(all(feature = "usb", feature = "usb-write", not(any(feature = "usb-write-test", feature = "usb-report-test", feature = "nvme-save")), not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    #[cfg(all(feature = "usb", feature = "usb-write", not(any(feature = "usb-write-test", feature = "usb-report-test", feature = "ring-report")), not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
     pub const IMAGES: [(&str, &[u8]); 3] =
         [("xhci", program!("xhci")), ("usbdisk", program!("usbdisk")), ("usbfat", program!("usbfat"))];
     /// The kernel `nvme-save` (10.8): the look's programs, the NVMe driver,
@@ -173,6 +176,15 @@ mod programs {
         ("usbfat", program!("usbfat")),
         ("nvme", program!("nvme")),
         ("report", b"1"),
+    ];
+    /// The kernel `rt-report`: the look's programs and the measuring one,
+    /// whose presence tells the root task to run it first.
+    #[cfg(all(feature = "rt-report", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
+    pub const IMAGES: [(&str, &[u8]); 4] = [
+        ("xhci", program!("xhci")),
+        ("usbdisk", program!("usbdisk")),
+        ("usbfat", program!("usbfat")),
+        ("rtlat", program!("rtlat")),
     ];
     /// The same, with the root task's program again as a sender of reports.
     #[cfg(all(feature = "usb-report-test", not(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service", feature = "nvme-report", feature = "nvme-zero"))))]
@@ -238,10 +250,13 @@ mod programs {
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
     #[cfg(all(feature = "shell", not(feature = "full")))]
-    pub const IMAGES: [(&str, &[u8]); 9] = [
+    pub const IMAGES: [(&str, &[u8]); 10] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
+        // What it was started with, said back: `run startcheck a b`
+        // (docs/design-posix.md stage 1).
+        ("startcheck", program!("startcheck")),
         // `run tls`: the known answers of the TLS client's cryptography, on this machine.
         ("tls", program!("tls")),
         ("hog", program!("hog")),
@@ -504,8 +519,8 @@ fn start_root(scheduler: &Scheduler) {
     // lines, in pages the kernel goes on writing (`klog`). Its slot is after
     // the listed images': that of an image with nothing in it, which is last,
     // if there is one.
-    const LOG: usize = cfg!(any(feature = "shell", feature = "nvme-save")) as usize;
-    #[cfg(any(feature = "shell", feature = "nvme-save"))]
+    const LOG: usize = cfg!(any(feature = "shell", feature = "ring-report")) as usize;
+    #[cfg(any(feature = "shell", feature = "ring-report"))]
     let log_slot = IMAGE_SLOTS + count;
     const _: () = assert!(COUNT + LOG <= MAX_IMAGES);
     // The images' places end below the budget's, whatever the list holds.
@@ -532,7 +547,7 @@ fn start_root(scheduler: &Scheduler) {
             (IMAGE_SLOTS + i) as u64,
         ]);
     }
-    #[cfg(any(feature = "shell", feature = "nvme-save"))]
+    #[cfg(any(feature = "shell", feature = "ring-report"))]
     let log = {
         let (at, pages) = crate::klog::pages();
         let [low, high] = abi::pack_name("log");
@@ -547,7 +562,7 @@ fn start_root(scheduler: &Scheduler) {
     // The boot code's own references, given back once the program has counted
     // what it was given.
     let handles: [Handle; COUNT + LOG + IMAGE_SLOTS] = core::array::from_fn(|slot| {
-        #[cfg(any(feature = "shell", feature = "nvme-save"))]
+        #[cfg(any(feature = "shell", feature = "ring-report"))]
         if slot == log_slot {
             let object = Object::memory_over(log.0, log.1).expect("out of memory for the log");
             return scheduler.create(object);
@@ -598,7 +613,7 @@ fn start_root(scheduler: &Scheduler) {
     for (_slot, handle) in handles.into_iter().enumerate() {
         // The log's reference stays for ever: its pages are the kernel's, and
         // the kernel goes on writing them whoever has given theirs back.
-        #[cfg(any(feature = "shell", feature = "nvme-save"))]
+        #[cfg(any(feature = "shell", feature = "ring-report"))]
         if _slot == log_slot {
             core::mem::forget(handle);
             continue;

@@ -13,8 +13,9 @@
 //! flush, which is a call of its own, never runs beside a write, and no buffer is
 //! given back while the device may use it.
 
+use crate::service::Status;
 use crate::call::{VECTOR_BUDGET_NS, VIRTIO_FLUSH_PATIENCE_NS, VIRTIO_PATIENCE_NS};
-use crate::virtio::{queue_parts, request_chain, Virtqueue, AVAIL_IDX, AVAIL_RING, S_OK, T_FLUSH, USED_IDX};
+use crate::virtio::{queue_parts, request_chain, Virtqueue, AVAIL_IDX, AVAIL_RING, S_IOERR, S_OK, S_UNSUPP, T_FLUSH, USED_IDX};
 
 /// The most requests in flight.
 pub const DEPTH_WANT: usize = 16;
@@ -86,6 +87,22 @@ pub enum Why {
     Gone,
 }
 
+impl Why {
+    /// What a client is told. `changes`: it was a write or a flush, and then
+    /// whatever status the device gave is its failure: [`Status::Invalid`] is
+    /// what a client takes for a replaced driver (`instance_lost`), so of one
+    /// it is kept for what was never posted.
+    pub fn status(self, changes: bool) -> Status {
+        match self {
+            Why::Gone => Status::Gone,
+            Why::Status(S_UNSUPP) => Status::Unsupported,
+            Why::Status(S_IOERR) | Why::Short => Status::Medium(0),
+            Why::Status(_) if changes => Status::Medium(0),
+            Why::Status(_) | Why::Invalid => Status::Invalid,
+        }
+    }
+}
+
 /// The first request of a call that did not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failed {
@@ -117,7 +134,8 @@ pub struct Requests {
     seen: u16,
     busy: [Option<Busy>; DEPTH_WANT],
     gone: bool,
-    doubt: bool,
+    /// How often a write or a flush was not reported done.
+    doubts: u64,
 }
 
 impl Requests {
@@ -126,7 +144,7 @@ impl Requests {
     pub fn new(rings: Virtqueue, size: u16, iova: u64) -> Option<Self> {
         let depth = depth_of(size)?;
         iova.checked_add(queue_parts(rings, depth)?.end as u64)?;
-        Some(Self { rings, size, iova, depth, posted: 0, seen: 0, busy: [None; DEPTH_WANT], gone: false, doubt: false })
+        Some(Self { rings, size, iova, depth, posted: 0, seen: 0, busy: [None; DEPTH_WANT], gone: false, doubts: 0 })
     }
 
     /// Whether the device was ever given a write or a flush that it did not report as
@@ -135,7 +153,13 @@ impl Requests {
     /// not say that what came before the failure landed. A request that was not
     /// posted counts for nothing.
     pub fn in_doubt(&self) -> bool {
-        self.doubt
+        self.doubts > 0
+    }
+
+    /// How often [`Self::in_doubt`] came to be so, or would have again: a call
+    /// that moves it had a write or a flush that got to the device and failed.
+    pub fn doubts(&self) -> u64 {
+        self.doubts
     }
 
     /// The most requests in flight.
@@ -252,7 +276,7 @@ impl Requests {
                 S_OK => continue,
                 status => Why::Status(status),
             };
-            self.doubt |= busy.changes;
+            self.doubts += u64::from(busy.changes);
             if failed.is_none_or(|first| busy.index < first.index) {
                 *failed = Some(Failed { index: busy.index, why });
             }
@@ -263,7 +287,7 @@ impl Requests {
     /// Retires the device. What was in flight is in doubt, from the first of it.
     fn give_up(&mut self, lane: &mut impl Lane, failed: Option<Failed>, next: usize) -> Failed {
         self.gone = true;
-        self.doubt |= self.busy.iter().flatten().any(|busy| busy.changes);
+        self.doubts += u64::from(self.busy.iter().flatten().any(|busy| busy.changes));
         lane.retire();
         let first = self.busy.iter().flatten().map(|busy| busy.index).min().unwrap_or(next);
         self.busy = [None; DEPTH_WANT];

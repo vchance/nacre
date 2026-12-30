@@ -21,7 +21,7 @@ use nacre_nvme::gate::Drive;
 use nacre_nvme::gate::Gate;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nacre_nvme::report::{self, Budget, Capabilities, Sha256, Version};
-use nacre_nvme::{disable, gate, Controller, Error, Extent, Hw, Namespace, PAGE, QUEUE_PAGES};
+use nacre_nvme::{disable, gate, Controller, Error, Extent, Hw, Namespace, Verdict, PAGE, QUEUE_PAGES};
 use user::blockserve::{serve, Batch, Buffers, Device, Outcome, Part, Root, Roots};
 use user::{
     allocate, clock, create_notification, device_memory, dma_attach, dma_create, dma_info, dma_map,
@@ -610,15 +610,16 @@ struct Disk {
     first: bool,
 }
 
-fn outcome(result: Result<(), Error>) -> Outcome {
-    match result {
-        Ok(()) => Outcome::Ok,
-        Err(Error::Refused) => Outcome::ReadOnly,
-        Err(Error::Invalid) => Outcome::Invalid,
-        // Status code type 2: media and data integrity.
-        Err(Error::Status(status)) if status >> 8 & 7 == 2 => Outcome::Medium,
-        Err(Error::Status(_)) => Outcome::Invalid,
-        Err(why) => {
+/// `changes`: the command was a Write or a Flush ([`Error::verdict`]).
+fn outcome(result: Result<(), Error>, changes: bool) -> Outcome {
+    let Err(why) = result else {
+        return Outcome::Ok;
+    };
+    match why.verdict(changes) {
+        Verdict::ReadOnly => Outcome::ReadOnly,
+        Verdict::Invalid => Outcome::Invalid,
+        Verdict::Medium => Outcome::Medium,
+        Verdict::Retired => {
             println!("nvme: retired: {}", describe(why));
             Outcome::Dead
         }
@@ -651,7 +652,7 @@ impl Disk {
         match done {
             Ok(done) if done < parts.len() => Batch::Stopped(done),
             Ok(_) => Batch::Done,
-            Err(failed) => Batch::Failed(failed.extent, outcome(Err(failed.why))),
+            Err(failed) => Batch::Failed(failed.extent, outcome(Err(failed.why), write)),
         }
     }
 }
@@ -659,7 +660,7 @@ impl Disk {
 impl Device for Disk {
     fn read(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome {
         debug_assert!(u64::from(bytes) % self.block == 0);
-        outcome(self.controller.read(block, u64::from(bytes), iova))
+        outcome(self.controller.read(block, u64::from(bytes), iova), false)
     }
 
     #[cfg(feature = "nvme-write")]
@@ -669,7 +670,7 @@ impl Device for Disk {
         }
         #[cfg(feature = "usb-crash-test")]
         end_if_asked(&[Part { iova, block, bytes }]);
-        outcome(self.controller.write(block, u64::from(bytes), iova))
+        outcome(self.controller.write(block, u64::from(bytes), iova), true)
     }
 
     #[cfg(not(feature = "nvme-write"))]
@@ -697,11 +698,11 @@ impl Device for Disk {
         if user::blockserve::stuck_now() {
             end_stuck();
         }
-        outcome(self.controller.flush())
+        outcome(self.controller.flush(), true)
     }
 
-    fn in_doubt(&self) -> bool {
-        self.controller.in_doubt()
+    fn doubts(&self) -> u64 {
+        self.controller.doubts()
     }
 
     fn shutdown(&mut self) -> Outcome {

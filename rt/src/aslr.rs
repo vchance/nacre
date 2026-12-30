@@ -147,6 +147,12 @@ pub fn child(starts_programs: bool, span: (u64, u64), stack_pages: u64, note: &m
     Some(place)
 }
 
+/// Whether this program places its children at random.
+#[doc(hidden)]
+pub fn places_children() -> bool {
+    !cfg!(feature = "fixed-layout") && SEEDED.load(Relaxed)
+}
+
 /// Why a program is where it was linked.
 #[doc(hidden)]
 pub fn fixed_because() -> &'static str {

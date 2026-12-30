@@ -17,7 +17,7 @@ extern crate alloc;
 
 
 use user::mapping::Spot;
-use nacre_blk::{answer, info_flag, op};
+use nacre_blk::{answer, info_flag, op, Unflushed};
 use nacre_store::{choose, partitions_from, Range, INFO_NACRE};
 use user::{
     allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, Message,
@@ -149,6 +149,9 @@ fn serve(ranges: &[Option<Range>; 2], logical: usize, device: u64) -> Result<(),
     guarded::arm().map_err(|_| "no recovery")?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     let mut sessions: [Option<Session>; 2] = [None, None];
+    // The driver knows of one client here, this program: which of its own has
+    // writes that no flush has covered is kept here (`nacre_blk::Unflushed`).
+    let mut unflushed = Unflushed::new();
     println!("store: serving {} partitions", ranges.iter().flatten().count());
     user::signal(READY).map_err(|_| "could not signal partition readiness")?;
     let _ = delete(READY);
@@ -175,7 +178,7 @@ fn serve(ranges: &[Option<Range>; 2], logical: usize, device: u64) -> Result<(),
                 }
                 op::READ => {
                     drop_slot(brought);
-                    let (label, words) = transfer(&sessions[index], logical, incoming.message.words[0], incoming.message.words[1], false);
+                    let (label, words) = transfer(&sessions[index], logical, incoming.message.words[0], incoming.message.words[1], None);
                     (label, words, None)
                 }
                 op::WRITE => {
@@ -183,13 +186,13 @@ fn serve(ranges: &[Option<Range>; 2], logical: usize, device: u64) -> Result<(),
                     let (label, words) = if incoming.message.words[2] != 0 {
                         (answer::UNSUPPORTED, [0; 4])
                     } else {
-                        transfer(&sessions[index], logical, incoming.message.words[0], incoming.message.words[1], true)
+                        transfer(&sessions[index], logical, incoming.message.words[0], incoming.message.words[1], Some((&mut unflushed, incoming.badge)))
                     };
                     (label, words, None)
                 }
                 op::FLUSH => {
                     drop_slot(brought);
-                    let (label, words) = flush(&sessions[index]);
+                    let (label, words) = flush(&sessions[index], &mut unflushed, incoming.badge);
                     (label, words, None)
                 }
                 op::HANDOFF => {
@@ -261,7 +264,15 @@ fn open_client(
     (answer::OK, [0; 4])
 }
 
-fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64, write: bool) -> (u32, [u64; 4]) {
+/// `writes`: for a write, where it is recorded and whose it is.
+fn transfer(
+    session: &Option<Session>,
+    logical: usize,
+    relative: u64,
+    count: u64,
+    writes: Option<(&mut Unflushed, u64)>,
+) -> (u32, [u64; 4]) {
+    let write = writes.is_some();
     let Some(session) = session else {
         return (answer::INVALID, [0; 4]);
     };
@@ -276,7 +287,7 @@ fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64
     if bytes == 0 || bytes > session.bytes {
         return (answer::INVALID, [0; 4]);
     }
-    if write {
+    if let Some((unflushed, badge)) = writes {
         // SAFETY: `session.at` is this client's buffer, mapped for the session,
         // and `bytes` is at most its size. The copy is the guarded one, so a
         // deleted buffer faults here. `BUFFER_AT` is this program's own buffer of
@@ -287,8 +298,14 @@ fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64
             return (answer::GONE, [0; 4]);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        if call_ok(&Message::new(op::WRITE, [absolute, count, 0, 0]), "virtio-blk write failed").is_err() {
-            return (answer::INVALID, [0; 4]);
+        match call(DRIVER, &Message::new(op::WRITE, [absolute, count, 0, 0]), 0, deadline()) {
+            Ok(a) if a.label == answer::OK => unflushed.wrote(badge),
+            // Refused: the drive was not asked.
+            Ok(a) if a.label == answer::READ_ONLY || a.label == answer::UNSUPPORTED => return (answer::INVALID, [0; 4]),
+            _ => {
+                unflushed.write_failed(badge);
+                return (answer::INVALID, [0; 4]);
+            }
         }
     } else {
         if call_ok(&Message::new(op::READ, [absolute, count, 0, 0]), "virtio-blk read failed").is_err() {
@@ -304,16 +321,26 @@ fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64
     (answer::OK, [0; 4])
 }
 
-fn flush(session: &Option<Session>) -> (u32, [u64; 4]) {
+fn flush(session: &Option<Session>, unflushed: &mut Unflushed, badge: u64) -> (u32, [u64; 4]) {
     let Some(session) = session else {
         return (answer::INVALID, [0; 4]);
     };
     if !session.range.write {
         return (answer::READ_ONLY, [0; 4]);
     }
+    if unflushed.take_failure(badge) {
+        return (answer::INVALID, [0; 4]);
+    }
     match call_ok(&Message::new(op::FLUSH, [0; 4]), "virtio-blk flush failed") {
-        Ok(_) => (answer::OK, [0; 4]),
-        Err(_) => (answer::INVALID, [0; 4]),
+        Ok(_) => {
+            unflushed.flushed();
+            (answer::OK, [0; 4])
+        }
+        // The driver's own answer for another of its clients comes here too.
+        Err(_) => {
+            unflushed.flush_failed(badge);
+            (answer::INVALID, [0; 4])
+        }
     }
 }
 

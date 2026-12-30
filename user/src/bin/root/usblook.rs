@@ -86,9 +86,10 @@ pub(super) fn note(line: core::fmt::Arguments<'_>) {
     save::keep(line);
 }
 
-/// The kernel `nvme-save`: the drive's report is made before the look.
-#[cfg(feature = "nvme-save")]
-pub(super) fn nvme_collect(boot: &mut Boot) {
+/// The kernels `nvme-save` and `rt-report`: their report is made before the
+/// look.
+#[cfg(feature = "collected")]
+pub(super) fn collect_first(boot: &mut Boot) {
     save::collect(boot);
 }
 
