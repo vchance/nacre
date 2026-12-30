@@ -12,6 +12,7 @@ use nacre_posix::files::{Files, Refused, Wire};
 use user::files::proto::status;
 use user::files::{Error, Session};
 use user::link::shell::LENT_CONSOLE;
+use user::stick;
 use user::mapping::Spot;
 use user::start::{self, Start};
 use user::stream::{self, Out};
@@ -25,13 +26,15 @@ const FILE_MOST: usize = 16 << 20;
 
 /// Where the handed files are mapped, each in a place of its own.
 const HANDED: Spot = user::spot!(0x7_4000_0000, FILES * FILE_MOST);
-const _: () = assert!(user::mapping::apart(&[&[HANDED], start::SPOTS, stream::SPOTS, user::files::SPOTS]));
+const _: () = assert!(user::mapping::apart(&[&[HANDED], start::SPOTS, stream::SPOTS, user::files::SPOTS, stick::SPOTS]));
 
 /// The session of the grant of folders.
 struct Link {
     /// The capability a session is opened through.
     grant: u64,
     session: Option<Session>,
+    /// The capability for folders of a stick; 0: none.
+    stick: u64,
 }
 
 fn refused(error: Error) -> Refused {
@@ -43,6 +46,20 @@ fn refused(error: Error) -> Refused {
 }
 
 impl Wire for Link {
+    type Stick = stick::Shared;
+
+    fn stick(&mut self) -> Result<stick::Shared, Refused> {
+        stick::link(self.stick).map_err(|_| Refused::Status(status::FAILED))
+    }
+
+    fn wait(&mut self, _: u32) {
+        // The reader's pause between two requests of a program.
+        let then = user::clock().saturating_add(stick::PAUSE_NS);
+        while user::clock() < then {
+            core::hint::spin_loop();
+        }
+    }
+
     fn connect(&mut self) -> Result<(), Refused> {
         self.session = None;
         self.session = Some(Session::open(self.grant).map_err(refused)?);
@@ -68,7 +85,7 @@ struct State {
 
 /// One thread: there are no threads in a C program yet.
 static mut STATE: State = State {
-    files: Files::new(Link { grant: 0, session: None }),
+    files: Files::new(Link { grant: 0, session: None, stick: 0 }),
     line: [0; 256],
     line_from: 0,
     line_to: 0,
@@ -116,6 +133,10 @@ pub fn adopt(start: &Start<'static>) -> Result<(), user::Error> {
         if write || handle.kind == start::kind::PATH {
             state().files.wire().grant = handle.slot;
             state().files.add_root(handle.name.as_bytes(), write);
+        }
+        if handle.kind == start::kind::STICK_PATH {
+            state().files.wire().stick = handle.slot;
+            state().files.add_stick_root(handle.name.as_bytes());
         }
     }
     Ok(())

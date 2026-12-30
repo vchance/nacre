@@ -38,6 +38,12 @@ pub fn give_back(revoke: impl FnOnce(), delete: impl FnOnce()) {
     delete();
 }
 
+/// Takes a grant back, with no session and no buffer: the reader that knows
+/// it gives it up, with the program's buffer.
+pub fn ungrant(link: &mut impl Link, number: u64) -> Result<(), Error> {
+    answered(link, op::UNGRANT, [number, 0, 0, 0], false).map(drop)
+}
+
 /// Why something was not done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -265,16 +271,6 @@ impl<L: Link> Client<L> {
         }
         self.link.take(&mut into[..got as usize]);
         Ok(got as usize)
-    }
-
-    /// Takes a grant back. It needs no session of the volume it was made on.
-    pub fn ungrant(&mut self, number: u64) -> Result<(), Error> {
-        self.going()?;
-        let answer = answered(&mut self.link, op::UNGRANT, [number, 0, 0, 0], false);
-        if let Err(Error::Call(failed)) = answer {
-            self.finished = Some(failed);
-        }
-        answer.map(drop)
     }
 
     /// Ends the session and gives the buffer back. A `usbread` that is gone

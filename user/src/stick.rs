@@ -12,7 +12,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use nacre_stick::client::give_back;
 pub use nacre_stick::client::{Client, Error, Failed, Link};
-pub use nacre_stick::{op, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES};
+pub use nacre_stick::{op, typed, Entry, Facts, Seen, Status, ANSWER_WAIT_NS, BUFFER, MAX_FILE, MAX_PATH, PAGES, PAUSE_NS, ROOTS};
 
 use crate::{allocate, call, clock, delete, map, revoke, Message};
 
@@ -50,6 +50,46 @@ pub struct Shared {
 /// An open session.
 pub type Session = Client<Shared>;
 
+/// The endpoint alone, for a call that needs no buffer.
+struct Bare(u64);
+
+impl Link for Bare {
+    fn call(&mut self, label: u32, words: [u64; 4], _: bool) -> Result<(u32, [u64; 4]), Failed> {
+        sent(self.0, &Message::new(label, words))
+    }
+
+    fn put(&mut self, _: &[u8]) {}
+
+    fn take(&mut self, _: &mut [u8]) {}
+}
+
+fn sent(endpoint: u64, message: &Message) -> Result<(u32, [u64; 4]), Failed> {
+    match call(endpoint, message, 0, clock().saturating_add(ANSWER_WAIT_NS)) {
+        Ok(answer) => Ok((answer.label, answer.words)),
+        Err(crate::Error::Gone | crate::Error::NoCapability) => Err(Failed::Gone),
+        Err(crate::Error::TimedOut) => Err(Failed::TimedOut),
+        Err(_) => Err(Failed::Other),
+    }
+}
+
+/// Takes the grant `number` back.
+pub fn ungrant(endpoint: u64, number: u64) -> Result<(), Error> {
+    nacre_stick::client::ungrant(&mut Bare(endpoint), number)
+}
+
+/// A program's link, through the capability it was handed for folders of a
+/// stick: what `Client::attach` takes.
+pub fn link(endpoint: u64) -> Result<Shared, crate::Error> {
+    shared(endpoint)
+}
+
+fn shared(endpoint: u64) -> Result<Shared, crate::Error> {
+    let memory = allocate(PAGES)?;
+    let shared = Shared { endpoint, memory };
+    map(memory, AT.at(PAGES * 4096))?;
+    Ok(shared)
+}
+
 /// Opens the stick through `endpoint`.
 pub fn open(endpoint: u64) -> Result<Session, Error> {
     look(endpoint).map_err(|(error, _)| error)
@@ -57,11 +97,7 @@ pub fn open(endpoint: u64) -> Result<Session, Error> {
 
 /// The same, and with a refusal the USB port it was said of (0: none).
 pub fn look(endpoint: u64) -> Result<Session, (Error, u32)> {
-    let failed = |_| (Error::Call(Failed::Other), 0);
-    let memory = allocate(PAGES).map_err(failed)?;
-    let shared = Shared { endpoint, memory };
-    map(memory, AT.at(PAGES * 4096)).map_err(failed)?;
-    Client::look(shared)
+    Client::look(shared(endpoint).map_err(|_| (Error::Call(Failed::Other), 0))?)
 }
 
 impl Link for Shared {
@@ -73,12 +109,7 @@ impl Link for Shared {
         }
         // What was put in the buffer is there before the call says so.
         fence(Ordering::Release);
-        match call(self.endpoint, &message, 0, clock().saturating_add(ANSWER_WAIT_NS)) {
-            Ok(answer) => Ok((answer.label, answer.words)),
-            Err(crate::Error::Gone | crate::Error::NoCapability) => Err(Failed::Gone),
-            Err(crate::Error::TimedOut) => Err(Failed::TimedOut),
-            Err(_) => Err(Failed::Other),
-        }
+        sent(self.endpoint, &message)
     }
 
     fn put(&mut self, from: &[u8]) {

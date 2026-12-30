@@ -87,6 +87,14 @@ struct Link {
 }
 
 impl Wire for Link {
+    type Stick = NoStick;
+
+    fn stick(&mut self) -> Result<NoStick, Refused> {
+        Err(Refused::Lost)
+    }
+
+    fn wait(&mut self, _: u32) {}
+
     fn connect(&mut self) -> Result<(), Refused> {
         let mut pool = self.pool.borrow_mut();
         let now = pool.now;
@@ -122,6 +130,19 @@ impl Wire for Link {
         into.copy_from_slice(&self.out[..into.len()]);
         Ok(())
     }
+}
+
+/// These programs have no folder of a stick (`tests/stick.rs`).
+struct NoStick;
+
+impl nacre_stick::client::Link for NoStick {
+    fn call(&mut self, _: u32, _: [u64; 4], _: bool) -> Result<(u32, [u64; 4]), nacre_stick::client::Failed> {
+        Err(nacre_stick::client::Failed::Gone)
+    }
+
+    fn put(&mut self, _: &[u8]) {}
+
+    fn take(&mut self, _: &mut [u8]) {}
 }
 
 type Program = Files<'static, Link>;

@@ -69,6 +69,11 @@ pub mod kind {
     /// As [`PATH`], handed over to be written too. What may be done with it is
     /// the grant's to say; this only tells the program what to expect.
     pub const PATH_WRITE: u32 = 5;
+    /// A folder of a stick, the name its path: the slot holds the badged
+    /// capability of the stick's reader, the same for all of them, and the
+    /// n-th handle of this kind is the folder `n` of the grant
+    /// (`docs/design-posix.md` 8.2). Read only.
+    pub const STICK_PATH: u32 = 6;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

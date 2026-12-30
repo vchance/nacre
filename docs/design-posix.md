@@ -347,7 +347,7 @@ format changes. What the sections above left open, and what was chosen:
 | Open files | 16 in a program (`EMFILE`), of 32 handles in its session |
 | Durability (step 2) | A `write` is all or nothing for each 64 KiB, and on the drive within 5 s; `fsync` is `SYNC`, `EIO` if it was lost; `close` promises nothing; `rename` over a file is one transaction. A full drive gives `ENOSPC` and keeps what was written before |
 | `unlink` of an open file (step 2) | As the table above: renamed to a hidden name, removed at the last `close`. One left by a program that was killed stays to be seen and removed; nothing sweeps |
-| A stick | Until step 3, only single files, copied before the program starts, so that pulling the stick changes nothing |
+| A stick | A single file is copied before the program starts, so that pulling the stick changes nothing. A folder is read where it is, through the stick's reader (step 3) |
 | Times, numbers | `st_mtime` is 0: the service gives commit numbers. `st_ino` is made from the path |
 
 **Step 1, reading, is built:**
@@ -398,6 +398,30 @@ format changes. What the sections above left open, and what was chosen:
 - One file or folder is not named twice, by an alias and the volume's name or
   otherwise. A path that begins with `--` is taken for a left-out path and
   refused; `./--name` names such a file.
+
+### 8.2 Folders of a stick (step 3)
+
+- `run --read <name>:<folder>` (or `/vol/<name>/<folder>`) hands over a folder
+  of the stick, 4 at most. The program opens it as `/vol/<name>/<folder>`. A
+  whole stick is not handed over. `--write` on a stick stays refused: Nacre
+  does not write FAT.
+- The shell asks `usbread` for a grant of those folders (`GRANT`, stick
+  protocol 4) and gives the program the stick endpoint badged with the grant's
+  number. That badge may `ATTACH`, `LIST`, `FILE`, `READ` and `CLOSE`, below the
+  granted folders only; only the shell's badge, 0, has `OPEN`, `GRANT` and
+  `UNGRANT`. A badge `usbread` does not know gets one plain refusal.
+- The grant is of the volume in the port then. A stick pulled out, or another in
+  its place also of the same label, is `EIO` from then on. It is taken back when
+  the program ends.
+- A program's requests take turns with the shell's: after one request of a
+  program the shell's comes first, and one request reads a bounded amount.
+- `open`, `read`, `lseek`, `stat`, `opendir` and `readdir` work; what would
+  change anything is `EROFS`. Names are the long ones where there is one;
+  either name opens a file. A path through a file is `ENOENT`, not `ENOTDIR`.
+- **The limit of it:** on a damaged or crafted stick, a file or folder below a
+  granted one may point at clusters of another part of the same stick, and the
+  program then reads them. Every cluster number is checked against the volume,
+  so nothing outside the stick is reached.
 
 ## 9. Security
 

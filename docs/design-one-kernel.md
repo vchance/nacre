@@ -127,11 +127,14 @@ shell. `usbread` touches it only through `user::guarded`.
 
 | Call | Says | Answer |
 |---|---|---|
-| `OPEN` | The buffer | A session number, whether the volume was put away cleanly, the USB port, and in the buffer what tells the volume from others (`docs/design-volumes.md` 4: label, serial, sectors, the partition's GUID and name; version 3); or why it cannot be read (NTFS, exFAT, several volumes ...), and the port |
+| `OPEN` | The buffer | A session number, whether the volume was put away cleanly, the USB port, and in the buffer what tells the volume from others (`docs/design-volumes.md` 4: label, serial, sectors, the partition's GUID and name; version 4); or why it cannot be read (NTFS, exFAT, several volumes ...), and the port |
 | `LIST` | A folder's path in the buffer, the entry to start at | Entries in the buffer (short name, long name if any, size, folder or not, `findable` or not), and where to go on |
 | `FILE` | A file's path | Its size; it is now the open file |
 | `READ` | An offset | At most 64 KiB in the buffer: one run of clusters, so one call to the disk |
 | `CLOSE` | | The buffer is not touched any more |
+| `GRANT` | The paths of 1 to 4 folders in the buffer | A number: the badge of a program that may read below them (`docs/design-posix.md` 8.2) |
+| `UNGRANT` | That number | |
+| `ATTACH` | The buffer, by a badge of a grant | The program's session |
 
 - **A piece of a `LIST` may be empty** and still say where to go on: one call reads a
   bounded part of a folder. Only the absence of that place ends the list.
