@@ -7053,6 +7053,7 @@ def lib_needed_case(_):
         with open(os.path.join(LIB_NEEDED, built[path]), "rb") as f:
             files[path] = f.read()
     files["lib/fake/libc.so.1"] = plugin_so("vector")
+    files["lib/spare/libc.so.1"] = files["lib/libc.so.1"]
     good = "run --lib /lib/libz.so.1.4 /bin/example\r"
     ran = lambda number: ["uncompress(): hello, hello!", "gzopen error", posix_said(number, "example", 1), "> "]
     script = [
@@ -7067,12 +7068,50 @@ def lib_needed_case(_):
         (["/lib/libc.so.1 is not from the version of Nacre that is running: copy this version's libc.so.1 there", "> "],
          "remove /lib/libc.so.1\r"),
         (["removed", "> "], good),
-        (["libc.so.1 is needed: it belongs at /lib/libc.so.1", "> "], None),
+        (["libc.so.1 is needed: it belongs at /lib/libc.so.1", "> "], "copy /lib/spare/libc.so.1 /lib/libc.so.1\r"),
+        (["copied", "> "], None),
     ]
     return files, script
 
 
 LIB_CASES = {"plugin": lib_plugin_case, "refused": lib_refused_case, "needed": lib_needed_case}
+
+
+def lib_little_left(process, log, timeout):
+    """`run` with libraries while the shell has little left: `--mem` comes out of what the shell pays its own
+    heap with, so the most that is taken is where joining has the least. Every try ends with the program run or
+    with a refusal, and the shell lives."""
+    def tried(kib):
+        with open(log, "rb") as f:
+            before = len(f.read())
+        process.stdin.write(f"run --mem {kib}K --lib /lib/libz.so.1.4 /bin/example\r".encode())
+        process.stdin.flush()
+        end = time.monotonic() + timeout / 4
+        while time.monotonic() < end:
+            with open(log, "rb") as f:
+                said = f.read()[before:].decode("utf-8", "replace")
+            found = re.search(r"example exited with code \d+|no room to start it", said)
+            if found:
+                time.sleep(0.5)
+                return found.group(0).startswith("example")
+            if PANIC.search(said):
+                break
+            time.sleep(0.1)
+        raise RuntimeError(f"run --mem {kib}K: neither run nor refused")
+
+    try:
+        low, high = 2048, 16384
+        if not tried(low) or tried(high):
+            return "the sizes tried are on one side of what the shell has"
+        while high - low > 16:
+            middle = (low + high) // 32 * 16
+            low, high = (middle, high) if tried(middle) else (low, middle)
+        # A page at a time across the edge, and once well inside after it.
+        for kib in [*range(high + 32, low - 64, -4), 2048]:
+            ran = tried(kib)
+        return None if ran else "a run with the default memory no longer starts"
+    except RuntimeError as problem:
+        return str(problem)
 
 
 def lib_machine(what, note):
@@ -7137,6 +7176,8 @@ def run_posix(machine, name, log, timeout):
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
             problem = type_script(process, log, timeout, script=script)
+            if what == "needed" and not problem:
+                problem = lib_little_left(process, log, timeout)
             if what == "lua" and not problem:
                 measured, problem = console_bench(process, log, timeout)
                 print("\n".join(measured), flush=True)

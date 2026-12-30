@@ -6,7 +6,7 @@ use core::fmt;
 
 use crate::{
     Exports, LIBC_MARK, Library, Needed, Piece, RELOCATIONS_TOGETHER, RELA, Refusal, SYMBOLS_TOGETHER,
-    VERSIONS_TOGETHER, exports, order, printable,
+    VERSIONS_TOGETHER, exports, lending, order, printable,
 };
 
 /// A shared library to be joined to a program.
@@ -74,22 +74,67 @@ impl Unjoined<'_> {
     }
 }
 
-/// What is counted against the limits of all files together.
-fn counted(files: &[&Library<'_>], lent: usize) -> Result<(), Refusal<'static>> {
-    let symbols = lent + files.iter().map(|f| f.symbols.count()).sum::<usize>();
-    let relocations: usize = files.iter().flat_map(|f| f.tables).map(|t| t.len() / RELA).sum();
-    let versions: usize = files.iter().map(|f| f.symbols.versions.len()).sum();
+/// What a program and its libraries have together.
+#[derive(Default)]
+struct Counts {
+    symbols: usize,
+    relocations: usize,
+    versions: usize,
+}
+
+/// Counts them against the limits of all files together, collecting none of
+/// their names.
+fn counted<'a>(
+    image: &'a [u8],
+    machine: u16,
+    needing: Option<&Library<'_>>,
+    libraries: &[Joined<'_>],
+) -> Result<Counts, Unjoined<'a>> {
+    let refused = |why| Unjoined::Refused(None, why, Vec::new());
+    let mut counts = Counts::default();
+    // A program that only lends: its tables as the file has them.
+    if needing.is_none() {
+        let (symbols, versions) = lending(image, machine).map_err(refused)?;
+        counts.symbols = symbols;
+        counts.versions = versions;
+    }
+    for file in libraries.iter().map(|l| &l.library).chain(needing) {
+        counts.symbols += file.symbols.count();
+        counts.relocations += file.tables.iter().map(|t| t.len() / RELA).sum::<usize>();
+        counts.versions += file.symbols.versions.len();
+    }
     for (count, most, what) in [
-        (symbols, SYMBOLS_TOGETHER, "symbols, with its libraries"),
-        (relocations, RELOCATIONS_TOGETHER, "relocations, with its libraries"),
-        (versions, VERSIONS_TOGETHER, "symbol versions, with its libraries"),
+        (counts.symbols, SYMBOLS_TOGETHER, "symbols, with its libraries"),
+        (counts.relocations, RELOCATIONS_TOGETHER, "relocations, with its libraries"),
+        (counts.versions, VERSIONS_TOGETHER, "symbol versions, with its libraries"),
     ] {
         if count > most {
-            return Err(Refusal::TooMany(what, most));
+            return Err(refused(Refusal::TooMany(what, most)));
         }
     }
-    Ok(())
+    Ok(counts)
 }
+
+/// The bytes of heap that [`wire`] of these takes at the most, when it is run
+/// twice as the shell does: once to see that it can be done and once, its
+/// result kept, for the start. **To be asked for before it is run**: the
+/// shell's heap has no more than its budget pays for, and a program that runs
+/// out of heap ends. From what `tests/memory.rs` measures on the heap the
+/// programs have, which fails if this is too little.
+pub fn room<'a>(
+    image: &'a [u8],
+    machine: u16,
+    needing: Option<&Library<'_>>,
+    libraries: &[Joined<'_>],
+) -> Result<usize, Unjoined<'a>> {
+    let Counts { symbols, relocations, versions } = counted(image, machine, needing, libraries)?;
+    Ok(ROOM_LEAST + symbols * ROOM_SYMBOL + relocations * ROOM_RELOCATION + versions * ROOM_VERSION)
+}
+
+const ROOM_LEAST: usize = 48 << 10;
+const ROOM_SYMBOL: usize = 160;
+const ROOM_RELOCATION: usize = 112;
+const ROOM_VERSION: usize = 256;
 
 /// Joins `libraries` to the program in `image`, which is moved by `slide`,
 /// each at the address `place` gives it for the bytes it needs. `needing` is
@@ -118,13 +163,12 @@ pub fn wire<'a>(
     files.extend(libraries.iter().map(|l| (l.name, l.library.needs())));
     let order = order(&files).map_err(|(n, why)| refused(n.checked_sub(1), why))?;
     // Before anything is collected for them.
-    let each: Vec<&Library<'a>> = libraries.iter().map(|l| &l.library).chain(needing).collect();
-    counted(&each, 0).map_err(|why| refused(None, why))?;
+    counted(image, machine, needing, libraries)
+        .map_err(|why| match why {
+            Unjoined::Refused(_, why, _) => refused(None, why),
+            Unjoined::NoPlace => Unjoined::NoPlace,
+        })?;
     let lent = exports(image, machine, slide).map_err(|why| refused(None, why))?;
-    // A program that needs libraries was counted whole.
-    if needing.is_none() {
-        counted(&each, lent.len()).map_err(|why| refused(None, why))?;
-    }
     let mut bases = Vec::new();
     let mut theirs: Vec<Exports<'a>> = Vec::new();
     for (n, joined) in libraries.iter().enumerate() {

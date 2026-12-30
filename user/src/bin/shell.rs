@@ -240,6 +240,19 @@ struct Start<'a> {
     needing: Option<&'a Library<'a>>,
 }
 
+/// What is said when the shell cannot pay for a start.
+const NO_ROOM: &str = "no room to start it: no memory, thread or domain is free (--mem comes out of the shell's 16 MiB)";
+
+/// Whether the shell can still have `heap` pages for itself beside the `pages`
+/// of a program: both are taken and given back at once.
+fn room_for(heap: usize, pages: usize) -> bool {
+    // And what the heap's objects take beside their pages.
+    let Ok(ours) = user::allocate(heap + heap / 64 + 4) else { return false };
+    let theirs = user::allocate(pages);
+    let _ = user::delete(ours);
+    theirs.is_ok_and(|theirs| user::delete(theirs).is_ok())
+}
+
 /// The libraries the system ships, those that need others first, each with
 /// the SHA-256 of its content where this build was told it
 /// (`scripts/posix-sysroot.py`): their files are on a volume, and what is there
@@ -891,17 +904,11 @@ impl Jobs {
         image: &'a [u8],
         needing: Option<&Library<'a>>,
         program: &str,
+        pages: usize,
     ) -> Result<alloc::vec::Vec<Joined<'a>>, Refusal> {
         let mut joined: alloc::vec::Vec<Joined<'a>> = alloc::vec::Vec::new();
         if read.is_empty() && needing.is_none() {
             return Ok(joined);
-        }
-        if needing.is_none() {
-            let lent = nacre_linker::exports(image, user::spawn::MACHINE, 0)
-                .map_err(|why| self.not_joined(program.as_bytes(), why, program))?;
-            if lent.is_empty() {
-                return Err(self.cannot(format_args!("{program} takes no libraries: it was not linked to lend them its names")));
-            }
         }
         // What the start block holds of their names, and leaves room for.
         let mut listed = 0;
@@ -928,6 +935,23 @@ impl Jobs {
                 return Err(self.cannot(format_args!("two of the libraries have one name")));
             }
             joined.push(Joined { name, library, shipped: ours });
+        }
+        // Before the names are collected: a shell that runs out of heap ends.
+        // With the program's own pages, which are split off before the second
+        // wiring.
+        let need = match nacre_linker::room(image, user::spawn::MACHINE, needing, &joined) {
+            Ok(bytes) => bytes,
+            Err(why) => return Err(self.not_wired(&why, &joined, program)),
+        };
+        if !room_for(need.div_ceil(4096), pages) {
+            return Err(Refusal::Said(NO_ROOM));
+        }
+        if needing.is_none() {
+            let lent = nacre_linker::exports(image, user::spawn::MACHINE, 0)
+                .map_err(|why| self.not_joined(program.as_bytes(), why, program))?;
+            if lent.is_empty() {
+                return Err(self.cannot(format_args!("{program} takes no libraries: it was not linked to lend them its names")));
+            }
         }
         // At no address in particular: what would refuse them at any.
         let mut at = 0;
@@ -1025,7 +1049,7 @@ impl Jobs {
                 }
             }
         }
-        let libraries = self.check_libraries(read, image, needing.as_ref(), name)?;
+        let libraries = self.check_libraries(read, image, needing.as_ref(), name, pages)?;
         // Their pages come out of the program's budget too.
         let theirs: u64 = libraries.iter().map(|l| l.library.pages()).sum();
         if theirs >= pages as u64 {
@@ -1044,7 +1068,7 @@ impl Jobs {
             needing: needing.as_ref(),
         };
         self.take_on(&start).map_err(|error| match error {
-            RunError::NoRoom => Refusal::Said("no room to start it: no memory, thread or domain is free (--mem comes out of the shell's 16 MiB)"),
+            RunError::NoRoom => Refusal::Said(NO_ROOM),
             other => run_said(other),
         })
     }
