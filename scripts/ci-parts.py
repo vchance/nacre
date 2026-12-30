@@ -50,7 +50,7 @@ HOST_MORE = {
 UNSAFE = "-- -A clippy::all -D clippy::undocumented_unsafe_blocks"
 HOST_CRATES = """nacre-core nacre-ring abi loader console fdt font pci iommu nacre-fs nacre-files nacre-virtio
     nacre-igb nacre-blk nacre-nvme nacre-gpt nacre-store nacre-fat nacre-net nacre-usb nacre-xhci
-    nacre-usbstor nacre-usbnic nacre-report nacre-stick nacre-klog nacre-sha256 nacre-start""".split()
+    nacre-usbstor nacre-usbnic nacre-report nacre-stick nacre-klog nacre-sha256 nacre-start nacre-posix""".split()
 KERNEL_X86 = """block ramdisk-test restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp
     net-tcp net-restart-test net-service,igb net-restart-test,igb bench hw-report nvme-report nvme-save usb
     usb-restart-test usb-report usb,usb-write usb-save rt-report usb-write-test usb-report-test full full-crash full-tls-test
@@ -90,6 +90,10 @@ def unsafe():
         runs += [clippy("-p user --bins", f, target) for f in PROGRAMS]
         # What `user` re-exports and the `tls` program is built on, linted on its own (a dependency is not linted by `-p user`).
         runs += [clippy("-p nacre-rt", f, target) for f in ("", "net-crash-test,fixed-layout")]
+    # posix/ is a workspace of its own. Its C is not compiled for this (posix/lua/build.rs).
+    runs += [f"cargo clippy --manifest-path posix/Cargo.toml -p nacre-libc -p nacre-lua --target {target} "
+             "-- -D warnings -D clippy::undocumented_unsafe_blocks"
+             for target in ("aarch64-unknown-none", "x86_64-unknown-none")]
     return runs + [clippy("-p user --bins", f, "x86_64-unknown-none") for f in PROGRAMS_X86]
 
 

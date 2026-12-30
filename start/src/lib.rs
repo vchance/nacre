@@ -40,6 +40,10 @@ pub mod kind {
     pub const CONSOLE: u32 = 1;
     /// The budget that pays for what the program allocates.
     pub const BUDGET: u32 = 2;
+    /// A file handed over to be read: a memory object holding its length, as
+    /// eight little-endian bytes, and then its bytes. The handle's name is
+    /// the path it was handed over under.
+    pub const FILE: u32 = 3;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

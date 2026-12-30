@@ -116,6 +116,7 @@ name = "console"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "nacre-posix",
  "proptest",
 ]
 
@@ -425,6 +426,10 @@ dependencies = [
  "nacre-blk",
  "nacre-sha256",
 ]
+
+[[package]]
+name = "nacre-posix"
+version = "0.1.0"
 
 [[package]]
 name = "nacre-report"

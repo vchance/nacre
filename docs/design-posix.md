@@ -371,7 +371,10 @@ exception, drawn tightly:
 
 **Allowed by the owner on 2026-12-29, for testing:** the laptop's writing build
 starts programs from files, as `full` does everywhere. Report builds have no
-shell.
+shell. **What has run on a PC:** on the owner's laptop, 2026-12-30, the writing
+build of `c79aaf16`: `copy STARTCHK check`, `run /check exit 7`,
+`run /check reach`, `folder`, `rename` and `off` worked, as the owner reports.
+Lua, `run --read` and `startcheck`'s greedy run have not run there.
 
 - **A signed image then starts code that is not signed.** Secure Boot checks the
   image; it checks nothing that `run /path` reads. Whoever can write a file on
@@ -398,7 +401,7 @@ shell.
 | Capability places | 64, one for the budget | Many `mmap`s or threads; files share one session and cost none each |
 | Endpoints, notifications, replies | 1,024 each, whole machine | A greedy program |
 | Memory for `run` | 2 MiB; the shell itself has 16 MiB | Python; loading a large image. Must become an option |
-| Stack | 16 KiB by default | Nearly all C. The layer asks for 256 KiB or more |
+| Stack | 16 KiB by default | Nearly all C. A program from a file is given 512 KiB |
 | File sessions | 8, whole machine; 32 handles each | 32 open files; eight programs with files |
 | File request | 64 KiB; 2 MiB a transaction | Large files need several transactions, so are not atomic |
 | File size | 2^62 bytes | Never |
@@ -667,6 +670,46 @@ loader, and the Linux build of clang was not tried.**
   functions are written here.
 - A program file reaches a test disk by `nacre-fs put`, or by `copy` from a
   stick inside the test.
+
+### Stage 1 as built (2026-12-30)
+
+- `posix/` is a workspace of its own: `libc` (the C boundary, in Rust, the one
+  place with `unsafe`), `lua`, `c/` (our own C: the string and process
+  functions whose files were not taken, `signal`, the link script, picolibc's
+  configuration) and `third_party/` (picolibc 1.8.12 and Lua 5.4.8, only the
+  files a Lua build reads). `posix-logic/` holds what decides and needs no
+  `unsafe`: handed paths and the calendar.
+- `scripts/posix-third-party.py` compares the tree with the two releases, by
+  their SHA-256, and accepts a notice only if it is one of `posix/licences.txt`.
+- The compiler on a runner is Ubuntu 26.04's clang 22.1.2, five packages by
+  SHA-256 (`scripts/posix-toolchain.py`). Elsewhere `NACRE_CLANG` names one.
+- The C's maths must be linked before the standard library, whose
+  `compiler_builtins` has `pow` and `floor` by the same names and another
+  calling convention: the C is one archive of the program's own, and
+  `scripts/posix-float.py` refuses a C object that takes anything from outside
+  but the named integer and pointer functions.
+- `run --read <file>` hands over that file, read-only, 4 times at most and
+  4 MiB together; the program opens it by the path that was typed. Nothing else
+  can be opened, and nothing can be written, removed or renamed.
+- No kernel image may hold a C program: `kernel/build.rs` and the matrix refuse
+  the mark every one carries.
+- A program from a file has a first stack of 512 KiB: Lua's limit on its own
+  recursion through C needs most of it. Lua runs in the default 2 MiB.
+- `os.clock` (C's `clock`) is the time that has passed since the program
+  started, not processor time. There is no time of day: `time` answers
+  `ENOSYS`, `os.time()` and `os.date()` without a time raise an error, and so
+  does the one time -1, which is what `time` answers.
+- `exit` runs what `atexit` was told (32 at most) and flushes. `abort` ends
+  with code 134 at once: a `SIGABRT` handler is not run, nothing is flushed.
+  `raise` runs a handler once and then the default again; the default ends with
+  128 and the signal's number, without flushing. Nothing outside the program
+  can signal it.
+- Not there: a clock of the day, threads, processes, sockets,
+  an environment, Lua's C modules.
+- No `arm-posix-lua`: the shell on AArch64 has no disk, so there is nowhere to
+  read a program or a script from. It needs a disk driver and the file service
+  there. Putting Lua into the image instead is what no C in a kernel image
+  forbids. Lua is built for AArch64 (CI) and never run.
 
 **Not verified:**
 
