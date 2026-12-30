@@ -1411,6 +1411,10 @@ impl System for Jobs {
             }
             Err(_) => writeln!(self, "console: no counters")?,
         }
+        // How the text of this and every program arrived.
+        if let Ok([messages, bytes, wakes]) = self.console.text() {
+            writeln!(self, "console: {bytes} bytes of text in {messages} messages, {wakes} wake-ups")?;
+        }
         // Only where there is a screen and it has been drawn on.
         if let Ok([last, longest, count]) = self.console.pictures()
             && count != 0

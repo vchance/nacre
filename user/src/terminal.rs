@@ -22,6 +22,10 @@ pub const INTERRUPTS: u64 = 1;
 /// the last picture of half the screen's lines or more took to draw and the
 /// longest of them, in microseconds, and how many there have been.
 pub const PICTURES: u64 = 2;
+/// In the first word of that request: the answer's words are instead how many
+/// writes came as messages, the bytes they gave, and how many times the
+/// console has woken for a message or a time of its own.
+pub const TEXT: u64 = 3;
 
 /// A protocol message as a message to send, carrying the capability in `cap`.
 pub fn to_message(m: &protocol::Message, cap: Option<u64>) -> Message {
@@ -149,6 +153,13 @@ impl Client {
     pub fn pictures(&self) -> Result<[u64; 3], Failed> {
         let [last, longest, count, _] = self.counters(PICTURES)?;
         Ok([last, longest, count])
+    }
+
+    /// Writes that came as messages, their bytes, and the console's
+    /// wake-ups; for the lender.
+    pub fn text(&self) -> Result<[u64; 3], Failed> {
+        let [messages, bytes, wakes, _] = self.counters(TEXT)?;
+        Ok([messages, bytes, wakes])
     }
 
     fn counters(&self, which: u64) -> Result<[u64; 4], Failed> {

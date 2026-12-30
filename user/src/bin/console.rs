@@ -29,10 +29,10 @@ use console::uart::{Cause, Uart};
 use console::{Console, Gate, Handled, Ring, Sent, Signal, Transmit, gate};
 use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
 use user::rights::SIGNAL;
-use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 
 use user::sync::Mutex;
-use user::terminal::{INTERRUPTS, PICTURES, STATS, from_message, to_message};
+use user::terminal::{INTERRUPTS, PICTURES, STATS, TEXT, from_message, to_message};
 use user::{
     BUDGET, Error, Message, NEVER, allocate, clock, console_write, create_notification, create_reply, delete,
     derive, interrupt_ack, interrupt_bind, map, println, receive, reply, signal, thread_create,
@@ -331,9 +331,14 @@ struct State {
     /// A key was typed or the view moved: the screen is drawn at once.
     urgent: bool,
     took: Took,
+    /// Writes that came as messages, and the bytes taken of them.
+    messages: u64,
+    message_bytes: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// How many times the thread that serves has woken.
+static WAKES: AtomicU64 = AtomicU64::new(0);
 /// Set while the interrupt thread wants `STATE`. The lock is not fair: a
 /// thread that lets go and takes it again at once would get it before one
 /// that waits has woken.
@@ -537,6 +542,7 @@ impl State {
             let words = match message.words[0] {
                 INTERRUPTS => [c.interrupts_read, c.interrupts_watch, c.interrupts_kept, 0],
                 PICTURES => [self.took.last / 1000, self.took.longest / 1000, self.took.count, 0],
+                TEXT => [self.messages, self.message_bytes, WAKES.load(Relaxed), 0],
                 _ => [c.bytes_in, c.bytes_out, c.dropped, c.resets],
             };
             let _ = reply(from, &Message::new(STATS, words));
@@ -565,6 +571,10 @@ impl State {
         } = TERMINAL.with(self.lock, |t| {
             console.handle(message, cap, &mut |b| put(output, serial, t, b))
         });
+        if let Some(Reply::Written(taken)) = now {
+            self.messages += 1;
+            self.message_bytes += u64::from(taken);
+        }
         // The read that was waiting before this message.
         self.answer(reader);
         let waits = now.is_none();
@@ -680,6 +690,8 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             // The first interrupt, signalled below, draws the screen.
             urgent: true,
             took: Took::default(),
+            messages: 0,
+            message_bytes: 0,
         });
     });
     if serial {
@@ -719,7 +731,9 @@ fn main(argument: usize) {
             pace.drawn(clock());
             continue;
         }
-        let got = match receive(SERVICE, current, 1, due) {
+        let received = receive(SERVICE, current, 1, due);
+        WAKES.fetch_add(1, Relaxed);
+        let got = match received {
             Ok(got) => got,
             Err(Error::TimedOut) => continue,
             Err(error) => {

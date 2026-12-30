@@ -6915,7 +6915,62 @@ def posix_lua_case(elf):
         # An argument is text and grants nothing: not handed, the script is not there.
         (["cannot open /hello.lua", posix_said(2, "lua", 1), "> "], None),
     ]
-    return {"bin/lua": elf, "hello.lua": LUA_SCRIPT, "words": b"alpha\nbeta\n", "secret": b"no\n"}, script
+    return {"bin/lua": elf, "hello.lua": LUA_SCRIPT, "words": b"alpha\nbeta\n", "secret": b"no\n",
+            "bench.lua": BENCH_SCRIPT, **{f"many/a-file-with-a-name-of-some-length-{n:03}": b"" for n in range(BENCH_FILES)}}, script
+
+
+# The long output by which the console's two ways of taking text are compared
+# (docs/design-console-stream.md): short prints from Lua, and a list of the
+# shell's own.
+BENCH_LINES = 3000
+BENCH_FILES = 300
+BENCH_SCRIPT = b"for i = 1, %d do print(\"line \" .. i) end\nprint(\"bench done\")\n" % BENCH_LINES
+
+
+def console_bench(process, log, timeout):
+    """Times the long outputs and takes the console's counts before and after
+    each; returns (the lines to report, the problem or None)."""
+    def text():
+        with open(log, "rb") as f:
+            return f.read().decode("utf-8", "replace").replace("\r", "")
+
+    def run(typed, end):
+        """Types `typed` and waits for `end` and a prompt; the seconds it took
+        and what was said."""
+        mark, start = len(text()), time.monotonic()
+        process.stdin.write(typed.encode())
+        process.stdin.flush()
+        while True:
+            said = text()[mark:]
+            at = said.find(end)
+            if at >= 0 and "> " in said[at:]:
+                return time.monotonic() - start, said
+            if process.poll() is not None or time.monotonic() - start > timeout:
+                raise OSError(f"no '{end}' after {typed!r}")
+            time.sleep(0.01)
+
+    def counts():
+        _, said = run("stats\r", "console: interrupts:")
+        found = re.findall(r"console: (.*(?:messages|batches).*)", said)
+        return [int(n) for line in found for n in re.findall(r"\d+", line)]
+
+    report = []
+    try:
+        for name, typed, end, last in [
+            ("lua", "run --read /bench.lua /bin/lua /bench.lua\r", "exited with code 0", f"line {BENCH_LINES}\n"),
+            ("list", "files /many\r", f"length-{BENCH_FILES - 1:03}", f"length-{BENCH_FILES - 1:03}"),
+        ]:
+            before = counts()
+            seconds, said = run(typed, end)
+            after = counts()
+            if last not in said:
+                return report, f"the {name} run lost output"
+            if name == "lua" and [f"line {n}\n" in said for n in range(1, BENCH_LINES + 1)].count(False):
+                return report, "lines of the lua run are missing"
+            report.append(f"bench: {name}: {seconds:.2f} s, counts {[b - a for a, b in zip(before, after)]}")
+    except OSError as error:
+        return report, str(error)
+    return report, None
 
 
 # The `lib` lines (docs/design-shared-libraries.md, stage 1): Lua and a module in C, a shared library that
@@ -7034,14 +7089,18 @@ def run_posix(machine, name, log, timeout):
         (first, typed), rest = script[0], script[1:]
         script = [(first, ("the stick is served", served)), ([], typed)] + rest
     posix_pool(disk, files)
+    measured = []
     with open(log, "wb") as out:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
             problem = type_script(process, log, timeout, script=script)
+            if what == "lua" and not problem:
+                measured, problem = console_bench(process, log, timeout)
+                print("\n".join(measured), flush=True)
         finally:
             process.kill()
             process.wait()
-    text = log_text(log)
+    text = log_text(log) + "".join(f"{line}\n" for line in measured)
     problems = [problem] if problem else []
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
