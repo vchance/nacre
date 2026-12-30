@@ -1597,6 +1597,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
         sleep_until(clock() + 1_000_000);
     }
     destroy(greedy_budget).map_err(|_| "could not destroy the capped client's budget")?;
+    flooded(boot, grants)?;
     // Had the service stopped by itself it would have said so, and the
     // matrix looks for that line.
     destroy(service_budget).map_err(|_| "could not destroy the file service's budget")?;
@@ -1604,6 +1605,54 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
         delete(slot).map_err(|_| "could not delete")?;
     }
     println!("root: the file service ran its test and went with its budget");
+    Ok(())
+}
+
+/// A program with a budget floods the file service while another with a
+/// budget on the same core keeps its own (`user::fileflood`).
+fn flooded(boot: &Boot, grants: u64) -> Result<(), &'static str> {
+    use user::files::wiring;
+    // (role, budget, period)
+    let programs = [(wiring::ROLE_TICK, 2_000_000, 10_000_000), (wiring::ROLE_FLOOD, 5_000_000, 20_000_000)];
+    let mut running = [None; 2];
+    for (n, (role, budget, period)) in programs.into_iter().enumerate() {
+        let pages = split(BUDGET, FILES_PAGES).map_err(|_| "no budget")?;
+        let context = create_context(pages).map_err(|_| "no context")?;
+        context_set_reservation(context, 0, budget, period).map_err(|_| "a program that floods was not admitted")?;
+        let capabilities = [
+            give(pages, abi::BUDGET_SLOT as u64, SPEND, 0),
+            give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT),
+        ];
+        let program = Program {
+            name: "fileflood",
+            image: boot.image("files"),
+            argument: role as u64,
+            capabilities: &capabilities[..if role == wiring::ROLE_FLOOD { 2 } else { 1 }],
+            starts_programs: false,
+        };
+        let spawned = spawn_bound(&program, pages, DEEP_STACK_PAGES, context, &mut |child| {
+            if domain_give(child, context, wiring::HOME, READ, 0).is_err() {
+                println!("root: WRONG, could not give fileflood its context");
+            }
+        })
+        .map_err(|_| "a program that floods did not start")?;
+        let _ = delete(context);
+        let _ = delete(spawned.thread);
+        running[n] = Some((spawned.child, pages));
+    }
+    let give_up = clock() + FILES_PATIENCE;
+    for (child, pages) in running.into_iter().flatten() {
+        while domain_info(child).map_err(|_| "no information")?.state != abi::domain::state::ENDED {
+            if clock() > give_up {
+                return Err("a program that floods did not end");
+            }
+            sleep_until(clock() + 1_000_000);
+        }
+        destroy(pages).map_err(|_| "could not destroy a budget")?;
+        for slot in [child, pages] {
+            delete(slot).map_err(|_| "could not delete")?;
+        }
+    }
     Ok(())
 }
 

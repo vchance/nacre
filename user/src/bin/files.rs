@@ -102,6 +102,15 @@ fn main(argument: usize) {
             Ok(()) => println!("filetest: done"),
             Err(error) => println!("filetest: WRONG, a request failed: {error:?}"),
         },
+        wiring::ROLE_FLOOD => match user::fileflood::flood() {
+            Ok(()) => println!("fileflood: done"),
+            Err(error) => println!("fileflood: WRONG, {error:?}"),
+        },
+        wiring::ROLE_TICK => {
+            if let Err(error) = user::fileflood::tick() {
+                println!("fileflood: WRONG, the other program: {error:?}");
+            }
+        }
         wiring::ROLE_GREEDY => match greedy() {
             Ok(()) => {}
             Err(error) => println!("filegreedy: WRONG, {error:?}"),
@@ -2463,6 +2472,7 @@ fn bench() -> Result<(), &'static str> {
         session.commit(txn, true).map_err(|_| "could not commit")?;
         *time = clock().saturating_sub(began);
     }
+    bench_many(&mut session, &mut data)?;
     session.create(proto::ROOT_HANDLE, 0, BENCH_MARKER, kind::FILE, 0, true).map_err(|_| "could not leave the marker")?;
     session.close().map_err(|_| "could not close the session")?;
     let lone = spread(&mut lone).ok_or("no lone commits")?;
@@ -2475,6 +2485,72 @@ fn bench() -> Result<(), &'static str> {
         "bench: lone durable commit after idle over {} commits: median {} us, p90 {} us, max {} us",
         lone.count, lone.median / 1000, lone.p90 / 1000, lone.max / 1000
     );
+    Ok(())
+}
+
+/// Many small files, each committed durably as it is made; the folder of them
+/// listed; a large file written and removed; the small ones removed.
+fn bench_many(session: &mut Session, data: &mut [u8]) -> Result<(), &'static str> {
+    const NAMES: u64 = 300;
+    const LISTINGS: u64 = 20;
+    const LARGE: u64 = 8 << 20;
+    let root = proto::ROOT_HANDLE;
+    let folder = session.create(root, 0, "bench-many", kind::DIR, 0, false).map_err(|_| "could not make a folder")?;
+    let began = clock();
+    for n in 0..NAMES {
+        let txn = session.begin().map_err(|_| "could not begin")?;
+        let file = session.create(folder, txn, &format!("small-{n:03}"), kind::FILE, 0, false).map_err(|_| "could not create")?;
+        session.write(file, txn, 0, &data[..100], false).map_err(|_| "could not write")?;
+        session.commit(txn, true).map_err(|_| "could not commit")?;
+        session.release(file).map_err(|_| "could not release")?;
+    }
+    let made = clock().saturating_sub(began);
+    let began = clock();
+    for _ in 0..LISTINGS {
+        let mut after = alloc::vec::Vec::new();
+        let mut seen = 0;
+        loop {
+            let (bytes, more) = session.list_stat(folder, 0, &after, data).map_err(|_| "could not list")?;
+            let mut rest = &data[..bytes];
+            while let Some((entry, next)) = proto::listed(rest) {
+                seen += 1;
+                after.clear();
+                after.extend_from_slice(entry.name);
+                rest = next;
+            }
+            if !more {
+                break;
+            }
+        }
+        if seen != NAMES {
+            return Err("the folder does not hold its names");
+        }
+    }
+    let listed = clock().saturating_sub(began);
+    let large = session.create(root, 0, "bench-large", kind::FILE, 0, false).map_err(|_| "could not create")?;
+    let began = clock();
+    let mut offset = 0;
+    while offset < LARGE {
+        session.write(large, 0, offset, data, false).map_err(|_| "could not write")?;
+        offset += data.len() as u64;
+    }
+    let written = clock().saturating_sub(began);
+    session.release(large).map_err(|_| "could not release")?;
+    let began = clock();
+    session.remove(root, 0, "bench-large", true).map_err(|_| "could not remove")?;
+    let removed_large = clock().saturating_sub(began);
+    let began = clock();
+    for n in 0..NAMES {
+        session.remove(folder, 0, &format!("small-{n:03}"), n + 1 == NAMES).map_err(|_| "could not remove")?;
+    }
+    let removed = clock().saturating_sub(began);
+    session.release(folder).map_err(|_| "could not release")?;
+    session.remove(root, 0, "bench-many", true).map_err(|_| "could not remove")?;
+    println!(
+        "bench: {NAMES} small files, each committed: {} us; listed {LISTINGS} times: {} us; removed: {} us",
+        made / 1000, listed / 1000, removed / 1000
+    );
+    println!("bench: a file of {} MiB written: {} us; removed: {} us", LARGE >> 20, written / 1000, removed_large / 1000);
     Ok(())
 }
 

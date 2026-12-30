@@ -15,6 +15,7 @@ pub mod boot;
 #[cfg(feature = "net-crash-test")]
 pub mod crashtest;
 pub mod deadline;
+pub mod fileflood;
 pub mod files;
 pub mod latency;
 pub mod link;

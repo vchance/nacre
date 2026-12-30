@@ -77,6 +77,11 @@ pub mod wiring {
     /// Stores all it may through a grant with a cap of `GREEDY_MIB`, and looks
     /// from another client's side what that did.
     pub const ROLE_GREEDY: usize = 13;
+    /// A client with a budget that floods the service (`user::fileflood`), and
+    /// the program whose budget must hold meanwhile. Each has its context in
+    /// [`HOME`].
+    pub const ROLE_FLOOD: usize = 14;
+    pub const ROLE_TICK: usize = 15;
     /// In that program: a grant without a cap.
     pub const OTHER: u64 = 2;
     /// Its cap.
