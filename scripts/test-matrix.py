@@ -4,6 +4,9 @@
 Usage: scripts/test-matrix.py [--repeat N] [--jobs N] [--only SUBSTRING] [--no-build]
        [--kills N] [--service-kills N] [--seed N]
 
+`--only =NAME` is the one machine of that whole name, where others' names
+contain it.
+
 x86 boots the way a PC boots a USB stick: UEFI firmware, a USB controller, and
 a GPT disk image whose EFI system partition holds EFI/BOOT/BOOTX64.EFI. Logs go
 to target/matrix/<name>.log. Machines marked "not yet supported" are run to see
@@ -11863,12 +11866,13 @@ def build_usbfat():
                     "--features", "usb-write", "--target-dir", USBFAT_TARGET], cwd=ROOT, check=True)
 
 
-def usb_volume(files, dirty=False, leave=None, serial=0):
+def usb_volume(files, dirty=False, leave=None, serial=0, label=None):
     """A FAT32 volume of one sector to a cluster holding `files` in its root
     (`name`: bytes, or a dict for a directory of files). `leave`: how many
     clusters are free, the rest taken by FILL.BIN. `serial`: the volume's
     serial number. A base of over 8 characters gets long-name entries, as
-    does a name given with its short one: (long, the 11 bytes)."""
+    does a name given with its short one: (long, the 11 bytes). `label`: the
+    volume's label, at most 11 bytes, in the root and the boot sector."""
     reserved = 32
     fat_sectors = -(-(USB_CLUSTERS + 2) * 4 // SECTOR)
     sectors = reserved + 2 * fat_sectors + USB_CLUSTERS
@@ -11910,6 +11914,8 @@ def usb_volume(files, dirty=False, leave=None, serial=0):
 
     def directory(here, parent, held, clusters=1):
         out = b"" if here == 2 else entry(".", 0x10, here, 0) + entry("..", 0x10, 0 if parent == 2 else parent, 0)
+        if here == 2 and label is not None:
+            out = struct.pack("<11sB20x", label.ljust(11), 0x08)
         for name, content in held.items():
             if isinstance(content, dict):
                 # Contiguous clusters: the entries, long names' among them,
@@ -14093,9 +14099,12 @@ def main():
         m["gating"] = not (args.ci and (m["cores"] > host_cores() or m["ram"] >= 6144))
     # A name that is gone must not pass as "0 of 0". The number of cores does
     # not count here: CI's jobs split one filter by it.
-    if args.only and not any(args.only in m["name"] for m in everything):
+    def asked(name):
+        return name == args.only[1:] if args.only.startswith("=") else args.only in name
+
+    if args.only and not any(asked(m["name"]) for m in everything):
         sys.exit(f"test-matrix: no machine's name contains {args.only!r}")
-    chosen = [m for m in everything if (not args.only or args.only in m["name"])
+    chosen = [m for m in everything if (not args.only or asked(m["name"]))
               and m["cores"] >= args.min_cores
               and (args.max_cores is None or m["cores"] <= args.max_cores)]
     if args.shard:
