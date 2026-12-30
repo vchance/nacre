@@ -58,6 +58,10 @@ pub struct Account {
     slept: bool,
     /// Its thread is set aside until `deadline`.
     throttled: bool,
+    /// A reservation, scheduled by its deadline: a thread that comes back
+    /// from waiting is subject to the wake rule (`arrive`). Else a band
+    /// context, on a fixed grid.
+    by_deadline: bool,
     totals: Totals,
 }
 
@@ -72,6 +76,7 @@ impl Account {
         blocked: true,
         slept: true,
         throttled: false,
+        by_deadline: false,
         totals: Totals {
             overruns: 0,
             misses: 0,
@@ -150,6 +155,7 @@ impl Account {
         if budget == 0 {
             self.roll(now);
             *self = Account {
+                by_deadline: self.by_deadline,
                 blocked: self.blocked,
                 totals: self.totals,
                 ..Account::NONE
@@ -218,11 +224,70 @@ impl Account {
         self.owed = self.owed.saturating_add(ns - paid);
     }
 
+    /// Says which kind of context this is: a reservation or a band context.
+    pub fn schedule_by_deadline(&mut self, by_deadline: bool) {
+        self.by_deadline = by_deadline;
+    }
+
+    /// Whether a period that begins at `now` must replace this one: what is
+    /// left of it is more than the rate allows before its end.
+    fn beyond_rate(&self, now: u64) -> bool {
+        u128::from(self.left) * u128::from(self.period)
+            > u128::from(self.deadline.saturating_sub(now)) * u128::from(self.budget)
+    }
+
+    /// Starts a period at `now` with a full budget, if what is left of this
+    /// one is more than a reservation's rate allows (`docs/realtime.md` 8):
+    /// for one that a call moves or gives new numbers. True if it did. What
+    /// is left is more than nothing only if nothing is owed.
+    pub fn restart_if_beyond_rate(&mut self, now: u64) -> bool {
+        self.roll(now);
+        if !self.by_deadline || self.budget == 0 || !self.beyond_rate(now) {
+            return false;
+        }
+        if let Some((budget, period)) = self.next.take() {
+            self.budget = budget;
+            self.period = period;
+        }
+        self.left = self.budget;
+        self.deadline = now.saturating_add(self.period);
+        self.slept = self.blocked;
+        self.totals.periods += 1;
+        true
+    }
+
+    /// Its thread, which was waiting, wants the CPU at `now`: the wake rule of
+    /// the constant bandwidth server. A reservation that would have more left
+    /// than its rate allows by its deadline starts a new period; one whose
+    /// deadline has passed is due a period from now with what that leaves it
+    /// (less than Q only if it is still paying); else it goes on as it was.
+    fn arrive(&mut self, now: u64) {
+        let passed = now >= self.deadline;
+        self.blocked = false;
+        // `slept` stays for the periods that ended while it waited.
+        self.roll_waited(now);
+        if !self.restart_if_beyond_rate(now) && passed {
+            self.deadline = now.saturating_add(self.period);
+            self.slept = false;
+        }
+    }
+
+    /// `roll` for a thread that was waiting all along until `now`.
+    fn roll_waited(&mut self, now: u64) {
+        let blocked = core::mem::replace(&mut self.blocked, true);
+        self.roll(now);
+        self.blocked = blocked;
+    }
+
     /// Its thread ran for the `ns` that ended at `now`. Answers when its
     /// thread must next be looked at if it runs on from `now`: `event`.
     pub fn charge(&mut self, now: u64, ns: u64) -> u64 {
         if self.budget == 0 {
             return NEVER;
+        }
+        // Handed a core without being queued: it is woken here.
+        if self.by_deadline && self.blocked && ns == 0 {
+            self.arrive(now);
         }
         self.totals.used += ns;
         if now >= self.deadline {
@@ -301,7 +366,11 @@ impl Account {
 
     /// Its thread wants the CPU again.
     pub fn wake(&mut self, now: u64) {
-        self.roll(now);
-        self.blocked = false;
+        if self.by_deadline && self.blocked && self.budget != 0 {
+            self.arrive(now);
+        } else {
+            self.roll(now);
+            self.blocked = false;
+        }
     }
 }

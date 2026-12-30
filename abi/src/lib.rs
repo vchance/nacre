@@ -317,19 +317,23 @@ pub mod call {
     /// thread, the call does not return: the caller ends with it, after the rest
     /// is gone.
     pub const DESTROY: u64 = 35;
-    /// (context, priority, core, budget, period): the priority,
-    /// `1..=super::sched::LEVELS`, and the core of the scheduling context in
-    /// the slot (`docs/realtime.md`); `super::NONE` as the core is the
-    /// caller's. Since 3.4 the fourth and fifth words are its CPU budget and
-    /// its period in nanoseconds: its thread runs for at most the budget in
-    /// each period and then waits for the next. Both 0: no budget. A thread
-    /// bound to it takes priority and core at once, and a new budget or
-    /// period at the context's next period (what is left of this one is cut
-    /// to the new budget). Needs `rights::CONTROL`. `NOT_PERMITTED` for a
-    /// priority above the ceiling of the caller's domain, or of the bound
-    /// thread's; `INVALID` for a priority out of range, a core the kernel
-    /// does not run, a period outside `super::sched::PERIOD_MIN_NS` to
-    /// `PERIOD_MAX_NS`, or a budget below `BUDGET_MIN_NS` or above the period.
+    /// (context, level, core, budget, period): what the scheduling context in
+    /// the slot is (`docs/realtime.md` 7c), and its core; `super::NONE` as
+    /// the core is the caller's. The fourth and fifth words are its CPU
+    /// budget and its period in nanoseconds: its thread runs for at most the
+    /// budget in each period and then waits for the next. Since 5.0 both are
+    /// required. A level of `1..=super::sched::LEVELS` is a place in the
+    /// driver band, above every reservation; `super::sched::RESERVATION` (0)
+    /// is a reservation, scheduled earliest deadline first. A thread bound to
+    /// it takes level and core at once, and a new budget or period at the
+    /// context's next period (what is left of this one is cut to the new
+    /// budget). Needs `rights::CONTROL`. `NOT_PERMITTED` for a level above
+    /// the ceiling of the caller's domain, or of the bound thread's;
+    /// `NOT_ADMITTED` for a reservation that the CPU share the caller's
+    /// domain holds does not cover; `INVALID` for a level out of range, a
+    /// core the kernel does not run, a period outside
+    /// `super::sched::PERIOD_MIN_NS` to `PERIOD_MAX_NS`, or a budget below
+    /// `BUDGET_MIN_NS` or above the period.
     ///
     /// Version 3.5: a context with a budget is admitted to its core
     /// (`docs/realtime.md` 7b) from this call until the budget is taken
@@ -925,13 +929,16 @@ pub const fn destination_word(number: u64) -> Option<usize> {
     }
 }
 
-/// Priorities (`docs/realtime.md`): a higher number runs first.
+/// Scheduling (`docs/realtime.md` 7c): the driver band, a higher level
+/// first; then reservations, the earliest deadline first; then threads with no
+/// scheduling context.
 pub mod sched {
-    /// The band below every real-time priority, which a thread with no
-    /// scheduling context runs in.
+    /// No level: the ceiling of a domain that may use none of the band.
     pub const BEST_EFFORT: u64 = 0;
-    /// The real-time priorities are 1 to this.
-    pub const LEVELS: u64 = 256;
+    /// The level of a context that is a reservation (`call::CONTEXT_SET`).
+    pub const RESERVATION: u64 = 0;
+    /// The band's levels are 1 to this.
+    pub const LEVELS: u64 = 16;
     /// The shortest and the longest period a context may have, in
     /// nanoseconds: 1 ms and 1 s.
     pub const PERIOD_MIN_NS: u64 = 1_000_000;
@@ -948,8 +955,8 @@ pub mod sched {
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
-pub const VERSION_MAJOR: u64 = 4;
-pub const VERSION_MINOR: u64 = 5;
+pub const VERSION_MAJOR: u64 = 5;
+pub const VERSION_MINOR: u64 = 0;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -1024,6 +1031,9 @@ pub mod feature {
     pub const MESSAGE: u64 = 16384;
     /// Demand-paged regions (M1), including fault causes on recovery.
     pub const REGIONS: u64 = 32768;
+    /// Reservations by deadline and a driver band of 16 levels
+    /// (`CONTEXT_SET`, `docs/realtime.md` 7c).
+    pub const DEADLINE: u64 = 65536;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -1040,7 +1050,8 @@ pub mod feature {
         | VIRTIO
         | RANGE
         | MESSAGE
-        | REGIONS;
+        | REGIONS
+        | DEADLINE;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by

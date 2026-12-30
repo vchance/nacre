@@ -20,7 +20,7 @@ const LIMITS: Limits = Limits {
 const OK: Outcome = Outcome::Reply([status::OK, 0, 0]);
 
 /// A machine of two cores and a domain with one thread, `p`, which the
-/// kernel started: any priority, and two cores' worth of share.
+/// kernel started: any level, and two cores' worth of share.
 fn one() -> (Rig, usize, ObjectId) {
     let mut rig = Rig::new(4096);
     rig.scheduler.set_cores(2);
@@ -41,14 +41,18 @@ fn thread(rig: &mut Rig, p: usize, domain: u64) -> (u64, usize) {
     (slot, t)
 }
 
+/// `CONTEXT_SET` of a band context, level 1.
 pub(super) fn set(rig: &mut Rig, p: usize, sc: u64, core: u64, budget: u64, period: u64) -> Outcome {
-    rig.call8(p, call::CONTEXT_SET, [sc, 1, core, budget, period, 0, 0, 0])
+    set_at(rig, p, sc, 1, core, budget, period)
 }
 
+fn set_at(rig: &mut Rig, p: usize, sc: u64, level: u64, core: u64, budget: u64, period: u64) -> Outcome {
+    rig.call8(p, call::CONTEXT_SET, [sc, level, core, budget, period, 0, 0, 0])
+}
+
+/// A context not yet set.
 pub(super) fn context(rig: &mut Rig, p: usize) -> u64 {
-    let slot = rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1];
-    assert_eq!(set(rig, p, slot, 0, 0, 0), OK);
-    slot
+    rig.ok(p, call::CREATE, [B, kind::CONTEXT, 0, 0])[1]
 }
 
 /// What a core holding `contexts` (budget, period) has admitted.
@@ -100,8 +104,10 @@ fn a_core_admits_what_it_can_promise_and_refuses_the_rest() {
     // 31 ms as 16, in which 26.3 ms do not fit.
     assert_eq!(set(&mut rig, p, a, 0, 12 * MS, 31 * MS), failed(status::NOT_ADMITTED));
     assert_eq!(rig.scheduler.load_of(0), load(&[first, (MS, 32 * MS)]));
-    // A budget taken away, and a context deleted, give back what they had.
-    assert_eq!(set(&mut rig, p, b, 0, 0, 0), OK);
+    // A budget cannot be taken away; a context deleted gives back what it had.
+    assert_eq!(set(&mut rig, p, b, 0, 0, 0), failed(status::INVALID));
+    assert_eq!(rig.scheduler.load_of(0), load(&[first, (MS, 32 * MS)]));
+    rig.ok(p, call::DELETE, [b, 0, 0, 0]);
     assert_eq!(rig.scheduler.load_of(0), load(&[first]));
     rig.ok(p, call::DELETE, [a, 0, 0, 0]);
     assert_eq!(rig.scheduler.load_of(0), CoreLoad::EMPTY);
@@ -148,9 +154,9 @@ fn a_share_is_split_off_the_giver_spent_at_bind_and_returned() {
     // A level and no share: no context with a budget.
     rig.ok(p, call::DOMAIN_CEILING, [child, 5, 0, 0]);
     assert_eq!(rig.call(p, call::CONTEXT_BIND, [sc, cap, 0, 0]), failed(status::NOT_ADMITTED));
+    // Nor one never set.
     let plain = context(&mut rig, p);
-    rig.ok(p, call::CONTEXT_BIND, [plain, cap, 0, 0]);
-    rig.ok(p, call::CONTEXT_BIND, [plain, NONE, 0, 0]);
+    assert_eq!(rig.call(p, call::CONTEXT_BIND, [plain, cap, 0, 0]), failed(status::INVALID));
     // More than the giver has is refused; what is given, the giver has not.
     assert_eq!(rig.call(p, call::DOMAIN_CEILING, [child, 5, 2 * WHOLE + 1, 0]), failed(status::NOT_ADMITTED));
     assert_eq!(rig.call(p, call::DOMAIN_CEILING, [child, 5, 1 << 40, 0]), failed(status::INVALID));
@@ -179,11 +185,7 @@ fn a_share_is_split_off_the_giver_spent_at_bind_and_returned() {
     rig.ok(p, call::CONTEXT_BIND, [sc, NONE, 0, 0]);
     assert_eq!(share(&rig, e), (100_000, 0, 0));
     assert_eq!(rig.scheduler.load_of(0), load(&[(MS, 10 * MS)]));
-    // Taking the budget away while bound gives the share back too.
     rig.ok(p, call::CONTEXT_BIND, [sc, cap, 0, 0]);
-    assert_eq!(set(&mut rig, p, sc, 0, 0, 0), OK);
-    assert_eq!(share(&rig, e), (100_000, 0, 0));
-    assert_eq!(set(&mut rig, p, sc, 0, MS, 10 * MS), OK);
     assert_eq!(share(&rig, e), (100_000, 100_000, 0));
     // The child ends: all of its share is the giver's again.
     rig.ok(p, call::DOMAIN_END, [child, 0, 0, 0]);
@@ -266,7 +268,8 @@ const PERIODS: [u64; 4] = [3 * MS, 10 * MS, 40 * MS, 100 * MS];
 
 #[derive(Clone, Debug)]
 enum Op {
-    Set(usize, usize, usize, usize),
+    /// The last: a reservation, else a band context.
+    Set(usize, usize, usize, usize, bool),
     Bind(usize, usize),
     Unbind(usize),
     Give(u64),
@@ -274,8 +277,8 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0..CONTEXTS, 0..2usize, 0..BUDGETS.len(), 0..PERIODS.len())
-            .prop_map(|(k, core, b, t)| Op::Set(k, core, b, t)),
+        4 => (0..CONTEXTS, 0..2usize, 0..BUDGETS.len(), 0..PERIODS.len(), any::<bool>())
+            .prop_map(|(k, core, b, t, r)| Op::Set(k, core, b, t, r)),
         3 => (0..CONTEXTS, 0..3usize).prop_map(|(k, t)| Op::Bind(k, t)),
         1 => (0..CONTEXTS).prop_map(Op::Unbind),
         1 => (0..8u64).prop_map(|n| Op::Give(n * 100_000)),
@@ -290,6 +293,13 @@ struct Known {
     budget: u64,
     period: u64,
     thread: Option<usize>,
+    reserved: bool,
+}
+
+impl Known {
+    fn class(&self) -> Class {
+        if self.reserved { Class::Reservation } else { Class::Band }
+    }
 }
 
 proptest! {
@@ -324,23 +334,26 @@ proptest! {
                 if child { given - bound(known, true, but) } else { whole - given - bound(known, false, but) }
             };
             match op {
-                Op::Set(k, core, b, t) => {
+                Op::Set(k, core, b, t, reserved) => {
                     let (budget, period) = (BUDGETS[b], if BUDGETS[b] == 0 { 0 } else { PERIODS[t] });
-                    let wanted = Known { core, budget, period, thread: known[k].thread };
+                    let wanted = Known { core, budget, period, thread: known[k].thread, reserved };
+                    let level = u64::from(!reserved);
                     // The core, without this context as it was.
                     let mut others = CoreLoad::EMPTY;
                     for (j, c) in known.iter().enumerate() {
                         if j != k && c.core == core && c.budget != 0 {
-                            prop_assert!(others.admit(Class::Band, c.budget, c.period, LIMITS));
+                            prop_assert!(others.admit(c.class(), c.budget, c.period, LIMITS));
                         }
                     }
-                    if budget > period {
-                        prop_assert_eq!(set(&mut rig, p, slots[k], core as u64, budget, period), failed(status::INVALID));
+                    if budget == 0 || budget > period {
+                        prop_assert_eq!(set_at(&mut rig, p, slots[k], level, core as u64, budget, period), failed(status::INVALID));
                         continue;
                     }
-                    let fits = budget == 0 || others.admit(Class::Band, budget, period, LIMITS);
+                    // A reservation needs a share of the caller's that covers it.
+                    let granted = !reserved || rate(&wanted) <= whole - given;
+                    let fits = granted && others.admit(wanted.class(), budget, period, LIMITS);
                     let shared = wanted.thread.is_none_or(|t| rate(&wanted) <= room(&known, t == 2, k, given));
-                    let answer = set(&mut rig, p, slots[k], core as u64, budget, period);
+                    let answer = set_at(&mut rig, p, slots[k], level, core as u64, budget, period);
                     if fits && shared {
                         prop_assert_eq!(answer, OK);
                         known[k] = wanted;
@@ -351,7 +364,9 @@ proptest! {
                 Op::Bind(k, t) => {
                     let answer = rig.call(p, call::CONTEXT_BIND, [slots[k], threads[t].0, 0, 0]);
                     let taken = known.iter().enumerate().any(|(j, c)| j != k && c.thread == Some(t));
-                    if known[k].thread.is_some_and(|bound| bound != t) || taken {
+                    if known[k].budget == 0 {
+                        prop_assert_eq!(answer, failed(status::INVALID));
+                    } else if known[k].thread.is_some_and(|bound| bound != t) || taken {
                         prop_assert_eq!(answer, failed(status::FULL));
                     } else if known[k].thread == Some(t) {
                         prop_assert_eq!(answer, OK);
@@ -381,7 +396,7 @@ proptest! {
             for core in 0..2 {
                 let mut expected = CoreLoad::EMPTY;
                 for c in known.iter().filter(|c| c.core == core && c.budget != 0) {
-                    prop_assert!(expected.admit(Class::Band, c.budget, c.period, LIMITS));
+                    prop_assert!(expected.admit(c.class(), c.budget, c.period, LIMITS));
                 }
                 prop_assert_eq!(rig.scheduler.load_of(core), expected);
             }

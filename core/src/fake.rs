@@ -707,7 +707,7 @@ impl Host for Fake {
         context.result = Some(values);
     }
 
-    fn enqueue(core: usize, priority: u16, run: Run<&FakeContext>) {
+    fn enqueue(core: usize, rank: crate::queue::Rank, run: Run<&FakeContext>) {
         // A copy of what the thread will resume with, for tests to look at.
         let run = Run {
             thread: run.thread,
@@ -719,7 +719,7 @@ impl Host for Fake {
         crate::fake_dma::with(|iommu| iommu.order.push(crate::fake_dma::Step::Runnable));
         HOST.with(|host| {
             let mut host = host.borrow_mut();
-            host.enqueued.push((run.thread, core, priority));
+            host.enqueued.push((run.thread, core, rank.level()));
             host.runs.push(run);
         });
     }

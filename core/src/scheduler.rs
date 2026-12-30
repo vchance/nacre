@@ -68,6 +68,7 @@ pub use budget::{CoreTime, Yielded};
 mod services;
 pub use priority::Placement;
 
+use crate::queue::Rank;
 use crate::arch::Arch;
 use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
 use crate::elf;
@@ -155,7 +156,7 @@ pub trait Host: Arch + crate::dma::DmaHost {
     /// Puts a runnable thread on `core`'s queue, at `priority` (0 is
     /// best-effort). One with a priority is only that core's to run, and
     /// preempts what is lower there.
-    fn enqueue(core: usize, priority: u16, run: Run<&Self::Context>);
+    fn enqueue(core: usize, rank: Rank, run: Run<&Self::Context>);
     /// Interrupts `core`, the caller's own included, to look again at what it
     /// runs: the priority or core of that thread changed. It may be called
     /// with locks held.
@@ -316,7 +317,7 @@ enum LetGo<T> {
 pub struct Switched {
     /// It was woken before it was parked: the core queues it on this core's
     /// queue, at this priority.
-    pub queue: Option<(usize, u16, ThreadId)>,
+    pub queue: Option<(usize, Rank, ThreadId)>,
     /// The core left the program's shootdown record and entered it again
     /// meanwhile, and must forget the domain's translations before it runs it.
     pub stale: bool,
@@ -1066,6 +1067,9 @@ pub struct Scheduler<H: Host> {
     /// The thread slots bound to a context with a budget, a bit each: what a
     /// core reads before it takes an account's lock. Written under the
     /// global lock.
+    /// Per thread: the deadline of its account, by which a reservation is
+    /// ranked, written under the account's lock.
+    deadlines: [AtomicU64; MAX_THREADS],
     budgeted: AtomicU64,
     /// The thread slots set aside until their next period, a bit each; the
     /// account's own flag, under its lock, is what decides.
@@ -1176,6 +1180,7 @@ macro_rules! scheduler_body {
             placements: array_of!(MAX_THREADS, AtomicU64::new(0)),
             accounts: array_of!(MAX_THREADS, SpinLock::new(crate::reserve::Account::NONE)),
             overruns: array_of!(MAX_THREADS, SpinLock::new(None)),
+            deadlines: array_of!(MAX_THREADS, AtomicU64::new(0)),
             budgeted: AtomicU64::new(0),
             throttled: AtomicU64::new(0),
             overrun_pending: AtomicU64::new(0),
@@ -1855,8 +1860,8 @@ impl<H: Host> Scheduler<H> {
                     LetGo::Gone => return out,
                     LetGo::Ending(id) => id,
                     LetGo::Kept(()) => {
-                        if let Yielded::Queue { core, priority } = self.yielded(id, core) {
-                            out.queue = Some((core, priority, id));
+                        if let Yielded::Queue { core, rank } = self.yielded(id, core) {
+                            out.queue = Some((core, rank, id));
                         }
                         return out;
                     }

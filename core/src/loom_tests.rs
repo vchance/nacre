@@ -1209,7 +1209,7 @@ impl Host for LoomHost {
         fn set_result(context: &mut FakeContext, values: [u64; WORDS]) {
             context.result = Some(values);
         }
-        fn enqueue(core: usize, _priority: u16, run: Run<&FakeContext>) {
+        fn enqueue(core: usize, _rank: crate::queue::Rank, run: Run<&FakeContext>) {
             let result = run.context.result.unwrap_or([u64::MAX; WORDS]);
             RUNS.lock().unwrap().push((core, run.thread, result));
         }

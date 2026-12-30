@@ -29,6 +29,7 @@
 use super::*;
 use crate::cores::BootCell;
 use crate::sync::atomic::Ordering::SeqCst;
+use crate::queue::Rank;
 use crate::reserve::Account;
 
 /// What a bound scheduling context signals when its thread overruns its
@@ -123,8 +124,8 @@ impl CoreTimes {
 /// Where a thread its core gave up goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Yielded {
-    /// On `core`'s queue, at `priority`.
-    Queue { core: usize, priority: u16 },
+    /// On `core`'s queue, at `rank`.
+    Queue { core: usize, rank: Rank },
     /// Nowhere: it is out of budget and has been set aside until its next
     /// period, when `replenish` queues it.
     Throttled,
@@ -209,6 +210,7 @@ impl<H: Host> Scheduler<H> {
             let mut account = self.account(t);
             let before = account.totals().misses;
             let result = f(&mut account);
+            self.publish(t, &account);
             // Nothing new if `f` took the account away (an unbind): its
             // counts start again, below what they were.
             (result, account.totals().misses.saturating_sub(before))
@@ -217,18 +219,25 @@ impl<H: Host> Scheduler<H> {
         result
     }
 
+    /// Notes the deadline a reservation of thread slot `t` is ranked by,
+    /// whose account is locked.
+    fn publish(&self, t: usize, account: &Account) {
+        self.deadlines[t].store(account.deadline(), Release);
+    }
+
     /// The core `core` has given thread `id` up (`let_go` said to queue it):
     /// where it goes. Out of budget, it is set aside here and now, and the
     /// core queues nothing. The caller holds no lock.
     pub fn yielded(&self, id: ThreadId, core: usize) -> Yielded {
         let t = id.slot;
         let placement = self.placement(t);
-        let queue = Yielded::Queue {
+        // Ranked after the account is brought up to date.
+        let queue = || Yielded::Queue {
             core: placement.core.unwrap_or(core),
-            priority: placement.priority,
+            rank: self.rank_of(t),
         };
         if !self.budgeted(t) {
-            return queue;
+            return queue();
         }
         let throttled = {
             let thread = self.thread(t);
@@ -238,7 +247,7 @@ impl<H: Host> Scheduler<H> {
                 && self.set_aside(t, placement.core.unwrap_or(thread.last_core))
         };
         if !throttled {
-            return queue;
+            return queue();
         }
         self.signal_overruns();
         Yielded::Throttled
@@ -321,7 +330,9 @@ impl<H: Host> Scheduler<H> {
             if !account.is_throttled() {
                 continue;
             }
-            if !account.replenish(now) {
+            let again = account.replenish(now);
+            self.publish(t, &account);
+            if !again {
                 let at = account.deadline();
                 drop(account);
                 self.due(home, at);

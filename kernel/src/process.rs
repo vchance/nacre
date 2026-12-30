@@ -36,7 +36,7 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use nacre_core::cores::BootCell;
 use nacre_core::metrics::{CoreMetrics, CoreSlot};
-use nacre_core::queue::{Both, CoreQueue, RunQueues, idle_words};
+use nacre_core::queue::{Both, CoreQueue, Rank, RunQueues, idle_words};
 use nacre_core::scheduler::{
     After, CoreTime, Event, FaultReport, Host, MAX_DOMAINS, MAX_THREADS, Run, ThreadId, WORDS,
     Yielded,
@@ -193,9 +193,9 @@ pub fn core_metrics() -> &'static CoreMetrics<'static> {
     &per_core().metrics
 }
 
-/// Queues thread `id` at `priority` on `core`, which alone runs it.
-fn push(core: usize, priority: u16, id: ThreadId) {
-    per_core().queues.push_at(core, priority, id);
+/// Queues thread `id` at `rank` on `core`, which alone runs it.
+fn push(core: usize, rank: Rank, id: ThreadId) {
+    per_core().queues.push_at(core, rank, id);
 }
 
 /// Whether thread `id`, held by `core`, is now another core's to run.
@@ -224,19 +224,19 @@ fn take(scheduler: &Scheduler, core: usize) -> Option<Run<Context>> {
 /// is another core's goes there instead, and one that is out of budget
 /// nowhere: the scheduler has set it aside (`Scheduler::yielded`).
 fn requeue(scheduler: &Scheduler, core: usize, id: ThreadId) -> Option<Run<Context>> {
-    let priority = match scheduler.yielded(id, core) {
+    let rank = match scheduler.yielded(id, core) {
         Yielded::Throttled => {
             per_core().queues.set_aside();
             return None;
         }
-        Yielded::Queue { core: home, priority } if home != core => {
-            push(home, priority, id);
+        Yielded::Queue { core: home, rank } if home != core => {
+            push(home, rank, id);
             per_core().queues.done();
             return None;
         }
-        Yielded::Queue { priority, .. } => priority,
+        Yielded::Queue { rank, .. } => rank,
     };
-    let mut next = per_core().queues.requeue_at(core, priority, id);
+    let mut next = per_core().queues.requeue_at(core, rank, id);
     while let Some(id) = next {
         if let Some(run) = scheduler.admit(id, core) {
             return Some(run);
@@ -463,14 +463,15 @@ impl Cpu {
     /// have changed. If it is another core's now, or something queued here is
     /// higher, this core interrupts itself, which is taken as soon as the
     /// thread is run and makes `interrupted` sort it out. Best-effort threads
-    /// with nothing higher cost two loads.
+    /// with nothing higher cost two loads, and a reservation three.
     fn check_placement(&self, scheduler: &Scheduler) {
         let core = self.core;
         let run = self.current.as_ref().expect("a thread to run");
-        let placement = scheduler.placement(run.thread);
+        // Its deadline moves as its periods pass, and with it its rank.
+        let rank = scheduler.rank_of(run.thread);
         let elsewhere = moved(scheduler, core, run.id());
-        let higher = placement.priority != per_core().queues.running(core)
-            && per_core().queues.set_running(core, placement.priority);
+        let higher = rank != per_core().queues.running(core)
+            && per_core().queues.set_running(core, rank);
         if elsewhere || higher {
             arch::interrupt_core(core);
         }
@@ -532,8 +533,8 @@ impl Cpu {
         if let Some(from) = self.switched_from.take() {
             let entered = entered.then_some((&per_core().shootdown, domain));
             let switched = scheduler.let_go_switched(from, core, entered);
-            if let Some((core, priority, id)) = switched.queue {
-                push(core, priority, id);
+            if let Some((core, rank, id)) = switched.queue {
+                push(core, rank, id);
             }
             if switched.stale {
                 per_core().metrics.shootdown_received(core);
@@ -857,8 +858,8 @@ impl Host for Hw {
         context.set_fault_cause(cause);
     }
 
-    fn enqueue(core: usize, priority: u16, run: Run<&Context>) {
-        push(core, priority, run.id());
+    fn enqueue(core: usize, rank: Rank, run: Run<&Context>) {
+        push(core, rank, run.id());
     }
 
     fn reschedule(core: usize) {

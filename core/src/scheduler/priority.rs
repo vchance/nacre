@@ -5,25 +5,30 @@
 use super::*;
 use super::budget::Overrun;
 use crate::admit::{Class, CoreLoad};
+use crate::queue::Rank;
 use crate::reserve::Account;
 
-/// The priority a thread runs at (0 is best-effort) and, if it has one, the
-/// only core it runs on.
+/// The band level a thread runs at (0 for none), whether it runs on a
+/// reservation, and, with either, the only core it runs on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Placement {
     pub priority: u16,
     pub core: Option<usize>,
+    pub reserved: bool,
 }
 
 impl Placement {
     fn pack(self) -> u64 {
-        u64::from(self.priority) | self.core.map_or(0, |core| core as u64 + 1) << 16
+        u64::from(self.priority)
+            | self.core.map_or(0, |core| core as u64 + 1) << 16
+            | u64::from(self.reserved) << 63
     }
 
     fn unpack(word: u64) -> Placement {
         Placement {
             priority: word as u16,
-            core: (word >> 16).checked_sub(1).map(|core| core as usize),
+            core: (word << 1 >> 17).checked_sub(1).map(|core| core as usize),
+            reserved: word >> 63 != 0,
         }
     }
 }
@@ -45,11 +50,30 @@ struct Context {
     resume: u64,
 }
 
+/// Which of admission's classes a context with a budget is in.
+fn class_of(context: &Context) -> Class {
+    if context.priority == 0 {
+        Class::Reservation
+    } else {
+        Class::Band
+    }
+}
+
 impl<H: Host> Scheduler<H> {
     /// Thread `t`'s priority and core as of now, without a lock: a core that
     /// holds the thread is told by `Host::reschedule` when they change.
     pub fn placement(&self, t: usize) -> Placement {
         Placement::unpack(self.placements[t].load(Acquire))
+    }
+
+    /// Where thread `t` stands now among what a core may run, without a lock.
+    pub fn rank_of(&self, t: usize) -> Rank {
+        let placement = self.placement(t);
+        if placement.reserved {
+            Rank::deadline(self.deadlines[t].load(Acquire))
+        } else {
+            Rank::band(placement.priority)
+        }
     }
 
     /// Queues thread `t`, whose lock is held and whose context is in its
@@ -64,7 +88,7 @@ impl<H: Host> Scheduler<H> {
         }
         H::enqueue(
             core,
-            placement.priority,
+            self.rank_of(t),
             Run {
                 thread: t,
                 generation: thread.generation,
@@ -133,14 +157,20 @@ impl<H: Host> Locked<'_, '_, H> {
             (thread.domain, thread.sched)
         };
         let ceiling = self.ceiling(d);
+        // A level 0 context with a budget is a reservation, which no ceiling
+        // touches; a band context cut to level 0 by one is best-effort.
         let placement = sched
             .and_then(|context| self.context_of(context))
-            .map(|context| (context.priority.min(ceiling), context.core as usize))
-            .filter(|&(priority, _)| priority > 0)
-            .map_or_else(Placement::default, |(priority, core)| Placement {
-                priority,
-                core: Some(core),
-            });
+            .and_then(|context| {
+                let priority = context.priority.min(ceiling);
+                let reserved = context.priority == 0 && context.budget != 0;
+                (reserved || priority > 0).then_some(Placement {
+                    priority,
+                    core: Some(context.core as usize),
+                    reserved,
+                })
+            })
+            .unwrap_or_default();
         let thread = s.thread(t);
         if s.placements[t].swap(placement.pack(), AcqRel) == placement.pack() || !thread.alive {
             return;
@@ -174,6 +204,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let wants = thread.state == State::Ready;
         s.with_account(t, |account| {
             *account = Account::bound(now, context.budget, context.period, context.resume);
+            account.schedule_by_deadline(context.priority == 0);
             // It did not have this context for all of the period.
             account.block(now);
             if wants {
@@ -281,8 +312,7 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// Counts `context` on its core, if it has a budget and the core can
-    /// promise it; false if the core cannot. Until the deadline class
-    /// (stage 5) every context has a fixed priority: a band context.
+    /// promise it; false if the core cannot.
     fn admit(&mut self, context: &Context) -> bool {
         if context.budget == 0 {
             return true;
@@ -290,7 +320,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let limits = self.g.limits;
         self.s
             .with_load(context.core as usize, |load| {
-                load.admit(Class::Band, context.budget, context.period, limits)
+                load.admit(class_of(context), context.budget, context.period, limits)
             })
             .unwrap_or(false)
     }
@@ -302,7 +332,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         let limits = self.g.limits;
         self.s.with_load(context.core as usize, |load| {
-            load.remove(Class::Band, context.budget, context.period, limits)
+            load.remove(class_of(context), context.budget, context.period, limits)
         });
     }
 
@@ -373,13 +403,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 .filter(|&core| core < self.g.cores)
                 .ok_or(status::INVALID)?
         };
-        if !(1..=abi::sched::LEVELS).contains(&priority) {
-            return Err(status::INVALID);
-        }
-        let none = budget == 0 && period == 0;
+        // Every context has a budget (owner, review 12b decision 4).
         let fits = (abi::sched::PERIOD_MIN_NS..=abi::sched::PERIOD_MAX_NS).contains(&period)
             && (abi::sched::BUDGET_MIN_NS..=period).contains(&budget);
-        if !none && !fits {
+        if priority > abi::sched::LEVELS || !fits {
             return Err(status::INVALID);
         }
         let priority = priority as u16;
@@ -391,6 +418,17 @@ impl<H: Host> Locked<'_, '_, H> {
         if above {
             return Err(status::NOT_PERMITTED);
         }
+        // A reservation is above no ceiling: what grants it is a share that
+        // covers it, or a sandbox could fill a core with them.
+        if priority == 0 {
+            let held = self.g.domains[d]
+                .as_ref()
+                .map_or(0, |domain| domain.share - domain.share_given);
+            if CoreLoad::share_of(budget, period) > u64::from(held) {
+                self.s.metrics.admission_events(H::core(), 1, 0);
+                return Err(status::NOT_ADMITTED);
+            }
+        }
         // Admission: the context's old numbers come off its old core and
         // the new are tested on the new one; and what a bound context takes
         // of its thread's domain's share follows. Refused, nothing changed.
@@ -399,13 +437,17 @@ impl<H: Host> Locked<'_, '_, H> {
         found.core = core as u32;
         let now = H::now();
         let changed = (found.budget, found.period) != (budget, period);
+        // What makes a ready reservation subject to the wake rule again.
+        let moved = changed
+            || was.core != found.core
+            || (was.priority == 0) != (priority == 0);
         found.budget = budget;
         found.period = period;
         self.unadmit(&was);
         let admitted = self.admit(&found)
             && found.thread.is_none_or(|id| {
-                let share = CoreLoad::share_of(budget, period.max(1)) as u32;
-                let fits = self.spend_share(id.slot, if none { 0 } else { share }).is_ok();
+                let share = CoreLoad::share_of(budget, period) as u32;
+                let fits = self.spend_share(id.slot, share).is_ok();
                 if !fits {
                     self.unadmit(&found);
                 }
@@ -422,16 +464,18 @@ impl<H: Host> Locked<'_, '_, H> {
         };
         // The bound thread's account is the scheduler's.
         let s = self.s;
-        let was_throttled = s.with_account(id.slot, |account| {
+        let (was_throttled, restarted) = s.with_account(id.slot, |account| {
             let was = account.is_throttled();
             account.set(now, budget, period);
-            was && !account.is_throttled()
+            account.schedule_by_deadline(priority == 0);
+            let restarted = moved && account.restart_if_beyond_rate(now);
+            // A new period with budget in it ends the wait.
+            if restarted {
+                account.release();
+            }
+            (was && !account.is_throttled(), restarted)
         });
-        if none {
-            s.budgeted.fetch_and(!(1 << id.slot), AcqRel);
-        } else {
-            s.budgeted.fetch_or(1 << id.slot, AcqRel);
-        }
+        s.budgeted.fetch_or(1 << id.slot, AcqRel);
         if was_throttled {
             s.throttled.fetch_and(!(1 << id.slot), AcqRel);
         }
@@ -445,6 +489,12 @@ impl<H: Host> Locked<'_, '_, H> {
         self.place(id.slot);
         if was_throttled {
             self.unthrottle(id.slot);
+        } else if restarted {
+            // Queued with its old deadline, it is queued with the new one.
+            let thread = s.thread(id.slot);
+            if thread.is(id) && !thread.running && H::dequeue(id) {
+                s.enqueue(id.slot, &thread);
+            }
         }
         DONE
     }
@@ -467,7 +517,8 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             (thread.domain, thread.sched)
         };
-        if found.priority == 0 {
+        // Never set.
+        if found.budget == 0 {
             return Err(status::INVALID);
         }
         if found.thread.is_some_and(|bound| bound != id) || sched.is_some_and(|sched| sched != context) {
@@ -477,12 +528,10 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::NOT_PERMITTED);
         }
         if found.thread.is_none() {
-            if found.budget != 0 {
-                let share = CoreLoad::share_of(found.budget, found.period) as u32;
-                if self.spend_share(id.slot, share).is_err() {
-                    self.s.metrics.admission_events(H::core(), 1, 0);
-                    return Err(status::NOT_ADMITTED);
-                }
+            let share = CoreLoad::share_of(found.budget, found.period) as u32;
+            if self.spend_share(id.slot, share).is_err() {
+                self.s.metrics.admission_events(H::core(), 1, 0);
+                return Err(status::NOT_ADMITTED);
             }
             self.attach(id.slot, &found);
             found.thread = Some(id);
