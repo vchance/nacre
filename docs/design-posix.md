@@ -381,7 +381,7 @@ format changes. What the sections above left open, and what was chosen:
   with no answer: then each descriptor open at that time gets `EIO` once, and
   so does the first `fsync` of a path that was changed before and not synced
   since, though it was closed meanwhile. 64 such paths are remembered; past
-  them a descriptor is told rather than not.
+  them a descriptor is told rather than not, unless its `open` made the file.
 - A file removed or replaced while the program holds it open is renamed to
   `.unlinked-<n>` beside itself, which the program's own listing shows, and is
   removed at the last `close` or at `exit`.

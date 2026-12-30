@@ -343,6 +343,12 @@ impl<'m, W: Wire> Files<'m, W> {
 
     /// `path` was changed.
     fn touched(&mut self, path: &[u8]) {
+        self.touched_since(path, self.tree.losses);
+    }
+
+    /// `path` was changed by what began when `since` losses were counted: one
+    /// counted during it is a loss of it.
+    fn touched_since(&mut self, path: &[u8], since: u64) {
         if self.unsynced.iter().any(|u| u.0 == path) {
             return;
         }
@@ -350,7 +356,7 @@ impl<'m, W: Wire> Files<'m, W> {
             let (_, since) = self.unsynced.remove(0);
             self.forgotten = Some(self.forgotten.map_or(since, |before| before.min(since)));
         }
-        self.unsynced.push((path.to_vec(), self.tree.losses));
+        self.unsynced.push((path.to_vec(), since));
     }
 
     /// A name in the folder above `path` was changed.
@@ -568,7 +574,7 @@ impl<'m, W: Wire> Files<'m, W> {
     /// What is at `path`, opened with `flags`, and whether what it was reached
     /// through may be written. A change where nothing may be changed is told
     /// `EROFS`, and `ENOENT` where nothing was handed over.
-    fn look(&mut self, path: &[u8], full: &Full, flags: c_int) -> Result<(What<'m>, bool), c_int> {
+    fn look(&mut self, path: &[u8], full: &Full, flags: c_int, new: &mut bool) -> Result<(What<'m>, bool), c_int> {
         let writes = flags & O_ACCMODE != 0 || flags & O_TRUNC != 0;
         let file = |epoch, handle, release| What::File {
             epoch,
@@ -597,7 +603,9 @@ impl<'m, W: Wire> Files<'m, W> {
                 let made = self.make(&place, kind::FILE);
                 let epoch = self.tree.epoch;
                 self.leave(place);
-                return Ok((file(epoch, made?, true), true));
+                let made = made?;
+                *new = true;
+                return Ok((file(epoch, made, true), true));
             }
             Err(error) => return Err(error),
         };
@@ -641,10 +649,17 @@ impl<'m, W: Wire> Files<'m, W> {
         let Some(i) = self.open.iter().position(Option::is_none) else {
             return Err(EMFILE);
         };
-        let (what, writable) = self.look(path, &full, flags)?;
-        let seen = self.said_of(full.bytes());
+        let (before, mut made) = (self.tree.losses, false);
+        let (what, writable) = self.look(path, &full, flags, &mut made)?;
+        let seen = if made {
+            // A file this made: nothing of it was lost before.
+            self.unsynced.retain(|u| u.0 != full.bytes());
+            before
+        } else {
+            self.said_of(full.bytes())
+        };
         if flags & (O_CREAT | O_TRUNC) != 0 {
-            self.touched(full.bytes());
+            self.touched_since(full.bytes(), before);
             self.touched_above(full.bytes());
         }
         self.open[i] = Some(Open { path: full.bytes().to_vec(), what, writable, hidden: None, seen });
@@ -719,6 +734,7 @@ impl<'m, W: Wire> Files<'m, W> {
         };
         let mut done = 0;
         let mut failed = None;
+        let before = self.tree.losses;
         for part in from.chunks(BUFFER) {
             let length = part.len() as u64;
             let wrote = match *append {
@@ -737,7 +753,7 @@ impl<'m, W: Wire> Files<'m, W> {
             }
         }
         let path = open.path.clone();
-        self.touched(&path);
+        self.touched_since(&path, before);
         match failed {
             Some(error) => Err(error),
             None => Ok(done),
@@ -909,9 +925,10 @@ impl<'m, W: Wire> Files<'m, W> {
             return Err(EBADF);
         };
         let size = u64::try_from(size).map_err(|_| EINVAL)?;
+        let before = self.tree.losses;
         let cut = self.tree.change(epoch, op::TRUNCATE, [handle, 0, size, 0], &[]).map(drop).map_err(again);
         let path = self.opened(fd)?.path.clone();
-        self.touched(&path);
+        self.touched_since(&path, before);
         cut
     }
 

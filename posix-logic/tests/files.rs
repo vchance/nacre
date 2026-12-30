@@ -22,6 +22,8 @@ struct Pool {
     now: u64,
     shell: usize,
     /// Every request but the shell's, for the tests that count them.
+    /// The session is lost instead of the write after that many more.
+    lose_write: Option<u32>,
     asked: Vec<u32>,
 }
 
@@ -94,6 +96,14 @@ impl Wire for Link {
 
     fn request(&mut self, label: u32, words: [u64; 4], input: &[u8]) -> Result<[u64; 4], Refused> {
         let mut pool = self.pool.borrow_mut();
+        if label == op::WRITE
+            && let Some(left) = pool.lose_write
+        {
+            pool.lose_write = left.checked_sub(1);
+            if left == 0 {
+                return Err(Refused::Lost);
+            }
+        }
         pool.asked.push(label);
         for _ in 0..1000 {
             let (said, words, out) = pool.call(self.slot, label, words, input);
@@ -124,7 +134,7 @@ fn start_on(blocks: u64, roots: &[(&str, bool)], space: u64) -> (Program, Rc<Ref
     let fs = Fs::format(FaultDevice::new(blocks), options).unwrap();
     let mut service = Service::new(fs, Config::F3);
     let shell = service.open(SHELL, proto::VERSION, 0).unwrap().slot;
-    let mut pool = Pool { service, buffer: vec![0; BUFFER], now: 0, shell, asked: Vec::new() };
+    let mut pool = Pool { service, buffer: vec![0; BUFFER], now: 0, shell, asked: Vec::new(), lose_write: None };
     for folder in ["in", "in/sub", "out", "also", "secret", ".nacre"] {
         pool.make(folder, kind::DIR);
     }
@@ -550,4 +560,37 @@ fn much_written_without_a_sync_is_all_there() {
         read.extend_from_slice(&piece[..n]);
     }
     assert!(read == content);
+}
+
+/// A file that this `open` made has nothing lost, however many others are no
+/// longer remembered.
+#[test]
+fn a_file_made_after_a_loss_is_not_told_of_it() {
+    let (mut files, pool) = start();
+    for n in 0..100 {
+        put(&mut files, &format!("/out/{n}"), b"x").unwrap();
+    }
+    let kept = files.open(b"/out/99", 0).unwrap();
+    pool.borrow_mut().ok(op::SYNC, [0; 4], &[]);
+    put(&mut files, "/also/later", b"x").unwrap();
+    lose_the_tail(&pool);
+    assert_eq!(files.sync(kept), Err(EIO));
+    let new = files.open(b"/also/journal", O_WRONLY | O_CREAT).unwrap();
+    files.write(new, b"y").unwrap();
+    assert_eq!(files.sync(new), Ok(()));
+}
+
+/// A write of several pieces that loses the session after the first: the file,
+/// closed and opened again, is still told.
+#[test]
+fn a_write_cut_by_a_lost_session_is_told_when_the_file_is_opened_again() {
+    let (mut files, pool) = start();
+    let fd = files.open(b"/out/big", O_WRONLY | O_CREAT).unwrap();
+    assert_eq!(files.sync(fd), Ok(()));
+    pool.borrow_mut().lose_write = Some(1);
+    assert_eq!(files.write(fd, &vec![7; 3 * BUFFER]), Ok(BUFFER));
+    files.close(fd).unwrap();
+    let again = files.open(b"/out/big", 0).unwrap();
+    assert_eq!(files.sync(again), Err(EIO));
+    assert_eq!(files.sync(again), Ok(()));
 }
