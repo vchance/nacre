@@ -160,7 +160,8 @@ with new "before" reports.
      starts. **If any line differs, stop**: nothing has been written. If it is only the line of the EFI system partition,
      the firmware writes there by itself, and an "after" report could not tell its writes from ours: the owner decides;
    - build the writing stick from the newer one, `scripts/laptop-stick.py --full-write NVMEREP1.TXT <revision>`, with
-     the revision the report build was made from. If the script refuses the file, stop.
+     the newest revision of `master` whose boots passed; it need not be the report build's. What must be one build is
+     the report stick, before and after. If the script refuses the file, stop.
 
    Then copy its `EFI` on, F12. Type each command and see its answer:
 

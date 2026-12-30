@@ -827,11 +827,11 @@ fn serve_disk_range(instance: u32) -> Error {
     // drive's cache is unknown, in either direction. The first thing this
     // instance does is a flush, so that whatever did land is stable before the
     // pool is opened on top of it (`docs/design-restart.md` 5.4). The first
-    // start of this role (instance 1) follows an orderly end and has nothing
-    // to flush. A drive that takes no writes is sent none either. Where it was
-    // latched so after earlier writes, its cache may still hold what was
-    // written and never flushed, and a power cut can take that: changes not yet
-    // made durable. What was answered as durable had been flushed.
+    // start of this role (instance 1) does none. No answer rests on either:
+    // a flush cannot tell whether an earlier one that failed gave writes up,
+    // so the engine writes and flushes a root of its own before anything is
+    // said to be durable (`nacre_fs::Fs::open`). A drive that takes no writes
+    // is sent none, and no root either: nothing is answered as durable.
     if instance >= 2 && device.flush && !device.read_only {
         match device.flush() {
             Ok(()) => println!("files: instance {instance} flushed the device before it opened the pool"),

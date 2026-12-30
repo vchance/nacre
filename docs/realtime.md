@@ -90,6 +90,7 @@ Admission is only sound if the kernel's own delays are bounded:
 2. Fair locks (ticket or queue) and a short global-lock path.
 3. Bounded interrupt latency, measured on hardware, with a latency test in
    the matrix.
+   The measurement is `docs/realtime-measurement.md`.
 4. A tickless timer, programmed for the next budget or period event.
 
 The frame allocator takes no lock (2026-12-14, `core/src/frames.rs`). One pass

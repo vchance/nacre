@@ -721,12 +721,12 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} places programs at fixed addresses")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
-    if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL,
+    if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                    *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     # Nor any but the one with `usbdisk` able to write hold code that can send
     # a `WRITE` to a stick.
-    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL,
+    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                                         *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
     if USB_STOR_WRITE_MARK not in data and kernel == USBWRITE_KERNEL:
@@ -1024,6 +1024,35 @@ def block_machine():
             command += ["-drive", f"if=none,id=disk,format=raw,snapshot=on,file={DISK}"]
         command.append(arg)
     return dict(machine, command=command, variants=False, block=True)
+
+
+def flush_doubt_machine():
+    """`block_machine` on a disk of its own, of which one write fails
+    (`blkdebug`): `bound` sees that the failure of one client's write reaches
+    the other's `FLUSH` (docs/filesystem.md section 4.3)."""
+    return dict(block_machine(), name="x86-virtio-blk-flush-doubt", runner=run_flush_doubt,
+                note="one client's write fails, the other's flush must")
+
+
+def run_flush_doubt(machine, name, log, timeout):
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    # `blkdebug` sees the requests of a node above it, so there is one.
+    at = next(i for i, a in enumerate(command) if a.startswith("if=none,id=disk,"))
+    command[at - 1:at + 1] = [
+        "-blockdev", f"driver=file,filename={disk},node-name=file",
+        "-blockdev", "driver=blkdebug,node-name=faulty,image=file,inject-error.0.event=none,"
+                     "inject-error.0.iotype=write,inject-error.0.sector=1000,inject-error.0.errno=5",
+        "-blockdev", "driver=raw,node-name=disk,file=faulty",
+    ]
+    command = [a + ",serial=NACRE-QEMU-FAULT" if a.startswith("virtio-blk-pci,") else a for a in command]
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    text = boot_once(command, log, timeout)
+    problems = check_block(text) + check_memory(text, machine["ram"]) + expect_lines(text, (
+        "bound: a write of one client failed; the other's next FLUSH failed once, and no other did",))
+    os.remove(disk)
+    return text, problems
 
 
 def ramdisk_machine():
@@ -4201,6 +4230,69 @@ def build_nvmesave():
                    env=dict(os.environ, NACRE_NVME_SAVE_REV="matrix"))
 
 
+# docs/realtime-measurement.md: the same look and save, with the real-time
+# measurement before them, which is what is saved (the kernel `rt-report`). A
+# release kernel, as the stick's is.
+RTREPORT_TARGET = os.path.join(ROOT, "target", "rtreport")
+RTREPORT_KERNEL = os.path.join(RTREPORT_TARGET, "x86_64-unknown-uefi", "release", "kernel.efi")
+RTREPORT_LAST = r"^rtsave: (SAVED|NOT SAVED|NOT CONFIRMED SAVED)\b.*$"
+# Drivers of drives, by what each says of its build: in no report kernel.
+DRIVE_DRIVER_MARKS = (b"nacre-nvme: this image", b"nacre-gate:", b"nvr: driver build:", b"nvmesave: ")
+
+
+def build_rtreport():
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "kernel", "--target", X86_TARGET, "--features",
+                    "rt-report", "--target-dir", RTREPORT_TARGET], cwd=ROOT, check=True,
+                   env=dict(os.environ, NACRE_RT_REPORT_REV="matrix"))
+
+
+def rt_report_machine(note):
+    """A boot of the `rt-report` kernel: the sticks as `usb_save_machine`'s
+    `marked`."""
+    machine = usb_save_machine("marked", note)
+    machine.update(name="x86-rt-report", usbsave=False, rtreport=True, timeout=600)
+    return machine
+
+
+def rt_report_problems(text, cores):
+    """What is wrong with the saved report of a machine of `cores` cores. That
+    it is whole and its figures hang together: how large they are says nothing
+    here, where the cores are emulated."""
+    problems = []
+    lines = text.splitlines()
+    if not lines or lines[-1] != "report: end" or "INCOMPLETE" in text:
+        problems.append("the report does not end whole")
+    spread = re.compile(r"^(timer|wake|hold) (idle|load) (all|core \d+): n=(\d+) min=([\d.]+) med=([\d.]+) "
+                        r"p99=([\d.]+) p99\.9=([\d.]+) max=([\d.]+)$")
+    seen = {}
+    for line in lines:
+        if found := spread.match(line):
+            kind, state, which, count, *figures = found.groups()
+            seen[kind, state, which] = int(count)
+            figures = [float(f) for f in figures]
+            if figures != sorted(figures):
+                problems.append(f"figures out of order: {line}")
+    for state in ("idle", "load"):
+        for kind in ("timer", "wake"):
+            for which in ["all"] + [f"core {n}" for n in range(cores)]:
+                least = 100 * (cores if which == "all" else 1)
+                if seen.get((kind, state, which), 0) < least:
+                    problems.append(f"under {least} samples of {kind} {state} {which}")
+        if seen.get(("hold", state, "all"), 0) == 0:
+            problems.append(f"no holds recorded, {state}")
+        if not any(line.startswith(f"hold {state} path ") for line in lines):
+            problems.append(f"no paths named, {state}")
+    # The load did the long operations, and they were seen.
+    load = re.search(r"^load: (\d+) rounds, (\d+) calls failed$", text, re.MULTILINE)
+    if not load or int(load.group(1)) == 0 or int(load.group(2)) != 0:
+        problems.append(f"the load: {load.group(0) if load else 'no line'}")
+    if f"cores measured: {cores} of {cores}" not in lines:
+        problems.append("the cores measured are not the machine's")
+    if re.search(r"serial number|SECRET|KEEP\.TXT|PHOTO|OLDREP", text):
+        problems.append("the report names a file or a serial number")
+    return problems
+
+
 def nvme_save_machine(case, what, note):
     """A boot of the `nvme-save` kernel: the sticks as `usb_save_machine`'s of
     `what`, and behind a root port, as on a PC, an NVMe drive laid out as the
@@ -4334,14 +4426,23 @@ def run_usb_save(machine, name, log, timeout):
     problems = []
     what = machine["what"]
     nvme = machine.get("nvmesave", False)
+    rt = machine.get("rtreport", False)
+    # A report made before the look, shown in pages under its last line.
+    collected = nvme or rt
+    prefix = "nvmesave: " if nvme else "rtsave: " if rt else "usbr: "
     deadline = time.monotonic() + timeout
     os.makedirs(OUT, exist_ok=True)
-    built = NVMESAVE_KERNEL if nvme else USBSAVE_KERNEL
+    built = NVMESAVE_KERNEL if nvme else RTREPORT_KERNEL if rt else USBSAVE_KERNEL
     with open(built, "rb") as f:
         kernel = f.read()
     problems += [f"the kernel lacks the mark {m}" for m in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK)
                  if m not in kernel]
     problems += [f"the kernel holds {m!r}" for m in USB_TEST_MARKS if m in kernel]
+    if rt:
+        try:
+            laptop_stick().check_rt_report(built, sys.modules[__name__], kernel)
+        except SystemExit as why:
+            problems.append(f"the image check refuses the kernel: {why}")
     drive = os.path.join(OUT, f"nvmesave-{name}-drive.img")
     trace = os.path.join(OUT, f"nvmesave-{name}-trace.txt")
     if nvme:
@@ -4414,7 +4515,7 @@ def run_usb_save(machine, name, log, timeout):
         block = command[mine - 1:mine + 1]
         del command[mine - 1:mine + 1]
         command[at - 1:at - 1] = block
-    last_line = NVMESAVE_LAST if nvme else USBSAVE_LAST
+    last_line = NVMESAVE_LAST if nvme else RTREPORT_LAST if rt else USBSAVE_LAST
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets, open(trace, "wb") as errors:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
@@ -4452,7 +4553,7 @@ def run_usb_save(machine, name, log, timeout):
                 time.sleep(0.3)
                 monitor.command(f"device_add {plugged},bus=usb.0,port=2")
             last = wait(lambda: re.search(last_line, said(), re.MULTILINE), "last line")
-            if nvme and (what != "no-iommu"):
+            if collected and (what != "no-iommu"):
                 # It stands under the report's pages, which repeat.
                 wait(lambda: said().count(last.group(0)) >= 2, "page with the last line under it")
             # It stays on the screen.
@@ -4466,7 +4567,7 @@ def run_usb_save(machine, name, log, timeout):
     if last is None:
         return text, problems
     line = last.group(0)
-    if not nvme and text[last.end():].strip():
+    if not collected and text[last.end():].strip():
         problems.append(f"printed after the last line: {text[last.end():].strip()[:200]!r}")
     if "usbr: done\n" not in text:
         problems.append("the look did not end")
@@ -4490,7 +4591,7 @@ def run_usb_save(machine, name, log, timeout):
     written = {"marked": "data", "again": "data", "shared": "data", "boot": "boot"}.get(what)
     if what == "no-iommu":
         written = None
-    base = "NVMEREP" if nvme else "USBSAVE"
+    base = "NVMEREP" if nvme else "RTREPORT" if rt else "USBSAVE"
     new_name = f"{base}1.TXT" if what == "again" else f"{base}.TXT"
     expected = {
         "marked": "SAVED as USBSAVE.TXT on the marked stick on port 2",
@@ -4509,8 +4610,8 @@ def run_usb_save(machine, name, log, timeout):
         # The stick was pulled after its image had changed.
         "pull": "NOT CONFIRMED SAVED",
     }["unmarked" if what == "no-iommu" else what]
-    expected = expected.replace("USBSAVE", "NVMEREP") if nvme else expected
-    if not line.startswith(("nvmesave: " if nvme else "usbr: ") + expected):
+    expected = expected.replace("USBSAVE", base)
+    if not line.startswith(prefix + expected):
         problems.append(f"the last line is: {line}")
     if what == "unread" and "usbr: port 1: could not be read for the mark (NACRE.RPT)\n" not in text:
         problems.append("the unread stick was not named")
@@ -4525,6 +4626,18 @@ def run_usb_save(machine, name, log, timeout):
                 if " BUT " in line:
                     problems.append(f"a good report is not said to be one: {line}")
                 machine["bench_note"] = f"EMULATION (QEMU, TCG): a report of {len(report)} bytes"
+                continue
+            if rt:
+                said = report.decode("latin1")
+                problems += rt_report_problems(said, machine["cores"])
+                if f"({len(report)} bytes)" not in line:
+                    problems.append(f"the file has {len(report)} bytes: {line}")
+                if " BUT " in line:
+                    problems.append(f"a good report is not said to be one: {line}")
+                worst = re.search(r"^hold load all: .*$", said, re.MULTILINE)
+                timer = re.search(r"^timer load all: .*$", said, re.MULTILINE)
+                machine["bench_note"] = (f"EMULATION (QEMU, TCG), no meaning for hardware: {timer and timer.group(0)}; "
+                                         f"{worst and worst.group(0)}")
                 continue
             kept = report.decode("latin1").splitlines()
             shown = {l[6:] for l in text.splitlines() if l.startswith("usbr: ")}
@@ -5842,6 +5955,22 @@ def durable(text, tag=""):
     return max((int(k) for k in re.findall(rf"^files: durable{tag} (\d+)\n", text, re.MULTILINE)), default=0)
 
 
+ESP_DIFFER = "esp: the two FAT copies differ, as a power cut can leave them; nothing is updated"
+ESP_DONE = "esp: the boot file is unchanged and the other copy is installed"
+
+
+def fat_copies_differ(volume):
+    """Whether the two copies of the FAT of the volume that begins with these
+    bytes hold different entries (the first two are flags)."""
+    sector, = struct.unpack_from("<H", volume, 11)
+    reserved, copies = struct.unpack_from("<HB", volume, 14)
+    sectors, = struct.unpack_from("<I", volume, 36)
+    at, size = reserved * sector, sectors * sector
+    if copies != 2 or not size:
+        raise ValueError("not the test's FAT32 volume")
+    return volume[at + 8:at + size] != volume[at + size + 8:at + 2 * size]
+
+
 def run_crash(machine, name, log, timeout):
     """Boots `crash_machine`'s disk, kills QEMU once the client has been
     answered for a commit drawn from the seed, and boots it again: everything
@@ -5856,16 +5985,29 @@ def run_crash(machine, name, log, timeout):
     outside = outside_gate(disk, layout)
     answered = 0
     answered_second = 0
+    text = ""
     for n in range(1, machine["kills"] + 2):
         last = n > machine["kills"]
         step = f"boot {n}"
         found = None
+        # What the kill left of the EFI partition: `esp` may refuse to update it
+        # only if its FAT copies differ, and they may only if it was cut short.
+        differ = False
+        if not layout.huge:
+            with open(disk, "rb") as f:
+                f.seek(34 * 512)
+                differ = fat_copies_differ(f.read(128 * 512))
+        cut_short = n > 1 and ESP_DONE not in text
         if last:
             text = boot_once(command, log, timeout)
         else:
             text, found = boot_and_kill(command, log, timeout, rng)
         texts.append(f"===== {step}, seed {machine['seed']} =====\n{text}")
         wrong = expect_lines(text, [f"files: boot {n} of this pool"])
+        if differ and not cut_short:
+            wrong.append("the EFI partition's FAT copies differ, and no update was cut short")
+        if ESP_DIFFER in text and not differ:
+            wrong.append("`esp` says that the FAT copies differ, and they do not")
         if machine.get("nvme") and outside_gate(disk, layout) != outside:
             wrong.append("THE DISK CHANGED outside the gate")
         line = re.search(r"^files: churn found (\d+|none)$", text, re.MULTILINE)
@@ -9704,6 +9846,39 @@ def full_nvme_works(boot):
             raise OSError(f"'{line}' did not say {expected!r}: {said[-600:]!r}")
 
 
+def one_own_root(before, after):
+    """What is wrong unless the drive `after` differs from `before` by one
+    checkpoint of an unchanged pool in the Nacre partition: the two slots of
+    the next root (docs/filesystem-format.md 2 and 4) and the node of its pool
+    tree."""
+    block, node = 4096, 4
+    first, end = POOL_FIRST * 512, (POOL_FIRST + POOL_SECTORS) * 512
+    if before[:first] != after[:first] or before[end:] != after[end:]:
+        return ["THE DRIVE CHANGED outside the Nacre partition"]
+    blocks = (end - first) // block
+
+    def at(data, n):
+        return data[first + n * block:first + (n + 1) * block]
+
+    def sequence(record):
+        return struct.unpack_from("<Q", record, 56)[0] if record.startswith(b"NacreRT\0") else None
+
+    newest = max(filter(None, (sequence(at(before, n)) for n in range(1, 65))), default=None)
+    if newest is None:
+        return ["no root on the drive before the boot"]
+    slots = {1 + (newest + 1) % 64, blocks - 65 + (newest + 1) % 64}
+    changed = {n for n in range(blocks) if at(before, n) != at(after, n)}
+    records = {at(after, n) for n in slots}
+    record = records.pop()
+    if records or sequence(record) != newest + 1 or not slots <= changed:
+        return [f"THE DRIVE CHANGED, and not by root {newest + 1} in both rings: blocks {sorted(changed)[:12]}"]
+    address, length = struct.unpack_from("<QI", record, 72)
+    tree = set(range(65 + address, 65 + address + (length + block - 1) // block))
+    if length > node * block or 65 + address not in changed or not changed - slots <= tree:
+        return [f"THE DRIVE CHANGED beside root {newest + 1} and its tree: blocks {sorted(changed - slots)[:12]}"]
+    return []
+
+
 def run_full_nvme(machine, name, log, timeout):
     """One case of `full` on an NVMe drive."""
     if not slirp_present():
@@ -9816,10 +9991,12 @@ def run_full_nvme(machine, name, log, timeout):
                 f.write(virtio_gpt())
             format_pool(disk)
             before = image(disk)
+            muted = []
 
             def script(b):
                 b.until(r"driver: INFO-MUTE TEST: the root task's INFO is turned down$")
                 b.until(r"root: the driver takes no writes, or did not say: read-only for the rest of the boot$")
+                muted.append(image(disk))
                 b.until(r"files: opened a pool .* sessions at most.*$")
                 shell_said(b, "files: on the NVMe drive, read-only")
                 b.answered("write note hello", "takes no writes")
@@ -9829,8 +10006,15 @@ def run_full_nvme(machine, name, log, timeout):
                 b.answered("off", "the files are finished", "the drive is flushed and shut down", OFF_SAFE)
 
             boot(case, kind, [nvme], script)
-            if image(disk) != before:
-                problems.append("THE DRIVE CHANGED")
+            # Before the mute, the first instance of the file service was
+            # asked to make its opening durable, which is one root of its own
+            # (docs/filesystem-format.md 7). After it, nothing.
+            if not muted:
+                problems.append("the mute was not seen")
+            else:
+                problems += one_own_root(before, muted[0])
+                if image(disk) != muted[0]:
+                    problems.append("THE DRIVE CHANGED after the mute")
         elif case == "typo":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
@@ -13770,7 +13954,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -13840,6 +14024,7 @@ def main():
                   nvme_save_machine("no-iommu", "no-iommu", "no IOMMU: neither the drive nor a stick is touched"),
                   nvme_save_machine("laptop", "boot", "the marked boot stick on the second controller, as on the laptop"),
                   nvme_save_machine("shared", "shared", "a controller that shares its device"),
+                  rt_report_machine("the real-time report, made and saved to a marked stick; its figures gate nothing"),
                   usb_write_machine("x86-usb-write", "write", "one client writes a stick, another may not; the image compared"),
                   usb_write_machine("x86-usb-write-protect", "protect", "a write-protected stick"),
                   usb_write_machine("x86-usb-write-unsigned", "unsigned",
@@ -13884,8 +14069,9 @@ def main():
     # A run of only the machines with a disk needs one kernel and no Arm tool.
     # `usbfat`'s have a kernel of their own and need nothing else.
     usb = any(m.get("usbfat") for m in chosen)
-    # The `log` lines build their own kernels.
-    others = [m for m in chosen if not m.get("usbfat") and not m.get("log")]
+    # The `log` lines and those that save a report build their own kernels, and
+    # make their own sticks.
+    others = [m for m in chosen if not any(m.get(k) for k in ("usbfat", "log", "usbsave", "nvmesave"))]
     block_only = bool(others) and all(m.get("block") for m in others)
     net_only = bool(others) and all(m.get("net") for m in others)
     x86_only = all(m.get("block") or m.get("net") for m in others)
@@ -13914,6 +14100,8 @@ def main():
             build_usbsave()
         if any(m.get("nvmesave") for m in chosen):
             build_nvmesave()
+        if any(m.get("rtreport") for m in chosen):
+            build_rtreport()
         for kind in sorted({m["usbjoin"] for m in chosen if m.get("usbjoin")}):
             build_usbjoin(kind)
         if usb_only:

@@ -341,7 +341,7 @@ Requests:
 |---|---|
 | `READ (block, count, buffer)` | |
 | `WRITE (block, count, buffer, FUA?)` | With `FUA`, durable when it completes |
-| `FLUSH` | Every write that **completed before this request was submitted** is durable when it completes |
+| `FLUSH` | Every write that **completed before this request was submitted** is durable when it completes successfully, subject to what a failed flush gave up (4.3, rule 6) |
 | `DISCARD (range)`, `WRITE_ZEROES (range)` | |
 | `ZONE_APPEND (zone, buffer)` → block; `ZONE_REPORT`, `ZONE_RESET`, `ZONE_FINISH` | Zoned devices only |
 | `EVENTS` | Removal, capacity change, error and wear counters |
@@ -369,6 +369,54 @@ and secure erase, and request types to match [R31]; and onto NVMe [M14].
    block, a timeout, or that the device is gone.
 5. A block capability names a range and rights. `derive` narrows the range
    or drops write. Bounds are enforced by the block service.
+6. **What the promise needs of a drive, after a failure.** A flush that
+   succeeds (or a write with `FUA`) is true for everything written **since the
+   last flush that failed**. It says nothing of what was written before that
+   one: the drive may have given it up and may go on showing it to reads.
+   Giving writes up is reported as a failure, at least once, to the client
+   that wrote them. What was once stable stays stable.
+7. **A failure is every sharer's.** A `FLUSH` covers the whole drive,
+   whatever range a client holds. So when a `FLUSH` fails, or a `WRITE` or
+   `WRITEV` that the drive was given is not reported done, every *other*
+   client that has completed writes not yet covered by a successful `FLUSH`
+   has its next `FLUSH` answered with a failure, once. Its writes may be
+   lost although reads still show them and the drive would take its flush.
+   The client that had the failure is not told again, and a client with no
+   uncovered writes is not disturbed. There is no `FUA` to treat alike: no
+   service here takes one.
+
+   The block service keeps this by badge (`nacre_blk::Unflushed`), so it
+   outlasts a session that the same client opens again; `RELEASE`, the
+   supervisor's word that the client is dead, ends it. The status is the one
+   a failed flush has, `MEDIUM` at block 0, and the drive is not asked. The
+   storage manager is one client of the block service with two of its own,
+   and keeps the same record between those two (its failed flush is
+   `INVALID`, as before).
+
+   What this does not cover:
+   - a new driver instance knows nothing of the last one. A client whose
+     driver was replaced must take everything after its last successful
+     `FLUSH` as unknown (`docs/design-restart.md` 5.4);
+   - a client that dies before it was told takes the knowledge with it: its
+     successor, where it has a new badge (a new instance of the file
+     service), reads what the drive then shows. The stick's writer badge and
+     the storage manager's two clients are not new each time: where no
+     `RELEASE` came between, a successor is answered what its predecessor was
+     owed, which errs on the safe side.
+
+   A client that keeps hitting a bad block can bring another client's pool to
+   read-only until a restart, each failed write failing that pool's next
+   flush. This is accepted: nobody can tell from outside which writes the
+   drive gave up with the one that failed.
+
+   What the drive answers is the failure's status, not the request's: a write
+   or a flush that the drive failed, with whatever status, is `MEDIUM` (a
+   write-protect status is `READ_ONLY`). `INVALID` is what a client takes for
+   a replaced driver, so it is kept for what the driver refused itself.
+
+   The record holds 16 clients. Past that, a failure leaves writers that
+   nobody can name, and from then on a client that is not in the record is
+   failed once when it is met, and every time if there is no place for it.
 
 Nothing in it mentions files, pools, checksums or keys. A FAT reader for the
 ESP, a raw image writer and this file system use the same interface.
@@ -594,7 +642,12 @@ override makes).
 
 **A freed block is not reused until the checkpoint that freed it is
 durable, plus a reuse delay** (default 3 checkpoints), so that the last
-few roots stay whole even on a device that flushed late.
+few roots stay whole even on a device that flushed late. The root an opening
+reads may be in the drive's cache only, so nothing that waits is reused until
+this instance has written a root of its own and had it flushed
+(`docs/filesystem-format.md` 8). Under rules 2 and 6 of 4.3, nothing the
+newest root on the medium names is then written over, however many roots in a
+row were lost before it.
 
 The design needs nothing of the device but that a completed flush means
 durable. It needs no ordering and no atomic write: a torn root record

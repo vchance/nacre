@@ -18,6 +18,7 @@ mod call;
 mod regs;
 mod requests;
 mod service;
+mod unflushed;
 mod vector;
 mod virtio;
 
@@ -31,6 +32,7 @@ pub use regs::{
 };
 pub use requests::{depth_of, Failed, Lane, Request, Requests, Why, DEPTH_WANT, SLOT_DESCRIPTORS};
 pub use service::{Disk, Info, Service, Status};
+pub use unflushed::Unflushed;
 pub use vector::{entry, gather, list_bytes, plan, send, Extent, Pack, Plan, EXTENT_BYTES, LIST_BYTES, MAX_EXTENTS};
 pub use virtio::{
     blocks_of, descriptor, device_config, header, notify_at, queue_parts, queue_size, read_chain,

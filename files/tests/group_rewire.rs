@@ -343,7 +343,7 @@ fn a_group_interrupted_by_the_drivers_end_is_resolved_by_the_pool_every_member()
                         saw_ok += 1;
                         for (i, f) in answers.iter().enumerate() {
                             assert_eq!(f.reply.words[3], rig.service.generation());
-                            assert_eq!(f.reply.words[2], rig.service.fs().unwrap().info().sequence);
+                            assert_eq!(f.reply.words[2], rig.service.fs().unwrap().head());
                             let _ = (slots[i], files[i]);
                         }
                         // OK survives the power.
@@ -402,7 +402,7 @@ fn members_with_different_targets_are_answered_ok_only_for_the_head() {
         again.rewire().unwrap();
         let answers = again.service.resolve_parked();
         assert_eq!(answers.len(), 2);
-        let head = again.service.fs().unwrap().info().sequence;
+        let head = again.service.fs().unwrap().head();
         // The first member's target is one checkpoint before the second's.
         match (answers[0].reply.status, answers[1].reply.status) {
             (status::FAILED, status::OK) => {
@@ -602,7 +602,9 @@ fn a_stale_parked_sync_is_lost_not_failed() {
 /// A rewire that fails (a blank disk, not the pool) still moves the group on
 /// to the new generation and leaves the service waiting for a driver, so a
 /// second `REWIRE` is not probed against the one that failed; the later
-/// rewire resolves every member against the pool.
+/// rewire resolves every member against the pool. The pool is read-only from
+/// the failed rewire on, so no root of this opening can be written, and a
+/// member that landed is `FAILED`: never `OK` from a root only read back.
 #[test]
 fn a_failed_rewire_keeps_the_group_for_the_next() {
     let mut met = 0;
@@ -633,11 +635,9 @@ fn a_failed_rewire_keeps_the_group_for_the_next() {
         assert_eq!(answers.len(), K, "k {k}");
         let statuses: Vec<u32> = answers.iter().map(|f| f.reply.status).collect();
         assert!(statuses.iter().all(|&s| s == statuses[0]), "k {k}: {statuses:?}");
-        if statuses[0] == status::OK {
+        assert_ne!(statuses[0], status::OK, "k {k}");
+        if statuses[0] == status::FAILED && after_power_cut(&rig.driver, "f0") == Some(b"value0".to_vec()) {
             met += 1;
-            for i in 0..K {
-                assert_eq!(after_power_cut(&rig.driver, &format!("f{i}")), Some(format!("value{i}").into_bytes()), "k {k}");
-            }
         }
     }
     assert!(met > 0, "a landed group must be met");

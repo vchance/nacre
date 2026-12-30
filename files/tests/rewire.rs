@@ -4,7 +4,7 @@
 //! if it changed anything, and nothing touches the device while it is lost.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use nacre_files::attach::{self, Attachment, Caller, Facts, Verdict};
@@ -24,11 +24,14 @@ static LOST_IN_BATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 struct Drive {
     stable: MemDevice,
     cache: BTreeMap<u64, Vec<u8>>,
+    /// Writes a failed flush gave up: readable until the power goes, and no
+    /// later flush puts them on the platter.
+    given_up: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Drive {
     fn new(blocks: u64) -> Rc<RefCell<Self>> {
-        Rc::new(RefCell::new(Self { stable: MemDevice::new(blocks), cache: BTreeMap::new() }))
+        Rc::new(RefCell::new(Self { stable: MemDevice::new(blocks), cache: BTreeMap::new(), given_up: BTreeMap::new() }))
     }
 
     /// A copy of the platter as it is, on a drive of its own: another disk
@@ -41,12 +44,13 @@ impl Drive {
             self.stable.read(at, &mut block).unwrap();
             other.write(at, &block, true).unwrap();
         }
-        Rc::new(RefCell::new(Self { stable: other, cache: BTreeMap::new() }))
+        Rc::new(RefCell::new(Self { stable: other, cache: BTreeMap::new(), given_up: BTreeMap::new() }))
     }
 
     /// The power goes: only what was flushed (or written through) is left.
     fn power_cut(&mut self) {
         self.cache.clear();
+        self.given_up.clear();
     }
 }
 
@@ -73,6 +77,16 @@ struct Driver {
     /// extents whose bit is set had landed in the drive's cache when the driver
     /// went in the middle of it (`BlockDevice::write_many`).
     subset: Option<u64>,
+    /// Reads that fail with a medium error.
+    fail_reads: Rc<Cell<usize>>,
+    /// Every write to the data area fails with a medium error; the labels and
+    /// the root slots take theirs.
+    bad_data: Rc<Cell<bool>>,
+    /// Blocks no write reaches: a medium error each.
+    bad_blocks: Rc<RefCell<BTreeSet<u64>>>,
+    /// Flushes that succeed before one that gives the cached writes up, and
+    /// takes the driver with it.
+    forget_after: Rc<Cell<Option<usize>>>,
 }
 
 impl Driver {
@@ -88,6 +102,10 @@ impl Driver {
             timeout_then_lost: Rc::default(),
             gone_next: Rc::default(),
             subset: None,
+            forget_after: Rc::default(),
+            fail_reads: Rc::default(),
+            bad_data: Rc::default(),
+            bad_blocks: Rc::default(),
         }
     }
 
@@ -127,12 +145,17 @@ impl BlockDevice for Driver {
     }
 
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        if self.fail_reads.get() > 0 && !self.lost.get() {
+            self.fail_reads.set(self.fail_reads.get() - 1);
+            return Err(DeviceError::Medium(block));
+        }
         self.step()?;
         let mut drive = self.disk.borrow_mut();
         for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
             let at = block + n as u64;
-            match drive.cache.get(&at) {
-                Some(held) => part.copy_from_slice(held),
+            let held = drive.cache.get(&at).or_else(|| drive.given_up.get(&at)).cloned();
+            match held {
+                Some(held) => part.copy_from_slice(&held),
                 None => drive.stable.read(at, part)?,
             }
         }
@@ -144,6 +167,14 @@ impl BlockDevice for Driver {
             self.fail_writes.set(self.fail_writes.get() - 1);
             return Err(DeviceError::Medium(block));
         }
+        let data_first = nacre_fs::format::DATA_FIRST;
+        if self.bad_data.get() && (data_first..self.info().blocks - data_first).contains(&block) {
+            return Err(DeviceError::Medium(block));
+        }
+        let end = block + data.len().div_ceil(BLOCK) as u64;
+        if let Some(&bad) = self.bad_blocks.borrow().range(block..end).next() {
+            return Err(DeviceError::Medium(bad));
+        }
         let apply = self.apply && self.budget.get() == Some(0) && !self.lost.get();
         if !apply {
             self.step()?;
@@ -151,6 +182,7 @@ impl BlockDevice for Driver {
         {
             let mut drive = self.disk.borrow_mut();
             for (n, part) in data.chunks(BLOCK).enumerate() {
+                drive.given_up.remove(&(block + n as u64));
                 drive.cache.insert(block + n as u64, part.to_vec());
             }
         }
@@ -177,7 +209,8 @@ impl BlockDevice for Driver {
             for (at, (block, data)) in extents.iter().enumerate() {
                 if mask >> (at % 64) & 1 == 1 {
                     for (n, part) in data.chunks(BLOCK).enumerate() {
-                        drive.cache.insert(block + n as u64, part.to_vec());
+                        drive.given_up.remove(&(block + n as u64));
+                drive.cache.insert(block + n as u64, part.to_vec());
                     }
                 }
             }
@@ -186,6 +219,7 @@ impl BlockDevice for Driver {
         let mut drive = self.disk.borrow_mut();
         for (block, data) in extents {
             for (n, part) in data.chunks(BLOCK).enumerate() {
+                drive.given_up.remove(&(block + n as u64));
                 drive.cache.insert(block + n as u64, part.to_vec());
             }
         }
@@ -194,6 +228,15 @@ impl BlockDevice for Driver {
 
     fn flush(&mut self) -> Result<(), DeviceError> {
         self.step()?;
+        if let Some(n) = self.forget_after.get() {
+            if n == 0 {
+                let drive = &mut *self.disk.borrow_mut();
+                drive.given_up.append(&mut drive.cache);
+                self.lost.set(true);
+                return Err(DeviceError::Gone);
+            }
+            self.forget_after.set(Some(n - 1));
+        }
         let mut drive = self.disk.borrow_mut();
         let held = std::mem::take(&mut drive.cache);
         for (at, part) in held {
@@ -228,7 +271,12 @@ const SECOND: u64 = 1_000_000_000;
 
 impl Rig {
     fn new() -> Self {
-        let disk = Drive::new(1024);
+        Self::of(1024)
+    }
+
+    /// The same on a pool of `blocks`.
+    fn of(blocks: u64) -> Self {
+        let disk = Drive::new(blocks);
         let driver = Driver::on(disk);
         let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
         let fs = Fs::format(driver.clone(), options).unwrap();
@@ -940,4 +988,222 @@ fn a_version_mapping_is_answered_the_same_when_it_is_run_after_a_rewire() {
     let clock = rig.clock();
     assert_eq!(rig.service.resolve(unmap(false), 0, &mut buffer, &clock).status, status::OK);
     assert_eq!(rig.service.resolve(unmap(true), 0, &mut buffer, &clock).status, status::FAILED);
+}
+
+/// The root record of a commit is given up by a flush that fails as the driver
+/// goes: the new driver reads it from the drive's cache and its flush succeeds.
+/// Neither the interrupted commit nor `SYNC` is `OK` from that.
+#[test]
+fn a_root_the_drive_gave_up_is_written_anew_before_a_rewired_pool_says_durable() {
+    for interrupted_is_resolved in [true, false] {
+        let mut rig = Rig::new();
+        let slot = rig.open();
+        let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+        let made = rig.ok(slot, op::CREATE, [ROOT_HANDLE, txn, 3, kind::FILE], b"new").0[0];
+        rig.ok(slot, op::WRITE, [made, txn, 0, 5], b"value");
+        rig.driver.forget_after.set(Some(1));
+        assert_eq!(rig.call(slot, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]).0, status::FAILED);
+        let interrupted = rig.service.take_interrupted().expect("the request is kept");
+        rig.rewire().unwrap();
+        if interrupted_is_resolved {
+            let mut buffer = vec![0; BUFFER];
+            let clock = rig.clock();
+            assert_eq!(rig.service.resolve(interrupted, 0, &mut buffer, &clock).status, status::OK);
+        } else {
+            rig.ok(slot, op::SYNC, [0; 4], &[]);
+        }
+        assert_eq!(after_power_cut(&rig.driver, "new"), Some(b"value".to_vec()));
+    }
+}
+
+/// A file made in a transaction that was open when the driver went has a number
+/// the pool gives again: the handle to it names nothing after the rewire.
+#[test]
+fn a_handle_to_a_file_lost_with_the_driver_never_names_the_next_one() {
+    let mut rig = Rig::new();
+    let (slot, other) = (rig.open(), rig.open());
+    let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+    let mine = rig.ok(slot, op::CREATE, [ROOT_HANDLE, txn, 4, kind::FILE], b"mine").0[0];
+    rig.lose_after(0);
+    assert_eq!(rig.call(other, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0, status::FAILED);
+    rig.service.take_interrupted();
+    rig.rewire().unwrap();
+    let theirs = rig.file(other, "theirs", b"theirs alone");
+    assert_eq!(rig.read(slot, mine, 64), Err(status::REMOVED));
+    assert_eq!(rig.read(other, theirs, 64).unwrap(), b"theirs alone");
+}
+
+/// The driver goes and the pool is put on a new one, which takes writes or not.
+fn replace(rig: &mut Rig, slot: usize, big: u64, read_only: bool) {
+    rig.lose_after(0);
+    assert_eq!(rig.read(slot, big, 4096), Err(status::FAILED));
+    rig.service.take_interrupted();
+    rig.driver = rig.driver.replaced();
+    rig.driver.read_only = read_only;
+    if !read_only {
+        rig.driver.flush().unwrap();
+    }
+    rig.service.rewire(rig.driver.clone(), !read_only).unwrap();
+}
+
+/// A pool that became read-only on a new device stays so on the next, which
+/// takes writes, and through a failure there that the pool is opened again for.
+#[test]
+fn a_read_only_pool_stays_read_only_through_recovery() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let big = rig.file(slot, "big", &[5; 40_000]);
+    replace(&mut rig, slot, big, true);
+    replace(&mut rig, slot, big, false);
+    let create = |rig: &mut Rig| rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0;
+    assert_eq!(create(&mut rig), status::READ_ONLY);
+    let generation = rig.service.generation();
+    rig.driver.fail_reads.set(1);
+    assert_eq!(rig.read(slot, big, 4096), Err(status::FAILED));
+    assert_eq!(rig.service.generation(), generation + 1, "the pool was opened again");
+    assert_eq!(create(&mut rig), status::READ_ONLY);
+    assert_eq!(rig.read(slot, big, 4).unwrap(), [5; 4]);
+}
+
+/// A handle to a file that was never written, where the pool opened again is
+/// read-only: its number is not taken back (nothing can be given it), and it
+/// names nothing on this device or the next. No pool of this instance is
+/// writable again, so no new file can come to have the number.
+#[test]
+fn a_handle_to_a_lost_file_names_nothing_while_the_pool_is_read_only() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let big = rig.file(slot, "big", &[5; 40_000]);
+    let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+    let mine = rig.ok(slot, op::CREATE, [ROOT_HANDLE, txn, 4, kind::FILE], b"mine").0[0];
+    for read_only in [true, false] {
+        replace(&mut rig, slot, big, read_only);
+        assert_eq!(rig.read(slot, mine, 64), Err(status::REMOVED), "read-only device {read_only}");
+        let made = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0;
+        assert_eq!(made, status::READ_ONLY);
+    }
+    rig.driver.fail_reads.set(1);
+    assert_eq!(rig.read(slot, big, 4096), Err(status::FAILED));
+    assert_eq!(rig.read(slot, mine, 64), Err(status::REMOVED));
+}
+
+/// M1: each opening at a root frees what was waiting three roots back, whether
+/// or not that root is on the medium.
+#[test]
+fn roots_lost_in_a_row_under_rewires_leave_the_durable_one_whole() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let file = rig.file(slot, "f", &[1; 40_000]);
+    for round in 2..10u8 {
+        let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+        rig.ok(slot, op::WRITE, [file, txn, 0, 40_000], &[round; 40_000]);
+        rig.driver.forget_after.set(Some(1));
+        assert_eq!(rig.call(slot, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]).0, status::FAILED);
+        rig.service.take_interrupted();
+        rig.rewire().unwrap();
+    }
+    assert_eq!(after_power_cut(&rig.driver, "f"), Some(vec![1; 40_000]));
+}
+
+/// A recovery that could open nothing leaves no pool to ask what it was: the
+/// new device of a rewire gets it read-only all the same.
+#[test]
+fn a_recovery_that_opens_nothing_is_still_read_only_after_a_rewire() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let big = rig.file(slot, "big", &[5; 40_000]);
+    rig.driver.fail_reads.set(1);
+    assert_eq!(rig.read(slot, big, 4096), Err(status::FAILED));
+    // The pool opened again fails in its turn, and nothing reads.
+    rig.driver.fail_reads.set(1000);
+    assert_eq!(rig.read(slot, big, 4096), Err(status::FAILED));
+    assert!(rig.service.fs().is_none());
+    rig.driver.fail_reads.set(0);
+    replace(&mut rig, slot, big, false);
+    let made = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0;
+    assert_eq!(made, status::READ_ONLY);
+}
+
+/// A drive whose data area takes nothing and whose root slots work: the pool
+/// is opened again once and then read-only, whatever asked for the checkpoint.
+#[test]
+fn a_drive_that_takes_no_data_leaves_the_pool_read_only() {
+    for durable in [DURABLE, 0] {
+        let mut rig = Rig::new();
+        let slot = rig.open();
+        rig.file(slot, "a", b"data");
+        rig.driver.bad_data.set(true);
+        let mut statuses = Vec::new();
+        for n in 0..79u8 {
+            let name = [b'x', b'A' + n % 26, b'A' + n / 26];
+            let made = rig.call(slot, op::CREATE | durable, [ROOT_HANDLE, 0, 3, kind::FILE], &name).0;
+            statuses.push(match made {
+                status::OK => rig.call(slot, op::SYNC, [0; 4], &[]).0,
+                made => made,
+            });
+        }
+        assert_eq!(statuses[..2], [status::FAILED; 2], "durable {durable}");
+        assert!(statuses[2..].iter().all(|&s| s == status::READ_ONLY), "durable {durable}: {statuses:?}");
+    }
+}
+
+/// A nearly full pool on a drive with a few bad blocks. Making room writes
+/// checkpoints of its own inside a request, and one that lands says nothing of
+/// the commit that fails after it: the pool must not be opened for writing
+/// again for that, request after request.
+#[test]
+fn a_nearly_full_pool_with_bad_blocks_does_not_fail_for_ever() {
+    let (mut full, mut failed, mut read_only) = (0, 0, 0);
+    for seed in 1..=120u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let blocks = 420 + 92 * (seed % 2);
+        let mut rig = Rig::of(blocks);
+        let slot = rig.open();
+        let (count, from) = (3 + next(18), 60 + next(60));
+        let first = nacre_fs::format::DATA_FIRST;
+        let mut in_a_row = 0;
+        for n in 0..400u64 {
+            if n == from {
+                let bad = (0..count).map(|_| first + next(blocks - 2 * first)).collect();
+                *rig.driver.bad_blocks.borrow_mut() = bad;
+            }
+            let name = [b'x', b'A' + (n % 26) as u8, b'A' + (n / 26 % 26) as u8];
+            let (made, words, _) = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 3, kind::FILE], &name);
+            let answer = if made == status::OK {
+                let value = [n as u8; 5000];
+                let written = rig.call(slot, op::WRITE | DURABLE, [words[0], 0, 0, value.len() as u64], &value).0;
+                rig.call(slot, op::RELEASE, [words[0], 0, 0, 0], &[]);
+                in_a_row = 0;
+                written
+            } else {
+                made
+            };
+            match answer {
+                status::OK => in_a_row = 0,
+                status::FAILED => {
+                    in_a_row += 1;
+                    failed += 1;
+                }
+                // Refused after the pool wrote what it had, to make room: a
+                // checkpoint on its own, which does prove something.
+                status::NO_SPACE => {
+                    in_a_row = 0;
+                    full += 1;
+                }
+                status::READ_ONLY => {
+                    read_only += 1;
+                    break;
+                }
+                other => panic!("seed {seed}, request {n}: status {other}"),
+            }
+            assert!(in_a_row <= 2, "seed {seed}: {in_a_row} requests in a row failed by request {n}");
+        }
+    }
+    assert!(full > 0 && failed > 0 && read_only > 0, "full {full}, failed {failed}, read-only {read_only}");
 }

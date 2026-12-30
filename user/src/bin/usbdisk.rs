@@ -304,9 +304,9 @@ struct Stick {
     /// so that another starts from a reset.
     given_up: bool,
     /// The stick was given a write or a flush that it did not report as done, or
-    /// may have lost writes that it did (`CopyDevice::in_doubt`).
+    /// may have lost writes that it did (`CopyDevice::doubts`): how often.
     #[cfg(feature = "usb-write")]
-    doubt: bool,
+    doubts: u64,
     /// Reads until this driver hangs, for the test; `None`: never.
     #[cfg(feature = "usb-crash-test")]
     hang_in: Option<u32>,
@@ -389,7 +389,7 @@ impl Stick {
             unsafe { buffer.copy_in(offset + at as u64, piece.as_mut_ptr(), piece.len()) }.is_ok()
         });
         // Some of these errors come before anything was sent: they count too.
-        self.doubt |= matches!(wrote, Err(FromError::Write(_)));
+        self.doubts += u64::from(matches!(wrote, Err(FromError::Write(_))));
         self.note_lost();
         match wrote {
             Ok(()) => Outcome::Ok,
@@ -425,7 +425,7 @@ impl Stick {
             return false;
         }
         self.given_up = true;
-        self.doubt = true;
+        self.doubts += 1;
         true
     }
 }
@@ -459,7 +459,7 @@ impl CopyDevice for Stick {
             Ok(Flushed::Unsupported) => Outcome::Unsupported,
             Err(error) => outcome(error),
         };
-        self.doubt |= done != Outcome::Ok;
+        self.doubts += u64::from(done != Outcome::Ok);
         self.note_lost();
         done
     }
@@ -495,14 +495,14 @@ impl CopyDevice for Stick {
     }
 
     #[cfg(feature = "usb-write")]
-    fn in_doubt(&self) -> bool {
-        self.doubt
+    fn doubts(&self) -> u64 {
+        self.doubts
     }
 
     /// This build has no write command, and sends no flush.
     #[cfg(not(feature = "usb-write"))]
-    fn in_doubt(&self) -> bool {
-        false
+    fn doubts(&self) -> u64 {
+        0
     }
 
     fn poll_ns(&self) -> Option<u64> {
@@ -652,7 +652,7 @@ fn run(interface: u8, hang: bool) -> Result<Ended, Stop> {
         block_size: info.block_size,
         given_up: false,
         #[cfg(feature = "usb-write")]
-        doubt: false,
+        doubts: 0,
         #[cfg(feature = "usb-crash-test")]
         hang_in: hang.then_some(HANG_AFTER),
     };

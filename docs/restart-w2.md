@@ -113,7 +113,7 @@ it sees the pool. `Service::request` keeps the request the loss interrupted
 | Request | Answer |
 |---|---|
 | Read-only (`READ`, `LOOKUP`, `STAT`, `LIST`, `VERSIONS`, `OPEN_AT`, `AT_TIME`, `COMMITS`, `SYNC`, `INFO`, `MAP_VERSION`) | Run again **once** (bytes copied out of the session buffer again, as for any request); a second loss during that run answers `FAILED`, never a third run (a request that ends the driver is not run again and again) |
-| `COMMIT DURABLE` | By the checkpoint the commit **itself** was making (`Fs::commit_target`, set after any space was made): `OK` with the commit's number and id (and the **new** generation) iff the reopened pool's head is exactly that number **and** the pool was read from a device that was flushed; `ABORTED` if it is the number before (or the commit never got to its own checkpoint: the transaction went with the reopen); `FAILED` and an alarm line (`files: WRONG, the pool after the rewire is older…`) if the pool is older than the request began on, or is none of those numbers |
+| `COMMIT DURABLE` | By the checkpoint the commit **itself** was making (`Fs::commit_target`, set after any space was made): `OK` with the commit's number and id (and the **new** generation) iff the reopened pool's head is exactly that number **and** the pool was read from a device that was flushed, and a new root written by this instance has then been flushed (`docs/filesystem-format.md`, "The root an opening reads is in doubt"; a read-only pool answers `FAILED`); `ABORTED` if it is the number before (or the commit never got to its own checkpoint: the transaction went with the reopen); `FAILED` and an alarm line (`files: WRONG, the pool after the rewire is older…`) if the pool is older than the request began on, or is none of those numbers |
 | `COMMIT` (not durable) | `ABORTED` (nothing of it reaches the device by itself); never `OK` |
 | anything else | `FAILED`: it may have landed (it commits by itself) and its answer (a handle, an offset) cannot be made again. **Never run again.** |
 
@@ -348,9 +348,9 @@ exercises:
   covers at every point; in the guest the kill lands where it lands.
 * `OPEN` is `FULL` while Detached: a client that opens a session during the gap
   is refused, not parked (design 4.3).
-* No fuzz target for the file service exists in `fuzz/`; the design's
-  `DeviceLost`/`Rewire` events for it are covered by the proptest model and the
-  device-loss sweep instead.
+* The fuzz target `files` (`fuzz/fuzz_targets/files.rs`) drives the file
+  service with the design's `DeviceLost`/`Rewire` events at any device call,
+  beside the proptest model and the device-loss sweep.
 * **Not run:** a real controller's cache on `CC.EN = 0` (open question 8:
   flushed first as R5 does), the sticky read-only path in the guest, hardware, the
   aarch64 kernels (no disk driver there).

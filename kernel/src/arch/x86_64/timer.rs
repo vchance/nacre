@@ -328,9 +328,13 @@ pub fn apic_id_of(core: usize) -> u32 {
 /// is taken at once and ends the sleep: a kick sent after the caller's last
 /// look for work is not missed. The handler returns here, in the kernel.
 pub fn idle() {
+    #[cfg(feature = "rt-report")]
+    crate::rtholds::unmasking();
     // SAFETY: the handlers for every vector that can arrive are installed and
     // do not touch kernel state; interrupts are masked again on return.
     unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+    #[cfg(feature = "rt-report")]
+    crate::rtholds::woke();
     #[cfg(feature = "usb-report")]
     super::progress::test_panic();
 }
@@ -339,6 +343,8 @@ pub fn idle() {
 /// the kernel, which a program's running would otherwise let in. An interrupt
 /// is taken after the instruction that follows `sti`.
 pub fn poll_interrupts() {
+    #[cfg(feature = "rt-report")]
+    crate::rtholds::unmasking();
     // SAFETY: as for `idle`.
     unsafe { asm!("sti", "nop", "cli", options(nomem, nostack)) };
 }

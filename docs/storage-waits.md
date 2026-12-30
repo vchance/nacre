@@ -53,7 +53,18 @@ worst batch can give up first. A batch cut by its
 budget leaves no command in flight and is answered `AGAIN`, not `TIMEOUT`: the
 client sends the rest (`nacre_blk::send`), so a slow drive costs calls, not a
 failed pool (a `TIMEOUT` fails the pool, and a pool that fails before its first
-successful checkpoint is reopened read-only).
+successful checkpoint is reopened read-only; the copy of its root that an
+opening with no room for a tree writes is not one).
+
+The root task's `SYNC` to the file service's first start (`finish_first`)
+waits one `DRIVER_CALL_WAIT_NS` (45 s) for the whole request (`off` asks again
+every 5 s, for three times that). The first checkpoint after an opening makes more flushes than one
+later: four where the device has no `FUA` (before the first write, after the
+trees, after each ring) and two with it, and two or three more where the pool
+also records what the opening made free (`docs/filesystem-format.md` 7). A
+drive slow enough to use up the wait makes `finish_first` report the first
+start "in doubt" although it completes: a false warning, not damage. No
+timeout was raised.
 
 Consequences, as designed: a wedged driver process blocks the single-threaded
 `files` service for up to 45/60 s a call; a drive with a small MDTS fails a
