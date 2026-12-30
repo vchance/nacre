@@ -83,8 +83,8 @@ impl Blocks {
     /// bytes more when there is no room, and says whether it has called
     /// [`Self::mapped`] with them.
     ///
-    /// An alignment above a page is met for large blocks only as far as the
-    /// heap's own start allows.
+    /// The address is as `layout` aligns it, above a page too: it is the
+    /// address that is aligned, wherever the heap starts.
     pub fn allocate(&mut self, layout: Layout, grow: &mut impl FnMut(&mut Self, usize) -> bool) -> *mut u8 {
         if let Some(class) = class(layout) {
             let head = self.small[class];
