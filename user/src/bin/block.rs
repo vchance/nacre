@@ -22,7 +22,7 @@ use nacre_blk::{
     blocks_of, bring_up, decide, device_config, fail, features_of, max_queue, notify_at, notify_off,
     offered_features, queue_parts, queue_size, queue_vector, reset_first, sector_of, virtqueue, Failed,
     Info, Lane, Mark, Offer, Queue, Refuse, Regs, Request, Requests, Why, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT,
-    CONFIG_WCE, ID_BYTES, MAX_EXTENTS, MAX_TRANSFER, S_IOERR, S_UNSUPP, T_FLUSH, T_GET_ID, T_IN, T_OUT,
+    CONFIG_WCE, ID_BYTES, MAX_EXTENTS, MAX_TRANSFER, Status, T_FLUSH, T_GET_ID, T_IN, T_OUT,
     WRITEBACK_AT, BeforeClaim,
 };
 use user::blockserve::{serve, stuck_now, traced_batch, Batch, Buffers, Device, Outcome, Part, Root, Roots};
@@ -375,13 +375,16 @@ impl Virtio {
         match self.requests.run(&mut self.lane, requests) {
             Ok(done) if done < parts.len() => Batch::Stopped(done),
             Ok(_) => Batch::Done,
-            Err(failed) => Batch::Failed(failed.index, outcome(failed)),
+            Err(failed) => Batch::Failed(failed.index, outcome(failed, write)),
         }
     }
 
     fn one(&mut self, request: Option<Request>) -> Outcome {
         match request {
-            Some(request) => self.requests.run(&mut self.lane, &[request]).map_or_else(outcome, |_| Outcome::Ok),
+            Some(request) => {
+                let changes = !request.device_writes;
+                self.requests.run(&mut self.lane, &[request]).map_or_else(|f| outcome(f, changes), |_| Outcome::Ok)
+            }
             None => Outcome::Invalid,
         }
     }
@@ -389,12 +392,13 @@ impl Virtio {
 
 const FLUSH: Request = Request { kind: T_FLUSH, sector: 0, data: None, device_writes: false };
 
-fn outcome(failed: Failed) -> Outcome {
-    match failed.why {
-        Why::Gone => Outcome::Dead,
-        Why::Status(S_IOERR) | Why::Short => Outcome::Medium,
-        Why::Status(S_UNSUPP) => Outcome::Unsupported,
-        Why::Status(_) | Why::Invalid => Outcome::Invalid,
+/// `changes`: the request was a write or a flush ([`Why::status`]).
+fn outcome(failed: Failed, changes: bool) -> Outcome {
+    match failed.why.status(changes) {
+        Status::Gone => Outcome::Dead,
+        Status::Medium(_) => Outcome::Medium,
+        Status::Unsupported => Outcome::Unsupported,
+        _ => Outcome::Invalid,
     }
 }
 
@@ -433,8 +437,8 @@ impl Device for Virtio {
         self.one(Some(FLUSH))
     }
 
-    fn in_doubt(&self) -> bool {
-        self.requests.in_doubt()
+    fn doubts(&self) -> u64 {
+        self.requests.doubts()
     }
 
     /// There is no shutdown to tell the disk of: it is flushed, and says that

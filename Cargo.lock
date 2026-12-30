@@ -380,6 +380,7 @@ dependencies = [
 name = "nacre-files"
 version = "0.1.0"
 dependencies = [
+ "nacre-blk",
  "nacre-fs",
  "proptest",
 ]
