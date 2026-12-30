@@ -462,21 +462,26 @@ client can make it hold has a bound. In MiB:
 | Open transactions, all sessions | 8.5 | `proto::TXN_SHARE`, `TXN_SHARED`; `FULL` |
 | Mappings, 512 KiB a session | 4.0 | `demand::LIMIT`; `FULL` |
 | Content committed and not written | 2.0 | `nacre_fs::DIRTY_LIMIT`; it is written |
-| Tree nodes changed and not written | 2.0 | `nacre_fs::CHANGED_LIMIT`; a checkpoint |
+| Tree nodes changed and not written, the pool's too | 2.0 | `nacre_fs::CHANGED_LIMIT`; a checkpoint |
 | Clean tree nodes cached | 2.0 | `CACHE_BYTES`; the cache is emptied |
-| The conflict log | 1.5 | `LOG_BYTES`; the oldest go, and who began before them conflicts |
+| The conflict log | 2.0 | `LOG_BYTES`, an eighth of it a grant; `FULL` while another's transaction is kept, else the oldest go |
 | Files read ahead, writes queued | 1.3 | `STREAMS`, the device's batch |
 | Image, stack, session and drive buffers, page tables | 2.5 | 2.3 measured in a boot |
-| **Sum** | **23.8** | of 32 |
+| **Sum** | **24.3** | of 32 |
 
 `files/tests/memory.rs` fails if the sum and 2 MiB do not fit the budget, and
-then fills these on the programs' heap (`heap/`). Filled, it had 16 MiB live
+then fills these on the programs' heap (`heap/`). Filled, it had 18 MiB live
 and had used 24 MiB of heap: the heap does not merge small blocks, and a list
 that grows leaves its old place behind.
 
 Not bounded by any of this: the pool's map of its free space (more the more
 pieces it is in), the list of kept commits (8 bytes and its place each), and
-each grant's count of what it stored.
+each grant's count of what it stored. A format 2 pool, which no program makes,
+has every chunk offset of a file collected to cut it. **Open:** giving up
+history for space, where a commit given up holds very many small chunks,
+takes an entry in the free map's lists for each block, and more than 10 MiB at
+150,000 of them: a file of 600 MiB in 4 KiB chunks, removed, on a pool that
+then fills.
 
 A change of the service's own that drops more than 2048 chunks of one file (a
 truncation, a removal) is made in pieces, each a commit: a loss in the middle

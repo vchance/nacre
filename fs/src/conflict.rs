@@ -16,7 +16,7 @@ pub const OWNERS: usize = 8;
 pub const OWNER_KEYS: usize = 1 << 13;
 /// The most memory the keys kept take ([`cost`]): long names fill it well
 /// before the counts above do, and then the oldest go, whoever's they are.
-pub const LOG_BYTES: usize = 3 << 19;
+pub const LOG_BYTES: usize = 2 << 20;
 /// Past this many owners, those that hold nothing are dropped.
 const OWNERS_KEPT: usize = 8 * OWNERS;
 
@@ -39,15 +39,16 @@ pub struct OpenSince {
 
 #[derive(Default)]
 struct Owner {
-    /// How many of the keys are its.
+    /// How many of the keys are its, and what they cost.
     count: usize,
+    bytes: usize,
     /// The newest of its changes that was forgotten although one of its own
     /// transactions could have needed it.
     floor: u64,
     /// When it was last refused: `OpenSince::kept`, `count`, and how many of its
-    /// keys could not be forgotten. So a client that asks again and again does
+    /// keys, and bytes of them, could not be forgotten. So a client that asks again and again does
     /// not have the log looked through each time.
-    refused: Option<(u64, usize, usize)>,
+    refused: Option<(u64, usize, usize, usize)>,
 }
 
 pub(crate) struct ConflictLog {
@@ -113,11 +114,14 @@ impl ConflictLog {
                 Some((_, before)) => {
                     if let Some(before) = self.owners.get_mut(&before) {
                         before.count -= 1;
+                        before.bytes -= takes;
                     }
                 }
                 None => self.bytes += takes,
             }
-            self.owners.entry(owner).or_default().count += 1;
+            let known = self.owners.entry(owner).or_default();
+            known.count += 1;
+            known.bytes += takes;
         }
         if self.keys.len() > self.share * OWNERS || self.bytes > self.most {
             // Down to half, so that this is not done for each commit: the
@@ -151,16 +155,6 @@ impl ConflictLog {
         }
     }
 
-    /// The owner is gone: it has no open transaction and will commit no more.
-    /// Its keys stay, for the others.
-    pub(crate) fn forget_owner(&mut self, owner: u64) {
-        if self.owners.get(&owner).is_some_and(|o| o.count == 0) {
-            self.owners.remove(&owner);
-        } else if let Some(known) = self.owners.get_mut(&owner) {
-            (known.floor, known.refused) = (0, None);
-        }
-    }
-
     /// Forgets what `gone` says: the newest commit among it, 0 for nothing.
     fn forget(&mut self, gone: impl Fn(u64, u64) -> bool) -> u64 {
         let owners = &mut self.owners;
@@ -171,6 +165,7 @@ impl ConflictLog {
             if gone {
                 if let Some(owner) = owners.get_mut(owner) {
                     owner.count -= 1;
+                    owner.bytes -= cost(key);
                 }
                 newest = newest.max(*tick);
                 *bytes -= cost(key);
@@ -199,20 +194,28 @@ impl ConflictLog {
         // The keys it would add to the log, and of these the ones that are not
         // its owner's already.
         let (mut wanted, mut new) = (0, 0);
+        let (mut wanted_bytes, mut new_bytes) = (0, 0);
         let covered = |key: &[u8]| record_of(key).is_some_and(|record| txn.get(&record).is_some());
         for (key, _) in txn.changes().filter(|(key, _)| !covered(key)) {
             wanted += 1;
-            new += usize::from(self.keys.get(key).is_none_or(|(_, who)| *who != owner));
+            wanted_bytes += cost(key);
+            if self.keys.get(key).is_none_or(|(_, who)| *who != owner) {
+                new += 1;
+                new_bytes += cost(key);
+            }
         }
-        let share = self.share;
-        let count = self.owners.get(&owner).map_or(0, |o| o.count);
-        if count + new <= share {
+        // A share of the keys, and of the memory, which long names fill first.
+        let (share, share_bytes) = (self.share, self.most / OWNERS);
+        let (count, bytes) = self.owners.get(&owner).map_or((0, 0), |o| (o.count, o.bytes));
+        if count + new <= share && bytes + new_bytes <= share_bytes {
             return true;
         }
         let known = self.owners.entry(owner).or_default();
         let since = |began: Option<u64>| began.unwrap_or(u64::MAX);
         let (own, others, kept) = (since(open.own), since(open.others), since(open.kept));
-        if known.refused.is_some_and(|(at, count, needed)| at == kept && count == known.count && needed + new > share) {
+        if known.refused.is_some_and(|(at, count, needed, needed_bytes)| {
+            at == kept && count == known.count && (needed + new > share || needed_bytes + new_bytes > share_bytes)
+        }) {
             return false;
         }
         // What can go, the least harmful first: changes from before every
@@ -222,14 +225,25 @@ impl ConflictLog {
         let nobody = own.min(others);
         let limits = [nobody, others, kept];
         let (mut left, mut needed) = ([wanted; 3], 0);
+        let (mut left_bytes, mut needed_bytes) = ([wanted_bytes; 3], 0);
         for (key, (tick, _)) in self.keys.iter().filter(|(_, (_, who))| *who == owner) {
-            needed += usize::from(*tick > kept);
+            if *tick > kept {
+                needed += 1;
+                needed_bytes += cost(key);
+            }
             if txn.get(key).is_none() || covered(key) {
                 limits.iter().zip(&mut left).for_each(|(limit, left)| *left += usize::from(tick > limit));
+                for (limit, left) in limits.iter().zip(&mut left_bytes) {
+                    *left += if tick > limit { cost(key) } else { 0 };
+                }
             }
         }
-        let Some(step) = left.iter().position(|left| *left <= share) else {
-            known.refused = Some((kept, known.count, needed));
+        // Where nobody is kept from anything, one transaction with more long
+        // names than a share holds is still taken: it could not be tried again
+        // to any other end.
+        let fits = |step: usize| left[step] <= share && (left_bytes[step] <= share_bytes || limits[step] == u64::MAX);
+        let Some(step) = (0..3).find(|&step| fits(step)) else {
+            known.refused = Some((kept, known.count, needed, needed_bytes));
             return false;
         };
         let newest = self.forget(|tick, who| tick <= nobody || who == owner && tick <= limits[step]);
@@ -277,13 +291,41 @@ mod tests {
     }
 
     #[test]
+    fn long_names_do_not_push_out_a_transaction_that_is_kept() {
+        let mut log = ConflictLog::new();
+        let mut kept = Txn::at(0);
+        kept.note_read(&object_key(1, item::RECORD, &[]));
+        let open = OpenSince { own: None, others: Some(0), kept: Some(0) };
+        let mut tick = 0;
+        let refused = loop {
+            let mut key = object_key(2, item::ENTRY, &[]);
+            key.resize(250, b'n');
+            key.extend_from_slice(&u64::to_be_bytes(tick));
+            let mut t = Txn::at(tick);
+            t.put(key.clone(), Vec::new());
+            if !log.room(7, &mut t, &open, tick) {
+                break tick;
+            }
+            tick += 1;
+            log.add(tick, 7, alloc::vec![key]);
+            assert!(tick < 1000, "never refused");
+        };
+        assert!(refused > 200, "{refused}");
+        assert!(!log.conflicts(8, &kept), "the kept transaction conflicts");
+        // With nobody kept from anything, it goes on.
+        let mut t = Txn::at(tick);
+        t.put(object_key(2, item::ENTRY, b"next"), Vec::new());
+        assert!(log.room(7, &mut t, &OpenSince::default(), tick));
+    }
+
+    #[test]
     fn long_names_of_many_owners_take_a_bounded_amount_and_miss_no_conflict() {
         let mut log = ConflictLog::new();
         for tick in 1..=4000u64 {
             let mut key = object_key(tick, item::ENTRY, &[]);
             key.resize(264, b'n');
             let mut t = Txn::at(tick - 1);
-            t.reads.insert(key.clone());
+            t.note_read(&key);
             log.add(tick, tick % 200, alloc::vec![key]);
             assert!(log.bytes <= LOG_BYTES, "{}", log.bytes);
             assert!(log.conflicts(1000, &t));

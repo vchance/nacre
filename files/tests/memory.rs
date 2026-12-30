@@ -1,6 +1,6 @@
 //! All that the file service holds at once, each part filled as far as a
 //! client can fill it, on the programs' own heap (`heap/`) given no
-//! more than the service has of its 24 MiB. An allocation that fails ends
+//! more than the service has of its 32 MiB. An allocation that fails ends
 //! this test, as it ends the service.
 //!
 //! No test harness: the heap is the whole process's.
@@ -146,7 +146,12 @@ impl BlockDevice for Drive {
         Ok(())
     }
     fn write(&mut self, block: u64, data: &[u8], _: bool) -> Result<(), DeviceError> {
-        self.at(block, data.len()).copy_from_slice(data);
+        // Only what differs: the large files are zeros, and the host gives
+        // memory to what is written.
+        let to = self.at(block, data.len());
+        if to != data {
+            to.copy_from_slice(data);
+        }
         Ok(())
     }
     fn flush(&mut self) -> Result<(), DeviceError> {
@@ -201,6 +206,47 @@ const PARTS: usize = proto::TXN_SHARE as usize * SESSIONS
     + NOT_HEAP_PAGES * PAGE;
 const SPARE: usize = 2 << 20;
 
+/// What a transaction is filled with, one request's worth at a time.
+#[derive(Clone, Copy)]
+enum Fill {
+    /// Lists that start after names of this length.
+    Listed(usize),
+    /// New files with this many bytes in them.
+    Written(usize),
+}
+
+impl Rig {
+    /// Fills a transaction of `slot` with up to `most` of `fill`: the
+    /// transaction, and how many it took before one was refused.
+    fn filled(&mut self, slot: usize, fill: Fill, most: usize) -> (u64, usize) {
+        let txn = self.ok(slot, op::BEGIN, [0; 4], &[])[0];
+        for n in 0..most {
+            let fits = match fill {
+                Fill::Listed(len) => {
+                    let after = format!("{n:0len$}");
+                    self.call(slot, op::LIST, [ROOT_HANDLE, txn, len as u64, 0], after.as_bytes()).0 == status::OK
+                }
+                Fill::Written(bytes) => {
+                    let name = format!("w{n}");
+                    let words = [ROOT_HANDLE, txn, name.len() as u64, kind::FILE];
+                    let (made, file) = self.call(slot, op::CREATE, words, name.as_bytes());
+                    made == status::OK && {
+                        let data = vec![7; bytes];
+                        let written = self.call(slot, op::WRITE, [file[0], txn, 0, bytes as u64], &data).0;
+                        // A refusal ends the transaction, not the handle.
+                        self.ok(slot, op::RELEASE, [file[0], 0, 0, 0], &[]);
+                        written == status::OK
+                    }
+                }
+            };
+            if !fits {
+                return (txn, n);
+            }
+        }
+        (txn, most)
+    }
+}
+
 fn said(what: &str) {
     let used_to = HEAP.with(|state| state.blocks.used_to() - (state.blocks.end() - state.mapped));
     println!(
@@ -214,10 +260,14 @@ fn said(what: &str) {
 
 fn main() {
     assert!(PARTS + SPARE <= budget_pages() * PAGE, "the parts take {} KiB of {} pages", PARTS >> 10, budget_pages());
-    const BLOCKS: u64 = 128 << 10;
+    // Room enough that no history is given up for space in this test: that
+    // holds much that nothing bounds yet (`docs/filesystem-service.md`).
+    const BLOCKS: u64 = 768 << 10;
     let bytes = BLOCKS as usize * BLOCK;
-    let drive = Drive(outside(bytes), BLOCKS);
-    drive.at(0, bytes).fill(0);
+    // SAFETY: the size is not zero.
+    let at = unsafe { System.alloc_zeroed(Layout::from_size_align(bytes, PAGE).unwrap()) } as usize;
+    assert_ne!(at, 0, "the host has no memory");
+    let drive = Drive(at, BLOCKS);
     let options = FormatOptions { pool: *b"file memory pl!!", retention: Retention::DEFAULT, ..FormatOptions::default() };
     drop(Fs::format(drive, options).unwrap());
     LIMIT.store(used() + budget_pages() - NOT_HEAP_PAGES, Relaxed);
@@ -320,9 +370,11 @@ fn main() {
 
     // Every transaction there can be, and together nearly all they may hold:
     // 1 MiB a session, 8 MiB of the 8.5.
+    let mut held = Vec::new();
     for s in 0..SESSIONS {
         for t in 0..TXNS {
             let txn = rig.ok(s, op::BEGIN, [0; 4], &[])[0];
+            held.push((s, txn));
             let file = rig.create(s, ROOT_HANDLE, txn, &format!("held{s}.{t}"), kind::FILE);
             for n in 0..8 {
                 rig.ok(s, op::WRITE, [file, txn, n * BUFFER as u64, BUFFER as u64], &piece);
@@ -344,6 +396,55 @@ fn main() {
     said("more changes");
     rig.ok(0, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 12, 0], b"small chunks");
     said("the large file removed");
+
+    // Transactions filled with one kind of thing after another, and ended, as
+    // in `heap_attack.rs`, but on top of all that is held by now.
+    for (s, txn) in held {
+        rig.call(s, op::ABORT, [txn, 0, 0, 0], &[]);
+    }
+    let listed = [5, 20, 50, 110, 240, 255].map(Fill::Listed);
+    let written = [500, 1000, 2000, 60_000].map(Fill::Written);
+    for fill in listed.into_iter().chain(written) {
+        let mut open = Vec::new();
+        for s in 0..SESSIONS - 1 {
+            for _ in 0..TXNS {
+                let (probe, fit) = rig.filled(s, fill, 100_000);
+                rig.call(s, op::ABORT, [probe, 0, 0, 0], &[]);
+                open.push((s, rig.filled(s, fill, fit).0));
+            }
+        }
+        for (s, txn) in open {
+            rig.call(s, op::ABORT, [txn, 0, 0, 0], &[]);
+        }
+    }
+    said("transactions of every kind");
+
+    // Every block a commit stops using is an entry in the pool's own tree,
+    // whose changed nodes are held like any other's: many files one after
+    // another, and one larger than anything above, of the smallest chunks.
+    // The transactions above are by now too old to be kept from anything, so
+    // that the log refuses nobody for them.
+    rig.now += 11_000_000_000;
+    let zeros = vec![0; BUFFER];
+    let chunked = |rig: &mut Rig, name: &str, pieces: u64| {
+        let file = rig.create(0, ROOT_HANDLE, 0, name, kind::FILE | 12 << 16);
+        for n in 0..pieces {
+            rig.ok(0, op::WRITE, [file, 0, n * BUFFER as u64, BUFFER as u64], &zeros);
+        }
+        file
+    };
+    for n in 0..600 {
+        let file = chunked(&mut rig, &format!("mib{n}"), 16);
+        rig.ok(0, op::RELEASE, [file, 0, 0, 0], &[]);
+    }
+    for n in 0..600 {
+        let name = format!("mib{n}");
+        rig.ok(0, op::REMOVE, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
+    }
+    said("600 files of 1 MiB removed");
+    let file = chunked(&mut rig, "700 MiB", 700 * 16);
+    rig.ok(0, op::TRUNCATE, [file, 0, 0, 0], &[]);
+    said("a file of 700 MiB cut to nothing");
     let fs = rig.service.fs().unwrap();
     fs.checkpoint().unwrap();
     let ever = HEAP.with(|state| state.blocks.used_to() - (state.blocks.end() - state.mapped));

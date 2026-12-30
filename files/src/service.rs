@@ -1335,17 +1335,17 @@ impl<D: BlockDevice + Clone> Service<D> {
                     // A file of many chunks is shortened first, in changes of
                     // their own: one that held them all would take more
                     // memory than there is, and is refused.
-                    let mut pieces = false;
                     // What is wrong with the request is said by the change below.
-                    while let Ok(Some((file, cut))) = fs.cut_of_removed(None, &dir, &name, PIECE_CHUNKS) {
-                        piece(fs, ledger, (session.grant, open), &file, cut)?;
-                        pieces = true;
-                    }
-                    if pieces {
+                    if let Ok(Some((file, cuts))) = fs.cuts_of_removed(None, &dir, &name, PIECE_CHUNKS)
+                        && !cuts.is_empty()
+                    {
+                        for &cut in cuts.iter().rev() {
+                            piece(fs, ledger, (session.grant, open), &file, cut)?;
+                        }
                         settle_pieces(fs, ledger, (session.grant, open))?;
                     }
                 } else if let Some(txn) = session.txn(b)?
-                    && matches!(fs.cut_of_removed(Some(txn), &dir, &name, TXN_ITEMS), Ok(Some(_)))
+                    && matches!(fs.cuts_of_removed(Some(txn), &dir, &name, TXN_ITEMS), Ok(Some((_, cuts))) if !cuts.is_empty())
                 {
                     return refuse(status::FULL);
                 }
@@ -1494,16 +1494,16 @@ impl<D: BlockDevice + Clone> Service<D> {
             op::TRUNCATE => {
                 let file = session.handle(a)?;
                 if b == 0 {
-                    let mut pieces = false;
-                    while let Ok(Some(cut)) = fs.cut_of(None, &file, c, PIECE_CHUNKS) {
-                        piece(fs, ledger, (session.grant, open), &file, cut)?;
-                        pieces = true;
-                    }
-                    if pieces {
+                    if let Ok(cuts) = fs.cuts_of(None, &file, c, PIECE_CHUNKS)
+                        && !cuts.is_empty()
+                    {
+                        for &cut in cuts.iter().rev() {
+                            piece(fs, ledger, (session.grant, open), &file, cut)?;
+                        }
                         settle_pieces(fs, ledger, (session.grant, open))?;
                     }
                 } else if let Some(txn) = session.txn(b)?
-                    && matches!(fs.cut_of(Some(txn), &file, c, TXN_ITEMS), Ok(Some(_)))
+                    && matches!(fs.cuts_of(Some(txn), &file, c, TXN_ITEMS), Ok(cuts) if !cuts.is_empty())
                 {
                     return refuse(status::FULL);
                 }

@@ -82,6 +82,11 @@ make all long transactions of the others fail, for ever.
   transaction needs is forgotten, then what only the client's own transactions
   need. If that is not enough the commit answers `FULL`, and nothing has changed:
   the transaction stays open and can be tried again.
+- A grant also has a share of the log's memory, an eighth of 2 MiB, since the
+  file service's heap is bounded: about 2,000 short keys, or 500 names of 240
+  bytes, so that this and not the 8,192 is what a grant meets. Past it the commit answers `FULL` in the same way, so long names do
+  not push out what another's transaction needs. Where no other transaction is
+  still kept, a commit is taken whatever its size.
 - So a client that changes more than 8,192 keys beside its own open transaction
   can make that transaction conflict. Before, it took 65,536 changes.
 - **Clients with the same grant are not protected from each other here:** when one
