@@ -890,8 +890,10 @@ impl<D: BlockDevice> Fs<D> {
                 if owned.size != record.size || owned.chunk_shift != record.chunk_shift || owned.inline() != record.inline() {
                     report.fault(format!("object {id} version {} does not agree with content {}", record.changed, record.content));
                 }
-                let stores = record.content == record.changed;
                 let is_current = file.current.as_ref().and_then(|ver| ver.record).is_some_and(|cur| cur.changed == record.changed);
+                // Code before 2026-12-30 left a marked file naming the sequence
+                // before after a change of metadata; its bytes are current.
+                let stores = record.content == record.changed || (is_current && record.no_history());
                 // Setting NO_HISTORY removes past 04/05 items and leaves the
                 // record, including an INLINE flag whose bytes are gone.
                 if gone && !is_current {

@@ -7,6 +7,7 @@ pub mod world;
 use std::collections::BTreeMap;
 
 use nacre_fs::model::{Entry, Model, history_tree_of, observe};
+use nacre_fs::format::VERSION_2;
 use nacre_fs::*;
 
 /// A stamp for test time `n`: a fixed boot, `n` seconds on both clocks.
@@ -82,7 +83,16 @@ pub fn same<D: BlockDevice>(fs: &mut Fs<D>, model: &Model) -> Result<(), String>
     for (&sequence, objects) in &model.commits {
         let old = fs.open_at(&root, sequence).map_err(|e| format!("commit {sequence}: {e:?}"))?;
         let got = observe(fs, &old).map_err(|e| format!("reading commit {sequence}: {e:?}"))?;
-        let want = history_tree_of(objects);
+        let mut want = history_tree_of(objects);
+        if fs.format_version() == VERSION_2 {
+            // A file made without history keeps no version of itself, so its
+            // earlier attributes are gone too, which section 14.5 allows.
+            for (path, entry) in want.iter_mut().filter(|(_, entry)| entry.facts.flags.has(FileFlags::NO_HISTORY)) {
+                if got.get(path).is_some_and(|got| got.attrs.is_empty()) {
+                    entry.attrs.clear();
+                }
+            }
+        }
         if got != want {
             return Err(format!("commit {sequence}: {}", difference(&got, &want)));
         }
@@ -108,6 +118,12 @@ pub fn fresh(blocks: u64) -> Fs<MemDevice> {
     Fs::format(MemDevice::new(blocks), options()).unwrap()
 }
 
+thread_local!(
+    /// The format version of the pools this test makes.
+    pub static VERSION: std::cell::Cell<u32> =
+        std::cell::Cell::new(std::env::var("NACRE_FS_VERSION").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+);
+
 /// The options the tests format with: a fixed identifier and time 1.
 pub fn options() -> FormatOptions {
     FormatOptions {
@@ -115,7 +131,7 @@ pub fn options() -> FormatOptions {
         name: "test".into(),
         retention: Retention::DEFAULT,
         stamp: stamp(1),
-        version: 1,
+        version: VERSION.get(),
     }
 }
 
