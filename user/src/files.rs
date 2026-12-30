@@ -678,6 +678,23 @@ impl Session {
         Ok((bytes, words[2] != 0 || words[1] as usize > bytes))
     }
 
+    /// [`Session::list_after`] with what [`Session::stat`] says of each name,
+    /// in one request (`proto::op::LIST_STAT`): whole entries only, as many
+    /// as fit in `into`, which must hold `proto::ENTRY_ROOM` bytes at least.
+    /// Answers the bytes left in `into`, to be read with [`proto::listed`],
+    /// and whether to ask again after the last name in them.
+    ///
+    /// Names come in byte order and each at most once. A name that is there
+    /// all the while is listed; one added, removed or renamed meanwhile may
+    /// be or not, and a renamed file may be listed under both names.
+    pub fn list_stat(&mut self, dir: u64, txn: u64, after: &[u8], into: &mut [u8]) -> Result<(usize, bool), Error> {
+        let room = into.len().min(BUFFER) as u64;
+        let words = self.request(op::LIST_STAT, [dir, txn, after.len() as u64, room], after)?;
+        let bytes = (words[1] as usize).min(into.len());
+        self.fetch(&mut into[..bytes])?;
+        Ok((bytes, words[2] != 0))
+    }
+
     pub fn stat(&mut self, handle: u64, txn: u64) -> Result<Stat, Error> {
         let [size, what, changed, _] = self.request(op::STAT, [handle, txn, 0, 0], &[])?;
         Ok(Stat { size, kind: what & 0xff, marks: (what >> 8) & 0xff, links: what >> 32, changed })

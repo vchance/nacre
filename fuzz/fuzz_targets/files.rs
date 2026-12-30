@@ -1150,7 +1150,7 @@ impl Rig {
         }
         let Some(client) = &self.clients[call.slot] else { return };
         // A handle of the head to what is there never says it is gone.
-        if answered == status::REMOVED && b == 0 && matches!(op, op::LOOKUP | op::CREATE | op::REMOVE | op::LIST..=op::TRUNCATE) {
+        if answered == status::REMOVED && b == 0 && matches!(op, op::LOOKUP | op::CREATE | op::REMOVE | op::LIST..=op::TRUNCATE | op::LIST_STAT) {
             if let Some(held) = client.handles.get(&a) {
                 // A handle may have been given up with a pool found older.
                 assert!(held.at.is_some() || self.head.get(held.object).is_none() || !self.forks.is_empty(), "{op}: REMOVED on a handle to what is there");
@@ -1243,7 +1243,7 @@ impl Rig {
         let text = |from: usize, to: usize| String::from(std::str::from_utf8(&call.input[from..to]).expect("OK for a name that is not UTF-8"));
 
         // The volume as this request sees it, and whether the model knows it.
-        let takes_txn = matches!(op, op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE);
+        let takes_txn = matches!(op, op::LOOKUP..=op::TRUNCATE | op::SET_NEVER_PURGE | op::LIST_STAT);
         let txn = if takes_txn { b } else { 0 };
         let mut view = None;
         let mut known = true;
@@ -1361,6 +1361,43 @@ impl Rig {
                         count += 1;
                     }
                     assert_eq!((words[0], &out), (count, &bytes), "a listing");
+                }
+            }
+            op::LIST_STAT => {
+                let dir = held(&client, a);
+                need(&dir, Rights::LIST, "list");
+                alive(&dir, "list");
+                let room = d.min(BUFFER as u64) as usize;
+                assert!(room >= proto::ENTRY_ROOM && out.len() <= room, "{} bytes of a list, asked for {d}", out.len());
+                assert!(words[0] as usize <= proto::LIST_STAT_BATCH);
+                if known {
+                    let tree = dir.at.map_or_else(|| view.clone(), |s| self.then(s));
+                    let after = text(0, c as usize);
+                    let node = tree.get(dir.object).expect("listed a folder that is not there");
+                    let mut expect = node.names.iter().filter(|(n, _)| after.is_empty() || n.as_str() > after.as_str());
+                    let (mut rest, mut count) = (&out[..], 0);
+                    while let Some((entry, next)) = proto::listed(rest) {
+                        let (name, &child) = expect.next().expect("a list with more names than there are");
+                        let node = tree.get(child).unwrap();
+                        assert_eq!((entry.name, u64::from(entry.kind)), (name.as_bytes(), if node.dir { kind::DIR } else { kind::FILE }), "a list");
+                        if !dir.rights.has(Rights::LOOKUP) {
+                            assert_eq!((entry.state, entry.size, entry.marks, entry.changed, entry.created, entry.links), (status::DENIED, 0, 0, 0, 0, 0), "a list without the right to look up");
+                        } else if entry.state == status::OK {
+                            assert_eq!((entry.size, u64::from(entry.marks)), (node.size, node.marks), "what a list says of {name}");
+                        } else {
+                            assert!(DAMAGE && matches!(entry.state, status::CORRUPT | status::NOT_FOUND), "{name}: {} in a list of an undamaged pool", entry.state);
+                        }
+                        rest = next;
+                        count += 1;
+                    }
+                    assert!(rest.is_empty() && words[0] == count, "a list of {count} whole entries says {}", words[0]);
+                    let next = expect.next();
+                    if words[2] == 0 {
+                        assert!(next.is_none(), "a list ended early");
+                    } else if (count as usize) < proto::LIST_STAT_BATCH {
+                        let (name, _) = next.expect("more, and there is none");
+                        assert!(out.len() + proto::ENTRY_BYTES + name.len() > room, "a list cut with room left");
+                    }
                 }
             }
             op::STAT => {
@@ -2181,7 +2218,17 @@ fn call(rig: &Rig, input: &mut Input, slot: usize) -> Call {
             if input.byte() & 1 == 1 {
                 bytes = input.name();
             }
-            (op::LIST, [dir, t, bytes.len() as u64, 0])
+            if input.byte() & 1 == 1 {
+                let room = match input.byte() {
+                    0..=99 => BUFFER as u64,
+                    100..=179 => (proto::ENTRY_ROOM + usize::from(input.byte())) as u64,
+                    180..=229 => u64::from(input.byte()),
+                    _ => input.word(),
+                };
+                (op::LIST_STAT, [dir, t, bytes.len() as u64, room])
+            } else {
+                (op::LIST, [dir, t, bytes.len() as u64, 0])
+            }
         }
         168..=177 => (op::BEGIN, [0; 4]),
         178..=191 => (op::COMMIT, [txn(input, client).max(client.and_then(|c| c.txns.keys().next().copied()).unwrap_or(0)), 0, 0, 0]),

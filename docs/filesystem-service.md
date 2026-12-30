@@ -173,9 +173,30 @@ request alone".
 | 23 | `SYNC` | generation, commit (or 0, 0) | | –, –, head commit, generation | |
 | 24 | `RETAIN` | root folder, share in percent | | dropped, left, clock refused | |
 | 34 | `VOLUME` | | | bytes, the volume's number, 0, generation | the pool's identifier (16), then the volume's name |
+| 35 | `LIST_STAT` | folder, txn, bytes of the name to start after, most bytes of answer | that name | entries, bytes, more | state (1), kind (1), marks (1), name length (1), links (4), size (8), changed (8), created (8), name, for each |
 
 `VOLUME` is what a volume's name is made of (`docs/design-volumes.md` 4). Any
 session may ask it: neither is a secret. A pool holds one volume, number 0.
+
+`LIST_STAT` is `LIST` with what `STAT` says of each name, so that a listing
+does not take three requests a name. It needs `LIST`; what it says beyond the
+name and kind needs `LOOKUP`, as a `LOOKUP` of the name would, and without it
+every entry's state is `DENIED` and its numbers are zero. An entry's state is
+otherwise `OK`, or what `LOOKUP` and `STAT` of that name would have answered
+(`CORRUPT` for a damaged one; the others are still listed). A drive that does
+not answer fails the request, as it does a `STAT`. Only whole entries are
+given, at most 512 and at most the bytes asked for, which are at least 287
+(`INVALID`). The answer is in the session's buffer, which is the service's own
+memory, so nothing a caller does while the request runs changes what is read.
+
+A list longer than one answer is continued from its last name, in `LIST` and
+`LIST_STAT` alike. Names come in byte order and each at most once. A name that
+is there all the while is listed; one added, removed or renamed meanwhile may
+be or not, and a renamed file may be listed under both names. Each request
+goes on from a later name than the one before it, so a list ends unless names
+are added past it as fast as it is read. In a transaction the list is the
+transaction's, and to see a folder as it was at one commit, open it with
+`OPEN_AT`.
 
 Kinds: 1 a file, 2 a folder. Marks: 1 `NO_HISTORY`, 2 `NEVER_PURGE`. A chunk
 shift of 0 is the default (128 KiB). A path is names joined by `/`, walked
@@ -365,6 +386,7 @@ The client library adds what the kernel says of the call itself
 | Items a transaction changes | 4096 | `FULL`, and it is aborted |
 | Bytes a transaction holds | 2 MiB | the same |
 | A path | 1024 bytes | `TOO_LARGE` |
+| Entries of one `LIST` or `LIST_STAT` | 512 | the rest is asked for from the last name |
 | A transaction's age | 30 s | aborted |
 | Checkpoints | one in 20 ms | the request waits, with the others that arrive in the gap |
 

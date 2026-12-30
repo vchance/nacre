@@ -69,6 +69,54 @@ pub const VERSION_BYTES: usize = 24;
 /// See `VERSION_BYTES`.
 pub const COMMIT_BYTES: usize = 32;
 
+/// Bytes of one entry of `LIST_STAT` before its name.
+pub const ENTRY_BYTES: usize = 32;
+/// The least `LIST_STAT` may be asked for: one entry with the longest name.
+pub const ENTRY_ROOM: usize = ENTRY_BYTES + 255;
+/// The most entries one `LIST` or `LIST_STAT` answers, so that no request
+/// keeps other callers waiting for a whole long folder.
+pub const LIST_STAT_BATCH: usize = 512;
+
+/// One entry of an answer to `LIST_STAT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed<'a> {
+    /// The name, as `LIST` gives it.
+    pub name: &'a [u8],
+    /// One of `status`; what follows `kind` is zero unless it is `OK`.
+    pub state: u32,
+    /// One of `kind`.
+    pub kind: u8,
+    /// `mark` bits.
+    pub marks: u8,
+    /// Names that hold a file.
+    pub links: u32,
+    /// Bytes in a file.
+    pub size: u64,
+    /// The commit that changed it last.
+    pub changed: u64,
+    /// The commit that made it.
+    pub created: u64,
+}
+
+/// The first entry of an answer to `LIST_STAT` and what follows it; `None`
+/// at the end, and at anything that is not a whole entry.
+pub fn listed(bytes: &[u8]) -> Option<(Listed<'_>, &[u8])> {
+    let (head, rest) = bytes.split_first_chunk::<ENTRY_BYTES>()?;
+    let (name, rest) = rest.split_at_checked(usize::from(head[3]))?;
+    let word = |at: usize| u64::from_le_bytes(core::array::from_fn(|i| head[at + i]));
+    let entry = Listed {
+        name,
+        state: u32::from(head[0]),
+        kind: head[1],
+        marks: head[2],
+        links: u32::from_le_bytes(core::array::from_fn(|i| head[4 + i])),
+        size: word(8),
+        changed: word(16),
+        created: word(24),
+    };
+    Some((entry, rest))
+}
+
 /// Operations. `OPEN` is called on the grant's capability; every other on
 /// the session's.
 pub mod op {
@@ -163,6 +211,19 @@ pub mod op {
     /// buffer: the pool's identifier (16 bytes), then the volume's name in
     /// UTF-8 (`docs/design-volumes.md` 4). Any session may ask.
     pub const VOLUME: u32 = 34;
+    /// (folder, txn, bytes of the name to start after, most bytes of answer)
+    /// -> (entries, bytes, more): `LIST` with what `STAT` says of each name.
+    /// Needs `LIST`; without `LOOKUP` every entry's state is `DENIED` and it
+    /// says nothing but the name and kind. Each entry is
+    /// [`super::ENTRY_BYTES`] bytes and then the name: state (1: `OK`, or
+    /// the status a `LOOKUP` and `STAT` of the name would have been
+    /// answered with), kind (1), marks (1), name length (1), links (4),
+    /// size (8), changed (8), created (8), little endian; all but state,
+    /// kind and length are zero where the state is not `OK`. Only whole
+    /// entries, at most [`super::LIST_STAT_BATCH`] of them and at most the
+    /// bytes asked for (of `BUFFER` at most; `INVALID` below
+    /// [`super::ENTRY_ROOM`]).
+    pub const LIST_STAT: u32 = 35;
 }
 
 /// The badge of the one capability that may send [`op::REWIRE`], which only
@@ -274,7 +335,7 @@ pub mod mark {
 pub fn input_len(label: u32, words: [u64; 4]) -> Option<usize> {
     let [_, _, c, d] = words;
     let bytes = match label & OP_MASK {
-        op::LOOKUP | op::CREATE | op::REMOVE | op::LIST => c,
+        op::LOOKUP | op::CREATE | op::REMOVE | op::LIST | op::LIST_STAT => c,
         op::RENAME => (d & 0xffff_ffff).checked_add(d >> 32)?,
         op::WRITE | op::APPEND | op::MAP_STORE => d,
         _ => 0,

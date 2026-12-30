@@ -798,6 +798,14 @@ impl<D: BlockDevice> Fs<D> {
         })
     }
 
+    /// What [`Self::stat`] says of the handle a [`Self::lookup`] of `entry`'s
+    /// name in `dir` gives, where `entry` is from a [`Self::list`] of `dir`
+    /// with nothing done since. Needs `LOOKUP`, as `lookup` does.
+    pub fn stat_entry(&mut self, txn: Option<&mut Txn>, dir: &Handle, entry: &DirEntry) -> Result<Stat, Error> {
+        dir.need(Rights::LOOKUP)?;
+        self.stat(txn, &Handle { object: entry.id, kind: entry.kind, ..*dir })
+    }
+
     /// The names in a directory, in byte order, after `after` if given, at
     /// most `limit` of them.
     pub fn list(&mut self, txn: Option<&mut Txn>, dir: &Handle, after: Option<&str>, limit: usize) -> Result<Vec<DirEntry>, Error> {
@@ -812,7 +820,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         let high = object_key(dir.object, item::ENTRY + 1, &[]);
         let mut out = Vec::new();
-        for (k, v) in self.items(&mut src, &low, &high)?.into_iter().take(limit) {
+        for (k, v) in self.entries_first(&mut src, &low, &high, limit)? {
             let (_, _, name) = object_key_parts(&k)?;
             let (id, kind) = entry_decode(&v)?;
             out.push(DirEntry {

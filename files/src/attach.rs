@@ -72,7 +72,7 @@ pub enum Class {
 /// The class of the request `label` (with or without [`DURABLE`]).
 pub const fn class(label: u32) -> Class {
     match label & OP_MASK {
-        op::INFO | op::VOLUME | op::LOOKUP | op::LIST | op::STAT | op::READ | op::OPEN_AT | op::VERSIONS | op::AT_TIME | op::COMMITS | op::SYNC
+        op::INFO | op::VOLUME | op::LOOKUP | op::LIST | op::LIST_STAT | op::STAT | op::READ | op::OPEN_AT | op::VERSIONS | op::AT_TIME | op::COMMITS | op::SYNC
         | op::MAP_VERSION => Class::Read,
         op::COMMIT => Class::Commit,
         _ => Class::Other,
@@ -332,6 +332,7 @@ mod tests {
     fn classes() {
         assert_eq!(class(op::READ), Class::Read);
         assert_eq!(class(op::LOOKUP), Class::Read);
+        assert_eq!(class(op::LIST_STAT), Class::Read);
         assert_eq!(class(op::SYNC | DURABLE), Class::Read);
         assert_eq!(class(op::COMMIT | DURABLE), Class::Commit);
         for op in [op::WRITE, op::CREATE, op::REMOVE, op::RENAME, op::APPEND, op::TRUNCATE, op::BEGIN, op::ABORT, op::RETAIN, op::WRITE_BACK] {
