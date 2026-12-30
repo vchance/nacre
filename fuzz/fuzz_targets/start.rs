@@ -6,7 +6,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nacre_start::{Handle, MAGIC, MOST, VERSION, parse, write};
+use nacre_start::{Handle, Libraries, Library, MAGIC, MOST, VERSION, WITH_LIBRARIES, parse, write_with};
 
 fuzz_target!(|data: &[u8]| {
     let mut block = data.to_vec();
@@ -15,20 +15,34 @@ fuzz_target!(|data: &[u8]| {
     if block.len() >= 40 && block[0] & 1 == 1 {
         let total = block.len() as u32;
         block[..8].copy_from_slice(&MAGIC.to_le_bytes());
-        block[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        let version = if block[0] & 2 == 0 { VERSION } else { WITH_LIBRARIES };
+        block[8..12].copy_from_slice(&version.to_le_bytes());
         block[12..16].copy_from_slice(&total.to_le_bytes());
     }
     let Ok(start) = parse(&block) else { return };
     let argv: Vec<&[u8]> = start.args().collect();
     let envp: Vec<&[u8]> = start.env().collect();
     let handles: Vec<Handle<'_>> = start.handles().collect();
+    let names: Vec<&[u8]> = start.libraries().collect();
+    let exports: Vec<Vec<(&[u8], u64)>> = (0..names.len()).map(|i| start.exports(i).collect()).collect();
+    let starts: Vec<u64> = start.starts().collect();
+    // Libraries may share exports, which written again are each one's own.
+    if exports.iter().map(Vec::len).sum::<usize>() > MOST {
+        return;
+    }
+    let mapped: Vec<Library<'_>> =
+        names.iter().zip(&exports).map(|(&name, exports)| Library { name, exports }).collect();
+    let libraries = Libraries { mapped: &mapped, starts: &starts };
     // Accepted strings may share bytes, so what is written again may be
     // longer than what was read, and not fit.
     let mut out = vec![0; MOST];
-    if let Ok(n) = write(&mut out, &argv, &envp, &handles, start.status_address()) {
+    if let Ok(n) = write_with(&mut out, &argv, &envp, &handles, start.status_address(), &libraries) {
         let again = parse(&out[..n]).expect("what was written does not read");
         assert!(again.args().eq(argv.iter().copied()));
         assert!(again.env().eq(envp.iter().copied()));
         assert!(again.handles().eq(handles.iter().copied()));
+        assert!(again.libraries().eq(names.iter().copied()));
+        assert!((0..names.len()).all(|i| again.exports(i).eq(exports[i].iter().copied())));
+        assert!(again.starts().eq(starts.iter().copied()));
     }
 });

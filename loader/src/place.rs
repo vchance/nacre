@@ -50,6 +50,13 @@ fn within(random: u64, range: (u64, u64), size: u64) -> Option<u64> {
     Some(range.0 + pick(random, room / PAGE + 1) * PAGE)
 }
 
+/// Where a shared library of `size` bytes goes, from a random word: in the
+/// range of the images, where the caller sees to it that it lies on none
+/// (`docs/design-shared-libraries.md` 6).
+pub fn library(random: u64, limits: &Limits, size: u64) -> Option<u64> {
+    within(random, (IMAGES.0, IMAGES.1 - PAGE), size).map(|at| limits.user_base + at)
+}
+
 /// Where mapping windows start, from a random word.
 pub fn windows(random: u64, limits: &Limits) -> u64 {
     limits.user_base + WINDOWS.0 + pick(random, (WINDOWS.1 - WINDOWS.0) / PAGE) * PAGE

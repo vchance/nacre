@@ -21,6 +21,7 @@ nacre-fs = { path = "../fs" }
 nacre-files = { path = "../files" }
 nacre-net = { path = "../net" }
 nacre-start = { path = "../start" }
+nacre-linker = { path = "../linker" }
 nacre-tlswire = { path = "../tlswire" }
 nacre-virtio = { path = "../virtio" }
 nacre-blk = { path = "../blk" }
@@ -261,6 +262,13 @@ bench = false
 [[bin]]
 name = "start"
 path = "fuzz_targets/start.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "linker"
+path = "fuzz_targets/linker.rs"
 test = false
 doc = false
 bench = false

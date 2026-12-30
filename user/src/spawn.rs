@@ -42,6 +42,8 @@ pub(crate) fn fill_at(bytes: usize) -> Addr {
 }
 /// The base of the windows of the child started last.
 static CHILD: AtomicU64 = AtomicU64::new(0);
+/// The slide of the image of the child started last.
+static SLIDE: AtomicU64 = AtomicU64::new(0);
 
 /// Where the windows of the child that was started last, or is being started,
 /// are: for what the parent maps into it (`mapping::Spot::in_child`).
@@ -50,6 +52,69 @@ pub fn child_base() -> Base {
         0 => Base::DEFAULT,
         address => Base::new(address),
     }
+}
+
+/// How far from where it was linked the image of the child that was started
+/// last, or is being started, is.
+pub fn child_slide() -> u64 {
+    SLIDE.load(Relaxed)
+}
+
+/// Maps into `child`, which does not run yet, one more segment, of `pages`
+/// pages of `budget` at `address`: `data` at `offset` in it, each of `writes`,
+/// a word and where in `data` it goes, over that, and zeros around.
+#[allow(clippy::too_many_arguments)]
+pub fn map_segment(
+    child: u64,
+    budget: u64,
+    address: u64,
+    pages: u64,
+    offset: u64,
+    data: &[u8],
+    writes: &[(u64, u64)],
+    access: Access,
+) -> Result<(), Error> {
+    let bytes = pages.checked_mul(4096).ok_or(Error::Invalid)?;
+    let inside = offset.checked_add(data.len() as u64).is_some_and(|end| end <= bytes)
+        && writes.iter().all(|&(at, _)| at.checked_add(8).is_some_and(|end| end <= data.len() as u64));
+    if !inside {
+        return Err(Error::Invalid);
+    }
+    let memory = allocate_from(budget, pages as usize)?;
+    let made = fill(memory, offset, data, writes).and_then(|()| {
+        let access = match access {
+            Access::ReadOnly => abi::access::READ_ONLY,
+            Access::ReadWrite => abi::access::READ_WRITE,
+            Access::ReadExecute => abi::access::READ_EXECUTE,
+        };
+        map_into(child, memory, Addr::fixed(address as usize), access)
+    });
+    // The child's mapping holds the memory.
+    let removed = delete(memory);
+    made.and(removed)
+}
+
+/// Writes `data` at `offset` in `memory`, and `writes` over it, which the
+/// caller has seen to be inside, through a mapping that is gone again.
+fn fill(memory: u64, offset: u64, data: &[u8], writes: &[(u64, u64)]) -> Result<(), Error> {
+    let through = derive(memory, rights::READ | rights::WRITE, 0)?;
+    let window = fill_address();
+    let mapped = map(through, fill_at(offset as usize + data.len()));
+    if mapped.is_ok() {
+        // SAFETY: the object was just mapped writable at `window`, where
+        // nothing else of this program's is, and `offset` and `data`, and each
+        // write inside `data`, are inside it; `data` is memory of ours mapped
+        // elsewhere. The child does not run yet.
+        unsafe {
+            let to = (window + offset as usize) as *mut u8;
+            core::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+            for &(at, value) in writes {
+                to.add(at as usize).cast::<[u8; 8]>().write_unaligned(value.to_le_bytes());
+            }
+        }
+    }
+    let removed = delete(through);
+    mapped.and(removed)
 }
 
 /// The pages of a child's first stack, as the kernel gives the root task.
@@ -167,6 +232,7 @@ pub fn spawn_prepared(
         plan = plan.with_note(&note).map_err(Failure::Plan)?;
     }
     CHILD.store(placed.map_or(0, |place| place.windows), Relaxed);
+    SLIDE.store(placed.map_or(0, |place| place.slide), Relaxed);
     let request = SpawnRequest {
         budget,
         capabilities: program.capabilities,

@@ -104,14 +104,32 @@ pub fn copy(
 
 /// The program file at `path` of the stick, read whole as one of the pool is
 /// (`super::storage::read_program`).
-pub fn read_program(mut session: Session, path: &str, interrupt: u64, at: Spot, out: &mut impl Write) -> Result<ProgramFile, Failure> {
+pub fn read_program(session: Session, path: &str, interrupt: u64, at: Spot, out: &mut impl Write) -> Result<ProgramFile, Failure> {
+    read_whole(session, path, interrupt, at, &super::storage::PROGRAM, PROGRAM_MOST, out)
+}
+
+/// As [`read_program`] reads a program: a shared library of at most `most`
+/// bytes.
+pub fn read_library(session: Session, path: &str, interrupt: u64, at: Spot, most: u64, out: &mut impl Write) -> Result<ProgramFile, Failure> {
+    read_whole(session, path, interrupt, at, &super::storage::LIBRARY, most, out)
+}
+
+fn read_whole(
+    mut session: Session,
+    path: &str,
+    interrupt: u64,
+    at: Spot,
+    words: &super::storage::Words,
+    most: u64,
+    out: &mut impl Write,
+) -> Result<ProgramFile, Failure> {
     say_unclean(&session, out)?;
     let size = session.file(named(path)?.as_bytes()).map_err(said)?;
     if size == 0 {
-        return Err(Failure::Said("not a program: the file is empty"));
+        return Err(Failure::Said(words.empty));
     }
-    if u64::from(size) > PROGRAM_MOST {
-        return Err(Failure::Said("too large a program: 4 MiB at most"));
+    if u64::from(size) > most {
+        return Err(Failure::Said(words.large));
     }
     let bytes = size as usize;
     let (memory, into) = held(bytes, at)?;

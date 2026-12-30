@@ -29,7 +29,10 @@ fn main() {
     let mut sources: Vec<(PathBuf, bool)> = ["string.c", "process.c"].iter().map(|f| (posix.join("c").join(f), true)).collect();
     let other = if arch == "x86_64" { "/machine/aarch64/" } else { "/machine/x86/" };
     for line in list.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        if !line.contains(other) {
+        // AArch64 has its own `strnlen`, and with every object taken there
+        // may not be two.
+        let replaced = arch == "aarch64" && line == "picolibc/libc/string/strnlen.c";
+        if !line.contains(other) && !replaced {
             sources.push((third.join(line), false));
         }
     }
@@ -55,7 +58,7 @@ fn main() {
                         .arg("-isystem")
                         .arg(picolibc.join("libc/include"));
                     if source.starts_with(third.join("lua")) {
-                        compile.arg("-DLUA_COMPAT_5_3").arg("-I").arg(third.join("lua/src"));
+                        compile.args(["-DLUA_COMPAT_5_3", "-DLUA_USE_DLOPEN"]).arg("-I").arg(third.join("lua/src"));
                     } else {
                         compile.arg("-D_LIBC");
                         let beside = source.parent().unwrap_or(Path::new("."));
@@ -84,6 +87,11 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=-Map={}", out.join("link.map").display());
     // Who defines and who refers to each name, at the end of that map: scripts/posix-float.py reads it.
     println!("cargo:rustc-link-arg-bins=--cref");
+    // It lends its names to the libraries it is handed
+    // (docs/design-shared-libraries.md, stage 1): every one is in its table of
+    // dynamic symbols, and all of the C library is in it, whether or not Lua
+    // calls it.
+    println!("cargo:rustc-link-arg-bins=--export-dynamic");
     // As a library of the program's own, which the linker is given before the
     // standard library's: the Rust target is soft-float, and its
     // `compiler_builtins` has `pow`, `floor` and their like by the same names,
@@ -91,7 +99,7 @@ fn main() {
     // first. scripts/posix-float.py checks that they were.
     archive(&out.join("libnacre-c.a"), &objects);
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static:-bundle=nacre-c");
+    println!("cargo:rustc-link-lib=static:+whole-archive,-bundle=nacre-c");
 }
 
 /// Writes `objects` as an `ar` archive, without an index: the linker reads the

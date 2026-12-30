@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+mod dl;
 mod fd;
 mod memory;
 mod time;
@@ -28,8 +29,8 @@ unsafe extern "C" {
     fn main(argc: c_int, argv: *mut *mut c_char) -> c_int;
     fn exit(status: c_int) -> !;
     fn __nacre_constructors();
-    /// picolibc's, one for the program: there is no thread register.
-    static mut errno: c_int;
+    /// Where the program's one `errno` is: there is no thread register.
+    safe fn __errno_location() -> *mut c_int;
 }
 
 #[unsafe(no_mangle)]
@@ -41,7 +42,7 @@ static mut BLOCK: Option<Start<'static>> = None;
 
 fn fail<T: From<i8>>(error: c_int) -> T {
     // SAFETY: C's `errno`, and one thread.
-    unsafe { errno = error };
+    unsafe { *__errno_location() = error };
     T::from(-1)
 }
 
@@ -96,6 +97,9 @@ pub fn run(argument: usize) {
         *(&raw mut BLOCK) = Some(start);
         environ = variables;
         __nacre_constructors();
+        dl::start();
+        // C starts with no error, whatever a start function left.
+        *__errno_location() = 0;
         exit(main(argc, argv))
     }
 }

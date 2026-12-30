@@ -48,3 +48,11 @@ fn a_path_names_only_what_was_handed_over_under_it() {
         assert!(!same(no, b"/a/b.lua"), "{no:?}");
     }
 }
+
+#[test]
+fn the_last_part_of_a_path() {
+    use nacre_posix::path::last;
+    assert_eq!(last(b"/usr/lib/libfoo.so"), b"libfoo.so");
+    assert_eq!(last(b"libfoo.so"), b"libfoo.so");
+    assert_eq!(last(b"lib/"), b"");
+}

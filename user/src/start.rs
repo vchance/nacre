@@ -3,7 +3,7 @@
 //! and how the program reads the one and writes the other. The bytes are
 //! `nacre_start`'s.
 
-pub use nacre_start::{Handle, Start, kind};
+pub use nacre_start::{Handle, Libraries, Library, Start, kind};
 
 use crate::mapping::{Addr, Spot};
 use crate::spawn::{child_base, fill_address};
@@ -30,11 +30,24 @@ pub fn prepare(
     handles: &[Handle<'_>],
     status: Addr,
 ) -> Result<(u64, u64), Error> {
+    prepare_with(child, budget, argv, handles, &Libraries::default(), status)
+}
+
+/// [`prepare`], for a program that has `libraries` mapped.
+pub fn prepare_with(
+    child: u64,
+    budget: u64,
+    argv: &[&[u8]],
+    handles: &[Handle<'_>],
+    libraries: &Libraries<'_>,
+    status: Addr,
+) -> Result<(u64, u64), Error> {
     let base = child_base();
     let address = BLOCK.in_child(base, 4096).get();
-    let block = allocate_from(budget, 1)?;
-    let written = fill(block, argv, handles, STATUS.in_child(base, 4096).get() as u64)
-        .and_then(|()| map_into(child, block, BLOCK.in_child(base, 4096), access::READ_ONLY));
+    let bytes = nacre_start::size(argv, &[], handles, libraries).map_err(|_| Error::Invalid)?.next_multiple_of(4096);
+    let block = allocate_from(budget, bytes / 4096)?;
+    let written = fill(block, bytes, argv, handles, libraries, STATUS.in_child(base, 4096).get() as u64)
+        .and_then(|()| map_into(child, block, BLOCK.in_child(base, bytes), access::READ_ONLY));
     // The program's mapping holds the memory.
     let removed = delete(block);
     written.and(removed)?;
@@ -47,17 +60,24 @@ pub fn prepare(
     Ok((address as u64, page))
 }
 
-/// Writes the block into `memory`, one page, through a mapping that is gone
+/// Writes the block into `memory`, of `bytes` bytes, through a mapping that is gone
 /// again when this returns.
-fn fill(memory: u64, argv: &[&[u8]], handles: &[Handle<'_>], status: u64) -> Result<(), Error> {
+fn fill(
+    memory: u64,
+    bytes: usize,
+    argv: &[&[u8]],
+    handles: &[Handle<'_>],
+    libraries: &Libraries<'_>,
+    status: u64,
+) -> Result<(), Error> {
     let through = derive(memory, rights::READ | rights::WRITE, 0)?;
     let window = fill_address();
-    let written = map(through, crate::spawn::fill_at(4096)).and_then(|()| {
-        // SAFETY: the object, one page, was just mapped writable at `window`,
+    let written = map(through, crate::spawn::fill_at(bytes)).and_then(|()| {
+        // SAFETY: the object, of `bytes` bytes, was just mapped writable at `window`,
         // where nothing else of this program's is, and the program it is for
         // does not run yet.
-        let out = unsafe { core::slice::from_raw_parts_mut(window as *mut u8, 4096) };
-        nacre_start::write(out, argv, &[], handles, status).map(drop).map_err(|_| Error::Invalid)
+        let out = unsafe { core::slice::from_raw_parts_mut(window as *mut u8, bytes) };
+        nacre_start::write_with(out, argv, &[], handles, status, libraries).map(drop).map_err(|_| Error::Invalid)
     });
     let removed = delete(through);
     written.and(removed)

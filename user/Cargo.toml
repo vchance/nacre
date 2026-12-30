@@ -12,6 +12,9 @@ nacre-klog = { path = "../klog" }
 fdt = { path = "../fdt" }
 font = { path = "../font" }
 loader = { path = "../loader" }
+# What `run --lib` joins a program and its libraries with.
+nacre-linker = { path = "../linker" }
+nacre-posix = { path = "../posix-logic" }
 nacre-files = { path = "../files" }
 nacre-blk = { path = "../blk" }
 nacre-virtio = { path = "../virtio" }

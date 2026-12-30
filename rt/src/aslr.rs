@@ -147,6 +147,23 @@ pub fn child(starts_programs: bool, span: (u64, u64), stack_pages: u64, note: &m
     Some(place)
 }
 
+/// A place for a shared library of `size` bytes, at random. `None` where this
+/// program places nothing.
+#[doc(hidden)]
+pub fn library(size: u64) -> Option<u64> {
+    if cfg!(feature = "fixed-layout") || !SEEDED.load(Relaxed) {
+        return None;
+    }
+    let mut seed = [0; 32];
+    for (bytes, word) in seed.chunks_exact_mut(8).zip(&SEED) {
+        bytes.copy_from_slice(&word.load(Relaxed).to_le_bytes());
+    }
+    let (random, mut given) = place::derive(&seed, CHILDREN.fetch_add(1, Relaxed), hash);
+    wipe(&mut seed);
+    wipe(&mut given);
+    place::library(random[0], &Limits::NACRE, size)
+}
+
 /// Whether this program places its children at random.
 #[doc(hidden)]
 pub fn places_children() -> bool {

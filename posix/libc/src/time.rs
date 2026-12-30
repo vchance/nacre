@@ -87,7 +87,7 @@ pub unsafe extern "C" fn gmtime_r(seconds: *const i64, out: *mut CTm) -> *mut CT
         }
         None => {
             // SAFETY: C's `errno`, and one thread.
-            unsafe { crate::errno = error::EOVERFLOW };
+            unsafe { *crate::__errno_location() = error::EOVERFLOW };
             core::ptr::null_mut()
         }
     }
