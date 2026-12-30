@@ -266,6 +266,7 @@ pub fn unmapper(cores: usize, size: usize, length: usize) -> Result<(), Error> {
         let _ = syscall(abi::bench::CALL, [abi::bench::TLBI, pages, 0, 0]);
     }
     let (median, high) = samples.percentiles();
+    destroy(paid)?;
     report([count, elapsed, median, high])?;
     thread_exit()
 }
