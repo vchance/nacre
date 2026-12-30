@@ -98,14 +98,21 @@ jobs:
         run: cargo test -p nacre-klog --release --target-dir target/loom loom
 
   kernel:
-    name: Kernel ${{ matrix.target }} ${{ matrix.profile }}
+    name: Kernel ${{ matrix.target }} ${{ matrix.profile }}${{ matrix.part != 'all' && format(', {0}', matrix.part) || '' }}
     needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     strategy:
       fail-fast: false
       matrix:
-        target: [aarch64-unknown-none-softfloat, x86_64-unknown-uefi]
-        profile: [debug, release]
+        # The x86-64 release builds took nine minutes in one job, so they are
+        # two parts. Each step names the part it is not in; one that names
+        # none runs in both.
+        include:
+          - { target: aarch64-unknown-none-softfloat, profile: debug, part: all }
+          - { target: aarch64-unknown-none-softfloat, profile: release, part: all }
+          - { target: x86_64-unknown-uefi, profile: debug, part: all }
+          - { target: x86_64-unknown-uefi, profile: release, part: 1/2 }
+          - { target: x86_64-unknown-uefi, profile: release, part: 2/2 }
     steps:
       - uses: actions/checkout@v4
       # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
@@ -114,31 +121,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          key: ${{ matrix.target }}-${{ matrix.profile }}
+          key: ${{ matrix.target }}-${{ matrix.profile }}-${{ matrix.part }}
       - name: Build
+        if: matrix.part != '2/2'
         run: cargo build -p kernel --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       - name: Build with the shell
+        if: matrix.part != '2/2'
         run: cargo build -p kernel --features shell --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/design-usb.md stage U8: the one build with a program that writes
       # a stick. Its boots are the daily run's.
       - name: Build the USB write build
-        if: matrix.target == 'x86_64-unknown-uefi'
+        if: matrix.target == 'x86_64-unknown-uefi' && matrix.part != '2/2'
         run: cargo build -p kernel --features usb-write --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/design-usb.md 7.6: `xhci` and a `usbdisk` that can write, for one
       # client.
       - name: Build the USB write build with the USB driver
-        if: matrix.target == 'x86_64-unknown-uefi'
+        if: matrix.target == 'x86_64-unknown-uefi' && matrix.part != '2/2'
         run: cargo build -p kernel --features usb-write-test --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/design-usb.md 7.5: `usbfat` beside `usbdisk`, and the same with a
       # test's sender.
       - name: Build the USB stack that writes reports
-        if: matrix.target == 'x86_64-unknown-uefi'
+        if: matrix.target == 'x86_64-unknown-uefi' && matrix.part != '2/2'
         run: |
           cargo build -p kernel --features usb,usb-write --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features usb-report-test --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       # docs/design-usb.md stage U4: an x86-64 kernel of its own.
       - name: Build with the USB driver
-        if: matrix.target == 'x86_64-unknown-uefi'
+        if: matrix.target == 'x86_64-unknown-uefi' && matrix.part != '1/2'
         run: |
           cargo build -p kernel --features usb --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
           cargo build -p kernel --features usb-restart-test --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
@@ -153,10 +162,10 @@ jobs:
       # that is not optimised has frames larger than the scrub.
       # What may write is the features' to say, whatever the shell holds.
       - name: A dirty environment does not make `full` write
-        if: matrix.target == 'x86_64-unknown-uefi' && matrix.profile == 'release'
+        if: matrix.target == 'x86_64-unknown-uefi' && matrix.profile == 'release' && matrix.part != '1/2'
         run: python3 scripts/test-build-env.py
       - name: Key material is wiped in the linked image
-        if: matrix.profile == 'release'
+        if: matrix.profile == 'release' && matrix.part != '2/2'
         run: |
           rustup component add llvm-tools
           python3 scripts/check-wipe.py --target ${{ matrix.target }}
@@ -427,9 +436,14 @@ jobs:
   # docs/design-nvme.md N5: the read-only NVMe report stick under OVMF, with a
   # Windows-like disk behind a root port whose every byte must stay as it is.
   nvme-report:
-    name: The NVMe report stick (read-only)
+    name: Report sticks, ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # In parts at once: one after the other they took 13 to 20 minutes.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [NVMe (read-only), NVMe saved, NVMe saved as on the laptop, USB]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -441,15 +455,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          key: ${{ matrix.part }}
       - name: QEMU and OVMF
         run: |
           sudo apt-get update -q
           sudo apt-get install -qy qemu-system-x86 ovmf
       - name: what the write and zeroing sticks decide, without building one
+        if: matrix.part == 'NVMe (read-only)'
         run: python3 scripts/test-write-stick.py
       - name: build the report stick
+        if: matrix.part == 'NVMe (read-only)'
         run: python3 scripts/laptop-stick.py --nvme-report HEAD
       - name: boot it from USB, not from USB, and with a drive that is not handed out
+        if: matrix.part == 'NVMe (read-only)'
         run: |
           image=target/laptop/nacre-nvmereport-$(git rev-parse HEAD | cut -c1-7).img
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G
@@ -459,14 +477,19 @@ jobs:
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port --hot-plug-option
       # docs/design-usb.md 10.8: the report saved to a marked stick.
       - name: build the stick that saves the NVMe report, and check what is in it
+        if: matrix.part == 'NVMe saved'
         run: python3 scripts/laptop-stick.py --nvme-save HEAD
       - name: boot the saving kernel, with a drive laid out as the laptop's
-        run: |
-          python3 scripts/test-matrix.py --only x86-usb-save-nvme-saved --timeout 600
-          python3 scripts/test-matrix.py --only x86-usb-save-nvme-laptop --timeout 600
+        if: matrix.part == 'NVMe saved'
+        run: python3 scripts/test-matrix.py --only x86-usb-save-nvme-saved --timeout 600
+      - name: the same with the marked stick on the second controller
+        if: matrix.part == 'NVMe saved as on the laptop'
+        run: python3 scripts/test-matrix.py --only x86-usb-save-nvme-laptop --timeout 600
       - name: build the USB report stick
+        if: matrix.part == 'USB'
         run: python3 scripts/laptop-stick.py --usb-report HEAD
       - name: boot it from USB, and not from USB
+        if: matrix.part == 'USB'
         run: |
           image=target/laptop/nacre-usbreport-$(git rev-parse HEAD | cut -c1-7).img
           python3 scripts/test-laptop-stick.py "$image" --usb-report --cores 2 --threads 1 --memory 1G

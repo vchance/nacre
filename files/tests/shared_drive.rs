@@ -154,7 +154,6 @@ fn a_failure_before_the_trees_are_flushed_is_never_answered_as_durable() {
 /// The failure is met by the flush after the root records. The pool opened
 /// again reads that root from the drive's cache.
 #[test]
-#[ignore = "needs the rule of PR #153: an opening trusts no root it read until it has written and flushed one; switch on after the merge"]
 fn a_root_lost_with_the_failure_is_not_answered_as_durable_after_the_reopening() {
     Rig::run(2);
 }

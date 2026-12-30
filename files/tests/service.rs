@@ -2,6 +2,10 @@
 //! `docs/filesystem-service.md`, the owner's rules 12p to 12t as a client
 //! sees them, the limits, and what a failed pool does.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use nacre_fs::{FaultDevice, FormatOptions, Fs, MemDevice, Retention, Rights, Stamp, WallClock};
 use nacre_files::proto::{self, BUFFER, DURABLE, HANDLES, ROOT_HANDLE, SESSIONS, kind, mark, op, status};
 use nacre_files::service::{Clock, Config, Service};
@@ -699,15 +703,15 @@ fn a_finish_of_a_pool_that_became_read_only_is_lost() {
     assert_eq!(finish(&mut rig, s), status::READ_ONLY);
 }
 
-/// 4: the flush that a question waited for fails; asked again, there is nothing left
-/// to write, and the answer comes without a flush.
+/// 4: the flush that a question waited for fails; asked again while no flush
+/// succeeds, the pool opened again has nothing to say is durable either.
 #[test]
 fn a_finish_after_a_failed_flush_is_lost() {
     let (mut rig, s, _) = pending();
     rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
     assert_eq!(finish(&mut rig, s), status::FAILED);
-    // No flush succeeds yet: the answer is not of the disk.
-    assert_eq!(unnamed(&mut rig, s), status::OK);
+    // No flush succeeds yet, so the root that was read cannot be settled.
+    assert_eq!(unnamed(&mut rig, s), status::FAILED);
     rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
     assert_eq!(finish(&mut rig, s), status::LOST);
 }
@@ -936,4 +940,270 @@ fn rig_with_history(n: u8) -> Rig<MemDevice> {
         rig.write(s, file, 0, &[k; 40]);
     }
     rig
+}
+
+/// A file made and not yet durable is not in the pool that is opened again
+/// after a failure, and its number is the next file's. A handle to it is not a
+/// handle to that file (found by the fuzz target `files`).
+#[test]
+fn a_handle_to_a_file_the_reopened_pool_does_not_have_never_names_another() {
+    let mut rig = Rig::new(FaultDevice::new(1024));
+    let (s, other) = (rig.open(Rights::ALL).unwrap(), rig.open(Rights::ALL).unwrap());
+    let kept = rig.create(s, ROOT_HANDLE, "kept", kind::FILE);
+    let mine = rig.ok(s, op::CREATE, [ROOT_HANDLE, 0, 4, kind::FILE], b"mine").0[0];
+
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
+    assert_eq!(rig.call(other, op::SYNC, [0; 4], &[]).0, status::FAILED);
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
+    assert_eq!(rig.lookup(s, ROOT_HANDLE, "mine"), Err(status::NOT_FOUND));
+
+    let theirs = rig.create(other, ROOT_HANDLE, "theirs", kind::FILE);
+    rig.write(other, theirs, 0, b"theirs alone");
+    assert_eq!(rig.read(s, mine, 0, 64), Err(status::REMOVED));
+    assert_eq!(rig.call(s, op::WRITE, [mine, 0, 0, 4], b"over").0, status::REMOVED);
+    assert_eq!(rig.read(other, theirs, 0, 64).unwrap(), b"theirs alone");
+    // What was on the device keeps its handle.
+    assert_eq!(rig.read(s, kept, 0, 64).unwrap(), b"");
+    rig.sound();
+}
+
+/// A drive with a volatile cache whose failed flush gives the writes up: they
+/// are never on the medium, and reads still show them.
+#[derive(Default)]
+struct Cache {
+    medium: Vec<u8>,
+    /// What the next flush puts on the medium.
+    cached: BTreeMap<u64, Vec<u8>>,
+    /// Given up: readable until the power goes, and no flush brings them back.
+    given_up: BTreeMap<u64, Vec<u8>>,
+    /// Flushes that succeed before one fails.
+    fail_after: Option<u32>,
+    /// Whether the failing flush gives the writes up, or keeps them cached.
+    forget: bool,
+    writes: u64,
+}
+
+#[derive(Clone)]
+struct Forgetful(Rc<RefCell<Cache>>);
+
+impl Forgetful {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new(Cache { medium: vec![0; 1024 * 4096], ..Cache::default() })))
+    }
+
+    fn fail_flush(&self, after: u32, forget: bool) {
+        let mut cache = self.0.borrow_mut();
+        (cache.fail_after, cache.forget) = (Some(after), forget);
+    }
+
+    /// The pool on what is left when the power goes now.
+    fn after_power_cut(&self) -> Fs<MemDevice> {
+        Fs::open(MemDevice::from_image(self.0.borrow().medium.clone()), Default::default()).unwrap()
+    }
+
+    /// The service started again on this drive, whose cache is as it was. The
+    /// first start of the program does no flush; a restart does one.
+    fn restarted(&self, flush: bool) -> Rig<Forgetful> {
+        let mut device = self.clone();
+        if flush {
+            nacre_fs::BlockDevice::flush(&mut device).unwrap();
+        }
+        let fs = Fs::open(device, Default::default()).unwrap();
+        Rig { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true, read_ahead: None }
+    }
+}
+
+impl nacre_fs::BlockDevice for Forgetful {
+    fn info(&self) -> nacre_fs::DeviceInfo {
+        nacre_fs::DeviceInfo { fua: false, volatile_cache: true, flush: true, ..MemDevice::new(1024).info() }
+    }
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), nacre_fs::DeviceError> {
+        let cache = self.0.borrow();
+        for (n, part) in buffer.chunks_mut(4096).enumerate() {
+            let at = block + n as u64;
+            match cache.cached.get(&at).or_else(|| cache.given_up.get(&at)) {
+                Some(held) => part.copy_from_slice(held),
+                None => part.copy_from_slice(&cache.medium[at as usize * 4096..][..4096]),
+            }
+        }
+        Ok(())
+    }
+    fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), nacre_fs::DeviceError> {
+        let mut cache = self.0.borrow_mut();
+        cache.writes += 1;
+        for (n, part) in data.chunks(4096).enumerate() {
+            cache.given_up.remove(&(block + n as u64));
+            cache.cached.insert(block + n as u64, part.to_vec());
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), nacre_fs::DeviceError> {
+        let cache = &mut *self.0.borrow_mut();
+        match cache.fail_after {
+            Some(0) => {
+                cache.fail_after = None;
+                if cache.forget {
+                    cache.given_up.append(&mut cache.cached);
+                }
+                return Err(nacre_fs::DeviceError::Timeout);
+            }
+            Some(n) => cache.fail_after = Some(n - 1),
+            None => {}
+        }
+        for (at, part) in std::mem::take(&mut cache.cached) {
+            cache.medium[at as usize * 4096..][..4096].copy_from_slice(&part);
+        }
+        Ok(())
+    }
+}
+
+/// A pool with one durable file `f` and a write to it that a failed checkpoint
+/// left in the drive's cache: the trees are flushed, the root record is not.
+fn a_root_only_in_the_cache(forget: bool) -> (Forgetful, Rig<Forgetful>, usize, u64) {
+    let device = Forgetful::new();
+    let mut rig = Rig::new(device.clone());
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    rig.ok(s, op::WRITE, [file, 0, 0, 7], b"pending");
+    // The flush of the trees succeeds, the flush of the root does not.
+    device.fail_flush(1, forget);
+    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::FAILED);
+    (device, rig, s, file)
+}
+
+/// `SYNC` answers `OK`, and what the pool then holds survives the power.
+fn synced_is_on_the_medium(device: &Forgetful, rig: &mut Rig<Forgetful>) {
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.lookup(s, ROOT_HANDLE, "f").unwrap();
+    assert_eq!(rig.read(s, file, 0, 64).unwrap(), b"pending");
+    rig.ok(s, op::SYNC, [0; 4], &[]);
+    let mut fs = device.after_power_cut();
+    let root = fs.root();
+    let found = fs.lookup(None, &root, "f").unwrap();
+    assert_eq!(fs.read(None, &found, 0, 64).unwrap(), b"pending");
+}
+
+/// The machine is reset between a root record and its flush, the drive keeping
+/// its cache; the first start of the program flushes nothing.
+#[test]
+fn a_root_read_from_the_cache_at_a_start_is_not_answered_as_durable() {
+    let (device, rig, ..) = a_root_only_in_the_cache(false);
+    drop(rig);
+    synced_is_on_the_medium(&device, &mut device.restarted(false));
+}
+
+/// The failed flush gave the root record up; reads still show it, and the next
+/// flush succeeds.
+#[test]
+fn a_root_a_failed_flush_gave_up_is_written_anew_before_sync_says_durable() {
+    let (device, mut rig, ..) = a_root_only_in_the_cache(true);
+    synced_is_on_the_medium(&device, &mut rig);
+}
+
+/// The same, and then the service is started again, which flushes first.
+#[test]
+fn a_root_a_failed_flush_gave_up_is_not_trusted_after_a_restart_either() {
+    let (device, rig, ..) = a_root_only_in_the_cache(true);
+    drop(rig);
+    synced_is_on_the_medium(&device, &mut device.restarted(true));
+}
+
+/// A grouped `SYNC` waits for that root as for any change, and a start that
+/// only reads writes nothing.
+#[test]
+fn a_start_writes_nothing_until_something_must_be_durable() {
+    let (device, rig, ..) = a_root_only_in_the_cache(true);
+    drop(rig);
+    let mut rig = device.restarted(true);
+    let before = device.0.borrow().writes;
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.lookup(s, ROOT_HANDLE, "f").unwrap();
+    rig.read(s, file, 0, 64).unwrap();
+    for _ in 0..5 {
+        rig.now += 61 * SECOND;
+        let clock = rig.clock();
+        rig.service.tick(&clock);
+    }
+    assert_eq!(device.0.borrow().writes, before);
+    let clock = rig.clock();
+    let parked = rig.service.request_grouped(s, 1, op::SYNC, [0; 4], &mut rig.buffer, &clock);
+    assert!(matches!(parked, nacre_files::service::group::Submitted::Parked));
+    let answered = rig.service.flush(&clock);
+    assert_eq!(answered[0].reply.status, status::OK);
+    assert!(device.0.borrow().writes > before);
+}
+
+/// M1, through restarts of the service: each new instance reads the root the
+/// last one's failed flush gave up, and frees what was waiting three roots
+/// back from it.
+#[test]
+fn roots_lost_in_a_row_across_restarts_leave_the_durable_one_whole() {
+    let device = Forgetful::new();
+    let mut rig = Rig::new(device.clone());
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    rig.write(s, file, 0, &[1; 40_000]);
+    for round in 2..10u8 {
+        drop(rig);
+        rig = device.restarted(true);
+        let s = rig.open(Rights::ALL).unwrap();
+        let file = rig.lookup(s, ROOT_HANDLE, "f").unwrap();
+        device.fail_flush(1, true);
+        assert_eq!(rig.call(s, op::WRITE | DURABLE, [file, 0, 0, 40_000], &[round; 40_000]).0, status::FAILED);
+    }
+    let mut fs = device.after_power_cut();
+    let root = fs.root();
+    let found = fs.lookup(None, &root, "f").unwrap();
+    assert_eq!(fs.read(None, &found, 0, 40_000).unwrap(), [1; 40_000]);
+}
+
+/// A pool with no room left is opened and synced all the same.
+#[test]
+fn a_full_pool_opened_again_can_still_be_synced() {
+    let device = Forgetful::new();
+    let mut rig = Rig::new(device.clone());
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    let chunk = vec![7u8; BUFFER];
+    let mut at = 0;
+    while rig.call(s, op::WRITE | DURABLE, [file, 0, at, chunk.len() as u64], &chunk).0 == status::OK {
+        at += chunk.len() as u64;
+    }
+    drop(rig);
+    for _ in 0..8 {
+        let mut rig = device.restarted(true);
+        let s = rig.open(Rights::ALL).unwrap();
+        rig.ok(s, op::SYNC, [0; 4], &[]);
+        rig.sound();
+    }
+}
+
+/// And if the root written to settle the doubt fails too, nothing is answered
+/// as durable and, after the second failure, nothing more is written.
+#[test]
+fn a_root_in_doubt_that_cannot_be_settled_leaves_the_pool_read_only() {
+    let mut rig = Rig::new(FaultDevice::new(1024).with_fua(false));
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    rig.ok(s, op::WRITE, [file, 0, 0, 7], b"pending");
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(1);
+    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::FAILED);
+    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::FAILED);
+    assert_eq!(rig.call(s, op::SYNC, [0; 4], &[]).0, status::READ_ONLY);
+}
+
+/// A handle fixed at a commit changes nothing, and is not told that it did:
+/// clearing the never-purge mark through one answered `OK` when the file as it
+/// was had no mark (found by the fuzz target `files`).
+#[test]
+fn a_fixed_handle_is_refused_the_mark_it_cannot_change() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    let then = rig.write(s, file, 0, b"unmarked")[2];
+    rig.ok(s, op::SET_NEVER_PURGE | DURABLE, [file, 0, 1, 0], &[]);
+    let fixed = rig.ok(s, op::OPEN_AT, [file, then, 0, 0], &[]).0[0];
+    assert_eq!(rig.call(s, op::SET_NEVER_PURGE, [fixed, 0, 0, 0], &[]).0, status::DENIED);
+    let (words, _) = rig.ok(s, op::STAT, [file, 0, 0, 0], &[]);
+    assert_eq!(words[1] >> 8 & 0xff, mark::NEVER_PURGE);
 }

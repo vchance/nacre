@@ -147,6 +147,15 @@ impl Handle {
     pub fn commit(&self) -> Option<u64> {
         self.at
     }
+    /// This handle for an object that is not there and never will be: every use
+    /// of it finds nothing. For a holder whose object was lost before it was
+    /// written ([`Fs::has_made`]).
+    pub fn gone(&self) -> Self {
+        Self {
+            object: u64::MAX,
+            ..*self
+        }
+    }
     /// A handle to the same object with no right this one lacks.
     pub fn derive(&self, rights: Rights) -> Self {
         Self {
@@ -348,6 +357,10 @@ impl<D: BlockDevice> Fs<D> {
         self.writable()?;
         file.file()?;
         file.need(if on { Rights::WRITE } else { Rights::ADMIN })?;
+        // `ADMIN` is left on a handle fixed at a commit, which changes nothing.
+        if file.at.is_some() {
+            return Err(Error::Denied);
+        }
         let mut src = self.src(Some(txn), file)?;
         let mut record = self.held(&mut src, file)?;
         if record.never_purge() == on {

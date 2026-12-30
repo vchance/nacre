@@ -55,9 +55,12 @@ pub fn child_base() -> Base {
 /// The pages of a child's first stack, as the kernel gives the root task.
 pub const STACK_PAGES: u64 = 4;
 
-/// The pages of the first stack of the file service on a partition: it opens,
-/// inspects and formats a pool, which is deeper than 16 KiB
-/// (`docs/design-files-on-disk.md`).
+/// The pages of the first stack of the file service, on a partition and on a
+/// pool in memory: it opens, inspects and formats pools, which is deeper than
+/// 16 KiB (`docs/design-files-on-disk.md`). Measured over the service's test
+/// on x86-64 it used 29 KiB on a partition and 16 KiB in memory, and the
+/// deepest chain of calls in the binary takes 27 KiB, recursion apart: more
+/// than half of these 64 KiB is left.
 pub const DEEP_STACK_PAGES: u64 = 16;
 
 #[cfg(target_arch = "aarch64")]
