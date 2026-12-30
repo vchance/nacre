@@ -893,6 +893,12 @@ impl System for Jobs {
             }
             Err(_) => writeln!(self, "console: no counters")?,
         }
+        // Only where there is a screen and it has been drawn on.
+        if let Ok([last, longest, count]) = self.console.pictures()
+            && count != 0
+        {
+            writeln!(self, "console: screen drawn {count} times, last {last} us, longest {longest} us")?;
+        }
         // Where each Ctrl-C went: one that is kept came between a program's
         // prompt and its read.
         match self.console.interrupts() {
