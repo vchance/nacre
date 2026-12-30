@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nacre_fs::device::FileDevice;
-use nacre_fs::{Error, ExportSink, FormatOptions, Fs, Handle, Kind, OpenOptions, Retention, Stamp};
+use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, Handle, Kind, OpenOptions, Retention, Stamp};
 
 const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
 
@@ -17,6 +17,8 @@ const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
   scrub <image>                read and hash every block in use
   ls <image> [path] [@commit]  list a directory, now or at a commit
   cat <image> <path> [@commit] a file's bytes to standard output
+  put <image> <path> <file>    a new file in the pool holding the host file's
+                               bytes; folders of the path are made
   export <image> <directory> [@commit]   copy the tree out to a directory
   tar <image> <file.tar> [@commit]       copy the tree out to a tar archive
   rollback <image> [--allow-rollback]    when the newest root does not read:
@@ -58,6 +60,24 @@ fn start(fs: &mut Fs<FileDevice>, arguments: &[String]) -> Result<Handle, String
             fs.open_at(&root, sequence).map_err(|e| format!("commit {sequence}: {e}"))
         }
     }
+}
+
+/// A new file at `path` holding `bytes`: an existing one is not replaced.
+fn put(fs: &mut Fs<FileDevice>, path: &str, bytes: &[u8]) -> Result<(), Error> {
+    let mut names: Vec<&str> = path.split('/').filter(|name| !name.is_empty()).collect();
+    let name = names.pop().ok_or(Error::InvalidArgument)?;
+    let mut txn = fs.begin();
+    let mut dir = fs.root();
+    for folder in names {
+        dir = match fs.lookup(Some(&mut txn), &dir, folder) {
+            Err(Error::NotFound) => fs.create_dir(&mut txn, &dir, folder)?,
+            found => found?,
+        };
+    }
+    let file = fs.create_file(&mut txn, &dir, name)?;
+    fs.write(&mut txn, &file, 0, bytes)?;
+    fs.commit(txn, Durability::Durable)?;
+    Ok(())
 }
 
 fn now() -> Stamp {
@@ -339,6 +359,17 @@ fn run(arguments: &[String]) -> Result<bool, String> {
             }
             println!("{} nodes and {} chunks, {} bytes read: {} errors", report.nodes, report.chunks, report.bytes, report.errors.len());
             Ok(report.errors.is_empty())
+        }
+        "put" => {
+            let [path, source] = plain[..] else { return fail(USAGE) };
+            let bytes = std::fs::read(source.as_str()).map_err(|e| format!("{source}: {e}"))?;
+            let device = FileDevice::open(Path::new(image), false).map_err(|e| format!("{image}: {e}"))?;
+            // The same calls a program's writes come to in the file service:
+            // one transaction, durable when the commit returns.
+            let mut fs = Fs::open(device, OpenOptions::default()).map_err(|e| format!("{image}: {e}"))?;
+            fs.set_time(now());
+            put(&mut fs, path, &bytes).map_err(|e| format!("{path}: {e}"))?;
+            Ok(true)
         }
         "ls" => {
             let mut fs = open(image)?;
