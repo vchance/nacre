@@ -39,6 +39,8 @@ mod date;
 mod network;
 #[path = "shell/stick.rs"]
 mod stick;
+#[path = "shell/volumes.rs"]
+mod volumes;
 use user::stick::wiring::SHELL as STICK;
 
 /// What each program the shell runs may have the kernel use for it: 2 MiB.
@@ -832,6 +834,17 @@ impl System for Jobs {
         self.files_there()?;
         let interrupt = self.interrupt;
         self.attended(|shell| stick::copy(from, to, STICK, FILES, interrupt, shell))
+    }
+
+    fn volumes(&mut self) -> Result<(), Refusal> {
+        let sources = volumes::Sources {
+            files: self.files.then_some(FILES),
+            off: self.off.files_off(),
+            stick: self.stick.then_some(STICK),
+            argument: self.argument,
+        };
+        let interrupt = self.interrupt;
+        self.attended(|shell| volumes::run(sources, interrupt, shell))
     }
 
     fn has_clock(&self) -> bool {

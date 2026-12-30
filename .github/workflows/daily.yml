@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Run only the matrix machines whose name contains this text (empty: all)"
+        description: "Run only the matrix machines whose name contains this text (empty: all); =name: that one"
         required: false
         default: ""
       repeat:

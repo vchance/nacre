@@ -7,67 +7,14 @@ use nacre_fat::{find, Error, Kind, Place, Volume, MAX_FILE};
 
 const FILE: &[&str] = &["HELLO.TXT"];
 
+fn put32(v: &mut [u8], at: usize, value: u32) {
+    v[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
 fn small() -> Vec<u8> {
     let mut b = Build::new(SMALL);
     b.file(2, b"HELLO   TXT", b"hello");
     b.finish()
-}
-
-fn put32(v: &mut [u8], at: usize, value: u32) {
-    v[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-fn put64(v: &mut [u8], at: usize, value: u64) {
-    v[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-/// A disk with an MBR; each part is `(type, first block, blocks, contents)`.
-fn mbr(blocks: usize, parts: &[(u8, usize, usize, &[u8])]) -> Vec<u8> {
-    let mut disk = vec![0u8; blocks * 512];
-    disk[510] = 0x55;
-    disk[511] = 0xAA;
-    for (i, &(kind, start, length, contents)) in parts.iter().enumerate() {
-        let at = 446 + i * 16;
-        disk[at + 4] = kind;
-        put32(&mut disk, at + 8, start as u32);
-        put32(&mut disk, at + 12, length as u32);
-        if let Some(room) = disk.get_mut(start * 512..start * 512 + contents.len()) {
-            room.copy_from_slice(contents);
-        }
-    }
-    disk
-}
-
-/// A disk with a GPT of one partition at block 40.
-fn gpt(contents: &[u8], attributes: u64) -> Vec<u8> {
-    let count = contents.len() / 512;
-    let blocks = 40 + count + 40;
-    let mut disk = mbr(blocks, &[(0xEE, 1, blocks - 1, &[])]);
-    disk[40 * 512..(40 + count) * 512].copy_from_slice(contents);
-    let mut table = vec![0u8; 128 * 128];
-    table[..16].fill(7);
-    table[16..32].fill(8);
-    put64(&mut table, 32, 40);
-    put64(&mut table, 40, 40 + count as u64 - 1);
-    put64(&mut table, 48, attributes);
-    for (mine, other, entries) in [(1, blocks - 1, 2), (blocks - 1, 1, blocks - 33)] {
-        let mut header = vec![0u8; 512];
-        header[..8].copy_from_slice(b"EFI PART");
-        put32(&mut header, 8, 0x0001_0000);
-        put32(&mut header, 12, 92);
-        put64(&mut header, 24, mine as u64);
-        put64(&mut header, 32, other as u64);
-        put64(&mut header, 40, 34);
-        put64(&mut header, 48, blocks as u64 - 34);
-        put64(&mut header, 72, entries as u64);
-        put32(&mut header, 80, 128);
-        put32(&mut header, 84, 128);
-        put32(&mut header, 88, nacre_gpt::crc32(&table));
-        let crc = nacre_gpt::crc32(&header[..92]);
-        put32(&mut header, 16, crc);
-        disk[mine * 512..(mine + 1) * 512].copy_from_slice(&header);
-        disk[entries * 512..entries * 512 + table.len()].copy_from_slice(&table);
-    }
-    disk
 }
 
 /// Finds, reads, writes, and sees that only the partition changed.
@@ -306,4 +253,36 @@ fn open_leaves_an_efi_system_partition_alone() {
     let place = find(&mut device).unwrap()[0];
     assert!(Volume::open_at(&mut device, place).is_ok());
     assert!(device.log.is_empty());
+}
+
+#[test]
+fn what_tells_a_volume_from_others() {
+    let mut b = Build::new(SMALL);
+    b.v[67..71].copy_from_slice(&0x1234_ABCDu32.to_le_bytes());
+    // The boot sector's copy of a label is not the label.
+    b.v[71..82].copy_from_slice(b"STALE      ");
+    b.file(2, b"HELLO   TXT", b"hello");
+    b.named(2, "a long name", b"ALONGN~1   ");
+    b.entry(2, b"GONE       ", 0x08, 0, 0);
+    let deleted = b.slot(2, 2);
+    b.v[deleted] = 0xE5;
+    // A folder with the label's bit, and an entry with data, are not one.
+    b.entry(2, b"FOLDER     ", 0x18, 0, 0);
+    b.entry(2, b"DATA       ", 0x08, 5, 0);
+    let without = b.v.clone();
+    b.entry(2, b"\x05 STICK    ", 0x28, 0, 0);
+    b.entry(2, b"SECOND     ", 0x08, 0, 0);
+    let labelled = b.finish();
+
+    let mut volume = Volume::open(Mem::new(labelled.clone(), 512)).unwrap();
+    assert_eq!(volume.label(), Ok(Some(*b"\xe5 STICK    ")));
+    assert_eq!(volume.serial(), 0x1234_ABCD);
+    assert_eq!(volume.sector_bytes(), 512);
+    assert_eq!(volume.sectors(), SMALL.sectors() as u64);
+    assert_eq!(volume.partition(), Ok(None));
+    assert_eq!(Volume::open(Mem::new(without, 512)).unwrap().label(), Ok(None));
+
+    let mut volume = Volume::open(Mem::new(gpt_named(&labelled, 0, "My Stick \u{e9}"), 512)).unwrap();
+    let partition = volume.partition().unwrap().unwrap();
+    assert_eq!((partition.name.as_str(), partition.unique_guid), ("My Stick \u{e9}", [8; 16]));
 }

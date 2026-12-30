@@ -39,6 +39,8 @@ pub(crate) struct Layout {
     pub backup: u16,
     /// The boot sector's own mark that the volume was not put away.
     pub dirty: bool,
+    /// The volume's serial number, as formatting made it.
+    pub serial: u32,
 }
 
 impl Layout {
@@ -182,6 +184,9 @@ pub(crate) fn parse(sector: &[u8], block: usize, room: u128) -> Result<Layout, E
         info: (info >= 1 && info < reserved).then_some(info),
         backup,
         dirty: sector[65] & 1 != 0,
+        // `BS_VolID`, whatever the byte before it says: as util-linux and
+        // FreeBSD read it, which is what another computer shows.
+        serial: u32_at(sector, 67),
     };
     if !layout.holds(root) {
         return Err(Error::Volume);
