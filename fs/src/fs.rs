@@ -2073,9 +2073,9 @@ impl<D: BlockDevice> Fs<D> {
     /// `objects` of the object tree. A change that runs out of places fails
     /// the pool: `NoSpace`, with nothing changed, where the nodes that stay
     /// written have none.
-    pub(crate) fn room_to_drop<'a>(
+    pub(crate) fn room_to_drop(
         &mut self,
-        keys: impl Iterator<Item = &'a [u8]>,
+        mut doomed: Vec<(Vec<u8>, Vec<u8>)>,
         objects: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), Error> {
         // Where there is room for both trees whole, nothing has to be read.
@@ -2086,7 +2086,6 @@ impl<D: BlockDevice> Fs<D> {
         if self.st.space.slots(NODE_BLOCKS, all) {
             return Ok(());
         }
-        let mut doomed: Vec<_> = keys.map(|k| (k.to_vec(), [k, &[0]].concat())).collect();
         doomed.sort();
         // One node on the way out, and its neighbour, beside what stays.
         let mut nodes = self.pool.kept(&mut self.st, &doomed)? + self.pool.height() + 1;
