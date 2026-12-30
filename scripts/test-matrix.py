@@ -951,7 +951,7 @@ def machines():
         x86("x86-usb-q35-16", 16, note="as many threads as the laptop the kernel is for"),
         x86("x86-usb-q35-64", 64, memory="512M", note="one word of a core set full"),
         x86("x86-usb-pc-4", 4, machine="pc", note="older i440FX chipset"),
-        x86("x86-usb-q35-4-cpumax", 4, cpu="max", entropy=("seed", "generator"),
+        x86("x86-usb-q35-4-cpumax", 4, cpu="max,-xsaveerptr", entropy=("seed", "generator"),
             note="every CPU feature QEMU has, RDSEED and RDRAND among them"),
         # The firmware drives the device and offers its random number
         # protocol; the kernel only asks the firmware, before it leaves it.
@@ -13920,20 +13920,25 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems.append("the file service or its test reported an error")
     if "(x86_64)" in text:
         expected += [
+            # QEMU's qemu64 is an AMD CPU without XSaveErPtr, and so is the
+            # `max` machine with that taken off: the kernel's own clearing of
+            # the x87 pointers runs on both. QEMU keeps no pointers, so no
+            # boot here can show what it is for.
+            "x87 pointers: cleared by the kernel",
             "spinner: SIMD registers intact across preemption",
             "fuzzer: SIMD registers intact across system calls",
         ]
     # What a program writes without the kernel, AArch64's TPIDR_EL0 and
     # x86-64's selectors: programs of different domains leave marks there and
     # never read another's (user/src/userreg.rs).
-    register = "TPIDR_EL0" if "(aarch64)" in text else "DS, ES, FS and GS"
+    register = "TPIDR_EL0" if "(aarch64)" in text else "DS, ES, FS, GS or the x87 data pointer"
     expected += [f"{name}: {register} held no other program's value" for name in ("echo", "spinner", "threads")]
     if text.count(f"client: {register} held no other program's value") != 3:
         problems.append(f"not all 3 clients saw {register} hold no other program's value")
     for name in re.findall(r"(\w+): WRONG, [\w, ]+ held another program's value", text):
         problems.append(f"{name} read another program's {register}")
     # Registers no switch saves, which `root` has `intruder` try one by one.
-    attempts = 9 if "(aarch64)" in text else 3
+    attempts = 9 if "(aarch64)" in text else 4
     expected.append(f"root: intruders tried {attempts} register accesses")
     if "intruder: WRONG" in text:
         problems.append("a program reached a register it must not")
