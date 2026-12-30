@@ -230,10 +230,13 @@ pub(crate) struct Store<D> {
     pub dev: D,
     pub geo: Geometry,
     pub space: Space,
-    /// Clean nodes, named by address and checked against the hash.
-    cache: BTreeMap<u64, (Hash, Arc<Node>)>,
-    /// What the cached nodes hold, and the most they may.
-    cached: usize,
+    /// Clean nodes, named by address and checked against the hash, in two
+    /// generations of half the bytes each: a node found in the older goes to
+    /// the newer, and when the newer is full the older is dropped. So what is
+    /// in use stays.
+    cache: [BTreeMap<u64, (Hash, Arc<Node>)>; 2],
+    /// What each generation holds, and the most both may.
+    cached: [usize; 2],
     pub cache_limit: usize,
     pub written: Written,
     /// Calls of [`Store::read_run`].
@@ -418,8 +421,8 @@ impl<D: BlockDevice> Store<D> {
             dev,
             geo,
             space: Space::new(geo.data_blocks()),
-            cache: BTreeMap::new(),
-            cached: 0,
+            cache: Default::default(),
+            cached: [0; 2],
             cache_limit: CACHE_BYTES_ROOMY,
             written: Written::default(),
             reads: 0,
@@ -576,10 +579,13 @@ impl<D: BlockDevice> Store<D> {
         if pointer.kind != KIND_NODE {
             return Err(Error::Corrupt("pointer is not to a node"));
         }
-        if let Some((hash, node)) = self.cache.get(&pointer.address) {
-            if *hash == pointer.hash && node.level == pointer.level {
-                return Ok(node.clone());
-            }
+        let right = |(hash, node): &(Hash, Arc<Node>)| (*hash == pointer.hash && node.level == pointer.level).then(|| node.clone());
+        if let Some(node) = self.cache[0].get(&pointer.address).and_then(right) {
+            return Ok(node);
+        }
+        if let Some(node) = self.cache[1].get(&pointer.address).and_then(right) {
+            self.remember(pointer, node.clone());
+            return Ok(node);
         }
         let bytes = self.read_run(pointer)?;
         let image = NodeImage::decode_for(&bytes, self.key_max, Some(tree))?;
@@ -594,24 +600,28 @@ impl<D: BlockDevice> Store<D> {
     /// Drops the nodes in memory: what is read next is what the device holds.
     /// For the walks that judge the device.
     pub fn forget_nodes(&mut self) {
-        self.cache.clear();
-        self.cached = 0;
+        self.cache.iter_mut().for_each(BTreeMap::clear);
+        self.cached = [0; 2];
     }
 
     fn forget_node(&mut self, address: u64) {
-        if let Some((_, node)) = self.cache.remove(&address) {
-            self.cached -= node.held();
+        for (cache, cached) in self.cache.iter_mut().zip(&mut self.cached) {
+            if let Some((_, node)) = cache.remove(&address) {
+                *cached -= node.held();
+            }
         }
     }
 
     pub fn remember(&mut self, pointer: &Pointer, node: Arc<Node>) {
         self.forget_node(pointer.address);
         let held = node.held();
-        if self.cached + held > self.cache_limit {
-            self.forget_nodes();
+        if self.cached[0] + held > self.cache_limit / 2 {
+            self.cache.swap(0, 1);
+            self.cache[0].clear();
+            self.cached = [0, self.cached[0]];
         }
-        self.cached += held;
-        self.cache.insert(pointer.address, (pointer.hash, node));
+        self.cached[0] += held;
+        self.cache[0].insert(pointer.address, (pointer.hash, node));
     }
 
     /// Writes `bytes` at a virtual address, zero-filled to whole blocks, and

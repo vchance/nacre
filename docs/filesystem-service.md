@@ -463,7 +463,7 @@ client can make it hold has a bound. In MiB:
 | Mappings, 512 KiB a session | 4.0 | `demand::LIMIT`; `FULL` |
 | Content committed and not written | 2.0 | `nacre_fs::DIRTY_LIMIT`; it is written |
 | Tree nodes changed and not written, the pool's too | 2.0 | `nacre_fs::CHANGED_LIMIT`; a checkpoint |
-| Clean tree nodes cached | 2.0 | `CACHE_BYTES`; the cache is emptied |
+| Clean tree nodes cached | 2.0 | `CACHE_BYTES`; the older half goes |
 | The conflict log | 4.0 | `LOG_BYTES`, `OWNER_BYTES` a grant; `FULL` while another's transaction is kept, else the oldest go |
 | Files read ahead, writes queued | 1.3 | `STREAMS`, the device's batch |
 | Image, stack, session and drive buffers, page tables | 2.5 | 2.3 measured in a boot |
