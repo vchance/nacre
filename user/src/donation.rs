@@ -30,13 +30,22 @@ const SMALL_NS: u64 = 5 * MS;
 const LARGE_NS: u64 = 40 * MS;
 /// What may have been used by whoever the small budget is: three times it.
 const BOUND_NS: u64 = 15 * MS;
+/// The first round's caller, and what it may use: less than the 10 ms time
+/// slice, whose end sets a core's timer anew, so that a timer the call left
+/// as it was is not put right in time by that.
+const CALLER_NS: u64 = 2 * MS;
+const CALLER_BOUND_NS: u64 = 8 * MS;
 /// How long the server spins: past the large budget's end.
 const SPIN_NS: u64 = 60 * MS;
 /// The least that a budget of `SMALL_NS`, used up, shows as used.
 const LEAST_NS: u64 = 4 * MS;
-/// How long a thread of a round is waited for: several periods, as one out of
-/// budget goes on only in its next.
-const PATIENCE_NS: u64 = 5 * PERIOD_NS;
+/// The same of `CALLER_NS`.
+const CALLER_LEAST_NS: u64 = 3 * MS / 2;
+/// How long a thread of a round is waited for: many periods, as one out of
+/// budget goes on only in its next, and one whose budget was run far past, as
+/// a timer left as it was lets happen, pays that back first: the test then
+/// says what was used, not only that it waited.
+const PATIENCE_NS: u64 = 40 * PERIOD_NS;
 const STACKS: Spot = crate::spot!(0xae00_0000, 3 * STACK_PAGES * PAGE);
 const STACK_PAGES: usize = 4;
 const PAGE: usize = 4096;
@@ -210,8 +219,8 @@ fn second_core() -> Result<bool, Error> {
 
 fn test() -> Result<(), Error> {
     use abi::reply::WITHDRAWN;
-    let [lent, after, used, _] = round(SMALL_NS, LARGE_NS, false)?;
-    if lent != 0 && after & WITHDRAWN != 0 && (LEAST_NS..=BOUND_NS).contains(&used) {
+    let [lent, after, used, _] = round(CALLER_NS, LARGE_NS, false)?;
+    if lent != 0 && after & WITHDRAWN != 0 && (CALLER_LEAST_NS..=CALLER_BOUND_NS).contains(&used) {
         println!("donation: a server was sent home when its caller's budget ran out");
     } else {
         println!(
