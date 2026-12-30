@@ -4,6 +4,8 @@
 
 use super::*;
 use super::budget::Overrun;
+use super::donation::Loan;
+use crate::sync::atomic::Ordering::SeqCst;
 use crate::admit::{Class, CoreLoad, Limits};
 use crate::object::NO_PAYER;
 use crate::queue::Rank;
@@ -19,13 +21,13 @@ pub struct Placement {
 }
 
 impl Placement {
-    fn pack(self) -> u64 {
+    pub(super) fn pack(self) -> u64 {
         u64::from(self.priority)
             | self.core.map_or(0, |core| core as u64 + 1) << 16
             | u64::from(self.reserved) << 63
     }
 
-    fn unpack(word: u64) -> Placement {
+    pub(super) fn unpack(word: u64) -> Placement {
         Placement {
             priority: word as u16,
             core: (word << 1 >> 17).checked_sub(1).map(|core| core as usize),
@@ -172,11 +174,12 @@ impl<H: Host> Scheduler<H> {
     /// context is out of budget it is set aside until its next period
     /// instead (`budget`).
     pub(super) fn enqueue(&self, t: usize, thread: &Thread<H::Context>) {
-        let placement = self.placement(t);
-        let core = placement.core.unwrap_or(thread.last_core);
+        let core = self.placement(t).core.unwrap_or(thread.last_core);
         if self.budgeted(t) && self.set_aside(t, core) {
             return;
         }
+        // Read again: a loan that had run out has gone back.
+        let core = self.placement(t).core.unwrap_or(thread.last_core);
         H::enqueue(
             core,
             self.rank_of(t),
@@ -353,6 +356,17 @@ impl<H: Host> Locked<'_, '_, H> {
                 })
             })
             .unwrap_or_default();
+        s.set_home(t, placement);
+        // A server on a loan, or serving as best effort, keeps what it has.
+        if matches!(s.loan(t), Loan::Lent { .. } | Loan::Unhomed { .. }) {
+            return false;
+        }
+        // A caller whose context is lent: its servers follow its level.
+        if s.runner(t) != t {
+            s.placements[t].store(placement.pack(), SeqCst);
+            s.follow(t);
+            return false;
+        }
         let thread = s.thread(t);
         if s.placements[t].swap(placement.pack(), AcqRel) == placement.pack() || !thread.alive {
             return false;
@@ -384,8 +398,17 @@ impl<H: Host> Locked<'_, '_, H> {
     fn attach(&mut self, t: usize, context: &Context) {
         let s = self.s;
         let now = H::now();
-        let thread = s.thread(t);
-        let wants = thread.state == State::Ready;
+        // Who is on the account: `t`, or a server it is lent to, or nobody,
+        // `t` serving on somebody else's.
+        let on = s.present(t);
+        let (wants, running) = on.map_or((false, None), |r| {
+            let thread = s.thread(r);
+            (
+                thread.state == State::Ready,
+                thread.running.then_some(thread.last_core),
+            )
+        });
+        s.set_homed(t, context.budget != 0);
         s.with_account(t, |account| {
             *account = Account::bound(now, context.budget, context.period, context.resume);
             account.schedule_by_deadline(context.priority == 0);
@@ -398,15 +421,17 @@ impl<H: Host> Locked<'_, '_, H> {
                 account.wake(now);
             }
             // What it ran before now is not this budget's.
-            if thread.running && thread.last_core != H::core() {
+            if running.is_some_and(|core| core != H::core()) {
                 account.forgive_before(now);
             }
         });
-        if context.budget != 0 {
-            s.budgeted.fetch_or(1 << t, AcqRel);
+        if context.budget != 0
+            && let Some(r) = on
+        {
+            s.budgeted.fetch_or(1 << r, AcqRel);
             // Its core learns of the budget at its next charge.
-            if thread.running {
-                H::reschedule(thread.last_core);
+            if let Some(core) = running {
+                H::reschedule(core);
             }
         }
     }
@@ -423,11 +448,16 @@ impl<H: Host> Locked<'_, '_, H> {
         if let Some(signalled) = signalled {
             self.release(signalled.object);
         }
-        s.budgeted.fetch_and(!(1 << t), AcqRel);
+        // What was lent of it goes back first.
+        s.recall_all(t);
+        s.set_homed(t, false);
+        if s.present(t) == Some(t) {
+            s.budgeted.fetch_and(!(1 << t), AcqRel);
+        }
         s.overrun_pending.fetch_and(!(1 << t), AcqRel);
         // A thread that runs on another core has time there that is not yet
         // charged, and will not be to this account: all that was left.
-        let uncharged = self.runs_elsewhere(t);
+        let uncharged = self.runs_elsewhere(t) | s.drop_owed_to(t);
         s.with_account(t, |account| {
             if uncharged {
                 account.use_up(now);
@@ -467,9 +497,13 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    /// Whether a core other than the calling one holds thread `t` (the
-    /// caller's own was charged as it came in).
-    fn runs_elsewhere(&self, t: usize) -> bool {
+    /// Whether a core other than the calling one holds the thread on account
+    /// `a` (the caller's own was charged as it came in).
+    fn runs_elsewhere(&self, a: usize) -> bool {
+        // The thread on the account, not the one its context is bound to.
+        let Some(t) = self.s.present(a) else {
+            return false;
+        };
         let thread = self.s.thread(t);
         thread.running && thread.last_core != H::core()
     }
@@ -498,6 +532,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         self.s.thread(id.slot).sched = None;
         self.place(id.slot);
+        self.s.homeless(id.slot);
         if was_throttled {
             self.unthrottle(id.slot);
         }
@@ -507,6 +542,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Thread `t` is being ended and is on no queue: frees its context for
     /// another, and leaves the slot best-effort for its next thread.
     pub(super) fn forget_context(&mut self, t: usize) {
+        self.s.forget_loans(t);
         let sched = self.s.thread(t).sched.take();
         let (resume, _, unstarted) = self.detach(t);
         if let Some(context) = sched
@@ -518,6 +554,7 @@ impl<H: Host> Locked<'_, '_, H> {
             self.put_context(context, found);
         }
         self.s.placements[t].store(0, Release);
+        self.s.set_home(t, Placement::default());
     }
 
     /// Counts `new` in place of `was`, on its core and in the share of who
@@ -790,6 +827,9 @@ impl<H: Host> Locked<'_, '_, H> {
         let repaid = had && was.payer != new.payer;
         let now = H::now();
         let uncharged = was.thread.is_some_and(|id| self.runs_elsewhere(id.slot));
+        // Nor what a server that has left the account has yet to charge it:
+        // all that was left counts as run, as on an unbind.
+        let owed = was.thread.is_some_and(|id| self.s.is_owed_to(id.slot));
         // `unstarted`: the old numbers wait for their first period, and have
         // had nothing. `start`: when the new ones may have theirs.
         let (unstarted, start) = match was.thread {
@@ -799,7 +839,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 if account.unstarted(now) {
                     return (true, account.deadline());
                 }
-                if uncharged {
+                if uncharged || owed {
                     account.use_up(now);
                 }
                 (false, account.zero_lag(now))
@@ -826,12 +866,21 @@ impl<H: Host> Locked<'_, '_, H> {
         let Some(id) = new.thread else {
             return DONE;
         };
+        if had && (was.core != new.core || class_of(&was) != class_of(&new)) {
+            self.s.recall_all(id.slot);
+        }
+        // Who is on the account: the thread, or a server it is lent to.
+        let on = self.s.present(id.slot);
         // The bound thread's account is the scheduler's.
         let s = self.s;
         let home = new.core as usize;
         let (freed, throttled) = s.with_account(id.slot, |account| {
             let was = account.is_throttled();
             if moved {
+                // It is not charged later, against the new numbers.
+                if s.drop_owed_to(id.slot) {
+                    account.use_up(now);
+                }
                 account.change(now, start, budget, period, uncharged && !unstarted);
                 account.schedule_by_deadline(priority == 0);
             }
@@ -843,6 +892,12 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         if moved {
             // Its core learns of a new budget at its next charge.
+            if let Some(on) = on.filter(|&on| on != id.slot) {
+                let thread = s.thread(on);
+                if thread.running {
+                    H::reschedule(thread.last_core);
+                }
+            }
             let thread = s.thread(id.slot);
             if thread.is(id) && thread.running {
                 H::reschedule(thread.last_core);
@@ -1002,8 +1057,13 @@ impl<H: Host> Locked<'_, '_, H> {
             child.giver = Some(d);
         }
         self.domain(e).ceiling = ceiling;
+        self.s.loans.ceilings[e].store(ceiling, SeqCst);
         for t in bits(thread_mask(self.s, e)) {
             self.place(t);
+            // Under (b), a server's own ceiling caps what it is lent.
+            if let Loan::Lent { .. } = self.s.loan(t) {
+                self.s.follow(self.s.runs_on(t));
+            }
         }
         DONE
     }

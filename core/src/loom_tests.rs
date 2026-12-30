@@ -1041,6 +1041,8 @@ mod machine {
     /// Deadlines asked for: (core, process, epoch, time).
     pub static DEADLINES: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
     static NOW: StdAtomicU64 = StdAtomicU64::new(1_000);
+    /// What each was queued as: (thread, rank).
+    pub static RANKS: Mutex<Vec<(usize, crate::queue::Rank)>> = Mutex::new(Vec::new());
     /// The models' interrupt controller: its one line, unmasked or not.
     pub static UNMASKED: StdAtomicBool = StdAtomicBool::new(false);
 
@@ -1209,7 +1211,8 @@ impl Host for LoomHost {
         fn set_result(context: &mut FakeContext, values: [u64; WORDS]) {
             context.result = Some(values);
         }
-        fn enqueue(core: usize, _rank: crate::queue::Rank, run: Run<&FakeContext>) {
+        fn enqueue(core: usize, rank: crate::queue::Rank, run: Run<&FakeContext>) {
+            RANKS.lock().unwrap().push((run.thread, rank));
             let result = run.context.result.unwrap_or([u64::MAX; WORDS]);
             RUNS.lock().unwrap().push((core, run.thread, result));
         }
@@ -4700,4 +4703,314 @@ fn loom_a_region_fault_racing_the_close_of_its_endpoint() {
 #[test]
 fn loom_a_region_fault_racing_the_removal_of_its_region() {
     region_fault_against_removal(false);
+}
+
+/// A donating call in the models (`docs/realtime.md` 9): a manager `m`, a
+/// client `c` with a context, and a server `v` with one of its own, waiting or
+/// not. Contexts are on core 1; the manager is on core 0.
+#[derive(Clone, Copy)]
+struct Donation {
+    m: usize,
+    c: usize,
+    v: usize,
+    /// In `m`'s table: the client's context.
+    context: u64,
+    /// A third thread with a context of its own, if asked for: else `m`.
+    w: usize,
+}
+
+fn donation(server_waits: bool) -> (Arc<Sched>, Donation) {
+    donation_with(server_waits, false)
+}
+
+fn donation_with(server_waits: bool, third: bool) -> (Arc<Sched>, Donation) {
+    let (s, budget, _) = world();
+    s.set_cores(2);
+    let reply = s.create_unowned(Object::reply());
+    let c = s.spawn_bare("c", &[], budget).unwrap();
+    let v = s.spawn_bare("v", &[(reply, 0)], budget).unwrap();
+    let w = third.then(|| {
+        let reply = s.create_unowned(Object::reply());
+        s.spawn_bare("w", &[(reply, 0)], budget).unwrap()
+    });
+    let held: Vec<_> = [Some(c), Some(v), w]
+        .into_iter()
+        .flatten()
+        .map(|t| (s.create_unowned(Object::thread(t, s.id(t).generation)), rights::ALL))
+        .collect();
+    let m = s.spawn_bare("m", &held, budget).unwrap();
+    let ran = |p: usize, core, number, a: [u64; WORDS]| match syscall(&s, p, core, number, a) {
+        Done::Ran(result) => {
+            assert_eq!(result[0], status::OK, "call {number}");
+            result[1]
+        }
+        other => panic!("call {number} ended as {other:?}"),
+    };
+    let b = abi::BUDGET_SLOT as u64;
+    let endpoint = ran(m, 0, call::CREATE, args([b, kind::ENDPOINT, 0, abi::endpoint::DONATING]));
+    assert_eq!(s.give(s.domain_of(m), endpoint, s.domain_of(c), rights::SEND), 0);
+    assert_eq!(s.give(s.domain_of(m), endpoint, s.domain_of(v), rights::RECEIVE), 1);
+    let ms = 1_000_000;
+    let mut context = 0;
+    // The capabilities to the threads are the manager's first ones; the
+    // client's context is made last.
+    let third = w.is_some().then_some((2, 2, ms / 2));
+    for (thread, level, q) in third.into_iter().chain([(1, 2, ms / 2), (0, 5, 2 * ms)]) {
+        context = ran(m, 0, call::CREATE, args([b, kind::CONTEXT, 0, 0]));
+        ran(m, 0, call::CONTEXT_SET, [context, level, 1, q, 100 * ms, 0, 0, 0]);
+        ran(m, 0, call::CONTEXT_BIND, args([context, thread, 0, 0]));
+    }
+    RUNS.lock().unwrap().clear();
+    DEADLINES.lock().unwrap().clear();
+    if server_waits {
+        assert_eq!(syscall(&s, v, 1, call::RECEIVE, receive(1, 0, NEVER)), Done::Blocked);
+    }
+    (s, Donation { m, c, v, context, w: w.unwrap_or(m) })
+}
+
+/// Everybody is on their own context, and the client was woken once, with
+/// `answer`.
+fn loans_are_over(s: &Sched, d: Donation, answer: u64) {
+    assert_eq!(s.runs_on(d.c), d.c);
+    assert_eq!(s.runs_on(d.v), d.v);
+    assert_eq!(s.placement(d.v).priority, 2);
+    // A client whose context changed may wait for its new numbers' first
+    // period before it runs.
+    s.replenish(1, 1 << 40);
+    let woken = queued(d.c);
+    assert_eq!(woken.len(), 1, "{woken:?}");
+    assert_eq!(woken[0][0], answer);
+    s.check_waits();
+}
+
+/// The call is handed over while the manager takes the client's context away.
+/// Whichever comes first, the server ends on its own, and the answer arrives.
+fn donating_call_against(unbind: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let (s, d) = donation(true);
+        let caller = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, d.c, 1, call::CALL, message(7, NEVER)))
+        };
+        let changed = if unbind {
+            syscall(&s, d.m, 0, call::CONTEXT_BIND, args([d.context, NONE, 0, 0]))
+        } else {
+            // To the other class.
+            let words = [d.context, 0, 1, 2_000_000, 100_000_000, 0, 0, 0];
+            syscall(&s, d.m, 0, call::CONTEXT_SET, words)
+        };
+        assert!(matches!(changed, Done::Ran([status::OK, ..])), "{changed:?}");
+        assert_eq!(caller.join().unwrap(), Done::Blocked);
+        // Nothing is left lent of what was changed.
+        if s.runs_on(d.v) != d.v {
+            // Lent after the change: only a context still there.
+            assert!(!unbind);
+        }
+        let replied = syscall(&s, d.v, 1, call::REPLY, args([0, 9, NONE, 0]));
+        assert!(matches!(replied, Done::Ran([status::OK, ..])), "{replied:?}");
+        loans_are_over(&s, d, status::OK);
+    });
+}
+
+#[test]
+fn loom_a_donating_call_racing_the_unbinding_of_the_callers_context() {
+    donating_call_against(true);
+}
+
+#[test]
+fn loom_a_donating_call_racing_new_numbers_for_the_callers_context() {
+    donating_call_against(false);
+}
+
+/// The server takes a queued call on one core while its deadline comes on
+/// another: the client is told one thing once, and nothing stays lent.
+#[test]
+fn loom_a_loan_racing_the_callers_deadline() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, d) = donation(false);
+        assert_eq!(syscall(&s, d.c, 1, call::CALL, message(7, 1 << 40)), Done::Blocked);
+        let (_, thread, epoch, _) = DEADLINES.lock().unwrap()[0];
+        assert_eq!(thread, d.c);
+        let timer = {
+            let s = s.clone();
+            let id = s.id(d.c);
+            spawn_big(move || {
+                CORE.with(|core| core.set(0));
+                s.timeout(id, epoch);
+            })
+        };
+        let received = syscall(&s, d.v, 1, call::RECEIVE, receive(1, 0, NEVER));
+        timer.join().unwrap();
+        // Either the server has the call, or it found nothing and waits.
+        assert!(matches!(received, Done::Ran(_) | Done::Blocked), "{received:?}");
+        loans_are_over(&s, d, status::TIMED_OUT);
+    });
+}
+
+/// The server's core charges what it ran while another takes the loan back.
+#[test]
+fn loom_a_charge_racing_the_withdrawal_of_a_loan() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, d) = donation(true);
+        assert_eq!(syscall(&s, d.c, 1, call::CALL, message(7, NEVER)), Done::Blocked);
+        assert_eq!(s.runs_on(d.v), d.c);
+        let core = {
+            let s = s.clone();
+            let id = s.id(d.v);
+            spawn_big(move || {
+                CORE.with(|core| core.set(1));
+                s.charge(id, 2_000, 1_000);
+            })
+        };
+        let unbound = syscall(&s, d.m, 0, call::CONTEXT_BIND, args([d.context, NONE, 0, 0]));
+        assert!(matches!(unbound, Done::Ran([status::OK, ..])), "{unbound:?}");
+        core.join().unwrap();
+        assert_eq!(s.runs_on(d.v), d.v);
+        // The home pays at most what was run, and once.
+        assert!(s.account_of(d.v).totals().used <= 1_000);
+        let replied = syscall(&s, d.v, 1, call::REPLY, args([0, 9, NONE, 0]));
+        assert!(matches!(replied, Done::Ran([status::OK, ..])), "{replied:?}");
+        loans_are_over(&s, d, status::OK);
+    });
+}
+
+/// A caller with no context gives up while the core its server runs on, as
+/// best effort, charges what it has run: the server goes home, and its home
+/// is charged nothing of that.
+#[test]
+fn loom_a_charge_racing_the_deadline_that_sends_an_unhomed_server_home() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, d) = donation(false);
+        let unbound = syscall(&s, d.m, 0, call::CONTEXT_BIND, args([d.context, NONE, 0, 0]));
+        assert!(matches!(unbound, Done::Ran([status::OK, ..])), "{unbound:?}");
+        assert_eq!(syscall(&s, d.c, 1, call::CALL, message(7, 1 << 40)), Done::Blocked);
+        let (_, _, epoch, _) = DEADLINES.lock().unwrap()[0];
+        let received = syscall(&s, d.v, 1, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(matches!(received, Done::Ran([status::OK, ..])), "{received:?}");
+        assert!(s.is_unhomed(d.v));
+        let timer = {
+            let s = s.clone();
+            let id = s.id(d.c);
+            spawn_big(move || {
+                CORE.with(|core| core.set(0));
+                s.timeout(id, epoch);
+            })
+        };
+        CORE.with(|core| core.set(1));
+        s.charge(s.id(d.v), machine::now(), 1_000);
+        timer.join().unwrap();
+        assert!(!s.is_unhomed(d.v));
+        assert_eq!(s.account_of(d.v).totals().used, 0);
+        s.check_waits();
+    });
+}
+
+/// The server's core charges what it has run while the caller's deadline, on
+/// another core, takes the loan back: once that is done, nothing more lands on
+/// the caller's account. (The charge is of a time after the withdrawal, so all
+/// of it is the server's own.)
+#[test]
+fn loom_a_late_charge_racing_the_callers_deadline_stays_off_its_account() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, d) = donation(false);
+        assert_eq!(syscall(&s, d.c, 1, call::CALL, message(7, 1 << 40)), Done::Blocked);
+        let (_, _, epoch, _) = DEADLINES.lock().unwrap()[0];
+        // The server takes it, and its core has it.
+        let received = syscall(&s, d.v, 1, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(matches!(received, Done::Ran([status::OK, ..])), "{received:?}");
+        assert_eq!(s.runs_on(d.v), d.c);
+        let at_the_end = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let timer = {
+            let (s, at_the_end) = (s.clone(), at_the_end.clone());
+            let id = s.id(d.c);
+            spawn_big(move || {
+                CORE.with(|core| core.set(0));
+                s.timeout(id, epoch);
+                let used = s.account_of(d.c).totals().used;
+                at_the_end.store(used, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        CORE.with(|core| core.set(1));
+        s.charge(s.id(d.v), machine::now() + 1_000, 1_000);
+        timer.join().unwrap();
+        let used = s.account_of(d.c).totals().used;
+        // Charged before the withdrawal, or not to the caller at all.
+        assert_eq!(used, at_the_end.load(std::sync::atomic::Ordering::SeqCst));
+        // (What is charged between the two halves of the withdrawal is
+        // nobody's.)
+        assert!(used + s.account_of(d.v).totals().used <= 1_000);
+    });
+}
+
+/// A call is taken by a server on one core while the caller's core parks it:
+/// the caller's account, which the server now runs on, is not left blocked.
+#[test]
+fn loom_a_loan_made_as_the_callers_core_parks_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, d) = donation(false);
+        let caller = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, d.c, 1, call::CALL, message(7, NEVER)))
+        };
+        let received = syscall(&s, d.v, 0, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(!matches!(received, Done::Ended), "{received:?}");
+        assert_eq!(caller.join().unwrap(), Done::Blocked);
+        assert_eq!(s.runs_on(d.v), d.c);
+        assert!(!s.account_of(d.c).is_blocked());
+    });
+}
+
+/// A loan two servers deep runs out of budget on the last one's core while the
+/// middle one's own deadline comes on another: the middle one is queued once
+/// at most, and at its own level.
+#[test]
+fn loom_a_budget_running_out_racing_a_middle_callers_deadline() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, d) = donation_with(true, true);
+        let w = d.w;
+        let b = abi::BUDGET_SLOT as u64;
+        let made = syscall(&s, d.m, 0, call::CREATE, args([b, kind::ENDPOINT, 0, abi::endpoint::DONATING]));
+        let Done::Ran([status::OK, endpoint, ..]) = made else {
+            panic!("{made:?}");
+        };
+        let send = s.give(s.domain_of(d.m), endpoint, s.domain_of(d.v), rights::SEND);
+        let take = s.give(s.domain_of(d.m), endpoint, s.domain_of(w), rights::RECEIVE);
+        assert_eq!(syscall(&s, w, 1, call::RECEIVE, receive(take, 0, NEVER)), Done::Blocked);
+        assert_eq!(syscall(&s, d.c, 1, call::CALL, message(7, NEVER)), Done::Blocked);
+        let mut onward = message(7, 1 << 40);
+        onward[0] = send;
+        assert_eq!(syscall(&s, d.v, 1, call::CALL, onward), Done::Blocked);
+        assert_eq!((s.runs_on(d.v), s.runs_on(w)), (d.c, d.c));
+        let (_, thread, epoch, _) = *DEADLINES.lock().unwrap().last().unwrap();
+        assert_eq!(thread, d.v);
+        RUNS.lock().unwrap().clear();
+        machine::RANKS.lock().unwrap().clear();
+        let timer = {
+            let s = s.clone();
+            let id = s.id(d.v);
+            spawn_big(move || {
+                CORE.with(|core| core.set(0));
+                s.timeout(id, epoch);
+            })
+        };
+        CORE.with(|core| core.set(1));
+        s.charge(s.id(w), machine::now() + 3_000_000, 3_000_000);
+        give_up(&s, w);
+        timer.join().unwrap();
+        assert_eq!(s.runs_on(w), w);
+        // Its deadline first: the last server goes home and it keeps the loan,
+        // at the level lent. The budget first: both are home.
+        let level = if s.runs_on(d.v) == d.v { 2 } else { 5 };
+        let ranks: Vec<_> = machine::RANKS.lock().unwrap().iter().filter(|r| r.0 == d.v).map(|r| r.1).collect();
+        assert_eq!(ranks, [crate::queue::Rank::band(level)]);
+        assert_eq!(queued(d.v)[0][0], status::TIMED_OUT);
+        s.check_waits();
+    });
 }
