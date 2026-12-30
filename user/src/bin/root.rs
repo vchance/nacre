@@ -1006,7 +1006,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
         delete(held).map_err(|_| "could not delete")?;
     }
     // `log` and `tls` are the shell's alone from here.
-    forget_images(boot, &["shell", "demo", "crash", "log", "tls"])?;
+    forget_images(boot, &["shell", "demo", "startcheck", "crash", "log", "tls"])?;
     println!("root: {} slots are free beside the shell, {} at the least so far", user::slots::free(), user::slots::lowest());
     check_stack();
     Ok(shell)
