@@ -70,16 +70,36 @@ impl ConflictLog {
     }
 
     pub(crate) fn conflicts(&self, owner: u64, txn: &Txn) -> bool {
-        if txn.base < self.floor || self.owners.get(&owner).is_some_and(|o| txn.base < o.floor) {
-            return true;
-        }
-        let record = |key: &[u8]| record_of(key).is_some_and(|record| self.changed(&record, txn.base));
-        let since = |key: &[u8]| self.changed(key, txn.base) || record(key);
+        txn.base < self.floor || self.owners.get(&owner).is_some_and(|o| txn.base < o.floor) || self.depends_changed(txn)
+    }
+
+    /// Whether `txn` may be seeing two states at once: something it changed
+    /// has been changed by another since it began. A transaction sees its own
+    /// changes over the head as it is now and everything else from the head,
+    /// so only its changes can make a mix. What it read and listed counts for
+    /// [`Self::conflicts`] and not here: it would hide damage for good.
+    ///
+    /// It is not known whose the transaction is. An owner's floor is past
+    /// nothing that another's transaction began after, so the highest of them
+    /// is no false alarm.
+    pub(crate) fn overtaken(&self, txn: &Txn) -> bool {
+        let forgotten = txn.base < self.floor || self.owners.values().any(|o| txn.base < o.floor);
+        txn.changes().any(|(key, _)| forgotten || self.changed_under(key, txn.base))
+    }
+
+    /// Whether `key`, or the record that covers it, changed after `base`.
+    fn changed_under(&self, key: &[u8], base: u64) -> bool {
+        self.changed(key, base) || record_of(key).is_some_and(|record| self.changed(&record, base))
+    }
+
+    /// Whether something the log still has changed under `txn`.
+    fn depends_changed(&self, txn: &Txn) -> bool {
+        let since = |key: &[u8]| self.changed_under(key, txn.base);
         txn.keys_read().any(since)
             || txn.changes().any(|(key, _)| since(key))
             || txn.ranges_listed().any(|(low, high)| {
                 low < high
-                    && (record(low)
+                    && (record_of(low).is_some_and(|record| self.changed(&record, txn.base))
                         || self
                             .keys
                             .range::<[u8], _>((Bound::Included(low), Bound::Excluded(high)))

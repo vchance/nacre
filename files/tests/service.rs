@@ -1757,3 +1757,40 @@ fn a_transaction_counts_the_pages_it_holds() {
     fs.write(&mut txn, &file, 0, &[7; 3000]).unwrap();
     assert_eq!(txn.held() - txn.noted(), 2 * PAGE);
 }
+
+// ---- a transaction overtaken by another commit ----
+
+#[test]
+fn a_file_changed_under_a_transaction_answers_conflict_and_not_corrupt() {
+    for version in [1, 2] {
+        let mut rig = rig();
+        let options = FormatOptions { version, pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+        rig.service = Service::new(Fs::format(MemDevice::new(1024), options).unwrap(), Config::F3);
+        let a = rig.open(Rights::ALL).unwrap();
+        let b = rig.open(Rights::ALL).unwrap();
+        let mine = rig.create(a, ROOT_HANDLE, "f", kind::FILE);
+        rig.write(a, mine, 0, b"small");
+        let theirs = rig.lookup(b, ROOT_HANDLE, "f").unwrap();
+        // Two transactions that hold the record, and another commit that
+        // makes the file too long to be inline.
+        let writing = begin(&mut rig, a);
+        rig.ok(a, op::SET_NEVER_PURGE, [mine, writing, 1, 0], &[]);
+        let reading = begin(&mut rig, a);
+        rig.ok(a, op::SET_NEVER_PURGE, [mine, reading, 1, 0], &[]);
+        rig.write(b, theirs, 0, &[7; 9000]);
+
+        // A read says so and leaves the transaction open.
+        assert_eq!(rig.call(a, op::READ, [mine, reading, 0, 100], &[]).0, status::CONFLICT, "format {version}");
+        assert_eq!(rig.call(a, op::COMMIT, [reading, 0, 0, 0], &[]).0, status::CONFLICT, "format {version}");
+        // A change that could not be made ends it, as every refusal of a
+        // change does.
+        assert_eq!(rig.call(a, op::WRITE, [mine, writing, 1, 1], b"y").0, status::CONFLICT, "format {version}");
+        assert_eq!(rig.call(a, op::COMMIT, [writing, 0, 0, 0], &[]).0, status::ABORTED, "format {version}");
+        // Asked again, it is done.
+        let again = begin(&mut rig, a);
+        rig.ok(a, op::WRITE, [mine, again, 1, 1], b"y");
+        rig.ok(a, op::COMMIT, [again, 0, 0, 0], &[]);
+        assert_eq!(rig.read(a, mine, 0, 3).unwrap(), [7, b'y', 7]);
+        rig.sound();
+    }
+}
