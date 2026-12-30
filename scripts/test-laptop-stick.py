@@ -812,6 +812,7 @@ def main():
         return self_test()
     if not args.image:
         parser.error("an image is needed")
+    load("matrix", "test-matrix.py").refuse_mac_boots()
     if args.cores * args.threads > os.cpu_count():
         sys.exit("more guest processors than the host has")
     work = tempfile.mkdtemp(prefix="nacre-stick-")

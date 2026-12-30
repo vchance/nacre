@@ -568,7 +568,7 @@ RAM), and Arm `virt`
 (1 to 72 cores, GICv2 and GICv3, Cortex-A53, `-cpu max`, 2 and 16 GiB, and on the
 Mac's own cores through Apple's hypervisor). `--repeat N` boots each N times.
 The Raspberry Pi 4B (QEMU `raspi4b`, from a device tree in `scripts/`) is run too. Logs go to `target/matrix/`. It runs on
-macOS and Linux (the stick image is written by the script itself, in Python; the
+Linux, and on macOS with `NACRE_MAC_BOOTS=allowed` set (the stick image is written by the script itself, in Python; the
 Linux runs use TCG and need `qemu-system-x86`, `qemu-system-arm`, `dtc` and the
 edk2 firmware, `ovmf` on Debian); the `hvf` machines run only on a Mac. CI runs
 it on Linux once a day with `--ci`. See CONTRIBUTING.md.
