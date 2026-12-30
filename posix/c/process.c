@@ -4,6 +4,7 @@
 // acknowledgement clause are not taken.
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -122,4 +123,35 @@ _Noreturn void abort(void)
 double difftime(time_t end, time_t start)
 {
     return (double)(end - start);
+}
+
+/* Nothing outside a program can signal it: the handlers are what its own
+   `raise` runs. */
+static _sig_func_ptr handlers[NSIG];
+
+_sig_func_ptr signal(int number, _sig_func_ptr handler)
+{
+    if (number <= 0 || number >= NSIG) {
+        errno = EINVAL;
+        return SIG_ERR;
+    }
+    _sig_func_ptr before = handlers[number];
+    handlers[number] = handler;
+    return before;
+}
+
+int raise(int number)
+{
+    if (number <= 0 || number >= NSIG) {
+        errno = EINVAL;
+        return -1;
+    }
+    _sig_func_ptr handler = handlers[number];
+    if (handler == SIG_IGN)
+        return 0;
+    if (handler == SIG_DFL)
+        _exit(128 + number);
+    handlers[number] = SIG_DFL;
+    handler(number);
+    return 0;
 }

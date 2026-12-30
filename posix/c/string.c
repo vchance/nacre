@@ -110,3 +110,12 @@ char *strpbrk(const char *s, const char *accept)
             return (char *)s;
     return NULL;
 }
+
+char *strstr(const char *s, const char *wanted)
+{
+    size_t n = strlen(wanted);
+    for (; *s; s++)
+        if (!strncmp(s, wanted, n))
+            return (char *)s;
+    return n ? NULL : (char *)s;
+}
