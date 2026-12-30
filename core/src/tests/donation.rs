@@ -1251,7 +1251,9 @@ mod random {
         /// account, the loans stay whole and the waits stay sound.
         #[test]
         fn random_calls_answers_and_ends_keep_the_loans_whole(
-            ops in prop::collection::vec(op(), 1..300),
+            // Fewer under Miri, where one case of the full length ran for more
+            // than 14 minutes without ending.
+            ops in prop::collection::vec(op(), 1..if cfg!(miri) { 40 } else { 300 }),
         ) {
             play(&ops);
             if std::env::var_os("DONATION_SEEN").is_some() {

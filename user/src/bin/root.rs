@@ -20,9 +20,9 @@ use user::link::{large, stubborn};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
 use user::rights::{ALL, CONTROL, EXECUTE, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT, WRITE};
-use user::spawn::{DEEP_STACK_PAGES, Give, Program, STACK_PAGES, spawn_then, spawn_with};
+use user::spawn::{DEEP_STACK_PAGES, Give, Program, STACK_PAGES, spawn_then, spawn_bound, spawn_with};
 use user::{
-    context_bind, context_set_reservation, create_context, wait_until,
+    context_bind, context_set_reservation, create_context, endpoint_donating, wait_until,
     BUDGET, Error, Fault, Message, allocate, call, clock, create_endpoint, create_notification,
     create_reply, delete, derive, destroy, domain_create, domain_end, domain_give, domain_info, end_faulted_program,
     fault_handler,
@@ -109,7 +109,39 @@ fn start(
 
 /// [`start`] for the file service on a partition, on a deeper stack.
 fn start_files(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<u64> {
-    start_on(boot, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    let (child, budget) = start_files_kept(boot, argument, capabilities)?;
+    // The child has its own capability to the budget.
+    let _ = delete(budget);
+    Some(child)
+}
+
+/// The file service's home context (`docs/realtime.md` 9): it takes its
+/// callers through a donating endpoint and works on their contexts; what has
+/// none to work on, it does on this.
+const FILES_HOME_NS: u64 = 30_000_000;
+const FILES_HOME_PERIOD_NS: u64 = 100_000_000;
+
+/// Starts the file service, bound to its home context from its first
+/// instruction, and keeps its budget: the service, and the budget.
+fn start_files_kept(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<(u64, u64)> {
+    let image = boot.image("files");
+    start_image_kept(image, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, false, true, &mut |_| {})
+}
+
+/// A context of `budget`'s for the file service to call home, on the last
+/// core, where the fewest others ask for time.
+fn files_home(budget: u64) -> Result<u64, Error> {
+    let context = create_context(budget)?;
+    let mut set = Err(Error::Invalid);
+    for core in (0..64).rev() {
+        set = context_set_reservation(context, core, FILES_HOME_NS, FILES_HOME_PERIOD_NS);
+        if set != Err(Error::Invalid) {
+            break;
+        }
+    }
+    set.map(|()| context).inspect_err(|_| {
+        let _ = delete(context);
+    })
 }
 
 /// `start`, calling `ready` with the child before it runs.
@@ -151,7 +183,7 @@ fn start_on_kept(
     stack_pages: u64,
     ready: &mut dyn FnMut(u64),
 ) -> Option<(u64, u64)> {
-    start_image_kept(boot.image(name), name, argument, capabilities, pages, stack_pages, false, ready)
+    start_image_kept(boot.image(name), name, argument, capabilities, pages, stack_pages, false, false, ready)
 }
 
 /// [`start_on`], on a deep stack, for a program that starts programs itself
@@ -159,7 +191,7 @@ fn start_on_kept(
 fn start_parent(boot: &Boot, name: &str, argument: u64, capabilities: &[Give], pages: usize) -> Option<u64> {
     let image = boot.image(name);
     let (child, budget) =
-        start_image_kept(image, name, argument, capabilities, pages, DEEP_STACK_PAGES, true, &mut |_| {})?;
+        start_image_kept(image, name, argument, capabilities, pages, DEEP_STACK_PAGES, true, false, &mut |_| {})?;
     let _ = delete(budget);
     Some(child)
 }
@@ -173,6 +205,7 @@ fn start_image_kept(
     pages: usize,
     stack_pages: u64,
     starts_programs: bool,
+    home: bool,
     ready: &mut dyn FnMut(u64),
 ) -> Option<(u64, u64)> {
     let budget = match split(BUDGET, pages) {
@@ -191,7 +224,28 @@ fn start_image_kept(
         capabilities: &gives[..capabilities.len() + 1],
         starts_programs,
     };
-    match spawn_with(&program, budget, stack_pages, ready) {
+    let spawned = if home {
+        match files_home(budget) {
+            Ok(context) => {
+                let spawned = spawn_bound(&program, budget, stack_pages, context, &mut |child| {
+                    ready(child);
+                    if domain_give(child, context, user::files::wiring::HOME, 0, 0).is_err() {
+                        println!("root: WRONG, could not give {name} its home context");
+                    }
+                });
+                let _ = delete(context);
+                spawned
+            }
+            Err(error) => {
+                println!("root: could not start {name}: no home context: {error:?}");
+                let _ = delete(budget);
+                return None;
+            }
+        }
+    } else {
+        spawn_with(&program, budget, stack_pages, ready)
+    };
+    match spawned {
         Ok(spawned) => {
             let _ = delete(spawned.thread);
             Some((spawned.child, budget))
@@ -1156,7 +1210,7 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<Option<u64>
     }
     // The root task's program is in the image named for the network's supervisor.
     let program = boot.image("netroot");
-    let started = start_image_kept(program, "usbroot", argument, &gives[..count], USBROOT_PAGES, DEEP_STACK_PAGES, true, &mut |_| {});
+    let started = start_image_kept(program, "usbroot", argument, &gives[..count], USBROOT_PAGES, DEEP_STACK_PAGES, true, false, &mut |_| {});
     for held in [function, memory, endpoint] {
         delete(held).map_err(|_| "could not delete")?;
     }
@@ -1434,7 +1488,7 @@ fn start_kept_then(boot: &Boot, name: &str, image: &str, argument: u64, capabili
 /// and each is gone before the next starts.
 fn files(boot: &Boot) -> Result<(), &'static str> {
     use user::files::wiring;
-    let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let endpoint = endpoint_donating(BUDGET).map_err(|_| "no endpoint")?;
     // What the clients are given is derived from this one, which cannot
     // receive: when the service ends, nothing else holds the endpoint open,
     // and a client that calls is told so.
@@ -1444,8 +1498,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     let service = [give(endpoint, wiring::SERVICE, ALL, 0), give(CLOCK_SLOT as u64, wiring::CLOCK, READ, 0)];
     // On the deep stack, as the service on a partition: opening a pool, which
     // a failed request does, is deeper than 16 KiB.
-    let (served, service_budget) = start_on_kept(boot, "files", wiring::ROLE_SERVICE as u64, &service, FILES_PAGES,
-        DEEP_STACK_PAGES, &mut |_| {})
+    let (served, service_budget) = start_files_kept(boot, wiring::ROLE_SERVICE as u64, &service)
         .ok_or("the file service did not start")?;
     // This program has few slots left beside the images': nothing is kept
     // that is not needed again. The service's budget is what ends it.
@@ -1612,7 +1665,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     let nvme = !boot.image("nvme").is_empty() && nvme_there();
     let driver_ep = create_endpoint(BUDGET).map_err(|_| "virtio-blk could not make an endpoint")?;
     let client_ep = create_endpoint(BUDGET).map_err(|_| "could not make a client endpoint")?;
-    let files_ep = create_endpoint(BUDGET).map_err(|_| "could not make a files endpoint")?;
+    let files_ep = endpoint_donating(BUDGET).map_err(|_| "could not make a files endpoint")?;
     // The function is claimed here and kept, so that the end of a driver
     // instance does not spend it and the next can have it
     // (`docs/restart-r5.md`).

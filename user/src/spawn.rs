@@ -203,6 +203,32 @@ pub fn spawn_prepared(
     stack_pages: u64,
     ready: &mut dyn FnMut(u64) -> Result<u64, Error>,
 ) -> Result<Spawned<u64, u64>, Failure> {
+    spawn_in(program, budget, stack_pages, None, ready)
+}
+
+/// `spawn_with`, the child's first thread bound to scheduling context
+/// `context` before it runs, so that it never runs without it.
+pub fn spawn_bound(
+    program: &Program<'_>,
+    budget: u64,
+    stack_pages: u64,
+    context: u64,
+    ready: &mut dyn FnMut(u64),
+) -> Result<Spawned<u64, u64>, Failure> {
+    let argument = program.argument;
+    spawn_in(program, budget, stack_pages, Some(context), &mut |child| {
+        ready(child);
+        Ok(argument)
+    })
+}
+
+fn spawn_in(
+    program: &Program<'_>,
+    budget: u64,
+    stack_pages: u64,
+    context: Option<u64>,
+    ready: &mut dyn FnMut(u64) -> Result<u64, Error>,
+) -> Result<Spawned<u64, u64>, Failure> {
     let mut image = parse(program.image, MACHINE, &Limits::NACRE).map_err(Failure::Image)?;
     let mut stack = Stack::at_default(&Limits::NACRE, stack_pages);
     // Where the child goes: somewhere of its own if this program has a seed
@@ -241,6 +267,7 @@ pub fn spawn_prepared(
     let mut spawner = Spawner {
         name: program.name,
         ready,
+        context,
         child: 0,
         // `span` is of the image as linked.
         address: image.span().0 + placed.map_or(0, |place| place.slide),
@@ -265,6 +292,8 @@ pub fn quiet() {
 struct Spawner<'a> {
     name: &'a str,
     ready: &'a mut dyn FnMut(u64) -> Result<u64, Error>,
+    /// What the first thread is bound to.
+    context: Option<u64>,
     child: u64,
     /// Where the image's lowest page goes, and the rest if it was placed.
     address: u64,
@@ -366,6 +395,9 @@ impl Builder for Spawner<'_> {
             }
         }
         let argument = (self.ready)(self.child)?;
+        if let Some(context) = self.context {
+            crate::context_bind(context, thread)?;
+        }
         thread_start_at(thread, entry, stack, argument)
     }
 

@@ -47,6 +47,7 @@ fn main(argument: usize) {
     // slots to anything else.
     slots::reserve(wiring::SERVICE);
     slots::reserve(wiring::CLOCK);
+    slots::reserve(wiring::HOME);
     let instance = (argument >> wiring::ROLE_BITS) as u32;
     UNGROUPED.store(argument as u64 & wiring::UNGROUPED != 0, Ordering::Relaxed);
     match argument & ((1 << wiring::ROLE_BITS) - 1) {
@@ -1139,6 +1140,8 @@ fn run_service<D: Rewirable>(
     // Never signalled: waiting on it with a deadline is how the service
     // waits for the checkpoint a group of commits shares.
     let sleep = create_notification(BUDGET)?;
+    // Before the slots are counted: it takes some.
+    let mut house = House::new()?;
     let mut shared = [Shared { snapshot: None, memory: 0, at: BUFFERS_AT.at(BUFFER), token: None }; SESSIONS];
     for (n, slot) in shared.iter_mut().enumerate() {
         *slot = Shared { snapshot: None, memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT.part(n * BUFFER_SPAN, BUFFER), token: None };
@@ -1220,26 +1223,16 @@ fn run_service<D: Rewirable>(
     }
     loop {
         // While detached nothing touches the pool or the device: no tick, no
-        // checkpoint. A pool that failed on the periodic work finds itself
-        // detached here.
-        if !attachment.detached() {
-            // Before waiting, and so before a request that is already queued.
-            // `request` ticks again with the clock it is given. A client that
-            // keeps calling cannot postpone the age, the checkpoint or the
-            // retention pass, and a client that has ended is reaped while
-            // others are in the queue.
-            server.service.tick(&now(boot));
-            if server.service.detached() {
-                println!("files: the storage driver is gone; waiting for the supervisor to say where the new one is");
-                attachment.lost(clock());
-            } else if !told && server.service.fs().is_none() {
-                // Nothing else says it: the program runs on, and refuses.
-                told = true;
-                println!("files: the pool failed and did not open again: every request is refused until the service is started again");
+        // checkpoint.
+        if attachment.detached() {
+            if attachment.expired(clock()) {
+                println!("files: the storage driver did not come back in time: ending, so that the supervisor starts the service afresh");
+                return Err(Error::TimedOut);
             }
-        } else if attachment.expired(clock()) {
-            println!("files: the storage driver did not come back in time: ending, so that the supervisor starts the service afresh");
-            return Err(Error::TimedOut);
+        } else if !told && !server.service.detached() && server.service.fs().is_none() {
+            // Nothing else says it: the program runs on, and refuses.
+            told = true;
+            println!("files: the pool failed and did not open again: every request is refused until the service is started again");
         }
         reap(&mut server.service, &mut server.shared);
         for ticket in server.service.take_orphans() {
@@ -1259,12 +1252,16 @@ fn run_service<D: Rewirable>(
         let (deadline, checkpoint_due) = if let Some(deadline) = attachment.deadline() {
             (deadline, false)
         } else {
+            // The periodic work and the checkpoint a group of commits waits
+            // for are asked for, not done here (`House`). Once asked, what
+            // is received next is waited for: the call comes after those
+            // already queued.
             match group::step(server.service.due(), clock(), server.service.next_deadline(clock()), server.drained) {
                 group::Step::Flush => {
-                    flush_and_watch(&mut server, &mut attachment);
-                    continue;
+                    house.ask();
+                    (NEVER, false)
                 }
-                group::Step::Receive { deadline, due } => (deadline, due),
+                group::Step::Receive { deadline, due } => (if house.asked { NEVER } else { deadline }, due),
             }
         };
         // One capability may come with a call: the token, at `OPEN`, or the
@@ -1277,8 +1274,10 @@ fn run_service<D: Rewirable>(
         let incoming = match receive(wiring::SERVICE, answer, accept, deadline) {
             Ok(incoming) => incoming,
             Err(Error::TimedOut) => {
-                if !attachment.detached() && server.service.due().is_some_and(|due| clock() >= due) {
-                    flush_and_watch(&mut server, &mut attachment);
+                // The checkpoint is due and nothing is queued, or the next
+                // periodic work is.
+                if !attachment.detached() {
+                    house.ask();
                 }
                 continue;
             }
@@ -1287,6 +1286,14 @@ fn run_service<D: Rewirable>(
                 return Err(error);
             }
         };
+        if incoming.badge == HOUSE_BADGE {
+            house.asked = false;
+            if !attachment.detached() {
+                keep_house(&mut server, &mut attachment);
+            }
+            let _ = reply(answer, &Message::new(status::OK, [0; 4]));
+            continue;
+        }
         if checkpoint_due {
             server.drained += 1;
         }
@@ -1452,6 +1459,67 @@ fn run_service<D: Rewirable>(
                 }
             }
         }
+    }
+}
+
+// ---- the work nobody calls for ----
+//
+// The service's thread has a home context, which is a fixed share of a core
+// (`docs/realtime.md` 9). Work done between requests would be held to it. So
+// a second thread of this program, which has no context, calls the service to
+// ask for it: the service does it as it serves any caller without a context,
+// as best effort, with whatever time is left over, and the kernel sends it
+// home only when a caller with a context queues behind.
+
+/// The badge of that call. Only this program holds a capability with it.
+const HOUSE_BADGE: u64 = 0x484f_5553_4500_0001;
+const HOUSE_STACK_AT: Spot = user::spot!(0xcf00_0000, 1 << 20);
+const HOUSE_STACK_PAGES: usize = 2;
+/// The second thread's endpoint capability and what it waits on.
+static HOUSE_CALLS: AtomicU64 = AtomicU64::new(0);
+static HOUSE_WANTED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn housekeeper(_: usize) -> ! {
+    let calls = HOUSE_CALLS.load(Ordering::SeqCst);
+    let wanted = HOUSE_WANTED.load(Ordering::SeqCst);
+    while user::wait(wanted).is_ok() && call(calls, &Message::new(0, [0; 4]), 0, NEVER).is_ok() {}
+    user::thread_exit()
+}
+
+struct House {
+    wanted: u64,
+    /// The call has been asked for and not yet received.
+    asked: bool,
+}
+
+impl House {
+    fn new() -> Result<Self, Error> {
+        let wanted = create_notification(BUDGET)?;
+        HOUSE_WANTED.store(wanted, Ordering::SeqCst);
+        HOUSE_CALLS.store(derive(wiring::SERVICE, SEND, HOUSE_BADGE)?, Ordering::SeqCst);
+        let stack = allocate(HOUSE_STACK_PAGES)?;
+        map(stack, HOUSE_STACK_AT.at(HOUSE_STACK_PAGES * PAGE))?;
+        let thread = user::thread_create(BUDGET)?;
+        user::thread_start(thread, housekeeper, HOUSE_STACK_AT.here() + HOUSE_STACK_PAGES * PAGE, 0)?;
+        delete(thread)?;
+        Ok(House { wanted, asked: false })
+    }
+
+    fn ask(&mut self) {
+        if !self.asked {
+            self.asked = user::signal(self.wanted).is_ok();
+        }
+    }
+}
+
+/// The periodic work, and the checkpoint if parked commits are due one.
+fn keep_house<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiting>) {
+    server.service.tick(&now(server.boot));
+    if server.service.detached() {
+        println!("files: the storage driver is gone; waiting for the supervisor to say where the new one is");
+        attachment.lost(clock());
+    } else if server.service.due().is_some_and(|due| clock() >= due) {
+        flush_and_watch(server, attachment);
     }
 }
 

@@ -91,6 +91,9 @@ pub mod wiring {
     /// notification the root task waits on. A signal asks it to end the
     /// storage driver.
     pub const END_DRIVER: u64 = 5;
+    /// The service's: its home scheduling context (`docs/realtime.md` 9),
+    /// which lasts as long as some capability to it does. Nothing uses it.
+    pub const HOME: u64 = 6;
     /// In a restart client's argument: the storage driver is ended and the
     /// file service is to keep its session across each end (`docs/restart-w2.md`).
     pub const KEEP_SESSION: u64 = 1 << 48;
