@@ -10300,6 +10300,8 @@ def run_full_nvme(machine, name, log, timeout):
                     b.answered("copy SMALL.TXT small", f"copied {len(COPY_SMALL)} bytes")
                     b.answered("copy BIG.BIN big", f"copied {len(big)} bytes")
                     b.answered(f"fetch http://10.0.2.2:{web.port}/one fetched.bin", f"fetched {len(web_data)} bytes")
+                    # And this build starts no program from a file (docs/design-posix.md 9.1).
+                    b.answered("run /keep.bin", "this build does not start programs from files")
                     full_nvme_works(b)
 
                 boot("write", kind, [nvme], first)
