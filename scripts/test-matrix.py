@@ -7093,7 +7093,8 @@ FILES_MANY = 300
 def posix_files_case(elf):
     """Folders handed to a program: Lua and a module in C read below them, and a program that skips the C library
     tries what it was not given. More runs than the service keeps grants for: each is taken away again."""
-    run = "run --read /in --read /words --lib /lib/dir.so --read /files.lua /bin/lua /files.lua\r"
+    # A quarter of a MiB is read into a string: more than the 2 MiB a program gets when nothing is said.
+    run = "run --mem 8M --read /in --read /words --lib /lib/dir.so --read /files.lua /bin/lua /files.lua\r"
     said = ["/in/a = first line", "in/sub/b = deeper", "/in/sub/../a = first line", "/words = alpha",
             "/in/../secret/s = /in/../secret/s: No such file or directory", "/secret/s = /secret/s: No such file or directory",
             "/in/../../in/a = /in/../../in/a: No such file or directory", "/in/a/ = /in/a/: Not a directory",
