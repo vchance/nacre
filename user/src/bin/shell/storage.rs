@@ -8,6 +8,7 @@ use core::fmt::Write;
 use console::shell::{Destination, Failure, FileCommand, INCOMING as PREFIX, LINE, RESERVED_NAME, Unmade, print_bytes, split_path as split, unmade};
 use user::files::proto::{ROOT_HANDLE, kind, status};
 use user::files::{Error, Session};
+use user::mapping::Spot;
 use user::wait_until;
 
 /// Bytes of a file, or of a folder's names, taken at a time: more than the
@@ -535,4 +536,68 @@ fn rename(session: &mut Session, from: &str, is_folder: bool, to: Destination<'_
     print_bytes(out, to_name.as_bytes(), false)?;
     writeln!(out)?;
     Ok(())
+}
+
+/// The largest program file the shell reads.
+pub const PROGRAM_MOST: u64 = 8 << 20;
+
+/// A program file, read whole into a memory object of the shell's own that is
+/// mapped at `at`: no change to the file reaches a program that runs, and
+/// what is read goes back as soon as the capability is deleted.
+pub struct ProgramFile {
+    /// To be deleted when the program has been started.
+    pub memory: u64,
+    pub bytes: usize,
+}
+
+/// Reads the file at `path` of the grant `grant`. Ctrl-C is heard between the
+/// pieces. It only reads.
+pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<ProgramFile, Failure> {
+    let mut session = open(grant)?;
+    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at);
+    let _ = session.close();
+    read
+}
+
+fn take_program(session: &mut Session, path: &str, interrupt: u64, at: Spot) -> Result<ProgramFile, Failure> {
+    let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
+    let stat = session.stat(file, 0).map_err(said)?;
+    if stat.kind != kind::FILE {
+        return Err(Failure::Said("that is not a file"));
+    }
+    if stat.size == 0 {
+        return Err(Failure::Said("not a program: the file is empty"));
+    }
+    if stat.size > PROGRAM_MOST {
+        return Err(Failure::Said("too large a program: 8 MiB at most"));
+    }
+    let bytes = stat.size as usize;
+    let no_room = |_| Failure::Said("no room to read it");
+    let memory = user::allocate(bytes.div_ceil(4096)).map_err(no_room)?;
+    if let Err(error) = user::map(memory, at.at(bytes)) {
+        let _ = user::delete(memory);
+        return Err(no_room(error));
+    }
+    // SAFETY: the object, of at least `bytes` bytes, was just mapped writable
+    // at `at`, where nothing else of this program's is, and nothing but this
+    // function touches it until it is given out.
+    let into = unsafe { core::slice::from_raw_parts_mut(at.here() as *mut u8, bytes) };
+    let mut got = 0;
+    while got < bytes {
+        let failure = if wait_until(interrupt, 0, 0).is_ok() {
+            Failure::Said("interrupted")
+        } else {
+            match session.read(file, 0, got as u64, &mut into[got..]) {
+                Ok(0) => Failure::Said("the file is shorter than it said"),
+                Ok(more) => {
+                    got += more;
+                    continue;
+                }
+                Err(error) => said(error),
+            }
+        };
+        let _ = user::delete(memory);
+        return Err(failure);
+    }
+    Ok(ProgramFile { memory, bytes })
 }

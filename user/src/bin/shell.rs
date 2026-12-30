@@ -2,6 +2,10 @@
 //! runs is lent the console and has the terminal until it ends or the
 //! attention key, Ctrl-], is pressed; then the shell takes it back with `REVOKE`, which
 //! needs nothing from the program.
+//!
+//! A program may also be a file (`run /path`, `docs/design-posix.md` 4): the
+//! shell reads it, and the loader's checks are the same as for an embedded
+//! one. It is given the console and a budget, and nothing else.
 #![no_std]
 #![no_main]
 
@@ -11,14 +15,15 @@ use user::mapping::Spot;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use console::shell::{DateCommand, Destination, EndError, Failure as Refusal, FileCommand, NetCommand, RunError, Shell, System};
+use console::shell::{DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, Launch, NetCommand, PLAIN, RunError, Shell, System, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
     CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
 use user::rights::{GRANT, SEND, SPEND};
-use user::spawn::{Failure, Give, Program, spawn_with};
+use user::spawn::{Failure, Give, Program, spawn_prepared};
+use user::start;
 use user::terminal::{Client, Input, LENT};
 use user::{
     BUDGET, Error, Fault, NEVER, allocate, clock, create_endpoint, create_notification,
@@ -54,12 +59,30 @@ const SETTLE_NS: u64 = 100_000_000;
 /// Where the stack of the thread that hears of crashes goes.
 const STACK: Spot = user::spot!(0x8000_0000, STACK_PAGES * 4096);
 const STACK_PAGES: usize = 4;
+/// The first stack of a program that is a file: 256 KiB
+/// (`docs/design-posix.md` 10).
+const FILE_STACK_PAGES: u64 = 64;
+
+/// Where the status pages of the programs that have one are read, a page for
+/// each job, and where a program file is while it is loaded.
+const STATUSES: Spot = user::spot!(0x2200_0000, RUNNING * 4096);
+const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize);
+/// The names a fault's badge stands for: the images', and after them one for
+/// each job that is a file.
+const NAMED: usize = abi::boot::MAX_IMAGES + RUNNING;
 
 /// The names of the images, by their place in the boot information, for that
 /// thread: written before it starts. A fault's badge is the job's number above
 /// the image's place.
-static NAMES: [[AtomicU8; abi::NAME_BYTES]; abi::boot::MAX_IMAGES] =
-    [const { [const { AtomicU8::new(0) }; abi::NAME_BYTES] }; abi::boot::MAX_IMAGES];
+static NAMES: [[AtomicU8; abi::NAME_BYTES]; NAMED] = [const { [const { AtomicU8::new(0) }; abi::NAME_BYTES] }; NAMED];
+
+fn keep_name(at: usize, name: &[u8]) {
+    if let Some(stored) = NAMES.get(at) {
+        for (i, byte) in stored.iter().enumerate() {
+            byte.store(name.get(i).copied().unwrap_or(0), Relaxed);
+        }
+    }
+}
 
 /// Waits for the faults of the programs the shell runs, says what happened and
 /// ends the program. A thread of its own, because the shell's other one waits
@@ -118,10 +141,8 @@ extern "C" fn crashes(packed: usize) -> ! {
 
 /// Starts the thread above: returns the endpoint faults are to go to.
 fn hear_crashes(boot: &Boot) -> Result<u64, Error> {
-    for (stored, (name, _)) in NAMES.iter().zip(boot.entries()) {
-        for (byte, &from) in stored.iter().zip(name.as_bytes()) {
-            byte.store(from, Relaxed);
-        }
+    for (i, (name, _)) in boot.entries().enumerate() {
+        keep_name(i, name.as_bytes());
     }
     let faults = create_endpoint(BUDGET)?;
     let answer = create_reply(BUDGET)?;
@@ -138,11 +159,54 @@ fn hear_crashes(boot: &Boot) -> Result<u64, Error> {
 #[derive(Clone, Copy)]
 struct Job {
     number: u32,
-    name: &'static str,
+    name: Name,
+    /// The status page, mapped at this job's place in `STATUSES`, if the
+    /// program was told where one is.
+    status: Option<u64>,
     domain: u64,
     /// The program's budget, which pays for it and all it makes: destroying
     /// it ends the program and takes everything back.
     budget: u64,
+}
+
+/// What a job is called: the image's name, or the last part of the file's
+/// path, as much of it as the kernel keeps of a domain's.
+#[derive(Clone, Copy)]
+struct Name {
+    bytes: [u8; abi::NAME_BYTES],
+    length: usize,
+}
+
+impl Name {
+    /// A file's name is anyone's to choose: what is not printable ASCII is
+    /// shown as `?`.
+    fn new(name: &str) -> Name {
+        let mut bytes = [0; abi::NAME_BYTES];
+        let mut length = 0;
+        for (to, from) in bytes.iter_mut().zip(name.bytes()) {
+            *to = if matches!(from, b' '..=b'~') { from } else { b'?' };
+            length += 1;
+        }
+        Name { bytes, length }
+    }
+
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.length]).unwrap_or("?")
+    }
+}
+
+/// What a program is started from and with.
+struct Start<'a> {
+    name: Name,
+    image: &'a [u8],
+    /// The place of its name in `NAMES`.
+    index: usize,
+    /// Pages of its budget.
+    pages: usize,
+    /// Its arguments, if it is to be told them, and where its exit code goes.
+    arguments: Option<&'a [&'a [u8]]>,
+    /// Its job's place in `jobs`.
+    place: usize,
 }
 
 struct Jobs {
@@ -204,16 +268,41 @@ fn reclaim(job: Job) -> Result<(), Error> {
 }
 
 impl Jobs {
+    /// Says how a program that has a status page ended, and drops the page.
+    /// One that faulted or was ended has been spoken of already, and has no
+    /// code to believe.
+    fn say_exit(&mut self, job: Job, place: usize) {
+        let Some(page) = job.status else {
+            return;
+        };
+        if let Ok(info) = domain_info(job.domain)
+            && info.state == abi::domain::state::ENDED
+            && matches!(info.how, abi::domain::how::EXIT | abi::domain::how::LAST_THREAD)
+        {
+            // SAFETY: `prepare` mapped the page there, and its budget has not
+            // been destroyed: its domain can still be asked.
+            let code = unsafe { start::exit_code(STATUSES.here() + place * 4096) };
+            let (number, name) = (job.number, job.name.text());
+            let _ = match code {
+                Some(code) => writeln!(self, "{number} {name} exited with code {code}"),
+                None => writeln!(self, "{number} {name} ended without an exit code"),
+            };
+        }
+        // Gone already with its budget, if that was destroyed.
+        let _ = delete(page);
+    }
+
     /// Forgets the programs that have ended.
     fn reap(&mut self) {
-        for slot in &mut self.jobs {
-            if let Some(job) = *slot
+        for place in 0..RUNNING {
+            if let Some(job) = self.jobs[place]
                 && ended(job.domain)
             {
+                self.say_exit(job, place);
                 if let Err(error) = reclaim(job) {
-                    println!("shell: WRONG, could not reclaim {}: {error:?}", job.name);
+                    println!("shell: WRONG, could not reclaim {}: {error:?}", job.name.text());
                 }
-                *slot = None;
+                self.jobs[place] = None;
                 self.ended += 1;
             }
         }
@@ -321,18 +410,19 @@ impl Jobs {
         let _ = self.console.write_str(console::shell::PLAIN);
     }
 
-    /// Starts `name`: returns the capabilities to its domain and its budget.
-    fn start(&mut self, name: &str) -> Result<(u64, u64), RunError> {
-        let image = self.boot.image(name);
-        let index = self.boot.entries().position(|(n, _)| n == name).unwrap_or(0);
+    /// Starts a program: returns the capabilities to its domain, its budget
+    /// and, if it has one, its status page.
+    fn start(&mut self, start: &Start<'_>) -> Result<(u64, u64, Option<u64>), RunError> {
+        let name = start.name.text();
         let lent = derive(CONSOLE, SEND | GRANT, LENT).map_err(|_| RunError::Failed)?;
-        let budget = match split(BUDGET, PAGES) {
+        let budget = match split(BUDGET, start.pages) {
             Ok(budget) => budget,
             Err(error) => {
                 let _ = delete(lent);
                 return Err(why(error));
             }
         };
+        // The console and the budget, and nothing else.
         let capabilities = [
             Give {
                 from: lent,
@@ -349,7 +439,7 @@ impl Jobs {
         ];
         let program = Program {
             name,
-            image,
+            image: start.image,
             argument: 0,
             capabilities: &capabilities,
             starts_programs: false,
@@ -360,24 +450,47 @@ impl Jobs {
         let _ = self.console.reset();
         let (mut console, number, faults) = (self.console, self.number + 1, self.faults);
         // `tls` does big-number arithmetic, whose frames are deeper than 16 KiB (the stack of a fetch is the same: network.rs).
-        let stack = if name == "tls" { nacre_tlswire::STACK_PAGES } else { user::spawn::STACK_PAGES };
-        let started = spawn_with(&program, budget, stack, &mut |child| {
+        // A file's program is a stranger: it gets room for what deep code asks.
+        let stack = match start.index {
+            index if index >= abi::boot::MAX_IMAGES => FILE_STACK_PAGES,
+            _ if name == "tls" => nacre_tlswire::STACK_PAGES,
+            _ => user::spawn::STACK_PAGES,
+        };
+        keep_name(start.index, name.as_bytes());
+        let (arguments, index, place) = (start.arguments, start.index, start.place);
+        let mut status = None;
+        let started = spawn_prepared(&program, budget, stack, &mut |child| {
             let badge = u64::from(number) << 8 | index as u64;
             if let Err(error) = fault_handler(child, faults, badge) {
                 println!("shell: WRONG, could not handle its faults: {error:?}");
             }
+            let mut argument = 0;
+            if let Some(arguments) = arguments {
+                let handles = [
+                    start::Handle { name: "console", kind: start::kind::CONSOLE, slot: LENT_CONSOLE, rights: (SEND | GRANT) as u32 },
+                    start::Handle { name: "budget", kind: start::kind::BUDGET, slot: abi::BUDGET_SLOT as u64, rights: SPEND as u32 },
+                ];
+                let page = STATUSES.part(place * 4096, 4096);
+                let (address, held) = start::prepare(child, budget, arguments, &handles, page)?;
+                argument = address;
+                status = Some(held);
+            }
             let _ = writeln!(console, "started {number}");
+            Ok(argument)
         });
         match started {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
                 self.lent = Some(lent);
-                Ok((spawned.child, budget))
+                Ok((spawned.child, budget, status))
             }
             Err(failure) => {
                 // Whatever was made of it goes too.
                 let _ = destroy(budget);
                 let _ = delete(budget);
+                if let Some(status) = status {
+                    let _ = delete(status);
+                }
                 let _ = revoke(lent);
                 let _ = delete(lent);
                 match failure {
@@ -387,6 +500,74 @@ impl Jobs {
             }
         }
     }
+
+    /// A free place for one more program.
+    fn free_place(&mut self) -> Option<usize> {
+        self.jobs[..self.running_most].iter().position(Option::is_none)
+    }
+
+    /// Starts `start` and keeps it among the jobs.
+    fn take_on(&mut self, start: &Start<'_>) -> Result<u32, RunError> {
+        let (domain, budget, status) = self.start(start).inspect_err(|_| self.failed += 1)?;
+        self.number += 1;
+        self.started += 1;
+        self.jobs[start.place] = Some(Job {
+            number: self.number,
+            name: start.name,
+            status,
+            domain,
+            budget,
+        });
+        Ok(self.number)
+    }
+
+    /// The image of that name, if it is for `run`, and its place.
+    fn embedded(&self, name: &str) -> Option<(&'static [u8], usize)> {
+        let index = self.boot.entries().position(|(n, _)| n == name)?;
+        self.runs(name).then(|| (self.boot.image(name), index))
+    }
+
+    /// Prints why a program file is not one this shell starts.
+    fn not_a_program(&mut self, why: core::fmt::Arguments<'_>) -> Refusal {
+        self.failed += 1;
+        match writeln!(self, "{ERROR}not a program: {why}{PLAIN}") {
+            Ok(()) => Refusal::Reported,
+            Err(_) => Refusal::Print,
+        }
+    }
+
+    /// `launch` of a file that has been read.
+    fn launch_file(&mut self, launch: &Launch<'_>, image: &[u8], arguments: &[&[u8]], pages: usize, place: usize) -> Result<u32, Refusal> {
+        // The file is anyone's: the loader's checks, before anything is made
+        // for it, and said here in words.
+        match loader::parse(image, user::spawn::MACHINE, &loader::Limits::NACRE) {
+            Err(error) => return Err(self.not_a_program(format_args!("{error:?}"))),
+            // Its addresses are random, as other programs' are.
+            Ok(parsed) if !parsed.position_independent() => {
+                return Err(self.not_a_program(format_args!("not position independent")));
+            }
+            Ok(_) => {}
+        }
+        let name = launch.program.trim_end_matches('/').rsplit('/').next().unwrap_or("?");
+        let start = Start {
+            name: Name::new(name),
+            image,
+            index: abi::boot::MAX_IMAGES + place,
+            pages,
+            arguments: Some(arguments),
+            place,
+        };
+        self.take_on(&start).map_err(run_said)
+    }
+}
+
+/// `RunError` as what `launch` says.
+fn run_said(error: RunError) -> Refusal {
+    Refusal::Said(match error {
+        RunError::NoSuchProgram => "no such program",
+        RunError::NoRoom => "no room to start it",
+        RunError::Failed => "could not start it",
+    })
 }
 
 /// Whether an error says there is no room.
@@ -465,34 +646,54 @@ impl System for Jobs {
     fn running(&mut self, each: &mut dyn FnMut(u32, &str)) {
         self.reap();
         for job in self.jobs.iter().flatten() {
-            each(job.number, job.name);
+            each(job.number, job.name.text());
         }
     }
 
     fn run(&mut self, name: &str) -> Result<u32, RunError> {
         self.reap();
-        let Some(name) = self
-            .boot
-            .entries()
-            .map(|(n, _)| n)
-            .find(|&n| n == name && self.runs(n))
-        else {
+        let Some((image, index)) = self.embedded(name) else {
             return Err(RunError::NoSuchProgram);
         };
-        let Some(free) = self.jobs[..self.running_most].iter().position(Option::is_none) else {
+        let Some(place) = self.free_place() else {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        let (domain, budget) = self.start(name).inspect_err(|_| self.failed += 1)?;
-        self.number += 1;
-        self.started += 1;
-        self.jobs[free] = Some(Job {
-            number: self.number,
-            name,
-            domain,
-            budget,
-        });
-        Ok(self.number)
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place })
+    }
+
+    fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
+        self.reap();
+        if launch.is_file() {
+            self.files_there()?;
+        }
+        let embedded = if launch.is_file() {
+            None
+        } else {
+            Some(self.embedded(launch.program).ok_or(Refusal::Said("no such program"))?)
+        };
+        let Some(place) = self.free_place() else {
+            self.failed += 1;
+            return Err(run_said(RunError::NoRoom));
+        };
+        // The path as typed, then the words after it.
+        let mut arguments = alloc::vec::Vec::new();
+        arguments.push(launch.program.as_bytes());
+        arguments.extend(words(launch.arguments).map(str::as_bytes));
+        let pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
+        if let Some((image, index)) = embedded {
+            let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place };
+            return self.take_on(&start).map_err(run_said);
+        }
+        let interrupt = self.interrupt;
+        let file = self.attended(|_| storage::read_program(launch.program, FILES, interrupt, IMAGE))?;
+        // SAFETY: `read_program` left `bytes` bytes mapped there, which
+        // nothing writes until the capability is deleted below.
+        let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
+        let started = self.launch_file(&launch, image, &arguments, pages, place);
+        // The program has its own copy.
+        let _ = delete(file.memory);
+        started
     }
 
     /// `start` has said it, before the program could write.
@@ -751,11 +952,12 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK],
+    &[STACK, STATUSES, IMAGE],
     user::boot::SPOTS,
     user::files::SPOTS,
     user::net::SPOTS,
     network::SPOTS,
     user::spawn::SPOTS,
     user::stick::SPOTS,
+    user::start::SPOTS,
 ]));

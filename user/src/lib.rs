@@ -22,6 +22,7 @@ pub mod pager;
 pub mod priority;
 pub mod reserve;
 pub mod spawn;
+pub mod start;
 pub mod stick;
 pub mod storetime;
 pub mod terminal;

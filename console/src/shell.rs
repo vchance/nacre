@@ -45,6 +45,11 @@ const COPY_HELP: &str = "copy <on stick> <file>    copy a file of the stick
 copy <on stick> <folder>/  the same, into a folder, keeping its name
 ";
 
+/// And with files, for programs that are files.
+const RUN_HELP: &str = "run </path> [args]   start a program from a file; it gets the console alone
+run --mem 8M </path> with that much memory, not 2 MiB
+";
+
 /// And where there is a clock to read and set (where `https` is possible: its certificates' dates are the clock's).
 const DATE_HELP: &str = "date                 the time, where it came from, and how often it was set
 date set <day> <time>  set the time (UTC): date set 2027-03-01 12:00:00
@@ -70,7 +75,10 @@ pub enum Command<'a> {
     Nothing,
     Help,
     List,
+    /// A program of the image, by name, with nothing more said.
     Run(&'a str),
+    /// `run` with a file, arguments or `--mem`.
+    Launch(Launch<'a>),
     End(u32),
     Stats,
     /// Finish the files, before the power goes.
@@ -84,6 +92,73 @@ pub enum Command<'a> {
     Stick(&'a str),
     /// The path of a file of the stick, and where it goes.
     Copy(&'a str, Destination<'a>),
+}
+
+/// The least and the most `--mem` may ask for.
+pub const MEM_LEAST: u64 = 64 << 10;
+pub const MEM_MOST: u64 = 1 << 30;
+
+/// What `run` was asked for beyond a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Launch<'a> {
+    /// The name of a program of the image, or, beginning with `/`, the path
+    /// of a file.
+    pub program: &'a str,
+    /// The rest of the line: the program's arguments, as [`words`] gives them.
+    pub arguments: &'a str,
+    /// `--mem`, in bytes.
+    pub mem: Option<u64>,
+}
+
+impl Launch<'_> {
+    pub fn is_file(&self) -> bool {
+        self.program.starts_with('/')
+    }
+}
+
+/// The words of `text`, which [`parse`] has looked at, as names are read: one
+/// with blanks in it goes in double quotes.
+pub fn words(text: &str) -> impl Iterator<Item = &str> {
+    let mut words = Words(text);
+    core::iter::from_fn(move || words.name().ok().flatten())
+}
+
+/// `8M`, `512K` or a number of bytes.
+fn size(word: &str) -> Option<u64> {
+    let (digits, unit) = match word.as_bytes().last()? {
+        b'K' | b'k' => (&word[..word.len() - 1], 1 << 10),
+        b'M' | b'm' => (&word[..word.len() - 1], 1 << 20),
+        _ => (word, 1),
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = digits.parse::<u64>().ok()?.checked_mul(unit)?;
+    (MEM_LEAST..=MEM_MOST).contains(&bytes).then_some(bytes)
+}
+
+/// What comes after `run`.
+fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
+    let mut mem = None;
+    let mut program = words.needed()?;
+    while program.starts_with("--") {
+        if program != "--mem" || mem.is_some() {
+            return Err(ParseError::Option);
+        }
+        mem = Some(size(words.next().ok_or(ParseError::Missing)?).ok_or(ParseError::Size)?);
+        program = words.needed()?;
+    }
+    if !program.starts_with('/') && program.len() > NAME {
+        return Err(ParseError::Name);
+    }
+    let arguments = words.0.trim_start_matches(BLANK);
+    // A quote that is not closed is refused here, not met half way.
+    while words.name()?.is_some() {}
+    Ok(if program.starts_with('/') || mem.is_some() || !arguments.is_empty() {
+        Command::Launch(Launch { program, arguments, mem })
+    } else {
+        Command::Run(program)
+    })
 }
 
 /// Where `copy` and `rename` put something. Typed with a `/` at its end, it
@@ -181,6 +256,10 @@ pub enum ParseError {
     Reserved,
     /// A name's quote with no other, or with more of a word after that one.
     Quote,
+    /// An option of `run` that it does not have, or has been given.
+    Option,
+    /// Not a size `--mem` takes.
+    Size,
 }
 
 impl ParseError {
@@ -196,6 +275,8 @@ impl ParseError {
             ParseError::Slash => "that ends in /, which says a folder; a file is wanted",
             ParseError::Reserved => RESERVED_NAME,
             ParseError::Quote => "a quote is not closed, or has no blank after it",
+            ParseError::Option => "run has --mem alone, once",
+            ParseError::Size => "not a size; --mem 8M, from 64K to 1024M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",
         }
     }
@@ -311,13 +392,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "lookup" => Command::Net(NetCommand::Lookup(argument(&mut words)?)),
         "ping" => Command::Net(NetCommand::Ping(argument(&mut words)?)),
         "fetch" => Command::Net(NetCommand::Fetch(argument(&mut words)?, made(words.needed()?)?)),
-        "run" => {
-            let name = argument(&mut words)?;
-            if name.len() > NAME {
-                return Err(ParseError::Name);
-            }
-            Command::Run(name)
-        }
+        "run" => run(&mut words)?,
         "end" => {
             let number = argument(&mut words)?;
             if !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -549,6 +624,12 @@ pub trait System: Write {
     fn running(&mut self, each: &mut dyn FnMut(u32, &str));
     /// Starts a program and returns its number.
     fn run(&mut self, name: &str) -> Result<u32, RunError>;
+    /// Starts a program of a file, or one with arguments or memory of its
+    /// own choosing, and returns its number. One that could not be started
+    /// says why.
+    fn launch(&mut self, _launch: Launch<'_>) -> Result<u32, Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Reports the start of program `number`, after `run`. A system whose
     /// programs may write as soon as they run reports it itself, before they
     /// do, and does nothing here.
@@ -630,6 +711,7 @@ pub fn execute(
             system.write_str(HELP)?;
             if system.has_files() {
                 system.write_str(FILE_HELP)?;
+                system.write_str(RUN_HELP)?;
             }
             if system.has_stick() {
                 system.write_str(STICK_HELP)?;
@@ -677,6 +759,13 @@ pub fn execute(
             Err(RunError::NoSuchProgram) => complain(system, format_args!("no such program")),
             Err(RunError::NoRoom) => complain(system, format_args!("no room to start it")),
             Err(RunError::Failed) => complain(system, format_args!("could not start it")),
+        },
+        Ok(Command::Launch(launch)) => match system.launch(launch) {
+            Ok(number) => {
+                system.announce(number)?;
+                system.foreground(number)
+            }
+            Err(failed) => outcome(system, Err(failed)),
         },
         Ok(Command::End(number)) => match system.end(number) {
             Ok(()) => writeln!(system, "ended {number}"),

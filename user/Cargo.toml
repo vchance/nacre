@@ -33,6 +33,8 @@ nacre-gpt = { path = "../gpt" }
 nacre-report = { path = "../report", optional = true }
 # What `usbread` answers and the shell asks (docs/design-one-kernel.md 3.2).
 nacre-stick = { path = "../stick" }
+# The start block of a program that is a file, or has arguments (docs/design-posix.md 4.2).
+nacre-start = { path = "../start" }
 nacre-supervise = { path = "../supervise" }
 nacre-fs = { path = "../fs", default-features = false }
 ring = { package = "nacre-ring", path = "../ring" }
@@ -306,5 +308,10 @@ required-features = ["rt-report"]
 
 [[bin]]
 name = "xhci"
+test = false
+bench = false
+
+[[bin]]
+name = "startcheck"
 test = false
 bench = false
