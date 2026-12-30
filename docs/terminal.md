@@ -255,18 +255,23 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 | `remove <file>` | Removes a file, or an empty folder |
 | `folder <path>` | Makes a folder |
 | `rename <old> <new>` | Renames or moves a file or a folder; replaces nothing |
-| `stick [folder]` | The files of a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
-| `copy <on stick> <file>` | Copies a file of the stick |
-| `copy <on stick> <folder>/` | The same, into a folder, keeping its name |
+| `copy NAME:<file> <file>` | Copies a file of a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
+| `copy NAME:<file> <folder>/` | The same, into a folder, keeping its name |
 | `volumes` | What volumes there are, and their names (`docs/design-volumes.md`) |
 
 `volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
-from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition's name, or `VOLUME`. So far the names
-are only shown: no command takes one yet.
+from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition's name, or `VOLUME`.
+
+A path whose first part holds a `:` begins with a volume's name: `files NACRE-4F2A:`, `show NACRE-4F2A:docs/note.txt`.
+The name is taken in either case, only whole, and never for a file: one that no volume has is an error. A file of the
+pool with such a name is reached with `/` in front, `/a:b`. A path with no name is on the pool. A stick is only read:
+`files`, `show`, and `copy` from it. `rename` is within one volume, and `copy` within the pool is not there yet. Every
+message names the volume. `stick` is gone and says what to type, and a `copy` whose source names no volume asks where
+it is (`docs/design-volumes.md` 6 and 7).
 
 A name with blanks goes in double quotes (`docs/design-shell-files.md`).
 
-The stick that `stick` and `copy` read has one FAT32 volume that is not an EFI system partition. The stick the computer
+A stick that is read has one FAT32 volume that is not an EFI system partition. The stick the computer
 was started from is read like any other where it is an ordinary stick onto which the `EFI` folder was copied; one written
 from a build's `.img` holds an EFI system partition and is not read. One stick is served at a time: of several, the one
 listed first, and one that cannot be read makes way (`docs/design-one-kernel.md` 3.6).

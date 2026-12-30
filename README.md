@@ -122,7 +122,7 @@ own, and nothing else. When it ends, the shell says with what exit code.
 own budget, 16 MiB, is what it can be taken from). The file must be a static,
 position independent program of ours, 4 MiB at most; `--mem` goes up to 16M, and
 what it can really be is less. `nacre-fs put <image>
-<path> <file>` puts one in a pool from the host; from a stick, `copy` it first.
+<path> <file>` puts one in a pool from the host; from a stick, `copy NAME:<file>` it first.
 `run --read /script.lua /bin/lua /script.lua` hands that file over to be read (Lua needs no `--mem` for a small script);
 a program can open no other. Lua is the first program in C
 (`docs/design-posix.md`, "Stage 1 as built"; `posix/`).
@@ -149,10 +149,11 @@ the computer's ports or behind hubs. In QEMU, with a disk and a network:
 That machine has no USB controller. The test matrix boots `full` with one:
 `scripts/test-matrix.py --only x86-full-stick` and `--only x86-usb-kbd`.
 
-Beside the shell's commands above, `stick [folder]` lists the files of a USB
-stick, `copy <file on the stick> <file>` copies one into Nacre's files
-(`<folder>/` as the second keeps its name), and `volumes` says which volumes
-there are and what each is called, which tells one stick from another. A
+Beside the shell's commands above, `volumes` says which volumes there are and
+what each is called, which tells one USB stick from another. A path that begins
+with a name and `:` is on that volume: `files NAME:` lists a stick, `show
+NAME:<file>` prints a file of it, and `copy NAME:<file> <file>` copies one into
+Nacre's files (`<folder>/` as the second keeps its name). A
 file of that name is replaced whole, and a copy that stops half way leaves the
 old one. To run it on a PC, build it, and copy the kernel to
 `EFI/BOOT/BOOTX64.EFI` on a FAT32 USB stick:
@@ -191,7 +192,7 @@ Limits:
   not ASCII, which cannot be typed: the listing says which. Case is ignored for
   ASCII letters only. A name too long for a command line is copied by its short
   name. Nacre's own names keep their rules. A name with a space goes in double quotes:
-  `copy "Meeting notes.txt" notes`. `write` takes them too.
+  `copy "NAME:Meeting notes.txt" notes`. `write` takes them too.
 - The first xHCI controller that may be handed out is the only one used.
 - Two programs run at once.
 

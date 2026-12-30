@@ -1,7 +1,7 @@
 # Telling volumes apart
 
 Status: **accepted** by the owner, 2026-12-29, second version, with the recommended
-answers of section 13. The stages of section 12 are being built; stage 1 is. Written
+answers of section 13. The stages of section 12 are being built; stages 1 and 2 are. Written
 against `18444c96` (`master`) and `8f5fb65d` (`posix-1a`).
 
 **The owner's direction (2026-12-29):** a stick is not treated differently, it is
@@ -113,7 +113,7 @@ cleaning changed it. Names are matched in either case.
 | Case | What is done |
 |---|---|
 | Different identities, same four digits | `NACRE-4F2A` is refused, and the answer gives both with eight digits, which always work |
-| The same whole identity (a cloned stick) | `NACRE-4F2A+1` and `NACRE-4F2A+2`, in the order they came. The name without a mark, and an alias for it, are refused: `there are two of NACRE-4F2A` |
+| The same label and all that is shown (a cloned stick, two with no identity, or eight digits made to match) | `NACRE-4F2A+1` and `NACRE-4F2A+2`, in the order they came. The name without a mark, and an alias for it, are refused: `there are two of NACRE-4F2A` |
 
 **It is never silently one of them.** `volumes` also shows the USB port of each, so a
 person can tell which is which. A mark belongs to the attachment and is not used again
@@ -279,6 +279,18 @@ the first word to be on the stick:
 
 `write a:b text` made a file and is now refused with a message that shows `/a:b`.
 
+- **Nothing is changed or started after a Ctrl-C typed before it began**, though asking
+  a stick what it is may take long; after a second `waiting for the stick` is said.
+- The pool's identity and label are kept from the last time it said them. While it
+  cannot be asked, or after `off`, its name still means it, and says why it is not
+  reached. A pool that has not said them since the start may have any name: then no
+  stick is taken for a name, except after `off`, when nothing of the pool can be
+  reached and the line says that it was not asked.
+- A stick that cannot be read gives its reason, not that there is no such volume.
+- `run --read` takes nothing under `/vol` that is not a volume's file.
+- A `"` goes before the whole path (`"v:my notes"`); inside one it is refused, except
+  in what `remove` and `rename` take away.
+
 `volumes` prints the pool before it asks a stick, which can take 100 seconds to fail.
 Something in the port that cannot be read is listed too, with no name and the reason:
 `USB port 3: exFAT, which is not read`.
@@ -351,7 +363,9 @@ examples:
   The alias or the name, as it was typed, but in its own letter case.
 - With an alias the path stays the same when a stick gets a new label.
 - A folder `/vol` of the default volume cannot be handed over under that name.
-- `run` prints what it handed over. Arguments stay text and grant nothing.
+- `run` prints what it handed over. Arguments stay text and grant nothing. So far single
+  files are handed over this way (`run --read`), a volume's as `/vol/<name>/<path>`;
+  folders are stage 5.
 - The current folder is `/`, a list of what was handed over. `chdir` changes text.
 - `rename` between volumes gives `EXDEV`, writing where it is not allowed `EROFS`, and a
   volume that has gone `EIO`, also when a stick with the same name is put in.

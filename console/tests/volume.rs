@@ -1,6 +1,6 @@
 //! What a volume is called.
 
-use console::volume::{chosen, clean, name, Identity, Named, LABEL_MOST};
+use console::volume::{chosen, clean, find, name, Found, Identity, Named, LABEL_MOST};
 
 #[test]
 fn a_label_is_cleaned() {
@@ -92,4 +92,88 @@ fn two_are_never_one_name() {
     assert_eq!(said(&[one, one]), ["NACRE-4B4E+1", "NACRE-4B4E+2"]);
     assert_eq!(said(&[one, two, one]), ["NACRE-4B4E129C+1", "NACRE-4B4E6978", "NACRE-4B4E129C+2"]);
     assert_eq!(name(&[one], 1), None);
+}
+
+fn called(label: &str, identity: Identity) -> Named {
+    Named { identity, label: clean(label.as_bytes()) }
+}
+
+#[test]
+fn a_typed_name_is_one_volume_or_none() {
+    let volumes = [called("nacre", fat(7, None)), called("photos", fat(9, None))];
+    let first = name(&volumes, 0).unwrap().to_string();
+    assert_eq!(find(&volumes, &first), Found::One(0));
+    assert_eq!(find(&volumes, &first.to_lowercase()), Found::One(0));
+    assert_eq!(find(&volumes, &name(&volumes, 1).unwrap().to_string()), Found::One(1));
+    // A label alone is never enough: with another stick in, the line would
+    // mean that one.
+    assert_eq!(find(&volumes, "nacre"), Found::Meant(0));
+    assert_eq!(find(&volumes, "NACRE"), Found::Meant(0));
+    for unknown in ["", "nacre-", "nacr", "NACRE-0000", "a", "-", "NACRE+1"] {
+        assert_eq!(find(&volumes, unknown), Found::Unknown, "{unknown}");
+    }
+    assert_eq!(find(&[], &first), Found::Unknown);
+}
+
+#[test]
+fn a_label_that_two_have_means_neither() {
+    let volumes = [called("A", fat(7, None)), called("A", fat(9, None))];
+    assert_eq!(find(&volumes, "a"), Found::Unknown);
+}
+
+#[test]
+fn a_name_that_two_would_have_is_refused_and_eight_digits_say_which() {
+    // Serials 1 and 34022 share their first four digits.
+    let volumes = [called("A", fat(1, None)), called("A", fat(34022, None))];
+    assert_eq!(find(&volumes, "A-4B4E"), Found::Clash(0, 1));
+    assert_eq!(find(&volumes, "a-4b4e129c"), Found::One(0));
+    assert_eq!(find(&volumes, "A-4B4E6978"), Found::One(1));
+    // Eight digits work also where there is no clash.
+    assert_eq!(find(&volumes[..1], "A-4B4E129C"), Found::One(0));
+    assert_eq!(find(&volumes[..1], "A-4B4E"), Found::One(0));
+}
+
+#[test]
+fn two_of_the_same_are_told_apart_by_their_marks() {
+    let volumes = [called("A", fat(1, None)), called("A", fat(1, None))];
+    assert_eq!(find(&volumes, "A-4B4E"), Found::Two(0));
+    assert_eq!(find(&volumes, "A-4B4E129C"), Found::Two(0));
+    assert_eq!(find(&volumes, "A-4B4E+1"), Found::One(0));
+    assert_eq!(find(&volumes, "a-4b4e+2"), Found::One(1));
+    assert_eq!(find(&volumes, "A-4B4E+3"), Found::Unknown);
+}
+
+#[test]
+fn no_identity_means_a_number_whatever_the_identities_are() {
+    // Different sizes: different identities, and both print zeros.
+    let other = Identity::Fat { serial: 0, sector: 4096, sectors: 7, guid: None };
+    assert_ne!(other, fat(0, None));
+    let volumes = [called("x", fat(0, None)), called("x", other)];
+    assert_eq!(said(&volumes), ["X-0000+1", "X-0000+2"]);
+    assert_eq!(find(&volumes, "X-0000"), Found::Two(0));
+    assert_eq!(find(&volumes, "X-00000000"), Found::Two(0));
+    assert_eq!(find(&volumes, "x-0000+2"), Found::One(1));
+}
+
+#[test]
+fn the_same_eight_digits_of_two_identities_get_numbers() {
+    // Found by search: these two serials' hashes begin with the same 32 bits.
+    let (one, two) = (fat(10727, None), fat(38747, None));
+    assert_eq!(one.digest()[..4], two.digest()[..4]);
+    let volumes = [called("a", one), called("a", two)];
+    let [first, second] = <[String; 2]>::try_from(said(&volumes)).unwrap();
+    assert!(first.ends_with("+1") && second.ends_with("+2") && first.len() == "A-0000+1".len(), "{first} {second}");
+    let stem = first.strip_suffix("+1").unwrap();
+    assert_eq!(find(&volumes, stem), Found::Two(0));
+    assert_eq!(find(&volumes, &first), Found::One(0));
+    assert_eq!(find(&volumes, &second), Found::One(1));
+    // With a third of the same four digits only, eight and a number.
+    let volumes = [volumes[0], volumes[1], called("a", fat(65938, None))];
+    let all = said(&volumes);
+    assert!(all[0].ends_with("+1") && all[1].ends_with("+2"), "{all:?}");
+    assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), 3);
+    assert_eq!(find(&volumes, stem), Found::Clash(0, 2));
+    for (at, name) in all.iter().enumerate() {
+        assert_eq!(find(&volumes, name), Found::One(at), "{name}");
+    }
 }

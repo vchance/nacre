@@ -5,7 +5,8 @@
 
 use core::fmt::Write;
 
-use console::shell::{Destination, Failure, FileCommand, INCOMING as PREFIX, LINE, RESERVED_NAME, Unmade, print_bytes, split_path as split, unmade};
+use alloc::string::String;
+use console::shell::{Destination, ERROR, Failure, FileCommand, PLAIN, INCOMING as PREFIX, LINE, RESERVED_NAME, Unmade, print_bytes, split_path as split, unmade};
 use user::files::proto::{ROOT_HANDLE, kind, status};
 use user::files::{Error, Session};
 use user::mapping::Spot;
@@ -45,6 +46,22 @@ pub(super) fn said(error: Error) -> Failure {
         error if error.session_lost() => RESTARTED,
         _ => "the file system does not answer",
     })
+}
+
+/// `NAME:` of the pool behind `grant`, for what is said of it.
+pub fn prefix(grant: u64) -> Result<String, Failure> {
+    let mut session = open(grant)?;
+    let prefix = super::volumes::prefix(&mut session);
+    let _ = session.close();
+    Ok(prefix)
+}
+
+/// The words of `said` for a status.
+fn said_why(status: u32) -> &'static str {
+    match said(Error::Status(status)) {
+        Failure::Said(why) => why,
+        _ => "",
+    }
 }
 
 /// The same for the request that makes a change durable: only an answer that
@@ -102,18 +119,36 @@ pub(super) fn open(grant: u64) -> Result<Session, Failure> {
 pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     let mut session = open(grant)?;
     let mut stop = || wait_until(interrupt, 0, 0).is_ok();
+    // Every message names the volume (`docs/design-volumes.md` 7).
+    let v = super::volumes::prefix(&mut session);
+    // Asking for that took a call: nothing is changed after a Ctrl-C.
+    if !matches!(command, FileCommand::List(_) | FileCommand::Show(_)) && stop() {
+        let _ = session.close();
+        return Err(Failure::Said("interrupted"));
+    }
     let done = match command {
-        FileCommand::List(path) => list(&mut session, path, &mut stop, out),
-        FileCommand::Show(path) => show(&mut session, path, &mut stop, out),
-        FileCommand::Write(path, text) => write(&mut session, path, text, out),
-        FileCommand::Remove(path, is_folder) => remove(&mut session, path, is_folder, out),
-        FileCommand::Folder(path) => make_folder(&mut session, path, out),
-        FileCommand::Rename(from, is_folder, to) => rename(&mut session, from, is_folder, to, out),
+        FileCommand::List(at) => list(&mut session, at.path, &mut stop, out),
+        FileCommand::Show(at) => show(&mut session, at.path, &mut stop, out),
+        FileCommand::Write(at, text) => write(&mut session, &v, at.path, text, out),
+        FileCommand::Remove(at, is_folder) => remove(&mut session, &v, at.path, is_folder, out),
+        FileCommand::Folder(at) => make_folder(&mut session, &v, at.path, out),
+        FileCommand::Rename(from, is_folder, to) => rename(&mut session, &v, from.path, is_folder, to, out),
     }
     .map_err(|failure| explained(&mut session, failure));
     // Whatever was begun and not committed goes with the session.
     let _ = session.close();
-    done
+    let called = v.strip_suffix(':').unwrap_or_default();
+    match done {
+        Err(Failure::Said(why)) if !called.is_empty() => {
+            if why == said_why(status::READ_ONLY) {
+                writeln!(out, "{ERROR}{called} is read-only: {why}{PLAIN}")?;
+            } else {
+                writeln!(out, "{ERROR}{called}: {why}{PLAIN}")?;
+            }
+            Err(Failure::Reported)
+        }
+        done => done,
+    }
 }
 
 fn list(session: &mut Session, path: &str, stop: &mut dyn FnMut() -> bool, out: &mut impl Write) -> Result<(), Failure> {
@@ -275,6 +310,8 @@ pub struct Incoming<'a> {
     file: u64,
     txn: u64,
     pub written: u64,
+    /// `NAME:` of the volume, for what is said of it.
+    prefix: String,
     /// Bytes of `written` that are in `txn`.
     in_txn: u64,
 }
@@ -288,9 +325,10 @@ impl<'a> Incoming<'a> {
     /// The same, as `name` in the folder `parent`.
     pub fn start_in(parent: &'a str, name: &'a str, grant: u64) -> Result<Self, Failure> {
         let mut session = open(grant)?;
+        let prefix = super::volumes::prefix(&mut session);
         match Self::begin(&mut session, parent, name) {
             Ok((dir, temporary, file, txn)) => {
-                Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, in_txn: 0 })
+                Ok(Incoming { session, grant, parent, dir, name, temporary, file, txn, written: 0, prefix, in_txn: 0 })
             }
             // The service has few sessions, and nothing else closes this one.
             Err(failure) => {
@@ -321,6 +359,11 @@ impl<'a> Incoming<'a> {
         remove_if_there(session, dir, txn, temporary.name()).map_err(said)?;
         let file = session.create(dir, txn, temporary.name(), kind::FILE, 0, false).map_err(said)?;
         Ok((dir, temporary, file, txn))
+    }
+
+    /// `NAME:` of the volume it goes to.
+    pub fn prefix(&self) -> String {
+        self.prefix.clone()
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), Failure> {
@@ -400,7 +443,7 @@ fn remove_if_there(session: &mut Session, dir: u64, txn: u64, name: &str) -> Res
 
 /// The file holds the line and nothing else, or what it held before: one
 /// transaction, on the disk when this says so.
-fn write(session: &mut Session, path: &str, text: &str, out: &mut impl Write) -> Result<(), Failure> {
+fn write(session: &mut Session, v: &str, path: &str, text: &str, out: &mut impl Write) -> Result<(), Failure> {
     let mut line = [0u8; LINE + 1];
     let len = text.len();
     line.get_mut(..len).ok_or(Failure::Said("too large"))?.copy_from_slice(text.as_bytes());
@@ -423,7 +466,7 @@ fn write(session: &mut Session, path: &str, text: &str, out: &mut impl Write) ->
     session.write(file, txn, 0, &line[..=len], false).map_err(said)?;
     session.commit(txn, true).map_err(said_of_change)?;
     // The name is said, so that a slip in typing it is seen.
-    write!(out, "wrote {} bytes to ", len + 1)?;
+    write!(out, "wrote {} bytes to {v}", len + 1)?;
     print_bytes(out, path.as_bytes(), false)?;
     writeln!(out)?;
     Ok(())
@@ -450,7 +493,7 @@ fn looked(session: &mut Session) -> Result<u64, Failure> {
 
 /// With `is_folder`, only a folder is removed: it is looked at and removed in
 /// one transaction. Without, one request.
-fn remove(session: &mut Session, path: &str, is_folder: bool, out: &mut impl Write) -> Result<(), Failure> {
+fn remove(session: &mut Session, v: &str, path: &str, is_folder: bool, out: &mut impl Write) -> Result<(), Failure> {
     let (parent, name) = split(path);
     let txn = if is_folder { looked(session)? } else { 0 };
     let dir = folder(session, txn, parent).map_err(said)?;
@@ -461,13 +504,15 @@ fn remove(session: &mut Session, path: &str, is_folder: bool, out: &mut impl Wri
     } else {
         session.remove(dir, 0, name, true).map_err(said_of_change)?;
     }
-    writeln!(out, "removed")?;
+    write!(out, "removed {v}")?;
+    print_bytes(out, path.as_bytes(), false)?;
+    writeln!(out)?;
     Ok(())
 }
 
 /// A folder, where there is nothing of its name: one request, which the
 /// service refuses otherwise, on the disk when this says so.
-fn make_folder(session: &mut Session, path: &str, out: &mut impl Write) -> Result<(), Failure> {
+fn make_folder(session: &mut Session, v: &str, path: &str, out: &mut impl Write) -> Result<(), Failure> {
     let (parent, name) = split(path);
     if name.starts_with(PREFIX) {
         return Err(RESERVED);
@@ -477,7 +522,7 @@ fn make_folder(session: &mut Session, path: &str, out: &mut impl Write) -> Resul
     session
         .create(dir, 0, name, kind::DIR, 0, true)
         .map_err(|error| if error == Error::Status(status::BAD_NAME) { bad } else { said_of_change(error) })?;
-    out.write_str("made the folder ")?;
+    write!(out, "made the folder {v}")?;
     print_bytes(out, path.as_bytes(), false)?;
     writeln!(out)?;
     Ok(())
@@ -501,7 +546,7 @@ fn is_a_folder(session: &mut Session, dir: u64, name: &str) -> bool {
 /// for the new name and takes it in the same request, and replaces nothing.
 /// With `is_folder`, a `/` ended the old path: the look at it and the request
 /// are one transaction.
-fn rename(session: &mut Session, from: &str, is_folder: bool, to: Destination<'_>, out: &mut impl Write) -> Result<(), Failure> {
+fn rename(session: &mut Session, v: &str, from: &str, is_folder: bool, to: Destination<'_>, out: &mut impl Write) -> Result<(), Failure> {
     let (parent, name) = split(from);
     let (to_parent, to_name) = to.place(from);
     if to_name.starts_with(PREFIX) {
@@ -526,9 +571,9 @@ fn rename(session: &mut Session, from: &str, is_folder: bool, to: Destination<'_
     if is_folder {
         session.commit(txn, true).map_err(said_of_change)?;
     }
-    out.write_str("renamed ")?;
+    write!(out, "renamed {v}")?;
     print_bytes(out, from.as_bytes(), false)?;
-    out.write_str(" to ")?;
+    write!(out, " to {v}")?;
     if !to_parent.is_empty() {
         print_bytes(out, to_parent.as_bytes(), false)?;
         out.write_str("/")?;
@@ -573,16 +618,23 @@ pub fn read_handed(path: &str, grant: u64, interrupt: u64, at: Spot, most: u64) 
 }
 
 fn take_handed(session: &mut Session, path: &str, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
-    const HEADER: usize = 8;
     let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
     let stat = session.stat(file, 0).map_err(said)?;
     if stat.kind != kind::FILE {
         return Err(Failure::Said("--read takes a file"));
     }
     if stat.size > most {
-        return Err(Failure::Said("too much for --read: 4 MiB at most, all files together"));
+        return Err(Failure::Said(TOO_MUCH));
     }
-    let bytes = stat.size as usize;
+    handed(stat.size as usize, at, |into| fill(session, file, interrupt, into))
+}
+
+pub const TOO_MUCH: &str = "too much for --read: 4 MiB at most, all files together";
+
+/// The object `--read` hands over for a file of `bytes` bytes, which `fill`
+/// reads: its length, 8 bytes, and then them.
+pub fn handed(bytes: usize, at: Spot, fill: impl FnOnce(&mut [u8]) -> Result<(), Failure>) -> Result<ProgramFile, Failure> {
+    const HEADER: usize = 8;
     let no_room = |_| Failure::Said("no room to read it");
     let memory = user::allocate((HEADER + bytes).div_ceil(4096)).map_err(no_room)?;
     let through = match user::derive(memory, user::rights::READ | user::rights::WRITE, 0) {
@@ -597,7 +649,7 @@ fn take_handed(session: &mut Session, path: &str, interrupt: u64, at: Spot, most
         // writable at `at`, where nothing else of this program's is.
         let into = unsafe { core::slice::from_raw_parts_mut(at.here() as *mut u8, HEADER + bytes) };
         into[..HEADER].copy_from_slice(&(bytes as u64).to_le_bytes());
-        fill(session, file, interrupt, &mut into[HEADER..])
+        fill(&mut into[HEADER..])
     });
     // The mapping goes with the capability it was made through.
     let _ = user::delete(through);

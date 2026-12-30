@@ -1,6 +1,7 @@
-//! The shell's commands on a USB stick (`docs/design-one-kernel.md` 3.3):
-//! `stick [folder]` and `copy <file on the stick> <file>`. Each opens a session
-//! with `usbread`, does one thing and closes.
+//! The shell's commands on a volume that is a USB stick
+//! (`docs/design-one-kernel.md` 3.3, `docs/design-volumes.md` 7): `files`,
+//! `show` and `copy` from it. Each is handed the session that was asked what
+//! the stick is, does one thing and closes.
 //! What a stick says is hostile: names are printed with `print_bytes`.
 //!
 //! A command that did not get to its end, refused or interrupted, leaves its
@@ -10,11 +11,12 @@
 use alloc::vec;
 use core::fmt::Write;
 
-use console::shell::{Destination, Failure, Short, print_bytes, print_listed, split_path, typeable};
-use user::stick::{Error, Failed, Seen, Session, Status, typed};
+use console::shell::{At, Destination, ERROR, Failure, PLAIN, Short, print_bytes, print_listed, split_path, typeable};
+use user::stick::{Error, Seen, Session, Status, typed};
+use user::mapping::Spot;
 use user::{clock, wait_until};
 
-use super::storage::Incoming;
+use super::storage::{Incoming, ProgramFile, TOO_MUCH, handed};
 
 /// The most names one command prints.
 const SHOWN: usize = 500;
@@ -28,18 +30,24 @@ fn said(error: Error) -> Failure {
     Failure::Said(error.say())
 }
 
-/// A session on the stick through `endpoint`; a stick that was not put away
-/// cleanly is said.
-fn open(endpoint: u64, out: &mut impl Write) -> Result<Session, Failure> {
-    let session = user::stick::open(endpoint).map_err(|error| match error {
-        // Twice gone: nobody will ever receive there.
-        Error::Call(Failed::Gone) => Failure::Said("USB is off"),
-        error => said(error),
-    })?;
+/// A stick that was not put away cleanly is said.
+fn say_unclean(session: &Session, out: &mut impl Write) -> Result<(), Failure> {
     if !session.clean() {
         writeln!(out, "the stick was not put away cleanly")?;
     }
-    Ok(session)
+    Ok(())
+}
+
+/// What went wrong with something on the volume `prefix` (`NAME:`) names,
+/// said with it (`docs/design-volumes.md` 7).
+pub fn said_of(out: &mut impl Write, prefix: &str, failure: Failure) -> Failure {
+    match failure {
+        Failure::Said(why) if !prefix.is_empty() => match writeln!(out, "{ERROR}{prefix} {why}{PLAIN}") {
+            Ok(()) => Failure::Reported,
+            Err(_) => Failure::Print,
+        },
+        failure => failure,
+    }
 }
 
 /// The path `typed` stands for.
@@ -47,45 +55,103 @@ fn named(path: &str) -> Result<alloc::string::String, Failure> {
     typed(path).ok_or(said(Error::Status(Status::BadName)))
 }
 
-/// Copies the file `from` of the stick to `to` of the grant `files`: a file,
-/// which takes its place whole or not at all, as a fetched one does
-/// (`super::storage::Incoming`). Ctrl-C is heard between the calls.
+/// Copies the file `from` of the stick called `called` to `to` of the grant
+/// `files`: a file, which takes its place whole or not at all, as a fetched one
+/// does (`super::storage::Incoming`). Ctrl-C is heard between the calls.
 pub fn copy(
-    from: &str,
+    mut session: Session,
+    called: &str,
+    from: At<'_>,
     to: Destination<'_>,
-    endpoint: u64,
     files: u64,
     interrupt: u64,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
-    let source = named(from)?;
+    say_unclean(&session, out)?;
+    let stick = alloc::format!("{called}:");
+    let source = named(from.path).map_err(|failure| said_of(out, &stick, failure))?;
     // Into a folder, the file keeps the name it was asked for by: not one that
     // could then not be typed, to read the file or to remove it.
     if to.into && !typeable(split_path(&source).1) {
-        return Err(Failure::Said("that name cannot be typed here; give one: copy <on stick> <folder>/<name>"));
+        return Err(Failure::Said("that name cannot be typed here; give one: copy NAME:<file> <folder>/<name>"));
     }
-    let mut session = open(endpoint, out)?;
     // Nothing is made on the disk before the stick's file is found.
-    let size = session.file(source.as_bytes()).map_err(said)?;
+    let size = session.file(source.as_bytes()).map_err(|error| said_of(out, &stick, said(error)))?;
+    let pool = super::storage::prefix(files)?;
     let (folder, name) = to.place(&source);
-    let mut incoming = Incoming::start_in(folder, name, files)?;
-    if let Err(failure) = take(&mut session, size, &mut incoming, interrupt, out) {
+    if wait_until(interrupt, 0, 0).is_ok() {
+        return Err(Failure::Said("interrupted"));
+    }
+    let mut incoming = Incoming::start_in(folder, name, files).map_err(|failure| said_of(out, &pool, failure))?;
+    if let Err((failure, on_stick)) = take(&mut session, size, &mut incoming, interrupt, out) {
         incoming.abandon();
-        return Err(failure);
+        return Err(said_of(out, if on_stick { &stick } else { &pool }, failure));
     }
-    incoming.finish()?;
-    write!(out, "copied {size} bytes")?;
-    if to.into {
-        // Where it went, as the name was not typed.
-        let name = split_path(&source).1;
-        out.write_str(" to ")?;
-        if !to.path.is_empty() {
-            print_bytes(out, to.path.as_bytes(), false)?;
-            out.write_str("/")?;
-        }
-        print_bytes(out, name.as_bytes(), false)?;
+    incoming.finish().map_err(|failure| said_of(out, &pool, failure))?;
+    // Both ends are said, as a name may not have been typed.
+    write!(out, "copied {size} bytes from {stick}")?;
+    print_bytes(out, from.path.as_bytes(), false)?;
+    write!(out, " to {pool}")?;
+    if !folder.is_empty() {
+        print_bytes(out, folder.as_bytes(), false)?;
+        out.write_str("/")?;
     }
+    print_bytes(out, name.as_bytes(), false)?;
     writeln!(out)?;
+    let _ = session.close();
+    Ok(())
+}
+
+/// The file at `path` of the stick as `--read` hands it over
+/// (`super::storage::handed`), of at most `most` bytes.
+pub fn read_handed(mut session: Session, path: &str, interrupt: u64, at: Spot, most: u64, out: &mut impl Write) -> Result<ProgramFile, Failure> {
+    say_unclean(&session, out)?;
+    let size = session.file(named(path)?.as_bytes()).map_err(said)?;
+    if u64::from(size) > most {
+        return Err(Failure::Said(TOO_MUCH));
+    }
+    let file = handed(size as usize, at, |into| {
+        let mut got = 0;
+        while got < into.len() {
+            if wait_until(interrupt, 0, 0).is_ok() {
+                return Err(Failure::Said("interrupted"));
+            }
+            match session.read(got as u32, &mut into[got..]).map_err(said)? {
+                0 => return Err(Failure::Said("the stick gave less than the file's size")),
+                more => got += more,
+            }
+        }
+        Ok(())
+    })?;
+    let _ = session.close();
+    Ok(file)
+}
+
+/// Prints the file at `path` of the stick.
+pub fn show(mut session: Session, path: &str, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+    say_unclean(&session, out)?;
+    let size = session.file(named(path)?.as_bytes()).map_err(said)?;
+    let mut piece = vec![0; PIECE];
+    let (mut offset, mut ended) = (0, true);
+    while offset < size {
+        let got = session.read(offset, &mut piece).map_err(said)?;
+        if got == 0 {
+            return Err(Failure::Said("the stick gave less than the file's size"));
+        }
+        // Short enough that Ctrl-C is heard while a long file goes by.
+        for part in piece[..got].chunks(64) {
+            if wait_until(interrupt, 0, 0).is_ok() {
+                writeln!(out)?;
+                return Err(Failure::Said("interrupted"));
+            }
+            print_bytes(out, part, true)?;
+        }
+        ended = piece[got - 1] == b'\n';
+        offset += got as u32;
+    }
+    if !ended {
+        writeln!(out)?;
+    }
     let _ = session.close();
     Ok(())
 }
@@ -98,41 +164,41 @@ fn take(
     incoming: &mut Incoming<'_>,
     interrupt: u64,
     out: &mut impl Write,
-) -> Result<(), Failure> {
+) -> Result<(), (Failure, bool)> {
     // Not on the stack, which is small.
     let mut piece = vec![0; PIECE];
     let mut offset = 0;
     let mut said_at = clock();
     while offset < size {
         if wait_until(interrupt, 0, 0).is_ok() {
-            return Err(Failure::Said("interrupted"));
+            return Err((Failure::Said("interrupted"), true));
         }
-        let got = session.read(offset, &mut piece).map_err(said)?;
+        let got = session.read(offset, &mut piece).map_err(|error| (said(error), true))?;
         // The client gives none before the end as an error; this is the rule
         // the file's name depends on, so it is said here too.
         if got == 0 {
-            return Err(Failure::Said("the stick gave less than the file's size"));
+            return Err((Failure::Said("the stick gave less than the file's size"), true));
         }
-        incoming.write(&piece[..got])?;
+        incoming.write(&piece[..got]).map_err(|failure| (failure, false))?;
         offset += got as u32;
         if offset < size && clock().saturating_sub(said_at) >= PROGRESS_NS {
             said_at = clock();
-            writeln!(out, "  {} of {} KiB", offset >> 10, size >> 10)?;
+            writeln!(out, "  {} of {} KiB", offset >> 10, size >> 10).map_err(|error| (error.into(), true))?;
         }
     }
     if incoming.written != u64::from(size) {
-        return Err(Failure::Said("what was read is not the file's size"));
+        return Err((Failure::Said("what was read is not the file's size"), true));
     }
     Ok(())
 }
 
-/// Lists `folder` of the stick through `endpoint`. `interrupt` is signalled
+/// Lists `folder` of the stick called `called`. `interrupt` is signalled
 /// when Ctrl-C or the attention key is pressed.
-pub fn run(folder: &str, endpoint: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+pub fn list(mut session: Session, called: &str, folder: &str, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     let stop = || wait_until(interrupt, 0, 0).is_ok();
-    let mut session = open(endpoint, out)?;
+    say_unclean(&session, out)?;
     // What a path typed after this listing begins with.
-    let before = folder.len();
+    let before = called.len() + 1 + folder.len();
     let folder = named(folder)?;
     let (mut from, mut shown) = (0, 0);
     let mut seen = Seen::default();
