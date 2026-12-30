@@ -50,6 +50,7 @@ Searched `kernel/` and `core/`, 2026-12-15:
 | No kernel map of RAM | docs/no-direct-map.md |
 | SMEP and SMAP (x86-64), PAN (AArch64), where the CPU has them; not required | `arch/*/paging.rs` |
 | Floating-point and vector state saved and restored at every switch, never lazily | `arch/x86_64/fpu.rs`; README |
+| AArch64: `TPIDR_EL0`, which a program writes without the kernel, is cleared at every entry to a program (not saved; a program is not promised it). A program's access to `SCXTNUM_EL0` traps | `arch/aarch64/user.s`, `arch/aarch64/paging.rs`; `user/src/userreg.rs` |
 | PCIDs and ASIDs: a switch of address space flushes nothing | `arch/*/paging.rs` |
 
 Does not exist: any write to `IA32_SPEC_CTRL` or `IA32_PRED_CMD`, VERW, a
