@@ -165,13 +165,12 @@ Limits:
 - Files need a virtio disk or, where there is none, an NVMe drive that already
   holds a Nacre pool. `full` can only read an NVMe drive: its driver has no Write
   command. A build that writes one (`full-nvme-write`) has the drive's serial
-  number and one partition's place fixed into it. Tried in QEMU only.
+  number and one partition's place fixed into it. It has written files on one laptop.
 - The network needs a virtio card, an Intel I210 or 82576, or a USB adapter.
 - A stick is only read, and only from the shell. One stick at a time, with one
   FAT32 volume that is not an EFI system partition.
-- `copy` needs files that may be written, so not on a PC yet. It takes files up to 64 MiB,
+- `copy` needs files that may be written, so on a PC only the build that writes its drive has it. It takes files up to 64 MiB,
   and one at a time: no folder is copied.
-- The build that writes an NVMe drive has no `folder` and `rename`.
 - A stick's long names are shown and can be typed. The screen shows ASCII only:
   another character shows as `\u{e9}`, which can be typed as it is shown. The
   short name is shown beside such a name, and where typing the long one might

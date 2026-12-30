@@ -121,11 +121,14 @@ drive untouched, use `nvme=off` or `--nvme-off`; the shell then says `files:
 none; nvme=off is set, so no NVMe drive is used`.
 
 **The stick that writes the drive.** Another kernel, `full-nvme-write`, writes
-files on the drive's Nacre partition: `write`, `copy` from a stick and `remove`.
+files on the drive's Nacre partition: `write`, `copy` from a stick, `remove`, `folder` and `rename`.
 It is made with `scripts/laptop-stick.py --full-write` from a report of this PC's
 drive (`docs/laptop-write-setup.md` 8), for that drive and that partition only,
 and the owner approved it for the laptop (`docs/design-laptop-write.md`, which
-says what keeps the rest of the disk safe). **It has not run on a PC.** Its shell
+says what keeps the rest of the disk safe). **It has run on the
+laptop** (2026-12-29, revision 7ef1508: two starts; files written, copied, read
+again after a restart and removed, as the owner reports; the drive outside the
+partition was not compared afterwards). Its shell
 says `files: on the NVMe drive; files on it can be written`, or `read-only` where
 the file service was not given the right to write. A line `nvme: WRITE GATE
 WITHDRAWN` can come at any start of the drive's driver, a restart among them:

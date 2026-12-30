@@ -10064,8 +10064,9 @@ def run_full_nvme(machine, name, log, timeout):
                         raise OSError("the driven drive's queue is not where `off` looks: that check would see nothing")
                     b.answered("write keep.bin keep me", "wrote 8 bytes to keep.bin")
                     # The build that writes a PC's drive (docs/design-laptop-write.md, question 2).
-                    b.answered("folder late", "this build does not have folder and rename")
-                    b.answered("rename keep.bin late", "this build does not have folder and rename")
+                    b.answered("folder trip", "made the folder trip")
+                    b.answered("write name moves with it", "wrote 14 bytes to name")
+                    b.answered("rename name trip/other", "renamed name")
                     b.answered("copy SMALL.TXT small", f"copied {len(COPY_SMALL)} bytes")
                     b.answered("copy BIG.BIN big", f"copied {len(big)} bytes")
                     b.answered(f"fetch http://10.0.2.2:{web.port}/one fetched.bin", f"fetched {len(web_data)} bytes")
@@ -10077,6 +10078,7 @@ def run_full_nvme(machine, name, log, timeout):
                     b.until(r"files: opened a pool .* sessions at most.*$")
                     b.answered("files", "keep.bin", "small", "big", "fetched.bin")
                     b.answered("show keep.bin", "keep me")
+                    b.answered("show trip/other", "moves with it")
                     b.answered("copy SMALL.TXT after", f"copied {len(COPY_SMALL)} bytes")
 
                 boot("again", kind, [nvme], second)
