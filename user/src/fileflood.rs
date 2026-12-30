@@ -27,7 +27,8 @@ pub fn flood() -> Result<(), Error> {
         let entry = session.create(folder, 0, name, kind::FILE, 0, false)?;
         session.release(entry)?;
     }
-    let mut into = [0u8; 16 * 1024];
+    // Not on the stack: this is inlined into the `main` every role shares.
+    let mut into = alloc::vec![0u8; 16 * 1024];
     let charged = || context_info(wiring::HOME).map(|info| info.used).map_err(Error::Call);
     // A request with next to nothing for the service to do, then one with much.
     let (mut small, before, until) = (0u64, charged()?, clock() + FLOOD_NS);
