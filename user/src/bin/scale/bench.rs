@@ -67,7 +67,9 @@ impl Samples {
 }
 
 /// A program of this image started from a worker on `core`, with `pages` of
-/// its own and `endpoint` to call this one on.
+/// its own and `endpoint` to call this one on: its domain, and the budget to
+/// destroy before this worker ends. A domain that ends after the one that
+/// gave it its share leaves that share lost (`docs/realtime.md` 7b).
 fn start_child(
     what: usize,
     pages: usize,
@@ -76,7 +78,7 @@ fn start_child(
     case: usize,
     share: u64,
     length: usize,
-) -> Result<u64, Error> {
+) -> Result<(u64, u64), Error> {
     let budget = split(BUDGET, pages)?;
     let capabilities = [
         Give {
@@ -112,7 +114,7 @@ fn start_child(
     if core != usize::MAX {
         context_bind(context(BUDGET, worker_time(case, core))?, started.thread)?;
     }
-    Ok(started.child)
+    Ok((started.child, budget))
 }
 
 /// A region of `REGION_PAGES` pages in `child`, served from `source` through
@@ -144,7 +146,7 @@ pub fn pager(core: usize, length: usize) -> Result<(), Error> {
     let answer = create_reply(BUDGET)?;
     let what = argument(CLIENT, 0, 0, 0, 0);
     let share = abi::sched::SHARE_WHOLE / 3;
-    let child = start_child(what, CLIENT_PAGES, endpoint, core, PAGEIN, share, length)?;
+    let (child, paid) = start_child(what, CLIENT_PAGES, endpoint, core, PAGEIN, share, length)?;
     let region = region(child, source, endpoint)?;
     // The client's first call: it is ready to fault.
     let mut got = receive(endpoint, answer, 0, NEVER)?;
@@ -169,6 +171,7 @@ pub fn pager(core: usize, length: usize) -> Result<(), Error> {
             RESET => unmap_all(region, REGION_PAGES)?,
             DONE => {
                 reply(answer, &next)?;
+                destroy(paid)?;
                 report(got.message.words)?;
                 thread_exit()
             }
@@ -240,7 +243,7 @@ pub fn unmapper(cores: usize, size: usize, length: usize) -> Result<(), Error> {
     let what = argument(SPINNER, 0, siblings, 0, 0);
     let core = if siblings == 0 { usize::MAX } else { 1 };
     let share = siblings as u64 * SHARE_A_CORE;
-    let child = start_child(what, SPINNER_PAGES, endpoint, core, UNMAP, share, length)?;
+    let (child, paid) = start_child(what, SPINNER_PAGES, endpoint, core, UNMAP, share, length)?;
     if siblings != 0 {
         receive(endpoint, answer, 0, NEVER)?;
         reply(answer, &Message::new(0, [0; 4]))?;
