@@ -663,6 +663,81 @@ pub struct ProgramFile {
     pub bytes: usize,
 }
 
+/// A memory object for a program file of `bytes` bytes, mapped at `at`: the
+/// capability and its bytes.
+pub fn held(bytes: usize, at: Spot) -> Result<(u64, &'static mut [u8]), Failure> {
+    let no_room = |_| Failure::Said("no room to read it");
+    let memory = user::allocate(bytes.div_ceil(4096)).map_err(no_room)?;
+    if let Err(error) = user::map(memory, at.at(bytes)) {
+        let _ = user::delete(memory);
+        return Err(no_room(error));
+    }
+    // SAFETY: the object, of at least `bytes` bytes, was just mapped writable
+    // at `at`, where nothing else of this program's is, and nothing but what
+    // fills it touches it until it is given out; the shell reads one program
+    // at a time, and deletes the capability before the next.
+    let into = unsafe { core::slice::from_raw_parts_mut(at.here() as *mut u8, bytes) };
+    Ok((memory, into))
+}
+
+/// Copies the file at `from` to `to`, both of the pool behind `grant`, as a
+/// copy from a stick does: whole, or what was there stays.
+pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
+    let mut source = open(grant)?;
+    let v = super::volumes::prefix(&mut source);
+    let done = (|| {
+        let file = source.lookup(ROOT_HANDLE, 0, from).map_err(said)?;
+        let stat = source.stat(file, 0).map_err(said)?;
+        if stat.kind != kind::FILE {
+            return Err(Failure::Said("that is not a file"));
+        }
+        let (folder, name) = to.place(from);
+        let (parent, own) = split(from);
+        if (folder, name) == (parent, own) {
+            return Err(Failure::Said("that is the file itself"));
+        }
+        // It would be taken away to make room for what is copied.
+        if folder == parent && own.strip_prefix(PREFIX) == Some(name) {
+            return Err(RESERVED);
+        }
+        let mut incoming = Incoming::start_in(folder, name, grant)?;
+        let mut piece = vec![0; PIECE];
+        let mut offset = 0;
+        while offset < stat.size {
+            let failed = if wait_until(interrupt, 0, 0).is_ok() {
+                Failure::Said("interrupted")
+            } else {
+                match source.read(file, 0, offset, &mut piece) {
+                    Ok(0) => Failure::Said("the file is shorter than it said"),
+                    Ok(got) => match incoming.write(&piece[..got]) {
+                        Ok(()) => {
+                            offset += got as u64;
+                            continue;
+                        }
+                        Err(failure) => failure,
+                    },
+                    Err(error) => said(error),
+                }
+            };
+            incoming.abandon();
+            return Err(failed);
+        }
+        incoming.finish()?;
+        write!(out, "copied {offset} bytes from {v}")?;
+        print_bytes(out, from.as_bytes(), false)?;
+        write!(out, " to {v}")?;
+        if !folder.is_empty() {
+            print_bytes(out, folder.as_bytes(), false)?;
+            out.write_str("/")?;
+        }
+        print_bytes(out, name.as_bytes(), false)?;
+        writeln!(out)?;
+        Ok(())
+    })();
+    let _ = source.close();
+    done.map_err(|failure| super::stick::said_on(out, &v, failure))
+}
+
 /// Reads the file at `path` of the grant `grant`. Ctrl-C is heard between the
 /// pieces. It only reads.
 pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<ProgramFile, Failure> {
@@ -685,16 +760,7 @@ fn take_program(session: &mut Session, path: &str, interrupt: u64, at: Spot) -> 
         return Err(Failure::Said("too large a program: 4 MiB at most"));
     }
     let bytes = stat.size as usize;
-    let no_room = |_| Failure::Said("no room to read it");
-    let memory = user::allocate(bytes.div_ceil(4096)).map_err(no_room)?;
-    if let Err(error) = user::map(memory, at.at(bytes)) {
-        let _ = user::delete(memory);
-        return Err(no_room(error));
-    }
-    // SAFETY: the object, of at least `bytes` bytes, was just mapped writable
-    // at `at`, where nothing else of this program's is, and nothing but this
-    // function touches it until it is given out.
-    let into = unsafe { core::slice::from_raw_parts_mut(at.here() as *mut u8, bytes) };
+    let (memory, into) = held(bytes, at)?;
     let mut got = 0;
     while got < bytes {
         let failure = if wait_until(interrupt, 0, 0).is_ok() {

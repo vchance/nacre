@@ -648,13 +648,10 @@ fn what_stands_before_a_colon_in_a_paths_first_part_is_a_volume() {
 }
 
 #[test]
-fn stick_and_the_old_copy_are_refused_and_reach_nothing() {
+fn stick_is_refused_and_reaches_nothing() {
     let mut with = WithFiles::default();
-    Shell::new().input(b"stick\nstick \"a b\"c\ncopy NOTE.TXT note.txt\n", &mut with).unwrap();
-    assert_eq!(
-        with.0.text(),
-        "type volumes, then files NAME:\n> type volumes, then files NAME:\n> say where NOTE.TXT is\n> "
-    );
+    Shell::new().input(b"stick\nstick \"a b\"c\n", &mut with).unwrap();
+    assert_eq!(with.0.text(), "type volumes, then files NAME:\n> type volumes, then files NAME:\n> ");
 }
 
 #[test]
@@ -687,4 +684,61 @@ fn the_alias_commands_and_the_shells_own_folder() {
         assert!(parse(line.as_bytes()).is_ok(), "{line}");
     }
     assert!(console::shell::in_shells("", ".nacre") && !console::shell::in_shells("d", ".nacre"));
+}
+
+/// A system whose default volume is another than the usual one.
+struct Chosen(Fake);
+
+impl Write for Chosen {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.write_str(s)
+    }
+}
+
+impl System for Chosen {
+    fn program(&self, _: usize) -> Option<&str> {
+        None
+    }
+    fn running(&mut self, _: &mut dyn FnMut(u32, &str)) {}
+    fn run(&mut self, _: &str) -> Result<u32, RunError> {
+        Err(RunError::NoSuchProgram)
+    }
+    fn announce(&mut self, _: u32) -> core::fmt::Result {
+        Ok(())
+    }
+    fn foreground(&mut self, _: u32) -> core::fmt::Result {
+        Ok(())
+    }
+    fn end(&mut self, _: u32) -> Result<(), EndError> {
+        Ok(())
+    }
+    fn stats(&mut self) -> core::fmt::Result {
+        Ok(())
+    }
+    fn chosen(&self) -> Option<&str> {
+        Some("photos")
+    }
+}
+
+#[test]
+fn the_default_volume_is_chosen_by_name_and_shown_by_the_prompt() {
+    assert_eq!(parse(b"default"), Ok(Command::Default(None)));
+    assert_eq!(parse(b"default photos"), Ok(Command::Default(Some("photos"))));
+    assert_eq!(parse(b"default NACRE-4F2A:"), Ok(Command::Default(Some("NACRE-4F2A"))));
+    assert_eq!(parse(b"default a b"), Err(ParseError::Extra));
+    let mut chosen = Chosen(Fake::default());
+    Shell::new().start(&mut chosen).unwrap();
+    assert_eq!(chosen.0.text(), "\x1b[1;32mphotos> ");
+}
+
+#[test]
+fn run_takes_a_path_with_a_volumes_name() {
+    for program in ["photos:tool", "NACRE-4F2A:bin/tool", "/bin/tool", "/a:b"] {
+        let line = format!("run {program}");
+        match parse(line.as_bytes()) {
+            Ok(Command::Launch(launch)) => assert!(launch.is_file(), "{program}"),
+            other => panic!("{program}: {other:?}"),
+        }
+    }
+    assert_eq!(parse(b"run hello"), Ok(Command::Run("hello")));
 }
