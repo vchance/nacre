@@ -5871,6 +5871,22 @@ def durable(text, tag=""):
     return max((int(k) for k in re.findall(rf"^files: durable{tag} (\d+)\n", text, re.MULTILINE)), default=0)
 
 
+ESP_DIFFER = "esp: the two FAT copies differ, as a power cut can leave them; nothing is updated"
+ESP_DONE = "esp: the boot file is unchanged and the other copy is installed"
+
+
+def fat_copies_differ(volume):
+    """Whether the two copies of the FAT of the volume that begins with these
+    bytes hold different entries (the first two are flags)."""
+    sector, = struct.unpack_from("<H", volume, 11)
+    reserved, copies = struct.unpack_from("<HB", volume, 14)
+    sectors, = struct.unpack_from("<I", volume, 36)
+    at, size = reserved * sector, sectors * sector
+    if copies != 2 or not size:
+        raise ValueError("not the test's FAT32 volume")
+    return volume[at + 8:at + size] != volume[at + size + 8:at + 2 * size]
+
+
 def run_crash(machine, name, log, timeout):
     """Boots `crash_machine`'s disk, kills QEMU once the client has been
     answered for a commit drawn from the seed, and boots it again: everything
@@ -5885,16 +5901,29 @@ def run_crash(machine, name, log, timeout):
     outside = outside_gate(disk, layout)
     answered = 0
     answered_second = 0
+    text = ""
     for n in range(1, machine["kills"] + 2):
         last = n > machine["kills"]
         step = f"boot {n}"
         found = None
+        # What the kill left of the EFI partition: `esp` may refuse to update it
+        # only if its FAT copies differ, and they may only if it was cut short.
+        differ = False
+        if not layout.huge:
+            with open(disk, "rb") as f:
+                f.seek(34 * 512)
+                differ = fat_copies_differ(f.read(128 * 512))
+        cut_short = n > 1 and ESP_DONE not in text
         if last:
             text = boot_once(command, log, timeout)
         else:
             text, found = boot_and_kill(command, log, timeout, rng)
         texts.append(f"===== {step}, seed {machine['seed']} =====\n{text}")
         wrong = expect_lines(text, [f"files: boot {n} of this pool"])
+        if differ and not cut_short:
+            wrong.append("the EFI partition's FAT copies differ, and no update was cut short")
+        if ESP_DIFFER in text and not differ:
+            wrong.append("`esp` says that the FAT copies differ, and they do not")
         if machine.get("nvme") and outside_gate(disk, layout) != outside:
             wrong.append("THE DISK CHANGED outside the gate")
         line = re.search(r"^files: churn found (\d+|none)$", text, re.MULTILINE)
