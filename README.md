@@ -147,8 +147,9 @@ That machine has no USB controller. The test matrix boots `full` with one:
 `scripts/test-matrix.py --only x86-full-stick` and `--only x86-usb-kbd`.
 
 Beside the shell's commands above, `stick [folder]` lists the files of a USB
-stick, and `copy <file on the stick> <file>` copies one into Nacre's files
-(`<folder>/` as the second keeps its name). A
+stick, `copy <file on the stick> <file>` copies one into Nacre's files
+(`<folder>/` as the second keeps its name), and `volumes` says which volumes
+there are and what each is called, which tells one stick from another. A
 file of that name is replaced whole, and a copy that stops half way leaves the
 old one. To run it on a PC, build it, and copy the kernel to
 `EFI/BOOT/BOOTX64.EFI` on a FAT32 USB stick:

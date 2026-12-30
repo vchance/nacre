@@ -258,6 +258,11 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 | `stick [folder]` | The files of a USB stick (`docs/design-one-kernel.md` 3.3 and 3.5) |
 | `copy <on stick> <file>` | Copies a file of the stick |
 | `copy <on stick> <folder>/` | The same, into a folder, keeping its name |
+| `volumes` | What volumes there are, and their names (`docs/design-volumes.md`) |
+
+`volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
+from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition's name, or `VOLUME`. So far the names
+are only shown: no command takes one yet.
 
 A name with blanks goes in double quotes (`docs/design-shell-files.md`).
 

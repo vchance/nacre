@@ -151,6 +151,7 @@ name = "console"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "nacre-sha256",
 ]
 
 [[package]]
@@ -603,6 +604,10 @@ version = "0.1.0"
 
 [[package]]
 name = "nacre-ring"
+version = "0.1.0"
+
+[[package]]
+name = "nacre-sha256"
 version = "0.1.0"
 
 [[package]]
