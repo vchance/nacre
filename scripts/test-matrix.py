@@ -13846,7 +13846,32 @@ def screen_script(monitor, process, log, timeout):
         return f"the console's colours are {sorted(inks)}, without the prompt's, an error's or the text's"
     if kernel_inks != {KERNEL_INK}:
         return f"the kernel's strip is drawn in {sorted(kernel_inks)}"
-    return scroll_back(monitor, log)
+    return scroll_back(monitor, log) or crash_screen(monitor, log)
+
+
+def crash_screen(monitor, log):
+    """A panic (an NMI) takes the whole screen: the last lines written and
+    the report below them; returns the problem, or None."""
+    _, strip, *_ = monitor.screen()
+    # The lines of the strip that have been written: the newest last.
+    kept = [line for line in strip.split("\n") if line.strip("? ")]
+    monitor.command("nmi")
+    said = "kernel " + "panic: "
+    for _ in range(50):
+        console, *_ = monitor.screen()
+        if said in console:
+            break
+        time.sleep(0.2)
+    else:
+        return "the crash is not on the screen"
+    # Not the report itself: the log is searched for that word.
+    lines = console.split("\n")
+    at = next(n for n, line in enumerate(lines) if said in line)
+    with open(log, "a") as f:
+        f.write("--- the crash screen, above the report\n" + "\n".join(lines[:at]) + "\n")
+    if not kept or kept[-1] not in lines[:at]:
+        return f"the crash screen lacks the last line written before it, {kept[-1:]}"
+    return None
 
 
 def scroll_back(monitor, log):

@@ -8,8 +8,17 @@
 //! which scrolls, and the console program has the rest (docs/terminal.md).
 //! A crash takes the whole screen back (`take_back`). The framebuffer is never
 //! read: the strip's text is kept in `LINES`.
+//!
+//! The kernel's view is write-combining, as the console program's is
+//! (`paging`): what is written is gathered in the processor, and `fence` ends
+//! everything that draws, so that it is on the screen whatever comes next. The
+//! strip is drawn once for all of a message, at its end (`flush`); a crash
+//! draws every kept line again.
 
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+use font::text::{Strip, cells as draw_cells};
 
 use super::efi;
 
@@ -36,8 +45,10 @@ static CRASHED: AtomicBool = AtomicBool::new(false);
 /// `font::Layout::code`.
 static LAYOUT: AtomicU8 = AtomicU8::new(0);
 /// The last lines written, the newest last, whoever has the screen.
-static LINES: [[AtomicU8; COLUMNS]; STRIP_ROWS] =
-    [const { [const { AtomicU8::new(0) }; COLUMNS] }; STRIP_ROWS];
+static LINES: Strip<STRIP_ROWS, COLUMNS> = Strip::new();
+/// Pictures of the strip drawn, and the longest, in cycles.
+static PICTURES: AtomicU64 = AtomicU64::new(0);
+static LONGEST: AtomicU64 = AtomicU64::new(0);
 
 /// # Safety
 /// `base` must be a mapped framebuffer of `height` lines of `stride` 32-bit
@@ -125,20 +136,35 @@ fn strip_top() -> usize {
     HEIGHT.load(Relaxed).saturating_sub(strip_height())
 }
 
+/// Writes `pixels` from `x` on scan line `y`, which are inside the screen.
+fn line(base: *mut u32, x: usize, y: usize, pixels: &[u32]) {
+    // SAFETY: inside the framebuffer given to `init`, as the caller says.
+    let at = unsafe { base.add(y * STRIDE.load(Relaxed) + x) };
+    for (n, &pixel) in pixels.iter().enumerate() {
+        // SAFETY: as above.
+        unsafe { at.add(n).write_volatile(pixel) };
+    }
+}
+
 fn fill(x: usize, y: usize, width: usize, height: usize, colour: u32) {
     let base = BASE.load(Relaxed);
     if base.is_null() {
         return;
     }
-    for line in y..y.saturating_add(height).min(HEIGHT.load(Relaxed)) {
-        for column in x..x.saturating_add(width).min(WIDTH.load(Relaxed)) {
-            // SAFETY: both coordinates are inside the framebuffer given to `init`.
-            unsafe {
-                base.add(line * STRIDE.load(Relaxed) + column)
-                    .write_volatile(colour)
-            };
+    let end = x.saturating_add(width).min(WIDTH.load(Relaxed));
+    let pixels = [colour; 64];
+    for row in y..y.saturating_add(height).min(HEIGHT.load(Relaxed)) {
+        for from in (x..end).step_by(pixels.len()) {
+            line(base, from, row, &pixels[..pixels.len().min(end - from)]);
         }
     }
+}
+
+/// All that was written is on its way to the screen, whatever the processor
+/// does next: write-combining holds it back until something tells it to.
+fn fence() {
+    // SAFETY: orders stores, nothing else.
+    unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
 }
 
 fn layout() -> font::Layout {
@@ -160,39 +186,32 @@ fn background() -> u32 {
     layout().pixel(colours().1)
 }
 
-/// Draws `byte` with its cell's top left corner at `x`, `y`.
-fn draw(x: usize, y: usize, byte: u8) {
-    let scale = scale();
-    let (fg, bg) = colours();
-    let (front, back) = layout().pair(fg, bg);
-    for row in 0..font::HEIGHT {
-        let dots = font::row(byte, row);
-        for column in 0..font::WIDTH {
-            let colour = if dots & (1 << column) != 0 {
-                front
-            } else {
-                back
-            };
-            fill(x + column * scale, y + row * scale, scale, scale, colour);
-        }
+/// Draws `text` with its first cell's top left corner at `x`, `y`.
+fn draw(x: usize, y: usize, text: &[u8]) {
+    let base = BASE.load(Relaxed);
+    if base.is_null() {
+        return;
     }
+    let (fg, bg) = colours();
+    let size = (WIDTH.load(Relaxed), HEIGHT.load(Relaxed));
+    draw_cells((x, y), text, scale(), layout().pair(fg, bg), size, &mut |x, y, pixels| line(base, x, y, pixels));
 }
 
 pub fn clear() {
     fill(0, 0, usize::MAX, usize::MAX, background());
+    LINES.blank();
     COLUMN.store(0, Relaxed);
     ROW.store(0, Relaxed);
+    fence();
+}
+
+fn columns() -> usize {
+    (WIDTH.load(Relaxed) / cell_width()).min(COLUMNS)
 }
 
 /// Draws the kept lines, the first with its top at `top`.
 fn draw_kept(top: usize) {
-    let columns = (WIDTH.load(Relaxed) / cell_width()).min(COLUMNS);
-    for (row, line) in LINES.iter().enumerate() {
-        for (column, byte) in line.iter().take(columns).enumerate() {
-            let byte = byte.load(Relaxed).max(b' ');
-            draw(column * cell_width(), top + row * cell_height(), byte);
-        }
-    }
+    LINES.all(columns(), &mut |row, column, text| draw(column * cell_width(), top + row * cell_height(), text));
 }
 
 /// A program has been given the console's part of the screen: from now the
@@ -205,6 +224,7 @@ pub fn hand_over() {
     let rule = layout().pixel(font::DARK_GREY);
     fill(0, strip_top() + 1, usize::MAX, 1, rule);
     draw_kept(strip_top() + RULE);
+    fence();
 }
 
 /// For a crash: the whole screen is the kernel's again, and white on red. It
@@ -220,32 +240,14 @@ pub fn take_back() {
     if partial {
         new_line();
     }
-}
-
-/// Moves the kept lines up one and empties the last. With `draw`, draws the
-/// cells of the strip that are now different.
-fn scroll_kept(draw_them: bool) {
-    let top = strip_top() + RULE;
-    let columns = (WIDTH.load(Relaxed) / cell_width()).min(COLUMNS);
-    for row in 0..STRIP_ROWS {
-        for column in 0..COLUMNS {
-            let new = LINES
-                .get(row + 1)
-                .map_or(0, |line| line[column].load(Relaxed));
-            let old = LINES[row][column].swap(new, Relaxed);
-            if draw_them && column < columns && new.max(b' ') != old.max(b' ') {
-                let y = top + row * cell_height();
-                draw(column * cell_width(), y, new.max(b' '));
-            }
-        }
-    }
+    fence();
 }
 
 fn new_line() {
     COLUMN.store(0, Relaxed);
-    let confined = CONFINED.load(Relaxed);
-    scroll_kept(confined);
-    if confined {
+    LINES.scroll();
+    // The strip is drawn at the end of the message.
+    if CONFINED.load(Relaxed) {
         return;
     }
     let mut row = ROW.load(Relaxed) + 1;
@@ -262,6 +264,70 @@ fn new_line() {
     );
 }
 
+/// The end of a message: draws what of the strip it changed, and sees that all
+/// that was drawn gets to the screen.
+pub fn flush() {
+    if BASE.load(Relaxed).is_null() {
+        return;
+    }
+    if CONFINED.load(Relaxed) {
+        let top = strip_top() + RULE;
+        let (from, mut drawn) = (timestamp(), false);
+        LINES.changes(columns(), &mut |row, column, text| {
+            draw(column * cell_width(), top + row * cell_height(), text);
+            drawn = true;
+        });
+        fence();
+        if drawn {
+            took(timestamp() - from);
+        }
+    }
+    fence();
+}
+
+fn timestamp() -> u64 {
+    // SAFETY: reads the time stamp counter.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Keeps in the log how long a picture of the strip took: each new longest, by
+/// a quarter or more, and the last at every power of two of them. In the log
+/// alone, which `log` shows: written to the screen, it would be a picture.
+fn took(cycles: u64) {
+    let pictures = PICTURES.fetch_add(1, Relaxed) + 1;
+    let longest = LONGEST.load(Relaxed);
+    let new = cycles > longest + longest / 4;
+    if new {
+        LONGEST.store(cycles, Relaxed);
+    }
+    if !new && !(pictures >= 16 && pictures.is_power_of_two()) || !crate::klog::between_lines() {
+        return;
+    }
+    let micros = |cycles| super::timer::ns_of_cycles(cycles) / 1000;
+    let mut said = Line { bytes: [0; 96], length: 0 };
+    let _ = writeln!(
+        said,
+        "screen: the kernel's strip drawn {pictures} times, last {} us, longest {} us",
+        micros(cycles),
+        micros(LONGEST.load(Relaxed))
+    );
+    crate::klog::keep(core::str::from_utf8(&said.bytes[..said.length]).unwrap_or(""));
+}
+
+struct Line {
+    bytes: [u8; 96],
+    length: usize,
+}
+
+impl Write for Line {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.length + s.len();
+        self.bytes.get_mut(self.length..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.length = end;
+        Ok(())
+    }
+}
+
 /// The screen's size in characters.
 #[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report", feature = "storage-bench", feature = "usb-report"))]
 pub fn cells() -> (usize, usize) {
@@ -271,7 +337,15 @@ pub fn cells() -> (usize, usize) {
     )
 }
 
+/// One byte, drawn now.
+#[cfg(feature = "bench")]
 pub fn put(byte: u8) {
+    feed(byte);
+    flush();
+}
+
+/// One byte of a message: what is in the strip is drawn by `flush`.
+pub fn feed(byte: u8) {
     if BASE.load(Relaxed).is_null() {
         return;
     }
@@ -287,13 +361,8 @@ pub fn put(byte: u8) {
     }
     let column = COLUMN.load(Relaxed);
     COLUMN.store(column + 1, Relaxed);
-    if let Some(kept) = LINES[STRIP_ROWS - 1].get(column) {
-        kept.store(byte, Relaxed);
+    LINES.set(column, byte);
+    if !CONFINED.load(Relaxed) {
+        draw(column * cell_width(), ROW.load(Relaxed) * cell_height(), &[byte]);
     }
-    let y = if CONFINED.load(Relaxed) {
-        strip_top() + RULE + (STRIP_ROWS - 1) * cell_height()
-    } else {
-        ROW.load(Relaxed) * cell_height()
-    };
-    draw(column * cell_width(), y, byte);
 }

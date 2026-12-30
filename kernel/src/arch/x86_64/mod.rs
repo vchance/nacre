@@ -126,12 +126,14 @@ pub fn program_output(text: &[u8]) {
     for &byte in text {
         put_out(char::from(byte).encode_utf8(&mut utf8));
     }
+    screen::flush();
 }
 
+/// Of a message: whoever calls ends it with `screen::flush`.
 fn put_out(s: &str) {
     for byte in s.bytes() {
         serial::put(byte);
-        screen::put(byte);
+        screen::feed(byte);
         // The report sticks keep what they will write to the file.
         #[cfg(any(feature = "nvme-report", feature = "usb-report"))]
         nvmereport::tee(byte);
@@ -148,6 +150,7 @@ impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         crate::klog::keep(s);
         put_out(s);
+        screen::flush();
         Ok(())
     }
 }
