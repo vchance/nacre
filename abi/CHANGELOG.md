@@ -7,6 +7,33 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 5.0 (2026-12-29): reservations by deadline and a driver band
+
+**Proposed, not yet approved by the owner.** `docs/realtime.md` 7c. A major
+version: arguments that 4.5 accepted change meaning or are refused.
+
+- `CONTEXT_SET (context, level, core, budget, period)`: the budget and the
+  period are required (both 0 was "no budget" and is `INVALID`). The second
+  word is a band level, 1 to 16 (was a priority, 1 to 256; above 16 is
+  `INVALID`), or 0 (was `INVALID`): a **reservation**, scheduled earliest
+  deadline first below the band, with the constant bandwidth server's wake
+  rule. A reservation needs no ceiling; its `CONTEXT_SET` is refused
+  `NOT_ADMITTED` unless the CPU share the caller's domain holds covers
+  budget over period.
+- `DOMAIN_CEILING`: a level above 16 is `INVALID`. A domain the kernel
+  starts has ceiling 16 (was 256).
+- Admission (3.5) counts a reservation as one (its budget and one kernel
+  hold over its period) and a band context as before.
+- `CONTEXT_BIND` of a context never set is `INVALID`, as before.
+- `abi::sched::LEVELS` is 16; `abi::sched::RESERVATION` is new;
+  `feature::DEADLINE`. No call or status is added.
+- The `user` library: `context_set` (a priority with no budget) is gone;
+  `context_set_budget` sets a band context or a reservation and
+  `context_set_reservation` a reservation.
+- What a program built for 4.5 sees: `VERSION` reports 5.0. One that sets a
+  context without a budget, or a priority above 16, is refused. One that
+  sets a level of 1 to 16 with a budget behaves as before.
+
 ## 4.5 (2026-12-27): 64 places in a capability table, 24 boot images
 
 - `SLOTS` goes from 32 to 64. `BUDGET_SLOT` stays **31**: it is its own

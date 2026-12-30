@@ -1,7 +1,10 @@
-//! The test of fixed priorities (`docs/realtime.md`), which the `threads`
+//! The test of the driver band (`docs/realtime.md`), which the `threads`
 //! program runs (the root task has no capability slot for another image). The
-//! root task gives that program a priority ceiling; threads are bound to
-//! scheduling contexts, while others, with none, spin in the best-effort band.
+//! root task gives that program a ceiling and a share of CPU; threads are
+//! bound to scheduling contexts, while others, with none, spin best-effort.
+//! Every band context has a budget, large beside what its thread uses here,
+//! so that none is set aside while it is measured. The thread that spins
+//! beside the higher one of the second test is a reservation, below the band.
 //!
 //! On one core, a higher thread waits for signals that a lower one sends: each
 //! must have been handled by the time `signal` returns to the lower one. Then,
@@ -26,12 +29,20 @@ use core::sync::atomic::Ordering::SeqCst;
 
 use crate::rights::SIGNAL;
 use crate::{
-    BUDGET, Error, allocate, clock, context_bind, context_set, create_context,
+    BUDGET, Error, allocate, clock, context_bind, context_set_budget, create_context,
     create_notification, delete, derive_at, map, println, signal, thread_create, thread_exit, thread_start,
     wait,
 };
 
 const SIGNALS: u64 = 50;
+/// The period of every context here, and the budgets.
+const PERIOD_NS: u64 = 1_000_000_000;
+const BUDGET_NS: u64 = 30_000_000;
+/// The signaller's, which spins while it waits for a slow host.
+const SIGNALLER_NS: u64 = 100_000_000;
+/// The spinner's beside the higher thread: it spins for as long as the
+/// wake-ups are measured.
+const BESIDE_NS: u64 = 250_000_000;
 const CROSS: u64 = 20;
 /// A wake-up within this was prompt, on any host.
 const PROMPT_NS: u64 = 2_000_000;
@@ -224,13 +235,21 @@ fn start(
     delete(thread)
 }
 
-/// Thread number `n`, bound at `priority` on `core`, not started.
-fn bound(n: usize, priority: u64, core: u64) -> Result<(u64, usize), Error> {
+/// Thread number `n`, bound at `level` (0: a reservation) on `core` with
+/// `budget` a period, not started; the thread, its stack and its context.
+fn bound(n: usize, level: u64, core: u64, budget: u64) -> Result<(u64, usize, u64), Error> {
     let (thread, stack) = thread(n)?;
     let context = held(create_context(BUDGET)?);
-    context_set(context, priority, core)?;
+    context_set_budget(context, level, core, budget, PERIOD_NS)?;
     context_bind(context, thread)?;
-    Ok((thread, stack))
+    Ok((thread, stack, context))
+}
+
+/// Deletes a context noted by `held`, which unbinds its thread and takes it
+/// off its core.
+fn give_back(context: u64) {
+    HELD.fetch_and(!(1 << context), SeqCst);
+    let _ = delete(context);
 }
 
 fn test() -> Result<(), Error> {
@@ -248,28 +267,33 @@ fn test() -> Result<(), Error> {
     }
     // Above the ceiling.
     let context = held(create_context(BUDGET)?);
-    if context_set(context, 11, 0) != Err(Error::NotPermitted) {
+    let set = |level, core| context_set_budget(context, level, core, BUDGET_NS, PERIOD_NS);
+    if set(11, 0) != Err(Error::NotPermitted) {
         println!("priority: WRONG, a priority above the ceiling was not refused");
     }
-    let second = match context_set(context, 1, 1) {
+    let second = match set(1, 1) {
         Ok(()) => 1,
         Err(Error::Invalid) => 0,
         Err(error) => return Err(error),
     };
+    give_back(context);
     for n in 0..SPINNERS {
         let (spinning, stack) = thread(n)?;
         start(spinning, spinner, stack, 0)?;
     }
 
     // Higher first, so that it waits before the lower one signals.
-    let (high, stack) = bound(SPINNERS, 3, 0)?;
+    let (high, stack, high_context) = bound(SPINNERS, 3, 0, BUDGET_NS)?;
     start(high, waiter, stack, 0)?;
-    let (low, stack) = bound(SPINNERS + 1, 2, 0)?;
+    let (low, stack, low_context) = bound(SPINNERS + 1, 2, 0, BUDGET_NS)?;
     start(low, lower, stack, 0)?;
     let mut seen = 0;
     while seen & 1 == 0 {
         seen |= wait(done)?;
     }
+    // The first test's contexts would count against the second's.
+    give_back(high_context);
+    give_back(low_context);
     // The best-effort spinners end before the second test.
     STOP[0].store(1, SeqCst);
     let give_up = clock() + PATIENCE_NS;
@@ -278,12 +302,12 @@ fn test() -> Result<(), Error> {
         println!("priority: WRONG, the best-effort spinners did not end");
     }
 
-    let (high, stack) = bound(SPINNERS + 2, 3, second)?;
+    let (high, stack, _) = bound(SPINNERS + 2, 3, second, BUDGET_NS)?;
     start(high, waiter, stack, 1)?;
-    let (beside, stack) = bound(SPINNERS + 3, 1, second)?;
+    let (beside, stack, _) = bound(SPINNERS + 3, abi::sched::RESERVATION, second, BESIDE_NS)?;
     LATER[0].store(beside, SeqCst);
     LATER[1].store(stack as u64, SeqCst);
-    let (from, stack) = bound(SPINNERS + 4, 2, 0)?;
+    let (from, stack, _) = bound(SPINNERS + 4, 2, 0, SIGNALLER_NS)?;
     start(from, signaller, stack, second as usize)?;
     while seen & 2 == 0 {
         seen |= wait(done)?;

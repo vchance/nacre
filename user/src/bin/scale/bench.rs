@@ -73,6 +73,8 @@ fn start_child(
     pages: usize,
     endpoint: u64,
     core: usize,
+    case: usize,
+    share: u64,
     length: usize,
 ) -> Result<u64, Error> {
     let budget = split(BUDGET, pages)?;
@@ -99,14 +101,14 @@ fn start_child(
     };
     let mut ceiling = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
-        ceiling = domain_ceiling(child, CEILING);
+        ceiling = domain_share(child, CEILING, share);
     })
     .map_err(|_| Error::Refused)?;
     ceiling?;
     // A child with no core is made and never runs. The context stays bound
     // while its capability is held.
     if core != usize::MAX {
-        context_bind(context(WORKER_PRIORITY, core)?, started.thread)?;
+        context_bind(context(BUDGET, worker_time(case, core))?, started.thread)?;
     }
     Ok(started.child)
 }
@@ -139,7 +141,8 @@ pub fn pager(core: usize, length: usize) -> Result<(), Error> {
     let endpoint = create_endpoint(BUDGET)?;
     let answer = create_reply(BUDGET)?;
     let what = argument(CLIENT, 0, 0, 0, 0);
-    let child = start_child(what, CLIENT_PAGES, endpoint, core, length)?;
+    let share = abi::sched::SHARE_WHOLE / 3;
+    let child = start_child(what, CLIENT_PAGES, endpoint, core, PAGEIN, share, length)?;
     let region = region(child, source, endpoint)?;
     // The client's first call: it is ready to fault.
     let mut got = receive(endpoint, answer, 0, NEVER)?;
@@ -211,7 +214,7 @@ pub fn spinner(threads: usize) -> Result<(), Error> {
     }
     let stack = stacks(threads)?;
     for n in 1..threads {
-        start_thread(stack(n), 1 + n, WORKER_PRIORITY, spin, 0)?;
+        start_thread(stack(n), worker_time(SPIN, 1 + n), spin, 0)?;
     }
     call(CONTROL, &Message::new(READY, [0; 4]), 0, NEVER)?;
     spin(0)
@@ -234,7 +237,8 @@ pub fn unmapper(cores: usize, size: usize, length: usize) -> Result<(), Error> {
     let answer = create_reply(BUDGET)?;
     let what = argument(SPINNER, 0, siblings, 0, 0);
     let core = if siblings == 0 { usize::MAX } else { 1 };
-    let child = start_child(what, SPINNER_PAGES, endpoint, core, length)?;
+    let share = siblings as u64 * SHARE_A_CORE;
+    let child = start_child(what, SPINNER_PAGES, endpoint, core, UNMAP, share, length)?;
     if siblings != 0 {
         receive(endpoint, answer, 0, NEVER)?;
         reply(answer, &Message::new(0, [0; 4]))?;
@@ -270,7 +274,7 @@ pub fn deleter(cores: usize) -> Result<(), Error> {
     if cores > 1 {
         let stack = stacks(cores)?;
         for n in 1..cores {
-            start_thread(stack(n), n, WORKER_PRIORITY, spin, 0)?;
+            start_thread(stack(n), worker_time(SPIN, n), spin, 0)?;
         }
     }
     let stop = ready()?;
@@ -321,7 +325,9 @@ impl Parent {
         let run = split(BUDGET, RUN_PAGES)?;
         let length = self.image.len();
         let observer = argument(OBSERVER, 0, 0, 0, length);
-        self.start(run, OBSERVER_PAGES, observer, self.observer, OBSERVER_BADGE)?;
+        let mut contexts = [NEVER; MOST + 1];
+        let time = observer_time(OBSERVER_LEVEL);
+        contexts[MOST] = self.start(run, OBSERVER_PAGES, observer, time, OBSERVER_SHARE, OBSERVER_BADGE)?;
         let workers = match shape {
             Shape::Own | Shape::Paging => cores,
             _ => 1,
@@ -334,7 +340,13 @@ impl Parent {
                 Shape::Single(size) => (cores, size, SHARED_PAGES),
             };
             let what = argument(WORKER, case, threads, core, length);
-            self.start(run, pages, what, self.workers[n], WORKER_BADGE)?;
+            // Its own threads' share, and what it hands a child of its own:
+            // a pager half of it, a case that uses every core all but one.
+            let share = match shape {
+                Shape::Single(_) => cores as u64 * SHARE_A_CORE,
+                _ => threads as u64 * SHARE_A_CORE,
+            };
+            contexts[n] = self.start(run, pages, what, worker_time(case, n), share, WORKER_BADGE)?;
         }
         // Each thread of a shared worker says it is ready, and reports.
         let threads = match shape {
@@ -376,6 +388,9 @@ impl Parent {
         mark();
         destroy(run)?;
         delete(run)?;
+        for context in contexts.into_iter().filter(|&context| context != NEVER) {
+            let _ = delete(context);
+        }
         Ok(measured)
     }
 }

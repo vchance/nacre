@@ -464,7 +464,11 @@ impl Driver {
             }
             call::CONTEXT_SET => {
                 args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
+                // A reservation (0) as often as a level of the band.
                 args[1] %= abi::sched::LEVELS + 2;
+                if seed & 0x80 != 0 {
+                    args[1] = abi::sched::RESERVATION;
+                }
                 args[2] = [0, abi::NONE, args[2]][seed as usize % 3];
                 // A budget and a period, mostly ones that can be: short, so
                 // that the little time that passes here uses them up.

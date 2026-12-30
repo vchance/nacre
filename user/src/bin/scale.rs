@@ -3,11 +3,15 @@
 //! the `scale` feature, and started by the root task alone.
 //!
 //! Each case runs on 1, 2, 4 and 8 cores, as many as the machine has: a worker
-//! thread pinned to each, at a real-time priority so that nothing else of this
+//! thread pinned to each, on a reservation so that nothing else of this
 //! program moves it, doing one operation over and over for a fixed time. Beside
-//! every run an observer on core 0, above the workers, sleeps a millisecond at
-//! a time, and notes how late it wakes and how long a round trip to a thread of
-//! its own takes.
+//! every run an observer on core 0, in the driver band above the workers,
+//! sleeps a millisecond at a time, and notes how late it wakes and how long a
+//! round trip to a thread of its own takes.
+//!
+//! No thread can have a whole core: a worker runs for `WORKER_NS` of every
+//! `WORKER_PERIOD_NS`, so rates are of that part of a core, and are not
+//! comparable with those measured before ABI 5.0.
 //!
 //! With its parent's case 1 (a kernel built with the `bench` feature) it runs
 //! the measurement cases instead (`bench.rs` beside this,
@@ -24,9 +28,9 @@ use user::mapping::{Addr, Spot};
 use user::rights::{ALL, READ, SEND};
 use user::spawn::{Give, Program, spawn_then};
 use user::{
-    BUDGET, Error, Message, NEVER, allocate, call, clock, context_bind, context_set,
+    BUDGET, Error, Message, NEVER, allocate, call, clock, context_bind, context_set_budget,
     create_context, create_endpoint, create_notification, create_reply, delete, derive, destroy,
-    domain_ceiling, map, println, receive, reply, revoke, send, split, thread_create,
+    domain_share, map, println, receive, reply, revoke, send, split, thread_create,
     thread_exit, thread_start, wait_until,
 };
 
@@ -77,9 +81,54 @@ const DONE: u32 = 3;
 /// before any runs.
 const WORKER_BADGE: u64 = 1;
 const OBSERVER_BADGE: u64 = 2;
-const WORKER_PRIORITY: u64 = 2;
-const OBSERVER_PRIORITY: u64 = 5;
+const OBSERVER_LEVEL: u64 = 5;
 const CEILING: u64 = 10;
+
+/// A worker's reservation: alone on its core, or one of two there (a thread
+/// and its server, a pager and its client).
+const WORKER_PERIOD_NS: u64 = 100_000_000;
+const WORKER_NS: u64 = 65_000_000;
+const PAIRED_NS: u64 = 32_000_000;
+/// The budgets of the observer and its server, in every `OBSERVER_PERIOD_NS`.
+const OBSERVER_NS: u64 = 1_000_000;
+const OBSERVER_PERIOD_NS: u64 = 10_000_000;
+/// The share a domain is given for each core its threads run on.
+const SHARE_A_CORE: u64 = abi::sched::SHARE_WHOLE * 7 / 10;
+const OBSERVER_SHARE: u64 = abi::sched::SHARE_WHOLE / 5;
+
+/// What a context is set to: a level (0: a reservation), a core, a budget and
+/// a period.
+#[derive(Clone, Copy)]
+struct Time {
+    level: u64,
+    core: usize,
+    budget: u64,
+    period: u64,
+}
+
+/// The reservation of a thread of case `case` on `core`.
+const fn worker_time(case: usize, core: usize) -> Time {
+    let budget = if case == SESSIONS || case == IPC || case == PAGEIN {
+        PAIRED_NS
+    } else {
+        WORKER_NS
+    };
+    Time {
+        level: abi::sched::RESERVATION,
+        core,
+        budget,
+        period: WORKER_PERIOD_NS,
+    }
+}
+
+const fn observer_time(level: u64) -> Time {
+    Time {
+        level,
+        core: 0,
+        budget: OBSERVER_NS,
+        period: OBSERVER_PERIOD_NS,
+    }
+}
 
 /// How long each run measures.
 const DURATION: u64 = 200_000_000;
@@ -123,10 +172,10 @@ fn main(argument: usize) {
     }
 }
 
-/// A context of `priority` on `core`, paid for by this program's budget.
-fn context(priority: u64, core: usize) -> Result<u64, Error> {
-    let context = create_context(BUDGET)?;
-    context_set(context, priority, core as u64)?;
+/// A context set to `time`, paid for by `budget`.
+fn context(budget: u64, time: Time) -> Result<u64, Error> {
+    let context = create_context(budget)?;
+    context_set_budget(context, time.level, time.core as u64, time.budget, time.period)?;
     Ok(context)
 }
 
@@ -134,25 +183,26 @@ fn context(priority: u64, core: usize) -> Result<u64, Error> {
 fn cores() -> Result<usize, Error> {
     let probe = create_context(BUDGET)?;
     let mut count = 1;
-    while count < MOST && context_set(probe, WORKER_PRIORITY, count as u64) != Err(Error::Invalid)
-    {
+    let on = |core| {
+        context_set_budget(probe, 0, core, abi::sched::BUDGET_MIN_NS, WORKER_PERIOD_NS)
+    };
+    while count < MOST && on(count as u64) != Err(Error::Invalid) {
         count += 1;
     }
     delete(probe)?;
     Ok(count)
 }
 
-/// A new thread of this program's, on `core` at `priority`, running `entry`
-/// with the stack that ends at `stack`.
+/// A new thread of this program's, on a context set to `time`, running
+/// `entry` with the stack that ends at `stack`.
 fn start_thread(
     stack: usize,
-    core: usize,
-    priority: u64,
+    time: Time,
     entry: extern "C" fn(usize) -> !,
     argument: usize,
 ) -> Result<(), Error> {
     let thread = thread_create(BUDGET)?;
-    context_bind(context(priority, core)?, thread)?;
+    context_bind(context(BUDGET, time)?, thread)?;
     thread_start(thread, entry, stack, argument)?;
     delete(thread)
 }
@@ -231,8 +281,7 @@ impl Task {
                 let answer = create_reply(BUDGET)?;
                 start_thread(
                     server_stack,
-                    core,
-                    WORKER_PRIORITY,
+                    worker_time(case, core),
                     server,
                     (endpoint | answer << 16 | u64::from(case == SESSIONS) << 32) as usize,
                 )?;
@@ -361,7 +410,7 @@ fn worker(case: usize, threads: usize, core: usize, length: usize) -> Result<(),
     let task = Task::new(case, 0, core, image, mapped, stack(0))?;
     for n in 1..threads {
         let what = argument(0, case, 0, core + n, mapped as usize) | n << 8;
-        start_thread(stack(n), core + n, WORKER_PRIORITY, other, what)?;
+        start_thread(stack(n), worker_time(case, core + n), other, what)?;
     }
     if let Err(error) = task.run() {
         failed(case, 0, error);
@@ -377,8 +426,7 @@ fn observer() -> Result<(), Error> {
     let never = create_notification(BUDGET)?;
     start_thread(
         stacks(1)?(0),
-        0,
-        OBSERVER_PRIORITY + 1,
+        observer_time(OBSERVER_LEVEL + 1),
         server,
         (endpoint | answer << 16) as usize,
     )?;
@@ -416,23 +464,22 @@ struct Parent {
     control: u64,
     image: &'static [u8],
     answers: [u64; MOST + 1],
-    /// Contexts for the workers, one a core, and one for the observer, which
-    /// each run's threads are bound to in turn.
-    workers: [u64; MOST],
-    observer: u64,
 }
 
 impl Parent {
-    /// Starts a part of this program with `pages` of `run`'s budget, on the
-    /// context `context`, calling this one with `badge`.
+    /// Starts a part of this program with `pages` of `run`'s budget, on a
+    /// context set to `time` that the run pays for, with `share` of CPU,
+    /// calling this one with `badge`. The context's slot, to delete once the
+    /// run is destroyed.
     fn start(
         &self,
         run: u64,
         pages: usize,
         what: usize,
-        context: u64,
+        time: Time,
+        share: u64,
         badge: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let budget = split(run, pages)?;
         let capabilities = [
             Give {
@@ -464,14 +511,16 @@ impl Parent {
         };
         let mut ceiling = Ok(());
         let started = spawn_then(&program, budget, &mut |child| {
-            ceiling = domain_ceiling(child, CEILING);
+            ceiling = domain_share(child, CEILING, share);
         })
         .map_err(|_| Error::Refused)?;
         ceiling?;
+        let context = context(run, time)?;
         context_bind(context, started.thread)?;
         delete(started.thread)?;
         delete(started.child)?;
-        delete(budget)
+        delete(budget)?;
+        Ok(context)
     }
 
     /// Runs `case` on `cores` cores, with a domain and budget a core, or, if
@@ -480,14 +529,18 @@ impl Parent {
         let run = split(BUDGET, RUN_PAGES)?;
         let length = self.image.len();
         let observer = argument(OBSERVER, 0, 0, 0, length);
-        self.start(run, OBSERVER_PAGES, observer, self.observer, OBSERVER_BADGE)?;
+        let mut contexts = [NEVER; MOST + 1];
+        let time = observer_time(OBSERVER_LEVEL);
+        contexts[MOST] = self.start(run, OBSERVER_PAGES, observer, time, OBSERVER_SHARE, OBSERVER_BADGE)?;
         if shared {
             let what = argument(WORKER, case, cores, 0, length);
-            self.start(run, SHARED_PAGES, what, self.workers[0], WORKER_BADGE)?;
+            let share = cores as u64 * SHARE_A_CORE;
+            contexts[0] = self.start(run, SHARED_PAGES, what, worker_time(case, 0), share, WORKER_BADGE)?;
         } else {
             for core in 0..cores {
                 let what = argument(WORKER, case, 1, core, length);
-                self.start(run, WORKER_PAGES, what, self.workers[core], WORKER_BADGE)?;
+                let time = worker_time(case, core);
+                contexts[core] = self.start(run, WORKER_PAGES, what, time, SHARE_A_CORE, WORKER_BADGE)?;
             }
         }
         let threads = cores + 1;
@@ -525,6 +578,10 @@ impl Parent {
         }
         destroy(run)?;
         delete(run)?;
+        // Gone with the run's budget; their slots are given back.
+        for context in contexts.into_iter().filter(|&context| context != NEVER) {
+            let _ = delete(context);
+        }
         if workers != cores {
             return Err(Error::Invalid);
         }
@@ -536,10 +593,6 @@ impl Parent {
 fn prepare(length: usize) -> Result<(Parent, usize), Error> {
     let image = image(length)?;
     let cores = cores()?;
-    let mut workers = [0; MOST];
-    for (core, slot) in workers.iter_mut().enumerate().take(cores) {
-        *slot = context(WORKER_PRIORITY, core)?;
-    }
     let mut answers = [0; MOST + 1];
     for answer in answers.iter_mut().take(cores + 1) {
         *answer = create_reply(BUDGET)?;
@@ -548,8 +601,6 @@ fn prepare(length: usize) -> Result<(Parent, usize), Error> {
         control: create_endpoint(BUDGET)?,
         image,
         answers,
-        workers,
-        observer: context(OBSERVER_PRIORITY, 0)?,
     };
     Ok((parent, cores))
 }

@@ -12944,6 +12944,9 @@ def check(text, cores, arm=False, machine=None, window=None):
         "reserve: a lower thread ran beside a higher one that never waits",
         "reserve: unbound, its thread ran on and ended",
         "reserve: a budget of 2 ms in 20 ms ran out 3 times and came back",
+        # The deadline class (7c): two reservations and a band thread that
+        # spins, on one core, miss no period.
+        "deadline: two reservations and a band thread that spins ran, none missing a period",
         # Unmap notices and recoverable faults (docs/ipc.md 4.15): a service
         # reads memory a client paid for while the client's budget is
         # destroyed, and lives: its copy fails and the notice says why.
@@ -13037,6 +13040,8 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems.append("the priority program saw something wrong")
     if "reserve: WRONG" in text:
         problems.append("the test of CPU budgets saw something wrong")
+    if "deadline: WRONG" in text:
+        problems.append("the test of the deadline class saw something wrong")
     if "recover: WRONG" in text or "consumer: WRONG" in text:
         problems.append("the test of unmap notices and recoverable faults saw something wrong")
     # The kernel counts the faults a recovery range took, in the exit line:

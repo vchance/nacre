@@ -1,8 +1,9 @@
 # Real-time scheduling
 
-Status: stages 1 to 4 (section 5) are built: fixed priorities, bounded
-paths, budgets and periods on scheduling contexts (7a, ABI 3.4), and
-admission with a split share (7b, ABI 3.5). Stages 5 and 6 follow the
+Status: stages 1 to 5 (section 5) are built: fixed priorities, bounded
+paths, budgets and periods on scheduling contexts (7a, ABI 3.4), admission
+with a split share (7b, ABI 3.5), and the deadline class with the driver band
+(7c, ABI 5.0, which the owner has not yet approved). Stages 5 and 6 follow the
 owner's decision of 2026-12-15 (docs/review-2026-12-15.md 12a, decision 6;
 12b, decisions 4 and 5; 12h): **deadline-scheduled reservations with a
 utilisation test, plus a band of 16 fixed priorities for drivers**, in place
@@ -132,7 +133,7 @@ behaving as before.
    at `CONTEXT_SET`, refused with `NOT_ADMITTED`; a domain's share of CPU,
    split among its children by `DOMAIN_CEILING` and charged at
    `CONTEXT_BIND`.
-5. **The deadline class and the driver band (not built).** Reservations
+5. **The deadline class and the driver band (section 7c).** Reservations
    queued by deadline; the band cut to 16 levels, every band context with a
    budget.
 6. **Donation** (IPC step 10, not built): a passive server runs on its
@@ -308,7 +309,7 @@ ABI 3.4, `feature::BUDGETS` (3.3 is the DMA calls, added at the same time). Noth
 
 - `CONTEXT_SET (context, priority, core, budget, period)`: the two new words
   are nanoseconds. Both 0 is "no budget", stage 1's context, which stays
-  until stage 5 requires one. Otherwise the period is 1 ms to 1 s and the
+  until stage 5 requires one (7c does). Otherwise the period is 1 ms to 1 s and the
   budget 10 us to the period (`sched::PERIOD_MIN_NS`, `PERIOD_MAX_NS`,
   `BUDGET_MIN_NS`), else `INVALID`.
 - `CONTEXT_NOTIFY (context, notification, bits)` (43): each overrun of the
@@ -538,7 +539,7 @@ of section 8, and the kernel still runs stage 1's priorities: a context
 with a budget is throttled and counted, but which of two ready contexts
 runs is by priority, not by deadline, and a context with a priority and no
 budget is still admitted to anything, counted nowhere, and can keep its
-core. Stage 5 closes both.
+core. Stage 5 (7c) closes both.
 
 **Tests.** `tests/admit.rs`: the arithmetic against the one-core simulator
 (section 8). `tests/admission.rs`: what `CONTEXT_SET` admits and refuses on
@@ -847,7 +848,8 @@ reservation, which stage 1 has no word for. The programs in the repository
 use levels 1 and 5, which stay valid for any N of 8 or more. Until stage 3
 is built nothing changes.
 
-**The list** (not done; file names as they are today):
+**The list** (as planned; stage 5's part is done, section 7c says where it
+differs; donation is not done):
 
 | Where | Change |
 |---|---|

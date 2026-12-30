@@ -1,7 +1,7 @@
 //! The latency measurement (`docs/realtime.md`, section 7), which the
-//! `threads` program runs after its test of priorities. A higher thread on
+//! `threads` program runs after its test of priorities. A band thread on
 //! the first core sleeps until a time and measures how late it ran, while a
-//! lower one there does the operations that hold the kernel longest: a
+//! reservation there does the operations that hold the kernel longest: a
 //! memory object of the largest size allocated, mapped and unmapped, copies
 //! of a capability revoked, and now and then a budget with a domain in it
 //! destroyed.
@@ -12,12 +12,17 @@ use core::sync::atomic::Ordering::SeqCst;
 
 use crate::rights::{ALL, SIGNAL};
 use crate::{
-    BUDGET, Error, allocate, allocate_from, clock, context_bind, context_set, create_context,
+    BUDGET, Error, allocate, allocate_from, clock, context_bind, context_set_budget, create_context,
     create_notification, delete, derive, destroy, domain_create, domain_give, map, map_into,
     println, revoke, split, thread_create, thread_exit, thread_start, wait, wait_until,
 };
 
 const SAMPLES: usize = 50;
+/// The budgets, in every `CONTEXT_NS`: the higher thread's, of band level 5,
+/// and the lower one's, a reservation.
+const CONTEXT_NS: u64 = 100_000_000;
+const HIGH_NS: u64 = 10_000_000;
+const LOW_NS: u64 = 40_000_000;
 /// How long the higher thread sleeps, and how much longer each time, so that
 /// it wakes at different points of the lower one's work.
 const PERIOD_NS: u64 = 2_000_000;
@@ -133,10 +138,10 @@ extern "C" fn worker(_: usize) -> ! {
     thread_exit()
 }
 
-fn start(n: usize, priority: u64, entry: extern "C" fn(usize) -> !) -> Result<u64, Error> {
+fn start(n: usize, level: u64, budget: u64, entry: extern "C" fn(usize) -> !) -> Result<u64, Error> {
     let thread = thread_create(BUDGET)?;
     let context = create_context(BUDGET)?;
-    context_set(context, priority, 0)?;
+    context_set_budget(context, level, 0, budget, CONTEXT_NS)?;
     context_bind(context, thread)?;
     thread_start(thread, entry, STACKS.here() + (n + 1) * STACK_PAGES * PAGE, 0)?;
     delete(thread)?;
@@ -160,8 +165,8 @@ fn test() -> Result<(), Error> {
     IN_WORK.store(in_work, SeqCst);
     // The higher thread blocks until the first round has happened. Releasing
     // the lower one runs that round, which wakes the higher one.
-    let high = start(0, 5, sleeper)?;
-    let low = start(1, 1, worker)?;
+    let high = start(0, 5, HIGH_NS, sleeper)?;
+    let low = start(1, abi::sched::RESERVATION, LOW_NS, worker)?;
     crate::signal(go)?;
     for done in done {
         // Signalled through the capability that has every right.

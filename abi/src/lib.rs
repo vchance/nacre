@@ -349,13 +349,15 @@ pub mod call {
     /// the context has another thread or the thread another context;
     /// `NOT_PERMITTED` above the ceiling of the thread's domain; `GONE` if the
     /// thread has ended. A context whose last capability goes, or whose budget
-    /// is destroyed, is unbound. Version 3.5: binding a context with a budget
+    /// is destroyed, is unbound. A reservation (version 5.0) is above no
+    /// ceiling. Version 3.5: binding a context with a budget
     /// takes its rate (budget over period) from the CPU share of the
     /// thread's domain while it is bound; `NOT_ADMITTED` if the share does
     /// not cover it.
     pub const CONTEXT_BIND: u64 = 37;
-    /// (domain, priority): the highest priority the domain's threads may have,
-    /// `super::sched::BEST_EFFORT` to `super::sched::LEVELS`. A new domain's is
+    /// (domain, priority): the highest level of the driver band the domain's
+    /// threads may have, `super::sched::BEST_EFFORT` to `super::sched::LEVELS`
+    /// (16 since version 5.0). A new domain's is
     /// `BEST_EFFORT`. Needs `rights::CONTROL` on the domain capability.
     /// `NOT_PERMITTED` above the caller's own domain's; `INVALID` above
     /// `LEVELS`; `GONE` if the domain is ending or has ended. Threads above a

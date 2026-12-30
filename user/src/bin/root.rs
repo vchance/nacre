@@ -22,7 +22,7 @@ use user::ports_create;
 use user::rights::{ALL, CONTROL, EXECUTE, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT, WRITE};
 use user::spawn::{DEEP_STACK_PAGES, Give, Program, STACK_PAGES, spawn_then, spawn_with};
 use user::{
-    context_bind, context_set, create_context, wait_until,
+    context_bind, context_set_reservation, create_context, wait_until,
     BUDGET, Error, Fault, Message, allocate, call, clock, create_endpoint, create_notification,
     create_reply, delete, derive, destroy, domain_ceiling, domain_create, domain_end, domain_give, domain_info, end_faulted_program,
     fault_handler,
@@ -45,7 +45,7 @@ const CLIENT_BADGE: u64 = 0xc11e_0000;
 const PRIORITY_CEILING: u64 = 10;
 /// The CPU share `threads` is given for its test of budgets
 /// (`user::reserve`): a fifth of a core.
-const THREADS_SHARE: u64 = 200_000;
+const THREADS_SHARE: u64 = 500_000;
 
 user::program!(main);
 
@@ -617,8 +617,10 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The priority `lazy` runs code at, which keeps `root` off its core.
-const CODE_PRIORITY: u64 = 4;
+/// The reservation `lazy` runs code on, small enough that its core admits
+/// what else is put there.
+const CODE_BUDGET_NS: u64 = 40_000_000;
+const CODE_PERIOD_NS: u64 = 100_000_000;
 
 /// Writes at `at` a function that returns `value`.
 fn write_code(at: usize, value: u16) {
@@ -665,16 +667,17 @@ fn code(boot: &Boot) -> Result<(), &'static str> {
     };
     let mut ready = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
-        ready = domain_ceiling(child, CODE_PRIORITY)
+        ready = user::domain_share(child, abi::sched::BEST_EFFORT, abi::sched::SHARE_WHOLE / 2)
             .and_then(|()| map_into(child, mail_memory, MAILBOX.in_child(user::spawn::child_base(), 4096), abi::access::READ_WRITE));
     })
     .map_err(|_| "code: could not start lazy")?;
     ready.map_err(|_| "code: could not set lazy up")?;
     let child = started.child;
     let windows = user::spawn::child_base();
-    // Pinned to core 1 above everything, where there is a core 1.
+    // Pinned to core 1, above what is best-effort there, where there is a
+    // core 1.
     let context = create_context(BUDGET).map_err(|_| "code: no context")?;
-    let pinned = context_set(context, CODE_PRIORITY, 1).is_ok();
+    let pinned = context_set_reservation(context, 1, CODE_BUDGET_NS, CODE_PERIOD_NS).is_ok();
     if pinned {
         context_bind(context, started.thread).map_err(|_| "code: not bound")?;
     }
@@ -768,16 +771,18 @@ fn scale(boot: &Boot) -> Result<(), &'static str> {
         capabilities: &capabilities,
         starts_programs: true,
     };
+    // Its ceiling, and as much CPU as this machine has for it to hand out:
+    // what the root task holds says how many cores there are.
     let mut ceiling = Ok(());
     let started = spawn_then(&program, budget, &mut |child| {
-        ceiling = domain_ceiling(child, PRIORITY_CEILING);
+        ceiling = (1..=8)
+            .rev()
+            .map(|cores| user::domain_share(child, PRIORITY_CEILING, cores * SCALE_SHARE_A_CORE))
+            .find(Result::is_ok)
+            .unwrap_or(Err(Error::NotAdmitted));
     })
     .map_err(|_| "could not start it")?;
     ceiling.map_err(|_| "no ceiling")?;
-    let context = create_context(BUDGET).map_err(|_| "no context")?;
-    context_set(context, SCALE_PRIORITY, 0).map_err(|_| "no priority")?;
-    // The context stays bound while this capability does, so it is kept.
-    context_bind(context, started.thread).map_err(|_| "not bound")?;
     let never = create_notification(BUDGET).map_err(|_| "no notification")?;
     loop {
         let info = domain_info(started.child).map_err(|_| "no information")?;
@@ -788,8 +793,8 @@ fn scale(boot: &Boot) -> Result<(), &'static str> {
     }
 }
 
-/// Over everything `scale` starts.
-const SCALE_PRIORITY: u64 = 6;
+/// What `scale` is given of each core.
+const SCALE_SHARE_A_CORE: u64 = abi::sched::SHARE_WHOLE * 95 / 100;
 
 /// Pages of the console and of the shell, which pays for what it runs.
 const CONSOLE_PAGES: usize = 256;
