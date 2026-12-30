@@ -1,6 +1,7 @@
 # Telling volumes apart
 
-Status: **proposal**, 2026-12-29, second version. Nothing here is built. Written
+Status: **accepted** by the owner, 2026-12-29, second version, with the recommended
+answers of section 13. The stages of section 12 are being built; none is yet. Written
 against `18444c96` (`master`) and `8f5fb65d` (`posix-1a`).
 
 **The owner's direction (2026-12-29):** a stick is not treated differently, it is
@@ -401,7 +402,9 @@ VOLUME-7C1E         Nacre pool, NVMe drive   read and write   default
 NACRE-91B0          FAT32, USB port 3        read-only: Nacre does not write FAT
 ```
 
-## 13. Decisions still open for the owner
+## 13. Decisions of the owner
+
+All three answered **yes**, as recommended (2026-12-29).
 
 | # | Question | Recommended | What follows |
 |---|---|---|---|
