@@ -8,6 +8,21 @@ use crate::{HEIGHT, WIDTH, row};
 /// Pixels gathered before they are written.
 const GATHERED: usize = 128;
 
+/// The bytes of a framebuffer the firmware describes: 4 a pixel, `stride`
+/// pixels a line, from `base`. `None` if it is none that can be drawn in: a
+/// line shorter than the picture is wide, or an end, rounded up to a page,
+/// past what an address holds. The size the firmware gives is not asked for.
+pub fn framebuffer_bytes(base: usize, width: usize, height: usize, stride: usize) -> Option<usize> {
+    let bytes = stride.checked_mul(height)?.checked_mul(4)?;
+    base.checked_add(bytes)?.checked_next_multiple_of(4096)?;
+    (base != 0 && bytes != 0 && width != 0 && width <= stride).then_some(bytes)
+}
+
+/// Whether `bytes` from `base` share any with `start..end`.
+pub fn overlaps((base, bytes): (usize, usize), (start, end): (usize, usize)) -> bool {
+    start < base.saturating_add(bytes) && base < end && start < end
+}
+
 /// Draws `text`'s cells side by side with the first's top left corner at
 /// `x`, `y`, each dot `scale` pixels square, in `front` on `back`. `put` is
 /// given each scan line from the top, left to right, in pieces: where a piece

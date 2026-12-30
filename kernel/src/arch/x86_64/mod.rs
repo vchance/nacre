@@ -146,6 +146,22 @@ fn put_out(s: &str) {
     }
 }
 
+/// One line of the kernel's log: its pieces go out as they come and the strip
+/// is drawn once, at the end. The caller holds the console lock.
+pub fn log(message: fmt::Arguments) {
+    struct Pieces;
+    impl fmt::Write for Pieces {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            crate::klog::keep(s);
+            put_out(s);
+            Ok(())
+        }
+    }
+    // A failed console write has nowhere to be reported.
+    let _ = fmt::Write::write_fmt(&mut Pieces, format_args!("[kernel] {message}\n"));
+    screen::flush();
+}
+
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         crate::klog::keep(s);

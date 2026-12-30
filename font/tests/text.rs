@@ -1,7 +1,7 @@
 //! The drawing by scan lines against the drawing it replaced, which wrote each
 //! dot as a square of its own, cell by cell: pixel for pixel.
 
-use font::text::{Strip, cells};
+use font::text::{Strip, cells, framebuffer_bytes, overlaps};
 use font::{HEIGHT, Layout, WIDTH, row};
 
 const ROWS: usize = 5;
@@ -161,5 +161,31 @@ fn the_strip_shows_what_the_old_one_showed_however_often_it_is_drawn() {
             assert!(again.pixels == new.pixels, "scale {scale}, drawn whole");
             assert!(new.writes <= old.writes, "{} then, {} now", old.writes, new.writes);
         }
+    }
+}
+
+#[test]
+fn only_a_framebuffer_that_can_be_drawn_in_is_one() {
+    let at = 0x8000_0000;
+    assert_eq!(framebuffer_bytes(at, 1280, 800, 1280), Some(1280 * 800 * 4));
+    assert_eq!(framebuffer_bytes(at, 1366, 768, 1376), Some(1376 * 768 * 4));
+    assert_eq!(framebuffer_bytes(at, 1281, 800, 1280), None, "wider than a line");
+    assert_eq!(framebuffer_bytes(0, 1280, 800, 1280), None);
+    assert_eq!(framebuffer_bytes(at, 0, 800, 1280), None);
+    assert_eq!(framebuffer_bytes(at, 1280, 0, 1280), None);
+    assert_eq!(framebuffer_bytes(at, 1, usize::MAX / 2, 3), None, "the size overflows");
+    assert_eq!(framebuffer_bytes(at, 1, usize::MAX / 4, 1), None, "the end overflows");
+    assert_eq!(framebuffer_bytes(usize::MAX - 8191, 1, 1024, 1), Some(4096), "the last page but one");
+    assert_eq!(framebuffer_bytes(usize::MAX - 4095, 1, 1023, 1), None, "no end of a page");
+}
+
+#[test]
+fn a_framebuffer_in_ram_is_seen() {
+    let screen = (0x10_0000, 0x2000);
+    for ram in [(0x10_1000, 0x10_2000), (0xf_f000, 0x10_1000), (0x10_1000, 0x20_0000), (0, usize::MAX)] {
+        assert!(overlaps(screen, ram), "{ram:x?}");
+    }
+    for ram in [(0xf_f000, 0x10_0000), (0x10_2000, 0x10_3000), (0x10_1000, 0x10_1000)] {
+        assert!(!overlaps(screen, ram), "{ram:x?}");
     }
 }

@@ -18,7 +18,7 @@
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use font::text::{Strip, cells as draw_cells};
+use font::text::{Strip, cells as draw_cells, framebuffer_bytes, overlaps};
 
 use super::efi;
 
@@ -60,6 +60,9 @@ pub unsafe fn init(
     stride: usize,
     layout: font::Layout,
 ) {
+    if framebuffer_bytes(base as usize, width, height, stride).is_none() {
+        return;
+    }
     LAYOUT.store(layout.code() as u8, Relaxed);
     WIDTH.store(width, Relaxed);
     HEIGHT.store(height, Relaxed);
@@ -73,6 +76,19 @@ pub fn move_up(offset: usize) {
     let base = BASE.load(Relaxed);
     if !base.is_null() {
         BASE.store(base.wrapping_byte_add(offset), Relaxed);
+    }
+}
+
+/// Drops a screen that lies in RAM the kernel or programs will be given,
+/// whatever the firmware says: called once the memory map is known, before
+/// anything more is drawn or mapped.
+pub fn keep_off_ram() {
+    let Some(screen) = extent() else { return };
+    let mut in_ram = false;
+    efi::free_ram(|start, end| in_ram |= overlaps(screen, (start, end)));
+    if in_ram {
+        BASE.store(core::ptr::null_mut(), Relaxed);
+        PHYSICAL.store(0, Relaxed);
     }
 }
 
@@ -96,12 +112,6 @@ pub fn console_region() -> Option<([u64; 4], usize)> {
     );
     let line = stride * 4;
     if base % PAGE != 0 || line == 0 || width > 0xffff || stride > 0x3fff {
-        return None;
-    }
-    // Never RAM the kernel hands to programs, whatever the firmware says.
-    let mut overlaps = false;
-    efi::free_ram(|start, end| overlaps |= start < base + line * height && base < end);
-    if overlaps {
         return None;
     }
     let strip = strip_height();

@@ -366,6 +366,7 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
 
 extern "sysv64" fn start() -> ! {
     exception::init(0);
+    screen::keep_off_ram();
     screen::clear();
     paging::init(moved)
 }

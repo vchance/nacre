@@ -431,10 +431,13 @@ is write-combining, as the program's is, for the screen's whole pages and
 nothing else; each core sets its page attribute table before it can draw
 through such a mapping, and every message ends with a fence, so that nothing
 of it waits in the processor. It writes a scan line of a run of cells at a
-time and never reads. The strip is drawn once at the end of a message, only
-the cells that differ from what is on it, whatever number of lines the message
-had; a crash draws every kept line again, so none is lost. All of it is done
-under the kernel's console lock with interrupts off. How long a picture of the
+time and never reads. The strip is drawn once for each program's `WRITE` and
+each line of the kernel's log, whatever number of lines that had (the kernel's
+few other lines piece by piece), only the cells that differ from what is on it;
+a crash draws every kept line again, so none is lost. All of it is done
+under the kernel's console lock with interrupts off. A screen the firmware
+describes with lines shorter than its width, with an end past the last
+address, or in free RAM is not used at all. How long a picture of the
 strip took is in the kernel's log: each new longest, and the last one now and
 then.
 
