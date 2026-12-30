@@ -1830,7 +1830,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
     // The `storage-bench` kernel's marker: the client on the data partition
     // is the bench, not the boot counter (`docs/storage-bench.md`).
     let bench = !boot.image("sbench").is_empty();
-    let note = start(
+    let note = start_on(
         boot,
         "files",
         if bench {
@@ -1843,6 +1843,9 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<Ter
         },
         &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
         PAGES,
+        // The bench calls deeper than a first stack of 16 KiB.
+        DEEP_STACK_PAGES,
+        &mut |_| {},
     )
     .ok_or("the data partition client did not start")?;
     // This program has few slots, and a supervised driver and service keep
