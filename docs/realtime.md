@@ -1027,6 +1027,10 @@ And for a server thread that lends nothing yet:
   later period by the time the charge comes (an answer also wakes the caller,
   which can begin one), what ran before that period is counted as used and is
   taken from no budget: the one it ran in is gone.
+- **What a late charge relies on.** It does not change whether the account is
+  blocked, so an account must not stay blocked while a core still owes it more
+  than a moment (the end of a `CALL`, or what ran until the interrupt a loan
+  taken back sends): the wake rule would give that time out again.
 - **What this can lose.** Between the kernel noting that the time so far is the
   lender's and the server having its home budget again, a charge finds the
   server with none: at most that stretch, once for each time a loan is taken
@@ -1047,6 +1051,12 @@ And for a server thread that lends nothing yet:
 - A server that ends answers `GONE` to every call it took through a donating
   endpoint and had not answered when it last received: on a loan, on a loan
   taken back, or as best effort.
+
+**What a program can rely on.** A caller cannot tell a donating endpoint from
+another, and one that does not trust the server sets a deadline on its call. A
+call received without `info::LENT` may leave the server at best effort.
+`REPLY_INFO` is a snapshot: another core may have changed what it says by the
+time it is read.
 
 ### 9.4 A server with several callers waiting
 

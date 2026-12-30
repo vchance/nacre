@@ -238,6 +238,13 @@ impl Account {
 
     /// `ns` run on it up to `at`, charged only now: its thread has left it,
     /// and may be waiting, which this does not change.
+    ///
+    /// That is safe because an account is not left blocked while a core still
+    /// owes it more than a moment: what is owed is the end of a `CALL`, or
+    /// what ran until the interrupt that a loan taken back sends. A wake that
+    /// comes first judges without that much, and is off by no more. An
+    /// account left blocked while its time was being run would have the wake
+    /// rule give that time out again.
     pub fn late(&mut self, at: u64, ns: u64) {
         if self.budget == 0 {
             return;

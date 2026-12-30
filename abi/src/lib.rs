@@ -107,7 +107,8 @@ pub mod call {
     pub const SPLIT: u64 = 9;
     /// (budget, kind: one of `super::kind`, destination): a new object of that
     /// kind, in slot `destination`.
-    /// The fourth word is 0 (since 5.0), else `INVALID`.
+    /// The fourth word is 0 (since 5.0), else `INVALID`; for
+    /// `kind::ENDPOINT` it holds the flags of `super::endpoint` (since 5.1).
     pub const CREATE: u64 = 10;
     /// (slot): drops that capability, and what its holder mapped through it.
     /// From version 3.0 the mappings are removed a bounded number at a time:
@@ -699,10 +700,17 @@ pub mod endpoint {
     /// on it by a thread with no context of its own are `INVALID`, before
     /// anything is done. A server that ends answers `GONE` to every call it
     /// took through one and had not answered when it last received.
+    ///
+    /// A caller cannot tell a donating endpoint from another: one that does
+    /// not trust the server sets a deadline on its call. A message received
+    /// through one without `super::info::LENT` came with no context (its
+    /// caller had none to lend), and may leave the server running as best
+    /// effort.
     pub const DONATING: u64 = 1;
 }
 
-/// What `call::REPLY_INFO` says (version 5.1).
+/// What `call::REPLY_INFO` says (version 5.1): how things stood as it was
+/// asked. Another core may have changed them by the time the answer is read.
 pub mod reply {
     /// A caller waits for the answer.
     pub const BOUND: u64 = 1;
