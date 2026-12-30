@@ -155,3 +155,14 @@ int raise(int number)
     handler(number);
     return 0;
 }
+
+/* `strerror` asks for a program's own words, by a weak name that nothing
+   else defines; an undefined one is out of reach at the address a program is
+   linked at. */
+char *_user_strerror(int number, int internal, int *error)
+{
+    (void)number;
+    (void)internal;
+    (void)error;
+    return NULL;
+}

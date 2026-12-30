@@ -7,3 +7,6 @@ members = ["libc", "lua"]
 [profile.release]
 panic = "abort"
 overflow-checks = true
+# As the kernel's programs are: on AArch64 the standard library's own constants are
+# position independent only when it is compiled with the program.
+lto = true
