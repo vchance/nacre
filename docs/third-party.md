@@ -205,7 +205,8 @@ none), reads which anchors changed, and commits.
 
 ## What CI does with it
 
-- Every change (`ci.yml`, job `third-party`): the self-test and `verify`;
+- Every change to outside code, `tls/` or their scripts, and once a day on master
+  (`ci.yml`, job `third-party`; the files are in `scripts/ci-changed.py`): the self-test and `verify`;
   `THIRD-PARTY-NOTICES` current; `cargo deny check bans licenses sources`; **the
   advisories too when the change touches `third_party/`, `deny.toml` or the script**;
   `build-check` (the program links for the three bare targets, three ways each,
