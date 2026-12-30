@@ -106,3 +106,21 @@ fn what_the_shell_would_not_write_is_not_taken() {
         assert_eq!(all(&bad), Err(Damaged), "{to}");
     }
 }
+
+#[test]
+fn a_file_that_was_not_read_or_is_damaged_is_never_replaced() {
+    use console::alias::{State, state, unchangeable};
+    let none = |_| panic!("an alias of no file");
+    assert_eq!(state(None, none), State::Read);
+    // What a file that does not read is given as, and one that is nonsense.
+    assert_eq!(state(Some(b""), none), State::Damaged);
+    assert_eq!(state(Some(b"nacre aliases 1\n"), none), State::Damaged);
+    for off in [false, true] {
+        for drop_all in [false, true] {
+            assert_eq!(unchangeable(State::Read, drop_all, off), None);
+            assert!(unchangeable(State::Unread, drop_all, off).is_some());
+            // Only `unalias all`, with files on, gets past a damaged one.
+            assert_eq!(unchangeable(State::Damaged, drop_all, off).is_none(), drop_all && !off);
+        }
+    }
+}

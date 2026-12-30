@@ -290,7 +290,8 @@ fn a_name_with_blanks_goes_in_quotes() {
     // No blank between the quotes, or no quote at a word's end: as typed.
     assert_eq!(parse(b"show \"a\""), Ok(Command::File(FileCommand::Show(at("\"a\"")))));
     assert_eq!(parse(b"show \""), Err(ParseError::Quote));
-    assert_eq!(parse(b"copy \"a\" b\""), copy("\"a\"", "b\""));
+    assert_eq!(parse(b"copy \"a\" c"), copy("\"a\"", "c"));
+    assert_eq!(parse(b"copy \"a\" b\""), Err(ParseError::Inside));
     // A quote that is not closed, and one with more of a word after it, in
     // every command that takes a name.
     for line in [
@@ -307,7 +308,8 @@ fn a_name_with_blanks_goes_in_quotes() {
     assert_eq!(parse(b"write \"a b\""), Err(ParseError::Missing));
     assert_eq!(parse(b"write \"a b\" "), Err(ParseError::Missing));
     // The URL of `fetch` ends at its first blank.
-    assert_eq!(parse(b"fetch \"a b\""), Ok(Command::Net(NetCommand::Fetch("\"a", at("b\"")))));
+    assert_eq!(parse(b"fetch \"a c"), Ok(Command::Net(NetCommand::Fetch("\"a", at("c")))));
+    assert_eq!(parse(b"fetch \"a b\""), Err(ParseError::Inside));
 }
 
 /// Every line of a few characters that named files before quotes did means
@@ -333,6 +335,11 @@ fn quotes_change_no_line_that_meant_something() {
             // refused now.
             let path = words.get(if command == "fetch u" { 2 } else { 1 });
             if path.is_some_and(|w| w.strip_prefix('"').is_some_and(|rest| rest.find('"') != Some(rest.len().wrapping_sub(1)))) {
+                continue;
+            }
+            // So is a `"` inside a path, except of what is taken away.
+            if command != "remove" && path.is_some_and(|w| !w.starts_with('"') && w.contains('"')) {
+                assert_eq!(parse(line.as_bytes()), Err(ParseError::Inside), "{line:?}");
                 continue;
             }
             let before = match words.as_slice() {
@@ -685,12 +692,14 @@ fn the_alias_commands_and_the_shells_own_folder() {
     }
     for line in [
         "write .nacre/aliases x", "write .nacre x", "write /.nacre//aliases x", "write v:.nacre/aliases x", "remove .nacre/aliases",
-        "remove .nacre/", "folder .nacre", "folder .nacre/d", "rename .nacre old", "rename .nacre/aliases a", "rename a .nacre",
+        "remove .nacre/", "folder .nacre", "folder .nacre/d", "rename .nacre/aliases a", "rename a .nacre",
         "rename a .nacre/", "rename a .nacre/aliases", "copy v:a .nacre/aliases", "copy v:a .nacre/", "copy v:a .nacre",
         "fetch http://a/b .nacre/aliases",
     ] {
         assert_eq!(parse(line.as_bytes()), Err(ParseError::Shells), "{line}");
     }
+    // A file of the folder's name can be renamed out of its way.
+    assert!(parse(b"rename .nacre old").is_ok());
     // Read, and elsewhere than the top folder, it is like any other.
     for line in ["show .nacre/aliases", "files .nacre", "write d/.nacre x", "write .nacrex y", "copy v:.nacre/a b", "rename a d/"] {
         assert!(parse(line.as_bytes()).is_ok(), "{line}");
@@ -708,5 +717,33 @@ fn what_read_hands_over_may_name_a_volume() {
     assert_eq!(read("run --read v:a /p"), Ok(Some("v:a")));
     for line in ["run --read v: /p", "run --read v:a/ /p", "run --read v:.. /p"] {
         assert_eq!(read(line), Err(ParseError::Read), "{line}");
+    }
+}
+
+#[test]
+fn only_a_volumes_file_is_handed_over_under_vol() {
+    let line = |line: &'static str| parse(line.as_bytes()).err();
+    for refused in ["run --read /vol/photos/x /p", "run --read vol/x /p", "run --read a/../vol/x /p", "run --read ./vol//x /p"] {
+        assert_eq!(line(refused), Some(ParseError::Vol), "{refused}");
+    }
+    for taken in ["run --read /vol /p", "run --read /a/vol/x /p", "run --read VOL/x /p", "run --read v:vol/x /p"] {
+        assert_eq!(line(taken), None, "{taken}");
+    }
+}
+
+#[test]
+fn a_quote_inside_a_path_is_refused() {
+    for refused in [
+        "write VOLUME-7C1E:\"my notes\" hello", "show a\"b", "files v:\"a b\"", "copy a v:\"b c\"",
+        "run --read v:\"a b\" /p",
+    ] {
+        assert_eq!(parse(refused.as_bytes()).err(), Some(ParseError::Inside), "{refused}");
+    }
+    // What is taken away may have one; a second word then ends the line.
+    assert!(parse(b"remove a\"b").is_ok() && parse(b"rename a\"b c").is_ok());
+    assert_eq!(parse(b"remove v:\"a b\"").err(), Some(ParseError::Extra));
+    // Before the whole path, and in what is written.
+    for taken in ["write \"v:my notes\" hello", "write a say \"this\"", "run /p --say=\"a b\""] {
+        assert!(parse(taken.as_bytes()).is_ok(), "{taken}");
     }
 }
