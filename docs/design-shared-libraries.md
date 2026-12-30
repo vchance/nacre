@@ -1,6 +1,7 @@
 # Shared libraries
 
-Status: **proposal**, 2026-12-30. Nothing here is built. Written against `72fc3d74`
+Status: **accepted** by the owner, 2026-12-30, with the recommended answers of
+section 14. Stage 1 is being built; nothing is yet. Written against `72fc3d74`
 (`posix-1`). It takes the place of section 12.1 of `docs/design-posix.md`; section 13
 says what it changes there.
 
@@ -356,7 +357,9 @@ png will not start without it; type it again if you mean it
 | The list is in the image | Only the shipped hashes are; the owner's list is in `.nacre/` | A new library must not need a new kernel image. That folder did not exist then |
 | Shared libraries before files | Stage 1 here, then either | Little depends on the rest |
 
-## 14. Decisions for the owner, and sources
+## 14. Decisions of the owner, and sources
+
+All four answered as recommended (2026-12-30).
 
 | # | Question | Recommended | What follows |
 |---|---|---|---|
