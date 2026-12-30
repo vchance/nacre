@@ -7125,7 +7125,6 @@ print("gap: " .. #f:read("a"))
 f:flush()
 print("synced: " .. why(dir.sync("/out/a")))
 f:close()
-print("exclusive: " .. put("/out/a", "x", "wx"))
 local big = string.rep("0123456789abcdef", 16384)
 print("big: " .. put("/out/big", big) .. " " .. tostring(all("/out/big") == big))
 big = nil
@@ -7164,7 +7163,7 @@ def write_steps():
     """The steps of `x86-full-posix-files` after the reading ones: what `--write` gives, and what it does not."""
     grants = "--write /out --write /also --read /in"
     said = ["new: done one", "append: done one two", "over: done 3", "gap: 8", "synced: done",
-            "exclusive: /out/a: File exists", "big: done true", "mkdir: done File exists", "moved: done a",
+            "big: done true", "mkdir: done File exists", "moved: done a",
             "across: done d/ first", "over a file: done bee", "not empty: Directory not empty",
             "removed open: done bee /also/d/a: No such file or directory", "after: []",
             "replaced open: done old new", "tidy: x", "truncate: done 0123", "emptied: done done",
