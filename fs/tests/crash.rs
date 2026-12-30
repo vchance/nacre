@@ -109,6 +109,9 @@ struct Run {
     base: Vec<u8>,
     log: Vec<Event>,
     snapshots: Vec<(usize, Model)>,
+    /// A state that may be on the disk until the run's first state after it:
+    /// the one read from a root the medium did not have.
+    read: Option<Model>,
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -267,9 +270,13 @@ fn continued_in(name: String, image: Vec<u8>, fua: bool, order: BatchOrder, mode
     let device = FaultDevice::from_image(image).with_fua(fua).with_batch_order(order);
     let base = device.base().to_vec();
     let fs = Fs::open(device, OpenOptions::default()).map_err(|e| format!("{name}: open: {e:?}"))?;
+    // The disk's numbering, which may be behind the model's where a root that
+    // changed nothing was cut off: the content is the same.
+    let sequence = fs.info().sequence;
     let mut world = World::new(fs);
     let mut model = model.clone();
     model.crash();
+    model.seq = sequence;
     world.model = model.clone();
     world.durable = model.clone();
     world.snapshots = vec![(world.fs().device().mark(), model)];
@@ -291,6 +298,7 @@ fn continued_in(name: String, image: Vec<u8>, fua: bool, order: BatchOrder, mode
         base,
         log: device.log().to_vec(),
         snapshots,
+        read: None,
     })
 }
 
@@ -304,7 +312,10 @@ fn explore(run: &Run, depth: &Depth, fua: bool, stats: &mut Stats) -> Result<(),
         let window = &run.log[start..];
         let rel = upto - start;
         let last = run.snapshots.iter().rposition(|(mark, _)| *mark <= upto).expect("a state before the first request");
-        let allowed: Vec<&Model> = run.snapshots[last..].iter().take(2).map(|(_, model)| model).collect();
+        let mut allowed: Vec<&Model> = run.snapshots[last..].iter().take(2).map(|(_, model)| model).collect();
+        if last == 0 {
+            allowed.extend(&run.read);
+        }
         let pending = unflushed(window, rel).len();
         stats.widest = stats.widest.max(pending);
         if inner {
@@ -771,4 +782,476 @@ fn a_batch_of_nodes_torn_anywhere_leaves_the_old_state() {
         }
     }
     assert!(images > 500, "{images}");
+}
+
+/// A drive whose failed flush gave writes up: reads still show them, the
+/// medium (and so every disk a later power cut leaves) does not have them.
+struct Doubtful {
+    medium: FaultDevice,
+    given_up: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+
+impl BlockDevice for Doubtful {
+    fn info(&self) -> DeviceInfo {
+        self.medium.info()
+    }
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.medium.read(block, buffer)?;
+        for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
+            if let Some(held) = self.given_up.get(&(block + n as u64)) {
+                part.copy_from_slice(held);
+            }
+        }
+        Ok(())
+    }
+    fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError> {
+        for n in 0..(data.len() / BLOCK) as u64 {
+            self.given_up.remove(&(block + n));
+        }
+        self.medium.write(block, data, fua)
+    }
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.medium.flush()
+    }
+}
+
+impl Probe for Doubtful {
+    fn mark(&self) -> usize {
+        self.medium.log().len()
+    }
+}
+
+/// The run that follows an opening in doubt: `steps[at]` made root `k`, which
+/// the drive gave up, so that the medium holds root `k - 1` while the opening
+/// reads `k`. Then `then` is run.
+fn after_a_lost_root(name: String, blocks: u64, steps: &[Step], at: usize, then: &[Step], fua: bool) -> Run {
+    let device = FaultDevice::from_image(formatted(blocks)).with_fua(fua);
+    let mut world = World::new(Fs::open(device, OpenOptions::default()).unwrap());
+    for step in steps[..at].iter().chain([&Step::Checkpoint]) {
+        world.run(step).unwrap_or_else(|e| panic!("{name}: {step:?}: {e}"));
+    }
+    let older = world.durable.clone();
+    let before = world.fs().info().sequence;
+    world.run(&steps[at]).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let newer = world.durable.clone();
+    assert_eq!(world.fs().info().sequence, before + 1, "{name}: the step must make one root");
+    let device = world.into_fs().into_device();
+    // The root records are the last writes: they, and the flush after them,
+    // never reached the medium.
+    let log = device.log();
+    let end = log.len() - usize::from(log.last() == Some(&Event::Flush));
+    let roots = end - 2;
+    let medium = crash_image(device.base(), &log[..roots], roots, &mut |_| Fate::Kept);
+    let mut given_up = std::collections::BTreeMap::new();
+    for event in &log[roots..end] {
+        let Event::Write { block, data, .. } = event else { panic!("{name}: not a root write") };
+        assert_eq!(data.len(), BLOCK);
+        given_up.insert(*block, data.clone());
+    }
+
+    let medium = FaultDevice::from_image(medium).with_fua(fua);
+    let base = medium.base().to_vec();
+    let fs = Fs::open(Doubtful { medium, given_up }, OpenOptions::default()).unwrap();
+    assert_eq!(fs.info().sequence, before + 1, "{name}: root k is read");
+    assert!(fs.durable_pending() && !fs.unsaved());
+    let mut world = World::new(fs);
+    // The instance may write roots of what it read before it changes anything,
+    // where the step's own root is not the first.
+    let read = Some(newer.clone());
+    let mut model = newer;
+    model.crash();
+    world.model = model.clone();
+    world.durable = model;
+    let mut older = older;
+    older.crash();
+    world.snapshots = vec![(0, older)];
+    for step in then.iter().chain([&Step::Checkpoint]) {
+        world.run(step).unwrap_or_else(|e| panic!("{name}: {step:?}: {e}"));
+    }
+    assert!(!world.reclaimed, "{name}: the device is too small");
+    let snapshots = std::mem::take(&mut world.snapshots);
+    let mut fs = world.into_fs();
+    sound(&mut fs).unwrap_or_else(|e| panic!("{name}: at the end: {e}"));
+    let device = fs.into_device();
+    assert_eq!(device.medium.overlaps, 0, "{name}");
+    Run { name, base, log: device.medium.log().to_vec(), snapshots, read }
+}
+
+/// An opening that reads a root the medium does not have, then a power cut
+/// at every write of what follows. Every disk holds the root before it, whole
+/// (none of its blocks written over too soon), or what this opening made: it
+/// writes its first root for a `SYNC`, or with its first change.
+#[test]
+fn a_root_the_opening_read_and_the_medium_lost() {
+    let depth = Depth::chosen();
+    let mut stats = Stats::default();
+    for (name, steps) in [("history", history()), ("marked", marked())] {
+        let durable: Vec<usize> = (1..steps.len()).filter(|&i| matches!(steps[i], Step::Txn(_, End::Durable))).collect();
+        for &at in durable.iter().step_by(3) {
+            let rest = &steps[at + 1..(at + 9).min(steps.len())];
+            for sync_first in [true, false] {
+                let then: Vec<Step> = sync_first.then_some(Step::Checkpoint).into_iter().chain(rest.iter().cloned()).collect();
+                for fua in [true, false] {
+                    let name = format!("{name} lost at {at} (sync first {sync_first}, FUA {fua})");
+                    let run = after_a_lost_root(name, 512, &steps, at, &then, fua);
+                    explore(&run, &depth, fua, &mut stats).unwrap_or_else(|e| panic!("{e}"));
+                    stats.scenarios += 1;
+                }
+            }
+        }
+    }
+    println!("{stats:?}");
+    assert!(stats.scenarios >= 16);
+}
+
+/// A drive for runs of lost roots: what a successful flush covered, a volatile
+/// cache, and what a failed flush gave up (reads go on showing it; it never
+/// reaches the medium). The instance on it can be reset at any write or flush.
+#[derive(Clone, Default)]
+struct Flaky {
+    stable: Vec<u8>,
+    cache: std::collections::BTreeMap<u64, Vec<u8>>,
+    given_up: std::collections::BTreeMap<u64, Vec<u8>>,
+    /// Writes and flushes since the instance began.
+    ops: u64,
+    /// The reset: the operation it comes at, whether that one is applied (a
+    /// write) and which cached writes it gives up (a flush).
+    reset: Option<(u64, bool, u64)>,
+    gone: bool,
+    /// Root records flushed before the one that is lost.
+    lose_root: Option<u32>,
+    root_cached: bool,
+    /// A write with `fua` is on the medium when it returns.
+    fua: bool,
+}
+
+impl Flaky {
+    fn begin(&mut self) {
+        (self.ops, self.reset, self.gone, self.lose_root, self.root_cached) = (0, None, false, None, false);
+    }
+
+    fn give_up(&mut self, mask: u64) {
+        for (n, (block, data)) in std::mem::take(&mut self.cache).into_iter().enumerate() {
+            let to = if mask >> (n % 64) & 1 == 1 { &mut self.given_up } else { &mut self.cache };
+            to.insert(block, data);
+        }
+    }
+
+    fn settle_cache(&mut self) {
+        for (block, data) in std::mem::take(&mut self.cache) {
+            let at = block as usize * BLOCK;
+            self.stable[at..at + BLOCK].copy_from_slice(&data);
+        }
+        self.root_cached = false;
+    }
+
+    /// The medium after the power went: each cached block is there, is not,
+    /// is torn at a sector, or (`fates` 2) holds nothing that was ever
+    /// written (rule 2 of the block service: it may hold anything).
+    fn power_cut(&self, fates: u64) -> Vec<u8> {
+        let mut image = self.stable.clone();
+        for (&block, data) in &self.cache {
+            let dice = if fates < 3 { 0 } else { mix(fates ^ block.wrapping_mul(0x9E37_79B9)) };
+            let kept: u64 = match fates {
+                0 => 0xff,
+                1 => 0,
+                _ => match dice % 3 {
+                    0 => 0xff,
+                    1 => 0,
+                    _ => dice >> 8,
+                },
+            };
+            if fates == 2 {
+                image[block as usize * BLOCK..][..BLOCK].fill(0xa5);
+                continue;
+            }
+            for sector in 0..BLOCK / SECTOR {
+                if kept >> sector & 1 == 1 {
+                    let at = sector * SECTOR;
+                    image[block as usize * BLOCK + at..][..SECTOR].copy_from_slice(&data[at..at + SECTOR]);
+                }
+            }
+        }
+        image
+    }
+}
+
+impl BlockDevice for Flaky {
+    fn info(&self) -> DeviceInfo {
+        DeviceInfo { fua: self.fua, ..MemDevice::new((self.stable.len() / BLOCK) as u64).info() }
+    }
+
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        if self.gone {
+            return Err(DeviceError::Gone);
+        }
+        for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
+            let at = block + n as u64;
+            match self.cache.get(&at).or_else(|| self.given_up.get(&at)) {
+                Some(held) => part.copy_from_slice(held),
+                None => part.copy_from_slice(&self.stable[at as usize * BLOCK..][..BLOCK]),
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError> {
+        if self.gone {
+            return Err(DeviceError::Gone);
+        }
+        let reset = self.reset.filter(|r| r.0 == self.ops);
+        self.ops += 1;
+        if reset.is_none_or(|r| r.1) {
+            for (n, part) in data.chunks(BLOCK).enumerate() {
+                self.given_up.remove(&(block + n as u64));
+                self.cache.insert(block + n as u64, part.to_vec());
+            }
+            self.root_cached |= data.len() == BLOCK && matches!(nacre_fs::format::RootRecord::decode(data, true), Ok(Some(_)));
+        }
+        if reset.is_some() {
+            self.gone = true;
+            return Err(DeviceError::Gone);
+        }
+        if fua {
+            for (n, part) in data.chunks(BLOCK).enumerate() {
+                self.cache.remove(&(block + n as u64));
+                self.stable[(block as usize + n) * BLOCK..][..BLOCK].copy_from_slice(part);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        if self.gone {
+            return Err(DeviceError::Gone);
+        }
+        let reset = self.reset.filter(|r| r.0 == self.ops);
+        self.ops += 1;
+        if let Some((_, _, mask)) = reset {
+            self.give_up(mask);
+            self.gone = true;
+            return Err(DeviceError::Gone);
+        }
+        if self.root_cached {
+            match self.lose_root {
+                Some(0) => {
+                    self.give_up(u64::MAX);
+                    self.gone = true;
+                    return Err(DeviceError::Timeout);
+                }
+                Some(n) => self.lose_root = Some(n - 1),
+                None => {}
+            }
+        }
+        self.settle_cache();
+        Ok(())
+    }
+}
+
+/// The files of the runs of lost roots, and what each holds (the byte it is
+/// filled with).
+const FILES: usize = 5;
+type Held = [u8; FILES];
+
+fn held<D: BlockDevice>(fs: &mut Fs<D>) -> Result<Held, String> {
+    let root = fs.root();
+    let mut held = [0; FILES];
+    for (n, byte) in held.iter_mut().enumerate() {
+        let file = fs.lookup(None, &root, &format!("f{n}")).map_err(|e| format!("f{n}: {e:?}"))?;
+        let data = fs.read(None, &file, 0, 6 * BLOCK).map_err(|e| format!("f{n}: {e:?}"))?;
+        if data.len() != 6 * BLOCK || data.iter().any(|&b| b != data[0]) {
+            return Err(format!("f{n} is not what was written"));
+        }
+        *byte = data[0];
+    }
+    Ok(held)
+}
+
+fn rewrite<D: BlockDevice>(fs: &mut Fs<D>, files: u64, byte: u8) -> Result<(), Error> {
+    let mut txn = fs.begin();
+    let root = fs.root();
+    for n in 0..FILES {
+        if files >> n & 1 == 1 {
+            let file = fs.lookup(Some(&mut txn), &root, &format!("f{n}"))?;
+            fs.write(&mut txn, &file, 0, &vec![byte; 6 * BLOCK])?;
+        }
+    }
+    fs.commit(txn, Durability::Durable).map(drop)
+}
+
+#[derive(Clone)]
+struct Lineage {
+    drive: Flaky,
+    /// The last state a durable commit answered for, and every one attempted
+    /// since: an opening, also after the power went, finds one of them.
+    allowed: BTreeSet<Held>,
+    id: u8,
+}
+
+impl Lineage {
+    fn new() -> Self {
+        let mut fs = Fs::format(MemDevice::new(448), options()).unwrap();
+        let mut txn = fs.begin();
+        let root = fs.root();
+        for n in 0..FILES {
+            let file = fs.create_file(&mut txn, &root, &format!("f{n}")).unwrap();
+            fs.write(&mut txn, &file, 0, &vec![1; 6 * BLOCK]).unwrap();
+        }
+        fs.commit(txn, Durability::Durable).unwrap();
+        let mut id = 1;
+        // Until history has to go for new data.
+        for _ in 0..12 {
+            id += 1;
+            rewrite(&mut fs, 0b11111, id).unwrap();
+        }
+        let now = held(&mut fs).unwrap();
+        Lineage {
+            drive: Flaky { stable: fs.into_device().image().to_vec(), ..Flaky::default() },
+            allowed: BTreeSet::from([now]),
+            id,
+        }
+    }
+
+    /// One instance: after a restart, or (`rewired`) after a flush, as a new
+    /// driver gets. It rewrites `files` (none: a `SYNC`), and meets what
+    /// `fault` sets on the drive.
+    fn instance(&mut self, rewired: bool, files: u64, fault: impl FnOnce(&mut Flaky)) -> Result<(), String> {
+        self.drive.begin();
+        if rewired {
+            self.drive.settle_cache();
+        }
+        fault(&mut self.drive);
+        let mut fs = match Fs::open(&mut self.drive, OpenOptions::default()) {
+            Ok(fs) => fs,
+            Err(Error::Device(_)) => return Ok(()),
+            Err(e) => return Err(format!("the pool does not open: {e:?}")),
+        };
+        let found = match held(&mut fs) {
+            Ok(found) => found,
+            Err(_) if fs.device().gone => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !self.allowed.contains(&found) {
+            return Err(format!("opened {found:?}, allowed {:?}", self.allowed));
+        }
+        if fs.device().reset.is_none() {
+            sound(&mut fs).map_err(|e| format!("at the opening: {e}"))?;
+        }
+        self.id += 1;
+        let mut new = found;
+        for (n, byte) in new.iter_mut().enumerate() {
+            if files >> n & 1 == 1 {
+                *byte = self.id;
+            }
+        }
+        self.allowed.insert(new);
+        let done = if files == 0 { fs.checkpoint().map(drop) } else { rewrite(&mut fs, files, self.id) };
+        match done {
+            Ok(()) => self.allowed = BTreeSet::from([new]),
+            Err(e) if fs.device().gone => drop(e),
+            Err(e) => return Err(format!("{e:?}")),
+        }
+        Ok(())
+    }
+
+    fn after_power_cut(&self, fates: u64) -> Result<(), String> {
+        let image = self.drive.power_cut(fates);
+        let mut fs = Fs::open(MemDevice::from_image(image), OpenOptions::default())
+            .map_err(|e| format!("after the power cut ({fates}) the pool does not open: {e:?}"))?;
+        let found = held(&mut fs).map_err(|e| format!("after the power cut ({fates}): {e}"))?;
+        if !self.allowed.contains(&found) {
+            return Err(format!("after the power cut ({fates}) {found:?}, allowed {:?}", self.allowed));
+        }
+        sound(&mut fs).map_err(|e| format!("after the power cut ({fates}): {e}"))
+    }
+}
+
+/// Six roots and more lost in a row, by restarts and rewires mixed: the root
+/// each instance writes for its opening, or its commit's own. Then one more
+/// instance is reset at every write and flush in turn, and the power goes,
+/// with cached writes kept, dropped or torn.
+#[test]
+fn roots_lost_in_a_row() {
+    let depth = Depth::chosen();
+    let seeds = if depth.random > Depth::QUICK.random { 400 } else { 24 };
+    let base = Lineage::new();
+    let (mut cuts, mut lost) = (0, 0);
+    for seed in 0..seeds {
+        let mut run = base.clone();
+        run.drive.fua = seed % 4 >= 2;
+        let rounds = 6 + seed % 5;
+        for round in 0..rounds {
+            let dice = mix(seed * 1000 + round);
+            // Seeds 0 and 1 lose the same root every time.
+            let which = if seed < 2 { seed as u32 } else { (dice % 3 / 2) as u32 };
+            let files = if dice >> 8 & 7 == 0 { 0 } else { (dice >> 16 & 31).max(1) };
+            let rewired = dice >> 32 & 1 == 1;
+            // One in five is reset anywhere instead of losing a root.
+            let anywhere = seed >= 2 && (dice >> 40) % 5 == 0;
+            run.instance(rewired, files, |drive| {
+                if anywhere {
+                    drive.reset = Some(((dice >> 44) % 24, dice >> 50 & 1 == 1, mix(dice)));
+                } else {
+                    drive.lose_root = Some(which);
+                }
+            })
+            .unwrap_or_else(|e| panic!("seed {seed}, round {round}: {e}"));
+            lost += 1;
+            for fates in [1, mix(dice) | 4] {
+                run.after_power_cut(fates).unwrap_or_else(|e| panic!("seed {seed}, after round {round}: {e}"));
+                cuts += 1;
+            }
+        }
+        // The last one, reset at each of its operations in turn.
+        let dice = mix(seed + 0x5eed);
+        for at in 0.. {
+            let mut last = run.clone();
+            let files = (dice & 31).max(1);
+            last.instance(dice >> 8 & 1 == 1, files, |drive| drive.reset = Some((at, at & 1 == 0, mix(dice ^ at))))
+                .unwrap_or_else(|e| panic!("seed {seed}, reset at {at}: {e}"));
+            for fates in [0, 1, 2, mix(dice ^ at) | 4, mix(dice ^ at.wrapping_mul(7)) | 4] {
+                last.after_power_cut(fates).unwrap_or_else(|e| panic!("seed {seed}, reset at {at}: {e}"));
+                cuts += 1;
+            }
+            // And the next instance, on what the drive still shows.
+            let mut next = last.clone();
+            next.instance(false, 31, |_| {}).unwrap_or_else(|e| panic!("seed {seed}, after a reset at {at}: {e}"));
+            next.after_power_cut(1).unwrap_or_else(|e| panic!("seed {seed}, after a reset at {at}: {e}"));
+            if !last.drive.gone {
+                break;
+            }
+        }
+    }
+    println!("{seeds} runs, {lost} instances lost, {cuts} power cuts");
+}
+
+/// More roots lost in a row than a ring has slots: the next one is written
+/// over the slot of the newest root on the medium. It goes to one ring, is
+/// flushed, and then to the other, so a power cut in the middle of it, or
+/// anywhere before, leaves that root or the new one.
+#[test]
+fn more_roots_lost_than_a_ring_holds() {
+    for fua in [false, true] {
+        let mut run = Lineage::new();
+        run.drive.fua = fua;
+        // With FUA a root that was written is on the medium, and only the
+        // flushes around it can be lost.
+        for n in 0..70 {
+            run.instance(false, 1, |drive| drive.lose_root = Some(0)).unwrap_or_else(|e| panic!("FUA {fua}, {n}: {e}"));
+            if n < 56 {
+                continue;
+            }
+            for at in 0.. {
+                let mut last = run.clone();
+                last.instance(false, 3, |drive| drive.reset = Some((at, true, 0)))
+                    .unwrap_or_else(|e| panic!("FUA {fua}, {n} lost, reset at {at}: {e}"));
+                for fates in [0, 1, 2] {
+                    last.after_power_cut(fates).unwrap_or_else(|e| panic!("FUA {fua}, {n} lost, reset at {at}: {e}"));
+                }
+                if !last.drive.gone {
+                    break;
+                }
+            }
+        }
+    }
 }

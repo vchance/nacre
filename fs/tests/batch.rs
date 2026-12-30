@@ -9,9 +9,31 @@ use common::{options, pattern, with};
 use nacre_fs::device::{BATCH_BYTES, BATCH_EXTENTS};
 use nacre_fs::*;
 
-fn on(fua: bool, blocks: u64) -> Fs<FaultDevice> {
+fn opened(fua: bool, blocks: u64) -> Fs<FaultDevice> {
     let image = Fs::format(MemDevice::new(blocks), options()).unwrap().into_device().into_image();
     Fs::open(FaultDevice::from_image(image).with_fua(fua), OpenOptions::default()).unwrap()
+}
+
+/// A pool whose instance has its own root.
+fn on(fua: bool, blocks: u64) -> Fs<FaultDevice> {
+    let mut fs = opened(fua, blocks);
+    fs.checkpoint().unwrap();
+    fs
+}
+
+/// An instance's first checkpoint flushes before it writes, and writes ring A,
+/// flushes, then ring B ([`Fs::open`]).
+#[test]
+fn the_first_checkpoint_after_an_opening_writes_one_ring_and_then_the_other() {
+    for (fua, flushes_want) in [(false, 4), (true, 2)] {
+        let mut fs = opened(fua, 1024);
+        change(&mut fs, "a", 1, 3000);
+        let (batches, flushes) = (fs.device().batches.0, fs.device().counts.flushes);
+        fs.checkpoint().unwrap();
+        assert_eq!(fs.device().batches.0 - batches, 3);
+        assert_eq!(fs.device().counts.flushes - flushes, flushes_want);
+        assert_eq!(fs.device().overlaps, 0);
+    }
 }
 
 fn change(fs: &mut Fs<FaultDevice>, name: &str, seed: u64, length: usize) {

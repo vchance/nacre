@@ -392,9 +392,10 @@ from the clocks at start. The service holds no entropy capability.
 
 | Event | What the service does |
 |---|---|
-| The core fails the pool (a write or a flush failed, or damage was met while a change was applied) | The request answers `FAILED`. The pool is opened again **in place, once**: the generation goes up; every open transaction is aborted; sessions and handles stay (an object's id does not change); what was acknowledged and not durable is lost, and `SYNC` of it says `LOST` |
+| The core fails the pool (a write or a flush failed, or damage was met while a change was applied) | The request answers `FAILED`. The pool is opened again **in place, once**: the generation goes up; every open transaction is aborted; sessions and handles stay (an object's id does not change); a handle to an object that was never written answers `REMOVED` from then on, since its number goes to the next object made; what was acknowledged and not durable is lost, and `SYNC` of it says `LOST`. The root read again is in doubt, as after any opening (see below) |
 | That open is refused, or the pool fails again before any checkpoint has succeeded since | The pool is opened read-only: reads go on, changes answer `READ_ONLY`, `INFO` and `OPEN` carry the flag, until the service is started again |
 | Not even that | Every request answers `FAILED` |
+| Any opening: the start of the service, the reopening above, a rewire | Nothing is answered as durable (`SYNC`, a `DURABLE` request, a commit a driver's loss interrupted) until a root written by this instance has been flushed (`docs/filesystem-format.md`, "The root an opening reads is in doubt"). The first such request after an opening therefore makes a checkpoint even with nothing changed (where the pool has no room for one, it writes a copy of the root it read). Only after this instance's own root are the blocks that wait for reuse free (`docs/filesystem-format.md` 7 and 8); the engine writes nothing for an opening that is only read (a boot does: the root task sends `SYNC` to the first start before ending it, `finish_first` in `supervise_storage.rs`, and so does `off`). A pool that is read-only can write no root: its `SYNC` answers `READ_ONLY` and an interrupted commit that landed is `FAILED` |
 | Opening finds only an older root readable (12o.1) | Read-only, flag `ROLLED_BACK`. The service never passes the override. (Cannot arise in F3, where the pool is made at start; the engine has it for F4) |
 | A read fails its hash | `CORRUPT` for that request; the session and the pool go on |
 | The device fails a read | The pool is failed, as a failed write is. The request answers `FAILED` and the first row follows. It is not `CORRUPT` |
@@ -444,6 +445,10 @@ list of blocks that failed a write) is for F4.
   under a new badge, the idle rule; grants without a right; the handle
   limit; 30,000 random requests after which the checker and the scrub pass;
   a device that fails on a write, twice, and on a read.
+* **Fuzz** (`fuzz/fuzz_targets/files.rs`, target `files`, the nightly run):
+  several sessions with their own rights against a small model of the volume,
+  on a drive with a volatile cache, with faults, driver losses, restarts and
+  power cuts.
 - **On a machine** (`user/src/bin/files.rs`, roles 1, 2 and 3; the root task's
   `files`): create, read, write, rename, remove; a transaction, an abort and
   a checkpoint; an older version and a folder as it was; both marks and a

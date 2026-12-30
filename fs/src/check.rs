@@ -401,11 +401,20 @@ impl<D: BlockDevice> Fs<D> {
             claim(&mut owner, &mut report, start, count, 1, "a free run");
             report.free_blocks += count;
         }
+        // An instance frees what is due once its own first root is flushed,
+        // and its tables say so from its next root on. So only the first root
+        // of an instance, which has another epoch than the root before it, can
+        // hold runs that are older than that. Where the root before does not
+        // read, nothing is said of their age.
+        let settled = rings
+            .iter()
+            .filter_map(|ring| ring.get((seq.wrapping_sub(1) % SLOTS) as usize).copied().flatten())
+            .any(|before| before.sequence.checked_add(1) == Some(seq) && before.epoch == root.epoch);
         for &(sequence, start, count) in &waiting {
             if sequence > seq {
                 report.fault(format!("a run waits since {sequence}, after the root"));
             }
-            if sequence.checked_add(REUSE_DELAY).is_some_and(|until| until < seq) {
+            if settled && sequence.checked_add(REUSE_DELAY).is_some_and(|until| until < seq) {
                 report.fault(format!("a run freed at {sequence} is still waiting at {seq}"));
             }
             claim(&mut owner, &mut report, start, count, 2, "a waiting run");
@@ -421,7 +430,7 @@ impl<D: BlockDevice> Fs<D> {
         // wait is over made free.
         let matured: u64 = waiting
             .iter()
-            .filter(|w| w.0.checked_add(REUSE_DELAY).is_some_and(|until| until <= seq))
+            .filter(|w| self.doubt.is_none() && w.0.checked_add(REUSE_DELAY).is_some_and(|until| until <= seq))
             .map(|w| w.2)
             .sum();
         if self.st.space.free_blocks != report.free_blocks + matured
