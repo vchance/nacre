@@ -111,8 +111,6 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // pool over whatever its partition holds by then.
     if cfg!(feature = "full-nvme-write") {
         features.extend(["--features", "never-format"]);
-        // And has of the shell's changes to files the ones the owner approved.
-        features.extend(["--features", "no-folders"]);
     }
     // The test kernel whose disk driver turns down one INFO: in no other build.
     if cfg!(feature = "full-nvme-mute-test") {

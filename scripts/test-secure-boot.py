@@ -418,6 +418,8 @@ def main():
     parser.add_argument("--sbverify", action="store_true", help="check the signatures with sbverify too")
     parser.add_argument("--timeout", type=int, default=150, help="seconds for each boot")
     args = parser.parse_args()
+    if not args.build_only:
+        matrix.refuse_mac_boots()
     # A signal unwinds as an exception does, past every `finally`.
     for number in SIGNALS:
         signal.signal(number, lambda number, _: sys.exit(128 + number))

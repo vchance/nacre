@@ -31,8 +31,9 @@ the non-goals and the rules for when goals conflict):
 5. **A usable way to get software:** native Rust programs against the `user`
    library, and WASI components.
 
-Not goals: POSIX or the Linux ABI, 32-bit CPUs, kernel drivers, swap and
-overcommit, full formal verification.
+Not goals: POSIX in the kernel or the Linux ABI, 32-bit CPUs, kernel drivers,
+swap and overcommit, full formal verification. A POSIX library in user space is
+planned (docs/design-posix.md).
 
 ## Status
 
@@ -164,13 +165,12 @@ Limits:
 - Files need a virtio disk or, where there is none, an NVMe drive that already
   holds a Nacre pool. `full` can only read an NVMe drive: its driver has no Write
   command. A build that writes one (`full-nvme-write`) has the drive's serial
-  number and one partition's place fixed into it. Tried in QEMU only.
+  number and one partition's place fixed into it. It has written files on one laptop.
 - The network needs a virtio card, an Intel I210 or 82576, or a USB adapter.
 - A stick is only read, and only from the shell. One stick at a time, with one
   FAT32 volume that is not an EFI system partition.
-- `copy` needs files that may be written, so not on a PC yet. It takes files up to 64 MiB,
+- `copy` needs files that may be written, so on a PC only the build that writes its drive has it. It takes files up to 64 MiB,
   and one at a time: no folder is copied.
-- The build that writes an NVMe drive has no `folder` and `rename`.
 - A stick's long names are shown and can be typed. The screen shows ASCII only:
   another character shows as `\u{e9}`, which can be typed as it is shown. The
   short name is shown beside such a name, and where typing the long one might
@@ -568,7 +568,7 @@ RAM), and Arm `virt`
 (1 to 72 cores, GICv2 and GICv3, Cortex-A53, `-cpu max`, 2 and 16 GiB, and on the
 Mac's own cores through Apple's hypervisor). `--repeat N` boots each N times.
 The Raspberry Pi 4B (QEMU `raspi4b`, from a device tree in `scripts/`) is run too. Logs go to `target/matrix/`. It runs on
-macOS and Linux (the stick image is written by the script itself, in Python; the
+Linux, and on macOS with `NACRE_MAC_BOOTS=allowed` set (the stick image is written by the script itself, in Python; the
 Linux runs use TCG and need `qemu-system-x86`, `qemu-system-arm`, `dtc` and the
 edk2 firmware, `ovmf` on Debian); the `hvf` machines run only on a Mac. CI runs
 it on Linux once a day with `--ci`. See CONTRIBUTING.md.
