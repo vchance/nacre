@@ -142,9 +142,19 @@ pub fn run(context: &mut Context) -> Trap {
     }
     let pointer: *mut Context = context;
     mine.current.store(pointer, Relaxed);
+    #[cfg(feature = "rt-report")]
+    crate::rtholds::unmasking();
     // SAFETY: the frame returns to ring 3, where the active tables decide what
     // it can reach. `trapped` brings us back here.
     unsafe { enter_user(&raw const (*pointer).frame, mine.kernel_rsp.as_ptr()) };
+    #[cfg(feature = "rt-report")]
+    match context.frame.vector {
+        SYSTEM_CALL => crate::rtholds::entered_call(context.frame.registers[Frame::RAX]),
+        timer::VECTOR => crate::rtholds::entered_timer(),
+        timer::KICK => crate::rtholds::entered_kick(),
+        vector if ioapic::line_of(vector).is_some() => crate::rtholds::entered_device(),
+        _ => crate::rtholds::entered_fault(),
+    }
     context.fpu.save();
 
     let frame = &context.frame;

@@ -296,6 +296,10 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 cpu.yield_to_woken(scheduler);
             }
         }
+        // What the measurement recorded, once it is asked for: here the core
+        // holds nothing.
+        #[cfg(feature = "rt-report")]
+        crate::rtholds::print_if_asked();
         // The console program's signal, owed by whoever let the console's lock
         // go: here nothing is held, and whatever this core logged since it
         // was last here comes before it runs a program or sleeps.
@@ -568,6 +572,8 @@ impl Cpu {
         // in the kernel, unless the timer is due.
         let trap = if scheduler.is_working(id) {
             arch::poll_interrupts();
+            #[cfg(feature = "rt-report")]
+            crate::rtholds::going_on(id.slot);
             (self.armed.is_some_and(|time| time != NEVER && arch::now_ns() >= time)
                 || per_core().queues.preempts(core)
                 || moved(scheduler, core, id))
@@ -655,6 +661,8 @@ impl Cpu {
             Some(Trap::Interrupt) => unreachable!("preemption is handled without the lock"),
             Some(Trap::Fault(fault)) => Event::Fault(fault),
             Some(Trap::Syscall { number, args }) => {
+                #[cfg(feature = "rt-report")]
+                crate::rtholds::called(id.slot, number);
                 #[cfg(feature = "bench")]
                 let (number, args) = crate::bench::call(scheduler, number, args);
                 Event::Syscall { number, args }

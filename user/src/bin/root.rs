@@ -2356,7 +2356,7 @@ fn main(argument: usize) {
     {
         println!("root: WRONG, {what}");
     }
-    #[cfg_attr(not(feature = "nvme-save"), allow(unused_mut))]
+    #[cfg_attr(not(feature = "collected"), allow(unused_mut))]
     let mut boot = match Boot::read() {
         Ok(boot) => boot,
         Err(error) => {
@@ -2421,8 +2421,8 @@ fn main(argument: usize) {
     if !boot.image("xhci").is_empty() {
         // The drive is looked at first, and its driver has ended before a
         // USB controller is claimed (docs/design-usb.md 10.8).
-        #[cfg(feature = "nvme-save")]
-        usb::nvme_collect(&mut boot);
+        #[cfg(feature = "collected")]
+        usb::collect_first(&mut boot);
         if let Err(what) = usb::run(&boot, CONTROL_SLOT as u64) {
             println!("root: WRONG, usb: {what}");
         }

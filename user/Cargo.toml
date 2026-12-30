@@ -73,7 +73,12 @@ usb-report = []
 usb-save = ["usb-report", "usb-write"]
 # `usb-save` whose file is the read-only NVMe driver's report (10.8). The
 # kernel's `nvme-save` turns it on.
-nvme-save = ["usb-save"]
+nvme-save = ["usb-save", "collected"]
+# `usb-save` whose file is the real-time measurement the program `rtlat` makes
+# (docs/realtime-measurement.md). The kernel's `rt-report` turns it on.
+rt-report = ["usb-save", "collected"]
+# Not to be chosen by itself: the file saved is made before the look.
+collected = []
 # Test only: every program at the address it was linked at, the same each
 # boot, so that a failure's addresses can be had again (docs/design-aslr.md).
 # The kernel's `fixed-layout` turns it on. Never on a stick.
@@ -292,6 +297,12 @@ name = "usbfat"
 test = false
 bench = false
 required-features = ["usb-write"]
+
+[[bin]]
+name = "rtlat"
+test = false
+bench = false
+required-features = ["rt-report"]
 
 [[bin]]
 name = "xhci"

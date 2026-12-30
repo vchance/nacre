@@ -16,6 +16,8 @@ mod mm;
 mod percore;
 mod process;
 mod raw_cell;
+#[cfg(feature = "rt-report")]
+mod rtholds;
 mod services;
 #[cfg(feature = "pan-test")]
 mod space;

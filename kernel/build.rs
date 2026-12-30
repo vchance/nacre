@@ -135,6 +135,12 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if cfg!(feature = "usb-save") {
         features.extend(["--features", "usb-save"]);
     }
+    println!("cargo:rerun-if-env-changed=NACRE_RT_REPORT_REV");
+    // The real-time measurement and its program: in no other build.
+    let rt_report = cfg!(feature = "rt-report");
+    if rt_report {
+        features.extend(["--features", "rt-report"]);
+    }
     // The test kernel whose root task writes a stick: in no other build.
     if cfg!(feature = "usb-write-test") {
         features.extend(["--features", "usb-write-test"]);
@@ -184,7 +190,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     if cfg!(feature = "shell") {
         build_tls(target, &root, &out);
     }
-    for name in PROGRAMS.into_iter().chain(usb_write.then_some("usbfat")) {
+    for name in PROGRAMS.into_iter().chain(usb_write.then_some("usbfat")).chain(rt_report.then_some("rtlat")) {
         let built = target_dir.join(target).join("release").join(name);
         check_loads(&built, arch);
         std::fs::copy(&built, out.join(name)).expect("missing user program");
