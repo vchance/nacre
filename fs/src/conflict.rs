@@ -70,9 +70,18 @@ impl ConflictLog {
     }
 
     pub(crate) fn conflicts(&self, owner: u64, txn: &Txn) -> bool {
-        if txn.base < self.floor || self.owners.get(&owner).is_some_and(|o| txn.base < o.floor) {
-            return true;
-        }
+        txn.base < self.floor || self.owners.get(&owner).is_some_and(|o| txn.base < o.floor) || self.depends_changed(txn)
+    }
+
+    /// [`Self::conflicts`], where it is not known whose the transaction is. An
+    /// owner's floor is past nothing that another's transaction began after,
+    /// so the highest of them is no false alarm.
+    pub(crate) fn overtaken(&self, txn: &Txn) -> bool {
+        txn.base < self.floor || self.owners.values().any(|o| txn.base < o.floor) || self.depends_changed(txn)
+    }
+
+    /// Whether something the log still has changed under `txn`.
+    fn depends_changed(&self, txn: &Txn) -> bool {
         let record = |key: &[u8]| record_of(key).is_some_and(|record| self.changed(&record, txn.base));
         let since = |key: &[u8]| self.changed(key, txn.base) || record(key);
         txn.keys_read().any(since)
