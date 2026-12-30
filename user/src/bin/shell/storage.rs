@@ -121,6 +121,11 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
     let mut stop = || wait_until(interrupt, 0, 0).is_ok();
     // Every message names the volume (`docs/design-volumes.md` 7).
     let v = super::volumes::prefix(&mut session);
+    // Asking for that took a call: nothing is changed after a Ctrl-C.
+    if !matches!(command, FileCommand::List(_) | FileCommand::Show(_)) && stop() {
+        let _ = session.close();
+        return Err(Failure::Said("interrupted"));
+    }
     let done = match command {
         FileCommand::List(at) => list(&mut session, at.path, &mut stop, out),
         FileCommand::Show(at) => show(&mut session, at.path, &mut stop, out),

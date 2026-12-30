@@ -79,6 +79,9 @@ pub fn copy(
     let size = session.file(source.as_bytes()).map_err(|error| said_of(out, &stick, said(error)))?;
     let pool = super::storage::prefix(files)?;
     let (folder, name) = to.place(&source);
+    if wait_until(interrupt, 0, 0).is_ok() {
+        return Err(Failure::Said("interrupted"));
+    }
     let mut incoming = Incoming::start_in(folder, name, files).map_err(|failure| said_of(out, &pool, failure))?;
     if let Err((failure, on_stick)) = take(&mut session, size, &mut incoming, interrupt, out) {
         incoming.abandon();

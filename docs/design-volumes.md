@@ -279,6 +279,18 @@ the first word to be on the stick:
 
 `write a:b text` made a file and is now refused with a message that shows `/a:b`.
 
+- **Nothing is changed or started after a Ctrl-C typed before it began**, though asking
+  a stick what it is may take long; after a second `waiting for the stick` is said.
+- The pool's identity and label are kept from the last time it said them. While it
+  cannot be asked, or after `off`, its name still means it, and says why it is not
+  reached. A pool that has not said them since the start may have any name: then no
+  stick is taken for a name, except after `off`, when nothing of the pool can be
+  reached and the line says that it was not asked.
+- A stick that cannot be read gives its reason, not that there is no such volume.
+- `run --read` takes nothing under `/vol` that is not a volume's file.
+- A `"` goes before the whole path (`"v:my notes"`); inside one it is refused, except
+  in what `remove` and `rename` take away.
+
 `volumes` prints the pool before it asks a stick, which can take 100 seconds to fail.
 Something in the port that cannot be read is listed too, with no name and the reason:
 `USB port 3: exFAT, which is not read`.

@@ -143,6 +143,26 @@ fn size(word: &str) -> Option<u64> {
     (MEM_LEAST..=MEM_MOST).contains(&bytes).then_some(bytes)
 }
 
+/// Whether the first folder of `path`, with `.` and `..` taken as a program's
+/// `open` takes them, is `vol`: where a volume's file is handed over, so that
+/// no other file may be.
+fn under_vol(path: &str) -> bool {
+    let (mut first, mut names) = ("", 0usize);
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => names = names.saturating_sub(1),
+            name => {
+                if names == 0 {
+                    first = name;
+                }
+                names += 1;
+            }
+        }
+    }
+    names > 1 && first == "vol"
+}
+
 /// The most files `run` hands over.
 pub const READS: usize = 4;
 
@@ -165,6 +185,9 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
                 let there = at.volume.is_none_or(|_| nacre_posix::path::openable(at.path.as_bytes()));
                 if path.ends_with('/') || !there || !nacre_posix::path::openable(path.as_bytes()) {
                     return Err(ParseError::Read);
+                }
+                if at.volume.is_none() && under_vol(path) {
+                    return Err(ParseError::Vol);
                 }
                 *free = Some(path);
             }
@@ -306,6 +329,10 @@ pub enum ParseError {
     /// A name that begins with [`INCOMING`] for a file to be made.
     Reserved,
     /// A name's quote with no other, or with more of a word after that one.
+    /// A `"` inside a path that does not begin with one.
+    Inside,
+    /// `--read` of a path under `/vol` with no volume's name.
+    Vol,
     Quote,
     /// An option of `run` that it does not have, or has been given.
     Option,
@@ -328,6 +355,8 @@ impl ParseError {
             ParseError::Slash => "that ends in /, which says a folder; a file is wanted",
             ParseError::Reserved => RESERVED_NAME,
             ParseError::Quote => "a quote is not closed, or has no blank after it",
+            ParseError::Inside => "a quote goes before the whole path: \"NAME:my notes\"",
+            ParseError::Vol => "--read takes /vol/... only as a volume's file: write NAME:path",
             ParseError::Option => "run has --mem, once, and --read, 4 times at most",
             ParseError::Read => "--read takes the path of a file: no / at its end, 32 names at most",
             ParseError::Size => "not a size; --mem 8M, from 64K to 16M",
@@ -374,9 +403,26 @@ impl<'a> Words<'a> {
         }
     }
 
-    /// The same, which must be there.
-    fn needed(&mut self) -> Result<&'a str, ParseError> {
+    /// The next argument that is a path, or a volume's name. A `"` inside one
+    /// that does not begin with it is refused: in `v:"my notes"` it would be
+    /// taken for part of a name that nobody meant.
+    fn path(&mut self) -> Result<Option<&'a str>, ParseError> {
+        let word = self.name()?;
+        if word.is_some_and(|word| !word.starts_with('"') && word.contains('"')) {
+            return Err(ParseError::Inside);
+        }
+        Ok(word)
+    }
+
+    /// What `remove` and `rename` are given to take away: a name that is there
+    /// may have a `"` in it, from before one was refused.
+    fn there(&mut self) -> Result<&'a str, ParseError> {
         self.name()?.ok_or(ParseError::Missing)
+    }
+
+    /// The same as [`Words::path`], which must be there.
+    fn needed(&mut self) -> Result<&'a str, ParseError> {
+        self.path()?.ok_or(ParseError::Missing)
     }
 }
 
@@ -415,10 +461,10 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "stats" => Command::Stats,
         "off" => Command::Off,
         "log" => Command::Log,
-        "files" => Command::File(FileCommand::List(At::typed(words.name()?.unwrap_or("")))),
+        "files" => Command::File(FileCommand::List(At::typed(words.path()?.unwrap_or("")))),
         "show" => Command::File(FileCommand::Show(a_file(words.needed()?)?)),
         "remove" => {
-            let word = words.needed()?;
+            let word = words.there()?;
             Command::File(FileCommand::Remove(file(word)?, word.ends_with('/')))
         }
         "stick" => {
@@ -428,7 +474,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
         "volumes" => Command::Volumes,
         "folder" => Command::File(FileCommand::Folder(named(&mut words)?)),
         "rename" => {
-            let word = words.needed()?;
+            let word = words.there()?;
             let from = file(word)?;
             Command::File(FileCommand::Rename(from, word.ends_with('/'), Destination::typed(words.needed()?)?))
         }
