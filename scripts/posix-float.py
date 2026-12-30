@@ -25,9 +25,10 @@ ROOT = Path(__file__).resolve().parent.parent
 RUST = ROOT / "posix" / "libc" / "src"
 # Provided to C by posix/libc, or by the link script: integers and pointers only.
 FROM_RUST = {
-    "__fini_array_end", "__fini_array_start", "__init_array_end", "__init_array_start", "_exit", "calloc", "clock",
+    "__fini_array_end", "__fini_array_start", "__init_array_end", "__init_array_start", "__nacre_fstat", "__nacre_readdir",
+    "__nacre_rewinddir", "__nacre_stat", "_exit", "calloc", "clock",
     "close", "dlclose", "dlerror", "dlopen", "dlsym", "environ", "free", "gmtime", "localtime", "lseek", "malloc", "mktime", "open", "read", "realloc",
-    "remove", "rename", "strftime", "time", "write",
+    "ftruncate", "remove", "rename", "strftime", "time", "write",
 }
 
 

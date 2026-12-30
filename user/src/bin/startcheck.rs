@@ -13,6 +13,8 @@ use console::protocol::Then;
 use console::shell::print_bytes;
 use console::stream::{BYTES, CLOSED, HEAD, PAGES, Shared};
 use ring::Plain;
+use user::files::proto::{ROOT_HANDLE, kind, op, status};
+use user::files::{Error as Refused, Session};
 use user::link::shell::LENT_CONSOLE;
 use user::start::{self, Start};
 use user::mapping::Spot;
@@ -22,7 +24,7 @@ use user::{Error, allocate, delete, derive, guarded, map, revoke, rights};
 
 /// Only its address is looked at: where this program's windows are.
 const WINDOW: user::mapping::Spot = user::spot!(0, 1);
-const _: () = assert!(user::mapping::apart(&[&[WINDOW], user::start::SPOTS]));
+const _: () = assert!(user::mapping::apart(&[&[WINDOW, OWN, HANDED], user::start::SPOTS, user::stream::SPOTS, user::files::SPOTS]));
 
 user::program!(main);
 
@@ -64,6 +66,8 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
         }
         b"reach" => reach(console),
         b"handed" => handed(start, console),
+        b"folders" => folders(start, console),
+        b"written" => written(start, console),
         // The block is the parent's words: writing it is to fault.
         b"write-block" => {
             let block = start.args().next().map_or(0, |a| a.as_ptr() as usize);
@@ -304,8 +308,172 @@ fn handed(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Err
         // One file: the spot holds one.
         return Ok(0);
     }
+    // A file of the pool is read where it is, below the grant's first handle.
+    if let Some(handle) = start.handles().find(|h| h.kind == start::kind::PATH) {
+        let mut piece = [0; 64];
+        let read = Session::open(handle.slot).and_then(|mut session| {
+            let size = session.stat(ROOT_HANDLE, 0)?.size;
+            let got = session.read(ROOT_HANDLE, 0, 0, &mut piece)?;
+            session.close()?;
+            Ok((size, got))
+        });
+        let Ok((size, got)) = read else {
+            writeln!(console, "startcheck: handed {}: not read", handle.name)?;
+            return Ok(1);
+        };
+        write!(console, "startcheck: handed {}: {size} bytes [", handle.name)?;
+        print_bytes(console, piece[..got].split(|&b| b == b'\n').next().unwrap_or(b""), false)?;
+        writeln!(console, "]")?;
+        return Ok(0);
+    }
     writeln!(console, "startcheck: nothing handed")?;
     Ok(1)
+}
+
+/// What a program that skips the C library does with a grant of folders it was
+/// handed to read (`run --read /in`, with `/secret/s` on the volume beside it):
+/// nothing outside them, nothing changed, and no more of the service than one
+/// session.
+fn folders(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error> {
+    let Some(grant) = start.handles().find(|h| h.kind == start::kind::PATH).map(|h| h.slot) else {
+        writeln!(console, "startcheck: no folder was handed over")?;
+        return Ok(1);
+    };
+    let mut wrong = 0;
+    let mut check = |console: &mut Client, what: &str, right: bool| {
+        wrong += u32::from(!right);
+        writeln!(console, "startcheck: {what}: {}", if right { "ok" } else { "WRONG" })
+    };
+    let Ok(mut session) = Session::open(grant) else {
+        writeln!(console, "startcheck: WRONG, no session")?;
+        return Ok(1);
+    };
+    let said = |answer: Result<[u64; 4], Refused>| match answer {
+        Ok(_) => status::OK,
+        Err(Refused::Status(status)) => status,
+        Err(_) => u32::MAX,
+    };
+    let found = session.lookup(ROOT_HANDLE, 0, "a");
+    check(console, "a file in the folder is found", found.is_ok())?;
+    let file = found.unwrap_or(0);
+    for path in ["..", "../secret", "../secret/s", "/secret", "sub/../../secret", "secret/s", "s"] {
+        let refused = session.lookup(ROOT_HANDLE, 0, path).is_err();
+        check(console, path, refused)?;
+    }
+    // Handle 2 and up are none until something is looked up: only what was.
+    let none = (file + 1..=40).all(|handle| matches!(session.stat(handle, 0), Err(Refused::Status(status::BAD_HANDLE))));
+    check(console, "no other handle names anything", none)?;
+    let released = said(session.request(op::RELEASE, [ROOT_HANDLE, 0, 0, 0], &[]));
+    check(console, "the folder's handle is not given up", released == status::INVALID)?;
+    let denied = [
+        ("no write", op::WRITE, [file, 0, 0, 1], &b"x"[..]),
+        ("no truncate", op::TRUNCATE, [file, 0, 0, 0], b""),
+        ("no create", op::CREATE, [ROOT_HANDLE, 0, 1, kind::FILE], b"n"),
+        ("no remove", op::REMOVE, [ROOT_HANDLE, 0, 1, 0], b"a"),
+        ("no rename", op::RENAME, [ROOT_HANDLE, 0, ROOT_HANDLE, 1 | 1 << 32], b"an"),
+        ("no never-purge", op::SET_NEVER_PURGE, [file, 0, 1, 0], b""),
+        ("no history", op::VERSIONS, [file, 0, 0, 0], b""),
+        ("no older version", op::OPEN_AT, [file, 1, 0, 0], b""),
+        ("no commits", op::COMMITS, [ROOT_HANDLE, 0, 0, 0], b""),
+        ("no retention", op::RETAIN, [ROOT_HANDLE, 100, 0, 0], b""),
+        ("nothing of the pool", op::INFO, [0; 4], b""),
+        ("nothing of the volume", op::VOLUME, [0; 4], b""),
+    ];
+    for (what, operation, words, input) in denied {
+        check(console, what, said(session.request(operation, words, input)) == status::DENIED)?;
+    }
+    let derived = session.derive(&[(ROOT_HANDLE, 1)], 0);
+    check(console, "no grant of its own", matches!(derived, Err(Refused::Status(status::DENIED))))?;
+    // A session through the grant again takes this one's place, however often:
+    // the service's other places stay free.
+    let mut last = None;
+    let mut every = true;
+    for _ in 0..16 {
+        match Session::open(grant) {
+            Ok(next) => {
+                if let Some(before) = last.replace(next) {
+                    let _ = before.close();
+                }
+            }
+            Err(_) => every = false,
+        }
+    }
+    check(console, "opened again sixteen times", every)?;
+    check(console, "the first session is over", session.stat(ROOT_HANDLE, 0).is_err())?;
+    let answers = last.is_some_and(|mut last| last.stat(ROOT_HANDLE, 0).is_ok() && last.close().is_ok());
+    check(console, "the last one answers", answers)?;
+    Ok(u32::from(wrong != 0))
+}
+
+/// What a program that skips the C library does with a folder it may write
+/// and one it may only read (`run --write /out --read /in --space 1M`):
+/// nothing outside the first is changed, nothing moves between them, nothing
+/// is kept for good, and no more is stored than the space.
+fn written(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error> {
+    let grant = start.handles().find(|h| h.kind == start::kind::PATH_WRITE).map(|h| h.slot);
+    let Some(Ok(mut session)) = grant.map(Session::open) else {
+        writeln!(console, "startcheck: no folder to write")?;
+        return Ok(1);
+    };
+    let mut wrong = 0;
+    let mut check = |console: &mut Client, what: &str, right: bool| {
+        wrong += u32::from(!right);
+        writeln!(console, "startcheck: {what}: {}", if right { "ok" } else { "WRONG" })
+    };
+    let said = |answer: Result<[u64; 4], Refused>| match answer {
+        Ok(_) => status::OK,
+        Err(Refused::Status(status)) => status,
+        Err(_) => u32::MAX,
+    };
+    // Handle 1 is written, handle 2 read.
+    let made = session.create(ROOT_HANDLE, 0, "made", kind::FILE, 0, false);
+    check(console, "a file is made", made.is_ok())?;
+    let file = made.unwrap_or(0);
+    let read_only = [
+        ("no create beside", op::CREATE, [2, 0, 1, kind::FILE], &b"n"[..]),
+        ("no remove beside", op::REMOVE, [2, 0, 1, 0], b"a"),
+        ("no move out", op::RENAME, [ROOT_HANDLE, 0, 2, 4 | 4 << 32], b"mademade"),
+        ("no move in", op::RENAME, [2, 0, ROOT_HANDLE, 1 | 1 << 32], b"aa"),
+        ("no never-purge", op::SET_NEVER_PURGE, [file, 0, 1, 0], b""),
+        ("none made never-purge", op::CREATE, [ROOT_HANDLE, 0, 1, kind::FILE | 2 << 8], b"p"),
+        ("no history", op::VERSIONS, [file, 0, 0, 0], b""),
+        ("no commits", op::COMMITS, [ROOT_HANDLE, 0, 0, 0], b""),
+        ("no retention", op::RETAIN, [ROOT_HANDLE, 100, 0, 0], b""),
+    ];
+    for (what, operation, words, input) in read_only {
+        check(console, what, said(session.request(operation, words, input)) == status::DENIED)?;
+    }
+    for name in [&b".."[..], b".", b"a/b", b"/x", b"../x"] {
+        let refused = [
+            session.request(op::CREATE, [ROOT_HANDLE, 0, name.len() as u64, kind::FILE], name),
+            session.request(op::REMOVE, [ROOT_HANDLE, 0, name.len() as u64, 0], name),
+        ];
+        let mut both = [0u8; 16];
+        both[..4].copy_from_slice(b"made");
+        both[4..4 + name.len()].copy_from_slice(name);
+        let renamed = session.request(op::RENAME, [ROOT_HANDLE, 0, ROOT_HANDLE, 4 | (name.len() as u64) << 32], &both[..4 + name.len()]);
+        let refused = refused.into_iter().chain([renamed]).all(|answer| said(answer) != status::OK);
+        check(console, core::str::from_utf8(name).unwrap_or("?"), refused)?;
+    }
+    let derived = session.derive(&[(ROOT_HANDLE, 1)], 0);
+    check(console, "no grant of its own", matches!(derived, Err(Refused::Status(status::DENIED))))?;
+    // Until the space is used up: a MiB, so little waits to be written.
+    let piece = [7u8; 4096];
+    let mut stored = 0u64;
+    let end = loop {
+        match session.write(file, 0, stored, &piece, true) {
+            Ok(_) => stored += piece.len() as u64,
+            Err(error) => break error,
+        }
+        if stored > 2 << 20 {
+            break Refused::TooLarge;
+        }
+    };
+    check(console, "the space ends", matches!(end, Refused::Status(status::NO_SPACE)) && stored <= 1 << 20)?;
+    check(console, "what was stored stays", session.stat(file, 0).is_ok_and(|s| s.size == stored))?;
+    check(console, "and can be removed", session.remove(ROOT_HANDLE, 0, "made", false).is_ok())?;
+    let _ = session.close();
+    Ok(u32::from(wrong != 0))
 }
 
 /// A notification nothing signals.

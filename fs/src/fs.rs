@@ -29,8 +29,14 @@ pub(crate) const ROOT: u64 = 1;
 /// returned ([`Fs::dirty_held`]): past it the content is written, ahead of the
 /// checkpoint that makes it part of the pool. Writing costs no flush. A commit
 /// holds at most this and what its own transaction brought. The file service
-/// has 24 MiB for all it holds.
-pub const DIRTY_LIMIT: u64 = 4 << 20;
+/// has 32 MiB for all it holds.
+pub const DIRTY_LIMIT: u64 = 2 << 20;
+
+/// The most memory that the trees' changed nodes hold once a commit that is
+/// not durable has returned: past it the commit makes a checkpoint.
+pub const CHANGED_LIMIT: usize = 2 << 20;
+/// How many keys are changed between two looks at it, each of which walks them.
+const CHANGED_LOOK: usize = 64;
 
 /// What one chunk held can take beyond its bytes: a heap rounds it up by less
 /// than a page, and the map that names it takes some more.
@@ -394,6 +400,8 @@ pub struct Fs<D: BlockDevice> {
     /// Content committed and not yet written: (object, offset) to bytes.
     pub(crate) dirty: BTreeMap<(u64, u64), Vec<u8>>,
     dirty_bytes: u64,
+    /// Keys changed since the changed nodes were last measured.
+    changed_keys: usize,
     /// [`DIRTY_LIMIT`], but for tests.
     dirty_limit: u64,
     /// Blocks the dirty chunks will take, the most one of them takes, and
@@ -422,7 +430,7 @@ pub struct Fs<D: BlockDevice> {
     stamp: Stamp,
     note: String,
     tick: u64,
-    log: ConflictLog,
+    pub(crate) log: ConflictLog,
     /// Format version of the root in use.
     pub(crate) version: u32,
     /// The object tree, when [`version`](Self::version) is 2.
@@ -541,6 +549,7 @@ impl<D: BlockDevice> Fs<D> {
             head_id: [0; 32],
             dirty: BTreeMap::new(),
             dirty_bytes: 0,
+            changed_keys: 0,
             dirty_limit: DIRTY_LIMIT,
             dirty_blocks: 0,
             dirty_biggest: 0,
@@ -710,6 +719,7 @@ impl<D: BlockDevice> Fs<D> {
                         head_id,
                         dirty: BTreeMap::new(),
                         dirty_bytes: 0,
+                        changed_keys: 0,
                         dirty_limit: DIRTY_LIMIT,
                         dirty_blocks: 0,
                         dirty_biggest: 0,
@@ -1201,10 +1211,77 @@ impl<D: BlockDevice> Fs<D> {
         self.stored_chunk(src, &ChunkPlace::Head, object, offset, Pointer::decode(&value)?, reading).map(Some)
     }
 
-    /// The offsets, from `from` up, at which `object` has a chunk.
-    pub(crate) fn chunk_offsets(&mut self, src: &mut Src<'_>, object: u64, from: u64) -> Result<Vec<u64>, Error> {
+    /// Of the chunks of `object` at and past `from`, where every `step`th one
+    /// after the first begins, ascending. One walk of the file's keys that
+    /// holds no more than what it answers (on version 1; version 2 collects).
+    pub(crate) fn chunk_marks(&mut self, src: &mut Src<'_>, object: u64, from: u64, step: usize) -> Result<Vec<u64>, Error> {
+        let mut marks = Vec::new();
+        let mut count = 0usize;
+        let mut take = |offset| {
+            if count > 0 && count % step == 0 {
+                marks.push(offset);
+            }
+            count += 1;
+        };
         if self.version == VERSION_2 {
-            return self.chunk_offsets_v2(src, object, from);
+            self.chunk_offsets_v2(src, object, from)?.into_iter().for_each(&mut take);
+            return Ok(marks);
+        }
+        let low = format::chunk_key(object, from);
+        let high = object_key(object, item::CHUNK + 1, &[]);
+        // What the tree does not say: chunks not written yet, and what the
+        // transaction changed. Each is there or gone.
+        let mut over = BTreeMap::new();
+        if !matches!(src, Src::At(_)) {
+            over.extend(self.dirty.range((object, from)..=(object, u64::MAX)).map(|(&(_, offset), _)| (offset, true)));
+        }
+        if let Src::Txn(txn) = src {
+            txn.note_range(&low, &high);
+            for (k, change) in txn.changes_in(&low, &high) {
+                let offset = format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest))?;
+                over.insert(offset, !matches!(change, Change::Gone));
+            }
+        }
+        let mut over = over.into_iter().peekable();
+        let mut bad = false;
+        let mut visit = |k: &[u8], _: &[u8]| {
+            let Ok(offset) = format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest)) else {
+                bad = true;
+                return true;
+            };
+            let mut there = true;
+            while let Some((other, is)) = over.next_if(|&(other, _)| other <= offset) {
+                if other == offset {
+                    there = is;
+                } else if is {
+                    take(other);
+                }
+            }
+            if there {
+                take(offset);
+            }
+            true
+        };
+        match src {
+            Src::At(root) => Tree::open(*root, TREE_VOLUME).scan(&mut self.st, &low, Some(&high), &mut visit)?,
+            _ => self.tree.scan(&mut self.st, &low, Some(&high), &mut visit)?,
+        }
+        if bad {
+            return Err(Error::Corrupt("chunk key"));
+        }
+        over.filter(|(_, there)| *there).for_each(|(offset, _)| take(offset));
+        Ok(marks)
+    }
+
+    /// The offsets, from `from` up, at which `object` has a chunk.
+    /// Where the chunks of `object` at and past `from` begin; of more than
+    /// `keep`, only the last `keep`, so that asking about a large file takes
+    /// little memory.
+    pub(crate) fn chunk_offsets(&mut self, src: &mut Src<'_>, object: u64, from: u64, keep: usize) -> Result<Vec<u64>, Error> {
+        if self.version == VERSION_2 {
+            let mut offsets = self.chunk_offsets_v2(src, object, from)?;
+            offsets.drain(..offsets.len().saturating_sub(keep));
+            return Ok(offsets);
         }
         let low = format::chunk_key(object, from);
         let high = object_key(object, item::CHUNK + 1, &[]);
@@ -1214,6 +1291,9 @@ impl<D: BlockDevice> Fs<D> {
             match format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest)) {
                 Ok(offset) => {
                     offsets.insert(offset);
+                    if offsets.len() > keep {
+                        offsets.pop_first();
+                    }
                 }
                 Err(_) => bad = true,
             }
@@ -1227,7 +1307,12 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Corrupt("chunk key"));
         }
         if !matches!(src, Src::At(_)) {
-            offsets.extend(self.dirty.range((object, from)..=(object, u64::MAX)).map(|(&(_, offset), _)| offset));
+            for (&(_, offset), _) in self.dirty.range((object, from)..=(object, u64::MAX)) {
+                offsets.insert(offset);
+                if offsets.len() > keep {
+                    offsets.pop_first();
+                }
+            }
         }
         if let Src::Txn(txn) = src {
             txn.note_range(&low, &high);
@@ -1677,6 +1762,7 @@ impl<D: BlockDevice> Fs<D> {
             }
             fs.dispose()?;
             fs.tick += 1;
+            fs.changed_keys += keys.len();
             fs.log.add(fs.tick, owner, keys);
             fs.vol_dirty = true;
             if fs.dirty_held() > fs.dirty_limit {
@@ -1697,7 +1783,16 @@ impl<D: BlockDevice> Fs<D> {
                 self.target = Some(self.next());
                 self.checkpoint()
             }
-            Durability::Atomic => Ok(self.next()),
+            Durability::Atomic => {
+                let at = self.next();
+                if self.changed_keys >= CHANGED_LOOK {
+                    self.changed_keys = 0;
+                    if self.changed_held() > CHANGED_LIMIT {
+                        self.checkpoint()?;
+                    }
+                }
+                Ok(at)
+            }
         }
     }
 
@@ -1751,6 +1846,13 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
+    /// The most memory the cached nodes may hold: [`crate::CACHE_BYTES`] for a
+    /// program whose heap is bounded.
+    pub fn set_cache_limit(&mut self, bytes: usize) {
+        self.st.cache_limit = bytes;
+        self.st.forget_nodes();
+    }
+
     /// Sets what [`DIRTY_LIMIT`] says, for tests: no scenario of theirs
     /// reaches it.
     #[doc(hidden)]
@@ -1762,6 +1864,12 @@ impl<D: BlockDevice> Fs<D> {
     /// written.
     pub fn dirty_held(&self) -> u64 {
         self.dirty_bytes + self.dirty.len() as u64 * DIRTY_EACH
+    }
+
+    /// The memory of the trees' nodes changed and not yet written: the
+    /// pool's too, which takes an entry for each block a commit stops using.
+    pub fn changed_held(&self) -> usize {
+        self.pool.held() + self.tree.held() + self.objects.as_ref().map_or(0, |tree| tree.held())
     }
 
     // ---- the checkpoint ----

@@ -16,9 +16,49 @@ use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, Open
 use crate::attach::{self, Resolution};
 use crate::proto::{
     self, BUFFER, COMMIT_BYTES, DURABLE, HANDLES, ID_BYTES, OP_MASK, PATH_MAX, ROOT_HANDLE, SESSION_BADGE, SESSIONS,
-    GENERATION_SHIFT, INSTANCE_SHIFT, MAX_INSTANCE, NONCE_BITS, NONCE_SHIFT,
+    DERIVED_BADGE, DERIVED_CAP_MOST, DERIVED_MADE, DERIVED_SESSIONS, GENERATION_SHIFT, GIVEN, GRANTS, INSTANCE_SHIFT, MAX_INSTANCE, NONCE_BITS, NONCE_SHIFT,
+    ROOT_BYTES, ROOTS,
     TXN_BYTES, TXN_ITEMS, TXNS, VERSION_BYTES, flag, kind, mark, op, status,
 };
+
+/// The most chunks that one change of the service's own drops.
+pub const PIECE_CHUNKS: usize = 2048;
+
+/// Cuts `file` to `size`, a change of its own. A grant with a cap may have as
+/// much as it may waiting for a checkpoint from the pieces before: then that is
+/// made first, as the client that is told [`status::LATER`] would have to wait
+/// for it.
+fn piece<D: BlockDevice + Clone>(
+    fs: &mut Fs<D>,
+    ledger: &mut ledger::Ledger,
+    (grant, open): (u64, OpenSince),
+    file: &Handle,
+    size: u64,
+) -> Result<(), Stop> {
+    let mut own = fs.begin();
+    fs.truncate(&mut own, file, size)?;
+    match ledger.admit(fs, &mut own) {
+        Err(Stop::Status(status::LATER)) => {
+            settle_pieces(fs, ledger, (grant, open))?;
+            ledger.admit(fs, &mut own)?;
+        }
+        other => other?,
+    }
+    ledger.commit(fs, own, Durability::Atomic)?;
+    Ok(())
+}
+
+/// Makes what the pieces changed durable, so that the change that follows them
+/// is not put off for them.
+fn settle_pieces<D: BlockDevice + Clone>(
+    fs: &mut Fs<D>,
+    ledger: &mut ledger::Ledger,
+    (grant, open): (u64, OpenSince),
+) -> Result<(), Stop> {
+    fs.checkpoint()?;
+    ledger.begin(fs, grant, open);
+    Ok(())
+}
 
 /// The service's settings: times in nanoseconds of the monotonic clock.
 #[derive(Clone, Copy, Debug)]
@@ -126,6 +166,9 @@ struct Open {
 }
 
 mod demand;
+
+/// Bytes of chunks and dirty bits a session's mappings hold at most.
+pub const MAPPED_BYTES: usize = demand::LIMIT;
 pub mod group;
 mod ledger;
 
@@ -138,8 +181,18 @@ struct Session {
     grant: u64,
     used: u64,
     handles: Vec<Option<Handle>>,
+    /// The first handles that are the grant's own and are not released.
+    roots: usize,
     txns: Vec<Open>,
     next_txn: u64,
+}
+
+/// A grant made by `DERIVE`: what a session opened through it begins with.
+struct Derived {
+    badge: u64,
+    /// The badge of the grant whose session made it.
+    by: u64,
+    roots: Vec<Handle>,
 }
 
 /// Why a request stops.
@@ -273,6 +326,9 @@ pub struct Service<D: BlockDevice + Clone> {
     /// sequence number an answer carries goes with it (F3 review, F-18).
     generation: u64,
     nonce: u64,
+    /// The derived grants that are, [`GRANTS`] at most, and how many were made.
+    derived: Vec<Derived>,
+    derived_made: u64,
     /// Which instance of the service this is, in every badge and generation.
     instance: u64,
     last_checkpoint: u64,
@@ -360,7 +416,9 @@ fn alive<D: BlockDevice>(fs: &mut Fs<D>, txn: Option<&mut Txn>, handle: &Handle)
 
 impl<D: BlockDevice + Clone> Service<D> {
     /// The service over an open pool, with no session.
-    pub fn new(fs: Fs<D>, config: Config) -> Self {
+    pub fn new(mut fs: Fs<D>, config: Config) -> Self {
+        // The service's heap is bounded.
+        fs.set_cache_limit(nacre_fs::CACHE_BYTES);
         Self {
             fs: Some(fs),
             config,
@@ -368,6 +426,8 @@ impl<D: BlockDevice + Clone> Service<D> {
             ledger: ledger::Ledger::default(),
             generation: 1,
             nonce: 0,
+            derived: Vec::new(),
+            derived_made: 0,
             instance: 0,
             last_checkpoint: 0,
             last_retention: 0,
@@ -454,10 +514,24 @@ impl<D: BlockDevice + Clone> Service<D> {
         if self.fs.is_none() {
             return Err(status::FAILED);
         }
-        let slot = match self.sessions.iter().position(Option::is_none) {
+        // A derived grant has one session at a time: a new one takes the old
+        // one's place, so that its holder cannot take every place.
+        let derived = grant & DERIVED_BADGE != 0;
+        if derived && !self.derived.iter().any(|d| d.badge == grant) {
+            return Err(status::DENIED);
+        }
+        let held = self.sessions.iter().position(|s| derived && s.as_ref().is_some_and(|s| s.grant == grant));
+        let of_derived = |s: &Option<Session>| s.as_ref().is_some_and(|s| s.grant & DERIVED_BADGE != 0);
+        // Their share of the places is used up: only one of theirs that is
+        // idle makes room.
+        let share_used = derived && held.is_none() && self.sessions.iter().filter(|s| of_derived(s)).count() >= DERIVED_SESSIONS;
+        let free = self.sessions.iter().position(Option::is_none).filter(|_| !share_used);
+        let slot = match held.or(free) {
             Some(slot) => slot,
             None => {
-                let idlest = (0..SESSIONS).min_by_key(|&slot| self.sessions[slot].as_ref().map_or(0, |s| s.used));
+                let idlest = (0..SESSIONS)
+                    .filter(|&slot| !share_used || of_derived(&self.sessions[slot]))
+                    .min_by_key(|&slot| self.sessions[slot].as_ref().map_or(0, |s| s.used));
                 match idlest {
                     Some(slot) if self.sessions[slot].as_ref().is_some_and(|s| now.saturating_sub(s.used) > self.config.idle) => slot,
                     _ => return Err(status::FULL),
@@ -470,9 +544,20 @@ impl<D: BlockDevice + Clone> Service<D> {
         let Some(fs) = self.fs.as_ref() else {
             return Err(status::FAILED);
         };
-        let rights = Rights((grant & u64::from(Rights::ALL.0)) as u16);
         let mut handles = vec![None; HANDLES];
-        handles[ROOT_HANDLE as usize - 1] = Some(fs.root().derive(rights));
+        let roots = match self.derived.iter().find(|d| derived && d.badge == grant) {
+            Some(derived) => {
+                for (place, root) in handles.iter_mut().zip(&derived.roots) {
+                    *place = Some(*root);
+                }
+                derived.roots.len()
+            }
+            None => {
+                let rights = Rights((grant & u64::from(Rights::ALL.0)) as u16);
+                handles[ROOT_HANDLE as usize - 1] = Some(fs.root().derive(rights));
+                1
+            }
+        };
         // The nonce never wraps into the instance's bits: used up, no more sessions.
         if self.nonce + 1 >= 1 << NONCE_BITS {
             return Err(status::FULL);
@@ -485,6 +570,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             grant,
             used: now,
             handles,
+            roots,
             txns: Vec::new(),
             next_txn: 1,
         });
@@ -516,6 +602,41 @@ impl<D: BlockDevice + Clone> Service<D> {
             }
             keep
         });
+    }
+
+    /// The grant the session in `slot` is of.
+    pub fn grant_of(&self, slot: usize) -> Option<u64> {
+        self.sessions.get(slot)?.as_ref().map(|s| s.grant)
+    }
+
+    /// Every grant that sessions of the grant `by` made ends, with its
+    /// sessions: whoever made them is gone. Answers the places closed, bit `n`
+    /// for the place `n`.
+    pub fn end_made_by(&mut self, by: u64) -> u8 {
+        let mut closed = 0;
+        while let Some(at) = self.derived.iter().position(|d| d.by == by) {
+            closed |= self.end_derived(at);
+        }
+        closed
+    }
+
+    fn end_derived(&mut self, at: usize) -> u8 {
+        let grant = self.derived.remove(at).badge;
+        let mut closed = 0;
+        for slot in 0..SESSIONS {
+            if self.sessions[slot].as_ref().is_some_and(|s| s.grant == grant) {
+                self.close(slot);
+                closed |= 1 << slot;
+            }
+        }
+        self.ledger.forget(grant);
+        closed
+    }
+
+    /// The program could not give the capability of the derived grant of
+    /// `badge` to whoever asked: the grant is gone again.
+    pub fn forget_derived(&mut self, badge: u64) {
+        self.derived.retain(|d| d.badge != badge);
     }
 
     /// How long the program should wait before it hands this request over:
@@ -686,6 +807,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                     return Err(RewireError::NotThePool);
                 }
                 self.fs = Some(fs);
+                self.bound_cache();
                 self.forget_unmade();
                 Ok(())
             }
@@ -792,6 +914,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         }) {
             self.fs = None;
         }
+        self.bound_cache();
         if self.fs.is_none() {
             // A rewire holds a new drive to this.
             self.lost_at = Some(at);
@@ -824,11 +947,10 @@ impl<D: BlockDevice + Clone> Service<D> {
         if fs.info().read_only {
             return;
         }
-        for session in self.sessions.iter_mut().flatten() {
-            for handle in session.handles.iter_mut().flatten() {
-                if !fs.has_made(handle) {
-                    *handle = handle.gone();
-                }
+        let sessions = self.sessions.iter_mut().flatten().flat_map(|s| s.handles.iter_mut().flatten());
+        for handle in sessions.chain(self.derived.iter_mut().flat_map(|d| d.roots.iter_mut())) {
+            if !fs.has_made(handle) {
+                *handle = handle.gone();
             }
         }
     }
@@ -1067,6 +1189,9 @@ impl<D: BlockDevice + Clone> Service<D> {
             self.close(slot);
             return fail(status::OK);
         }
+        if label == op::UNDERIVE {
+            return fail(self.underive(slot, words[0], clock.monotonic));
+        }
         if self.detached {
             // The periodic work, just now, found the driver gone: this request
             // has not begun, and is kept to run after the rewire.
@@ -1129,6 +1254,21 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
     }
 
+    /// `UNDERIVE`: nothing of the pool is touched, so it is done also while
+    /// the pool cannot be reached.
+    fn underive(&mut self, slot: usize, grant: u64, now: u64) -> u32 {
+        let Some(session) = self.sessions.get_mut(slot).and_then(Option::as_mut) else {
+            return status::NO_SESSION;
+        };
+        session.used = now;
+        let by = session.grant;
+        let Some(at) = self.derived.iter().position(|d| d.badge == grant && d.by == by) else {
+            return status::NOT_FOUND;
+        };
+        self.end_derived(at);
+        status::OK
+    }
+
     /// `result`, unless the transaction the request was in now holds more
     /// than it may: then it is aborted and the request answers `FULL`. Asked
     /// after every request in one, since a read and a refusal are noted in it
@@ -1167,11 +1307,19 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
     }
 
+    /// For a pool opened again.
+    fn bound_cache(&mut self) {
+        if let Some(fs) = &mut self.fs {
+            fs.set_cache_limit(nacre_fs::CACHE_BYTES);
+        }
+    }
+
     /// Where the open transactions began, as the session in `slot` sees them.
     fn open_since(&self, slot: usize, now: u64) -> OpenSince {
         let mut open = OpenSince::default();
         let earlier = |known: Option<u64>, began: u64| Some(known.map_or(began, |k| k.min(began)));
         for (place, session) in self.sessions.iter().enumerate() {
+            open.live[place] = session.as_ref().map_or(0, |s| s.grant);
             for t in session.iter().flat_map(|s| &s.txns) {
                 let began = t.txn.began();
                 if place == slot {
@@ -1192,6 +1340,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let flags = self.flags();
         let open = self.open_since(slot, clock.monotonic);
         let ledger = &mut self.ledger;
+        let (derived, derived_made, instance) = (&mut self.derived, &mut self.derived_made, self.instance);
         let (Some(fs), Some(session)) = (self.fs.as_mut(), self.sessions[slot].as_mut()) else {
             return refuse(status::NO_SESSION);
         };
@@ -1242,6 +1391,8 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let (result, output) = session.demand(fs, ledger, label, words, buffer)?;
                 Ok(([result[0], result[1], result[2], generation], output))
             }
+            // What a program that was handed folders has no use for.
+            op::INFO | op::VOLUME if session.grant & DERIVED_BADGE != 0 => refuse(status::DENIED),
             op::INFO => Ok(([generation, fs.head(), fs.info().free_blocks, flags], 0)),
             op::VOLUME => {
                 // A name is at most a record's, far less than the buffer.
@@ -1273,6 +1424,10 @@ impl<D: BlockDevice + Clone> Service<D> {
                 if d >> 24 != 0 || marks & !(mark::NO_HISTORY | mark::NEVER_PURGE) != 0 || (what == kind::DIR && (marks != 0 || shift != 0)) {
                     return refuse(status::INVALID);
                 }
+                // A program cannot pin the pool full for good.
+                if marks & mark::NEVER_PURGE != 0 && session.grant & DERIVED_BADGE != 0 {
+                    return refuse(status::DENIED);
+                }
                 if session.handles.iter().all(Option::is_some) {
                     return refuse(status::FULL);
                 }
@@ -1289,6 +1444,24 @@ impl<D: BlockDevice + Clone> Service<D> {
             op::REMOVE => {
                 let name = String::from(text(&buffer[..input])?);
                 let dir = session.handle(a)?;
+                if b == 0 {
+                    // A file of many chunks is shortened first, in changes of
+                    // their own: one that held them all would take more
+                    // memory than there is, and is refused.
+                    // What is wrong with the request is said by the change below.
+                    if let Ok(Some((file, cuts))) = fs.cuts_of_removed(None, &dir, &name, PIECE_CHUNKS)
+                        && !cuts.is_empty()
+                    {
+                        for &cut in cuts.iter().rev() {
+                            piece(fs, ledger, (session.grant, open), &file, cut)?;
+                        }
+                        settle_pieces(fs, ledger, (session.grant, open))?;
+                    }
+                } else if let Some(txn) = session.txn(b)?
+                    && matches!(fs.cuts_of_removed(Some(txn), &dir, &name, TXN_ITEMS), Ok(Some((_, cuts))) if !cuts.is_empty())
+                {
+                    return refuse(status::FULL);
+                }
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &dir)?;
                     Ok(fs.remove(txn, &dir, &name)?)
@@ -1433,6 +1606,20 @@ impl<D: BlockDevice + Clone> Service<D> {
             }
             op::TRUNCATE => {
                 let file = session.handle(a)?;
+                if b == 0 {
+                    if let Ok(cuts) = fs.cuts_of(None, &file, c, PIECE_CHUNKS)
+                        && !cuts.is_empty()
+                    {
+                        for &cut in cuts.iter().rev() {
+                            piece(fs, ledger, (session.grant, open), &file, cut)?;
+                        }
+                        settle_pieces(fs, ledger, (session.grant, open))?;
+                    }
+                } else if let Some(txn) = session.txn(b)?
+                    && matches!(fs.cuts_of(Some(txn), &file, c, TXN_ITEMS), Ok(cuts) if !cuts.is_empty())
+                {
+                    return refuse(status::FULL);
+                }
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &file)?;
                     Ok(fs.truncate(txn, &file, c)?)
@@ -1443,6 +1630,9 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let file = session.handle(a)?;
                 if c > 1 {
                     return refuse(status::INVALID);
+                }
+                if session.grant & DERIVED_BADGE != 0 {
+                    return refuse(status::DENIED);
                 }
                 let ((), sequence) = change!(|fs, txn| {
                     alive(fs, Some(&mut *txn), &file)?;
@@ -1501,11 +1691,58 @@ impl<D: BlockDevice + Clone> Service<D> {
             }
             op::RELEASE => {
                 session.handle(a)?;
-                if a == ROOT_HANDLE {
+                if a <= session.roots as u64 {
                     return refuse(status::INVALID);
                 }
                 session.handles[a as usize - 1] = None;
                 Ok(([0; 4], 0))
+            }
+            op::DERIVE if label == op::DERIVE => {
+                let asked = &buffer[..input];
+                let count = input / ROOT_BYTES;
+                if input % ROOT_BYTES != 0 || count == 0 || count > ROOTS || d > DERIVED_CAP_MOST {
+                    return refuse(status::INVALID);
+                }
+                // A derived grant has no `GRANT`, and one of a capped grant
+                // would not be counted against its cap.
+                if session.grant & DERIVED_BADGE != 0 || proto::cap_mebibytes(session.grant) != 0 {
+                    return refuse(status::DENIED);
+                }
+                if derived.len() >= GRANTS || *derived_made >= DERIVED_MADE {
+                    return refuse(status::FULL);
+                }
+                let mut roots = Vec::with_capacity(count);
+                for one in asked.chunks_exact(ROOT_BYTES) {
+                    let word = |at: usize| u64::from_le_bytes(core::array::from_fn(|i| one[at + i]));
+                    let (handle, rights) = (session.handle(word(0))?, word(8));
+                    if rights & !GIVEN != 0 || rights == 0 {
+                        return refuse(status::INVALID);
+                    }
+                    if !handle.rights().has(Rights::GRANT) || handle.commit().is_some() {
+                        return refuse(status::DENIED);
+                    }
+                    // The top is every name there is, also those that are
+                    // the shell's.
+                    if handle.is_top() {
+                        return refuse(status::DENIED);
+                    }
+                    alive(fs, None, &handle)?;
+                    // What is written to a never-purge file is kept for
+                    // good: not by a program it is named to.
+                    let handed = handle.derive(Rights(rights as u16));
+                    let stat = fs.stat(None, &handle)?;
+                    if handed.rights().has(Rights::WRITE)
+                        && handle.kind() != Kind::Dir
+                        && u64::from(stat.flags.0) & mark::NEVER_PURGE != 0
+                    {
+                        return refuse(status::NEVER_PURGE);
+                    }
+                    roots.push(handed);
+                }
+                let badge = proto::derived(instance, *derived_made, d);
+                *derived_made += 1;
+                derived.push(Derived { badge, by: session.grant, roots });
+                Ok(([badge, 0, 0, generation], 0))
             }
             op::OPEN_AT => {
                 // Not asked whether the object is still there: a file that

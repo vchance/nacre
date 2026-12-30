@@ -60,6 +60,20 @@ pub mod kind {
     /// eight little-endian bytes, and then its bytes. The handle's name is
     /// the path it was handed over under.
     pub const FILE: u32 = 3;
+    /// A folder or a file of the file service, which the program opens below
+    /// the handle's name, a path from the top. The slot is the capability of
+    /// a derived grant (`docs/filesystem-service.md` 3.1), the same for all of
+    /// them: the n-th handle of this kind of one slot is the handle `n` of a
+    /// session opened through it. The rights are the file service's.
+    pub const PATH: u32 = 4;
+    /// As [`PATH`], handed over to be written too. What may be done with it is
+    /// the grant's to say; this only tells the program what to expect.
+    pub const PATH_WRITE: u32 = 5;
+    /// A folder of a stick, the name its path: the slot holds the badged
+    /// capability of the stick's reader, the same for all of them, and the
+    /// n-th handle of this kind is the folder `n` of the grant
+    /// (`docs/design-posix.md` 8.2). Read only.
+    pub const STICK_PATH: u32 = 6;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

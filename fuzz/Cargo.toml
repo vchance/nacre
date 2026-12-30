@@ -19,6 +19,7 @@ pci = { path = "../pci" }
 iommu = { path = "../iommu" }
 nacre-fs = { path = "../fs" }
 nacre-files = { path = "../files" }
+nacre-posix = { path = "../posix-logic" }
 nacre-net = { path = "../net" }
 nacre-start = { path = "../start" }
 nacre-linker = { path = "../linker" }
@@ -31,11 +32,20 @@ nacre-usbnic = { path = "../usbnic" }
 nacre-xhci = { path = "../xhci" }
 nacre-fat = { path = "../fat", features = ["own-volume"] }
 nacre-usbstor = { path = "../usbstor", features = ["write"] }
+nacre-gpt = { path = "../gpt" }
+nacre-stick = { path = "../stick" }
 # The TLS client, the only place `test-roots` and `test-provider` are turned on besides the host tests
 # (scripts/check-tls.py).
 nacre-tls = { path = "../tls/nacre-tls", features = ["test-roots", "test-provider"] }
 nacre-tls-provider = { path = "../tls/nacre-tls-provider" }
 rustls = { version = "=0.23.49", default-features = false }
+
+[[bin]]
+name = "stick_server"
+path = "fuzz_targets/stick_server.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "blk_vector"
@@ -89,6 +99,13 @@ bench = false
 [[bin]]
 name = "files_damage"
 path = "fuzz_targets/files_damage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "files_grant"
+path = "fuzz_targets/files_grant.rs"
 test = false
 doc = false
 bench = false
@@ -276,6 +293,13 @@ bench = false
 [[bin]]
 name = "linker"
 path = "fuzz_targets/linker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "posix_path"
+path = "fuzz_targets/posix_path.rs"
 test = false
 doc = false
 bench = false

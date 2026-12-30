@@ -951,9 +951,11 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
 }
 
 /// What the shell may do with files: read, write, look up, list, create and
-/// remove, but no history, policy, mapping or passing on (`nacre_fs::Rights`);
-/// and a number above them, which tells clients apart.
-const SHELL_GRANT: u64 = 0x2_0000 | 0b111_1011;
+/// remove, and hand a narrower grant of a folder or a file to a program it
+/// starts (`GRANT`, `docs/filesystem-service.md` 3.1); no history, policy or
+/// mapping (`nacre_fs::Rights`); and a number above them, which tells clients
+/// apart.
+const SHELL_GRANT: u64 = 0x2_0000 | 0b10_0111_1011;
 
 /// Starts the shell on the console's endpoint and gives it the images, in the
 /// slots the boot information names, and with `files` a grant of the file
@@ -1393,9 +1395,11 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Pages of the file service: its pool (4 MiB), eight sessions' buffers, a
-/// heap of 12 MiB in one piece, and their tables.
-const FILES_PAGES: usize = 6144;
+/// Pages of the file service (32 MiB): its pool where that is in memory
+/// (4 MiB), eight sessions' buffers, their tables, and a heap for all that it
+/// holds at once (`docs/filesystem-service.md`, "Who holds how much";
+/// `files/tests/memory.rs`).
+const FILES_PAGES: usize = 8192;
 /// How long the file service's test may take, on an emulator.
 const FILES_PATIENCE: u64 = 120_000_000_000;
 /// The grant of the test's clients: every right over the root folder

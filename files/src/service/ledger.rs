@@ -5,14 +5,15 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use nacre_fs::{BlockDevice, Durability, Error, Fs, OWNER_KEYS, OWNERS, OpenSince, Txn};
+use nacre_fs::{BlockDevice, Durability, Error, Fs, OWNER_BYTES, OWNER_KEYS, OWNERS, OpenSince, Txn};
 
 use super::{SESSIONS, Stop, refuse};
-use crate::proto::{CAP_SHIFT, SESSION_BADGE, TXN_ITEMS, status};
+use crate::proto::{TXN_ITEMS, cap_mebibytes, status};
 
-// Each session has a share even if each is of another grant, and the largest
-// transaction fits in one.
-const _: () = assert!(OWNERS == SESSIONS && TXN_ITEMS <= OWNER_KEYS / 2);
+// Each session has a share even if each is of another grant. The largest
+// transaction fits in one by count, and by bytes where its names are of up to
+// 55 bytes: a key and its place in the log then take at most 160.
+const _: () = assert!(OWNERS == SESSIONS && TXN_ITEMS <= OWNER_KEYS / 2 && TXN_ITEMS * 160 <= OWNER_BYTES);
 
 /// Of the keys that wait for a checkpoint, the ones remembered for one grant.
 const WAITING_KEYS: usize = 1 << 13;
@@ -20,7 +21,8 @@ const WAITING_KEYS: usize = 1 << 13;
 #[derive(Default)]
 pub(super) struct Ledger {
     /// Bytes stored through each grant that has a cap, by its badge. The
-    /// badges are the root task's choice, so they are few.
+    /// badges are the root task's choice and the derived grants that are, so
+    /// they are few.
     stored: BTreeMap<u64, u64>,
     /// What each of these grants changed since the last checkpoint, and the most
     /// tree nodes that each change can make it write.
@@ -43,6 +45,12 @@ fn total<D: BlockDevice>(fs: &Fs<D>, each: impl Iterator<Item = u64>) -> u64 {
 }
 
 impl Ledger {
+    /// A derived grant is gone: nothing more is counted for it.
+    pub(super) fn forget(&mut self, grant: u64) {
+        self.stored.remove(&grant);
+        self.waiting.remove(&grant);
+    }
+
     /// A request of a session under `grant` begins.
     pub(super) fn begin<D: BlockDevice>(&mut self, fs: &Fs<D>, grant: u64, open: OpenSince) {
         (self.grant, self.open) = (grant, open);
@@ -75,7 +83,7 @@ impl Ledger {
     /// Whether the session may commit `txn` now. Nothing is changed by the
     /// refusal, and the transaction may stay open.
     pub(super) fn admit<D: BlockDevice>(&mut self, fs: &mut Fs<D>, txn: &mut Txn) -> Result<(), Stop> {
-        let cap = (self.grant & !SESSION_BADGE) >> CAP_SHIFT << 20;
+        let cap = cap_mebibytes(self.grant) << 20;
         if cap != 0 && !txn.is_empty() {
             let (content, items) = fs.stores(txn);
             // Taking away needs room too, for the versions of the trees. So that
@@ -114,7 +122,7 @@ impl Ledger {
 
     /// Commits a transaction that [`Self::admit`] let through.
     pub(super) fn commit<D: BlockDevice>(&mut self, fs: &mut Fs<D>, txn: Txn, durability: Durability) -> Result<u64, Stop> {
-        if self.grant >> CAP_SHIFT == 0 {
+        if cap_mebibytes(self.grant) == 0 {
             return Ok(fs.commit_as(self.grant, txn, durability)?);
         }
         let (content, _) = fs.stores(&txn);

@@ -41,6 +41,7 @@ pub(super) fn said(error: Error) -> Failure {
         Error::Status(status::TOO_LARGE) => "too large",
         Error::Status(status::NO_SPACE) => "the disk is full",
         Error::Status(status::CONFLICT) => "another program changed it; try again",
+        Error::Status(status::NEVER_PURGE) => "that file is never purged: not handed over to be written, as what a program wrote would be kept for good",
         Error::Status(status::FULL | status::LATER) => "the file system is busy; try again",
         Error::Status(status::READ_ONLY) => "the file system takes no writes",
         Error::Status(status::CORRUPT) => "what is on the disk is damaged",
@@ -821,32 +822,53 @@ pub(super) const LIBRARY: Words = Words {
     large: "too much for --lib: 4 MiB at most, all libraries together",
 };
 
-/// The file at `path` as `--read` hands it over: a memory object of the
-/// shell's own holding its length, 8 bytes, and then its bytes, read through a
-/// mapping at `at` that is gone again. It only reads. A file of more than
-/// `most` bytes is refused.
-pub fn read_handed(path: &str, grant: u64, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
+/// A derived grant of the folders and files at `paths`, each to be read or,
+/// where it says so, written too, in their order, storing `mebibytes` at most
+/// (`docs/filesystem-service.md` 3.1): the capability a program opens its
+/// session with, and the grant's number, for [`ungrant`].
+pub fn grant(paths: &[(alloc::string::String, bool)], mebibytes: u64, grant: u64) -> Result<(u64, u64), Failure> {
     let mut session = open(grant)?;
-    let read = take_handed(&mut session, path.trim_matches('/'), interrupt, at, most);
+    let made = (|| {
+        let mut roots = alloc::vec::Vec::new();
+        for (path, write) in paths {
+            let handle = folder(&mut session, 0, path).map_err(said)?;
+            roots.push((handle, if *write { WRITING } else { READING }));
+        }
+        session.derive(&roots, mebibytes).map_err(said)
+    })();
     let _ = session.close();
-    read
+    made
 }
 
-fn take_handed(session: &mut Session, path: &str, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
-    let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
-    let stat = session.stat(file, 0).map_err(said)?;
-    if stat.kind != kind::FILE {
-        return Err(Failure::Said("--read takes a file"));
-    }
-    if stat.size > most {
-        return Err(Failure::Said(TOO_MUCH));
-    }
-    handed(stat.size as usize, at, |into| fill(session, file, interrupt, into))
+/// The blocks of 4 KiB that are free on the pool.
+pub fn free_blocks(grant: u64) -> Result<u64, Failure> {
+    let mut session = open(grant)?;
+    let info = session.info().map_err(said);
+    let _ = session.close();
+    Ok(info?[2])
 }
+
+/// Takes the derived grant of `number` away, and any session of it. `false`
+/// if that could not be asked for now: all places of the service are taken, or
+/// its driver is being replaced.
+pub fn ungrant(number: u64, grant: u64) -> bool {
+    let Ok(mut session) = open(grant) else { return false };
+    // One that the service does not know is gone already.
+    let gone = matches!(session.underive(number), Ok(()) | Err(Error::Status(status::NOT_FOUND)));
+    let _ = session.close();
+    gone
+}
+
+/// Read, look up and list: what `--read` gives below a folder, or of a file.
+/// The file service's rights (`nacre_fs::Rights`).
+pub const READING: u64 = 0b1_1001;
+/// And write, append, create and remove: what `--write` gives. No history, no
+/// mapping, no grant and no administration.
+pub const WRITING: u64 = user::files::proto::GIVEN as u64;
 
 pub const TOO_MUCH: &str = "too much for --read: 4 MiB at most, all files together";
 
-/// The object `--read` hands over for a file of `bytes` bytes, which `fill`
+/// The object `--read` hands over for a file of a stick, of `bytes` bytes, which `fill`
 /// reads: its length, 8 bytes, and then them.
 pub fn handed(bytes: usize, at: Spot, fill: impl FnOnce(&mut [u8]) -> Result<(), Failure>) -> Result<ProgramFile, Failure> {
     const HEADER: usize = 8;
