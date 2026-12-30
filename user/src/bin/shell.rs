@@ -242,9 +242,10 @@ struct Start<'a> {
     folders: Option<&'a Folders>,
 }
 
-/// Whether `--write` works in the laptop's writing build: the owner's to
-/// decide, and not decided. Nowhere else is this said.
-const WRITE_IN_THE_WRITING_BUILD: bool = false;
+/// Whether `--write` works in the laptop's writing build. The owner decided
+/// that it does, on 2026-12-30 (docs/design-posix.md 9.1). Nowhere else is
+/// this said.
+const WRITE_IN_THE_WRITING_BUILD: bool = true;
 /// What a program that may write stores at most, in MiB, if `--space` does not
 /// say: it cannot fill the drive and push the history out.
 const SPACE: u64 = 64;

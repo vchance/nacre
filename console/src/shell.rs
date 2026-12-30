@@ -235,8 +235,8 @@ fn space(word: &str) -> Option<u64> {
 }
 
 /// Why `--write` is refused in a build, if it is. Whether programs from files
-/// change anything in the laptop's writing build is the owner's to say:
-/// `opened` is that answer.
+/// change anything in the laptop's writing build is the owner's to say, and
+/// may be said again: `opened` is that answer.
 pub fn write_refusal(writing_build: bool, opened: bool) -> Option<&'static str> {
     (writing_build && !opened).then_some("--write is not open in the laptop's writing build: a program there changes no file. --read works")
 }

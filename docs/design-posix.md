@@ -440,10 +440,17 @@ Lua, `run --read` and `startcheck`'s greedy run have not run there.
   the drive or the stick a file is copied from chooses that code, once someone
   types its name.
 - **What such a program gets:** the console, a budget of its own, and what
-  `run` names with `--read`. Nothing else: no network, no disk, no device.
-- **It changes no file in the laptop's writing build.** `--write` is refused
-  there until the owner says otherwise: one constant in the shell,
-  `WRITE_IN_THE_WRITING_BUILD`, and `x86-full-nvme-serve` checks the refusal.
+  `run` names with `--read` and `--write`. Nothing else: no network, no disk,
+  no device.
+- **It may write to the Nacre partition there, below what is named at each
+  start.** The owner decided this on 2026-12-30, and it replaces "a program
+  changes no file in the laptop's writing build". A program stores 64 MiB at
+  most unless `--space` says otherwise; `.nacre` and the top folder are not
+  handed over to be written, a stick is not written, and nothing else on the
+  drive is within reach: the gates that hold the build to one drive and one
+  area are as they were. The answer is one constant in the shell,
+  `WRITE_IN_THE_WRITING_BUILD`. `x86-full-nvme-serve` has a program write
+  there and try what it may not. **It has not run on a PC.**
 - **What it can still do:** the budget does not limit how many threads, domains,
   endpoints and notifications a program makes, and those tables are the whole
   machine's (section 10). A program can take the domains and threads that are

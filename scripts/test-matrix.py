@@ -10614,8 +10614,17 @@ def programs_from_files(b, program_bytes):
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
     said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
     said("run --read /keep.bin /check handed", "handed /keep.bin: 8 bytes [keep me]", "exited with code 0")
-    # Programs change nothing here: the owner has not said they may.
-    said("run --write /w /check", "--write is not open in the laptop's writing build")
+    # A program writes below what it was handed, and nowhere else: the owner
+    # allowed it on 2026-12-30 (docs/design-posix.md 9.1).
+    b.answered("folder out", "made the folder out")
+    b.answered("folder in", "made the folder in")
+    b.answered("write in/a x", "wrote 2 bytes to in/a")
+    said("run --write /out --read /in --space 1M /check written", "a file is made: ok", "no move out: ok", "no move in: ok",
+         "no history: ok", "../x: ok", "no grant of its own: ok", "the space ends: ok", "what was stored stays: ok",
+         "and can be removed: ok", "exited with code 0")
+    said("run --write / /check", "the top folder is not handed over to be written")
+    said("run --write /.nacre /check", "what is in .nacre is the shell's")
+    b.answered("show in/a", "x")
     number = greedy()
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
