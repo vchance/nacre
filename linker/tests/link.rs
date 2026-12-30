@@ -446,7 +446,7 @@ fn tables_in_the_code_are_said_to_be_there() {
 /// Stage 2: needs, the order of start functions, and versions.
 mod needed {
     use super::*;
-    use nacre_linker::{Exports, Refusal, order};
+    use nacre_linker::{Exports, Needed, Refusal, order};
 
     const VERSYM: usize = RO + 0xc00;
     const VERSIONS: usize = RO + 0xd00;
@@ -484,12 +484,13 @@ mod needed {
 
     /// Where `asks`'s call of `lua_pushnumber` is bound with `needed`, and
     /// the program's names.
-    fn bound(asks: &Make, needed: &[&Exports<'_>]) -> Result<u64, String> {
+    fn bound(asks: &Make, others: &[&Exports<'_>]) -> Result<u64, String> {
+        let needed: Vec<Needed> = others.iter().map(|&names| Needed { name: b"V1", names, shipped: false }).collect();
         let program = program_image();
         let names = exports(&program, X86, SLIDE).unwrap();
         let image = build(asks);
         let library = Library::needing(&image, X86).unwrap();
-        match library.link_in(BASE, needed, &names) {
+        match library.link_in(BASE, &needed, &names) {
             Ok(linked) => Ok(linked.pieces[2].writes.iter().find(|w| w.0 == 0x108).unwrap().1),
             Err(why) => {
                 let mut line = String::new();
@@ -577,5 +578,113 @@ mod needed {
         assert_eq!(order(&[(&b"a"[..], &a[..]), (b"b", &b)]), Err((0, Refusal::Circle(b"b"))));
         assert_eq!(order(&[(&b"a"[..], &b[..])]), Err((0, Refusal::Circle(b"a"))));
         assert_eq!(order(&[(&b"a"[..], &a[..])]), Err((0, Refusal::Needs(b"b"))));
+    }
+}
+
+/// What the review of stage 2 asked for.
+mod wired {
+    use super::*;
+    use nacre_linker::{Exports, Joined, Needed, wire};
+
+    const OTHER: u64 = BASE + 0x1000_0000;
+    const OURS: u64 = BASE + 0x2000_0000;
+
+    /// A library that has `lua_pushnumber` and nothing else.
+    fn has_it() -> Vec<u8> {
+        let mut make = good();
+        make.symbols = vec![defined("lua_pushnumber", RX + 0x40)];
+        make.rela = Vec::new();
+        make.jumps = Vec::new();
+        // No start function, whose word would need a relocation.
+        make.dynamic = Vec::new();
+        build(&make)
+    }
+
+    fn at(image: &[u8], base: u64) -> Exports<'_> {
+        Library::needing(image, X86).unwrap().exports_at(base).unwrap()
+    }
+
+    /// Where `good`'s call of `lua_pushnumber` is bound with `needed`.
+    fn bound(needed: &[(&Exports<'_>, bool)]) -> Result<u64, String> {
+        let program = program_image();
+        let names = exports(&program, X86, SLIDE).unwrap();
+        let image = build(&good());
+        let needed: Vec<Needed> =
+            needed.iter().map(|&(names, shipped)| Needed { name: b"it", names, shipped }).collect();
+        match Library::needing(&image, X86).unwrap().link_in(BASE, &needed, &names) {
+            Ok(linked) => Ok(linked.pieces[2].writes.iter().find(|w| w.0 == 0x108).unwrap().1),
+            Err(why) => {
+                let mut line = String::new();
+                why.say(&mut line, "lua").unwrap();
+                Err(line)
+            }
+        }
+    }
+
+    #[test]
+    fn the_systems_library_comes_first_and_two_others_are_refused() {
+        let image = has_it();
+        let (other, ours) = (at(&image, OTHER), at(&image, OURS));
+        // Named before the system's, it still does not take its place.
+        assert_eq!(bound(&[(&other, false), (&ours, true)]), Ok(OURS + RX as u64 + 0x40));
+        assert_eq!(
+            bound(&[(&other, false), (&ours, false)]),
+            Err("needs lua_pushnumber, which two of the libraries it needs have".into())
+        );
+    }
+
+    #[test]
+    fn one_needed_twice_is_needed_once() {
+        let mut make = good();
+        make.dynamic.extend([(1, 1), (1, 1)]);
+        let image = build(&make);
+        assert_eq!(Library::needing(&image, X86).unwrap().needs(), [b"libother.so"]);
+    }
+
+    fn joined<'a>(name: &'a str, image: &'a [u8], shipped: bool) -> Joined<'a> {
+        let library = if shipped { Library::shipped(image, X86) } else { Library::needing(image, X86) };
+        Joined { name: name.as_bytes(), library: library.unwrap(), shipped }
+    }
+
+    fn said_of_wiring(program: &[u8], libraries: &[Joined<'_>]) -> String {
+        let mut at = 0;
+        let wired = wire(program, X86, SLIDE, None, libraries, |_, _| {
+            at += 2 << 30;
+            Some(BASE + at)
+        });
+        match wired {
+            Ok(_) => "wired".into(),
+            Err(why) => {
+                let mut line = String::new();
+                why.say(&mut line, libraries, "lua").unwrap();
+                line
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_with_a_c_library_takes_none_of_the_systems() {
+        let library = has_it();
+        let mut program = program_image();
+        program.extend_from_slice(b"NACRE-LIBC-ONCE");
+        assert_eq!(
+            said_of_wiring(&program, &[joined("libc.so.1", &library, true)]),
+            "lua has its own C library: it takes none of the system's"
+        );
+        assert_eq!(said_of_wiring(&program, &[joined("libz.so", &library, false)]), "wired");
+        assert_eq!(said_of_wiring(&program_image(), &[joined("libc.so.1", &library, true)]), "wired");
+    }
+
+    #[test]
+    fn a_missing_function_names_where_it_was_looked_for() {
+        let other = has_it();
+        let mut make = good();
+        make.dynamic.push((1, 1));
+        make.symbols[1] = wanted("deflateInit2_");
+        let image = build(&make);
+        assert_eq!(
+            said_of_wiring(&program_image(), &[joined("it", &image, false), joined("libother.so", &other, false)]),
+            "it needs the function deflateInit2_, which none of libother.so has, nor lua"
+        );
     }
 }

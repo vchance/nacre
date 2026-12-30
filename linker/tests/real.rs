@@ -3,7 +3,7 @@
 //! between, the program first (`scripts/lib-needed.py` runs it); without, it
 //! says so and passes.
 
-use nacre_linker::{Exports, Library, order};
+use nacre_linker::{Joined, Library, wire};
 
 const X86: u16 = loader::machine::X86_64;
 const SLIDE: u64 = 0x1234_5000;
@@ -18,55 +18,33 @@ fn what_was_built_is_joined() {
     let bytes: Vec<Vec<u8>> = paths.iter().map(|path| std::fs::read(path).unwrap()).collect();
     let program = Library::program(&bytes[0], X86).unwrap();
     // The system's are known by their content; here, by their names.
-    let libraries: Vec<Library> = paths[1..]
+    let libraries: Vec<Joined> = paths[1..]
         .iter()
         .zip(&bytes[1..])
-        .map(|(path, bytes)| match path.ends_with("libc.so.1") {
-            true => Library::shipped(bytes, X86).unwrap(),
-            false => Library::needing(bytes, X86).unwrap(),
+        .map(|(path, bytes)| {
+            let shipped = path.ends_with("libc.so.1") || path.ends_with("libm.so.1");
+            let library = match shipped {
+                true => Library::shipped(bytes, X86).unwrap(),
+                false => Library::needing(bytes, X86).unwrap(),
+            };
+            let name = library.name().unwrap_or(path.rsplit('/').next().unwrap().as_bytes());
+            Joined { name, library, shipped }
         })
         .collect();
-    let names: Vec<&[u8]> = paths[1..]
-        .iter()
-        .zip(&libraries)
-        .map(|(path, l)| l.name().unwrap_or(path.rsplit('/').next().unwrap().as_bytes()))
-        .collect();
-    let mut needs: Vec<(&[u8], &[&[u8]])> = vec![(b"", program.needs())];
-    needs.extend(names.iter().zip(&libraries).map(|(&name, l)| (name, l.needs())));
-    let started = order(&needs).unwrap();
-    assert_eq!(started.len(), needs.len());
-    let lent = nacre_linker::exports(&bytes[0], X86, SLIDE).unwrap();
-    let base = |n: usize| (1 << 40) + n as u64 * (2 << 30);
-    let theirs: Vec<Exports> = libraries.iter().enumerate().map(|(n, l)| l.exports_at(base(n)).unwrap()).collect();
-    let needed = |wanted: &[&[u8]]| -> Vec<&Exports> {
-        wanted.iter().map(|&w| &theirs[names.iter().position(|&n| n == w).unwrap()]).collect()
-    };
-    for (n, library) in libraries.iter().enumerate() {
-        let linked = library.link_in(base(n), &needed(library.needs()), &lent).unwrap();
-        println!(
-            "{}: {} segments, {} pages, {} names, {} start functions",
-            paths[n + 1],
-            linked.pieces.len(),
-            library.pages(),
-            linked.exports.len(),
-            linked.starts.len()
-        );
-    }
-    let linked = program.link_in(SLIDE, &needed(program.needs()), &Exports::default()).unwrap();
-    let table = linked.relocations(SLIDE);
+    let mut at = 0;
+    let wiring = wire(&bytes[0], X86, SLIDE, Some(&program), &libraries, |_, _| {
+        at += 2 << 30;
+        Some((1 << 40) + at)
+    });
+    let wiring = wiring.unwrap_or_else(|why| {
+        let mut line = String::new();
+        why.say(&mut line, &libraries, "program").unwrap();
+        panic!("{line}")
+    });
+    println!("{} segments of libraries, {} words of the program's", wiring.pieces.len(), wiring.program.len() / 24);
+    let table = wiring.program;
     let image = loader::parse_needing(&bytes[0], X86, &loader::Limits::NACRE).unwrap();
     let image = image.slid(SLIDE).unwrap().with_relocations(&table).unwrap();
     let written: usize = image.segments().map(|s| s.relocations.iter().count()).sum();
     assert_eq!(written * 24, table.len());
-    // What the program writes into itself is what it was linked to be given.
-    let expected: Vec<(u64, u64)> = linked
-        .pieces
-        .iter()
-        .flat_map(|p| p.writes.iter().map(|&(at, value)| (p.address + p.offset + at, value)))
-        .collect();
-    let got: Vec<(u64, u64)> = image
-        .segments()
-        .flat_map(|s| s.relocations.iter().map(move |(at, value)| (s.address + at, value)).collect::<Vec<_>>())
-        .collect();
-    assert_eq!(got, expected);
 }

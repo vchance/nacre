@@ -3,12 +3,17 @@
 //! 4 MiB of libraries and 4 MiB of files handed over, and the 2 MiB it splits
 //! off for the program, what is left beside its own image is little over 1 MiB,
 //! and a shell that runs out of it panics. So the files are bounded by what
-//! they make this crate collect, and this is the worst of them.
+//! they make this crate collect, and this is the worst of them: each file at
+//! its own limits, and, since stage 2 wires them all at once, the program and
+//! its libraries at their limits together.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use nacre_linker::{Library, RELOCATIONS_MOST, STARTS_MOST, SYMBOLS_MOST, Refusal, exports};
+use nacre_linker::{
+    Joined, Library, RELOCATIONS_MOST, RELOCATIONS_TOGETHER, Refusal, STARTS_MOST, SYMBOLS_MOST, SYMBOLS_TOGETHER,
+    VERSIONS_MOST, VERSIONS_TOGETHER, exports, wire,
+};
 
 struct Counting;
 static NOW: AtomicUsize = AtomicUsize::new(0);
@@ -43,13 +48,31 @@ const PROGRAM: u64 = 128 << 39;
 /// `defined` with a value in its code; `relocations` of them in a table of
 /// slots; `starts` start functions. `jumps` names the same table twice.
 fn file(base: u64, symbols: usize, defined: usize, relocations: usize, starts: usize, jumps: bool) -> Vec<u8> {
+    versioned(base, symbols, defined, relocations, starts, jumps, 0)
+}
+
+/// [`file`] that defines `versions` symbol versions, which its names have in
+/// turn.
+fn versioned(
+    base: u64,
+    symbols: usize,
+    defined: usize,
+    relocations: usize,
+    starts: usize,
+    jumps: bool,
+    versions: usize,
+) -> Vec<u8> {
     let page = |n: usize| n.next_multiple_of(0x1000);
     let hash = 0x1000;
     let table = hash + 8;
     let strings = table + symbols * 24;
     let strings_size = 1 + symbols * 8;
     let rela = (strings + strings_size).next_multiple_of(8);
-    let code = page(rela + relocations * 24);
+    let versym = rela + relocations * 24;
+    let verdef = (versym + symbols * 2).next_multiple_of(8);
+    // An entry, its name's record and the name.
+    let names = verdef + versions * 28;
+    let code = page(names + versions * 8);
     let data = code + 0x1000;
     let slots = data + starts * 8;
     let dynamic = slots + relocations * 8;
@@ -90,16 +113,31 @@ fn file(base: u64, symbols: usize, defined: usize, relocations: usize, starts: u
     for i in 0..starts {
         word(&mut out, data + i * 8, base + code as u64);
     }
+    for v in 0..versions {
+        let at = verdef + v * 28;
+        put(&mut out, at + 4, &(v as u16 + 2).to_le_bytes());
+        put(&mut out, at + 12, &20u32.to_le_bytes());
+        put(&mut out, at + 16, &28u32.to_le_bytes());
+        put(&mut out, at + 20, &((names + v * 8 - strings) as u32).to_le_bytes());
+        put(&mut out, names + v * 8, format!("V{v:05}").as_bytes());
+    }
+    for i in 1..symbols {
+        let number = if versions == 0 || i >= defined { 1 } else { 2 + (i % versions) as u16 };
+        put(&mut out, versym + i * 2, &number.to_le_bytes());
+    }
     let mut tags = vec![
         (4, base + hash as u64),
         (5, base + strings as u64),
-        (10, strings_size as u64),
+        (10, if versions == 0 { strings_size } else { names + versions * 8 - strings } as u64),
         (6, base + table as u64),
         (11, 24),
         (7, base + rela as u64),
         (8, relocations as u64 * 24),
         (9, 24),
     ];
+    if versions > 0 {
+        tags.extend([(0x6fff_fff0, base + versym as u64), (0x6fff_fffc, base + verdef as u64), (0x6fff_fffd, versions as u64)]);
+    }
     if jumps {
         tags.extend([(23, base + rela as u64), (2, relocations as u64 * 24), (20, 7)]);
     }
@@ -186,4 +224,64 @@ fn what_joining_takes() {
     let big = file(PROGRAM, 140_000, 140_000, 0, 0, false);
     let used = peak(|| assert!(matches!(exports(&big, X86, 0), Err(Refusal::TooMany(_, _)))));
     assert!(used < 64 << 10, "{used}");
+
+    together();
+}
+
+/// What wiring a program and its libraries takes at the limits they have
+/// together.
+fn together() {
+    // What is kept while the shell writes the start block: the wiring whole.
+    let used_by = |program: &[u8], needing: bool, libraries: &[Vec<u8>]| {
+        let mut said = String::new();
+        let used = peak(|| {
+            let needing = needing.then(|| Library::program(program, X86).unwrap());
+            let joined: Vec<Joined> = libraries
+                .iter()
+                .zip([&b"a"[..], b"b", b"c", b"d"])
+                .map(|(image, name)| Joined { name, library: Library::needing(image, X86).unwrap(), shipped: false })
+                .collect();
+            let mut at = 0;
+            let wired = wire(program, X86, 0, needing.as_ref(), &joined, |_, _| {
+                at += 2 << 30;
+                Some((1 << 40) + at)
+            });
+            if let Err(why) = wired {
+                why.say(&mut said, &joined, "lua").unwrap();
+            }
+        });
+        (used, said)
+    };
+    let four = |symbols: usize, relocations: usize, versions: usize| {
+        (0..4).map(|_| versioned(0, symbols, symbols / 2, relocations, 64, false, versions)).collect::<Vec<_>>()
+    };
+    let versions = VERSIONS_TOGETHER / 4;
+    assert!(versions <= VERSIONS_MOST);
+
+    // A program that lends, and libraries with the rest.
+    let lends = file(PROGRAM, SYMBOLS_TOGETHER / 2, SYMBOLS_TOGETHER / 2, 0, 0, false);
+    let libraries = four(SYMBOLS_TOGETHER / 8, RELOCATIONS_TOGETHER / 4, versions);
+    let (used, said) = used_by(&lends, false, &libraries);
+    println!("a program that lends and four libraries at the limits together: {used} bytes");
+    assert_eq!(said, "");
+    assert!(used <= MOST, "{used}");
+
+    // A program that needs them, with half of everything its own.
+    let needs = file(PROGRAM, SYMBOLS_TOGETHER / 2, SYMBOLS_TOGETHER / 2, RELOCATIONS_TOGETHER / 2, 0, false);
+    let libraries = four(SYMBOLS_TOGETHER / 8, RELOCATIONS_TOGETHER / 8, versions);
+    let (used, said) = used_by(&needs, true, &libraries);
+    println!("a program that needs four libraries, at the limits together: {used} bytes");
+    assert_eq!(said, "");
+    assert!(used <= MOST, "{used}");
+
+    // Past them, nothing is collected.
+    for (libraries, what) in [
+        (four(SYMBOLS_TOGETHER / 4, 8, 0), "symbols, with its libraries"),
+        (four(8, RELOCATIONS_TOGETHER / 4 + 64, 0), "relocations, with its libraries"),
+        (four(512, 8, VERSIONS_TOGETHER / 4 + 1), "symbol versions, with its libraries"),
+    ] {
+        let (used, said) = used_by(&lends, false, &libraries);
+        assert!(said.contains(what), "{said}");
+        assert!(used < MOST / 2, "{used}");
+    }
 }

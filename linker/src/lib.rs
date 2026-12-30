@@ -26,6 +26,9 @@
 
 extern crate alloc;
 
+mod wire;
+pub use wire::{Joined, Unjoined, Wiring, wire};
+
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
@@ -53,6 +56,15 @@ pub const NAME_MOST: usize = 1024;
 pub const NEEDED_MOST: usize = 8;
 /// The most symbol versions a file defines and asks for, together.
 pub const VERSIONS_MOST: usize = 256;
+// What a program and all its libraries have together, which is what the shell
+// holds at once while it wires them (`tests/memory.rs` counts it).
+
+/// The most symbols of a program and its libraries together.
+pub const SYMBOLS_TOGETHER: usize = 8192;
+/// The most relocations of a program and its libraries together.
+pub const RELOCATIONS_TOGETHER: usize = 8192;
+/// The most symbol versions of a program and its libraries together.
+pub const VERSIONS_TOGETHER: usize = 512;
 /// The bytes every C library of Nacre's holds: a library that has one of its
 /// own would have a second heap and a second `errno` (design, section 6).
 pub const LIBC_MARK: &[u8] = b"NACRE-LIBC-ONCE";
@@ -157,6 +169,10 @@ pub enum Refusal<'a> {
     Version(&'a [u8], &'a [u8]),
     /// Libraries that need each other.
     Circle(&'a [u8]),
+    /// A name that two of the needed libraries, neither the system's, have.
+    Twice(&'a [u8]),
+    /// A program that carries a C library, and is to have the system's too.
+    OwnLibc,
     /// A reference to what neither the library nor the program has: the name,
     /// and whether it is called.
     Missing(&'a [u8], bool),
@@ -205,6 +221,12 @@ impl Refusal<'_> {
                 printable(out, name)?;
                 out.write_str(", which needs it in turn")
             }
+            Refusal::Twice(name) => {
+                out.write_str("needs ")?;
+                printable(out, name)?;
+                out.write_str(", which two of the libraries it needs have")
+            }
+            Refusal::OwnLibc => out.write_str("has its own C library: it takes none of the system's"),
             Refusal::Missing(name, called) => {
                 out.write_str(if called { "needs the function " } else { "needs the name " })?;
                 printable(out, name)?;
@@ -330,8 +352,9 @@ struct Symbols<'a> {
     strings: &'a [u8],
     /// `DT_VERSYM`, two bytes for each symbol; empty if the file has none.
     versym: &'a [u8],
-    /// The name of each version the file defines or asks for, by its number.
-    versions: BTreeMap<u16, &'a [u8]>,
+    /// The name of each version the file defines or asks for, by its number,
+    /// and the file it is asked of.
+    versions: BTreeMap<u16, (&'a [u8], Option<&'a [u8]>)>,
 }
 
 /// The number of a version that says nothing: not seen from outside, or none.
@@ -349,6 +372,8 @@ struct Symbol<'a> {
     value: u64,
     /// The name of its version, if it has one.
     version: Option<&'a [u8]>,
+    /// The library that version is asked of.
+    of: Option<&'a [u8]>,
     /// `DT_VERSYM`'s word for it; [`GLOBAL`] if the file has no table.
     index: u16,
 }
@@ -393,9 +418,9 @@ impl<'a> Symbols<'a> {
         Ok(Some(found))
     }
 
-    fn version(&mut self, number: u16, name: u64) -> Result<(), Refusal<'a>> {
+    fn version(&mut self, number: u16, name: u64, of: Option<&'a [u8]>) -> Result<(), Refusal<'a>> {
         let name = self.string(name)?;
-        if name.is_empty() || self.versions.insert(number & !HIDDEN, name).is_some() {
+        if name.is_empty() || self.versions.insert(number & !HIDDEN, (name, of)).is_some() {
             return Err(Refusal::Damaged("its symbol versions do not agree"));
         }
         Ok(())
@@ -419,7 +444,7 @@ impl<'a> Symbols<'a> {
                 if number & !HIDDEN <= GLOBAL {
                     return Err(Refusal::Damaged("its symbol versions do not agree"));
                 }
-                self.version(number, u64::from(u32_at(aux, 0)))?;
+                self.version(number, u64::from(u32_at(aux, 0)), None)?;
             }
             if next == 0 {
                 break;
@@ -442,6 +467,7 @@ impl<'a> Symbols<'a> {
         for _ in 0..count {
             let entry = segments.constant(at, 16, OUTSIDE)?;
             let (names, aux, next) = (u16_at(entry, 2), u32_at(entry, 8), u32_at(entry, 12));
+            let of = self.string(u64::from(u32_at(entry, 4)))?;
             let mut from = at.saturating_add(u64::from(aux));
             for _ in 0..names {
                 left = left.checked_sub(1).ok_or_else(too_many)?;
@@ -450,7 +476,7 @@ impl<'a> Symbols<'a> {
                 if number & !HIDDEN <= GLOBAL {
                     return Err(Refusal::Damaged("its symbol versions do not agree"));
                 }
-                self.version(number, u64::from(name))?;
+                self.version(number, u64::from(name), Some(of))?;
                 if after == 0 {
                     break;
                 }
@@ -487,12 +513,17 @@ impl<'a> Symbols<'a> {
             .and_then(|from| self.table.get(from..from.checked_add(SYMBOL)?))
             .ok_or(Refusal::Damaged("a relocation names a symbol that is not there"))?;
         let word = if self.versym.is_empty() { GLOBAL } else { u16_at(self.versym, index * 2) };
-        let version = match word & !HIDDEN {
-            LOCAL | GLOBAL => None,
-            number => Some(*self.versions.get(&number).ok_or(Refusal::Damaged("a symbol has a version with no name"))?),
+        let (version, of) = match word & !HIDDEN {
+            LOCAL | GLOBAL => (None, None),
+            number => {
+                let &(name, of) =
+                    self.versions.get(&number).ok_or(Refusal::Damaged("a symbol has a version with no name"))?;
+                (Some(name), of)
+            }
         };
         Ok(Symbol {
             version,
+            of,
             index: word,
             name: self.string(u64::from(u32_at(entry, 0)))?,
             bind: entry[4] >> 4,
@@ -695,6 +726,32 @@ pub struct Linked<'a> {
     pub starts: Vec<u64>,
 }
 
+/// A library that a file needs, as [`Library::link_in`] looks in it.
+pub struct Needed<'n, 'a> {
+    pub name: &'n [u8],
+    pub names: &'n Exports<'a>,
+    /// One of the system's.
+    pub shipped: bool,
+}
+
+/// Where a reference of a file's to what it does not have is bound.
+fn look<'a>(symbol: &Symbol<'a>, needed: &[Needed<'_, '_>], program: &Exports<'_>) -> Result<Option<u64>, Refusal<'a>> {
+    let (name, version) = (symbol.name, symbol.version);
+    if let Some(of) = symbol.of {
+        return Ok(needed.iter().find(|n| n.name == of).and_then(|n| n.names.find(name, version)));
+    }
+    let among = |shipped| needed.iter().filter(move |n| n.shipped == shipped).filter_map(move |n| n.names.find(name, version));
+    if let Some(address) = among(true).next() {
+        return Ok(Some(address));
+    }
+    let mut others = among(false);
+    match (others.next(), others.next()) {
+        (Some(_), Some(_)) => Err(Refusal::Twice(name)),
+        (Some(address), None) => Ok(Some(address)),
+        _ => Ok(program.find(name, version)),
+    }
+}
+
 impl<'a> Library<'a> {
     /// Checks `image`, built for `machine`: a library that needs no other.
     pub fn parse(image: &'a [u8], machine: u16) -> Result<Library<'a>, Refusal<'a>> {
@@ -760,7 +817,14 @@ impl<'a> Library<'a> {
             return Err(Refusal::NotALibrary);
         }
         let symbols = Symbols::read(dynamic, &file.segments)?.ok_or(Refusal::Damaged("it has no symbol table"))?;
-        let needed = dynamic.needed.iter().map(|&at| symbols.string(at)).collect::<Result<Vec<_>, _>>()?;
+        let mut needed: Vec<&'a [u8]> = Vec::new();
+        for &at in &dynamic.needed {
+            let name = symbols.string(at)?;
+            // One named twice is one.
+            if !needed.contains(&name) {
+                needed.push(name);
+            }
+        }
         if needed.iter().any(|name| name.is_empty() || name.contains(&b'/')) {
             return Err(Refusal::Damaged("it needs a name that is empty, or has a / in it"));
         }
@@ -853,7 +917,12 @@ impl<'a> Library<'a> {
     /// The file at `base`, a page's address (for a program, how far it was
     /// moved), joined to what it names as needed, in its order, and to
     /// `program`, which is the program's own names, or none for the program.
-    pub fn link_in(&self, base: u64, needed: &[&Exports<'_>], program: &Exports<'_>) -> Result<Linked<'a>, Refusal<'a>> {
+    ///
+    /// A name is looked for in the file, then in the system's libraries among
+    /// the needed, so that no other takes their place, then in the other
+    /// needed ones, of which one alone may have it, then in the program. A
+    /// name of a version asked of a library is looked for there alone.
+    pub fn link_in(&self, base: u64, needed: &[Needed<'_, '_>], program: &Exports<'_>) -> Result<Linked<'a>, Refusal<'a>> {
         if !base.is_multiple_of(PAGE) || base.checked_add(SPAN_MOST).is_none() {
             return Err(Refusal::Damaged("it was given no address"));
         }
@@ -882,12 +951,7 @@ impl<'a> Library<'a> {
                             ABSOLUTE => symbol.value,
                             _ => base.wrapping_add(self.inside(symbol.value)?),
                         }
-                    } else if let Some(address) = needed
-                        .iter()
-                        .copied()
-                        .chain(core::iter::once(program))
-                        .find_map(|names| names.find(symbol.name, symbol.version))
-                    {
+                    } else if let Some(address) = look(&symbol, needed, program)? {
                         address
                     } else if symbol.bind == WEAK || index == 0 {
                         0

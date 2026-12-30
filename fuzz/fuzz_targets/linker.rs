@@ -8,7 +8,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use loader::{Access, PAGE, machine};
-use nacre_linker::{Library, Refusal, exports, order};
+use nacre_linker::{Joined, Library, Needed, Refusal, exports, wire};
 
 const BASE: u64 = 1 << 40;
 
@@ -22,17 +22,37 @@ fuzz_target!(|data: &[u8]| {
     // The bytes as a program that needs libraries, and what it writes into
     // itself as the loader takes it.
     let slide = u64::from(first) << 12;
-    if let Ok(found) = Library::program(program, machine) {
-        let _ = order(&[(&b""[..], found.needs())]);
-        if let Ok(linked) = found.link_in(slide, &[], &names)
-            && let Ok(loaded) = loader::parse_needing(program, machine, &loader::Limits::NACRE)
-            && let Ok(loaded) = loaded.slid(slide)
-        {
-            let table = linked.relocations(slide);
-            if let Ok(loaded) = loaded.with_relocations(&table) {
+    let needing = Library::program(program, machine).ok();
+    // The library twice over, one of them as the system's, wired as the shell
+    // does it.
+    let shipped = first & 16 != 0;
+    let libraries: Vec<Joined> = [&b"it"[..], b"other"]
+        .into_iter()
+        .filter_map(|name| {
+            let library = Library::needing(image, machine).ok()?;
+            Some(Joined { name: library.name().filter(|_| name == b"it").unwrap_or(name), library, shipped })
+        })
+        .take(1 + usize::from(first & 32 != 0))
+        .collect();
+    let mut at = 0;
+    let place = |_, _| {
+        at += 2 << 30;
+        Some(BASE + at)
+    };
+    match wire(program, machine, slide, needing.as_ref(), &libraries, place) {
+        Ok(wiring) => {
+            if needing.is_some()
+                && let Ok(loaded) = loader::parse_needing(program, machine, &loader::Limits::NACRE)
+                && let Ok(loaded) = loaded.slid(slide)
+                && let Ok(loaded) = loaded.with_relocations(&wiring.program)
+            {
                 let written: usize = loaded.segments().map(|s| s.relocations.iter().count()).sum();
-                assert!(written * 24 <= table.len());
+                assert!(written * 24 <= wiring.program.len());
             }
+        }
+        Err(why) => {
+            let mut line = String::new();
+            let _ = why.say(&mut line, &libraries, "program");
         }
     }
     let read = [Library::parse, Library::needing, Library::shipped][usize::from(first >> 2) % 3];
@@ -40,10 +60,11 @@ fuzz_target!(|data: &[u8]| {
         Ok(library) => library,
         Err(why) => return say(why),
     };
-    let _ = order(&[(library.name().unwrap_or(b"it"), library.needs())]);
     // Itself as what it needs, at another place.
     let Ok(theirs) = library.exports_at(BASE << 1) else { return };
-    let linked = match library.link_in(BASE, &[&theirs], &names) {
+    let needed: Vec<Needed> =
+        library.needs().iter().map(|&name| Needed { name, names: &theirs, shipped: false }).collect();
+    let linked = match library.link_in(BASE, &needed, &names) {
         Ok(linked) => linked,
         Err(why) => return say(why),
     };

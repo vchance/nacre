@@ -7045,7 +7045,8 @@ def lib_needed_build():
 def lib_needed_case(_):
     """zlib's own `example`, linked by zlib's unchanged `configure` and `make` against `libz.so` and the system's
     `libc.so.1`: it compresses and expands in memory, and then asks to write a file, which no program can yet.
-    A library that was not handed is missed, and another `libc.so.1` is refused."""
+    A library that was not handed is missed, another `libc.so.1` is refused, and so is the system's own place
+    holding another's content, or nothing."""
     built = runpy.run_path(os.path.join(ROOT, "scripts", "lib-needed.py"))["FILES"]
     files = {}
     for path in ("bin/example", "lib/libz.so.1.4", "lib/libc.so.1", "lib/libm.so.1"):
@@ -7060,7 +7061,13 @@ def lib_needed_case(_):
         (["example needs libz.so.1.4, and no library of that name is here", "> "],
          "run --lib /lib/libz.so.1.4 --lib /lib/fake/libc.so.1 /bin/example\r"),
         (["a library has the name of one the system ships, and is not it", "> "], good),
-        (ran(2), None),
+        # What a kernel newer than the libraries on the drive finds there.
+        (ran(2), "write /lib/libc.so.1 old\r"),
+        (["wrote 4 bytes", "> "], good),
+        (["/lib/libc.so.1 is not from the version of Nacre that is running: copy this version's libc.so.1 there", "> "],
+         "remove /lib/libc.so.1\r"),
+        (["removed", "> "], good),
+        (["libc.so.1 is needed: it belongs at /lib/libc.so.1", "> "], None),
     ]
     return files, script
 

@@ -198,7 +198,11 @@ from.
 **Recommended: the second.** A reference from a file is looked for:
 
 1. in the file itself;
-2. in the libraries it names as needed, in its order;
+2. in the libraries it names as needed: the system's first, so that no other
+   library takes the place of `libc`'s functions by being named before it,
+   then the others in its order. A name that two of those others have is
+   refused. A name of a symbol version asked of a library is looked for in
+   that library alone;
 3. in the program. This is how a plugin calls the program that loads it, and Lua's C
    modules need it.
 
@@ -382,17 +386,38 @@ and the Rust of `posix/libc`, linked as one), `libm.so.1`, `crt1.o`, headers,
 its own `configure` and `make`; its source is downloaded and checked by
 SHA-256, and is not in this tree. x86-64 only.
 
-- A program made by `nacre-clang` needs `libc.so.1`. The shell takes it, and
-  `libm.so.1`, from `lib/` of the program's volume, and only with the SHA-256
-  the kernel was built with (`NACRE_LIBC_SHA256`, `NACRE_LIBM_SHA256`); a build
-  without them ships none. Another library of either name is refused, and a
-  program that carries its own C library takes neither.
+- A program made by `nacre-clang` needs `libc.so.1`. Where the two shipped
+  libraries lie: `lib/libc.so.1` and `lib/libm.so.1` of the program's volume.
+  The shell takes them only with the SHA-256 the kernel was built with
+  (`NACRE_LIBC_SHA256`, `NACRE_LIBM_SHA256`); a build without them ships none.
+  Another library of either name is refused, and a program that carries its
+  own C library takes neither.
+- **A kernel newer (or older) than the libraries on the drive** has another
+  hash. The program is not started, nothing else is affected, and the shell
+  says: `/lib/libc.so.1 is not from the version of Nacre that is running: copy
+  this version's libc.so.1 there`. A drive whose kernel is replaced must have
+  its two libraries replaced with it; no older one is accepted. A missing one
+  is said with the place it belongs. Programs that carry their own C library
+  are not affected.
 - Other libraries are still named with `--lib`, at most 4 and 4 MiB with the
   shipped ones. A library is known by its soname, or else its file's name
   (zlib's `configure` sets no soname for a system it does not know).
-- At most 8 `DT_NEEDED` in a file and 256 symbol versions, defined and asked
-  for together. Circles are refused. Start functions of the needed run first.
-- The limits of 12.1 on symbols and relocations hold for such a program too.
+- At most 8 `DT_NEEDED` in a file (one named twice is one) and 256 symbol
+  versions in it, defined and asked for together. Circles are refused. Start
+  functions of the needed run first.
+- The limits of 12.1 hold for each file, and besides them, for the program and
+  all its libraries together, 8192 symbols, 8192 relocations and 512 versions:
+  wiring them takes under 1 MiB of the shell's memory
+  (`linker/tests/memory.rs`; the worst measured is 909 KiB). The room left:
+
+  | | Symbols | Relocations |
+  |---|---|---|
+  | zlib's `example`, `libz.so`, `libc.so`, `libm.so` together | 329 | 420 |
+  | Lua as built today (it lends; the loader applies its own) | 330 | 733 |
+  | SQLite (from memory, not measured) | about 500 | a few thousand |
+
+  SQLite's large tables of functions are what would come nearest.
+- A program with a C library of its own takes none of the system's.
 - A shipped library has no `DT_FINI_ARRAY`: `exit` of `libc` walks its own.
 - `configure` is told `CHOST=x86_64-nacre`; `--host` is not an option of
   zlib's. No patch. libtool is still untried.
