@@ -7,7 +7,7 @@
 //! could have, and the 1 GiB the heap could reach, are gone: `docs/limits.md`
 //! 4.4 step 4). What a program can have is what its budget pays for: the
 //! pages, a page for every 512 of them for the object's tree, and the page
-//! tables. Which bytes of it each allocation gets is `nacre_heap`.
+//! tables. Which bytes of it each allocation gets is `blocks.rs`.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -34,7 +34,7 @@ pub(crate) fn set_base(base: usize) {
         }
     })
 }
-use nacre_heap::{Blocks, PAGE};
+use crate::blocks::{Blocks, PAGE};
 
 const FIRST_GROWTH: usize = 16;
 

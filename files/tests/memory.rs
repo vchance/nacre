@@ -294,6 +294,17 @@ fn main() {
     }
     said("a copy of 40 MiB");
 
+    // Many small files, each in a commit that is not durable: what a program
+    // that writes, or a folder being copied, leaves. Their content is in the
+    // trees' changed nodes.
+    for n in 0..6000 {
+        let s = n % SESSIONS;
+        let file = rig.create(s, folders[s], 0, &format!("small{n:0>200}"), kind::FILE);
+        rig.ok(s, op::WRITE, [file, 0, 0, 2000], &piece[..2000]);
+        rig.ok(s, op::RELEASE, [file, 0, 0, 0], &[]);
+    }
+    said("6000 small files");
+
     // Every session's mappings, filled with what is not written back.
     for s in 0..SESSIONS {
         let file = rig.create(s, ROOT_HANDLE, 0, &format!("mapped{s}"), kind::FILE);

@@ -520,6 +520,15 @@ or a device that does not open, or the new pool. It never leaves the earlier
 pool opening at an older root, which zeroing the rings first would (found by
 the power-cut tests).
 
+Content is also written **ahead of the checkpoint**, once what is committed and
+not written passes `DIRTY_LIMIT` (2 MiB): without a flush, to blocks that are
+free, and named by nothing on the disk until a checkpoint. An instance that has
+not flushed yet flushes before the first such write, as above. The cost: a
+block written ahead and replaced before the checkpoint is not written again
+until after it, so a file of more than 2 MiB rewritten in place over and over
+without `SYNC` takes new blocks each time, and on a small pool that can cost
+kept history.
+
 ## 8. Free space, and blocks waiting for reuse
 
 Table 5 holds the free runs of the data area: sorted, not overlapping, not

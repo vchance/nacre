@@ -25,10 +25,6 @@ impl Heap {
         Self { blocks: Blocks::new(base), base, room, memory, live: BTreeMap::new(), held: 0 }
     }
 
-    fn mapped(&self) -> usize {
-        self.blocks.end() - self.base
-    }
-
     fn allocate(&mut self, size: usize, align: usize, mark: u8) -> Option<usize> {
         let layout = Layout::from_size_align(size, align).unwrap();
         let limit = self.base + self.room;
@@ -182,4 +178,52 @@ fn a_program_that_holds_little_uses_little() {
     // A run for each size it uses, and no page for each.
     let used = heap.blocks.used_to() - heap.base;
     assert!(used <= 8 * RUN + 2048, "{used}");
+}
+
+#[test]
+fn where_there_is_room_for_a_block_and_not_for_a_run_it_is_given() {
+    let mut heap = Heap::new(PAGE);
+    // SAFETY: inside this heap's own block; less than a run.
+    unsafe { heap.blocks.mapped(RUN - 16) };
+    let mut given = 0;
+    loop {
+        let layout = Layout::from_size_align(16, 8).unwrap();
+        if heap.blocks.allocate(layout, &mut |_, _| false).is_null() {
+            break;
+        }
+        given += 1;
+    }
+    assert_eq!(given, (RUN - 16) / 16);
+}
+
+#[test]
+fn a_free_large_block_is_not_given_where_it_is_not_aligned() {
+    let mut heap = Heap::new(1 << 20);
+    // Two neighbours, one of which lies at an odd page, each kept apart from
+    // what follows.
+    let align = 2 * PAGE;
+    let first = heap.allocate(PAGE, PAGE, 1).unwrap();
+    let second = heap.allocate(PAGE, PAGE, 2).unwrap();
+    heap.allocate(PAGE, PAGE, 3).unwrap();
+    let odd = if first.is_multiple_of(align) { second } else { first };
+    assert_ne!(odd % align, 0);
+    heap.free(odd);
+    let at = heap.allocate(PAGE, align, 4).unwrap();
+    assert_ne!(at, odd);
+}
+
+#[test]
+fn free_neighbours_become_one_and_no_page_is_lost() {
+    // In every order of release: the three pages serve three pages again.
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let mut heap = Heap::new(1 << 20);
+        let blocks = [1, 2, 3].map(|mark| heap.allocate(PAGE, 8, mark).unwrap());
+        heap.allocate(PAGE, 8, 4).unwrap();
+        for n in order {
+            heap.free(blocks[n]);
+        }
+        let end = heap.blocks.used_to();
+        assert_eq!(heap.allocate(3 * PAGE, 8, 5), Some(blocks[0]), "{order:?}");
+        assert_eq!(heap.blocks.used_to(), end);
+    }
 }

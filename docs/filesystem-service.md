@@ -414,16 +414,26 @@ again. A session itself is not promised: one program can open all eight. These
 are limits on transactions, not on the service's heap as a whole, and an
 allocation that fails ends the service.
 
-The heap can take twice what is counted, and more. Its blocks under 2 KiB are
-powers of two, and a freed one serves only its own size (`heap/`): a session
-that fills transactions with short names, ends them and fills others with
-longer ones leaves every size's blocks behind. Seven sessions that may only
-list, with names of 5, 20, 50, 110 and 240 bytes by turns, take **17.2 MiB**
-of heap for 6 MiB asked for at once (`files/tests/heap_attack.rs`, in host
-memory; 21.2 MiB when the heap aligned each block as it took it). The budget
-is 24 MiB, the node cache, the mappings and the own transaction included.
-Giving a run of blocks that is wholly free to another size would cure it; it
-needs a count for each run, and is not built.
+**An open hole: transactions that end can take the heap past the budget, and
+that ends the service.** The heap's blocks under 2 KiB are powers of two, and
+a freed one serves only its own size (`rt/src/blocks.rs`). A session that fills
+transactions with one kind of thing, ends them and fills others with another
+leaves every size's blocks behind, which no limit above counts. Measured in
+host memory with the heap's own books (`files/tests/heap_attack.rs`), each
+session with two full transactions of each kind in turn:
+
+| Sessions | Kinds in turn | Heap taken |
+|---|---|---|
+| 7, may only list | lists after names of 5, 20, 50, 110 and 240 bytes | 17.2 MiB |
+| 7, may only list | the same, and 255 bytes | 22.8 MiB |
+| 7, may write | those six, and new files of 500, 1 000, 2 000 and 60 000 bytes | 36.2 MiB |
+| 1, may write | the same | 18.8 MiB |
+
+The budget is 24 MiB, the node cache, the mappings and the own transaction
+included, so none of these is safe to promise: the allocation that does not
+fit ends the service. Letting a run of blocks that is wholly free serve
+another size, or giving transactions memory that is given back whole when they
+end, would close it; neither is built.
 
 The byte and item counts are `Txn::size` in the core (F-19, the part F3
 needs: a transaction's memory is bounded; removal of a large file is one

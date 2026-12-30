@@ -1,9 +1,15 @@
-//! What the heap maps for the file service when programs fill their
-//! transactions with names of one length after another: the allocations the
-//! service makes, run through the heap's own books (`heap/`). A small block
-//! serves only its own size from then on, so each length leaves its blocks
-//! behind; the count of what transactions hold does not see that. A binary of
-//! its own, for its allocator.
+//! What the heap takes for the file service when programs fill their
+//! transactions with one kind of thing after another and end them: the
+//! allocations the service makes, run through the heap's own books
+//! (`rt/src/blocks.rs`), in host memory. A freed small block serves only its
+//! own size from then on, so each kind leaves its blocks behind, and the count
+//! of what transactions hold does not see that.
+//!
+//! **This is an open hole.** The plans below take more than the service's
+//! heap can have, and an allocation that fails ends the service
+//! (`docs/filesystem-service.md`, section 8). The numbers here keep it in
+//! sight; they are no promise that the service stays within its budget.
+//! A binary of its own, for its allocator.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -11,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-use nacre_files::proto::{self, BUFFER, ROOT_HANDLE, op, status};
+use nacre_files::proto::{self, BUFFER, ROOT_HANDLE, kind, op, status};
 use nacre_files::service::{Clock, Config, Service};
 use nacre_fs::{FormatOptions, Fs, MemDevice, Retention, Rights, Stamp, WallClock};
 use nacre_heap::Blocks;
@@ -82,54 +88,115 @@ fn taken(trace: &[(usize, usize, usize)]) -> usize {
     taken
 }
 
-#[test]
-fn transactions_of_every_length_of_name_leave_the_heap_within_the_budget() {
+/// What a transaction is filled with, one request's worth at a time.
+#[derive(Clone, Copy)]
+enum Fill {
+    /// Lists that start after names of this length, which need no right but
+    /// to list.
+    Listed(usize),
+    /// New files with this many bytes in them.
+    Written(usize),
+}
+
+/// Fills a transaction of `slot` with up to `most` of `fill`: the transaction,
+/// and how many it took before one was refused.
+fn filled(rig: &mut Rig, slot: usize, fill: Fill, most: usize) -> (u64, usize) {
+    let txn = rig.call(slot, op::BEGIN, [0; 4], &[]).expect("begin")[0];
+    for n in 0..most {
+        let fits = match fill {
+            Fill::Listed(len) => {
+                let after = format!("{n:0len$}");
+                rig.call(slot, op::LIST, [ROOT_HANDLE, txn, len as u64, 0], after.as_bytes()).is_some()
+            }
+            Fill::Written(bytes) => {
+                let name = format!("{n}");
+                let made = rig.call(slot, op::CREATE, [ROOT_HANDLE, txn, name.len() as u64, kind::FILE], name.as_bytes());
+                made.is_some_and(|file| {
+                    let written = rig.call(slot, op::WRITE, [file[0], txn, 0, bytes as u64], &vec![7; bytes]).is_some();
+                    // A refusal ends the transaction, not the handle.
+                    rig.call(slot, op::RELEASE, [file[0], 0, 0, 0], &[]).expect("release");
+                    written
+                })
+            }
+        };
+        if !fits {
+            return (txn, n);
+        }
+    }
+    (txn, most)
+}
+
+struct Rig {
+    service: Service<MemDevice>,
+    buffer: Vec<u8>,
+    now: u64,
+}
+
+impl Rig {
+    /// The answer's words, or `None` for a request that was refused.
+    fn call(&mut self, slot: usize, label: u32, words: [u64; 4], input: &[u8]) -> Option<[u64; 4]> {
+        self.now += 1000;
+        self.buffer[..input.len()].copy_from_slice(input);
+        let clock = Clock {
+            monotonic: self.now,
+            wall: WallClock::Unconfirmed,
+            stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: None },
+        };
+        let reply = self.service.request(slot, label, words, &mut self.buffer, &clock);
+        (reply.status == status::OK).then_some(reply.words)
+    }
+}
+
+/// The bytes of heap taken when `sessions` sessions with `rights` hold two
+/// full transactions each of one fill, end them, and go on to the next.
+fn plan(sessions: usize, rights: Rights, fills: &[Fill]) -> usize {
     let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
     let fs = Fs::format(MemDevice::new(4096), options).unwrap();
     ON.store(true, SeqCst);
-    let mut s = Service::new(fs, Config { txn_age: u64::MAX, txn_kept: u64::MAX, idle: u64::MAX, ..Config::F3 });
-    let mut buf = vec![0u8; BUFFER];
-    let mut now = 1u64;
-    let mut call = |s: &mut Service<MemDevice>, slot: usize, label, w: [u64; 4], input: &[u8]| {
-        now += 1000;
-        buf[..input.len()].copy_from_slice(input);
-        let clock = Clock { monotonic: now, wall: WallClock::Unconfirmed, stamp: Stamp { boot: [7; 16], monotonic: now, wall: None } };
-        let r = s.request(slot, label, w, &mut buf, &clock);
-        (r.status, r.words)
-    };
-    let slots: Vec<usize> = (0..7).map(|_| s.open(0x1_0000 | u64::from(Rights::LIST.0), proto::VERSION, 1).unwrap().slot).collect();
-    // Seven sessions that may only list, two transactions each, and
-    // lengths of name by turns, twice over.
-    for len in [5usize, 20, 50, 110, 240, 5, 20, 50, 110, 240] {
-        let name = |n: usize| format!("{n:0len$}");
+    let config = Config { txn_age: u64::MAX, txn_kept: u64::MAX, idle: u64::MAX, ..Config::F3 };
+    let mut rig = Rig { service: Service::new(fs, config), buffer: vec![0; BUFFER], now: 1 };
+    let slots: Vec<usize> = (0..sessions)
+        .map(|_| rig.service.open(0x1_0000 | u64::from(rights.0), proto::VERSION, 1).unwrap().slot)
+        .collect();
+    for &fill in fills.iter().chain(fills) {
         let mut open = Vec::new();
         for &slot in &slots {
             for _ in 0..2 {
-                // How many this transaction takes, then nearly as many again.
-                let mut fill = |s: &mut Service<MemDevice>, most: usize| {
-                    let (st, w) = call(s, slot, op::BEGIN, [0; 4], &[]);
-                    assert_eq!(st, status::OK);
-                    for n in 0..most {
-                        let after = name(n);
-                        if call(s, slot, op::LIST, [ROOT_HANDLE, w[0], len as u64, 0], after.as_bytes()).0 != status::OK {
-                            return (w[0], n);
-                        }
-                    }
-                    (w[0], most)
-                };
-                let (_, fit) = fill(&mut s, 100_000);
-                let (txn, _) = fill(&mut s, fit);
-                open.push((slot, txn));
+                // How many one takes, then as many again in another: none,
+                // where others hold all that is shared.
+                let (probe, fit) = filled(&mut rig, slot, fill, 100_000);
+                // Not every refusal ends the transaction.
+                rig.call(slot, op::ABORT, [probe, 0, 0, 0], &[]);
+                open.push((slot, filled(&mut rig, slot, fill, fit).0));
             }
         }
         for (slot, txn) in open {
-            call(&mut s, slot, op::ABORT, [txn, 0, 0, 0], &[]);
+            rig.call(slot, op::ABORT, [txn, 0, 0, 0], &[]);
         }
     }
+    drop(rig);
     ON.store(false, SeqCst);
-    let trace = std::mem::take(&mut *TRACE.lock().unwrap());
-    let taken = taken(&trace);
-    // 17.2 MiB; 21.2 when each block was aligned as it was taken. The
-    // service's budget is 24 MiB, its other memory included.
-    assert!(taken < 18 << 20, "{taken} bytes of heap");
+    taken(&std::mem::take(&mut *TRACE.lock().unwrap()))
+}
+
+#[test]
+fn transactions_that_end_leave_their_blocks_behind() {
+    use Fill::{Listed, Written};
+    let listed = [Listed(5), Listed(20), Listed(50), Listed(110), Listed(240)];
+    let longer = [listed.as_slice(), &[Listed(255)]].concat();
+    let written = [longer.as_slice(), &[Written(500), Written(1000), Written(2000), Written(60_000)]].concat();
+    let all = Rights(Rights::LIST.0 | Rights::LOOKUP.0 | Rights::CREATE.0 | Rights::WRITE.0);
+    // What each takes, in MiB, and no more than which it must stay below:
+    // a change that helps lowers these. The service's budget is 24 MiB, its
+    // other memory included.
+    for (what, sessions, rights, fills, limit) in [
+        ("seven list, five lengths", 7, Rights::LIST, listed.as_slice(), 18), // 17.2
+        ("seven list, 255 too", 7, Rights::LIST, &longer, 24),                // 22.8
+        ("seven write", 7, all, &written, 37),                               // 36.2
+        ("one writes", 1, all, &written, 20),                                // 18.8
+    ] {
+        let taken = plan(sessions, rights, fills);
+        println!("{what}: {:.1} MiB", taken as f64 / f64::from(1 << 20));
+        assert!(taken < limit << 20, "{what}: {taken} bytes of heap");
+    }
 }

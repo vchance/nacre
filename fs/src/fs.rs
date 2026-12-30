@@ -138,7 +138,7 @@ pub(crate) enum Over {
 }
 
 /// What the heap takes for `bytes` in one allocation: a small block of a
-/// power of two, or whole pages (`heap/`).
+/// power of two, or whole pages (`rt/src/blocks.rs`).
 fn allocated(bytes: usize) -> u64 {
     match bytes {
         0 => 0,
@@ -357,6 +357,8 @@ pub struct Fs<D: BlockDevice> {
     dirty_bytes: u64,
     /// Keys changed since the changed nodes were last measured.
     changed_keys: usize,
+    /// [`DIRTY_LIMIT`], but for tests.
+    dirty_limit: u64,
     /// Blocks the dirty chunks will take, the most one of them takes, and
     /// how many of them are longer than a node.
     dirty_blocks: u64,
@@ -503,6 +505,7 @@ impl<D: BlockDevice> Fs<D> {
             dirty: BTreeMap::new(),
             dirty_bytes: 0,
             changed_keys: 0,
+            dirty_limit: DIRTY_LIMIT,
             dirty_blocks: 0,
             dirty_biggest: 0,
             dirty_long: 0,
@@ -672,6 +675,7 @@ impl<D: BlockDevice> Fs<D> {
                         dirty: BTreeMap::new(),
                         dirty_bytes: 0,
                         changed_keys: 0,
+                        dirty_limit: DIRTY_LIMIT,
                         dirty_blocks: 0,
                         dirty_biggest: 0,
                         dirty_long: 0,
@@ -1659,7 +1663,14 @@ impl<D: BlockDevice> Fs<D> {
             fs.changed_keys += keys.len();
             fs.log.add(fs.tick, owner, keys);
             fs.vol_dirty = true;
-            if fs.dirty_held() > DIRTY_LIMIT {
+            if fs.dirty_held() > fs.dirty_limit {
+                // As a checkpoint does before an instance's first writes:
+                // the last one may have written these blocks and never
+                // flushed them.
+                if fs.doubt.is_some() && fs.st.written.flushes == 0 {
+                    fs.st.sync()?;
+                    fs.st.written.flushes += 1;
+                }
                 fs.write_chunks()?;
                 fs.dispose()?;
             }
@@ -1731,6 +1742,13 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         Ok(())
+    }
+
+    /// Sets what [`DIRTY_LIMIT`] says, for tests: no scenario of theirs
+    /// reaches it.
+    #[doc(hidden)]
+    pub fn set_dirty_limit(&mut self, bytes: u64) {
+        self.dirty_limit = bytes;
     }
 
     /// An upper bound on the memory of the content committed and not yet
