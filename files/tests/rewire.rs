@@ -1207,3 +1207,48 @@ fn a_nearly_full_pool_with_bad_blocks_does_not_fail_for_ever() {
     }
     assert!(full > 0 && failed > 0 && read_only > 0, "full {full}, failed {failed}, read-only {read_only}");
 }
+
+/// The pool fails and is opened again in place, and the drive reads the newest
+/// root wrongly from both rings: the older pool it shows is not served and not
+/// written to. It would be written over what was answered as durable.
+#[test]
+fn a_reopening_in_place_never_goes_on_from_an_older_pool() {
+    for read_back in [false, true] {
+        let mut rig = Rig::new();
+        let slot = rig.open();
+        let file = rig.file(slot, "f", b"first");
+        rig.ok(slot, op::WRITE | DURABLE, [file, 0, 0, 6], b"second");
+        let sequence = rig.service.pool_sequence();
+        let geo = nacre_fs::format::Geometry::new(1024).unwrap();
+        let saved = rig.driver.disk.borrow_mut().copy();
+        // Both copies of the newest root read as zeros from here on.
+        for ring in 0..2 {
+            let block = geo.slot(ring, sequence % nacre_fs::format::SLOTS);
+            let mut drive = rig.driver.disk.borrow_mut();
+            drive.cache.remove(&block);
+            drive.stable.write(block, &[0; BLOCK], true).unwrap();
+        }
+        // A write fails: the pool is failed, and opened again in place.
+        rig.driver.fail_writes.set(1);
+        let (s, ..) = rig.call(slot, op::WRITE | DURABLE, [file, 0, 0, 5], b"third");
+        assert_eq!(s, status::FAILED);
+        if read_back {
+            // Nothing was written over the older root's future.
+            for ring in 0..2 {
+                let block = geo.slot(ring, sequence % nacre_fs::format::SLOTS);
+                let mut held = vec![0; BLOCK];
+                saved.borrow_mut().stable.read(block, &mut held).unwrap();
+                rig.driver.disk.borrow_mut().stable.write(block, &held, true).unwrap();
+            }
+            let mut fs = Fs::open(rig.driver.replaced(), Default::default()).unwrap();
+            assert_eq!(fs.info().sequence, sequence, "the pool that was durable is gone");
+            let root = fs.root();
+            let file = fs.lookup(None, &root, "f").unwrap();
+            assert_eq!(fs.read(None, &file, 0, 100).unwrap(), b"second");
+        } else {
+            assert_eq!(rig.read(slot, file, 100), Err(status::FAILED), "an older pool is served");
+            let (s, ..) = rig.call(slot, op::WRITE | DURABLE, [file, 0, 0, 5], b"third");
+            assert_eq!(s, status::FAILED);
+        }
+    }
+}

@@ -747,6 +747,79 @@ pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<
     read
 }
 
+/// The file at `path` as `--read` hands it over: a memory object of the
+/// shell's own holding its length, 8 bytes, and then its bytes, read through a
+/// mapping at `at` that is gone again. It only reads. A file of more than
+/// `most` bytes is refused.
+pub fn read_handed(path: &str, grant: u64, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
+    let mut session = open(grant)?;
+    let read = take_handed(&mut session, path.trim_matches('/'), interrupt, at, most);
+    let _ = session.close();
+    read
+}
+
+fn take_handed(session: &mut Session, path: &str, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
+    let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
+    let stat = session.stat(file, 0).map_err(said)?;
+    if stat.kind != kind::FILE {
+        return Err(Failure::Said("--read takes a file"));
+    }
+    if stat.size > most {
+        return Err(Failure::Said(TOO_MUCH));
+    }
+    handed(stat.size as usize, at, |into| fill(session, file, interrupt, into))
+}
+
+pub const TOO_MUCH: &str = "too much for --read: 4 MiB at most, all files together";
+
+/// The object `--read` hands over for a file of `bytes` bytes, which `fill`
+/// reads: its length, 8 bytes, and then them.
+pub fn handed(bytes: usize, at: Spot, fill: impl FnOnce(&mut [u8]) -> Result<(), Failure>) -> Result<ProgramFile, Failure> {
+    const HEADER: usize = 8;
+    let no_room = |_| Failure::Said("no room to read it");
+    let memory = user::allocate((HEADER + bytes).div_ceil(4096)).map_err(no_room)?;
+    let through = match user::derive(memory, user::rights::READ | user::rights::WRITE, 0) {
+        Ok(through) => through,
+        Err(error) => {
+            let _ = user::delete(memory);
+            return Err(no_room(error));
+        }
+    };
+    let filled = user::map(through, at.at(HEADER + bytes)).map_err(no_room).and_then(|()| {
+        // SAFETY: the object, of at least this many bytes, was just mapped
+        // writable at `at`, where nothing else of this program's is.
+        let into = unsafe { core::slice::from_raw_parts_mut(at.here() as *mut u8, HEADER + bytes) };
+        into[..HEADER].copy_from_slice(&(bytes as u64).to_le_bytes());
+        fill(&mut into[HEADER..])
+    });
+    // The mapping goes with the capability it was made through.
+    let _ = user::delete(through);
+    match filled {
+        Ok(()) => Ok(ProgramFile { memory, bytes }),
+        Err(failure) => {
+            let _ = user::delete(memory);
+            Err(failure)
+        }
+    }
+}
+
+/// Reads the whole of `file` into `into`, which has its size. Ctrl-C is heard
+/// between the pieces.
+fn fill(session: &mut Session, file: u64, interrupt: u64, into: &mut [u8]) -> Result<(), Failure> {
+    let mut got = 0;
+    while got < into.len() {
+        if wait_until(interrupt, 0, 0).is_ok() {
+            return Err(Failure::Said("interrupted"));
+        }
+        match session.read(file, 0, got as u64, &mut into[got..]) {
+            Ok(0) => return Err(Failure::Said("the file is shorter than it said")),
+            Ok(more) => got += more,
+            Err(error) => return Err(said(error)),
+        }
+    }
+    Ok(())
+}
+
 fn take_program(session: &mut Session, path: &str, interrupt: u64, at: Spot) -> Result<ProgramFile, Failure> {
     let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
     let stat = session.stat(file, 0).map_err(said)?;
@@ -761,20 +834,7 @@ fn take_program(session: &mut Session, path: &str, interrupt: u64, at: Spot) -> 
     }
     let bytes = stat.size as usize;
     let (memory, into) = held(bytes, at)?;
-    let mut got = 0;
-    while got < bytes {
-        let failure = if wait_until(interrupt, 0, 0).is_ok() {
-            Failure::Said("interrupted")
-        } else {
-            match session.read(file, 0, got as u64, &mut into[got..]) {
-                Ok(0) => Failure::Said("the file is shorter than it said"),
-                Ok(more) => {
-                    got += more;
-                    continue;
-                }
-                Err(error) => said(error),
-            }
-        };
+    if let Err(failure) = fill(session, file, interrupt, into) {
         let _ = user::delete(memory);
         return Err(failure);
     }

@@ -21,7 +21,7 @@ use user::boot::Boot;
 use user::link::shell::{
     CONSOLE, DISK_IN_DOUBT, FILES, LENT_CONSOLE, NETWORK, OFF_ANSWER, OFF_ASK, TLS_CLOCK, TLS_ENTROPY, WITH_FILES, WITH_NETWORK, WITH_OFF, WITH_STICK, WITH_TLS, WITH_USB,
 };
-use user::rights::{GRANT, SEND, SPEND};
+use user::rights::{self, GRANT, SEND, SPEND};
 use user::spawn::{Failure, Give, Program, spawn_prepared};
 use user::start;
 use user::terminal::{Client, Input, LENT};
@@ -64,14 +64,18 @@ const SETTLE_NS: u64 = 100_000_000;
 /// Where the stack of the thread that hears of crashes goes.
 const STACK: Spot = user::spot!(0x8000_0000, STACK_PAGES * 4096);
 const STACK_PAGES: usize = 4;
-/// The first stack of a program that is a file: 256 KiB
-/// (`docs/design-posix.md` 10).
-const FILE_STACK_PAGES: u64 = 64;
+/// The first stack of a program that is a file: 512 KiB, which C that
+/// recurses to a limit of its own, as Lua does, needs.
+const FILE_STACK_PAGES: u64 = 128;
+/// The place of the first handed file in a program's capability table; its
+/// runtime hands places out from the top.
+const FIRST_FILE: u64 = 1;
 
 /// Where the status pages of the programs that have one are read, a page for
 /// each job, and where a program file is while it is loaded.
 const STATUSES: Spot = user::spot!(0x2200_0000, RUNNING * 4096);
-const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize);
+// A handed file is read here too, after its length: a page more.
+const IMAGE: Spot = user::spot!(0x4000_0000, storage::PROGRAM_MOST as usize + 4096);
 /// The names a fault's badge stands for: the images', and after them one for
 /// each job that is a file.
 const NAMED: usize = abi::boot::MAX_IMAGES + RUNNING;
@@ -214,6 +218,8 @@ struct Start<'a> {
     place: usize,
     /// A line said of it with its number, before it can write.
     said: Option<&'a str>,
+    /// What `--read` hands it: (the path as typed, the object).
+    files: &'a [(&'a str, u64)],
 }
 
 struct Jobs {
@@ -433,8 +439,9 @@ impl Jobs {
                 return Err(why(error));
             }
         };
-        // The console and the budget, and nothing else.
-        let capabilities = [
+        // The console, the budget and the files of the command line, and
+        // nothing else.
+        let mut capabilities = alloc::vec![
             Give {
                 from: lent,
                 to: LENT_CONSOLE,
@@ -448,6 +455,9 @@ impl Jobs {
                 badge: 0,
             },
         ];
+        for (i, &(_, memory)) in start.files.iter().enumerate() {
+            capabilities.push(Give { from: memory, to: FIRST_FILE + i as u64, rights: rights::READ, badge: 0 });
+        }
         let program = Program {
             name,
             image: start.image,
@@ -468,7 +478,7 @@ impl Jobs {
             _ => user::spawn::STACK_PAGES,
         };
         keep_name(start.index, name.as_bytes());
-        let (arguments, index, place) = (start.arguments, start.index, start.place);
+        let (arguments, index, place, files) = (start.arguments, start.index, start.place, start.files);
         let mut status = None;
         let started = spawn_prepared(&program, budget, stack, &mut |child| {
             let badge = u64::from(number) << 8 | index as u64;
@@ -477,10 +487,14 @@ impl Jobs {
             }
             let mut argument = 0;
             if let Some(arguments) = arguments {
-                let handles = [
+                let mut handles = alloc::vec![
                     start::Handle { name: "console", kind: start::kind::CONSOLE, slot: LENT_CONSOLE, rights: (SEND | GRANT) as u32 },
                     start::Handle { name: "budget", kind: start::kind::BUDGET, slot: abi::BUDGET_SLOT as u64, rights: SPEND as u32 },
                 ];
+                for (i, &(path, _)) in files.iter().enumerate() {
+                    let slot = FIRST_FILE + i as u64;
+                    handles.push(start::Handle { name: path, kind: start::kind::FILE, slot, rights: rights::READ as u32 });
+                }
                 let page = STATUSES.part(place * 4096, 4096);
                 let (address, held) = start::prepare(child, budget, arguments, &handles, page)?;
                 argument = address;
@@ -550,8 +564,51 @@ impl Jobs {
         }
     }
 
+    /// Reads what `--read` names, one object each, into `files`, with what
+    /// the program opens it as. The IMAGE spot is free again when this
+    /// returns.
+    fn hand_over(&mut self, launch: &Launch<'_>, files: &mut alloc::vec::Vec<(alloc::string::String, u64)>) -> Result<(), Refusal> {
+        let interrupt = self.interrupt;
+        let mut left = storage::PROGRAM_MOST;
+        for path in launch.reads.iter().copied().flatten() {
+            let at = At::typed(path);
+            let place = match at.volume {
+                Some(name) => self.place(name, at.path)?,
+                None => self.unnamed()?,
+            };
+            let file = match place {
+                Place::Pool => {
+                    self.files_there()?;
+                    // Without a name, as it was typed.
+                    let pool = if at.volume.is_some() { at.path } else { path };
+                    self.attended(|_| storage::read_handed(pool, FILES, interrupt, IMAGE, left))?
+                }
+                Place::Stick { called, session } => {
+                    let file = self.attended(|shell| stick::read_handed(session, at.path, interrupt, IMAGE, left, shell));
+                    file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?
+                }
+            };
+            left -= file.bytes as u64;
+            // The name or alias as it was typed, in its own letter case.
+            let opened = match at.volume {
+                Some(name) => {
+                    let mut own = alloc::string::String::from(name);
+                    if name.contains('-') {
+                        own.make_ascii_uppercase();
+                    } else {
+                        own.make_ascii_lowercase();
+                    }
+                    alloc::format!("/vol/{own}/{}", at.path)
+                }
+                None => path.into(),
+            };
+            files.push((opened, file.memory));
+        }
+        Ok(())
+    }
+
     /// `launch` of a file that has been read.
-    fn launch_file(&mut self, launch: &Launch<'_>, image: &[u8], arguments: &[&[u8]], pages: usize, place: usize, said: Option<&str>) -> Result<u32, Refusal> {
+    fn launch_file(&mut self, launch: &Launch<'_>, image: &[u8], files: &[(&str, u64)], arguments: &[&[u8]], pages: usize, place: usize, said: Option<&str>) -> Result<u32, Refusal> {
         // The file is anyone's: the loader's checks, before anything is made
         // for it, and said here in words.
         match loader::parse(image, user::spawn::MACHINE, &loader::Limits::NACRE) {
@@ -587,6 +644,7 @@ impl Jobs {
             arguments: Some(arguments),
             place,
             said,
+            files,
         };
         self.take_on(&start).map_err(|error| match error {
             RunError::NoRoom => Refusal::Said("no room to start it: no memory, thread or domain is free (--mem comes out of the shell's 16 MiB)"),
@@ -759,21 +817,11 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None })
+        self.take_on(&Start { name: Name::new(name), image, index, pages: PAGES, arguments: None, place, said: None, files: &[] })
     }
 
     fn launch(&mut self, launch: Launch<'_>) -> Result<u32, Refusal> {
         self.reap();
-        // Where the file is: its volume and its path there.
-        let at = At::typed(launch.program);
-        let from = match (launch.is_file(), at.volume) {
-            (false, _) => None,
-            (true, Some(name)) => Some(self.place(name, at.path)?),
-            (true, None) => Some(self.unnamed()?),
-        };
-        if matches!(from, Some(Place::Pool)) {
-            self.files_there()?;
-        }
         let embedded = if launch.is_file() {
             None
         } else {
@@ -788,32 +836,58 @@ impl System for Jobs {
         arguments.push(launch.program.as_bytes());
         arguments.extend(words(launch.arguments).map(str::as_bytes));
         let pages = launch.mem.map_or(PAGES, |bytes| bytes.div_ceil(4096) as usize);
-        if let Some((image, index)) = embedded {
-            let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None };
-            return self.take_on(&start).map_err(run_said);
-        }
-        let interrupt = self.interrupt;
-        // Said where it is not the usual volume.
-        let mut elsewhere = None;
-        let file = match from {
-            Some(Place::Stick { called, session }) => {
-                let file = self.attended(|shell| stick::read_program(session, at.path, interrupt, IMAGE, shell));
-                let file = file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?;
-                elsewhere = Some(called);
-                file
+        let mut files = alloc::vec::Vec::new();
+        let read = self.hand_over(&launch, &mut files);
+        let held = files.iter().map(|(name, memory)| (name.as_str(), *memory)).collect::<alloc::vec::Vec<_>>();
+        let started = read.and_then(|()| {
+            // Said before the program can write: what it opens a volume's
+            // file as.
+            for (path, (opened, _)) in launch.reads.iter().copied().flatten().zip(&held) {
+                if At::typed(path).volume.is_some() {
+                    writeln!(self, "--read: it opens that as {opened}").map_err(|_| Refusal::Print)?;
+                }
             }
-            _ => self.attended(|_| storage::read_program(at.path, FILES, interrupt, IMAGE))?,
-        };
-        // SAFETY: `read_program` left `bytes` bytes mapped there, which
-        // nothing writes until the capability is deleted below.
-        let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
-        let said = elsewhere.map(|called| {
-            let name = at.path.rsplit('/').next().unwrap_or("?");
-            alloc::format!("started {name} from {called}")
+            if let Some((image, index)) = embedded {
+                let start = Start { name: Name::new(launch.program), image, index, pages, arguments: Some(&arguments), place, said: None, files: &held };
+                return self.take_on(&start).map_err(run_said);
+            }
+            // Where the file is: its volume and its path there.
+            let at = At::typed(launch.program);
+            let from = match at.volume {
+                Some(name) => self.place(name, at.path)?,
+                None => self.unnamed()?,
+            };
+            let interrupt = self.interrupt;
+            // Said where it is not the usual volume.
+            let mut elsewhere = None;
+            let file = match from {
+                Place::Stick { called, session } => {
+                    let file = self.attended(|shell| stick::read_program(session, at.path, interrupt, IMAGE, shell));
+                    let file = file.map_err(|failure| stick::said_on(self, &alloc::format!("{called}:"), failure))?;
+                    elsewhere = Some(called);
+                    file
+                }
+                Place::Pool => {
+                    self.files_there()?;
+                    self.attended(|_| storage::read_program(at.path, FILES, interrupt, IMAGE))?
+                }
+            };
+            // SAFETY: `read_program` left `bytes` bytes mapped there, which
+            // nothing writes until the capability is deleted below.
+            let image = unsafe { core::slice::from_raw_parts(IMAGE.here() as *const u8, file.bytes) };
+            let said = elsewhere.map(|called| {
+                let name = at.path.rsplit('/').next().unwrap_or("?");
+                alloc::format!("started {name} from {called}")
+            });
+            let started = self.launch_file(&launch, image, &held, &arguments, pages, place, said.as_deref());
+            // The program has its own copy.
+            let _ = delete(file.memory);
+            started
         });
-        let started = self.launch_file(&launch, image, &arguments, pages, place, said.as_deref());
-        // The program has its own copy.
-        let _ = delete(file.memory);
+        // The program, if there is one, holds what was handed to it.
+        for (_, memory) in files {
+            let _ = delete(memory);
+        }
         started
     }
 

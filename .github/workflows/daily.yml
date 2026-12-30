@@ -94,6 +94,26 @@ jobs:
             fi
           fi
           qemu-system-x86_64 --version | head -1
+      # Only a part with a line that builds a C program asks for the compiler.
+      - name: Does this part build a C program
+        id: c
+        env:
+          ONLY: ${{ github.event.inputs.only }}
+          PART: ${{ matrix.part }}
+          LARGE: ${{ inputs.large }}
+        run: |
+          extra=()
+          if [ -n "$ONLY" ]; then extra+=(--only "$ONLY"); fi
+          if [ "$PART" != 1/1 ] || [ "$LARGE" != true ]; then extra+=(--shard "$PART"); fi
+          python3 scripts/test-matrix.py --ci --max-cores 4 --needs-c "${extra[@]}" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        if: steps.c.outputs.needed == 'true'
+        with:
+          path: ${{ runner.temp }}/clang/*.deb
+          key: posix-clang-${{ hashFiles('scripts/posix-toolchain.py') }}
+      - name: The compiler posix/ is built with
+        if: steps.c.outputs.needed == 'true'
+        run: python3 scripts/posix-toolchain.py "$RUNNER_TEMP/clang" >> "$GITHUB_ENV"
       - name: Matrix
         env:
           ONLY: ${{ github.event.inputs.only }}

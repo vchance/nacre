@@ -12,6 +12,7 @@ use core::fmt::Write;
 use console::shell::print_bytes;
 use user::link::shell::LENT_CONSOLE;
 use user::start::{self, Start};
+use user::mapping::Spot;
 use user::terminal::{Client, Input};
 use user::{Error, delete, derive, rights};
 
@@ -58,6 +59,7 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             Ok(u32::from(!got))
         }
         b"reach" => reach(console),
+        b"handed" => handed(start, console),
         // The block is the parent's words: writing it is to fault.
         b"write-block" => {
             let block = start.args().next().map_or(0, |a| a.as_ptr() as usize);
@@ -127,6 +129,34 @@ fn greedy(console: &mut Client) -> Result<u32, core::fmt::Error> {
     writeln!(console, "startcheck: holding")?;
     hold(console, asleep);
     Ok(0)
+}
+
+/// Where a handed file is looked at.
+const HANDED: Spot = user::spot!(0x7_4000_0000, 1 << 20);
+const _: () = assert!(user::mapping::apart(&[&[HANDED], start::SPOTS]));
+
+/// Says what `--read` handed over: each file's name, length and first line.
+fn handed(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error> {
+    for handle in start.handles().filter(|h| h.kind == start::kind::FILE) {
+        if user::map(handle.slot, HANDED.part(0, 1 << 20)).is_err() {
+            writeln!(console, "startcheck: handed {}: not mapped", handle.name)?;
+            return Ok(1);
+        }
+        // SAFETY: the object is mapped there and starts with its length, which
+        // the shell wrote; nothing can write it, the capability has no right.
+        let bytes = unsafe {
+            let base = HANDED.here() as *const u8;
+            let length = base.cast::<u64>().read() as usize;
+            core::slice::from_raw_parts(base.add(8), length.min((1 << 20) - 8))
+        };
+        write!(console, "startcheck: handed {}: {} bytes [", handle.name, bytes.len())?;
+        print_bytes(console, bytes.split(|&b| b == b'\n').next().unwrap_or(b""), false)?;
+        writeln!(console, "]")?;
+        // One file: the spot holds one.
+        return Ok(0);
+    }
+    writeln!(console, "startcheck: nothing handed")?;
+    Ok(1)
 }
 
 /// A notification nothing signals.
