@@ -1,6 +1,10 @@
 #pragma once
 #define __FAST_STRCMP 1
 #define __GLOBAL_ERRNO 1
+/* `errno` is reached through a function (c/process.c), so that a shared library
+   built today need not be built again when there are threads
+   (docs/design-shared-libraries.md 9). */
+#define __PICOLIBC_ERRNO_FUNCTION __errno_location
 #define __TINY_STDIO 1
 #define __SINGLE_THREAD 1
 #define __ASSERT_VERBOSE 1

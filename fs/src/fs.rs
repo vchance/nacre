@@ -325,6 +325,15 @@ struct Needs {
     short_blocks: u64,
 }
 
+impl Needs {
+    /// And `nodes` more.
+    fn with_nodes(mut self, nodes: u64) -> Self {
+        self.blocks += nodes * NODE_BLOCKS;
+        self.short_blocks += nodes * NODE_BLOCKS;
+        self
+    }
+}
+
 /// Runs kept back for the pool tree's own nodes while a checkpoint is made.
 const POOL_RUNS: u64 = 8;
 
@@ -1108,6 +1117,69 @@ impl<D: BlockDevice> Fs<D> {
         }
     }
 
+    /// The nodes that keeping the versions `txn` stops being current adds to
+    /// the object tree (version 2). Every item of a file's content is written
+    /// again under the version that is past, however little of the file the
+    /// transaction touches.
+    fn copy_nodes(&mut self, txn: &Txn) -> Result<u64, Error> {
+        /// A chunk's item with its key, rounded up.
+        const ITEM: u64 = 128;
+        if self.version != VERSION_2 {
+            return Ok(0);
+        }
+        let next = self.next();
+        let mut bytes = 0;
+        for id in self.file_ids(txn)? {
+            let Some(old) = self.current_file(id)? else { continue };
+            let forget = txn.forget.contains(&id);
+            // As `archive_versions` leaves them.
+            if !forget && (old.no_history() || old.changed >= next) {
+                continue;
+            }
+            bytes += if old.inline() { old.size + ITEM } else { old.size.div_ceil(old.chunk_size().max(1)) * ITEM };
+        }
+        // Nodes that may be half empty.
+        Ok(bytes.div_ceil(NODE as u64 / 2))
+    }
+
+    /// What [`Self::needs`] asks for, for a transaction that only takes
+    /// away: the nodes on the paths to what it changes are counted, not
+    /// estimated. The estimate is generous, and on a full pool there is only
+    /// the reserve to be generous with.
+    fn needs_to_take(&mut self, txn: &Txn) -> Result<Needs, Error> {
+        let mut needs = self.needs(txn, None);
+        let mut bytes = 0;
+        let mut nodes = self.copy_nodes(txn)?;
+        let mut trees = [Some(&self.tree), self.objects.as_ref()];
+        for tree in trees.iter_mut().filter_map(|tree| tree.take()) {
+            let mut below = BTreeSet::new();
+            let mut root = false;
+            for k in txn.over.keys() {
+                root |= tree.path(&mut self.st, k, &mut below)?;
+            }
+            // A node that gets small takes its neighbour with it: at most
+            // twice as many, and no more than there are.
+            let beside = 2 * below.len() as u64;
+            let there = tree.nodes(&mut self.st)?;
+            nodes += beside.min(there) + u64::from(root);
+        }
+        for (k, over) in &txn.over {
+            match over {
+                Over::Put(v) => bytes += k.len() + v.len() + 4,
+                Over::Gone => bytes += 64,
+                Over::Data(_) => {}
+            }
+        }
+        // What the dead list grows by, and in version 2 the versions kept.
+        nodes += (bytes / (NODE / 2)) as u64;
+        if self.version == VERSION_2 {
+            nodes += self.objects.as_ref().map_or(0, |tree| tree.height());
+        }
+        needs.blocks = nodes * NODE_BLOCKS;
+        needs.short_blocks = needs.blocks;
+        Ok(needs)
+    }
+
     /// Whether the free space holds what `needs` asks for and what earlier
     /// commits still have to write, with `extra` blocks to spare. Blocks are
     /// not enough: a chunk or a node is one run, and free space in pieces
@@ -1125,6 +1197,9 @@ impl<D: BlockDevice> Fs<D> {
         let short_blocks = needs.short_blocks + self.dirty_blocks + POOL_RUNS * NODE_BLOCKS;
         space.free_blocks >= needs.blocks + self.dirty_blocks + extra
             && space.slots(biggest, 2 * long + short_blocks.div_ceil(biggest) + 2)
+            // What is kept back must be where nodes fit, or it is of no use
+            // to the removal it is kept for.
+            && (extra == 0 || space.slots(NODE_BLOCKS, (needs.blocks + self.dirty_blocks + extra).div_ceil(NODE_BLOCKS)))
     }
 
     /// Commits a transaction: all of it or none. `Conflict` if another
@@ -1244,11 +1319,36 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Conflict);
         }
         let extra = if txn.grows { self.reserve() } else { 0 };
-        let mut needs = self.needs(&txn, None);
-        if !self.enough(&needs, extra) {
+        // A transaction with data is one that grows, so one that does not
+        // has no long run.
+        let copies = if txn.grows { self.copy_nodes(&txn)? } else { 0 };
+        let mut needs = if txn.grows { self.needs(&txn, None).with_nodes(copies) } else { self.needs_to_take(&txn)? };
+        if !txn.grows {
+            // It may use what is kept back, and first tries not to: history
+            // is given up for it as for one that adds, so that the reserve is
+            // whole again for the next.
+            let reserve = self.reserve();
+            // What earlier commits changed and no checkpoint has written is
+            // written first. A checkpoint needs nodes for the pool's tables
+            // that grow with what it writes, and only with the whole reserve
+            // free is it known that they are there.
+            if self.unsaved() && !self.enough(&needs, reserve) {
+                self.checkpoint()?;
+                needs = self.needs_to_take(&txn)?;
+            }
+            if !self.enough(&needs, reserve) {
+                self.make_room(true)?;
+                if !self.enough(&needs, reserve) {
+                    self.reclaim(&needs, reserve)?;
+                    // The trees may be written anew by then.
+                    needs = self.needs_to_take(&txn)?;
+                }
+            }
+        }
+        if txn.grows && !self.enough(&needs, extra) {
             // The quick estimate is generous; count before giving history up.
             let nodes = self.tree.nodes(&mut self.st)?;
-            needs = self.needs(&txn, Some(nodes));
+            needs = self.needs(&txn, Some(nodes)).with_nodes(copies);
         }
         if !self.enough(&needs, extra) {
             // What waits is free only once this instance has a root.
@@ -1735,6 +1835,57 @@ impl<D: BlockDevice> Fs<D> {
 mod version2;
 
 impl<D: BlockDevice> Fs<D> {
+    /// Giving a commit up deletes the items `keys` of the pool's tree, and
+    /// `objects` of the object tree. A change that runs out of places fails
+    /// the pool: `NoSpace`, with nothing changed, where the nodes that stay
+    /// written have none.
+    pub(crate) fn room_to_drop<'a>(
+        &mut self,
+        keys: impl Iterator<Item = &'a [u8]>,
+        objects: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), Error> {
+        // Where there is room for both trees whole, nothing has to be read.
+        let mut all = self.pool.nodes(&mut self.st)?;
+        if let Some(tree) = &self.objects {
+            all += tree.nodes(&mut self.st)?;
+        }
+        if self.st.space.slots(NODE_BLOCKS, all) {
+            return Ok(());
+        }
+        let mut doomed: Vec<_> = keys.map(|k| (k.to_vec(), [k, &[0]].concat())).collect();
+        doomed.sort();
+        // One node on the way out, and its neighbour, beside what stays.
+        let mut nodes = self.pool.kept(&mut self.st, &doomed)? + self.pool.height() + 1;
+        if let Some(tree) = &self.objects {
+            nodes += tree.kept(&mut self.st, objects)? + tree.height() + 1;
+        }
+        if self.st.space.slots(NODE_BLOCKS, nodes) { Ok(()) } else { Err(Error::NoSpace) }
+    }
+
+    /// Makes the checkpoints after which what waits is free. False where
+    /// there is too little room for one: a checkpoint that runs out fails the
+    /// pool.
+    fn mature(&mut self) -> Result<bool, Error> {
+        for _ in 0..=REUSE_DELAY + 1 {
+            if self.st.space.waiting_blocks == 0 {
+                break;
+            }
+            // With no chunk to write, a checkpoint allocates only nodes of
+            // the pool's own tree: no more than it has, and a little for
+            // what it grows by.
+            let mut runs = POOL_RUNS;
+            if self.dirty.is_empty() {
+                runs = runs.min(self.pool.nodes(&mut self.st)? + 2);
+            }
+            if !self.st.space.slots(NODE_BLOCKS, runs) {
+                return Ok(false);
+            }
+            self.pool_dirty = true;
+            self.checkpoint()?;
+        }
+        Ok(true)
+    }
+
     /// Finds space for a transaction that needs `needs` free blocks: drops
     /// commits, the oldest first, then makes the checkpoints that let their
     /// blocks be reused. Never the head; never a pinned commit; never one
@@ -1764,6 +1915,15 @@ impl<D: BlockDevice> Fs<D> {
             if self.enough(&roomy, extra) && self.st.space.free_blocks >= blocks {
                 return Ok(());
             }
+            // What waits already is made free before anything more is given
+            // up: giving up writes the pool's tables, and with what that
+            // takes there may be too little left for the checkpoints.
+            if !self.mature()? {
+                return Ok(());
+            }
+            if self.enough(&roomy, extra) && self.st.space.free_blocks >= blocks {
+                return Ok(());
+            }
             let mut dropped = 0;
             while dropped < batch || self.st.space.free_blocks + self.st.space.waiting_blocks < blocks {
                 let mut oldest = None;
@@ -1779,20 +1939,21 @@ impl<D: BlockDevice> Fs<D> {
                     break;
                 }
                 let Some(oldest) = oldest else { break };
-                self.drop_commit(oldest)?;
-                dropped += 1;
-            }
-            for _ in 0..=REUSE_DELAY + 1 {
-                if self.st.space.waiting_blocks == 0 {
+                // Each commit given up writes the pool's tables. What is
+                // dropped already is made free before they take what a
+                // checkpoint needs.
+                if dropped > 0 && !self.st.space.slots(NODE_BLOCKS, 2 * POOL_RUNS) {
                     break;
                 }
-                // Not worth trying with too little room for the checkpoint
-                // itself: a checkpoint that runs out fails the pool.
-                if !self.st.space.slots(NODE_BLOCKS, POOL_RUNS) {
-                    return Ok(());
+                match self.drop_commit(oldest) {
+                    Ok(_) => dropped += 1,
+                    // Not until what waits is free.
+                    Err(Error::NoSpace) => break,
+                    Err(error) => return Err(error),
                 }
-                self.pool_dirty = true;
-                self.checkpoint()?;
+            }
+            if !self.mature()? {
+                return Ok(());
             }
             if dropped == 0 {
                 return Ok(());

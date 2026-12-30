@@ -21,7 +21,8 @@ pub mod machine {
 }
 
 const HEADER: usize = 64;
-const PROGRAM_HEADER: usize = 56;
+/// The bytes of one program header.
+pub const PROGRAM_HEADER: usize = 56;
 const LOAD: u32 = 1;
 const DYNAMIC: u32 = 2;
 const GNU_RELRO: u32 = 0x6474_e552;
@@ -412,11 +413,10 @@ fn range(image: &[u8], offset: u64, length: u64) -> Option<&[u8]> {
     image.get(start..end)
 }
 
-/// Checks `image`, built for `machine`, against `limits`.
-pub fn parse<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image<'a>, ElfError> {
-    if !limits.valid() {
-        return Err(ElfError::BadLimits);
-    }
+/// The file header of an ELF64 image built for `machine`, checked: its type
+/// (`ET_EXEC`, 2, or `ET_DYN`, 3) and its program headers, [`PROGRAM_HEADER`]
+/// bytes each. For [`parse`] and for what reads a shared library.
+pub fn headers(image: &[u8], machine: u16) -> Result<(u16, &[u8]), ElfError> {
     if image.len() < HEADER {
         return Err(ElfError::Truncated);
     }
@@ -439,7 +439,6 @@ pub fn parse<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image
     {
         return Err(ElfError::HeaderSize);
     }
-    let entry = u64_at(image, 24)?;
     let count = u16_at(image, 56)?;
     // 0xffff says the count is elsewhere (PN_XNUM).
     if count == 0 || count == u16::MAX {
@@ -451,6 +450,16 @@ pub fn parse<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image
         u64::from(count) * PROGRAM_HEADER as u64,
     )
     .ok_or(ElfError::ProgramHeaders)?;
+    Ok((kind, table))
+}
+
+/// Checks `image`, built for `machine`, against `limits`.
+pub fn parse<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image<'a>, ElfError> {
+    if !limits.valid() {
+        return Err(ElfError::BadLimits);
+    }
+    let (kind, table) = headers(image, machine)?;
+    let entry = u64_at(image, 24)?;
 
     let mut entry_is_code = false;
     // The pages of the last segment: the next is wholly above them.
@@ -614,7 +623,7 @@ fn moving<'a>(
 
 /// The segment program header `header` of `image` describes: `None` if it is
 /// not loadable or loads nothing, an error if it is not acceptable.
-fn segment<'a>(
+pub fn segment<'a>(
     image: &'a [u8],
     header: &[u8],
     limits: &Limits,

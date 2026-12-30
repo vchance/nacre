@@ -780,10 +780,38 @@ pub fn copy(from: &str, to: Destination<'_>, grant: u64, interrupt: u64, out: &m
 /// pieces. It only reads.
 pub fn read_program(path: &str, grant: u64, interrupt: u64, at: Spot) -> Result<ProgramFile, Failure> {
     let mut session = open(grant)?;
-    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at);
+    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, &PROGRAM, PROGRAM_MOST);
     let _ = session.close();
     read
 }
+
+/// Reads the file at `path`, a shared library of at most `most` bytes, as
+/// [`read_program`] reads a program.
+pub fn read_library(path: &str, grant: u64, interrupt: u64, at: Spot, most: u64) -> Result<ProgramFile, Failure> {
+    let mut session = open(grant)?;
+    let read = take_program(&mut session, path.trim_matches('/'), interrupt, at, &LIBRARY, most);
+    let _ = session.close();
+    read
+}
+
+/// What is said of a file that is to be run, or to be a library, and cannot.
+pub(super) struct Words {
+    pub not_a_file: &'static str,
+    pub empty: &'static str,
+    pub large: &'static str,
+}
+
+pub(super) const PROGRAM: Words = Words {
+    not_a_file: "that is not a file",
+    empty: "not a program: the file is empty",
+    large: "too large a program: 4 MiB at most",
+};
+
+pub(super) const LIBRARY: Words = Words {
+    not_a_file: "--lib takes a file",
+    empty: "--lib takes a shared library: the file is empty",
+    large: "too much for --lib: 4 MiB at most, all libraries together",
+};
 
 /// The file at `path` as `--read` hands it over: a memory object of the
 /// shell's own holding its length, 8 bytes, and then its bytes, read through a
@@ -858,17 +886,24 @@ fn fill(session: &mut Session, file: u64, interrupt: u64, into: &mut [u8]) -> Re
     Ok(())
 }
 
-fn take_program(session: &mut Session, path: &str, interrupt: u64, at: Spot) -> Result<ProgramFile, Failure> {
+fn take_program(
+    session: &mut Session,
+    path: &str,
+    interrupt: u64,
+    at: Spot,
+    words: &Words,
+    most: u64,
+) -> Result<ProgramFile, Failure> {
     let file = session.lookup(ROOT_HANDLE, 0, path).map_err(said)?;
     let stat = session.stat(file, 0).map_err(said)?;
     if stat.kind != kind::FILE {
-        return Err(Failure::Said("that is not a file"));
+        return Err(Failure::Said(words.not_a_file));
     }
     if stat.size == 0 {
-        return Err(Failure::Said("not a program: the file is empty"));
+        return Err(Failure::Said(words.empty));
     }
-    if stat.size > PROGRAM_MOST {
-        return Err(Failure::Said("too large a program: 4 MiB at most"));
+    if stat.size > most {
+        return Err(Failure::Said(words.large));
     }
     let bytes = stat.size as usize;
     let (memory, into) = held(bytes, at)?;

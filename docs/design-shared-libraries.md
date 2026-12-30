@@ -1,7 +1,8 @@
 # Shared libraries
 
 Status: **accepted** by the owner, 2026-12-30, with the recommended answers of
-section 14. Stage 1 is being built; nothing is yet. Written against `72fc3d74`
+section 14. **Stage 1 is built** (section 12.1); the later stages are not.
+Written against `72fc3d74`
 (`posix-1`). It takes the place of section 12.1 of `docs/design-posix.md`; section 13
 says what it changes there.
 
@@ -324,6 +325,32 @@ New line names are proposals. **None needs a change to the kernel's ABI.**
 Stage 1 is useful alone: it gives plugins and needs neither a list nor a `libc.so`. The
 order of the POSIX stages does not depend on 2 to 4, so files (its stage 3) can come
 first.
+
+### 12.1 Stage 1 as built
+
+`linker/` (no `unsafe`, fuzz target `linker`), `run --lib [NAME:]FILE` (4 at
+most, 4 MiB together), `posix/libc/src/dl.rs`, start block version 2
+(`start/`), `__errno_location`. Lua is linked with `--export-dynamic` and the
+whole of the C library it is built with, which is the part of picolibc that is
+vendored: 23 KiB more of the program. A function outside that part is refused
+as missing. Where stage 1 is narrower than the text above:
+
+- At most 4096 symbols, 8192 relocations and 256 start functions in a
+  library, and 4096 symbols in a program that lends: the shell has little
+  memory left beside a program and its libraries, and these keep the joining
+  under 1 MiB (`linker/tests/memory.rs`).
+- Tables in an executable segment are refused: link with `-z separate-code`.
+- A library with `DT_NEEDED` is refused, so circles of needs cannot be.
+- It must be linked with `-z relro -z now` (a table of addresses that would
+  stay writable is refused) and with `DT_HASH` (`--hash-style=sysv` or `both`),
+  which says how many symbols there are.
+- A library with functions to run at its end is refused.
+- `__emutls_get_address` is not there yet, so a library built with
+  `-femulated-tls` that has thread-local data is refused as missing it.
+- A library is known by its soname, or else its file's name. `dlopen` takes the
+  last part of a path; `dlopen(NULL)` answers `NULL`.
+- `dlsym` looks in a table of the start block, which the starter wrote: the
+  program reads no table of the library's file.
 
 What one would type:
 

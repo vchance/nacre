@@ -414,6 +414,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacre-linker"
+version = "0.1.0"
+dependencies = [
+ "loader",
+ "proptest",
+]
+
+[[package]]
 name = "nacre-net"
 version = "0.1.0"
 dependencies = [
@@ -931,8 +939,10 @@ dependencies = [
  "nacre-gpt",
  "nacre-igb",
  "nacre-klog",
+ "nacre-linker",
  "nacre-net",
  "nacre-nvme",
+ "nacre-posix",
  "nacre-report",
  "nacre-ring",
  "nacre-rt",

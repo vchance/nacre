@@ -106,6 +106,12 @@ jobs:
           key: ${{ matrix.part }}
       - name: The parts are everything, once
         run: python3 scripts/ci-parts.py --self-test
+      # posix/ is a workspace of its own with a lock of its own, which names what
+      # our crates depend on. A change of theirs, not of posix/, puts it behind,
+      # and a build there then rewrites it: so every change has this.
+      - name: The lock of posix/ is up to date
+        if: matrix.part == 'rest'
+        run: cargo metadata --locked --format-version 1 --manifest-path posix/Cargo.toml > /dev/null
       - name: Tests
         run: python3 scripts/ci-parts.py host ${{ matrix.part }}
 

@@ -26,13 +26,13 @@ RUST = ROOT / "posix" / "libc" / "src"
 # Provided to C by posix/libc, or by the link script: integers and pointers only.
 FROM_RUST = {
     "__fini_array_end", "__fini_array_start", "__init_array_end", "__init_array_start", "_exit", "calloc", "clock",
-    "close", "environ", "free", "gmtime", "localtime", "lseek", "malloc", "mktime", "open", "read", "realloc",
+    "close", "dlclose", "dlerror", "dlopen", "dlsym", "environ", "free", "gmtime", "localtime", "lseek", "malloc", "mktime", "open", "read", "realloc",
     "remove", "rename", "strftime", "time", "write",
 }
 
 
 # Defined by the C and used by Rust: integers and pointers only.
-TO_RUST = {"__nacre_constructors", "errno", "exit", "main", "memcmp", "memcpy", "memmove", "memset", "strlen"}
+TO_RUST = {"__errno_location", "__nacre_constructors", "exit", "main", "memcmp", "memcpy", "memmove", "memset", "strlen"}
 # A member of the archive the C objects are linked as (posix/lua/build.rs).
 OURS = "libnacre-c.a("
 

@@ -26,7 +26,9 @@ name = "console"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "font",
  "nacre-posix",
+ "nacre-sha256",
 ]
 
 [[package]]
@@ -148,6 +150,13 @@ dependencies = [
  "abi",
  "nacre-posix",
  "user",
+]
+
+[[package]]
+name = "nacre-linker"
+version = "0.1.0"
+dependencies = [
+ "loader",
 ]
 
 [[package]]
@@ -379,8 +388,10 @@ dependencies = [
  "nacre-gpt",
  "nacre-igb",
  "nacre-klog",
+ "nacre-linker",
  "nacre-net",
  "nacre-nvme",
+ "nacre-posix",
  "nacre-ring",
  "nacre-rt",
  "nacre-start",

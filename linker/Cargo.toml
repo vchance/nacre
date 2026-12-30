@@ -1,0 +1,13 @@
+[package]
+name = "nacre-linker"
+version = "0.1.0"
+edition = "2024"
+description = "Joins a shared library to a program before it starts (docs/design-shared-libraries.md)."
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+loader = { path = "../loader" }
+
+[dev-dependencies]
+proptest = "1"

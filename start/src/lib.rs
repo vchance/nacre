@@ -6,9 +6,10 @@
 //! The environment is data: no variable grants anything, and a handle named
 //! here is only a name for what the program was given in its capability table.
 //!
-//! A later version may add the libraries mapped for a program and their
-//! addresses (`docs/design-posix.md` 12.1): the word that is zero now is for
-//! their count. This parser takes version 1 alone, with that word zero.
+//! **Version 2** adds the libraries mapped for the program
+//! (`docs/design-shared-libraries.md` 6 and 7): the names each has for
+//! `dlsym`, and the functions to run before `main`. A block with no library is
+//! written as version 1, which is what it was.
 //!
 //! [`parse`] checks everything before it gives any of it out: nothing here
 //! panics on any bytes.
@@ -18,21 +19,36 @@
 //! address), then one [`STRING`] entry (offset, length) for each argument and
 //! each variable, one [`HANDLE`] entry (name offset, name length, kind,
 //! rights, slot) for each handle, then the strings, each with a NUL after it
-//! that its length does not count.
+//! that its length does not count. In version 2 the zero is the count of
+//! libraries, and after the header come the counts of exports and of start
+//! functions, four bytes each; after the handles, a [`LIBRARY`] (name offset,
+//! name length, its first export, how many) for each library, an [`EXPORT`]
+//! (name offset, name length, address) for each export and a word for each
+//! start function.
 #![no_std]
 #![forbid(unsafe_code)]
 
 /// `NACRSTRT`.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"NACRSTRT");
 pub const VERSION: u32 = 1;
+/// A block with libraries.
+pub const WITH_LIBRARIES: u32 = 2;
 /// The most bytes a block has.
 pub const MOST: usize = 64 << 10;
-/// The most arguments, variables or handles, each.
+/// The most arguments, variables, handles or libraries, each.
 pub const COUNT: usize = 256;
+/// The most exports of all libraries together, and the most start functions:
+/// more than a block of [`MOST`] bytes holds.
+pub const MANY: usize = MOST / EXPORT;
 const PAGE: u64 = 4096;
 const HEADER: usize = 40;
 const STRING: usize = 8;
 const HANDLE: usize = 24;
+/// What version 2 has after the header.
+const COUNTS: usize = 8;
+const LIBRARY: usize = 16;
+const EXPORT: usize = 16;
+const START: usize = 8;
 
 /// What a handle names.
 pub mod kind {
@@ -55,6 +71,23 @@ pub struct Handle<'a> {
     pub slot: u64,
     /// `abi::rights`, as the parent gave them.
     pub rights: u32,
+}
+
+/// A library mapped for the program, as the parent writes it.
+#[derive(Clone, Copy, Debug)]
+pub struct Library<'a> {
+    /// What `dlopen` finds it by.
+    pub name: &'a [u8],
+    /// Each name it has and its address.
+    pub exports: &'a [(&'a [u8], u64)],
+}
+
+/// The libraries of a program.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Libraries<'a> {
+    pub mapped: &'a [Library<'a>],
+    /// The functions to run before `main`, in this order.
+    pub starts: &'a [u64],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,36 +115,95 @@ pub fn write(
     handles: &[Handle<'_>],
     status: u64,
 ) -> Result<usize, Error> {
-    if argv.len() > COUNT || envp.len() > COUNT || handles.len() > COUNT {
+    write_with(out, argv, envp, handles, status, &Libraries::default())
+}
+
+/// The length of the block [`write_with`] would write for these, at most
+/// [`MOST`].
+pub fn size(
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    handles: &[Handle<'_>],
+    libraries: &Libraries<'_>,
+) -> Result<usize, Error> {
+    let Libraries { mapped, starts } = *libraries;
+    let exports = mapped.iter().try_fold(0usize, |sum, l| sum.checked_add(l.exports.len())).ok_or(Error::Count)?;
+    let header = if mapped.is_empty() { HEADER } else { HEADER + COUNTS };
+    if argv.len() > COUNT || envp.len() > COUNT || handles.len() > COUNT || mapped.len() > COUNT {
         return Err(Error::Count);
     }
-    if status == 0 || !status.is_multiple_of(PAGE) {
-        return Err(Error::Status);
+    // Start functions are a library's.
+    if exports > MANY || starts.len() > if mapped.is_empty() { 0 } else { MANY } {
+        return Err(Error::Count);
     }
-    let entries = HEADER + (argv.len() + envp.len()) * STRING + handles.len() * HANDLE;
-    let mut at = entries;
-    let strings = argv.iter().chain(envp).copied().chain(handles.iter().map(|h| h.name.as_bytes()));
-    for string in strings.clone() {
+    let mut total = header
+        + (argv.len() + envp.len()) * STRING
+        + handles.len() * HANDLE
+        + mapped.len() * LIBRARY
+        + exports * EXPORT
+        + starts.len() * START;
+    let strings = argv
+        .iter()
+        .chain(envp)
+        .copied()
+        .chain(handles.iter().map(|h| h.name.as_bytes()))
+        .chain(mapped.iter().map(|l| l.name))
+        .chain(mapped.iter().flat_map(|l| l.exports.iter().map(|e| e.0)));
+    for string in strings {
         if string.contains(&0) {
             return Err(Error::Text);
         }
-        at = at.checked_add(string.len()).and_then(|a| a.checked_add(1)).ok_or(Error::Length)?;
+        total = total.checked_add(string.len()).and_then(|a| a.checked_add(1)).ok_or(Error::Length)?;
     }
-    let total = at;
-    if total > MOST || total > out.len() {
+    if total > MOST { Err(Error::Length) } else { Ok(total) }
+}
+
+/// [`write`], for a program that has `libraries` mapped.
+pub fn write_with(
+    out: &mut [u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    handles: &[Handle<'_>],
+    status: u64,
+    libraries: &Libraries<'_>,
+) -> Result<usize, Error> {
+    let Libraries { mapped, starts } = *libraries;
+    let with = !mapped.is_empty();
+    if status == 0 || !status.is_multiple_of(PAGE) {
+        return Err(Error::Status);
+    }
+    let header = if with { HEADER + COUNTS } else { HEADER };
+    let total = size(argv, envp, handles, libraries)?;
+    let exports: usize = mapped.iter().map(|l| l.exports.len()).sum();
+    if total > out.len() {
         return Err(Error::Length);
     }
+    let entries = total
+        - argv
+            .iter()
+            .chain(envp)
+            .copied()
+            .chain(handles.iter().map(|h| h.name.as_bytes()))
+            .chain(mapped.iter().map(|l| l.name))
+            .chain(mapped.iter().flat_map(|l| l.exports.iter().map(|e| e.0)))
+            .map(|s| s.len() + 1)
+            .sum::<usize>();
     let out = &mut out[..total];
     out.fill(0);
     put(out, 0, &MAGIC.to_le_bytes());
-    put(out, 8, &VERSION.to_le_bytes());
+    put(out, 8, &if with { WITH_LIBRARIES } else { VERSION }.to_le_bytes());
     put(out, 12, &(total as u32).to_le_bytes());
     put(out, 16, &(argv.len() as u32).to_le_bytes());
     put(out, 20, &(envp.len() as u32).to_le_bytes());
     put(out, 24, &(handles.len() as u32).to_le_bytes());
     put(out, 32, &status.to_le_bytes());
+    if with {
+        put(out, 28, &(mapped.len() as u32).to_le_bytes());
+        put(out, HEADER, &(exports as u32).to_le_bytes());
+        put(out, HEADER + 4, &(starts.len() as u32).to_le_bytes());
+    }
     let mut text = entries;
-    let mut entry = HEADER;
+    let mut entry = header;
     for string in argv.iter().chain(envp) {
         put(out, entry, &(text as u32).to_le_bytes());
         put(out, entry + 4, &(string.len() as u32).to_le_bytes());
@@ -128,6 +220,29 @@ pub fn write(
         put(out, text, handle.name.as_bytes());
         text += handle.name.len() + 1;
         entry += HANDLE;
+    }
+    let mut first = 0;
+    for library in mapped {
+        put(out, entry, &(text as u32).to_le_bytes());
+        put(out, entry + 4, &(library.name.len() as u32).to_le_bytes());
+        put(out, entry + 8, &(first as u32).to_le_bytes());
+        put(out, entry + 12, &(library.exports.len() as u32).to_le_bytes());
+        put(out, text, library.name);
+        text += library.name.len() + 1;
+        entry += LIBRARY;
+        first += library.exports.len();
+    }
+    for &(name, address) in mapped.iter().flat_map(|l| l.exports) {
+        put(out, entry, &(text as u32).to_le_bytes());
+        put(out, entry + 4, &(name.len() as u32).to_le_bytes());
+        put(out, entry + 8, &address.to_le_bytes());
+        put(out, text, name);
+        text += name.len() + 1;
+        entry += EXPORT;
+    }
+    for &at in starts {
+        put(out, entry, &at.to_le_bytes());
+        entry += START;
     }
     Ok(total)
 }
@@ -150,7 +265,7 @@ pub fn length(header: &[u8]) -> Result<usize, Error> {
     if word64(header, 0).ok_or(Error::Length)? != MAGIC {
         return Err(Error::Magic);
     }
-    if word32(header, 8).ok_or(Error::Length)? != VERSION {
+    if !matches!(word32(header, 8).ok_or(Error::Length)?, VERSION | WITH_LIBRARIES) {
         return Err(Error::Version);
     }
     let total = word32(header, 12).ok_or(Error::Length)? as usize;
@@ -167,6 +282,9 @@ pub struct Start<'a> {
     argc: usize,
     envc: usize,
     handles: usize,
+    libraries: usize,
+    exports: usize,
+    starts: usize,
     status: u64,
 }
 
@@ -179,24 +297,50 @@ pub fn parse(bytes: &[u8]) -> Result<Start<'_>, Error> {
         if count > COUNT { Err(Error::Count) } else { Ok(count) }
     };
     let (argc, envc, handles) = (count(16)?, count(20)?, count(24)?);
-    if word32(bytes, 28) != Some(0) {
-        return Err(Error::Version);
-    }
+    let many = |at| -> Result<usize, Error> {
+        let many = word32(bytes, at).ok_or(Error::Length)? as usize;
+        if many > MANY { Err(Error::Count) } else { Ok(many) }
+    };
+    let (libraries, exports, starts) = if word32(bytes, 8) == Some(VERSION) {
+        if word32(bytes, 28) != Some(0) {
+            return Err(Error::Version);
+        }
+        (0, 0, 0)
+    } else {
+        let libraries = count(28)?;
+        // Version 2 is written for libraries alone.
+        if libraries == 0 {
+            return Err(Error::Count);
+        }
+        (libraries, many(HEADER)?, many(HEADER + 4)?)
+    };
     let status = word64(bytes, 32).ok_or(Error::Length)?;
     if status == 0 || !status.is_multiple_of(PAGE) {
         return Err(Error::Status);
     }
-    let entries = HEADER + (argc + envc) * STRING + handles * HANDLE;
+    let start = Start { bytes, argc, envc, handles, libraries, exports, starts, status };
+    let entries = start.start_at(starts);
     if entries > total {
         return Err(Error::Length);
     }
-    let start = Start { bytes, argc, envc, handles, status };
     for i in 0..argc + envc {
-        start.check(HEADER + i * STRING, entries)?;
+        start.check(start.strings_at() + i * STRING, entries)?;
     }
     for i in 0..handles {
         let name = start.check(start.handle_at(i), entries)?;
         core::str::from_utf8(name).map_err(|_| Error::Text)?;
+    }
+    for i in 0..libraries {
+        let at = start.library_at(i);
+        start.check(at, entries)?;
+        let first = word32(bytes, at + 8).ok_or(Error::Offset)? as usize;
+        let count = word32(bytes, at + 12).ok_or(Error::Offset)? as usize;
+        if first.checked_add(count).is_none_or(|end| end > exports) {
+            return Err(Error::Count);
+        }
+    }
+    for i in 0..exports {
+        start.check(start.export_at(i), entries)?;
     }
     Ok(start)
 }
@@ -217,8 +361,24 @@ impl<'a> Start<'a> {
         Ok(string)
     }
 
+    fn strings_at(&self) -> usize {
+        if self.libraries == 0 { HEADER } else { HEADER + COUNTS }
+    }
+
     fn handle_at(&self, i: usize) -> usize {
-        HEADER + (self.argc + self.envc) * STRING + i * HANDLE
+        self.strings_at() + (self.argc + self.envc) * STRING + i * HANDLE
+    }
+
+    fn library_at(&self, i: usize) -> usize {
+        self.handle_at(self.handles) + i * LIBRARY
+    }
+
+    fn export_at(&self, i: usize) -> usize {
+        self.library_at(self.libraries) + i * EXPORT
+    }
+
+    fn start_at(&self, i: usize) -> usize {
+        self.export_at(self.exports) + i * START
     }
 
     /// A string that `parse` has checked.
@@ -230,12 +390,12 @@ impl<'a> Start<'a> {
 
     pub fn args(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + use<'a> {
         let start = *self;
-        (0..self.argc).map(move |i| start.string(HEADER + i * STRING))
+        (0..self.argc).map(move |i| start.string(start.strings_at() + i * STRING))
     }
 
     pub fn env(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + use<'a> {
         let start = *self;
-        (0..self.envc).map(move |i| start.string(HEADER + (start.argc + i) * STRING))
+        (0..self.envc).map(move |i| start.string(start.strings_at() + (start.argc + i) * STRING))
     }
 
     pub fn handles(&self) -> impl ExactSizeIterator<Item = Handle<'a>> + use<'a> {
@@ -254,6 +414,34 @@ impl<'a> Start<'a> {
     /// The handle of that name.
     pub fn handle(&self, name: &str) -> Option<Handle<'a>> {
         self.handles().find(|h| h.name == name)
+    }
+
+    /// The names of the libraries, in their order.
+    pub fn libraries(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + use<'a> {
+        let start = *self;
+        (0..self.libraries).map(move |i| start.string(start.library_at(i)))
+    }
+
+    /// The names library `library` has and their addresses. None if there is
+    /// no such library.
+    pub fn exports(&self, library: usize) -> impl Iterator<Item = (&'a [u8], u64)> + use<'a> {
+        let start = *self;
+        let (first, count) = if library < self.libraries {
+            let at = start.library_at(library);
+            (word32(start.bytes, at + 8).unwrap_or(0) as usize, word32(start.bytes, at + 12).unwrap_or(0) as usize)
+        } else {
+            (0, 0)
+        };
+        (first..first + count).map(move |i| {
+            let at = start.export_at(i);
+            (start.string(at), word64(start.bytes, at + 8).unwrap_or(0))
+        })
+    }
+
+    /// The functions to run before `main`.
+    pub fn starts(&self) -> impl ExactSizeIterator<Item = u64> + use<'a> {
+        let start = *self;
+        (0..self.starts).map(move |i| word64(start.bytes, start.start_at(i)).unwrap_or(0))
     }
 
     /// Where the exit code goes: the start of a page.

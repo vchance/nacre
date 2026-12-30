@@ -9,6 +9,7 @@
 //! memory, children first, and the tree is pointers again.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -530,6 +531,92 @@ impl Tree {
             }
         }
         count(&self.root)
+    }
+
+    /// Adds to `below` the nodes on the disk that a change of `key` would
+    /// copy, the root apart, and answers whether the root is one.
+    pub fn path<D: BlockDevice>(&self, st: &mut Store<D>, key: &[u8], below: &mut BTreeSet<u64>) -> Result<bool, Error> {
+        self.use_limit(st);
+        fn under<D: BlockDevice>(
+            node: &Node,
+            st: &mut Store<D>,
+            kind: u8,
+            key: &[u8],
+            below: &mut BTreeSet<u64>,
+        ) -> Result<(), Error> {
+            let Body::Inner(children) = &node.body else { return Ok(()) };
+            if children.is_empty() {
+                return Ok(());
+            }
+            match &children[child_index(children, key)].1 {
+                Link::Mem(child) => under(child, st, kind, key, below),
+                Link::Disk(pointer) => {
+                    below.insert(pointer.address);
+                    // A leaf is counted without being read.
+                    if pointer.level == 0 {
+                        return Ok(());
+                    }
+                    let child = st.load(pointer, kind)?;
+                    under(&child, st, kind, key, below)
+                }
+            }
+        }
+        match &self.root {
+            Link::Mem(node) => under(node, st, self.kind, key, below).map(|()| false),
+            Link::Disk(pointer) => {
+                let node = st.load(pointer, self.kind)?;
+                under(&node, st, self.kind, key, below).map(|()| true)
+            }
+        }
+    }
+
+    /// How many nodes are written and stay when every item in `doomed`, a
+    /// sorted list of ranges from a key up to but not with another, is
+    /// deleted: the root apart, the nodes on the disk above such an item,
+    /// except leaves that hold nothing else and so go.
+    pub fn kept<D: BlockDevice>(&self, st: &mut Store<D>, doomed: &[(Vec<u8>, Vec<u8>)]) -> Result<u64, Error> {
+        self.use_limit(st);
+        fn under<D: BlockDevice>(
+            node: &Node,
+            st: &mut Store<D>,
+            kind: u8,
+            doomed: &[(Vec<u8>, Vec<u8>)],
+        ) -> Result<u64, Error> {
+            let Body::Inner(children) = &node.body else { return Ok(0) };
+            let mut kept = 0;
+            for (i, (first, link)) in children.iter().enumerate() {
+                // The first child also takes what is before its key.
+                let from = if i == 0 { None } else { Some(first) };
+                let to = children.get(i + 1).map(|next| &next.0);
+                // The first range that does not end before the child.
+                let at = doomed.partition_point(|(_, high)| from.is_some_and(|from| high <= from));
+                if !doomed.get(at).is_some_and(|(low, _)| to.is_none_or(|to| low < to)) {
+                    continue;
+                }
+                match link {
+                    Link::Mem(child) => kept += under(child, st, kind, doomed)?,
+                    Link::Disk(pointer) => {
+                        let child = st.load(pointer, kind)?;
+                        let stays = match &child.body {
+                            Body::Leaf(items) => items.iter().any(|(key, _)| {
+                                let at = doomed.partition_point(|(_, high)| high <= key);
+                                !doomed.get(at).is_some_and(|(low, _)| low <= key)
+                            }),
+                            Body::Inner(_) => true,
+                        };
+                        kept += u64::from(stays) + under(&child, st, kind, doomed)?;
+                    }
+                }
+            }
+            Ok(kept)
+        }
+        match &self.root {
+            Link::Mem(node) => under(node, st, self.kind, doomed),
+            Link::Disk(pointer) => {
+                let node = st.load(pointer, self.kind)?;
+                Ok(1 + under(&node, st, self.kind, doomed)?)
+            }
+        }
     }
 
     /// The root's level plus one.
