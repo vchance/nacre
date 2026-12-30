@@ -29,11 +29,20 @@ fn main(number: usize) {
     }
     let mut wrong = 0u64;
     let mut elapsed = 0u64;
+    #[cfg(target_arch = "aarch64")]
+    let (mark, mut clean) = (user::userreg::CLIENT + number as u64, true);
     for n in 0..CALLS {
         let (a, b, c, d) = (n, !n, n * 3, n ^ badge);
         let request = Message::new(ECHO, [a, b, c, d]);
         let start = clock();
+        #[cfg(target_arch = "aarch64")]
+        user::userreg::write(mark);
         let result = call(service, &request, 0, NEVER);
+        // The call blocked, or went straight to the server and back.
+        #[cfg(target_arch = "aarch64")]
+        {
+            clean &= user::userreg::clean(mark);
+        }
         elapsed += clock() - start;
         let answered = match result {
             Ok(m) => m,
@@ -51,6 +60,8 @@ fn main(number: usize) {
     if result.map(|m| m.label) != Ok(DONE_REPLY) {
         wrong += 1;
     }
+    #[cfg(target_arch = "aarch64")]
+    user::userreg::report("client", clean);
     if wrong == 0 {
         println!(
             "client: {CALLS} calls answered, badge {badge:#x}, average round trip {} ns",

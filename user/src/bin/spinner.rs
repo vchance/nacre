@@ -25,12 +25,19 @@ fn main(_: usize) {
     // run on this core in between and use the same registers.
     #[cfg(target_arch = "aarch64")]
     let (mut ones, mut halves) = (0.0f64, 0.5f64);
+    #[cfg(target_arch = "aarch64")]
+    let mut clean = true;
     for i in 0..ITERATIONS {
         total = core::hint::black_box(total.wrapping_add(i));
         #[cfg(target_arch = "aarch64")]
         {
             ones += 1.0;
             halves += 0.5;
+            // Now and then: it was preempted in between (`user::userreg`).
+            if i & 0xffff == 0 {
+                clean &= user::userreg::clean(user::userreg::SPINNER);
+                user::userreg::write(user::userreg::SPINNER);
+            }
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -41,6 +48,7 @@ fn main(_: usize) {
             "spinner: floating point across preemption: {}",
             if ok { "intact" } else { "CORRUPTED" }
         );
+        user::userreg::report("spinner", clean);
     }
     println!("spinner: finished");
     // SAFETY: as above.
