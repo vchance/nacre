@@ -26,7 +26,7 @@ three starts of the laptop.
 | 2 | Which commands may change files? | **`write`, `copy` and `remove`**, as on a virtual machine's disk. `fetch` has no network on the laptop |
 | 2, `folder` and `rename` | May the two, which came after that answer, change files on the laptop's drive? | **Yes, but only after the run of section 5 has succeeded** (2026-12-29). Until then `full-nvme-write` answers that this build does not have them. When it has succeeded, the one place in the code to change is the line in `kernel/build.rs` that passes `no-folders` to the programs of `full-nvme-write` (the lines of `x86-full-nvme-serve` that expect the refusal change with it) |
 | 3 | Compare the drive outside the partition before and after the first run? | **Yes, once.** It is one start of the report stick before and one after |
-| 4 | Does the writing kernel then become the everyday stick? | **Decide after the first run.** Until then the reading one stays the default |
+| 4 | Does the writing kernel then become the everyday stick? | **Yes** (the owner, 2026-12-29, after the run). Starting programs from files stays off in it until the owner allows it (`docs/design-posix.md` 9.1) |
 
 ## 1. What keeps Windows safe
 
