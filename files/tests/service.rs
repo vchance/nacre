@@ -1218,3 +1218,38 @@ fn a_session_is_told_the_pool_and_the_volumes_name() {
     assert_eq!(proto::input_len(op::VOLUME, [u64::MAX; 4]), Some(0));
     assert_eq!(nacre_files::attach::class(op::VOLUME), nacre_files::attach::Class::Read);
 }
+
+/// A change in a transaction that meets damage part of the way has given the
+/// transaction up: none of it can be committed.
+#[test]
+fn a_write_that_meets_damage_gives_its_transaction_up() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    // Two chunks of 128 KiB.
+    for half in 0..4u64 {
+        let byte = if half < 2 { b'a' } else { b'b' };
+        rig.write(s, file, half * BUFFER as u64, &vec![byte; BUFFER]);
+    }
+    let chunk = 2 * BUFFER as u64;
+    let device = rig.service.fs().unwrap().device_mut();
+    // Every copy, the ones kept for older commits too.
+    for block in device.image_mut().chunks_mut(4096) {
+        if block.iter().all(|&b| b == b'b') {
+            block[7] ^= 1;
+        }
+    }
+    for change in [op::WRITE, op::TRUNCATE] {
+        let txn = rig.ok(s, op::BEGIN, [0; 4], &[]).0[0];
+        // Over the end of the first chunk into the second, which does not read;
+        // or a cut inside it.
+        let (status, ..) = match change {
+            op::WRITE => rig.call(s, change, [file, txn, chunk - 10, 20], &[b'x'; 20]),
+            _ => rig.call(s, change, [file, txn, chunk + 10, 0], &[]),
+        };
+        assert_eq!(status, status::CORRUPT);
+        assert_eq!(rig.call(s, op::STAT, [file, txn, 0, 0], &[]).0, status::ABORTED, "{change}");
+        assert_eq!(rig.call(s, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]).0, status::ABORTED);
+        assert_eq!(rig.read(s, file, chunk - 10, 10).unwrap(), b"aaaaaaaaaa");
+    }
+}

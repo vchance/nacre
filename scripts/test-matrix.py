@@ -47,6 +47,7 @@ import hashlib
 import glob
 import importlib.util
 import itertools
+import json
 import os
 import random
 import re
@@ -669,6 +670,10 @@ def make_arm_files():
                     os.path.join(ROOT, "scripts", "raspi4b.dts")], check=True)
 
 
+# What every program of the POSIX layer holds (posix/libc).
+C_PROGRAM_MARK = b"NACRE-C-PROGRAM"
+
+
 def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False, data=None):
     """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel
     as EFI/BOOT/BOOTX64.EFI and, if there are `options`, those as
@@ -687,6 +692,9 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     marks = [mark.decode() for mark in CRASH_MARKS if mark in data]
     if marks and kernel not in (in_nvme_target(X86_KERNEL, k) for k in ("portscrash", "fullcrash")):
         raise SystemExit(f"{kernel} carries the test build's {marks}")
+    # Outside C is never in a kernel image (docs/design-posix.md 9).
+    if C_PROGRAM_MARK in data:
+        raise SystemExit(f"{kernel} holds a C program")
     # Only the test kernels built for it hold an NVMe driver that can write.
     writers = ("nvme-write", "nvme-zero", "nvme-restart-test", "full-nvme-write", "full-nvme-crash",
                "full-nvme-mute-test")
@@ -6710,6 +6718,29 @@ def startcheck_elf():
         return f.read()
 
 
+def lua_elf():
+    """Lua built from posix/: C by the pinned clang (scripts/posix-toolchain.py),
+    linked with the floating-point check done on what was made."""
+    if not os.environ.get("NACRE_CLANG"):
+        raise SystemExit("NACRE_CLANG names the clang for posix/: see scripts/posix-toolchain.py")
+    target_dir = os.path.join(ROOT, "target", "posix-c")
+    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=POSIX_PIE)
+    env.pop("RUSTFLAGS", None)
+    # Cargo says where the build script left its objects.
+    said = subprocess.run(["cargo", "build", "-q", "--release", "-p", "nacre-lua", "--target", "x86_64-unknown-none",
+                           "--target-dir", target_dir, "--message-format=json-render-diagnostics"],
+                          cwd=os.path.join(ROOT, "posix"), check=True, env=env, stdout=subprocess.PIPE, text=True).stdout
+    out_dirs = [message["out_dir"] for message in map(json.loads, said.splitlines())
+                if message["reason"] == "build-script-executed" and "nacre-lua" in message["package_id"]]
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "posix-float.py"), out_dirs[0]], check=True)
+    with open(os.path.join(target_dir, "x86_64-unknown-none", "release", "lua"), "rb") as f:
+        elf = f.read()
+    # What refuses a C program in a kernel image goes by this.
+    if C_PROGRAM_MARK not in elf:
+        raise SystemExit("lua is linked without the mark of a C program (posix/c/user-c.ld)")
+    return elf
+
+
 def write_and_execute(elf):
     """`elf` with its code segment writable too, which the loader refuses."""
     out = bytearray(elf)
@@ -6819,7 +6850,45 @@ def posix_damaged_case(elf):
     return files, script
 
 
-POSIX_CASES = {"run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
+# What x86-full-posix-lua runs: arithmetic that goes through the C's maths, a
+# file it was handed, one it was not, and its own exit code.
+LUA_SCRIPT = b"""local n = tonumber(arg[1])
+print(string.format("sums: %.1f %d %.3f %.3f", 2 ^ n, math.floor(3.7), math.sqrt(2), math.sin(1)))
+print("float: " .. tostring(7 / 2) .. " " .. tostring(10 // 3) .. " " .. tostring(1e300 * 1e10))
+for line in io.lines("/words") do print("word: " .. line) end
+local f, why = io.open("/secret")
+print("secret: " .. tostring(f) .. " " .. tostring(why))
+print("write: " .. tostring((io.open("/words", "w"))))
+-- Lua's own limit on recursion through C is what stops this, not the stack.
+local function deep() return (("x"):gsub("x", function() return deep() end)) end
+local ok, why = pcall(deep)
+print("deep: " .. tostring(ok) .. " " .. tostring(why):match("C stack overflow"))
+-- `clock` is elapsed time, so a wait on it ends.
+local from = os.clock()
+while os.clock() - from < 0.05 do end
+print("waited: " .. tostring(os.clock() - from < 60 and from < 60))
+-- There is no time of day, and no date is made up.
+print("now: " .. tostring((pcall(os.date))) .. " " .. tostring((pcall(os.time))))
+print("epoch: " .. os.date("!%Y", 0))
+os.exit(n)
+"""
+
+
+def posix_lua_case(elf):
+    """Lua, read from the pool, runs a script handed to it."""
+    script = [
+        # In the 2 MiB a program gets when nothing is said.
+        (["nacre shell; type help", "> "], "run --read /hello.lua --read /words /bin/lua /hello.lua 7\r"),
+        (["sums: 128.0 3 1.414 0.841", "float: 3.5 3 inf", "word: alpha", "word: beta", "secret: nil /secret:",
+          "write: nil", "deep: false C stack overflow", "waited: true", "now: false false", "epoch: 1970",
+          posix_said(1, "lua", 7), "> "], "run /bin/lua /hello.lua\r"),
+        # An argument is text and grants nothing: not handed, the script is not there.
+        (["cannot open /hello.lua", posix_said(2, "lua", 1), "> "], None),
+    ]
+    return {"bin/lua": elf, "hello.lua": LUA_SCRIPT, "words": b"alpha\nbeta\n", "secret": b"no\n"}, script
+
+
+POSIX_CASES = {"lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
 
 
 def posix_machine(what, note):
@@ -6833,7 +6902,7 @@ def run_posix(machine, name, log, timeout):
     """One boot of `full` with programs on its disk. `stick`: the program is on
     a USB stick instead, and is copied from it first, as a person would."""
     what = machine["what"]
-    elf = startcheck_elf()
+    elf = lua_elf() if what == "lua" else startcheck_elf()
     disk = os.path.join(OUT, name + "-disk.img")
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
@@ -10116,6 +10185,7 @@ def programs_from_files(b, program_bytes):
     b.answered("copy STARTCHK check", f"copied {program_bytes} bytes")
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
     said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
+    said("run --read /keep.bin /check handed", "handed /keep.bin: 8 bytes [keep me]", "exited with code 0")
     number = greedy()
     b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
@@ -14379,9 +14449,12 @@ def main():
                              "(more emulated cores than the host has, or 6 GiB or more of RAM) run and are reported, "
                              "but do not fail the matrix")
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
+    parser.add_argument("--needs-c", action="store_true",
+                        help="print `needed=true` if a machine that would run builds a C program, else `needed=false`")
     parser.add_argument("--self-test", action="store_true", help="only check this script's own checks")
     parser.add_argument("--make-disk", metavar="FILE", help="only make an empty test disk, for scripts/run-x86_64.sh")
     args = parser.parse_args()
+    args.list = args.list or args.needs_c
     if args.self_test:
         self_test()
         print("test-matrix: self-test passed")
@@ -14409,6 +14482,7 @@ def main():
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("denied", "a program from a file holds the console and its budget, and reaches for more"),
         posix_machine("damaged", "damaged program files and files that are none are refused"),
+        dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         posix_machine("stick", "a program copied from a USB stick and started"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
@@ -14581,6 +14655,9 @@ def main():
         if over:
             print(f"left out, more cores than the host's {host_cores()}: {' '.join(over)}")
         chosen = [m for m in chosen if m["cores"] <= host_cores()]
+    if args.needs_c:
+        print(f"needed={str(any(m.get('c') for m in chosen)).lower()}")
+        return 0
     if args.list:
         for m in chosen:
             print(m["name"], "" if m["gating"] else "(not gating)")

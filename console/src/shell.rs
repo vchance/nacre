@@ -48,6 +48,7 @@ copy <on stick> <folder>/  the same, into a folder, keeping its name
 /// And with files, for programs that are files.
 const RUN_HELP: &str = "run </path> [args]   start a program from a file; it gets the console alone
 run --mem 8M </path> with that much memory, not 2 MiB
+run --read <file> </path>  and that file to open, read-only
 ";
 
 /// And where there are volumes to name (`docs/design-volumes.md`).
@@ -115,6 +116,8 @@ pub struct Launch<'a> {
     pub arguments: &'a str,
     /// `--mem`, in bytes.
     pub mem: Option<u64>,
+    /// `--read`: the files handed to the program, filled from the front.
+    pub reads: [Option<&'a str>; READS],
 }
 
 impl Launch<'_> {
@@ -144,15 +147,29 @@ fn size(word: &str) -> Option<u64> {
     (MEM_LEAST..=MEM_MOST).contains(&bytes).then_some(bytes)
 }
 
+/// The most files `run` hands over.
+pub const READS: usize = 4;
+
 /// What comes after `run`.
 fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let mut mem = None;
+    let mut reads = [None; READS];
     let mut program = words.needed()?;
     while program.starts_with("--") {
-        if program != "--mem" || mem.is_some() {
-            return Err(ParseError::Option);
+        match program {
+            "--mem" if mem.is_none() => {
+                mem = Some(size(words.next().ok_or(ParseError::Missing)?).ok_or(ParseError::Size)?);
+            }
+            "--read" => {
+                let free = reads.iter_mut().find(|r| r.is_none()).ok_or(ParseError::Option)?;
+                let path = words.needed()?;
+                if !nacre_posix::path::openable(path.as_bytes()) {
+                    return Err(ParseError::Read);
+                }
+                *free = Some(path);
+            }
+            _ => return Err(ParseError::Option),
         }
-        mem = Some(size(words.next().ok_or(ParseError::Missing)?).ok_or(ParseError::Size)?);
         program = words.needed()?;
     }
     if !program.starts_with('/') && program.len() > NAME {
@@ -161,8 +178,8 @@ fn run<'a>(words: &mut Words<'a>) -> Result<Command<'a>, ParseError> {
     let arguments = words.0.trim_start_matches(BLANK);
     // A quote that is not closed is refused here, not met half way.
     while words.name()?.is_some() {}
-    Ok(if program.starts_with('/') || mem.is_some() || !arguments.is_empty() {
-        Command::Launch(Launch { program, arguments, mem })
+    Ok(if program.starts_with('/') || mem.is_some() || reads[0].is_some() || !arguments.is_empty() {
+        Command::Launch(Launch { program, arguments, mem, reads })
     } else {
         Command::Run(program)
     })
@@ -265,6 +282,8 @@ pub enum ParseError {
     Quote,
     /// An option of `run` that it does not have, or has been given.
     Option,
+    /// A path `--read` cannot hand over under.
+    Read,
     /// Not a size `--mem` takes.
     Size,
 }
@@ -282,7 +301,8 @@ impl ParseError {
             ParseError::Slash => "that ends in /, which says a folder; a file is wanted",
             ParseError::Reserved => RESERVED_NAME,
             ParseError::Quote => "a quote is not closed, or has no blank after it",
-            ParseError::Option => "run has --mem alone, once",
+            ParseError::Option => "run has --mem, once, and --read, 4 times at most",
+            ParseError::Read => "--read takes the path of a file: no / at its end, 32 names at most",
             ParseError::Size => "not a size; --mem 8M, from 64K to 16M",
             ParseError::Date => "not a time; date set 2027-03-01 12:00:00 (UTC, the year 1970 to 2261)",
         }

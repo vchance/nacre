@@ -753,6 +753,23 @@ impl<D: BlockDevice + Clone> Service<D> {
         } else {
             Fs::open(device, OpenOptions::default()).or_else(|_| Fs::open(spare, only_reading)).ok()
         };
+        // A drive that now shows no trace of the checkpoint the pool was at
+        // (both copies of its root record read wrong) shows an older pool.
+        // That checkpoint is one that was durable, or one the opening only
+        // read, which nothing has flushed since. Nothing is served from the
+        // older pool and nothing more is written to it, as after a rewire. A
+        // newest root that is there with trees that do not read is the other
+        // case: the older one is then served, read-only, and says so.
+        if self.fs.as_ref().is_some_and(|fs| {
+            let info = fs.info();
+            (info.pool, info.rolled_back_from.unwrap_or(info.sequence) >= at.1) != (at.0, true)
+        }) {
+            self.fs = None;
+        }
+        if self.fs.is_none() {
+            // A rewire holds a new drive to this.
+            self.lost_at = Some(at);
+        }
         if probe.lost() {
             // The first failure was a time-out, and the driver was found gone
             // only by these reads (a new instance answering the old one's
@@ -1139,8 +1156,9 @@ impl<D: BlockDevice + Clone> Service<D> {
                         (out, sequence)
                     }
                     Some($txn) => {
-                        let $fs = &mut *fs;
-                        let out: Result<_, Stop> = $body;
+                        // Its own function, so that a `?` of the body comes
+                        // back here, where a half-done transaction is given up.
+                        let out: Result<_, Stop> = (|$fs: &mut Fs<D>, $txn: &mut Txn| $body)(&mut *fs, &mut *$txn);
                         let (items, bytes) = $txn.size();
                         match out {
                             Ok(_) if items > TXN_ITEMS || bytes > TXN_BYTES => {
