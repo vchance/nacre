@@ -14,6 +14,12 @@
 //! | 5 watch | interrupt bits, size bits | 0 or 1 | |
 //! | 6 reset | | 0 | |
 //! | 7 keys | length, 24 bytes of scan codes | 0 | caps lock on |
+//! | 8 stream | the memory's bytes | 1 | |
+//! | 9 drain | then: 0, 1 close, 2 drop | 0 | bytes not taken |
+//!
+//! `stream` hands the console a ring of text ([`crate::stream`],
+//! docs/design-console-stream.md), and `drain` has it take what the rings
+//! hold.
 //!
 //! `keys` is not a client's: only the USB keyboard's driver sends it, through
 //! the capability badged [`KEYS_BADGE`], and that badge may ask nothing else
@@ -62,6 +68,8 @@ pub enum Op {
     Watch = 5,
     Reset = 6,
     Keys = 7,
+    Stream = 8,
+    Drain = 9,
 }
 
 impl Op {
@@ -74,6 +82,8 @@ impl Op {
             Op::Watch,
             Op::Reset,
             Op::Keys,
+            Op::Stream,
+            Op::Drain,
         ]
         .into_iter()
         .find(|&op| op as u64 == byte)
@@ -219,6 +229,18 @@ pub struct Size {
     pub columns: u16,
 }
 
+/// What becomes of the lent rings in a `drain`. Only the capability with no
+/// badge may ask for anything but `Stay`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// They stay.
+    Stay = 0,
+    /// They give what they hold now, and go.
+    Close = 1,
+    /// They go, and what they hold is not put out.
+    Drop = 2,
+}
+
 /// What a client asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -244,6 +266,13 @@ pub enum Request {
     Reset,
     /// Scan codes of set 1 from a keyboard that is not the console's own.
     Keys(Chunk),
+    /// The memory the message carries is a ring of text, of
+    /// [`stream::BYTES`](crate::stream::BYTES).
+    Stream,
+    /// Take what the rings hold, and then as [`Then`] says.
+    Drain {
+        then: Then,
+    },
 }
 
 /// What the console answers.
@@ -268,6 +297,13 @@ pub enum Reply {
     /// the keyboard's lamp.
     Keys {
         caps_lock: bool,
+    },
+    /// The ring is taken on.
+    Streaming,
+    /// What the rings held was taken, but for `pending` bytes, which the port
+    /// had no room for.
+    Drained {
+        pending: u32,
     },
     /// `op` is `None` if the request's operation was not known.
     Failed {
@@ -307,6 +343,8 @@ impl Request {
             Request::Watch { .. } => Op::Watch,
             Request::Reset => Op::Reset,
             Request::Keys(_) => Op::Keys,
+            Request::Stream => Op::Stream,
+            Request::Drain { .. } => Op::Drain,
         }
     }
 
@@ -328,6 +366,11 @@ impl Request {
                 caps = u8::from(interrupt | size != 0);
             }
             Request::Size | Request::Reset => {}
+            Request::Stream => {
+                words[0] = crate::stream::BYTES as u64;
+                caps = 1;
+            }
+            Request::Drain { then } => words[0] = then as u64,
         }
         Message {
             info: label(self.op() as u64, 0),
@@ -344,7 +387,7 @@ impl Request {
             return Err(DecodeError::Value);
         }
         let w = &message.words;
-        let caps = u8::from(op == Op::Watch && w[0] | w[1] != 0);
+        let caps = u8::from(op == Op::Watch && w[0] | w[1] != 0 || op == Op::Stream);
         if message.caps != caps {
             return Err(DecodeError::Capabilities);
         }
@@ -376,6 +419,23 @@ impl Request {
             Op::Reset => {
                 zero(w)?;
                 Request::Reset
+            }
+            Op::Stream => {
+                zero(&w[1..])?;
+                if w[0] != crate::stream::BYTES as u64 {
+                    return Err(DecodeError::Value);
+                }
+                Request::Stream
+            }
+            Op::Drain => {
+                zero(&w[1..])?;
+                let then = match w[0] {
+                    0 => Then::Stay,
+                    1 => Then::Close,
+                    2 => Then::Drop,
+                    _ => return Err(DecodeError::Value),
+                };
+                Request::Drain { then }
             }
         })
     }
@@ -421,6 +481,11 @@ impl Reply {
             Reply::Keys { caps_lock } => {
                 words[0] = u64::from(caps_lock);
                 Some(Op::Keys)
+            }
+            Reply::Streaming => Some(Op::Stream),
+            Reply::Drained { pending } => {
+                words[0] = u64::from(pending);
+                Some(Op::Drain)
             }
             Reply::Failed { op, error: e } => {
                 error = e as u64;
@@ -502,6 +567,16 @@ impl Reply {
                     return Err(DecodeError::Value);
                 }
                 Reply::Keys { caps_lock: w[0] == 1 }
+            }
+            Op::Stream => {
+                zero(w)?;
+                Reply::Streaming
+            }
+            Op::Drain => {
+                zero(&w[1..])?;
+                Reply::Drained {
+                    pending: u32::try_from(w[0]).map_err(|_| DecodeError::Value)?,
+                }
             }
         })
     }

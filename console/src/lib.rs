@@ -9,6 +9,7 @@
 //! - [`terminal`]: a text terminal for the screen.
 //! - [`render`]: its cells as pixels.
 //! - [`pace`]: when the screen is drawn.
+//! - [`stream`]: text through memory a program shares.
 //! - [`shell`]: a command parser and the shell's built-ins over a
 //!   [`shell::System`].
 //!
@@ -26,6 +27,7 @@ pub mod render;
 mod ring;
 mod server;
 pub mod shell;
+pub mod stream;
 pub mod terminal;
 mod transmit;
 pub mod uart;

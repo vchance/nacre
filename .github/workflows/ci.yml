@@ -139,6 +139,8 @@ jobs:
           grep -q '^test result: ok\. 5 passed; 0 failed' ring-loom.log
       - name: the kernel's log ring
         run: cargo test -p nacre-klog --release --target-dir target/loom loom
+      - name: The console's rings of text
+        run: cargo test -p console --release --target-dir target/loom stream_loom
 
   kernel:
     name: Kernel ${{ matrix.target }} ${{ matrix.profile }}${{ matrix.part != 'all' && format(', {0}', matrix.part) || '' }}

@@ -52,6 +52,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "console_stream"
+path = "fuzz_targets/console_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "dmar"
 path = "fuzz_targets/dmar.rs"
 test = false

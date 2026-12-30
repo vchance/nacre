@@ -20,19 +20,23 @@
 #![no_main]
 
 use user::mapping::Spot;
-use console::protocol::{Message as Protocol, Reply, Request, Size};
+use console::protocol::{Message as Protocol, Reply, Request, Size, Then};
 use console::pace::Pace;
 use console::render::{Format, Surface};
+use console::stream::{self, Step, Streams, Turns};
 use console::terminal::{Scroll, Terminal};
 use console::keyboard::Keyboard;
 use console::uart::{Cause, Uart};
 use console::{Console, Gate, Handled, Ring, Sent, Signal, Transmit, gate};
 use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
 use user::rights::SIGNAL;
-use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 
+use ring::Guarded;
+use user::guarded;
+use user::stream::Mapped;
 use user::sync::Mutex;
-use user::terminal::{INTERRUPTS, PICTURES, STATS, from_message, to_message};
+use user::terminal::{INTERRUPTS, PICTURES, STATS, STREAMS, TEXT, from_message, to_message};
 use user::{
     BUDGET, Error, Message, NEVER, allocate, clock, console_write, create_notification, create_reply, delete,
     derive, interrupt_ack, interrupt_bind, map, println, receive, reply, signal, thread_create,
@@ -62,6 +66,14 @@ const KEYBOARD_FIRED: u64 = 2;
 /// Causes handled for one interrupt before the line is looked at anyway, so a
 /// stuck device cannot hold the lock for ever.
 const CAUSES: usize = 64;
+/// The rings of text taken on at once: the shell's and three lent.
+const RINGS: usize = 4;
+/// From one ring's place to the next: the ring, and the guard page behind it
+/// (`make_guards`). All are within one table.
+const APART: usize = stream::BYTES + 4096;
+const TEXT_AT: Spot = user::spot!(0x2200_0000, RINGS * APART);
+/// Bytes taken from a ring at a time.
+const TAKEN: usize = 256;
 /// The longest a picture is drawn before the lock is let go, so that a key or
 /// the port is not kept waiting.
 const PIECE: u64 = 1_000_000;
@@ -331,9 +343,22 @@ struct State {
     /// A key was typed or the view moved: the screen is drawn at once.
     urgent: bool,
     took: Took,
+    /// Writes that came as messages, and the bytes taken of them.
+    messages: u64,
+    message_bytes: u64,
+    streams: Streams<Mapped<Guarded>, RINGS>,
+    /// The memory of each stream.
+    memories: [u64; RINGS],
+    /// Times text was taken from rings, its bytes, rings taken on and
+    /// refused.
+    batches: [u64; 4],
+    /// Between the rings and the write messages, for the port.
+    turns: Turns,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// How many times the thread that serves has woken.
+static WAKES: AtomicU64 = AtomicU64::new(0);
 /// Set while the interrupt thread wants `STATE`. The lock is not fair: a
 /// thread that lets go and takes it again at once would get it before one
 /// that waits has woken.
@@ -357,6 +382,42 @@ fn picture(lock: u64, nap: Option<u64>) {
         if STATE.with(lock, |s| s.as_mut().is_none_or(|s| s.draw(&mut picture))) {
             break;
         }
+    }
+}
+
+/// Takes what the rings hold now, a piece at a time, standing aside for the
+/// interrupt thread between pieces. `then`: what becomes of the lent rings.
+/// `own`: the side of a write message that is about to be put out, whose text
+/// goes first and whole.
+fn drain(lock: u64, nap: u64, then: Then, own: Option<bool>) {
+    stand_aside(nap);
+    STATE.with(lock, |s| {
+        if let Some(s) = s.as_mut() {
+            match then {
+                Then::Stay => {}
+                Then::Close => s.streams.close_lent(),
+                Then::Drop => s.streams.drop_lent(),
+            }
+            s.turns.mark(&mut s.streams, clock());
+            s.reap();
+        }
+    });
+    let mut taken = 0;
+    for side in own.map(Some).into_iter().chain([None]) {
+        loop {
+            stand_aside(nap);
+            if STATE.with(lock, |s| s.as_mut().is_none_or(|s| s.take(side, &mut taken))) {
+                break;
+            }
+        }
+    }
+    if taken != 0 {
+        STATE.with(lock, |s| {
+            if let Some(s) = s.as_mut() {
+                s.batches[0] += 1;
+                s.batches[1] += taken as u64;
+            }
+        });
     }
 }
 
@@ -537,6 +598,8 @@ impl State {
             let words = match message.words[0] {
                 INTERRUPTS => [c.interrupts_read, c.interrupts_watch, c.interrupts_kept, 0],
                 PICTURES => [self.took.last / 1000, self.took.longest / 1000, self.took.count, 0],
+                TEXT => [self.messages, self.message_bytes, WAKES.load(Relaxed), 0],
+                STREAMS => self.batches,
                 _ => [c.bytes_in, c.bytes_out, c.dropped, c.resets],
             };
             let _ = reply(from, &Message::new(STATS, words));
@@ -552,7 +615,101 @@ impl State {
             let _ = reply(from, &to_message(&Reply::Watching.encode(), None));
             return false;
         }
-        self.protocol(&protocol, cap, from)
+        match Request::decode(&protocol) {
+            Ok(Request::Stream) if cap.is_some() => {
+                let answer = self.attach(cap.unwrap_or_default(), badge != 0);
+                let _ = reply(from, &to_message(&answer.encode(), None));
+                false
+            }
+            Ok(Request::Drain { .. }) if cap.is_none() => {
+                let pending = self.streams.pending().try_into().unwrap_or(u32::MAX);
+                let _ = reply(from, &to_message(&Reply::Drained { pending }.encode(), None));
+                false
+            }
+            // Behind text of its own side that the port has no room for, or
+            // while the other side has its turn: none of it is taken yet.
+            Ok(Request::Write(_)) if cap.is_none() && !self.write_may(badge != 0) => {
+                let _ = reply(from, &to_message(&Reply::Written(0).encode(), None));
+                false
+            }
+            decoded => {
+                if matches!(decoded, Ok(Request::Reset)) {
+                    self.streams.drop_lent();
+                    self.reap();
+                }
+                self.protocol(&protocol, cap, from)
+            }
+        }
+    }
+
+    fn write_may(&mut self, lent: bool) -> bool {
+        let (before, others) = (self.streams.pending_of(lent), self.streams.pending_of(!lent));
+        self.turns.message_may(clock(), before, others)
+    }
+
+    /// Takes on the ring in the memory in `memory`, which the message gave.
+    fn attach(&mut self, memory: u64, lent: bool) -> Reply {
+        self.streams.probe();
+        self.reap();
+        let mut refused = console::protocol::Error::Busy;
+        if let Some(place) = self.streams.free(lent) {
+            refused = console::protocol::Error::Malformed;
+            // What is longer than a ring meets the page mapped behind its
+            // place, and nothing of it stays mapped.
+            if map(memory, TEXT_AT.part(place * APART, stream::BYTES)).is_ok() {
+                // SAFETY: mapped there, or gone by now; the accesses are the
+                // guarded ones.
+                let shared = unsafe { Mapped::new(TEXT_AT.here() + place * APART) };
+                if self.streams.insert(place, shared, lent).is_ok() {
+                    self.memories[place] = memory;
+                    self.batches[2] += 1;
+                    return Reply::Streaming;
+                }
+            }
+        }
+        let _ = delete(memory);
+        self.batches[3] += 1;
+        Reply::Failed { op: Some(console::protocol::Op::Stream), error: refused }
+    }
+
+    /// Gives up the memory of the streams that are over.
+    fn reap(&mut self) {
+        while let Some(place) = self.streams.reap() {
+            let _ = delete(self.memories[place]);
+        }
+    }
+
+    /// Takes a piece of what the rings were marked to hold: whether there is
+    /// no more to do now. `own`: only that side's, whosever turn it is.
+    fn take(&mut self, own: Option<bool>, taken: &mut usize) -> bool {
+        let started = clock();
+        let mut buffer = [0; TAKEN];
+        let done = loop {
+            let serial = self.uart.is_some();
+            let (streams, console, output, lock) = (&mut self.streams, &mut self.console, &mut self.output, self.lock);
+            let (turns, now) = (&mut self.turns, clock());
+            let step = TERMINAL.with(lock, |t| {
+                let mut sink = |bytes: &[u8]| console.text(bytes, &mut |b| put(output, serial, t, b));
+                turns.step(streams, own, now, &mut buffer, &mut sink)
+            });
+            self.flush(false);
+            match step {
+                Step::Done => break true,
+                Step::Took(n) => *taken += n,
+                // The port's buffer filled: unless it has drained, another time.
+                Step::Blocked(n) => {
+                    *taken += n;
+                    if self.output.room() < 2 {
+                        break true;
+                    }
+                }
+            }
+            if clock().saturating_sub(started) >= PIECE {
+                break false;
+            }
+        };
+        self.reap();
+        done
     }
 
     fn protocol(&mut self, message: &Protocol, cap: Option<u64>, from: u64) -> bool {
@@ -565,6 +722,15 @@ impl State {
         } = TERMINAL.with(self.lock, |t| {
             console.handle(message, cap, &mut |b| put(output, serial, t, b))
         });
+        if let Some(Reply::Written(taken)) = now {
+            if taken == 0 {
+                self.turns.refused(clock());
+            } else {
+                self.turns.taken();
+            }
+            self.messages += 1;
+            self.message_bytes += u64::from(taken);
+        }
         // The read that was waiting before this message.
         self.answer(reader);
         let waits = now.is_none();
@@ -631,11 +797,27 @@ struct Setup {
     replies: [u64; 2],
 }
 
+/// Maps a page of its own behind each ring's place, and keeps it. `map` maps
+/// a whole object, and says no size: a longer one than a ring meets that page
+/// and is refused, with nothing of it left mapped. The page tables of the
+/// places are made by this, from a budget nothing has been asked of yet, so
+/// that no program's memory costs the console any.
+fn make_guards() -> Result<(), Error> {
+    let guard = allocate(1)?;
+    for place in 0..RINGS {
+        map(guard, TEXT_AT.part(place * APART + stream::BYTES, 4096))?;
+    }
+    Ok(())
+}
+
 fn setup(to: Argument) -> Result<Setup, Error> {
     let uart = port::open(DEVICE, to.port)?;
     if uart.is_none() {
         println!("console: no serial port");
     }
+    // Before the other thread is: text in another's memory may be gone.
+    guarded::arm()?;
+    make_guards()?;
     let mut size = Size::default();
     let mut screen = None;
     let lock = create_notification(BUDGET)?;
@@ -680,6 +862,12 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             // The first interrupt, signalled below, draws the screen.
             urgent: true,
             took: Took::default(),
+            messages: 0,
+            message_bytes: 0,
+            streams: Streams::new(),
+            memories: [0; RINGS],
+            batches: [0; 4],
+            turns: Turns::new(),
         });
     });
     if serial {
@@ -712,6 +900,8 @@ fn main(argument: usize) {
     };
     let mut current = replies[0];
     let mut pace = Pace::new();
+    // When the rings are next looked at; `None` while none is to be.
+    let mut look: Option<u64> = None;
     loop {
         let due = pace.due().unwrap_or(NEVER);
         if due != NEVER && clock() >= due {
@@ -719,7 +909,25 @@ fn main(argument: usize) {
             pace.drawn(clock());
             continue;
         }
-        let got = match receive(SERVICE, current, 1, due) {
+        if look.is_some_and(|at| clock() >= at) {
+            drain(lock, nap, Then::Stay, None);
+            let (awake, changed) = STATE.with(lock, |s| {
+                s.as_mut().map(|s| {
+                    s.streams.looked();
+                    s.reap();
+                    (s.streams.is_awake(), s.is_changed())
+                })
+            })
+            .unwrap_or_default();
+            if changed {
+                pace.changed(clock());
+            }
+            look = awake.then(|| clock() + stream::POLL);
+            continue;
+        }
+        let received = receive(SERVICE, current, 1, due.min(look.unwrap_or(NEVER)));
+        WAKES.fetch_add(1, Relaxed);
+        let got = match received {
             Ok(got) => got,
             Err(Error::TimedOut) => continue,
             Err(error) => {
@@ -736,14 +944,26 @@ fn main(argument: usize) {
             }
             continue;
         }
+        // What the rings hold was written before this was sent, or may have
+        // been: it comes first. Keys and counts do not wait for it.
+        let (protocol, _) = from_message(&got.message);
+        let then = match Request::decode(&protocol) {
+            Ok(Request::Drain { then }) if got.badge == 0 && cap.is_none() => then,
+            _ => Then::Stay,
+        };
+        if got.badge != console::protocol::KEYS_BADGE && got.message.label != STATS {
+            let writes = matches!(Request::decode(&protocol), Ok(Request::Write(_)));
+            drain(lock, nap, then, writes.then_some(got.badge != 0));
+        }
         stand_aside(nap);
         let turn = STATE.with(lock, |s| {
             s.as_mut().map(|s| {
                 let held = s.message(&got.message, got.badge, cap, current);
-                (held, core::mem::take(&mut s.urgent), s.is_changed())
+                (held, core::mem::take(&mut s.urgent), s.is_changed(), s.streams.is_awake())
             })
         });
-        let (held, urgent, changed) = turn.unwrap_or_default();
+        let (held, urgent, changed, awake) = turn.unwrap_or_default();
+        look = awake.then(|| look.unwrap_or_else(|| clock() + stream::POLL));
         // The USB keyboard's keys are seen at once; output in its own time.
         if urgent {
             picture(lock, Some(nap));
@@ -757,7 +977,8 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, FRAMEBUFFER],
+    &[STACK, FRAMEBUFFER, TEXT_AT],
+    user::stream::SPOTS,
     #[cfg(target_arch = "aarch64")]
     port::SPOTS,
 ]));

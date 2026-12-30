@@ -303,6 +303,9 @@ pub struct Fs<D: BlockDevice> {
     /// has been flushed yet: see [`Fs::open`]. Boxed: an `Fs` is moved by
     /// value on a service's small stack.
     pub(crate) doubt: Option<Box<RootRecord>>,
+    /// How many commits making room has tried to give up.
+    #[cfg(test)]
+    drop_tries: u64,
     /// See [`Fs::checkpointed`].
     made: u64,
     stamp: Stamp,
@@ -323,6 +326,8 @@ struct Needs {
     long: u64,
     biggest: u64,
     short_blocks: u64,
+    /// Node places kept back for the pool tree while a checkpoint is made.
+    pool_runs: u64,
 }
 
 impl Needs {
@@ -333,6 +338,10 @@ impl Needs {
         self
     }
 }
+
+/// How many commits there is no room to give up are passed over before making
+/// room stops looking: each try counts what the drop would write.
+const REFUSALS: usize = 8;
 
 /// Runs kept back for the pool tree's own nodes while a checkpoint is made.
 const POOL_RUNS: u64 = 8;
@@ -431,6 +440,8 @@ impl<D: BlockDevice> Fs<D> {
             failed: false,
             target: None,
             doubt: None,
+            #[cfg(test)]
+            drop_tries: 0,
             made: 0,
             stamp: options.stamp,
             note: String::new(),
@@ -596,6 +607,8 @@ impl<D: BlockDevice> Fs<D> {
                         rolled_back_from,
                         failed: false,
                         target: None,
+                        #[cfg(test)]
+                        drop_tries: 0,
                         doubt: Some(Box::new(*record)),
                         made: 0,
                         stamp: Stamp::default(),
@@ -1114,6 +1127,7 @@ impl<D: BlockDevice> Fs<D> {
             long,
             biggest,
             short_blocks: data - long_blocks + nodes * NODE_BLOCKS,
+            pool_runs: POOL_RUNS,
         }
     }
 
@@ -1177,7 +1191,25 @@ impl<D: BlockDevice> Fs<D> {
         }
         needs.blocks = nodes * NODE_BLOCKS;
         needs.short_blocks = needs.blocks;
+        needs.pool_runs = self.pool_runs()?;
         Ok(needs)
+    }
+
+    /// What `txn` needs as the pool stands.
+    fn needs_now(&mut self, txn: &Txn, extra: u64) -> Result<Needs, Error> {
+        // A transaction with data is one that grows, so one that does not
+        // has no long run.
+        if !txn.grows {
+            return self.needs_to_take(txn);
+        }
+        let copies = self.copy_nodes(txn)?;
+        let needs = self.needs(txn, None).with_nodes(copies);
+        if self.enough(&needs, extra) {
+            return Ok(needs);
+        }
+        // The quick estimate is generous; count before giving history up.
+        let nodes = self.tree.nodes(&mut self.st)?;
+        Ok(self.needs(txn, Some(nodes)).with_nodes(copies))
     }
 
     /// Whether the free space holds what `needs` asks for and what earlier
@@ -1194,7 +1226,7 @@ impl<D: BlockDevice> Fs<D> {
         let biggest = needs.biggest.max(self.dirty_biggest);
         let long = needs.long + self.dirty_long;
         // The dirty chunks' short blocks are no more than all their blocks.
-        let short_blocks = needs.short_blocks + self.dirty_blocks + POOL_RUNS * NODE_BLOCKS;
+        let short_blocks = needs.short_blocks + self.dirty_blocks + needs.pool_runs * NODE_BLOCKS;
         space.free_blocks >= needs.blocks + self.dirty_blocks + extra
             && space.slots(biggest, 2 * long + short_blocks.div_ceil(biggest) + 2)
             // What is kept back must be where nodes fit, or it is of no use
@@ -1319,10 +1351,7 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Conflict);
         }
         let extra = if txn.grows { self.reserve() } else { 0 };
-        // A transaction with data is one that grows, so one that does not
-        // has no long run.
-        let copies = if txn.grows { self.copy_nodes(&txn)? } else { 0 };
-        let mut needs = if txn.grows { self.needs(&txn, None).with_nodes(copies) } else { self.needs_to_take(&txn)? };
+        let mut needs = self.needs_now(&txn, extra)?;
         if !txn.grows {
             // It may use what is kept back, and first tries not to: history
             // is given up for it as for one that adds, so that the reserve is
@@ -1334,31 +1363,37 @@ impl<D: BlockDevice> Fs<D> {
             // free is it known that they are there.
             if self.unsaved() && !self.enough(&needs, reserve) {
                 self.checkpoint()?;
-                needs = self.needs_to_take(&txn)?;
+                needs = self.needs_now(&txn, extra)?;
             }
             if !self.enough(&needs, reserve) {
                 self.make_room(true)?;
                 if !self.enough(&needs, reserve) {
                     self.reclaim(&needs, reserve)?;
                     // The trees may be written anew by then.
-                    needs = self.needs_to_take(&txn)?;
+                    needs = self.needs_now(&txn, extra)?;
                 }
             }
-        }
-        if txn.grows && !self.enough(&needs, extra) {
-            // The quick estimate is generous; count before giving history up.
-            let nodes = self.tree.nodes(&mut self.st)?;
-            needs = self.needs(&txn, Some(nodes)).with_nodes(copies);
         }
         if !self.enough(&needs, extra) {
             // What waits is free only once this instance has a root.
             self.make_room(true)?;
+            needs = self.needs_now(&txn, extra)?;
+        }
+        // Making room writes checkpoints, and a version that was only in
+        // memory is then a past one, to be copied: what is needed is counted
+        // again after each, and room made once more if it grew past what
+        // there is.
+        if !self.enough(&needs, extra) {
+            let asked = needs.blocks;
+            self.reclaim(&needs, extra)?;
+            needs = self.needs_now(&txn, extra)?;
+            if needs.blocks > asked && !self.enough(&needs, extra) {
+                self.reclaim(&needs, extra)?;
+                needs = self.needs_now(&txn, extra)?;
+            }
         }
         if !self.enough(&needs, extra) {
-            self.reclaim(&needs, extra)?;
-            if !self.enough(&needs, extra) {
-                return Err(Error::NoSpace);
-            }
+            return Err(Error::NoSpace);
         }
         let next = self.next();
         for (&object, &created) in &txn.stamps {
@@ -1862,6 +1897,16 @@ impl<D: BlockDevice> Fs<D> {
         if self.st.space.slots(NODE_BLOCKS, nodes) { Ok(()) } else { Err(Error::NoSpace) }
     }
 
+    /// The node places a checkpoint may need for the pool's own tree. With no
+    /// chunk to write that is all it allocates: no more than the tree has,
+    /// and a little for what it grows by.
+    fn pool_runs(&mut self) -> Result<u64, Error> {
+        if !self.dirty.is_empty() {
+            return Ok(POOL_RUNS);
+        }
+        Ok(POOL_RUNS.min(self.pool.nodes(&mut self.st)? + 2))
+    }
+
     /// Makes the checkpoints after which what waits is free. False where
     /// there is too little room for one: a checkpoint that runs out fails the
     /// pool.
@@ -1870,13 +1915,7 @@ impl<D: BlockDevice> Fs<D> {
             if self.st.space.waiting_blocks == 0 {
                 break;
             }
-            // With no chunk to write, a checkpoint allocates only nodes of
-            // the pool's own tree: no more than it has, and a little for
-            // what it grows by.
-            let mut runs = POOL_RUNS;
-            if self.dirty.is_empty() {
-                runs = runs.min(self.pool.nodes(&mut self.st)? + 2);
-            }
+            let runs = self.pool_runs()?;
             if !self.st.space.slots(NODE_BLOCKS, runs) {
                 return Ok(false);
             }
@@ -1890,8 +1929,11 @@ impl<D: BlockDevice> Fs<D> {
     /// commits, the oldest first, then makes the checkpoints that let their
     /// blocks be reused. Never the head; never a pinned commit; never one
     /// that alone holds a version of a never-purge file. No clock is asked.
-    /// History never makes a write fail while history that could be dropped
-    /// remains; when none does, the caller answers `NoSpace`
+    /// A commit there is no room to give up is passed over for the next, but
+    /// after [`REFUSALS`] of them the round ends: a commit behind those that
+    /// could be given up stays untried, and the write may be refused while it
+    /// is there. Else history does not make a write fail while history that
+    /// could be dropped remains; when none does, the caller answers `NoSpace`
     /// (`docs/review-2026-12-15.md` 12q).
     fn reclaim(&mut self, needs: &Needs, extra: u64) -> Result<(), Error> {
         let pinned = self.pinned()?;
@@ -1907,6 +1949,7 @@ impl<D: BlockDevice> Fs<D> {
             long: needs.long,
             biggest: needs.biggest,
             short_blocks: needs.short_blocks + spare,
+            pool_runs: needs.pool_runs,
         };
         // More commits each round: the free space may have the blocks and
         // not the runs, and only freeing more can join its pieces.
@@ -1925,10 +1968,16 @@ impl<D: BlockDevice> Fs<D> {
                 return Ok(());
             }
             let mut dropped = 0;
+            // Commits there is no room to give up now: a later one may hold
+            // less, and giving it up takes fewer nodes.
+            let mut refused: BTreeSet<u64> = BTreeSet::new();
             while dropped < batch || self.st.space.free_blocks + self.st.space.waiting_blocks < blocks {
+                if refused.len() >= REFUSALS {
+                    break;
+                }
                 let mut oldest = None;
                 for c in self.commits.clone() {
-                    if c == self.vol.head || pinned.contains(&c) || held.contains(&c) {
+                    if c == self.vol.head || pinned.contains(&c) || held.contains(&c) || refused.contains(&c) {
                         continue;
                     }
                     if self.holds_never_purge(c)? {
@@ -1945,10 +1994,16 @@ impl<D: BlockDevice> Fs<D> {
                 if dropped > 0 && !self.st.space.slots(NODE_BLOCKS, 2 * POOL_RUNS) {
                     break;
                 }
+                #[cfg(test)]
+                {
+                    self.drop_tries += 1;
+                }
                 match self.drop_commit(oldest) {
                     Ok(_) => dropped += 1,
                     // Not until what waits is free.
-                    Err(Error::NoSpace) => break,
+                    Err(Error::NoSpace) => {
+                        refused.insert(oldest);
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -2027,5 +2082,60 @@ mod readahead_tests {
             }
         }
         assert!(most > STREAM_BYTES && most <= STREAMS * STREAM_BYTES, "{most}");
+    }
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::*;
+    use crate::device::MemDevice;
+    extern crate std;
+
+    /// A pool that pins of its head have filled, with a long history none of
+    /// which there is room to give up: making room tries a few commits and no
+    /// more, however many there are.
+    #[test]
+    fn making_room_tries_only_a_few_commits_it_cannot_give_up() {
+        let options = FormatOptions { version: VERSION_2, ..FormatOptions::default() };
+        let mut fs = Fs::format(MemDevice::new(16384), options).unwrap();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let files: Vec<_> = (0..1000).map(|n| fs.create_file(&mut txn, &root, &std::format!("f{n}")).unwrap()).collect();
+        for file in &files {
+            fs.write(&mut txn, file, 0, &[1; 3000]).unwrap();
+        }
+        fs.commit(txn, Durability::Durable).unwrap();
+        // Each commit keeps versions that lie far apart.
+        for round in 0..120 {
+            let mut txn = fs.begin();
+            for n in 0..20 {
+                fs.write(&mut txn, &files[n * 50 + round % 50], 0, &[2; 3000]).unwrap();
+            }
+            fs.commit(txn, Durability::Durable).unwrap();
+        }
+        let head = fs.head();
+        let mut pins = 0;
+        while fs.info().free_blocks > 60 {
+            fs.pin(&std::format!("{pins:0200}"), head).unwrap();
+            fs.checkpoint().unwrap();
+            pins += 1;
+        }
+        let commits = fs.commits().unwrap().len();
+        let free = fs.info().free_blocks;
+        let mut tries = Vec::new();
+        for remove in [true, false] {
+            fs.drop_tries = 0;
+            let mut txn = fs.begin();
+            let done = if remove {
+                fs.remove(&mut txn, &root, "f0")
+            } else {
+                fs.create_file(&mut txn, &root, "new").map(drop)
+            };
+            let done = done.and_then(|()| fs.commit(txn, Durability::Durable));
+            assert!(matches!(done, Ok(_) | Err(Error::NoSpace)) && !fs.info().failed, "{done:?}");
+            tries.push(fs.drop_tries);
+        }
+        std::println!("{commits} commits, {pins} pins, free {free} then {}, tries {tries:?}", fs.info().free_blocks);
+        assert!(commits > 100 && tries.iter().all(|&tried| tried <= 32), "{commits} commits, tries {tries:?}");
     }
 }

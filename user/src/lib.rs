@@ -27,6 +27,7 @@ pub mod spawn;
 pub mod start;
 pub mod stick;
 pub mod storetime;
+pub mod stream;
 pub mod terminal;
 pub mod window;
 

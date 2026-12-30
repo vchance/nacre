@@ -9,12 +9,16 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use console::protocol::Then;
 use console::shell::print_bytes;
+use console::stream::{BYTES, CLOSED, HEAD, PAGES, Shared};
+use ring::Plain;
 use user::link::shell::LENT_CONSOLE;
 use user::start::{self, Start};
 use user::mapping::Spot;
+use user::stream::{Mapped, Out};
 use user::terminal::{Client, Input};
-use user::{Error, delete, derive, rights};
+use user::{Error, allocate, delete, derive, guarded, map, revoke, rights};
 
 /// Only its address is looked at: where this program's windows are.
 const WINDOW: user::mapping::Spot = user::spot!(0, 1);
@@ -89,11 +93,156 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             hold(console, asleep);
             Ok(0)
         }
+        // Lines without end through a ring, until Ctrl-C; with 1, deaf to it.
+        b"flood" => flood(console, number == Some(1)),
+        // Text the console has not taken, and then a fault.
+        b"unread" => unread(console),
+        // What a program may send the console for a ring and is not one.
+        b"hostile" => hostile(console),
         _ => {
             writeln!(console, "startcheck: no such check")?;
             Ok(2)
         }
     }
+}
+
+fn flood(console: &mut Client, deaf: bool) -> Result<u32, core::fmt::Error> {
+    let asleep = never()?;
+    let interrupt = never()?;
+    if !deaf && console.watch(interrupt, 1).is_err() {
+        writeln!(console, "startcheck: WRONG, no watch")?;
+        return Ok(1);
+    }
+    let mut out = Out::new(*console);
+    // Far more than any test waits for, and not for ever.
+    for n in 1..=2_000_000u32 {
+        if writeln!(out, "flood {n}").is_err() {
+            break;
+        }
+        if !deaf && user::wait_until(interrupt, 0, 0).is_ok() {
+            writeln!(out, "startcheck: interrupted")?;
+            return Ok(3);
+        }
+    }
+    // Taken from: nothing more can be said.
+    while user::wait(asleep).is_ok() {}
+    Ok(1)
+}
+
+fn unread(console: &mut Client) -> Result<u32, core::fmt::Error> {
+    let mut out = Out::new(*console);
+    // The first write wakes the console; the rest it finds on its own, later.
+    writeln!(out, "unread 0")?;
+    let mut text = Vec::new();
+    for n in 1..200 {
+        writeln!(Text(&mut text), "unread {n}")?;
+    }
+    out.write(&text).map_err(|_| core::fmt::Error)?;
+    // SAFETY: none: nothing is mapped at 0, and the write faults.
+    unsafe { core::ptr::write_volatile(core::ptr::without_provenance_mut::<u8>(0), 0) };
+    Ok(1)
+}
+
+struct Text<'a>(&'a mut Vec<u8>);
+
+impl Write for Text<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// Where `hostile` maps its own memory.
+const OWN: Spot = user::spot!(0x2800_0000, 1 << 20);
+const _: () = assert!(user::mapping::apart(&[&[OWN], start::SPOTS, user::stream::SPOTS]));
+
+/// The `n`th of the places in `OWN`.
+const APART: usize = 32 * 4096;
+
+/// Sends the console the memory in `memory` with the rights `keep`, for a ring.
+fn offer(console: &Client, memory: u64, keep: u64) -> bool {
+    let Ok(lent) = derive(memory, keep, 0) else {
+        return false;
+    };
+    let taken = console.stream(lent).is_ok();
+    let _ = delete(lent);
+    taken
+}
+
+/// Memory of `pages` pages, mapped here at the `place`th place.
+fn mapped(pages: usize, place: usize) -> Result<(u64, usize), core::fmt::Error> {
+    let memory = allocate(pages).map_err(|_| core::fmt::Error)?;
+    let spot = OWN.part(place * APART, pages * 4096);
+    map(memory, spot).map_err(|_| core::fmt::Error)?;
+    Ok((memory, OWN.here() + place * APART))
+}
+
+fn hostile(console: &mut Client) -> Result<u32, core::fmt::Error> {
+    let mut wrong = 0;
+    let mut check = |console: &mut Client, what: &str, right: bool| {
+        wrong += u32::from(!right);
+        writeln!(console, "startcheck: {what}: {}", if right { "ok" } else { "WRONG" })
+    };
+    guarded::arm().map_err(|_| core::fmt::Error)?;
+    let read_write = rights::READ | rights::WRITE;
+    let (ring, ring_at) = mapped(PAGES, 0)?;
+    let (long, long_at) = mapped(PAGES + 1, 1)?;
+    // SAFETY: nothing is mapped behind either: the places are far apart.
+    let (short, past) = unsafe { (guarded::reaches_past(ring_at, BYTES), guarded::reaches_past(long_at, BYTES)) };
+    check(console, "a ring's memory does not reach past a ring, a page more does", !short && past)?;
+    check(console, "a page too long is refused", !offer(console, long, read_write))?;
+    let huge = allocate(600).map_err(|_| core::fmt::Error)?;
+    check(console, "600 pages are refused", !offer(console, huge, read_write))?;
+    let other = never()?;
+    check(console, "a notification is refused", console.stream(other).is_err())?;
+    check(console, "memory that cannot be written is refused", !offer(console, ring, rights::READ))?;
+
+    // SAFETY: mapped above, this program's own, and kept.
+    let own: Mapped<Plain> = unsafe { Mapped::new(ring_at) };
+    check(console, "a ring is taken on", offer(console, ring, read_write))?;
+    let _ = own.store(HEAD, 100_000);
+    let drained = console.drain(Then::Stay).is_ok();
+    check(console, "a head that lies drops it", drained && own.load(CLOSED) == Ok(1))?;
+
+    let (one, _) = mapped(1, 2)?;
+    check(console, "a page of memory is taken on", offer(console, one, read_write))?;
+    // SAFETY: a page is there, and only words of it are reached.
+    let small: Mapped<Plain> = unsafe { Mapped::new(OWN.here() + 2 * APART) };
+    let _ = small.store(HEAD, 8);
+    let drained = console.drain(Then::Stay).is_ok();
+    check(console, "and dropped when its ring is not there", drained && small.load(CLOSED) == Ok(1))?;
+
+    let (gone, gone_at) = mapped(PAGES, 3)?;
+    check(console, "another ring is taken on", offer(console, gone, read_write))?;
+    // SAFETY: as `own`.
+    let vanishing: Mapped<Plain> = unsafe { Mapped::new(gone_at) };
+    let _ = vanishing.store(HEAD, 4000);
+    check(console, "its memory is taken back", revoke(gone).is_ok())?;
+    check(console, "and the console goes on", console.drain(Then::Stay).is_ok())?;
+
+    // Of the four rings one is the shell's.
+    let mut taken = [0; 4];
+    let mut count = 0;
+    while count < taken.len() {
+        let memory = allocate(PAGES).map_err(|_| core::fmt::Error)?;
+        if !offer(console, memory, read_write) {
+            break;
+        }
+        taken[count] = memory;
+        count += 1;
+    }
+    check(console, "three rings at once and no fourth", count == 3)?;
+    let mut out = Out::new(*console);
+    writeln!(out, "startcheck: with no ring left, text goes as messages")?;
+    for &memory in &taken[..count] {
+        let _ = revoke(memory);
+    }
+    check(console, "their places come back", offer(console, ring, read_write))?;
+    let reset = console.reset().is_ok();
+    check(console, "a page too long is refused after a reset too", reset && !offer(console, long, read_write))?;
+    check(console, "and a ring is taken on", offer(console, ring, read_write))?;
+    let _ = revoke(ring);
+    Ok(u32::from(wrong != 0))
 }
 
 /// Domains, then threads, then endpoints, each until the kernel refuses: a
