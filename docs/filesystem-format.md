@@ -736,6 +736,35 @@ compare hashes (`cfg(fuzzing)` only) so that changed nodes reach the code
 that reads them. `tests/data/golden-v1.txt` is the byte-exact image of a
 small pool; a change to it is a format change.
 
+The file service over a damaged drive is fuzzed by `files_damage`
+(`fuzz/fuzz_targets/files.rs`). Whatever reads wrongly:
+
+- nothing panics or runs without end, and what is answered as `OK` is what
+  the model holds: damage is answered `CORRUPT` or `FAILED`, in the file it
+  is in, and a transaction a change met it in is given up;
+- within one instance of the service, no opening goes back to before a
+  durable checkpoint: one that would is refused (section 10 of the service's
+  note);
+- a new instance goes back only if both copies of the newest durable root
+  record read wrongly, or, reading only and saying so, if its trees do;
+- an opening for reading only writes nothing; where the checker and the
+  scrub both report nothing, everything reads (the checker reads no file
+  content; the scrub does).
+
+**Both copies of a root record lost** (section 7 cannot tell this from a
+power cut). A new instance takes the older pool, writable, and says nothing.
+Then what still holds is: no panic, no unbounded run, no bytes that fail
+their hash answered, and the pool it shows is a whole earlier checkpoint.
+What was durable after it is given up, and is written over as the instance
+goes on. If the copies of **two or more** of the newest records are lost and
+later read right again, a record of the abandoned history can have the
+higher sequence number and be taken for the pool: it then shows as that
+checkpoint was, with `CORRUPT` for what has been written over since. And a
+pool **every** one of whose written root slots reads as not being a record
+is taken for a format cut before its first checkpoint, and formatted again
+where the caller allows a format (`files/src/open.rs`, `may_format`); for a
+pool only a few checkpoints old that is a few blocks in each ring.
+
 ## 12. Where this document changes the note
 
 Each is also recorded in the note at the place it changes.
