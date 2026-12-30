@@ -7289,7 +7289,8 @@ def posix_stick_case(elf):
     script = [(said, again)]
     for number in range(3, 8):
         script.append(([posix_said(number, "check", 0), "> "], again if number < 7 else "run --read VOLUME-0000: /bin/check exit 0\r"))
-    script += [(["a whole stick is not handed over", "> "], "run --write VOLUME-0000:IN /bin/check exit 0\r"),
+    script += [# The shell's parser takes no `NAME:` for --read.
+               (["--read and --write take the path of a file or folder", "> "], "run --write VOLUME-0000:IN /bin/check exit 0\r"),
                (["is read-only: Nacre does not write FAT", "> "], None)]
     files = {"bin/lua": lua_elf(), "bin/check": elf, "lib/dir.so": plugin_so("dir"), "stick.lua": STICK_SCRIPT}
     folder = {"A.TXT": b"inside", "BIG.BIN": b"0123456789abcdef" * 8192, "SUB": {"B.TXT": b"deeper"}}
