@@ -407,6 +407,14 @@ impl<D: BlockDevice> Fs<D> {
         }
         let dead = self.dead_only_held_by(sequence)?;
         let plan = self.plan_drop(sequence)?;
+        // The nodes of the object tree on the way to what goes.
+        let mut below = BTreeSet::new();
+        let mut root = false;
+        let tree = self.objects.as_ref().ok_or(Error::Corrupt("no object tree"))?;
+        for (id, seq) in &plan.drop_seqs {
+            root |= tree.path(&mut self.st, &past_key(*id, *seq, item::RECORD, &[]), &mut below)?;
+        }
+        self.room_to_drop(below.len() as u64 + u64::from(root))?;
         self.mutate(|fs| {
             let birth = fs.next();
             let mut freed = 0;

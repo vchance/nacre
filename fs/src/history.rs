@@ -342,6 +342,7 @@ impl<D: BlockDevice> Fs<D> {
         self.writable()?;
         self.droppable(sequence)?;
         let dead = self.only_held_by(sequence)?;
+        self.room_to_drop(0)?;
         self.mutate(|fs| {
             let k = fs.next();
             let mut freed = 0;

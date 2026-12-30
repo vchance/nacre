@@ -1830,6 +1830,15 @@ impl<D: BlockDevice> Fs<D> {
 mod version2;
 
 impl<D: BlockDevice> Fs<D> {
+    /// Giving a commit up writes nodes, of the pool's tables and, in version
+    /// 2, `objects` nodes of the object tree, and a change that
+    /// runs out of places fails the pool: `NoSpace`, with nothing changed,
+    /// where they are not there.
+    pub(crate) fn room_to_drop(&mut self, objects: u64) -> Result<(), Error> {
+        let nodes = self.pool.nodes(&mut self.st)? + 2 + objects;
+        if self.st.space.slots(NODE_BLOCKS, nodes) { Ok(()) } else { Err(Error::NoSpace) }
+    }
+
     /// Makes the checkpoints after which what waits is free. False where
     /// there is too little room for one: a checkpoint that runs out fails the
     /// pool.
@@ -1913,8 +1922,12 @@ impl<D: BlockDevice> Fs<D> {
                 if dropped > 0 && !self.st.space.slots(NODE_BLOCKS, 2 * POOL_RUNS) {
                     break;
                 }
-                self.drop_commit(oldest)?;
-                dropped += 1;
+                match self.drop_commit(oldest) {
+                    Ok(_) => dropped += 1,
+                    // Not until what waits is free.
+                    Err(Error::NoSpace) => break,
+                    Err(error) => return Err(error),
+                }
             }
             if !self.mature()? {
                 return Ok(());

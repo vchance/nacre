@@ -599,6 +599,10 @@ A removal can still be refused (`NO_SPACE`, and the pool goes on):
 - rarely, one removal among many on a full pool that are not each made
   durable, where the next one, or the next checkpoint, frees what it needs.
 
+Giving a commit up writes nodes too. Where the free places cannot hold them
+the drop is refused (`NO_SPACE`, nothing changed) instead of begun: a change
+that runs out part of the way fails the pool.
+
 All of this is a rule of the writer, not of the format.
 
 A chunk and a node are each one run of blocks, so free blocks in pieces
