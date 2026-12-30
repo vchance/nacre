@@ -280,6 +280,8 @@ pub fn kmain() -> ! {
     let protections = arch::protect_memory();
     let _ = writeln!(arch::Console, "page tables on: {protections}");
     let _ = writeln!(arch::Console, "meltdown: {}", arch::meltdown());
+    #[cfg(target_arch = "x86_64")]
+    let _ = writeln!(arch::Console, "x87 pointers: {}", arch::x87_pointers());
     // Once only, and only after our own page tables are in use.
     frames::init();
     let free = frames::free_count() * PAGE >> 20;
