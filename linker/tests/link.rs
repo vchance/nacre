@@ -525,6 +525,14 @@ mod needed {
             let other = Library::needing(&other, X86).unwrap().exports_at(OTHER).unwrap();
             assert_eq!(bound(&make, &[&other]), Ok(OTHER + RX as u64 + 0x40), "{versym:#x}");
         }
+        // The version is asked of one file: another that has it will not do.
+        let image = build(&gives(2));
+        let elsewhere = Library::needing(&image, X86).unwrap().exports_at(OTHER).unwrap();
+        let (program, image) = (program_image(), build(&make));
+        let names = exports(&program, X86, SLIDE).unwrap();
+        let needed = [Needed { name: b"another", names: &elsewhere, shipped: false }];
+        let linked = Library::needing(&image, X86).unwrap().link_in(BASE, &needed, &names);
+        assert!(matches!(linked, Err(Refusal::Version(b"lua_pushnumber", b"V1"))));
         // The program's has no version, and will not do.
         assert_eq!(bound(&make, &[]), Err("needs the name lua_pushnumber of version V1, which nothing it needs has".into()));
         // A hidden one is not found by a reference with no version.
