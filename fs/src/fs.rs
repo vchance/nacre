@@ -1830,12 +1830,30 @@ impl<D: BlockDevice> Fs<D> {
 mod version2;
 
 impl<D: BlockDevice> Fs<D> {
-    /// Giving a commit up writes nodes, of the pool's tables and, in version
-    /// 2, `objects` nodes of the object tree, and a change that
-    /// runs out of places fails the pool: `NoSpace`, with nothing changed,
-    /// where they are not there.
-    pub(crate) fn room_to_drop(&mut self, objects: u64) -> Result<(), Error> {
-        let nodes = self.pool.nodes(&mut self.st)? + 2 + objects;
+    /// Giving a commit up deletes the items `keys` of the pool's tree, and
+    /// `objects` of the object tree. A change that runs out of places fails
+    /// the pool: `NoSpace`, with nothing changed, where the nodes that stay
+    /// written have none.
+    pub(crate) fn room_to_drop<'a>(
+        &mut self,
+        keys: impl Iterator<Item = &'a [u8]>,
+        objects: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), Error> {
+        // Where there is room for both trees whole, nothing has to be read.
+        let mut all = self.pool.nodes(&mut self.st)?;
+        if let Some(tree) = &self.objects {
+            all += tree.nodes(&mut self.st)?;
+        }
+        if self.st.space.slots(NODE_BLOCKS, all) {
+            return Ok(());
+        }
+        let mut doomed: Vec<_> = keys.map(|k| (k.to_vec(), [k, &[0]].concat())).collect();
+        doomed.sort();
+        // One node on the way out, and its neighbour, beside what stays.
+        let mut nodes = self.pool.kept(&mut self.st, &doomed)? + self.pool.height() + 1;
+        if let Some(tree) = &self.objects {
+            nodes += tree.kept(&mut self.st, objects)? + tree.height() + 1;
+        }
         if self.st.space.slots(NODE_BLOCKS, nodes) { Ok(()) } else { Err(Error::NoSpace) }
     }
 

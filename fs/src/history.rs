@@ -342,7 +342,8 @@ impl<D: BlockDevice> Fs<D> {
         self.writable()?;
         self.droppable(sequence)?;
         let dead = self.only_held_by(sequence)?;
-        self.room_to_drop(0)?;
+        let commit = key(table::COMMIT, &[VOLUME, sequence], &[]);
+        self.room_to_drop(dead.iter().map(|d| &d.0[..]).chain([&commit[..]]), &[])?;
         self.mutate(|fs| {
             let k = fs.next();
             let mut freed = 0;
