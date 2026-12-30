@@ -407,7 +407,12 @@ fn main() {
     }
     let listed = [5, 20, 50, 110, 240, 255].map(Fill::Listed);
     let written = [500, 1000, 2000, 60_000].map(Fill::Written);
-    for fill in listed.into_iter().chain(written) {
+    // On a pull request (`NACRE_SHORT`) the two ends of each: the kinds of
+    // very short items take most of the time and hold no more than these.
+    let short = std::env::var_os("NACRE_SHORT").is_some_and(|v| !v.is_empty());
+    let kinds: Vec<Fill> = listed.into_iter().chain(written).collect();
+    let kinds = if short { vec![kinds[2], kinds[5], kinds[6], kinds[9]] } else { kinds };
+    for fill in kinds {
         let mut open = Vec::new();
         for s in 0..SESSIONS - 1 {
             for _ in 0..TXNS {
