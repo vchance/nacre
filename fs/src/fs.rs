@@ -125,7 +125,7 @@ pub(crate) enum Over {
 }
 
 /// What the heap takes for `bytes` in one allocation: a small block of a
-/// power of two, or whole pages (`rt/src/heap.rs`).
+/// power of two, or whole pages (`heap/`).
 fn allocated(bytes: usize) -> u64 {
     match bytes {
         0 => 0,
@@ -139,7 +139,7 @@ fn allocated(bytes: usize) -> u64 {
 const KEY_PLACE: u64 = 88;
 /// The same for a listed range, and for a changed item with what is noted of
 /// the object it changed.
-const PAIR_PLACE: u64 = 136;
+const PAIR_PLACE: u64 = 196;
 
 /// An open transaction: a private view that starts at the head
 /// (`docs/filesystem.md` section 10). It holds what the transaction wrote and
@@ -208,9 +208,9 @@ impl Txn {
             .iter()
             .map(|(k, over)| {
                 PAIR_PLACE
-                    + allocated(k.len())
+                    + allocated(k.capacity())
                     + match over {
-                        Over::Put(v) | Over::Data(v) => allocated(v.len()),
+                        Over::Put(v) | Over::Data(v) => allocated(v.capacity()),
                         Over::Gone => 0,
                     }
             })
@@ -2259,5 +2259,22 @@ mod reclaim_tests {
         }
         std::println!("{commits} commits, {pins} pins, free {free} then {}, tries {tries:?}", fs.info().free_blocks);
         assert!(commits > 100 && tries.iter().all(|&tried| tried <= 32), "{commits} commits, tries {tries:?}");
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    #[test]
+    fn a_change_is_counted_as_the_room_it_has() {
+        let mut txn = Txn::at(0);
+        let mut grown = Vec::with_capacity(5000);
+        grown.push(1u8);
+        let mut key = Vec::with_capacity(100);
+        key.extend_from_slice(&[7; 20]);
+        txn.data(key, grown);
+        // A block of 128 and two pages, and the place.
+        assert_eq!(txn.held(), 128 + 8192 + 196);
     }
 }

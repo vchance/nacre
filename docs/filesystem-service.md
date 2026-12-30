@@ -397,21 +397,33 @@ The client library adds what the kernel says of the call itself
 
 What a transaction read is kept until it ends, for the check at its commit:
 each key once, and each listed range once. It is counted as the heap holds
-it: the key's block, a power of two, and 88 bytes for its place (136 for a
+it: the key's block, a power of two, and 88 bytes for its place (196 for a
 range's two keys). Reads and refused requests add to it as changes do, so it
 is checked after every request in a transaction; a request that finds damage
 says so, and if the transaction is then past a limit it is aborted all the
 same. For the two limits on what sessions hold, a changed item is counted the
-same way, its key's block, its value's and 136 bytes. A list starts after a
+same way, its key's block, its value's and 196 bytes, each block as large as
+the room the key or value has, not only what is in it. A list starts after a
 name of 255 bytes at most (`BAD_NAME`).
 
 What is promised: each open session has 640 KiB for its transactions whatever
-the others do, and all transactions of all sessions hold 8.5 MiB at most, one
-request more. The other 3.5 MiB is first come, first served: one session with
+the others do, and all transactions of all sessions are counted at 8.5 MiB at
+most, one request more. The other 3.5 MiB is first come, first served: one session with
 two large transactions can hold nearly all of it for their 30 s, and do it
 again. A session itself is not promised: one program can open all eight. These
 are limits on transactions, not on the service's heap as a whole, and an
 allocation that fails ends the service.
+
+The heap can take twice what is counted, and more. Its blocks under 2 KiB are
+powers of two, and a freed one serves only its own size (`heap/`): a session
+that fills transactions with short names, ends them and fills others with
+longer ones leaves every size's blocks behind. Seven sessions that may only
+list, with names of 5, 20, 50, 110 and 240 bytes by turns, take **17.2 MiB**
+of heap for 6 MiB asked for at once (`files/tests/heap_attack.rs`, in host
+memory; 21.2 MiB when the heap aligned each block as it took it). The budget
+is 24 MiB, the node cache, the mappings and the own transaction included.
+Giving a run of blocks that is wholly free to another size would cure it; it
+needs a count for each run, and is not built.
 
 The byte and item counts are `Txn::size` in the core (F-19, the part F3
 needs: a transaction's memory is bounded; removal of a large file is one
