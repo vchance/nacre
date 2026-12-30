@@ -137,3 +137,31 @@ fn make_fill_check_and_export() {
     assert!(ok && !out.contains("WARNING"), "{out}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn put_makes_a_file_and_its_folders() {
+    let dir = std::env::temp_dir().join(format!("nacre-fs-put-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("pool.img");
+    let image = image.to_str().unwrap();
+    let source = dir.join("source");
+    std::fs::write(&source, pattern(7, 300_001)).unwrap();
+    let source = source.to_str().unwrap();
+
+    assert!(tool(&["mkfs", image, "8"]).0);
+    let (ok, out) = tool(&["put", image, "bin/deep/x", source]);
+    assert!(ok, "{out}");
+    assert!(tool(&["put", image, "/bin/y", source]).0);
+    // Nothing is written over, and a file is not a folder.
+    assert!(!tool(&["put", image, "bin/deep/x", source]).0);
+    assert!(!tool(&["put", image, "bin/y/z", source]).0);
+    let (ok, out) = tool(&["check", image]);
+    assert!(ok && out.contains("sound"), "{out}");
+
+    let mut fs = Fs::open(FileDevice::open(Path::new(image), true).unwrap(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+    let root = fs.root();
+    let file = fs.lookup(None, &root, "bin/deep/x").unwrap();
+    assert_eq!(fs.read(None, &file, 0, 400_000).unwrap(), pattern(7, 300_001));
+    let _ = std::fs::remove_dir_all(&dir);
+}

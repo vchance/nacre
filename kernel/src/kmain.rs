@@ -250,10 +250,13 @@ mod programs {
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
     #[cfg(all(feature = "shell", not(feature = "full")))]
-    pub const IMAGES: [(&str, &[u8]); 9] = [
+    pub const IMAGES: [(&str, &[u8]); 10] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
+        // What it was started with, said back: `run startcheck a b`
+        // (docs/design-posix.md stage 1).
+        ("startcheck", program!("startcheck")),
         // `run tls`: the known answers of the TLS client's cryptography, on this machine.
         ("tls", program!("tls")),
         ("hog", program!("hog")),

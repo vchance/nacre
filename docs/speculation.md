@@ -51,6 +51,8 @@ Searched `kernel/` and `core/`, 2026-12-15:
 | SMEP and SMAP (x86-64), PAN (AArch64), where the CPU has them; not required | `arch/*/paging.rs` |
 | Floating-point and vector state saved and restored at every switch, never lazily | `arch/x86_64/fpu.rs`; README |
 | AArch64: `TPIDR_EL0`, which a program writes without the kernel, is cleared at every entry to a program (not saved; a program is not promised it). A program's access to `SCXTNUM_EL0` traps | `arch/aarch64/user.s`, `arch/aarch64/paging.rs`; `user/src/userreg.rs` |
+| x86-64: DS, ES, FS and GS, which a program loads without the kernel, are zero at every entry to a program (read each time, loaded only where one is not zero; not saved) | `arch/x86_64/user.s`; `user/src/userreg.rs` |
+| Set on every core, whatever the firmware left. AArch64: at EL0 no counter or timer, performance monitor, debug channel, SVE, SME, `TPIDR2_EL0` or `PSTATE.DAIF`. x86-64: `CR4.FSGSBASE` and `CR4.PKE` clear | `arch/aarch64/exception.rs`, `arch/aarch64/paging.rs`, `arch/x86_64/fpu.rs`; `user/src/bin/intruder.rs` |
 | PCIDs and ASIDs: a switch of address space flushes nothing | `arch/*/paging.rs` |
 
 Does not exist: any write to `IA32_SPEC_CTRL` or `IA32_PRED_CMD`, VERW, a
@@ -59,8 +61,8 @@ workaround call, index masking on capability lookups, trust groups, any notion
 of sibling threads (x86-64 starts every processor the ACPI MADT lists).
 An entropy source exists since ABI 3.1 (docs/entropy-and-time.md) and nothing
 uses it yet (section 4.4). Nothing restricts the clock registers: `CR4.TSD` is not set,
-so x86-64 programs can read the time-stamp counter, and `CNTKCTL_EL1` is left
-as firmware set it. The same-core IPC fast path switches domains with no
+so x86-64 programs can read the time-stamp counter; AArch64 programs can read
+no counter (`CNTKCTL_EL1`). The same-core IPC fast path switches domains with no
 barrier.
 
 ## 3. Trust groups

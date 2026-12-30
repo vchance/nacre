@@ -573,6 +573,7 @@ dependencies = [
  "nacre-igb",
  "nacre-net",
  "nacre-ring",
+ "nacre-start",
  "nacre-tls",
  "nacre-tls-provider",
  "nacre-tlswire",
@@ -602,6 +603,10 @@ version = "0.1.0"
 
 [[package]]
 name = "nacre-ring"
+version = "0.1.0"
+
+[[package]]
+name = "nacre-start"
 version = "0.1.0"
 
 [[package]]

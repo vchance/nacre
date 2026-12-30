@@ -23,6 +23,7 @@ pub mod pager;
 pub mod priority;
 pub mod reserve;
 pub mod spawn;
+pub mod start;
 pub mod stick;
 pub mod storetime;
 pub mod terminal;
@@ -43,5 +44,4 @@ pub fn let_contexts_go(period: u64) -> Result<(), Error> {
 }
 #[cfg(target_arch = "x86_64")]
 pub mod simd;
-#[cfg(target_arch = "aarch64")]
 pub mod userreg;
