@@ -1,0 +1,16 @@
+[package]
+name = "nacre-libc"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The boundary between C and a Nacre program: what picolibc needs of a system, over the program's own capabilities (docs/design-posix.md)."
+
+[dependencies]
+abi = { path = "../../abi" }
+nacre-posix = { path = "../../posix-logic" }
+user = { path = "../../user" }
+
+[lib]
+test = false
+bench = false

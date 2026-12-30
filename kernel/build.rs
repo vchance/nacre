@@ -558,6 +558,9 @@ fn check_loads(program: &std::path::Path, arch: &str) {
         _ => loader::machine::X86_64,
     };
     let name = program.display();
+    // Outside C is never in a kernel image (docs/design-posix.md 9): every
+    // program that is built in passes here.
+    assert!(!bytes.windows(15).any(|at| at == b"NACRE-C-PROGRAM"), "{name} is a C program");
     let image = loader::parse(&bytes, machine, &loader::Limits::NACRE)
         .unwrap_or_else(|error| panic!("{name}: the loader refuses it: {error:?}"));
     assert!(image.position_independent(), "{name} is not position independent");

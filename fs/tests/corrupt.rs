@@ -592,3 +592,41 @@ fn random_damage() {
     }
     println!("{seen:?}");
 }
+
+/// The checker and the scrub read the device, not what the pool holds in
+/// memory: a node read before and damaged since is found.
+#[test]
+fn a_node_damaged_after_it_was_read_is_found() {
+    let (image, _) = built();
+    let mut fs = Fs::open(MemDevice::from_image(image), OpenOptions::default()).unwrap();
+    let runs = fs.live_runs().unwrap();
+    // Everything is walked, and the nodes are in memory.
+    sound(&mut fs).unwrap();
+    for what in ["pool node", "volume node"] {
+        let run = runs.iter().rev().find(|run| run.what == what).unwrap();
+        let at = offset_of(run.address) + 100;
+        fs.device_mut().image_mut()[at] ^= 1;
+        let report = fs.check().unwrap();
+        assert!(!report.ok(), "the checker calls a damaged {what} sound");
+        let scrub = fs.scrub().unwrap();
+        assert!(scrub.errors.iter().any(|e| e.address == run.address), "the scrub does not name a damaged {what}: {:?}", scrub.errors);
+        fs.device_mut().image_mut()[at] ^= 1;
+        sound(&mut fs).unwrap();
+    }
+}
+
+/// One damaged label breaks no rule, and the pool opens by the other; the
+/// checker says so.
+#[test]
+fn a_damaged_label_is_noted() {
+    let (image, _) = built();
+    let last = image.len() - BLOCK;
+    for at in [0, last] {
+        let mut image = image.clone();
+        image[at + 20] ^= 1;
+        let mut fs = Fs::open(MemDevice::from_image(image), OpenOptions::default()).unwrap();
+        let report = fs.check().unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
+        assert!(report.notes.iter().any(|note| note.contains("label")), "{:?}", report.notes);
+    }
+}

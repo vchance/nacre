@@ -151,6 +151,7 @@ name = "console"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "nacre-posix",
 ]
 
 [[package]]
@@ -599,6 +600,10 @@ dependencies = [
 
 [[package]]
 name = "nacre-net"
+version = "0.1.0"
+
+[[package]]
+name = "nacre-posix"
 version = "0.1.0"
 
 [[package]]
