@@ -10114,7 +10114,7 @@ def programs_from_files(b, program_bytes):
     said("run /check exit 6 \"two words\"", "argument 3: [two words]", "exited with code 6")
     said("run /check reach", "holds places 0 31", "files: not there", "network: not there", "exited with code 0")
     number = greedy()
-    b.answered("write during kept", "wrote 4 bytes to during")
+    b.answered("write during kept", "wrote 5 bytes to during")
     b.answered("show during", "kept")
     b.answered("files", "during", "check")
     b.answered("copy STARTCHK check2", f"copied {program_bytes} bytes")
