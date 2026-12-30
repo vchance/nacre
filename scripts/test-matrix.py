@@ -51,6 +51,7 @@ import json
 import os
 import random
 import re
+import runpy
 import shutil
 import socket
 import struct
@@ -7029,14 +7030,49 @@ def lib_refused_case(elf):
             "lib/missing.so": plugin_so("missing"), "plugin.lua": PLUGIN_SCRIPT}, script
 
 
-LIB_CASES = {"plugin": lib_plugin_case, "refused": lib_refused_case}
+# Where `scripts/lib-needed.py` leaves the shipped libraries, and zlib and its programs.
+LIB_NEEDED = os.path.join(ROOT, "target", "lib-needed")
+
+
+def lib_needed_build():
+    """Stage 2: what the `needed` line boots, built before the kernel, whose shell holds the hashes of the
+    shipped libraries."""
+    said = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "lib-needed.py"), LIB_NEEDED], check=True,
+                          stdout=subprocess.PIPE, text=True).stdout
+    os.environ.update(line.split("=", 1) for line in said.split())
+
+
+def lib_needed_case(_):
+    """zlib's own `example`, linked by zlib's unchanged `configure` and `make` against `libz.so` and the system's
+    `libc.so.1`: it compresses and expands in memory, and then asks to write a file, which no program can yet.
+    A library that was not handed is missed, and another `libc.so.1` is refused."""
+    built = runpy.run_path(os.path.join(ROOT, "scripts", "lib-needed.py"))["FILES"]
+    files = {}
+    for path in ("bin/example", "lib/libz.so.1.4", "lib/libc.so.1", "lib/libm.so.1"):
+        with open(os.path.join(LIB_NEEDED, built[path]), "rb") as f:
+            files[path] = f.read()
+    files["lib/fake/libc.so.1"] = plugin_so("vector")
+    good = "run --lib /lib/libz.so.1.4 /bin/example\r"
+    ran = lambda number: ["uncompress(): hello, hello!", "gzopen error", posix_said(number, "example", 1), "> "]
+    script = [
+        (["nacre shell; type help", "> "], good),
+        (ran(1), "run /bin/example\r"),
+        (["example needs libz.so.1.4, and no library of that name is here", "> "],
+         "run --lib /lib/libz.so.1.4 --lib /lib/fake/libc.so.1 /bin/example\r"),
+        (["a library has the name of one the system ships, and is not it", "> "], good),
+        (ran(2), None),
+    ]
+    return files, script
+
+
+LIB_CASES = {"plugin": lib_plugin_case, "refused": lib_refused_case, "needed": lib_needed_case}
 
 
 def lib_machine(what, note):
     name = f"x86-full-lib-{what}"
     # `plugin` has a stick too, and so the USB controllers of the `copy` lines.
     base = usb_keyboard_machine(name, "full", note) if what == "plugin" else shell_files_machine()
-    return dict(base, name=name, runner=run_posix, what=what, note=note, c=True)
+    return dict(base, name=name, runner=run_posix, what=what, note=note, c=True, libs=what == "needed")
 
 
 POSIX_CASES = {"lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "damaged": posix_damaged_case}
@@ -15203,7 +15239,7 @@ def main():
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         posix_machine("stick", "a program copied from a USB stick and started"),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
-        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
+        lib_machine("refused", "a library that was not handed is not found, and one that cannot be joined starts nothing"), lib_machine("needed", "zlib's own example, built by its `configure` and `make`, needs `libz.so` and the shipped `libc.so.1`"), shell_restart_machine("net"), shell_restart_machine("vnet"), shell_restart_machine("giveup"), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + full_machines() + log_machines() + aslr_machines() + nvme_machines() + [trusted_virtio_machine()] + port_machines() + panic_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race"),
                   *usbfat_machines(),
                   igb_machine("rootport"), igb_machine("restart"), igb_machine("shared"),
                   usb_machine("x86-usb-list", "qemu-xhci", "USB devices listed, pulled and plugged; nothing driven"),
@@ -15344,6 +15380,9 @@ def main():
     kernels = sorted({m.get("kernel", "write") for m in chosen if (m.get("nvme") or m.get("kernel")) and m.get("kernel") != "readonly"}
                      | {k for m in chosen for k in m.get("also", ())})
     if not args.list and not args.no_build:
+        # First: the shell of every kernel built after it holds these hashes.
+        if any(m.get("libs") for m in chosen):
+            lib_needed_build()
         if usb:
             build_usbfat()
         if any(m.get("usbwrite") for m in chosen):

@@ -374,6 +374,34 @@ libz.so.1   91ab44e0...    png
 png will not start without it; type it again if you mean it
 ```
 
+### 12.2 Stage 2 as built
+
+`scripts/posix-sysroot.py` makes the sysroot: `libc.so.1` (the C of `posix/`
+and the Rust of `posix/libc`, linked as one), `libm.so.1`, `crt1.o`, headers,
+`nacre-clang` and `nacre-ar`. `scripts/lib-needed.py` then builds zlib 1.4 with
+its own `configure` and `make`; its source is downloaded and checked by
+SHA-256, and is not in this tree. x86-64 only.
+
+- A program made by `nacre-clang` needs `libc.so.1`. The shell takes it, and
+  `libm.so.1`, from `lib/` of the program's volume, and only with the SHA-256
+  the kernel was built with (`NACRE_LIBC_SHA256`, `NACRE_LIBM_SHA256`); a build
+  without them ships none. Another library of either name is refused, and a
+  program that carries its own C library takes neither.
+- Other libraries are still named with `--lib`, at most 4 and 4 MiB with the
+  shipped ones. A library is known by its soname, or else its file's name
+  (zlib's `configure` sets no soname for a system it does not know).
+- At most 8 `DT_NEEDED` in a file and 256 symbol versions, defined and asked
+  for together. Circles are refused. Start functions of the needed run first.
+- The limits of 12.1 on symbols and relocations hold for such a program too.
+- A shipped library has no `DT_FINI_ARRAY`: `exit` of `libc` walks its own.
+- `configure` is told `CHOST=x86_64-nacre`; `--host` is not an option of
+  zlib's. No patch. libtool is still untried.
+- `libc.so.1` has only what zlib and its programs call beyond what Lua did
+  (`printf` and its like, `memmove`, `strcat`, `strrchr`, `fileno`, `perror`,
+  and an `fcntl` that changes nothing). Much of a whole C library is not there.
+- `nacre-clang` does not build a program that needs no library (`-static`).
+- A program's own end functions are registered with `atexit`, which takes 32.
+
 ## 13. What changes in `docs/design-posix.md` 12.1
 
 | There | Here | Why |
@@ -412,14 +440,15 @@ Read in December 2026.
 
 **Not verified:**
 
-- That our `libc`, which is partly Rust, can be linked as a `.so`, and how large a whole
-  one is. **Stage 2 depends on it.**
+- How large a whole `libc` is. That ours, partly Rust, can be linked as a `.so` is
+  shown by stage 2 (127 KiB).
 - That a program can carry all of `libc` and lend it to a library with our link script.
   **Stage 1 depends on it, and should try it first.**
-- That `configure`, `make` and libtool build zlib unchanged for a system name they do not
-  know.
-- That the hash of a shipped library is the same from every build of it. If not, the
-  image must be built after the libraries, from the same run.
+- That libtool makes shared libraries for a system name it does not know. zlib's own
+  `configure` and `make` do (stage 2).
+- That the hash of a shipped library is the same from every machine and clang. It was
+  from two directories of one; the image is built after the libraries, from the same
+  run.
 - How much a program's start slows when several libraries are read, hashed and joined.
 - The saving in section 10 is an estimate from sections and page sizes, not a
   measurement of memory.

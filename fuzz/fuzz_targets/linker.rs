@@ -1,5 +1,5 @@
-//! Feeds the linker arbitrary bytes, as a library and as a program that lends
-//! its names (`docs/design-shared-libraries.md`). It must return and never
+//! Feeds the linker arbitrary bytes, as a library, alone or needing one with its own
+//! names, and as a program that lends its names or needs libraries (`docs/design-shared-libraries.md`). It must return and never
 //! panic, and what it accepts must be what it says: pieces that do not overlap,
 //! writes inside them, start functions in code.
 //!
@@ -8,7 +8,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use loader::{Access, PAGE, machine};
-use nacre_linker::{Library, Refusal, exports};
+use nacre_linker::{Library, Refusal, exports, order};
 
 const BASE: u64 = 1 << 40;
 
@@ -19,11 +19,31 @@ fuzz_target!(|data: &[u8]| {
     let cut = if first & 2 == 0 { rest.len() / 2 } else { 0 };
     let (program, image) = if cut == 0 { (rest, rest) } else { rest.split_at(cut) };
     let Ok(names) = exports(program, machine, u64::from(first) << 32) else { return };
-    let library = match Library::parse(image, machine) {
+    // The bytes as a program that needs libraries, and what it writes into
+    // itself as the loader takes it.
+    let slide = u64::from(first) << 12;
+    if let Ok(found) = Library::program(program, machine) {
+        let _ = order(&[(&b""[..], found.needs())]);
+        if let Ok(linked) = found.link_in(slide, &[], &names)
+            && let Ok(loaded) = loader::parse_needing(program, machine, &loader::Limits::NACRE)
+            && let Ok(loaded) = loaded.slid(slide)
+        {
+            let table = linked.relocations(slide);
+            if let Ok(loaded) = loaded.with_relocations(&table) {
+                let written: usize = loaded.segments().map(|s| s.relocations.iter().count()).sum();
+                assert!(written * 24 <= table.len());
+            }
+        }
+    }
+    let read = [Library::parse, Library::needing, Library::shipped][usize::from(first >> 2) % 3];
+    let library = match read(image, machine) {
         Ok(library) => library,
         Err(why) => return say(why),
     };
-    let linked = match library.link(BASE, &names) {
+    let _ = order(&[(library.name().unwrap_or(b"it"), library.needs())]);
+    // Itself as what it needs, at another place.
+    let Ok(theirs) = library.exports_at(BASE << 1) else { return };
+    let linked = match library.link_in(BASE, &[&theirs], &names) {
         Ok(linked) => linked,
         Err(why) => return say(why),
     };
