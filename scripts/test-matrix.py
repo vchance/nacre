@@ -721,12 +721,12 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} places programs at fixed addresses")
     # And only the USB write build may hold the program that writes a stick.
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
-    if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL,
+    if writes and not may_write and kernel not in (USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                    *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     # Nor any but the one with `usbdisk` able to write hold code that can send
     # a `WRITE` to a stick.
-    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL,
+    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                                         *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
     if USB_STOR_WRITE_MARK not in data and kernel == USBWRITE_KERNEL:
@@ -4201,6 +4201,69 @@ def build_nvmesave():
                    env=dict(os.environ, NACRE_NVME_SAVE_REV="matrix"))
 
 
+# docs/realtime-measurement.md: the same look and save, with the real-time
+# measurement before them, which is what is saved (the kernel `rt-report`). A
+# release kernel, as the stick's is.
+RTREPORT_TARGET = os.path.join(ROOT, "target", "rtreport")
+RTREPORT_KERNEL = os.path.join(RTREPORT_TARGET, "x86_64-unknown-uefi", "release", "kernel.efi")
+RTREPORT_LAST = r"^rtsave: (SAVED|NOT SAVED|NOT CONFIRMED SAVED)\b.*$"
+# Drivers of drives, by what each says of its build: in no report kernel.
+DRIVE_DRIVER_MARKS = (b"nacre-nvme: this image", b"nacre-gate:", b"nvr: driver build:", b"nvmesave: ")
+
+
+def build_rtreport():
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "kernel", "--target", X86_TARGET, "--features",
+                    "rt-report", "--target-dir", RTREPORT_TARGET], cwd=ROOT, check=True,
+                   env=dict(os.environ, NACRE_RT_REPORT_REV="matrix"))
+
+
+def rt_report_machine(note):
+    """A boot of the `rt-report` kernel: the sticks as `usb_save_machine`'s
+    `marked`."""
+    machine = usb_save_machine("marked", note)
+    machine.update(name="x86-rt-report", usbsave=False, rtreport=True, timeout=600)
+    return machine
+
+
+def rt_report_problems(text, cores):
+    """What is wrong with the saved report of a machine of `cores` cores. That
+    it is whole and its figures hang together: how large they are says nothing
+    here, where the cores are emulated."""
+    problems = []
+    lines = text.splitlines()
+    if not lines or lines[-1] != "report: end" or "INCOMPLETE" in text:
+        problems.append("the report does not end whole")
+    spread = re.compile(r"^(timer|wake|hold) (idle|load) (all|core \d+): n=(\d+) min=([\d.]+) med=([\d.]+) "
+                        r"p99=([\d.]+) p99\.9=([\d.]+) max=([\d.]+)$")
+    seen = {}
+    for line in lines:
+        if found := spread.match(line):
+            kind, state, which, count, *figures = found.groups()
+            seen[kind, state, which] = int(count)
+            figures = [float(f) for f in figures]
+            if figures != sorted(figures):
+                problems.append(f"figures out of order: {line}")
+    for state in ("idle", "load"):
+        for kind in ("timer", "wake"):
+            for which in ["all"] + [f"core {n}" for n in range(cores)]:
+                least = 100 * (cores if which == "all" else 1)
+                if seen.get((kind, state, which), 0) < least:
+                    problems.append(f"under {least} samples of {kind} {state} {which}")
+        if seen.get(("hold", state, "all"), 0) == 0:
+            problems.append(f"no holds recorded, {state}")
+        if not any(line.startswith(f"hold {state} path ") for line in lines):
+            problems.append(f"no paths named, {state}")
+    # The load did the long operations, and they were seen.
+    load = re.search(r"^load: (\d+) rounds, (\d+) calls failed$", text, re.MULTILINE)
+    if not load or int(load.group(1)) == 0 or int(load.group(2)) != 0:
+        problems.append(f"the load: {load.group(0) if load else 'no line'}")
+    if f"cores measured: {cores} of {cores}" not in lines:
+        problems.append("the cores measured are not the machine's")
+    if re.search(r"serial number|SECRET|KEEP\.TXT|PHOTO|OLDREP", text):
+        problems.append("the report names a file or a serial number")
+    return problems
+
+
 def nvme_save_machine(case, what, note):
     """A boot of the `nvme-save` kernel: the sticks as `usb_save_machine`'s of
     `what`, and behind a root port, as on a PC, an NVMe drive laid out as the
@@ -4334,14 +4397,23 @@ def run_usb_save(machine, name, log, timeout):
     problems = []
     what = machine["what"]
     nvme = machine.get("nvmesave", False)
+    rt = machine.get("rtreport", False)
+    # A report made before the look, shown in pages under its last line.
+    collected = nvme or rt
+    prefix = "nvmesave: " if nvme else "rtsave: " if rt else "usbr: "
     deadline = time.monotonic() + timeout
     os.makedirs(OUT, exist_ok=True)
-    built = NVMESAVE_KERNEL if nvme else USBSAVE_KERNEL
+    built = NVMESAVE_KERNEL if nvme else RTREPORT_KERNEL if rt else USBSAVE_KERNEL
     with open(built, "rb") as f:
         kernel = f.read()
     problems += [f"the kernel lacks the mark {m}" for m in (*USB_WRITE_MARKS, USB_STOR_WRITE_MARK)
                  if m not in kernel]
     problems += [f"the kernel holds {m!r}" for m in USB_TEST_MARKS if m in kernel]
+    if rt:
+        try:
+            laptop_stick().check_rt_report(built, sys.modules[__name__], kernel)
+        except SystemExit as why:
+            problems.append(f"the image check refuses the kernel: {why}")
     drive = os.path.join(OUT, f"nvmesave-{name}-drive.img")
     trace = os.path.join(OUT, f"nvmesave-{name}-trace.txt")
     if nvme:
@@ -4414,7 +4486,7 @@ def run_usb_save(machine, name, log, timeout):
         block = command[mine - 1:mine + 1]
         del command[mine - 1:mine + 1]
         command[at - 1:at - 1] = block
-    last_line = NVMESAVE_LAST if nvme else USBSAVE_LAST
+    last_line = NVMESAVE_LAST if nvme else RTREPORT_LAST if rt else USBSAVE_LAST
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets, open(trace, "wb") as errors:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
@@ -4452,7 +4524,7 @@ def run_usb_save(machine, name, log, timeout):
                 time.sleep(0.3)
                 monitor.command(f"device_add {plugged},bus=usb.0,port=2")
             last = wait(lambda: re.search(last_line, said(), re.MULTILINE), "last line")
-            if nvme and (what != "no-iommu"):
+            if collected and (what != "no-iommu"):
                 # It stands under the report's pages, which repeat.
                 wait(lambda: said().count(last.group(0)) >= 2, "page with the last line under it")
             # It stays on the screen.
@@ -4466,7 +4538,7 @@ def run_usb_save(machine, name, log, timeout):
     if last is None:
         return text, problems
     line = last.group(0)
-    if not nvme and text[last.end():].strip():
+    if not collected and text[last.end():].strip():
         problems.append(f"printed after the last line: {text[last.end():].strip()[:200]!r}")
     if "usbr: done\n" not in text:
         problems.append("the look did not end")
@@ -4490,7 +4562,7 @@ def run_usb_save(machine, name, log, timeout):
     written = {"marked": "data", "again": "data", "shared": "data", "boot": "boot"}.get(what)
     if what == "no-iommu":
         written = None
-    base = "NVMEREP" if nvme else "USBSAVE"
+    base = "NVMEREP" if nvme else "RTREPORT" if rt else "USBSAVE"
     new_name = f"{base}1.TXT" if what == "again" else f"{base}.TXT"
     expected = {
         "marked": "SAVED as USBSAVE.TXT on the marked stick on port 2",
@@ -4509,8 +4581,8 @@ def run_usb_save(machine, name, log, timeout):
         # The stick was pulled after its image had changed.
         "pull": "NOT CONFIRMED SAVED",
     }["unmarked" if what == "no-iommu" else what]
-    expected = expected.replace("USBSAVE", "NVMEREP") if nvme else expected
-    if not line.startswith(("nvmesave: " if nvme else "usbr: ") + expected):
+    expected = expected.replace("USBSAVE", base)
+    if not line.startswith(prefix + expected):
         problems.append(f"the last line is: {line}")
     if what == "unread" and "usbr: port 1: could not be read for the mark (NACRE.RPT)\n" not in text:
         problems.append("the unread stick was not named")
@@ -4525,6 +4597,18 @@ def run_usb_save(machine, name, log, timeout):
                 if " BUT " in line:
                     problems.append(f"a good report is not said to be one: {line}")
                 machine["bench_note"] = f"EMULATION (QEMU, TCG): a report of {len(report)} bytes"
+                continue
+            if rt:
+                said = report.decode("latin1")
+                problems += rt_report_problems(said, machine["cores"])
+                if f"({len(report)} bytes)" not in line:
+                    problems.append(f"the file has {len(report)} bytes: {line}")
+                if " BUT " in line:
+                    problems.append(f"a good report is not said to be one: {line}")
+                worst = re.search(r"^hold load all: .*$", said, re.MULTILINE)
+                timer = re.search(r"^timer load all: .*$", said, re.MULTILINE)
+                machine["bench_note"] = (f"EMULATION (QEMU, TCG), no meaning for hardware: {timer and timer.group(0)}; "
+                                         f"{worst and worst.group(0)}")
                 continue
             kept = report.decode("latin1").splitlines()
             shown = {l[6:] for l in text.splitlines() if l.startswith("usbr: ")}
@@ -13835,6 +13919,7 @@ def main():
                   nvme_save_machine("no-iommu", "no-iommu", "no IOMMU: neither the drive nor a stick is touched"),
                   nvme_save_machine("laptop", "boot", "the marked boot stick on the second controller, as on the laptop"),
                   nvme_save_machine("shared", "shared", "a controller that shares its device"),
+                  rt_report_machine("the real-time report, made and saved to a marked stick; its figures gate nothing"),
                   usb_write_machine("x86-usb-write", "write", "one client writes a stick, another may not; the image compared"),
                   usb_write_machine("x86-usb-write-protect", "protect", "a write-protected stick"),
                   usb_write_machine("x86-usb-write-unsigned", "unsigned",
@@ -13909,6 +13994,8 @@ def main():
             build_usbsave()
         if any(m.get("nvmesave") for m in chosen):
             build_nvmesave()
+        if any(m.get("rtreport") for m in chosen):
+            build_rtreport()
         for kind in sorted({m["usbjoin"] for m in chosen if m.get("usbjoin")}):
             build_usbjoin(kind)
         if usb_only:

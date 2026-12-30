@@ -8,6 +8,7 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --usb-report REVISION
        scripts/laptop-stick.py --usb-save REVISION
        scripts/laptop-stick.py --nvme-save REVISION
+       scripts/laptop-stick.py --rt-report REVISION
        scripts/laptop-stick.py --nvme-write NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT REVISION
@@ -78,6 +79,14 @@ KERNEL WRITES TO A USB STICK, a new file NVMEREP.TXT (then NVMEREP1.TXT, ...)
 on the one stick that has NACRE.RPT in its root. One start, no firmware
 variable, no restart. It leaves target/laptop/nvmesave-<rev>/EFI and
 target/laptop/nacre-nvmesave-<rev>.img.
+
+With --rt-report the kernel is REVISION's `rt-report` build
+(docs/realtime-measurement.md). It measures how late priority threads run and
+the longest times a core could not switch threads, with no driver for any drive
+in it, and saves the report as --usb-save saves its own: THIS STICK'S KERNEL
+WRITES TO A USB STICK, a new file RTREPORT.TXT (then RTREPORT1.TXT, ...) on the
+one stick that has NACRE.RPT in its root. It leaves
+target/laptop/rtreport-<rev>/EFI and target/laptop/nacre-rtreport-<rev>.img.
 
 NACRE_LAPTOP_OUT names another folder than target/laptop for everything made.
 
@@ -758,6 +767,37 @@ def check_nvme_save(kernel, matrix, data=None):
         sys.exit(f"{kernel}: it is not the kernel that saves the NVMe report")
 
 
+# In the root task of the kernel that saves the real-time report.
+RT_SAVE_MARK = b"rtsave: "
+RT_REPORT_INSTRUCTIONS = """
+THIS KERNEL WRITES TO A USB STICK: a new file, RTREPORT.TXT (or RTREPORT1.TXT and
+so on), on the one stick that has an empty file NACRE.RPT in its root. It has no
+driver for any drive. Nothing is replaced, no other stick is written, and no
+firmware variable is.
+
+To have the report on the stick you start from: copy the EFI folder onto an
+ordinary FAT32 stick and make an empty file NACRE.RPT at its top.
+
+Plug the PC into power. Start it, press F12 and choose the stick. It measures for
+some minutes, printing lines that begin `rtload:`, then looks at the sticks.
+Wait for the line that begins `rtsave: SAVED`, `rtsave: NOT SAVED` or
+`rtsave: NOT CONFIRMED SAVED`; it stands under every page of the report that
+follows. Then hold the power button and take the stick out. If a red panic screen
+shows, or nothing moves for twenty minutes, hold the power button."""
+
+
+def check_rt_report(kernel, matrix, data=None):
+    """Exits unless the image is the one that saves the real-time report to a
+    stick, with no driver for a drive in it."""
+    image = contents(kernel) if data is None else data
+    held = [mark.decode() for mark in matrix.DRIVE_DRIVER_MARKS if mark in image]
+    if held:
+        sys.exit(f"{kernel}: it holds a drive's driver ({held}); not the real-time report")
+    check_usb_save(kernel, matrix, image)
+    if RT_SAVE_MARK not in image:
+        sys.exit(f"{kernel}: it is not the kernel that saves the real-time report")
+
+
 def main():
     arguments = sys.argv[1:]
     if arguments[:1] == ["--compare"]:
@@ -769,13 +809,14 @@ def main():
     usb = arguments[:1] == ["--usb-report"]
     save = arguments[:1] == ["--usb-save"]
     nvme_save = arguments[:1] == ["--nvme-save"]
+    rt = arguments[:1] == ["--rt-report"]
     write = arguments[:1] in (["--nvme-write"], ["--nvme-zero"], ["--nvme-bench"])
     zero = arguments[:1] == ["--nvme-zero"]
     bench = arguments[:1] == ["--nvme-bench"]
     full = arguments[:1] == ["--full"]
     full_write = arguments[:1] == ["--full-write"]
     window = None
-    if report or nvme or usb or save or nvme_save or write or full or full_write:
+    if report or nvme or usb or save or nvme_save or rt or write or full or full_write:
         del arguments[0]
     nvme_off = full and arguments[:1] == ["--nvme-off"]
     if nvme_off:
@@ -805,7 +846,7 @@ def main():
     revision = git("rev-parse", "--verify", arguments[0] + "^{commit}")
     short = revision[:7]
     # The report is not added to a revision that lacks it.
-    overlay = [] if report or nvme or usb or save or nvme_save or write or full or full_write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
+    overlay = [] if report or nvme or usb or save or nvme_save or rt or write or full or full_write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
                                     "^" + revision).split()
 
     try:
@@ -817,17 +858,18 @@ def main():
                                  env=git_environment(os.environ))
         if applied.returncode:
             sys.exit(f"the measuring code does not apply to {short}: resolve it in {source}")
-    what = "reporting with" if report or nvme or usb or save or nvme_save else "writing with" if write else \
+    what = "reporting with" if report or nvme or usb or save or nvme_save or rt else "writing with" if write else \
         "building `full` of" if full else "building the `full` that writes the drive, of" if full_write else "measuring"
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
     kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else \
-        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "full" if full else "fullwrite" if full_write else "hwreport"
-    build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or nvme_save or write or full or full_write) else "build-hwreport" if report else "build")
+        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "rtreport" if rt else "full" if full else "fullwrite" if full_write else "hwreport"
+    build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or nvme_save or rt or write or full or full_write) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("usb-report", "NACRE_USB_REPORT_REV") if usb else \
         ("usb-save", "NACRE_USB_SAVE_REV") if save else \
         ("nvme-save", "NACRE_NVME_SAVE_REV") if nvme_save else \
+        ("rt-report", "NACRE_RT_REPORT_REV") if rt else \
         ("hw-report", "NACRE_REPORT_REV") if report else ("full", "NACRE_FULL_REV") if full else ("full-nvme-write", "NACRE_FULL_REV") if full_write else ("bench", "NACRE_BENCH_REV")
     environment = {k: v for k, v in os.environ.items() if not compiles(k)}
     environment[variable] = short
@@ -842,7 +884,7 @@ def main():
             environment["NACRE_BOOT_OPTIONS"] = NVME_OFF_OPTIONS
     if full_write:
         environment = dict(full_write_environment(os.environ, window), NACRE_FULL_REV=short)
-    if usb or save or nvme_save:
+    if usb or save or nvme_save or rt:
         # A test's build, which takes the report not to fit.
         environment.pop("NACRE_TEST_USB_REPORT_SHORT", None)
         environment.pop("NACRE_TEST_USB_STOP", None)
@@ -887,17 +929,19 @@ def main():
         check_usb_save(kernel, matrix, data)
     if nvme_save:
         check_nvme_save(kernel, matrix, data)
+    if rt:
+        check_rt_report(kernel, matrix, data)
     if nvme_off:
         kind = "full-nvmeoff"
-    folder = f"{kind}-{short}" if report or nvme or usb or save or nvme_save or write or full or full_write else short
+    folder = f"{kind}-{short}" if report or nvme or usb or save or nvme_save or rt or write or full or full_write else short
     boot = os.path.join(OUT, folder, "EFI", "BOOT")
     os.makedirs(boot, exist_ok=True)
-    image = os.path.join(OUT, f"nacre-{kind if report or nvme or usb or save or nvme_save or write or full or full_write else 'bench'}-{short}.img")
+    image = os.path.join(OUT, f"nacre-{kind if report or nvme or usb or save or nvme_save or rt or write or full or full_write else 'bench'}-{short}.img")
     # First: it refuses a kernel that must not be on this stick, and then none
     # is left to copy to one.
     # `may_write` only for the one kernel `check_usb_save` has passed, and
     # `may_nvme` only for one `check_write_image` has.
-    matrix.make_stick(kernel, image, may_write=save or nvme_save, may_nvme=write or full_write, data=data)
+    matrix.make_stick(kernel, image, may_write=save or nvme_save or rt, may_nvme=write or full_write, data=data)
     with open(os.path.join(boot, "BOOTX64.EFI"), "wb") as f:
         f.write(data)
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
@@ -918,6 +962,8 @@ def main():
         print(USB_SAVE_INSTRUCTIONS)
     if nvme_save:
         print(NVME_SAVE_INSTRUCTIONS)
+    if rt:
+        print(RT_REPORT_INSTRUCTIONS)
 
 
 if __name__ == "__main__":
