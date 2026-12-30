@@ -167,7 +167,7 @@ pub struct Lines<'a> {
 
 impl Lines<'_> {
     /// Calls `each` with every whole line; whether a byte was missing.
-    fn each(&self, mut each: impl FnMut(&[u8])) -> bool {
+    pub(crate) fn each(&self, mut each: impl FnMut(&[u8])) -> bool {
         let (mut line, mut used, mut missing) = ([0; LINE], 0, false);
         for i in 0..self.len {
             let byte = (self.get)(i).unwrap_or_else(|| {
